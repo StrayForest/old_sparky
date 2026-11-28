@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import Counter
 import re
+import unicodedata
 from typing import Any
 
 
@@ -20,6 +21,13 @@ _DECIMAL_RE = re.compile(r"(?<![A-Za-z0-9])([+-]?\d+)\.(\d+)")
 _ONLY_PERCENT_AS_EFFECTIVE_RE = re.compile(
     r"\bonly\s+(?P<value>\d+(?:[.,]\d+)?)%\s+as\s+effective\b",
     re.IGNORECASE,
+)
+_SPIRIT_SCALING_SOURCE_RE = re.compile(
+    r"^(?:t[123]\s+)?spirit scaling\b",
+    re.IGNORECASE,
+)
+_SPIRIT_SCALING_REVIEWED_EQUIVALENTS = (
+    "Масштабирование от спиритической мощи",
 )
 
 
@@ -150,6 +158,31 @@ def _canonical_fact(token: str) -> str:
 
 def fact_fingerprint(text: str) -> Counter[str]:
     return Counter(_canonical_fact(token) for token in FACT_TOKEN_RE.findall(text))
+
+
+def preserves_spirit_scaling_terminology(
+    source: str,
+    translated: str,
+    canonical_term: str,
+) -> bool:
+    """Accept the preferred canonical Spirit Scaling term or its reviewed full form."""
+
+    if _SPIRIT_SCALING_SOURCE_RE.search(source.strip()) is None:
+        return True
+
+    def normalize(value: str) -> str:
+        return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
+
+    localized = normalize(translated)
+    accepted = (canonical_term, *_SPIRIT_SCALING_REVIEWED_EQUIVALENTS)
+    return any(
+        re.search(
+            rf"(?<![а-яё]){re.escape(normalize(term))}(?![а-яё])",
+            localized,
+        )
+        is not None
+        for term in accepted
+    )
 
 
 def preserves_effectiveness_comparison(source: str, translated: str) -> bool:

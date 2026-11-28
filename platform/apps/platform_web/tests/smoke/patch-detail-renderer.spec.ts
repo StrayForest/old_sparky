@@ -14,6 +14,20 @@ const patchIds = [
 const nursePatchId = "1847920302240420";
 const nurseIntroductionPatchId = "1846651706696737";
 const referenceImage = "https://assets-bucket.deadlock-api.com/assets-api-res/images/abilities/fixture/reference.png";
+const locketReferenceChanges = [
+  "Restorative Locket was reworked.",
+  "Healing cooldown reduced.",
+  "The item now references Healing Needles.",
+  "Healing duration increased.",
+  "The active is easier to use.",
+  "Bonus health increased.",
+  "Cooldown recovery improved.",
+  "The effect now stacks once.",
+  "Range increased.",
+  "The follow-up effect is retained.",
+  "A later general change remains outside the item list.",
+];
+const locketReferenceGroups = [{ heading_index: 0, description_start: 1, description_end: 10 }];
 const rawPatchMarkupPattern = /STEAM_CLAN_LOC_IMAGE|clan\.fastly\.steamstatic\.com|\[\s*\/?\s*img\b|\[\s*url\b|\[\s*\/\s*\*\s*\]/iu;
 const patchFixtures = Promise.all(patchIds.map(async (id) => (
   JSON.parse(await readFile(path.join(process.cwd(), "tests", "fixtures", "patch-details", `${id}.json`), "utf8")) as PlatformPatchDetail
@@ -251,19 +265,6 @@ test("four parsed patch DTOs render correct hero and ability ownership at mobile
     }
     if (requestId === "synthetic-item-reference") {
       const template = fixturesById.get(nurseIntroductionPatchId)!;
-      const changes = [
-        "Restorative Locket was reworked.",
-        "Healing cooldown reduced.",
-        "The item now references Healing Needles.",
-        "Healing duration increased.",
-        "The active is easier to use.",
-        "Bonus health increased.",
-        "Cooldown recovery improved.",
-        "The effect now stacks once.",
-        "Range increased.",
-        "The follow-up effect is retained.",
-        "A later general change remains outside the item list.",
-      ];
       const reference = {
         kind: "ability" as const,
         name: "Healing Needles",
@@ -278,8 +279,8 @@ test("four parsed patch DTOs render correct hero and ability ownership at mobile
         item_name: "Restorative Locket",
         item_category: "vitality",
         item_icon_url: null,
-        changes,
-        change_groups: [{ heading_index: 0, description_start: 1, description_end: 10 }],
+        changes: locketReferenceChanges,
+        change_groups: locketReferenceGroups,
         change_references: [
           { change_index: 2, entities: [reference, reference] },
           {
@@ -704,6 +705,7 @@ test("four parsed patch DTOs render correct hero and ability ownership at mobile
     .toHaveText("Restorative Locket was reworked.");
   const locketRows = locketChanges.locator(":scope > .patch-change-group > .patch-change-group-list > li");
   await expect(locketRows).toHaveCount(9);
+  await expectRenderedPatchChangeList(locketChanges, locketReferenceChanges, locketReferenceGroups);
   const renderedSourceRows = await locketRows.evaluateAll((rows) => rows.map((row) => {
     const sourceText = row.cloneNode(true) as HTMLElement;
     sourceText.querySelectorAll(".patch-change-references").forEach((reference) => reference.remove());

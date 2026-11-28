@@ -362,5 +362,12 @@ async function expectRenderedPatchChangeRow(row: Locator, change: string): Promi
     return;
   }
   await expect(row).not.toHaveClass(/patch-inline-image/u);
-  await expect(row).toHaveText(change);
+  await expect.poll(async () => {
+    const sourceText = await row.evaluate((element) => {
+      const clone = element.cloneNode(true) as HTMLElement;
+      clone.querySelectorAll(".patch-change-references").forEach((reference) => reference.remove());
+      return clone.innerText || clone.textContent || "";
+    });
+    return sourceText.replace(/[\u200b\u00ad]/gu, "").trim().replace(/\s+/gu, " ");
+  }, { timeout: 10_000 }).toBe(change.replace(/[\u200b\u00ad]/gu, "").trim().replace(/\s+/gu, " "));
 }

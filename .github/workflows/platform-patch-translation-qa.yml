@@ -599,6 +599,9 @@ jobs:
               translate_patch_to_russian,
           )
           from apps.platform_api.app.services.patch_translation_terms import fact_fingerprint
+          from apps.platform_api.app.services.patch_translation_terms import (
+              preserves_spirit_scaling_terminology,
+          )
           from tools.platform_translation_qa_summary import (
               charge_translation_cache_miss,
               public_summary,
@@ -624,11 +627,6 @@ jobs:
           )
           SPEED_TERMS = ("move speed", "movement speed", "sprint speed", "dash speed")
           SOURCE_SPEED_M_RE = re.compile(r"[+\-]?\d+(?:\.\d+)?m\b", re.IGNORECASE)
-          SPIRIT_SCALING_SOURCE_RE = re.compile(
-              r"^(?:t[123]\s+)?spirit scaling\b",
-              re.IGNORECASE,
-          )
-          SPIRIT_SCALING_CANONICAL = CANONICAL_GLOSSARY["Spirit Scaling"][0].casefold()
           CYRILLIC_RE = re.compile(r"[А-Яа-яЁё]")
 
           def normalized_text(value):
@@ -805,9 +803,10 @@ jobs:
                               fail("terminology_contract")
                       if "same change for melee lifesteal" in en_lower and "Melee Lifesteal" not in ru:
                           fail("terminology_contract")
-                      if (
-                          SPIRIT_SCALING_SOURCE_RE.search(en_lower)
-                          and SPIRIT_SCALING_CANONICAL not in ru_lower
+                      if not preserves_spirit_scaling_terminology(
+                          en,
+                          ru,
+                          CANONICAL_GLOSSARY["Spirit Scaling"][0],
                       ):
                           fail("terminology_contract")
                       if (

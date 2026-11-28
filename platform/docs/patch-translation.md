@@ -267,6 +267,15 @@ Operators, arrows, English sentence order and other prose formatting are not tre
 
 The translation is not rejected merely because wording differs from the English syntax. Quality and terminology should primarily come from the model plus the canonical glossary, not from a large post-translation heuristic filter.
 
+For source segments beginning with `Spirit Scaling`, the warm-up terminology
+check accepts the preferred glossary wording `Коэффициент масштабирования от
+спиритической мощи` and the reviewed full equivalent `Масштабирование от
+спиритической мощи`. The latter preserves the scaling mechanic and its link to
+Spirit Power without requiring the nominalizer `Коэффициент`; unrelated
+mentions of damage, Spirit Power alone, or scaling alone do not satisfy the
+source-bound check. The preferred glossary wording and model instruction remain
+unchanged.
+
 ## Russian notation and style
 
 After placeholders are restored, deterministic formatting aligns common numeric notation with Russian patch-note typography without changing numeric values:

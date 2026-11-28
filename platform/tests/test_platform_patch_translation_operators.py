@@ -3,6 +3,9 @@ from __future__ import annotations
 import unittest
 
 from apps.platform_api.app.services import patch_translation as translation
+from apps.platform_api.app.services.patch_translation_terms import (
+    preserves_spirit_scaling_terminology,
+)
 
 
 class PatchTranslationNumericFactPolicyTests(unittest.TestCase):
@@ -30,6 +33,46 @@ class PatchTranslationNumericFactPolicyTests(unittest.TestCase):
         )
         self.assertIn("9,5 с", localized)
         self.assertIn("20 м", localized)
+
+
+class PatchTranslationSpiritScalingTerminologyTests(unittest.TestCase):
+    SOURCE = "Spirit scaling increased by 6% (base and T3)"
+    CANONICAL = translation.CANONICAL_GLOSSARY["Spirit Scaling"][0]
+
+    def test_preferred_and_reviewed_full_russian_forms_pass(self) -> None:
+        for localized in (
+            "Коэффициент масштабирования от спиритической мощи увеличен на 6% (базовое и T3)",
+            "Масштабирование от спиритической мощи увеличено на 6% (базовое и T3)",
+        ):
+            with self.subTest(localized=localized):
+                self.assertTrue(
+                    preserves_spirit_scaling_terminology(
+                        self.SOURCE, localized, self.CANONICAL
+                    )
+                )
+
+    def test_incomplete_or_untranslated_wording_fails(self) -> None:
+        for localized in (
+            "Урон увеличен на 6% (базовое и T3)",
+            "Спиритическая мощь увеличена на 6% (базовое и T3)",
+            "Масштабирование увеличено на 6% (базовое и T3)",
+            "Spirit Scaling increased by 6% (base and T3)",
+        ):
+            with self.subTest(localized=localized):
+                self.assertFalse(
+                    preserves_spirit_scaling_terminology(
+                        self.SOURCE, localized, self.CANONICAL
+                    )
+                )
+
+    def test_other_source_mechanics_are_outside_this_contract(self) -> None:
+        self.assertTrue(
+            preserves_spirit_scaling_terminology(
+                "Spirit Power increased by 6%",
+                "Спиритическая мощь увеличена на 6%",
+                self.CANONICAL,
+            )
+        )
 
 
 if __name__ == "__main__":
