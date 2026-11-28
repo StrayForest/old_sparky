@@ -291,9 +291,38 @@ test("live player completes the accelerated tournament journey through visible c
     await organizerPage.reload();
     await expect(organizerPage.getByTestId("bracket-shell")).toBeVisible();
 
-    const match = organizerPage.getByTestId("bracket-match").filter({ has: organizerPage.getByRole("button", { name: "ОК" }) }).first();
-    await match.getByLabel("Счет хозяев").fill("1");
-    await match.getByLabel("Счет гостей").fill("0");
+    const bracketBeforeScore = await apiJson<{
+      matches: Array<{
+        id: string;
+        round_number: number;
+        match_order: number;
+        status: string;
+        score_a?: number | null;
+        score_b?: number | null;
+        home_score?: number | null;
+        away_score?: number | null;
+      }>;
+    }>(organizerContext, "bracket_read", `/tournaments/${tournamentSlug}/bracket?teams_view=summary`, undefined);
+    const editableMatch = organizerPage.getByTestId("bracket-match")
+      .filter({ has: organizerPage.getByRole("button", { name: "ОК" }) })
+      .first();
+    const matchIndex = await editableMatch.getAttribute("data-bracket-match-index");
+    expect(matchIndex).toMatch(/^\d+$/u);
+    // This journey creates exactly two teams and one BO1 match, so its layout
+    // index must identify the sole persisted match across the terminal refresh.
+    expect(bracketBeforeScore.matches).toHaveLength(1);
+    expect(matchIndex).toBe("0");
+    const layoutMatches = [...bracketBeforeScore.matches].sort((left, right) => (
+      left.round_number - right.round_number || left.match_order - right.match_order
+    ));
+    const targetMatch = layoutMatches[Number(matchIndex)];
+    expect(targetMatch).toBeDefined();
+    const stableMatch = organizerPage.locator(
+      `[data-testid="bracket-match"][data-bracket-match-index="${matchIndex}"]`,
+    );
+    await expect(stableMatch).toHaveCount(1);
+    await editableMatch.getByLabel("Счет хозяев").fill("1");
+    await editableMatch.getByLabel("Счет гостей").fill("0");
     const scoreResponse = organizerPage.waitForResponse((response) => (
       response.request().method() === "POST"
       && new URL(response.url()).pathname.startsWith(
@@ -301,18 +330,40 @@ test("live player completes the accelerated tournament journey through visible c
       )
       && new URL(response.url()).pathname.endsWith("/report")
     ));
-    await match.getByRole("button", { name: "ОК" }).click();
+    await editableMatch.getByRole("button", { name: "ОК" }).click();
     expect((await scoreResponse).status()).toBe(200);
-    await expect(match.getByLabel("Счет хозяев")).toHaveValue("1");
-    await expect(match.getByLabel("Счет гостей")).toHaveValue("0");
-    await expect(match.getByLabel("Счет хозяев")).toBeDisabled();
-    await expect(match.getByLabel("Счет гостей")).toBeDisabled();
-    await screenshot(organizerPage, testInfo, "06-final-score");
-
     await expect.poll(async () => {
-      const tournament = await apiJson<{ status: string }>(organizerContext, "tournament_read", `/tournaments/${tournamentSlug}`, undefined);
-      return tournament.status;
-    }, { timeout: 10_000 }).toBe("completed");
+      const [tournament, bracket] = await Promise.all([
+        apiJson<{ status: string }>(organizerContext, "tournament_read", `/tournaments/${tournamentSlug}`, undefined),
+        apiJson<{
+          matches: Array<{
+            id: string;
+            status: string;
+            score_a?: number | null;
+            score_b?: number | null;
+            home_score?: number | null;
+            away_score?: number | null;
+          }>;
+        }>(organizerContext, "bracket_read", `/tournaments/${tournamentSlug}/bracket?teams_view=summary`, undefined),
+      ]);
+      const persistedMatch = bracket.matches.find((item) => item.id === targetMatch!.id);
+      return {
+        tournament_status: tournament.status,
+        match_status: persistedMatch?.status ?? null,
+        home_score: persistedMatch?.score_a ?? persistedMatch?.home_score ?? null,
+        away_score: persistedMatch?.score_b ?? persistedMatch?.away_score ?? null,
+      };
+    }, { timeout: 10_000 }).toEqual({
+      tournament_status: "completed",
+      match_status: "completed",
+      home_score: 1,
+      away_score: 0,
+    });
+    await expect(stableMatch).toHaveCount(1);
+    await expect(stableMatch.locator(".match-frame .score-value")).toHaveText(["1", "0"]);
+    await expect(stableMatch.locator(".match-controls")).toHaveCount(0);
+    await expect(stableMatch.locator(".match-schedule-controls")).toHaveCount(0);
+    await screenshot(organizerPage, testInfo, "06-final-score");
   } finally {
     browserGateCapture.phase = "logout";
     const logoutResults = await Promise.allSettled(
