@@ -584,7 +584,6 @@ jobs:
           set +e
           "$runtime/shared/venv/bin/python" - >"$public_report" 2>"$private_log" <<'PY'
           import asyncio
-          import json
           import os
           import re
           import unicodedata
@@ -603,6 +602,7 @@ jobs:
           from tools.platform_translation_qa_summary import (
               charge_translation_cache_miss,
               public_summary,
+              serialize_public_summary,
           )
 
           REPAIR_PATCH_IDS_CSV = os.environ.get("REPAIR_PATCH_IDS_CSV", "")
@@ -825,12 +825,12 @@ jobs:
           try:
               report = asyncio.run(main())
           except TranslationQAFailure as exc:
-              print(json.dumps(public_report("failed", exc.error_class), sort_keys=True))
+              print(serialize_public_summary(public_report("failed", exc.error_class)))
               raise SystemExit(1)
           except Exception:
-              print(json.dumps(public_report("failed", "internal"), sort_keys=True))
+              print(serialize_public_summary(public_report("failed", "internal")))
               raise SystemExit(1)
-          print(json.dumps(report, sort_keys=True))
+          print(serialize_public_summary(report))
           PY
           qa_status="$?"
           set -e

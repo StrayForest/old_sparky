@@ -587,13 +587,24 @@ def _apply_patch_change_groups(
                 candidates.extend((owner, start) for start in starts)
         if len(candidates) == 1:
             owner, start = candidates[0]
-            owner.setdefault("change_groups", []).append(
-                {
-                    "heading_index": start,
-                    "description_start": start + len(heading_chunks),
-                    "description_end": start + len(expected),
-                }
-            )
+            descriptor = {
+                "heading_index": start,
+                "description_start": start + len(heading_chunks),
+                "description_end": start + len(expected),
+            }
+            groups = owner.get("change_groups")
+            if not isinstance(groups, list):
+                groups = []
+                owner["change_groups"] = groups
+            if not any(
+                isinstance(group, dict)
+                and all(
+                    type(group.get(key)) is int and group.get(key) == value
+                    for key, value in descriptor.items()
+                )
+                for group in groups
+            ):
+                groups.append(descriptor)
 
 
 def _apply_patch_change_headings(sections: list[dict[str, Any]], sources: Any) -> None:

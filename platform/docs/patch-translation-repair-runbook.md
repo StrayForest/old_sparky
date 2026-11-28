@@ -15,6 +15,66 @@ production release. Check the active SHA in `platform/docs/CURRENT.md` and
 confirm it against the production release receipt before dispatch. A mismatch
 is an abort condition; do not dispatch normal production deployment manually.
 
+### Canonical release-lock preflight
+
+The warm-up and repair workflows acquire the canonical production release lock
+with nonblocking semantics. A concurrent live QA, deploy, backup, content
+diagnostic or recovery operation can make the remote command fail before it
+emits a usable translation summary. Before an operator-dispatched warm-up or
+exact-ID repair, confirm that no queued or in-progress workflow that owns that
+lock can overlap the operation. Check both states for every workflow below; if
+any run is listed, wait for it to finish and complete its cleanup, then repeat
+the check immediately before dispatch.
+
+```bash
+set -euo pipefail
+lock_workflows=(
+  platform-production-as12-proof.yml
+  platform-media-migration-diagnostics.yml
+  platform-production-storage-diagnostics.yml
+  platform-production-storage-maintenance.yml
+  platform-production-recovery-bootstrap-abort.yml
+  platform-production-backup.yml
+  platform-production-release-abort.yml
+  platform-production-service-recovery.yml
+  platform-production-release-recover.yml
+  platform-production-runtime-profile.yml
+  platform-production-web-runtime-diagnostics.yml
+  platform-production-content-diagnostics.yml
+  platform-production-diagnostics.yml
+  platform-production-profile-review-fixture.yml
+  platform-production-retained-load-cleanup.yml
+  platform-production-deploy.yml
+  platform-cloudflare-range-alert.yml
+  platform-liveqa-payload-repair.yml
+  platform-live-launch.yml
+  platform-live-user-qa.yml
+  platform-patch-translation-qa.yml
+)
+for workflow in "${lock_workflows[@]}"; do
+  for state in queued in_progress; do
+    runs="$(gh run list --repo StrayForest/old_sparky \
+      --workflow "$workflow" --status "$state" --limit 100 \
+      --json databaseId,url)"
+    /usr/bin/python3 -c '
+import json, sys
+workflow, state = sys.argv[1:]
+runs = json.loads(sys.stdin.read())
+if runs:
+    for run in runs:
+        print("active lock owner: {} {} run {} {}".format(
+            workflow, state, run["databaseId"], run["url"]
+        ))
+    raise SystemExit(1)
+' "$workflow" "$state" <<<"$runs"
+  done
+done
+```
+
+This GitHub check is a preflight, not a lock reservation. The remote lock
+acquisition remains authoritative. If another operation starts after the
+preflight, stop and use its terminal result before trying again.
+
 The operator supplies one to six unique decimal Steam announcement IDs. The
 list is an explicit input, not a maintained allowlist. Each source must exist
 under its exact current `v20` detail key or supported previous `v19` source
@@ -67,7 +127,9 @@ nonzero enqueue metric, active-SHA mismatch, exhausted budget, translation
 failure, or partial workflow result. Do not retry with alternate IDs, fetch an
 announcement feed, call a low-level release tool, flush Redis, delete source
 keys, or delete translation rows. The workflow's private temporary reports
-and SSH material are removed by its exact-path cleanup steps. Preserve the
-resulting Redis detail and PostgreSQL translation records; a failed repair is
-investigated through the owning service/runbook and a new explicit bounded run
-only after its cause is resolved.
+and SSH material are removed by its exact-path cleanup steps. Treat fallback
+`producer` and `remote_or_transport` summaries as unknown work counts; their
+zero-valued fields do not prove that no translation or registration work ran.
+Preserve the resulting Redis detail and PostgreSQL translation records; a
+failed repair is investigated through the owning service/runbook and a new
+explicit bounded run only after its cause is resolved.

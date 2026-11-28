@@ -8,6 +8,7 @@ of the translation service so adversarial inputs cannot become public fields.
 from __future__ import annotations
 
 from collections.abc import Mapping
+import json
 
 
 SCHEMA = 1
@@ -88,3 +89,9 @@ def public_summary(
         "error_class": error_class,
         **{field: _bounded_metric(source.get(field, 0)) for field in METRIC_FIELDS},
     }
+
+
+def serialize_public_summary(report: Mapping[str, object]) -> str:
+    """Serialize a closed summary in the compact form accepted by the workflow."""
+
+    return json.dumps(report, sort_keys=True, separators=(",", ":"))

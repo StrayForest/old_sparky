@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 import unittest
 
 from tools.platform_translation_qa_summary import (
     charge_translation_cache_miss,
     public_summary,
+    serialize_public_summary,
 )
 
 
@@ -78,6 +80,55 @@ class PlatformPatchTranslationQAPrivacyTests(unittest.TestCase):
         metrics["translation_failures"] = 1
         self.assertFalse(charge_translation_cache_miss(metrics, 1))
         self.assertEqual(metrics["translation_calls"], 1)
+
+    def test_workflow_accepts_actual_compact_summary_producer_output(self) -> None:
+        warmup = (WORKFLOW_ROOT / "platform-patch-translation-qa.yml").read_text(
+            encoding="utf-8"
+        )
+        producer_start = warmup.index('"$runtime/shared/venv/bin/python" - >"$public_report"')
+        producer_end = warmup.index("          PY", producer_start)
+        producer = warmup[producer_start:producer_end]
+        self.assertEqual(producer.count("serialize_public_summary("), 3)
+
+        acceptance_line = next(
+            line
+            for line in warmup.splitlines()
+            if "grep -E" in line and '"$public_report"' in line
+        )
+        acceptance_pattern = re.search(r"grep -E '([^']+)'", acceptance_line)
+        self.assertIsNotNone(acceptance_pattern)
+
+        metrics = {
+            "patches_checked": 4,
+            "segments_checked": 12,
+            "watched_segments": 3,
+            "translation_calls": 2,
+            "translations_completed": 1,
+            "translation_noops": 1,
+            "translation_failures": 1,
+            "records_registered": 4,
+            "records_enqueued": 0,
+            "max_source_length": 321,
+            "max_translation_length": 456,
+        }
+        for status, error_class in (
+            ("passed", "none"),
+            ("failed", "source_missing"),
+            ("failed", "internal"),
+        ):
+            with self.subTest(status=status, error_class=error_class):
+                report = public_summary(
+                    status=status, error_class=error_class, metrics=metrics
+                )
+                serialized = serialize_public_summary(report)
+                self.assertIsNotNone(
+                    re.fullmatch(acceptance_pattern.group(1), serialized)
+                )
+                decoded = json.loads(serialized)
+                self.assertEqual(decoded, report)
+                self.assertEqual(decoded["records_registered"], 4)
+                self.assertEqual(decoded["translation_calls"], 2)
+                self.assertEqual(decoded["max_translation_length"], 456)
 
     def test_workflows_keep_raw_translation_and_journal_private(self) -> None:
         warmup = (WORKFLOW_ROOT / "platform-patch-translation-qa.yml").read_text(

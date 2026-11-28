@@ -314,10 +314,34 @@ Bonus health reduced
             for reference in item["change_references"]
             for entity in reference["entities"]
         ))
-        wire = PatchDetailResponse.model_validate(detail)
-        segments = extract_translation_segments(detail)
+        cached_projection = detail
+        for _ in range(3):
+            cached_projection = structure_patch_detail(cached_projection, {
+                "heroes": heroes,
+                "items": items,
+                "objectives": {},
+            })
+            reparsed_item = next(
+                section
+                for section in cached_projection["sections"]
+                if section["kind"] == "item"
+            )
+            self.assertEqual(reparsed_item["changes"], item["changes"])
+            self.assertEqual(
+                reparsed_item["change_groups"],
+                [{"heading_index": 0, "description_start": 1, "description_end": 10}],
+            )
+            self.assertEqual(reparsed_item["changes"][10], item["changes"][10])
+            self.assertEqual(
+                [reference["change_index"] for reference in reparsed_item["change_references"]],
+                list(range(1, 11)),
+            )
+            PatchDetailResponse.model_validate(cached_projection)
+
+        wire = PatchDetailResponse.model_validate(cached_projection)
+        segments = extract_translation_segments(cached_projection)
         translated = merge_translation(
-            detail,
+            cached_projection,
             {segment["id"]: f"Перевод {index}" for index, segment in enumerate(segments)},
         )
         translated_item = next(section for section in translated["sections"] if section["kind"] == "item")
