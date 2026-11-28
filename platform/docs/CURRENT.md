@@ -2,7 +2,7 @@
 
 - Status: Active source of current production state
 - Owner: Platform maintainers
-- Last reviewed: 2026-11-28
+- Last reviewed: 2026-11-29
 
 Read this page for live pins, pending release work, open QA gates and hard
 operational limits. Product contracts, procedures and detailed run evidence
@@ -11,77 +11,64 @@ belong in the linked owner documents below.
 ## Live and pending state
 
 - Production runs application source
-  `259118797db9b000fab061888cff8c3433420457` in automatic release
-  `gha-46102005767-1-259118797db9`. Exact-SHA Security run
-  `46100564969/1`, source-bound restore-verified backup `46101741188/1`,
-  deployment `46102005767/1` and post-deploy activation passed. The separately
-  installed shared host-tools generation is
-  `b655b2969c70e8787805d98ebb61a8a3e6a7bd74`. The host-tools pin and app
-  release are separate identities. See the
-  [host-tools provisioning ADR](adr/production-host-tools-provisioning.md) and
-  [deployment runbook](deployment-runbook.md) for their source-bound procedures.
-- Installed-origin API acceptance for patch `1848664643342973` passed: the
-  Russian patch detail returns 27 changes, with the leaderboard heading at
-  index 21, its four descriptions at indexes 22–25, and the Beta Season 2
-  announcement separately at index 26. This preserves the group through
-  catalog-driven cached-detail reparsing and translation merge.
-- The active source includes admin manual tournament fixtures and migration
-  `20261115_0056_admin_tournament_test_fixtures.py`. Admins can create and
-  resume a marked fixture, prepare synthetic participants, generate teams
-  through the normal workflow and explicitly clean up only fixture-owned data.
-  The session list refreshes on entry or when the admin selects
-  “Обновить сессии”. See the [manual testing guide](admin-console-information-architecture.md#manual-testing)
-  and [product contract](product-reference.md).
-- Human Chrome and live Cloudflare challenge/scoring remain optional
-  diagnostics; the CI Siteverify fixture does not establish production
-  Cloudflare scoring.
-- Historical timeout and uncredited-run detail is in the
-  [closeout audit](archive/simplification-performance-audit-2026-11-13.md).
+  `69836f68e9f260e0a786a04cbb534ff13c5af191` in automatic release
+  `gha-46190522765-1-69836f68e9f2` (deployment `46190522765/1`). The verified
+  previous application source is
+  `446b032fdd000660c9c457c151be9518a86803be`. The separately installed
+  shared host-tools generation is `b655b2969c70e8787805d98ebb61a8a3e6a7bd74`;
+  it is a distinct identity from the application release.
+- Release `69836f…` contains the patch parser, translation and renderer fixes.
+  Screenshot review covered all six audited patch pages. The source-bound
+  exact-six translation check `46192785264/1` passed with 639 segments checked,
+  zero provider calls or failures, and six cache no-ops.
+- Follow-up commit `e2921e435c3a96f3bba345829782c0d220dd06a0` changes only the
+  Live User QA test contract. Its CI run `46194587174/1` passed, but deployment
+  child `46196125827/1` failed before activation at candidate
+  `liveqa_runtime/runtime_prepare` (exit status 1). The exact candidate failure
+  cause was not retained. Commit `e2921e…` is not active; production remains on
+  `69836f…` and is healthy. The normal deployment `mode=preflight` validates
+  the active baseline, not candidate runtime preparation, so it does not clear
+  this blocker. Do not claim deployment or post-fix User QA completion until a
+  candidate-specific safe readiness path and a successful automatic release
+  are available. See the [deployment runbook](deployment-runbook.md).
+- The six-page audit and exact-six translation repair are complete. Current
+  production content diagnostics are not: run `46193679538/1` failed in
+  `public_content_sample` without an accepted diagnostic sample. A subsequent
+  one-read-per-ID probe returned HTTP 200 for all four current home patches,
+  but that probe does not satisfy the canonical repeated-read, cache and
+  metadata diagnostic.
+- The latest bounded maintenance apply `46197681709/1` passed: 11 old release
+  directories were removed and six retained; the verified backup pair and
+  current/previous release pointers were preserved. It deleted no live QA
+  runtime cache or source release artifacts. Post-maintenance health
+  `46197926547/1` passed all nine checks, with no release lock, the maintenance
+  timer restored and enabled, and 13,947,637,760 bytes free (65.11% used).
 - Production backup, deployment and source-binding rules remain owned by the
   [deployment runbook](deployment-runbook.md) and
   [backup and restore runbook](backup-restore-runbook.md).
 
 ## QA and cleanup gates
 
-- After successful roster provisioning, the deployed release includes
-  automatic exact cleanup for a confirmed terminal Public failure and
-  preserves the fixed browser-output protocol.
-- Automatic Public QA for source
-  `259118797db9b000fab061888cff8c3433420457`, deployment parent
-  `46102642752/1` and exact Public child `46102660292/1` passed: 56 passed,
+- Automatic Public QA for source `69836f…`, deployment parent
+  `46191217238/1` and exact Public child `46191239873/1` passed: 56 passed,
   10 skipped, 66 total, and zero failed, flaky, timed-out or interrupted
-  attempts. UserQA child `46103242805/1` passed 1/1; sequencer parent
-  `46102642752/1` succeeded. Public and UserQA cleanup completed, and the
-  fixed LiveQA credential files are absent. The objective screenshot now
-  captures the viewport while retaining the route, HTTP/MIME, PNG-signature
-  and overflow assertions. Earlier capture failures remain without a proven
-  internal browser cause; this passing run does not establish one. See the
+  attempts. See the [CSP/live-QA runbook](csp-live-qa-runbook.md).
+- UserQA child `46191881734/1` failed at the guest-score `toBeDisabled()`
+  assertion after the result POST returned HTTP 200. This was the old test
+  expectation for a completed match. The test-only correction is in `e2921e…`,
+  but that commit did not activate, and no post-correction UserQA has passed.
+  Cleanup after the failed UserQA was verified: all seven residual-artifact
+  counts were zero. Overall UserQA is not passed.
+- The canonical current-four content diagnostic remains an open gate. The
+  one-read probe's four HTTP 200 results are informational only and do not
+  replace the failed diagnostic run's repeated cache and metadata checks.
+- Release readiness is not fully closed: candidate runtime preparation for
+  `e2921e…` failed before activation and the exact cause is unknown. The current
+  production release remains active and passed post-maintenance health checks.
+  Keep the unresolved candidate-readiness and post-correction UserQA gates
+  visible; do not report overall QA as green. See the
+  [deployment runbook](deployment-runbook.md) and
   [CSP/live-QA runbook](csp-live-qa-runbook.md).
-- The 2026-11-28 02:37 UTC maintenance invocation failed with a closed lock
-  marker. Its historical lock owner and exact cause remain unknown. The
-  certificate-free capture `46130553213/1`, bound to Security
-  `46128787815/1`, recovery producer `46129738168/1` and publisher
-  `46129774355/1` for source
-  `58bcf332d6b0329d618384c97eadce067f679922`, recorded the service as failed
-  with a bound invocation, active+enabled timer, no queued jobs and no cgroup
-  members. The exact current-state acknowledgement `46130730347/1` succeeded;
-  it reset only systemd failure metadata and did not establish a historical
-  cause or maintenance success. The read-only storage diagnostic
-  `46134009532/1`, running workflow source `beff4d83aaa81f8a143b867cf447d791e41e8fe6`,
-  remained bound to active app release
-  `gha-46102005767-1-259118797db9` at source
-  `259118797db9b000fab061888cff8c3433420457`. Its locked strict-readiness
-  check returned `status=ok`, `failed_count=0`; all nine checks passed for API,
-  worker, web, nginx, loopback readiness, disk, memory, backup age and
-  certificate expiry. The restore/Alembic/checksum-verified backup was
-  0.877 hours old. The installed-unit-bound retention result was
-  `status=ok`, `mode=dry-run`, and the release preview was complete. No
-  production deletion or maintenance-service start was performed. The app
-  release's existing Public/UserQA passes remain the current application QA
-  evidence. An external health URL check from the runner still returns 403 and
-  is inconclusive about origin readiness; the installed health monitor passed.
-  See the certificate-free capture and acknowledgement procedure in the
-  [deployment runbook](deployment-runbook.md#immutable-recovery-bootstrap).
 - The 11-cell production matrix is complete, but cell 9 failed its stress
   contract with unknown capacity attribution; no server capacity ceiling is
   certified. Cell 7's client/origin request join remains unresolved. A recent
