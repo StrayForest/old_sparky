@@ -293,6 +293,7 @@ test("four parsed patch DTOs render correct hero and ability ownership at mobile
             }],
           },
           { change_index: 9, entities: [{ kind: "hero", name: "Fallback Hero" }] },
+          { change_index: 10, entities: [{ kind: "ability", name: "Follow-up Metadata" }] },
         ],
         abilities: [],
       };
@@ -746,6 +747,8 @@ test("four parsed patch DTOs render correct hero and ability ownership at mobile
   await expect(metadataFallbackRow.locator(".patch-change-reference-name")).toHaveText("Fallback Hero");
   await expect(metadataFallbackRow.locator(".patch-change-reference-description, .patch-change-reference-icon"))
     .toHaveCount(0);
+  await expect(locketChanges.locator(":scope > .patch-change-references .patch-change-reference-name"))
+    .toHaveText(["Follow-up Metadata"]);
   await expect(locketChanges.locator(":scope > .patch-change-paragraph"))
     .toHaveText("A later general change remains outside the item list.");
   await expectNoHorizontalOverflow(page);

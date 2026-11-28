@@ -287,7 +287,7 @@ export async function expectRenderedPatchChangeList(
   lists: PlatformPatchChangeList[] = [],
   headingLevel: 3 | 4 = 3,
 ): Promise<void> {
-  const rows = list.locator(":scope > *");
+  const rows = list.locator(":scope > :not(.patch-change-references)");
   const orderedHeadings = groups.map((group) => group.heading_index);
   expect(orderedHeadings).toEqual([...orderedHeadings].sort((left, right) => left - right));
   expect(headings).toEqual([...headings].sort((left, right) => left - right));
