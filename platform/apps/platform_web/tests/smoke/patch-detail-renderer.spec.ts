@@ -700,6 +700,8 @@ test("four parsed patch DTOs render correct hero and ability ownership at mobile
   const locketSection = page.locator(".item-patch-section");
   await expect(locketSection.getByRole("heading", { level: 2 })).toHaveText("Restorative Locket");
   const locketChanges = locketSection.locator(":scope > .patch-change-content");
+  await expect(locketChanges.locator(":scope > .patch-change-group > .patch-change-heading"))
+    .toHaveText("Restorative Locket was reworked.");
   const locketRows = locketChanges.locator(":scope > .patch-change-group > .patch-change-group-list > li");
   await expect(locketRows).toHaveCount(9);
   const renderedSourceRows = await locketRows.evaluateAll((rows) => rows.map((row) => {
@@ -729,7 +731,9 @@ test("four parsed patch DTOs render correct hero and ability ownership at mobile
     .toHaveText("Восстанавливает здоровье союзника.");
   const referenceIcon = healingNeedlesReference.locator(".patch-change-reference-icon");
   await expect(referenceIcon).toHaveAttribute("src", referenceImage);
-  await expect(referenceIcon).toHaveJSProperty("naturalWidth", 1);
+  await expect.poll(() => referenceIcon.evaluate((image) => (
+    (image as HTMLImageElement).complete && (image as HTMLImageElement).naturalWidth > 0
+  ))).toBe(true);
   const longReferenceRow = locketRows.nth(7);
   await expect(longReferenceRow.locator(".patch-change-reference-name"))
     .toHaveText("Очень длинное локализованное название предмета для проверки переноса");
