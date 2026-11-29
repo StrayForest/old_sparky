@@ -1241,6 +1241,7 @@ try:
         raise RunnerInterrupted()
     child_env = os.environ.copy()
     child_env["LC_ALL"] = "C.UTF-8"
+    child_env["PLATFORM_EXPECTED_TARGET_SHA"] = source_sha
     child_env["PLATFORM_CANDIDATE_DEADLINE_MONOTONIC_NS"] = str(
         int(capture_deadline * 1_000_000_000)
     )
@@ -1364,11 +1365,18 @@ finally:
     install_stages = (
         b"artifact_validation|wheelhouse_validation|venv_policy_parse|"
         b"venv_policy_preconditions|venv_policy_proof|venv_policy_space|disk_guard|environment_prepare|"
-        b"venv_setup|transaction_stage|runtime_prepare|unknown"
+        b"venv_setup|transaction_stage|runtime_prepare|"
+        b"runtime_preflight_(?:lock|bootstrap_identity|candidate_metadata|artifact|"
+        b"runtime_inventory|runtime_manifest|runtime_filemap|runtime_members|"
+        b"active_runtime_inventory|active_runtime_manifest|active_runtime_filemap|"
+        b"active_runtime_members|active_manifest|active_payload|provider_binding|"
+        b"provider_protection|provider_tree|tool_inventory|source_trees|"
+        b"source_apparmor|capacity|artifact_reserve)|unknown"
     )
     install_diag_pattern = re.compile(
         rb"RELEASE_INSTALL_DIAG schema=1 status=failed class=(?P<class>" + install_classes + rb") "
         rb"stage=(?P<stage>" + install_stages + rb") "
+        rb"(?:source_sha=(?P<source_sha>[0-9a-f]{40}) )?"
         rb"exit_status=(?P<status>[1-9][0-9]{0,2}) "
         rb"release_slug=(?P<slug>[A-Za-z0-9][A-Za-z0-9._-]{0,179})\n"
     )
@@ -1391,6 +1399,16 @@ finally:
         if marker_match is None:
             install_diag_reason = "malformed"
         elif marker_match.group("slug").decode("ascii") != release_slug:
+            install_diag_reason = "malformed"
+        elif (
+            marker_match.group("stage").startswith(b"runtime_preflight_")
+            and marker_match.group("source_sha") != source_sha.encode("ascii")
+        ):
+            install_diag_reason = "malformed"
+        elif (
+            not marker_match.group("stage").startswith(b"runtime_preflight_")
+            and marker_match.group("source_sha") is not None
+        ):
             install_diag_reason = "malformed"
         elif int(marker_match.group("status")) != exit_status:
             install_diag_reason = "status_mismatch"
@@ -1476,7 +1494,7 @@ print(
 PY
   2>/dev/null
 )"; then
-if [[ "$candidate_result" =~ ^candidate_status=(none|0|[1-9][0-9]?|1[0-9]{2}|2[0-4][0-9]|25[0-5])\ capture_state=(complete|truncated|write_failed|read_failed|inherited_pipe_open|descendant_processes_open|metadata_failed|cleanup_failed|cleanup_unreaped|spawn_failed|setup_failed|timeout|interrupted)\ install_diag_state=(classified|unknown)\ install_diag_reason=(matched|missing|malformed|duplicate|truncated|capture_incomplete|status_mismatch)\ install_class=(argument|privilege|artifact|checksum|environment|layout|production_guard|pending_operation|duplicate|pointer|cleanup|liveqa_runtime_recovery|recovery|venv_policy|venv|rollback_metadata|wheelhouse|liveqa_runtime|unknown)\ install_stage=(artifact_validation|wheelhouse_validation|venv_policy_parse|venv_policy_preconditions|venv_policy_proof|venv_policy_space|disk_guard|environment_prepare|venv_setup|transaction_stage|runtime_prepare|unknown)\ install_exit=(none|[1-9][0-9]{0,2})$ ]]; then
+if [[ "$candidate_result" =~ ^candidate_status=(none|0|[1-9][0-9]?|1[0-9]{2}|2[0-4][0-9]|25[0-5])\ capture_state=(complete|truncated|write_failed|read_failed|inherited_pipe_open|descendant_processes_open|metadata_failed|cleanup_failed|cleanup_unreaped|spawn_failed|setup_failed|timeout|interrupted)\ install_diag_state=(classified|unknown)\ install_diag_reason=(matched|missing|malformed|duplicate|truncated|capture_incomplete|status_mismatch)\ install_class=(argument|privilege|artifact|checksum|environment|layout|production_guard|pending_operation|duplicate|pointer|cleanup|liveqa_runtime_recovery|recovery|venv_policy|venv|rollback_metadata|wheelhouse|liveqa_runtime|unknown)\ install_stage=(artifact_validation|wheelhouse_validation|venv_policy_parse|venv_policy_preconditions|venv_policy_proof|venv_policy_space|disk_guard|environment_prepare|venv_setup|transaction_stage|runtime_prepare|runtime_preflight_lock|runtime_preflight_bootstrap_identity|runtime_preflight_candidate_metadata|runtime_preflight_artifact|runtime_preflight_runtime_inventory|runtime_preflight_runtime_manifest|runtime_preflight_runtime_filemap|runtime_preflight_runtime_members|runtime_preflight_active_runtime_inventory|runtime_preflight_active_runtime_manifest|runtime_preflight_active_runtime_filemap|runtime_preflight_active_runtime_members|runtime_preflight_active_manifest|runtime_preflight_active_payload|runtime_preflight_provider_binding|runtime_preflight_provider_protection|runtime_preflight_provider_tree|runtime_preflight_tool_inventory|runtime_preflight_source_trees|runtime_preflight_source_apparmor|runtime_preflight_capacity|runtime_preflight_artifact_reserve|unknown)\ install_exit=(none|[1-9][0-9]{0,2})$ ]]; then
   candidate_status="${BASH_REMATCH[1]}"
   candidate_capture_state="${BASH_REMATCH[2]}"
   install_diag_state="${BASH_REMATCH[3]}"

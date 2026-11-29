@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import contextmanager, redirect_stderr
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import hashlib
 import errno
 import importlib.util
@@ -151,6 +151,89 @@ class LiveQaRuntimeInstallTests(unittest.TestCase):
 
     def test_deploy_preflights_live_qa_before_migration_and_pointer_switch(self) -> None:
         deploy = (SCRIPT.parent / "platform_release_deploy.sh").read_text(encoding="utf-8")
+        supervisor = (SCRIPT.parent / "platform_production_deploy_supervisor.sh").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn(
+            'child_env["PLATFORM_EXPECTED_TARGET_SHA"] = source_sha', supervisor
+        )
+        self.assertIn(
+            'bootstrap_source_sha="${PLATFORM_EXPECTED_TARGET_SHA:-}"', deploy
+        )
+        self.assertIn('--diagnostic-source-sha "$bootstrap_source_sha"', deploy)
+        self.assertNotIn(
+            'json_field source_git_commit < "$bootstrap_release/RELEASE.json"', deploy
+        )
+        parser_match = re.search(
+            r"^liveqa_preflight_diagnostic_stage\(\) \{\n(?P<body>.*?)^\}",
+            deploy,
+            re.MULTILINE | re.DOTALL,
+        )
+        self.assertIsNotNone(parser_match)
+        diagnostic_parser = (
+            "liveqa_preflight_diagnostic_stage() {\n"
+            + parser_match.group("body")
+            + "\n}"
+        )
+        release_slug = "gha-46237205630-1-d08302c8af50"
+        source_sha = "d08302c8af50b151eb7f726d28eb7dd19246f86c"
+        for stage in sorted(runtime.PREFLIGHT_DIAGNOSTIC_STAGES):
+            marker = (
+                "LIVE_QA_RUNTIME_PREFLIGHT schema=1 status=failed "
+                f"stage={stage} release_slug={release_slug} source_sha={source_sha}"
+            )
+            result = subprocess.run(
+                [
+                    "/bin/bash", "-c",
+                    diagnostic_parser
+                    + "\nliveqa_preflight_diagnostic_stage \"$1\" \"$2\" \"$3\"\n",
+                    "preflight-diagnostic-parser", marker, release_slug, source_sha,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=5,
+            )
+            with self.subTest(preflight_stage=stage):
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, stage)
+
+        rejected_diagnostics = (
+            (
+                "LIVE_QA_RUNTIME_PREFLIGHT schema=1 status=failed "
+                f"stage=runtime_preflight_lock release_slug={release_slug} source_sha={'b' * 40}",
+                source_sha,
+            ),
+            (
+                "LIVE_QA_RUNTIME_PREFLIGHT schema=1 status=failed "
+                f"stage=runtime_preflight_unknown release_slug={release_slug} source_sha={source_sha}",
+                source_sha,
+            ),
+            (
+                "LIVE_QA_RUNTIME_PREFLIGHT schema=1 status=failed "
+                f"stage=runtime_preflight_lock release_slug={release_slug} source_sha={source_sha}\n"
+                "LIVE_QA_RUNTIME_PREFLIGHT schema=1 status=failed "
+                f"stage=runtime_preflight_lock release_slug={release_slug} source_sha={source_sha}",
+                source_sha,
+            ),
+        )
+        for marker, expected_sha in rejected_diagnostics:
+            result = subprocess.run(
+                [
+                    "/bin/bash", "-c",
+                    diagnostic_parser
+                    + "\nliveqa_preflight_diagnostic_stage \"$1\" \"$2\" \"$3\"\n",
+                    "preflight-diagnostic-parser", marker, release_slug, expected_sha,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=5,
+            )
+            with self.subTest(rejected_preflight_diagnostic=marker):
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, "")
+
         bootstrap_preflight = deploy.index('--bootstrap-slug "$bootstrap_slug" --artifact "$ARTIFACT"')
         preflight_diag = deploy.index(
             "RELEASE_INSTALL_DIAG schema=1 status=failed class=liveqa_runtime "
@@ -167,6 +250,84 @@ class LiveQaRuntimeInstallTests(unittest.TestCase):
         self.assertLess(resume_preflight, resume_quiesce)
         self.assertLess(resume_quiesce, migration)
         self.assertLess(migration, pointer)
+
+    def test_preflight_diagnostics_are_stage_bounded_and_source_bound(self) -> None:
+        release_slug = "gha-46237205630-1-d08302c8af50"
+        expected_sha = "d08302c8af50b151eb7f726d28eb7dd19246f86c"
+        common_args = [
+            "preflight",
+            "--app-dir", "/opt/oldsparky/platform",
+            "--release", f"/tmp/old-sparky-release-bootstrap.Abc123/{release_slug}",
+            "--bootstrap-slug", release_slug,
+            "--artifact", f"/tmp/{release_slug}.tar.gz",
+            "--diagnostic-source-sha", expected_sha,
+        ]
+        for stage in sorted(runtime.PREFLIGHT_DIAGNOSTIC_STAGES):
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+
+            def fail_at_stage(*_args: object, stage: str = stage, **_kwargs: object) -> None:
+                runtime._set_preflight_diagnostic_stage(stage)
+                raise runtime.InstallerError("private path and metadata detail")
+
+            with (
+                mock.patch.object(runtime, "_require_release_lock"),
+                mock.patch.object(runtime, "preflight", side_effect=fail_at_stage),
+                redirect_stdout(stdout),
+                redirect_stderr(stderr),
+            ):
+                status = runtime.main(common_args)
+
+            with self.subTest(producer_stage=stage):
+                self.assertEqual(status, 1)
+                self.assertEqual(
+                    stdout.getvalue(),
+                    "LIVE_QA_RUNTIME_PREFLIGHT schema=1 status=failed "
+                    f"stage={stage} release_slug={release_slug} source_sha={expected_sha}\n",
+                )
+                self.assertIn("reason=InstallerError", stderr.getvalue())
+                self.assertNotIn("private path", stdout.getvalue() + stderr.getvalue())
+
+        stdout = io.StringIO()
+        with (
+            mock.patch.object(runtime, "_require_release_lock"),
+            mock.patch.object(
+                runtime,
+                "_safe_bootstrap_release",
+                return_value=(Path(common_args[4]), "b" * 40, release_slug),
+            ),
+            mock.patch.object(
+                runtime,
+                "_candidate_source_plan",
+                side_effect=runtime.InstallerError("private manifest mismatch"),
+            ),
+            redirect_stdout(stdout),
+            redirect_stderr(io.StringIO()),
+        ):
+            status = runtime.main(common_args)
+        self.assertEqual(status, 1)
+        self.assertEqual(
+            stdout.getvalue(),
+            "LIVE_QA_RUNTIME_PREFLIGHT schema=1 status=failed "
+            "stage=runtime_preflight_candidate_metadata "
+            f"release_slug={release_slug} source_sha={expected_sha}\n",
+        )
+        self.assertNotIn("b" * 40, stdout.getvalue())
+
+        stdout = io.StringIO()
+        with (
+            mock.patch.object(runtime, "_require_release_lock"),
+            mock.patch.object(
+                runtime,
+                "preflight",
+                side_effect=runtime.InstallerError("private validation detail"),
+            ),
+            redirect_stdout(stdout),
+            redirect_stderr(io.StringIO()),
+        ):
+            status = runtime.main(common_args[:-2])
+        self.assertEqual(status, 1)
+        self.assertEqual(stdout.getvalue(), "LIVE_QA_RUNTIME_PREFLIGHT status=failed\n")
 
     def test_release_rollback_selects_current_installer_only_after_receipt_proof(self) -> None:
         rollback = (SCRIPT.parent / "platform_release_rollback.sh").read_text(encoding="utf-8")

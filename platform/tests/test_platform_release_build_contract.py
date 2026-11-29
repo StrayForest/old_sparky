@@ -6227,6 +6227,116 @@ fail 'private lock detail must not cross the public channel'
             self.assertNotIn("InstallerError", preflight_public.stdout)
             self.assertNotIn("/tmp/", preflight_public.stdout)
 
+            for index, stage in enumerate(
+                sorted(platform_live_qa_runtime_install.PREFLIGHT_DIAGNOSTIC_STAGES),
+                start=1,
+            ):
+                with self.subTest(preflight_stage=stage):
+                    stage_run_id = preflight_run_id + index
+                    stage_slug = f"gha-{stage_run_id}-{attempt}-{target_sha[:12]}"
+                    stage_record = (
+                        "RELEASE_INSTALL_DIAG schema=1 status=failed "
+                        "class=liveqa_runtime "
+                        f"stage={stage} source_sha={target_sha} exit_status=1 "
+                        f"release_slug={stage_slug}\n"
+                    )
+                    stage_candidate = root / f"liveqa-preflight-{stage}"
+                    stage_candidate.write_text(
+                        "#!/usr/bin/python3\n"
+                        "import sys\n"
+                        f"sys.stderr.write({stage_record!r})\n"
+                        "raise SystemExit(1)\n",
+                        encoding="ascii",
+                    )
+                    stage_candidate.chmod(0o700)
+                    stage_result, _, _ = invoke(stage_candidate, stage_run_id)
+                    self.assertEqual(stage_result.returncode, 0, stage_result.stderr)
+                    self.assertEqual(
+                        stage_result.stdout,
+                        "candidate_status=1 capture_state=complete "
+                        "install_diag_state=classified install_diag_reason=matched "
+                        f"install_class=liveqa_runtime install_stage={stage} install_exit=1\n",
+                    )
+                    stage_harness = self._candidate_diagnostic_marker_harness(
+                        supervisor,
+                        result=stage_result.stdout.rstrip("\n"),
+                        release_slug=stage_slug,
+                        source_sha=target_sha,
+                    )
+                    stage_public = subprocess.run(
+                        ["/bin/bash", "--noprofile", "--norc", "-c", stage_harness],
+                        text=True,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        env={"PATH": "/usr/bin:/bin"},
+                        timeout=5,
+                        check=False,
+                    )
+                    self.assertEqual(stage_public.returncode, 1, stage_public.stderr)
+                    stage_marker = (
+                        "RELEASE_DEPLOY schema=1 status=failed class=deployment "
+                        "phase=candidate reason=activation_failed "
+                        "candidate_diag_state=classified candidate_diag_reason=matched "
+                        f"candidate_class=liveqa_runtime candidate_stage={stage} "
+                        f"candidate_exit_status=1 release_slug={stage_slug} "
+                        f"source_sha={target_sha}\n"
+                    )
+                    self.assertEqual(stage_public.stdout, stage_marker)
+                    dispatched_stage = io.StringIO()
+                    with redirect_stdout(dispatched_stage):
+                        dispatch_status = platform_workflow_remote_dispatch._run_bounded_child(
+                            ["/bin/bash", "--noprofile", "--norc", "-c", stage_harness],
+                            timeout_seconds=5,
+                            expected_release_marker=("deploy", stage_slug, target_sha),
+                        )
+                    self.assertEqual(dispatch_status, 1, dispatched_stage.getvalue())
+                    self.assertEqual(dispatched_stage.getvalue(), stage_marker)
+
+            rejected_detailed_records = (
+                (
+                    "unknown_stage",
+                    "RELEASE_INSTALL_DIAG schema=1 status=failed "
+                    "class=liveqa_runtime stage=runtime_preflight_unknown "
+                    f"source_sha={target_sha} exit_status=1 release_slug={{slug}}\n",
+                    "malformed",
+                ),
+                (
+                    "source_spoof",
+                    "RELEASE_INSTALL_DIAG schema=1 status=failed "
+                    "class=liveqa_runtime stage=runtime_preflight_lock "
+                    f"source_sha={'b' * 40} exit_status=1 release_slug={{slug}}\n",
+                    "malformed",
+                ),
+                (
+                    "duplicate_stage",
+                    "RELEASE_INSTALL_DIAG schema=1 status=failed "
+                    "class=liveqa_runtime stage=runtime_preflight_lock "
+                    f"source_sha={target_sha} exit_status=1 release_slug={{slug}}\n"
+                    "RELEASE_INSTALL_DIAG schema=1 status=failed "
+                    "class=liveqa_runtime stage=runtime_preflight_lock "
+                    f"source_sha={target_sha} exit_status=1 release_slug={{slug}}\n",
+                    "duplicate",
+                ),
+            )
+            for index, (case, record, reason) in enumerate(rejected_detailed_records, start=1):
+                with self.subTest(preflight_diagnostic_rejection=case):
+                    case_run_id = preflight_run_id + 100 + index
+                    case_slug = f"gha-{case_run_id}-{attempt}-{target_sha[:12]}"
+                    candidate = root / f"liveqa-preflight-{case}"
+                    candidate.write_text(
+                        "#!/usr/bin/python3\n"
+                        "import sys\n"
+                        f"sys.stderr.write({record!r}.format(slug={case_slug!r}))\n"
+                        "raise SystemExit(1)\n",
+                        encoding="ascii",
+                    )
+                    candidate.chmod(0o700)
+                    result, _, _ = invoke(candidate, case_run_id)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("install_diag_state=unknown", result.stdout)
+                    self.assertIn(f"install_diag_reason={reason}", result.stdout)
+                    self.assertIn("install_stage=unknown", result.stdout)
+
             diagnostic_cases = (
                 (
                     "malformed",
@@ -8042,12 +8152,25 @@ cleanup
             f"RELEASE_DEPLOY schema=1 status=failed class=preflight phase=preflight reason=baseline_changed release_slug={slug} source_sha={sha}",
             f"RELEASE_DEPLOY schema=1 status=failed class=preflight phase=preflight reason=lock lock_stage=release_open release_slug={slug} source_sha={sha}",
             f"RELEASE_DEPLOY schema=1 status=failed class=preflight phase=preflight reason=lock release_slug={slug} source_sha={sha}",
+        ) + tuple(
+            "RELEASE_DEPLOY schema=1 status=failed class=deployment "
+            "phase=candidate reason=activation_failed "
+            "candidate_diag_state=classified candidate_diag_reason=matched "
+            "candidate_class=liveqa_runtime "
+            f"candidate_stage={stage} candidate_exit_status=1 "
+            f"release_slug={slug} source_sha={sha}"
+            for stage in sorted(platform_live_qa_runtime_install.PREFLIGHT_DIAGNOSTIC_STAGES)
         )
         rejected = (
             f"RELEASE_DEPLOY schema=1 status=failed class=artifact phase=preflight reason=baseline_changed release_slug={slug} source_sha={sha}",
             f"RELEASE_DEPLOY schema=1 status=failed class=preflight phase=preflight reason=lock lock_stage=unknown release_slug={slug} source_sha={sha}",
             f"RELEASE_DEPLOY schema=1 status=failed class=preflight phase=preflight reason=lock lock_stage=release_open extra=x release_slug={slug} source_sha={sha}",
             f"RELEASE_DEPLOY schema=1 status=passed class=preflight phase=preflight reason=lock lock_stage=release_open release_slug={slug} source_sha={sha}",
+            "RELEASE_DEPLOY schema=1 status=failed class=deployment "
+            "phase=candidate reason=activation_failed "
+            "candidate_diag_state=classified candidate_diag_reason=matched "
+            "candidate_class=liveqa_runtime candidate_stage=runtime_preflight_unknown "
+            f"candidate_exit_status=1 release_slug={slug} source_sha={sha}",
         )
         for marker in accepted:
             with self.subTest(marker=marker):
@@ -8300,6 +8423,11 @@ cleanup
                     1,
                 ),
                 candidate_markers[0] + " extra=x",
+                candidate_markers[0].replace(
+                    "candidate_stage=artifact_validation",
+                    "candidate_stage=runtime_preflight_unknown",
+                    1,
+                ),
             )
             for marker in rejected_candidate_markers:
                 with self.subTest(rejected_candidate_marker=marker):

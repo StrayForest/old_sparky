@@ -251,6 +251,24 @@ json_field() {
     "$field" 2>/dev/null
 }
 
+liveqa_preflight_diagnostic_stage() {
+  local marker="$1" expected_slug="$2" expected_source_sha="$3" stage
+  [[ "$expected_slug" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,179}$ ]] || return 1
+  [[ "$expected_source_sha" =~ ^[0-9a-f]{40}$ ]] || return 1
+  if [[ "$marker" =~ ^LIVE_QA_RUNTIME_PREFLIGHT\ schema=1\ status=failed\ stage=(runtime_preflight_[a-z_]+)\ release_slug=([A-Za-z0-9][A-Za-z0-9._-]{0,179})\ source_sha=([0-9a-f]{40})$ ]] \
+    && [[ "${BASH_REMATCH[2]}" == "$expected_slug" ]] \
+    && [[ "${BASH_REMATCH[3]}" == "$expected_source_sha" ]]; then
+    stage="${BASH_REMATCH[1]}"
+    case "$stage" in
+      runtime_preflight_lock|runtime_preflight_bootstrap_identity|runtime_preflight_candidate_metadata|runtime_preflight_artifact|runtime_preflight_runtime_inventory|runtime_preflight_runtime_manifest|runtime_preflight_runtime_filemap|runtime_preflight_runtime_members|runtime_preflight_active_runtime_inventory|runtime_preflight_active_runtime_manifest|runtime_preflight_active_runtime_filemap|runtime_preflight_active_runtime_members|runtime_preflight_active_manifest|runtime_preflight_active_payload|runtime_preflight_provider_binding|runtime_preflight_provider_protection|runtime_preflight_provider_tree|runtime_preflight_tool_inventory|runtime_preflight_source_trees|runtime_preflight_source_apparmor|runtime_preflight_capacity|runtime_preflight_artifact_reserve)
+        printf '%s' "$stage"
+        return 0
+        ;;
+    esac
+  fi
+  return 1
+}
+
 transaction_json() {
   /usr/bin/python3 -I "$TRANSACTION_TOOL" status \
     --state "$TRANSACTION_STATE" --json 2>/dev/null
@@ -1617,12 +1635,32 @@ if [[ "$RESUME" -eq 0 ]]; then
   # reserve before stopping any application writer or creating a receipt.
   bootstrap_release="$(cd "$TOOLS_DIR/.." && pwd -P)" || exit 1
   bootstrap_slug="$(basename "$ARTIFACT" .tar.gz)"
-  if ! /usr/bin/python3 -I "$TOOLS_DIR/platform_live_qa_runtime_install.py" \
+  bootstrap_source_sha="${PLATFORM_EXPECTED_TARGET_SHA:-}"
+  if [[ ! "$bootstrap_source_sha" =~ ^[0-9a-f]{40}$ ]]; then
+    bootstrap_source_sha=""
+  fi
+  preflight_output=""
+  if preflight_output="$(/usr/bin/python3 -I "$TOOLS_DIR/platform_live_qa_runtime_install.py" \
     preflight --app-dir "$APP_DIR" --release "$bootstrap_release" \
-    --bootstrap-slug "$bootstrap_slug" --artifact "$ARTIFACT" >/dev/null; then
+    --bootstrap-slug "$bootstrap_slug" --artifact "$ARTIFACT" \
+    --diagnostic-source-sha "$bootstrap_source_sha")"; then
+    preflight_status=0
+  else
+    preflight_status=$?
+  fi
+  if [[ "$preflight_status" -ne 0 ]]; then
     if [[ "$bootstrap_slug" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,179}$ ]]; then
-      printf 'RELEASE_INSTALL_DIAG schema=1 status=failed class=liveqa_runtime stage=runtime_prepare exit_status=1 release_slug=%s\n' \
-        "$bootstrap_slug" >&2
+      preflight_stage="runtime_prepare"
+      preflight_stage="$(liveqa_preflight_diagnostic_stage \
+        "$preflight_output" "$bootstrap_slug" "$bootstrap_source_sha" || true)"
+      [[ -n "$preflight_stage" ]] || preflight_stage="runtime_prepare"
+      if [[ "$preflight_stage" == runtime_prepare ]]; then
+        printf 'RELEASE_INSTALL_DIAG schema=1 status=failed class=liveqa_runtime stage=runtime_prepare exit_status=1 release_slug=%s\n' \
+          "$bootstrap_slug" >&2
+      else
+        printf 'RELEASE_INSTALL_DIAG schema=1 status=failed class=liveqa_runtime stage=%s source_sha=%s exit_status=1 release_slug=%s\n' \
+          "$preflight_stage" "$bootstrap_source_sha" "$bootstrap_slug" >&2
+      fi
     fi
     public_status failed liveqa_preflight >&2
     exit 1

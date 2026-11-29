@@ -42,7 +42,7 @@ for the task. Open deeper references only when the task needs them.
 
 | Task | Owner document |
 | --- | --- |
-| Normal production release and exceptional recovery paths | [Deployment runbook](deployment-runbook.md) |
+| Normal production release and exceptional recovery paths | [Deployment runbook](deployment-runbook.md); [candidate LiveQA preflight diagnostics](liveqa-runtime-preflight-diagnostics.md) |
 | Manual exact-ID patch-detail cache reparse | [Patch translation repair runbook](patch-translation-repair-runbook.md#manual-exact-id-repair) |
 | Out-of-band host-tools generation provisioning | [Host-tools provisioning ADR](adr/production-host-tools-provisioning.md#one-time-operator-provisioning-out-of-band) |
 | Exact LiveQA bytecode-only payload repair | [LiveQA payload integrity repair](liveqa-payload-repair-runbook.md) |

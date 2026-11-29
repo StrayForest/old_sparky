@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable
+from contextvars import ContextVar
 import errno
 import hashlib
 import json
@@ -81,6 +82,47 @@ INSTALL_DIAGNOSTIC_STAGES = frozenset(
         "staging_cleanup",
         "final_payload_validation",
     }
+)
+PREFLIGHT_DIAGNOSTIC_STAGES = frozenset(
+    {
+        "runtime_preflight_lock",
+        "runtime_preflight_bootstrap_identity",
+        "runtime_preflight_candidate_metadata",
+        "runtime_preflight_artifact",
+        "runtime_preflight_runtime_inventory",
+        "runtime_preflight_runtime_manifest",
+        "runtime_preflight_runtime_filemap",
+        "runtime_preflight_runtime_members",
+        "runtime_preflight_active_runtime_inventory",
+        "runtime_preflight_active_runtime_manifest",
+        "runtime_preflight_active_runtime_filemap",
+        "runtime_preflight_active_runtime_members",
+        "runtime_preflight_active_manifest",
+        "runtime_preflight_active_payload",
+        "runtime_preflight_provider_binding",
+        "runtime_preflight_provider_protection",
+        "runtime_preflight_provider_tree",
+        "runtime_preflight_tool_inventory",
+        "runtime_preflight_source_trees",
+        "runtime_preflight_source_apparmor",
+        "runtime_preflight_capacity",
+        "runtime_preflight_artifact_reserve",
+    }
+)
+_PREFLIGHT_DIAGNOSTIC_STAGE: ContextVar[str | None] = ContextVar(
+    "liveqa_preflight_diagnostic_stage", default=None,
+)
+_PREFLIGHT_RELEASE_IDENTITY: ContextVar[tuple[str, str] | None] = ContextVar(
+    "liveqa_preflight_release_identity", default=None,
+)
+_PREFLIGHT_EXPECTED_SOURCE_SHA: ContextVar[str | None] = ContextVar(
+    "liveqa_preflight_expected_source_sha", default=None,
+)
+_PREFLIGHT_DIAGNOSTIC_ACTIVE: ContextVar[bool] = ContextVar(
+    "liveqa_preflight_diagnostic_active", default=False,
+)
+_PREFLIGHT_METADATA_MISMATCH: ContextVar[bool] = ContextVar(
+    "liveqa_preflight_metadata_mismatch", default=False,
 )
 CHROMIUM_SANDBOX_RELATIVE = PurePosixPath(
     "runtime/browsers/chromium-1228/chrome-linux64/chrome_sandbox"
@@ -190,6 +232,17 @@ SECRET_NAME_PATTERN = re.compile(
 
 class InstallerError(RuntimeError):
     """A trusted live-QA install cannot be proven safe."""
+
+
+def _set_preflight_diagnostic_stage(stage: str) -> None:
+    if not _PREFLIGHT_DIAGNOSTIC_ACTIVE.get():
+        return
+    if _PREFLIGHT_METADATA_MISMATCH.get():
+        return
+    if stage not in PREFLIGHT_DIAGNOSTIC_STAGES:
+        _PREFLIGHT_DIAGNOSTIC_STAGE.set(None)
+        return
+    _PREFLIGHT_DIAGNOSTIC_STAGE.set(stage)
 
 
 def _source_tree_cache_relative(relative: str) -> str | None:
@@ -566,6 +619,7 @@ def _trusted_chain(path: Path) -> None:
 
 
 def _safe_release(app_dir: Path, release: Path) -> tuple[Path, str, str]:
+    _set_preflight_diagnostic_stage("runtime_preflight_bootstrap_identity")
     if not app_dir.is_absolute() or Path(os.path.abspath(app_dir)) != app_dir:
         raise InstallerError("application path is not canonical")
     _directory(app_dir)
@@ -584,6 +638,7 @@ def _safe_release(app_dir: Path, release: Path) -> tuple[Path, str, str]:
 
 
 def _release_source_sha(resolved: Path) -> str:
+    _set_preflight_diagnostic_stage("runtime_preflight_candidate_metadata")
     release_json = resolved / "RELEASE.json"
     release_json_metadata = _regular(
         release_json,
@@ -610,6 +665,7 @@ def _release_source_sha(resolved: Path) -> str:
 def _safe_bootstrap_release(release: Path, expected_slug: str) -> tuple[Path, str, str]:
     """Accept only the host validator's private, authenticated bootstrap tree."""
 
+    _set_preflight_diagnostic_stage("runtime_preflight_bootstrap_identity")
     if (
         not release.is_absolute()
         or Path(os.path.abspath(release)) != release
@@ -1126,9 +1182,16 @@ def _validate_runtime_source(
     allow_legacy_reporter_omission: bool = False,
     allow_attested_provider_recovery: bool = False,
     source_sha: str | None = None,
+    diagnostic_scope: str = "candidate",
 ) -> dict[str, object]:
     """Recheck the artifact member before any secret-bearing promotion."""
 
+    stage_prefix = (
+        "runtime_preflight_active_runtime"
+        if diagnostic_scope == "active"
+        else "runtime_preflight_runtime"
+    )
+    _set_preflight_diagnostic_stage(f"{stage_prefix}_inventory")
     _directory(root, mode=0o555)
     _validate_source_tree(root.parent, root.name)
     legacy_reporter_runtime = (
@@ -1257,6 +1320,7 @@ def _validate_runtime_source(
             ) or "/node_modules/" in package_relative:
                 raise InstallerError("live-QA runtime contains an unreviewed web member")
     manifest_path = root / RUNTIME_MANIFEST_RELATIVE
+    _set_preflight_diagnostic_stage(f"{stage_prefix}_manifest")
     manifest_metadata = _regular(
         manifest_path,
         mode=0o444,
@@ -1281,6 +1345,7 @@ def _validate_runtime_source(
     lock_digest = _digest_regular(root / "web/package-lock.json")
     runtime_version = manifest.get("version")
     if type(runtime_version) is int and runtime_version in {2, 3}:
+        _set_preflight_diagnostic_stage(f"{stage_prefix}_filemap")
         source_only_v3 = runtime_version == 3
         expected_keys = {
             "version",
@@ -1417,6 +1482,7 @@ def _validate_runtime_source(
             required_suite.add("web/tests/support/live-count-reporter.cjs")
         if source_only_v3:
             required_suite.add("web/tests/support/live-engine-preflight.cjs")
+        _set_preflight_diagnostic_stage(f"{stage_prefix}_members")
         if not required_suite.issubset(suite_files):
             raise InstallerError("source-only live-QA suite is incomplete")
         if not {
@@ -1427,6 +1493,7 @@ def _validate_runtime_source(
             raise InstallerError("source-only live-QA dependency set is incomplete")
         return manifest
     required_runtime_files = set(RUNTIME_REQUIRED_FILES)
+    _set_preflight_diagnostic_stage(f"{stage_prefix}_members")
     if attested_provider_recovery:
         required_runtime_files.discard("web/tests/support/live-count-reporter.cjs")
     else:
@@ -1481,6 +1548,7 @@ def _validate_engine_root(
     expected_links: dict[str, str] | None = None,
     require_engine_preflight: bool = False,
 ) -> None:
+    _set_preflight_diagnostic_stage("runtime_preflight_provider_tree")
     _directory(root, mode=0o555)
     allowed_top = {"node", "browsers", "web"}
     # Legacy full-runtime providers include the immutable source suite and
@@ -1633,9 +1701,11 @@ def _runtime_provider_payload(
     *,
     expected_manifest: dict[str, object],
 ) -> dict[str, object]:
+    _set_preflight_diagnostic_stage("runtime_preflight_active_manifest")
     manifest = _read_manifest()
     source_sha = str(manifest["source_sha"])
     active_root = PAYLOAD_ROOT / source_sha
+    _set_preflight_diagnostic_stage("runtime_preflight_active_payload")
     _validate_payload(
         manifest,
         app_dir=app_dir,
@@ -1649,6 +1719,7 @@ def _runtime_provider_payload(
     )
     provider_file = active_root / "runtime-provider.json"
     if os.path.lexists(provider_file):
+        _set_preflight_diagnostic_stage("runtime_preflight_provider_binding")
         metadata = _regular(provider_file, mode=0o444, maximum=MAX_RUNTIME_MANIFEST_BYTES)
         try:
             provider = json.loads(
@@ -1710,6 +1781,7 @@ def _runtime_provider_payload(
             "package_lock_sha256": expected_manifest.get("package_lock_sha256"),
             "engine_files": expected_manifest.get("engine_files"),
         }
+    _set_preflight_diagnostic_stage("runtime_preflight_provider_protection")
     protected = _protected_shas(app_dir)
     if provider_sha not in protected:
         raise InstallerError("runtime provider is outside the protected release closure")
@@ -1740,11 +1812,14 @@ def _runtime_provider_plan(
         or not isinstance(lock_sha, str)
     ):
         raise InstallerError("source-only runtime cannot plan its browser provider")
+    _set_preflight_diagnostic_stage("runtime_preflight_provider_binding")
     _validate_engine_links(engine_files, engine_links)
 
+    _set_preflight_diagnostic_stage("runtime_preflight_active_manifest")
     active_manifest = _read_manifest()
     active_source_sha = str(active_manifest["source_sha"])
     active_root = PAYLOAD_ROOT / active_source_sha
+    _set_preflight_diagnostic_stage("runtime_preflight_active_payload")
     _validate_payload(
         active_manifest,
         app_dir=app_dir,
@@ -1762,6 +1837,7 @@ def _runtime_provider_plan(
             active_source_sha == LEGACY_RUNTIME_REPORTER_SOURCE_SHA
         ),
         source_sha=active_source_sha,
+        diagnostic_scope="active",
     )
     # A rollback can target an already-published, immutable generation whose
     # lock predates the active candidate. Validate its own provider binding
@@ -1770,6 +1846,7 @@ def _runtime_provider_plan(
     # the recovery disk floor after the candidate-owned engine was published.
     target_root = PAYLOAD_ROOT / candidate_source_sha
     if candidate_source_sha != active_source_sha and os.path.lexists(target_root):
+        _set_preflight_diagnostic_stage("runtime_preflight_provider_binding")
         _directory(target_root, mode=0o555)
         target_provider_path = target_root / "runtime-provider.json"
         target_metadata = _regular(
@@ -1808,6 +1885,7 @@ def _runtime_provider_plan(
             or target_provider.get("engine_links") != engine_links
         ):
             raise InstallerError("existing typed runtime provider differs from target source")
+        _set_preflight_diagnostic_stage("runtime_preflight_provider_protection")
         if target_provider_sha not in _protected_shas(app_dir):
             raise InstallerError("existing typed runtime provider is outside protected release closure")
         _validate_engine_root(
@@ -1822,6 +1900,7 @@ def _runtime_provider_plan(
     provider_file = active_root / "runtime-provider.json"
     provider: dict[str, object] | None = None
     if os.path.lexists(provider_file):
+        _set_preflight_diagnostic_stage("runtime_preflight_provider_binding")
         metadata = _regular(
             provider_file,
             mode=0o444,
@@ -1873,6 +1952,7 @@ def _runtime_provider_plan(
             or provider.get("engine_links") != engine_links
         ):
             raise InstallerError("active typed runtime provider differs from candidate engine")
+        _set_preflight_diagnostic_stage("runtime_preflight_provider_protection")
         protected = _protected_shas(app_dir)
         if provider_sha not in protected:
             raise InstallerError("typed runtime provider is outside the protected release closure")
@@ -1962,6 +2042,7 @@ def _runtime_provider_plan(
     if not isinstance(old_files, dict) or not isinstance(old_engine_sha, str):
         raise InstallerError("active legacy runtime engine map is invalid")
     if provider is not None:
+        _set_preflight_diagnostic_stage("runtime_preflight_provider_tree")
         _validate_engine_root(
             old_root,
             expected_files=old_files,
@@ -1969,6 +2050,7 @@ def _runtime_provider_plan(
             node_version=str(active_runtime_manifest["node_version"]),
             package_lock_sha256=str(active_runtime_manifest["package_lock_sha256"]),
         )
+    _set_preflight_diagnostic_stage("runtime_preflight_provider_binding")
     expected_old_files = dict(old_files)
     for alias in engine_links:
         if alias not in expected_old_files:
@@ -2020,6 +2102,7 @@ def _require_provider_copy_capacity(
 ) -> None:
     """Reserve the normal host floor before copying a candidate-owned engine."""
 
+    _set_preflight_diagnostic_stage("runtime_preflight_capacity")
     _directory(PAYLOAD_ROOT)
     filesystem = os.statvfs(PAYLOAD_ROOT)
     block = filesystem.f_frsize
@@ -2068,6 +2151,7 @@ def _require_provider_write_floor(destination: Path, next_file_bytes: int = 0) -
 def _artifact_stage_reserve(artifact: Path, release: Path) -> int:
     """Bound extraction and fresh-venv bytes while the artifact is still on disk."""
 
+    _set_preflight_diagnostic_stage("runtime_preflight_artifact_reserve")
     if (
         not artifact.is_absolute()
         or Path(os.path.abspath(artifact)) != artifact
@@ -2194,10 +2278,13 @@ def _candidate_source_plan(
             _require_provider_copy_capacity(
                 runtime_provider_source, runtime_source, runtime_manifest,
             )
+    _set_preflight_diagnostic_stage("runtime_preflight_tool_inventory")
     for relative in TOOL_FILES:
         _regular(source_platform / "tools" / relative)
+    _set_preflight_diagnostic_stage("runtime_preflight_source_trees")
     for relative in SOURCE_TREES:
         _validate_source_tree(source_platform, relative)
+    _set_preflight_diagnostic_stage("runtime_preflight_source_apparmor")
     for relative in SOURCE_FILES:
         _regular(source_platform / relative)
     return runtime_manifest, runtime_provider, runtime_provider_source
@@ -2480,12 +2567,14 @@ def _validate_payload(
     allow_legacy_runtime_reporter_omission: bool = False,
     allow_legacy_machine_lock_omission: bool = False,
 ) -> None:
+    _set_preflight_diagnostic_stage("runtime_preflight_active_payload")
     source_sha = str(payload["source_sha"])
     root = Path(str(payload["payload"]))
     if root != PAYLOAD_ROOT / source_sha:
         raise InstallerError("trusted live-QA payload path is invalid")
     _directory(root, mode=0o555)
     allowed_links = _payload_link_map(root)
+    _set_preflight_diagnostic_stage("runtime_preflight_active_payload")
     tree_digest, files = _tree_digest(root, allowed_links=allowed_links)
     if tree_digest != payload["payload_tree_sha256"] or files != payload["files"]:
         raise InstallerError("trusted live-QA payload digest does not match manifest")
@@ -2540,6 +2629,7 @@ def _validate_payload(
         raise InstallerError("trusted live-QA manifest is missing a required entrypoint")
     provider_path = root / "runtime-provider.json"
     if "runtime-provider.json" in manifest_files:
+        _set_preflight_diagnostic_stage("runtime_preflight_provider_binding")
         provider_metadata = _regular(
             provider_path,
             mode=0o444,
@@ -2566,9 +2656,11 @@ def _validate_payload(
             runtime_root,
             allow_legacy_reporter_omission=legacy_runtime_reporter_omission,
             source_sha=source_sha,
+            diagnostic_scope="active",
         )
         if not isinstance(provider, dict):
             raise InstallerError("trusted runtime provider identity does not match suite")
+        _set_preflight_diagnostic_stage("runtime_preflight_provider_binding")
         provider_version = provider.get("version")
         provider_keys = (
             {
@@ -2613,9 +2705,11 @@ def _validate_payload(
         if not provider_matches:
             raise InstallerError("trusted runtime provider identity does not match suite")
         provider_sha = str(provider["provider_sha"])
+        _set_preflight_diagnostic_stage("runtime_preflight_provider_protection")
         if provider_sha not in _protected_shas(app_dir):
             raise InstallerError("trusted runtime provider is outside protected release closure")
         if validate_provider:
+            _set_preflight_diagnostic_stage("runtime_preflight_provider_tree")
             _validate_engine_root(
                 PAYLOAD_ROOT
                 / provider_sha
@@ -3982,6 +4076,7 @@ def preflight(
 ) -> dict[str, object]:
     """Check the immutable candidate and protected provider before promotion."""
 
+    _set_preflight_diagnostic_stage("runtime_preflight_lock")
     _require_release_lock()
     if bootstrap_slug is None:
         resolved, source_sha, _release_slug = _safe_release(app_dir, release)
@@ -3989,6 +4084,15 @@ def preflight(
         resolved, source_sha, _release_slug = _safe_bootstrap_release(
             release, bootstrap_slug,
         )
+    expected_source_sha = _PREFLIGHT_EXPECTED_SOURCE_SHA.get()
+    if expected_source_sha is not None and expected_source_sha != source_sha:
+        _set_preflight_diagnostic_stage("runtime_preflight_candidate_metadata")
+        _PREFLIGHT_METADATA_MISMATCH.set(True)
+    elif expected_source_sha is not None:
+        _PREFLIGHT_RELEASE_IDENTITY.set((_release_slug, source_sha))
+    else:
+        _PREFLIGHT_RELEASE_IDENTITY.set(None)
+    _set_preflight_diagnostic_stage("runtime_preflight_artifact")
     if (bootstrap_slug is None) != (artifact is None):
         raise InstallerError("bootstrap preflight artifact binding is incomplete")
     manifest, provider, provider_source = _candidate_source_plan(
@@ -4020,6 +4124,7 @@ def parser() -> argparse.ArgumentParser:
     preflight_parser.add_argument("--release", type=Path, required=True)
     preflight_parser.add_argument("--bootstrap-slug")
     preflight_parser.add_argument("--artifact", type=Path)
+    preflight_parser.add_argument("--diagnostic-source-sha")
     verify_parser = subparsers.add_parser("verify")
     verify_parser.add_argument("--app-dir", type=Path, default=APP_DIR)
     verify_parser.add_argument("--target-sha", required=True)
@@ -4056,6 +4161,23 @@ def main(argv: list[str] | None = None) -> int:
         except (InstallerError, OSError, ValueError) as exc:
             _provider_recovery_failure(exc)
             return 1
+    stage_token = _PREFLIGHT_DIAGNOSTIC_STAGE.set(None)
+    identity_token = _PREFLIGHT_RELEASE_IDENTITY.set(None)
+    expected_source_token = _PREFLIGHT_EXPECTED_SOURCE_SHA.set(None)
+    active_token = _PREFLIGHT_DIAGNOSTIC_ACTIVE.set(args.command == "preflight")
+    mismatch_token = _PREFLIGHT_METADATA_MISMATCH.set(False)
+    if args.command == "preflight":
+        _set_preflight_diagnostic_stage("runtime_preflight_lock")
+        if (
+            isinstance(args.bootstrap_slug, str)
+            and SLUG_PATTERN.fullmatch(args.bootstrap_slug) is not None
+            and isinstance(args.diagnostic_source_sha, str)
+            and SHA_PATTERN.fullmatch(args.diagnostic_source_sha) is not None
+        ):
+            _PREFLIGHT_EXPECTED_SOURCE_SHA.set(args.diagnostic_source_sha)
+            _PREFLIGHT_RELEASE_IDENTITY.set(
+                (args.bootstrap_slug, args.diagnostic_source_sha)
+            )
     try:
         _require_release_lock()
         if args.command == "install":
@@ -4105,8 +4227,29 @@ def main(argv: list[str] | None = None) -> int:
             print(f"LIVE_QA_RUNTIME_RETENTION status={'applied' if args.apply else 'preview'} removed={removed}")
         return 0
     except (InstallerError, OSError, ValueError) as exc:
+        if args.command == "preflight":
+            stage = _PREFLIGHT_DIAGNOSTIC_STAGE.get()
+            identity = _PREFLIGHT_RELEASE_IDENTITY.get()
+            if (
+                stage in PREFLIGHT_DIAGNOSTIC_STAGES
+                and identity is not None
+                and SLUG_PATTERN.fullmatch(identity[0]) is not None
+                and SHA_PATTERN.fullmatch(identity[1]) is not None
+            ):
+                print(
+                    "LIVE_QA_RUNTIME_PREFLIGHT schema=1 status=failed "
+                    f"stage={stage} release_slug={identity[0]} source_sha={identity[1]}"
+                )
+            else:
+                print("LIVE_QA_RUNTIME_PREFLIGHT status=failed")
         print(f"LIVE_QA_RUNTIME status=failed reason={type(exc).__name__}", file=sys.stderr)
         return 1
+    finally:
+        _PREFLIGHT_DIAGNOSTIC_STAGE.reset(stage_token)
+        _PREFLIGHT_RELEASE_IDENTITY.reset(identity_token)
+        _PREFLIGHT_EXPECTED_SOURCE_SHA.reset(expected_source_token)
+        _PREFLIGHT_DIAGNOSTIC_ACTIVE.reset(active_token)
+        _PREFLIGHT_METADATA_MISMATCH.reset(mismatch_token)
 
 
 if __name__ == "__main__":
