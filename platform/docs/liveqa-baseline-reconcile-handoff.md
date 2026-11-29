@@ -30,8 +30,12 @@ Run the commands in one shell session so the same checked target is used for
 both workflows:
 
 ```bash
+set -euo pipefail
 DEPLOYED_SOURCE_SHA='<exact application source SHA from successful deployment receipt>'
-EXPECTED_TARGET_SHA="$(gh api repos/StrayForest/old_sparky/commits/dev --jq .sha)"
+DEV_SHA_FILE="$(mktemp)"
+trap 'rm -f -- "$DEV_SHA_FILE"' EXIT
+gh api repos/StrayForest/old_sparky/commits/dev --jq .sha > "$DEV_SHA_FILE"
+IFS= read -r EXPECTED_TARGET_SHA < "$DEV_SHA_FILE"
 test "$EXPECTED_TARGET_SHA" = "$DEPLOYED_SOURCE_SHA" || { printf '%s\n' 'dev differs from deployed source; stop.' >&2; exit 1; }
 gh workflow run platform-live-launch.yml --ref dev -f base_url=https://old-sparky.com -f provision=false -f marker= -f expected_target_sha="$EXPECTED_TARGET_SHA"
 ```
