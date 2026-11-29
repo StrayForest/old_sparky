@@ -18,7 +18,7 @@
     {
       "mode": 493,
       "path": "platform/tools/platform_production_deploy_supervisor.sh",
-      "sha256": "32704ac542c482b3bd51265459c940152f89aa8be623e75267ec2f8a82cb3cbf"
+      "sha256": "37bd2ca2f3ba54e0d3986bbbb5ca1afae6d8bb325c7c9744473c1691fc315eac"
     },
     {
       "mode": 493,
@@ -76,7 +76,7 @@
       "sha256": "51d9e5d8b9df4a4a66993431e1a4a316c172f3df8e36c06d95a65aa792aca1c9"
     }
   ],
-  "host_tools_sha": "62583cae5bef7b6b6e9f4c5e3be3bab1725826c0",
+  "host_tools_sha": "72fe25d48bb306daf8d7f3edca631d0bb1a336ea",
   "repository": "StrayForest/old_sparky",
   "schema": 1
 }
