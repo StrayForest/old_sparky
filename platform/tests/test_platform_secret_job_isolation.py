@@ -40,11 +40,23 @@ class ProductionSecretJobIsolationTests(unittest.TestCase):
         self.assertIn("      - validate-dispatch\n", jobs["build-release"])
         self.assertIn("      - validate-classifier\n", jobs["build-release"])
         self.assertIn("actions/checkout@", jobs["build-release"])
-        self.assertIn("platform_build_release.sh", jobs["build-release"])
-        self.assertIn("actions/upload-artifact@", jobs["build-release"])
-        self.assertIn("artifact_id:", jobs["build-release"])
-        self.assertNotRegex(jobs["build-release"], r"secrets\.PROD_SSH_")
-        self.assertNotIn("environment: production", jobs["build-release"])
+        builder_action = REPO_ROOT / ".github/actions/platform-release-build"
+        action_source = (builder_action / "action.yml").read_text(encoding="utf-8")
+        build_source = (builder_action / "build.sh").read_text(encoding="utf-8")
+        self.assertIn('"$ci_build_root/platform/tools/platform_build_release.sh"', build_source)
+        self.assertIn("actions/upload-artifact@", action_source)
+        self.assertIn("value: ${{ steps.publish.outputs.artifact-id }}", action_source)
+        for producer_name in ("build-release", "build-deploy-release"):
+            producer = jobs[producer_name]
+            self.assertIn(
+                "uses: ./trusted-release-builder/.github/actions/platform-release-build",
+                producer,
+            )
+            self.assertIn("artifact_id:", producer)
+            self.assertIn("id-token: write", producer)
+            self.assertIn("attestations: write", producer)
+            self.assertNotRegex(producer, r"secrets\.PROD_SSH_")
+            self.assertNotIn("environment: production", producer)
         self.assertIn("needs.host-capability-preflight.result == 'success'", jobs["preflight"])
         self.assertIn('/usr/bin/python3.12 -I -B "$HOST_TOOLS_DISPATCHER"', jobs["preflight"])
         self.assertNotIn("current/tools/platform_workflow_remote_dispatch.py", jobs["preflight"])
@@ -52,6 +64,7 @@ class ProductionSecretJobIsolationTests(unittest.TestCase):
         self.assertIn("inputs.mode == 'deploy' || inputs.mode == 'preflight'", jobs["host-capability-preflight"])
         self.assertIn("needs:\n      - validate-dispatch\n      - build-release", source)
         self.assertIn("needs.build-release.result == 'success'", jobs["production"])
+        self.assertIn("needs.build-deploy-release.result == 'success'", jobs["production"])
         self.assertIn("path: trusted-classifier", jobs["production"])
         self.assertNotIn("ref: ${{ env.TARGET_SHA }}", jobs["production"])
         self.assertIn("actions/download-artifact@", jobs["production"])

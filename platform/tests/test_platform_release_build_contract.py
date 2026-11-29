@@ -37,7 +37,6 @@ from tools import platform_workflow_remote_dispatch
 from tools import platform_runtime_profile_workflow
 from tools import platform_workflow_input_guard
 from tools import platform_live_qa_runtime_install
-from tools import platform_recovery_bootstrap
 from tools import platform_fetch_artifact_metadata
 from tools import platform_configure_shared_env
 from tools import platform_build_node_cache
@@ -3179,8 +3178,15 @@ class PlatformReleaseBuildContractTests(unittest.TestCase):
             workflow,
         )
         self.assertIn(
-            'PLATFORM_WEB_NEXT_COMPRESSION="$PLATFORM_WEB_NEXT_COMPRESSION"',
+            "platform-web-next-compression: ${{ env.PLATFORM_WEB_NEXT_COMPRESSION }}",
             workflow,
+        )
+        action_source = (
+            REPO_ROOT / ".github/actions/platform-release-build/action.yml"
+        ).read_text()
+        self.assertIn(
+            "PLATFORM_WEB_NEXT_COMPRESSION: ${{ inputs.platform-web-next-compression }}",
+            action_source,
         )
         self.assertIn(
             'WEB_NEXT_COMPRESSION="${PLATFORM_WEB_NEXT_COMPRESSION:-true}"',
@@ -4212,12 +4218,10 @@ verify_active_profile_switch_identity
         deploy_workflow = (
             REPO_ROOT / ".github/workflows/platform-production-deploy.yml"
         ).read_text()
-        supervisor = DEPLOY_SUPERVISOR.read_text()
         action_dir = REPO_ROOT / ".github/actions/platform-release-build"
         action = (action_dir / "action.yml").read_text()
         build_script = (action_dir / "build.sh").read_text()
         handoff_script = (action_dir / "validate-handoff.sh").read_text()
-        workflow = "\n".join((deploy_workflow, supervisor, action, build_script, handoff_script))
 
         self.assertLess(
             deploy_workflow.index("validate-classifier:"),
@@ -4295,8 +4299,8 @@ verify_active_profile_switch_identity
         self.assertIn('payload.get("target_sha") != target_sha', handoff_script)
         self.assertIn('payload.get("classifier_run_attempt") != attempt', handoff_script)
         self.assertIn("platform-release-artifact-${{ github.run_id }}-${{ github.run_attempt }}", action)
-        self.assertIn("artifact-id: ${{ steps.publish.outputs.artifact-id }}", action)
-        self.assertIn("artifact-digest: ${{ steps.publish.outputs.artifact-digest }}", action)
+        self.assertIn("value: ${{ steps.publish.outputs.artifact-id }}", action)
+        self.assertIn("value: ${{ steps.publish.outputs.artifact-digest }}", action)
 
         stage_timing = production_job.index("      - name: Stage exact-source release timing helper")
         cleanup_classifier = production_job.index("      - name: Remove trusted classifier validator")
