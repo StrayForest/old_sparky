@@ -2,7 +2,7 @@
 
 - Status: Active reference and maintenance how-to
 - Owner: Platform maintainers
-- Last reviewed: 2026-11-23
+- Last reviewed: 2026-11-29
 
 This document defines where platform facts belong and how to keep the
 repository's documentation, agent instructions and project skills coherent.
@@ -100,10 +100,11 @@ tools/platform_run_quiet.sh "Platform verification contract gate" -- .venv_platf
 git diff --check
 ```
 
-The docs gate checks document shape, repository-local links and project skill
-metadata. It does not infer semantic consistency between changed code and its
-owner documents; reviewers verify that relationship using the source-of-truth
-map and the change handoff. For a newly created skill, also run the system skill creator's
+The docs gate checks document shape, repository-local links, project skill
+metadata and closed command-option rules in fenced Bash snippets. It parses
+those snippets without executing them. It does not infer semantic consistency
+between changed code and its owner documents; reviewers verify that relationship
+using the source-of-truth map and the change handoff. For a newly created skill, also run the system skill creator's
 `quick_validate.py` when available. A local gate blocked by a missing safe
 dependency is not a pass; report it as `LOCAL GATE BLOCKED`.
 

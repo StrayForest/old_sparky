@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 import re
+import shlex
 import sys
 from urllib.parse import unquote, urlsplit
 
@@ -16,6 +17,8 @@ MARKDOWN_LINK = re.compile(r"(?<!!)\[[^]]+\]\(([^)]+)\)")
 SKILL_NAME = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 MAX_DOCUMENT_LINES = 600
 MAX_SKILL_LINES = 500
+GH_API_UNSUPPORTED_OPTIONS = {"--repo", "-R", "--output", "-o"}
+GH_API_COMMAND_SEPARATORS = {";", "&&", "||", "|"}
 
 
 def parse_args() -> argparse.Namespace:
@@ -35,6 +38,138 @@ def _local_target(source: Path, raw_target: str) -> Path | None:
     if not path:
         return None
     return (source.parent / path).resolve()
+
+
+def bash_fenced_blocks(markdown: str) -> list[str]:
+    blocks: list[str] = []
+    fence_char: str | None = None
+    fence_length = 0
+    current: list[str] = []
+    for line in markdown.splitlines():
+        if fence_char is None:
+            match = re.match(r"^\s*(`{3,}|~{3,})(.*)$", line)
+            if match is None:
+                continue
+            info = match.group(2).strip().split(maxsplit=1)
+            if not info or info[0].lower() not in {"bash", "sh", "shell"}:
+                continue
+            fence_char = match.group(1)[0]
+            fence_length = len(match.group(1))
+            current = []
+            continue
+        closing = re.match(r"^\s*(`{3,}|~{3,})\s*$", line)
+        if (closing is not None and closing.group(1)[0] == fence_char
+                and len(closing.group(1)) >= fence_length):
+            blocks.append("\n".join(current))
+            fence_char = None
+            fence_length = 0
+            current = []
+        else:
+            current.append(line)
+    return blocks
+
+
+def markdown_headings(markdown: str) -> list[str]:
+    headings: list[str] = []
+    fence_char: str | None = None
+    fence_length = 0
+    for line in markdown.splitlines():
+        if fence_char is not None:
+            closing = re.match(r"^\s*(`{3,}|~{3,})\s*$", line)
+            if (closing is not None and closing.group(1)[0] == fence_char
+                    and len(closing.group(1)) >= fence_length):
+                fence_char = None
+                fence_length = 0
+            continue
+        opening = re.match(r"^\s*(`{3,}|~{3,})(.*)$", line)
+        if opening is not None:
+            fence_char = opening.group(1)[0]
+            fence_length = len(opening.group(1))
+            continue
+        if line.startswith("# "):
+            headings.append(line)
+    return headings
+
+
+def _command_substitution_command(command: str, match_start: int) -> str | None:
+    """Return the command suffix inside the innermost matching ``$(...)``."""
+    search_end = match_start
+    while True:
+        opener = command.rfind("$(", 0, search_end)
+        if opener < 0:
+            return None
+
+        depth = 1
+        quote: str | None = None
+        escaped = False
+        index = opener + 2
+        while index < len(command):
+            char = command[index]
+            if escaped:
+                escaped = False
+            elif char == "\\" and quote != "'":
+                escaped = True
+            elif quote == "'":
+                if char == "'":
+                    quote = None
+            elif quote == '"':
+                if char == '"':
+                    quote = None
+                elif command.startswith("$(", index):
+                    depth += 1
+                    index += 1
+                elif char == ")":
+                    depth -= 1
+                    if depth == 0:
+                        if opener < match_start < index:
+                            return command[match_start:index]
+                        break
+            elif char in "'\"":
+                quote = char
+            elif command.startswith("$(", index):
+                depth += 1
+                index += 1
+            elif char == ")":
+                depth -= 1
+                if depth == 0:
+                    if opener < match_start < index:
+                        return command[match_start:index]
+                    break
+            index += 1
+        else:
+            raise ValueError("unclosed Bash command substitution")
+
+        search_end = opener
+
+
+def unsupported_gh_api_options(block: str) -> set[str]:
+    unsupported: set[str] = set()
+    lines = block.splitlines()
+    for index, line in enumerate(lines):
+        if line.lstrip().startswith("#"):
+            continue
+        match = re.search(r"\bgh\s+api\b", line)
+        if match is None:
+            continue
+        command = line
+        continuation = index
+        while command.rstrip().endswith("\\") and continuation + 1 < len(lines):
+            command = command.rstrip()[:-1] + " " + lines[continuation + 1].lstrip()
+            continuation += 1
+        match = re.search(r"\bgh\s+api\b", command)
+        assert match is not None
+        command = _command_substitution_command(command, match.start()) or command[match.start():]
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|")
+        lexer.whitespace_split = True
+        lexer.commenters = "#"
+        tokens = list(lexer)
+        for token in tokens[2:]:
+            if token in GH_API_COMMAND_SEPARATORS:
+                break
+            if (token in GH_API_UNSUPPORTED_OPTIONS
+                    or token.startswith(("--repo=", "--output="))):
+                unsupported.add(token)
+    return unsupported
 
 
 def _frontmatter(skill: Path) -> tuple[dict[str, str], list[str]]:
@@ -133,7 +268,7 @@ def collect_issues(docs_root: Path) -> list[str]:
         relative = document.relative_to(root)
         text = document.read_text(encoding="utf-8")
         lines = text.splitlines()
-        headings = [line for line in lines if line.startswith("# ")]
+        headings = markdown_headings(text)
         if len(headings) != 1:
             issues.append(f"{relative}: expected exactly one H1, found {len(headings)}")
         if len(lines) > MAX_DOCUMENT_LINES:
@@ -151,6 +286,18 @@ def collect_issues(docs_root: Path) -> list[str]:
                 continue
             if not target.exists():
                 issues.append(f"{relative}: missing local link target: {raw_target}")
+
+        for block_number, block in enumerate(bash_fenced_blocks(text), 1):
+            try:
+                options = unsupported_gh_api_options(block)
+            except ValueError:
+                issues.append(f"{relative} bash block {block_number}: malformed gh api command")
+                continue
+            if options:
+                issues.append(
+                    f"{relative} bash block {block_number}: unsupported gh api options: "
+                    f"{', '.join(sorted(options))}"
+                )
 
     for document in documents:
         if document.parent == root and document != index and document.name not in indexed_top_level:

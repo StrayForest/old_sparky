@@ -2,7 +2,7 @@
 
 - Status: Active reference
 - Owner: Platform maintainers
-- Last reviewed: 2026-11-27
+- Last reviewed: 2026-11-29
 
 The executable registry at `platform/tools/platform_verify.py` is the single source of truth for verification ownership, commands, environment
 requirements and CI membership. Use `list --json` when tooling needs the
@@ -17,7 +17,7 @@ For a local change-impact plan, run from `platform/`:
 python3 tools/platform_verify.py impact --changed-path platform/tools/platform_verify.py
 ```
 
-The planner maps changed sources to complete owners; unknown or malformed paths select the full canonical gate set. It is a test-selection aid only: it cannot skip owner gates or replace exact-SHA CI. Changes to test modules select their complete owner contour.
+The planner maps changed sources to complete owners; unknown or malformed paths select the full canonical gate set. It is a test-selection aid only: it cannot skip owner gates or replace exact-SHA CI. Changes to test modules select their complete owner contour. The docs gate scans fenced Bash snippets without executing them; parser regression tests remain in `test_platform_docs` under `backend-tool-contract`, while docs-only CI runs the scanner through the docs gate.
 
 Run focused local tests and obtain independent review. Omit duplicate local full owner runs only when mandatory exact-target hosted CI proves coverage and deployment fails closed; never change CI routes, gates or selection. Same-repository `dev` PRs confined to `platform/apps/platform_web/`
 run `python-quality`, `security`, `docs`, `web-quality`, `web-hermetic` and `verification-contract`; backend/migration skip.
@@ -31,7 +31,7 @@ Fork, mixed, unknown, sensitive, `merge_group` and `dev` push routes retain full
 | `python-quality` | Python quality, backend/tooling owners | canonical hash-locked CI dependencies | local feedback + CI |
 | `security` | dependency and repository security owners | canonical hash-locked CI dependencies | local feedback + CI |
 | `migration` | persistence owners | disposable PostgreSQL only | CI |
-| `docs` | platform maintainers | repository checkout; Markdown docs and project skill metadata | local feedback + CI |
+| `docs` | platform maintainers | repository checkout; Markdown docs, project skill metadata and non-executing command-snippet validation | local feedback + CI |
 | `web-quality` | web owners | Node 26.3.1 and locked dependencies | local feedback + CI |
 | `web-hermetic` | web owners | local/mocked API, pinned Chromium and WebKit; hosted WebKit uses the locked Playwright CLI to install browser system dependencies on an ephemeral Ubuntu 24.04 runner; auth lifecycle E2E requires the GitHub Actions identity plus isolated PostgreSQL/Redis services | hosted CI; full local run stops at the hosted-only auth E2E preflight |
 | `verification-contract` | platform tooling owners | repository checkout; attested actionlint 1.7.12 | local feedback + CI |

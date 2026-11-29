@@ -488,7 +488,9 @@ GATES: tuple[Gate, ...] = (
     ),
     Gate(
         id="docs",
-        description="Platform documentation index and local-link validation.",
+        description=(
+            "Platform documentation structure, local links and supported command snippets."
+        ),
         deterministic=True,
         local_safe=True,
         ci_required=True,
@@ -711,6 +713,11 @@ def impact_plan(changed_paths: Sequence[str]) -> dict[str, object]:
             # contract as their exact CI recovery-bootstrap classifier route.
             selected_gates.update(CI_GATE_IDS)
             selected_contours.update(catalog.BACKEND_CONTOURS)
+            continue
+        if path == "platform/tools/platform_docs_check.py":
+            selected_gates.add("docs")
+            selected_contours.add("backend-tool-contract")
+            selected_modules.add("test_platform_docs")
             continue
         if path.startswith("platform/docs/"):
             selected_gates.add("docs")

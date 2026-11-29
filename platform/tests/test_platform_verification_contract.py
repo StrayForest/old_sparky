@@ -3281,6 +3281,12 @@ except lock.VerificationLockError as exc:
         self.assertIn("docs", docs_plan["required_gates"])
         self.assertIn("test_platform_verification_contract", docs_plan["owner_modules"])
 
+        docs_checker_plan = impact_plan(["platform/tools/platform_docs_check.py"])
+        self.assertEqual(docs_checker_plan["status"], "routed")
+        self.assertIn("docs", docs_checker_plan["required_gates"])
+        self.assertIn("backend-tool-contract", docs_checker_plan["owner_contours"])
+        self.assertIn("test_platform_docs", docs_checker_plan["owner_modules"])
+
         deployment_runbook_plan = impact_plan(
             ["platform/docs/deployment-runbook.md"]
         )
