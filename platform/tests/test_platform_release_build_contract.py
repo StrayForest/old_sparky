@@ -4332,6 +4332,7 @@ verify_active_profile_switch_identity
         cleanup_classifier = production_job.index("      - name: Remove trusted classifier validator")
         self.assertLess(stage_timing, cleanup_classifier)
         staging_step = production_job[stage_timing:cleanup_classifier]
+        self.assertNotIn("if: ${{ inputs.mode == 'deploy' }}", staging_step)
         self.assertIn('git -C "$trusted_root" show "$TRUSTED_SOURCE_SHA:$helper_rel"', staging_step)
         self.assertIn('git -C "$trusted_root" rev-parse HEAD', staging_step)
         self.assertIn("mkdir -m 0700", staging_step)
@@ -4342,6 +4343,38 @@ verify_active_profile_switch_identity
         timing_step = production_job.split(
             "      - name: Assemble source-bound release timing evidence", 1
         )[1].split("      - name: Upload private release timing evidence", 1)[0]
+        upload_step = production_job.split(
+            "      - name: Upload private release timing evidence", 1
+        )[1].split("      - name: Remove private release timing files", 1)[0]
+        self.assertNotIn('if [[ "$WORKFLOW_MODE" == "deploy" ]]', probe_step)
+        self.assertIn("if: ${{ always() }}", timing_step)
+        self.assertIn("if: ${{ always() }}", upload_step)
+        self.assertNotIn("inputs.mode == 'deploy'", timing_step)
+        self.assertNotIn("inputs.mode == 'deploy'", upload_step)
+        production_job_header = deploy_workflow.split("  production:\n", 1)[1].split(
+            "\n  postdeploy-handoff:", 1
+        )[0]
+        self.assertIn("needs.host-capability-preflight.result == 'success'", production_job_header)
+        self.assertIn("inputs.mode == 'deploy'", production_job_header)
+        self.assertIn("inputs.mode == 'recovery-deploy'", production_job_header)
+        self.assertIn("inputs.mode == 'baseline-reconcile'", production_job_header)
+        self.assertNotIn("inputs.mode == 'preflight'", production_job_header)
+        self.assertIn("needs.validate-recovery-baseline.result == 'success'", production_job_header)
+        self.assertIn(
+            "needs.validate-recovery-baseline.outputs.cumulative_no_op == 'true'",
+            production_job_header,
+        )
+        self.assertIn(
+            "needs.validate-recovery-baseline.outputs.runtime_required == 'true'",
+            production_job_header,
+        )
+        self.assertIn("needs.validate-active-baseline.result == 'success'", production_job_header)
+        self.assertIn(
+            "needs.validate-active-baseline.outputs.cumulative_no_op == 'false'",
+            production_job_header,
+        )
+        self.assertIn("runtime_required == 'false'", production_job_header)
+        self.assertIn("needs.validate-baseline-runtime-proof.result == 'success'", production_job_header)
         for step in (probe_step, timing_step):
             self.assertIn("AVAILABILITY_HELPER_PATH", step)
             self.assertIn("AVAILABILITY_HELPER_SHA256", step)

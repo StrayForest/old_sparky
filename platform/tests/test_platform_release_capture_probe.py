@@ -2272,8 +2272,8 @@ class ReleaseCaptureProbeTests(unittest.TestCase):
                 return Response(b"must not be read")
 
         opener = Opener()
-        result = availability_probe._probe("/api/v1/health/ready", opener)
-        self.assertEqual(opener.request.full_url, "https://old-sparky.com/api/v1/health/ready")
+        result = availability_probe._probe("/api/v1/content/patch-index", opener)
+        self.assertEqual(opener.request.full_url, "https://old-sparky.com/api/v1/content/patch-index")
         self.assertEqual(opener.request.get_method(), "GET")
         self.assertEqual(opener.timeout, availability_probe.REQUEST_TIMEOUT_SECONDS)
         self.assertEqual(result["outcome"], "http_success")
@@ -2377,6 +2377,16 @@ class ReleaseCaptureProbeTests(unittest.TestCase):
         deploy_script = step_script("Run production preflight or deployment")
         assembly_script = step_script("Assemble source-bound release timing evidence")
         private_cleanup_script = step_script("Remove private release timing files")
+        phase_capture_line = next(
+            line.strip()
+            for line in deploy_script.splitlines()
+            if line.strip().startswith('grep -E \'^RELEASE_PHASE_TIMING schema=1 \'')
+        )
+        phase_capture_script = (
+            'set -euo pipefail\n: > "$phase_marker"\n'
+            'chmod 600 "$phase_marker"\n'
+            + phase_capture_line + "\n"
+        )
         guard_start = deploy_script.index('if [[ "$AVAILABILITY_HELPER_READY" == true')
         guard_end = deploy_script.index(" ]]; then", guard_start) + len(" ]]; then")
         consumer_guard = deploy_script[guard_start:guard_end]
@@ -2585,6 +2595,141 @@ class ReleaseCaptureProbeTests(unittest.TestCase):
             self.assertFalse(availability_path.exists())
             self.assertFalse(phase_path.exists())
             self.assertFalse(report_path.exists())
+
+            # The same source-bound staging and collection flow is available
+            # to every production job mode that can install a runtime. These
+            # modes are test inputs only; no network probe is started.
+            trusted_root.mkdir(mode=0o700)
+            trusted_helper = trusted_root / helper_rel
+            trusted_helper.parent.mkdir(parents=True)
+            trusted_helper.write_bytes((repo_root / helper_rel).read_bytes())
+            subprocess.run(["git", "init", "--quiet", str(trusted_root)], check=True)
+            subprocess.run(["git", "-C", str(trusted_root), "add", str(helper_rel)], check=True)
+            subprocess.run(
+                [
+                    "git", "-C", str(trusted_root), "-c", "user.name=fixture",
+                    "-c", "user.email=fixture@example.invalid", "commit", "--quiet",
+                    "-m", "timing mode staging fixture",
+                ],
+                check=True,
+            )
+            mode_trusted_sha = subprocess.run(
+                ["git", "-C", str(trusted_root), "rev-parse", "HEAD"],
+                check=True, capture_output=True, text=True,
+            ).stdout.strip()
+            for mode_index, mode in enumerate(
+                ("deploy", "recovery-deploy", "baseline-reconcile"), start=1
+            ):
+                mode_run_id = str(12400 + mode_index)
+                mode_slug = f"gha-{mode_run_id}-1-{mode_trusted_sha[:12]}"
+                mode_temp = runner_temp / mode
+                mode_temp.mkdir(mode=0o700)
+                mode_output = root / f"github-output-{mode}"
+                mode_output.touch(mode=0o600)
+                mode_env = {
+                    **fixture_env,
+                    "GITHUB_WORKSPACE": str(root),
+                    "RUNNER_TEMP": str(mode_temp),
+                    "GITHUB_OUTPUT": str(mode_output),
+                    "GITHUB_RUN_ID": mode_run_id,
+                    "GITHUB_RUN_ATTEMPT": "1",
+                    "TRUSTED_SOURCE_SHA": mode_trusted_sha,
+                    "WORKFLOW_MODE": mode,
+                }
+                mode_stage = run_shell(stage_script, mode_env)
+                self.assertEqual(mode_stage.returncode, 0, mode_stage.stderr)
+                mode_outputs = {
+                    key: value
+                    for line in mode_output.read_text(encoding="ascii").splitlines()
+                    for key, separator, value in [line.partition("=")]
+                    if separator
+                }
+                self.assertEqual(mode_outputs["helper_ready"], "true", mode)
+                mode_consumer_env = {
+                    **mode_env,
+                    "AVAILABILITY_HELPER_READY": mode_outputs["helper_ready"],
+                    "AVAILABILITY_HELPER_PATH": mode_outputs["helper_path"],
+                    "AVAILABILITY_HELPER_SHA256": mode_outputs["helper_sha256"],
+                    "AVAILABILITY_HELPER_SOURCE_SHA": mode_outputs["helper_source_sha"],
+                }
+                mode_consumer = run_shell(consumer_script, mode_consumer_env)
+                self.assertEqual(mode_consumer.returncode, 0, mode_consumer.stderr, mode)
+
+                mode_availability = mode_temp / f"platform-release-availability-{mode_run_id}-1.json"
+                mode_phase = mode_temp / f"platform-release-phase-{mode_run_id}-1.txt"
+                mode_report = mode_temp / f"platform-release-timing-{mode_run_id}-1.json"
+                mode_remote_log = mode_temp / f"platform-production-deploy-remote-{mode_run_id}.log"
+                availability_probe._write_snapshot(mode_availability, {
+                    "schema": 1, "status": "complete", "origin": availability_probe.ORIGIN,
+                    "run_id": mode_run_id, "run_attempt": "1", "source_sha": mode_trusted_sha,
+                    "release_slug": mode_slug, "started_at": "2026-01-01T00:00:00Z",
+                    "samples": [
+                        {
+                            "sequence": 0, "endpoint_name": name,
+                            "observed_at": "2026-01-01T00:00:00Z", "elapsed_ms": 15,
+                            "endpoint": endpoint, "outcome": "http_success",
+                            "http_status": 200, "latency_ms": 5,
+                        }
+                        for name, endpoint in availability_probe.ENDPOINTS
+                    ],
+                })
+                mode_phase_payload = {
+                    "schema": 1, "run_id": mode_run_id, "run_attempt": "1",
+                    "source_sha": mode_trusted_sha, "release_slug": mode_slug,
+                    "operation_id": "d" * 32, "outcome": "passed",
+                    "phase_status": "complete",
+                    "phases": {"quiesce": {
+                        "start_at": "2026-01-01T00:00:00Z",
+                        "end_at": "2026-01-01T00:00:01Z", "elapsed_ms": 1000,
+                    }},
+                }
+                mode_phase_line = (
+                    "RELEASE_PHASE_TIMING schema=1 payload_b64="
+                    + base64.b64encode(
+                        json.dumps(mode_phase_payload, separators=(",", ":")).encode("ascii")
+                    ).decode("ascii")
+                )
+                mode_remote_log.write_text(
+                    "RELEASE_DEPLOY schema=1 status=passed class=deployment\n"
+                    + mode_phase_line + "\n",
+                    encoding="ascii",
+                )
+                captured_phase = run_shell(
+                    phase_capture_script,
+                    {
+                        **mode_env,
+                        "remote_log": str(mode_remote_log),
+                        "phase_marker": str(mode_phase),
+                    },
+                )
+                self.assertEqual(captured_phase.returncode, 0, captured_phase.stderr, mode)
+                self.assertEqual(mode_phase.read_text(encoding="ascii"), mode_phase_line + "\n")
+                self.assertEqual(mode_phase.stat().st_mode & 0o777, 0o600)
+                mode_assembled = run_shell(
+                    assembly_script,
+                    {
+                        **mode_consumer_env,
+                        "TARGET_SHA": mode_trusted_sha,
+                    },
+                )
+                self.assertEqual(mode_assembled.returncode, 0, mode_assembled.stderr, mode)
+                mode_report_value = json.loads(mode_report.read_text(encoding="ascii"))
+                self.assertEqual(mode_report_value["run_id"], mode_run_id)
+                self.assertEqual(mode_report_value["source_sha"], mode_trusted_sha)
+                self.assertEqual(mode_report_value["external_availability"]["status"], "observed")
+                self.assertEqual(mode_report_value["release_phases"]["operation_id"], "d" * 32)
+                self.assertEqual(mode_report_value["release_phases"]["phase_status"], "complete")
+                mode_cleaned = run_shell(
+                    private_cleanup_script,
+                    {
+                        **mode_consumer_env,
+                        "RUNNER_TEMP": str(mode_temp),
+                        "GITHUB_RUN_ID": mode_run_id,
+                        "GITHUB_RUN_ATTEMPT": "1",
+                    },
+                )
+                self.assertEqual(mode_cleaned.returncode, 0, mode_cleaned.stderr, mode)
+                self.assertFalse(mode_report.exists())
 
     def test_release_timing_collector_rejects_mismatched_probe_identity(self) -> None:
         identity = {

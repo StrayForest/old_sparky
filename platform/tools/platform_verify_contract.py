@@ -1227,8 +1227,8 @@ def _production_secret_scope_issues(production_text: str) -> list[str]:
         elif name in optional_timing_diagnostics:
             if "continue-on-error: true" not in step:
                 issues.append(f"{name} must remain diagnostic and best-effort")
-            if "if: ${{ always() && inputs.mode == 'deploy' }}" not in step:
-                issues.append(f"{name} must run only as an actual-deploy diagnostic")
+            if "if: ${{ always() }}" not in step:
+                issues.append(f"{name} must run after every actual install mode")
         elif "continue-on-error" in step:
             issues.append(f"production step must propagate failure: {name}")
 

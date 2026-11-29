@@ -3631,7 +3631,6 @@ jobs:
 
       - name: Stage exact-source release timing helper
         id: stage_release_timing_helper
-        if: ${{ inputs.mode == 'deploy' }}
         shell: bash
         env:
           TRUSTED_SOURCE_SHA: ${{ steps.trusted_classifier_default.outputs.sha }}
@@ -4526,24 +4525,22 @@ jobs:
             emit_pre_ssh_diagnostic dev_head_mismatch
             exit 1
           fi
-          if [[ "$WORKFLOW_MODE" == "deploy" ]]; then
-            trusted_probe="$AVAILABILITY_HELPER_PATH"
-            if [[ "$AVAILABILITY_HELPER_READY" == true \
+          trusted_probe="$AVAILABILITY_HELPER_PATH"
+          if [[ "$AVAILABILITY_HELPER_READY" == true \
               && "$AVAILABILITY_HELPER_SOURCE_SHA" == "$TRUSTED_SOURCE_SHA" \
               && "$TRUSTED_SOURCE_SHA" =~ ^[0-9a-f]{40}$ \
               && "$trusted_probe" == "$RUNNER_TEMP/platform-release-observability-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/platform_release_availability_probe.py" \
               && -f "$trusted_probe" && ! -L "$trusted_probe" \
               && "$(stat -c '%a' "$trusted_probe")" == 600 \
               && "$(sha256sum "$trusted_probe" | awk '{print $1}')" == "$AVAILABILITY_HELPER_SHA256" ]]; then
-              if [[ ! -e "$probe_output" && ! -e "$probe_stop" ]]; then
-                /usr/bin/python3 -I -B "$trusted_probe" probe \
-                  --output "$probe_output" --stop-file "$probe_stop" \
-                  --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
-                  --source-sha "$TARGET_SHA" \
-                  --release-slug "gha-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${TARGET_SHA:0:12}" \
-                  >/dev/null 2>&1 &
-                probe_pid="$!"
-              fi
+            if [[ ! -e "$probe_output" && ! -e "$probe_stop" ]]; then
+              /usr/bin/python3 -I -B "$trusted_probe" probe \
+                --output "$probe_output" --stop-file "$probe_stop" \
+                --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
+                --source-sha "$TARGET_SHA" \
+                --release-slug "gha-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${TARGET_SHA:0:12}" \
+                >/dev/null 2>&1 &
+              probe_pid="$!"
             fi
           fi
           remote_log="$RUNNER_TEMP/platform-production-deploy-remote.log"
@@ -4653,7 +4650,7 @@ jobs:
           exit "$ssh_rc"
 
       - name: Assemble source-bound release timing evidence
-        if: ${{ always() && inputs.mode == 'deploy' }}
+        if: ${{ always() }}
         continue-on-error: true
         shell: bash
         env:
@@ -4724,7 +4721,7 @@ jobs:
           PY
 
       - name: Upload private release timing evidence
-        if: ${{ always() && inputs.mode == 'deploy' }}
+        if: ${{ always() }}
         continue-on-error: true
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:

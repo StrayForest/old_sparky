@@ -20,7 +20,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
 ORIGIN = "https://old-sparky.com"
-ENDPOINTS = (("web", "/"), ("api_ready", "/api/v1/health/ready"))
+ENDPOINTS = (("web", "/"), ("api_public_read", "/api/v1/content/patch-index"))
 INTERVAL_SECONDS = 15.0
 REQUEST_TIMEOUT_SECONDS = 4.0
 MAX_DURATION_SECONDS = 2200.0

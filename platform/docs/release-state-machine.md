@@ -463,8 +463,8 @@ proof run before the affected release is approved.
 
 ## Release timing and availability evidence
 
-For a normal `deploy`, the candidate records a private schema-1 timing sidecar
-under `shared/` while holding the canonical release lock. It binds the exact
+For each actual install mode, the candidate records a private schema-1 timing
+sidecar under `shared/` while holding the canonical release lock. It binds the exact
 release slug, source SHA, GitHub run/attempt and transaction `operation_id`;
 it is diagnostic only and does not extend or replace the closed transaction
 receipt schema. UTC phase boundaries and host-monotonic durations cover
@@ -480,13 +480,17 @@ rollback, or hide a health failure. Old operation receipts remain valid and
 have no timing fields.
 
 The runner starts an independent, unauthenticated GET sampler immediately
-before the normal production SSH operation. It calls only `https://old-sparky.com/`
-and `/api/v1/health/ready`, at most once per 15 seconds, with a four-second
-request timeout and no redirects. It stores timestamps, endpoint key, HTTP
-status class, latency and bounded network/timeout outcome; it never reads a
+before each actual production install operation. It calls only
+`https://old-sparky.com/` and the public read-only
+`/api/v1/content/patch-index` projection, at most once per 15 seconds, with a
+four-second request timeout and no redirects. It stores timestamps, endpoint
+key, HTTP status class, latency and bounded network/timeout outcome; it never reads a
 response body or sends credentials or writes. Sampling runs only for actual
-`deploy`, stops after the remote operation or bounded cancellation cleanup,
-and is uploaded as a private artifact bound to that run/attempt/SHA/slug.
+`deploy`, `baseline-reconcile` when runtime installation is required, and
+`recovery-deploy`; no-op reconciliation and preflight do not sample. It stops
+after the remote operation or bounded cancellation cleanup and is uploaded as
+a private artifact bound to that run/attempt/SHA/slug. The API sample confirms
+availability of this public read surface, not deep API readiness.
 Probe setup, sample and upload errors are diagnostic availability failures,
 not release gates; existing host readiness, origin/public smoke and rollback
 rules remain authoritative.
