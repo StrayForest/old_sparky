@@ -37,17 +37,7 @@ function sectionHeading(section: PlatformPatchSection): string {
   if (section.objective_key === "urn") return "Урна";
   if (section.objective_key === "unstable_rift") return "Нестабильный разлом";
   if (section.objective_key === "mid_boss") return "Mid Boss";
-  return distinctHeroDisplayName(section) ?? section.title;
-}
-
-function distinctHeroDisplayName(section: PlatformPatchSection): string | null {
-  const displayName = section.hero_display_name?.trim();
-  if (
-    section.kind !== "hero"
-    || !displayName
-    || displayName.toLowerCase() === section.title.trim().toLowerCase()
-  ) return null;
-  return displayName;
+  return section.title;
 }
 
 function expectCleanPatchChanges(changes: string[]): void {
@@ -233,6 +223,8 @@ test("four parsed patch DTOs render correct hero and ability ownership at mobile
       abilities: [{
         name: "Formatting Ability",
         icon_url: null,
+        description: "This catalog ability description must not appear in a balance patch.",
+        presentation_kind: "replacement",
         changes: ["Ability heading:", "Ability paragraph."],
         change_headings: [0],
       }],
@@ -292,7 +284,12 @@ test("four parsed patch DTOs render correct hero and ability ownership at mobile
               description: "Длинное описание связанного предмета должно переноситься внутри блока и не создавать горизонтальную прокрутку на узком экране.",
             }],
           },
-          { change_index: 9, entities: [{ kind: "hero", name: "Fallback Hero" }] },
+          { change_index: 9, entities: [{
+            kind: "hero",
+            name: "Fallback Hero",
+            display_name: "Локализованный герой",
+            description: "Описание героя не должно повторяться в изменениях.",
+          }] },
           { change_index: 10, entities: [{ kind: "ability", name: "Follow-up Metadata" }] },
         ],
         abilities: [],
@@ -362,11 +359,7 @@ test("four parsed patch DTOs render correct hero and ability ownership at mobile
     for (const [sectionIndex, section] of fixture!.sections.entries()) {
       const sectionCard = sections.nth(sectionIndex);
       await expect(sectionCard.getByRole("heading", { level: 2 })).toHaveText(sectionHeading(section));
-      if (distinctHeroDisplayName(section)) {
-        await expect(sectionCard.locator(".patch-hero-canonical-name")).toHaveText(section.title);
-      } else {
-        await expect(sectionCard.locator(".patch-hero-canonical-name")).toHaveCount(0);
-      }
+      await expect(sectionCard.locator(".patch-hero-canonical-name")).toHaveCount(0);
       if (section.mode_name) {
         await expect(sectionCard.locator(".patch-mode-context")).toHaveText(section.mode_name);
       } else {
@@ -422,6 +415,11 @@ test("four parsed patch DTOs render correct hero and ability ownership at mobile
           expect(ability.stats_pending ?? false).toBe(false);
           await expect(abilityCard.locator(".patch-ability-description, .patch-ability-stats"))
             .toHaveCount(0);
+        }
+        if (section.kind !== "hero" || section.hero_presentation_kind !== "introduction") {
+          await expect(abilityCard.locator(".patch-ability-description")).toHaveCount(0);
+        } else if (ability.description?.trim()) {
+          await expect(abilityCard.locator(".patch-ability-description")).toHaveText(ability.description);
         }
       }
     }
@@ -686,15 +684,15 @@ test("four parsed patch DTOs render correct hero and ability ownership at mobile
   const syntheticHeroSections = page.locator(".hero-patch-section");
   await expect(syntheticHeroSections).toHaveCount(3);
   await expect(syntheticHeroSections.nth(0).getByRole("heading", { level: 2 }))
-    .toHaveText("Сестра Хэрроу");
-  await expect(syntheticHeroSections.nth(0).locator(".patch-hero-canonical-name"))
     .toHaveText("Nurse Harrow");
+  await expect(syntheticHeroSections.nth(0).locator(".patch-hero-canonical-name")).toHaveCount(0);
   await expect(syntheticHeroSections.nth(1).getByRole("heading", { level: 2 }))
     .toHaveText("Fallback Hero");
   await expect(syntheticHeroSections.nth(1).locator(".patch-hero-canonical-name")).toHaveCount(0);
   await expect(syntheticHeroSections.nth(2).getByRole("heading", { level: 2 }))
     .toHaveText("Rat King");
   await expect(syntheticHeroSections.nth(2).locator(".patch-hero-canonical-name")).toHaveCount(0);
+  await expect(syntheticHeroSections.locator(".patch-hero-canonical-name")).toHaveCount(0);
   await expectNoHorizontalOverflow(page);
   await savePatchCardScreenshot(syntheticHeroSections.nth(0), "hero-russian-mobile.png", artifactDirectory);
 
@@ -730,8 +728,7 @@ test("four parsed patch DTOs render correct hero and ability ownership at mobile
   );
   await expect(healingNeedlesReference).toHaveCount(1);
   await expect(healingNeedlesReference.locator(".patch-change-reference-name")).toHaveText("Лечебные иглы");
-  await expect(healingNeedlesReference.locator(".patch-change-reference-description"))
-    .toHaveText("Восстанавливает здоровье союзника.");
+  await expect(healingNeedlesReference.locator(".patch-change-reference-description")).toHaveCount(0);
   const referenceIcon = healingNeedlesReference.locator(".patch-change-reference-icon");
   await expect(referenceIcon).toHaveAttribute("src", referenceImage);
   await expect.poll(() => referenceIcon.evaluate((image) => (
@@ -745,8 +742,9 @@ test("four parsed patch DTOs render correct hero and ability ownership at mobile
   await expect(longReferenceRow.locator(".patch-change-reference-icon")).toHaveCount(0);
   const metadataFallbackRow = locketRows.nth(8);
   await expect(metadataFallbackRow.locator(".patch-change-reference-name")).toHaveText("Fallback Hero");
-  await expect(metadataFallbackRow.locator(".patch-change-reference-description, .patch-change-reference-icon"))
-    .toHaveCount(0);
+  await expect(metadataFallbackRow.locator(".patch-change-reference-description"))
+    .toHaveText("Описание героя не должно повторяться в изменениях.");
+  await expect(metadataFallbackRow.locator(".patch-change-reference-icon")).toHaveCount(0);
   await expect(locketChanges.locator(":scope > .patch-change-references .patch-change-reference-name"))
     .toHaveText(["Follow-up Metadata"]);
   await expect(locketChanges.locator(":scope > .patch-change-paragraph"))
@@ -760,6 +758,7 @@ test("four parsed patch DTOs render correct hero and ability ownership at mobile
   await savePatchCardScreenshot(locketSection, "item-reference-desktop.png", artifactDirectory);
 
   await page.goto("/patches/synthetic-format");
+  await expect(page.locator(".patch-ability-description")).toHaveCount(0);
   const syntheticGeneralSection = page.locator(".patch-section.general-patch-section");
   const syntheticContent = syntheticGeneralSection.locator(":scope > .patch-change-content");
   await expect(syntheticContent.locator(":scope > h3.patch-change-heading"))

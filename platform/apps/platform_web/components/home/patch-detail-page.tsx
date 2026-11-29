@@ -68,11 +68,8 @@ export function PatchDetailPage({ patchId }: { patchId: string }) {
             <div className="patch-article-cover" aria-hidden="true" />
             <div className="patch-sections">
               {patch.sections.map((section, sectionIndex) => {
-                const heroDisplayName = section.hero_display_name?.trim();
-                const hasDistinctHeroDisplayName = section.kind === "hero"
-                  && Boolean(heroDisplayName)
-                  && heroDisplayName!.toLocaleLowerCase() !== section.title.trim().toLocaleLowerCase();
-                const heading = hasDistinctHeroDisplayName ? heroDisplayName! : section.title;
+                const isNewHeroIntroduction = section.kind === "hero"
+                  && section.hero_presentation_kind === "introduction";
                 return (
                   <section
                     className={`patch-section ${section.kind}-patch-section`}
@@ -115,10 +112,7 @@ export function PatchDetailPage({ patchId }: { patchId: string }) {
                           ? t("patch.objective.unstableRift")
                           : section.objective_key === "mid_boss"
                             ? "Mid Boss"
-                          : heading}</h2>
-                      {hasDistinctHeroDisplayName ? (
-                        <p className="patch-hero-canonical-name">{section.title}</p>
-                      ) : null}
+                          : section.title}</h2>
                       {section.kind === "hero" && section.hero_presentation_kind === "introduction" && section.hero_description ? (
                         <p className="patch-hero-description">{section.hero_description}</p>
                       ) : null}
@@ -127,7 +121,14 @@ export function PatchDetailPage({ patchId }: { patchId: string }) {
                       ) : null}
                     </div>
                   </header>
-                  {section.changes.length ? <ChangeList changes={section.changes} groups={section.change_groups} headings={section.change_headings} lists={section.change_lists} references={section.change_references} /> : null}
+                  {section.changes.length ? <ChangeList
+                    changes={section.changes}
+                    groups={section.change_groups}
+                    headings={section.change_headings}
+                    lists={section.change_lists}
+                    references={section.change_references}
+                    allowAbilityDescriptions={isNewHeroIntroduction}
+                  /> : null}
                   {section.abilities.length ? (
                     <div className={`patch-abilities${hasAbilityDetails(section.abilities) ? " patch-abilities-detail" : ""}`}>
                       {section.abilities.map((ability) => (
@@ -138,11 +139,20 @@ export function PatchDetailPage({ patchId }: { patchId: string }) {
                           </header>
                           {ability.presentation_kind === "introduction" || ability.presentation_kind === "replacement" ? (
                             <>
-                              {ability.description ? <p className="patch-ability-description">{ability.description}</p> : null}
+                              {isNewHeroIntroduction && ability.description ? (
+                                <p className="patch-ability-description">{ability.description}</p>
+                              ) : null}
                               <PatchAbilityStats ability={ability} />
                             </>
                           ) : null}
-                          {ability.changes.length ? <ChangeList changes={ability.changes} groups={ability.change_groups} headings={ability.change_headings} lists={ability.change_lists} headingLevel={4} /> : null}
+                          {ability.changes.length ? <ChangeList
+                            changes={ability.changes}
+                            groups={ability.change_groups}
+                            headings={ability.change_headings}
+                            lists={ability.change_lists}
+                            allowAbilityDescriptions={isNewHeroIntroduction}
+                            headingLevel={4}
+                          /> : null}
                         </section>
                       ))}
                     </div>
@@ -306,11 +316,11 @@ function ObjectiveIcon({ iconUrl }: { iconUrl: string | null }) {
   );
 }
 
-function ChangeList({ changes, groups = [], headings = [], lists = [], references = [], headingLevel = 3 }: { changes: string[]; groups?: Array<{
+function ChangeList({ changes, groups = [], headings = [], lists = [], references = [], allowAbilityDescriptions = false, headingLevel = 3 }: { changes: string[]; groups?: Array<{
   heading_index: number;
   description_start: number;
   description_end: number;
-}>; headings?: number[]; lists?: Array<{ start: number; end: number; ordered: boolean }>; references?: PlatformPatchChangeReference[]; headingLevel?: 3 | 4 }) {
+}>; headings?: number[]; lists?: Array<{ start: number; end: number; ordered: boolean }>; references?: PlatformPatchChangeReference[]; allowAbilityDescriptions?: boolean; headingLevel?: 3 | 4 }) {
   const groupByHeading = new Map(groups.map((group) => [group.heading_index, group]));
   const headingIndexes = new Set(headings);
   const listByStart = new Map(lists.map((list) => [list.start, list]));
@@ -318,7 +328,7 @@ function ChangeList({ changes, groups = [], headings = [], lists = [], reference
   const HeadingTag = headingLevel === 4 ? "h4" : "h3";
   const rendered: React.ReactNode[] = [];
   const referenceContent = (index: number) => (
-    <PatchChangeReferences entities={referencesByIndex.get(index) ?? []} />
+    <PatchChangeReferences entities={referencesByIndex.get(index) ?? []} allowAbilityDescriptions={allowAbilityDescriptions} />
   );
   for (let index = 0; index < changes.length;) {
     const group = groupByHeading.get(index);
@@ -374,7 +384,7 @@ function ChangeList({ changes, groups = [], headings = [], lists = [], reference
   return <div className="patch-change-content">{rendered}</div>;
 }
 
-function PatchChangeReferences({ entities }: { entities: PlatformPatchReferenceEntity[] }) {
+function PatchChangeReferences({ entities, allowAbilityDescriptions }: { entities: PlatformPatchReferenceEntity[]; allowAbilityDescriptions: boolean }) {
   const uniqueEntities = entities.filter((entity, index) => entities.findIndex((candidate) => (
     candidate.kind === entity.kind && candidate.name === entity.name
   )) === index);
@@ -387,8 +397,12 @@ function PatchChangeReferences({ entities }: { entities: PlatformPatchReferenceE
             <CspImage alt="" className="patch-change-reference-icon" height={28} src={entity.icon_url} width={28} />
           ) : null}
           <div>
-            <span className="patch-change-reference-name">{entity.display_name?.trim() || entity.name}</span>
-            {entity.description?.trim() ? <p className="patch-change-reference-description">{entity.description}</p> : null}
+            <span className="patch-change-reference-name">
+              {entity.kind === "hero" ? entity.name : entity.display_name?.trim() || entity.name}
+            </span>
+            {(entity.kind !== "ability" || allowAbilityDescriptions) && entity.description?.trim() ? (
+              <p className="patch-change-reference-description">{entity.description}</p>
+            ) : null}
           </div>
         </div>
       ))}

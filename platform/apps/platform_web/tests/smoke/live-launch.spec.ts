@@ -377,12 +377,7 @@ function sectionHeading(section: PlatformPatchSection): string {
   if (section.objective_key === "urn") return "Урна";
   if (section.objective_key === "unstable_rift") return "Нестабильный разлом";
   if (section.objective_key === "mid_boss") return "Mid Boss";
-  const displayName = section.hero_display_name?.trim();
-  return section.kind === "hero"
-    && displayName
-    && displayName.toLocaleLowerCase() !== section.title.trim().toLocaleLowerCase()
-    ? displayName
-    : section.title;
+  return section.title;
 }
 
 type DecodedImageFailureContext = {
@@ -1482,15 +1477,7 @@ for (const slotIndex of [0, 1, 2, 3] as const) {
       const renderedSection = renderedSections.nth(sectionIndex);
       await expect(renderedSection.getByRole("heading", { level: 2 }))
         .toHaveText(sectionHeading(section));
-      const displayName = section.hero_display_name?.trim();
-      const hasDistinctDisplayName = section.kind === "hero"
-        && Boolean(displayName)
-        && displayName!.toLocaleLowerCase() !== section.title.trim().toLocaleLowerCase();
-      if (hasDistinctDisplayName) {
-        await expect(renderedSection.locator(".patch-hero-canonical-name")).toHaveText(section.title);
-      } else {
-        await expect(renderedSection.locator(".patch-hero-canonical-name")).toHaveCount(0);
-      }
+      await expect(renderedSection.locator(".patch-hero-canonical-name")).toHaveCount(0);
       if (section.mode_name) {
         await expect(renderedSection.locator(".patch-mode-context")).toHaveText(section.mode_name);
       } else {
@@ -1583,6 +1570,11 @@ for (const slotIndex of [0, 1, 2, 3] as const) {
           expect(ability.stats_pending ?? false).toBe(false);
           await expect(renderedAbility.locator(".patch-ability-description, .patch-ability-stats"))
             .toHaveCount(0);
+        }
+        if (section.kind !== "hero" || section.hero_presentation_kind !== "introduction") {
+          await expect(renderedAbility.locator(".patch-ability-description")).toHaveCount(0);
+        } else if (ability.description?.trim()) {
+          await expect(renderedAbility.locator(".patch-ability-description")).toHaveText(ability.description);
         }
       }
     }

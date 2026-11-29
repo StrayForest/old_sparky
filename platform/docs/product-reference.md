@@ -147,6 +147,13 @@ bounded structured text and never renders source HTML. Patch detail order is:
 general, Urn, Unstable Rift, item categories/cost, then heroes. Hero, item,
 ability, rank and objective assets are accepted only from their explicit source
 allowlists; invalid or unavailable data retains the last safe cache/fallback.
+Patch hero headings and hero reference labels use canonical English names from
+the patch section/entity identity; translated hero display names are not shown
+as headings or repeated captions. Catalog ability descriptions are rendered
+only as part of a semantically marked new-hero introduction overview. Ordinary
+patch ability references retain their icon and name without catalog ability
+description text. Source patch prose remains intact, and item/hero reference
+metadata keeps its existing display behavior.
 
 Home summaries use a bounded Redis fresh/stale cache. Patch details and asset
 catalogs have versioned keys. YouTube discovery returns at most four regular
