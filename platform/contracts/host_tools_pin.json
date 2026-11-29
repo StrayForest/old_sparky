@@ -3,7 +3,7 @@
     {
       "mode": 493,
       "path": "platform/tools/platform_workflow_remote_dispatch.py",
-      "sha256": "79b17dd6e78ecfc8b84e6fdc4c975dbfb4f3d18a84610bed52a5063f0854851c"
+      "sha256": "c286e99fe775c99604f24e6b3cb83e6241263afc3b31b98e501fc4b04bba9121"
     },
     {
       "mode": 493,
@@ -18,7 +18,7 @@
     {
       "mode": 493,
       "path": "platform/tools/platform_production_deploy_supervisor.sh",
-      "sha256": "56d94a8b29b3bf0c59e1dd9c37102f0482f39f3d845638f144090f3629b3cdd4"
+      "sha256": "2075d77fbb7540e09d4e13fd2ad65577fdc3e4964860e04daa7f564365fe339c"
     },
     {
       "mode": 493,
@@ -76,7 +76,7 @@
       "sha256": "51d9e5d8b9df4a4a66993431e1a4a316c172f3df8e36c06d95a65aa792aca1c9"
     }
   ],
-  "host_tools_sha": "b655b2969c70e8787805d98ebb61a8a3e6a7bd74",
+  "host_tools_sha": "59a7aa4af9cf6d41be9986ab2d76bbdf5f9fdb01",
   "repository": "StrayForest/old_sparky",
   "schema": 1
 }
