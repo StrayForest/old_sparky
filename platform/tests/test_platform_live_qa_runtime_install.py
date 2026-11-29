@@ -2172,6 +2172,19 @@ os._exit(0)
     def test_payload_bytecode_repair_accepts_guard_only_and_rejects_other_subset(self) -> None:
         helper = self._payload_bytecode_repair_module()
 
+        def apply_with_runtime_trace(
+            plan_sha256, expected, runner, paths, verifier_result
+        ):
+            try:
+                return helper.apply_repair_plan(
+                    plan_sha256, expected, runner, paths
+                )
+            except helper.RepairError as error:
+                error.test_runtime_verify_trace = self._runtime_verify_trace(
+                    verifier_result.get("stderr")
+                ) or "trace_unavailable"
+                raise
+
         with tempfile.TemporaryDirectory(dir="/root") as temporary:
             def fixture_root(name: str) -> Path:
                 path = Path(temporary) / name
@@ -2181,13 +2194,16 @@ os._exit(0)
             with self._payload_bytecode_repair_fixture(
                 fixture_root("guard-only"),
                 extra_modules=("platform_live_qa_guard",),
+                diagnose_verify_trace=True,
             ) as fixture:
                 paths = self._payload_bytecode_repair_paths(helper, fixture)
                 expected = fixture["active_source_sha"]
                 runner = fixture["runner_source_sha"]
                 with (
                     self._isolated_payload_repair_locks(helper, fixture),
-                    self._test_flocked_payload_validator(helper, fixture),
+                    self._test_flocked_payload_validator(
+                        helper, fixture, capture_runtime_verify=True
+                    ) as verifier_result,
                 ):
                     prepared = helper.prepare_repair_plan(expected, runner, paths)
                     self.assertEqual(prepared["extra_file_count"], 1)
@@ -2196,9 +2212,20 @@ os._exit(0)
                         [record["relative_path"] for record in plan["extra_files"]],
                         [helper.GUARD_CACHE_RELATIVE],
                     )
-                    result = helper.apply_repair_plan(
-                        str(prepared["plan_sha256"]), expected, runner, paths
-                    )
+                    try:
+                        result = apply_with_runtime_trace(
+                            str(prepared["plan_sha256"]),
+                            expected,
+                            runner,
+                            paths,
+                            verifier_result,
+                        )
+                    except helper.RepairError as error:
+                        self.fail(
+                            "guard-only repair failed strict validation: "
+                            f"reason={error.reason} "
+                            f"verifier_trace={error.test_runtime_verify_trace}"
+                        )
                 self.assertEqual(result["quarantined_file_count"], 1)
                 self.assertFalse(fixture["cache_dir"].exists())
                 quarantined = list(fixture["quarantine_root"].rglob("*.pyc"))
@@ -2254,13 +2281,17 @@ os._exit(0)
                         side_effect=mutate_then_run_strict_validator,
                     ):
                         with self.assertRaises(helper.RepairError) as refused:
-                            helper.apply_repair_plan(
-                                str(plan["plan_sha256"]), expected, runner, paths
+                            apply_with_runtime_trace(
+                                str(plan["plan_sha256"]),
+                                expected,
+                                runner,
+                                paths,
+                                verifier_result,
                             )
                     self.assertEqual(refused.exception.reason, "validation_failed")
-                    trace = self._runtime_verify_trace(verifier_result.get("stderr"))
+                    trace = refused.exception.test_runtime_verify_trace
                     self.assertIsNotNone(
-                        trace,
+                        None if trace == "trace_unavailable" else trace,
                         "strict validation failed but the bounded fixture trace was unavailable",
                     )
                     self.assertIn("_validate_payload:", trace or "")
