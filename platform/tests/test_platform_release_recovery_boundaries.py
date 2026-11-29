@@ -3940,7 +3940,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         fake_python.write_text(
             "#!/usr/bin/env bash\n"
             "set -euo pipefail\n"
-            f"if [[ \"${{2:-}}\" == {str(runtime_installer)!r} ]]; then\n"
+            f"if [[ \"${{1:-}}\" == -I && \"${{2:-}}\" == {str(runtime_installer)!r} ]]; then\n"
             f"  printf '%s\\n' \"$2\" > {str(runtime_args_log)!r}\n"
             "  shift 2\n"
             f"  printf '%s\\n' \"$*\" >> {str(runtime_args_log)!r}\n"
@@ -8245,7 +8245,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         # host-dependent preflight executable with a no-op.
         script = script.replace(preflight_tool, "/usr/bin/true", 1)
         bootstrap_preflight_tool = (
-            '/usr/bin/python3 -I "$TOOLS_DIR/platform_live_qa_runtime_install.py"'
+            '/usr/bin/python3 -I -B "$TOOLS_DIR/platform_live_qa_runtime_install.py"'
         )
         self.assertIn(bootstrap_preflight_tool, script)
         # These tests inject a fault after quiesce and use an intentionally

@@ -717,13 +717,15 @@ class LiveQaRuntimeInstallTests(unittest.TestCase):
         self.assertEqual(workflow.count("workflow_dispatch:"), 1)
         self.assertNotIn("actions/upload-artifact", workflow)
         self.assertNotIn("platform-deploy.yml", workflow)
-        self.assertRegex(
+        self.assertIn(
+            "^LIVE_QA_PAYLOAD_BYTECODE_REPAIR[[:space:]]status=prepared[[:space:]]"
+            "plan_sha256=([0-9a-f]{64})[[:space:]]extra_file_count=(1|2)$ ]]",
             workflow,
-            r"status=prepared plan_sha256=\$\{plan_sha:-\} extra_file_count=\(1\|2\)",
         )
-        self.assertRegex(
+        self.assertIn(
+            "^LIVE_QA_PAYLOAD_BYTECODE_REPAIR[[:space:]]status=validated[[:space:]]"
+            "plan_sha256=([0-9a-f]{64})[[:space:]]quarantined_file_count=(1|2)$ ]]",
             workflow,
-            r"status=validated plan_sha256=\$\{plan_sha:-\} quarantined_file_count=\(1\|2\)",
         )
 
         heredoc_start = (

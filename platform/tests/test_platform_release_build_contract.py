@@ -729,7 +729,7 @@ class PlatformReleaseBuildContractTests(unittest.TestCase):
         build_script = BUILD_SCRIPT.read_text()
         runtime_source = (TOOLS_DIR / "platform_build_live_qa_runtime.py").read_text()
         self.assertIn(
-            '"$ROOT_DIR/.venv_platform/bin/python" -I \\\n'
+            '"$ROOT_DIR/.venv_platform/bin/python" -I -B \\\n'
             '  "$STAGING_DIR/tools/platform_build_live_qa_runtime.py"',
             build_script,
         )
