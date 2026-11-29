@@ -442,6 +442,7 @@ class LiveQaRuntimeInstallTests(unittest.TestCase):
             "platform_live_qa_guard",
             "platform_live_qa_machine_lock",
         ),
+        diagnose_verify_trace: bool = False,
     ):
         """Build a valid payload plus a bytecode cache shape accepted by repair."""
 
@@ -494,6 +495,26 @@ class LiveQaRuntimeInstallTests(unittest.TestCase):
             for old, new in replacements:
                 self.assertEqual(installer_bytes.count(old), 1)
                 installer_bytes = installer_bytes.replace(old, new)
+            if diagnose_verify_trace:
+                error_anchor = (
+                    b'        print(f"LIVE_QA_RUNTIME status=failed '
+                    b'reason={type(exc).__name__}", file=sys.stderr)\n'
+                )
+                self.assertEqual(installer_bytes.count(error_anchor), 1)
+                trace_hook = (
+                    error_anchor
+                    + b'        if os.environ.get("PLATFORM_TEST_CAPTURE_RUNTIME_VERIFY_TRACE") == "1":\n'
+                    + b"            frames = []\n"
+                    + b"            trace = exc.__traceback__\n"
+                    + b"            while trace is not None and len(frames) < 16:\n"
+                    + b"                name = trace.tb_frame.f_code.co_name\n"
+                    + b"                safe_name = name[:64] if len(name) <= 64 and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*|<module>', name) else 'other'\n"
+                    + b"                frames.append(f'{safe_name}:{trace.tb_lineno}')\n"
+                    + b"                trace = trace.tb_next\n"
+                    + b"            if frames:\n"
+                    + b'                print("LIVE_QA_RUNTIME_TEST_TRACE schema=1 frames=" + ">".join(frames), file=sys.stderr)\n'
+                )
+                installer_bytes = installer_bytes.replace(error_anchor, trace_hook)
             os.chmod(installer_source, 0o644)
             installer_source.write_bytes(installer_bytes)
             os.chmod(installer_source, 0o444)
@@ -1771,8 +1792,15 @@ print(result['status'], result['extra_file_count'])
             yield order
 
     @contextmanager
-    def _test_flocked_payload_validator(self, helper, fixture):
+    def _test_flocked_payload_validator(
+        self,
+        helper,
+        fixture,
+        *,
+        capture_runtime_verify: bool = False,
+    ):
         real_run = subprocess.run
+        captured: dict[str, object] = {}
 
         def run_under_private_release_lock(command, *args, **kwargs):
             if (
@@ -1780,19 +1808,69 @@ print(result['status'], result['extra_file_count'])
                 and len(command) >= 3
                 and tuple(command[:3]) == ("/usr/bin/python3.12", "-I", "-B")
             ):
+                if (
+                    capture_runtime_verify
+                    and len(command) >= 5
+                    and str(command[3])
+                    == str(
+                        fixture["app_dir"]
+                        / "current/tools/platform_live_qa_runtime_install.py"
+                    )
+                    and command[4] == "verify"
+                ):
+                    child_env = dict(kwargs.get("env") or os.environ)
+                    child_env["PLATFORM_TEST_CAPTURE_RUNTIME_VERIFY_TRACE"] = "1"
+                    kwargs["env"] = child_env
                 command = [
                     "/usr/bin/flock",
                     str(fixture["release_lock_path"]),
                     *command,
                 ]
-            return real_run(command, *args, **kwargs)
+            result = real_run(command, *args, **kwargs)
+            if (
+                capture_runtime_verify
+                and isinstance(command, (list, tuple))
+                and len(command) >= 7
+                and tuple(command[:3]) == ("/usr/bin/flock", str(fixture["release_lock_path"]), "/usr/bin/python3.12")
+                and str(command[5])
+                == str(
+                    fixture["app_dir"]
+                    / "current/tools/platform_live_qa_runtime_install.py"
+                )
+                and command[6] == "verify"
+            ):
+                captured.update(
+                    returncode=result.returncode,
+                    stdout=result.stdout,
+                    stderr=result.stderr,
+                )
+            return result
 
         with mock.patch.object(
             helper.subprocess,
             "run",
             side_effect=run_under_private_release_lock,
         ):
-            yield
+            yield captured
+
+    @staticmethod
+    def _runtime_verify_trace(stderr: object) -> str | None:
+        if not isinstance(stderr, bytes):
+            return None
+        matches = [
+            line
+            for line in stderr.splitlines()
+            if line.startswith(b"LIVE_QA_RUNTIME_TEST_TRACE ")
+        ]
+        if len(matches) != 1 or len(matches[0]) > 1024:
+            return None
+        match = re.fullmatch(
+            rb"LIVE_QA_RUNTIME_TEST_TRACE schema=1 frames="
+            rb"((?:[A-Za-z_][A-Za-z0-9_]*|<module>):[0-9]+"
+            rb"(?:>(?:[A-Za-z_][A-Za-z0-9_]*|<module>):[0-9]+){0,15})",
+            matches[0],
+        )
+        return match.group(1).decode("ascii") if match is not None else None
 
     def _interrupt_payload_repair_subprocess(self, fixture, plan, mode: str) -> int:
         values = {
@@ -2143,6 +2221,7 @@ os._exit(0)
             with self._payload_bytecode_repair_fixture(
                 fixture_root("guard-only-rollback"),
                 extra_modules=("platform_live_qa_guard",),
+                diagnose_verify_trace=True,
             ) as fixture:
                 paths = self._payload_bytecode_repair_paths(helper, fixture)
                 expected = fixture["active_source_sha"]
@@ -2151,20 +2230,40 @@ os._exit(0)
                 cache_bytes = {
                     path.name: path.read_bytes() for path in fixture["cache_dir"].iterdir()
                 }
-                with self._isolated_payload_repair_locks(helper, fixture):
+                with (
+                    self._isolated_payload_repair_locks(helper, fixture),
+                    self._test_flocked_payload_validator(
+                        helper, fixture, capture_runtime_verify=True
+                    ) as verifier_result,
+                ):
                     plan = helper.prepare_repair_plan(expected, runner, paths)
+                    validate_active_payload = helper._validate_active_payload
+
+                    def mutate_then_run_strict_validator(
+                        active_paths, target_source_sha
+                    ):
+                        source = fixture["payload"] / (
+                            "platform/tools/platform_live_user_qa_dispatch.py"
+                        )
+                        source.write_bytes(source.read_bytes() + b"\n# test-only drift\n")
+                        return validate_active_payload(active_paths, target_source_sha)
+
                     with mock.patch.object(
                         helper,
                         "_validate_active_payload",
-                        side_effect=helper.RepairError("validation_failed"),
+                        side_effect=mutate_then_run_strict_validator,
                     ):
-                        self._assert_payload_repair_refusal(
-                            helper,
-                            "validation_failed",
-                            lambda: helper.apply_repair_plan(
+                        with self.assertRaises(helper.RepairError) as refused:
+                            helper.apply_repair_plan(
                                 str(plan["plan_sha256"]), expected, runner, paths
-                            ),
-                        )
+                            )
+                    self.assertEqual(refused.exception.reason, "validation_failed")
+                    trace = self._runtime_verify_trace(verifier_result.get("stderr"))
+                    self.assertIsNotNone(
+                        trace,
+                        "strict validation failed but the bounded fixture trace was unavailable",
+                    )
+                    self.assertIn("_validate_payload:", trace or "")
                 self.assertEqual(fixture["cache_dir"].lstat().st_ino, cache_identity)
                 self.assertEqual(
                     {path.name: path.read_bytes() for path in fixture["cache_dir"].iterdir()},
