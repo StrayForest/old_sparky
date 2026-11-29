@@ -3814,9 +3814,9 @@ jobs:
           source_helper="$trusted_root/$helper_rel"
           helper_dir="$RUNNER_TEMP/platform-release-observability-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           helper_path="$helper_dir/platform_release_availability_probe.py"
-          if [[ "$TRUSTED_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] \
+          if [[ "$TRUSTED_SOURCE_SHA" =~ ^[0-9a-f]{40}$ \
             && "$(git -C "$trusted_root" rev-parse HEAD 2>/dev/null || true)" == "$TRUSTED_SOURCE_SHA" \
-            && -f "$source_helper" && ! -L "$source_helper"; then
+            && -f "$source_helper" && ! -L "$source_helper" ]]; then
             source_sha256=""
             checkout_sha256=""
             if source_sha256="$(git -C "$trusted_root" show "$TRUSTED_SOURCE_SHA:$helper_rel" 2>/dev/null | sha256sum | awk '{print $1}')" \

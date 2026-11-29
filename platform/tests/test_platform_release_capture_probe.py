@@ -2355,6 +2355,237 @@ class ReleaseCaptureProbeTests(unittest.TestCase):
             self.assertEqual(report_value["release_phases"]["operation_id"], "b" * 32)
             self.assertEqual(report_value["release_phases"]["phase_status"], "partial")
 
+        # Exercise the deployed workflow's actual source staging, output bridge,
+        # checkout cleanup, consumer guard, collection and private cleanup. The
+        # fixture is a local Git repository; no Actions, network or SSH services
+        # are simulated or contacted.
+        repo_root = Path(__file__).resolve().parents[2]
+        workflow = (repo_root / ".github/workflows/platform-production-deploy.yml").read_text(
+            encoding="utf-8"
+        )
+
+        def step_script(name: str) -> str:
+            step_start = workflow.rindex(f"      - name: {name}\n")
+            run_start = workflow.index("        run: |\n", step_start) + len("        run: |\n")
+            next_step = workflow.find("\n      - name: ", run_start)
+            if next_step < 0:
+                next_step = len(workflow)
+            return textwrap.dedent(workflow[run_start:next_step])
+
+        stage_script = step_script("Stage exact-source release timing helper")
+        trusted_cleanup_script = step_script("Remove trusted classifier validator")
+        deploy_script = step_script("Run production preflight or deployment")
+        assembly_script = step_script("Assemble source-bound release timing evidence")
+        private_cleanup_script = step_script("Remove private release timing files")
+        guard_start = deploy_script.index('if [[ "$AVAILABILITY_HELPER_READY" == true')
+        guard_end = deploy_script.index(" ]]; then", guard_start) + len(" ]]; then")
+        consumer_guard = deploy_script[guard_start:guard_end]
+        consumer_script = (
+            "set -euo pipefail\n"
+            'trusted_probe="$AVAILABILITY_HELPER_PATH"\n'
+            + consumer_guard
+            + "\n  printf 'consumer_guard=passed\\n'\n"
+            + "else\n  printf 'consumer_guard=failed\\n'\n  exit 3\nfi\n"
+        )
+        self.assertIn(
+            "AVAILABILITY_HELPER_READY: ${{ steps.stage_release_timing_helper.outputs.helper_ready }}",
+            workflow,
+        )
+        self.assertIn(
+            "AVAILABILITY_HELPER_SHA256: ${{ steps.stage_release_timing_helper.outputs.helper_sha256 }}",
+            workflow,
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            trusted_root = root / "trusted-classifier"
+            trusted_root.mkdir(mode=0o700)
+            helper_rel = Path("platform/tools/platform_release_availability_probe.py")
+            trusted_helper = trusted_root / helper_rel
+            trusted_helper.parent.mkdir(parents=True)
+            trusted_helper.write_bytes(
+                (repo_root / helper_rel).read_bytes()
+            )
+            subprocess.run(["git", "init", "--quiet", str(trusted_root)], check=True)
+            subprocess.run(
+                ["git", "-C", str(trusted_root), "add", str(helper_rel)],
+                check=True,
+            )
+            subprocess.run(
+                [
+                    "git", "-C", str(trusted_root), "-c", "user.name=fixture",
+                    "-c", "user.email=fixture@example.invalid", "commit", "--quiet",
+                    "-m", "timing staging fixture",
+                ],
+                check=True,
+            )
+            trusted_sha = subprocess.run(
+                ["git", "-C", str(trusted_root), "rev-parse", "HEAD"],
+                check=True, capture_output=True, text=True,
+            ).stdout.strip()
+            runner_temp = root / "runner-temp"
+            runner_temp.mkdir(mode=0o700)
+            output_file = root / "github-output"
+            output_file.touch(mode=0o600)
+            run_id = "12345"
+            run_attempt = "1"
+            slug = f"gha-{run_id}-{run_attempt}-{trusted_sha[:12]}"
+            fixture_env = {
+                key: value for key, value in os.environ.items()
+                if not key.startswith(("GITHUB_", "ACTIONS_"))
+            }
+            stage_env = {
+                **fixture_env,
+                "GITHUB_WORKSPACE": str(root),
+                "RUNNER_TEMP": str(runner_temp),
+                "GITHUB_OUTPUT": str(output_file),
+                "GITHUB_RUN_ID": run_id,
+                "GITHUB_RUN_ATTEMPT": run_attempt,
+                "TRUSTED_SOURCE_SHA": trusted_sha,
+            }
+
+            def run_shell(script: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    ["bash", "--noprofile", "--norc"],
+                    input=script, capture_output=True, text=True, env=env,
+                    cwd=repo_root, check=False,
+                )
+
+            staged = run_shell(stage_script, stage_env)
+            self.assertEqual(staged.returncode, 0, staged.stderr)
+            self.assertEqual(staged.stdout, "")
+            self.assertEqual(staged.stderr, "")
+            stage_outputs = {
+                key: value
+                for line in output_file.read_text(encoding="ascii").splitlines()
+                for key, separator, value in [line.partition("=")]
+                if separator
+            }
+            self.assertEqual(
+                set(stage_outputs),
+                {"helper_ready", "helper_path", "helper_sha256", "helper_source_sha", "helper_reason"},
+            )
+            helper_path = Path(stage_outputs["helper_path"])
+            helper_dir = runner_temp / f"platform-release-observability-{run_id}-{run_attempt}"
+            self.assertEqual(stage_outputs["helper_ready"], "true")
+            self.assertEqual(stage_outputs["helper_reason"], "none")
+            self.assertEqual(stage_outputs["helper_source_sha"], trusted_sha)
+            self.assertEqual(helper_path, helper_dir / "platform_release_availability_probe.py")
+            self.assertTrue(helper_path.is_file())
+            self.assertFalse(helper_path.is_symlink())
+            self.assertEqual(helper_path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(helper_dir.stat().st_mode & 0o777, 0o700)
+            helper_sha256 = hashlib.sha256(helper_path.read_bytes()).hexdigest()
+            self.assertEqual(stage_outputs["helper_sha256"], helper_sha256)
+
+            # Wrong-source input must remain a closed, non-ready outcome.
+            negative_output = root / "github-output-negative"
+            negative_output.touch(mode=0o600)
+            negative_env = {
+                **stage_env,
+                "GITHUB_OUTPUT": str(negative_output),
+                "GITHUB_RUN_ID": "12346",
+                "TRUSTED_SOURCE_SHA": "0" * 40,
+            }
+            rejected = run_shell(stage_script, negative_env)
+            self.assertEqual(rejected.returncode, 0, rejected.stderr)
+            self.assertEqual(rejected.stderr, "")
+            rejected_outputs = {
+                key: value
+                for line in negative_output.read_text(encoding="ascii").splitlines()
+                for key, separator, value in [line.partition("=")]
+                if separator
+            }
+            self.assertEqual(rejected_outputs["helper_ready"], "false")
+            self.assertEqual(rejected_outputs["helper_reason"], "source_unavailable")
+            self.assertEqual(rejected_outputs["helper_path"], "")
+            self.assertFalse(
+                (runner_temp / "platform-release-observability-12346-1").exists()
+            )
+
+            cleaned_checkout = run_shell(
+                trusted_cleanup_script, {**stage_env, "GITHUB_WORKSPACE": str(root)}
+            )
+            self.assertEqual(cleaned_checkout.returncode, 0, cleaned_checkout.stderr)
+            self.assertFalse(trusted_root.exists())
+            self.assertTrue(helper_path.is_file())
+
+            consumer_env = {
+                **stage_env,
+                "AVAILABILITY_HELPER_READY": stage_outputs["helper_ready"],
+                "AVAILABILITY_HELPER_PATH": stage_outputs["helper_path"],
+                "AVAILABILITY_HELPER_SHA256": stage_outputs["helper_sha256"],
+                "AVAILABILITY_HELPER_SOURCE_SHA": stage_outputs["helper_source_sha"],
+            }
+            consumed = run_shell(consumer_script, consumer_env)
+            self.assertEqual(consumed.returncode, 0, consumed.stderr)
+            self.assertEqual(consumed.stdout, "consumer_guard=passed\n")
+
+            availability_path = runner_temp / f"platform-release-availability-{run_id}-{run_attempt}.json"
+            phase_path = runner_temp / f"platform-release-phase-{run_id}-{run_attempt}.txt"
+            report_path = runner_temp / f"platform-release-timing-{run_id}-{run_attempt}.json"
+            samples = [
+                {
+                    "sequence": 0, "endpoint_name": name, "observed_at": "2026-01-01T00:00:00Z",
+                    "elapsed_ms": 15, "endpoint": endpoint, "outcome": "http_success",
+                    "http_status": 200, "latency_ms": 5,
+                }
+                for name, endpoint in availability_probe.ENDPOINTS
+            ]
+            availability_probe._write_snapshot(availability_path, {
+                "schema": 1, "status": "complete", "origin": availability_probe.ORIGIN,
+                "run_id": run_id, "run_attempt": run_attempt, "source_sha": trusted_sha,
+                "release_slug": slug, "started_at": "2026-01-01T00:00:00Z",
+                "samples": samples, "finished_at": "2026-01-01T00:00:01Z", "elapsed_ms": 1000,
+            })
+            phase_payload = {
+                "schema": 1, "run_id": run_id, "run_attempt": run_attempt,
+                "source_sha": trusted_sha, "release_slug": slug,
+                "operation_id": "c" * 32, "outcome": "passed", "phase_status": "complete",
+                "phases": {
+                    "quiesce": {
+                        "start_at": "2026-01-01T00:00:00Z",
+                        "end_at": "2026-01-01T00:00:01Z", "elapsed_ms": 1000,
+                    },
+                },
+            }
+            phase_path.write_text(
+                "RELEASE_PHASE_TIMING schema=1 payload_b64="
+                + base64.b64encode(json.dumps(phase_payload, separators=(",", ":")).encode("ascii")).decode("ascii")
+                + "\n",
+                encoding="ascii",
+            )
+            assembled = run_shell(
+                assembly_script,
+                {
+                    **consumer_env,
+                    "TARGET_SHA": trusted_sha,
+                },
+            )
+            self.assertEqual(assembled.returncode, 0, assembled.stderr)
+            report_value = json.loads(report_path.read_text(encoding="ascii"))
+            self.assertEqual(report_value["source_sha"], trusted_sha)
+            self.assertEqual(report_value["release_slug"], slug)
+            self.assertEqual(report_value["external_availability"]["status"], "observed")
+            self.assertEqual(len(report_value["external_availability"]["samples"]), 2)
+            self.assertEqual(report_value["release_phases"]["operation_id"], "c" * 32)
+            self.assertEqual(report_value["release_phases"]["phase_status"], "complete")
+
+            cleaned_timing = run_shell(
+                private_cleanup_script,
+                {
+                    **consumer_env,
+                    "RUNNER_TEMP": str(runner_temp),
+                    "GITHUB_RUN_ID": run_id,
+                    "GITHUB_RUN_ATTEMPT": run_attempt,
+                },
+            )
+            self.assertEqual(cleaned_timing.returncode, 0, cleaned_timing.stderr)
+            self.assertFalse(helper_dir.exists())
+            self.assertFalse(availability_path.exists())
+            self.assertFalse(phase_path.exists())
+            self.assertFalse(report_path.exists())
+
     def test_release_timing_collector_rejects_mismatched_probe_identity(self) -> None:
         identity = {
             "run_id": "12345", "run_attempt": "1", "source_sha": "a" * 40,
