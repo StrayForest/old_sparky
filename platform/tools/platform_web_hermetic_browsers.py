@@ -31,6 +31,16 @@ EXPECTED_EXECUTABLES = {
     "chromium_headless_shell-1228/chrome-headless-shell-linux64/chrome-headless-shell",
     "ffmpeg-1011/ffmpeg-linux",
 }
+SMOKE_ARCHIVE_NAMES = (
+    "chromium-1228",
+    "chromium_headless_shell-1228",
+    "ffmpeg-1011",
+)
+SMOKE_EXECUTABLES = {
+    "chromium-1228/chrome-linux64/chrome",
+    "chromium_headless_shell-1228/chrome-headless-shell-linux64/chrome-headless-shell",
+    "ffmpeg-1011/ffmpeg-linux",
+}
 
 
 def _assert_fresh_output(output: Path) -> None:
@@ -77,15 +87,20 @@ def _exclusive_output_parent(parent: Path):
         os.close(descriptor)
 
 
-def _selected_archives() -> tuple[tuple[str, str, str, int], ...]:
-    """Return exactly the Chromium/Headless/WebKit/ffmpeg records from the guard."""
+def _selected_archives(profile: str = "full") -> tuple[tuple[str, str, str, int], ...]:
+    """Return the exact pinned browser records for the requested test profile."""
+
+    if profile not in {"full", "smoke"}:
+        raise guard.GuardError("hermetic browser profile is invalid")
+    expected_names = HERMETIC_ARCHIVE_NAMES if profile == "full" else SMOKE_ARCHIVE_NAMES
+    expected_roots = HERMETIC_BROWSER_ROOTS if profile == "full" else frozenset(SMOKE_ARCHIVE_NAMES)
 
     selected = tuple(
         archive
         for archive in guard.PLAYWRIGHT_ARCHIVES
-        if archive[0] in HERMETIC_BROWSER_ROOTS
+        if archive[0] in expected_roots
     )
-    if tuple(archive[0] for archive in selected) != HERMETIC_ARCHIVE_NAMES:
+    if tuple(archive[0] for archive in selected) != expected_names:
         raise guard.GuardError("pinned hermetic browser archives are incomplete")
     for directory_name, url, checksum, byte_size in selected:
         if (
@@ -102,16 +117,19 @@ def _selected_archives() -> tuple[tuple[str, str, str, int], ...]:
     return selected
 
 
-def _assert_inventory(root: Path) -> None:
+def _assert_inventory(root: Path, profile: str = "full") -> None:
     """Prove the promoted root has only the lock-selected browser packages."""
 
     try:
         entries = {entry.name: entry for entry in root.iterdir()}
     except OSError as exc:
         raise guard.GuardError("pinned hermetic browser inventory is unavailable") from exc
-    if set(entries) != HERMETIC_BROWSER_ROOTS:
+    expected_names = HERMETIC_ARCHIVE_NAMES if profile == "full" else SMOKE_ARCHIVE_NAMES
+    expected_roots = HERMETIC_BROWSER_ROOTS if profile == "full" else frozenset(SMOKE_ARCHIVE_NAMES)
+    expected_executables = EXPECTED_EXECUTABLES if profile == "full" else SMOKE_EXECUTABLES
+    if set(entries) != expected_roots:
         raise guard.GuardError("pinned hermetic browser inventory is incomplete")
-    for directory_name in HERMETIC_ARCHIVE_NAMES:
+    for directory_name in expected_names:
         metadata = entries[directory_name].lstat()
         if not stat.S_ISDIR(metadata.st_mode) or stat.S_ISLNK(metadata.st_mode):
             raise guard.GuardError("pinned hermetic browser inventory is unsafe")
@@ -123,7 +141,7 @@ def _assert_inventory(root: Path) -> None:
             or marker_metadata.st_nlink != 1
         ):
             raise guard.GuardError("pinned hermetic browser installation marker is unavailable")
-    for relative in EXPECTED_EXECUTABLES:
+    for relative in expected_executables:
         executable = root / relative
         metadata = executable.lstat()
         if (
@@ -135,7 +153,7 @@ def _assert_inventory(root: Path) -> None:
             raise guard.GuardError("pinned hermetic browser executable is unavailable")
 
 
-def provision(web_root: Path, output: Path) -> None:
+def provision(web_root: Path, output: Path, profile: str = "full") -> None:
     """Install the lock-selected browser archives into a fresh run directory."""
 
     web_root = web_root.resolve(strict=True)
@@ -143,7 +161,7 @@ def provision(web_root: Path, output: Path) -> None:
         raise guard.GuardError("hermetic web root is unavailable")
     guard._assert_playwright_revision(web_root)
     _assert_fresh_output(output)
-    selected = _selected_archives()
+    selected = _selected_archives(profile)
     with _exclusive_output_parent(output.parent):
         _assert_fresh_output(output)
         stage = Path(
@@ -159,7 +177,7 @@ def provision(web_root: Path, output: Path) -> None:
                     byte_size,
                     stage / directory_name,
                 )
-            _assert_inventory(stage)
+            _assert_inventory(stage, profile)
             if output.exists() or output.is_symlink():
                 raise guard.GuardError("hermetic browser output must remain fresh")
             os.rename(stage, output)
@@ -173,9 +191,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--web-root", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--profile", choices=("full", "smoke"), default="full")
     args = parser.parse_args(argv)
     try:
-        provision(args.web_root, args.output)
+        provision(args.web_root, args.output, args.profile)
     except guard.PinnedArchiveError as exc:
         print(
             "WEB_HERMETIC_BROWSERS status=failed stage=archive-download "

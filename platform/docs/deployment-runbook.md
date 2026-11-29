@@ -81,34 +81,24 @@ to `dev`. The chain is:
    recovery-bootstrap no-op does not advance/reset the active baseline or remove
    range paths. Any other class invalidates this route; use a separate valid route with required gates, backup and proofs. Other routes keep source-bound backup; the recovery-bootstrap skip receipt is separate from the authenticated no-op receipt for the unchanged app.
    `platform/docs/deployment-runbook.md` is itself an exact recovery-bootstrap member, so policy edits use full-gate baseline reconciliation with a source-bound backup; the strict docs-only no-backup route does not apply. The family also includes `platform/tools/platform_cpu_diagnostic_pair.py` as a runner-side diagnostic entry point; it is not imported by application packages. `.agents/skills/platform-storage-retention/SKILL.md` is an approved companion only when a recovery-bootstrap trigger is also present; by itself it stays in the storage-operations route. The exact project-guidance/runtime plus recovery-tooling union has priority over the overlapping recovery-only and storage-recovery family predicates, and requires the same source-bound backup plus baseline-runtime proof. The authenticated no-op applies only when every cumulative changed path remains in a closed family or its named companions/documentation. A cumulative range may also combine only the exact project-guidance/runtime, recovery-bootstrap and candidate-packaging sets plus documentation in the [route table](test-suite-governance.md#ci-route-and-release-authority); this no-op keeps `runtime_sensitive=true` and requires the exact baseline-runtime proof, source-bound backup and baseline-runtime proof receipt. Unknown paths still fail closed, and app/runtime changes use the deployable release route.
-5. After Security, classifier and any required backup proofs pass, a secret-free prerequisite validates the exact classifier artifact before the production child builds `TARGET_SHA` once.
-   The production environment then repeats that exact-SHA validation immediately
-   before its first production write, followed by the security/build check and
-   immutable artifact consumption. The classifier artifact is treated as
-   bounded mode-0600 JSON data, never executed as Python; malformed, oversized,
-   stale or non-deployable data aborts closed without printing the payload.
-   Both checks execute one canonical parser from an immutable trusted `dev`
-   checkout, never candidate source. Immediately before its first
-   production-host write, the workflow re-reads the authoritative `dev` branch
-   head. If `dev` moved from `TARGET_SHA`, the workflow aborts
-   closed; only then does it transfer and install the artifact and run
-   production smoke.
-6. Before the expensive release build, `build-host-tools` resolves the
-   repository-owned `platform/contracts/host_tools_pin.json` from the exact
-   target source, validates its repository/commit ancestry and closure
-   baseline, then checks out and runs the pinned `HOST_TOOLS_SHA` helper to
-   create and attest the deterministic release-independent host-tools handoff. Auto-deploy keeps full history in its exact-source checkout for ancestry validation, disables persisted checkout credentials, and reports missing pinned ancestors as a shallow-history failure without weakening validation.
-   The environment-approved `host-capability-preflight` verifies that exact
-   artifact and the already provisioned
-   `/opt/oldsparky/platform/shared/host-tools/<HOST_TOOLS_SHA>` generation. It
-   requires the configured SSH identity to be root and checks the generation's
-   owner, mode, link count, type, capabilities and every digest with fixed
-   absolute tools. The 15-member, four-component candidate adds
-   `cpu_diagnostic_plan_control=1`; its contract is in the [host-tools ADR](adr/production-host-tools-provisioning.md).
-   The closure remains inactive until pinning and deployment; dispatchers use
+5. After Security, classifier and required baseline/runtime proofs pass, the
+   child builds the immutable `TARGET_SHA` artifact in parallel with the
+   environment-approved host-capability preflight. Build has no production
+   environment or SSH credentials and revalidates the closed source handoff;
+   it grants no install authority. `production` requires both jobs, repeats
+   exact-SHA validation before its first write, re-reads current `dev`, and
+   verifies the signed artifact before transfer. Classifier data stays bounded
+   mode-0600 JSON; an immutable trusted-`dev` parser rejects malformed, stale
+   or non-deployable input without printing it. A moved `dev` aborts before
+   transfer/install; successful production smoke remains required. See the
+   [timing and availability contract](release-state-machine.md#release-timing-and-availability-evidence).
+6. `build-host-tools` resolves exact-source `host_tools_pin.json`, validates
+   ancestry/closure and creates the pinned handoff using full history without
+   persisted credentials. Environment-approved `host-capability-preflight`
+   verifies the artifact and provisioned `/opt/oldsparky/platform/shared/host-tools/<HOST_TOOLS_SHA>` via root SSH, fixed tools, metadata, capability and digest checks. A missing/mismatched generation blocks production writes even if the secret-free candidate build completed.
+   The 15-member bundle's `cpu_diagnostic_plan_control=1` is in the [host-tools
+   ADR](adr/production-host-tools-provisioning.md); dispatchers use
    `/usr/bin/python3.12 -I -B`.
-   A missing or mismatched generation fails before app build/attestation,
-   pending status or transfer.
    Host bundle/source bind to `HOST_TOOLS_SHA`; app artifact, provenance,
    migration and receipt bind to `TARGET_SHA`. API artifact ID/name/run/source/digest and downloaded size are cross-checked by bounded canonical verification. An artifact-list `workflow_run.run_attempt` may be absent or null; exact name, run ID and head SHA remain required, any non-null attempt must match, and the source attempt is independently resolved from GitHub's authoritative attempt endpoint.
    If the shared installed-generation verifier reports a nonzero SSH check,
@@ -178,6 +168,14 @@ If the status is still pending, an authorized repository maintainer may post a
 failure status for that exact SHA with `gh api
 repos/StrayForest/old_sparky/statuses/<sha> -f state=failure -f
 context=platform-security-build`; never post success manually.
+
+The internal `baseline-runtime` proof uses the authenticated `workflow_dispatch`
+finalizer. After exact run/attempt/SHA identity is established, any terminal
+validation error posts failure only after rechecking that attempt is still
+latest. The proof waiter selects statuses only for that attempt URL. Matching
+failure ends the proof; pre-authentication errors or an unsafe/unavailable
+status write leave the marker absent and hit the bounded 10-minute fail-closed
+wait. Never post this status manually.
 
 The bounded ASCII input guard validates dispatch mode/profile, target SHA,
 artifact directory, exact `gha-<run_id>-<run_attempt>-<first 12 lowercase
@@ -287,19 +285,15 @@ failed. Never rerun **R** or invoke an installer.
 See the [recovery-bootstrap ADR](adr/recovery-bootstrap-retained-abort.md#operator-recovery-deployment-for-a-report-only-invalid-marker)
 for the exact evidence and tuple contract.
 
-Deploy/preflight require immutable host-tools and exact full CI on pin-bearing **P** descended from **C**.
-Normally, read-only preflight at **P** builds and attests **C**. A natural bundle may also be
-provisioned from the exact auto-parent during its active 1,800-second pre-child window, only for
-current-`dev` **P** after the source-bound restore-verified backup, parent build/attestation/upload
-and preceding host-contract checks succeed. No child, app write, pending state or competing operation may exist; provision before the deadline and bind the artifact to the exact parent run/attempt independently of the source Security attempt. The parent verifies **C** before child dispatch; see the [host-tools ADR](adr/production-host-tools-provisioning.md) for trust checks.
-One all-jobs retry of the exact AUTO run is allowed for the two pre-write cases in
-the [host-tools provisioning ADR](adr/production-host-tools-provisioning.md):
-controlled terminal pre-child cancellation solely because the verifier was unavailable,
-or child failure solely because pinned **C** was missing at host capability. For either, provision/self-test **C** and require fresh full
-same-source `mode=preflight`. Before retry confirm current `dev`, valid Security/backup,
-unchanged deployed app tuple, installed SHA exactly **C**, and no transaction/lock/competitor; rerun all jobs on that AUTO once and verify its
-fresh child. Never retry a child/partial jobs or manually deploy. Other failures,
-prior writes or ambiguity require the normal exact-SHA chain.
+For a host-tools closure change, **C** changes pinned members and pin-only **P**
+selects their exact digests; **P** descends from **C**. Security starts AUTO, so
+never provision while its host-readiness waiter is live or from an AUTO artifact.
+Follow the [host-tools ADR](adr/production-host-tools-provisioning.md) only for
+its exact terminal missing-**C** pre-write retry, separate failed exact-P
+`mode=preflight` authority and fresh same-P passing preflight. Recheck the exact
+current-P Security and unexpired source-bound backup; expired proof fails closed
+and needs a new exact-P Security attempt/normal chain. Keep AUTO's backup and
+1,800-second slot gates; never rerun a child or manually deploy.
 Do not run `platform_build_release.sh` or `platform_release_deploy.sh` directly for a normal release.
 They are workflow implementation details; direct server execution is limited to explicitly authorized recovery or rollback.
 

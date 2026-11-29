@@ -1484,6 +1484,15 @@ def _dispatch_deterministic(gate_id: str, arguments: Sequence[str]) -> int:
     if gate_id == "web-hermetic":
         env = os.environ.copy()
         env["CI"] = "true"
+        web_ci_mode = env.get("PLATFORM_WEB_HERMETIC_CI_MODE")
+        if web_ci_mode is not None:
+            if web_ci_mode not in {"build", "core", "smoke"}:
+                raise VerificationError("Web hermetic CI mode is invalid.")
+            return _run(
+                gate_id,
+                [_tool("platform_web_hermetic.sh"), "--ci-mode", web_ci_mode, *arguments],
+                env=env,
+            )
         return _run(
             gate_id,
             [_tool("platform_web_npm.sh"), "--prefix", "apps/platform_web", "run", "test:hermetic"],

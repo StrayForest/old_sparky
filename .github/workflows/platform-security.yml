@@ -1050,10 +1050,79 @@ jobs:
           cd platform &&
           .venv_platform/bin/python tools/platform_verify.py migration
 
-  web-hermetic:
-    name: Web hermetic
+  web-hermetic-build:
+    name: Web hermetic build
     needs: [classifier, baseline-runtime-guard, host-tools-pin-preflight]
     if: ${{ !cancelled() && needs.classifier.result == 'success' && needs.host-tools-pin-preflight.result == 'success' && (github.event_name != 'workflow_dispatch' || inputs.proof_mode != 'baseline-runtime') && contains(fromJSON(needs.classifier.outputs.expected_gates), 'web-hermetic') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      PLATFORM_AUTH_E2E: "1"
+      PLATFORM_ENV_FILE: /dev/null
+      PLATFORM_ENVIRONMENT: test
+      PLATFORM_DATABASE_URL: postgresql+asyncpg://platform_user:platform_password@127.0.0.1:5432/platformdb_test
+      PLATFORM_DB_SCHEMA: platform
+      PLATFORM_SECRET_KEY: ci-only-auth-e2e-secret-key-with-more-than-32-chars
+      PLATFORM_REDIS_URL: redis://127.0.0.1:6379/15
+      PLATFORM_CELERY_BROKER_URL: redis://127.0.0.1:6379/13
+      PLATFORM_CELERY_RESULT_BACKEND: redis://127.0.0.1:6379/14
+      PLATFORM_WEB_ORIGIN: http://127.0.0.1:3100
+      PLATFORM_API_HOST: 127.0.0.1
+      PLATFORM_API_PORT: "3199"
+      PLATFORM_PUBLIC_REGISTRATION_ENABLED: "true"
+      PLATFORM_EMAIL_VERIFICATION_REQUIRED: "true"
+      PLATFORM_TURNSTILE_MODE: always
+      PLATFORM_TURNSTILE_SITE_KEY: auth-e2e-public-site-key
+      PLATFORM_TURNSTILE_SECRET_KEY: auth-e2e-not-a-provider-secret
+      PLATFORM_TURNSTILE_EXPECTED_HOSTNAME: 127.0.0.1
+      PLATFORM_AUTH_GENERIC_RESPONSE_MIN_SECONDS: "0"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "26.3.1"
+          cache: npm
+          cache-dependency-path: platform/apps/platform_web/package-lock.json
+      - name: Install locked web dependencies
+        working-directory: platform/apps/platform_web
+        run: npm ci
+      - name: Build and bind exact standalone artifact
+        env:
+          PLATFORM_WEB_HERMETIC_CI_MODE: build
+          PLATFORM_WEB_HERMETIC_ARTIFACT_DIR: ${{ runner.temp }}/platform-web-artifact-${{ github.run_id }}-${{ github.run_attempt }}
+          PLATFORM_WEB_HERMETIC_TIMING_REPORT: ${{ runner.temp }}/platform-web-artifact-${{ github.run_id }}-${{ github.run_attempt }}/timing-build.json
+        run: python3 tools/platform_verify.py web-hermetic
+        working-directory: platform
+      - name: Upload source-bound standalone build
+        if: ${{ always() }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: platform-web-build-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/platform-web-artifact-${{ github.run_id }}-${{ github.run_attempt }}/web-build.tar.gz
+            ${{ runner.temp }}/platform-web-artifact-${{ github.run_id }}-${{ github.run_attempt }}/web-build.json
+          if-no-files-found: error
+          retention-days: 1
+      - name: Upload build phase timing
+        if: ${{ always() }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: platform-web-timing-build-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/platform-web-artifact-${{ github.run_id }}-${{ github.run_attempt }}/timing-build.json
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Remove private build staging files
+        if: ${{ always() }}
+        run: rm -rf -- "${{ runner.temp }}/platform-web-artifact-${{ github.run_id }}-${{ github.run_attempt }}"
+
+  web-hermetic-core:
+    name: Web hermetic core
+    needs: [classifier, baseline-runtime-guard, host-tools-pin-preflight, web-hermetic-build]
+    if: ${{ !cancelled() && needs.classifier.result == 'success' && needs.host-tools-pin-preflight.result == 'success' && needs.web-hermetic-build.result == 'success' && (github.event_name != 'workflow_dispatch' || inputs.proof_mode != 'baseline-runtime') && contains(fromJSON(needs.classifier.outputs.expected_gates), 'web-hermetic') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     services:
@@ -1103,55 +1172,185 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: platform/requirements-ci.lock.txt
-
       - name: Install canonical hash-locked Python CI environment
         run: platform/tools/platform_install_ci_python.sh
-
       - name: Migrate isolated auth E2E database
-        run: >-
-          cd platform &&
-          .venv_platform/bin/python -m alembic upgrade head
-
+        run: cd platform && .venv_platform/bin/python -m alembic upgrade head
       - name: Require empty isolated auth E2E database and Redis services
-        run: >-
-          cd platform &&
-          .venv_platform/bin/python -I -B
-          tests/support/auth_lifecycle_e2e_server.py --preflight
-
+        run: cd platform && .venv_platform/bin/python -I -B tests/support/auth_lifecycle_e2e_server.py --preflight
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: "26.3.1"
           cache: npm
           cache-dependency-path: platform/apps/platform_web/package-lock.json
-
       - name: Install locked web dependencies
         working-directory: platform/apps/platform_web
         run: npm ci
-
+      - name: Download exact-run standalone build
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+        with:
+          name: platform-web-build-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/platform-web-artifact-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Install WebKit system dependencies for the pinned Playwright runner
         run: >-
           platform/tools/platform_node.sh
           platform/apps/platform_web/node_modules/@playwright/test/cli.js
           install-deps webkit
-
-      - name: Run canonical web hermetic gate
-        run: python3 platform/tools/platform_verify.py web-hermetic
+      - name: Run serial auth lifecycle and isolated browser contours
         env:
-          CI: "true"
-
-      - name: Upload Playwright report
-        if: ${{ !cancelled() }}
+          PLATFORM_WEB_HERMETIC_BUILD_DIR: ${{ runner.temp }}/platform-web-build-${{ github.run_id }}-${{ github.run_attempt }}-core
+          PLATFORM_WEB_HERMETIC_ARTIFACT_DIR: ${{ runner.temp }}/platform-web-artifact-${{ github.run_id }}-${{ github.run_attempt }}
+          PLATFORM_WEB_HERMETIC_TIMING_REPORT: ${{ runner.temp }}/platform-web-artifact-${{ github.run_id }}-${{ github.run_attempt }}/timing-core.json
+          PLATFORM_WEB_HERMETIC_CI_MODE: core
+        run: python3 platform/tools/platform_verify.py web-hermetic
+        working-directory: platform
+      - name: Upload Web core phase timing
+        if: ${{ always() }}
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
-          name: platform-web-playwright-report-${{ github.run_id }}-${{ github.run_attempt }}
+          name: platform-web-timing-core-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/platform-web-artifact-${{ github.run_id }}-${{ github.run_attempt }}/timing-core.json
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Remove private auth and build state
+        if: ${{ always() }}
+        run: rm -rf -- "${{ runner.temp }}/platform-web-build-${{ github.run_id }}-${{ github.run_attempt }}-core" "${{ runner.temp }}/platform-web-artifact-${{ github.run_id }}-${{ github.run_attempt }}"
+
+  web-hermetic-smoke:
+    name: Web hermetic smoke (${{ matrix.shard }})
+    needs: [classifier, baseline-runtime-guard, host-tools-pin-preflight, web-hermetic-build]
+    if: ${{ !cancelled() && needs.classifier.result == 'success' && needs.host-tools-pin-preflight.result == 'success' && needs.web-hermetic-build.result == 'success' && (github.event_name != 'workflow_dispatch' || inputs.proof_mode != 'baseline-runtime') && contains(fromJSON(needs.classifier.outputs.expected_gates), 'web-hermetic') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: desktop-mobile
+            projects: desktop,mobile-layout
+          - shard: wide-tablet
+            projects: wide-1300,tablet-820
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "26.3.1"
+          cache: npm
+          cache-dependency-path: platform/apps/platform_web/package-lock.json
+      - name: Install locked web dependencies
+        working-directory: platform/apps/platform_web
+        run: npm ci
+      - name: Install pinned Chromium system dependencies
+        run: >-
+          platform/tools/platform_node.sh
+          platform/apps/platform_web/node_modules/@playwright/test/cli.js
+          install-deps chromium
+      - name: Download exact-run standalone build
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+        with:
+          name: platform-web-build-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/platform-web-artifact-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Run exact smoke project pair on isolated runner
+        env:
+          CI: "true"
+          PLATFORM_AUTH_E2E: "1"
+          PLATFORM_ENV_FILE: /dev/null
+          PLATFORM_ENVIRONMENT: test
+          PLATFORM_DATABASE_URL: postgresql+asyncpg://platform_user:platform_password@127.0.0.1:5432/platformdb_test
+          PLATFORM_DB_SCHEMA: platform
+          PLATFORM_SECRET_KEY: ci-only-auth-e2e-secret-key-with-more-than-32-chars
+          PLATFORM_REDIS_URL: redis://127.0.0.1:6379/15
+          PLATFORM_CELERY_BROKER_URL: redis://127.0.0.1:6379/13
+          PLATFORM_CELERY_RESULT_BACKEND: redis://127.0.0.1:6379/14
+          PLATFORM_WEB_ORIGIN: http://127.0.0.1:3100
+          PLATFORM_API_HOST: 127.0.0.1
+          PLATFORM_API_PORT: "3199"
+          PLATFORM_PUBLIC_REGISTRATION_ENABLED: "true"
+          PLATFORM_EMAIL_VERIFICATION_REQUIRED: "true"
+          PLATFORM_TURNSTILE_MODE: always
+          PLATFORM_TURNSTILE_SITE_KEY: auth-e2e-public-site-key
+          PLATFORM_TURNSTILE_SECRET_KEY: auth-e2e-not-a-provider-secret
+          PLATFORM_TURNSTILE_EXPECTED_HOSTNAME: 127.0.0.1
+          PLATFORM_AUTH_GENERIC_RESPONSE_MIN_SECONDS: "0"
+          PLATFORM_WEB_HERMETIC_BUILD_DIR: ${{ runner.temp }}/platform-web-build-${{ github.run_id }}-${{ github.run_attempt }}-smoke-${{ matrix.shard }}
+          PLATFORM_WEB_HERMETIC_ARTIFACT_DIR: ${{ runner.temp }}/platform-web-artifact-${{ github.run_id }}-${{ github.run_attempt }}
+          PLATFORM_WEB_HERMETIC_TIMING_REPORT: ${{ runner.temp }}/platform-web-artifact-${{ github.run_id }}-${{ github.run_attempt }}/timing-smoke-${{ matrix.shard }}.json
+          PLATFORM_WEB_HERMETIC_CI_MODE: smoke
+          PLATFORM_WEB_HERMETIC_SMOKE_SHARD: ${{ matrix.shard }}
+          PLATFORM_WEB_HERMETIC_EXPECTED_PROJECTS: ${{ matrix.projects }}
+          PLATFORM_WEB_HERMETIC_SMOKE_SUMMARY: ${{ runner.temp }}/platform-web-artifact-${{ github.run_id }}-${{ github.run_attempt }}/smoke-summary-${{ matrix.shard }}.json
+        run: >-
+          python3 platform/tools/platform_verify.py web-hermetic
+          --project-pair="${{ matrix.projects }}"
+        working-directory: platform
+      - name: Upload shard Playwright report
+        if: ${{ always() }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: platform-web-playwright-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: platform/apps/platform_web/playwright-report
-          if-no-files-found: error
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Upload shard phase timing
+        if: ${{ always() }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: platform-web-timing-smoke-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/platform-web-artifact-${{ github.run_id }}-${{ github.run_attempt }}/timing-smoke-${{ matrix.shard }}.json
+            ${{ runner.temp }}/platform-web-artifact-${{ github.run_id }}-${{ github.run_attempt }}/smoke-summary-${{ matrix.shard }}.json
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Remove private smoke build and browser state
+        if: ${{ always() }}
+        run: rm -rf -- "${{ runner.temp }}/platform-web-build-${{ github.run_id }}-${{ github.run_attempt }}-smoke-${{ matrix.shard }}" "${{ runner.temp }}/platform-web-artifact-${{ github.run_id }}-${{ github.run_attempt }}"
+
+  web-hermetic:
+    name: Web hermetic
+    needs: [classifier, baseline-runtime-guard, host-tools-pin-preflight, web-hermetic-build, web-hermetic-core, web-hermetic-smoke]
+    if: ${{ always() && needs.classifier.result == 'success' && needs.host-tools-pin-preflight.result == 'success' && (github.event_name != 'workflow_dispatch' || inputs.proof_mode != 'baseline-runtime') && contains(fromJSON(needs.classifier.outputs.expected_gates), 'web-hermetic') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Download source-bound phase timing reports
+        if: ${{ always() }}
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+        with:
+          pattern: platform-web-timing-*-${{ github.run_id }}-${{ github.run_attempt }}
+          path: web-timing
+          merge-multiple: true
+      - name: Require every Web build, core and smoke shard to succeed
+        run: |
+          set -euo pipefail
+          for result in "$BUILD_RESULT" "$CORE_RESULT" "$SMOKE_RESULT"; do
+            test "$result" = success || { echo "Web hermetic component did not succeed: $result" >&2; exit 1; }
+          done
+        env:
+          BUILD_RESULT: ${{ needs.web-hermetic-build.result }}
+          CORE_RESULT: ${{ needs.web-hermetic-core.result }}
+          SMOKE_RESULT: ${{ needs.web-hermetic-smoke.result }}
+      - name: Verify exact phase report inventory and source binding
+        run: >-
+          python3 platform/tools/platform_web_hermetic_timing.py aggregate
+          --directory web-timing
+          --output web-timing-aggregate.json
+      - name: Upload Web phase timing aggregate
+        if: ${{ always() }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: platform-web-timing-aggregate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: web-timing-aggregate.json
+          if-no-files-found: warn
           retention-days: 14
 
   verification-contract:

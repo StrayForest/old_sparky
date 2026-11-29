@@ -2980,8 +2980,33 @@ except lock.VerificationLockError as exc:
         self.assertEqual(workflow_data["jobs"]["release-runtime-real"]["runs-on"], "ubuntu-latest")
         self.assertEqual(workflow_data["jobs"]["backend-privileged"]["runs-on"], "ubuntu-24.04")
         web_hermetic = workflow_data["jobs"]["web-hermetic"]
+        web_build = workflow_data["jobs"]["web-hermetic-build"]
+        web_core = workflow_data["jobs"]["web-hermetic-core"]
+        web_smoke = workflow_data["jobs"]["web-hermetic-smoke"]
         self.assertEqual(web_hermetic["runs-on"], "ubuntu-24.04")
-        web_steps = web_hermetic["steps"]
+        self.assertEqual(web_hermetic["needs"][-3:], ["web-hermetic-build", "web-hermetic-core", "web-hermetic-smoke"])
+        self.assertEqual(web_build["runs-on"], "ubuntu-24.04")
+        self.assertEqual(web_core["runs-on"], "ubuntu-24.04")
+        self.assertEqual(web_smoke["runs-on"], "ubuntu-24.04")
+        self.assertEqual(
+            web_build["steps"][3]["run"],
+            "python3 tools/platform_verify.py web-hermetic",
+        )
+        self.assertEqual(web_build["steps"][3]["env"]["PLATFORM_WEB_HERMETIC_CI_MODE"], "build")
+        self.assertIn("postgres", web_core["services"])
+        self.assertIn("redis", web_core["services"])
+        self.assertEqual(
+            next(step for step in web_core["steps"] if step.get("name") == "Run serial auth lifecycle and isolated browser contours")["run"],
+            "python3 platform/tools/platform_verify.py web-hermetic",
+        )
+        self.assertEqual(set(web_smoke["strategy"]["matrix"]["include"][0]), {"shard", "projects"})
+        self.assertEqual(
+            [(row["shard"], row["projects"]) for row in web_smoke["strategy"]["matrix"]["include"]],
+            [("desktop-mobile", "desktop,mobile-layout"), ("wide-tablet", "wide-1300,tablet-820")],
+        )
+        self.assertNotIn("services", web_smoke)
+        self.assertIn("services", web_core)
+        web_steps = web_core["steps"]
         webkit_dependency_step = next(
             step for step in web_steps
             if step.get("name") == "Install WebKit system dependencies for the pinned Playwright runner"
@@ -2996,7 +3021,23 @@ except lock.VerificationLockError as exc:
         )
         self.assertLess(
             web_steps.index(webkit_dependency_step),
-            next(i for i, step in enumerate(web_steps) if step.get("name") == "Run canonical web hermetic gate"),
+            next(i for i, step in enumerate(web_steps) if step.get("name") == "Run serial auth lifecycle and isolated browser contours"),
+        )
+        self.assertIn("platform-web-build-${{ github.run_id }}-${{ github.run_attempt }}", " ".join(str(step) for step in web_core["steps"]))
+        self.assertIn("platform-web-build-${{ github.run_id }}-${{ github.run_attempt }}", " ".join(str(step) for step in web_smoke["steps"]))
+        self.assertIn("install-deps chromium", " ".join(str(step) for step in web_smoke["steps"]))
+        self.assertEqual(
+            next(step for step in web_smoke["steps"] if step.get("name") == "Run exact smoke project pair on isolated runner")["run"],
+            'python3 platform/tools/platform_verify.py web-hermetic --project-pair="${{ matrix.projects }}"',
+        )
+        aggregate = next(step for step in web_hermetic["steps"] if step.get("name") == "Require every Web build, core and smoke shard to succeed")
+        self.assertEqual(
+            aggregate["env"],
+            {
+                "BUILD_RESULT": "${{ needs.web-hermetic-build.result }}",
+                "CORE_RESULT": "${{ needs.web-hermetic-core.result }}",
+                "SMOKE_RESULT": "${{ needs.web-hermetic-smoke.result }}",
+            },
         )
         integration_steps = workflow_data["jobs"]["backend-integration"]["steps"]
         self.assertEqual(
@@ -4044,6 +4085,62 @@ except lock.VerificationLockError as exc:
             self.assertTrue(any("owner 'unapproved'" in item for item in action_issues))
         production_text = PRODUCTION_WORKFLOW.read_text(encoding="utf-8")
         self.assertEqual(_production_secret_scope_issues(production_text), [])
+        build_block = _workflow_job_block(production_text, "build-release")
+        host_gated_build = build_block.replace(
+            "      - validate-classifier\n",
+            "      - validate-classifier\n      - host-capability-preflight\n",
+            1,
+        ).replace(
+            "      needs.validate-classifier.result == 'success' &&\n",
+            "      needs.validate-classifier.result == 'success' &&\n"
+            "      needs.host-capability-preflight.result == 'success' &&\n",
+            1,
+        )
+        with self.subTest(release_parallel_build="host-gated candidate rejected"):
+            self.assertTrue(
+                any(
+                    "candidate build job must run independently" in issue
+                    for issue in _production_secret_scope_issues(
+                        production_text.replace(build_block, host_gated_build, 1)
+                    )
+                )
+            )
+        noop_block = _workflow_job_block(production_text, "publish-noop-source-receipt")
+        noop_without_host_need = noop_block.replace("      - host-capability-preflight\n", "", 1)
+        with self.subTest(release_noop_baseline="direct host output requires need"):
+            self.assertTrue(
+                any(
+                    "no-op source receipt must depend on host capability" in issue
+                    for issue in _production_secret_scope_issues(
+                        production_text.replace(noop_block, noop_without_host_need, 1)
+                    )
+                )
+            )
+        deploy_step_name = "      - name: Run production preflight or deployment\n"
+        workflow_with_optional_deploy = production_text.replace(
+            deploy_step_name, deploy_step_name + "        continue-on-error: true\n", 1
+        )
+        with self.subTest(release_production_failure="deploy cannot be best-effort"):
+            self.assertTrue(
+                any(
+                    "production step must propagate failure: Run production preflight or deployment" in issue
+                    for issue in _production_secret_scope_issues(workflow_with_optional_deploy)
+                )
+            )
+        timing_upload = "      - name: Upload private release timing evidence\n        if: ${{ always() && inputs.mode == 'deploy' }}\n        continue-on-error: true\n"
+        with self.subTest(release_timing_failure="evidence remains best-effort"):
+            self.assertTrue(
+                any(
+                    "Upload private release timing evidence must remain diagnostic" in issue
+                    for issue in _production_secret_scope_issues(
+                        production_text.replace(
+                            timing_upload,
+                            timing_upload.replace("        continue-on-error: true\n", "", 1),
+                            1,
+                        )
+                    )
+                )
+            )
         host_start = production_text.index("  host-capability-preflight:")
         host_end = production_text.index("  build-release:", host_start)
         host_block = production_text[host_start:host_end]

@@ -32,6 +32,16 @@ public_status() {
   local class="$2"
   printf 'RELEASE_DEPLOY schema=1 status=%s class=%s release_slug=%s source_sha=%s\n' \
     "$status" "$class" "$PUBLIC_RELEASE_SLUG" "$PUBLIC_SOURCE_SHA"
+  if [[ -n "${TIMING_STATE:-}" && -n "${TIMING_RUN_ID:-}" \
+    && "${TIMING_EXPORTED:-0}" != 1 && -f "$TIMING_STATE" && ! -L "$TIMING_STATE" ]]; then
+    if [[ "$status" == passed || "${EXIT_RECOVERY_RUNNING:-0}" == 1 ]]; then
+      TIMING_EXPORTED=1
+      /usr/bin/python3 -I -B "$TIMING_TOOL" export \
+        --state "$TIMING_STATE" --run-id "$TIMING_RUN_ID" \
+        --run-attempt "$TIMING_RUN_ATTEMPT" --source-sha "$TIMING_SOURCE_SHA" \
+        --release-slug "$TIMING_RELEASE_SLUG" --outcome "$status" >&1 || true
+    fi
+  fi
 }
 
 while [[ $# -gt 0 ]]; do
@@ -143,6 +153,7 @@ fi
 TOOLS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 INSTALL_TOOL="$TOOLS_DIR/platform_release_install.sh"
 TRANSACTION_TOOL="$TOOLS_DIR/platform_release_transaction.py"
+TIMING_TOOL="$TOOLS_DIR/platform_release_timing.py"
 RUNTIME_RESTORE_TOOL="$TOOLS_DIR/platform_release_restore_runtime.sh"
 LOCK_HELPER="$TOOLS_DIR/platform_release_lock.sh"
 if [[ ! -f "$LOCK_HELPER" || -L "$LOCK_HELPER" ]]; then
@@ -272,6 +283,25 @@ liveqa_preflight_diagnostic_stage() {
 transaction_json() {
   /usr/bin/python3 -I "$TRANSACTION_TOOL" status \
     --state "$TRANSACTION_STATE" --json 2>/dev/null
+}
+
+TIMING_STATE=""
+TIMING_RUN_ID=""
+TIMING_RUN_ATTEMPT=""
+TIMING_SOURCE_SHA=""
+TIMING_RELEASE_SLUG=""
+TIMING_EXPORTED=0
+timing_record() {
+  local phase="$1" edge="$2" operation_id=""
+  [[ -n "$TIMING_STATE" && -f "$TIMING_STATE" && ! -L "$TIMING_STATE" ]] || return 0
+  if transaction_exists; then
+    operation_id="$(transaction_json | json_field operation_id || true)"
+  fi
+  /usr/bin/python3 -I -B "$TIMING_TOOL" record \
+    --state "$TIMING_STATE" --run-id "$TIMING_RUN_ID" \
+    --run-attempt "$TIMING_RUN_ATTEMPT" --source-sha "$TIMING_SOURCE_SHA" \
+    --release-slug "$TIMING_RELEASE_SLUG" --phase "$phase" --edge "$edge" \
+    --operation-id "$operation_id" >/dev/null 2>/dev/null || true
 }
 
 transaction_phase() {
@@ -1141,6 +1171,7 @@ quiesce_runtime_writers() {
       return 1
     fi
   done
+  timing_record quiesce end
   if [[ "$CLOUDFLARE_TIMER_STATE" != "active" \
     && "$CLOUDFLARE_TIMER_STATE" != "inactive" ]]; then
     public_status failed service_state >&2
@@ -1340,8 +1371,10 @@ on_exit() {
   EXIT_RECOVERY_RUNNING=1
   if [[ "$exit_status" -ne 0 ]]; then
     set +e
+    timing_record recovery start
     recover_after_failure
     recovery_status="$?"
+    timing_record recovery end
     set -e
     if [[ "$recovery_status" -ne 0 ]]; then
       public_status failed recovery >&2
@@ -1665,12 +1698,29 @@ if [[ "$RESUME" -eq 0 ]]; then
     public_status failed liveqa_preflight >&2
     exit 1
   fi
+  if [[ "$bootstrap_source_sha" =~ ^[0-9a-f]{40}$ \
+    && "$bootstrap_slug" =~ ^gha-([1-9][0-9]{0,31})-([1-9][0-9]{0,31})-([0-9a-f]{12})$ \
+    && "$bootstrap_slug" == "gha-${BASH_REMATCH[1]}-${BASH_REMATCH[2]}-${bootstrap_source_sha:0:12}" ]]; then
+    TIMING_RELEASE_SLUG="$bootstrap_slug"
+    TIMING_RUN_ID="${BASH_REMATCH[1]}"
+    TIMING_RUN_ATTEMPT="${BASH_REMATCH[2]}"
+    TIMING_SOURCE_SHA="$bootstrap_source_sha"
+    TIMING_STATE="$SHARED_DIR/.release-timing-${TIMING_RELEASE_SLUG}.json"
+    /usr/bin/python3 -I -B "$TIMING_TOOL" init \
+      --state "$TIMING_STATE" --run-id "$TIMING_RUN_ID" \
+      --run-attempt "$TIMING_RUN_ATTEMPT" --source-sha "$TIMING_SOURCE_SHA" \
+      --release-slug "$TIMING_RELEASE_SLUG" >/dev/null 2>/dev/null || TIMING_STATE=""
+  fi
+  timing_record quiesce start
   quiesce_runtime_writers
+  timing_record quiesce end
   # The candidate installer re-enters through the same pathname-form flock
   # supervisor.  Do not pass a numeric lock FD through the environment: util-
   # linux flock --close treats that value as a pathname and descendants must
   # never inherit the release lock descriptor.
+  timing_record stage start
   "$INSTALL_TOOL" --stage-only "$ARTIFACT" "$APP_DIR"
+  timing_record stage end
 fi
 
 if ! transaction_exists; then
@@ -1740,6 +1790,20 @@ if [[ -n "$candidate_sha" ]]; then
   PUBLIC_SOURCE_SHA="$candidate_sha"
 fi
 
+if [[ -z "$TIMING_STATE" \
+  && "$PUBLIC_SOURCE_SHA" =~ ^[0-9a-f]{40}$ \
+  && "$PUBLIC_RELEASE_SLUG" =~ ^gha-([1-9][0-9]{0,31})-([1-9][0-9]{0,31})-([0-9a-f]{12})$ ]]; then
+  TIMING_RELEASE_SLUG="$PUBLIC_RELEASE_SLUG"
+  TIMING_RUN_ID="${BASH_REMATCH[1]}"
+  TIMING_RUN_ATTEMPT="${BASH_REMATCH[2]}"
+  TIMING_SOURCE_SHA="$PUBLIC_SOURCE_SHA"
+  TIMING_STATE="$SHARED_DIR/.release-timing-${TIMING_RELEASE_SLUG}.json"
+  /usr/bin/python3 -I -B "$TIMING_TOOL" init \
+    --state "$TIMING_STATE" --run-id "$TIMING_RUN_ID" \
+    --run-attempt "$TIMING_RUN_ATTEMPT" --source-sha "$TIMING_SOURCE_SHA" \
+    --release-slug "$TIMING_RELEASE_SLUG" >/dev/null 2>/dev/null || TIMING_STATE=""
+fi
+
 phase="$(printf '%s' "$TRANSACTION_JSON" | json_field phase)"
 if [[ "$RESUME" -eq 1 \
   || "$phase" != "prepared" ]]; then
@@ -1781,6 +1845,9 @@ if [[ "$phase" == "staged" || "$phase" == "migration-pending" || "$phase" == "mi
   fi
 fi
 
+if [[ "$phase" == "staged" || "$phase" == "migration-pending" || "$phase" == "migration-failed" ]]; then
+  timing_record migration start
+fi
 case "$phase" in
   staged|migration-pending|migration-failed)
     if [[ "$phase" == "staged" ]]; then
@@ -1808,8 +1875,15 @@ case "$phase" in
     exit 1
     ;;
 esac
+if [[ "$phase" == "migration-applied" ]]; then
+  timing_record migration end
+fi
 
 phase="$(transaction_phase)"
+if [[ "$phase" == "migration-applied" || "$phase" == "previous-switched" \
+  || "$phase" == "current-switched" || "$phase" == "pointers-switched" ]]; then
+  timing_record pointer_activation start
+fi
 case "$phase" in
   migration-applied)
     if [[ -n "$CURRENT_BEFORE" ]]; then
@@ -1830,6 +1904,9 @@ case "$phase" in
     fi
     ;;
 esac
+if [[ "$phase" == "pointers-switched" || "$phase" == "activation-pending" ]]; then
+  timing_record pointer_activation end
+fi
 case "$phase" in
   previous-switched)
     /usr/bin/python3 -I "$TRANSACTION_TOOL" switch-pointer \
@@ -1882,6 +1959,7 @@ if [[ "$phase" == "activation-pending" ]]; then
   else
     PLATFORM_ENABLE_SYSTEMD_UNITS=0 run_candidate tools/platform_install_systemd_units.sh
   fi
+  timing_record restart start
   run_systemctl restart deadlock-api deadlock-worker deadlock-web \
     >/dev/null 2>/dev/null
   for service in deadlock-api deadlock-worker deadlock-web; do
@@ -1890,10 +1968,13 @@ if [[ "$phase" == "activation-pending" ]]; then
       exit 1
     }
   done
+  timing_record restart end
+  timing_record readiness start
   wait_for_activation_readiness || {
     public_status failed readiness >&2
     exit 1
   }
+  timing_record readiness end
   if [[ "$CLOUDFLARE_TIMER_STATE" == "active" ]]; then
     run_systemctl start deadlock-cloudflare-ips.timer >/dev/null 2>/dev/null
     require_unit_state deadlock-cloudflare-ips.timer active || {
@@ -1915,6 +1996,7 @@ if [[ "$phase" == "services-restarted" ]]; then
 fi
 
 if [[ "$phase" == "nginx-pending" ]]; then
+  timing_record nginx start
   candidate_env
   "$SHARED_VENV/bin/python" "$CANDIDATE/tools/platform_install_nginx.py" \
     --json >/dev/null 2>/dev/null
@@ -1931,9 +2013,11 @@ if [[ "$phase" == "nginx-pending" ]]; then
   fi
   set_phase nginx-pending nginx-applied
   phase=nginx-applied
+  timing_record nginx end
 fi
 
 if [[ "$phase" == "nginx-applied" ]]; then
+  timing_record smoke start
   candidate_env
   "$SHARED_VENV/bin/python" "$CANDIDATE/tools/platform_deploy_smoke.py" \
     --app-dir "$APP_DIR" \
@@ -1950,6 +2034,7 @@ if [[ "$phase" == "nginx-applied" ]]; then
   release_preflight
   set_phase nginx-applied smoke-passed
   phase=smoke-passed
+  timing_record smoke end
 fi
 
 if [[ "$phase" == "smoke-passed" ]]; then
@@ -2029,6 +2114,7 @@ if [[ "$phase" == "systemd-activated" ]]; then
 fi
 
 if [[ "$phase" == "activation-committed" ]]; then
+  timing_record commit start
   systemd_operation_reset || {
     public_status failed systemd >&2
     exit 1
@@ -2057,9 +2143,19 @@ if [[ "$phase" == "activation-committed" ]]; then
   systemd_operation_end
   clear_quiesce_receipt
   /usr/bin/python3 -I "$TRANSACTION_TOOL" complete --state "$TRANSACTION_STATE"
+  timing_record commit end
 
 fi
 
+TIMING_MARKER=""
+if [[ -n "$TIMING_STATE" && -f "$TIMING_STATE" && ! -L "$TIMING_STATE" ]]; then
+  TIMING_EXPORTED=1
+  TIMING_MARKER="$(/usr/bin/python3 -I -B "$TIMING_TOOL" export \
+    --state "$TIMING_STATE" --run-id "$TIMING_RUN_ID" \
+    --run-attempt "$TIMING_RUN_ATTEMPT" --source-sha "$TIMING_SOURCE_SHA" \
+    --release-slug "$TIMING_RELEASE_SLUG" --outcome passed 2>/dev/null || true)"
+fi
 platform_release_lock_close
 trap - EXIT
 public_status passed deployment
+[[ -z "$TIMING_MARKER" ]] || printf '%s\n' "$TIMING_MARKER"

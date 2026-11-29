@@ -1443,11 +1443,33 @@ class PlatformCiClassifierTests(unittest.TestCase):
         self.assertNotIn("actions/checkout", workflow)
         self.assertNotIn("secrets.", workflow)
         self.assertIn("TARGET_SHA: ${{ github.event.workflow_run.head_sha }}", workflow)
+        publish_step = next(
+            step for step in finalize_job["steps"]
+            if step.get("name") == "Publish exact completed run as terminal status"
+        )
         self.assertEqual(
-            finalize_job["steps"][1]["env"]["TARGET_SHA"],
+            publish_step["env"]["TARGET_SHA"],
             "${{ steps.status.outputs.target_sha }}",
         )
-        self.assertIn("statuses/${TARGET_SHA}", finalize_job["steps"][1]["run"])
+        self.assertIn("statuses/${TARGET_SHA}", publish_step["run"])
+        failure_step = next(
+            step for step in finalize_job["steps"]
+            if step.get("name") == "Publish exact authenticated baseline finalizer failure"
+        )
+        self.assertEqual(
+            failure_step["env"]["TARGET_SHA"],
+            "${{ steps.status.outputs.failure_target_sha }}",
+        )
+        self.assertIn("failure() && steps.status.outputs.failure_context == 'platform-baseline-runtime'", failure_step["if"])
+        for exact_binding in (
+            'type(run.get("id")) is not int or run["id"] != int(run_id)',
+            'type(run.get("run_attempt")) is not int or run["run_attempt"] != int(attempt)',
+            'type(run.get("workflow_id")) is not int or run["workflow_id"] != int(workflow_id)',
+            'run.get("head_sha") != target',
+            'run.get("status") != "completed"',
+            'run.get("conclusion") != "success"',
+        ):
+            self.assertIn(exact_binding, failure_step["run"])
         self.assertIn("attempt_url=", workflow)
         self.assertIn("SOURCE_RUN_URL", workflow)
         self.assertIn("/attempts/${SOURCE_RUN_ATTEMPT}", workflow)
@@ -1557,6 +1579,8 @@ class PlatformCiClassifierTests(unittest.TestCase):
                 "Security gates",
                 "web-quality",
                 "Web hermetic",
+                "Web hermetic build",
+                "Web hermetic core",
                 "Documentation consistency",
                 "Migration scenarios",
                 "Verification contract",
@@ -1629,7 +1653,10 @@ class PlatformCiClassifierTests(unittest.TestCase):
         self.assertIn('"${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/runs/${SOURCE_RUN_ID}"', validate_step)
         self.assertIn('current.get("run_attempt") != int(attempt)', validate_step)
         self.assertIn('run.get("conclusion") != "success"', validate_step)
-        publish_step = finalize_job["steps"][1]
+        publish_step = next(
+            step for step in finalize_job["steps"]
+            if step.get("name") == "Publish exact completed run as terminal status"
+        )
         self.assertEqual(
             publish_step["env"]["TARGET_SHA"],
             "${{ steps.status.outputs.target_sha }}",

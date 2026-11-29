@@ -2,6 +2,10 @@
 set -euo pipefail
 
 TOOLS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ "${1:-}" == "--ci-mode" ]]; then
+  shift
+  exec bash "$TOOLS_DIR/platform_web_hermetic_ci.sh" "$@"
+fi
 WEB_ROOT="$(cd "$TOOLS_DIR/../apps/platform_web" && pwd)"
 BUILD_DIR="$(mktemp -d "${TMPDIR:-/tmp}/oldsparky-web-hermetic.XXXXXX")"
 RUN_ID="oldsparky-web-hermetic-${BASHPID}-$(date +%s%N)"
@@ -60,6 +64,8 @@ fi
   "$WEB_ROOT/tests/support/live-count-reporter-contract.cjs"
 "$TOOLS_DIR/platform_node.sh" \
   "$WEB_ROOT/tests/support/objective-screenshot-diagnostic-contract.mjs"
+"$TOOLS_DIR/platform_node.sh" \
+  "$WEB_ROOT/tests/support/web-hermetic-smoke-summary-contract.cjs"
 "$TOOLS_DIR/platform_node.sh" \
   "$WEB_ROOT/tests/support/auth-e2e-contract.mjs"
 # Ask the pinned Playwright runner to load and enumerate the exact auth spec

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import importlib.util
 import base64
+from datetime import datetime
 import hashlib
 import json
 import os
@@ -649,6 +650,8 @@ LIVE_BROWSER_COUNTS_RE = re.compile(
 )
 RELEASE_MARKER_MAX_BYTES = 512
 RELEASE_MARKER_OBSERVED_BYTES_MAX = RELEASE_MARKER_MAX_BYTES + 1
+RELEASE_TIMING_MAX_BYTES = 32 * 1024
+RELEASE_TRANSPORT_MAX_BYTES = RELEASE_MARKER_MAX_BYTES + RELEASE_TIMING_MAX_BYTES + 256
 RETAINED_CLEANUP_MARKER_MAX_BYTES = 256
 RETAINED_CLEANUP_STAGES = frozenset(
     {
@@ -2793,6 +2796,86 @@ def _release_marker_is_valid(
     )
 
 
+def _release_timing_marker_is_valid(
+    line: bytes, *, expected: tuple[str, str, str]
+) -> bool:
+    """Validate the optional, non-authoritative phase-timing projection."""
+
+    if len(line) > RELEASE_TIMING_MAX_BYTES or not line.endswith(b"\n"):
+        return False
+    match = re.fullmatch(
+        rb"RELEASE_PHASE_TIMING schema=1 payload_b64=(?P<payload>[A-Za-z0-9+/]+={0,2})\n",
+        line,
+    )
+    if match is None:
+        return False
+    try:
+        raw = base64.b64decode(match.group("payload"), validate=True)
+        payload = json.loads(raw.decode("ascii"), object_pairs_hook=_strict_object_pairs)
+    except (ValueError, UnicodeError, json.JSONDecodeError):
+        return False
+    mode, release_slug, source_sha = expected
+    slug_match = re.fullmatch(r"gha-([1-9][0-9]{0,31})-([1-9][0-9]{0,31})-([0-9a-f]{12})", release_slug)
+    if slug_match is None:
+        return False
+    phases = payload.get("phases") if isinstance(payload, dict) else None
+    allowed_phases = {
+        "quiesce", "stage", "migration", "pointer_activation", "restart",
+        "readiness", "nginx", "smoke", "commit", "recovery",
+    }
+    if (
+        not isinstance(payload, dict)
+        or set(payload) != {
+            "schema", "run_id", "run_attempt", "source_sha", "release_slug",
+            "operation_id", "outcome", "phase_status", "phases",
+        }
+        or payload.get("schema") != 1
+        or payload.get("run_id") != slug_match.group(1)
+        or payload.get("run_attempt") != slug_match.group(2)
+        or payload.get("source_sha") != source_sha
+        or payload.get("release_slug") != release_slug
+        or payload.get("outcome") not in {"passed", "failed", "review"}
+        or payload.get("phase_status") not in {"complete", "partial"}
+        or not isinstance(payload.get("operation_id"), str)
+        or re.fullmatch(r"[0-9a-f]{32}", payload["operation_id"]) is None
+        or not isinstance(phases, dict)
+        or not 0 < len(phases) <= len(allowed_phases)
+        or not set(phases) <= allowed_phases
+    ):
+        return False
+    try:
+        for phase in phases.values():
+            if (
+                not isinstance(phase, dict)
+                or set(phase) != {"start_at", "end_at", "elapsed_ms"}
+                or not isinstance(phase.get("start_at"), str)
+                or phase.get("end_at") is not None and not isinstance(phase.get("end_at"), str)
+                or phase.get("elapsed_ms") is not None
+                and (type(phase.get("elapsed_ms")) is not int or not 0 <= phase["elapsed_ms"] <= 86_400_000)
+                or (phase.get("end_at") is None) != (phase.get("elapsed_ms") is None)
+            ):
+                return False
+            start = datetime.fromisoformat(phase["start_at"].replace("Z", "+00:00"))
+            if start.tzinfo is None:
+                return False
+            if phase["end_at"] is not None:
+                end = datetime.fromisoformat(phase["end_at"].replace("Z", "+00:00"))
+                if end.tzinfo is None or end < start:
+                    return False
+    except (AttributeError, TypeError, ValueError):
+        return False
+    return mode in {"deploy", "recovery-deploy", "baseline-reconcile"}
+
+
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate release timing JSON key")
+        result[key] = value
+    return result
+
+
 def _wait_for_release_marker(
     process: subprocess.Popen[bytes],
     *,
@@ -2845,11 +2928,11 @@ def _wait_for_release_marker(
                     eof = True
                     continue
                 observed_bytes = min(
-                    RELEASE_MARKER_OBSERVED_BYTES_MAX,
+                    RELEASE_TRANSPORT_MAX_BYTES + 1,
                     observed_bytes + len(chunk),
                 )
                 if not oversized:
-                    if len(output) + len(chunk) > RELEASE_MARKER_MAX_BYTES:
+                    if len(output) + len(chunk) > RELEASE_TRANSPORT_MAX_BYTES:
                         output.clear()
                         oversized = True
                     else:
@@ -2857,11 +2940,25 @@ def _wait_for_release_marker(
         child_status = process.returncode
         if child_status is None:
             return 2
-        if oversized or not _release_marker_is_valid(
-            bytes(output),
-            child_status=child_status,
-            expected=expected,
-        ):
+        lines = bytes(output).splitlines(keepends=True)
+        status_lines = [line for line in lines if line.startswith(b"RELEASE_DEPLOY ")]
+        timing_lines = [line for line in lines if line.startswith(b"RELEASE_PHASE_TIMING ")]
+        unknown_lines = [
+            line for line in lines
+            if not line.startswith((b"RELEASE_DEPLOY ", b"RELEASE_PHASE_TIMING "))
+        ]
+        status_valid = (
+            not oversized
+            and len(status_lines) == 1
+            and not unknown_lines
+            and _release_marker_is_valid(
+                status_lines[0], child_status=child_status, expected=expected
+            )
+        )
+        timing_valid = len(timing_lines) == 1 and _release_timing_marker_is_valid(
+            timing_lines[0], expected=expected
+        )
+        if not status_valid:
             reason = (
                 "oversized_marker"
                 if oversized
@@ -2886,7 +2983,23 @@ def _wait_for_release_marker(
                 f"dispatcher_exit={dispatcher_status}"
             )
             return child_status if child_status != 0 else 2
-        sys.stdout.write(output.decode("ascii"))
+        sys.stdout.write(status_lines[0].decode("ascii"))
+        if expected[0] in {"deploy", "recovery-deploy", "baseline-reconcile"}:
+            if timing_valid:
+                sys.stdout.write(timing_lines[0].decode("ascii"))
+            else:
+                slug_match = re.fullmatch(
+                    r"gha-([1-9][0-9]{0,31})-([1-9][0-9]{0,31})-[0-9a-f]{12}",
+                    expected[1],
+                )
+                if slug_match is not None:
+                    unavailable_reason = "invalid" if timing_lines else "missing"
+                    sys.stdout.write(
+                        "RELEASE_PHASE_TIMING schema=1 status=unavailable "
+                        f"reason={unavailable_reason} run_id={slug_match.group(1)} "
+                        f"run_attempt={slug_match.group(2)} source_sha={expected[2]} "
+                        f"release_slug={expected[1]}\n"
+                    )
         sys.stdout.flush()
         return child_status
     except (OSError, ValueError):

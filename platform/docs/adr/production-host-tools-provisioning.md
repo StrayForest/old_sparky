@@ -6,8 +6,7 @@ Run IDs, pins, receipts and `active`/`current` labels in checkpoint paragraphs a
 
 ## Decision
 
-Historical provisioning checkpoint: validator-mode source **A** `a937318e7508376b1a59c83d570eb093be63e5fc` was selected by pin-only **B** `3b6162c08220db98d06fc8df6e1aa8ce1a0e5469`, which records the exact 15-member closure and dispatcher SHA-256 `6eef68cea37eb78e174240547bcee4da08c11525d74ffa773154ab28485538c6`; at that checkpoint installed C4 remained active until C=A was provisioned and self-tested.
-The PR candidate is evidence-only. Production uses the normal auto-parent bundle after successful push Security and source-bound backup for final merged dev SHA S and its exact Security run/attempt; B and this docs follow-on D are not S.
+The PR candidate is evidence-only. Production uses the normal auto-parent bundle after successful push Security and source-bound backup for the final merged `dev` SHA and exact Security run/attempt.
 
 Reviewed C `0150268ba93eaeb1358bb9c8399c643c7cda021c` adds backward-compatible optional fresh-venv evidence validation; pin P `cfde473dd2d5192b7845623e81ec46877890d6ae` records its exact 15-member closure. Exact-P2 `b0538937fde0029a854d2ab65d67b4a42354ad26` Security `39567825253/1` passed; preflight `39569921744/1` published the signed bundle before its expected missing-generation refusal. Approved root-console provisioning verified its provenance, atomically published all 17 immutable members and passed installed self-test; receipt SHA-256 is `654f5a4c1d7f7b7ed951ec0bf8802e78cc033dc05cdf824af5232acf9eff4eb4`. Repeat exact-P2 preflight `39570359528/1` passed immutable capabilities and production preflight. C4 remained preserved at that checkpoint; application activation required the subsequent exact-source release chain. The bounded authenticated-HTML diagnostic then used source **C** `4ba220032cb1fba23a8b40c39258efb8dafa1a9c` and pin-only **P** `2f95edfc7b3e30d6758e74b913f6da9172564a45`; P selected C and recorded the exact modes/digests of the unchanged 15-member, four-component v4 closure, with only the dispatcher digest changed in that generation. C rejected duplicate correlation-authority headers and aligned typed coverage evidence; the dispatcher accepted the exact producer-approved CPU category enum union while rejecting unknown labels. Correlation and QA parsing remained sealed in the pinned plan with no extra helper dependency. Earlier run `40952242703` on superseded source `4617e3b377dc98d9b2284ef0764b8e9a570d25e2` passed host-tools preflight, web-quality and web-hermetic but recorded a backend DB-free failure before it was superseded. That result is historical; see [PR #331](https://github.com/StrayForest/old_sparky/pull/331) for hosted-check status at the time. These source commits were not installation evidence; only the provisioned generation recorded in `CURRENT.md` establishes current installation state.
 
@@ -15,22 +14,7 @@ Production deployment control is a release-independent, host-provisioned generat
 
 The application release SHA (`TARGET_SHA`) and host-control generation SHA (`HOST_TOOLS_SHA`) are separate contracts. The repository-owned bounded pin at
 [`platform/contracts/host_tools_pin.json`](../../contracts/host_tools_pin.json)
-is the only source for `HOST_TOOLS_SHA`. Historical pin P
-Historical provisioning snapshot: pin `43783b31699d498776a70b2a644b081d828cd41b` selected `fcbfe3dc41c999ae298a8b1f958a07f9c1fd0ff1` for source A's exact 15-member closure. Installed host-control generation C4 at that time, `059ac7866ed4e3f1dd59948c8b8cf2a0cc560118`, was selected by pin-only P4 `73c1cdf043db6d55ee1815e666143c7e1deaff7d` and provisioned under outer app E `edefdceb17411afff78c86e05d8d80779e2e42c5` by parent/child runs `39421079356`/`39422494447`. Its receipt SHA-256 is `ac971657891feb86c65b089f04b66ba634a418b867403bce1c7ac8ba0f6c091f`; the 17-member published bundle passed installed self-test, with the exact 15-member `HOST_TOOL_FILES` closure. Then-current app I `6aa4b0c7e00b687a12d83af611df8c9f711615b3` reused C4; the separately validated Live-QA engine provider S was `990de9936fcd5a019a026708d805db1fd8b8c280`. C3 remained preserved. The application, host-control and engine identities are independent; selecting a pin or passing its resolver does not prove installation.
-S11 source A is `138128c99025069143f5c234f6cb58545ed8ab1c` and is
-installed with provisioning receipt SHA-256
-`2f182be1aaf90ee56ed83f7c755e4f38ec860d6f7f20e2ae003084c1a0a7c3f7`. Its
-exact-target preflight run `37276328155` passed; independent checkpoint
-`69b5ec3bb3c13ed79d07823c227782307fb1c90d65db20adf7ba7590efea9bb8` verified
-all 15 members, the isolated self-test and no bytecode. S10
-`03e1aed83017779f25df20b43f2ba37e6efacdbc` with receipt
-`b0ff2f0483c281538699b1a0104e071b9b319d89b2cf8512c4951f307d394ec7`, S9
-`7a9fe1286054dbe96221d2b428048c4212270cf5`, and recovery generation
-`d47ae6a278f76bb8a46cca0bbe9019427584c3d2861880e8a7365d87a627be66` remain
-preserved. Earlier SSR diagnostics used C `d2cb3b2ba0425e08d60904f442240400b199db12` and pin P `7c40b6fd5e035238c6d43ea206357eca8e6aa53a` for the exact 15-member closure.
-The latest SSR abort/parent diagnostics use C2 `b3ab2d020845214c882abcd4d668dd52632836cb` and pin-only P2 `7fdd58ccf46c3ba69768df209075e3f38691a6df`; P2 updates only the dispatcher digest (`d7b58f26ebfb55b403cab8962d36f87f061e3d5d4cd135ec941d1fdfff519ed8`) in the exact 15-member closure.
-C2 adds typed fixture-bound abort evidence and bounded preworker failure diagnostics; it grants no performance credit.
-Pin resolution selects repository source only; it does not prove production build, provisioning or installation. Exact-P CI, signed preflight, approved provisioning and installed self-test remain required.
+is the only source for `HOST_TOOLS_SHA`.
 The retained-load export-authority bump uses **C**
 `47551d9c9278da79234314aade6aa1ce55d7f979` and pin commit **P**
 `b806ff4f141b29d2d970ada36b2e3521cd2ce1e9`; the pin records C's exact
@@ -211,8 +195,11 @@ be absent, the capability gate binds the exact attempt using the authoritative
 `/actions/runs/<run_id>/attempts/<run_attempt>` jobs API and attestation
 invocation URI; the builder does not repeat that artifact/API fetch.
 
-The release build is downstream of this gate.  The production consumer invokes
-only the exact immutable dispatcher path with `/usr/bin/python3.12 -I -B`.
+The secret-free candidate release build may run in parallel with this host
+capability gate after its own source and proof prerequisites. Production waits
+for both the immutable artifact build and successful host capability preflight
+before transfer or install, then revalidates the signed artifact. The consumer
+invokes only the exact immutable dispatcher path with `/usr/bin/python3.12 -I -B`.
 Toolset v3 publishes the explicit `python_bytecode_disabled` capability and
 the `retained_load_export_cleanup` capability. The
 reviewed baseline-capable generation also publishes `release_baseline=1` and
@@ -539,23 +526,36 @@ Cancel that exact AUTO run before child dispatch; confirm terminal cancellation,
 successful exact Security and read-only `mode=preflight` builder/attestation
 evidence and verified bindings. After provisioning/self-testing **C**, require
 fresh successful same-**P** preflight including installed host capability.
-The separate child-retry route applies only if **C** alone was missing at the
-read-only host-capability gate before build, transaction, transfer or protected
-write. For either route, require **P** current, Security/backup proofs valid,
-deployed application tuple unchanged, installed host generation exactly **C**,
-and no pending transaction or competing operation; rerun **all jobs once** on
-that same exact AUTO run. Verify the new attempt and fresh normal child. Never
-rerun child/partial jobs, use an unqualified bundle or manually dispatch
-`mode=deploy`; any other or uncertain failure requires the current exact-SHA
-automatic chain.
+The missing-**C** retry applies only to a sole read-only generation-gate failure
+before writes. It includes terminal AUTO `host-readiness` exit 10 after its
+1,800-second wait, with exact `Exact host-tools generation is not installed yet.`
+output. Only the original AUTO attempt (attempt 1) qualifies. Authenticate its
+completed run and exact-attempt `/actions/runs/{id}/attempts/{attempt}/jobs` API records;
+require repository `StrayForest/old_sparky`, workflow path
+`.github/workflows/platform-production-autodeploy.yml`, event `workflow_run`, branch
+`dev`, head **P** and matching attempt. `dispatch` and `backup-proof` must succeed;
+only the named `host-readiness` installed-generation verifier may fail, and
+`dispatch-production` must be skipped. Fetch only its log by exact job ID/positive
+step number; require the exact diagnostic and terminal exit 10, reject any other
+failed or ambiguous record. No child, transfer, app/host write, pending transaction,
+live waiter or lock may exist. Other errors/timeouts are ineligible.
 
-This sequence avoids an impossible self-referential merge-SHA pin while
-ensuring the reviewed generation is built, attested, provisioned and tested
-before it gains deployment authority. Do not point the pin at a mutable branch,
-copy a generation, upload an installer, self-install from CI, bypass the
-baseline proof or manually dispatch normal deployment to repair a missing
-generation. Repeat **C → P**, signed provisioning and automatic reconcile for
-the next intentional bump.
+Require current **P**, exact successful current-P Security, unchanged app tuple,
+no competitor, and the still-unexpired backup proof bound to that Security run,
+attempt and SHA. Provision only from a separate failed exact-P `mode=preflight`
+artifact whose sole eligible failure is missing **C**, via route (a); then get a
+fresh passing same-P preflight. The 9,000-second backup deadline is API polling,
+not age; artifacts expire after 7 days. If expired or revalidation fails, stop
+and start a new exact-P Security attempt through the normal chain. Otherwise
+rerun **all jobs once** on the terminal AUTO run; `backup-proof` revalidates the
+existing backup only. Verify the new attempt and fresh child; never rerun
+child/partial jobs or manually dispatch `mode=deploy`.
+
+This avoids self-referential merge-SHA pins and ensures the reviewed generation
+is built, attested, provisioned and tested before use. Never pin a mutable branch,
+copy a generation, upload an installer, self-install from CI, bypass baseline
+proof or manually dispatch normal deployment. Repeat **C → P**, signed
+provisioning and automatic reconcile for the next intentional bump.
 
 ## Runner and active-application source binding
 

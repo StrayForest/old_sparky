@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import base64
+from contextlib import redirect_stdout
 import hashlib
+import io
 from io import BytesIO
 import json
 import os
@@ -20,6 +22,8 @@ from tools import platform_release_capture_probe as probe
 from tools import platform_decrypt_maintenance_evidence as diagnostics_decrypt
 from tools import platform_live_qa_runtime_install as runtime_installer
 from tools import platform_release_systemd_state as systemd_state
+from tools import platform_release_availability_probe as availability_probe
+from tools import platform_release_timing as release_timing
 
 
 class FakeSystemdState:
@@ -2250,6 +2254,114 @@ class ReleaseCaptureProbeTests(unittest.TestCase):
         syntax = subprocess.run(["bash", "-n"], input=capture_script, text=True, capture_output=True, check=False)
         self.assertEqual(syntax.returncode, 0, syntax.stderr)
         self.assertIn("timeout-minutes: 15", workflow)
+
+    def test_availability_probe_is_fixed_read_only_get_without_body_reads(self) -> None:
+        class Response(BytesIO):
+            status = 200
+
+            def read(self, *args, **kwargs):
+                raise AssertionError("availability probe must not read response bodies")
+
+        class Opener:
+            request = None
+            timeout = None
+
+            def open(self, request, timeout):
+                self.request = request
+                self.timeout = timeout
+                return Response(b"must not be read")
+
+        opener = Opener()
+        result = availability_probe._probe("/api/v1/health/ready", opener)
+        self.assertEqual(opener.request.full_url, "https://old-sparky.com/api/v1/health/ready")
+        self.assertEqual(opener.request.get_method(), "GET")
+        self.assertEqual(opener.timeout, availability_probe.REQUEST_TIMEOUT_SECONDS)
+        self.assertEqual(result["outcome"], "http_success")
+        self.assertEqual(result["http_status"], 200)
+        self.assertNotIn("body", result)
+
+    def test_release_timing_sidecar_exports_source_bound_partial_phase(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            shared = Path(directory) / "shared"
+            shared.mkdir(mode=0o700)
+            state = shared / ".release-timing-gha-12345-1-aaaaaaaaaaaa.json"
+            identity = {
+                "run_id": "12345", "run_attempt": "1", "source_sha": "a" * 40,
+                "release_slug": "gha-12345-1-aaaaaaaaaaaa",
+            }
+            release_timing.init(SimpleNamespace(state=str(state), **identity))
+            release_timing.record(SimpleNamespace(
+                state=str(state), phase="quiesce", edge="start", operation_id="b" * 32,
+                **identity,
+            ))
+            stdout = io.StringIO()
+            with redirect_stdout(stdout):
+                release_timing.export(SimpleNamespace(
+                    state=str(state), outcome="failed", **identity,
+                ))
+            marker = stdout.getvalue().strip()
+            self.assertTrue(marker.startswith("RELEASE_PHASE_TIMING schema=1 payload_b64="))
+            self.assertFalse(state.exists())
+            payload = json.loads(base64.b64decode(marker.split("payload_b64=", 1)[1]))
+            self.assertEqual(payload["source_sha"], identity["source_sha"])
+            self.assertEqual(payload["operation_id"], "b" * 32)
+            self.assertEqual(payload["outcome"], "failed")
+            self.assertEqual(payload["phase_status"], "partial")
+            self.assertIsNone(payload["phases"]["quiesce"]["end_at"])
+            availability = Path(directory) / "availability.json"
+            phase_marker = Path(directory) / "phase-marker.txt"
+            report = Path(directory) / "report.json"
+            phase_marker.write_text(marker + "\n", encoding="ascii")
+            samples = [
+                {
+                    "sequence": 0, "endpoint_name": name, "observed_at": "2026-01-01T00:00:00Z",
+                    "elapsed_ms": 15, "endpoint": endpoint, "outcome": "http_success",
+                    "http_status": 200, "latency_ms": 5,
+                }
+                for name, endpoint in availability_probe.ENDPOINTS
+            ]
+            availability_probe._write_snapshot(availability, {
+                "schema": 1, "status": "complete", "origin": availability_probe.ORIGIN,
+                **identity, "started_at": "2026-01-01T00:00:00Z", "samples": samples,
+                "finished_at": "2026-01-01T00:00:01Z", "elapsed_ms": 1000,
+            })
+            self.assertEqual(availability_probe.collect(SimpleNamespace(
+                availability=str(availability), phase_marker=str(phase_marker), output=str(report),
+                **identity,
+            )), 0)
+            report_value = json.loads(report.read_text(encoding="ascii"))
+            self.assertEqual(report_value["source_sha"], identity["source_sha"])
+            self.assertEqual(report_value["release_slug"], identity["release_slug"])
+            self.assertEqual(report_value["external_availability"]["status"], "observed")
+            self.assertEqual(len(report_value["external_availability"]["samples"]), 2)
+            self.assertEqual(report_value["release_phases"]["operation_id"], "b" * 32)
+            self.assertEqual(report_value["release_phases"]["phase_status"], "partial")
+
+    def test_release_timing_collector_rejects_mismatched_probe_identity(self) -> None:
+        identity = {
+            "run_id": "12345", "run_attempt": "1", "source_sha": "a" * 40,
+            "release_slug": "gha-12345-1-aaaaaaaaaaaa",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            availability = root / "availability.json"
+            availability_probe._write_snapshot(availability, {
+                "schema": 1, "status": "complete", "origin": availability_probe.ORIGIN,
+                **{**identity, "source_sha": "c" * 40}, "started_at": "2026-01-01T00:00:00Z",
+                "samples": [], "finished_at": "2026-01-01T00:00:01Z", "elapsed_ms": 1000,
+            })
+            report = root / "report.json"
+            phase_marker = root / "missing-marker"
+            result = availability_probe.collect(SimpleNamespace(
+                availability=str(availability), phase_marker=str(phase_marker), output=str(report),
+                **identity,
+            ))
+            self.assertEqual(result, 0)
+            value = json.loads(report.read_text(encoding="ascii"))
+            self.assertEqual(value["external_availability"], {
+                "status": "unavailable", "reason": "missing_or_invalid",
+            })
+            self.assertEqual(value["release_phases"]["status"], "unavailable")
 
     def _assert_remote_cleanup_failure_still_removes_local_ssh_material(self) -> None:
         workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/platform-production-diagnostics.yml").read_text(encoding="utf-8")

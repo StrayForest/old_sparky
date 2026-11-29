@@ -68,6 +68,7 @@ candidate_diag_reason=""
 candidate_install_class=""
 candidate_install_stage=""
 candidate_install_exit_status=""
+TIMING_MARKER_PATH=""
 
 set_failure_context() {
   failure_class="$1"
@@ -131,6 +132,20 @@ emit_failure_marker() {
     marker+=" candidate_exit_status=$candidate_install_exit_status"
   fi
   printf '%s release_slug=%s source_sha=%s\n' "$marker" "$release_slug" "$target_sha"
+  emit_timing_marker
+}
+
+emit_timing_marker() {
+  local metadata marker
+  [[ -n "$TIMING_MARKER_PATH" ]] || return 0
+  metadata="$(/usr/bin/stat -c '%F:%u:%g:%h:%a:%s' -- "$TIMING_MARKER_PATH" 2>/dev/null || true)"
+  [[ "$metadata" =~ ^'regular file':0:0:1:600:([1-9][0-9]*)$ \
+    && "${BASH_REMATCH[1]}" -le 32768 ]] || return 0
+  marker="$(< "$TIMING_MARKER_PATH")"
+  if [[ "$marker" =~ ^RELEASE_PHASE_TIMING\ schema=1\ payload_b64=([A-Za-z0-9+/]+={0,2})$ \
+    && "${#marker}" -le 32768 ]]; then
+    printf '%s\n' "$marker"
+  fi
 }
 
 fail() {
@@ -962,6 +977,8 @@ if candidate_result="$(
     "$target_sha" "$artifact_run_id" "$artifact_attempt" "$host_tools_sha" \
     <<'PY'
 import errno
+import base64
+from datetime import datetime
 import json
 import os
 import re
@@ -989,6 +1006,7 @@ stdout_observed = stderr_observed = 0
 stdout_stored = stderr_stored = 0
 exit_status = None
 metadata_written = False
+timing_marker = None
 write_failed = False
 read_failed = False
 interrupted_signal = None
@@ -1418,6 +1436,89 @@ finally:
             install_diag_class = marker_match.group("class").decode("ascii")
             install_diag_stage = marker_match.group("stage").decode("ascii")
             install_diag_exit = marker_match.group("status").decode("ascii")
+phase_timing_status = "unavailable"
+if capture_state == "complete" and stdout_observed <= capture_limit:
+    try:
+        stdout_fd = os.open(
+            "candidate.stdout", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+            dir_fd=run_fd,
+        )
+        try:
+            raw_stdout = os.read(stdout_fd, capture_limit + 1)
+        finally:
+            os.close(stdout_fd)
+        marker_prefix = b"RELEASE_PHASE_TIMING schema=1 payload_b64="
+        timing_lines = [
+            line for line in raw_stdout.splitlines(keepends=True)
+            if line.startswith(marker_prefix)
+        ]
+        if len(timing_lines) == 1 and timing_lines[0].endswith(b"\n"):
+            marker = timing_lines[0][:-1]
+            encoded = marker[len(marker_prefix):]
+            if 0 < len(marker) <= 32768:
+                raw = base64.b64decode(encoded, validate=True)
+                def unique_pairs(pairs):
+                    result = {}
+                    for key, value in pairs:
+                        if key in result:
+                            raise ValueError("duplicate timing key")
+                        result[key] = value
+                    return result
+
+                payload = json.loads(raw.decode("ascii"), object_pairs_hook=unique_pairs)
+                phase_names = {
+                    "quiesce", "stage", "migration", "pointer_activation", "restart",
+                    "readiness", "nginx", "smoke", "commit", "recovery",
+                }
+                phases = payload.get("phases") if isinstance(payload, dict) else None
+                if (
+                    isinstance(payload, dict)
+                    and set(payload) == {
+                        "schema", "run_id", "run_attempt", "source_sha", "release_slug",
+                        "operation_id", "outcome", "phase_status", "phases",
+                    }
+                    and payload.get("schema") == 1
+                    and payload.get("run_id") == run_id
+                    and payload.get("run_attempt") == attempt
+                    and payload.get("source_sha") == source_sha
+                    and payload.get("release_slug") == release_slug
+                    and payload.get("outcome") in {"passed", "failed", "review"}
+                    and payload.get("phase_status") in {"complete", "partial"}
+                    and isinstance(payload.get("operation_id"), str)
+                    and re.fullmatch(r"[0-9a-f]{32}", payload["operation_id"]) is not None
+                    and isinstance(phases, dict)
+                    and 0 < len(phases) <= len(phase_names)
+                    and set(phases) <= phase_names
+                ):
+                    for phase in phases.values():
+                        if (
+                            not isinstance(phase, dict)
+                            or set(phase) != {"start_at", "end_at", "elapsed_ms"}
+                            or not isinstance(phase.get("start_at"), str)
+                            or phase.get("end_at") is not None and not isinstance(phase.get("end_at"), str)
+                            or phase.get("elapsed_ms") is not None
+                            and (type(phase.get("elapsed_ms")) is not int or not 0 <= phase["elapsed_ms"] <= 86_400_000)
+                            or (phase.get("end_at") is None) != (phase.get("elapsed_ms") is None)
+                        ):
+                            raise ValueError("timing phase is not closed")
+                        datetime.fromisoformat(phase["start_at"].replace("Z", "+00:00"))
+                        if phase["end_at"] is not None:
+                            datetime.fromisoformat(phase["end_at"].replace("Z", "+00:00"))
+                    timing_marker = marker + b"\n"
+                    timing_fd = os.open(
+                        "timing.marker",
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                        0o600,
+                        dir_fd=run_fd,
+                    )
+                    try:
+                        write_all(timing_fd, timing_marker)
+                        os.fsync(timing_fd)
+                    finally:
+                        os.close(timing_fd)
+                    phase_timing_status = "complete"
+    except (OSError, ValueError, TypeError, UnicodeError, json.JSONDecodeError):
+        timing_marker = None
     metadata = {
         "schema": 1,
         "source_sha": source_sha,
@@ -1440,6 +1541,7 @@ finally:
         "stderr_truncated": stderr_observed > capture_limit,
         "capture_limit_bytes_per_stream": capture_limit,
         "capture_timeout_seconds": capture_timeout_seconds,
+        "phase_timing_status": phase_timing_status,
     }
     try:
         fd = opened_files["candidate.json"]
@@ -1468,8 +1570,9 @@ finally:
             os.fsync(run_fd)
             os.close(run_fd)
             run_fd = None
-            os.rmdir(run_name, dir_fd=root_fd)
-            os.fsync(root_fd)
+            if timing_marker is None:
+                os.rmdir(run_name, dir_fd=root_fd)
+                os.fsync(root_fd)
         except OSError:
             capture_state = "cleanup_failed"
     fd = opened_files.pop("candidate.json", None)
@@ -1521,6 +1624,14 @@ else
   set_failure_context preflight preflight internal
   fail "candidate diagnostic capture could not be started"
 fi
+timing_candidate_dir="/var/tmp/oldsparky-release-diagnostics/${artifact_run_id}-${artifact_attempt}"
+timing_candidate_dir_metadata="$(/usr/bin/stat -c '%F:%u:%g:%h:%a' -- "$timing_candidate_dir" 2>/dev/null || true)"
+timing_marker_metadata="$(/usr/bin/stat -c '%F:%u:%g:%h:%a:%s' -- "$timing_candidate_dir/timing.marker" 2>/dev/null || true)"
+if [[ "$timing_candidate_dir_metadata" == 'directory:0:0:2:700' \
+  && "$timing_marker_metadata" =~ ^'regular file':0:0:1:600:([1-9][0-9]*)$ \
+  && "${BASH_REMATCH[1]}" -le 32768 ]]; then
+  TIMING_MARKER_PATH="$timing_candidate_dir/timing.marker"
+fi
 if [[ "$candidate_status" != "none" && "$candidate_status" != "0" ]]; then
   candidate_diag_state="$install_diag_state"
   candidate_diag_reason="$install_diag_reason"
@@ -1559,7 +1670,6 @@ if (( candidate_status != 0 )); then
   set_failure_context deployment candidate activation_failed
   fail_with_status "$candidate_status"
 fi
-
 # The candidate deploy process has returned, but the release lock
 # remains held by this shell for all runtime-profile writes,
 # restarts/readiness checks and final smoke evidence below.
@@ -2034,3 +2144,8 @@ esac
 
 printf 'RELEASE_DEPLOY schema=1 status=passed class=deployment release_slug=%s source_sha=%s\n' \
   "$release_slug" "$target_sha"
+emit_timing_marker
+if [[ -n "$TIMING_MARKER_PATH" ]]; then
+  rm -f -- "$TIMING_MARKER_PATH"
+  rmdir -- "${TIMING_MARKER_PATH%/*}" 2>/dev/null || true
+fi

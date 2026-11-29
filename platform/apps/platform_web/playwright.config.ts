@@ -46,7 +46,13 @@ export default defineConfig({
   // Deterministic CI must expose failures instead of retrying them silently.
   retries: 0,
   reporter: process.env.CI
-    ? [["list"], ["html", { outputFolder: "playwright-report", open: "never" }]]
+    ? process.env.PLATFORM_WEB_HERMETIC_SMOKE_SUMMARY
+      ? [
+          ["list"],
+          ["html", { outputFolder: "playwright-report", open: "never" }],
+          ["./tests/support/web-hermetic-smoke-summary.cjs"]
+        ]
+      : [["list"], ["html", { outputFolder: "playwright-report", open: "never" }]]
     : [["list"]],
   use: {
     baseURL: process.env.PLAYWRIGHT_BASE_URL ?? "http://127.0.0.1:3100",

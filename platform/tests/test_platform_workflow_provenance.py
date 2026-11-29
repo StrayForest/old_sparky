@@ -143,6 +143,7 @@ class WorkflowProvenanceTests(unittest.TestCase):
         latest_attempt: int = 1,
         timeout_probe: bool = False,
         job_rows: list[dict[str, str]] | None = None,
+        jobs_api_fail: bool = False,
     ) -> tuple[subprocess.CompletedProcess[str], list[str], str]:
         workflow = yaml.safe_load(STATUS_FINALIZER_WORKFLOW.read_text(encoding="utf-8"))
         shell = workflow["jobs"]["finalize-status"]["steps"][0]["run"]
@@ -250,6 +251,8 @@ class WorkflowProvenanceTests(unittest.TestCase):
                 "Documentation consistency",
                 "Migration scenarios",
                 "Verification contract",
+                "Web hermetic build",
+                "Web hermetic core",
             ]
             if job_rows is None:
                 job_rows = [
@@ -261,6 +264,11 @@ class WorkflowProvenanceTests(unittest.TestCase):
                 ] + [
                     {
                         "name": "Backend privileged ephemeral contour (${{ matrix.shard }})",
+                        "status": "completed",
+                        "conclusion": "skipped",
+                    },
+                    {
+                        "name": "Web hermetic smoke (${{ matrix.shard }})",
                         "status": "completed",
                         "conclusion": "skipped",
                     }
@@ -300,6 +308,8 @@ class WorkflowProvenanceTests(unittest.TestCase):
                             url = request.full_url
                             if not url.endswith("/jobs?per_page=100"):
                                 raise RuntimeError("unexpected API endpoint")
+                            if os.environ.get("JOBS_API_FAIL") == "1":
+                                raise OSError("simulated jobs API failure")
                             return Response(url, Path(os.environ["JOBS_PAYLOAD"]).read_bytes())
 
                     urllib.request.build_opener = lambda *args: Opener()
@@ -329,6 +339,7 @@ class WorkflowProvenanceTests(unittest.TestCase):
                     "LATEST_RUN": str(latest_path),
                     "REQUEST_LOG": str(log_path),
                     "JOBS_PAYLOAD": str(jobs_path),
+                    "JOBS_API_FAIL": "1" if jobs_api_fail else "0",
                     "PYTHONPATH": str(root),
                 }
             )
@@ -363,6 +374,11 @@ class WorkflowProvenanceTests(unittest.TestCase):
         self.assertIn(f"target_sha={self.SHA}", output)
         self.assertIn("publish=true", output)
         self.assertIn("https://github.com/StrayForest/old_sparky/actions/runs/12345/attempts/1", output)
+        self.assertIn("failure_context=platform-baseline-runtime", output)
+        self.assertIn(f"failure_target_sha={self.SHA}", output)
+        self.assertIn("failure_run_id=12345", output)
+        self.assertIn("failure_run_attempt=1", output)
+        self.assertIn("failure_workflow_id=77", output)
 
         required_success_jobs = {
             "CI route classifier",
@@ -390,13 +406,20 @@ class WorkflowProvenanceTests(unittest.TestCase):
                 "Documentation consistency",
                 "Migration scenarios",
                 "Verification contract",
+                "Web hermetic build",
+                "Web hermetic core",
             )
         ] + [
             {
                 "name": "Backend privileged ephemeral contour (${{ matrix.shard }})",
                 "status": "completed",
                 "conclusion": "skipped",
-            }
+            },
+            {
+                "name": "Web hermetic smoke (${{ matrix.shard }})",
+                "status": "completed",
+                "conclusion": "skipped",
+            },
         ]
         invalid_rows = {
             "proof-job-missing": [row for row in valid_rows if row["name"] != "Trusted dev immutable release runtime"],
@@ -412,6 +435,9 @@ class WorkflowProvenanceTests(unittest.TestCase):
                 for row in valid_rows
             ],
             "skipped-gate-missing": [row for row in valid_rows if row["name"] != "Backend DB-free contours"],
+            "web-build-gate-missing": [row for row in valid_rows if row["name"] != "Web hermetic build"],
+            "web-core-gate-missing": [row for row in valid_rows if row["name"] != "Web hermetic core"],
+            "web-aggregate-gate-missing": [row for row in valid_rows if row["name"] != "Web hermetic"],
             "skipped-gate-duplicate": [*valid_rows, dict(next(row for row in valid_rows if row["name"] == "Security gates"))],
             "skipped-gate-unexpected-success": [
                 {**row, "conclusion": "success"} if row["name"] == "Backend PostgreSQL and Redis integration" else row
@@ -451,6 +477,30 @@ class WorkflowProvenanceTests(unittest.TestCase):
                 else row
                 for row in valid_rows
             ],
+            "web-smoke-shard-duplicate": [
+                *valid_rows,
+                dict(next(row for row in valid_rows if row["name"] == "Web hermetic smoke (${{ matrix.shard }})")),
+            ],
+            "web-smoke-expanded-shards": [
+                row for row in valid_rows
+                if row["name"] != "Web hermetic smoke (${{ matrix.shard }})"
+            ] + [
+                {
+                    "name": name,
+                    "status": "completed",
+                    "conclusion": "skipped",
+                }
+                for name in (
+                    "Web hermetic smoke (desktop-mobile)",
+                    "Web hermetic smoke (wide-tablet)",
+                )
+            ],
+            "web-smoke-shard-wrong-conclusion": [
+                {**row, "conclusion": "success"}
+                if row["name"] == "Web hermetic smoke (${{ matrix.shard }})"
+                else row
+                for row in valid_rows
+            ],
         }
         for case, rows in invalid_rows.items():
             with self.subTest(case=case):
@@ -484,7 +534,7 @@ class WorkflowProvenanceTests(unittest.TestCase):
                 "https://api.github.com/repos/StrayForest/old_sparky/actions/workflows/77",
             ],
         )
-        timeout, timeout_requests, _ = self._run_finalizer_dispatch_wait(
+        timeout, timeout_requests, timeout_output = self._run_finalizer_dispatch_wait(
             attempt_state="timeout",
             timeout_probe=True,
         )
@@ -492,10 +542,11 @@ class WorkflowProvenanceTests(unittest.TestCase):
         self.assertIn("Timed out waiting for the exact baseline proof attempt", timeout.stderr)
         self.assertGreaterEqual(len(timeout_requests), 1)
         self.assertTrue(all("/attempts/1" in request for request in timeout_requests))
+        self.assertNotIn("failure_context=platform-baseline-runtime", timeout_output)
 
     def _run_finalizer_terminal_post(self, *, latest_attempt: int) -> tuple[subprocess.CompletedProcess[str], list[str]]:
         workflow = yaml.safe_load(STATUS_FINALIZER_WORKFLOW.read_text(encoding="utf-8"))
-        shell = workflow["jobs"]["finalize-status"]["steps"][1]["run"]
+        shell = workflow["jobs"]["finalize-status"]["steps"][2]["run"]
         marker = f"platform-baseline-runtime-v1:{self.SHA}:s111.1:a222.1:d333.1:r12345.1"
         latest_run = {
             "id": 12345,
@@ -587,6 +638,260 @@ class WorkflowProvenanceTests(unittest.TestCase):
             )
             requests = request_log.read_text(encoding="utf-8").splitlines() if request_log.exists() else []
             return result, requests
+
+    def _run_finalizer_failure_post(
+        self,
+        *,
+        latest_attempt: int = 1,
+        latest_sha: str | None = None,
+        latest_run_id: int = 12345,
+        latest_actor: str = "github-actions[bot]",
+        latest_repository: str = "StrayForest/old_sparky",
+        post_fail: bool = False,
+    ) -> tuple[subprocess.CompletedProcess[str], list[dict[str, str]]]:
+        workflow = yaml.safe_load(STATUS_FINALIZER_WORKFLOW.read_text(encoding="utf-8"))
+        shell = workflow["jobs"]["finalize-status"]["steps"][1]["run"]
+        marker = f"platform-baseline-runtime-v1:{self.SHA}:s111.1:a222.1:d333.1:r12345.1"
+        latest = {
+            "id": latest_run_id,
+            "run_attempt": latest_attempt,
+            "workflow_id": 77,
+            "status": "completed",
+            "conclusion": "success",
+            "event": "workflow_dispatch",
+            "head_branch": "dev",
+            "head_sha": latest_sha or self.SHA,
+            "html_url": "https://github.com/StrayForest/old_sparky/actions/runs/12345",
+            "path": ".github/workflows/platform-security.yml",
+            "actor": {"login": latest_actor},
+            "repository": {"full_name": latest_repository},
+            "display_title": marker,
+            "name": marker,
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            fake_curl = fake_bin / "curl"
+            fake_curl.write_text(
+                textwrap.dedent(
+                    """\
+                    #!/usr/bin/python3
+                    import json
+                    import os
+                    from pathlib import Path
+                    import sys
+
+                    args = sys.argv[1:]
+                    method = args[args.index("--request") + 1] if "--request" in args else "GET"
+                    url = next(value for value in args if value.startswith("https://"))
+                    if method == "GET":
+                        Path(args[args.index("--output") + 1]).write_text(
+                            Path(os.environ["LATEST_RUN"]).read_text(), encoding="utf-8"
+                        )
+                    elif method == "POST":
+                        with open(os.environ["REQUEST_LOG"], "a", encoding="utf-8") as log:
+                            log.write(json.dumps({"method": method, "url": url, "payload": args[args.index("--data") + 1]}) + "\\n")
+                        if os.environ.get("POST_FAIL") == "1":
+                            raise SystemExit("simulated status API failure")
+                        print("{}")
+                    else:
+                        raise SystemExit("unexpected request method")
+                    """
+                ),
+                encoding="utf-8",
+            )
+            fake_curl.chmod(0o755)
+            runner_temp = root / "runner"
+            runner_temp.mkdir()
+            latest_path = root / "latest.json"
+            latest_path.write_text(json.dumps(latest), encoding="utf-8")
+            request_log = root / "requests.jsonl"
+            environment = os.environ.copy()
+            environment.update(
+                {
+                    "PATH": f"{fake_bin}:{os.environ['PATH']}",
+                    "RUNNER_TEMP": str(runner_temp),
+                    "GITHUB_API_URL": "https://api.github.com",
+                    "GITHUB_REPOSITORY": "StrayForest/old_sparky",
+                    "GH_TOKEN": "test-token",
+                    "FINALIZER_EVENT_NAME": "workflow_dispatch",
+                    "FAILURE_CONTEXT": "platform-baseline-runtime",
+                    "TARGET_SHA": self.SHA,
+                    "TARGET_URL": "https://github.com/StrayForest/old_sparky/actions/runs/12345/attempts/1",
+                    "PROOF_RUN_ID": "12345",
+                    "PROOF_RUN_ATTEMPT": "1",
+                    "PROOF_WORKFLOW_ID": "77",
+                    "LATEST_RUN": str(latest_path),
+                    "REQUEST_LOG": str(request_log),
+                    "POST_FAIL": "1" if post_fail else "0",
+                }
+            )
+            environment.pop("BASH_ENV", None)
+            environment.pop("ENV", None)
+            result = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", shell],
+                check=False,
+                capture_output=True,
+                text=True,
+                env=environment,
+                timeout=5,
+            )
+            requests = [json.loads(line) for line in request_log.read_text(encoding="utf-8").splitlines()] if request_log.exists() else []
+            return result, requests
+
+    def test_baseline_finalizer_authenticated_failure_is_attempt_bound_and_fail_fast(self) -> None:
+        invalid_jobs = [
+            row for row in (
+                [
+                    {"name": name, "status": "completed", "conclusion": "success"}
+                    for name in (
+                        "CI route classifier",
+                        "Authenticate internal baseline runtime proof",
+                        "Exact-source host-tools pin preflight",
+                        "Conditional release runtime fixture",
+                        "Trusted dev immutable release runtime",
+                        "status-start",
+                        "status-final",
+                        "Dispatch exact baseline proof finalizer",
+                    )
+                ]
+                + [
+                    {"name": name, "status": "completed", "conclusion": "skipped"}
+                    for name in (
+                        "Backend DB-free contours",
+                        "Backend PostgreSQL and Redis integration",
+                        "Backend aggregate",
+                        "Python quality",
+                        "Security gates",
+                        "web-quality",
+                        "Web hermetic",
+                        "Documentation consistency",
+                        "Migration scenarios",
+                        "Verification contract",
+                        "Web hermetic build",
+                        "Web hermetic core",
+                    )
+                ]
+                + [
+                    {"name": name, "status": "completed", "conclusion": "skipped"}
+                    for name in (
+                        "Backend privileged ephemeral contour (${{ matrix.shard }})",
+                        "Web hermetic smoke (${{ matrix.shard }})",
+                    )
+                ]
+            )
+            if row["name"] != "Backend DB-free contours"
+        ]
+        rejected, _, output = self._run_finalizer_dispatch_wait(
+            attempt_state="pending-then-success",
+            job_rows=invalid_jobs,
+        )
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("internal baseline skipped gate", rejected.stderr)
+        self.assertIn("failure_context=platform-baseline-runtime", output)
+        self.assertIn("failure_run_id=12345", output)
+        self.assertIn("failure_run_attempt=1", output)
+
+        malformed, _, malformed_output = self._run_finalizer_dispatch_wait(
+            attempt_state="pending-then-success",
+            job_rows=[{"name": 7, "status": "completed", "conclusion": "success"}],
+        )
+        self.assertNotEqual(malformed.returncode, 0)
+        self.assertIn("job identity is malformed", malformed.stderr)
+        self.assertIn("failure_context=platform-baseline-runtime", malformed_output)
+
+        api_failed, _, api_failed_output = self._run_finalizer_dispatch_wait(
+            attempt_state="pending-then-success",
+            jobs_api_fail=True,
+        )
+        self.assertNotEqual(api_failed.returncode, 0)
+        self.assertIn("failure_context=platform-baseline-runtime", api_failed_output)
+
+        failure, requests = self._run_finalizer_failure_post()
+        workflow = yaml.safe_load(STATUS_FINALIZER_WORKFLOW.read_text(encoding="utf-8"))
+        failure_step = workflow["jobs"]["finalize-status"]["steps"][1]
+        self.assertIn("failure()", failure_step["if"])
+        self.assertIn("steps.status.outputs.failure_context", failure_step["if"])
+        self.assertEqual(failure.returncode, 0, failure.stderr)
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(requests[0]["method"], "POST")
+        self.assertEqual(
+            requests[0]["url"],
+            f"https://api.github.com/repos/StrayForest/old_sparky/statuses/{self.SHA}",
+        )
+        self.assertEqual(
+            json.loads(requests[0]["payload"]),
+            {
+                "state": "failure",
+                "description": "Platform security or build failed",
+                "target_url": "https://github.com/StrayForest/old_sparky/actions/runs/12345/attempts/1",
+                "context": "platform-baseline-runtime",
+            },
+        )
+
+        proof_source = (TOOLS / "platform_baseline_runtime_proof.py").read_text(encoding="utf-8")
+        self.assertIn("terminal_deadline = time.monotonic() + 10 * 60", proof_source)
+        self.assertIn("timed out waiting for the exact baseline runtime terminal marker", proof_source)
+        filter_start = proof_source.index("exact_attempt_statuses = [")
+        latest_select = proof_source.index("marker = latest_context_status(", filter_start)
+        exact_filter = proof_source[filter_start:latest_select]
+        self.assertIn('status.get("context") == BASELINE_RUNTIME_STATUS_CONTEXT', exact_filter)
+        self.assertIn('status.get("target_url") == terminal_url', exact_filter)
+        now = datetime(2026, 10, 5, 12, tzinfo=timezone.utc)
+        current_url = "https://github.com/StrayForest/old_sparky/actions/runs/12345/attempts/2"
+        old_attempt_failure = {
+            "id": 1,
+            "context": "platform-baseline-runtime",
+            "state": "failure",
+            "target_url": "https://github.com/StrayForest/old_sparky/actions/runs/12345/attempts/1",
+            "updated_at": "2026-10-05T11:59:00Z",
+        }
+        current_attempt_success = {
+            **old_attempt_failure,
+            "id": 2,
+            "state": "success",
+            "target_url": current_url,
+            "updated_at": "2026-10-05T11:58:00Z",
+        }
+        exact_attempt_rows = [
+            row
+            for row in (old_attempt_failure, current_attempt_success)
+            if row.get("context") == "platform-baseline-runtime"
+            and row.get("target_url") == current_url
+        ]
+        selected = latest_context_status(
+            exact_attempt_rows,
+            context="platform-baseline-runtime",
+            now=now,
+            max_age=None,
+        )
+        self.assertEqual(selected["state"], "success")
+        self.assertEqual(selected["target_url"], current_url)
+
+        for kwargs in (
+            {"latest_attempt": 2},
+            {"latest_sha": "b" * 40},
+            {"latest_run_id": 98765},
+            {"latest_actor": "untrusted-user"},
+            {"latest_repository": "fork/old_sparky"},
+        ):
+            with self.subTest(latest=kwargs):
+                stale, stale_requests = self._run_finalizer_failure_post(**kwargs)
+                self.assertNotEqual(stale.returncode, 0)
+                self.assertIn("no longer the exact latest successful attempt", stale.stderr)
+                self.assertEqual(stale_requests, [])
+
+        unavailable, unavailable_requests = self._run_finalizer_failure_post(post_fail=True)
+        self.assertNotEqual(unavailable.returncode, 0)
+        self.assertEqual(len(unavailable_requests), 1)
+        self.assertEqual(unavailable_requests[0]["method"], "POST")
+
+        _, preauth_output, _ = self._run_finalizer_dispatch_wait(
+            attempt_state="pending-then-success",
+            latest_attempt=2,
+        )
+        self.assertNotIn("failure_context=platform-baseline-runtime", preauth_output)
 
     def test_baseline_finalizer_late_recheck_blocks_post_when_attempt_changes(self) -> None:
         success, success_requests = self._run_finalizer_terminal_post(latest_attempt=1)
@@ -2270,6 +2575,8 @@ class WorkflowProvenanceTests(unittest.TestCase):
                 "Backend privileged ephemeral contour (remaining)", "Backend aggregate", "Python quality",
                 "Security gates", "web-quality", "Web hermetic", "Documentation consistency",
                 "Migration scenarios", "Verification contract", "status-final",
+                "Web hermetic build", "Web hermetic core",
+                "Web hermetic smoke (desktop-mobile)", "Web hermetic smoke (wide-tablet)",
             )
             result = [
                 {"name": name, "status": "completed", "conclusion": "success"}
@@ -2801,7 +3108,7 @@ class WorkflowProvenanceTests(unittest.TestCase):
                     ],
                 },
                 f"{api_base}/actions/runs/567/attempts/1/jobs?per_page=100": {
-                    "total_count": 15,
+                    "total_count": 19,
                     "jobs": [
                         {"name": name, "status": "completed", "conclusion": "success"}
                         for name in (
@@ -2814,6 +3121,10 @@ class WorkflowProvenanceTests(unittest.TestCase):
                             "Security gates",
                             "web-quality",
                             "Web hermetic",
+                            "Web hermetic build",
+                            "Web hermetic core",
+                            "Web hermetic smoke (desktop-mobile)",
+                            "Web hermetic smoke (wide-tablet)",
                             "Documentation consistency",
                             "Migration scenarios",
                             "Verification contract",

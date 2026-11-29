@@ -455,6 +455,43 @@ production source SHA `97db79b681dd90cc8e89dd91f549610c943c16b8` is recorded in
 Any future perimeter, listener or trust-configuration change requires a fresh
 proof run before the affected release is approved.
 
+## Release timing and availability evidence
+
+For a normal `deploy`, the candidate records a private schema-1 timing sidecar
+under `shared/` while holding the canonical release lock. It binds the exact
+release slug, source SHA, GitHub run/attempt and transaction `operation_id`;
+it is diagnostic only and does not extend or replace the closed transaction
+receipt schema. UTC phase boundaries and host-monotonic durations cover
+quiesce, staging, migration, pointer activation, restart, readiness, Nginx,
+smoke, commit and failure recovery. On failure, only completed boundaries are
+reported; missing timing identity yields `unavailable`.
+
+The fixed supervisor validates the sidecar against the closed phase allowlist
+and source tuple before forwarding one bounded timing marker. The immutable
+host-tools dispatcher validates the marker again. Invalid or missing timing
+data is reported as unavailable and cannot change deployment status, skip
+rollback, or hide a health failure. Old operation receipts remain valid and
+have no timing fields.
+
+The runner starts an independent, unauthenticated GET sampler immediately
+before the normal production SSH operation. It calls only `https://old-sparky.com/`
+and `/api/v1/health/ready`, at most once per 15 seconds, with a four-second
+request timeout and no redirects. It stores timestamps, endpoint key, HTTP
+status class, latency and bounded network/timeout outcome; it never reads a
+response body or sends credentials or writes. Sampling runs only for actual
+`deploy`, stops after the remote operation or bounded cancellation cleanup,
+and is uploaded as a private artifact bound to that run/attempt/SHA/slug.
+Probe setup, sample and upload errors are diagnostic availability failures,
+not release gates; existing host readiness, origin/public smoke and rollback
+rules remain authoritative.
+
+Phase intervals and external samples answer different questions. Phase UTC
+timestamps come from the host and probe UTC timestamps from the runner, so do
+not subtract them as if their clocks were synchronized. A failed external
+sample followed by a successful sample brackets an observed interruption at
+the sampling resolution; it does not establish exact downtime. Missing or
+incomplete sampling means availability is unknown, not uninterrupted.
+
 ## Explicit non-goals
 
 - Alembic downgrade is not part of deploy recovery.

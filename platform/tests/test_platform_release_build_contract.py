@@ -4212,6 +4212,49 @@ verify_active_profile_switch_identity
         build_job = workflow_job(deploy_workflow, "build-release")
         self.assertIn("- validate-classifier", build_job)
         self.assertIn("needs.validate-classifier.result == 'success'", build_job)
+        self.assertNotIn("host-capability-preflight", build_job)
+        production_job = workflow_job(deploy_workflow, "production")
+        self.assertIn("- build-release", production_job)
+        self.assertIn("- host-capability-preflight", production_job)
+        self.assertIn(
+            "needs.host-capability-preflight.result == 'success'",
+            production_job,
+        )
+        noop_receipt_job = workflow_job(deploy_workflow, "publish-noop-source-receipt")
+        self.assertIn("- host-capability-preflight", noop_receipt_job)
+        self.assertIn(
+            "needs.host-capability-preflight.result == 'success'",
+            noop_receipt_job,
+        )
+        self.assertIn(
+            "needs.host-capability-preflight.outputs.baseline_identity",
+            noop_receipt_job,
+        )
+        stage_timing = production_job.index("      - name: Stage exact-source release timing helper")
+        cleanup_classifier = production_job.index("      - name: Remove trusted classifier validator")
+        self.assertLess(stage_timing, cleanup_classifier)
+        staging_step = production_job[stage_timing:cleanup_classifier]
+        self.assertIn('git -C "$trusted_root" show "$TRUSTED_SOURCE_SHA:$helper_rel"', staging_step)
+        self.assertIn('git -C "$trusted_root" rev-parse HEAD', staging_step)
+        self.assertIn("mkdir -m 0700", staging_step)
+        self.assertIn("install -m 0600", staging_step)
+        probe_step = production_job.split(
+            "      - name: Run production preflight or deployment", 1
+        )[1].split("      - name: Assemble source-bound release timing evidence", 1)[0]
+        timing_step = production_job.split(
+            "      - name: Assemble source-bound release timing evidence", 1
+        )[1].split("      - name: Upload private release timing evidence", 1)[0]
+        for step in (probe_step, timing_step):
+            self.assertIn("AVAILABILITY_HELPER_PATH", step)
+            self.assertIn("AVAILABILITY_HELPER_SHA256", step)
+            self.assertIn('sha256sum "$trusted_probe"', step)
+            self.assertNotIn("$GITHUB_WORKSPACE/platform/tools/platform_release_availability_probe.py", step)
+        self.assertIn('"external_availability": {"status": "unavailable"', timing_step)
+        timing_cleanup = production_job.split(
+            "      - name: Remove private release timing files", 1
+        )[1].split("      - name: Remove production SSH material", 1)[0]
+        self.assertIn("if: ${{ always() }}", timing_cleanup)
+        self.assertIn('"$RUNNER_TEMP/platform-release-observability-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"', timing_cleanup)
         self.assertIn(
             "platform_production_classifier_artifact.py",
             deploy_workflow,

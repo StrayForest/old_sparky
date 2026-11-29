@@ -154,6 +154,7 @@ from tools.platform_deploy_baseline import (  # noqa: E402
 )
 from tools.platform_workflow_provenance import (  # noqa: E402
     SECURITY_SUCCESS_DESCRIPTION,
+    canonical_attempt_url,
     latest_context_status,
     validate_actions_bot_status,
 )
@@ -288,8 +289,10 @@ while time.monotonic() < deadline:
     time.sleep(min(15, max(0, deadline - time.monotonic())))
 require(child is not None, "timed out waiting for exact baseline runtime child")
 child_id, child_attempt = child
-child_attempt_url = f"{api_base}/repos/{repository}/actions/runs/{child_id}/attempts/{child_attempt}"
-child_run = api_json(child_attempt_url)
+child_attempt_api_url = (
+    f"{api_base}/repos/{repository}/actions/runs/{child_id}/attempts/{child_attempt}"
+)
+child_run = api_json(child_attempt_api_url)
 require(
     isinstance(child_run, dict)
     and child_run.get("status") == "completed"
@@ -305,6 +308,11 @@ require(
     and child_run.get("head_sha") == target
     and child_run.get("actor", {}).get("login") == "github-actions[bot]",
     "exact child workflow attempt metadata is mismatched",
+)
+child_attempt_url = canonical_attempt_url(
+    child_run,
+    expected_run_id=int(child_id),
+    expected_attempt=int(child_attempt),
 )
 child_jobs = paginated_object(
     f"{api_base}/repos/{repository}/actions/runs/{child_id}/attempts/{child_attempt}/jobs",
@@ -327,21 +335,27 @@ def fetch_statuses():
     raise SystemExit("commit status pagination exceeded its page bound")
 
 
-# For this internal lane, the external workflow_run finalizer is the sole
-# terminal writer. The child status-start row remains pending until that
-# finalizer publishes its attempt-bound terminal marker. Treat that marker as
-# required evidence, while the child run/job/receipt validators remain the
+# For this internal lane, the external status-finalizer workflow is the sole
+# terminal writer. The child status-start row remains pending until it
+# publishes its attempt-bound terminal marker. Select only this exact child
+# attempt before choosing the latest row, so another attempt on the same SHA
+# cannot poison this proof. The child run/job/receipt validators remain the
 # authority for runtime-gate success.
-terminal_url = (
-    f"https://github.com/{repository}/actions/runs/{child_id}/attempts/{child_attempt}"
-)
+terminal_url = child_attempt_url
 terminal_deadline = time.monotonic() + 10 * 60
 status_rows = []
 while time.monotonic() < terminal_deadline:
     status_rows = fetch_statuses()
     try:
+        exact_attempt_statuses = [
+            status
+            for status in status_rows
+            if isinstance(status, dict)
+            and status.get("context") == BASELINE_RUNTIME_STATUS_CONTEXT
+            and status.get("target_url") == terminal_url
+        ]
         marker = latest_context_status(
-            status_rows,
+            exact_attempt_statuses,
             context=BASELINE_RUNTIME_STATUS_CONTEXT,
             max_age=None,
         )

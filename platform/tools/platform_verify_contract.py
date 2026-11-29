@@ -748,6 +748,7 @@ def _production_secret_scope_issues(production_text: str) -> list[str]:
             "build-release",
             "preflight",
             "production",
+            "publish-noop-source-receipt",
         )
     }
     for job_id, job in jobs.items():
@@ -1097,10 +1098,19 @@ def _production_secret_scope_issues(production_text: str) -> list[str]:
         if "needs.validate-classifier.result == 'success'" not in build:
             issues.append("candidate build job must require successful classifier validation")
         if (
-            "- host-capability-preflight" not in build
-            or "needs.host-capability-preflight.result == 'success'" not in build
+            "- host-capability-preflight" in build
+            or "needs.host-capability-preflight." in build
         ):
-            issues.append("candidate build job must wait for the immutable host capability gate")
+            issues.append("candidate build job must run independently of the host capability gate")
+
+    noop_receipt = jobs["publish-noop-source-receipt"]
+    if noop_receipt:
+        if "- host-capability-preflight" not in noop_receipt:
+            issues.append("no-op source receipt must depend on host capability preflight")
+        if "needs.host-capability-preflight.result == 'success'" not in noop_receipt:
+            issues.append("no-op source receipt must require successful host capability preflight")
+        if "needs.host-capability-preflight.outputs.baseline_identity" not in noop_receipt:
+            issues.append("no-op source receipt must consume the direct host capability baseline output")
 
     job_env = re.search(
         r"^    env:\n(?P<body>.*?)(?=^    steps:\n)",
@@ -1182,6 +1192,10 @@ def _production_secret_scope_issues(production_text: str) -> list[str]:
         "Create exact actual-deployment mode receipt",
         "Upload exact actual-deployment mode receipt",
     }
+    optional_timing_diagnostics = {
+        "Assemble source-bound release timing evidence",
+        "Upload private release timing evidence",
+    }
     for step in _workflow_step_blocks(production):
         name_match = re.search(r"^      - name:\s*(.*?)\s*$", step, re.MULTILINE)
         if name_match is None:
@@ -1190,6 +1204,11 @@ def _production_secret_scope_issues(production_text: str) -> list[str]:
         if name in optional_receipts:
             if "continue-on-error: true" not in step:
                 issues.append(f"{name} must remain best-effort after a successful deploy")
+        elif name in optional_timing_diagnostics:
+            if "continue-on-error: true" not in step:
+                issues.append(f"{name} must remain diagnostic and best-effort")
+            if "if: ${{ always() && inputs.mode == 'deploy' }}" not in step:
+                issues.append(f"{name} must run only as an actual-deploy diagnostic")
         elif "continue-on-error" in step:
             issues.append(f"production step must propagate failure: {name}")
 
