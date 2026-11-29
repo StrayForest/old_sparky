@@ -30,6 +30,11 @@ def _configure_platform_import_root(script_file: Path) -> Path:
 
 _configure_platform_import_root(Path(__file__))
 
+# This helper may be launched by a separately managed recovery contour. Keep
+# imports from writing bytecode into its immutable LiveQA payload even if the
+# caller does not pass Python's -B flag or preserves ambient bytecode settings.
+sys.dont_write_bytecode = True
+
 from sqlalchemy import select
 
 import platform_cleanup_live_user_qa as cleanup_tool

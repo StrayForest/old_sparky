@@ -160,6 +160,7 @@ The 11 catalogued `test_platform_load_runtime` cases that create real PID namesp
 status, no-follow setup, cleanup and descendant termination. Successful captures are removed after reap and durable metadata;
 failed ones stay root-only for scoped owner cleanup, and raw output never enters logs.
 `release-runtime` also covers candidate preflight stage markers through the producer, wrapper, supervisor and dispatcher using synthetic values.
+It also owns the active LiveQA cache repair's guard-only and guard-plus-machine-lock shape tests, including strict post-move validation, rollback and refusal of all other shapes, plus unprotected subprocess tests for the staged builder and recovery importer no-cache boundary.
 `test_cloudflare_failed_oneshot_is_quiescent_only_with_empty_cgroup_contract` is a root-only
 `backend-privileged`/`release-runtime` fixture accepting only failed process-free oneshots with empty `ControlGroup`; all else
 fails closed. Privileged release-lock tests hold a serial test guard and use unique root-owned files directly beneath `/run/lock`;

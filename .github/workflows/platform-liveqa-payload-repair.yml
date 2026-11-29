@@ -333,12 +333,18 @@ jobs:
             cleanup_rc=$?
             set -e
             if (( original_rc == 0 && cleanup_rc == 0 )); then
+              result_matches=false
               case "$OPERATION" in
-                prepare) expected_result="LIVE_QA_PAYLOAD_BYTECODE_REPAIR status=prepared plan_sha256=${plan_sha:-} extra_file_count=2" ;;
-                apply) expected_result="LIVE_QA_PAYLOAD_BYTECODE_REPAIR status=validated plan_sha256=${plan_sha:-} quarantined_file_count=2" ;;
-                *) expected_result="" ;;
+                prepare)
+                  if [[ "$operation_result_line" =~ ^LIVE_QA_PAYLOAD_BYTECODE_REPAIR[[:space:]]status=prepared[[:space:]]plan_sha256=([0-9a-f]{64})[[:space:]]extra_file_count=(1|2)$ ]] \
+                    && [[ "${BASH_REMATCH[1]}" == "${plan_sha:-}" ]]; then result_matches=true; fi
+                  ;;
+                apply)
+                  if [[ "$operation_result_line" =~ ^LIVE_QA_PAYLOAD_BYTECODE_REPAIR[[:space:]]status=validated[[:space:]]plan_sha256=([0-9a-f]{64})[[:space:]]quarantined_file_count=(1|2)$ ]] \
+                    && [[ "${BASH_REMATCH[1]}" == "${plan_sha:-}" ]]; then result_matches=true; fi
+                  ;;
               esac
-              if [[ "${plan_sha:-}" =~ ^[0-9a-f]{64}$ && "$operation_result_line" == "$expected_result" ]]; then
+              if [[ "${plan_sha:-}" =~ ^[0-9a-f]{64}$ && "$result_matches" == true ]]; then
                 write_outcome completed complete 0 0 none "$plan_sha" none none
                 printf '%s\n' "$operation_result_line"
                 printf 'plan_sha256=%s\n' "$plan_sha" >> "$GITHUB_OUTPUT"
@@ -548,9 +554,9 @@ jobs:
             exit "$helper_rc"
           fi
           if [[ "$operation" == prepare ]]; then
-            [[ "$helper_output" =~ ^LIVE_QA_PAYLOAD_BYTECODE_REPAIR[[:space:]]status=prepared[[:space:]]plan_sha256=[0-9a-f]{64}[[:space:]]extra_file_count=2$ ]]
+            [[ "$helper_output" =~ ^LIVE_QA_PAYLOAD_BYTECODE_REPAIR[[:space:]]status=prepared[[:space:]]plan_sha256=[0-9a-f]{64}[[:space:]]extra_file_count=(1|2)$ ]]
           else
-            [[ "$helper_output" =~ ^LIVE_QA_PAYLOAD_BYTECODE_REPAIR[[:space:]]status=validated[[:space:]]plan_sha256=[0-9a-f]{64}[[:space:]]quarantined_file_count=2$ ]]
+            [[ "$helper_output" =~ ^LIVE_QA_PAYLOAD_BYTECODE_REPAIR[[:space:]]status=validated[[:space:]]plan_sha256=[0-9a-f]{64}[[:space:]]quarantined_file_count=(1|2)$ ]]
           fi
           printf '%s\n' "$helper_output"
           LOCKED
@@ -614,7 +620,7 @@ jobs:
           operation = sys.argv[2]
           if len(lines) != 1:
               raise SystemExit("Remote repair returned an invalid bounded status")
-          pattern = (r"LIVE_QA_PAYLOAD_BYTECODE_REPAIR status=prepared plan_sha256=([0-9a-f]{64}) extra_file_count=2" if operation == "prepare" else r"LIVE_QA_PAYLOAD_BYTECODE_REPAIR status=validated plan_sha256=([0-9a-f]{64}) quarantined_file_count=2")
+          pattern = (r"LIVE_QA_PAYLOAD_BYTECODE_REPAIR status=prepared plan_sha256=([0-9a-f]{64}) extra_file_count=(1|2)" if operation == "prepare" else r"LIVE_QA_PAYLOAD_BYTECODE_REPAIR status=validated plan_sha256=([0-9a-f]{64}) quarantined_file_count=(1|2)")
           match = re.fullmatch(pattern, lines[0])
           if match is None:
               raise SystemExit("Remote repair returned an invalid bounded status")

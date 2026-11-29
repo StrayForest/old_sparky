@@ -4,6 +4,8 @@ import importlib.util
 import io
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -24,6 +26,68 @@ SPEC.loader.exec_module(recovery)
 
 
 class RecoverLiveUserQaTests(unittest.TestCase):
+    def test_recovery_importer_disables_bytecode_before_guard_import(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            tools = Path(temporary) / "platform" / "tools"
+            tools.mkdir(parents=True)
+            shutil.copyfile(SCRIPT_PATH, tools / SCRIPT_PATH.name)
+            shutil.copyfile(
+                TOOLS_ROOT / "platform_live_qa_guard.py",
+                tools / "platform_live_qa_guard.py",
+            )
+            shutil.copyfile(
+                TOOLS_ROOT / "platform_live_qa_machine_lock.py",
+                tools / "platform_live_qa_machine_lock.py",
+            )
+            stubs = Path(temporary) / "stubs"
+            package = stubs / "python_packages" / "platform_infra"
+            package.mkdir(parents=True)
+            (stubs / "sqlalchemy.py").write_text(
+                "def select(*args, **kwargs): return None\n", encoding="ascii"
+            )
+            (stubs / "platform_cleanup_live_user_qa.py").write_text(
+                "# import-only recovery fixture\n", encoding="ascii"
+            )
+            (stubs / "python_packages" / "__init__.py").write_text("", encoding="ascii")
+            (stubs / "python_packages" / "platform_infra" / "__init__.py").write_text(
+                "", encoding="ascii"
+            )
+            (package / "config.py").write_text(
+                "def get_settings(): return None\n"
+                "def validate_platform_settings(settings): return None\n",
+                encoding="ascii",
+            )
+            (package / "db.py").write_text(
+                "def dispose_engine(): return None\n"
+                "def session_factory(): return None\n",
+                encoding="ascii",
+            )
+            (package / "models.py").write_text("class Tournament: pass\n", encoding="ascii")
+            env = dict(os.environ)
+            env.pop("PYTHONDONTWRITEBYTECODE", None)
+            env.pop("PYTHONHOME", None)
+            env["PYTHONPATH"] = str(stubs)
+            completed = subprocess.run(
+                [sys.executable, str(tools / SCRIPT_PATH.name), "--help"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+                timeout=20,
+                env=env,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            cache_dir = tools / "__pycache__"
+            self.assertFalse(
+                list(cache_dir.glob("platform_live_qa_guard.*.pyc")),
+                "guard import wrote bytecode into the payload",
+            )
+            self.assertFalse(
+                list(cache_dir.glob("platform_live_qa_machine_lock.*.pyc")),
+                "machine-lock import wrote bytecode into the payload",
+            )
+
     def test_platform_import_root_comes_from_installed_helper_path(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             platform_root = Path(temporary) / "release" / "platform"

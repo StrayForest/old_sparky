@@ -575,7 +575,7 @@ CURRENT_PHASE="live-qa-runtime"
 # The builder copies only the pinned Node executable, Playwright packages,
 # reviewed live-journey sources and checksum-pinned browser archives; it never
 # publishes the application's arbitrary node_modules tree.
-"$ROOT_DIR/.venv_platform/bin/python" -I \
+"$ROOT_DIR/.venv_platform/bin/python" -I -B \
   "$STAGING_DIR/tools/platform_build_live_qa_runtime.py" \
   --platform-root "$STAGING_DIR" \
   --node-home "$PINNED_NODE_HOME" \

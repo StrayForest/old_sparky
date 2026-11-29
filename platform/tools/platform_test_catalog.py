@@ -701,10 +701,10 @@ TEST_CONTOUR_OVERRIDES: Mapping[tuple[str, str, str], str] = {
 EXPECTED_SNAPSHOT: Mapping[str, object] = {
     "module_count": 179,
     "module_digest": "e9f7885d99fdb0e1c6b6460665711a0f487c403be39bae12c237f1402256c09d",
-    "test_count": 2536,
-    "test_id_digest": "c00b2d4eaaa6aead216f81c21062a4f5d953f4831f657d7c77bfa52d9f749552",
-    "backend_test_count": 2454,
-    "backend_test_id_digest": "39805a3469745e080dc78b489a1ae53b81f600204c5d4dd679a597ccabc1708a",
+    "test_count": 2539,
+    "test_id_digest": "02376da5f2cfe8b8148c2bde539f3793e2ef74430d935ba0ccc26b2546daa6d2",
+    "backend_test_count": 2457,
+    "backend_test_id_digest": "b0d0ab178f7d88a900366bfe415b625645e0619c1798540c32e486c7d9793233",
     "verification_test_count": 82,
     "verification_test_id_digest": "a3735833658f540c5074b1a71d947ccb55415be55effe8aad650bdda0c636421",
     "verification_classifier_test_count": 45,
@@ -746,8 +746,8 @@ EXPECTED_CONTOUR_SNAPSHOT: Mapping[str, Mapping[str, object]] = {
     "backend-privileged": {
         "module_count": 29,
         "module_digest": "8b4eb526f3618ea103adb7791b3067ec088c0a1cc3bc760b9692d44bf47386fc",
-        "test_count": 765,
-        "test_id_digest": "a6268d139a16e7ab76508fc85901586df3d8cc7d353cf68bcdaf8d5a3a4fac67",
+        "test_count": 768,
+        "test_id_digest": "22ce47782a50b5fb851459170b5ee21628d3625a7c88a15ca2e2caf4b7f52e4f",
     },
     "performance-contract": {
         "module_count": 13,

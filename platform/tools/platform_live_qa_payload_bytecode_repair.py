@@ -35,10 +35,15 @@ SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,179}$")
 PYTHON_CACHE_TAG = "cpython-312"
 CACHE_DIR_RELATIVE = "platform/tools/__pycache__"
-EXTRA_FILE_RELATIVES = (
-    "platform/tools/__pycache__/platform_live_qa_guard.cpython-312.pyc",
-    "platform/tools/__pycache__/platform_live_qa_machine_lock.cpython-312.pyc",
+GUARD_CACHE_RELATIVE = "platform/tools/__pycache__/platform_live_qa_guard.cpython-312.pyc"
+MACHINE_LOCK_CACHE_RELATIVE = (
+    "platform/tools/__pycache__/platform_live_qa_machine_lock.cpython-312.pyc"
 )
+ALLOWED_EXTRA_FILE_SHAPES = (
+    (GUARD_CACHE_RELATIVE,),
+    (GUARD_CACHE_RELATIVE, MACHINE_LOCK_CACHE_RELATIVE),
+)
+EXTRA_FILE_RELATIVES = ALLOWED_EXTRA_FILE_SHAPES[-1]
 PLAN_SCHEMA = 1
 MAX_MANIFEST_BYTES = 256 * 1024
 MAX_PLAN_BYTES = 32 * 1024
@@ -532,7 +537,7 @@ def _extra_records(
     extras = sorted(set(actual_files) - set(expected_files))
     missing = set(expected_files) - set(actual_files)
     changed = {path for path in set(expected_files) & set(actual_files) if expected_files[path] != actual_files[path]}
-    if missing or changed or tuple(extras) != tuple(sorted(EXTRA_FILE_RELATIVES)):
+    if missing or changed or tuple(extras) not in ALLOWED_EXTRA_FILE_SHAPES:
         raise RepairError("unexpected_tree")
     cache_path = payload / CACHE_DIR_RELATIVE
     cache_metadata = _metadata(cache_path)
@@ -546,11 +551,11 @@ def _extra_records(
     ):
         raise RepairError("extra_identity_mismatch")
     contents = sorted(entry.name for entry in os.scandir(cache_path))
-    expected_names = sorted(PurePosixPath(path).name for path in EXTRA_FILE_RELATIVES)
+    expected_names = sorted(PurePosixPath(path).name for path in extras)
     if contents != expected_names:
         raise RepairError("unexpected_tree")
     records: list[dict[str, object]] = []
-    for relative in sorted(EXTRA_FILE_RELATIVES):
+    for relative in extras:
         path = payload / relative
         digest, metadata, data = _digest_file(path)
         if (
@@ -1002,7 +1007,11 @@ def prepare_repair_plan(
         plan_sha256 = hashlib.sha256(_canonical_json(body)).hexdigest()
         envelope = {"plan": body, "plan_sha256": plan_sha256}
         _write_exclusive(_plan_location(paths, plan_sha256), _canonical_json(envelope))
-        return {"status": "prepared", "plan_sha256": plan_sha256, "extra_file_count": 2}
+        return {
+            "status": "prepared",
+            "plan_sha256": plan_sha256,
+            "extra_file_count": len(extra_records),
+        }
 
 
 def _load_plan(paths: RepairPaths, plan_sha256: str) -> dict[str, object]:
@@ -1088,7 +1097,7 @@ def _load_plan(paths: RepairPaths, plan_sha256: str) -> dict[str, object]:
         or cache_dir.get("relative_path") != CACHE_DIR_RELATIVE
         or not valid_identity({key: cache_dir.get(key) for key in identity_keys})
         or not isinstance(extra_files, list)
-        or len(extra_files) != 2
+        or len(extra_files) not in {1, 2}
     ):
         raise RepairError("plan_mismatch")
     records: list[dict[str, object]] = []
@@ -1103,7 +1112,7 @@ def _load_plan(paths: RepairPaths, plan_sha256: str) -> dict[str, object]:
         ):
             raise RepairError("plan_mismatch")
         records.append(record)
-    if [record["relative_path"] for record in records] != sorted(EXTRA_FILE_RELATIVES):
+    if tuple(record["relative_path"] for record in records) not in ALLOWED_EXTRA_FILE_SHAPES:
         raise RepairError("plan_mismatch")
     return body
 
@@ -1445,7 +1454,7 @@ def _verify_quarantined_cache(
     ):
         raise RepairError("extra_identity_mismatch")
     extras = plan.get("extra_files")
-    if not isinstance(extras, list) or len(extras) != 2:
+    if not isinstance(extras, list) or len(extras) not in {1, 2}:
         raise RepairError("plan_mismatch")
     expected_names: list[str] = []
     for record in extras:
@@ -1473,6 +1482,8 @@ def _verify_quarantined_cache(
             raise RepairError("extra_identity_mismatch")
     if sorted(entry.name for entry in os.scandir(cache_path)) != sorted(expected_names):
         raise RepairError("unexpected_tree")
+    if tuple(record["relative_path"] for record in extras) not in ALLOWED_EXTRA_FILE_SHAPES:
+        raise RepairError("plan_mismatch")
     return _identity(metadata)
 
 
@@ -1666,7 +1677,7 @@ def apply_repair_plan(
             return {
                 "status": "validated",
                 "plan_sha256": plan_sha256,
-                "quarantined_file_count": 2,
+                "quarantined_file_count": len(plan["extra_files"]),
             }
 
         if cache_present:
@@ -1706,7 +1717,7 @@ def apply_repair_plan(
             return {
                 "status": "validated",
                 "plan_sha256": plan_sha256,
-                "quarantined_file_count": 2,
+                "quarantined_file_count": len(plan["extra_files"]),
             }
         else:
             raise RepairError("quarantine_exists")
@@ -1752,7 +1763,11 @@ def apply_repair_plan(
             # Strict verification already committed the repair; never restore
             # the unmanifested cache on a receipt-only failure.
             raise RepairError("receipt_write_failed") from exc
-        return {"status": "validated", "plan_sha256": plan_sha256, "quarantined_file_count": 2}
+        return {
+            "status": "validated",
+            "plan_sha256": plan_sha256,
+            "quarantined_file_count": len(plan["extra_files"]),
+        }
 
 
 def _parser() -> argparse.ArgumentParser:

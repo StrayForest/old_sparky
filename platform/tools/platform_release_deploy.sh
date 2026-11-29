@@ -542,7 +542,7 @@ restore_previous_runtime() {
       && -f "$candidate_release/tools/platform_live_qa_runtime_install.py" \
       && ! -L "$candidate_release/tools/platform_live_qa_runtime_install.py" ]]; then
       local recovery_check_status
-      if /usr/bin/python3 -I "$candidate_release/tools/platform_live_qa_runtime_install.py" \
+      if /usr/bin/python3 -I -B "$candidate_release/tools/platform_live_qa_runtime_install.py" \
         recovery-check --app-dir "$APP_DIR" --target-release "$release" \
         --transaction "$TRANSACTION_STATE" >/dev/null 2>/dev/null; then
         # The authenticated candidate owns the provider transition code. Its
@@ -1640,7 +1640,7 @@ if [[ "$RESUME" -eq 0 ]]; then
     bootstrap_source_sha=""
   fi
   preflight_output=""
-  if preflight_output="$(/usr/bin/python3 -I "$TOOLS_DIR/platform_live_qa_runtime_install.py" \
+  if preflight_output="$(/usr/bin/python3 -I -B "$TOOLS_DIR/platform_live_qa_runtime_install.py" \
     preflight --app-dir "$APP_DIR" --release "$bootstrap_release" \
     --bootstrap-slug "$bootstrap_slug" --artifact "$ARTIFACT" \
     --diagnostic-source-sha "$bootstrap_source_sha")"; then
@@ -1750,7 +1750,7 @@ if [[ "$RESUME" -eq 1 && ( "$phase" == "staged" \
   live_qa_preflight="$CANDIDATE/tools/platform_live_qa_runtime_install.py"
   if [[ -n "$CURRENT_BEFORE" ]] && {
     [[ ! -f "$live_qa_preflight" || -L "$live_qa_preflight" ]] \
-      || ! /usr/bin/python3 -I "$live_qa_preflight" \
+      || ! /usr/bin/python3 -I -B "$live_qa_preflight" \
         preflight --app-dir "$APP_DIR" --release "$CANDIDATE" >/dev/null;
   }; then
     public_status failed liveqa_preflight >&2
@@ -1773,7 +1773,7 @@ if [[ "$phase" == "staged" || "$phase" == "migration-pending" || "$phase" == "mi
   if [[ -n "$CURRENT_BEFORE" ]]; then
     live_qa_preflight="$CANDIDATE/tools/platform_live_qa_runtime_install.py"
     if [[ ! -f "$live_qa_preflight" || -L "$live_qa_preflight" ]] \
-      || ! "$SHARED_VENV/bin/python" -I "$live_qa_preflight" \
+      || ! "$SHARED_VENV/bin/python" -I -B "$live_qa_preflight" \
         preflight --app-dir "$APP_DIR" --release "$CANDIDATE" >/dev/null; then
       public_status failed liveqa_preflight >&2
       exit 1

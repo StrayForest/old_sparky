@@ -78,6 +78,9 @@ def _load_staged_guard():
 
     guard_path = tools_directory / "platform_live_qa_guard.py"
     _validate_import_file(guard_path, label="staged live-QA guard")
+    # The staged guard is loaded from its source path. Disable bytecode before
+    # that load so this builder cannot add cache files to the staged release.
+    sys.dont_write_bytecode = True
     spec = importlib.util.spec_from_file_location("platform_live_qa_guard", guard_path)
     if spec is None or spec.loader is None:
         raise RuntimeError("staged live-QA guard cannot be loaded")

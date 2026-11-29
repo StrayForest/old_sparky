@@ -250,6 +250,78 @@ class LiveQaRuntimeInstallTests(unittest.TestCase):
         self.assertLess(resume_preflight, resume_quiesce)
         self.assertLess(resume_quiesce, migration)
         self.assertLess(migration, pointer)
+        self.assertEqual(
+            deploy.count('/usr/bin/python3 -I -B "$candidate_release/tools/platform_live_qa_runtime_install.py"'),
+            1,
+        )
+        self.assertEqual(
+            deploy.count('/usr/bin/python3 -I -B "$TOOLS_DIR/platform_live_qa_runtime_install.py"'),
+            1,
+        )
+        self.assertEqual(
+            deploy.count('/usr/bin/python3 -I -B "$live_qa_preflight"'),
+            1,
+        )
+        self.assertEqual(
+            deploy.count('"$SHARED_VENV/bin/python" -I -B "$live_qa_preflight"'),
+            1,
+        )
+        builder = (SCRIPT.parent / "platform_build_live_qa_runtime.py").read_text(
+            encoding="utf-8"
+        )
+        build_release = (SCRIPT.parent / "platform_build_release.sh").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn('"$ROOT_DIR/.venv_platform/bin/python" -I -B \\', build_release)
+        self.assertLess(
+            builder.index("sys.dont_write_bytecode = True"),
+            builder.index("spec.loader.exec_module(module)"),
+        )
+
+    def test_staged_runtime_builder_does_not_write_guard_bytecode_without_caller_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            tools = Path(temporary) / "platform" / "tools"
+            tools.mkdir(parents=True)
+            for name in (
+                "platform_build_live_qa_runtime.py",
+                "platform_live_qa_guard.py",
+                "platform_live_qa_machine_lock.py",
+            ):
+                shutil.copyfile(SCRIPT.with_name(name), tools / name)
+            code = textwrap.dedent(
+                """
+                import pathlib
+                import runpy
+                import sys
+                tools = pathlib.Path(sys.argv[1])
+                sys.path.insert(0, str(tools))
+                sys.dont_write_bytecode = False
+                namespace = runpy.run_path(
+                    str(tools / "platform_build_live_qa_runtime.py"),
+                    run_name="builder_import_test",
+                )
+                assert namespace["guard"] is not None, "staged guard import failed"
+                assert sys.dont_write_bytecode is True
+                cache_dir = tools / "__pycache__"
+                assert not list(cache_dir.glob("platform_live_qa_guard.*.pyc"))
+                assert not list(cache_dir.glob("platform_live_qa_machine_lock.*.pyc"))
+                """
+            )
+            env = dict(os.environ)
+            env.pop("PYTHONDONTWRITEBYTECODE", None)
+            env.pop("PYTHONPATH", None)
+            env.pop("PYTHONHOME", None)
+            completed = subprocess.run(
+                [sys.executable, "-c", code, str(tools)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+                timeout=20,
+                env=env,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
 
     def test_preflight_diagnostics_are_stage_bounded_and_source_bound(self) -> None:
         release_slug = "gha-46237205630-1-d08302c8af50"
@@ -362,8 +434,16 @@ class LiveQaRuntimeInstallTests(unittest.TestCase):
         return source
 
     @contextmanager
-    def _payload_bytecode_repair_fixture(self, root: Path):
-        """Build a valid active payload plus exactly the two observed bytecode extras."""
+    def _payload_bytecode_repair_fixture(
+        self,
+        root: Path,
+        *,
+        extra_modules: tuple[str, ...] = (
+            "platform_live_qa_guard",
+            "platform_live_qa_machine_lock",
+        ),
+    ):
+        """Build a valid payload plus a bytecode cache shape accepted by repair."""
 
         source_sha = "a" * 40
         runner_sha = "b" * 40
@@ -425,10 +505,7 @@ class LiveQaRuntimeInstallTests(unittest.TestCase):
             cache_dir = payload / "platform/tools/__pycache__"
             cache_dir.mkdir(mode=0o755)
             os.chmod(cache_dir, 0o755)
-            for module in (
-                "platform_live_qa_guard",
-                "platform_live_qa_machine_lock",
-            ):
+            for module in extra_modules:
                 cache = cache_dir / f"{module}.cpython-312.pyc"
                 source = payload / f"platform/tools/{module}.py"
                 compile_pyc = subprocess.run(
@@ -619,6 +696,14 @@ class LiveQaRuntimeInstallTests(unittest.TestCase):
         self.assertEqual(workflow.count("workflow_dispatch:"), 1)
         self.assertNotIn("actions/upload-artifact", workflow)
         self.assertNotIn("platform-deploy.yml", workflow)
+        self.assertRegex(
+            workflow,
+            r"status=prepared plan_sha256=\$\{plan_sha:-\} extra_file_count=\(1\|2\)",
+        )
+        self.assertRegex(
+            workflow,
+            r"status=validated plan_sha256=\$\{plan_sha:-\} quarantined_file_count=\(1\|2\)",
+        )
 
         heredoc_start = (
             'runner_sha="$(/usr/bin/python3 -I -B - "$run_json" '
@@ -1256,6 +1341,7 @@ class LiveQaRuntimeInstallTests(unittest.TestCase):
                 bundle_mode=0o600,
                 bundle_uid=0,
                 inject_target_lstat_failure=False,
+                helper_count=2,
             ):
                 case_root = fixture_root / f"remote-entry-{case_name}"
                 case_root.mkdir(mode=0o700)
@@ -1283,13 +1369,17 @@ class LiveQaRuntimeInstallTests(unittest.TestCase):
                 )
                 lock_script.chmod(0o700)
 
+                helper_output = (
+                    "LIVE_QA_PAYLOAD_BYTECODE_REPAIR status=prepared "
+                    f"plan_sha256={prepared_sha} extra_file_count={helper_count}\n"
+                )
                 helper = textwrap.dedent(
                     f"""\
                     import sys
                     expected = ["prepare", "--expected-source-sha", {active_sha!r}, "--runner-source-sha", {runner_sha!r}]
                     if sys.argv[1:] != expected:
                         raise SystemExit(42)
-                    print({expected_helper_output.strip()!r})
+                    print({helper_output.strip()!r})
                     """
                 ).encode("ascii")
                 bundle_parts = {
@@ -1417,6 +1507,20 @@ class LiveQaRuntimeInstallTests(unittest.TestCase):
             self.assertEqual(command.returncode, 0, command.stderr.decode("utf-8", "replace"))
             self.assertEqual(command.stdout, expected_helper_output.encode("ascii"))
             self.assertEqual(command.stderr, b"")
+            guard_only = run_locked_entry("guard_only", helper_count=1)
+            guard_only_command = guard_only[0]
+            self.assertEqual(
+                guard_only_command.returncode,
+                0,
+                guard_only_command.stderr.decode("utf-8", "replace"),
+            )
+            self.assertEqual(
+                guard_only_command.stdout,
+                (
+                    "LIVE_QA_PAYLOAD_BYTECODE_REPAIR status=prepared "
+                    f"plan_sha256={prepared_sha} extra_file_count=1\n"
+                ).encode("ascii"),
+            )
             self.assertEqual(
                 lock_capture.read_bytes().split(b"\0")[:-1],
                 [
@@ -1985,6 +2089,100 @@ os._exit(0)
                 )
                 self.assertFalse(
                     any((fixture["payload"] / "platform/tools").rglob("__pycache__"))
+                )
+
+    def test_payload_bytecode_repair_accepts_guard_only_and_rejects_other_subset(self) -> None:
+        helper = self._payload_bytecode_repair_module()
+
+        with tempfile.TemporaryDirectory(dir="/root") as temporary:
+            def fixture_root(name: str) -> Path:
+                path = Path(temporary) / name
+                path.mkdir(mode=0o700)
+                return path
+
+            with self._payload_bytecode_repair_fixture(
+                fixture_root("guard-only"),
+                extra_modules=("platform_live_qa_guard",),
+            ) as fixture:
+                paths = self._payload_bytecode_repair_paths(helper, fixture)
+                expected = fixture["active_source_sha"]
+                runner = fixture["runner_source_sha"]
+                with (
+                    self._isolated_payload_repair_locks(helper, fixture),
+                    self._test_flocked_payload_validator(helper, fixture),
+                ):
+                    prepared = helper.prepare_repair_plan(expected, runner, paths)
+                    self.assertEqual(prepared["extra_file_count"], 1)
+                    plan = helper._load_plan(paths, str(prepared["plan_sha256"]))
+                    self.assertEqual(
+                        [record["relative_path"] for record in plan["extra_files"]],
+                        [helper.GUARD_CACHE_RELATIVE],
+                    )
+                    result = helper.apply_repair_plan(
+                        str(prepared["plan_sha256"]), expected, runner, paths
+                    )
+                self.assertEqual(result["quarantined_file_count"], 1)
+                self.assertFalse(fixture["cache_dir"].exists())
+                quarantined = list(fixture["quarantine_root"].rglob("*.pyc"))
+                self.assertEqual(
+                    [path.name for path in quarantined],
+                    [Path(helper.GUARD_CACHE_RELATIVE).name],
+                )
+
+            with self._payload_bytecode_repair_fixture(
+                fixture_root("machine-lock-only")
+            ) as fixture:
+                paths = self._payload_bytecode_repair_paths(helper, fixture)
+                (fixture["cache_dir"] / Path(helper.GUARD_CACHE_RELATIVE).name).unlink()
+                self._assert_payload_repair_refusal(
+                    helper,
+                    "unexpected_tree",
+                    lambda: helper._verify_tree_delta(paths, fixture["manifest"]),
+                )
+
+            with self._payload_bytecode_repair_fixture(
+                fixture_root("guard-only-rollback"),
+                extra_modules=("platform_live_qa_guard",),
+            ) as fixture:
+                paths = self._payload_bytecode_repair_paths(helper, fixture)
+                expected = fixture["active_source_sha"]
+                runner = fixture["runner_source_sha"]
+                cache_identity = fixture["cache_dir"].lstat().st_ino
+                cache_bytes = {
+                    path.name: path.read_bytes() for path in fixture["cache_dir"].iterdir()
+                }
+                with self._isolated_payload_repair_locks(helper, fixture):
+                    plan = helper.prepare_repair_plan(expected, runner, paths)
+                    with mock.patch.object(
+                        helper,
+                        "_validate_active_payload",
+                        side_effect=helper.RepairError("validation_failed"),
+                    ):
+                        self._assert_payload_repair_refusal(
+                            helper,
+                            "validation_failed",
+                            lambda: helper.apply_repair_plan(
+                                str(plan["plan_sha256"]), expected, runner, paths
+                            ),
+                        )
+                self.assertEqual(fixture["cache_dir"].lstat().st_ino, cache_identity)
+                self.assertEqual(
+                    {path.name: path.read_bytes() for path in fixture["cache_dir"].iterdir()},
+                    cache_bytes,
+                )
+                self.assertFalse(any(fixture["quarantine_root"].rglob("*.pyc")))
+
+            with self._payload_bytecode_repair_fixture(
+                fixture_root("unknown-extra")
+            ) as fixture:
+                paths = self._payload_bytecode_repair_paths(helper, fixture)
+                unknown = fixture["cache_dir"] / "unrecognized.cpython-312.pyc"
+                unknown.write_bytes(b"unrecognized cache file")
+                os.chmod(unknown, 0o644)
+                self._assert_payload_repair_refusal(
+                    helper,
+                    "unexpected_tree",
+                    lambda: helper._verify_tree_delta(paths, fixture["manifest"]),
                 )
 
     def test_payload_bytecode_repair_resumes_persisted_crash_boundaries(self) -> None:

@@ -47,3 +47,13 @@ for the exact child state; never delete host paths by hand. A marker is
 diagnostic evidence, not proof of cause or permission to change a check. Use the
 exact failed predicate and its regression owner for a targeted fix; ordinary
 Security, backup, AUTO and production-child requirements still apply.
+
+For `runtime_preflight_active_payload`, use only the canonical [LiveQA payload
+repair procedure](liveqa-payload-repair-runbook.md) when the exact observed
+delta is one source-identical root-owned guard cache file or that file plus the
+source-identical machine-lock cache file, and every other payload, manifest,
+provider and release identity validates. Prepare must prove the selected
+closed shape again under lock; apply must quarantine the whole cache directory
+and pass the active-payload verifier. A machine-lock cache alone or any other
+delta is outside that procedure and remains unresolved. Do not remove bytecode
+or run a separate verifier by hand.

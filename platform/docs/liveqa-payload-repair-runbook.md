@@ -2,21 +2,23 @@
 
 - Status: Active how-to
 - Owner: Production operator
-- Last reviewed: 2026-11-23
+- Last reviewed: 2026-11-29
 
 Use this exceptional procedure only after source-bound verification proves that
-the active immutable LiveQA payload differs from its manifest by exactly these
-two root-owned CPython 3.12 files:
+the active immutable LiveQA payload differs from its manifest by exactly one
+of these root-owned CPython 3.12 shapes:
 
-- `platform/tools/__pycache__/platform_live_qa_guard.cpython-312.pyc`
-- `platform/tools/__pycache__/platform_live_qa_machine_lock.cpython-312.pyc`
+- `platform/tools/__pycache__/platform_live_qa_guard.cpython-312.pyc` alone; or
+- that guard cache together with
+  `platform/tools/__pycache__/platform_live_qa_machine_lock.cpython-312.pyc`.
 
 The manifest, all other files and links, active provider closure, current and
 previous app releases must validate. The active-source mismatch must be limited
-to this pair. Any other missing, changed, extra or unsafe entry is a different
-failure: stop and use the applicable recovery owner. Never delete files
-manually, ignore bytecode caches in the manifest, or call the runtime installer
-directly.
+to one complete shape above. The guard-only shape is eligible by itself; the
+machine-lock cache alone or any partial, changed, missing, additional or unsafe
+entry is a different failure: stop and use the applicable recovery owner. Never
+delete files manually, ignore bytecode caches in the manifest, or call the
+runtime installer directly.
 
 ## Prepare and apply
 
@@ -48,14 +50,15 @@ root-private runner bundle. It does not import the damaged LiveQA payload.
    ```
 
    Wait for the exact dispatch run to finish. It rechecks the active and
-   previous release identities, manifest/tree, exact cache pair, pending
+   previous release identities, manifest/tree, exact cache shape, pending
    operations, collected transient QA unit, cgroup/process idleness and both
    locks. Preserve its single `plan_sha256` output. The private descriptor is
    mode `0600`, bound to the observed pointer/manifest/cache identities and is
    not an Actions artifact.
 3. Confirm the prepare result is successful for the same Security attempt and
-   active source and reports `extra_file_count=2`. Apply only that reviewed
-   plan SHA with the same exact inputs:
+   active source and reports the matching count: `extra_file_count=1` for the
+   guard-only shape or `extra_file_count=2` for the pair. Apply only that
+   reviewed plan SHA with the same exact inputs:
 
    ```bash
    gh workflow run platform-liveqa-payload-repair.yml \
