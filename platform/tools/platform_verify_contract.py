@@ -746,6 +746,8 @@ def _production_secret_scope_issues(production_text: str) -> list[str]:
             "build-host-tools",
             "host-capability-preflight",
             "build-release",
+            "build-deploy-release",
+            "validate-security-provenance",
             "preflight",
             "production",
             "publish-noop-source-receipt",
@@ -760,6 +762,8 @@ def _production_secret_scope_issues(production_text: str) -> list[str]:
     validator = jobs["validate-dispatch"]
     classifier = jobs["validate-classifier"]
     build = jobs["build-release"]
+    deploy_build = jobs["build-deploy-release"]
+    security_provenance = jobs["validate-security-provenance"]
     production = jobs["production"]
 
     # Dispatch validation must execute even when a caller supplies malformed
@@ -800,7 +804,7 @@ def _production_secret_scope_issues(production_text: str) -> list[str]:
             issues.append("classifier prerequisite API reads must be bounded")
         if "if: ${{ always() }}" not in classifier or "Remove trusted classifier validator" not in classifier:
             issues.append("classifier prerequisite must cleanup its trusted checkout")
-    elif jobs["build-release"]:
+    elif build or deploy_build:
         issues.append("classifier prerequisite job is required before candidate build")
 
     host_build = jobs["build-host-tools"]
@@ -1022,89 +1026,103 @@ def _production_secret_scope_issues(production_text: str) -> list[str]:
         if "/opt/oldsparky/platform/shared/host-tools/${{ github.sha }}" in preflight:
             issues.append("production preflight must not derive host-tools path from TARGET_SHA")
 
-    # Candidate checkout/build/publish belongs only to a fresh, non-secret job.
-    if build:
-        build_step = next(
-            (
-                step
-                for step in _workflow_step_blocks(build)
-                if re.search(
-                    r"^      - name:\s*Build immutable release artifact in CI\s*$",
-                    step,
-                    re.MULTILINE,
-                )
-            ),
-            "",
-        )
-        if "environment: production" in build:
-            issues.append("candidate build job must not use the production environment")
-        if _production_job_secret_names(build) or re.search(r"\bPROD_SSH_(?:HOST|USER|KEY)\b", build):
-            issues.append("candidate build job must not receive production secrets")
-        if "actions/checkout@" not in build:
-            issues.append("candidate build job must checkout the reviewed source")
-        if "platform_build_release.sh" not in build:
-            issues.append("candidate build job must construct the immutable release artifact")
-        if "actions/upload-artifact@" not in build:
-            issues.append("candidate build job must publish an immutable release artifact")
-        if "if-no-files-found: error" not in build:
-            issues.append("candidate release artifact upload must fail on missing files")
-        if "artifact_id:" not in build or "artifact_digest:" not in build:
-            issues.append("candidate build job must expose exact artifact ID and digest outputs")
-        if not build_step:
-            issues.append("candidate build job must name its immutable artifact build step")
-        else:
-            if "env -i" not in build_step:
-                issues.append("candidate build must use an allowlisted env -i")
-            if re.search(r"\bsudo\s+-[^\n]*E", build_step):
-                issues.append("candidate build must not use sudo -E")
-            trusted_python_contract = (
-                "actions/setup-python@",
-                'python-version: "3.12"',
-                "Resolve trusted setup-python 3.12 for the release builder",
-                'PLATFORM_RELEASE_PYTHON=%s',
-                'root_python_prefix="$ci_build_root/python-runtime"',
-                'sudo chown -R root:root "$root_python_prefix"',
-                'sudo chmod 0700 "$root_python_prefix"',
-                'sudo find "$root_python_prefix" ! -type l -perm /022 -exec chmod go-w',
-                'runtime_symlink_targets="$(sudo find "$root_python_prefix" -type l -print0',
-                '"$root_python_prefix"/*)',
-                'libpython3.12.so.1.0 => $root_python_prefix/lib/libpython3.12.so.1.0',
-                'root_python_contract=',
-                'import platform,sys; print',
-                'root_python_layout=',
-                'import sys,sysconfig;',
-                "import ctypes,sqlite3,ssl",
-                'LD_LIBRARY_PATH="$root_python_prefix/lib"',
-                '"$root_runtime_python" -m venv "$ci_build_root/platform/.venv_platform"',
-                'PLATFORM_RELEASE_PYTHON="$root_runtime_python"',
-            )
-            if any(marker not in build for marker in trusted_python_contract):
-                issues.append(
-                    "candidate build must select, copy, validate and use a protected setup-python 3.12 runtime"
-                )
-            builder_source = (PLATFORM_ROOT / "tools" / "platform_build_release.sh").read_text(
-                encoding="utf-8"
-            )
-            if '"$venv_base_python" != "$expected_python"' not in builder_source:
-                issues.append("candidate release builder must bind its venv to the selected Python runtime")
-        if "id: publish-release-artifact" not in build:
-            issues.append("candidate build job must identify the published release artifact")
-        if "platform-release-artifact-${{ github.run_id }}-${{ github.run_attempt }}" not in build:
-            issues.append("candidate build job artifact name must be bound to this run")
-        if "if: ${{ always() }}" not in build or "Remove candidate build tree" not in build:
-            issues.append("candidate build job must always remove its build tree")
-        if "- validate-classifier" not in build:
-            issues.append("candidate build job must depend on classifier validation")
-        if "needs.validate-classifier.result == 'success'" not in build:
-            issues.append("candidate build job must require successful classifier validation")
-        if (
-            "- host-capability-preflight" in build
-            or "needs.host-capability-preflight." in build
-        ):
-            issues.append("candidate build job must run independently of the host capability gate")
+    # The normal deploy producer may start before host readiness. Baseline and
+    # recovery producers retain their authenticated baseline/runtime gates.
+    action_dir = REPO_ROOT / ".github/actions/platform-release-build"
+    action_source = (action_dir / "action.yml").read_text(encoding="utf-8")
+    builder_source = (action_dir / "build.sh").read_text(encoding="utf-8")
+    handoff_source = (action_dir / "validate-handoff.sh").read_text(encoding="utf-8")
+    for job_id, candidate in (("build-deploy-release", deploy_build), ("build-release", build)):
+        if not candidate:
+            continue
+        if "environment: production" in candidate or _production_job_secret_names(candidate):
+            issues.append(f"{job_id} must remain a secret-free candidate job")
+        if "id-token: write" not in candidate or "attestations: write" not in candidate:
+            issues.append(f"{job_id} must retain artifact attestation permissions")
+        if "ref: ${{ github.workflow_sha }}" not in candidate:
+            issues.append(f"{job_id} must load the builder from the immutable workflow source")
+        if "uses: ./trusted-release-builder/.github/actions/platform-release-build" not in candidate:
+            issues.append(f"{job_id} must use the shared trusted release builder action")
+        if "artifact_id: ${{ steps.release-builder.outputs.artifact-id }}" not in candidate or "artifact_digest: ${{ steps.release-builder.outputs.artifact-digest }}" not in candidate:
+            issues.append(f"{job_id} must expose exact artifact ID and digest outputs")
+        if "needs.validate-classifier.result == 'success'" not in candidate:
+            issues.append(f"{job_id} must require successful classifier validation")
+        if "- validate-classifier" not in candidate:
+            issues.append(f"{job_id} must depend on classifier validation")
+    deploy_needs = _workflow_job_needs(deploy_build)
+    if "validate-dispatch" not in deploy_needs or "validate-classifier" not in deploy_needs:
+        issues.append("normal deploy builder must depend on dispatch and classifier validation")
+    all_job_ids = re.findall(r"^  ([A-Za-z0-9_-]+):\s*$", production_text, re.MULTILINE)
+    job_blocks = {job_id: _workflow_job_block(production_text, job_id) for job_id in all_job_ids}
+    deploy_ancestors: set[str] = set()
+    pending = list(deploy_needs)
+    while pending:
+        parent = pending.pop()
+        if parent in deploy_ancestors:
+            continue
+        deploy_ancestors.add(parent)
+        pending.extend(_workflow_job_needs(job_blocks.get(parent, "")) - deploy_ancestors)
+    forbidden_deploy_ancestors = {
+        "host-capability-preflight",
+        "validate-active-baseline",
+        "validate-baseline-runtime-proof",
+        "validate-recovery-baseline",
+    }
+    if deploy_ancestors & forbidden_deploy_ancestors:
+        issues.append("normal deploy builder must have no host-capability or baseline-proof ancestor")
+    if "inputs.mode == 'deploy'" not in deploy_build:
+        issues.append("parallel candidate builder must be limited to normal deploy mode")
+    baseline_needs = _workflow_job_needs(build)
+    if not {"validate-active-baseline", "validate-baseline-runtime-proof", "validate-recovery-baseline"}.issubset(baseline_needs):
+        issues.append("baseline/recovery builder must retain baseline and runtime proof dependencies")
+    for required in (
+        "inputs.mode == 'baseline-reconcile'",
+        "inputs.no_backup_noop_only != true",
+        "needs.validate-active-baseline.outputs.cumulative_no_op == 'false'",
+        "inputs.mode == 'recovery-deploy'",
+        "needs.validate-recovery-baseline.outputs.runtime_required == 'true'",
+    ):
+        if required not in build:
+            issues.append(f"baseline/recovery builder must preserve its no-op and proof gates: {required}")
+    action_markers = (
+        "using: composite",
+        "actions/download-artifact@",
+        "actions/checkout@",
+        "ref: ${{ inputs.target-sha }}",
+        "actions/setup-python@",
+        'python-version: "3.12"',
+        "actions/upload-artifact@",
+        "if-no-files-found: error",
+        "actions/attest-build-provenance@",
+        "if: ${{ always() }}",
+        "Remove candidate build tree",
+        "platform-release-artifact-${{ github.run_id }}-${{ github.run_attempt }}",
+    )
+    if any(marker not in action_source for marker in action_markers):
+        issues.append("shared release builder must validate, build, publish, attest and clean the exact run artifact")
+    if 'git -C "$GITHUB_WORKSPACE/target-source" rev-parse HEAD' not in action_source:
+        issues.append("shared builder must bind the separate candidate checkout to TARGET_SHA")
+    if "platform_build_release.sh" not in builder_source or 'sudo env -i' not in builder_source:
+        issues.append("shared builder must invoke the hardened release builder with an allowlisted environment")
+    if '"$venv_base_python" != "$expected_python"' not in (PLATFORM_ROOT / "tools/platform_build_release.sh").read_text(encoding="utf-8"):
+        issues.append("candidate release builder must bind its venv to the selected Python runtime")
+    if 'payload.get("target_sha") != target_sha' not in handoff_source or 'payload.get("classifier_run_attempt") != attempt' not in handoff_source:
+        issues.append("shared builder handoff must remain bound to exact target and classifier attempt")
+    security_needs = _workflow_job_needs(security_provenance)
+    if not {"build-release", "build-deploy-release"}.issubset(security_needs):
+        issues.append("security provenance validator must wait for the mode-selected release producer")
+    for selected in (
+        "inputs.mode == 'deploy' && needs.build-deploy-release.result == 'success'",
+        "inputs.mode == 'recovery-deploy' && needs.build-release.result == 'success'",
+    ):
+        if selected not in security_provenance:
+            issues.append("security provenance validator must require the producer selected by mode")
 
     noop_receipt = jobs["publish-noop-source-receipt"]
     if noop_receipt:
+        noop_needs = _workflow_job_needs(noop_receipt)
+        if {"build-release", "build-deploy-release"} & noop_needs:
+            issues.append("no-op source receipt must avoid both release builders")
         if "- host-capability-preflight" not in noop_receipt:
             issues.append("no-op source receipt must depend on host capability preflight")
         if "needs.host-capability-preflight.result == 'success'" not in noop_receipt:
@@ -1158,6 +1176,7 @@ def _production_secret_scope_issues(production_text: str) -> list[str]:
         "validate-classifier",
         "host-capability-preflight",
         "build-release",
+        "build-deploy-release",
     ):
         if dependency not in production_needs:
             issues.append(f"production deploy job must need {dependency}")
@@ -1165,6 +1184,7 @@ def _production_secret_scope_issues(production_text: str) -> list[str]:
         "needs.validate-dispatch.result == 'success'",
         "needs.validate-classifier.result == 'success'",
         "needs.host-capability-preflight.result == 'success'",
+        "needs.build-deploy-release.result == 'success'",
         "needs.build-release.result == 'success'",
         "inputs.mode == 'deploy'",
     ):
@@ -1216,8 +1236,8 @@ def _production_secret_scope_issues(production_text: str) -> list[str]:
     if exact_artifact_name not in production:
         issues.append("production deploy must download the exact current-run release artifact")
     for marker in (
-        "PUBLISHED_ARTIFACT_ID: ${{ needs.build-release.outputs.artifact_id }}",
-        "PUBLISHED_ARTIFACT_DIGEST: ${{ needs.build-release.outputs.artifact_digest }}",
+        "PUBLISHED_ARTIFACT_ID: ${{ inputs.mode == 'deploy' && needs.build-deploy-release.outputs.artifact_id || needs.build-release.outputs.artifact_id }}",
+        "PUBLISHED_ARTIFACT_DIGEST: ${{ inputs.mode == 'deploy' && needs.build-deploy-release.outputs.artifact_digest || needs.build-release.outputs.artifact_digest }}",
         "PUBLISHED_ARTIFACT_ID",
         "PUBLISHED_ARTIFACT_DIGEST",
         "sha256sum -c",

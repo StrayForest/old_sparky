@@ -2712,7 +2712,6 @@ jobs:
       needs.validate-classifier.result == 'success' &&
       github.event_name == 'workflow_dispatch' &&
       (
-        inputs.mode == 'deploy' ||
         (
           inputs.mode == 'recovery-deploy' &&
           needs.validate-recovery-baseline.result == 'success' &&
@@ -2750,270 +2749,115 @@ jobs:
       CLASSIFIER_RUN_ATTEMPT: ${{ inputs.classifier_run_attempt || github.run_attempt }}
       ARTIFACT_REMOTE_DIR: /tmp/old-sparky-platform-artifact-${{ github.run_id }}-${{ github.run_attempt }}
     outputs:
-      artifact_id: ${{ steps.publish-release-artifact.outputs.artifact-id }}
-      artifact_digest: ${{ steps.publish-release-artifact.outputs.artifact-digest }}
+      artifact_id: ${{ steps.release-builder.outputs.artifact-id }}
+      artifact_digest: ${{ steps.release-builder.outputs.artifact-digest }}
     steps:
-      - name: Download closed deployment handoff
-        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
-        with:
-          name: platform-production-deploy-input-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/deploy-input
-
-      - name: Revalidate deployment handoff before candidate build
-        shell: bash
-        run: |
-          set -euo pipefail
-          test -f "$RUNNER_TEMP/deploy-input/platform-production-deploy-input.json" && test ! -L "$RUNNER_TEMP/deploy-input/platform-production-deploy-input.json"
-          /usr/bin/python3 - "$RUNNER_TEMP/deploy-input/platform-production-deploy-input.json" "$TARGET_SHA" "$DEPLOY_MODE" "$RUNTIME_PROFILE" "$WEB_COMPRESSION" "$CLASSIFIER_RUN_ID" "$CLASSIFIER_RUN_ATTEMPT" <<'PY'
-          import json
-          from pathlib import Path
-          import re
-          import sys
-
-          path, target_sha, mode, runtime_profile, web_compression, run_id, attempt = sys.argv[1:]
-          payload = json.loads(Path(path).read_text(encoding="utf-8"))
-          expected = {
-              "schema", "mode", "runtime_profile", "release_slug", "target_sha",
-              "artifact_remote_dir", "classifier_run_id", "classifier_run_attempt",
-              "web_compression",
-          }
-          if set(payload) != expected:
-              raise SystemExit("deployment handoff schema is not closed")
-          if payload.get("schema") not in (1, "1"):
-              raise SystemExit("deployment handoff schema version is invalid")
-          if payload.get("mode") != mode or payload.get("mode") != "deploy":
-              raise SystemExit("deployment handoff mode is not deploy")
-          if payload.get("runtime_profile") != runtime_profile:
-              raise SystemExit("deployment handoff runtime profile mismatch")
-          if payload.get("web_compression") != web_compression:
-              raise SystemExit("deployment handoff compression mismatch")
-          if payload.get("target_sha") != target_sha or re.fullmatch(r"[0-9a-f]{40}", target_sha) is None:
-              raise SystemExit("deployment handoff exact target SHA mismatch")
-          if re.fullmatch(r"[1-9][0-9]{0,31}", str(payload.get("classifier_run_id"))) is None or payload.get("classifier_run_id") != run_id:
-              raise SystemExit("deployment handoff classifier run mismatch")
-          if re.fullmatch(r"[1-9][0-9]{0,31}", str(payload.get("classifier_run_attempt"))) is None or payload.get("classifier_run_attempt") != attempt:
-              raise SystemExit("deployment handoff classifier attempt mismatch")
-          release_slug = payload.get("release_slug")
-          if (
-              not isinstance(release_slug, str)
-              or re.fullmatch(r"gha-[1-9][0-9]{0,31}-[1-9][0-9]{0,31}-[0-9a-f]{12}", release_slug) is None
-              or not release_slug.endswith(f"-{target_sha[:12]}")
-          ):
-              raise SystemExit("deployment handoff release slug is not source-bound")
-          if re.fullmatch(r"/tmp/old-sparky-platform-artifact-[1-9][0-9]{0,31}-[1-9][0-9]{0,31}", str(payload.get("artifact_remote_dir"))) is None:
-              raise SystemExit("deployment handoff artifact path is unsafe")
-          print("closed deployment handoff accepted for exact target SHA")
-          PY
-
-      - name: Checkout reviewed deployment source
+      - name: Checkout trusted release workflow source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          ref: ${{ env.TARGET_SHA }}
-          fetch-depth: 0
+          ref: ${{ github.workflow_sha }}
+          path: trusted-release-builder
+          fetch-depth: 1
           persist-credentials: false
-
-      - name: Require reviewed dev branch for deployment
-        shell: bash
-        run: |
-          set -euo pipefail
-          test "$GITHUB_REF" = "refs/heads/dev" || { echo "Production deploys must target the reviewed dev branch." >&2; exit 1; }
-          test "$(git rev-parse HEAD)" = "$TARGET_SHA"
-          test -z "$(git status --porcelain=v1 --untracked-files=all -- platform)"
-
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+      - name: Build and attest immutable release artifact
+        id: release-builder
+        uses: ./trusted-release-builder/.github/actions/platform-release-build
         with:
-          python-version: "3.12"
-
-      - name: Resolve trusted setup-python 3.12 for the release builder
-        shell: bash
-        run: |
-          set -euo pipefail
-          selected_python="$(command -v python)"
-          resolved_python="$(readlink -f -- "$selected_python")"
-          tool_cache="$(readlink -f -- "$RUNNER_TOOL_CACHE")"
-          case "$resolved_python" in
-            "$tool_cache"/Python/3.12.*/*/bin/python3.12) ;;
-            *) echo "setup-python did not resolve to the trusted Python 3.12 tool cache" >&2; exit 1 ;;
-          esac
-          python_contract="$("$resolved_python" -I -c 'import platform,sys; print(f"{sys.version_info[0]}.{sys.version_info[1]} {sys.platform} {platform.machine()}")')"
-          [[ "$python_contract" == "3.12 linux x86_64" ]] || {
-            echo "setup-python release builder target is unsupported" >&2
-            exit 1
-          }
-          printf 'PLATFORM_RELEASE_PYTHON=%s\n' "$resolved_python" >>"$GITHUB_ENV"
-
-      - name: Build immutable release artifact in CI
-        shell: bash
-        run: |
-          set -euo pipefail
-          ci_build_root=/root/old_sparky
-          sudo rm -rf -- "$ci_build_root"
-          sudo install -d -o root -g root -m 0755 "$ci_build_root"
-          sudo cp -a "$GITHUB_WORKSPACE/." "$ci_build_root/"
-          sudo chown -R root:root "$ci_build_root"
-          runtime_tool_cache="$(readlink -f -- "$RUNNER_TOOL_CACHE")"
-          source_python="${PLATFORM_RELEASE_PYTHON:-}"
-          source_python_real="$(readlink -f -- "$source_python")"
-          case "$source_python_real" in
-            "$runtime_tool_cache"/Python/3.12.*/*/bin/python3.12) ;;
-            *) echo "Release builder Python source is invalid." >&2; exit 1 ;;
-          esac
-          source_python_contract="$("$source_python_real" -I -c 'import platform,sys; print(f"{sys.version_info[0]}.{sys.version_info[1]} {sys.platform} {platform.machine()}")')"
-          [[ "$source_python_contract" == "3.12 linux x86_64" ]] || {
-            echo "Release builder Python source is unsupported." >&2
-            exit 1
-          }
-          source_python_prefix="${source_python_real%/bin/python3.12}"
-          root_python_prefix="$ci_build_root/python-runtime"
-          sudo install -d -o root -g root -m 0700 "$root_python_prefix"
-          sudo cp -a "$source_python_prefix/." "$root_python_prefix/"
-          sudo chown -R root:root "$root_python_prefix"
-          root_runtime_python="$root_python_prefix/bin/python3.12"
-          root_runtime_python_real="$(sudo readlink -f -- "$root_runtime_python")"
-          case "$root_runtime_python_real" in
-            "$root_python_prefix"/*) ;;
-            *) echo "Release builder Python copy is not contained." >&2; exit 1 ;;
-          esac
-          runtime_symlink_targets="$(sudo find "$root_python_prefix" -type l -print0 \
-            | sudo xargs -0 -r -n1 readlink -f)"
-          if [[ -n "$runtime_symlink_targets" ]]; then
-            while IFS= read -r symlink_target; do
-              case "$symlink_target" in
-                "$root_python_prefix"/*) ;;
-                *) echo "Release builder Python symlink escapes its private copy." >&2; exit 1 ;;
-              esac
-            done <<<"$runtime_symlink_targets"
-          fi
-          sudo chmod 0700 "$root_python_prefix"
-          sudo find "$root_python_prefix" ! -type l -perm /022 -exec chmod go-w -- {} +
-          [[ "$(sudo stat -c '%u:%g:%a:%F' -- "$root_python_prefix")" == "0:0:700:directory" ]]
-          [[ "$(sudo stat -c '%u:%g:%F' -- "$root_runtime_python_real")" == "0:0:regular file" ]]
-          [[ -z "$(sudo find "$root_python_prefix" ! -type l -perm /022 -print -quit)" ]]
-          root_python_ldd="$(sudo env -i HOME=/root PATH=/usr/bin:/bin \
-            LD_LIBRARY_PATH="$root_python_prefix/lib" /usr/bin/ldd "$root_runtime_python_real")"
-          grep -Fq "libpython3.12.so.1.0 => $root_python_prefix/lib/libpython3.12.so.1.0" <<<"$root_python_ldd"
-          if grep -Fq "not found" <<<"$root_python_ldd"; then
-            echo "Release builder Python runtime has an unresolved shared-library dependency." >&2
-            exit 1
-          fi
-          root_python_contract="$(sudo env -i HOME=/root PATH=/usr/bin:/bin \
-            LD_LIBRARY_PATH="$root_python_prefix/lib" "$root_runtime_python" -I \
-            -c 'import platform,sys; print(f"{sys.version_info[0]}.{sys.version_info[1]} {sys.platform} {platform.machine()}")')"
-          [[ "$root_python_contract" == "3.12 linux x86_64" ]]
-          root_python_layout="$(sudo env -i HOME=/root PATH=/usr/bin:/bin \
-            LD_LIBRARY_PATH="$root_python_prefix/lib" "$root_runtime_python" -I \
-            -c 'import sys,sysconfig; paths=sysconfig.get_paths(); print("\n".join((sys.prefix,sys.base_prefix,paths["stdlib"],paths["platstdlib"])))')"
-          while IFS= read -r runtime_path; do
-            case "$runtime_path" in
-              "$root_python_prefix"|"$root_python_prefix"/*) ;;
-              *) echo "Release builder Python layout escapes its private copy." >&2; exit 1 ;;
-            esac
-          done <<<"$root_python_layout"
-          sudo env -i HOME=/root PATH=/usr/bin:/bin LD_LIBRARY_PATH="$root_python_prefix/lib" \
-            "$root_runtime_python" -I -c 'import ctypes,sqlite3,ssl'
-          sudo env -i \
-            HOME=/root \
-            LANG=C.UTF-8 \
-            LC_ALL=C.UTF-8 \
-            PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-            LD_LIBRARY_PATH="$root_python_prefix/lib" \
-            "$root_runtime_python" -m venv "$ci_build_root/platform/.venv_platform"
-          sudo install -d -o root -g root -m 0755 "$ci_build_root/platform/dist/releases"
-          release_slug="$(/usr/bin/python3 - "$RUNNER_TEMP/deploy-input/platform-production-deploy-input.json" "$TARGET_SHA" <<'PY'
-          import json
-          from pathlib import Path
-          import re
-          import sys
-
-          payload = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-          target_sha = sys.argv[2]
-          release_slug = payload.get("release_slug")
-          if (
-              not isinstance(release_slug, str)
-              or re.fullmatch(r"gha-[1-9][0-9]{0,31}-[1-9][0-9]{0,31}-[0-9a-f]{12}", release_slug) is None
-              or not release_slug.endswith(f"-{target_sha[:12]}")
-          ):
-              raise SystemExit("deployment handoff release slug is not source-bound")
-          print(release_slug)
-          PY
-          )"
-          sudo env -i \
-            HOME=/root \
-            LANG=C.UTF-8 \
-            LC_ALL=C.UTF-8 \
-            PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-            LD_LIBRARY_PATH="$root_python_prefix/lib" \
-            PLATFORM_RELEASE_PYTHON="$root_runtime_python" \
-            PLATFORM_RELEASE_OUTPUT_DIR="$ci_build_root/platform/dist/releases" \
-            PLATFORM_WEB_NEXT_COMPRESSION="$PLATFORM_WEB_NEXT_COMPRESSION" \
-            "$ci_build_root/platform/tools/platform_build_release.sh" --release-slug "$release_slug"
-          release_archive="$(sudo find "$ci_build_root/platform/dist/releases" -maxdepth 1 -type f -name "${release_slug}.tar.gz" -print -quit)"
-          test -n "$release_archive" || { echo "CI release artifact was not produced" >&2; exit 1; }
-          release_checksum="${release_archive}.sha256"
-          sudo test -f "$release_checksum"
-          release_output="$GITHUB_WORKSPACE/ci-release"
-          rm -rf -- "$release_output"
-          install -d -m 0755 "$release_output"
-          sudo install -m 0644 "$release_archive" "$release_output/$(basename "$release_archive")"
-          sudo install -m 0644 "$release_checksum" "$release_output/$(basename "$release_checksum")"
-          sudo chown "$(id -u):$(id -g)" "$release_output/$(basename "$release_archive")" "$release_output/$(basename "$release_checksum")"
-          (cd "$release_output" && sha256sum -c "$(basename "$release_checksum")")
-          /usr/bin/python3 - "$release_output/$(basename "$release_archive")" "$TARGET_SHA" <<'PY'
-          import hashlib
-          import json
-          from pathlib import Path
-          import sys
-
-          archive, target_sha = sys.argv[1:]
-          archive_path = Path(archive)
-          checksum = hashlib.sha256(archive_path.read_bytes()).hexdigest()
-          if len(target_sha) != 40 or any(character not in "0123456789abcdef" for character in target_sha):
-              raise SystemExit("exact target SHA is malformed")
-          Path(archive_path.parent / "RELEASE.provenance.json").write_text(
-              json.dumps({
-                  "schema": 1,
-                  "artifact_file": archive_path.name,
-                  "artifact_sha256": checksum,
-                  "source_git_commit": target_sha,
-              }, sort_keys=True) + "\n",
-              encoding="utf-8",
-          )
-          PY
-
-      - name: Publish immutable release artifact
-        id: publish-release-artifact
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
-        with:
-          name: platform-release-artifact-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ci-release/*
-          if-no-files-found: error
-          retention-days: 14
-
-      - name: Attest immutable release artifact
-        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
-        with:
-          subject-path: ci-release/*.tar.gz
-
-      - name: Remove candidate build tree
+          target-sha: ${{ env.TARGET_SHA }}
+          runtime-profile: ${{ env.RUNTIME_PROFILE }}
+          web-compression: ${{ env.WEB_COMPRESSION }}
+          classifier-run-id: ${{ env.CLASSIFIER_RUN_ID }}
+          classifier-run-attempt: ${{ env.CLASSIFIER_RUN_ATTEMPT }}
+          platform-web-next-compression: ${{ env.PLATFORM_WEB_NEXT_COMPRESSION }}
+      - name: Remove trusted release workflow source
         if: ${{ always() }}
         shell: bash
         run: |
-          rm -rf -- "$GITHUB_WORKSPACE/ci-release" "$RUNNER_TEMP/deploy-input"
+          set -euo pipefail
+          trusted_builder="$GITHUB_WORKSPACE/trusted-release-builder"
+          test "$trusted_builder" = "$GITHUB_WORKSPACE/trusted-release-builder"
+          if [[ -d "$trusted_builder" && ! -L "$trusted_builder" ]]; then
+            rm -rf -- "$trusted_builder"
+          fi
+          test ! -e "$trusted_builder" && test ! -L "$trusted_builder"
+
+  build-deploy-release:
+    name: Build deploy-only immutable release artifact in CI
+    needs:
+      - validate-dispatch
+      - validate-classifier
+    if: >-
+      !cancelled() &&
+      needs.validate-dispatch.result == 'success' &&
+      needs.validate-classifier.result == 'success' &&
+      github.event_name == 'workflow_dispatch' &&
+      inputs.mode == 'deploy'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      TARGET_SHA: ${{ github.sha }}
+      DEPLOY_MODE: deploy
+      RUNTIME_PROFILE: ${{ inputs.runtime_profile }}
+      PLATFORM_WEB_NEXT_COMPRESSION: ${{ inputs.web_compression == 'disabled' && 'false' || 'true' }}
+      WEB_COMPRESSION: ${{ inputs.web_compression }}
+      CLASSIFIER_RUN_ID: ${{ inputs.classifier_run_id || github.run_id }}
+      CLASSIFIER_RUN_ATTEMPT: ${{ inputs.classifier_run_attempt || github.run_attempt }}
+      ARTIFACT_REMOTE_DIR: /tmp/old-sparky-platform-artifact-${{ github.run_id }}-${{ github.run_attempt }}
+    outputs:
+      artifact_id: ${{ steps.release-builder.outputs.artifact-id }}
+      artifact_digest: ${{ steps.release-builder.outputs.artifact-digest }}
+    steps:
+      - name: Checkout trusted release workflow source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: trusted-release-builder
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Build and attest immutable release artifact
+        id: release-builder
+        uses: ./trusted-release-builder/.github/actions/platform-release-build
+        with:
+          target-sha: ${{ env.TARGET_SHA }}
+          runtime-profile: ${{ env.RUNTIME_PROFILE }}
+          web-compression: ${{ env.WEB_COMPRESSION }}
+          classifier-run-id: ${{ env.CLASSIFIER_RUN_ID }}
+          classifier-run-attempt: ${{ env.CLASSIFIER_RUN_ATTEMPT }}
+          platform-web-next-compression: ${{ env.PLATFORM_WEB_NEXT_COMPRESSION }}
+      - name: Remove trusted release workflow source
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          trusted_builder="$GITHUB_WORKSPACE/trusted-release-builder"
+          test "$trusted_builder" = "$GITHUB_WORKSPACE/trusted-release-builder"
+          if [[ -d "$trusted_builder" && ! -L "$trusted_builder" ]]; then
+            rm -rf -- "$trusted_builder"
+          fi
+          test ! -e "$trusted_builder" && test ! -L "$trusted_builder"
 
   validate-security-provenance:
     name: Validate exact security provenance
     needs:
       - validate-dispatch
       - build-release
+      - build-deploy-release
     outputs:
       security_ready: ${{ steps.security_provenance.outputs.security_ready }}
       security_digest: ${{ steps.security_provenance.outputs.security_digest }}
     if: >-
       !cancelled() &&
       needs.validate-dispatch.result == 'success' &&
-      needs.build-release.result == 'success' &&
       github.event_name == 'workflow_dispatch' &&
-      (inputs.mode == 'deploy' || inputs.mode == 'recovery-deploy')
+      (
+        (inputs.mode == 'deploy' && needs.build-deploy-release.result == 'success') ||
+        (inputs.mode == 'recovery-deploy' && needs.build-release.result == 'success')
+      )
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -3477,6 +3321,7 @@ jobs:
       - validate-dispatch
       - validate-classifier
       - build-release
+      - build-deploy-release
       - validate-security-provenance
       - host-capability-preflight
       - validate-active-baseline
@@ -3486,16 +3331,17 @@ jobs:
       !cancelled() &&
       needs.validate-dispatch.result == 'success' &&
       needs.validate-classifier.result == 'success' &&
-      needs.build-release.result == 'success' &&
       needs.host-capability-preflight.result == 'success' &&
       github.event_name == 'workflow_dispatch' &&
       (
         (
           inputs.mode == 'deploy' &&
+          needs.build-deploy-release.result == 'success' &&
           needs.validate-security-provenance.result == 'success'
         ) ||
         (
           inputs.mode == 'recovery-deploy' &&
+          needs.build-release.result == 'success' &&
           needs.validate-recovery-baseline.result == 'success' &&
           needs.validate-recovery-baseline.outputs.cumulative_no_op == 'true' &&
           needs.validate-recovery-baseline.outputs.runtime_required == 'true' &&
@@ -3503,6 +3349,7 @@ jobs:
         ) ||
         (
           inputs.mode == 'baseline-reconcile' &&
+          needs.build-release.result == 'success' &&
           needs.validate-active-baseline.result == 'success' &&
           needs.validate-active-baseline.outputs.cumulative_no_op == 'false' &&
           (
@@ -3532,8 +3379,8 @@ jobs:
       CLASSIFIER_RUN_ID: ${{ inputs.classifier_run_id || github.run_id }}
       CLASSIFIER_RUN_ATTEMPT: ${{ inputs.classifier_run_attempt || github.run_attempt }}
       ARTIFACT_REMOTE_DIR: /tmp/old-sparky-platform-artifact-${{ github.run_id }}-${{ github.run_attempt }}
-      PUBLISHED_ARTIFACT_ID: ${{ needs.build-release.outputs.artifact_id }}
-      PUBLISHED_ARTIFACT_DIGEST: ${{ needs.build-release.outputs.artifact_digest }}
+      PUBLISHED_ARTIFACT_ID: ${{ inputs.mode == 'deploy' && needs.build-deploy-release.outputs.artifact_id || needs.build-release.outputs.artifact_id }}
+      PUBLISHED_ARTIFACT_DIGEST: ${{ inputs.mode == 'deploy' && needs.build-deploy-release.outputs.artifact_digest || needs.build-release.outputs.artifact_digest }}
       HOST_TOOLS_SHA: ${{ needs.host-capability-preflight.outputs.host_tools_sha }}
       HOST_TOOLS_TOOLSET_VERSION: ${{ needs.host-capability-preflight.outputs.host_tools_toolset_version }}
       HOST_TOOLS_GENERATION: /opt/oldsparky/platform/shared/host-tools/${{ needs.host-capability-preflight.outputs.host_tools_sha }}

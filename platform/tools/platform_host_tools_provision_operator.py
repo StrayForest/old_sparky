@@ -492,6 +492,7 @@ PREFLIGHT_ALLOWED_SKIPPED_JOBS = frozenset({
     "Dispatch exact-target baseline runtime proof",
     "Validate exact-target baseline runtime proof",
     "Build immutable release artifact in CI",
+    "Build deploy-only immutable release artifact in CI",
     "Validate exact security provenance",
     "Production preflight",
     "Deploy production",

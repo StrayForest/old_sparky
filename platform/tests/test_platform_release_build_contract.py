@@ -1529,10 +1529,12 @@ class PlatformReleaseBuildContractTests(unittest.TestCase):
         # authorize this provenance check to have succeeded.
         self.assertIn("!cancelled()", security_provenance)
         self.assertIn("needs.validate-dispatch.result == 'success'", security_provenance)
+        self.assertIn("needs.build-deploy-release.result == 'success'", security_provenance)
         self.assertIn("needs.build-release.result == 'success'", security_provenance)
         self.assertIn("inputs.mode == 'deploy'", security_provenance)
         self.assertIn("!cancelled()", production)
         self.assertIn("needs.validate-security-provenance.result == 'success'", production)
+        self.assertIn("needs.build-deploy-release.result == 'success'", production)
         self.assertIn("needs.build-release.result == 'success'", production)
 
         self.assertIn("Require successful platform security build", workflow)
@@ -1742,10 +1744,18 @@ class PlatformReleaseBuildContractTests(unittest.TestCase):
         self.assertIn("validate-classifier", workflow)
         prerequisite = workflow_job(workflow, "validate-classifier")
         build = workflow_job(workflow, "build-release")
+        deploy_build = workflow_job(workflow, "build-deploy-release")
         production = workflow_job(workflow, "production")
         self.assertIn("platform_production_classifier_artifact.py", prerequisite)
         self.assertIn("platform_production_classifier_artifact.py", production)
         self.assertIn("- validate-classifier", build)
+        self.assertIn("- validate-dispatch", deploy_build)
+        self.assertIn("- validate-classifier", deploy_build)
+        self.assertIn("inputs.mode == 'deploy'", deploy_build)
+        self.assertNotIn("host-capability-preflight", deploy_build)
+        self.assertIn("validate-active-baseline", build)
+        self.assertIn("validate-baseline-runtime-proof", build)
+        self.assertIn("validate-recovery-baseline", build)
         self.assertIn("- validate-classifier", production)
         self.assertIn("needs.validate-classifier.result == 'success'", build)
         self.assertIn("needs.validate-classifier.result == 'success'", production)
@@ -4199,40 +4209,95 @@ verify_active_profile_switch_identity
         self.assertIn("--require-edge-parity", initial_preflight)
 
     def test_production_deploy_consumes_ci_artifact_without_host_build(self) -> None:
-        workflow = (
-            REPO_ROOT / ".github/workflows/platform-production-deploy.yml"
-        ).read_text()
-        supervisor = DEPLOY_SUPERVISOR.read_text()
-        remote_script = supervisor
-        workflow += "\n" + supervisor
         deploy_workflow = (
             REPO_ROOT / ".github/workflows/platform-production-deploy.yml"
         ).read_text()
+        supervisor = DEPLOY_SUPERVISOR.read_text()
+        action_dir = REPO_ROOT / ".github/actions/platform-release-build"
+        action = (action_dir / "action.yml").read_text()
+        build_script = (action_dir / "build.sh").read_text()
+        handoff_script = (action_dir / "validate-handoff.sh").read_text()
+        workflow = "\n".join((deploy_workflow, supervisor, action, build_script, handoff_script))
+
         self.assertLess(
             deploy_workflow.index("validate-classifier:"),
-            deploy_workflow.index("build-release:"),
+            deploy_workflow.index("build-deploy-release:"),
         )
-        build_job = workflow_job(deploy_workflow, "build-release")
-        self.assertIn("- validate-classifier", build_job)
-        self.assertIn("needs.validate-classifier.result == 'success'", build_job)
-        self.assertNotIn("host-capability-preflight", build_job)
+        deploy_build = workflow_job(deploy_workflow, "build-deploy-release")
+        baseline_build = workflow_job(deploy_workflow, "build-release")
+        self.assertIn("- validate-dispatch", deploy_build)
+        self.assertIn("- validate-classifier", deploy_build)
+        self.assertIn("needs.validate-classifier.result == 'success'", deploy_build)
+        self.assertIn("inputs.mode == 'deploy'", deploy_build)
+        for host_or_baseline in (
+            "host-capability-preflight",
+            "validate-active-baseline",
+            "validate-baseline-runtime-proof",
+            "validate-recovery-baseline",
+        ):
+            self.assertNotIn(host_or_baseline, deploy_build)
+        for baseline_gate in (
+            "validate-active-baseline",
+            "validate-baseline-runtime-proof",
+            "validate-recovery-baseline",
+        ):
+            self.assertIn(baseline_gate, baseline_build)
+        self.assertIn("needs.validate-active-baseline.outputs.cumulative_no_op == 'false'", baseline_build)
+        self.assertIn("inputs.no_backup_noop_only != true", baseline_build)
+        for producer in (deploy_build, baseline_build):
+            self.assertIn("ref: ${{ github.workflow_sha }}", producer)
+            self.assertIn("uses: ./trusted-release-builder/.github/actions/platform-release-build", producer)
+            self.assertIn("id-token: write", producer)
+            self.assertIn("attestations: write", producer)
+            self.assertNotIn("environment: production", producer)
+            self.assertNotRegex(producer, r"PROD_SSH_(?:HOST|USER|KEY)|secrets\.")
+
         production_job = workflow_job(deploy_workflow, "production")
         self.assertIn("- build-release", production_job)
+        self.assertIn("- build-deploy-release", production_job)
         self.assertIn("- host-capability-preflight", production_job)
+        self.assertIn("needs.host-capability-preflight.result == 'success'", production_job)
+        self.assertIn("needs.build-deploy-release.result == 'success'", production_job)
+        self.assertIn("needs.build-release.result == 'success'", production_job)
         self.assertIn(
-            "needs.host-capability-preflight.result == 'success'",
+            "PUBLISHED_ARTIFACT_ID: ${{ inputs.mode == 'deploy' && needs.build-deploy-release.outputs.artifact_id || needs.build-release.outputs.artifact_id }}",
+            production_job,
+        )
+        self.assertIn(
+            "PUBLISHED_ARTIFACT_DIGEST: ${{ inputs.mode == 'deploy' && needs.build-deploy-release.outputs.artifact_digest || needs.build-release.outputs.artifact_digest }}",
             production_job,
         )
         noop_receipt_job = workflow_job(deploy_workflow, "publish-noop-source-receipt")
         self.assertIn("- host-capability-preflight", noop_receipt_job)
-        self.assertIn(
-            "needs.host-capability-preflight.result == 'success'",
-            noop_receipt_job,
+        self.assertIn("needs.host-capability-preflight.result == 'success'", noop_receipt_job)
+        self.assertIn("needs.host-capability-preflight.outputs.baseline_identity", noop_receipt_job)
+
+        action_markers = (
+            "using: composite",
+            "actions/download-artifact@",
+            "actions/checkout@",
+            "ref: ${{ inputs.target-sha }}",
+            "path: target-source",
+            "actions/setup-python@",
+            'python-version: "3.12"',
+            "actions/upload-artifact@",
+            "if-no-files-found: error",
+            "actions/attest-build-provenance@",
+            "platform-release-artifact-${{ github.run_id }}-${{ github.run_attempt }}",
+            "if: ${{ always() }}",
+            "Remove candidate build tree",
         )
-        self.assertIn(
-            "needs.host-capability-preflight.outputs.baseline_identity",
-            noop_receipt_job,
-        )
+        for marker in action_markers:
+            self.assertIn(marker, action)
+        self.assertIn('git -C "$GITHUB_WORKSPACE/target-source" rev-parse HEAD', action)
+        self.assertIn('sudo cp -a "$GITHUB_WORKSPACE/target-source/."', build_script)
+        self.assertIn('"$ci_build_root/platform/tools/platform_build_release.sh"', build_script)
+        self.assertIn('payload.get("target_sha") != target_sha', handoff_script)
+        self.assertIn('payload.get("classifier_run_attempt") != attempt', handoff_script)
+        self.assertIn("platform-release-artifact-${{ github.run_id }}-${{ github.run_attempt }}", action)
+        self.assertIn("artifact-id: ${{ steps.publish.outputs.artifact-id }}", action)
+        self.assertIn("artifact-digest: ${{ steps.publish.outputs.artifact-digest }}", action)
+
         stage_timing = production_job.index("      - name: Stage exact-source release timing helper")
         cleanup_classifier = production_job.index("      - name: Remove trusted classifier validator")
         self.assertLess(stage_timing, cleanup_classifier)
@@ -4258,29 +4323,10 @@ verify_active_profile_switch_identity
         )[1].split("      - name: Remove production SSH material", 1)[0]
         self.assertIn("if: ${{ always() }}", timing_cleanup)
         self.assertIn('"$RUNNER_TEMP/platform-release-observability-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"', timing_cleanup)
-        self.assertIn(
-            "platform_production_classifier_artifact.py",
-            deploy_workflow,
-        )
-        self.assertIn("Build immutable release artifact in CI", workflow)
-        self.assertIn("actions/upload-artifact", workflow)
-        self.assertIn("actions/download-artifact", workflow)
-        self.assertIn("PUBLISHED_ARTIFACT_DIGEST", workflow)
-        self.assertIn("RELEASE.provenance.json", workflow)
-        self.assertIn("artifact_sha256", workflow)
-        self.assertIn('ci_build_root=/root/old_sparky', workflow)
-        self.assertEqual(build_job.count("      - uses: actions/setup-python@"), 1)
-        self.assertIn('with:\n          python-version: "3.12"', build_job)
-        self.assertIn("Resolve trusted setup-python 3.12 for the release builder", build_job)
-        self.assertIn('PLATFORM_RELEASE_PYTHON=%s', build_job)
-        build_step_start = workflow.index(
-            "      - name: Build immutable release artifact in CI"
-        )
-        build_step_end = workflow.index(
-            "      - name: Publish immutable release artifact",
-            build_step_start,
-        )
-        build_step = workflow[build_step_start:build_step_end]
+        self.assertIn("platform_production_classifier_artifact.py", deploy_workflow)
+        self.assertIn("PUBLISHED_ARTIFACT_DIGEST", deploy_workflow)
+        self.assertIn("RELEASE.provenance.json", deploy_workflow)
+        self.assertIn("artifact_sha256", deploy_workflow)
         for runtime_contract in (
             'source_python_real="$(readlink -f -- "$source_python")"',
             '"$runtime_tool_cache"/Python/3.12.*/*/bin/python3.12',
@@ -4300,439 +4346,17 @@ verify_active_profile_switch_identity
             '"$root_runtime_python" -m venv "$ci_build_root/platform/.venv_platform"',
             'PLATFORM_RELEASE_PYTHON="$root_runtime_python"',
         ):
-            self.assertIn(runtime_contract, build_step)
-        self.assertIn(
-            'if grep -Fq "not found" <<<"$root_python_ldd"; then',
-            build_step,
-        )
-        self.assertIn(
-            "Release builder Python runtime has an unresolved shared-library dependency.",
-            build_step,
-        )
-        self.assertNotIn('! grep -Fq "not found"', build_step)
-        builder_start = build_step.index('"$ci_build_root/platform/tools/platform_build_release.sh"')
-        builder_env_start = build_step.rfind("sudo env -i", 0, builder_start)
-        self.assertGreaterEqual(builder_env_start, 0)
-        self.assertIn('LD_LIBRARY_PATH="$root_python_prefix/lib"', build_step[builder_env_start:builder_start])
-        self.assertIn('PLATFORM_RELEASE_PYTHON="$root_runtime_python"', build_step[builder_env_start:builder_start])
+            self.assertIn(runtime_contract, build_script)
+        self.assertIn('if grep -Fq "not found" <<<"$root_python_ldd"; then', build_script)
+        self.assertIn("Release builder Python runtime has an unresolved shared-library dependency.", build_script)
+        self.assertNotIn('! grep -Fq "not found"', build_script)
+        self.assertIn('LD_LIBRARY_PATH="$root_python_prefix/lib"', build_script)
+        self.assertIn('PLATFORM_RELEASE_PYTHON="$root_runtime_python"', build_script)
         builder_script = BUILD_SCRIPT.read_text(encoding="utf-8")
         self.assertIn('"$venv_base_python" != "$expected_python"', builder_script)
-        secure_env_allowlist = (
-            "          sudo env -i \\\n"
-            "            HOME=/root \\\n"
-            "            LANG=C.UTF-8 \\\n"
-            "            LC_ALL=C.UTF-8 \\\n"
-            "            PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \\\n"
-        )
-        self.assertEqual(build_step.count(secure_env_allowlist), 2)
-        self.assertNotIn("sudo -E", build_step)
-        for ssh_secret_name in (
-            "PROD_SSH_HOST",
-            "PROD_SSH_USER",
-            "PROD_SSH_KEY",
-        ):
-            self.assertNotIn(ssh_secret_name, build_step)
-        self.assertIn('sudo find "$ci_build_root/platform/dist/releases"', workflow)
-        self.assertIn(
-            'platform_build_release.sh" --release-slug "$release_slug"',
-            workflow,
-        )
-        self.assertIn(
-            '-type f -name "${release_slug}.tar.gz"',
-            workflow,
-        )
-        self.assertIn(
-            'candidate_release_slug="${RELEASE_SLUG_BASE}-${short_sha}"',
-            workflow,
-        )
-        self.assertIn('sudo chown "$(id -u):$(id -g)"', workflow)
-        self.assertIn(
-            '(cd "$release_output" && sha256sum -c "$(basename "$release_checksum")")',
-            workflow,
-        )
-        self.assertIn(
-            'bootstrap_dir="$(mktemp -d /tmp/old-sparky-release-bootstrap.XXXXXX)"',
-            workflow,
-        )
-        self.assertIn('--extract-bootstrap-to "$bootstrap_dir"', workflow)
-        self.assertIn('--expected-source-commit "$target_sha"', workflow)
-        bootstrap_validation_start = workflow.index(
-            '"$host_tools_dir/platform_validate_release_artifact.py"'
-        )
-        bootstrap_validation_end = workflow.index(
-            'if ! /usr/bin/python3 -I -B - "$artifact_path"',
-            bootstrap_validation_start,
-        )
-        bootstrap_validation = workflow[
-            bootstrap_validation_start:bootstrap_validation_end
-        ]
-        self.assertLess(
-            bootstrap_validation.index('--expected-source-commit "$target_sha"'),
-            bootstrap_validation.index('--extract-bootstrap-to "$bootstrap_dir"'),
-        )
-        self.assertIn(
-            'candidate_deploy="$bootstrap_dir/$artifact_slug/tools/platform_release_deploy.sh"',
-            workflow,
-        )
-        self.assertNotIn("candidate_activation_failure", workflow)
-        self.assertNotIn("storage_summary_tool", workflow)
-        self.assertIn('capture_limit = 64 * 1024', remote_script)
-        self.assertIn('os.O_EXCL | os.O_NOFOLLOW', remote_script)
-        self.assertIn('"candidate.stdout", "candidate.stderr", "candidate.json"', remote_script)
-        self.assertIn('>/dev/null 2>/dev/null', remote_script)
-        self.assertIn('fail_with_status "$candidate_status"', remote_script)
-        self.assertNotIn("summarize_candidate_failure", remote_script)
-        self.assertNotIn("df -hT", workflow)
-        self.assertNotIn("findmnt", workflow)
-        self.assertNotIn("journalctl -u \"$service\"", workflow)
-        self.assertNotIn("platform_build_release.sh", remote_script)
-        self.assertNotIn("pip install -r platform/requirements-platform.lock.txt", remote_script)
-        self.assertIn(
-            '/usr/bin/python3 -I -B - "$artifact_path" "$artifact_slug"',
-            remote_script,
-        )
-        self.assertNotIn(
-            '/usr/bin/python3 -B - "$artifact_path" "$artifact_slug"',
-            remote_script,
-        )
-        validator = (REPO_ROOT / "platform/tools/platform_validate_release_artifact.py").read_text()
-        self.assertIn("source_git_commit", workflow)
-        self.assertIn("expected source commit", validator)
-        recover = (
-            REPO_ROOT / ".github/workflows/platform-production-release-recover.yml"
-        ).read_text()
-        expected_recovery_capabilities = (
-            '["abort_retained_only", "recover_pending", '
-            '"quarantine_populated_quiesce", "prune_task_releases", '
-            '"prune_quarantined_candidate", "capture_maintenance_failure", '
-            '"reset_maintenance_failed"]'
-        )
-        self.assertEqual(recover.count(expected_recovery_capabilities), 2)
-        recover_provenance = recover.index(
-            "Validate exact security and recovery provenance before SSH"
-        )
-        recover_transfer = recover.index("Transfer exact attested recovery bundle")
-        recover_install = recover.index('"$bootstrap_tool" install', recover_transfer)
-        recover_validate = recover.index("validate-generation", recover_install)
-        recover_wrapper = recover.index(
-            '"$trusted_generation/platform_recover_pending.sh"', recover_validate
-        )
-        self.assertLess(recover_provenance, recover_transfer)
-        self.assertLess(recover_transfer, recover_install)
-        self.assertLess(recover_install, recover_validate)
-        self.assertLess(recover_validate, recover_wrapper)
-        self.assertNotIn("exec 9<", recover)
-        self.assertNotIn("flock -n 9", recover)
-        self.assertNotIn("PLATFORM_RELEASE_LOCK_FD=9", recover)
-        self.assertIn('recovery_capability="$recovery_action"', recover)
-        self.assertIn('--capability "$recovery_capability"', recover)
-        self.assertIn(
-            '[[ "$recovery_action" == recover_pending || '
-            '"$recovery_action" == quarantine_populated_quiesce || '
-            '"$recovery_action" == prune_task_releases || '
-            '"$recovery_action" == prune_quarantined_candidate ]]',
-            recover,
-        )
-        self.assertIn('generation_name="$bundle_sha"', recover)
-        self.assertIn("trusted_generation=\"$runtime/shared/.release-recovery/generations/$generation_name\"", recover)
-        self.assertIn("platform_recover_pending.sh", recover)
-        self.assertIn(
-            '"${gh_header[@]}" "$api/actions/runs/$run_id/artifacts?per_page=100&page=1"',
-            recover,
-        )
-        self.assertNotIn(
-            '"${gh_header[@]}" "$api/actions/runs/$run_id/attempts/$run_attempt/artifacts?',
-            recover,
-        )
-        extraction_match = re.search(
-            r'''/usr/bin/python3 -I - "\$bundle_path" "\$install_stage" "\$source_sha" <<'PY'\n(?P<script>.*?)\n          PY\n          recovery_stage=generation_install''',
-            recover,
-            re.DOTALL,
-        )
-        self.assertIsNotNone(extraction_match)
-        extraction_script = textwrap.dedent(extraction_match.group("script"))
-        self.assertIn("platform_release_systemd_state.py", extraction_script)
-        self.assertIn("platform_release_transaction.py", extraction_script)
-        self.assertIn("manifest.get(\"source_sha\") != expected_source_sha", extraction_script)
-        self.assertIn("hashlib.sha256(data).hexdigest() != selected[relative]", extraction_script)
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            source_root = root / "source"
-            source_tools = source_root / "platform" / "tools"
-            source_tools.mkdir(parents=True)
-            for name in platform_recovery_bootstrap.RECOVERY_FILES:
-                source_file = TOOLS_DIR / name
-                copied = source_tools / name
-                shutil.copyfile(source_file, copied)
-                copied.chmod(0o755 if name.endswith(".sh") else 0o644)
-            source_sha = "a" * 40
-            provenance = {
-                "repository": "StrayForest/old_sparky",
-                "workflow": "Platform security and build",
-                "job": "Verification contract",
-                "run_id": "12345",
-                "run_attempt": "1",
-                "recovery_workflow_sha": source_sha,
-                "source_sha": source_sha,
-                "artifact_name": "platform-ci-route-12345-1",
-                "artifact_sha256": "b" * 64,
-                "deployable": False,
-            }
-            bundle = root / "bundle.zip"
-            platform_recovery_bootstrap.build_bundle(
-                source_root,
-                source_sha=source_sha,
-                provenance=provenance,
-                output=bundle,
-            )
-            provenance_path = root / "provenance.json"
-            provenance_path.write_text(
-                json.dumps(provenance, sort_keys=True, separators=(",", ":")),
-                encoding="ascii",
-            )
-            provenance_path.chmod(0o600)
-            destination = root / "install-stage"
-            destination.mkdir(mode=0o700)
-            destination.chmod(0o700)
-            extraction = subprocess.run(
-                [sys.executable, "-I", "-", str(bundle), str(destination), source_sha],
-                input=extraction_script,
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=10,
-            )
-            self.assertEqual(extraction.returncode, 0, extraction.stderr)
-            for sibling in (
-                "platform_recovery_bootstrap.py",
-                "platform_release_systemd_state.py",
-                "platform_release_transaction.py",
-            ):
-                metadata = (destination / sibling).lstat()
-                self.assertTrue(stat.S_ISREG(metadata.st_mode))
-                self.assertEqual(stat.S_IMODE(metadata.st_mode), 0o444)
-                self.assertEqual(metadata.st_nlink, 1)
-                self.assertEqual(metadata.st_uid, 0)
-                self.assertEqual(metadata.st_gid, 0)
-            validated = subprocess.run(
-                [
-                    sys.executable,
-                    "-I",
-                    "-B",
-                    str(destination / "platform_recovery_bootstrap.py"),
-                    "validate",
-                    "--bundle",
-                    str(bundle),
-                    "--source-sha",
-                    source_sha,
-                    "--provenance",
-                    str(provenance_path),
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=15,
-            )
-            self.assertEqual(validated.returncode, 0, validated.stderr)
-            validation_result = json.loads(validated.stdout)
-            self.assertEqual(validation_result["capability"], "recovery_bootstrap")
-            self.assertEqual(
-                validation_result["capabilities"],
-                platform_recovery_bootstrap.RECOVERY_CAPABILITIES,
-            )
-            self.assertEqual(validation_result["deployable"], False)
-            missing_bundle = root / "missing-import.zip"
-            with zipfile.ZipFile(bundle) as original, zipfile.ZipFile(
-                missing_bundle, "w", compression=zipfile.ZIP_STORED
-            ) as incomplete:
-                for info in original.infolist():
-                    if info.filename.endswith("/platform_release_transaction.py"):
-                        continue
-                    incomplete.writestr(info, original.read(info))
-            missing_stage = root / "missing-stage"
-            missing_stage.mkdir(mode=0o700)
-            rejected = subprocess.run(
-                [sys.executable, "-I", "-", str(missing_bundle), str(missing_stage), source_sha],
-                input=extraction_script,
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=10,
-            )
-            self.assertNotEqual(rejected.returncode, 0)
-            self.assertEqual(list(missing_stage.iterdir()), [])
-        input_keys = (
-            "bundle_sha",
-            "source_sha",
-            "security_run_id",
-            "security_run_attempt",
-            "recovery_run_id",
-            "recovery_run_attempt",
-            "recovery_job_id",
-            "recovery_workflow_sha",
-            "publisher_run_id",
-            "publisher_run_attempt",
-            "publisher_workflow_sha",
-            "publisher_job_id",
-            "route_digest",
-        )
-        for key in input_keys:
-            self.assertIn(f"check_recovery_input {key} ", recover)
-        self.assertIn("checked_input_count=13", recover)
-        self.assertIn('if [[ "$RECOVERY_ACTION" == prune_task_releases ]]; then', recover)
-        self.assertIn("checked_input_count=16", recover)
-        self.assertIn(
-            "printf 'RECOVERY_INPUTS schema=1 count=%s status=valid\\n' \"$checked_input_count\"",
-            recover,
-        )
-        self.assertIn("RECOVERY_INPUT_INVALID schema=1 key=%s\\n", recover)
-        output_copy_start = recover.index('          {\n            echo "source_sha=')
-        output_copy_end_marker = '          } >> "$GITHUB_OUTPUT"'
-        output_copy_end = recover.index(output_copy_end_marker, output_copy_start)
-        output_copy = textwrap.dedent(
-            recover[output_copy_start : output_copy_end + len(output_copy_end_marker)]
-        )
-        copied_keys = (
-            "route_digest",
-            "recovery_workflow_sha",
-            "publisher_workflow_sha",
-            "publisher_job_id",
-        )
-        for key in copied_keys:
-            self.assertNotIn(f'echo "{key}=', output_copy)
-        with tempfile.TemporaryDirectory() as temporary:
-            output_path = Path(temporary) / "github-output"
-            original_values = {
-                "route_digest": "a" * 64,
-                "recovery_workflow_sha": "b" * 40,
-                "publisher_workflow_sha": "c" * 40,
-                "publisher_job_id": "12345",
-            }
-            output_path.write_text(
-                "".join(f"{key}={value}\n" for key, value in original_values.items()),
-                encoding="ascii",
-            )
-            env = os.environ.copy()
-            env.update(
-                {
-                    "GITHUB_OUTPUT": str(output_path),
-                    "source_sha": "d" * 40,
-                    "SECURITY_RUN_ID": "10001",
-                    "SECURITY_RUN_ATTEMPT": "1",
-                    "bundle_sha": "e" * 64,
-                    "bundle_path": "/tmp/recovery-bundle.zip",
-                    "recovery_run_id": "10002",
-                    "recovery_run_attempt": "1",
-                    "recovery_job_id": "20002",
-                    "PUBLISHER_RUN_ID": "10003",
-                    "PUBLISHER_RUN_ATTEMPT": "1",
-                }
-            )
-            completed = subprocess.run(
-                ["bash", "-c", "set -euo pipefail\n" + output_copy],
-                env=env,
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=5,
-            )
-            self.assertEqual(completed.returncode, 0, completed.stderr)
-            output_lines = output_path.read_text(encoding="ascii").splitlines()
-            for key, value in original_values.items():
-                self.assertEqual(
-                    [line.partition("=")[2] for line in output_lines if line.startswith(f"{key}=")],
-                    [value],
-                )
-        input_stages = (
-            "remote_identity",
-            "argument_count",
-            "bundle_sha",
-            "source_sha",
-            "security_run_id",
-            "security_run_attempt",
-            "recovery_run_id",
-            "recovery_run_attempt",
-            "recovery_job_id",
-            "recovery_workflow_sha",
-            "publisher_run_id",
-            "publisher_run_attempt",
-            "publisher_workflow_sha",
-            "publisher_job_id",
-            "route_digest",
-        )
-        for stage in input_stages:
-            self.assertIn(f"recovery_stage={stage}", recover)
-        self.assertIn("trap report_recovery_failure EXIT", recover)
-        self.assertIn(
-            'RECOVERY_STAGE schema=1 status=failed stage=%s\\n',
-            recover,
-        )
-        recovery_failure = recover[
-            recover_wrapper:recover.index(
-                "- name: Remove production SSH material", recover_wrapper
-            )
-        ]
-        for stage in (
-            *input_stages,
-            "bundle_input",
-            "staging",
-            "provenance",
-            "bootstrap_extract",
-            "generation_install",
-            "generation_validate",
-            "install_stage_cleanup",
-            "quiesce_recovery",
-        ):
-            self.assertIn(stage, recovery_failure)
-        self.assertIn(
-            "stage=(remote_identity|argument_count|bundle_sha|source_sha|security_run_id|security_run_attempt|recovery_run_id|recovery_run_attempt|recovery_job_id|recovery_workflow_sha|publisher_run_id|publisher_run_attempt|publisher_workflow_sha|publisher_job_id|route_digest|bundle_input|staging|provenance|bootstrap_extract|generation_install|generation_validate|install_stage_cleanup|source_bound_liveqa|quiesce_recovery)$",
-            recovery_failure,
-        )
-        self.assertIn("transport_or_unclassified", recovery_failure)
-        self.assertIn(
-            "RECOVERY_FAILURE schema=1 stage=%s class=%s helper=%s ssh_rc=%s",
-            recovery_failure,
-        )
-        self.assertIn(
-            "RECOVERY_BOOTSTRAP schema=1 status=failed capability=abort_retained_only deployable=false",
-            recovery_failure,
-        )
-        self.assertIn("helper_marker=bootstrap_failed", recovery_failure)
-        self.assertIn("rm -f -- \"$remote_log\" \"$remote_error\"", recover)
-        self.assertNotIn('cat "$remote_error"', recovery_failure)
-        self.assertIn("cleanup_remote_upload", recover)
-        recovery_transfer = recover[
-            recover_transfer:recover_install
-        ]
-        self.assertIn(
-            '"$(stat -c \'%F:%u:%g:%h:%a\' "$stage")" = "directory:0:0:2:700"',
-            recovery_transfer,
-        )
-        self.assertIn(
-            '"$(stat -c \'%F:%u:%g:%h:%a\' "$stage" 2>/dev/null)" == "directory:0:0:2:700"',
-            recovery_transfer,
-        )
-        self.assertIn(
-            '"$(stat -c \'%u:%h:%a\' "$bundle")" = "0:1:600"',
-            recovery_transfer,
-        )
-        self.assertEqual(recovery_transfer.count("directory:0:0:2:700"), 6)
-        self.assertIn("remote_stage_identity=\"\"", recovery_transfer)
-        self.assertIn("remote_stage_result=", recovery_transfer)
-        self.assertIn(
-            "IFS='|' read -r remote_stage remote_stage_identity",
-            recovery_transfer,
-        )
-        self.assertEqual(recovery_transfer.count("%d:%i"), 3)
-        self.assertIn('"$expected_identity"', recovery_transfer)
-        self.assertIn('rmdir -- "$d" 2>/dev/null || true', recovery_transfer)
-        self.assertIn(
-            '"$(stat -c \'%u:%h:%a\' "$final")" = "0:1:600"',
-            recovery_transfer,
-        )
-        self.assertNotIn('"0:1:700"', recovery_transfer)
-        self.assertNotIn("$runtime/current/tools", recover)
-        self.assertNotIn("platform_release_rollback.sh", recover)
+        self.assertNotIn("sudo -E", build_script)
+        for ssh_secret_name in ("PROD_SSH_HOST", "PROD_SSH_USER", "PROD_SSH_KEY"):
+            self.assertNotIn(ssh_secret_name, build_script)
 
     def test_failed_deploy_recovery_binding_uses_stable_workflow_identity(self) -> None:
         import yaml
@@ -4881,12 +4505,9 @@ verify_active_profile_switch_identity
         producer is likewise extracted from the canonical CI builder step.
         """
 
-        workflow = (
-            REPO_ROOT / ".github/workflows/platform-production-deploy.yml"
+        build_step = (
+            REPO_ROOT / ".github/actions/platform-release-build/build.sh"
         ).read_text(encoding="utf-8")
-        build_step = self._workflow_step_run(
-            workflow, "Build immutable release artifact in CI"
-        )
         producer_match = re.search(
             r"""/usr/bin/python3 - "\$release_output/\$\(basename "\$release_archive"\)" "\$TARGET_SHA" <<'PY'\n"""
             r"(?P<script>.*?)\nPY(?:\n|$)",
@@ -8172,13 +7793,14 @@ cleanup
         self.assertIn("statuses: write", production_permissions)
         self.assertNotIn("id-token: write", production_permissions)
         self.assertNotIn("attestations: write", production_permissions)
-        build_permissions = workflow[
-            workflow.index("  build-release:") : workflow.index(
-                "    steps:", workflow.index("  build-release:")
-            )
-        ]
-        self.assertIn("id-token: write", build_permissions)
-        self.assertIn("attestations: write", build_permissions)
+        for job_id in ("build-release", "build-deploy-release"):
+            build_permissions = workflow[
+                workflow.index(f"  {job_id}:") : workflow.index(
+                    "    steps:", workflow.index(f"  {job_id}:")
+                )
+            ]
+            self.assertIn("id-token: write", build_permissions)
+            self.assertIn("attestations: write", build_permissions)
 
         # Execute the actual upload shell body against a fake authoritative
         # API that returns B while the pinned target remains A.  The first

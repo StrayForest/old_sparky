@@ -4097,7 +4097,7 @@ except lock.VerificationLockError as exc:
             self.assertTrue(any("owner 'unapproved'" in item for item in action_issues))
         production_text = PRODUCTION_WORKFLOW.read_text(encoding="utf-8")
         self.assertEqual(_production_secret_scope_issues(production_text), [])
-        build_block = _workflow_job_block(production_text, "build-release")
+        build_block = _workflow_job_block(production_text, "build-deploy-release")
         host_gated_build = build_block.replace(
             "      - validate-classifier\n",
             "      - validate-classifier\n      - host-capability-preflight\n",
@@ -4111,9 +4111,24 @@ except lock.VerificationLockError as exc:
         with self.subTest(release_parallel_build="host-gated candidate rejected"):
             self.assertTrue(
                 any(
-                    "candidate build job must run independently" in issue
+                    "normal deploy builder must have no host-capability or baseline-proof ancestor" in issue
                     for issue in _production_secret_scope_issues(
                         production_text.replace(build_block, host_gated_build, 1)
+                    )
+                )
+            )
+        classifier_block = _workflow_job_block(production_text, "validate-classifier")
+        transitive_host_gate = classifier_block.replace(
+            "    needs: validate-dispatch\n",
+            "    needs:\n      - validate-dispatch\n      - host-capability-preflight\n",
+            1,
+        )
+        with self.subTest(release_parallel_build="transitive host gate rejected"):
+            self.assertTrue(
+                any(
+                    "normal deploy builder must have no host-capability or baseline-proof ancestor" in issue
+                    for issue in _production_secret_scope_issues(
+                        production_text.replace(classifier_block, transitive_host_gate, 1)
                     )
                 )
             )

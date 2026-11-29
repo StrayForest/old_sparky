@@ -1,0 +1,107 @@
+name: Platform release candidate builder
+description: Build and attest the exact deployment source with trusted workflow code.
+inputs:
+  target-sha:
+    description: Exact source commit selected by production dispatch.
+    required: true
+  runtime-profile:
+    required: true
+  web-compression:
+    required: true
+  classifier-run-id:
+    required: true
+  classifier-run-attempt:
+    required: true
+  platform-web-next-compression:
+    required: true
+outputs:
+  artifact-id:
+    description: Exact uploaded artifact ID.
+    value: ${{ steps.publish.outputs.artifact-id }}
+  artifact-digest:
+    description: Exact uploaded artifact digest.
+    value: ${{ steps.publish.outputs.artifact-digest }}
+runs:
+  using: composite
+  steps:
+    - name: Download closed deployment handoff
+      uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+      with:
+        name: platform-production-deploy-input-${{ github.run_id }}-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/deploy-input
+    - name: Revalidate deployment handoff before candidate build
+      shell: bash
+      env:
+        TARGET_SHA: ${{ inputs.target-sha }}
+        DEPLOY_MODE: deploy
+        RUNTIME_PROFILE: ${{ inputs.runtime-profile }}
+        WEB_COMPRESSION: ${{ inputs.web-compression }}
+        CLASSIFIER_RUN_ID: ${{ inputs.classifier-run-id }}
+        CLASSIFIER_RUN_ATTEMPT: ${{ inputs.classifier-run-attempt }}
+        PLATFORM_RELEASE_BUILDER_ACTION_PATH: ${{ github.action_path }}
+      run: bash "$PLATFORM_RELEASE_BUILDER_ACTION_PATH/validate-handoff.sh"
+    - name: Checkout reviewed deployment source
+      uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      with:
+        ref: ${{ inputs.target-sha }}
+        path: target-source
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Require reviewed dev branch for deployment
+      shell: bash
+      env:
+        TARGET_SHA: ${{ inputs.target-sha }}
+      run: |
+        set -euo pipefail
+        test "$GITHUB_REF" = "refs/heads/dev" || { echo "Production builds must target the reviewed dev branch." >&2; exit 1; }
+        test "$(git -C "$GITHUB_WORKSPACE/target-source" rev-parse HEAD)" = "$TARGET_SHA"
+        test -z "$(git -C "$GITHUB_WORKSPACE/target-source" status --porcelain=v1 --untracked-files=all -- platform)"
+    - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+      with:
+        python-version: "3.12"
+    - name: Resolve trusted setup-python 3.12 for the release builder
+      shell: bash
+      run: |
+        set -euo pipefail
+        selected_python="$(command -v python)"
+        resolved_python="$(readlink -f -- "$selected_python")"
+        tool_cache="$(readlink -f -- "$RUNNER_TOOL_CACHE")"
+        case "$resolved_python" in
+          "$tool_cache"/Python/3.12.*/*/bin/python3.12) ;;
+          *) echo "setup-python did not resolve to the trusted Python 3.12 tool cache" >&2; exit 1 ;;
+        esac
+        python_contract="$("$resolved_python" -I -c 'import platform,sys; print(f"{sys.version_info[0]}.{sys.version_info[1]} {sys.platform} {platform.machine()}")')"
+        [[ "$python_contract" == "3.12 linux x86_64" ]] || {
+          echo "setup-python release builder target is unsupported" >&2
+          exit 1
+        }
+        printf 'PLATFORM_RELEASE_PYTHON=%s\n' "$resolved_python" >>"$GITHUB_ENV"
+    - name: Build immutable release artifact in CI
+      shell: bash
+      env:
+        TARGET_SHA: ${{ inputs.target-sha }}
+        DEPLOY_MODE: deploy
+        RUNTIME_PROFILE: ${{ inputs.runtime-profile }}
+        WEB_COMPRESSION: ${{ inputs.web-compression }}
+        CLASSIFIER_RUN_ID: ${{ inputs.classifier-run-id }}
+        CLASSIFIER_RUN_ATTEMPT: ${{ inputs.classifier-run-attempt }}
+        PLATFORM_WEB_NEXT_COMPRESSION: ${{ inputs.platform-web-next-compression }}
+        PLATFORM_RELEASE_BUILDER_ACTION_PATH: ${{ github.action_path }}
+      run: bash "$PLATFORM_RELEASE_BUILDER_ACTION_PATH/build.sh"
+    - name: Publish immutable release artifact
+      id: publish
+      uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+      with:
+        name: platform-release-artifact-${{ github.run_id }}-${{ github.run_attempt }}
+        path: ci-release/*
+        if-no-files-found: error
+        retention-days: 14
+    - name: Attest immutable release artifact
+      uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+      with:
+        subject-path: ci-release/*.tar.gz
+    - name: Remove candidate build tree
+      if: ${{ always() }}
+      shell: bash
+      run: |
+        rm -rf -- "$GITHUB_WORKSPACE/ci-release" "$GITHUB_WORKSPACE/target-source" "$RUNNER_TEMP/deploy-input"

@@ -15,6 +15,12 @@ install. The low-level installer is a filesystem primitive; direct server
 execution is limited to explicitly authorized recovery or rollback under the
 deployment runbook.
 
+The normal deploy-only builder depends on exact dispatch/classifier validation
+and may run while host readiness is in progress. Baseline/recovery builders
+keep their baseline/runtime proof dependencies; authenticated no-op routes do
+not build. The shared consumer waits for the selected artifact and successful
+host-capability preflight before transfer or install.
+
 ## State flow
 
 ```text

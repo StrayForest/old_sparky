@@ -12,8 +12,9 @@ Use this document for the normal immutable release path. CSP mode changes and pr
 2. Push it to `dev`; record the exact Security run ID/attempt/SHA and verify its classifier is full, deployable and
    non-fallback for this normal app release. Global-guidance routes do not qualify; documented recovery, bootstrap,
    candidate and docs routes use their own procedures.
-3. When the release changes the pinned host-tools closure, complete the host-tools ADR's **C→P** route before backup or AUTO: run exact-P full CI, use the exact-P read-only `mode=preflight` producer to obtain and verify the signed bundle, provision and self-test C through the canonical operator, then obtain a fresh successful exact-P capability preflight. The operator supports this route (a) only; do not pass it an AUTO-parent or deployment-child artifact. AUTO's parent-bound C bundle is separate readiness evidence and is not input to the route-(a) operator. If host-tools are unchanged, retain and verify the installed pinned C.
+3. When the release changes the pinned host-tools closure, normally complete the host-tools ADR's **C→P** route before backup or AUTO: exact-P full CI, read-only `mode=preflight`, canonical provisioning/self-test, then fresh same-P capability preflight. The operator supports route (a) only; never pass it an AUTO-parent or child artifact. If host-tools are unchanged, retain and verify the installed pinned C.
 4. For a deployable app release, the operator owns exactly one `operation=create` dispatch; AUTO never creates the backup. After exact Security PASS and any required host-tools route above, inspect for a successful receipt or active producer bound to the same Security run/attempt/SHA: reuse the receipt or wait for that producer. If neither exists and there is no failed/cancelled or duplicate match, confirm `dev` is unchanged and the shared slot unowned, then dispatch once using the [backup procedure](backup-restore-runbook.md#local-verified-backup). AUTO polls for that exact source-bound restore-verified receipt, then dispatches the app child. Strict docs-only reconciliation uses its separate no-backup proof path.
+   Narrow exception: if the original AUTO is already waiting on exact missing-**C** readiness, one source-bound create may run during that bounded wait only with the backup runtime already installed and all Security/current-`dev`/slot/helper checks passing. Let AUTO reach the authenticated terminal refusal before provisioning; follow the [host-tools ADR retry](adr/production-host-tools-provisioning.md#pre-child-fallback). This does not authorize provisioning from a live waiter or its artifact.
 5. Confirm migration compatibility, healthy services and at least `max(5 GiB, 10% of total)` free / at most 90% used; protect `current`/`previous`. Never manually deploy. Other routes use their own procedures; local tests do not replace release gates.
 
 If Auto's proof wait ends, a matching run failed/cancelled, multiple matches exist, or `dev` moved, stop and follow the [backup recovery procedure](backup-restore-runbook.md#local-verified-backup); never duplicate or manually deploy.
@@ -59,7 +60,7 @@ to `dev`. The chain is:
    reports `platform-production-deploy=success` only when the matching
    successful deploy attempt has its exact bot-authored marker.
    Before child dispatch, the guard revalidates the exact Security run/attempt/source and requires complete, terminal, source-bound pages from that attempt's [workflow-jobs endpoint](https://docs.github.com/en/rest/actions/workflow-jobs), with valid start/completion times. The backup run must have the exact Security ID/attempt/SHA title, start after that Security run began, and preserve its own creation→workflow→job timestamp order. The backup workflow independently waits for Security success and rechecks current `dev` before staging or SSH; it then proves the successful restore-verified receipt. Missing, malformed or incomplete Security or backup jobs abort. `updated_at` remains only a consistency upper bound; event `workflow_run.completed_at` is never a fallback.
-   After exact-source routing and host-tools artifact checks, AUTO runs the source-bound backup proof and installed host-tools readiness in parallel. Dispatch requires both to pass, then revalidates current `dev`, the exact Security run/attempt/SHA and backup immediately before the single child dispatch. Only the authenticated closed docs-only no-op route skips backup proof; AUTO and the child validate that route, and any required failed or skipped proof aborts.
+   After exact-source routing and host-tools artifact checks, AUTO runs the source-bound backup proof and installed host-tools readiness in parallel. The existing approved probe-gated `operation=create` backup may complete during that wait, before new host-tools provisioning, only through the [backup and restore runbook](backup-restore-runbook.md) source, lock, health and restore checks; it uses the installed generation and grants no provisioning authority. Dispatch still requires both proofs, then revalidates current `dev`, exact Security run/attempt/SHA and backup. Only the authenticated closed docs-only no-op route skips backup proof; AUTO and the child validate that route, and a required failed or skipped proof aborts.
 4. The automatic chain dispatches `mode=deploy` for deployable full routes and
    `mode=baseline-reconcile` for validated candidate-packaging, recovery-bootstrap-only,
    or docs-only incremental routes; never dispatch either mode manually. Auto
@@ -81,11 +82,12 @@ to `dev`. The chain is:
    recovery-bootstrap no-op does not advance/reset the active baseline or remove
    range paths. Any other class invalidates this route; use a separate valid route with required gates, backup and proofs. Other routes keep source-bound backup; the recovery-bootstrap skip receipt is separate from the authenticated no-op receipt for the unchanged app.
    `platform/docs/deployment-runbook.md` is itself an exact recovery-bootstrap member, so policy edits use full-gate baseline reconciliation with a source-bound backup; the strict docs-only no-backup route does not apply. The family also includes `platform/tools/platform_cpu_diagnostic_pair.py` as a runner-side diagnostic entry point; it is not imported by application packages. `.agents/skills/platform-storage-retention/SKILL.md` is an approved companion only when a recovery-bootstrap trigger is also present; by itself it stays in the storage-operations route. The exact project-guidance/runtime plus recovery-tooling union has priority over the overlapping recovery-only and storage-recovery family predicates, and requires the same source-bound backup plus baseline-runtime proof. The authenticated no-op applies only when every cumulative changed path remains in a closed family or its named companions/documentation. A cumulative range may also combine only the exact project-guidance/runtime, recovery-bootstrap and candidate-packaging sets plus documentation in the [route table](test-suite-governance.md#ci-route-and-release-authority); this no-op keeps `runtime_sensitive=true` and requires the exact baseline-runtime proof, source-bound backup and baseline-runtime proof receipt. Unknown paths still fail closed, and app/runtime changes use the deployable release route.
-5. After Security, classifier and required baseline/runtime proofs pass, the
-   child builds the immutable `TARGET_SHA` artifact in parallel with the
-   environment-approved host-capability preflight. Build has no production
-   environment or SSH credentials and revalidates the closed source handoff;
-   it grants no install authority. `production` requires both jobs, repeats
+5. After dispatch and classifier validation, the normal deploy-only builder
+   builds the immutable `TARGET_SHA` artifact independently of host readiness;
+   baseline/recovery builds retain their baseline/runtime gates, and a no-op
+   avoids building. The shared builder has no production environment or SSH
+   credentials and revalidates the closed source handoff; it grants no install
+   authority. `production` requires the selected artifact and host preflight, repeats
    exact-SHA validation before its first write, re-reads current `dev`, and
    verifies the signed artifact before transfer. Classifier data stays bounded
    mode-0600 JSON; an immutable trusted-`dev` parser rejects malformed, stale
@@ -286,14 +288,18 @@ See the [recovery-bootstrap ADR](adr/recovery-bootstrap-retained-abort.md#operat
 for the exact evidence and tuple contract.
 
 For a host-tools closure change, **C** changes pinned members and pin-only **P**
-selects their exact digests; **P** descends from **C**. Security starts AUTO, so
-never provision while its host-readiness waiter is live or from an AUTO artifact.
-Follow the [host-tools ADR](adr/production-host-tools-provisioning.md) only for
-its exact terminal missing-**C** pre-write retry, separate failed exact-P
-`mode=preflight` authority and fresh same-P passing preflight. Recheck the exact
-current-P Security and unexpired source-bound backup; expired proof fails closed
-and needs a new exact-P Security attempt/normal chain. Keep AUTO's backup and
-1,800-second slot gates; never rerun a child or manually deploy.
+selects their exact digests; **P** descends from **C**. Default order is C→P,
+then exact-P Security/AUTO and backup. The sole ordering exception is one
+source-bound backup `operation=create` during the original AUTO readiness wait,
+only after exact-SHA Security PASS and confirmation that the backup runtime is
+already installed; let that waiter reach its exact terminal missing-**C** result.
+Never provision while AUTO is live or from its artifact. Then follow the
+[host-tools ADR](adr/production-host-tools-provisioning.md): separate failed
+exact-P `mode=preflight` authority, fresh same-P passing preflight, and its one
+documented all-jobs AUTO retry. Recheck exact-P Security and unexpired
+source-bound backup; expired proof fails closed and needs a new exact-P Security
+attempt/normal chain. Keep AUTO's backup and 1,800-second slot gates; never
+rerun a child or manually deploy.
 Do not run `platform_build_release.sh` or `platform_release_deploy.sh` directly for a normal release.
 They are workflow implementation details; direct server execution is limited to explicitly authorized recovery or rollback.
 
