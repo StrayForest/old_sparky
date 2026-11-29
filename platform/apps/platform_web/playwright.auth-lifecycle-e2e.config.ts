@@ -13,7 +13,7 @@ if (!controlFile || !path.isAbsolute(controlFile) || !outputDir || !path.isAbsol
 }
 
 const standaloneServer = [
-  `rm -rf .next/standalone && cp -a "${preparedBuildDir}/standalone" .next/standalone`,
+  `mkdir -p .next && rm -rf .next/standalone && cp -a "${preparedBuildDir}/standalone" .next/standalone`,
   "rm -rf .next/standalone/.next/static .next/standalone/public",
   "mkdir -p .next/standalone/.next",
   `cp -a "${preparedBuildDir}/static" .next/standalone/.next/static && cp -a "${preparedBuildDir}/public" .next/standalone/public`,

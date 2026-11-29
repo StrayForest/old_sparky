@@ -69,14 +69,21 @@ child.on("error", () => {
   spawnFailed = true;
   process.stderr.write(
     "AUTH_E2E_API_EXIT status=spawn-error stage=launch exception=none "
-    + "source=none line=0 code=none signal=none\n"
+    + "category=spawn-error errno=none source=none line=0 code=none signal=none\n"
   );
   process.stderr.write("AUTH_E2E_API_LAUNCH status=failed\n");
   process.exitCode = 1;
 });
 child.on("close", (code, signal) => {
+  if (stderrBuffer) {
+    const safeOutput = diagnostics.consume(stderrBuffer);
+    if (safeOutput) process.stderr.write(safeOutput);
+    stderrBuffer = "";
+  }
+  if (spawnFailed) return;
+  const status = stopping ? "parent-stop" : "early";
+  process.stderr.write(diagnostics.exit({ code, signal, status }));
   if (!shouldReportEarlyExit({ stopping, spawnFailed })) return;
-  process.stderr.write(diagnostics.exit({ code, signal }));
   process.stderr.write("AUTH_E2E_API_LAUNCH status=failed\n");
   process.exitCode = 1;
 });

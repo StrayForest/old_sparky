@@ -63,12 +63,16 @@ const SAFE_API_STAGES = new Set([
   "startup"
 ]);
 const API_EXIT_PATTERN = new RegExp(
-  "^AUTH_E2E_API_EXIT status=(early|spawn-error) stage=("
+  "^AUTH_E2E_API_EXIT status=(early|spawn-error|parent-stop) stage=("
     + "launch|environment|smtp-capture|application-import|settings-validation|service-isolation"
     + "|app-creation|route-registration|control-file|uvicorn-startup|preflight|startup"
     + ") exception=(NameError|ModuleNotFoundError|ImportError|RuntimeError|ValueError|TypeError"
     + "|OSError|PermissionError|FileNotFoundError|AttributeError|AssertionError|SystemExit"
     + "|TimeoutError|ConnectionError|Exception|ExceptionGroup|other|none)"
+    + " category=(bind-in-use|bind-address-unavailable|app-import-failure|lifespan-failure"
+    + "|module-import|uvicorn-os-error|uvicorn-system-exit|spawn-error|module-missing"
+    + "|permission|path-missing|os-error|value-error|type-error|name-error|system-exit"
+    + "|guard-or-runtime|unexpected|unknown) errno=(none|[0-9]{1,5})"
     + " source=(tests/support/[A-Za-z0-9_./-]+|apps/platform_api/[A-Za-z0-9_./-]+"
     + "|python_packages/platform_infra/[A-Za-z0-9_./-]+"
     + "|python_packages/platform_domain/[A-Za-z0-9_./-]+|dependency|none|unknown)"
@@ -76,6 +80,8 @@ const API_EXIT_PATTERN = new RegExp(
     + " signal=(none|SIGTERM|SIGKILL|SIGINT|SIGHUP|other)$",
   "mu"
 );
+const API_SYSTEM_EXIT_PATTERN = /^AUTH_E2E_API_STARTUP status=failed stage=uvicorn-startup category=system-exit exit_code=([0-9]{1,3})$/mu;
+const UVICORN_FAILURE_PATTERN = /^AUTH_E2E_UVICORN_FAILURE category=(bind-in-use|bind-address-unavailable|app-import-failure|lifespan-failure|module-import|uvicorn-os-error|uvicorn-system-exit|unknown) exception=(ModuleNotFoundError|ImportError|OSError|PermissionError|FileNotFoundError|RuntimeError|ValueError|TypeError|SystemExit|other|none) errno=(none|[0-9]{1,5})$/mu;
 
 function errorCategory(error) {
   const message = typeof error?.message === "string" ? error.message : "";
@@ -264,8 +270,6 @@ class AuthE2ESafeReporter {
     const safeValue = normalized.join("\n");
     const progress = API_PROGRESS_PATTERN.exec(safeValue);
     if (progress && SAFE_API_STAGES.has(progress[1])) {
-      this.observedServerFailure = "api";
-      this.observedServerOutputComponent = "api";
       process.stdout.write("AUTH_E2E_API_PROGRESS stage=" + progress[1] + "\n");
     }
     const apiStartup = API_STARTUP_PATTERN.exec(safeValue);
@@ -284,21 +288,37 @@ class AuthE2ESafeReporter {
     } else if (/AUTH_E2E_NEXT_LAUNCH status=(?:missing-config|failed)/u.test(safeValue)) {
       this.observedServerFailure = "next";
       this.observedServerOutputComponent = "next";
-    } else if (/\[auth-e2e-api\]/u.test(value)) {
-      this.observedServerOutputComponent = "api";
     } else if (/\[auth-e2e-next\]/u.test(value)) {
       this.observedServerOutputComponent = "next";
     }
-    const apiExit = API_EXIT_PATTERN.exec(safeValue);
-    if (apiExit) {
+    const uvicornFailure = UVICORN_FAILURE_PATTERN.exec(safeValue);
+    if (uvicornFailure) {
       this.observedServerFailure = "api";
       this.observedServerOutputComponent = "api";
-      const rawCode = apiExit[6] === "none" ? "none" : Number(apiExit[6]);
+      process.stdout.write(
+        "AUTH_E2E_UVICORN_FAILURE category=" + uvicornFailure[1]
+        + " exception=" + uvicornFailure[2] + " errno=" + uvicornFailure[3] + "\n"
+      );
+    }
+    const systemExit = API_SYSTEM_EXIT_PATTERN.exec(safeValue);
+    if (systemExit) {
+      this.observedServerFailure = "api";
+      this.observedServerOutputComponent = "api";
+      process.stdout.write(
+        "AUTH_E2E_API_STARTUP status=failed stage=uvicorn-startup "
+        + "category=system-exit exit_code=" + systemExit[1] + "\n"
+      );
+    }
+    const apiExit = API_EXIT_PATTERN.exec(safeValue);
+    if (apiExit) {
+      if (apiExit[1] !== "parent-stop") this.observedServerFailure = "api";
+      const rawCode = apiExit[8] === "none" ? "none" : Number(apiExit[8]);
       const code = rawCode === "none" || rawCode <= 255 ? String(rawCode) : "none";
       process.stdout.write(
         "AUTH_E2E_API_EXIT status=" + apiExit[1] + " stage=" + apiExit[2]
-        + " exception=" + apiExit[3] + " source=" + safeApiSource(apiExit[4])
-        + " line=" + apiExit[5] + " code=" + code + " signal=" + apiExit[7] + "\n"
+        + " exception=" + apiExit[3] + " category=" + apiExit[4] + " errno=" + apiExit[5]
+        + " source=" + safeApiSource(apiExit[6])
+        + " line=" + apiExit[7] + " code=" + code + " signal=" + apiExit[9] + "\n"
       );
     }
   }

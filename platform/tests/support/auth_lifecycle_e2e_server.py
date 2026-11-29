@@ -100,6 +100,70 @@ def _startup_failure_category(error: Exception) -> str:
     return "unexpected"
 
 
+def _uvicorn_failure_details(error: BaseException | None, message: str) -> tuple[str, str, int | None]:
+    """Project Uvicorn failures to fixed categories without exposing log text."""
+
+    error_type = type(error).__name__ if error is not None else "none"
+    if error_type not in {
+        "ModuleNotFoundError", "ImportError", "OSError", "PermissionError",
+        "FileNotFoundError", "RuntimeError", "ValueError", "TypeError", "SystemExit",
+    }:
+        error_type = "other"
+    error_number = getattr(error, "errno", None)
+    if not isinstance(error_number, int) or not 0 <= error_number <= 65535:
+        error_number = None
+    normalized = message.lower()
+    if error_number in {48, 98, 10048}:
+        category = "bind-in-use"
+    elif error_number in {49, 99, 10049}:
+        category = "bind-address-unavailable"
+    elif "error loading asgi app" in normalized:
+        category = "app-import-failure"
+    elif "application startup failed" in normalized or "lifespan" in normalized:
+        category = "lifespan-failure"
+    elif isinstance(error, (ModuleNotFoundError, ImportError)):
+        category = "module-import"
+    elif isinstance(error, SystemExit):
+        category = "uvicorn-system-exit"
+    elif error_number is not None:
+        category = "uvicorn-os-error"
+    else:
+        category = "unknown"
+    return category, error_type, error_number
+
+
+class _SafeUvicornDiagnosticHandler(logging.Handler):
+    """Emit bounded Uvicorn failure classes; never forward its raw message."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        error: BaseException | None = None
+        if record.exc_info and isinstance(record.exc_info[1], BaseException):
+            error = record.exc_info[1]
+        elif isinstance(record.msg, BaseException):
+            error = record.msg
+        category, error_type, error_number = _uvicorn_failure_details(
+            error, record.getMessage()
+        )
+        errno_value = str(error_number) if error_number is not None else "none"
+        print(
+            "AUTH_E2E_UVICORN_FAILURE category=" + category
+            + " exception=" + error_type + " errno=" + errno_value,
+            file=sys.stderr,
+            flush=True,
+        )
+
+
+def _configure_safe_uvicorn_diagnostics() -> None:
+    logging.getLogger().setLevel(logging.CRITICAL)
+    uvicorn_logger = logging.getLogger("uvicorn.error")
+    uvicorn_logger.handlers[:] = [_SafeUvicornDiagnosticHandler()]
+    uvicorn_logger.setLevel(logging.ERROR)
+    uvicorn_logger.propagate = False
+    # Keep the process-wide CRITICAL privacy boundary while allowing this one
+    # redacting logger to observe Uvicorn's ERROR records.
+    uvicorn_logger.isEnabledFor = lambda level: level >= logging.ERROR  # type: ignore[method-assign]
+
+
 def _require(condition: bool, message: str) -> None:
     if not condition:
         raise RuntimeError(message)
@@ -633,9 +697,10 @@ async def serve() -> None:
         port=3199,
         log_config=None,
         access_log=False,
-        log_level="critical",
+        log_level="error",
         server_header=False,
     )
+    _configure_safe_uvicorn_diagnostics()
     server = uvicorn.Server(config)
     try:
         _startup_stage("uvicorn-startup")
@@ -658,6 +723,17 @@ def main() -> int:
         else:
             print("AUTH_E2E_API status=invalid-args", file=sys.stderr)
             return 2
+    except SystemExit as error:
+        if STARTUP_STAGE == "uvicorn-startup":
+            code = error.code if isinstance(error.code, int) and 0 <= error.code <= 255 else 1
+            print(
+                "AUTH_E2E_API_STARTUP status=failed stage=uvicorn-startup "
+                "category=system-exit exit_code=" + str(code),
+                file=sys.stderr,
+                flush=True,
+            )
+            return code if code != 0 else 1
+        return 1
     except Exception as error:
         category = _startup_failure_category(error)
         marker = (

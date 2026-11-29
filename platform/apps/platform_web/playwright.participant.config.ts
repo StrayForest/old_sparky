@@ -5,7 +5,7 @@ const webPort = 3101;
 const preparedBuildDir = process.env.PLATFORM_WEB_HERMETIC_BUILD_DIR;
 const standaloneWebServerCommand = [
   preparedBuildDir
-    ? `rm -rf .next/standalone && cp -a "${preparedBuildDir}/standalone" .next/standalone`
+    ? `mkdir -p .next && rm -rf .next/standalone && cp -a "${preparedBuildDir}/standalone" .next/standalone`
     : "../../tools/platform_web_npm.sh run build",
   "rm -rf .next/standalone/.next/static .next/standalone/public",
   "mkdir -p .next/standalone/.next",

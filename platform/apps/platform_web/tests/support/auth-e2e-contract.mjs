@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -14,6 +15,8 @@ const apiLauncher = read("platform/apps/platform_web/tests/support/auth-e2e-api-
 const nextLauncher = read("platform/apps/platform_web/tests/support/auth-e2e-next-launcher.cjs");
 const config = read("platform/apps/platform_web/playwright.auth-lifecycle-e2e.config.ts");
 const genericConfig = read("platform/apps/platform_web/playwright.config.ts");
+const participantConfig = read("platform/apps/platform_web/playwright.participant.config.ts");
+const ssrConfig = read("platform/apps/platform_web/playwright.ssr-diagnostic.config.ts");
 const liveConfig = read("platform/apps/platform_web/playwright.live.config.ts");
 const reporter = read("platform/apps/platform_web/tests/support/auth-e2e-safe-reporter.cjs");
 const spec = read("platform/apps/platform_web/tests/smoke/auth-lifecycle-e2e.spec.ts");
@@ -119,7 +122,10 @@ assert.match(apiLauncher, /shouldReportEarlyExit\(\{ stopping, spawnFailed \}\)/
 assert.match(apiLauncher, /shouldInitiateChildStop\(/u);
 assert.match(apiLauncher, /child\.on\("exit"/u);
 assert.match(apiLauncher, /child\.on\("close"/u);
-assert.match(diagnosticsSource, /AUTH_E2E_API_EXIT status=early stage=/u);
+assert.match(diagnosticsSource, /AUTH_E2E_API_EXIT status=" \+ safeStatus \+ " stage=/u);
+assert.match(server, /AUTH_E2E_UVICORN_FAILURE category=/u);
+assert.match(server, /uvicorn_logger\.isEnabledFor = lambda level: level >= logging\.ERROR/u);
+assert.match(apiLauncher, /status = stopping \? "parent-stop" : "early"/u);
 assert.doesNotMatch(diagnosticsSource, /process\.stderr\.write\(chunk|console\.(?:log|error)\(line/u);
 assert.match(apiLauncher, /apiChildEnv\(\)/u);
 assert.doesNotMatch(apiLauncher, /env\s*:\s*\{\s*\.\.\.process\.env/u);
@@ -139,6 +145,42 @@ assert.match(config, /name: "auth-e2e-api"/u);
 assert.match(config, /name: "auth-e2e-next"/u);
 assert.match(genericConfig, /sharedIgnoredSpecs\s*=\s*\[[\s\S]*?"auth-lifecycle-e2e\.spec\.ts"/u);
 assert.match(genericConfig, /testIgnore:\s*sharedIgnoredSpecs/u);
+for (const source of [config, genericConfig, participantConfig, ssrConfig]) {
+  assert.ok(source.includes("mkdir -p .next && rm -rf .next/standalone && cp -a"));
+}
+
+const preparedSequence = genericConfig.match(
+  /const standaloneWebServerCommand = \[\s*preparedBuildDir\s*\?\s*`([^`]*)`\s*:\s*"([^"]*)",\s*"([^"]*)",\s*"([^"]*)",\s*preparedBuildDir\s*\?\s*`([^`]*)`/u,
+);
+assert.ok(preparedSequence, "general smoke must retain the prepared standalone copy sequence");
+const fixtureRoot = mkdtempSync(path.join(tmpdir(), "web-prepared-copy-contract-"));
+try {
+  const preparedBuild = path.join(fixtureRoot, "prepared-build");
+  const workspace = path.join(fixtureRoot, "fresh-workspace");
+  mkdirSync(path.join(preparedBuild, "standalone"), { recursive: true });
+  mkdirSync(path.join(preparedBuild, "static", "chunks"), { recursive: true });
+  mkdirSync(path.join(preparedBuild, "public"), { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+  writeFileSync(path.join(preparedBuild, "standalone", "server.js"), "// fixture\n");
+  writeFileSync(path.join(preparedBuild, "static", "chunks", "fixture.js"), "fixture\n");
+  writeFileSync(path.join(preparedBuild, "public", "fixture.txt"), "fixture\n");
+  assert.equal(existsSync(path.join(workspace, ".next")), false);
+  const copyCommand = [preparedSequence[1], preparedSequence[3], preparedSequence[4], preparedSequence[5]]
+    .map((part) => part.replaceAll("${preparedBuildDir}", preparedBuild))
+    .join(" && ");
+  const preparedCopy = spawnSync("/bin/bash", ["-euc", copyCommand], {
+    cwd: workspace,
+    encoding: "utf8",
+    timeout: 10_000,
+  });
+  assert.equal(preparedCopy.error, undefined, preparedCopy.error?.message);
+  assert.equal(preparedCopy.status, 0, `${preparedCopy.stdout}\n${preparedCopy.stderr}`);
+  assert.equal(readFileSync(path.join(workspace, ".next/standalone/server.js"), "utf8"), "// fixture\n");
+  assert.equal(readFileSync(path.join(workspace, ".next/standalone/.next/static/chunks/fixture.js"), "utf8"), "fixture\n");
+  assert.equal(readFileSync(path.join(workspace, ".next/standalone/public/fixture.txt"), "utf8"), "fixture\n");
+} finally {
+  rmSync(fixtureRoot, { recursive: true, force: true });
+}
 assert.match(liveConfig, /testIgnore:\s*\["auth-lifecycle-e2e\.spec\.ts"\]/u);
 assert.match(reporter, /const EXPECTED_TESTS = new Set\(\[/u);
 assert.match(reporter, /function isExpectedTest\(test\)/u);
@@ -389,14 +431,26 @@ assert.doesNotMatch(apiStartupError.output, /\u001b|auth-e2e-api/u);
 const apiExitReporter = exerciseReporter({
   serverOutput: "[auth-e2e-api] AUTH_E2E_API_PROGRESS stage=route-registration\n"
     + "[auth-e2e-api] AUTH_E2E_API_EXIT status=early stage=route-registration "
-    + "exception=NameError source=apps/platform_api/app/main.py line=432 code=1 signal=none\n",
+    + "exception=NameError category=unknown errno=none source=apps/platform_api/app/main.py "
+    + "line=432 code=1 signal=none\n",
   globalError: true,
   globalErrorMessage: "config.webServer did not become ready. secret=do-not-project"
 });
 assert.deepEqual(apiExitReporter.end, { status: "failed" });
 assert.match(apiExitReporter.output, /AUTH_E2E_API_PROGRESS stage=route-registration/u);
-assert.match(apiExitReporter.output, /AUTH_E2E_API_EXIT status=early stage=route-registration exception=NameError source=apps\/platform_api\/app\/main\.py line=432 code=1 signal=none/u);
+assert.match(apiExitReporter.output, /AUTH_E2E_API_EXIT status=early stage=route-registration exception=NameError category=unknown errno=none source=apps\/platform_api\/app\/main\.py line=432 code=1 signal=none/u);
 assert.doesNotMatch(apiExitReporter.output, /do-not-project|secret=/u);
+
+const parentStopReporter = exerciseReporter({
+  serverOutput: "[auth-e2e-api] AUTH_E2E_API_PROGRESS stage=uvicorn-startup\n"
+    + "[auth-e2e-api] AUTH_E2E_API_EXIT status=parent-stop stage=uvicorn-startup "
+    + "exception=none category=unknown errno=none source=unknown line=0 code=none signal=SIGTERM\n",
+  globalError: true,
+  globalErrorMessage: "Process from config.webServer was not able to start. Exit code: 1"
+});
+assert.deepEqual(parentStopReporter.end, { status: "failed" });
+assert.match(parentStopReporter.output, /AUTH_E2E_API_EXIT status=parent-stop stage=uvicorn-startup exception=none category=unknown errno=none source=unknown line=0 code=none signal=SIGTERM/u);
+assert.match(parentStopReporter.output, /AUTH_E2E_SETUP_ERROR category=webserver-setup component=unknown source=unknown line=0/u);
 
 const webServerBranches = [
   ["http://127.0.0.1:3199 is already used, config.webServer", "api", "already-in-use", "none"],
@@ -427,8 +481,55 @@ const secretTraceback = [
 const projectedTraceback = pythonDiagnostics.consume(secretTraceback)
   + pythonDiagnostics.exit({ code: 1, signal: null });
 assert.match(projectedTraceback, /AUTH_E2E_API_PROGRESS stage=application-import/u);
-assert.match(projectedTraceback, /AUTH_E2E_API_EXIT status=early stage=application-import exception=NameError source=apps\/platform_api\/app\/main\.py line=432 code=1 signal=none/u);
+assert.match(projectedTraceback, /AUTH_E2E_API_EXIT status=early stage=application-import exception=NameError category=unknown errno=none source=apps\/platform_api\/app\/main\.py line=432 code=1 signal=none/u);
 assert.doesNotMatch(projectedTraceback, /secret-traceback-value|secret-exception-value|secret-token-value|password=|token=/u);
+
+const uvicornSystemExitDiagnostics = createPythonDiagnosticParser(platformRoot);
+const projectedSystemExit = uvicornSystemExitDiagnostics.consume(
+  "AUTH_E2E_API_PROGRESS stage=uvicorn-startup\n"
+  + "AUTH_E2E_API_STARTUP status=failed stage=uvicorn-startup category=system-exit exit_code=1\n"
+) + uvicornSystemExitDiagnostics.exit({ code: 1, signal: null });
+assert.match(projectedSystemExit, /AUTH_E2E_API_STARTUP status=failed stage=uvicorn-startup category=system-exit exit_code=1/u);
+assert.match(projectedSystemExit, /AUTH_E2E_API_EXIT status=early stage=uvicorn-startup exception=SystemExit category=uvicorn-system-exit errno=none source=unknown line=0 code=1 signal=none/u);
+
+const uvicornBindDiagnostics = createPythonDiagnosticParser(platformRoot);
+const projectedBindFailure = uvicornBindDiagnostics.consume(
+  "AUTH_E2E_UVICORN_FAILURE category=bind-in-use exception=OSError errno=98\n"
+);
+assert.equal(projectedBindFailure, "AUTH_E2E_UVICORN_FAILURE category=bind-in-use exception=OSError errno=98\n");
+
+const uvicornBindFixture = [
+  "import asyncio, logging, socket, sys",
+  `sys.path.insert(0, ${JSON.stringify(platformRoot)})`,
+  "import uvicorn",
+  "from tests.support.auth_lifecycle_e2e_server import _configure_safe_uvicorn_diagnostics, _uvicorn_failure_details",
+  "logging.disable(logging.CRITICAL)",
+  "held = socket.socket()",
+  "held.bind((\"127.0.0.1\", 0))",
+  "held.listen(1)",
+  "async def app(scope, receive, send): return None",
+  "port = held.getsockname()[1]",
+  "assert _uvicorn_failure_details(OSError(98, \"private\"), \"private\") == (\"bind-in-use\", \"OSError\", 98)",
+  "assert _uvicorn_failure_details(RuntimeError(\"private\"), \"private\") == (\"unknown\", \"RuntimeError\", None)",
+  "assert _uvicorn_failure_details(SystemExit(1), \"private\") == (\"uvicorn-system-exit\", \"SystemExit\", None)",
+  "config = uvicorn.Config(app, host=\"127.0.0.1\", port=port, log_config=None, log_level=\"error\", lifespan=\"off\")",
+  "_configure_safe_uvicorn_diagnostics()",
+  "try:",
+  "    asyncio.run(uvicorn.Server(config).serve())",
+  "except SystemExit as error:",
+  "    raise SystemExit(0 if error.code == 1 else 4)",
+  "raise SystemExit(5)",
+  ""
+].join("\n");
+const uvicornBindRun = spawnSync(
+  path.join(platformRoot, ".venv_platform", "bin", "python"),
+  ["-I", "-B", "-c", uvicornBindFixture],
+  { encoding: "utf8", timeout: 10_000, maxBuffer: 64 * 1024 }
+);
+assert.equal(uvicornBindRun.error, undefined, uvicornBindRun.error?.message);
+assert.equal(uvicornBindRun.status, 0, uvicornBindRun.stderr);
+assert.match(uvicornBindRun.stderr, /AUTH_E2E_UVICORN_FAILURE category=bind-in-use exception=OSError errno=(48|98|10048)/u);
+assert.doesNotMatch(uvicornBindRun.stderr, /Address already in use|private|Traceback|secret|password|token/u);
 
 const externalDiagnostics = createPythonDiagnosticParser(platformRoot);
 externalDiagnostics.consume([
@@ -438,7 +539,7 @@ externalDiagnostics.consume([
   ""
 ].join("\n"));
 const earlyZeroExit = externalDiagnostics.exit({ code: 0, signal: null });
-assert.match(earlyZeroExit, /status=early .*exception=SystemExit source=dependency line=44 code=0/u);
+assert.match(earlyZeroExit, /status=early .*exception=SystemExit category=uvicorn-system-exit errno=none source=dependency line=44 code=0/u);
 assert.equal(shouldReportEarlyExit({ stopping: false, spawnFailed: false }), true);
 assert.equal(shouldReportEarlyExit({ stopping: true, spawnFailed: false }), false);
 assert.equal(shouldReportEarlyExit({ stopping: false, spawnFailed: true }), false);
