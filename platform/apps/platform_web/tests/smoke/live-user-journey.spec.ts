@@ -93,6 +93,7 @@ test("live player completes the accelerated tournament journey through visible c
       origin,
       browserGateCapture,
       confirmedBrowserMutations,
+      "organizer",
     ),
     installLiveUserBrowserGate(
       playerContext,
@@ -100,6 +101,7 @@ test("live player completes the accelerated tournament journey through visible c
       origin,
       browserGateCapture,
       confirmedBrowserMutations,
+      "player",
     ),
   ]);
   await assertLiveQaChromiumSandbox(organizerContext, browser.browserType().name());
@@ -125,6 +127,7 @@ test("live player completes the accelerated tournament journey through visible c
         origin,
         browserGateCapture,
         confirmedBrowserMutations,
+        "roster",
       );
       authenticatedRosterContexts.push(context);
       await authenticateQaContext(
@@ -157,6 +160,7 @@ test("live player completes the accelerated tournament journey through visible c
     await coverPage.close();
 
     const playerPage = await playerContext.newPage();
+    browserGateCapture.checkpoint = "profile";
     await playerPage.goto(`${origin}/profile/me`);
     await expect(playerPage).toHaveURL(/\/profile\/me$/);
     await screenshot(playerPage, testInfo, "01-workflow-player-ready");
@@ -215,6 +219,7 @@ test("live player completes the accelerated tournament journey through visible c
       );
     }
 
+    browserGateCapture.checkpoint = "registration";
     await playerPage.goto(`${origin}/tournaments`);
     await playerPage.getByLabel("Код приглашения").fill(invite.code);
     const normalizedInviteCode = invite.code.trim().toUpperCase();
@@ -226,6 +231,7 @@ test("live player completes the accelerated tournament journey through visible c
     await expect(playerPage.getByText("Регистрация завершена", { exact: true })).toBeVisible();
     await screenshot(playerPage, testInfo, "03-registered");
 
+    browserGateCapture.checkpoint = "ready_check";
     await apiJson(organizerContext, "tournament_status", `/tournaments/${tournamentSlug}/status`, { status: "registration_closed" });
     await apiJson(organizerContext, "ready_check_start", `/tournaments/${tournamentSlug}/deadlock/ready-check/start`, undefined);
     await playerPage.reload();
@@ -244,6 +250,7 @@ test("live player completes the accelerated tournament journey through visible c
     // API control-plane in this MVP. This journey covers the player bracket
     // and report surfaces; it makes no promise of an organizer console for
     // those lifecycle controls.
+    browserGateCapture.checkpoint = "assignment";
     await apiJson(organizerContext, "assignment_start", `/tournaments/${tournamentSlug}/deadlock/auto-assignment/run-async`, undefined);
     const run = await pollAssignment(organizerContext, tournamentSlug);
     await apiJson(organizerContext, "assignment_publish", `/tournaments/${tournamentSlug}/deadlock/auto-assignment/${run.id}/publish`, undefined);
@@ -261,6 +268,7 @@ test("live player completes the accelerated tournament journey through visible c
     expect(bracketAfterLock.matches.length).toBeGreaterThan(0);
     expect(bracketAfterLock.matches.some((match) => match.round_number === 1)).toBe(true);
 
+    browserGateCapture.checkpoint = "bracket";
     await playerPage.reload();
     await expect(playerPage.getByText("Моя команда", { exact: true })).toBeVisible();
     await Promise.all([
@@ -321,6 +329,7 @@ test("live player completes the accelerated tournament journey through visible c
       `[data-testid="bracket-match"][data-bracket-match-index="${matchIndex}"]`,
     );
     await expect(stableMatch).toHaveCount(1);
+    browserGateCapture.checkpoint = "score";
     await editableMatch.getByLabel("Счет хозяев").fill("1");
     await editableMatch.getByLabel("Счет гостей").fill("0");
     const scoreResponse = organizerPage.waitForResponse((response) => (
@@ -366,6 +375,7 @@ test("live player completes the accelerated tournament journey through visible c
     await screenshot(organizerPage, testInfo, "06-final-score");
   } finally {
     browserGateCapture.phase = "logout";
+    browserGateCapture.checkpoint = "logout";
     const logoutResults = await Promise.allSettled(
       [
         ...authenticatedRosterContexts.map((context) => (

@@ -41,7 +41,10 @@ const DECODED_IMAGE_FAILURE_ATTACHMENT_NAME = "decoded-image-failure-v1";
 const MAX_DECODED_IMAGE_FAILURE_ATTACHMENT_BYTES = 1024;
 const OBJECTIVE_SCREENSHOT_ATTACHMENT_NAME = "objective-screenshot-error-v1";
 const MAX_OBJECTIVE_SCREENSHOT_ATTACHMENT_BYTES = 2 * 1024;
-const LIVE_USER_BROWSER_GATE_ATTACHMENT_NAME = "live-user-browser-gate-v2";
+const LIVE_USER_BROWSER_GATE_ATTACHMENT_NAMES = new Map([
+  [2, "live-user-browser-gate-v2"],
+  [3, "live-user-browser-gate-v3"],
+]);
 const MAX_LIVE_USER_BROWSER_GATE_ATTACHMENT_BYTES = 8 * 1024;
 const MAX_LIVE_USER_BROWSER_GATE_EVENTS = 32;
 const IMAGE_INVENTORY_ATTACHMENT_NAMES = new Set([
@@ -211,6 +214,15 @@ const LIVE_USER_BROWSER_GATE_ROUTES = new Set([
 ]);
 const LIVE_USER_BROWSER_GATE_FAILURE_CLASSES = new Set([
   "aborted", "cancelled", "connection", "dns", "other", "timeout", "tls",
+]);
+const LIVE_USER_BROWSER_GATE_ORIGIN_FAMILIES = new Set([
+  "app_origin", "google_ads", "google_fundingchoices", "google_csi",
+  "cloudflare_analytics", "other_external",
+]);
+const LIVE_USER_BROWSER_GATE_CONTEXT_ROLES = new Set(["organizer", "player", "roster"]);
+const LIVE_USER_BROWSER_GATE_CHECKPOINTS = new Set([
+  "setup", "profile", "registration", "ready_check", "assignment",
+  "bracket", "score", "logout",
 ]);
 const FAILURE_ATTEMPT_STATUSES = new Set(["failed", "timedOut", "interrupted"]);
 const PAGE_ERROR_CLASSES = new Set([
@@ -1508,8 +1520,7 @@ function liveUserApiFailureForAttempt(result, sourceRoot, failureLocation) {
 
 function normalizedLiveUserBrowserGateAttachment(attachment) {
   if (
-    attachment?.name !== LIVE_USER_BROWSER_GATE_ATTACHMENT_NAME
-    || attachment.contentType !== "application/json"
+    attachment?.contentType !== "application/json"
     || attachment.path !== undefined
     || !Buffer.isBuffer(attachment.body)
     || attachment.body.length > MAX_LIVE_USER_BROWSER_GATE_ATTACHMENT_BYTES
@@ -1529,7 +1540,8 @@ function normalizedLiveUserBrowserGateAttachment(attachment) {
     || Object.keys(payload).sort().join(",") !== [
       "counts", "counts_truncated", "coverage", "events", "events_truncated", "schema",
     ].join(",")
-    || payload.schema !== 2
+    || ![2, 3].includes(payload.schema)
+    || attachment.name !== LIVE_USER_BROWSER_GATE_ATTACHMENT_NAMES.get(payload.schema)
     || payload.coverage !== "journey_logout_before_context_close"
     || typeof payload.counts_truncated !== "boolean"
     || typeof payload.events_truncated !== "boolean"
@@ -1560,11 +1572,14 @@ function normalizedLiveUserBrowserGateAttachment(attachment) {
       csp_console: ["kind", "phase"],
       forbidden_request: ["kind", "method", "phase", "resource_type", "route"],
       page_error: ["kind", "phase"],
-      request_failed: [
-        "failure_class", "kind", "method", "phase", "resource_type", "route",
-      ],
+      request_failed: payload.schema === 2
+        ? ["failure_class", "kind", "method", "phase", "resource_type", "route"]
+        : [
+          "checkpoint", "context_role", "failure_class", "kind", "method",
+          "origin_family", "phase", "resource_type", "route",
+        ],
     }[event.kind];
-    if (Object.keys(event).sort().join(",") !== expectedKeys.join(",")) return null;
+    if (Object.keys(event).sort().join(",") !== [...expectedKeys].sort().join(",")) return null;
     if (
       event.kind === "csp_violation"
       && (
@@ -1581,7 +1596,14 @@ function normalizedLiveUserBrowserGateAttachment(attachment) {
     }
     if (
       event.kind === "request_failed"
-      && !LIVE_USER_BROWSER_GATE_FAILURE_CLASSES.has(event.failure_class)
+      && (
+        !LIVE_USER_BROWSER_GATE_FAILURE_CLASSES.has(event.failure_class)
+        || (payload.schema === 3 && (
+          !LIVE_USER_BROWSER_GATE_ORIGIN_FAMILIES.has(event.origin_family)
+          || !LIVE_USER_BROWSER_GATE_CONTEXT_ROLES.has(event.context_role)
+          || !LIVE_USER_BROWSER_GATE_CHECKPOINTS.has(event.checkpoint)
+        ))
+      )
     ) return null;
     eventCounts[event.kind] += 1;
   }
@@ -1592,7 +1614,9 @@ function normalizedLiveUserBrowserGateAttachment(attachment) {
 function liveUserBrowserGateEvidenceForAttempt(result) {
   const attachments = Array.isArray(result?.attachments)
     ? result.attachments.filter(
-      (attachment) => attachment?.name === LIVE_USER_BROWSER_GATE_ATTACHMENT_NAME,
+      (attachment) => [...LIVE_USER_BROWSER_GATE_ATTACHMENT_NAMES.values()].includes(
+        attachment?.name,
+      ),
     )
     : [];
   if (attachments.length !== 1) return { state: "unavailable", evidence: null };

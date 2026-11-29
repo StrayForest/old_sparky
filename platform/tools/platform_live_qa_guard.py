@@ -309,6 +309,15 @@ LIVE_USER_BROWSER_GATE_ROUTES = frozenset(
 LIVE_USER_BROWSER_GATE_FAILURE_CLASSES = frozenset(
     {"aborted", "cancelled", "connection", "dns", "other", "timeout", "tls"}
 )
+LIVE_USER_BROWSER_GATE_ORIGIN_FAMILIES = frozenset({
+    "app_origin", "google_ads", "google_fundingchoices", "google_csi",
+    "cloudflare_analytics", "other_external",
+})
+LIVE_USER_BROWSER_GATE_CONTEXT_ROLES = frozenset({"organizer", "player", "roster"})
+LIVE_USER_BROWSER_GATE_CHECKPOINTS = frozenset({
+    "setup", "profile", "registration", "ready_check", "assignment",
+    "bracket", "score", "logout",
+})
 LIVE_BROWSER_PAGE_ERROR_ASSET_BASENAME = re.compile(
     r"^(?:[a-z0-9][a-z0-9_-]{12}|turbopack-[a-z0-9_-]{13})\.js$"
 )
@@ -3661,7 +3670,7 @@ def _validate_live_user_browser_gate_evidence(record: Mapping[str, object]) -> N
             "schema", "coverage", "counts", "counts_truncated", "events_truncated", "events",
         }
         or type(evidence.get("schema")) is not int
-        or evidence.get("schema") != 2
+        or evidence.get("schema") not in {2, 3}
         or evidence.get("coverage") != "journey_logout_before_context_close"
         or type(evidence.get("counts_truncated")) is not bool
         or type(evidence.get("events_truncated")) is not bool
@@ -3698,9 +3707,16 @@ def _validate_live_user_browser_gate_evidence(record: Mapping[str, object]) -> N
             "csp_console": {"kind", "phase"},
             "forbidden_request": {"kind", "phase", "resource_type", "method", "route"},
             "page_error": {"kind", "phase"},
-            "request_failed": {
-                "kind", "phase", "resource_type", "method", "route", "failure_class",
-            },
+            "request_failed": (
+                {
+                    "kind", "phase", "resource_type", "method", "route", "failure_class",
+                }
+                if evidence["schema"] == 2
+                else {
+                    "kind", "phase", "resource_type", "method", "route", "failure_class",
+                    "origin_family", "context_role", "checkpoint",
+                }
+            ),
         }[kind]
         if set(event) != expected_keys:
             raise GuardError("private UserQA browser-gate event has unknown fields")
@@ -3731,6 +3747,15 @@ def _validate_live_user_browser_gate_evidence(record: Mapping[str, object]) -> N
             or failure_class not in LIVE_USER_BROWSER_GATE_FAILURE_CLASSES
         ):
             raise GuardError("private UserQA browser request failure is malformed")
+        if kind == "request_failed" and evidence["schema"] == 3 and (
+            not isinstance(event.get("origin_family"), str)
+            or event.get("origin_family") not in LIVE_USER_BROWSER_GATE_ORIGIN_FAMILIES
+            or not isinstance(event.get("context_role"), str)
+            or event.get("context_role") not in LIVE_USER_BROWSER_GATE_CONTEXT_ROLES
+            or not isinstance(event.get("checkpoint"), str)
+            or event.get("checkpoint") not in LIVE_USER_BROWSER_GATE_CHECKPOINTS
+        ):
+            raise GuardError("private UserQA browser request context is malformed")
         sampled_counts[kind] += 1
     if any(
         evidence["counts"][field] < sampled_counts[field]

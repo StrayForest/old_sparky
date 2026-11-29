@@ -28,10 +28,15 @@ def _browser_gate_payload() -> dict[str, object]:
         {"kind": "csp_console", "phase": "journey"},
         {"kind": "forbidden_request", "phase": "journey", "resource_type": "fetch", "method": "POST", "route": "account"},
         {"kind": "page_error", "phase": "logout"},
-        {"kind": "request_failed", "phase": "logout", "resource_type": "fetch", "method": "GET", "route": "other", "failure_class": "connection"},
+        {
+            "kind": "request_failed", "phase": "logout", "resource_type": "fetch",
+            "method": "POST", "route": "external", "failure_class": "aborted",
+            "origin_family": "google_fundingchoices", "context_role": "roster",
+            "checkpoint": "registration",
+        },
     ]
     return {
-        "schema": 2,
+        "schema": 3,
         "coverage": "journey_logout_before_context_close",
         "counts": {
             "csp_violation": 1,
@@ -161,7 +166,7 @@ class LiveUserBrowserGateEvidenceTests(unittest.TestCase):
                 const Reporter = require(process.argv[1]);
                 const [gateRoot, sourceRoot, attachmentPath, unavailableGate] = process.argv.slice(2);
                 const attachment = {
-                  name: "live-user-browser-gate-v2",
+                  name: "live-user-browser-gate-v3",
                   contentType: "application/json",
                   body: fs.readFileSync(attachmentPath),
                 };
@@ -169,9 +174,23 @@ class LiveUserBrowserGateEvidenceTests(unittest.TestCase):
                   throw new Error("valid closed browser gate attachment was rejected");
                 }
                 const privatePayload = JSON.parse(attachment.body.toString("ascii"));
+                const legacyPayload = JSON.parse(JSON.stringify(privatePayload));
+                legacyPayload.schema = 2;
+                legacyPayload.events = legacyPayload.events.map((event) => {
+                  if (event.kind !== "request_failed") return event;
+                  const { origin_family, context_role, checkpoint, ...legacy } = event;
+                  return legacy;
+                });
+                if (!Reporter.normalizedLiveUserBrowserGateAttachment({
+                  ...attachment,
+                  name: "live-user-browser-gate-v2",
+                  body: Buffer.from(JSON.stringify(legacyPayload), "ascii"),
+                })) throw new Error("legacy closed browser gate attachment was rejected");
                 const invalid = [
                   { ...privatePayload, private_url: "https://private.example/token" },
                   { ...privatePayload, events: [{ kind: "unknown", phase: "journey" }] },
+                  { ...privatePayload, events: privatePayload.events.map((event) => event.kind === "request_failed"
+                    ? { ...event, origin_family: "unknown_origin" } : event) },
                 ];
                 for (const payload of invalid) {
                   if (Reporter.normalizedLiveUserBrowserGateAttachment({
@@ -280,8 +299,13 @@ class LiveUserBrowserGateEvidenceTests(unittest.TestCase):
                     self.assertNotIn(private_value.encode("ascii"), retained_bytes)
 
                 legacy = json.loads(retained_bytes)
-                legacy["failures"][0].pop("browser_gate_state")
-                legacy["failures"][0].pop("browser_gate")
+                legacy["failures"][0]["browser_gate"]["schema"] = 2
+                legacy["failures"][0]["browser_gate"]["events"] = [
+                    {key: value for key, value in event.items() if key not in {
+                        "origin_family", "context_role", "checkpoint",
+                    }}
+                    for event in legacy["failures"][0]["browser_gate"]["events"]
+                ]
                 platform_live_qa_guard._validate_retained_failure_report(
                     retained_path.name,
                     (json.dumps(legacy, separators=(",", ":")) + "\n").encode("ascii"),
@@ -292,6 +316,13 @@ class LiveUserBrowserGateEvidenceTests(unittest.TestCase):
                     platform_live_qa_guard._validate_retained_failure_report(
                         retained_path.name,
                         (json.dumps(malformed, separators=(",", ":")) + "\n").encode("ascii"),
+                    )
+                unknown_family = json.loads(retained_bytes)
+                unknown_family["failures"][0]["browser_gate"]["events"][-1]["origin_family"] = ["unbounded"]
+                with self.assertRaises(platform_live_qa_guard.GuardError):
+                    platform_live_qa_guard._validate_retained_failure_report(
+                        retained_path.name,
+                        (json.dumps(unknown_family, separators=(",", ":")) + "\n").encode("ascii"),
                     )
 
                 platform_live_qa_guard.prepare_live_user_failure_diagnostics(

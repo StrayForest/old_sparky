@@ -1,6 +1,6 @@
 import type { BrowserContext } from "@playwright/test";
 
-export const LIVE_USER_BROWSER_GATE_ATTACHMENT_NAME = "live-user-browser-gate-v2";
+export const LIVE_USER_BROWSER_GATE_ATTACHMENT_NAME = "live-user-browser-gate-v3";
 
 const CSP_CONSOLE_PREFIX = "__platform_liveqa_csp_violation__:";
 const REPORT_ONLY_FRAME_ANCESTORS_WARNING =
@@ -15,6 +15,23 @@ export type LiveUserBrowserGateKind =
   | "page_error"
   | "request_failed";
 export type LiveUserBrowserGatePhase = "journey" | "logout";
+export type LiveUserBrowserGateContext = "organizer" | "player" | "roster";
+export type LiveUserBrowserGateCheckpoint =
+  | "setup"
+  | "profile"
+  | "registration"
+  | "ready_check"
+  | "assignment"
+  | "bracket"
+  | "score"
+  | "logout";
+export type LiveUserBrowserGateOriginFamily =
+  | "app_origin"
+  | "google_ads"
+  | "google_fundingchoices"
+  | "google_csi"
+  | "cloudflare_analytics"
+  | "other_external";
 
 type LiveUserBrowserGateCounts = Record<LiveUserBrowserGateKind, number>;
 type LiveUserBrowserGateEvent = {
@@ -26,10 +43,14 @@ type LiveUserBrowserGateEvent = {
   method?: string;
   route?: string;
   failure_class?: string;
+  origin_family?: LiveUserBrowserGateOriginFamily;
+  context_role?: LiveUserBrowserGateContext;
+  checkpoint?: LiveUserBrowserGateCheckpoint;
 };
 
 export type LiveUserBrowserGateCapture = {
   phase: LiveUserBrowserGatePhase;
+  checkpoint: LiveUserBrowserGateCheckpoint;
   failures: string[];
   counts: LiveUserBrowserGateCounts;
   counts_truncated: boolean;
@@ -40,6 +61,7 @@ export type LiveUserBrowserGateCapture = {
 export function createLiveUserBrowserGateCapture(): LiveUserBrowserGateCapture {
   return {
     phase: "journey",
+    checkpoint: "setup",
     failures: [],
     counts: {
       csp_violation: 0,
@@ -108,6 +130,19 @@ function safeRoute(url: URL, expectedOrigin: string): string {
   return "other";
 }
 
+function safeOriginFamily(url: URL, expectedOrigin: string): LiveUserBrowserGateOriginFamily {
+  if (url.origin === expectedOrigin) return "app_origin";
+  const knownExternalOrigins: Record<string, LiveUserBrowserGateOriginFamily> = {
+    "pagead2.googlesyndication.com": "google_ads",
+    "googleads.g.doubleclick.net": "google_ads",
+    "tpc.googlesyndication.com": "google_ads",
+    "fundingchoicesmessages.google.com": "google_fundingchoices",
+    "csi.gstatic.com": "google_csi",
+    "static.cloudflareinsights.com": "cloudflare_analytics",
+  };
+  return knownExternalOrigins[url.hostname] ?? "other_external";
+}
+
 function safeFailureClass(value: string): string {
   if (/ERR_NAME_NOT_RESOLVED|ERR_DNS/u.test(value)) return "dns";
   if (/ERR_TIMED_OUT|ERR_CONNECTION_TIMED_OUT/u.test(value)) return "timeout";
@@ -124,6 +159,7 @@ export async function installLiveUserBrowserGate(
   expectedOrigin: string,
   capture: LiveUserBrowserGateCapture,
   confirmedMutations: Set<string>,
+  contextRole: LiveUserBrowserGateContext,
 ) {
   await context.addInitScript((prefix) => {
     if (window.top !== window) return;
@@ -189,8 +225,10 @@ export async function installLiveUserBrowserGate(
     page.on("requestfailed", (request) => {
       const errorText = request.failure()?.errorText ?? "failed";
       let route = "unknown";
+      let parsedUrl: URL | null = null;
       try {
         const parsed = new URL(request.url());
+        parsedUrl = parsed;
         route = safeRoute(parsed, expectedOrigin);
         const headers = request.headers();
         const isExpectedNextPrefetchAbort = (
@@ -228,6 +266,11 @@ export async function installLiveUserBrowserGate(
         method: safeMethod(request.method()),
         route,
         failure_class: safeFailureClass(errorText),
+        origin_family: parsedUrl
+          ? safeOriginFamily(parsedUrl, expectedOrigin)
+          : "other_external",
+        context_role: contextRole,
+        checkpoint: capture.checkpoint,
       });
       capture.failures.push(`${label}:request_failed`);
     });
@@ -236,7 +279,7 @@ export async function installLiveUserBrowserGate(
 
 export function liveUserBrowserGateAttachment(capture: LiveUserBrowserGateCapture) {
   return {
-    schema: 2,
+    schema: 3,
     coverage: "journey_logout_before_context_close",
     counts: capture.counts,
     counts_truncated: capture.counts_truncated,
