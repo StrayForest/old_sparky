@@ -3,6 +3,7 @@
 /* eslint @typescript-eslint/no-require-imports: "off" -- Node contract tests run as CommonJS. */
 
 const assert = require("node:assert/strict");
+const { spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
@@ -11,7 +12,7 @@ const Reporter = require("./web-hermetic-smoke-summary.cjs");
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "web-smoke-summary-contract-"));
 try {
   const output = path.join(root, "summary.json");
-  const reporter = new Reporter({
+  const reporter = new Reporter({}, {
     GITHUB_SHA: "a".repeat(40),
     GITHUB_RUN_ID: "123456",
     GITHUB_RUN_ATTEMPT: "2",
@@ -21,9 +22,9 @@ try {
     PLATFORM_WEB_HERMETIC_SMOKE_SUMMARY: output
   });
   const tests = [
-    { id: "test-a", project: { name: "desktop" }, expectedStatus: "passed", title: "private test name" },
-    { id: "test-b", project: { name: "desktop" }, expectedStatus: "skipped", title: "private skipped test" },
-    { id: "test-c", project: { name: "mobile-layout" }, expectedStatus: "passed", title: "private test name" }
+    { id: "test-a", parent: { project: () => ({ name: "desktop" }) }, expectedStatus: "passed", title: "private test name" },
+    { id: "test-b", parent: { project: () => ({ name: "desktop" }) }, expectedStatus: "passed", title: "private skipped test" },
+    { id: "test-c", parent: { project: () => ({ name: "mobile-layout" }) }, expectedStatus: "passed", title: "private test name" }
   ];
   reporter.onBegin({}, { allTests: () => tests });
   reporter.onTestEnd(tests[0], { status: "passed", retry: 0 });
@@ -41,11 +42,59 @@ try {
   });
   assert.equal(fs.statSync(output).mode & 0o777, 0o600);
   assert.equal(fs.readFileSync(output, "utf8").includes("private test"), false);
-  assert.throws(() => new Reporter({
+  assert.throws(() => new Reporter({}, {
     GITHUB_SHA: "a".repeat(40), GITHUB_RUN_ID: "123456", GITHUB_RUN_ATTEMPT: "2",
     RUNNER_TEMP: root, PLATFORM_WEB_HERMETIC_SMOKE_SHARD: "desktop-mobile",
     PLATFORM_WEB_HERMETIC_EXPECTED_PROJECTS: "desktop,desktop", PLATFORM_WEB_HERMETIC_SMOKE_SUMMARY: path.join(root, "bad.json")
   }), /project inventory is invalid/u);
+
+  const loaderRoot = path.join(root, "playwright-loader");
+  const testDirectory = path.join(loaderRoot, "tests");
+  fs.mkdirSync(testDirectory, { recursive: true, mode: 0o700 });
+  const playwrightTestPackage = path.resolve(__dirname, "../../node_modules/@playwright/test");
+  const loaderOutput = path.join(root, "loader-summary.json");
+  const configPath = path.join(loaderRoot, "playwright.config.cjs");
+  fs.writeFileSync(path.join(testDirectory, "loader.spec.cjs"), [
+    `const { test, expect } = require(${JSON.stringify(playwrightTestPackage)});`,
+    'test("browserless reporter loader fixture", () => { expect(1 + 1).toBe(2); });',
+    ""
+  ].join("\n"), { mode: 0o600 });
+  fs.writeFileSync(configPath, [
+    'const path = require("node:path");',
+    "module.exports = {",
+    `  testDir: ${JSON.stringify(testDirectory)},`,
+    `  outputDir: ${JSON.stringify(path.join(loaderRoot, "output"))},`,
+    `  reporter: [[${JSON.stringify(path.resolve(__dirname, "web-hermetic-smoke-summary.cjs"))}, {}]],`,
+    '  projects: [{ name: "desktop", use: { browserName: "chromium" } }],',
+    "  workers: 1,",
+    "};",
+    ""
+  ].join("\n"), { mode: 0o600 });
+  const playwrightCli = path.resolve(__dirname, "../../node_modules/@playwright/test/cli.js");
+  const loaded = spawnSync(process.execPath, [playwrightCli, "test", "--config", configPath], {
+    cwd: path.resolve(__dirname, "../.."),
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      GITHUB_SHA: "b".repeat(40),
+      GITHUB_RUN_ID: "654321",
+      GITHUB_RUN_ATTEMPT: "1",
+      RUNNER_TEMP: root,
+      PLATFORM_WEB_HERMETIC_SMOKE_SHARD: "desktop-mobile",
+      PLATFORM_WEB_HERMETIC_EXPECTED_PROJECTS: "desktop,mobile-layout",
+      PLATFORM_WEB_HERMETIC_SMOKE_SUMMARY: loaderOutput
+    },
+    timeout: 20_000,
+    maxBuffer: 1024 * 1024
+  });
+  assert.equal(loaded.error, undefined, loaded.error?.message);
+  assert.equal(loaded.status, 0, `${loaded.stdout}\n${loaded.stderr}`);
+  const loadedSummary = JSON.parse(fs.readFileSync(loaderOutput, "utf8"));
+  assert.equal(loadedSummary.status, "success", `${JSON.stringify(loadedSummary)}\n${loaded.stdout}\n${loaded.stderr}`);
+  assert.equal(loadedSummary.expected_test_count, 1);
+  assert.equal(loadedSummary.executed_test_count, 1);
+  assert.equal(loadedSummary.projects.desktop.passed, 1);
+  assert.equal(loadedSummary.identity.source_sha, "b".repeat(40));
   process.stdout.write("web-hermetic-smoke-summary-contract: PASS\n");
 } finally {
   fs.rmSync(root, { recursive: true, force: true });

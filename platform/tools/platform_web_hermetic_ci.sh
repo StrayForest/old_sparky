@@ -9,7 +9,7 @@ shift || true
 BUILD_DIR="${PLATFORM_WEB_HERMETIC_BUILD_DIR:-${RUNNER_TEMP:-/tmp}/platform-web-build-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}-${MODE}}"
 TIMING_REPORT="${PLATFORM_WEB_HERMETIC_TIMING_REPORT:-}"
 ARTIFACT_DIR="${PLATFORM_WEB_HERMETIC_ARTIFACT_DIR:-}"
-RUN_ID="platform-web-ci-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}-${BASHPID}"
+RUN_ID="oldsparky-web-hermetic-ci-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}-${BASHPID}"
 PYTHON_BIN="${PLATFORM_PYTHON:-python3}"
 export PLATFORM_WEB_HERMETIC_RUN_ID="$RUN_ID"
 
@@ -85,7 +85,8 @@ if [[ "$MODE" == "core" ]]; then
     "$TOOLS_DIR/platform_web_npm.sh" run test:auth-lifecycle-e2e -- --list
   PLAYWRIGHT_BROWSERS_PATH="$BUILD_DIR/browsers" "$TOOLS_DIR/platform_web_hermetic_browsers.py" \
     --web-root "$WEB_ROOT" --output "$BUILD_DIR/browsers"
-  timed source-contract "$TOOLS_DIR/platform_web_npm.sh" run test:source-contract
+  PLATFORM_WEB_HERMETIC_STATIC_DIR="$BUILD_DIR/static" \
+    timed source-contract "$TOOLS_DIR/platform_web_npm.sh" run test:source-contract
   PLATFORM_AUTH_E2E_CONTROL_FILE="$BUILD_DIR/auth-e2e-control" \
   PLATFORM_AUTH_E2E_OUTPUT_DIR="$BUILD_DIR/auth-e2e-output" \
   PLATFORM_UPLOAD_DIR="$BUILD_DIR/auth-e2e-uploads" \

@@ -3037,6 +3037,11 @@ except lock.VerificationLockError as exc:
         web_ci = (Path(__file__).resolve().parents[1] / "tools" / "platform_web_hermetic_ci.sh").read_text(encoding="utf-8")
         self.assertIn('IFS=, read -r -a projects <<< "${PLATFORM_WEB_HERMETIC_EXPECTED_PROJECTS:-}"', web_ci)
         self.assertIn("smoke projects must come from the fixed runner environment", web_ci)
+        self.assertIn('RUN_ID="oldsparky-web-hermetic-ci-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}-${BASHPID}"', web_ci)
+        self.assertIn('PLATFORM_WEB_HERMETIC_STATIC_DIR="$BUILD_DIR/static"', web_ci)
+        smoke_spec = (Path(__file__).resolve().parents[1] / "apps" / "platform_web" / "tests" / "smoke" / "frontend-audit-regressions.spec.ts").read_text(encoding="utf-8")
+        self.assertIn('process.env.PLATFORM_WEB_HERMETIC_STATIC_DIR', smoke_spec)
+        self.assertIn('resolve(process.cwd(), ".next/static")', smoke_spec)
         aggregate = next(step for step in web_hermetic["steps"] if step.get("name") == "Require every Web build, core and smoke shard to succeed")
         self.assertEqual(
             aggregate["env"],

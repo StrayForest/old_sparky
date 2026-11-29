@@ -5252,6 +5252,12 @@ fail 'private lock detail must not cross the public channel'
             "release_slug=gha-37266469137-1-cf29087ba231 "
             "source_sha=cf29087ba2313ace344db7f2dd52aa55a0a28fad\n"
         )
+        marker_timing = (
+            "RELEASE_PHASE_TIMING schema=1 status=unavailable reason=missing "
+            "run_id=37266469137 run_attempt=1 "
+            "source_sha=cf29087ba2313ace344db7f2dd52aa55a0a28fad "
+            "release_slug=gha-37266469137-1-cf29087ba231\n"
+        )
         helper_summary = (
             "Shared env baseline: mode=apply; changed=1; "
             "credentials_preserved=true.\n"
@@ -5305,7 +5311,7 @@ fail 'private lock detail must not cross the public channel'
                     ),
                 )
             self.assertEqual(dispatched, 0)
-            self.assertEqual(forwarded.getvalue(), marker)
+            self.assertEqual(forwarded.getvalue(), marker + marker_timing)
 
             failed = subprocess.run(
                 ["/bin/bash"],
@@ -5624,6 +5630,11 @@ fail 'private lock detail must not cross the public channel'
         slug = "gha-123456789-1-aaaaaaaaaaaa"
         sha = "a" * 40
         expected = ("deploy", slug, sha)
+        timing_unavailable = (
+            "RELEASE_PHASE_TIMING schema=1 status=unavailable reason=missing "
+            f"run_id={slug.split('-')[1]} run_attempt={slug.split('-')[2]} "
+            f"source_sha={sha} release_slug={slug}\n"
+        )
         valid = (
             "RELEASE_DEPLOY schema=1 status=failed class=preflight "
             f"phase=preflight reason=host_tools_invalid release_slug={slug} "
@@ -5657,7 +5668,7 @@ fail 'private lock detail must not cross the public channel'
 
         status, output = run_child(valid, 1)
         self.assertEqual(status, 1)
-        self.assertEqual(output, valid.decode("ascii"))
+        self.assertEqual(output, valid.decode("ascii") + timing_unavailable)
         self.assertNotIn("PRIVATE", output)
 
         rejected = (
@@ -5671,7 +5682,13 @@ fail 'private lock detail must not cross the public channel'
             ),
             (b"malformed PRIVATE child output\n", 3, "invalid_marker", 31, 3),
             (valid + valid, 4, "invalid_marker", len(valid) * 2, 4),
-            (b"x" * 600, 5, "oversized_marker", 513, 5),
+            (
+                b"x" * (platform_workflow_remote_dispatch.RELEASE_TRANSPORT_MAX_BYTES + 100),
+                5,
+                "oversized_marker",
+                platform_workflow_remote_dispatch.RELEASE_TRANSPORT_MAX_BYTES + 1,
+                5,
+            ),
             (
                 valid.replace(sha.encode("ascii"), ("b" * 40).encode("ascii")),
                 0,

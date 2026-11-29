@@ -1014,7 +1014,9 @@ test("tournament workspace timing wraps the existing opt-in SSR fetch", () => {
 });
 
 test("server internal read scheduler stays out of browser chunks", () => {
-  const chunksDirectory = resolve(process.cwd(), ".next/static/chunks");
+  const staticDirectory = process.env.PLATFORM_WEB_HERMETIC_STATIC_DIR
+    ?? resolve(process.cwd(), ".next/static");
+  const chunksDirectory = resolve(staticDirectory, "chunks");
   expect(existsSync(chunksDirectory)).toBe(true);
   const chunkPaths = javascriptChunks(chunksDirectory);
   expect(chunkPaths.length).toBeGreaterThan(0);

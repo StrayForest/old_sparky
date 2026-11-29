@@ -2297,7 +2297,7 @@ class ReleaseCaptureProbeTests(unittest.TestCase):
                     return SimpleNamespace(
                         st_mode=info.st_mode,
                         st_uid=0,
-                        st_gid=info.st_gid,
+                        st_gid=0,
                         st_nlink=info.st_nlink,
                         st_size=info.st_size,
                     )

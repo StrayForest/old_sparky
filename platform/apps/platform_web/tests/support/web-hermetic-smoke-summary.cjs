@@ -34,7 +34,7 @@ function expectedProjects(environment) {
 }
 
 class WebHermeticSmokeSummaryReporter {
-  constructor(environment = process.env) {
+  constructor(_options = {}, environment = process.env) {
     this.identity = identityFromEnvironment(environment);
     const expected = expectedProjects(environment);
     this.shard = expected.shard;
@@ -58,7 +58,7 @@ class WebHermeticSmokeSummaryReporter {
   }
 
   onTestEnd(test, result) {
-    const project = test.project.name;
+    const project = test.parent?.project?.()?.name;
     const counts = this.counts[project];
     if (!counts) throw new Error("smoke summary observed an unexpected project");
     this.executedTestIds.add(test.id);

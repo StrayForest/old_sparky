@@ -5745,6 +5745,12 @@ class LiveQaWrapperContractTests(unittest.TestCase):
         source_sha = "a" * 40
         release_slug = "gha-123456-2-aaaaaaaaaaaa"
         expected = ("deploy", release_slug, source_sha)
+        timing_unavailable = (
+            "RELEASE_PHASE_TIMING schema=1 status=unavailable reason=missing "
+            f"run_id={release_slug.split('-')[1]} "
+            f"run_attempt={release_slug.split('-')[2]} source_sha={source_sha} "
+            f"release_slug={release_slug}\n"
+        )
         passed = (
             "RELEASE_DEPLOY schema=1 status=passed class=deployment "
             f"release_slug={release_slug} source_sha={source_sha}\n"
@@ -5806,9 +5812,12 @@ class LiveQaWrapperContractTests(unittest.TestCase):
             self.assertTrue(popen_kwargs[0]["close_fds"])
             return child_status, stdout.getvalue(), captured_stderr.getvalue()
 
-        self.assertEqual(run_child(passed.encode()), (0, passed, ""))
-        self.assertEqual(run_child(failed.encode(), status=7), (7, failed, ""))
-        self.assertEqual(run_child(passed.encode(), stderr=b"private child stderr"), (0, passed, ""))
+        self.assertEqual(run_child(passed.encode()), (0, passed + timing_unavailable, ""))
+        self.assertEqual(run_child(failed.encode(), status=7), (7, failed + timing_unavailable, ""))
+        self.assertEqual(
+            run_child(passed.encode(), stderr=b"private child stderr"),
+            (0, passed + timing_unavailable, ""),
+        )
         preflight = (
             "RELEASE_DEPLOY schema=1 status=passed class=preflight "
             f"release_slug={release_slug} source_sha={source_sha}\n"
@@ -5819,11 +5828,11 @@ class LiveQaWrapperContractTests(unittest.TestCase):
         )
         self.assertEqual(
             run_child(legacy_lock_failure.encode(), status=1),
-            (1, legacy_lock_failure, ""),
+            (1, legacy_lock_failure + timing_unavailable, ""),
         )
         self.assertEqual(
             run_child(baseline_changed_failure.encode(), status=1),
-            (1, baseline_changed_failure, ""),
+            (1, baseline_changed_failure + timing_unavailable, ""),
         )
         for stage in (
             "helper_metadata",
@@ -5840,7 +5849,7 @@ class LiveQaWrapperContractTests(unittest.TestCase):
             with self.subTest(lock_stage=stage):
                 self.assertEqual(
                     run_child(staged_lock_failure.encode(), status=1),
-                    (1, staged_lock_failure, ""),
+                    (1, staged_lock_failure + timing_unavailable, ""),
                 )
 
         malformed = (
@@ -5869,11 +5878,14 @@ class LiveQaWrapperContractTests(unittest.TestCase):
             legacy_lock_failure.replace(
                 "status=failed", "status=passed"
             ).encode(),
-            b"x" * (platform_workflow_remote_dispatch.RELEASE_MARKER_MAX_BYTES + 4096),
+            b"x" * (platform_workflow_remote_dispatch.RELEASE_TRANSPORT_MAX_BYTES + 4096),
         )
         for output in malformed:
             with self.subTest(output_length=len(output)):
-                observed = min(len(output), platform_workflow_remote_dispatch.RELEASE_MARKER_MAX_BYTES + 1)
+                observed = min(
+                    len(output),
+                    platform_workflow_remote_dispatch.RELEASE_TRANSPORT_MAX_BYTES + 1,
+                )
                 reason = (
                     "oversized_marker"
                     if observed > platform_workflow_remote_dispatch.RELEASE_MARKER_MAX_BYTES
