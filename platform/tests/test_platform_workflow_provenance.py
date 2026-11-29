@@ -242,8 +242,6 @@ class WorkflowProvenanceTests(unittest.TestCase):
             required_skipped_jobs = [
                 "Backend DB-free contours",
                 "Backend PostgreSQL and Redis integration",
-                "Backend privileged ephemeral contour (recovery-boundaries)",
-                "Backend privileged ephemeral contour (remaining)",
                 "Backend aggregate",
                 "Python quality",
                 "Security gates",
@@ -260,6 +258,12 @@ class WorkflowProvenanceTests(unittest.TestCase):
                 ] + [
                     {"name": name, "status": "completed", "conclusion": "skipped"}
                     for name in required_skipped_jobs
+                ] + [
+                    {
+                        "name": "Backend privileged ephemeral contour (${{ matrix.shard }})",
+                        "status": "completed",
+                        "conclusion": "skipped",
+                    }
                 ]
             jobs_path = root / "jobs.json"
             jobs_path.write_text(
@@ -378,8 +382,6 @@ class WorkflowProvenanceTests(unittest.TestCase):
             for name in (
                 "Backend DB-free contours",
                 "Backend PostgreSQL and Redis integration",
-                "Backend privileged ephemeral contour (recovery-boundaries)",
-                "Backend privileged ephemeral contour (remaining)",
                 "Backend aggregate",
                 "Python quality",
                 "Security gates",
@@ -389,6 +391,12 @@ class WorkflowProvenanceTests(unittest.TestCase):
                 "Migration scenarios",
                 "Verification contract",
             )
+        ] + [
+            {
+                "name": "Backend privileged ephemeral contour (${{ matrix.shard }})",
+                "status": "completed",
+                "conclusion": "skipped",
+            }
         ]
         invalid_rows = {
             "proof-job-missing": [row for row in valid_rows if row["name"] != "Trusted dev immutable release runtime"],
@@ -409,6 +417,40 @@ class WorkflowProvenanceTests(unittest.TestCase):
                 {**row, "conclusion": "success"} if row["name"] == "Backend PostgreSQL and Redis integration" else row
                 for row in valid_rows
             ],
+            "privileged-shard-duplicate": [
+                *valid_rows,
+                dict(next(row for row in valid_rows if row["name"] == "Backend privileged ephemeral contour (${{ matrix.shard }})")),
+            ],
+            "privileged-shard-partial-expansion": [
+                row for row in valid_rows
+                if row["name"] != "Backend privileged ephemeral contour (${{ matrix.shard }})"
+            ] + [
+                {
+                    "name": "Backend privileged ephemeral contour (recovery-boundaries)",
+                    "status": "completed",
+                    "conclusion": "skipped",
+                }
+            ],
+            "privileged-shard-expanded": [
+                row for row in valid_rows
+                if row["name"] != "Backend privileged ephemeral contour (${{ matrix.shard }})"
+            ] + [
+                {
+                    "name": name,
+                    "status": "completed",
+                    "conclusion": "skipped",
+                }
+                for name in (
+                    "Backend privileged ephemeral contour (recovery-boundaries)",
+                    "Backend privileged ephemeral contour (remaining)",
+                )
+            ],
+            "privileged-shard-wrong-conclusion": [
+                {**row, "conclusion": "success"}
+                if row["name"] == "Backend privileged ephemeral contour (${{ matrix.shard }})"
+                else row
+                for row in valid_rows
+            ],
         }
         for case, rows in invalid_rows.items():
             with self.subTest(case=case):
@@ -418,6 +460,7 @@ class WorkflowProvenanceTests(unittest.TestCase):
                 )
                 self.assertNotEqual(rejected.returncode, 0)
                 self.assertIn("internal baseline", rejected.stderr)
+
 
         failed, failure_requests, _ = self._run_finalizer_dispatch_wait(
             attempt_state="failed",
@@ -669,7 +712,11 @@ class WorkflowProvenanceTests(unittest.TestCase):
                 "id": 10000 + index,
                 "name": name,
                 "status": "completed",
-                "conclusion": "success",
+                "conclusion": (
+                    "skipped"
+                    if name in BASELINE_RUNTIME_REUSED_SOURCE_GATE_NAMES
+                    else "success"
+                ),
             }
             for index, name in enumerate(sorted(BASELINE_RUNTIME_GATE_NAMES))
         ]
@@ -1788,17 +1835,52 @@ class WorkflowProvenanceTests(unittest.TestCase):
         with self.assertRaises(ProvenanceError):
             self._validate_baseline_runtime_payload(missing_guard)
 
-        for privileged_job_name in (
-            "Backend privileged ephemeral contour (recovery-boundaries)",
-            "Backend privileged ephemeral contour (remaining)",
-        ):
-            failed_source_gate = copy.deepcopy(reused)
-            next(
-                job for job in failed_source_gate[2]
-                if job["name"] == privileged_job_name
-            )["conclusion"] = "failure"
-            with self.subTest(job=privileged_job_name), self.assertRaises(ProvenanceError):
-                self._validate_baseline_runtime_payload(failed_source_gate)
+        privileged_job_name = "Backend privileged ephemeral contour (${{ matrix.shard }})"
+        failed_source_gate = copy.deepcopy(reused)
+        next(
+            job for job in failed_source_gate[2]
+            if job["name"] == privileged_job_name
+        )["conclusion"] = "failure"
+        with self.assertRaises(ProvenanceError):
+            self._validate_baseline_runtime_payload(failed_source_gate)
+
+        successful_literal_matrix = copy.deepcopy(reused)
+        next(
+            job for job in successful_literal_matrix[2]
+            if job["name"] == privileged_job_name
+        )["conclusion"] = "success"
+        with self.assertRaises(ProvenanceError):
+            self._validate_baseline_runtime_payload(successful_literal_matrix)
+
+        missing_privileged_gate = list(copy.deepcopy(reused))
+        missing_privileged_gate[2] = [
+            job for job in missing_privileged_gate[2]
+            if job["name"] != privileged_job_name
+        ]
+        with self.assertRaises(ProvenanceError):
+            self._validate_baseline_runtime_payload(missing_privileged_gate)
+
+        expanded_privileged_gates = list(copy.deepcopy(reused))
+        expanded_privileged_gates[2] = [
+            job for job in expanded_privileged_gates[2]
+            if job["name"] != privileged_job_name
+        ]
+        expanded_privileged_gates[2].extend(
+            {
+                "id": 30001 + index,
+                "name": name,
+                "status": "completed",
+                "conclusion": "skipped",
+            }
+            for index, name in enumerate(
+                (
+                    "Backend privileged ephemeral contour (recovery-boundaries)",
+                    "Backend privileged ephemeral contour (remaining)",
+                )
+            )
+        )
+        with self.assertRaises(ProvenanceError):
+            self._validate_baseline_runtime_payload(expanded_privileged_gates)
 
         skipped_runtime_gate = copy.deepcopy(reused)
         next(
@@ -2216,6 +2298,23 @@ class WorkflowProvenanceTests(unittest.TestCase):
         next(item for item in failed if item["name"] == "Trusted dev immutable release runtime")["conclusion"] = "failure"
         with self.assertRaises(SystemExit):
             validate(failed)
+        collapsed_source_matrix = rows("success")
+        collapsed_source_matrix = [
+            item for item in collapsed_source_matrix
+            if item["name"] not in {
+                "Backend privileged ephemeral contour (recovery-boundaries)",
+                "Backend privileged ephemeral contour (remaining)",
+            }
+        ]
+        collapsed_source_matrix.append(
+            {
+                "name": "Backend privileged ephemeral contour (${{ matrix.shard }})",
+                "status": "completed",
+                "conclusion": "success",
+            }
+        )
+        with self.assertRaises(SystemExit):
+            validate(collapsed_source_matrix)
 
         proof_workflow = yaml.safe_load(
             (WORKFLOW_DIR / "platform-security.yml").read_text(encoding="utf-8")

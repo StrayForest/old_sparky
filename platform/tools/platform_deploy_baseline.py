@@ -116,8 +116,7 @@ BASELINE_RUNTIME_GATE_NAMES = frozenset(
         "Authenticate internal baseline runtime proof",
         "Backend DB-free contours",
         "Backend PostgreSQL and Redis integration",
-        "Backend privileged ephemeral contour (recovery-boundaries)",
-        "Backend privileged ephemeral contour (remaining)",
+        "Backend privileged ephemeral contour (${{ matrix.shard }})",
         "Backend aggregate",
         "Python quality",
         "Security gates",
@@ -136,8 +135,7 @@ BASELINE_RUNTIME_REUSED_SOURCE_GATE_NAMES = frozenset(
     {
         "Backend DB-free contours",
         "Backend PostgreSQL and Redis integration",
-        "Backend privileged ephemeral contour (recovery-boundaries)",
-        "Backend privileged ephemeral contour (remaining)",
+        "Backend privileged ephemeral contour (${{ matrix.shard }})",
         "Backend aggregate",
         "Python quality",
         "Security gates",
@@ -1018,7 +1016,12 @@ def validate_baseline_runtime_proof(
             raise ProvenanceError("a required baseline runtime proof job is missing or duplicated")
         conclusion = rows[0].get("conclusion")
         if name in BASELINE_RUNTIME_REUSED_SOURCE_GATE_NAMES:
-            if conclusion not in {"success", "skipped"}:
+            if name == "Backend privileged ephemeral contour (${{ matrix.shard }})":
+                if conclusion != "skipped":
+                    raise ProvenanceError(
+                        "the job-level skipped privileged matrix gate is not skipped"
+                    )
+            elif conclusion not in {"success", "skipped"}:
                 raise ProvenanceError(
                     "a reused source gate failed instead of succeeding or being skipped"
                 )

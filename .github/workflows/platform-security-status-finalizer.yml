@@ -341,11 +341,15 @@ jobs:
               }
               required_skipped = {
                   "Backend DB-free contours", "Backend PostgreSQL and Redis integration",
-                  "Backend privileged ephemeral contour (recovery-boundaries)",
-                  "Backend privileged ephemeral contour (remaining)", "Backend aggregate", "Python quality",
+                  "Backend aggregate", "Python quality",
                   "Security gates", "web-quality", "Web hermetic", "Documentation consistency",
                   "Migration scenarios", "Verification contract",
               }
+              required_privileged_shards = {
+                  "Backend privileged ephemeral contour (recovery-boundaries)",
+                  "Backend privileged ephemeral contour (remaining)",
+              }
+              skipped_privileged_matrix_job = "Backend privileged ephemeral contour (" + "$" + "{{ matrix.shard }})"
               grouped = {}
               for item in rows:
                   if not isinstance(item, dict) or not isinstance(item.get("name"), str):
@@ -359,6 +363,17 @@ jobs:
                   matches = grouped.get(name, [])
                   if len(matches) != 1 or matches[0].get("status") != "completed" or matches[0].get("conclusion") != "skipped":
                       raise SystemExit("internal baseline skipped gate is absent, duplicated, or unexpected")
+              literal_shard = grouped.get(skipped_privileged_matrix_job, [])
+              expanded_shards = {
+                  name: grouped.get(name, []) for name in required_privileged_shards
+              }
+              if (
+                  len(literal_shard) != 1
+                  or literal_shard[0].get("status") != "completed"
+                  or literal_shard[0].get("conclusion") != "skipped"
+                  or any(expanded_shards.values())
+              ):
+                  raise SystemExit("internal baseline skipped gate is absent, duplicated, or unexpected")
 
           with output_path.open("a", encoding="utf-8") as output:
               output.write(f"context={status_context}\n")

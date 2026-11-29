@@ -1532,7 +1532,7 @@ class PlatformCiClassifierTests(unittest.TestCase):
             if isinstance(statement, ast.Assign)
             for target in statement.targets
             if isinstance(target, ast.Name)
-            and target.id in {"required_success", "required_skipped"}
+            and target.id in {"required_success", "required_skipped", "required_privileged_shards"}
         }
         self.assertEqual(
             inventory_assignments.get("required_success"),
@@ -1552,8 +1552,6 @@ class PlatformCiClassifierTests(unittest.TestCase):
             {
                 "Backend DB-free contours",
                 "Backend PostgreSQL and Redis integration",
-                "Backend privileged ephemeral contour (recovery-boundaries)",
-                "Backend privileged ephemeral contour (remaining)",
                 "Backend aggregate",
                 "Python quality",
                 "Security gates",
@@ -1564,6 +1562,19 @@ class PlatformCiClassifierTests(unittest.TestCase):
                 "Verification contract",
             },
         )
+        self.assertEqual(
+            inventory_assignments.get("required_privileged_shards"),
+            {
+                "Backend privileged ephemeral contour (recovery-boundaries)",
+                "Backend privileged ephemeral contour (remaining)",
+            },
+        )
+        self.assertIn(
+            'skipped_privileged_matrix_job = "Backend privileged ephemeral contour (" + "$" + "{{ matrix.shard }})"',
+            inventory_block,
+        )
+        self.assertNotIn("${{ matrix.shard }}", finalizer)
+        self.assertIn("or any(expanded_shards.values())", inventory_block)
         self.assertIn("for name in required_success:", inventory_block)
         self.assertIn("for name in required_skipped:", inventory_block)
         self.assertIn('matches[0].get("status") != "completed"', inventory_block)
