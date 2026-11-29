@@ -3173,6 +3173,7 @@ except lock.VerificationLockError as exc:
                 "PLATFORM_REDIS_URL": "redis://127.0.0.1:6379/15",
                 "PLATFORM_CELERY_BROKER_URL": "redis://127.0.0.1:6379/13",
                 "PLATFORM_CELERY_RESULT_BACKEND": "redis://127.0.0.1:6379/14",
+                "BACKEND_PRIVILEGED_SHARD": "${{ matrix.shard }}",
             },
         )
         for step_name in (
@@ -3606,13 +3607,13 @@ except lock.VerificationLockError as exc:
                 1,
             ),
             autodeploy.replace(
-                "        if: >-\n      needs.dispatch.result == 'success' &&\n      needs.dispatch.outputs.deploy == 'true'",
-                "        if: >-\n      needs.dispatch.result == 'success'",
+                "      needs.dispatch.outputs.deploy == 'true' &&\n      needs.backup-proof.result == 'success' &&\n",
+                "      needs.backup-proof.result == 'success' &&\n",
                 1,
             ),
             autodeploy.replace(
-                "      needs.host-readiness.result == 'success' &&\n",
-                "",
+                "      needs.host-readiness.result == 'success'\n",
+                "      true\n",
                 1,
             ),
             autodeploy.replace(
@@ -3631,7 +3632,13 @@ except lock.VerificationLockError as exc:
                 1,
             ),
             autodeploy.replace(
+                "      - name: Checkout exact source for source-bound backup verification\n"
+                "        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0\n"
+                "        with:\n"
                 "          ref: ${{ github.event.workflow_run.head_sha }}\n",
+                "      - name: Checkout exact source for source-bound backup verification\n"
+                "        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0\n"
+                "        with:\n"
                 "          ref: ${{ github.event.workflow_run.head_branch }}\n",
                 1,
             ),
@@ -4381,7 +4388,7 @@ except lock.VerificationLockError as exc:
                         and case.method_name == "test_isolated_restore_signal_cleanup_under_root"
                     )
                     summary_path = (
-                        component_dir / "backend-privileged-recovery-boundaries" / "summary.json"
+                        component_dir / "backend-privileged-remaining" / "summary.json"
                     )
                     summary = json.loads(summary_path.read_text(encoding="utf-8"))
                     self.assertIn(restore_id, summary["expected_ids"])

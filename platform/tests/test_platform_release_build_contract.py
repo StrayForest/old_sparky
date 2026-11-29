@@ -3362,8 +3362,12 @@ class PlatformReleaseBuildContractTests(unittest.TestCase):
         proof_region = autodeploy[proof_step:proof_end]
         dispatch_region = autodeploy[dispatch_step:]
         guarded_region = autodeploy[proof_step:dispatch_step]
-        self.assertIn("steps.gate.outputs.deploy == 'true'", guarded_region)
-        self.assertIn("steps.gate.outputs.backup_required != 'false'", guarded_region)
+        backup_job_start = autodeploy.index("  backup-proof:\n")
+        backup_job_end = autodeploy.index("\n  host-readiness:", backup_job_start)
+        backup_job_region = autodeploy[backup_job_start:backup_job_end]
+        self.assertIn("needs.dispatch.result == 'success'", backup_job_region)
+        self.assertIn("needs.dispatch.outputs.deploy == 'true'", backup_job_region)
+        self.assertIn("needs.dispatch.outputs.backup_required != 'false'", proof_region)
         self.assertIn(
             'backup_required=false',
             autodeploy[autodeploy.index('      - name: Verify tested SHA is current dev head'):proof_step],

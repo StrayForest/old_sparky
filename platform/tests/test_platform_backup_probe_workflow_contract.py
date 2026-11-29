@@ -1188,7 +1188,7 @@ class BackupProbeWorkflowContractTests(unittest.TestCase):
             backup_guard_end = len(autodeploy)
         backup_guard_step = autodeploy[backup_guard:backup_guard_end]
         self.assertIn(
-            "if: ${{ steps.gate.outputs.deploy == 'true' && steps.gate.outputs.backup_required != 'false' }}",
+            "if: ${{ needs.dispatch.outputs.backup_required != 'false' }}",
             backup_guard_step,
         )
         self.assertIn("SOURCE_SECURITY_RUN_ID: ${{ github.event.workflow_run.id }}", autodeploy)
