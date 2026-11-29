@@ -106,14 +106,14 @@ if [[ "$MODE" == "core" ]]; then
   PLATFORM_WEB_IMAGE_INVENTORY_BOTH_REQUEST_FIXTURE="$BUILD_DIR/producer-browser-request-failures-both-v1.json" \
     "$TOOLS_DIR/platform_node.sh" tests/support/live-count-reporter-contract.cjs
 elif [[ "$MODE" == "smoke" ]]; then
-  if (( $# == 1 )) && [[ "$1" == --project-pair=* ]]; then
-    IFS=, read -r -a projects <<< "${1#--project-pair=}"
-  elif (( $# == 1 )); then
-    IFS=, read -r -a projects <<< "$1"
-  else
-    projects=("$@")
-  fi
+  (( $# == 0 )) || { echo "smoke projects must come from the fixed runner environment" >&2; exit 2; }
+  IFS=, read -r -a projects <<< "${PLATFORM_WEB_HERMETIC_EXPECTED_PROJECTS:-}"
   (( ${#projects[@]} == 2 )) || { echo "smoke mode requires exactly two projects" >&2; exit 2; }
+  [[ "${projects[0]}" != "${projects[1]}" ]] || { echo "smoke projects must be distinct" >&2; exit 2; }
+  case "${projects[0]},${projects[1]}" in
+    desktop,mobile-layout|wide-1300,tablet-820) ;;
+    *) echo "smoke project pair is not in the fixed matrix" >&2; exit 2 ;;
+  esac
   for project in "${projects[@]}"; do
     case "$project" in desktop|wide-1300|tablet-820|mobile-layout) ;; *) echo "unknown smoke project" >&2; exit 2 ;; esac
   done

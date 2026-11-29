@@ -1207,7 +1207,7 @@ jobs:
           PLATFORM_WEB_HERMETIC_ARTIFACT_DIR: ${{ runner.temp }}/platform-web-artifact-${{ github.run_id }}-${{ github.run_attempt }}
           PLATFORM_WEB_HERMETIC_TIMING_REPORT: ${{ runner.temp }}/platform-web-artifact-${{ github.run_id }}-${{ github.run_attempt }}/timing-core.json
           PLATFORM_WEB_HERMETIC_CI_MODE: core
-        run: python3 platform/tools/platform_verify.py web-hermetic
+        run: python3 tools/platform_verify.py web-hermetic
         working-directory: platform
       - name: Upload Web core phase timing
         if: ${{ always() }}
@@ -1286,9 +1286,7 @@ jobs:
           PLATFORM_WEB_HERMETIC_SMOKE_SHARD: ${{ matrix.shard }}
           PLATFORM_WEB_HERMETIC_EXPECTED_PROJECTS: ${{ matrix.projects }}
           PLATFORM_WEB_HERMETIC_SMOKE_SUMMARY: ${{ runner.temp }}/platform-web-artifact-${{ github.run_id }}-${{ github.run_attempt }}/smoke-summary-${{ matrix.shard }}.json
-        run: >-
-          python3 platform/tools/platform_verify.py web-hermetic
-          --project-pair="${{ matrix.projects }}"
+        run: python3 tools/platform_verify.py web-hermetic
         working-directory: platform
       - name: Upload shard Playwright report
         if: ${{ always() }}

@@ -2289,16 +2289,34 @@ class ReleaseCaptureProbeTests(unittest.TestCase):
                 "run_id": "12345", "run_attempt": "1", "source_sha": "a" * 40,
                 "release_slug": "gha-12345-1-aaaaaaaaaaaa",
             }
-            release_timing.init(SimpleNamespace(state=str(state), **identity))
-            release_timing.record(SimpleNamespace(
-                state=str(state), phase="quiesce", edge="start", operation_id="b" * 32,
-                **identity,
-            ))
-            stdout = io.StringIO()
-            with redirect_stdout(stdout):
-                release_timing.export(SimpleNamespace(
-                    state=str(state), outcome="failed", **identity,
+            real_lstat = Path.lstat
+
+            def root_owned_lstat(path: Path):
+                info = real_lstat(path)
+                if path in {shared, state}:
+                    return SimpleNamespace(
+                        st_mode=info.st_mode,
+                        st_uid=0,
+                        st_gid=info.st_gid,
+                        st_nlink=info.st_nlink,
+                        st_size=info.st_size,
+                    )
+                return info
+
+            # The production sidecar is root-owned. Backend DB-free contours
+            # run unprivileged, so model the trusted host ownership at this
+            # filesystem boundary while retaining real modes, links and bytes.
+            with patch.object(Path, "lstat", root_owned_lstat):
+                release_timing.init(SimpleNamespace(state=str(state), **identity))
+                release_timing.record(SimpleNamespace(
+                    state=str(state), phase="quiesce", edge="start", operation_id="b" * 32,
+                    **identity,
                 ))
+                stdout = io.StringIO()
+                with redirect_stdout(stdout):
+                    release_timing.export(SimpleNamespace(
+                        state=str(state), outcome="failed", **identity,
+                    ))
             marker = stdout.getvalue().strip()
             self.assertTrue(marker.startswith("RELEASE_PHASE_TIMING schema=1 payload_b64="))
             self.assertFalse(state.exists())

@@ -1519,74 +1519,74 @@ if capture_state == "complete" and stdout_observed <= capture_limit:
                     phase_timing_status = "complete"
     except (OSError, ValueError, TypeError, UnicodeError, json.JSONDecodeError):
         timing_marker = None
-    metadata = {
-        "schema": 1,
-        "source_sha": source_sha,
-        "host_tools_sha": host_tools_sha,
-        "release_slug": release_slug,
-        "run_id": run_id,
-        "attempt": attempt,
-        "phase": "candidate",
-        "candidate_started": candidate_started,
-        "candidate_exit_status": exit_status,
-        "candidate_child_reaped": child_reaped,
-        "candidate_child_reap_failed": child_reap_failed,
-        "candidate_group_reaped": group_reaped,
-        "capture_state": capture_state,
-        "stdout_observed_bytes": stdout_observed,
-        "stderr_observed_bytes": stderr_observed,
-        "stdout_stored_bytes": stdout_stored,
-        "stderr_stored_bytes": stderr_stored,
-        "stdout_truncated": stdout_observed > capture_limit,
-        "stderr_truncated": stderr_observed > capture_limit,
-        "capture_limit_bytes_per_stream": capture_limit,
-        "capture_timeout_seconds": capture_timeout_seconds,
-        "phase_timing_status": phase_timing_status,
-    }
+metadata = {
+    "schema": 1,
+    "source_sha": source_sha,
+    "host_tools_sha": host_tools_sha,
+    "release_slug": release_slug,
+    "run_id": run_id,
+    "attempt": attempt,
+    "phase": "candidate",
+    "candidate_started": candidate_started,
+    "candidate_exit_status": exit_status,
+    "candidate_child_reaped": child_reaped,
+    "candidate_child_reap_failed": child_reap_failed,
+    "candidate_group_reaped": group_reaped,
+    "capture_state": capture_state,
+    "stdout_observed_bytes": stdout_observed,
+    "stderr_observed_bytes": stderr_observed,
+    "stdout_stored_bytes": stdout_stored,
+    "stderr_stored_bytes": stderr_stored,
+    "stdout_truncated": stdout_observed > capture_limit,
+    "stderr_truncated": stderr_observed > capture_limit,
+    "capture_limit_bytes_per_stream": capture_limit,
+    "capture_timeout_seconds": capture_timeout_seconds,
+    "phase_timing_status": phase_timing_status,
+}
+try:
+    fd = opened_files["candidate.json"]
+    write_all(fd, (json.dumps(metadata, sort_keys=True) + "\n").encode("ascii"))
+    os.fsync(fd)
+    os.close(fd)
+    opened_files.pop("candidate.json", None)
+    os.fsync(run_fd)
+    metadata_written = True
+except OSError:
+    capture_state = "metadata_failed"
+can_cleanup = (
+    candidate_started
+    and exit_status == 0
+    and metadata_written
+    and capture_state in ("complete", "truncated")
+    and child is not None
+    and child.returncode is not None
+    and child_reaped
+    and group_reaped
+)
+if can_cleanup:
     try:
-        fd = opened_files["candidate.json"]
-        write_all(fd, (json.dumps(metadata, sort_keys=True) + "\n").encode("ascii"))
-        os.fsync(fd)
-        os.close(fd)
-        opened_files.pop("candidate.json", None)
+        for name in file_names:
+            os.unlink(name, dir_fd=run_fd)
         os.fsync(run_fd)
-        metadata_written = True
+        os.close(run_fd)
+        run_fd = None
+        if timing_marker is None:
+            os.rmdir(run_name, dir_fd=root_fd)
+            os.fsync(root_fd)
     except OSError:
-        capture_state = "metadata_failed"
-    can_cleanup = (
-        candidate_started
-        and exit_status == 0
-        and metadata_written
-        and capture_state in ("complete", "truncated")
-        and child is not None
-        and child.returncode is not None
-        and child_reaped
-        and group_reaped
-    )
-    if can_cleanup:
-        try:
-            for name in file_names:
-                os.unlink(name, dir_fd=run_fd)
-            os.fsync(run_fd)
-            os.close(run_fd)
-            run_fd = None
-            if timing_marker is None:
-                os.rmdir(run_name, dir_fd=root_fd)
-                os.fsync(root_fd)
-        except OSError:
-            capture_state = "cleanup_failed"
-    fd = opened_files.pop("candidate.json", None)
+        capture_state = "cleanup_failed"
+fd = opened_files.pop("candidate.json", None)
+if fd is not None:
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+for fd in (run_fd, root_fd, var_tmp_fd):
     if fd is not None:
         try:
             os.close(fd)
         except OSError:
             pass
-    for fd in (run_fd, root_fd, var_tmp_fd):
-        if fd is not None:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
 
 print(
     f"candidate_status={exit_status if exit_status is not None else 'none'} "

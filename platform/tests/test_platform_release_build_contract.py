@@ -553,6 +553,9 @@ class PlatformReleaseBuildContractTests(unittest.TestCase):
                 "set -Eeuo pipefail",
                 f"release_slug={shlex.quote(release_slug)}",
                 f"target_sha={shlex.quote(source_sha)}",
+                f"artifact_run_id={shlex.quote(release_slug.split('-')[1])}",
+                f"artifact_attempt={shlex.quote(release_slug.split('-')[2])}",
+                'TIMING_MARKER_PATH=""',
                 f"candidate_result={shlex.quote(result)}",
                 'candidate_diag_state=""',
                 'candidate_diag_reason=""',
@@ -6066,21 +6069,34 @@ fail 'private lock detail must not cross the public channel'
                 text=True,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                env={"PATH": "/usr/bin:/bin"},
+                env={
+                    "PATH": "/usr/bin:/bin",
+                    "GITHUB_RUN_ID": run_id,
+                    "GITHUB_RUN_ATTEMPT": attempt,
+                },
                 timeout=5,
                 check=False,
             )
             self.assertEqual(direct.returncode, 23, direct.stderr)
             self.assertEqual(direct.stdout, expected_marker)
             dispatcher_output = io.StringIO()
-            with redirect_stdout(dispatcher_output):
+            with patch.dict(
+                os.environ,
+                {"GITHUB_RUN_ID": run_id, "GITHUB_RUN_ATTEMPT": attempt},
+            ), redirect_stdout(dispatcher_output):
                 status = platform_workflow_remote_dispatch._run_bounded_child(
                     ["/bin/bash", "--noprofile", "--norc", "-c", marker_harness],
                     timeout_seconds=5,
                     expected_release_marker=("deploy", release_slug, target_sha),
                 )
             self.assertEqual(status, 23, dispatcher_output.getvalue())
-            self.assertEqual(dispatcher_output.getvalue(), expected_marker)
+            self.assertEqual(
+                dispatcher_output.getvalue(),
+                expected_marker
+                + "RELEASE_PHASE_TIMING schema=1 status=unavailable reason=missing "
+                f"run_id={run_id} run_attempt={attempt} source_sha={target_sha} "
+                f"release_slug={release_slug}\n",
+            )
             self.assertNotIn("PRIVATE_CANDIDATE", dispatcher_output.getvalue())
 
             # A successful candidate follows the same runner but removes only
@@ -6210,14 +6226,26 @@ fail 'private lock detail must not cross the public channel'
             self.assertNotIn("RELEASE_INSTALL_DIAG", public.stdout)
             self.assertNotIn("pending_operation", public.stdout)
             dispatched = io.StringIO()
-            with redirect_stdout(dispatched):
+            with patch.dict(
+                os.environ,
+                {
+                    "GITHUB_RUN_ID": str(diagnostic_run_id),
+                    "GITHUB_RUN_ATTEMPT": attempt,
+                },
+            ), redirect_stdout(dispatched):
                 status = platform_workflow_remote_dispatch._run_bounded_child(
                     ["/bin/bash", "--noprofile", "--norc", "-c", diagnostic_harness],
                     timeout_seconds=5,
                     expected_release_marker=("deploy", diagnostic_slug, target_sha),
                 )
             self.assertEqual(status, 23, dispatched.getvalue())
-            self.assertEqual(dispatched.getvalue(), public.stdout)
+            self.assertEqual(
+                dispatched.getvalue(),
+                public.stdout
+                + "RELEASE_PHASE_TIMING schema=1 status=unavailable reason=missing "
+                f"run_id={diagnostic_run_id} run_attempt={attempt} source_sha={target_sha} "
+                f"release_slug={diagnostic_slug}\n",
+            )
 
             # The deploy preflight uses the existing candidate diagnostic ABI
             # so a pre-quiesce refusal is classified without exposing its
@@ -6337,7 +6365,13 @@ fail 'private lock detail must not cross the public channel'
                             expected_release_marker=("deploy", stage_slug, target_sha),
                         )
                     self.assertEqual(dispatch_status, 1, dispatched_stage.getvalue())
-                    self.assertEqual(dispatched_stage.getvalue(), stage_marker)
+                    self.assertEqual(
+                        dispatched_stage.getvalue(),
+                        stage_marker
+                        + "RELEASE_PHASE_TIMING schema=1 status=unavailable reason=missing "
+                        f"run_id={stage_run_id} run_attempt={attempt} source_sha={target_sha} "
+                        f"release_slug={stage_slug}\n",
+                    )
 
             rejected_detailed_records = (
                 (
@@ -6555,7 +6589,10 @@ fail 'private lock detail must not cross the public channel'
                 "phase=candidate reason=activation_failed "
                 "candidate_diag_state=unknown candidate_diag_reason=missing "
                 "candidate_class=unknown candidate_stage=unknown candidate_exit_status=143 "
-                f"release_slug={signal_slug} source_sha={target_sha}\n",
+                f"release_slug={signal_slug} source_sha={target_sha}\n"
+                "RELEASE_PHASE_TIMING schema=1 status=unavailable reason=missing "
+                f"run_id={signal_slug.split('-')[1]} run_attempt={attempt} "
+                f"source_sha={target_sha} release_slug={signal_slug}\n",
             )
 
             # Binding or exclusive-directory failure is rejected before the
@@ -6604,7 +6641,10 @@ fail 'private lock detail must not cross the public channel'
                 setup_output.getvalue(),
                 "RELEASE_DEPLOY schema=1 status=failed class=preflight "
                 f"phase=preflight reason=internal release_slug={bad_slug} "
-                f"source_sha={target_sha}\n",
+                f"source_sha={target_sha}\n"
+                "RELEASE_PHASE_TIMING schema=1 status=unavailable reason=missing "
+                f"run_id={int(run_id) + 2} run_attempt={attempt} source_sha={target_sha} "
+                f"release_slug={bad_slug}\n",
             )
 
             diagnostics_root = private_parent / "oldsparky-release-diagnostics"
@@ -6691,7 +6731,10 @@ fail 'private lock detail must not cross the public channel'
                 spawn_output.getvalue(),
                 "RELEASE_DEPLOY schema=1 status=failed class=deployment "
                 "phase=candidate reason=candidate_missing "
-                f"release_slug={spawn_slug} source_sha={target_sha}\n",
+                f"release_slug={spawn_slug} source_sha={target_sha}\n"
+                "RELEASE_PHASE_TIMING schema=1 status=unavailable reason=missing "
+                f"run_id={spawn_slug.split('-')[1]} run_attempt={attempt} source_sha={target_sha} "
+                f"release_slug={spawn_slug}\n",
             )
 
             timeout_candidate = root / "timeout-candidate"
@@ -6756,7 +6799,10 @@ fail 'private lock detail must not cross the public channel'
                 "phase=candidate reason=activation_failed "
                 "candidate_diag_state=unknown candidate_diag_reason=capture_incomplete "
                 f"candidate_class=unknown candidate_stage=unknown candidate_exit_status={timeout_candidate_status} "
-                f"release_slug={timeout_slug} source_sha={target_sha}\n",
+                f"release_slug={timeout_slug} source_sha={target_sha}\n"
+                "RELEASE_PHASE_TIMING schema=1 status=unavailable reason=missing "
+                f"run_id={timeout_slug.split('-')[1]} run_attempt={attempt} "
+                f"source_sha={target_sha} release_slug={timeout_slug}\n",
             )
 
             stuck_candidate = root / "stuck-candidate"
@@ -6907,7 +6953,10 @@ fail 'private lock detail must not cross the public channel'
                 inherited_output.getvalue(),
                 "RELEASE_DEPLOY schema=1 status=failed class=deployment "
                 "phase=candidate reason=activation_failed "
-                f"release_slug={inherited_slug} source_sha={target_sha}\n",
+                f"release_slug={inherited_slug} source_sha={target_sha}\n"
+                "RELEASE_PHASE_TIMING schema=1 status=unavailable reason=missing "
+                f"run_id={inherited_slug.split('-')[1]} run_attempt={attempt} "
+                f"source_sha={target_sha} release_slug={inherited_slug}\n",
             )
 
     def test_deploy_only_artifact_preparation_errors_emit_markers_without_app_writes(
@@ -7055,6 +7104,9 @@ fail 'private lock detail must not cross the public channel'
                         "RELEASE_DEPLOY schema=1 status=failed class=artifact "
                         f"phase=artifact reason={reason} release_slug={release_slug} "
                         f"source_sha={target_sha}\n"
+                        "RELEASE_PHASE_TIMING schema=1 status=unavailable reason=missing "
+                        f"run_id={run_id} run_attempt=1 source_sha={target_sha} "
+                        f"release_slug={release_slug}\n"
                     )
                     captured = io.StringIO()
                     with patch.dict(
@@ -8288,6 +8340,14 @@ cleanup
                 "TARGET_SHA": sha,
                 "GITHUB_API_URL": "https://api.github.com",
                 "GITHUB_REPOSITORY": "example/oldsparky",
+                "GITHUB_RUN_ID": "123456789",
+                "GITHUB_RUN_ATTEMPT": "1",
+                "WORKFLOW_MODE": "deploy",
+                "TRUSTED_SOURCE_SHA": sha,
+                "AVAILABILITY_HELPER_READY": "false",
+                "AVAILABILITY_HELPER_PATH": "",
+                "AVAILABILITY_HELPER_SHA256": "",
+                "AVAILABILITY_HELPER_SOURCE_SHA": "",
                 "GITHUB_OUTPUT": str(root / "github-output"),
                 "GH_TOKEN": "test-token-not-used-by-stub",
                 "SSH_DIR": str(root / "ssh-config"),
