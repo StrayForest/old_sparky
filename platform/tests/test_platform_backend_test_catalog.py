@@ -55,6 +55,35 @@ class PlatformBackendTestCatalogTests(unittest.TestCase):
             for other in contour_ids[index + 1 :]:
                 self.assertTrue(current.isdisjoint(other))
 
+    def test_privileged_ci_shards_are_dynamic_disjoint_and_complete(self) -> None:
+        shard_ids = [
+            {
+                case.test_id
+                for case in catalog.cases_for_backend_privileged_shard(shard, self.cases)
+            }
+            for shard in catalog.BACKEND_PRIVILEGED_SHARDS
+        ]
+        privileged_ids = {
+            case.test_id
+            for case in catalog.cases_for_contour("backend-privileged", self.cases)
+        }
+        self.assertEqual(len(shard_ids), 2)
+        self.assertTrue(shard_ids[0])
+        self.assertTrue(shard_ids[0].isdisjoint(shard_ids[1]))
+        self.assertEqual(set().union(*shard_ids), privileged_ids)
+        self.assertEqual(
+            {
+                case.module
+                for case in catalog.cases_for_backend_privileged_shard(
+                    "recovery-boundaries", self.cases
+                )
+            },
+            {catalog.BACKEND_PRIVILEGED_RECOVERY_MODULE},
+        )
+        for shard in catalog.BACKEND_PRIVILEGED_SHARDS:
+            with self.subTest(shard=shard), self.assertRaises(ValueError):
+                catalog.cases_for_backend_privileged_shard(shard, ())
+
     def test_external_owners_are_explicit_and_excluded_from_backend(self) -> None:
         external_ids = {
             case.test_id

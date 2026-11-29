@@ -341,7 +341,8 @@ jobs:
               }
               required_skipped = {
                   "Backend DB-free contours", "Backend PostgreSQL and Redis integration",
-                  "Backend privileged ephemeral contour", "Backend aggregate", "Python quality",
+                  "Backend privileged ephemeral contour (recovery-boundaries)",
+                  "Backend privileged ephemeral contour (remaining)", "Backend aggregate", "Python quality",
                   "Security gates", "web-quality", "Web hermetic", "Documentation consistency",
                   "Migration scenarios", "Verification contract",
               }

@@ -1552,7 +1552,8 @@ class PlatformCiClassifierTests(unittest.TestCase):
             {
                 "Backend DB-free contours",
                 "Backend PostgreSQL and Redis integration",
-                "Backend privileged ephemeral contour",
+                "Backend privileged ephemeral contour (recovery-boundaries)",
+                "Backend privileged ephemeral contour (remaining)",
                 "Backend aggregate",
                 "Python quality",
                 "Security gates",

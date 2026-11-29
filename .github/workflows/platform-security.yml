@@ -402,7 +402,8 @@ jobs:
           def validate_source_security_jobs(source_jobs):
               required_source_jobs = {
                   "Backend DB-free contours", "Backend PostgreSQL and Redis integration",
-                  "Backend privileged ephemeral contour", "Backend aggregate", "Python quality",
+                  "Backend privileged ephemeral contour (recovery-boundaries)",
+                  "Backend privileged ephemeral contour (remaining)", "Backend aggregate", "Python quality",
                   "Security gates", "web-quality", "Web hermetic", "Documentation consistency",
                   "Migration scenarios", "Verification contract", "status-final",
               }
@@ -715,11 +716,15 @@ jobs:
           retention-days: 14
 
   backend-privileged:
-    name: Backend privileged ephemeral contour
+    name: Backend privileged ephemeral contour (${{ matrix.shard }})
     needs: [classifier, baseline-runtime-guard, host-tools-pin-preflight]
     if: ${{ !cancelled() && needs.classifier.result == 'success' && needs.host-tools-pin-preflight.result == 'success' && (github.event_name != 'workflow_dispatch' || inputs.proof_mode != 'baseline-runtime') && contains(fromJSON(needs.classifier.outputs.expected_gates), 'backend') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [recovery-boundaries, remaining]
     services:
       redis:
         image: redis:7
@@ -738,6 +743,7 @@ jobs:
       PLATFORM_REDIS_URL: redis://127.0.0.1:6379/15
       PLATFORM_CELERY_BROKER_URL: redis://127.0.0.1:6379/13
       PLATFORM_CELERY_RESULT_BACKEND: redis://127.0.0.1:6379/14
+      BACKEND_PRIVILEGED_SHARD: ${{ matrix.shard }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -811,7 +817,7 @@ jobs:
           printf 'Verified PostgreSQL 16 binaries in %s and pg_trgm under %s\n' "$bindir" "$sharedir"
       - name: Run synthetic restore diagnostic first on feature dispatches
         id: synthetic_restore_first
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.proof_mode == 'standard' && github.ref != 'refs/heads/dev' }}
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.proof_mode == 'standard' && github.ref != 'refs/heads/dev' && matrix.shard == 'recovery-boundaries' }}
         env:
           PLATFORM_SCRATCH_BACKEND: ${{ github.event_name == 'workflow_dispatch' && inputs.proof_mode == 'standard' && github.ref != 'refs/heads/dev' && inputs.scratch_backend == 'disk_ext4_image_v1' && 'disk_ext4_image_v1' || 'tmpfs_v1' }}
         run: >-
@@ -828,15 +834,16 @@ jobs:
           PLATFORM_CELERY_RESULT_BACKEND="$PLATFORM_CELERY_RESULT_BACKEND"
           /bin/bash -c "cd '$GITHUB_WORKSPACE/platform' &&
           .venv_platform/bin/python tools/platform_test_runner.py --contour backend-privileged
+          --shard recovery-boundaries
           --focused tests.test_platform_backup_restore_drill.PlatformBackupRestoreDrillTests.test_synthetic_pg16_restore_diagnostic_under_root"
-      - name: Remove only the focused synthetic reports before the full contour
+      - name: Remove only the focused synthetic reports before its full shard
         if: ${{ steps.synthetic_restore_first.outcome == 'success' }}
         run: |
           set -euo pipefail
           sudo -n /bin/rm -f -- \
             "$GITHUB_WORKSPACE/platform/ci-backend/backend-privileged/synthetic-restore-diagnostic.json" \
             "$GITHUB_WORKSPACE/platform/ci-backend/backend-privileged/synthetic-restore-diagnostic-failure.json"
-      - name: Run serial privileged catalog contour exactly once as root
+      - name: Run serial privileged catalog shard exactly once as root
         if: ${{ success() && steps.synthetic_restore_first.outcome != 'failure' }}
         env:
           PLATFORM_SCRATCH_BACKEND: ${{ github.event_name == 'workflow_dispatch' && inputs.proof_mode == 'standard' && github.ref != 'refs/heads/dev' && inputs.scratch_backend == 'disk_ext4_image_v1' && 'disk_ext4_image_v1' || 'tmpfs_v1' }}
@@ -858,14 +865,18 @@ jobs:
             PLATFORM_CELERY_RESULT_BACKEND="$PLATFORM_CELERY_RESULT_BACKEND" \
             /bin/bash -c "cd '$GITHUB_WORKSPACE/platform' && \
             .venv_platform/bin/python tools/platform_verify.py backend-privileged \
-            --manifest ci-backend/backend-privileged/manifest.json \
-            --summary ci-backend/backend-privileged/summary.json --quiet"
-      - name: Upload backend privileged manifests and synthetic restore diagnostics
+            --shard '$BACKEND_PRIVILEGED_SHARD' \
+            --manifest ci-backend/backend-privileged-$BACKEND_PRIVILEGED_SHARD/manifest.json \
+            --summary ci-backend/backend-privileged-$BACKEND_PRIVILEGED_SHARD/summary.json --quiet"
+      - name: Upload backend privileged shard manifests and synthetic restore diagnostics
         if: ${{ always() }}
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
-          name: platform-backend-privileged-${{ github.run_id }}-${{ github.run_attempt }}
-          path: platform/ci-backend
+          name: platform-backend-privileged-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            platform/ci-backend/backend-privileged-${{ matrix.shard }}
+            platform/ci-backend/backend-privileged/synthetic-restore-diagnostic.json
+            platform/ci-backend/backend-privileged/synthetic-restore-diagnostic-failure.json
           if-no-files-found: error
           retention-days: 14
   backend:

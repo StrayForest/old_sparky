@@ -242,7 +242,8 @@ class WorkflowProvenanceTests(unittest.TestCase):
             required_skipped_jobs = [
                 "Backend DB-free contours",
                 "Backend PostgreSQL and Redis integration",
-                "Backend privileged ephemeral contour",
+                "Backend privileged ephemeral contour (recovery-boundaries)",
+                "Backend privileged ephemeral contour (remaining)",
                 "Backend aggregate",
                 "Python quality",
                 "Security gates",
@@ -377,7 +378,8 @@ class WorkflowProvenanceTests(unittest.TestCase):
             for name in (
                 "Backend DB-free contours",
                 "Backend PostgreSQL and Redis integration",
-                "Backend privileged ephemeral contour",
+                "Backend privileged ephemeral contour (recovery-boundaries)",
+                "Backend privileged ephemeral contour (remaining)",
                 "Backend aggregate",
                 "Python quality",
                 "Security gates",
@@ -1786,13 +1788,17 @@ class WorkflowProvenanceTests(unittest.TestCase):
         with self.assertRaises(ProvenanceError):
             self._validate_baseline_runtime_payload(missing_guard)
 
-        failed_source_gate = copy.deepcopy(reused)
-        next(
-            job for job in failed_source_gate[2]
-            if job["name"] == "Backend privileged ephemeral contour"
-        )["conclusion"] = "failure"
-        with self.assertRaises(ProvenanceError):
-            self._validate_baseline_runtime_payload(failed_source_gate)
+        for privileged_job_name in (
+            "Backend privileged ephemeral contour (recovery-boundaries)",
+            "Backend privileged ephemeral contour (remaining)",
+        ):
+            failed_source_gate = copy.deepcopy(reused)
+            next(
+                job for job in failed_source_gate[2]
+                if job["name"] == privileged_job_name
+            )["conclusion"] = "failure"
+            with self.subTest(job=privileged_job_name), self.assertRaises(ProvenanceError):
+                self._validate_baseline_runtime_payload(failed_source_gate)
 
         skipped_runtime_gate = copy.deepcopy(reused)
         next(
@@ -1880,10 +1886,24 @@ class WorkflowProvenanceTests(unittest.TestCase):
         }
         jobs = [
             {
-                # Safe job/step projection from AutoDeploy run 39164167302/1:
-                # the preparation job and final POST live in distinct jobs.
+                # Safe job/step projection from an AutoDeploy run with
+                # preparation, parallel backup proof, host readiness, and the
+                # final POST represented as distinct jobs.
                 "id": 117783514919,
                 "name": AUTODEPLOY_JOB_NAME,
+                "status": "completed",
+                "conclusion": "success",
+                "steps": [
+                    {
+                        "name": "Auto-deploy preflight summary",
+                        "status": "completed",
+                        "conclusion": "success",
+                    }
+                ],
+            },
+            {
+                "id": 117783514920,
+                "name": "Verify exact source-bound restore-verified backup",
                 "status": "completed",
                 "conclusion": "success",
                 "steps": [
@@ -2164,7 +2184,8 @@ class WorkflowProvenanceTests(unittest.TestCase):
         def rows(runtime_conclusion: str) -> list[dict[str, object]]:
             required = (
                 "Backend DB-free contours", "Backend PostgreSQL and Redis integration",
-                "Backend privileged ephemeral contour", "Backend aggregate", "Python quality",
+                "Backend privileged ephemeral contour (recovery-boundaries)",
+                "Backend privileged ephemeral contour (remaining)", "Backend aggregate", "Python quality",
                 "Security gates", "web-quality", "Web hermetic", "Documentation consistency",
                 "Migration scenarios", "Verification contract", "status-final",
             )
@@ -2323,7 +2344,10 @@ class WorkflowProvenanceTests(unittest.TestCase):
         producer_job = autodeploy_source["jobs"]["dispatch-production"]
         expected_job_name = "Revalidate exact source and dispatch normal production child"
         self.assertEqual(producer_job["name"], expected_job_name)
-        self.assertEqual(set(producer_job["needs"]), {"dispatch", "host-readiness"})
+        self.assertEqual(
+            set(producer_job["needs"]),
+            {"dispatch", "backup-proof", "host-readiness"},
+        )
         producer_dispatch_steps = [
             step for step in producer_job["steps"]
             if isinstance(step, dict)
@@ -2382,9 +2406,10 @@ class WorkflowProvenanceTests(unittest.TestCase):
 
         actual_shape = [
             # Safe row identity projection from the correlated AutoDeploy
-            # run; the shape and row ordering include preparation, readiness,
-            # and the final POST job as separate rows.
-            api_job(117789198283, "dispatch", ("Verify exact source-bound restore-verified backup",)),
+            # run; the shape and row ordering include common preparation,
+            # parallel backup proof, host readiness, and the final POST job.
+            api_job(117789198283, "dispatch", ("Auto-deploy preflight summary",)),
+            api_job(117789198284, "Verify exact source-bound restore-verified backup", ("Verify exact source-bound restore-verified backup",)),
             api_job(117789835258, "Wait for exact host-tools generation readiness", ("Verify exact installed generation with shared read-only verifier",)),
             api_job(
                 117790141063,
@@ -2398,13 +2423,13 @@ class WorkflowProvenanceTests(unittest.TestCase):
 
         rejected_shapes = [
             actual_shape[:1],  # the historical preflight-only selector shape
-            [*actual_shape, copy.deepcopy(actual_shape[2])],
-            [*actual_shape[:2], api_job(117790141063, "unexpected final job", (AUTODEPLOY_DISPATCH_STEP_NAME,))],
-            [*actual_shape[:2], api_job(117790141063, producer_job["name"], (AUTODEPLOY_DISPATCH_STEP_NAME,), conclusion="failure")],
-            [*actual_shape[:2], api_job(117790141063, producer_job["name"], (AUTODEPLOY_DISPATCH_STEP_NAME,), status="in_progress", conclusion="success")],
-            [*actual_shape[:2], api_job(117790141063, producer_job["name"], ("Revalidate exact successful source-bound backup",))],
-            [*actual_shape[:2], api_job(117790141063, producer_job["name"], (AUTODEPLOY_DISPATCH_STEP_NAME, AUTODEPLOY_DISPATCH_STEP_NAME))],
-            [*actual_shape[:2], api_job(117790141063, producer_job["name"], (AUTODEPLOY_DISPATCH_STEP_NAME,), status="completed", conclusion="skipped")],
+            [*actual_shape, copy.deepcopy(actual_shape[3])],
+            [*actual_shape[:3], api_job(117790141063, "unexpected final job", (AUTODEPLOY_DISPATCH_STEP_NAME,))],
+            [*actual_shape[:3], api_job(117790141063, producer_job["name"], (AUTODEPLOY_DISPATCH_STEP_NAME,), conclusion="failure")],
+            [*actual_shape[:3], api_job(117790141063, producer_job["name"], (AUTODEPLOY_DISPATCH_STEP_NAME,), status="in_progress", conclusion="success")],
+            [*actual_shape[:3], api_job(117790141063, producer_job["name"], ("Revalidate exact successful source-bound backup",))],
+            [*actual_shape[:3], api_job(117790141063, producer_job["name"], (AUTODEPLOY_DISPATCH_STEP_NAME, AUTODEPLOY_DISPATCH_STEP_NAME))],
+            [*actual_shape[:3], api_job(117790141063, producer_job["name"], (AUTODEPLOY_DISPATCH_STEP_NAME,), status="completed", conclusion="skipped")],
         ]
         failed_step_shapes = []
         for step_status, step_conclusion in (
@@ -2413,7 +2438,7 @@ class WorkflowProvenanceTests(unittest.TestCase):
             ("in_progress", None),
         ):
             candidate = copy.deepcopy(actual_shape)
-            candidate[2]["steps"][1].update(
+            candidate[3]["steps"][1].update(
                 {"status": step_status, "conclusion": step_conclusion}
             )
             failed_step_shapes.append(candidate)
@@ -2677,13 +2702,14 @@ class WorkflowProvenanceTests(unittest.TestCase):
                     ],
                 },
                 f"{api_base}/actions/runs/567/attempts/1/jobs?per_page=100": {
-                    "total_count": 14,
+                    "total_count": 15,
                     "jobs": [
                         {"name": name, "status": "completed", "conclusion": "success"}
                         for name in (
                             "Backend DB-free contours",
                             "Backend PostgreSQL and Redis integration",
-                            "Backend privileged ephemeral contour",
+                            "Backend privileged ephemeral contour (recovery-boundaries)",
+                            "Backend privileged ephemeral contour (remaining)",
                             "Backend aggregate",
                             "Python quality",
                             "Security gates",
@@ -2872,14 +2898,14 @@ class WorkflowProvenanceTests(unittest.TestCase):
                     )
 
         workflow, run, jobs = self._autodeploy_payload()
-        dispatch_job = jobs[2]
+        dispatch_job = jobs[3]
         for candidate_jobs in (
             [],
             jobs + [{**dispatch_job, "id": 9904}],
-            [*jobs[:2], {**dispatch_job, "conclusion": "failure"}],
-            [*jobs[:2], {**dispatch_job, "steps": []}],
+            [*jobs[:3], {**dispatch_job, "conclusion": "failure"}],
+            [*jobs[:3], {**dispatch_job, "steps": []}],
             [
-                *jobs[:2],
+                *jobs[:3],
                 {
                     **dispatch_job,
                     "steps": dispatch_job["steps"]
@@ -2887,7 +2913,7 @@ class WorkflowProvenanceTests(unittest.TestCase):
                 },
             ],
             [
-                *jobs[:2],
+                *jobs[:3],
                 {
                     **dispatch_job,
                     "steps": [
@@ -2909,10 +2935,11 @@ class WorkflowProvenanceTests(unittest.TestCase):
                     ],
                 },
                 jobs[1],
+                jobs[2],
                 {**dispatch_job, "steps": []},
             ],
             [
-                *jobs[:2],
+                *jobs[:3],
                 {
                     **dispatch_job,
                     "name": "unexpected job containing dispatch step",

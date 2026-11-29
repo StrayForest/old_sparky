@@ -1163,13 +1163,14 @@ def _backend_contour_command(
         arguments = arguments[1:]
     if arguments and arguments[0] not in {
         "--focused",
+        "--shard",
         "--list",
         "--manifest",
         "--summary",
         "--quiet",
     }:
         raise VerificationError(
-            f"{contour} accepts --focused, --list, --manifest, --summary or --quiet."
+            f"{contour} accepts --focused, --shard, --list, --manifest, --summary or --quiet."
         )
     runner_arguments: list[str] = []
     if arguments and arguments[0] == "--focused":
@@ -1177,6 +1178,10 @@ def _backend_contour_command(
         if not selectors:
             raise VerificationError(f"{contour} --focused requires at least one selector.")
         runner_arguments = ["--focused", *selectors]
+    elif arguments and arguments[0] == "--shard":
+        if len(arguments) < 2:
+            raise VerificationError(f"{contour} --shard requires a shard name.")
+        runner_arguments = ["--shard", arguments[1], *arguments[2:]]
     elif arguments:
         runner_arguments = list(arguments)
     command = [_tool("platform_run_tests.sh")]

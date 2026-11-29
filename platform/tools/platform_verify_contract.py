@@ -314,25 +314,73 @@ def source_bound_backup_dispatch_issues(workflow_text: str) -> list[str]:
     recheck_job, recheck = rechecks[0]
     dispatch_job, dispatch = dispatches[0]
     jobs = document["jobs"]
-    dispatch_job_config = jobs.get(guard_job)
+    source_job_config = jobs.get("dispatch")
+    backup_job_config = jobs.get(guard_job)
     final_job_config = jobs.get(dispatch_job)
-    if guard_job != "dispatch":
-        issues.append("source-bound backup proof must run in the non-production coordinator job")
+    if guard_job != "backup-proof":
+        issues.append("source-bound backup proof must run in the parallel backup-proof job")
     if dispatch_job != "dispatch-production" or recheck_job != dispatch_job:
         issues.append("final backup proof and production dispatch must share the source-revalidating child job")
-    if not isinstance(dispatch_job_config, dict) or not isinstance(final_job_config, dict):
+    if (
+        not isinstance(source_job_config, dict)
+        or not isinstance(backup_job_config, dict)
+        or not isinstance(final_job_config, dict)
+    ):
         return issues + ["auto-deploy backup and dispatch jobs must be valid mappings"]
-    if "host-readiness" not in _workflow_job_needs(_workflow_job_block(workflow_text, "dispatch-production")):
+    backup_needs = _workflow_job_needs(_workflow_job_block(workflow_text, "backup-proof"))
+    final_needs = _workflow_job_needs(_workflow_job_block(workflow_text, "dispatch-production"))
+    if backup_needs != {"dispatch"}:
+        issues.append("parallel backup proof must depend only on exact source and route preparation")
+    host_needs = _workflow_job_needs(_workflow_job_block(workflow_text, "host-readiness"))
+    if host_needs != {"dispatch"}:
+        issues.append("host readiness must run independently from the parallel backup proof")
+    if "host-readiness" not in final_needs:
         issues.append("production child dispatch must wait for host generation readiness")
-    if "dispatch" not in _workflow_job_needs(_workflow_job_block(workflow_text, "dispatch-production")):
-        issues.append("production child dispatch must wait for source-bound backup proof")
+    if "backup-proof" not in final_needs:
+        issues.append("production child dispatch must wait for the parallel source-bound backup proof")
+    if "dispatch" not in final_needs:
+        issues.append("production child dispatch must wait for exact source and route preparation")
+    if final_needs != {"dispatch", "backup-proof", "host-readiness"}:
+        issues.append("production child dispatch must depend only on the three exact parallel proof jobs")
+    backup_if = str(backup_job_config.get("if", ""))
+    if (
+        "needs.dispatch.result == 'success'" not in backup_if
+        or "needs.dispatch.outputs.deploy == 'true'" not in backup_if
+    ):
+        issues.append("parallel backup proof must require successful deploy-route preparation")
+    backup_permissions = backup_job_config.get("permissions", {})
+    if (
+        backup_permissions != {"actions": "read", "contents": "read", "statuses": "read"}
+        or "continue-on-error" in backup_job_config
+        or "environment" in backup_job_config
+    ):
+        issues.append("parallel backup proof must use read-only GitHub permissions")
+    backup_checkouts = [
+        step for step in backup_job_config.get("steps", [])
+        if isinstance(step, dict)
+        and step.get("name") == "Checkout exact source for source-bound backup verification"
+    ]
+    if len(backup_checkouts) != 1:
+        issues.append("parallel backup proof must check out the exact Security source")
+    else:
+        checkout = backup_checkouts[0]
+        if (
+            checkout.get("uses") != "actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803"
+            or checkout.get("with") != {
+                "ref": "${{ github.event.workflow_run.head_sha }}",
+                "fetch-depth": 1,
+                "persist-credentials": False,
+            }
+        ):
+            issues.append("parallel backup proof checkout must bind to the exact Security source without persisted credentials")
     final_if = str(final_job_config.get("if", ""))
     if (
         "needs.dispatch.result == 'success'" not in final_if
         or "needs.dispatch.outputs.deploy == 'true'" not in final_if
+        or "needs.backup-proof.result == 'success'" not in final_if
         or "needs.host-readiness.result == 'success'" not in final_if
     ):
-        issues.append("production dispatch job must require both exact readiness and deploy eligibility")
+        issues.append("production dispatch job must require source eligibility, backup proof, and exact host readiness")
     concurrency = document.get("concurrency")
     if (
         not isinstance(concurrency, dict)
@@ -344,10 +392,52 @@ def source_bound_backup_dispatch_issues(workflow_text: str) -> list[str]:
     guard_keys = {"name", "if", "shell", "env", "run"}
     if set(guard) != guard_keys:
         issues.append("source-bound backup proof step must not add bypass or error-masking keys")
-    expected_guard_if = "${{ steps.gate.outputs.deploy == 'true' && steps.gate.outputs.backup_required != 'false' }}"
+    expected_guard_if = "${{ needs.dispatch.outputs.backup_required != 'false' }}"
     if guard.get("if") != expected_guard_if:
         issues.append("initial backup proof must run for every route except the exact validated backup exemption")
-    dispatch_outputs = dispatch_job_config.get("outputs", {})
+    exemption_steps = [
+        step for step in backup_job_config.get("steps", [])
+        if isinstance(step, dict) and step.get("name") == "Confirm exact no-backup exemption"
+    ]
+    if len(exemption_steps) != 1:
+        issues.append("parallel backup job must explicitly confirm the closed no-backup exemption")
+    else:
+        exemption = exemption_steps[0]
+        exemption_env = {
+            "BACKUP_REQUIRED": "${{ needs.dispatch.outputs.backup_required }}",
+            "NO_BACKUP_NOOP_ONLY": "${{ needs.dispatch.outputs.no_backup_noop_only }}",
+            "DISPATCH_MODE": "${{ needs.dispatch.outputs.mode }}",
+            "ROUTE_CLASS": "${{ needs.dispatch.outputs.route_class }}",
+            "ROUTE_DEPLOYABLE": "${{ needs.dispatch.outputs.route_deployable }}",
+            "ROUTE_RECOVERY_BOOTSTRAP_ONLY": "${{ needs.dispatch.outputs.route_recovery_bootstrap_only }}",
+            "ROUTE_CANDIDATE_PACKAGING_ONLY": "${{ needs.dispatch.outputs.route_candidate_packaging_only }}",
+            "ROUTE_DOCS_ONLY": "${{ needs.dispatch.outputs.route_docs_only }}",
+            "ROUTE_STORAGE_OPERATIONS_ONLY": "${{ needs.dispatch.outputs.route_storage_operations_only }}",
+            "ROUTE_OUT_OF_SCOPE_ONLY": "${{ needs.dispatch.outputs.route_out_of_scope_only }}",
+            "ROUTE_FALLBACK": "${{ needs.dispatch.outputs.route_fallback }}",
+        }
+        exemption_run = str(exemption.get("run", ""))
+        if (
+            set(exemption) != {"name", "if", "shell", "env", "run"}
+            or exemption.get("if") != "${{ needs.dispatch.outputs.backup_required == 'false' }}"
+            or exemption.get("shell") != "bash"
+            or exemption.get("env") != exemption_env
+            or "set -euo pipefail" not in exemption_run
+            or '"$BACKUP_REQUIRED" == "false"' not in exemption_run
+            or '"$NO_BACKUP_NOOP_ONLY" == "true"' not in exemption_run
+            or '"$DISPATCH_MODE" == "baseline-reconcile"' not in exemption_run
+            or '"$ROUTE_CLASS" == "docs-only"' not in exemption_run
+            or '"$ROUTE_DEPLOYABLE" == "false"' not in exemption_run
+            or '"$ROUTE_RECOVERY_BOOTSTRAP_ONLY" == "false"' not in exemption_run
+            or '"$ROUTE_CANDIDATE_PACKAGING_ONLY" == "false"' not in exemption_run
+            or '"$ROUTE_DOCS_ONLY" == "true"' not in exemption_run
+            or '"$ROUTE_STORAGE_OPERATIONS_ONLY" == "false"' not in exemption_run
+            or '"$ROUTE_OUT_OF_SCOPE_ONLY" == "false"' not in exemption_run
+            or '"$ROUTE_FALLBACK" == "false"' not in exemption_run
+            or "Exact closed docs-only no-backup exemption confirmed." not in exemption_run
+        ):
+            issues.append("no-backup branch must confirm only the exact closed docs-only exemption")
+    dispatch_outputs = source_job_config.get("outputs", {})
     if (
         not isinstance(dispatch_outputs, dict)
         or dispatch_outputs.get("backup_required") != "${{ steps.gate.outputs.backup_required }}"
@@ -1738,6 +1828,15 @@ def _backend_workflow_issues(security_text: str) -> list[str]:
         issues.append("backend-privileged must use a non-production test secret")
     if "secrets." in privileged:
         issues.append("backend-privileged must not receive production credentials")
+    if (
+        "fail-fast: false" not in privileged
+        or "shard: [recovery-boundaries, remaining]" not in privileged
+    ):
+        issues.append("backend-privileged must run both isolated catalog shards")
+    if "--shard '$BACKEND_PRIVILEGED_SHARD'" not in privileged:
+        issues.append("backend-privileged must bind execution to its matrix shard")
+    if "platform/ci-backend/backend-privileged-${{ matrix.shard }}" not in privileged:
+        issues.append("backend-privileged must upload a shard-specific result artifact")
     if "--component-dir" not in aggregate:
         issues.append("backend aggregate must verify component artifacts with --component-dir")
     if "always()" not in aggregate:

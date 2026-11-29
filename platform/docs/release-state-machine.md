@@ -5,9 +5,15 @@
 - Last reviewed: 2026-11-23
 
 This document owns the end-to-end release transaction. Normal production
-releases start through the exact-SHA GitHub Actions chain. The low-level
-installer is a filesystem primitive; direct server execution is limited to
-explicitly authorized recovery or rollback under the deployment runbook.
+releases start through the exact-SHA GitHub Actions chain. Before the child
+workflow, AUTO completes the source-bound backup proof and installed
+host-tools readiness in parallel after common source and route checks, then
+revalidates the source and backup before dispatch; see the
+[deployment runbook](deployment-runbook.md#normal-production-deploy-through-github-actions)
+for that orchestration. This state machine starts at the guarded production
+install. The low-level installer is a filesystem primitive; direct server
+execution is limited to explicitly authorized recovery or rollback under the
+deployment runbook.
 
 ## State flow
 

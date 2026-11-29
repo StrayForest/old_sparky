@@ -40,6 +40,7 @@ try:  # Script execution from platform/tools.
     from platform_test_catalog import (
         BACKEND_AGGREGATE,
         BACKEND_CONTOURS,
+        BACKEND_PRIVILEGED_SHARDS,
         CONTOUR_METADATA,
         CONTOUR_TIMEOUT_SECONDS,
         INTENTIONAL_SKIP_IDS,
@@ -47,6 +48,7 @@ try:  # Script execution from platform/tools.
         VERIFICATION_CONTOUR,
         catalog_issues,
         cases_for_contour,
+        cases_for_backend_privileged_shard,
         discover_test_cases,
         test_id_digest,
     )
@@ -54,6 +56,7 @@ except ModuleNotFoundError:  # Import as tools.platform_test_runner in tests.
     from tools.platform_test_catalog import (  # type: ignore[no-redef]
         BACKEND_AGGREGATE,
         BACKEND_CONTOURS,
+        BACKEND_PRIVILEGED_SHARDS,
         CONTOUR_METADATA,
         CONTOUR_TIMEOUT_SECONDS,
         INTENTIONAL_SKIP_IDS,
@@ -61,6 +64,7 @@ except ModuleNotFoundError:  # Import as tools.platform_test_runner in tests.
         VERIFICATION_CONTOUR,
         catalog_issues,
         cases_for_contour,
+        cases_for_backend_privileged_shard,
         discover_test_cases,
         test_id_digest,
     )
@@ -854,12 +858,19 @@ def _selector_matches(test_id: str, selector: str) -> bool:
 def _select_cases(
     contour: str,
     selectors: Sequence[str],
+    shard: str | None = None,
 ) -> tuple[TestCase, ...]:
     all_cases = discover_test_cases()
     issues = catalog_issues(all_cases)
     if issues:
         raise SystemExit("CATALOG CONTRACT FAIL: " + " | ".join(issues))
-    owned = cases_for_contour(contour, all_cases)
+    if shard is not None and contour != "backend-privileged":
+        raise SystemExit("--shard is valid only for the backend-privileged contour")
+    owned = (
+        cases_for_backend_privileged_shard(shard, all_cases)
+        if shard is not None
+        else cases_for_contour(contour, all_cases)
+    )
     if not selectors:
         return owned
     selected: list[TestCase] = []
@@ -1002,11 +1013,14 @@ def _write_progress_json(path: Path, payload: dict[str, object]) -> None:
         temporary.unlink(missing_ok=True)
 
 
-def _manifest(cases: Sequence[TestCase], contour: str) -> dict[str, object]:
+def _manifest(
+    cases: Sequence[TestCase], contour: str, shard: str | None = None
+) -> dict[str, object]:
     ordered_cases = sorted(cases, key=lambda case: case.test_id)
     return {
         "schema": 1,
         "contour": contour,
+        **({"shard": shard} if shard is not None else {}),
         "aggregate": contour == BACKEND_AGGREGATE,
         "serial": contour in {BACKEND_AGGREGATE, "backend-integration", "backend-privileged"},
         "tests": [
@@ -1031,6 +1045,7 @@ def _summary(
     result: TimingResult | None,
     elapsed_ms: float,
     status: str,
+    shard: str | None = None,
 ) -> dict[str, object]:
     timings = [] if result is None else [asdict(item) for item in result.timings]
     skipped = [] if result is None else sorted(result.skipped_ids)
@@ -1053,6 +1068,7 @@ def _summary(
     return {
         "schema": 1,
         "contour": contour,
+        **({"shard": shard} if shard is not None else {}),
         "status": status,
         "tests_selected": len(cases),
         "tests_run": 0 if result is None else result.testsRun,
@@ -1122,26 +1138,46 @@ def verify_backend_components(component_dir: Path) -> dict[str, object]:
         raise ValueError("catalog contract failed: " + " | ".join(issues))
 
     manifest_paths = sorted(component_dir.rglob("manifest.json"))
-    expected_contours = tuple(BACKEND_CONTOURS)
-    manifests_by_contour: dict[str, tuple[Path, dict[str, object]]] = {}
+    expected_components = tuple(
+        (contour, shard)
+        for contour in BACKEND_CONTOURS
+        for shard in (
+            BACKEND_PRIVILEGED_SHARDS if contour == "backend-privileged" else (None,)
+        )
+    )
+    expected_component_keys = tuple(
+        f"{contour}:{shard}" if shard is not None else contour
+        for contour, shard in expected_components
+    )
+    manifests_by_component: dict[str, tuple[Path, dict[str, object]]] = {}
     for path in manifest_paths:
         payload = _read_component_json(path)
         contour = payload.get("contour")
-        if contour not in expected_contours:
+        shard = payload.get("shard")
+        key = f"{contour}:{shard}" if shard is not None else contour
+        if key not in expected_component_keys:
             raise ValueError(f"unexpected backend component manifest contour: {contour!r}")
-        if contour in manifests_by_contour:
-            raise ValueError(f"duplicate backend component manifest: {contour}")
-        manifests_by_contour[contour] = (path, payload)
-    missing_manifests = sorted(set(expected_contours) - set(manifests_by_contour))
+        if key in manifests_by_component:
+            raise ValueError(f"duplicate backend component manifest: {key}")
+        manifests_by_component[key] = (path, payload)
+    missing_manifests = sorted(set(expected_component_keys) - set(manifests_by_component))
     if missing_manifests:
         raise ValueError("missing backend component manifests: " + ", ".join(missing_manifests))
 
     component_ids: dict[str, set[str]] = {}
     component_summaries: dict[str, dict[str, object]] = {}
-    for contour in expected_contours:
-        manifest_path, manifest = manifests_by_contour[contour]
+    for contour, shard in expected_components:
+        component_key = f"{contour}:{shard}" if shard is not None else contour
+        manifest_path, manifest = manifests_by_component[component_key]
+        selected_cases = (
+            cases_for_backend_privileged_shard(shard, all_cases)
+            if shard is not None
+            else cases_for_contour(contour, all_cases)
+        )
         if manifest.get("schema") != 1 or manifest.get("aggregate") is not False:
-            raise ValueError(f"invalid non-aggregate manifest for {contour}")
+            raise ValueError(f"invalid non-aggregate manifest for {component_key}")
+        if manifest.get("shard") != shard:
+            raise ValueError(f"manifest shard identity is inconsistent: {component_key}")
         entries = manifest.get("tests")
         if not isinstance(entries, list):
             raise ValueError(f"manifest tests are missing for {contour}")
@@ -1150,21 +1186,23 @@ def verify_backend_components(component_dir: Path) -> dict[str, object]:
             for entry in entries
             if isinstance(entry, dict) and isinstance(entry.get("id"), str)
         ]
-        expected_ids = sorted(
-            case.test_id for case in cases_for_contour(contour, all_cases)
-        )
+        expected_ids = sorted(case.test_id for case in selected_cases)
         if len(ids) != len(entries) or ids != expected_ids:
             actual_ids = set(ids)
             missing = sorted(set(expected_ids) - actual_ids)
             extra = sorted(actual_ids - set(expected_ids))
             raise ValueError(
-                f"manifest IDs must be the exact sorted catalog list for {contour}: "
+                f"manifest IDs must be the exact sorted catalog list for {component_key}: "
                 f"missing={missing[:3]!r} extra={extra[:3]!r}"
             )
         summary_path = manifest_path.parent / "summary.json"
         summary = _read_component_json(summary_path)
-        if summary.get("schema") != 1 or summary.get("contour") != contour:
-            raise ValueError(f"invalid summary for {contour}")
+        if (
+            summary.get("schema") != 1
+            or summary.get("contour") != contour
+            or summary.get("shard") != shard
+        ):
+            raise ValueError(f"invalid summary for {component_key}")
         if summary.get("status") != "passed":
             raise ValueError(f"backend component did not pass: {contour}")
         for count_field in (
@@ -1281,47 +1319,50 @@ def verify_backend_components(component_dir: Path) -> dict[str, object]:
             raise ValueError(f"backend component timeout budget is inconsistent: {contour}")
 
         actual_ids = set(ids)
-        component_ids[contour] = actual_ids
-        component_summaries[contour] = summary
+        component_ids[component_key] = actual_ids
+        component_summaries[component_key] = summary
 
     overlap = sorted(
         test_id
-        for index, contour in enumerate(expected_contours)
-        for other in expected_contours[index + 1 :]
-        for test_id in component_ids[contour].intersection(component_ids[other])
+        for index, component_key in enumerate(expected_component_keys)
+        for other in expected_component_keys[index + 1 :]
+        for test_id in component_ids[component_key].intersection(component_ids[other])
     )
     if overlap:
         raise ValueError("backend component ownership overlaps: " + ", ".join(overlap))
     expected_backend_ids = {
         case.test_id for case in cases_for_contour(BACKEND_AGGREGATE, all_cases)
     }
-    union = set().union(*(component_ids[contour] for contour in expected_contours))
+    union = set().union(*(component_ids[key] for key in expected_component_keys))
     if union != expected_backend_ids:
         raise ValueError("backend component union does not equal the catalog backend aggregate")
     expected_backend_id_list = sorted(expected_backend_ids)
     aggregate_timings = [
         timing
-        for contour in expected_contours
-        for timing in component_summaries[contour]["timings"]
+        for component_key in expected_component_keys
+        for timing in component_summaries[component_key]["timings"]
     ]
     aggregate_timings.sort(key=lambda item: item["test_id"])
     skipped = sorted(
         test_id
-        for contour in expected_contours
-        for test_id in component_summaries[contour]["skipped"]
+        for component_key in expected_component_keys
+        for test_id in component_summaries[component_key]["skipped"]
     )
     skip_reasons = {
-        test_id: component_summaries[contour]["skip_reasons"][test_id]
-        for contour in expected_contours
-        for test_id in component_summaries[contour]["skipped"]
+        test_id: component_summaries[component_key]["skip_reasons"][test_id]
+        for component_key in expected_component_keys
+        for test_id in component_summaries[component_key]["skipped"]
     }
     return {
         "schema": 1,
         "contour": BACKEND_AGGREGATE,
         "status": "passed",
-        "components": list(expected_contours),
+        "components": list(expected_component_keys),
         "tests_selected": len(expected_backend_ids),
-        "tests_run": sum(int(component_summaries[item]["tests_run"]) for item in expected_contours),
+        "tests_run": sum(
+            int(component_summaries[item]["tests_run"])
+            for item in expected_component_keys
+        ),
         "failures": 0,
         "errors": 0,
         "expected_failures": 0,
@@ -1341,7 +1382,7 @@ def verify_backend_components(component_dir: Path) -> dict[str, object]:
         "timings": aggregate_timings,
         "component_elapsed_ms": {
             item: component_summaries[item].get("elapsed_ms", 0)
-            for item in expected_contours
+            for item in expected_component_keys
         },
     }
 
@@ -1357,6 +1398,7 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser.add_argument("--list", action="store_true", dest="list_ids")
     parser.add_argument("--manifest", type=Path)
     parser.add_argument("--summary", type=Path)
+    parser.add_argument("--shard", choices=BACKEND_PRIVILEGED_SHARDS)
     parser.add_argument(
         "--progress",
         type=Path,
@@ -1378,6 +1420,8 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
         or args.list_ids
     ):
         parser.error("--progress is valid only for executing the backend-privileged contour")
+    if args.shard is not None and args.contour != "backend-privileged":
+        parser.error("--shard is valid only for the backend-privileged contour")
     return args
 
 
@@ -1446,11 +1490,11 @@ def _run_contour(args: argparse.Namespace) -> int:
         return 0
     try:
         with _contour_deadline(args.contour):
-            cases = _select_cases(args.contour, selectors)
+            cases = _select_cases(args.contour, selectors, args.shard)
             if args.list_ids:
                 for case in cases:
                     print(case.test_id)
-                _write_json(args.manifest, _manifest(cases, args.contour))
+                _write_json(args.manifest, _manifest(cases, args.contour, args.shard))
                 return 0
             _privileged_preflight(
                 cases
@@ -1533,6 +1577,7 @@ def _run_contour(args: argparse.Namespace) -> int:
         result=result,
         elapsed_ms=elapsed_ms,
         status=status,
+        shard=args.shard,
     )
     payload["unexpected_skips"] = unexpected_skips
     if not payload["execution_complete"] and timeout_message is None:
@@ -1545,7 +1590,7 @@ def _run_contour(args: argparse.Namespace) -> int:
         payload["timeout_message"] = timeout_message
     if cleanup_error is not None:
         payload["cleanup_error"] = cleanup_error
-    _write_json(args.manifest, _manifest(cases, args.contour))
+    _write_json(args.manifest, _manifest(cases, args.contour, args.shard))
     _write_json(args.summary, payload)
     print(
         "[TEST SUMMARY] "
@@ -1579,6 +1624,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         selected_cases = _select_cases(
             args.contour,
             tuple(args.focused or args.selectors),
+            args.shard,
         )
         _preflight_execution_environment(selected_cases)
     _require_test_environment(args.contour)

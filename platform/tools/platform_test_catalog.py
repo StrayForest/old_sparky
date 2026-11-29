@@ -38,6 +38,8 @@ BACKEND_CONTOURS: tuple[str, ...] = (
 )
 BACKEND_AGGREGATE = "backend"
 VERIFICATION_CONTOUR = "verification-contract"
+BACKEND_PRIVILEGED_SHARDS: tuple[str, ...] = ("recovery-boundaries", "remaining")
+BACKEND_PRIVILEGED_RECOVERY_MODULE = "test_platform_release_recovery_boundaries"
 
 # A small number of privileged contracts deliberately mutate real host-owned
 # resources and are executable only on the designated GitHub-hosted runner.
@@ -701,10 +703,10 @@ TEST_CONTOUR_OVERRIDES: Mapping[tuple[str, str, str], str] = {
 EXPECTED_SNAPSHOT: Mapping[str, object] = {
     "module_count": 179,
     "module_digest": "e9f7885d99fdb0e1c6b6460665711a0f487c403be39bae12c237f1402256c09d",
-    "test_count": 2542,
-    "test_id_digest": "e50f00e8410a12aa54041e674a1f30dfe5ba2d2f7365c20948faa990accfa318",
-    "backend_test_count": 2460,
-    "backend_test_id_digest": "b32241ad59d2ccae24a4436f57578a2bb2bb36b21a878f3b2f24535e5637ec7a",
+    "test_count": 2543,
+    "test_id_digest": "b6321688e87dfb059b98d4d6f9e61e56d98ed8dac4c531992ee561a348947119",
+    "backend_test_count": 2461,
+    "backend_test_id_digest": "42f4027b7668566bb75482787bab3bf6c2ef5c683bec7e36214fdc620d1fb1d5",
     "verification_test_count": 82,
     "verification_test_id_digest": "a3735833658f540c5074b1a71d947ccb55415be55effe8aad650bdda0c636421",
     "verification_classifier_test_count": 45,
@@ -734,8 +736,8 @@ EXPECTED_CONTOUR_SNAPSHOT: Mapping[str, Mapping[str, object]] = {
     "backend-tool-contract": {
         "module_count": 56,
         "module_digest": "dab3f0b049342a8c967241f958085a5e507e102e4471b4910a67704babe28460",
-        "test_count": 722,
-        "test_id_digest": "8988fab3e73876d7ef163a8fb0097a1efa7df48d16105f3b487f961b41f8aa73",
+        "test_count": 723,
+        "test_id_digest": "f22872735f02984aa76c397437bca53808675e5135ddc5a5954854049770973b",
     },
     "backend-integration": {
         "module_count": 43,
@@ -994,6 +996,30 @@ def cases_for_contour(
     if contour in (*BACKEND_CONTOURS, VERIFICATION_CONTOUR):
         return tuple(case for case in selected if case.contour == contour)
     raise ValueError(f"unknown backend contour: {contour}")
+
+
+def cases_for_backend_privileged_shard(
+    shard: str,
+    cases: Iterable[TestCase] | None = None,
+) -> tuple[TestCase, ...]:
+    """Return the dynamic, disjoint catalog partition for privileged CI runners."""
+
+    if shard not in BACKEND_PRIVILEGED_SHARDS:
+        raise ValueError(f"unknown backend privileged shard: {shard}")
+    privileged = cases_for_contour("backend-privileged", cases)
+    if shard == "recovery-boundaries":
+        selected = tuple(
+            case for case in privileged
+            if case.module == BACKEND_PRIVILEGED_RECOVERY_MODULE
+        )
+    else:
+        selected = tuple(
+            case for case in privileged
+            if case.module != BACKEND_PRIVILEGED_RECOVERY_MODULE
+        )
+    if not selected:
+        raise ValueError(f"backend privileged {shard} shard is empty")
+    return selected
 
 
 def contour_snapshot(

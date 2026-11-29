@@ -812,21 +812,6 @@ jobs:
           echo "backup_required=$backup_required" >> "$GITHUB_OUTPUT"
           echo "no_backup_noop_only=$no_backup_noop_only" >> "$GITHUB_OUTPUT"
 
-      - name: Verify exact source-bound restore-verified backup
-        if: ${{ steps.gate.outputs.deploy == 'true' && steps.gate.outputs.backup_required != 'false' }}
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
-          GITHUB_API_URL: ${{ github.api_url }}
-          SOURCE_SECURITY_RUN_ID: ${{ github.event.workflow_run.id }}
-          SOURCE_SECURITY_RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
-          TARGET_SHA: ${{ github.event.workflow_run.head_sha }}
-          BACKUP_GUARD_TOOL: ${{ github.workspace }}/platform/tools/platform_backup_success_guard.py
-        run: |
-          set -euo pipefail
-          /usr/bin/python3 -I "$BACKUP_GUARD_TOOL"
-
       - name: Resolve host-tools pin for exact tested source
         id: host-tools-pin
         if: ${{ steps.gate.outputs.deploy == 'true' }}
@@ -938,7 +923,7 @@ jobs:
             echo "- Classifier route: \`$ROUTE_CLASS\` ($ROUTE_REASON)"
             if [[ "$SHOULD_DEPLOY" == "true" ]]; then
               if [[ "$BACKUP_REQUIRED" == "true" ]]; then
-                echo "- Result: exact host-tools artifact built; source-bound backup proof passed; waiting for host readiness."
+                echo "- Result: exact host-tools artifact built; source-bound backup proof and host readiness can proceed in parallel."
               elif [[ "$BACKUP_REQUIRED" == "false" && "$NO_BACKUP_NOOP_ONLY" == "true" ]]; then
                 echo "- Result: bounded no-backup reconcile selected; the child must authenticate cumulative no-op before any release build or source receipt."
               else
@@ -949,6 +934,79 @@ jobs:
               echo "- Result: no deployment required."
             fi
           } >> "$GITHUB_STEP_SUMMARY"
+
+  backup-proof:
+    name: Verify exact source-bound restore-verified backup
+    needs:
+      - dispatch
+    if: >-
+      needs.dispatch.result == 'success' &&
+      needs.dispatch.outputs.deploy == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    permissions:
+      actions: read
+      contents: read
+      statuses: read
+    env:
+      TARGET_SHA: ${{ github.event.workflow_run.head_sha }}
+      SOURCE_SECURITY_RUN_ID: ${{ github.event.workflow_run.id }}
+      SOURCE_SECURITY_RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+    steps:
+      - name: Checkout exact source for source-bound backup verification
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Confirm exact no-backup exemption
+        if: ${{ needs.dispatch.outputs.backup_required == 'false' }}
+        shell: bash
+        env:
+          BACKUP_REQUIRED: ${{ needs.dispatch.outputs.backup_required }}
+          NO_BACKUP_NOOP_ONLY: ${{ needs.dispatch.outputs.no_backup_noop_only }}
+          DISPATCH_MODE: ${{ needs.dispatch.outputs.mode }}
+          ROUTE_CLASS: ${{ needs.dispatch.outputs.route_class }}
+          ROUTE_DEPLOYABLE: ${{ needs.dispatch.outputs.route_deployable }}
+          ROUTE_RECOVERY_BOOTSTRAP_ONLY: ${{ needs.dispatch.outputs.route_recovery_bootstrap_only }}
+          ROUTE_CANDIDATE_PACKAGING_ONLY: ${{ needs.dispatch.outputs.route_candidate_packaging_only }}
+          ROUTE_DOCS_ONLY: ${{ needs.dispatch.outputs.route_docs_only }}
+          ROUTE_STORAGE_OPERATIONS_ONLY: ${{ needs.dispatch.outputs.route_storage_operations_only }}
+          ROUTE_OUT_OF_SCOPE_ONLY: ${{ needs.dispatch.outputs.route_out_of_scope_only }}
+          ROUTE_FALLBACK: ${{ needs.dispatch.outputs.route_fallback }}
+        run: |
+          set -euo pipefail
+          [[ "$BACKUP_REQUIRED" == "false" \
+            && "$NO_BACKUP_NOOP_ONLY" == "true" \
+            && "$DISPATCH_MODE" == "baseline-reconcile" \
+            && "$ROUTE_CLASS" == "docs-only" \
+            && "$ROUTE_DEPLOYABLE" == "false" \
+            && "$ROUTE_RECOVERY_BOOTSTRAP_ONLY" == "false" \
+            && "$ROUTE_CANDIDATE_PACKAGING_ONLY" == "false" \
+            && "$ROUTE_DOCS_ONLY" == "true" \
+            && "$ROUTE_STORAGE_OPERATIONS_ONLY" == "false" \
+            && "$ROUTE_OUT_OF_SCOPE_ONLY" == "false" \
+            && "$ROUTE_FALLBACK" == "false" ]] || {
+            echo "No-backup route is not the exact closed docs-only exemption." >&2
+            exit 1
+          }
+          echo "Exact closed docs-only no-backup exemption confirmed."
+
+      - name: Verify exact source-bound restore-verified backup
+        if: ${{ needs.dispatch.outputs.backup_required != 'false' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          SOURCE_SECURITY_RUN_ID: ${{ github.event.workflow_run.id }}
+          SOURCE_SECURITY_RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          TARGET_SHA: ${{ github.event.workflow_run.head_sha }}
+          BACKUP_GUARD_TOOL: ${{ github.workspace }}/platform/tools/platform_backup_success_guard.py
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 -I "$BACKUP_GUARD_TOOL"
 
   host-readiness:
     name: Wait for exact host-tools generation readiness
@@ -1025,10 +1083,13 @@ jobs:
     name: Revalidate exact source and dispatch normal production child
     needs:
       - dispatch
+      - backup-proof
       - host-readiness
     if: >-
+      !cancelled() &&
       needs.dispatch.result == 'success' &&
       needs.dispatch.outputs.deploy == 'true' &&
+      needs.backup-proof.result == 'success' &&
       needs.host-readiness.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10

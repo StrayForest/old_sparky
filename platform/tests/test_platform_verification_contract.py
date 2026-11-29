@@ -25,6 +25,7 @@ import yaml
 
 from tools.platform_test_catalog import (
     BACKEND_CONTOURS,
+    BACKEND_PRIVILEGED_SHARDS,
     CONTOUR_METADATA,
     CONTOUR_TIMEOUT_SECONDS,
     EXPECTED_SNAPSHOT,
@@ -34,6 +35,7 @@ from tools.platform_test_catalog import (
     TestCase as CatalogTestCase,
     VERIFICATION_CONTOUR,
     cases_for_contour,
+    cases_for_backend_privileged_shard,
     discover_test_cases,
     test_id_digest,
     test_environment_requirement_issues,
@@ -167,19 +169,30 @@ def _write_backend_component_fixture(root: Path) -> None:
     """Write complete synthetic component evidence for aggregate tamper tests."""
 
     all_cases = discover_test_cases()
-    for contour in BACKEND_CONTOURS:
+    components = tuple(
+        (contour, shard)
+        for contour in BACKEND_CONTOURS
+        for shard in (
+            BACKEND_PRIVILEGED_SHARDS if contour == "backend-privileged" else (None,)
+        )
+    )
+    for contour, shard in components:
         cases = sorted(
-            cases_for_contour(contour, all_cases),
+            cases_for_backend_privileged_shard(shard, all_cases)
+            if shard is not None
+            else cases_for_contour(contour, all_cases),
             key=lambda case: case.test_id,
         )
         expected_ids = [case.test_id for case in cases]
-        component_root = root / contour
+        component_key = f"{contour}:{shard}" if shard is not None else contour
+        component_root = root / component_key.replace(":", "-")
         component_root.mkdir(parents=True, exist_ok=True)
         (component_root / "manifest.json").write_text(
             json.dumps(
                 {
                     "schema": 1,
                     "contour": contour,
+                    **({"shard": shard} if shard is not None else {}),
                     "aggregate": False,
                     "serial": bool(CONTOUR_METADATA[contour]["serial_resources"]),
                     "tests": [
@@ -205,6 +218,7 @@ def _write_backend_component_fixture(root: Path) -> None:
                 {
                     "schema": 1,
                     "contour": contour,
+                    **({"shard": shard} if shard is not None else {}),
                     "status": "passed",
                     "tests_selected": len(expected_ids),
                     "tests_run": len(expected_ids),
@@ -1629,9 +1643,10 @@ class PlatformVerificationContractTests(unittest.TestCase):
             step for step in privileged_steps
             if step.get("name") == "Run synthetic restore diagnostic first on feature dispatches"
         )
+        self.assertIn("matrix.shard == 'recovery-boundaries'", focused_step["if"])
         self.assertEqual(
-            focused_step["if"],
-            "${{ github.event_name == 'workflow_dispatch' && inputs.proof_mode == 'standard' && github.ref != 'refs/heads/dev' }}",
+            workflow_data["jobs"]["backend-privileged"]["strategy"]["matrix"]["shard"],
+            ["recovery-boundaries", "remaining"],
         )
         self.assertIn(
             "--focused tests.test_platform_backup_restore_drill.PlatformBackupRestoreDrillTests.test_synthetic_pg16_restore_diagnostic_under_root",
@@ -1670,7 +1685,7 @@ class PlatformVerificationContractTests(unittest.TestCase):
         self.assertNotIn("continue-on-error", focused_step)
         focused_cleanup = next(
             step for step in privileged_steps
-            if step.get("name") == "Remove only the focused synthetic reports before the full contour"
+            if step.get("name") == "Remove only the focused synthetic reports before its full shard"
         )
         self.assertIn(
             "synthetic-restore-diagnostic.json",
@@ -1683,7 +1698,7 @@ class PlatformVerificationContractTests(unittest.TestCase):
         self.assertLess(privileged_steps.index(focused_step), privileged_steps.index(focused_cleanup))
         full_step = next(
             step for step in privileged_steps
-            if step.get("name") == "Run serial privileged catalog contour exactly once as root"
+            if step.get("name") == "Run serial privileged catalog shard exactly once as root"
         )
         self.assertLess(privileged_steps.index(focused_cleanup), privileged_steps.index(full_step))
         self.assertIn("success()", full_step["if"])
@@ -1691,17 +1706,18 @@ class PlatformVerificationContractTests(unittest.TestCase):
         self.assertIn("platform_verify.py backend-privileged", full_step["run"])
         self.assertEqual(full_step["env"]["PLATFORM_SCRATCH_BACKEND"], backend_expression)
         self.assertIn('PLATFORM_SCRATCH_BACKEND="$PLATFORM_SCRATCH_BACKEND"', full_step["run"])
-        self.assertIn("--manifest ci-backend/backend-privileged/manifest.json", full_step["run"])
-        self.assertIn("--summary ci-backend/backend-privileged/summary.json", full_step["run"])
-        self.assertIn("Upload backend privileged manifests", privileged_body)
+        self.assertIn("--shard '$BACKEND_PRIVILEGED_SHARD'", full_step["run"])
+        self.assertIn("backend-privileged-$BACKEND_PRIVILEGED_SHARD/manifest.json", full_step["run"])
+        self.assertIn("backend-privileged-$BACKEND_PRIVILEGED_SHARD/summary.json", full_step["run"])
+        self.assertIn("Upload backend privileged shard manifests", privileged_body)
         self.assertNotIn("continue-on-error", full_step)
         self.assertEqual(
-            sum(step.get("name") == "Upload backend privileged manifests and synthetic restore diagnostics" for step in privileged_steps),
+            sum(step.get("name") == "Upload backend privileged shard manifests and synthetic restore diagnostics" for step in privileged_steps),
             1,
         )
         upload_step = next(
             step for step in privileged_steps
-            if step.get("name") == "Upload backend privileged manifests and synthetic restore diagnostics"
+            if step.get("name") == "Upload backend privileged shard manifests and synthetic restore diagnostics"
         )
         self.assertEqual(upload_step["if"], "${{ always() }}")
         self.assertGreater(privileged_steps.index(upload_step), privileged_steps.index(full_step))
@@ -1728,8 +1744,8 @@ class PlatformVerificationContractTests(unittest.TestCase):
             )
         )
         resumable_full_gate = workflow.replace(
-            "      - name: Run serial privileged catalog contour exactly once as root\n",
-            "      - name: Run serial privileged catalog contour exactly once as root\n"
+            "      - name: Run serial privileged catalog shard exactly once as root\n",
+            "      - name: Run serial privileged catalog shard exactly once as root\n"
             "        continue-on-error: true\n",
             1,
         )
@@ -3160,7 +3176,7 @@ except lock.VerificationLockError as exc:
             },
         )
         for step_name in (
-            "Run serial privileged catalog contour exactly once as root",
+            "Run serial privileged catalog shard exactly once as root",
         ):
             step = next(
                 item
@@ -3504,17 +3520,20 @@ except lock.VerificationLockError as exc:
             / ".github/workflows/platform-production-autodeploy.yml"
         ).read_text(encoding="utf-8")
         self.assertEqual(source_bound_backup_dispatch_issues(autodeploy), [])
+        backup_job_start = autodeploy.index("  backup-proof:\n")
         guard_start = autodeploy.index(
-            "      - name: Verify exact source-bound restore-verified backup"
+            "      - name: Verify exact source-bound restore-verified backup",
+            backup_job_start,
         )
+        guard_end = autodeploy.index("\n  host-readiness:", guard_start)
         dispatch_start = autodeploy.index(
             "      - name: Dispatch production deployment or baseline reconciliation"
         )
-        guard = autodeploy[guard_start:dispatch_start]
+        guard = autodeploy[guard_start:guard_end]
         mutations = [
             autodeploy.replace(guard, "", 1),
             autodeploy.replace(
-                "        if: ${{ steps.gate.outputs.deploy == 'true' && steps.gate.outputs.backup_required != 'false' }}\n        shell: bash\n        env:\n          GH_TOKEN: ${{ github.token }}\n          GITHUB_REPOSITORY: ${{ github.repository }}\n          GITHUB_API_URL: ${{ github.api_url }}\n          SOURCE_SECURITY_RUN_ID:",
+                "        if: ${{ needs.dispatch.outputs.backup_required != 'false' }}\n        shell: bash\n        env:\n          GH_TOKEN: ${{ github.token }}\n          GITHUB_REPOSITORY: ${{ github.repository }}\n          GITHUB_API_URL: ${{ github.api_url }}\n          SOURCE_SECURITY_RUN_ID:",
                 "        if: ${{ always() }}\n        shell: bash\n        env:\n          GH_TOKEN: ${{ github.token }}\n          GITHUB_REPOSITORY: ${{ github.repository }}\n          GITHUB_API_URL: ${{ github.api_url }}\n          SOURCE_SECURITY_RUN_ID:",
                 1,
             ),
@@ -3576,8 +3595,58 @@ except lock.VerificationLockError as exc:
                 '          SOURCE_RUN_COMPLETED_AT: ${{ github.event.workflow_run.completed_at }}\n',
                 1,
             ),
+            autodeploy.replace(
+                "      - backup-proof\n      - host-readiness\n",
+                "      - host-readiness\n",
+                1,
+            ),
+            autodeploy.replace(
+                "      needs.backup-proof.result == 'success' &&\n",
+                "",
+                1,
+            ),
+            autodeploy.replace(
+                "        if: >-\n      needs.dispatch.result == 'success' &&\n      needs.dispatch.outputs.deploy == 'true'",
+                "        if: >-\n      needs.dispatch.result == 'success'",
+                1,
+            ),
+            autodeploy.replace(
+                "      needs.host-readiness.result == 'success' &&\n",
+                "",
+                1,
+            ),
+            autodeploy.replace(
+                "    needs:\n      - dispatch\n    if: >-\n      needs.dispatch.result == 'success' &&\n      needs.dispatch.outputs.deploy == 'true'\n    runs-on: ubuntu-latest\n    timeout-minutes: 180",
+                "    needs:\n      - dispatch\n      - host-readiness\n    if: >-\n      needs.dispatch.result == 'success' &&\n      needs.dispatch.outputs.deploy == 'true'\n    runs-on: ubuntu-latest\n    timeout-minutes: 180",
+                1,
+            ),
+            autodeploy.replace(
+                "  host-readiness:\n    name: Wait for exact host-tools generation readiness\n    needs:\n      - dispatch\n",
+                "  host-readiness:\n    name: Wait for exact host-tools generation readiness\n    needs:\n      - dispatch\n      - backup-proof\n",
+                1,
+            ),
+            autodeploy.replace(
+                "  backup-proof:\n    name: Verify exact source-bound restore-verified backup\n    needs:\n      - dispatch\n",
+                "  backup-proof:\n    name: Verify exact source-bound restore-verified backup\n    needs:\n      - dispatch\n    continue-on-error: true\n",
+                1,
+            ),
+            autodeploy.replace(
+                "          ref: ${{ github.event.workflow_run.head_sha }}\n",
+                "          ref: ${{ github.event.workflow_run.head_branch }}\n",
+                1,
+            ),
             "jobs:\n  malformed: [\n",
         ]
+        exemption_start = autodeploy.index("      - name: Confirm exact no-backup exemption")
+        exemption_end = autodeploy.index("\n      - name:", exemption_start + 1)
+        exemption = autodeploy[exemption_start:exemption_end]
+        mutations.append(
+            autodeploy.replace(
+                exemption,
+                exemption.replace('"$ROUTE_DOCS_ONLY" == "true"', '"$ROUTE_DOCS_ONLY" == "false"', 1),
+                1,
+            )
+        )
         for index, malformed in enumerate(mutations):
             with self.subTest(mutation=index):
                 self.assertTrue(source_bound_backup_dispatch_issues(malformed))
@@ -4256,7 +4325,7 @@ except lock.VerificationLockError as exc:
         with tempfile.TemporaryDirectory() as directory:
             component_dir = Path(directory)
             _write_backend_component_fixture(component_dir)
-            summary_path = component_dir / "backend-privileged" / "summary.json"
+            summary_path = component_dir / "backend-privileged-remaining" / "summary.json"
             summary = json.loads(summary_path.read_text(encoding="utf-8"))
             summary["skipped"] = [mailbox_skip_id]
             summary["skipped_count"] = 1
@@ -4312,7 +4381,7 @@ except lock.VerificationLockError as exc:
                         and case.method_name == "test_isolated_restore_signal_cleanup_under_root"
                     )
                     summary_path = (
-                        component_dir / "backend-privileged" / "summary.json"
+                        component_dir / "backend-privileged-recovery-boundaries" / "summary.json"
                     )
                     summary = json.loads(summary_path.read_text(encoding="utf-8"))
                     self.assertIn(restore_id, summary["expected_ids"])
