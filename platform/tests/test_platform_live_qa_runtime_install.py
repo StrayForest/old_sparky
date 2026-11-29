@@ -1803,6 +1803,7 @@ print(result['status'], result['extra_file_count'])
         captured: dict[str, object] = {}
 
         def run_under_private_release_lock(command, *args, **kwargs):
+            capture_this_child = False
             if (
                 isinstance(command, (list, tuple))
                 and len(command) >= 3
@@ -1818,20 +1819,48 @@ print(result['status'], result['extra_file_count'])
                     )
                     and command[4] == "verify"
                 ):
+                    capture_this_child = True
+                    self.assertEqual(sys.version_info[:2], (3, 12))
+                    system_python = Path("/usr/bin/python3.12")
+                    captured["configured_python312_present"] = (
+                        system_python.is_file() and os.access(system_python, os.X_OK)
+                    )
                     child_env = dict(kwargs.get("env") or os.environ)
                     child_env["PLATFORM_TEST_CAPTURE_RUNTIME_VERIFY_TRACE"] = "1"
                     kwargs["env"] = child_env
+                    command = [sys.executable, *command[1:]]
                 command = [
                     "/usr/bin/flock",
                     str(fixture["release_lock_path"]),
                     *command,
                 ]
-            result = real_run(command, *args, **kwargs)
+            try:
+                result = real_run(command, *args, **kwargs)
+            except Exception as error:
+                if capture_this_child:
+                    name = type(error).__name__
+                    captured["launch_error"] = (
+                        name
+                        if name
+                        in {
+                            "FileNotFoundError",
+                            "PermissionError",
+                            "TimeoutExpired",
+                            "OSError",
+                            "ValueError",
+                        }
+                        else "OtherError"
+                    )
+                    error_number = getattr(error, "errno", None)
+                    captured["launch_errno"] = (
+                        error_number if isinstance(error_number, int) else None
+                    )
+                raise
             if (
-                capture_runtime_verify
+                capture_this_child
                 and isinstance(command, (list, tuple))
                 and len(command) >= 7
-                and tuple(command[:3]) == ("/usr/bin/flock", str(fixture["release_lock_path"]), "/usr/bin/python3.12")
+                and tuple(command[:3]) == ("/usr/bin/flock", str(fixture["release_lock_path"]), sys.executable)
                 and str(command[5])
                 == str(
                     fixture["app_dir"]
@@ -1840,8 +1869,16 @@ print(result['status'], result['extra_file_count'])
                 and command[6] == "verify"
             ):
                 captured.update(
+                    child_started=True,
                     returncode=result.returncode,
                     stdout=result.stdout,
+                    stdout_matches_expected=(
+                        result.stdout
+                        == (
+                            "LIVE_QA_RUNTIME_VERIFY status=passed "
+                            f"source_sha={fixture['active_source_sha']}\n"
+                        ).encode()
+                    ),
                     stderr=result.stderr,
                 )
             return result
@@ -2180,9 +2217,28 @@ os._exit(0)
                     plan_sha256, expected, runner, paths
                 )
             except helper.RepairError as error:
-                error.test_runtime_verify_trace = self._runtime_verify_trace(
+                trace = self._runtime_verify_trace(
                     verifier_result.get("stderr")
                 ) or "trace_unavailable"
+                configured_python = verifier_result.get(
+                    "configured_python312_present"
+                )
+                error.test_runtime_verify_evidence = (
+                    "configured_python312="
+                    + ("present" if configured_python is True else "missing" if configured_python is False else "unobserved")
+                    + " child_started="
+                    + ("yes" if verifier_result.get("child_started") is True else "no")
+                    + " launch_error="
+                    + str(verifier_result.get("launch_error", "none"))
+                    + " launch_errno="
+                    + str(verifier_result.get("launch_errno", "none"))
+                    + " returncode="
+                    + str(verifier_result.get("returncode", "none"))
+                    + " stdout_contract="
+                    + ("match" if verifier_result.get("stdout_matches_expected") is True else "mismatch_or_unavailable")
+                    + " trace="
+                    + trace
+                )
                 raise
 
         with tempfile.TemporaryDirectory(dir="/root") as temporary:
@@ -2224,7 +2280,7 @@ os._exit(0)
                         self.fail(
                             "guard-only repair failed strict validation: "
                             f"reason={error.reason} "
-                            f"verifier_trace={error.test_runtime_verify_trace}"
+                            f"{error.test_runtime_verify_evidence}"
                         )
                 self.assertEqual(result["quarantined_file_count"], 1)
                 self.assertFalse(fixture["cache_dir"].exists())
@@ -2289,12 +2345,12 @@ os._exit(0)
                                 verifier_result,
                             )
                     self.assertEqual(refused.exception.reason, "validation_failed")
-                    trace = refused.exception.test_runtime_verify_trace
+                    evidence = refused.exception.test_runtime_verify_evidence
                     self.assertIsNotNone(
-                        None if trace == "trace_unavailable" else trace,
+                        None if "trace=trace_unavailable" in evidence else evidence,
                         "strict validation failed but the bounded fixture trace was unavailable",
                     )
-                    self.assertIn("_validate_payload:", trace or "")
+                    self.assertIn("_validate_payload:", evidence)
                 self.assertEqual(fixture["cache_dir"].lstat().st_ino, cache_identity)
                 self.assertEqual(
                     {path.name: path.read_bytes() for path in fixture["cache_dir"].iterdir()},
