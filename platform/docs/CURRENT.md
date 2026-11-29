@@ -2,7 +2,7 @@
 
 - Status: Active source of current production state
 - Owner: Platform maintainers
-- Last reviewed: 2026-11-28
+- Last reviewed: 2026-11-29
 
 Read this page for live pins, pending release work, open QA gates and hard
 operational limits. Product contracts, procedures and detailed run evidence
@@ -11,13 +11,15 @@ belong in the linked owner documents below.
 ## Live and pending state
 
 - Production runs application source
-  `259118797db9b000fab061888cff8c3433420457` in automatic release
-  `gha-46102005767-1-259118797db9`. Exact-SHA Security run
-  `46100564969/1`, source-bound restore-verified backup `46101741188/1`,
-  deployment `46102005767/1` and post-deploy activation passed. The separately
-  installed shared host-tools generation is
-  `b655b2969c70e8787805d98ebb61a8a3e6a7bd74`. The host-tools pin and app
-  release are separate identities. See the
+  `0f4033caf489a9c5a4c696092bc896c6b7e8aa70` in automatic release
+  `gha-46271095313-1-0f4033caf489`. Exact-SHA Security run
+  `46269312922`, source-bound restore-verified backup `46270788842`, AUTO run
+  `46270637088`, deployment `46271095313` and post-deploy activation passed.
+  The previous actual deployment is source
+  `63eca86b8a723942470240414ff3b4edb8c0793f` in release
+  `gha-46260184115-1-63eca86b8a72`. The separately installed shared
+  host-tools generation is `C59a7aa4af9cf6d41be9986ab2d76bbdf5f9fdb01`;
+  the host-tools pin and app release are separate identities. See the
   [host-tools provisioning ADR](adr/production-host-tools-provisioning.md) and
   [deployment runbook](deployment-runbook.md) for their source-bound procedures.
 - Installed-origin API acceptance for patch `1848664643342973` passed: the
@@ -46,42 +48,28 @@ belong in the linked owner documents below.
 - After successful roster provisioning, the deployed release includes
   automatic exact cleanup for a confirmed terminal Public failure and
   preserves the fixed browser-output protocol.
-- Automatic Public QA for source
-  `259118797db9b000fab061888cff8c3433420457`, deployment parent
-  `46102642752/1` and exact Public child `46102660292/1` passed: 56 passed,
-  10 skipped, 66 total, and zero failed, flaky, timed-out or interrupted
-  attempts. UserQA child `46103242805/1` passed 1/1; sequencer parent
-  `46102642752/1` succeeded. Public and UserQA cleanup completed, and the
-  fixed LiveQA credential files are absent. The objective screenshot now
-  captures the viewport while retaining the route, HTTP/MIME, PNG-signature
-  and overflow assertions. Earlier capture failures remain without a proven
-  internal browser cause; this passing run does not establish one. See the
-  [CSP/live-QA runbook](csp-live-qa-runbook.md).
-- The 2026-11-28 02:37 UTC maintenance invocation failed with a closed lock
-  marker. Its historical lock owner and exact cause remain unknown. The
-  certificate-free capture `46130553213/1`, bound to Security
-  `46128787815/1`, recovery producer `46129738168/1` and publisher
-  `46129774355/1` for source
-  `58bcf332d6b0329d618384c97eadce067f679922`, recorded the service as failed
-  with a bound invocation, active+enabled timer, no queued jobs and no cgroup
-  members. The exact current-state acknowledgement `46130730347/1` succeeded;
-  it reset only systemd failure metadata and did not establish a historical
-  cause or maintenance success. The read-only storage diagnostic
-  `46134009532/1`, running workflow source `beff4d83aaa81f8a143b867cf447d791e41e8fe6`,
-  remained bound to active app release
-  `gha-46102005767-1-259118797db9` at source
-  `259118797db9b000fab061888cff8c3433420457`. Its locked strict-readiness
-  check returned `status=ok`, `failed_count=0`; all nine checks passed for API,
-  worker, web, nginx, loopback readiness, disk, memory, backup age and
-  certificate expiry. The restore/Alembic/checksum-verified backup was
-  0.877 hours old. The installed-unit-bound retention result was
-  `status=ok`, `mode=dry-run`, and the release preview was complete. No
-  production deletion or maintenance-service start was performed. The app
-  release's existing Public/UserQA passes remain the current application QA
-  evidence. An external health URL check from the runner still returns 403 and
-  is inconclusive about origin readiness; the installed health monitor passed.
-  See the certificate-free capture and acknowledgement procedure in the
-  [deployment runbook](deployment-runbook.md#immutable-recovery-bootstrap).
+- Public QA and UserQA for source
+  `0f4033caf489a9c5a4c696092bc896c6b7e8aa70` completed: Public run
+  `46271938088` passed 56 tests, 10 expected skips, and zero failures or flaky
+  attempts. UserQA run `46272691793` passed 1/1. Post-deploy parent
+  `46271913517` passed its exact UserQA and fixture-cleanup/absence gate. The
+  separate release-lock credential cleanup also passed; the fixed bundle and
+  helper files are absent.
+  See the [CSP/live-QA runbook](csp-live-qa-runbook.md).
+- The pre-apply storage diagnostic `46273039188` was bound to active source
+  `0f4033caf489a9c5a4c696092bc896c6b7e8aa70` and previous source
+  `63eca86b8a723942470240414ff3b4edb8c0793f`; health was `ok` across all nine
+  checks and the release lock was clear. Retention apply `46273803803` passed
+  with active/previous unchanged and `protected_plus_latest_verified`; it
+  removed two old release candidates and no QA runtime, source or transient
+  candidates. A new backup passed checksum, Alembic and restore verification
+  across 39 tables. Free space after apply is 14,431,109,120 bytes (63.9%
+  used). Post-apply diagnostic `46274030944` passed all nine health checks;
+  the release lock is clear with zero holders. The new backup is 0.021 hours
+  old. Installed-unit retention preview is `status=ok`, `mode=dry-run`, with
+  zero candidates in each deletion category. The maintenance timer is active,
+  waiting and enabled. See the
+  [operations runbook](operations-runbook.md#retention-and-disk-safety).
 - The 11-cell production matrix is complete, but cell 9 failed its stress
   contract with unknown capacity attribution; no server capacity ceiling is
   certified. Cell 7's client/origin request join remains unresolved. A recent
