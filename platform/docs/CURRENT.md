@@ -11,13 +11,16 @@ belong in the linked owner documents below.
 ## Live and pending state
 
 - Production runs application source
-  `0f4033caf489a9c5a4c696092bc896c6b7e8aa70` in automatic release
-  `gha-46271095313-1-0f4033caf489`. Exact-SHA Security run
-  `46269312922`, source-bound restore-verified backup `46270788842`, AUTO run
-  `46270637088`, deployment `46271095313` and post-deploy activation passed.
-  The previous actual deployment is source
-  `63eca86b8a723942470240414ff3b4edb8c0793f` in release
-  `gha-46260184115-1-63eca86b8a72`. The separately installed shared
+  `407c34112b46f54eeb3c8c0766e4538dc0d799ec` in automatic release
+  `gha-46288689978-1-407c34112b46`. Exact-SHA Security run
+  `46287554346`, source-bound restore-verified backup `46288528671`, AUTO run
+  `46288430311`, deployment `46288689978`, and ordered post-deploy QA parent
+  `46289523852` (public QA `46289548563`, UserQA `46290309035`, cleanup passed)
+  succeeded. Read-only storage diagnostics `46290600054` confirmed this active
+  source, all nine health checks, a restore-verified backup and an `ok` dry-run
+  retention preview. The previous actual deployment is source
+  `0f4033caf489a9c5a4c696092bc896c6b7e8aa70` in release
+  `gha-46271095313-1-0f4033caf489`. The separately installed shared
   host-tools generation is `C59a7aa4af9cf6d41be9986ab2d76bbdf5f9fdb01`;
   the host-tools pin and app release are separate identities. See the
   [host-tools provisioning ADR](adr/production-host-tools-provisioning.md) and
