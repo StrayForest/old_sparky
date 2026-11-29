@@ -125,4 +125,10 @@ never remove a quarantine, partial source bundle or cache by pathname alone.
 writes. `-B` does not prevent Python from reading an existing `.pyc`, so the
 repair loads its guard and machine-lock source from the verified runner bundle
 and inspects active payload files as data until the bytecode directory has been
-quarantined.
+quarantined. A cache is eligible only when its complete bytes match timestamp
+bytecode compiled from the manifest-listed source under CPython 3.12, with the
+canonical payload filename and source timestamp/size, using either immediate
+marshalling or the exact primed-GC profile: marshal a first fresh compilation
+and retain its bytes, then compile again, collect garbage, and marshal the
+second code object. The helper compares complete bytes without unmarshalling or
+executing the cache; every other bytecode representation remains ineligible.

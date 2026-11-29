@@ -485,8 +485,102 @@ def _manifest_tree_digest(
     return digest.hexdigest()
 
 
+def _pyc_matches_source_profile(
+    source_path: Path,
+    source: bytes,
+    source_mtime: int,
+    source_size: int,
+    data: bytes,
+    profile: str,
+) -> bool:
+    if (
+        sys.implementation.name != "cpython"
+        or sys.implementation.cache_tag != PYTHON_CACHE_TAG
+        or profile not in {"immediate", "primed_gc"}
+        or len(source) > 2 * 1024 * 1024
+        or len(data) > MAX_FILE_BYTES
+    ):
+        return False
+    input_length = len(source) + len(data)
+    if input_length > MAX_FILE_BYTES + 2 * 1024 * 1024:
+        return False
+    input_data = source + data
+    source_length = len(source)
+    if profile == "immediate":
+        compiler_script = (
+            "import importlib._bootstrap_external as _external, sys\n"
+            "source_size=int(sys.argv[6]); cache_size=int(sys.argv[5])\n"
+            "input_size=source_size+cache_size\n"
+            "raw=sys.stdin.buffer.read(input_size+1)\n"
+            "if len(raw) != input_size: sys.exit(2)\n"
+            "source=raw[:source_size]; observed=raw[source_size:]\n"
+            "code=compile(source, sys.argv[1], 'exec', dont_inherit=True, optimize=int(sys.argv[4]))\n"
+            "expected=_external._code_to_timestamp_pyc(code, int(sys.argv[2]), int(sys.argv[3]))\n"
+            "if len(expected) <= cache_size and expected == observed:\n"
+            "    sys.stdout.write('LIVE_QA_PYC_SOURCE_MATCH\\n')\n"
+            "else:\n"
+            "    sys.stdout.write('LIVE_QA_PYC_SOURCE_MISMATCH\\n')\n"
+        )
+    else:
+        compiler_script = (
+            "import gc\n"
+            "import hashlib\n"
+            "import importlib._bootstrap_external as _external\n"
+            "import json\n"
+            "import os\n"
+            "import stat\n"
+            "import sys\n"
+            "from pathlib import Path\n"
+            "source_size=int(sys.argv[6]); cache_size=int(sys.argv[5])\n"
+            "input_size=source_size+cache_size\n"
+            "raw=sys.stdin.buffer.read(input_size+1)\n"
+            "if len(raw) != input_size: sys.exit(2)\n"
+            "source=raw[:source_size]; observed=raw[source_size:]\n"
+            "def encoded():\n"
+            "    code=compile(source, sys.argv[1], 'exec', dont_inherit=True, optimize=int(sys.argv[4]))\n"
+            "    return _external._code_to_timestamp_pyc(code, int(sys.argv[2]), int(sys.argv[3]))\n"
+            "normal=encoded()\n"
+            "code=compile(source, sys.argv[1], 'exec', dont_inherit=True, optimize=int(sys.argv[4]))\n"
+            "gc.collect()\n"
+            "expected=_external._code_to_timestamp_pyc(code, int(sys.argv[2]), int(sys.argv[3]))\n"
+            "if len(expected) <= cache_size and expected == observed:\n"
+            "    sys.stdout.write('LIVE_QA_PYC_SOURCE_MATCH\\n')\n"
+            "else:\n"
+            "    sys.stdout.write('LIVE_QA_PYC_SOURCE_MISMATCH\\n')\n"
+        )
+    try:
+        compiled = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                "-c",
+                compiler_script,
+                str(source_path),
+                str(source_mtime),
+                str(source_size),
+                str(sys.flags.optimize),
+                str(len(data)),
+                str(source_length),
+            ],
+            input=input_data,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError):
+        return False
+    return (
+        compiled.returncode == 0
+        and compiled.stdout == b"LIVE_QA_PYC_SOURCE_MATCH\n"
+    )
+
+
 def _pyc_is_for_source(payload: Path, relative: str, data: bytes) -> bool:
     if sys.implementation.name != "cpython" or sys.implementation.cache_tag != PYTHON_CACHE_TAG:
+        return False
+    if len(data) > MAX_FILE_BYTES:
         return False
     parts = PurePosixPath(relative).parts
     source_relative = PurePosixPath(
@@ -498,35 +592,19 @@ def _pyc_is_for_source(payload: Path, relative: str, data: bytes) -> bool:
         source, source_metadata = _read_regular(
             source_path, maximum=2 * 1024 * 1024
         )
-        compiled = subprocess.run(
-            [
-                sys.executable,
-                "-I",
-                "-B",
-                "-c",
-                "import importlib._bootstrap_external as _external, sys; "
-                "source=sys.stdin.buffer.read(); "
-                "code=compile(source, sys.argv[1], 'exec', dont_inherit=True, "
-                "optimize=int(sys.argv[4])); "
-                "expected=_external._code_to_timestamp_pyc("
-                "code, int(sys.argv[2]), int(sys.argv[3])); "
-                "len(expected) <= int(sys.argv[5]) or sys.exit(1); "
-                "sys.stdout.buffer.write(expected)",
-                str(source_path),
-                str(int(source_metadata.st_mtime)),
-                str(source_metadata.st_size),
-                str(sys.flags.optimize),
-                str(len(data)),
-            ],
-            input=source,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            check=False,
-            timeout=10,
-        )
+        for profile in ("immediate", "primed_gc"):
+            if _pyc_matches_source_profile(
+                source_path,
+                source,
+                int(source_metadata.st_mtime),
+                source_metadata.st_size,
+                data,
+                profile,
+            ):
+                return True
+        return False
     except (OSError, subprocess.SubprocessError, ValueError, TypeError):
         return False
-    return compiled.returncode == 0 and compiled.stdout == data
 
 
 def _extra_records(

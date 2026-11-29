@@ -433,6 +433,63 @@ class LiveQaRuntimeInstallTests(unittest.TestCase):
                     directory.chmod(0o755)
         return source
 
+    def _compile_fixture_pyc(self, source_path: Path, profile: str) -> bytes:
+        self.assertIn(profile, {"immediate", "primed_gc"})
+        source_bytes = source_path.read_bytes()
+        source_metadata = source_path.stat()
+        if profile == "immediate":
+            compiler_script = (
+                "import importlib._bootstrap_external as _external, sys\n"
+                "source_size=int(sys.argv[3])\n"
+                "source=sys.stdin.buffer.read(source_size+1)\n"
+                "if len(source) != source_size: sys.exit(2)\n"
+                "code=compile(source, sys.argv[1], 'exec', dont_inherit=True, optimize=int(sys.argv[4]))\n"
+                "expected=_external._code_to_timestamp_pyc(code, int(sys.argv[2]), source_size)\n"
+                "sys.stdout.buffer.write(expected)\n"
+            )
+        else:
+            compiler_script = (
+                "import gc\n"
+                "import hashlib\n"
+                "import importlib._bootstrap_external as _external\n"
+                "import json\n"
+                "import os\n"
+                "import stat\n"
+                "import sys\n"
+                "from pathlib import Path\n"
+                "source_size=int(sys.argv[3])\n"
+                "source=sys.stdin.buffer.read(source_size+1)\n"
+                "if len(source) != source_size: sys.exit(2)\n"
+                "def encoded():\n"
+                "    code=compile(source, sys.argv[1], 'exec', dont_inherit=True, optimize=int(sys.argv[4]))\n"
+                "    return _external._code_to_timestamp_pyc(code, int(sys.argv[2]), source_size)\n"
+                "normal=encoded()\n"
+                "code=compile(source, sys.argv[1], 'exec', dont_inherit=True, optimize=int(sys.argv[4]))\n"
+                "gc.collect()\n"
+                "expected=_external._code_to_timestamp_pyc(code, int(sys.argv[2]), source_size)\n"
+                "sys.stdout.buffer.write(expected)\n"
+            )
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                "-c",
+                compiler_script,
+                str(source_path),
+                str(int(source_metadata.st_mtime)),
+                str(source_metadata.st_size),
+                str(sys.flags.optimize),
+            ],
+            input=source_bytes,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+            timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
     @contextmanager
     def _payload_bytecode_repair_fixture(
         self,
@@ -442,10 +499,12 @@ class LiveQaRuntimeInstallTests(unittest.TestCase):
             "platform_live_qa_guard",
             "platform_live_qa_machine_lock",
         ),
+        pyc_profile: str = "immediate",
         diagnose_verify_trace: bool = False,
     ):
         """Build a valid payload plus a bytecode cache shape accepted by repair."""
 
+        self.assertIn(pyc_profile, {"immediate", "primed_gc"})
         source_sha = "a" * 40
         runner_sha = "b" * 40
         with self.canonical_runtime_tree(root, source_sha) as (
@@ -529,28 +588,7 @@ class LiveQaRuntimeInstallTests(unittest.TestCase):
             for module in extra_modules:
                 cache = cache_dir / f"{module}.cpython-312.pyc"
                 source = payload / f"platform/tools/{module}.py"
-                compile_pyc = subprocess.run(
-                    [
-                        sys.executable,
-                        "-I",
-                        "-B",
-                        "-c",
-                        "import importlib._bootstrap_external, pathlib, sys; "
-                        "source=pathlib.Path(sys.argv[1]); output=pathlib.Path(sys.argv[2]); "
-                        "data=source.read_bytes(); metadata=source.stat(); "
-                        "code=compile(data, str(source), 'exec', dont_inherit=True, optimize=sys.flags.optimize); "
-                        "output.write_bytes(importlib._bootstrap_external._code_to_timestamp_pyc("
-                        "code, int(metadata.st_mtime), metadata.st_size))",
-                        str(source),
-                        str(cache),
-                    ],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    check=False,
-                    timeout=10,
-                )
-                self.assertEqual(compile_pyc.returncode, 0, compile_pyc.stderr)
+                cache.write_bytes(self._compile_fixture_pyc(source, pyc_profile))
                 os.chmod(cache, 0o644)
 
             plan_root = root / "plans"
@@ -2252,11 +2290,68 @@ os._exit(0)
             with self._payload_bytecode_repair_fixture(
                 fixture_root("guard-only"),
                 extra_modules=("platform_live_qa_guard",),
+                pyc_profile="primed_gc",
                 diagnose_verify_trace=True,
             ) as fixture:
                 paths = self._payload_bytecode_repair_paths(helper, fixture)
                 expected = fixture["active_source_sha"]
                 runner = fixture["runner_source_sha"]
+                source_path = fixture["payload"] / (
+                    "platform/tools/platform_live_qa_guard.py"
+                )
+                cache_path = fixture["cache_dir"] / Path(
+                    helper.GUARD_CACHE_RELATIVE
+                ).name
+                source_bytes, source_metadata = helper._read_regular(
+                    source_path, maximum=2 * 1024 * 1024
+                )
+                cache_bytes = cache_path.read_bytes()
+                immediate_bytes = self._compile_fixture_pyc(
+                    source_path, "immediate"
+                )
+                immediate_profile_matches = helper._pyc_matches_source_profile(
+                    source_path,
+                    source_bytes,
+                    int(source_metadata.st_mtime),
+                    source_metadata.st_size,
+                    cache_bytes,
+                    "immediate",
+                )
+                self.assertEqual(
+                    immediate_profile_matches,
+                    immediate_bytes == cache_bytes,
+                )
+                self.assertTrue(
+                    helper._pyc_matches_source_profile(
+                        source_path,
+                        source_bytes,
+                        int(source_metadata.st_mtime),
+                        source_metadata.st_size,
+                        cache_bytes,
+                        "primed_gc",
+                    )
+                )
+                tampered_body = bytearray(cache_bytes)
+                tampered_body[16] ^= 0x01
+                tampered_header = bytearray(cache_bytes)
+                tampered_header[8] ^= 0x01
+                for label, tampered in (
+                    ("body", bytes(tampered_body)),
+                    ("header", bytes(tampered_header)),
+                    ("trailing", cache_bytes + b"\x00"),
+                ):
+                    with self.subTest(bytecode_mutation=label):
+                        for profile in ("immediate", "primed_gc"):
+                            self.assertFalse(
+                                helper._pyc_matches_source_profile(
+                                    source_path,
+                                    source_bytes,
+                                    int(source_metadata.st_mtime),
+                                    source_metadata.st_size,
+                                    tampered,
+                                    profile,
+                                )
+                            )
                 with (
                     self._isolated_payload_repair_locks(helper, fixture),
                     self._test_flocked_payload_validator(
