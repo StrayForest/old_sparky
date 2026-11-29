@@ -1962,7 +1962,7 @@ test("patch detail keeps objective sections, the upper cover crop, and no source
     "Нестабильный разлом",
     "Mid Boss",
     "Crushing Fists",
-    "Привратник"
+    "The Doorman"
   ]);
   await expect(patchSections.nth(1)).toHaveClass(/objective-patch-section/u);
   await expect(patchSections.nth(2)).toHaveClass(/objective-patch-section/u);
