@@ -32,6 +32,12 @@ try {
   reporter.onTestEnd(tests[2], { status: "passed", retry: 0 });
   reporter.onEnd({ status: "passed" });
   const summary = JSON.parse(fs.readFileSync(output, "utf8"));
+  assert.deepEqual(summary.identity, {
+    schema: 1,
+    source_sha: "a".repeat(40),
+    run_id: "123456",
+    run_attempt: "2"
+  });
   assert.deepEqual(summary.expected_projects, ["desktop", "mobile-layout"]);
   assert.equal(summary.status, "success");
   assert.equal(summary.expected_test_count, 3);
@@ -94,7 +100,12 @@ try {
   assert.equal(loadedSummary.expected_test_count, 1);
   assert.equal(loadedSummary.executed_test_count, 1);
   assert.equal(loadedSummary.projects.desktop.passed, 1);
-  assert.equal(loadedSummary.identity.source_sha, "b".repeat(40));
+  assert.deepEqual(loadedSummary.identity, {
+    schema: 1,
+    source_sha: "b".repeat(40),
+    run_id: "654321",
+    run_attempt: "1"
+  });
   process.stdout.write("web-hermetic-smoke-summary-contract: PASS\n");
 } finally {
   fs.rmSync(root, { recursive: true, force: true });

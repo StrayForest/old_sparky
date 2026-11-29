@@ -15,7 +15,7 @@ function identityFromEnvironment(environment) {
   if (!/^[0-9a-f]{40}$/.test(sourceSha) || !/^[1-9][0-9]{0,19}$/.test(runId) || !/^[1-9][0-9]{0,5}$/.test(runAttempt)) {
     throw new Error("smoke summary source identity is malformed");
   }
-  return { source_sha: sourceSha, run_id: runId, run_attempt: runAttempt };
+  return { schema: 1, source_sha: sourceSha, run_id: runId, run_attempt: runAttempt };
 }
 
 function expectedProjects(environment) {
