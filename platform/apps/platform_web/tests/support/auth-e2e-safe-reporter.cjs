@@ -14,6 +14,26 @@ const EXPECTED_STEPS = new Set([
   "04-change-password-and-relogin",
   "05-exact-fixture-cleanup"
 ]);
+const SAFE_SUBSTEPS = new Map([
+  ["03-password-reset-and-session-invalidation", new Set([
+    "reset-context-create",
+    "reset-page-setup",
+    "reset-request-challenge",
+    "reset-request-submit",
+    "reset-request-response-code",
+    "reset-mail-code-retrieval",
+    "reset-code-confirm",
+    "reset-password-submit",
+    "session-invalidation"
+  ])],
+  ["cleanup", new Set([
+    "fixture-cleanup",
+    "extra-context-close",
+    "reset-context-close",
+    "after-all-fixture-cleanup"
+  ])]
+]);
+const SUBSTEP_MARKER = /^AUTH_E2E_SUBSTEP event=(start|end) stage=([a-z0-9-]+) step=([a-z0-9-]+) outcome=(started|passed|failed) elapsed_ms=([0-9]{1,6})$/u;
 const SAFE_ERROR_CODES = new Set([
   "MODULE_NOT_FOUND",
   "ERR_MODULE_NOT_FOUND",
@@ -177,6 +197,9 @@ class AuthE2ESafeReporter {
     this.globalError = false;
     this.executedBegins = 0;
     this.executedAttempts = 0;
+    this.substepStdoutBuffer = "";
+    this.substepStdoutTest = null;
+    this.discardSubstepStdoutLine = false;
   }
 
   onBegin(_config, suite) {
@@ -283,6 +306,54 @@ class AuthE2ESafeReporter {
   onTestBegin(test) {
     this.executedBegins += 1;
     if (!isExpectedTest(test)) this.invalidSuite = true;
+  }
+
+  onStdOut(chunk, test) {
+    if (this.substepStdoutTest !== test) {
+      this.substepStdoutBuffer = "";
+      this.discardSubstepStdoutLine = false;
+    }
+    this.substepStdoutTest = test;
+    const expectedTest = isExpectedTest(test);
+    let incoming = String(chunk);
+    if (this.discardSubstepStdoutLine) {
+      const newline = incoming.indexOf("\n");
+      if (newline < 0) return;
+      incoming = incoming.slice(newline + 1);
+      this.discardSubstepStdoutLine = false;
+    }
+    const lines = (this.substepStdoutBuffer + incoming).split("\n");
+    this.substepStdoutBuffer = lines.pop() ?? "";
+    if (this.substepStdoutBuffer.length > 256) {
+      this.substepStdoutBuffer = "";
+      this.discardSubstepStdoutLine = true;
+    } else if (!("AUTH_E2E_SUBSTEP ".startsWith(this.substepStdoutBuffer)
+        || this.substepStdoutBuffer.startsWith("AUTH_E2E_SUBSTEP "))) {
+      this.substepStdoutBuffer = "";
+    }
+    for (const rawLine of lines) {
+      const line = rawLine.replace(/\r$/u, "");
+      const marker = SUBSTEP_MARKER.exec(line);
+      if (!marker) continue;
+      const [, event, stage, substep, outcome, rawElapsed] = marker;
+      const allowedSubsteps = SAFE_SUBSTEPS.get(stage);
+      const elapsed = Number(rawElapsed);
+      const unassociatedFallback = !test
+        && stage === "cleanup"
+        && substep === "after-all-fixture-cleanup";
+      const validEvent = event === "start"
+        ? outcome === "started" && elapsed === 0
+        : (outcome === "passed" || outcome === "failed") && elapsed <= 600_000;
+      if ((!expectedTest && !unassociatedFallback)
+          || !allowedSubsteps?.has(substep) || !validEvent || !Number.isSafeInteger(elapsed)) continue;
+      try {
+        process.stdout.write(
+          `AUTH_E2E_SUBSTEP event=${event} stage=${stage} step=${substep} outcome=${outcome} elapsed_ms=${elapsed}\n`
+        );
+      } catch {
+        // Diagnostic output must not replace the test result.
+      }
+    }
   }
 
   onTestEnd(test, result) {

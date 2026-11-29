@@ -153,6 +153,14 @@ assert.match(reporter, /return \{ status: "failed" \}/u);
 assert.match(reporter, /AUTH_E2E status=\$\{status\} tests=/u);
 assert.match(reporter, /AUTH_E2E_FAILURE test=auth-lifecycle stage=\$\{stage\} category=\$\{category\} source=\$\{source\}/u);
 assert.match(reporter, /const EXPECTED_STEPS = new Set\(\[/u);
+assert.match(reporter, /const SAFE_SUBSTEPS = new Map\(\[/u);
+assert.match(reporter, /onStdOut\(chunk, test\)/u);
+assert.ok(spec.includes("AUTH_E2E_SUBSTEP event=start stage=${stage} step=${substep} outcome=started elapsed_ms=0"));
+assert.ok(spec.includes("AUTH_E2E_SUBSTEP event=end stage=${stage} step=${substep} outcome=${outcome} elapsed_ms=${elapsedMs}"));
+assert.match(spec, /event: "start" \| "end"/u);
+assert.match(spec, /"session-invalidation"/u);
+assert.match(spec, /"extra-context-close"/u);
+assert.ok(spec.includes("    throw error;\n  }\n}"));
 assert.match(reporter, /function failedStage\(steps\)/u);
 assert.doesNotMatch(reporter, /process\.stdout\.write\([^\n]*error\.message/u);
 assert.match(reporter, /function safeFailureLine\(result\)/u);
@@ -171,6 +179,8 @@ function exerciseReporter({
   cases = [expectedCase()],
   attempts = [],
   serverOutput,
+  authSubstepOutput,
+  authSubstepTest = expectedCase(),
   globalError = false,
   globalErrorMessage = "Timed out waiting for config.webServer."
 }) {
@@ -205,6 +215,11 @@ function exerciseReporter({
         errors: attempt.errors ?? []
       });
     }
+    if (authSubstepOutput) {
+      const chunks = Array.isArray(authSubstepOutput) ? authSubstepOutput : [authSubstepOutput];
+      const stdoutTest = authSubstepTest ?? undefined;
+      for (const chunk of chunks) reporterInstance.onStdOut(chunk, stdoutTest);
+    }
     if (serverOutput) {
       const chunks = Array.isArray(serverOutput) ? serverOutput : [serverOutput];
       for (const chunk of chunks) reporterInstance.onStdErr(chunk);
@@ -227,6 +242,73 @@ function exerciseReporter({
 }
 
 const expectedAttempt = { test: expectedCase(), status: "passed", retry: 0 };
+const actualProducerMarkers = [
+  "AUTH_E2E_SUBSTEP event=start stage=03-password-reset-and-session-invalidation step=session-invalidation outcome=started elapsed_ms=0\n",
+  "AUTH_E2E_SUBSTEP event=end stage=03-password-reset-and-session-invalidation step=session-invalidation outcome=passed elapsed_ms=42\n"
+];
+const authSubstepPass = exerciseReporter({ attempts: [expectedAttempt], authSubstepOutput: actualProducerMarkers });
+assert.equal(authSubstepPass.end, undefined);
+assert.match(authSubstepPass.output, /AUTH_E2E_SUBSTEP event=start stage=03-password-reset-and-session-invalidation step=session-invalidation outcome=started elapsed_ms=0/u);
+assert.match(authSubstepPass.output, /AUTH_E2E_SUBSTEP event=end stage=03-password-reset-and-session-invalidation step=session-invalidation outcome=passed elapsed_ms=42/u);
+const splitMarker = "AUTH_E2E_SUBSTEP event=start stage=03-password-reset-and-session-invalidation step=session-invalidation outcome=started elapsed_ms=0\n";
+const splitMarkerPass = exerciseReporter({
+  attempts: [expectedAttempt],
+  authSubstepOutput: [splitMarker.slice(0, 37), splitMarker.slice(37)]
+});
+assert.match(splitMarkerPass.output, /AUTH_E2E_SUBSTEP event=start stage=03-password-reset-and-session-invalidation step=session-invalidation outcome=started elapsed_ms=0/u);
+const oversizedSplitMarker = exerciseReporter({
+  attempts: [expectedAttempt],
+  authSubstepOutput: [
+    "AUTH_E2E_SUBSTEP " + "x".repeat(300),
+    "event=start stage=03-password-reset-and-session-invalidation step=session-invalidation outcome=started elapsed_ms=0\n"
+  ]
+});
+assert.doesNotMatch(oversizedSplitMarker.output, /AUTH_E2E_SUBSTEP/u);
+const authSubstepFailure = exerciseReporter({
+  attempts: [{
+    test: expectedCase(),
+    status: "timedOut",
+    retry: 0,
+    steps: [{ title: "03-password-reset-and-session-invalidation", error: { name: "TimeoutError" } }],
+    errors: [{
+      message: "password=do-not-project",
+      location: { file: authSpecPath, line: 300, column: 7 }
+    }]
+  }],
+  authSubstepOutput: actualProducerMarkers[0]
+});
+assert.deepEqual(authSubstepFailure.end, { status: "failed" });
+assert.match(authSubstepFailure.output, /AUTH_E2E_FAILURE test=auth-lifecycle stage=03-password-reset-and-session-invalidation category=timeout/u);
+assert.match(authSubstepFailure.output, /AUTH_E2E status=failed/u);
+assert.doesNotMatch(authSubstepFailure.output, /do-not-project|password=/u);
+const afterAllCleanupMarker = "AUTH_E2E_SUBSTEP event=end stage=cleanup step=after-all-fixture-cleanup outcome=failed elapsed_ms=42\n";
+const unassociatedCleanup = exerciseReporter({
+  attempts: [expectedAttempt],
+  authSubstepOutput: afterAllCleanupMarker,
+  authSubstepTest: null
+});
+assert.match(unassociatedCleanup.output, /step=after-all-fixture-cleanup outcome=failed elapsed_ms=42/u);
+const unassociatedOtherStage = exerciseReporter({
+  attempts: [expectedAttempt],
+  authSubstepOutput: actualProducerMarkers[0],
+  authSubstepTest: null
+});
+assert.doesNotMatch(unassociatedOtherStage.output, /AUTH_E2E_SUBSTEP/u);
+for (const invalidMarker of [
+  "AUTH_E2E_SUBSTEP event=start stage=unlisted-stage step=session-invalidation outcome=started elapsed_ms=0",
+  "AUTH_E2E_SUBSTEP event=end stage=cleanup step=unknown-close outcome=failed elapsed_ms=1",
+  "AUTH_E2E_SUBSTEP event=end stage=cleanup step=fixture-cleanup outcome=failed elapsed_ms=-1",
+  "AUTH_E2E_SUBSTEP event=end stage=cleanup step=fixture-cleanup outcome=failed elapsed_ms=600001",
+  "AUTH_E2E_SUBSTEP event=end stage=cleanup step=fixture-cleanup outcome=secret elapsed_ms=2",
+  "AUTH_E2E_SUBSTEP event=start stage=cleanup step=fixture-cleanup outcome=started elapsed_ms=1",
+  "AUTH_E2E_SUBSTEP event=end stage=cleanup step=fixture-cleanup outcome=failed elapsed_ms=2 password=secret-sentinel"
+]) {
+  const invalid = exerciseReporter({ attempts: [expectedAttempt], authSubstepOutput: invalidMarker });
+  assert.doesNotMatch(invalid.output, /AUTH_E2E_SUBSTEP/u);
+  assert.doesNotMatch(invalid.output, /secret-sentinel|password=/u);
+}
+assert.match(reporter, /elapsed <= 600_000/u);
+assert.match(reporter, /discardSubstepStdoutLine/u);
 const normalReporterPass = exerciseReporter({ attempts: [expectedAttempt] });
 assert.equal(normalReporterPass.end, undefined);
 assert.match(normalReporterPass.output, /AUTH_E2E status=passed tests=1 passed=1 failed=0/u);

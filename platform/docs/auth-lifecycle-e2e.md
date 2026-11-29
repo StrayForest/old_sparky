@@ -2,7 +2,7 @@
 
 - Status: Required hosted auth and production live QA gates passed
 - Owner: Web and platform maintainers
-- Last reviewed: 2026-11-14
+- Last reviewed: 2026-11-29
 
 The `web-hermetic` gate runs `npm run test:auth-lifecycle-e2e` after the
 standalone web build and before separate browser contours. It uses the real
@@ -52,6 +52,19 @@ videos, screenshots, HTML report or upload. On failure, the closed reporter
 prints only a fixed test/stage ID, source anchor, numeric source line and
 bounded timeout/assertion/setup category. It never prints Playwright error
 text, form values, email codes, tokens or response bodies.
+
+The password-reset stage and cleanup emit closed substep markers to locate a
+pending operation. Each marker contains an allowlisted stage and substep ID, a
+`start` or `end` event, a fixed outcome (`started`, `passed` or `failed`), and
+an integer elapsed time bounded to 600,000 ms. The reporter re-emits only
+markers matching that protocol; malformed and unknown markers are discarded.
+An unmatched start marker identifies the last operation entered before a
+timeout or interruption. Instrumentation covers reset-context creation,
+password-reset request and code handling, reset confirmation and session
+invalidation, fixture cleanup, and the extra/reset context closes. It does not
+change assertions, error propagation, the 45-second test timeout, or zero
+retries. Marker-write failures are ignored so diagnostics cannot replace the
+test result.
 
 Production release QA remains source-bound. The successful production job's
 separate secret-free handoff checks the exact deployment receipt and completed

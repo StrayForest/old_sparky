@@ -37,6 +37,58 @@ declare global {
 let controlToken: string | null = null;
 let cleanupComplete = false;
 
+type AuthDiagnosticStage = "03-password-reset-and-session-invalidation" | "cleanup";
+type AuthDiagnosticSubstep =
+  | "reset-context-create"
+  | "reset-page-setup"
+  | "reset-request-challenge"
+  | "reset-request-submit"
+  | "reset-request-response-code"
+  | "reset-mail-code-retrieval"
+  | "reset-code-confirm"
+  | "reset-password-submit"
+  | "session-invalidation"
+  | "fixture-cleanup"
+  | "extra-context-close"
+  | "reset-context-close"
+  | "after-all-fixture-cleanup";
+
+function emitAuthDiagnostic(
+  event: "start" | "end",
+  stage: AuthDiagnosticStage,
+  substep: AuthDiagnosticSubstep,
+  outcome?: "passed" | "failed",
+  elapsedMs?: number
+): void {
+  try {
+    const marker = event === "start"
+      ? `AUTH_E2E_SUBSTEP event=start stage=${stage} step=${substep} outcome=started elapsed_ms=0\n`
+      : `AUTH_E2E_SUBSTEP event=end stage=${stage} step=${substep} outcome=${outcome} elapsed_ms=${elapsedMs}\n`;
+    process.stdout.write(marker);
+  } catch {
+    // Diagnostics must never alter the auth test result.
+  }
+}
+
+async function diagnosticSubstep<T>(
+  stage: AuthDiagnosticStage,
+  substep: AuthDiagnosticSubstep,
+  action: () => Promise<T>
+): Promise<T> {
+  const startedAt = performance.now();
+  emitAuthDiagnostic("start", stage, substep);
+  try {
+    const result = await action();
+    const elapsedMs = Math.min(600_000, Math.max(0, Math.round(performance.now() - startedAt)));
+    emitAuthDiagnostic("end", stage, substep, "passed", elapsedMs);
+    return result;
+  } catch (error) {
+    const elapsedMs = Math.min(600_000, Math.max(0, Math.round(performance.now() - startedAt)));
+    emitAuthDiagnostic("end", stage, substep, "failed", elapsedMs);
+    throw error;
+  }
+}
+
 function getControlToken(): string {
   if (controlToken) {
     return controlToken;
@@ -223,46 +275,74 @@ test("auth lifecycle uses the real API, local mail capture, and strict verificat
     });
 
     await test.step("03-password-reset-and-session-invalidation", async () => {
-      contexts.reset = await browser.newContext({ baseURL: WEB_ORIGIN });
-      const resetPage = await contexts.reset.newPage();
-      await installWidgetStub(resetPage);
-      await resetPage.goto("/reset-password");
+      const resetContext = await diagnosticSubstep(
+        "03-password-reset-and-session-invalidation",
+        "reset-context-create",
+        () => browser.newContext({ baseURL: WEB_ORIGIN })
+      );
+      contexts.reset = resetContext;
+      const resetPage = await diagnosticSubstep(
+        "03-password-reset-and-session-invalidation",
+        "reset-page-setup",
+        async () => {
+          const createdPage = await resetContext.newPage();
+          await installWidgetStub(createdPage);
+          await createdPage.goto("/reset-password");
+          return createdPage;
+        }
+      );
       const resetRequestForm = resetPage.locator("form#password-reset-request-form");
-      await resetRequestForm.locator('input[name="email"]').fill(FIXTURE_EMAIL);
-      await resetRequestForm.locator('button[type="submit"]').click();
-      await expect(resetPage.locator(".auth-turnstile")).toBeVisible();
-      await deliver(resetPage, "wrong-action", "reset_request");
-      await resetRequestForm.locator('button[type="submit"]').click();
-      await waitForCounter("wrong_action", 1);
-      await expect(resetPage.locator(".auth-error[role='alert']")).toBeVisible();
-      await deliver(resetPage, "missing-action", "reset_request");
-      await resetRequestForm.locator('button[type="submit"]').click();
-      await waitForCounter("missing_action", 1);
-      await deliver(resetPage, "rejected", "reset_request");
-      await resetRequestForm.locator('button[type="submit"]').click();
-      await waitForCounter("rejected", 2);
-      await deliver(resetPage, "valid", "reset_request");
-      await resetRequestForm.locator('button[type="submit"]').click();
+      await diagnosticSubstep("03-password-reset-and-session-invalidation", "reset-request-challenge", async () => {
+        await resetRequestForm.locator('input[name="email"]').fill(FIXTURE_EMAIL);
+        await resetRequestForm.locator('button[type="submit"]').click();
+        await expect(resetPage.locator(".auth-turnstile")).toBeVisible();
+      });
+      await diagnosticSubstep("03-password-reset-and-session-invalidation", "reset-request-response-code", async () => {
+        await deliver(resetPage, "wrong-action", "reset_request");
+        await resetRequestForm.locator('button[type="submit"]').click();
+        await waitForCounter("wrong_action", 1);
+        await expect(resetPage.locator(".auth-error[role='alert']")).toBeVisible();
+        await deliver(resetPage, "missing-action", "reset_request");
+        await resetRequestForm.locator('button[type="submit"]').click();
+        await waitForCounter("missing_action", 1);
+        await deliver(resetPage, "rejected", "reset_request");
+        await resetRequestForm.locator('button[type="submit"]').click();
+        await waitForCounter("rejected", 2);
+      });
+      await diagnosticSubstep("03-password-reset-and-session-invalidation", "reset-request-submit", async () => {
+        await deliver(resetPage, "valid", "reset_request");
+        await resetRequestForm.locator('button[type="submit"]').click();
+      });
 
-      const resetCode = await getCode("reset");
+      const resetCode = await diagnosticSubstep(
+        "03-password-reset-and-session-invalidation",
+        "reset-mail-code-retrieval",
+        () => getCode("reset")
+      );
       const wrongResetCode = resetCode === "000000" ? "000001" : "000000";
       const resetCodeForm = resetPage.locator("form#password-reset-code-form");
-      await resetCodeForm.locator('input[name="code"]').fill(wrongResetCode);
-      await resetCodeForm.locator('button[type="submit"]').click();
-      await expect(resetPage.locator(".auth-error[role='alert']")).toBeVisible();
-      await resetCodeForm.locator('input[name="code"]').fill(resetCode);
-      await resetCodeForm.locator('button[type="submit"]').click();
+      await diagnosticSubstep("03-password-reset-and-session-invalidation", "reset-code-confirm", async () => {
+        await resetCodeForm.locator('input[name="code"]').fill(wrongResetCode);
+        await resetCodeForm.locator('button[type="submit"]').click();
+        await expect(resetPage.locator(".auth-error[role='alert']")).toBeVisible();
+        await resetCodeForm.locator('input[name="code"]').fill(resetCode);
+        await resetCodeForm.locator('button[type="submit"]').click();
+      });
 
-      const resetPasswordForm = resetPage.locator("form#password-reset-password-form");
-      await resetPasswordForm.locator('input[name="username"]').fill(FIXTURE_EMAIL);
-      await resetPasswordForm.locator('input[name="new_password"]').fill(RESET_PASSWORD);
-      await resetPasswordForm.locator('input[name="confirm_password"]').fill(RESET_PASSWORD);
-      await resetPasswordForm.locator('button[type="submit"]').click();
-      await expect(resetPage).toHaveURL(/\/profile(?:\/me)?(?:\?|$)/u);
-      await expectSessionStatus(resetPage.context(), 200);
-      await expectSessionStatus(page.context(), 401);
-      if (!contexts.extra) throw new Error("Auth E2E second login context is unavailable.");
-      await expectSessionStatus(contexts.extra, 401);
+      await diagnosticSubstep("03-password-reset-and-session-invalidation", "reset-password-submit", async () => {
+        const resetPasswordForm = resetPage.locator("form#password-reset-password-form");
+        await resetPasswordForm.locator('input[name="username"]').fill(FIXTURE_EMAIL);
+        await resetPasswordForm.locator('input[name="new_password"]').fill(RESET_PASSWORD);
+        await resetPasswordForm.locator('input[name="confirm_password"]').fill(RESET_PASSWORD);
+        await resetPasswordForm.locator('button[type="submit"]').click();
+        await expect(resetPage).toHaveURL(/\/profile(?:\/me)?(?:\?|$)/u);
+      });
+      await diagnosticSubstep("03-password-reset-and-session-invalidation", "session-invalidation", async () => {
+        await expectSessionStatus(resetPage.context(), 200);
+        await expectSessionStatus(page.context(), 401);
+        if (!contexts.extra) throw new Error("Auth E2E second login context is unavailable.");
+        await expectSessionStatus(contexts.extra, 401);
+      });
     });
 
     await test.step("04-change-password-and-relogin", async () => {
@@ -290,7 +370,7 @@ test("auth lifecycle uses the real API, local mail capture, and strict verificat
     });
 
     await test.step("05-exact-fixture-cleanup", async () => {
-      cleanupResult = await cleanup();
+      cleanupResult = await diagnosticSubstep("cleanup", "fixture-cleanup", cleanup);
       expect(cleanupResult.cleaned).toBe(true);
       expect(cleanupResult.sessions).toBe(6);
       expect(cleanupResult.audit_actions).toEqual([
@@ -310,20 +390,24 @@ test("auth lifecycle uses the real API, local mail capture, and strict verificat
   } finally {
     if (!cleanupComplete) {
       try {
-        cleanupResult = await cleanup();
+        cleanupResult = await diagnosticSubstep("cleanup", "fixture-cleanup", cleanup);
       } catch {
         // The job's disposable database is destroyed on every exit path.
       }
     }
-    await contexts.extra?.close();
-    await contexts.reset?.close();
+    if (contexts.extra) {
+      await diagnosticSubstep("cleanup", "extra-context-close", () => contexts.extra!.close());
+    }
+    if (contexts.reset) {
+      await diagnosticSubstep("cleanup", "reset-context-close", () => contexts.reset!.close());
+    }
   }
 });
 
 test.afterAll(async () => {
   if (!cleanupComplete) {
     try {
-      await cleanup();
+      await diagnosticSubstep("cleanup", "after-all-fixture-cleanup", cleanup);
     } catch {
       // The job's disposable database is destroyed on every exit path.
     }
