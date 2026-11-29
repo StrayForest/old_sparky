@@ -4251,10 +4251,36 @@ verify_active_profile_switch_identity
         for producer in (deploy_build, baseline_build):
             self.assertIn("ref: ${{ github.workflow_sha }}", producer)
             self.assertIn("uses: ./trusted-release-builder/.github/actions/platform-release-build", producer)
+            self.assertIn("Keep the trusted local-action checkout through runner post hooks", producer)
+            self.assertNotIn('rm -rf -- "$trusted_builder"', producer)
             self.assertIn("id-token: write", producer)
             self.assertIn("attestations: write", producer)
             self.assertNotIn("environment: production", producer)
             self.assertNotRegex(producer, r"PROD_SSH_(?:HOST|USER|KEY)|secrets\.")
+
+        def action_definition_survives_post_hook(job: str) -> bool:
+            with tempfile.TemporaryDirectory(prefix="trusted-action-post-hook-") as tmp:
+                action_file = (
+                    Path(tmp)
+                    / "trusted-release-builder/.github/actions/platform-release-build/action.yml"
+                )
+                action_file.parent.mkdir(parents=True)
+                action_file.write_text("name: fixture composite action\n")
+                if 'rm -rf -- "$trusted_builder"' in job:
+                    action_file.unlink()
+                try:
+                    return action_file.read_text() == "name: fixture composite action\n"
+                except FileNotFoundError:
+                    return False
+
+        for producer in (deploy_build, baseline_build):
+            self.assertTrue(action_definition_survives_post_hook(producer))
+        early_cleanup_mutation = (
+            deploy_build
+            + '\n      - name: Remove trusted release workflow source\n'
+            + '        run: rm -rf -- "$trusted_builder"\n'
+        )
+        self.assertFalse(action_definition_survives_post_hook(early_cleanup_mutation))
 
         production_job = workflow_job(deploy_workflow, "production")
         self.assertIn("- build-release", production_job)

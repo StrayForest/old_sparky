@@ -2752,6 +2752,9 @@ jobs:
       artifact_id: ${{ steps.release-builder.outputs.artifact-id }}
       artifact_digest: ${{ steps.release-builder.outputs.artifact-digest }}
     steps:
+      # Keep the trusted local-action checkout through runner post hooks; the
+      # hosted runner is discarded after the job, while the composite action
+      # already removes candidate and build inputs during its normal steps.
       - name: Checkout trusted release workflow source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -2769,17 +2772,6 @@ jobs:
           classifier-run-id: ${{ env.CLASSIFIER_RUN_ID }}
           classifier-run-attempt: ${{ env.CLASSIFIER_RUN_ATTEMPT }}
           platform-web-next-compression: ${{ env.PLATFORM_WEB_NEXT_COMPRESSION }}
-      - name: Remove trusted release workflow source
-        if: ${{ always() }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          trusted_builder="$GITHUB_WORKSPACE/trusted-release-builder"
-          test "$trusted_builder" = "$GITHUB_WORKSPACE/trusted-release-builder"
-          if [[ -d "$trusted_builder" && ! -L "$trusted_builder" ]]; then
-            rm -rf -- "$trusted_builder"
-          fi
-          test ! -e "$trusted_builder" && test ! -L "$trusted_builder"
 
   build-deploy-release:
     name: Build deploy-only immutable release artifact in CI
@@ -2812,6 +2804,9 @@ jobs:
       artifact_id: ${{ steps.release-builder.outputs.artifact-id }}
       artifact_digest: ${{ steps.release-builder.outputs.artifact-digest }}
     steps:
+      # Keep the trusted local-action checkout through runner post hooks; the
+      # hosted runner is discarded after the job, while the composite action
+      # already removes candidate and build inputs during its normal steps.
       - name: Checkout trusted release workflow source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -2829,17 +2824,6 @@ jobs:
           classifier-run-id: ${{ env.CLASSIFIER_RUN_ID }}
           classifier-run-attempt: ${{ env.CLASSIFIER_RUN_ATTEMPT }}
           platform-web-next-compression: ${{ env.PLATFORM_WEB_NEXT_COMPRESSION }}
-      - name: Remove trusted release workflow source
-        if: ${{ always() }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          trusted_builder="$GITHUB_WORKSPACE/trusted-release-builder"
-          test "$trusted_builder" = "$GITHUB_WORKSPACE/trusted-release-builder"
-          if [[ -d "$trusted_builder" && ! -L "$trusted_builder" ]]; then
-            rm -rf -- "$trusted_builder"
-          fi
-          test ! -e "$trusted_builder" && test ! -L "$trusted_builder"
 
   validate-security-provenance:
     name: Validate exact security provenance
