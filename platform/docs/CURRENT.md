@@ -21,14 +21,20 @@ belong in the linked owner documents below.
   host-tools generation remains
   `72fe25d48bb306daf8d7f3edca631d0bb1a336ea`; the host-tools pin and app
   release are separate identities.
-- Candidate-release gating is being implemented in the current shared working
-  tree and is not deployed. The active `dev` baseline for that work is
-  `b0f85a2739c05da8a7306007db15c6a9a567fe7a`; production remains app source
+- Candidate-release gating C is published on `dev` at
+  `48b829788814d116aca0603b819d762b63ad5fc9` but is not provisioned or active.
+  Its exact-SHA `Platform security and build` run `46404257303` failed the
+  strict host-tools pin preflight before any owner gate or production action:
+  the old C2 pin was being resolved against the changed C candidate source.
+  A follow-up adds a separate no-output C bootstrap validator while preserving
+  strict pin resolution for ordinary routes. Production remains app source
   `e587696c3e320ae32484d5b3ba826b94745af5ec` with installed host-tools
-  generation `72fe25d48bb306daf8d7f3edca631d0bb1a336ea`. Do not treat dirty
-  candidate-gate code or a future C closure as a live pin or acceptance pass.
-  Commit C before creating any P pin that names it; until then, the installed
-  C2 generation remains the production control plane.
+  generation `72fe25d48bb306daf8d7f3edca631d0bb1a336ea`. A reviewed source,
+  passing C CI, or a P pin does not prove C installed. The installed C2
+  generation remains the production control plane until the exact P
+  preflight/provision/fresh-preflight sequence in the
+  [host-tools provisioning ADR](adr/production-host-tools-provisioning.md)
+  succeeds.
 - For e587, push-to-production-workflow completion was 17:37 from the push
   command end and 17:52 from its start; the push command ended at 00:57:40Z and
   the child completed at 01:15:17Z. Security took 8:20, the Web DAG 5:41 and

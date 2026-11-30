@@ -157,16 +157,9 @@ a narrow exception: it is part of the immutable host generation because it
 removes only two exact, closed export roots after the workflow has copied and
 validated them.
 
-The trusted candidate validator supports two exact source layouts while this
-transition is in progress: the installed `production-host-tools-v3` closure
-with 14 tools and three components, and a `production-host-tools-v4` candidate
-closure with those same 14 tools plus `platform_cpu_diagnostic_plan.py` in a
-fourth `cpu_diagnostic_control` component. The candidate parser accepts only
-those fixed ordered paths, component groups and capability tuples. It parses
-the candidate declarations as bounded literals and never imports or executes
-candidate code. Adding v4 support to the trusted validator does not mean that
-v4 is installed: provisioning evidence must still prove the exact installed
-generation before any v4 capability is considered available.
+Only exact v3 (14), v4 (15) and v5 (43) ordered layouts are accepted, with
+closed component/capability contracts; literal parsing never imports code.
+v5 support does not prove installation.
 
 ## Workflow boundary
 
@@ -337,7 +330,7 @@ After install, a fresh same-**P** preflight must pass fully, including installed
 
 Use that preflight's bundle name `platform-host-tools-bundle-<run-id>-<attempt>`
 and input name `platform-production-deploy-input-<run-id>-<attempt>`. The helper
-rechecks API metadata, digests, run binding, Sigstore and v4 inventory. Do not
+rechecks API metadata, digests, run binding, Sigstore and v5 inventory. Do not
 manually extract, substitute a PR candidate or print logs.
 
 Run this from the prepared verifier shell as root, filling the run/attempt and
@@ -377,7 +370,7 @@ Under lock it rechecks the snapshot and validates release/service/disk/source, `
 **P**→**C**; active v3 or any drift fails closed before publication.
 It accepts a valid `oldsparky-load-artifacts` account or creates both user and group when absent; partial/invalid accounts abort, and only the old generation's bound `owner` command runs.
 
-It verifies exact 17-member v4 inventory/modes/digests, stages root-owned bytes
+It verifies exact 45-member v5 inventory/modes/digests, stages root-owned bytes
 without execution and publishes by no-replace rename. Only the fixed installed
 `host-capabilities` command runs afterward, with isolated Python and bytecode
 disabled. The previous generation and `current` stay unchanged. Post-rename,
@@ -424,18 +417,27 @@ holding both production locks. **P** remains the application target and
 require `TARGET_SHA == HOST_TOOLS_SHA` or treat the CI artifact as deployment
 authority.
 
+## C2 to v5 candidate-controller bootstrap
+
+The C-only `validate-c-bootstrap` route parses the immutable active pin's
+bundle declaration, verifies its declared closure against those Git blobs, and
+checks the target's exact 43-tool v5 closure; it needs no live-E/SSH access and emits no
+SHA or activation authority.
+Other routes retain strict `resolve`; full gates always run. C's AUTO may
+terminally refuse strict resolution before dispatch and must leave app/host
+state unchanged; do not force a no-op. Then exact-P Security, signed preflight,
+the terminal missing-C readiness refusal, C2-mediated provisioning, fresh P
+preflight and the original AUTO retry follow the
+[deployment runbook](../deployment-runbook.md#normal-production-deploy-through-github-actions).
+A source pin or passing C CI does not prove installation.
+
 ## Intentional host-tools bump lifecycle
 
-The active v4 host-tools closure has 15 source files in four components; its
-signed bundle adds `capabilities.txt` and `manifest.json` (17 regular files).
-The `cpu_diagnostic_control` component contains only
-`platform_cpu_diagnostic_plan.py`; the dispatcher may invoke it only as its
-exact trusted sibling through the closed `cpu-diagnostic-plan` stdin action.
-The capability contract adds `cpu_diagnostic_plan_control=1` and uses
-dispatcher schema 4. The 14-member counts below are historical. Any closure or
-capability change requires C/P, exact-SHA CI, signed preflight, provisioning
-and installed self-test before use.
-
+The active v4 closure has 15 source files in four components (17 packaged
+members including manifest and capabilities). Its CPU component contains only
+`platform_cpu_diagnostic_plan.py` and capability `cpu_diagnostic_plan_control=1`.
+The historical bumps below require exact-SHA CI, signed preflight, provisioning
+and installed self-test; source selection alone never proves installation.
 Changes to any member of the host-control closure, its closure declaration or
 the bundle helper must be handled as a reviewed **C → P** source sequence,
 never by pinning the commit that carries the pin itself:
@@ -590,11 +592,9 @@ app-side capability before accepting runner/application mismatch.
 
 ## Consequences
 
-Source **C** `5849001b78aed824527f474c4c3586108019c402` updates the 15-member v4 pin with the dispatcher’s bounded Python-helper launch and export-removal status protocol. Application workflow and CPU-pair changes remain app-side. This is provenance, not installation proof; production requires exact-target CI, signed preflight/provenance, approved provisioning and installed self-test.
-
-The host-control trust boundary is independent of application releases and cannot be repaired by candidate code in a secret-bearing job. A host image or operator must provision each reviewed generation before deployment; this is the rollback/supply-chain trade-off for preventing candidate source from becoming production authority.
+Source **C** `5849001b78aed824527f474c4c3586108019c402` updates the 15-member v4 pin with the dispatcher’s bounded Python-helper launch and export-removal status protocol. Application workflow and CPU-pair changes remain app-side. This is provenance, not installation proof; production requires exact-target CI, signed preflight/provenance, approved provisioning and installed self-test. The host-control trust boundary is independent of application releases and cannot be repaired by candidate code in a secret-bearing job. A host image or operator must provision each reviewed generation before deployment; this is the rollback/supply-chain trade-off for preventing candidate source from becoming production authority.
 
 Source **C** `c635240ba9e146e12e1d3a4d43c65224bf87553e` adds bounded private public-browser failure reports and makes validated failed counts fail the outer launch even when Playwright exits zero. Pin-only **P** `e78b290344d288ae9b137390871b3d28187ade09` records its exact 15-member closure, including dispatcher SHA-256 `5d62f944185af3926705b563844ff819268cf7827ca9d7cb5b01398a8da12da6`. Exact-P CI, signed preflight, approved provisioning and installed self-test remain required. At PR preparation on 2026-10-20, installed **C** was `5849001b78aed824527f474c4c3586108019c402` per CURRENT; this is historical state, not activation proof.
 The current pinned dispatcher/supervisor route includes the bounded A↔B runtime-profile workflow. The pin-only change refreshes the exact 15-member v4 closure; it does not establish installation. Exact-target CI, the signed host-tools artifact, approved provisioning and installed-generation self-test remain required before using the route.
 ## Current pin verification and provisioning
-`platform/contracts/host_tools_pin.json` is the authoritative source pin. Resolve it from the exact candidate checkout with `/usr/bin/python3.12 -I platform/tools/platform_host_tools_pin.py resolve --source-root "$PWD" --target-sha "$TARGET_SHA" --expected-repository StrayForest/old_sparky`; the resolver validates the selected immutable host-tools commit and every listed helper's mode and digest. Record the resolver-selected source in the operation receipts. `CURRENT.md` owns the installed active generation. Keep that generation active until the exact signed AUTO host-tools artifact selected by the candidate pin is provisioned and passes installed-generation self-test. Require exact-source Security, the source-bound backup, the normal automatic bundle, installed-generation self-test, and production preflight before using the new generation.
+Ordinary deployable routes strictly resolve `platform/contracts/host_tools_pin.json` from the exact checkout with `/usr/bin/python3.12 -I platform/tools/platform_host_tools_pin.py resolve --source-root "$PWD" --target-sha "$TARGET_SHA" --expected-repository StrayForest/old_sparky`. Record the resolver-selected source in the operation receipts. Only the guarded candidate-source bootstrap uses `validate-c-bootstrap`: full CI, no output SHA, no activation authority, and no live E or SSH dependency. AUTO keeps strict resolution and may terminate before dispatch when the installed C2 pin cannot resolve the candidate closure; verify no application or host mutation. Follow the deployment runbook’s exact-P preflight, eligible missing-C refusal, C2-mediated provisioning, fresh preflight and AUTO retry sequence. `CURRENT.md` owns the installed active generation.

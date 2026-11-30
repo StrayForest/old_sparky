@@ -12,8 +12,8 @@ Use this document for the normal immutable release path. CSP mode changes and pr
 2. Push it to `dev`; record the exact Security run ID/attempt/SHA and verify its classifier is full, deployable and
    non-fallback for this normal app release. Global-guidance routes do not qualify; documented recovery, bootstrap,
    candidate and docs routes use their own procedures.
-3. When the release changes the pinned host-tools closure, normally complete the host-tools ADR's **C→P** route before backup or AUTO: exact-P full CI, read-only `mode=preflight`, canonical provisioning/self-test, then fresh same-P capability preflight. The operator supports route (a) only; never pass it an AUTO-parent or child artifact. If host-tools are unchanged, retain and verify the installed pinned C.
-4. For a deployable app release, the operator owns exactly one `operation=create` dispatch; AUTO never creates the backup. After exact Security PASS and any required host-tools route above, inspect for a successful receipt or active producer bound to the same Security run/attempt/SHA: reuse the receipt or wait for that producer. If neither exists and there is no failed/cancelled or duplicate match, confirm `dev` is unchanged and the shared slot unowned, then dispatch once using the [backup procedure](backup-restore-runbook.md#local-verified-backup). AUTO polls for that exact source-bound restore-verified receipt, then dispatches the app child. Strict docs-only reconciliation uses its separate no-backup proof path.
+3. For a host-tools closure change, finish C full CI, then pin C in reviewed P. Run exact-P Security and the separate read-only `mode=preflight` before AUTO. Provisioning is authorized only after the original AUTO has terminally refused solely for missing C; see the exact sequence below. If host-tools are unchanged, retain and verify the installed pin.
+4. For an app release, the operator owns exactly one `operation=create` dispatch; AUTO never creates the backup. After exact Security PASS and any required P preflight, inspect for a successful receipt or active producer bound to the same Security run/attempt/SHA: reuse it or wait. Otherwise, with `dev` unchanged and the shared slot unowned, dispatch once using the [backup procedure](backup-restore-runbook.md#local-verified-backup). AUTO requires that exact restore-verified receipt before child dispatch. Strict docs-only reconciliation uses its separate no-backup proof path.
    Narrow exception: if the original AUTO is already waiting on exact missing-**C** readiness, one source-bound create may run during that bounded wait only with the backup runtime already installed and all Security/current-`dev`/slot/helper checks passing. Let AUTO reach the authenticated terminal refusal before provisioning; follow the [host-tools ADR retry](adr/production-host-tools-provisioning.md#pre-child-fallback). This does not authorize provisioning from a live waiter or its artifact.
 5. Confirm disk and protected pointers; the child proves E-to-P compatibility before mutation. Local tests do not replace that exact-source proof; never manually deploy.
 
@@ -299,19 +299,17 @@ failed. Never rerun **R** or invoke an installer.
 See the [recovery-bootstrap ADR](adr/recovery-bootstrap-retained-abort.md#operator-recovery-deployment-for-a-report-only-invalid-marker)
 for the exact evidence and tuple contract.
 
-For a host-tools closure change, **C** changes pinned members and pin-only **P**
-selects their exact digests; **P** descends from **C**. Default order is C→P,
-then exact-P Security/AUTO and backup. The sole ordering exception is one
-source-bound backup `operation=create` during the original AUTO readiness wait,
-only after exact-SHA Security PASS and confirmation that the backup runtime is
-already installed; let that waiter reach its exact terminal missing-**C** result.
-Never provision while AUTO is live or from its artifact. Then follow the
-[host-tools ADR](adr/production-host-tools-provisioning.md): separate failed
-exact-P `mode=preflight` authority, fresh same-P passing preflight, and its one
-documented all-jobs AUTO retry. Recheck exact-P Security and unexpired
-source-bound backup; expired proof fails closed and needs a new exact-P Security
-attempt/normal chain. Keep AUTO's backup and 1,800-second slot gates; never
-rerun a child or manually deploy.
+For a host-tools closure change, require exact-C full Security. C's AUTO may
+terminally refuse strict old-pin resolution before dispatch; verify no mutation
+and never force a no-op. On P, require exact Security and a separate
+`mode=preflight` that builds and attests C. Let the original AUTO finish only
+with the authenticated missing-C host-readiness refusal; its backup must pass
+and no child, transfer, write, live waiter or transaction may remain. Provision
+using only that exact P artifact/run/attempt, require fresh same-P preflight,
+then retry all jobs once on the original AUTO. Revalidate Security and backup;
+never provision from AUTO or while active. The
+[host-tools ADR](adr/production-host-tools-provisioning.md) defines the exact
+artifact and failure evidence. Never rerun a child or manually deploy.
 Do not run `platform_build_release.sh` or `platform_release_deploy.sh` directly for a normal release.
 They are workflow implementation details; direct server execution is limited to explicitly authorized recovery or rollback.
 

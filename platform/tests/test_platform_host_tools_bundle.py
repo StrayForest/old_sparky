@@ -29,6 +29,7 @@ from unittest.mock import patch
 from tools import platform_host_tools_bundle as bundle
 from tools import platform_host_tools_installed_check as installed_check
 from tools import platform_host_tools_candidate as candidate
+from tools import platform_ci_classifier as ci_classifier
 from tools import platform_host_tools_pin as pin
 from tools import platform_host_tools_provision_operator as operator_provisioner
 from tools import platform_readonly_live_readiness as live_readiness
@@ -2482,29 +2483,63 @@ class HostToolsBundleTests(unittest.TestCase):
         self.assertIn("`CURRENT.md` owns the installed active generation.", adr)
         self.assertNotIn("25c67089fdfca99f58d801cc529bb0e987f5ecf8", adr)
 
-    def _installed_generation_fixture(self, root: Path) -> Path:
-        source_root = root / "pinned-source"
-        pinned_tools = source_root / "platform" / "tools"
-        pinned_tools.mkdir(parents=True)
-        contract = pin._read_pin(REPO_ROOT)
-        for record in contract["closure"]:
-            name = Path(record["path"]).name
-            path = pinned_tools / name
-            path.write_bytes(self._pinned_source_bytes(f"platform/tools/{name}"))
-            path.chmod(int(record["mode"]))
-        for name in ("platform_host_tools_bundle.py", "platform_host_tools_pin.py"):
-            path = pinned_tools / name
-            path.write_bytes(self._pinned_source_bytes(f"platform/tools/{name}"))
-            path.chmod(stat.S_IMODE((TOOLS_ROOT / name).stat().st_mode))
-        bundle_path = pinned_tools / "platform_host_tools_bundle.py"
-        spec = importlib.util.spec_from_file_location("pinned_host_tools_bundle_fixture", bundle_path)
-        self.assertIsNotNone(spec)
-        self.assertIsNotNone(spec.loader)
-        pinned_bundle = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(pinned_bundle)
-        archive = root / "host-tools.zip"
-        pinned_bundle.build_bundle(source_root, PIN_SHA, archive)
-        verified = bundle.verify_bundle(archive, expected_source_sha=PIN_SHA)
+    def _installed_generation_fixture(
+        self, root: Path, *, toolset_version: str | None = None, source_from_pin: bool = False
+    ) -> Path:
+        active_pin = pin._read_pin(REPO_ROOT)
+        active_pin_paths = {
+            str(record["path"]).removeprefix("platform/tools/")
+            for record in active_pin["closure"]
+        }
+        selected_version = toolset_version or next(
+            str(layout["toolset_version"])
+            for layout in bundle.SUPPORTED_LAYOUTS
+            if set(layout["files"]) == active_pin_paths
+        )
+        layout = next(
+            layout
+            for layout in bundle.SUPPORTED_LAYOUTS
+            if layout["toolset_version"] == selected_version
+        )
+        names = layout["files"]
+        records = [
+            {
+                "path": name,
+                "sha256": hashlib.sha256(
+                    self._pinned_source_bytes(f"platform/tools/{name}")
+                    if source_from_pin
+                    else (TOOLS_ROOT / name).read_bytes()
+                ).hexdigest(),
+                "mode": bundle.EXECUTABLE_MODE,
+            }
+            for name in names
+        ]
+        records.append(
+            {
+                "path": "capabilities.txt",
+                "sha256": hashlib.sha256(
+                    bundle._capabilities_text(PIN_SHA, layout)
+                ).hexdigest(),
+                "mode": bundle.DATA_MODE,
+            }
+        )
+        records.sort(key=lambda record: str(record["path"]))
+        manifest = bundle._manifest(PIN_SHA, records, layout)
+        verified = {
+            "manifest": manifest,
+            "members": {
+                **{
+                    name: (
+                        self._pinned_source_bytes(f"platform/tools/{name}")
+                        if source_from_pin
+                        else (TOOLS_ROOT / name).read_bytes()
+                    )
+                    for name in names
+                },
+                "capabilities.txt": bundle._capabilities_text(PIN_SHA, layout),
+                "manifest.json": bundle._canonical_json(manifest),
+            },
+        }
         generation = root / "installed-generation"
         generation.mkdir()
         members = verified["members"]
@@ -2578,7 +2613,11 @@ class HostToolsBundleTests(unittest.TestCase):
         generation_root.mkdir(parents=True)
         staged_root = root / "staged"
         staged_root.mkdir()
-        staged = self._installed_generation_fixture(staged_root)
+        staged = self._installed_generation_fixture(
+            staged_root,
+            toolset_version="production-host-tools-v4",
+            source_from_pin=True,
+        )
         shutil.copytree(staged, generation_root / PIN_SHA, copy_function=shutil.copy2)
         (generation_root / PIN_SHA).chmod(0o555)
         return source_root, app, generation_root, target_sha, "a" * 40
@@ -2640,10 +2679,11 @@ class HostToolsBundleTests(unittest.TestCase):
             yield
 
     def _verify_installed_fixture(self, generation: Path) -> dict[str, object]:
+        manifest = json.loads((generation / "manifest.json").read_text(encoding="ascii"))
         return bundle.verify_installed_generation(
             generation,
             expected_source_sha=PIN_SHA,
-            expected_toolset_version="production-host-tools-v4",
+            expected_toolset_version=str(manifest["toolset_version"]),
             expected_uid=os.geteuid(),
             expected_gid=os.getegid(),
         )
@@ -2815,21 +2855,25 @@ class HostToolsBundleTests(unittest.TestCase):
                     )
 
     def test_installed_generation_verifies_manifest_normalized_modes(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            generation = self._installed_generation_fixture(Path(temporary))
-            try:
-                result = self._verify_installed_fixture(generation)
-                self.assertEqual(result["source_sha"], PIN_SHA)
-                self.assertEqual(result["files_verified"], len(pin.CPU_DIAGNOSTIC_HOST_TOOL_NAMES))
-                self.assertIs(result["normalized_modes_verified"], True)
-                source_member = REPO_ROOT / "platform/tools/platform_validate_edge_policy.py"
-                installed_member = generation / source_member.name
-                self.assertEqual(stat.S_IMODE(source_member.stat().st_mode), 0o644)
-                self.assertEqual(
-                    stat.S_IMODE(installed_member.stat().st_mode), bundle.EXECUTABLE_MODE
+        for layout in bundle.SUPPORTED_LAYOUTS:
+            version = str(layout["toolset_version"])
+            with self.subTest(toolset_version=version), tempfile.TemporaryDirectory() as temporary:
+                generation = self._installed_generation_fixture(
+                    Path(temporary), toolset_version=version
                 )
-            finally:
-                generation.chmod(0o700)
+                try:
+                    result = self._verify_installed_fixture(generation)
+                    self.assertEqual(result["source_sha"], PIN_SHA)
+                    self.assertEqual(result["files_verified"], len(layout["files"]))
+                    self.assertIs(result["normalized_modes_verified"], True)
+                    source_member = REPO_ROOT / "platform/tools/platform_validate_edge_policy.py"
+                    installed_member = generation / source_member.name
+                    self.assertIn(stat.S_IMODE(source_member.stat().st_mode), {0o644, 0o755})
+                    self.assertEqual(
+                        stat.S_IMODE(installed_member.stat().st_mode), bundle.EXECUTABLE_MODE
+                    )
+                finally:
+                    generation.chmod(0o700)
 
     def test_readiness_source_binding_uses_the_active_release_pin(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -3186,6 +3230,7 @@ class HostToolsBundleTests(unittest.TestCase):
             root = Path(temporary)
             generation = self._installed_generation_fixture(root)
             member = generation / "platform_validate_edge_policy.py"
+            original_member_bytes = member.read_bytes()
             try:
                 generation.chmod(0o700)
                 member.chmod(0o644)
@@ -3203,9 +3248,7 @@ class HostToolsBundleTests(unittest.TestCase):
 
                 generation.chmod(0o700)
                 member.chmod(0o644)
-                member.write_bytes(bundle.verify_bundle(
-                    root / "host-tools.zip", expected_source_sha=PIN_SHA
-                )["members"][member.name])
+                member.write_bytes(original_member_bytes)
                 member.chmod(bundle.EXECUTABLE_MODE)
                 (generation / "unexpected.txt").write_text("extra", encoding="ascii")
                 generation.chmod(0o555)
@@ -3876,6 +3919,191 @@ class HostToolsBundleTests(unittest.TestCase):
         )
         os.chmod(tools / "platform_host_tools_bundle.py", 0o644)
         return source_root
+
+    def _c_bootstrap_git_fixture(
+        self,
+        root: Path,
+        *,
+        extra_changed_path: str | None = None,
+        change_pin: bool = False,
+        corrupt_old_pin_record: bool = False,
+        missing_candidate_member: bool = False,
+    ) -> tuple[Path, str, str]:
+        source_root = root / "c-bootstrap-source"
+        tools = source_root / "platform" / "tools"
+        contracts = source_root / "platform" / "contracts"
+        tools.mkdir(parents=True)
+        contracts.mkdir()
+
+        def git(*args: str) -> str:
+            completed = subprocess.run(
+                ["/usr/bin/git", "-C", str(source_root), *args],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            return completed.stdout.strip()
+
+        subprocess.run(["/usr/bin/git", "-C", str(source_root), "init", "--quiet"], check=True)
+        git("config", "user.name", "C bootstrap fixture")
+        git("config", "user.email", "c-bootstrap@example.invalid")
+        git("remote", "add", "origin", "https://github.com/StrayForest/old_sparky.git")
+
+        # The synthetic immutable C2 tree has the exact supported v4 layout.
+        # Candidate members are source data; only the v4 records are bound by
+        # the active C2 pin in this fixture.
+        for name in pin.CANDIDATE_RELEASE_HOST_TOOL_NAMES:
+            source = TOOLS_ROOT / name
+            destination = tools / name
+            destination.write_bytes(source.read_bytes())
+            os.chmod(destination, stat.S_IMODE(source.stat().st_mode))
+        old_groups = (
+            ("PREPARE_ARTIFACT_FILES", bundle.PREPARE_ARTIFACT_FILES),
+            ("PRODUCTION_DEPLOY_CONTROL_FILES", bundle.PRODUCTION_DEPLOY_CONTROL_FILES),
+            ("RETAINED_LOAD_ARTIFACT_FILES", bundle.RETAINED_LOAD_ARTIFACT_FILES),
+            ("CPU_DIAGNOSTIC_CONTROL_FILES", bundle.CPU_DIAGNOSTIC_CONTROL_FILES),
+        )
+        old_bundle = "".join(
+            f"{group} = ({', '.join(json.dumps(name) for name in names)},)\n"
+            for group, names in old_groups
+        ) + (
+            "HOST_TOOL_FILES = (PREPARE_ARTIFACT_FILES + "
+            "PRODUCTION_DEPLOY_CONTROL_FILES + RETAINED_LOAD_ARTIFACT_FILES + "
+            "CPU_DIAGNOSTIC_CONTROL_FILES)\n"
+        )
+        (tools / "platform_host_tools_bundle.py").write_text(old_bundle, encoding="ascii")
+        os.chmod(tools / "platform_host_tools_bundle.py", 0o644)
+        subprocess.run(
+            ["/usr/bin/git", "-C", str(source_root), "add", "-A"], check=True
+        )
+        subprocess.run(
+            ["/usr/bin/git", "-C", str(source_root), "commit", "--quiet", "-m", "C2 generation"],
+            check=True,
+        )
+        c2_sha = git("rev-parse", "HEAD")
+
+        old_records = []
+        for name in pin.CPU_DIAGNOSTIC_HOST_TOOL_NAMES:
+            path = tools / name
+            old_records.append(
+                {
+                    "mode": stat.S_IMODE(path.stat().st_mode),
+                    "path": f"platform/tools/{name}",
+                    "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                }
+            )
+        if corrupt_old_pin_record:
+            old_records[0]["sha256"] = "0" * 64
+        active_pin = {
+            "schema": pin.SCHEMA,
+            "repository": pin.EXPECTED_REPOSITORY,
+            "host_tools_sha": c2_sha,
+            "closure": old_records,
+        }
+        (contracts / "host_tools_pin.json").write_text(
+            json.dumps(active_pin, sort_keys=True, separators=(",", ":")) + "\n",
+            encoding="ascii",
+        )
+        subprocess.run(
+            ["/usr/bin/git", "-C", str(source_root), "add", "platform/contracts/host_tools_pin.json"],
+            check=True,
+        )
+        subprocess.run(
+            ["/usr/bin/git", "-C", str(source_root), "commit", "--quiet", "-m", "active C2 pin"],
+            check=True,
+        )
+        before_sha = git("rev-parse", "HEAD")
+
+        (tools / "platform_host_tools_bundle.py").write_bytes(
+            (TOOLS_ROOT / "platform_host_tools_bundle.py").read_bytes()
+        )
+        (tools / "platform_host_tools_pin.py").write_bytes(
+            (TOOLS_ROOT / "platform_host_tools_pin.py").read_bytes()
+        )
+        os.chmod(tools / "platform_host_tools_bundle.py", 0o644)
+        os.chmod(tools / "platform_host_tools_pin.py", 0o644)
+        if missing_candidate_member:
+            (tools / pin.CANDIDATE_RELEASE_HOST_TOOL_NAMES[-1]).unlink()
+        if change_pin:
+            active_pin["host_tools_sha"] = "f" * 40
+            (contracts / "host_tools_pin.json").write_text(
+                json.dumps(active_pin, sort_keys=True, separators=(",", ":")) + "\n",
+                encoding="ascii",
+            )
+        if extra_changed_path is not None:
+            extra = source_root / extra_changed_path
+            extra.parent.mkdir(parents=True, exist_ok=True)
+            extra.write_text("unapproved\n", encoding="ascii")
+        subprocess.run(
+            ["/usr/bin/git", "-C", str(source_root), "add", "-A"], check=True
+        )
+        subprocess.run(
+            ["/usr/bin/git", "-C", str(source_root), "commit", "--quiet", "-m", "candidate C"],
+            check=True,
+        )
+        return source_root, before_sha, git("rev-parse", "HEAD")
+
+    def _validate_c_bootstrap_fixture(
+        self, source_root: Path, before_sha: str, target_sha: str, **overrides: str
+    ) -> None:
+        fields = {
+            "target_sha": target_sha,
+            "before_sha": before_sha,
+            "expected_repository": "StrayForest/old_sparky",
+            "event_name": "push",
+            "ref": "refs/heads/dev",
+            "route_class": "full",
+            "route_reason": ci_classifier.CANDIDATE_PACKAGING_REASON,
+            "deployable": "false",
+            "runtime_sensitive": "false",
+            "fallback": "false",
+            "expected_gates": json.dumps(
+                list(ci_classifier.FULL_GATE_IDS), separators=(",", ":")
+            ),
+        }
+        fields.update(overrides)
+        pin.validate_c_bootstrap(source_root, **fields)
+
+    def test_c_bootstrap_validation_is_no_output_and_checks_two_source_generations(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="c-bootstrap-valid-") as temporary:
+            source_root, before_sha, target_sha = self._c_bootstrap_git_fixture(Path(temporary))
+            result = self._validate_c_bootstrap_fixture(source_root, before_sha, target_sha)
+            self.assertIsNone(result)
+
+    def test_c_bootstrap_validation_rejects_untrusted_route_metadata(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="c-bootstrap-route-") as temporary:
+            source_root, before_sha, target_sha = self._c_bootstrap_git_fixture(Path(temporary))
+            for override in (
+                {"event_name": "pull_request"},
+                {"ref": "refs/heads/main"},
+                {"route_class": "web-pr-only"},
+                {"route_reason": "ordinary full route"},
+                {"deployable": "true"},
+                {"runtime_sensitive": "true"},
+                {"fallback": "true"},
+                {"expected_gates": "[]"},
+            ):
+                with self.subTest(override=override), self.assertRaises(pin.HostToolsPinError):
+                    self._validate_c_bootstrap_fixture(
+                        source_root, before_sha, target_sha, **override
+                    )
+
+    def test_c_bootstrap_validation_rejects_paths_pin_and_immutable_closure_drift(self) -> None:
+        fixtures = (
+            {"extra_changed_path": "platform/apps/not-c.py"},
+            {"change_pin": True},
+            {"corrupt_old_pin_record": True},
+            {"missing_candidate_member": True},
+        )
+        for fixture_options in fixtures:
+            with self.subTest(fixture_options=fixture_options), tempfile.TemporaryDirectory(
+                prefix="c-bootstrap-negative-"
+            ) as temporary:
+                source_root, before_sha, target_sha = self._c_bootstrap_git_fixture(
+                    Path(temporary), **fixture_options
+                )
+                with self.assertRaises(pin.HostToolsPinError):
+                    self._validate_c_bootstrap_fixture(source_root, before_sha, target_sha)
 
     def test_bundle_is_deterministic_and_separates_closures(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -5249,8 +5477,18 @@ raise SystemExit(module.main(["host-capabilities"]))
         pin_payload = json.loads(
             (REPO_ROOT / pin.PIN_RELATIVE_PATH).read_text(encoding="utf-8")
         )
+        active_paths = {
+            str(record["path"]).removeprefix("platform/tools/")
+            for record in pin_payload["closure"]
+        }
+        active_layouts = [
+            layout for layout in bundle.SUPPORTED_LAYOUTS
+            if set(layout["files"]) == active_paths
+        ]
+        self.assertEqual(len(active_layouts), 1)
+        active_layout = active_layouts[0]
         expected_paths = {
-            f"platform/tools/{name}" for name in pin.CPU_DIAGNOSTIC_HOST_TOOL_NAMES
+            f"platform/tools/{name}" for name in active_layout["files"]
         }
         checked_in_pin_records = pin_payload["closure"]
         self.assertEqual(

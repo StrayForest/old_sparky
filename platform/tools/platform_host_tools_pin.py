@@ -187,6 +187,82 @@ def _git(source_root: Path, *arguments: str, check: bool = True) -> str:
     return completed.stdout.strip()
 
 
+def _git_bytes(source_root: Path, *arguments: str, max_bytes: int) -> bytes:
+    try:
+        completed = subprocess.run(
+            ["git", "-C", str(source_root), *arguments],
+            check=True,
+            capture_output=True,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise HostToolsPinError("host-tools source Git object is unavailable") from exc
+    if len(completed.stdout) > max_bytes:
+        raise HostToolsPinError("host-tools source Git object exceeds its bound")
+    return completed.stdout
+
+
+def _git_blob(source_root: Path, commit: str, path: str) -> tuple[int, bytes]:
+    """Read one bounded regular file and its mode from an immutable Git tree."""
+    if not isinstance(path, str) or not path or path.startswith("/") or ".." in Path(path).parts:
+        raise HostToolsPinError("host-tools source path is invalid")
+    entry = _git_bytes(source_root, "ls-tree", "-z", commit, "--", path, max_bytes=4096)
+    try:
+        header, listed_path = entry.rstrip(b"\0").split(b"\t", 1)
+        mode_raw, kind, _object_sha = header.split(b" ", 2)
+        decoded_path = listed_path.decode("utf-8", errors="strict")
+        mode = int(mode_raw, 8)
+    except (ValueError, UnicodeError) as exc:
+        raise HostToolsPinError("host-tools source tree entry is invalid") from exc
+    if kind != b"blob" or decoded_path != path or mode not in {0o100644, 0o100755}:
+        raise HostToolsPinError("host-tools source tree entry is not a regular file")
+    contents = _git_bytes(source_root, "show", f"{commit}:{path}", max_bytes=MAX_FILE_BYTES)
+    return mode & 0o777, contents
+
+
+def _validate_git_closure(
+    source_root: Path,
+    commit: str,
+    records: object,
+    expected_paths: tuple[str, ...],
+    *,
+    exact_records: bool = True,
+) -> None:
+    if (
+        not isinstance(records, list)
+        or len(records) != len(expected_paths)
+        or not expected_paths
+        or len(expected_paths) > MAX_CLOSURE_FILES
+        or len(set(expected_paths)) != len(expected_paths)
+    ):
+        raise HostToolsPinError("host-tools Git closure is invalid")
+    total_bytes = 0
+    for record, expected_path in zip(records, expected_paths):
+        if not isinstance(record, Mapping):
+            raise HostToolsPinError("host-tools Git closure record is invalid")
+        if exact_records:
+            if set(record) != {"mode", "path", "sha256"}:
+                raise HostToolsPinError("host-tools Git closure record is invalid")
+        elif set(record) != {"path"}:
+            raise HostToolsPinError("candidate C source path record is invalid")
+        path = record.get("path")
+        if path != expected_path or PATH_RE.fullmatch(str(path)) is None:
+            raise HostToolsPinError("host-tools Git closure order or path is invalid")
+        mode, contents = _git_blob(source_root, commit, expected_path)
+        total_bytes += len(contents)
+        if len(contents) > MAX_FILE_BYTES or mode not in {0o644, 0o755}:
+            raise HostToolsPinError("host-tools Git closure member exceeds its bound")
+        if exact_records and (
+            type(record.get("mode")) is not int
+            or record["mode"] != mode
+            or not isinstance(record.get("sha256"), str)
+            or SHA256_RE.fullmatch(str(record["sha256"])) is None
+            or record["sha256"] != hashlib.sha256(contents).hexdigest()
+        ):
+            raise HostToolsPinError("host-tools Git closure differs from its immutable source")
+    if total_bytes > 4 * 1024 * 1024:
+        raise HostToolsPinError("host-tools Git closure exceeds its total size bound")
+
+
 def _repository_from_remote(remote: str) -> str:
     value = remote.strip()
     if value.endswith(".git"):
@@ -305,9 +381,15 @@ def _bundle_file_names(source_root: Path, *, release_layout: bool = False) -> tu
     finally:
         if descriptor >= 0:
             os.close(descriptor)
-    # The closure declaration is deliberately simple and bounded.  Importing
-    # target source here would make a source-only pin gate depend on arbitrary
-    # module imports, so parse only its literal HOST_TOOL_FILES tuple.
+    return _bundle_file_names_from_source(source)
+
+
+def _bundle_file_names_from_source(source: str) -> tuple[str, ...]:
+    """Parse only the bounded literal bundle closure from immutable source bytes."""
+    if not isinstance(source, str) or len(source.encode("utf-8")) > MAX_SOURCE_CONTRACT_BYTES:
+        raise HostToolsPinError("host-tools bundle declaration exceeds its bound")
+    # Importing target source would make a source-only pin gate depend on
+    # arbitrary module code, so parse only its literal HOST_TOOL_FILES tuple.
     declarations = list(
         re.finditer(
             r"(?ms)^HOST_TOOL_FILES\s*=\s*(?:\((?P<parenthesized>.*?)\)|(?P<bare>[^\n]+))\s*$",
@@ -488,6 +570,171 @@ def resolve_pin(
     return host_tools_sha
 
 
+def validate_c_bootstrap(
+    source_root: Path,
+    *,
+    target_sha: str,
+    before_sha: str,
+    expected_repository: str = EXPECTED_REPOSITORY,
+    event_name: str,
+    ref: str,
+    route_class: str,
+    route_reason: str,
+    deployable: str,
+    runtime_sensitive: str,
+    fallback: str,
+    expected_gates: str,
+) -> None:
+    """Validate the non-activating C source route without resolving a host pin.
+
+    This is intentionally narrower than ``resolve_pin``. It proves the active
+    installed generation remains pinned to immutable C2, and independently
+    validates the exact candidate C bundle closure. It emits no SHA and never
+    supplies deployment authority.
+    """
+    if expected_repository != EXPECTED_REPOSITORY:
+        raise HostToolsPinError("host-tools repository policy is invalid")
+    if event_name != "push" or ref != "refs/heads/dev":
+        raise HostToolsPinError("C bootstrap event is not an allowed dev push")
+    if (
+        route_class != "full"
+        or route_reason
+        != "trusted candidate-packaging change requires full verification and is non-deployable"
+        or deployable != "false"
+        or runtime_sensitive != "false"
+        or fallback != "false"
+    ):
+        raise HostToolsPinError("C bootstrap classifier route is not exact")
+    try:
+        gates = json.loads(expected_gates)
+    except (TypeError, json.JSONDecodeError) as exc:
+        raise HostToolsPinError("C bootstrap full-gate declaration is invalid") from exc
+    try:
+        if __package__:
+            from .platform_ci_classifier import FULL_GATE_IDS, HOST_TOOLS_PROVISIONING_FILES
+        else:  # pragma: no cover - exercised by the runner-side CLI
+            from platform_ci_classifier import FULL_GATE_IDS, HOST_TOOLS_PROVISIONING_FILES
+    except ImportError as exc:  # pragma: no cover - a broken verifier package
+        raise HostToolsPinError("C bootstrap classifier contract is unavailable") from exc
+    if gates != list(FULL_GATE_IDS):
+        raise HostToolsPinError("C bootstrap must retain every full verification gate")
+    if (
+        not isinstance(source_root, Path)
+        or not source_root.is_absolute()
+        or source_root.is_symlink()
+        or not source_root.is_dir()
+    ):
+        raise HostToolsPinError("C bootstrap source root is unsafe")
+    if SHA_RE.fullmatch(target_sha) is None or SHA_RE.fullmatch(before_sha) is None:
+        raise HostToolsPinError("C bootstrap source range is invalid")
+    if target_sha == before_sha:
+        raise HostToolsPinError("C bootstrap source range is empty")
+    if _git(source_root, "rev-parse", "--verify", "HEAD^{commit}") != target_sha:
+        raise HostToolsPinError("C bootstrap checkout is not the requested target")
+    if _git(source_root, "status", "--porcelain", "--untracked-files=all"):
+        raise HostToolsPinError("C bootstrap checkout is not clean")
+    if _git(
+        source_root, "merge-base", "--is-ancestor", before_sha, target_sha, check=False
+    ) != "0":
+        raise HostToolsPinError("C bootstrap before SHA is not an ancestor")
+    changed_raw = _git_bytes(
+        source_root,
+        "diff", "--name-only", "--no-renames", "-z", before_sha, target_sha,
+        "--", max_bytes=256 * 1024,
+    )
+    try:
+        changed_paths = [
+            item.decode("utf-8", errors="strict")
+            for item in changed_raw.rstrip(b"\0").split(b"\0")
+            if item
+        ]
+    except UnicodeError as exc:
+        raise HostToolsPinError("C bootstrap changed-file list is invalid") from exc
+    if not changed_paths or len(changed_paths) != len(set(changed_paths)):
+        raise HostToolsPinError("C bootstrap changed-file list is invalid")
+    allowed_changed = set(HOST_TOOLS_PROVISIONING_FILES)
+    if any(
+        path not in allowed_changed and not path.startswith("platform/docs/")
+        for path in changed_paths
+    ) or not any(path in allowed_changed for path in changed_paths):
+        raise HostToolsPinError("C bootstrap changed paths escape the closed family")
+    remote_repository = _repository_from_remote(
+        _git(source_root, "remote", "get-url", "origin")
+    )
+    if remote_repository != expected_repository:
+        raise HostToolsPinError("host-tools source repository does not match policy")
+
+    target_pin_bytes = _git_bytes(
+        source_root, "show", f"{target_sha}:{PIN_RELATIVE_PATH.as_posix()}",
+        max_bytes=MAX_PIN_BYTES,
+    )
+    before_pin_bytes = _git_bytes(
+        source_root, "show", f"{before_sha}:{PIN_RELATIVE_PATH.as_posix()}",
+        max_bytes=MAX_PIN_BYTES,
+    )
+    if target_pin_bytes != before_pin_bytes:
+        raise HostToolsPinError("C bootstrap changed the active host-tools pin")
+    current_pin_path = source_root / PIN_RELATIVE_PATH
+    if current_pin_path.read_bytes() != target_pin_bytes:
+        raise HostToolsPinError("C bootstrap checkout pin differs from its Git blob")
+    payload = _read_pin(source_root)
+    if set(payload) != {"schema", "repository", "host_tools_sha", "closure"}:
+        raise HostToolsPinError("active host-tools pin schema is not closed")
+    if type(payload.get("schema")) is not int or payload.get("schema") != SCHEMA:
+        raise HostToolsPinError("active host-tools pin schema version is invalid")
+    if payload.get("repository") != expected_repository:
+        raise HostToolsPinError("active host-tools pin repository is invalid")
+    pinned_sha = payload.get("host_tools_sha")
+    if not isinstance(pinned_sha, str) or SHA_RE.fullmatch(pinned_sha) is None:
+        raise HostToolsPinError("active host-tools pin SHA is invalid")
+    _validate_commit(source_root, pinned_sha, target_sha)
+    if _git(
+        source_root, "merge-base", "--is-ancestor", pinned_sha, before_sha, check=False
+    ) != "0":
+        raise HostToolsPinError("active host-tools generation is newer than the base")
+    pinned_bundle = _git_bytes(
+        source_root,
+        "show", f"{pinned_sha}:platform/tools/platform_host_tools_bundle.py",
+        max_bytes=MAX_SOURCE_CONTRACT_BYTES,
+    )
+    try:
+        pinned_names = _bundle_file_names_from_source(
+            pinned_bundle.decode("utf-8", errors="strict")
+        )
+    except UnicodeError as exc:
+        raise HostToolsPinError("active host-tools bundle declaration is invalid") from exc
+    _validate_git_closure(
+        source_root,
+        pinned_sha,
+        payload.get("closure"),
+        tuple(f"platform/tools/{name}" for name in pinned_names),
+    )
+
+    candidate_bundle = _git_bytes(
+        source_root,
+        "show", f"{target_sha}:platform/tools/platform_host_tools_bundle.py",
+        max_bytes=MAX_SOURCE_CONTRACT_BYTES,
+    )
+    try:
+        candidate_names = _bundle_file_names_from_source(
+            candidate_bundle.decode("utf-8", errors="strict")
+        )
+    except UnicodeError as exc:
+        raise HostToolsPinError("candidate C bundle declaration is invalid") from exc
+    if candidate_names != CANDIDATE_RELEASE_HOST_TOOL_NAMES:
+        raise HostToolsPinError("candidate C bundle closure is not the exact v5 layout")
+    candidate_records = [
+        {"path": f"platform/tools/{name}"} for name in candidate_names
+    ]
+    _validate_git_closure(
+        source_root,
+        target_sha,
+        candidate_records,
+        tuple(f"platform/tools/{name}" for name in candidate_names),
+        exact_records=False,
+    )
+
+
 def validate_release_pin(
     release_root: Path,
     *,
@@ -649,6 +896,19 @@ def _parser() -> argparse.ArgumentParser:
     resolve.add_argument("--target-sha", required=True)
     resolve.add_argument("--expected-repository", required=True)
     resolve.add_argument("--private-output")
+    bootstrap = subparsers.add_parser("validate-c-bootstrap")
+    bootstrap.add_argument("--source-root", required=True)
+    bootstrap.add_argument("--target-sha", required=True)
+    bootstrap.add_argument("--before-sha", required=True)
+    bootstrap.add_argument("--expected-repository", required=True)
+    bootstrap.add_argument("--event-name", required=True)
+    bootstrap.add_argument("--ref", required=True)
+    bootstrap.add_argument("--route-class", required=True)
+    bootstrap.add_argument("--route-reason", required=True)
+    bootstrap.add_argument("--deployable", required=True)
+    bootstrap.add_argument("--runtime-sensitive", required=True)
+    bootstrap.add_argument("--fallback", required=True)
+    bootstrap.add_argument("--expected-gates", required=True)
     return parser
 
 
@@ -667,6 +927,22 @@ def main(argv: list[str] | None = None) -> int:
                 _write_private_pin_output(
                     Path(arguments.private_output), host_tools_sha
                 )
+            return 0
+        if arguments.command == "validate-c-bootstrap":
+            validate_c_bootstrap(
+                Path(arguments.source_root),
+                target_sha=arguments.target_sha,
+                before_sha=arguments.before_sha,
+                expected_repository=arguments.expected_repository,
+                event_name=arguments.event_name,
+                ref=arguments.ref,
+                route_class=arguments.route_class,
+                route_reason=arguments.route_reason,
+                deployable=arguments.deployable,
+                runtime_sensitive=arguments.runtime_sensitive,
+                fallback=arguments.fallback,
+                expected_gates=arguments.expected_gates,
+            )
             return 0
     except HostToolsPinError as exc:
         if exc.diagnostic_code in {"shallow_history", "missing_pinned_commit"}:

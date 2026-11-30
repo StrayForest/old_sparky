@@ -546,7 +546,40 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Validate non-activating C source closure against immutable C2 pin
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/dev' && needs.classifier.outputs.class == 'full' && needs.classifier.outputs.reason == 'trusted candidate-packaging change requires full verification and is non-deployable' && needs.classifier.outputs.deployable == 'false' && needs.classifier.outputs.runtime_sensitive == 'false' && needs.classifier.outputs.fallback == 'false' }}
+        shell: bash
+        env:
+          TARGET_SHA: ${{ needs.classifier.outputs.target_sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+          EXPECTED_REPOSITORY: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref }}
+          ROUTE_CLASS: ${{ needs.classifier.outputs.class }}
+          ROUTE_REASON: ${{ needs.classifier.outputs.reason }}
+          ROUTE_DEPLOYABLE: ${{ needs.classifier.outputs.deployable }}
+          ROUTE_RUNTIME_SENSITIVE: ${{ needs.classifier.outputs.runtime_sensitive }}
+          ROUTE_FALLBACK: ${{ needs.classifier.outputs.fallback }}
+          EXPECTED_GATES: ${{ needs.classifier.outputs.expected_gates }}
+        run: |
+          set -euo pipefail
+          test "$EXPECTED_REPOSITORY" = "StrayForest/old_sparky"
+          /usr/bin/python3 platform/tools/platform_host_tools_pin.py validate-c-bootstrap \
+            --source-root "$GITHUB_WORKSPACE" \
+            --target-sha "$TARGET_SHA" \
+            --before-sha "$BEFORE_SHA" \
+            --expected-repository "$EXPECTED_REPOSITORY" \
+            --event-name "$EVENT_NAME" \
+            --ref "$REF_NAME" \
+            --route-class "$ROUTE_CLASS" \
+            --route-reason "$ROUTE_REASON" \
+            --deployable "$ROUTE_DEPLOYABLE" \
+            --runtime-sensitive "$ROUTE_RUNTIME_SENSITIVE" \
+            --fallback "$ROUTE_FALLBACK" \
+            --expected-gates "$EXPECTED_GATES"
+
       - name: Resolve and verify canonical host-tools pin against full target history
+        if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/dev' && needs.classifier.outputs.class == 'full' && needs.classifier.outputs.reason == 'trusted candidate-packaging change requires full verification and is non-deployable' && needs.classifier.outputs.deployable == 'false' && needs.classifier.outputs.runtime_sensitive == 'false' && needs.classifier.outputs.fallback == 'false') }}
         shell: bash
         env:
           TARGET_SHA: ${{ github.sha }}

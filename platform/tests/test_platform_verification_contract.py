@@ -3925,16 +3925,54 @@ except lock.VerificationLockError as exc:
                 for issue in host_tools_pin_verification_issues(missing_pin_resolver)
             )
         )
-        missing_pin_history = workflow_text.replace(
-            "          ref: ${{ github.sha }}\n"
-            "          fetch-depth: 0\n"
-            "          persist-credentials: false\n"
-            "      - name: Resolve and verify canonical host-tools pin against full target history",
-            "          ref: ${{ github.sha }}\n"
-            "          fetch-depth: 1\n"
-            "          persist-credentials: false\n"
-            "      - name: Resolve and verify canonical host-tools pin against full target history",
+        missing_c_bootstrap_fallback_guard = workflow_text.replace(
+            "needs.classifier.outputs.fallback == 'false' }}",
+            "needs.classifier.outputs.fallback == 'true' }}",
             1,
+        )
+        self.assertTrue(
+            any(
+                "C bootstrap validator is missing no-fallback C route" in issue
+                for issue in host_tools_pin_verification_issues(
+                    missing_c_bootstrap_fallback_guard
+                )
+            )
+        )
+        c_bootstrap_with_activation_output = workflow_text.replace(
+            "--expected-gates \"$EXPECTED_GATES\"\n",
+            "--expected-gates \"$EXPECTED_GATES\" > \"$RUNNER_TEMP/host-tools-sha\"\n",
+            1,
+        )
+        self.assertTrue(
+            any(
+                "must not emit activation or resolved-pin output" in issue
+                for issue in host_tools_pin_verification_issues(
+                    c_bootstrap_with_activation_output
+                )
+            )
+        )
+        strict_resolver_unconditional_skip = workflow_text.replace(
+            "if: ${{ !(github.event_name == 'push'",
+            "if: ${{ true || !(github.event_name == 'push'",
+            1,
+        )
+        self.assertTrue(
+            any(
+                "strict host-tools resolver must remain active outside the exact C bootstrap route" in issue
+                for issue in host_tools_pin_verification_issues(
+                    strict_resolver_unconditional_skip
+                )
+            )
+        )
+        preflight_start = workflow_text.index("  host-tools-pin-preflight:\n")
+        fetch_depth_start = workflow_text.index("          fetch-depth: 0\n", preflight_start)
+        missing_pin_history = (
+            workflow_text[:fetch_depth_start]
+            + workflow_text[fetch_depth_start:].replace(
+                "          fetch-depth: 0\n",
+                "          fetch-depth: 1\n",
+                1,
+            )
         )
         self.assertTrue(
             any(

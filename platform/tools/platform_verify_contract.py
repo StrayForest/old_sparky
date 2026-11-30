@@ -1925,6 +1925,50 @@ def host_tools_pin_verification_issues(security_text: str) -> list[str]:
         step for step in _workflow_step_blocks(block)
         if "platform_host_tools_pin.py resolve" in step
     )
+    bootstrap_steps = tuple(
+        step for step in _workflow_step_blocks(block)
+        if "platform_host_tools_pin.py validate-c-bootstrap" in step
+    )
+    if len(bootstrap_steps) != 1:
+        issues.append("host-tools-pin-preflight must run the bounded C bootstrap validator exactly once")
+    else:
+        bootstrap = bootstrap_steps[0]
+        candidate_route_predicate = (
+            "github.event_name == 'push' && github.ref == 'refs/heads/dev' && "
+            "needs.classifier.outputs.class == 'full' && "
+            "needs.classifier.outputs.reason == 'trusted candidate-packaging change requires full verification and is non-deployable' && "
+            "needs.classifier.outputs.deployable == 'false' && "
+            "needs.classifier.outputs.runtime_sensitive == 'false' && "
+            "needs.classifier.outputs.fallback == 'false'"
+        )
+        bootstrap_markers = (
+            ("name: Validate non-activating C source closure against immutable C2 pin", "named no-output C validator"),
+            ("github.event_name == 'push'", "push-only C validation"),
+            ("github.ref == 'refs/heads/dev'", "dev-only C validation"),
+            ("needs.classifier.outputs.class == 'full'", "full C route"),
+            ("needs.classifier.outputs.reason == 'trusted candidate-packaging change requires full verification and is non-deployable'", "candidate-packaging reason"),
+            ("needs.classifier.outputs.deployable == 'false'", "nondeployable C route"),
+            ("needs.classifier.outputs.runtime_sensitive == 'false'", "nonruntime C route"),
+            ("needs.classifier.outputs.fallback == 'false'", "no-fallback C route"),
+            ("platform_host_tools_pin.py validate-c-bootstrap", "no-output C validator entrypoint"),
+            ('--before-sha "$BEFORE_SHA"', "exact push before SHA"),
+            ('--target-sha "$TARGET_SHA"', "exact candidate target SHA"),
+            ('--expected-gates "$EXPECTED_GATES"', "all required gate identities"),
+        )
+        for marker, description in bootstrap_markers:
+            if marker not in bootstrap:
+                issues.append(f"C bootstrap validator is missing {description}")
+        bootstrap_condition = re.search(r"(?m)^        if: (.+)$", bootstrap)
+        if (
+            bootstrap_condition is None
+            or bootstrap_condition.group(1) != "${{ " + candidate_route_predicate + " }}"
+        ):
+            issues.append("C bootstrap validator must use the exact nondeployable dev-push predicate")
+        if (
+            any(marker in bootstrap for marker in ("HOST_TOOLS_SHA", "host_tools_sha", "GITHUB_OUTPUT", "GITHUB_ENV", "pin_output"))
+            or re.search(r">\s*(?:\"?\$|/)", bootstrap) is not None
+        ):
+            issues.append("C bootstrap validator must not emit activation or resolved-pin output")
     if len(resolver_steps) != 1:
         issues.append("host-tools-pin-preflight must run the canonical resolver exactly once")
     else:
@@ -1944,6 +1988,12 @@ def host_tools_pin_verification_issues(security_text: str) -> list[str]:
         ):
             if marker not in resolver:
                 issues.append(f"host-tools-pin-preflight is missing {description}")
+        resolver_condition = re.search(r"(?m)^        if: (.+)$", resolver)
+        if (
+            resolver_condition is None
+            or resolver_condition.group(1) != "${{ !(" + candidate_route_predicate + ") }}"
+        ):
+            issues.append("strict host-tools resolver must remain active outside the exact C bootstrap route")
     if "secrets." in block or "environment:" in block:
         issues.append("host-tools-pin-preflight must not receive credentials or an environment")
     if "permissions:\n      contents: read" not in block or "id-token:" in block or "attestations:" in block:
