@@ -23,6 +23,7 @@ from tools.platform_ci_classifier import (
     CANDIDATE_PACKAGING_FILES,
     CANDIDATE_PACKAGING_REASON,
     HOST_TOOLS_PROVISIONING_FILES,
+    HOST_TOOLS_RUNTIME_TEST_FILES,
     DOCS_ONLY_GATE_IDS,
     DOCS_ONLY_REASON,
     FULL_GATE_IDS,
@@ -2375,6 +2376,40 @@ class PlatformCiClassifierTests(unittest.TestCase):
         self.assertTrue(manifest["deployable"])
         self.assertFalse(manifest["fallback"])
         self.assertTrue(manifest["runtime_sensitive"])
+
+        runtime_test = "platform/tests/test_platform_live_qa_runtime_install.py"
+        self.assertEqual(HOST_TOOLS_RUNTIME_TEST_FILES, {runtime_test})
+        test_only_c_change = classify(
+            [
+                runtime_test,
+                "platform/tests/test_platform_candidate_rollback_lifecycle.py",
+                "platform/tests/test_platform_live_qa_wrappers.py",
+                "platform/tests/test_platform_release_audit_hardening.py",
+                "platform/tests/test_platform_release_build_contract.py",
+                "platform/tests/test_platform_release_recovery_boundaries.py",
+                "platform/tests/test_platform_release_venv_rollback.py",
+                "platform/tests/test_platform_remote_workflow_guards.py",
+                "platform/tools/platform_ci_classifier.py",
+            ],
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        self.assertEqual(test_only_c_change["class"], "full")
+        self.assertEqual(test_only_c_change["expected_gates"], list(FULL_GATE_IDS))
+        self.assertFalse(test_only_c_change["fallback"])
+        self.assertFalse(test_only_c_change["deployable"])
+        self.assertFalse(test_only_c_change["runtime_sensitive"])
+
+        installer_with_recovery_entrypoint = classify(
+            [installer, "platform/tools/platform_recovery_bootstrap.py"],
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        self.assertFalse(installer_with_recovery_entrypoint["fallback"])
+        self.assertFalse(installer_with_recovery_entrypoint["deployable"])
+        self.assertFalse(installer_with_recovery_entrypoint["runtime_sensitive"])
 
         helper_manifest = classify(
             [live_engine_preflight],

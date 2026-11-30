@@ -998,10 +998,10 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             },
         )
 
-    def test_immutable_recovery_wrapper_current_only_accepts_second_pointer_window(
+    def test_immutable_recovery_wrapper_current_only_requires_authorization_for_second_pointer_window(
         self,
     ) -> None:
-        """A kill after current moves but before its phase marker is recoverable."""
+        """A post-migration pointer gap is retained until an operator authorizes recovery."""
 
         generation = self.install_recovery_generation()
         current = self.add_release("current-only-pointer-window-current")
@@ -1041,6 +1041,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             }
         )
 
+        journal = (self.shared / STATE_NAME).read_bytes()
         result = self.run_script(
             generation / RECOVERY_WRAPPER.name,
             "--app-dir",
@@ -1050,6 +1051,28 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             check=False,
         )
 
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.state_phase(), "previous-switched")
+        self.assertEqual((self.shared / STATE_NAME).read_bytes(), journal)
+        self.assertTrue(candidate.is_dir())
+        self.assertEqual((self.app_dir / "current").resolve(), candidate)
+        self.assertEqual((self.app_dir / "previous").resolve(), current)
+        self.assertEqual((self.root / "systemctl.log").read_text(), "")
+
+        self.run_transaction(
+            "authorize-recovery", "--confirm", "MIGRATION_NOT_REVERSED"
+        )
+        authorized = transaction._load_record(self.shared / STATE_NAME)
+        self.assertEqual(authorized["phase"], "recovery-authorized")
+        self.assertEqual(authorized["recovery_authorized_from_phase"], "previous-switched")
+        result = self.run_script(
+            generation / RECOVERY_WRAPPER.name,
+            "--app-dir",
+            str(self.app_dir),
+            "--systemctl",
+            str(systemctl),
+            check=False,
+        )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse((self.shared / STATE_NAME).exists())
         self.assertFalse(candidate.exists())
@@ -1065,7 +1088,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             },
         )
 
-    def test_immutable_recovery_wrapper_first_install_after_current_switch_is_systemd_free(
+    def test_immutable_recovery_wrapper_first_install_requires_authorization_after_current_switch(
         self,
     ) -> None:
         generation = self.install_recovery_generation()
@@ -1087,6 +1110,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             "first-install-pointer-window"
         )
 
+        journal = (self.shared / STATE_NAME).read_bytes()
         result = self.run_script(
             generation / RECOVERY_WRAPPER.name,
             "--app-dir",
@@ -1096,6 +1120,28 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             check=False,
         )
 
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.state_phase(), "current-switched")
+        self.assertEqual((self.shared / STATE_NAME).read_bytes(), journal)
+        self.assertTrue(candidate.is_dir())
+        self.assertEqual((self.app_dir / "current").resolve(), candidate)
+        self.assertFalse((self.app_dir / "previous").exists())
+        self.assertFalse(systemctl_log.exists())
+
+        self.run_transaction(
+            "authorize-recovery", "--confirm", "MIGRATION_NOT_REVERSED"
+        )
+        authorized = transaction._load_record(self.shared / STATE_NAME)
+        self.assertEqual(authorized["phase"], "recovery-authorized")
+        self.assertEqual(authorized["recovery_authorized_from_phase"], "current-switched")
+        result = self.run_script(
+            generation / RECOVERY_WRAPPER.name,
+            "--app-dir",
+            str(self.app_dir),
+            "--systemctl",
+            str(systemctl),
+            check=False,
+        )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(systemctl_log.exists())
         self.assertFalse((self.shared / STATE_NAME).exists())
@@ -4673,6 +4719,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             "deploy-resume-nginx-pending-after-apply.sh",
             '    --apply --json >/dev/null 2>/dev/null || {\n      public_status failed nginx_stage >&2\n      exit 1\n    }\n  expected_current=',
             '    --apply --json >/dev/null 2>/dev/null || {\n      public_status failed nginx_stage >&2\n      exit 1\n    }\n  /bin/kill -KILL "$$"\n  expected_current=',
+            systemctl=systemctl,
         )
         interrupted_result = self.run_script(
             interrupted,
@@ -4825,6 +4872,14 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         self.advance_install_state(candidate, current, phase="services-restarted")
         self.switch_pointer("previous", current)
         self.switch_pointer("current", candidate)
+        systemctl = self.write_stateful_systemctl(
+            {
+                "deadlock-api": "active",
+                "deadlock-worker": "active",
+                "deadlock-web": "active",
+                "deadlock-operator-storage-retention.timer": "inactive",
+            }
+        )
         nginx_state = self.root / "nginx.state"
 
         interrupted = self.copy_script_with_replacement(
@@ -4838,6 +4893,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             '      public_status failed nginx_stage >&2\n'
             '      exit 1\n'
             '    }\n  /bin/kill -KILL "$$"\n  expected_current=',
+            systemctl=systemctl,
         )
         result = self.run_script(
             interrupted,
@@ -5163,17 +5219,17 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         )
         rollback = self.copy_rollback_with_systemctl(systemctl)
         clear_block = (
-            "  clear_rollback_systemd_state\n"
-            "  /usr/bin/python3 -I \"$TRANSACTION_TOOL\" complete --state \"$TRANSACTION_STATE\"\n"
+            "    clear_rollback_systemd_state\n"
+            "    /usr/bin/python3 -I \"$TRANSACTION_TOOL\" complete --state \"$TRANSACTION_STATE\"\n"
         )
         self.assertIn(clear_block, rollback.read_text(encoding="utf-8"))
         interrupted = self.root / "rollback-after-systemd-clear.sh"
         interrupted.write_text(
             rollback.read_text(encoding="utf-8").replace(
                 clear_block,
-                "  clear_rollback_systemd_state\n"
-                "  /bin/kill -KILL \"$$\"\n"
-                "  /usr/bin/python3 -I \"$TRANSACTION_TOOL\" complete --state \"$TRANSACTION_STATE\"\n",
+                "    clear_rollback_systemd_state\n"
+                "    /bin/kill -KILL \"$$\"\n"
+                "    /usr/bin/python3 -I \"$TRANSACTION_TOOL\" complete --state \"$TRANSACTION_STATE\"\n",
                 1,
             ),
             encoding="utf-8",
@@ -5209,11 +5265,16 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
 
     def test_rollback_recovery_receipt_retry_after_retained_cleanup_crash(self) -> None:
         current, previous = self.prepare_rollback_state()
+        systemd_restore = (
+            '  PLATFORM_APP_DIR="$APP_DIR" \\\n'
+            '    PLATFORM_SYSTEMD_SOURCE_DIR="$RELEASE/deploy/systemd" \\\n'
+            '    PLATFORM_DEPLOY_SOURCE_DIR="$RELEASE/deploy" \\\n'
+            '    run_private_command systemd_units "$UNITS_TOOL"\n'
+        )
         runtime = self.copy_runtime_with_fault(
             "runtime-before-recovery-retry.sh",
-            '  PLATFORM_APP_DIR="$APP_DIR" run_private_command systemd_units "$UNITS_TOOL"\n',
-            '  PLATFORM_APP_DIR="$APP_DIR" run_private_command systemd_units "$UNITS_TOOL"\n'
-            '  /bin/kill -KILL "$PPID"\n',
+            systemd_restore,
+            systemd_restore + '  /bin/kill -KILL "$$"\n',
         )
         interrupted = self.copy_rollback_with_runtime(
             "rollback-before-recovery-retry.sh", runtime
@@ -5286,7 +5347,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         for label, needle in (
             (
                 "units",
-                "  PLATFORM_ENABLE_SYSTEMD_UNITS=0 run_candidate tools/platform_install_systemd_units.sh\n",
+                "  timing_record restart start\n",
             ),
             (
                 "restart",
@@ -5337,10 +5398,11 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
     def test_deploy_fault_after_smoke_resumes_and_commits(self) -> None:
         current, _previous, candidate = self.prepare_deploy_state("nginx-applied")
         systemctl = self.write_fake_systemctl()
+        edge_monitor_state = self.root / "edge-monitor.state"
         interrupted = self.copy_deploy_script_with_fault(
             "deploy-smoke-kill.sh",
-            '  /usr/bin/true\n  set_phase nginx-applied smoke-passed\n',
-            '  /bin/kill -KILL "$$"\n  /usr/bin/true\n  set_phase nginx-applied smoke-passed\n',
+            '  set_phase nginx-applied smoke-passed\n',
+            '  /bin/kill -KILL "$$"\n  set_phase nginx-applied smoke-passed\n',
             systemctl,
         )
         result = self.run_script(
@@ -5348,11 +5410,15 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             "--resume",
             "--app-dir",
             str(self.app_dir),
-            env=self.runtime_env(label="candidate"),
+            env={
+                **self.runtime_env(label="candidate"),
+                "PLATFORM_TEST_EDGE_MONITOR_STATE": str(edge_monitor_state),
+            },
             check=False,
         )
 
         self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(edge_monitor_state.read_text(encoding="ascii"), "called\n")
         self.assertEqual(self.state_phase(), "nginx-applied")
         resume = self.copy_deploy_script_with_fault(
             "deploy-smoke-resume.sh", None, None, systemctl
@@ -5423,6 +5489,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             "--resume",
             "--app-dir",
             str(self.app_dir),
+            env=self.runtime_env(label="candidate"),
             check=False,
         )
 
@@ -5435,11 +5502,19 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         for label, needle in (
             (
                 "units",
-                '  PLATFORM_APP_DIR="$APP_DIR" run_private_command systemd_units "$UNITS_TOOL"\n',
+                '  PLATFORM_APP_DIR="$APP_DIR" \\\n'
+                '    PLATFORM_SYSTEMD_SOURCE_DIR="$RELEASE/deploy/systemd" \\\n'
+                '    PLATFORM_DEPLOY_SOURCE_DIR="$RELEASE/deploy" \\\n'
+                '    run_private_command systemd_units "$UNITS_TOOL"\n',
             ),
             (
                 "nginx",
-                '    "$SHARED_VENV/bin/python" "$NGINX_TOOL" --apply --reload --json\n',
+                '  PLATFORM_APP_DIR="$APP_DIR" run_private_command nginx_apply \\\n'
+                '    "$SHARED_VENV/bin/python" "$NGINX_TOOL" \\\n'
+                '    --source "$RELEASE/deploy/nginx/deadlock-platform.conf" \\\n'
+                '    --main-source "$RELEASE/deploy/nginx/nginx.conf" \\\n'
+                '    --snippet-source "$RELEASE/deploy/nginx/snippets/deadlock-platform-security-headers.conf" \\\n'
+                '    --apply --json\n',
             ),
         ):
             with self.subTest(label=label):
@@ -5449,7 +5524,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
                 runtime = self.copy_runtime_with_fault(
                     f"runtime-{label}-kill.sh",
                     needle,
-                    f'{needle}  /bin/kill -KILL "$PPID"\n',
+                    f'{needle}  /bin/kill -KILL "$$"\n',
                 )
                 interrupted = self.copy_rollback_with_runtime(
                     f"rollback-{label}-kill.sh", runtime
@@ -5485,14 +5560,34 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
                     (self.shared / "venv" / "deps-version").read_text(), "new\n"
                 )
 
-    def test_install_pointer_gap_durably_recovers_before_current_switch(self) -> None:
-        current, previous, candidate = self.prepare_install_state()
+    def test_install_pointer_gap_refuses_generic_recovery_then_resumes_before_current_switch(
+        self,
+    ) -> None:
+        current, previous, candidate = self.prepare_install_state(
+            current_release_slug="gha-122-1-bbbbbbbbbbbb",
+            current_source_sha="b" * 40,
+            candidate_release_slug="gha-123-1-aaaaaaaaaaaa",
+            candidate_source_sha="a" * 40,
+        )
+        self.assertEqual((self.app_dir / "previous").resolve(), previous)
         self.advance_install_state(candidate, current, phase="migration-applied")
+        self.add_runtime_stubs(current)
+        self.add_runtime_stubs(candidate)
+        self.candidate_gate_env = self.install_candidate_gate_receipts(candidate, current)
+        self.install_isolated_public_gate_cli()
+        self.install_isolated_candidate_host_smoke()
+        systemctl = self.write_fake_systemctl()
+        self.install_isolated_c_systemd_installer(candidate, systemctl)
+        switch_previous = (
+            '      /usr/bin/python3 -I "$TRANSACTION_TOOL" switch-pointer \\\n'
+            '        --state "$TRANSACTION_STATE" --name previous --target "$CURRENT_BEFORE" \\\n'
+            '        >/dev/null 2>/dev/null || exit 1\n'
+        )
         interrupted = self.copy_deploy_script_with_fault(
             "deploy-between-pointer-switches-kill.sh",
-            "      phase=previous-switched\n",
-            "      phase=previous-switched\n      /bin/kill -KILL \"$$\"\n",
-            self.write_fake_systemctl(),
+            switch_previous,
+            switch_previous + '      /bin/kill -KILL "$$"\n',
+            systemctl,
         )
 
         result = self.run_script(
@@ -5500,31 +5595,73 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             "--resume",
             "--app-dir",
             str(self.app_dir),
+            env=self.runtime_env(label="candidate"),
             check=False,
         )
         self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(self.state_phase(), "previous-switched")
+        self.assertEqual(self.state_phase(), "migration-applied")
         self.assertEqual((self.app_dir / "current").resolve(), current)
         self.assertEqual((self.app_dir / "previous").resolve(), current)
-
-        self.run_transaction("recover", "--retain")
+        journal = (self.shared / STATE_NAME).read_bytes()
+        recover = self.run_transaction("recover", "--retain", check=False)
+        self.assertNotEqual(recover.returncode, 0)
+        self.assertIn("migration outcome is not safely reversible", recover.stderr)
+        self.assertEqual((self.shared / STATE_NAME).read_bytes(), journal)
         self.assertEqual((self.app_dir / "current").resolve(), current)
-        self.assertEqual((self.app_dir / "previous").resolve(), previous)
-        self.run_transaction("complete-recovery")
+        self.assertEqual((self.app_dir / "previous").resolve(), current)
+        self.assertTrue(candidate.is_dir())
+
+        resume = self.copy_deploy_script_with_fault(
+            "deploy-retry-before-current-pointer.sh", None, None, systemctl
+        )
+        result = self.run_script(
+            resume,
+            "--resume",
+            "--app-dir",
+            str(self.app_dir),
+            env=self.runtime_env(label="candidate"),
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(
+            "RELEASE_DEPLOY schema=1 status=passed class=candidate-gated-deployment",
+            result.stdout,
+        )
         self.assertFalse((self.shared / STATE_NAME).exists())
-        self.assertFalse(candidate.exists())
+        self.assertEqual((self.app_dir / "current").resolve(), candidate)
+        self.assertEqual((self.app_dir / "previous").resolve(), current)
+        self.assertTrue(candidate.is_dir())
 
-    def test_install_pointer_gap_durably_recovers_after_current_switch(self) -> None:
-        """A SIGKILL after the second symlink still retains a recoverable receipt."""
+    def test_install_pointer_gap_refuses_generic_recovery_then_resumes_after_current_switch(
+        self,
+    ) -> None:
+        """A SIGKILL after the second symlink resumes only through deploy."""
 
-        current, previous, candidate = self.prepare_install_state()
+        current, previous, candidate = self.prepare_install_state(
+            current_release_slug="gha-122-1-bbbbbbbbbbbb",
+            current_source_sha="b" * 40,
+            candidate_release_slug="gha-123-1-aaaaaaaaaaaa",
+            candidate_source_sha="a" * 40,
+        )
+        self.assertEqual((self.app_dir / "previous").resolve(), previous)
         self.advance_install_state(candidate, current, phase="migration-applied")
+        self.add_runtime_stubs(current)
+        self.add_runtime_stubs(candidate)
+        self.candidate_gate_env = self.install_candidate_gate_receipts(candidate, current)
+        self.install_isolated_public_gate_cli()
+        self.install_isolated_candidate_host_smoke()
+        systemctl = self.write_fake_systemctl()
+        self.install_isolated_c_systemd_installer(candidate, systemctl)
+        switch_current = (
+            '    /usr/bin/python3 -I "$TRANSACTION_TOOL" switch-pointer \\\n'
+            '      --state "$TRANSACTION_STATE" --name current --target "$CANDIDATE" \\\n'
+            '      >/dev/null 2>/dev/null || exit 1\n'
+        )
         interrupted = self.copy_deploy_script_with_fault(
             "deploy-after-current-pointer-kill.sh",
-            "    set_phase previous-switched current-switched || exit 1\n",
-            '    /bin/kill -KILL "$$"\n'
-            "    set_phase previous-switched current-switched || exit 1\n",
-            self.write_fake_systemctl(),
+            switch_current,
+            switch_current + '    /bin/kill -KILL "$$"\n',
+            systemctl,
         )
 
         result = self.run_script(
@@ -5532,94 +5669,110 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             "--resume",
             "--app-dir",
             str(self.app_dir),
+            env=self.runtime_env(label="candidate"),
             check=False,
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.state_phase(), "previous-switched")
         self.assertEqual((self.app_dir / "current").resolve(), candidate)
         self.assertEqual((self.app_dir / "previous").resolve(), current)
+        journal = (self.shared / STATE_NAME).read_bytes()
+        recover = self.run_transaction("recover", "--retain", check=False)
+        self.assertNotEqual(recover.returncode, 0)
+        self.assertIn("migration outcome is not safely reversible", recover.stderr)
+        self.assertEqual((self.shared / STATE_NAME).read_bytes(), journal)
+        self.assertEqual((self.app_dir / "current").resolve(), candidate)
+        self.assertEqual((self.app_dir / "previous").resolve(), current)
 
-        self.run_transaction("recover", "--retain")
-        self.assertEqual((self.app_dir / "current").resolve(), current)
-        self.assertEqual((self.app_dir / "previous").resolve(), previous)
-        self.run_transaction("complete-recovery")
-        self.assertFalse((self.shared / STATE_NAME).exists())
-        self.assertFalse(candidate.exists())
-
-    def test_pointer_switch_crash_recovers_through_old_current_helper(self) -> None:
-        current, previous = self.prepare_rollback_state()
-        legacy_helper = previous / "tools/platform_release_rollback.sh"
-        legacy_helper.write_text(
-            "#!/usr/bin/env bash\n"
-            "printf '%s\\n' legacy-helper-used > \"$PLATFORM_LEGACY_HELPER_STATE\"\n"
-            "exit 77\n"
+        resume = self.copy_deploy_script_with_fault(
+            "deploy-retry-after-current-pointer.sh", None, None, systemctl
         )
-        legacy_helper.chmod(0o755)
-        legacy_state = self.root / "legacy-helper.state"
-        runtime = self.copy_runtime_with_fault(
-            "runtime-after-pointer-switch-kill.sh",
-            '  PLATFORM_APP_DIR="$APP_DIR" run_private_command systemd_units "$UNITS_TOOL"\n',
-            '  PLATFORM_APP_DIR="$APP_DIR" run_private_command systemd_units "$UNITS_TOOL"\n'
-            '  /bin/kill -KILL "$PPID"\n',
-        )
-        interrupted = self.copy_rollback_with_runtime(
-            "rollback-after-pointer-switch-kill.sh", runtime
-        )
-
         result = self.run_script(
-            interrupted,
+            resume,
+            "--resume",
             "--app-dir",
             str(self.app_dir),
-            "--no-restart",
-            env={
-                **self.runtime_env(label="previous"),
-                "PLATFORM_LEGACY_HELPER_STATE": str(legacy_state),
-            },
+            env=self.runtime_env(label="candidate"),
             check=False,
         )
-
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(self.state_phase(), "rollback-runtime-pending")
-        self.assertEqual((self.app_dir / "current").resolve(), previous)
-        self.assertIn(
-            "RECOVERY_DIR=\"$SHARED_DIR/.release-recovery\"",
-            (previous / "tools/platform_release_rollback.sh").read_text(),
-        )
-        # The production recovery bundle uses the fixed systemctl path.  This
-        # test substitutes the systemd boundary inside the private fixture so
-        # the old-current recovery path exercises the same receipt checks
-        # without touching the host service manager.
-        recovery_bundle = self.shared / ".release-recovery/platform_release_rollback.sh"
-        recovery_bundle.write_text(
-            recovery_bundle.read_text().replace(
-                "/usr/bin/systemctl", str(self.root / "systemctl")
-            )
-        )
-        recovery_bundle.chmod(0o755)
-        recovery_runtime = self.write_test_runtime_restore()
-        shutil.copy2(
-            recovery_runtime,
-            self.shared / ".release-recovery/platform_release_restore_runtime.sh",
-        )
-
-        recovery = self.app_dir / "current/tools/platform_release_rollback.sh"
-        result = self.run_script(
-            recovery,
-            "--recover-pending",
-            "--app-dir",
-            str(self.app_dir),
-            env=self.runtime_env(label="current"),
-            check=False,
-        )
-
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertFalse((self.shared / STATE_NAME).exists())
-        self.assertEqual((self.app_dir / "current").resolve(), current)
-        self.assertEqual((self.app_dir / "previous").resolve(), previous)
-        self.assertFalse(legacy_state.exists())
-        self.assertEqual(
-            (self.shared / "venv" / "deps-version").read_text(), "new\n"
+        self.assertIn(
+            "RELEASE_DEPLOY schema=1 status=passed class=candidate-gated-deployment",
+            result.stdout,
         )
+        self.assertFalse((self.shared / STATE_NAME).exists())
+        self.assertEqual((self.app_dir / "current").resolve(), candidate)
+        self.assertEqual((self.app_dir / "previous").resolve(), current)
+        self.assertTrue(candidate.is_dir())
+
+    def test_content_addressed_c_recovery_helper_identity_survives_pointer_flip(
+        self,
+    ) -> None:
+        """The C recovery authority stays fixed while release pointers move."""
+
+        generation = self.install_recovery_generation()
+        current = self.add_release("recovery-helper-current-e")
+        previous = self.add_release("recovery-helper-previous-p")
+        marker = self.root / "release-helper-decoy-executed"
+        for release, label in ((current, "E"), (previous, "P")):
+            tools = release / "tools"
+            tools.mkdir()
+            decoy = tools / "platform_release_rollback.sh"
+            decoy.write_text(
+                "#!/usr/bin/env bash\n"
+                f"printf '%s\\n' {label!r} >> {str(marker)!r}\n"
+                "exit 99\n",
+                encoding="utf-8",
+            )
+            decoy.chmod(0o755)
+        (self.app_dir / "current").symlink_to(current)
+        (self.app_dir / "previous").symlink_to(previous)
+
+        helper = generation / "platform_release_rollback.sh"
+        self.assertTrue(helper.is_file())
+        helper_sha = hashlib.sha256(helper.read_bytes()).hexdigest()
+        recovery._validate_generation_tree(
+            generation,
+            bundle_sha=generation.name,
+            expected_provenance=self.recovery_provenance(),
+        )
+        manifest = json.loads((generation / "manifest.json").read_text(encoding="ascii"))
+        helper_record = next(
+            record
+            for record in manifest["files"]
+            if record["path"] == "platform_release_rollback.sh"
+        )
+        self.assertEqual(helper_record["sha256"], helper_sha)
+        self.assertEqual(helper.read_bytes(), ROLLBACK_SCRIPT.read_bytes())
+        shim = (self.tools_dir / "platform_release_recovery_shim.sh").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn(
+            'RECOVERY_TOOL="$RECOVERY_DIR/platform_release_rollback.sh"', shim
+        )
+        self.assertIn('exec "$RECOVERY_TOOL" "${ORIGINAL_ARGS[@]}"', shim)
+        self.assertNotIn('current/tools/platform_release_rollback.sh', shim)
+
+        # Model the durable pointer flip without dispatching through either
+        # release's mutable tools directory.  The selected recovery authority
+        # remains the verified, content-addressed C generation.
+        for name, target in (("current", previous), ("previous", current)):
+            temporary = self.app_dir / f".{name}.pointer-test"
+            temporary.symlink_to(target)
+            os.replace(temporary, self.app_dir / name)
+
+        self.assertEqual((self.app_dir / "current").resolve(), previous)
+        self.assertEqual((self.app_dir / "previous").resolve(), current)
+        self.assertEqual(generation.parent, self.shared / ".release-recovery" / "generations")
+        recovery._validate_generation_tree(
+            generation,
+            bundle_sha=generation.name,
+            expected_provenance=self.recovery_provenance(),
+        )
+        self.assertEqual(
+            hashlib.sha256(helper.read_bytes()).hexdigest(), helper_sha
+        )
+        self.assertFalse(marker.exists())
 
     def test_migration_failure_restores_only_pre_active_services_and_retains_receipt(
         self,
@@ -6073,19 +6226,9 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
                 )
                 mode_path = self.root / "initial-systemd-failure"
                 mode_path.write_text(failure + "\n", encoding="ascii")
-                installer = candidate / "tools/platform_install_systemd_units.sh"
-                installer.write_text(
-                    "#!/usr/bin/env bash\n"
-                    "set -euo pipefail\n"
-                    "if [[ \"${PLATFORM_ENABLE_SYSTEMD_UNITS:-0}\" != 1 ]]; then exit 0; fi\n"
-                    f"{systemctl} enable deadlock-api.service deadlock-worker.service deadlock-web.service\n"
-                    f"if [[ \"$(cat {mode_path})\" == service-enable ]]; then exit 41; fi\n"
-                    f"{systemctl} enable deadlock-maintenance.timer deadlock-logrotate.timer deadlock-cloudflare-ips.timer deadlock-health-monitor.timer\n"
-                    f"if [[ \"$(cat {mode_path})\" == timer-enable ]]; then exit 42; fi\n"
-                    f"{systemctl} start deadlock-maintenance.timer deadlock-logrotate.timer deadlock-cloudflare-ips.timer deadlock-health-monitor.timer\n",
-                    encoding="utf-8",
+                self.install_isolated_c_systemd_installer(
+                    candidate, systemctl, failure_mode_path=mode_path
                 )
-                installer.chmod(0o755)
                 if failure == "readiness":
                     failed_deploy = self.copy_deploy_script_with_fault(
                         "deploy-first-install-readiness-failure.sh",
@@ -6152,17 +6295,6 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
                 candidate, systemctl, enabled_path = self.prepare_initial_systemd_activation_state(
                     f"first-install-post-{marker.split()[-1]}"
                 )
-                installer = candidate / "tools/platform_install_systemd_units.sh"
-                installer.write_text(
-                    "#!/usr/bin/env bash\n"
-                    "set -euo pipefail\n"
-                    "if [[ \"${PLATFORM_ENABLE_SYSTEMD_UNITS:-0}\" != 1 ]]; then exit 0; fi\n"
-                    f"{systemctl} enable deadlock-api.service deadlock-worker.service deadlock-web.service\n"
-                    f"{systemctl} enable deadlock-maintenance.timer deadlock-logrotate.timer deadlock-cloudflare-ips.timer deadlock-health-monitor.timer\n"
-                    f"{systemctl} start deadlock-maintenance.timer deadlock-logrotate.timer deadlock-cloudflare-ips.timer deadlock-health-monitor.timer\n",
-                    encoding="utf-8",
-                )
-                installer.chmod(0o755)
                 needle = f"  set_phase {marker}\n"
                 failed_deploy = self.copy_deploy_script_with_fault(
                     f"deploy-first-install-post-{marker.split()[-1]}-failure.sh",
@@ -6227,17 +6359,6 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
                 candidate, systemctl, enabled_path = self.prepare_initial_systemd_activation_state(
                     f"first-install-kill-{marker.split()[-1]}"
                 )
-                installer = candidate / "tools/platform_install_systemd_units.sh"
-                installer.write_text(
-                    "#!/usr/bin/env bash\n"
-                    "set -euo pipefail\n"
-                    "if [[ \"${PLATFORM_ENABLE_SYSTEMD_UNITS:-0}\" != 1 ]]; then exit 0; fi\n"
-                    f"{systemctl} enable deadlock-api.service deadlock-worker.service deadlock-web.service\n"
-                    f"{systemctl} enable deadlock-maintenance.timer deadlock-logrotate.timer deadlock-cloudflare-ips.timer deadlock-health-monitor.timer\n"
-                    f"{systemctl} start deadlock-maintenance.timer deadlock-logrotate.timer deadlock-cloudflare-ips.timer deadlock-health-monitor.timer\n",
-                    encoding="utf-8",
-                )
-                installer.chmod(0o755)
                 needle = f"  set_phase {marker}\n"
                 interrupted = self.copy_deploy_script_with_fault(
                     f"deploy-first-install-kill-{marker.split()[-1]}.sh",
@@ -6595,7 +6716,6 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         )
         self.install_isolated_public_gate_cli()
         self.install_isolated_candidate_host_smoke()
-        self.install_initial_systemd_units_fixture(candidate, systemctl)
         self.install_isolated_c_systemd_installer(candidate, systemctl)
         mode_path = self.root / "liveqa-reconcile-mode"
         log_path = self.root / "liveqa-reconcile.log"
@@ -6687,7 +6807,6 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
                 )
                 self.install_isolated_public_gate_cli()
                 self.install_isolated_candidate_host_smoke()
-                self.install_initial_systemd_units_fixture(candidate, systemctl)
                 self.install_isolated_c_systemd_installer(candidate, systemctl)
                 if target_phase == "systemd-activation-pending":
                     interrupted = self.copy_deploy_script_with_fault(
@@ -7368,12 +7487,20 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
 
     def prepare_deploy_state(self, phase: str) -> tuple[Path, Path, Path]:
         current, previous, candidate = self.prepare_install_state(
-            with_fake_python=True
+            with_fake_python=True,
+            current_release_slug="gha-122-1-bbbbbbbbbbbb",
+            current_source_sha="b" * 40,
+            candidate_release_slug="gha-123-1-aaaaaaaaaaaa",
+            candidate_source_sha="a" * 40,
         )
         self.add_runtime_stubs(candidate)
         self.advance_install_state(candidate, current, phase=phase)
         self.switch_pointer("previous", current)
         self.switch_pointer("current", candidate)
+        self.candidate_gate_env = self.install_candidate_gate_receipts(candidate, current)
+        self.install_isolated_c_systemd_installer(candidate, self.write_fake_systemctl())
+        self.install_isolated_public_gate_cli()
+        self.install_isolated_candidate_host_smoke()
         return current, previous, candidate
 
     def prepare_initial_systemd_activation_state(
@@ -7421,6 +7548,9 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         )
         self.add_runtime_stubs(candidate)
         systemctl = self.write_initial_systemctl()
+        self.install_isolated_c_systemd_installer(candidate, systemctl)
+        self.install_isolated_public_gate_cli()
+        self.install_isolated_candidate_host_smoke()
         self.run_transaction("capture-initial-systemd", "--systemctl", str(systemctl))
         self.run_transaction(
             "record-services",
@@ -7536,6 +7666,8 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             destination = source_tools / name
             shutil.copy2(source, destination, follow_symlinks=False)
             destination.chmod(0o755 if name.endswith(".sh") else 0o644)
+        self.assertIn("platform_prepare_service_user.sh", recovery.RECOVERY_FILES)
+        self.write_isolated_service_user_provisioner(source_tools)
         lock_helper = source_tools / "platform_release_lock.sh"
         self.install_test_lock_helper(
             lock_helper, retained_lock_path=retained_lock_path
@@ -7885,6 +8017,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
     def add_bound_release_tools(self, release: Path) -> None:
         tools = release / "tools"
         tools.mkdir()
+        self.add_release_systemd_payload(release)
         helper_names = (
             "platform_install_systemd_units.sh",
             "platform_install_nginx.py",
@@ -7924,6 +8057,34 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             encoding="ascii",
         )
 
+    def add_release_systemd_payload(self, release: Path) -> None:
+        """Give synthetic E releases the exact unit payload used by C installer."""
+
+        systemd_source = REPO_ROOT / "platform/deploy/systemd"
+        systemd_names = (
+            "deadlock-api.service",
+            "deadlock-worker.service",
+            "deadlock-web.service",
+            "deadlock-maintenance.service",
+            "deadlock-maintenance.timer",
+            "deadlock-logrotate.service",
+            "deadlock-logrotate.timer",
+            "deadlock-offsite-backup.service",
+            "deadlock-offsite-backup.timer",
+            "deadlock-cloudflare-ips.service",
+            "deadlock-cloudflare-ips.timer",
+            "deadlock-health-monitor.service",
+            "deadlock-health-monitor.timer",
+            "deadlock-operator-storage-retention.service",
+            "deadlock-operator-storage-retention.timer",
+        )
+        release_systemd = release / "deploy/systemd"
+        release_systemd.mkdir(parents=True, exist_ok=True)
+        for unit_name in systemd_names:
+            source = systemd_source / unit_name
+            self.assertTrue(source.is_file(), f"missing fixture systemd source: {source}")
+            shutil.copyfile(source, release_systemd / unit_name)
+
     def copy_deploy_script_with_fault(
         self,
         name: str,
@@ -7932,13 +8093,8 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         systemctl: Path,
     ) -> Path:
         script = self.script_with_physical_tools(DEPLOY_SCRIPT)
-        script = script.replace("/usr/bin/systemctl", str(systemctl))
+        script = self.bind_test_systemctl(script, systemctl)
         script = script.replace("/usr/bin/curl", "/usr/bin/true")
-        script = script.replace(
-            "  release_preflight\n  set_phase nginx-applied smoke-passed\n",
-            "  /usr/bin/true\n  set_phase nginx-applied smoke-passed\n",
-            1,
-        )
         if needle is not None:
             self.assertIn(needle, script)
             assert replacement is not None
@@ -7957,12 +8113,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         timeout_seconds: int | None = None,
     ) -> Path:
         script = self.script_with_physical_tools(DEPLOY_SCRIPT)
-        script = script.replace("/usr/bin/systemctl", str(systemctl))
-        script = script.replace(
-            "  release_preflight\n  set_phase nginx-applied smoke-passed\n",
-            "  /usr/bin/true\n  set_phase nginx-applied smoke-passed\n",
-            1,
-        )
+        script = self.bind_test_systemctl(script, systemctl)
         script = script.replace("/usr/bin/curl", str(curl))
         if timeout_seconds is not None:
             script = script.replace(
@@ -7989,7 +8140,26 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             target.parent / "platform_release_systemd_state.py",
         )
         (target.parent / "platform_release_systemd_state.py").chmod(0o755)
+        shutil.copy2(
+            REPO_ROOT / "platform/tools/platform_install_systemd_units.sh",
+            target.parent / "platform_install_systemd_units.sh",
+        )
+        self.write_isolated_service_user_provisioner(target.parent)
         return target
+
+    def write_isolated_service_user_provisioner(self, tools_dir: Path) -> Path:
+        helper = tools_dir / "platform_prepare_service_user.sh"
+        marker = self.root / "service-user-provisioner.fixture"
+        helper.write_text(
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            f"[[ \"${{1:-}}\" == --app-dir && \"${{2:-}}\" == {str(self.app_dir)!r} \\\n"
+            "  && \"${3:-}\" == --apply && $# -eq 3 ]] || exit 91\n"
+            f"printf '%s\\n' contained >> {str(marker)!r}\n",
+            encoding="utf-8",
+        )
+        helper.chmod(0o755)
+        return helper
 
     def copy_rollback_with_runtime(self, name: str, runtime: Path) -> Path:
         script = self.script_with_physical_tools(ROLLBACK_SCRIPT)
@@ -8519,6 +8689,9 @@ output.chmod(0o600)
             "if [[ \"${1:-}\" == *platform_candidate_host_smoke.py ]]; then\n"
             f"  exec /usr/bin/python3 \"{smoke}\" \"${{@:2}}\"\n"
             "fi\n"
+            "if [[ \"${1:-}\" == *platform_deploy_smoke.py && -n \"${PLATFORM_TEST_EDGE_MONITOR_STATE:-}\" ]]; then\n"
+            "  printf '%s\\n' called > \"$PLATFORM_TEST_EDGE_MONITOR_STATE\"\n"
+            "fi\n"
             "exit 0\n",
             encoding="utf-8",
         )
@@ -8590,6 +8763,7 @@ output.chmod(0o600)
     def add_runtime_stubs(self, release: Path) -> None:
         tools = release / "tools"
         tools.mkdir(exist_ok=True)
+        self.add_release_systemd_payload(release)
         units = tools / "platform_install_systemd_units.sh"
         units.write_text(
             "#!/usr/bin/env bash\n"
@@ -8670,23 +8844,12 @@ output.chmod(0o600)
         )
         python.chmod(0o755)
 
-    def install_initial_systemd_units_fixture(
-        self, release: Path, systemctl: Path
-    ) -> None:
-        installer = release / "tools/platform_install_systemd_units.sh"
-        installer.write_text(
-            "#!/usr/bin/env bash\n"
-            "set -euo pipefail\n"
-            "if [[ \"${PLATFORM_ENABLE_SYSTEMD_UNITS:-0}\" != 1 ]]; then exit 0; fi\n"
-            f"{systemctl} enable deadlock-api.service deadlock-worker.service deadlock-web.service\n"
-            f"{systemctl} enable deadlock-maintenance.timer deadlock-logrotate.timer deadlock-cloudflare-ips.timer deadlock-health-monitor.timer\n"
-            f"{systemctl} start deadlock-maintenance.timer deadlock-logrotate.timer deadlock-cloudflare-ips.timer deadlock-health-monitor.timer\n",
-            encoding="utf-8",
-        )
-        installer.chmod(0o755)
-
     def install_isolated_c_systemd_installer(
-        self, release: Path, systemctl: Path
+        self,
+        release: Path,
+        systemctl: Path,
+        *,
+        failure_mode_path: Path | None = None,
     ) -> None:
         """Keep deploy's trusted-C installer call inside the test fixture."""
 
@@ -8694,7 +8857,17 @@ output.chmod(0o600)
         source_dir.mkdir(parents=True, exist_ok=True)
         installer = self.tools_dir / "platform_install_systemd_units.sh"
         log_path = self.root / "isolated-c-systemd-installer.log"
-        installer.write_text(
+        failure_guard = ""
+        if failure_mode_path is not None:
+            failure_guard = (
+                f"  if [[ \"$(cat {str(failure_mode_path)!r})\" == service-enable ]]; then exit 41; fi\n"
+            )
+        timer_failure_guard = ""
+        if failure_mode_path is not None:
+            timer_failure_guard = (
+                f"  if [[ \"$(cat {str(failure_mode_path)!r})\" == timer-enable ]]; then exit 42; fi\n"
+            )
+        installer_script = (
             "#!/usr/bin/env bash\n"
             "set -euo pipefail\n"
             f"[[ \"${{PLATFORM_APP_DIR:-}}\" == {str(self.app_dir)!r} ]] || exit 91\n"
@@ -8702,11 +8875,13 @@ output.chmod(0o600)
             f"printf '%s enable=%s source=%s\\n' invoke \"${{PLATFORM_ENABLE_SYSTEMD_UNITS:-0}}\" \"$PLATFORM_SYSTEMD_SOURCE_DIR\" >> {str(log_path)!r}\n"
             "if [[ \"${PLATFORM_ENABLE_SYSTEMD_UNITS:-0}\" == 1 ]]; then\n"
             f"  {str(systemctl)!r} enable deadlock-api.service deadlock-worker.service deadlock-web.service\n"
-            f"  {str(systemctl)!r} enable deadlock-maintenance.timer deadlock-logrotate.timer deadlock-cloudflare-ips.timer deadlock-health-monitor.timer\n"
-            f"  {str(systemctl)!r} start deadlock-maintenance.timer deadlock-logrotate.timer deadlock-cloudflare-ips.timer deadlock-health-monitor.timer\n"
-            "fi\n",
-            encoding="utf-8",
+            + failure_guard
+            + f"  {str(systemctl)!r} enable deadlock-maintenance.timer deadlock-logrotate.timer deadlock-cloudflare-ips.timer deadlock-health-monitor.timer\n"
+            + timer_failure_guard
+            + f"  {str(systemctl)!r} start deadlock-maintenance.timer deadlock-logrotate.timer deadlock-cloudflare-ips.timer deadlock-health-monitor.timer\n"
+            + "fi\n"
         )
+        installer.write_text(installer_script, encoding="utf-8")
         installer.chmod(0o755)
 
     def write_hanging_curl(self, mode_path: Path, log_path: Path) -> Path:
@@ -8785,9 +8960,17 @@ output.chmod(0o600)
         )
 
     def copy_script_with_replacement(
-        self, source: Path, name: str, needle: str, replacement: str
+        self,
+        source: Path,
+        name: str,
+        needle: str,
+        replacement: str,
+        *,
+        systemctl: Path,
     ) -> Path:
         script = self.script_with_physical_tools(source)
+        script = self.bind_test_systemctl(script, systemctl)
+        script = script.replace("/usr/bin/curl", "/usr/bin/true")
         self.assertIn(needle, script)
         target = self.root / name
         target.write_text(script.replace(needle, replacement, 1))
@@ -8861,7 +9044,7 @@ output.chmod(0o600)
         # --require-previous/--allow-no-previous/--allow-initial-install
         # flags under test; only bypass the host-dependent preflight body.
         script = script.replace(preflight_tool, "/usr/bin/true", 1)
-        script = script.replace("/usr/bin/systemctl", str(systemctl))
+        script = self.bind_test_systemctl(script, systemctl)
         script = script.replace("/usr/bin/curl", "/usr/bin/true")
         target = self.root / "deploy-migration-failure.sh"
         target.write_text(script)
@@ -8896,7 +9079,7 @@ output.chmod(0o600)
         )
         self.assertIn(needle, script)
         script = script.replace(needle, replacement, 1)
-        script = script.replace("/usr/bin/systemctl", str(systemctl))
+        script = self.bind_test_systemctl(script, systemctl)
         script = script.replace("/usr/bin/curl", "/usr/bin/true")
         target = self.root / name
         target.write_text(script)
@@ -9059,6 +9242,16 @@ output.chmod(0o600)
         self.assertIn(needle, script)
         return script.replace(needle, f'TOOLS_DIR="{self.tools_dir}"', 1)
 
+    def bind_test_systemctl(self, script: str, systemctl: Path) -> str:
+        script = script.replace("/usr/bin/systemctl", str(systemctl))
+        assignment = f'SYSTEMCTL_BIN="{systemctl}"'
+        self.assertIn(assignment, script)
+        return script.replace(
+            assignment,
+            assignment + '\nexport PLATFORM_SYSTEMCTL_BIN="$SYSTEMCTL_BIN"',
+            1,
+        )
+
     def install_test_lock_helper(
         self,
         destination: Path,
@@ -9094,6 +9287,17 @@ output.chmod(0o600)
         command_env["PLATFORM_ENVIRONMENT"] = "test"
         command_env["PLATFORM_TESTING"] = "1"
         command_env.update(env or {})
+        # Recovery helpers include the real C unit installer. Keep its write
+        # destination inside this test's temp tree even when a child helper
+        # defaults to /etc/systemd/system.
+        command_env["PLATFORM_SYSTEMD_DIR"] = str(self.root / "systemd-destination")
+        if script.name == RECOVERY_WRAPPER.name:
+            # The immutable wrapper intentionally emits a public status only;
+            # tests may capture the first private guard from their temp
+            # fixtures to distinguish an injected boundary from a prior
+            # fail-closed check.
+            command_env["PLATFORM_RUNTIME_PRIVATE_CAPTURE"] = "1"
+            command_env["PLATFORM_RUNTIME_PRIVATE_ROUTE"] = "recover_pending"
         inherited_sigterm = signal.getsignal(signal.SIGTERM)
         command = [str(script), *args]
         if reset_child_sigterm:

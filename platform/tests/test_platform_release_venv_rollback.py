@@ -365,8 +365,16 @@ class PlatformReleaseVenvRollbackTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 2)
         self.assertTrue(state.exists())
-        legacy_payload["version"] = 2
-        state.write_text(json.dumps(legacy_payload) + "\n")
+        # A v2 transaction predates the receipt, public-gate and recovery
+        # provenance fields. Keep the synthetic legacy record to its actual
+        # schema instead of relabeling a current v3 payload as v2.
+        legacy_v2_payload = {
+            key: value
+            for key, value in legacy_payload.items()
+            if key in platform_release_transaction.LEGACY_RECORD_KEYS_V2
+        }
+        legacy_v2_payload["version"] = 2
+        state.write_text(json.dumps(legacy_v2_payload) + "\n")
 
         result = self.run_script(
             TRANSACTION_TOOL,

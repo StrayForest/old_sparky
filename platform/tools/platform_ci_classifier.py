@@ -287,6 +287,15 @@ LIVE_QA_RUNTIME_C_FILES = frozenset(
         "platform/tests/test_platform_live_qa_runtime_install.py",
     }
 )
+# These C-owned tests exercise the installer through immutable host tooling,
+# but changing a test module does not change the deployed runtime source. Keep
+# this set exact so a test-only C correction remains on the full, non-runtime
+# host-tools route while the installer source itself stays runtime-sensitive.
+HOST_TOOLS_RUNTIME_TEST_FILES = frozenset(
+    {
+        "platform/tests/test_platform_live_qa_runtime_install.py",
+    }
+)
 C_RUNTIME_ENTRYPOINTS = frozenset(
     {
         "platform/tools/platform_recover_pending.sh",
@@ -613,7 +622,11 @@ def _is_host_tools_provisioning_only(files: Sequence[str]) -> bool:
     # Runtime-sensitive helpers stay on the deployable route when changed on
     # their own. They are source-only in C only alongside an immutable C
     # recovery/controller entry point that packages and executes that code.
-    has_unbundled_live_qa_runtime = any(path in LIVE_QA_RUNTIME_C_FILES for path in files)
+    has_unbundled_live_qa_runtime = any(
+        path in LIVE_QA_RUNTIME_C_FILES
+        and path not in HOST_TOOLS_RUNTIME_TEST_FILES
+        for path in files
+    )
     return bool(
         any(path in HOST_TOOLS_PROVISIONING_FILES for path in files)
         and (

@@ -29,6 +29,145 @@ def write_json(path: Path, value: dict) -> bytes:
 
 
 class CandidateReleaseGateTransactionTests(unittest.TestCase):
+    def test_migration_applied_recovery_accepts_only_previous_pointer_syscall_gap(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            app = root / "app"
+            app.mkdir()
+            releases = app / "releases"
+            current_before = releases / "current-before"
+            previous_before = releases / "previous-before"
+            candidate = releases / "candidate"
+            for release in (current_before, previous_before, candidate):
+                release.mkdir(parents=True, exist_ok=True)
+            (app / "current").symlink_to(current_before)
+            # Simulate the previous-link rename completing before the durable
+            # phase update. Current has not yet moved, so both links name the
+            # recorded current_before release.
+            (app / "previous").symlink_to(current_before)
+            record = {
+                "app": app,
+                "operation": "install",
+                "phase": "migration-pending",
+                "current_before_path": current_before,
+                "previous_before_path": previous_before,
+                "candidate_path": candidate,
+            }
+            with self.assertRaisesRegex(
+                MODULE.TransactionError, "release pointers do not match this transaction"
+            ):
+                MODULE._verify_recovery_pointers(record)
+            record["phase"] = "migration-applied"
+            MODULE._verify_recovery_pointers(record)
+
+            (app / "previous").unlink()
+            (app / "previous").symlink_to(candidate)
+            with self.assertRaisesRegex(
+                MODULE.TransactionError, "release pointers do not match this transaction"
+            ):
+                MODULE._verify_recovery_pointers(record)
+
+    def test_migration_and_pointer_promotion_phases_reject_generic_recovery(self) -> None:
+        state = Path("/tmp/transaction-recovery-must-not-run")
+        for phase in (
+            "migration-applied",
+            "previous-switched",
+            "current-switched",
+            "pointers-switched",
+        ):
+            with self.subTest(phase=phase):
+                record = {"operation": "install", "phase": phase}
+                with (
+                    mock.patch.object(MODULE, "_load_record", return_value=record),
+                    mock.patch.object(MODULE, "_restore_pointers") as restore_pointers,
+                    mock.patch.object(MODULE, "_restore_venv") as restore_venv,
+                ):
+                    with self.assertRaisesRegex(
+                        MODULE.TransactionError,
+                        "migration outcome is not safely reversible",
+                    ):
+                        MODULE.recover(state)
+                restore_pointers.assert_not_called()
+                restore_venv.assert_not_called()
+
+    def test_authorized_recovery_inherits_exact_migration_phase_topologies(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            app = root / "app"
+            app.mkdir()
+            releases = app / "releases"
+            current_before = releases / "current-before"
+            previous_before = releases / "previous-before"
+            candidate = releases / "candidate"
+            for release in (current_before, previous_before, candidate):
+                release.mkdir(parents=True, exist_ok=True)
+            (app / "current").symlink_to(current_before)
+            (app / "previous").symlink_to(current_before)
+
+            record = {
+                "app": app,
+                "operation": "install",
+                "phase": "recovery-authorized",
+                "current_before_path": current_before,
+                "previous_before_path": previous_before,
+                "candidate_path": candidate,
+                "recovery_authorized_from_phase": "migration-applied",
+            }
+            # Explicit authorization for the first pointer syscall gap keeps
+            # the old-current/old-current topology and the ordinary candidate
+            # topology valid.
+            MODULE._verify_recovery_pointers(record)
+            (app / "current").unlink()
+            (app / "current").symlink_to(candidate)
+            (app / "previous").unlink()
+            (app / "previous").symlink_to(previous_before)
+            MODULE._verify_recovery_pointers(record)
+
+            record["recovery_authorized_from_phase"] = "previous-switched"
+            MODULE._verify_recovery_pointers(record)
+
+            record["recovery_authorized_from_phase"] = "current-switched"
+            # This origin permits the ordinary candidate topology, but never
+            # the old-current/old-current pair.
+            MODULE._verify_recovery_pointers(record)
+            (app / "current").unlink()
+            (app / "current").symlink_to(current_before)
+            (app / "previous").unlink()
+            (app / "previous").symlink_to(current_before)
+            with self.assertRaisesRegex(
+                MODULE.TransactionError, "release pointers do not match this transaction"
+            ):
+                MODULE._verify_recovery_pointers(record)
+
+    def test_first_install_authorized_recovery_keeps_candidate_topology_only(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            app = root / "app"
+            app.mkdir()
+            candidate = app / "releases" / "candidate"
+            candidate.mkdir(parents=True)
+            (app / "current").symlink_to(candidate)
+            record = {
+                "app": app,
+                "operation": "install",
+                "phase": "recovery-authorized",
+                "current_before_path": None,
+                "previous_before_path": None,
+                "candidate_path": candidate,
+                "recovery_authorized_from_phase": "migration-applied",
+            }
+            MODULE._verify_recovery_pointers(record)
+            record["recovery_authorized_from_phase"] = "previous-switched"
+            MODULE._verify_recovery_pointers(record)
+            record["recovery_authorized_from_phase"] = "current-switched"
+            MODULE._verify_recovery_pointers(record)
+
+            (app / "previous").symlink_to(candidate)
+            with self.assertRaisesRegex(
+                MODULE.TransactionError, "release pointers do not match this transaction"
+            ):
+                MODULE._verify_recovery_pointers(record)
+
     def test_candidate_deploy_protocol_accepts_exact_receipt_argv_and_emits_final_marker(self) -> None:
         deploy = SCRIPT.with_name("platform_release_deploy.sh").read_text(encoding="utf-8")
         supervisor = SCRIPT.with_name("platform_production_deploy_supervisor.sh").read_text(encoding="utf-8")

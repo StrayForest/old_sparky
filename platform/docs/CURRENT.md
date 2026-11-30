@@ -21,15 +21,13 @@ belong in the linked owner documents below.
   host-tools generation remains
   `72fe25d48bb306daf8d7f3edca631d0bb1a336ea`; the host-tools pin and app
   release are separate identities.
-- Candidate-release gating C is published on `dev` at
-  `c5c7b83dd7ff4e1b5668a378c2e2369fb4e27a35` but is not provisioned or active.
-  Its exact-SHA `Platform security and build` run `46431539380` failed in the
+- Candidate-release gating C6 is published on `dev` at
+  `78654d9f21e46ddf5de3c2d2c2837f663c8ab77e` but is not provisioned or active.
+  Its exact-SHA `Platform security and build` run `46449366482` failed in the
   privileged and recovery-boundaries jobs; the other required jobs passed.
-  Recovery-boundaries exposed a mismatch between the immutable C recovery
-  helper path and the release-local LiveQA helper supplied to it, while the
-  privileged shard exposed stale test contracts and fixture failures. A
-  successor is correcting those paths and tests; it has not been published or
-  verified. Production remains app source
+  The recovery shard exposed helper binding and migration-phase recovery gaps;
+  the privileged shard exposed stale contracts and fixture defects. C7 fixes
+  are in local review and have not been published or verified. Production remains app source
   `e587696c3e320ae32484d5b3ba826b94745af5ec` with installed host-tools
   generation `72fe25d48bb306daf8d7f3edca631d0bb1a336ea`. A reviewed source,
   passing C CI, or a P pin does not prove C installed. The installed C2

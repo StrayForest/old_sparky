@@ -269,11 +269,12 @@ class LiveQaRuntimeInstallTests(unittest.TestCase):
         self.assertLess(migration, pointer)
         self.assertEqual(
             deploy.count('/usr/bin/python3 -I -B "$candidate_release/tools/platform_live_qa_runtime_install.py"'),
-            1,
+            0,
+            "recovery must execute only the immutable C runtime helper",
         )
         self.assertEqual(
             deploy.count('/usr/bin/python3 -I -B "$TOOLS_DIR/platform_live_qa_runtime_install.py"'),
-            1,
+            2,
         )
         self.assertEqual(
             deploy.count('/usr/bin/python3 -I -B "$live_qa_preflight"'),
@@ -438,7 +439,12 @@ class LiveQaRuntimeInstallTests(unittest.TestCase):
             recovery.count(
                 '--live-qa-runtime-installer "$TOOLS_DIR/platform_live_qa_runtime_install.py"'
             ),
-            3,
+            2,
+        )
+        self.assertIn(
+            'runtime_installer="$TOOLS_DIR/platform_live_qa_runtime_install.py"',
+            recovery,
+            "the pending rollback branch must also select immutable C code",
         )
         self.assertIn(
             '--transaction-source-release "$original_current"',
@@ -4614,7 +4620,11 @@ os._exit(0)
                 systemd_state_source = SCRIPT.with_name("platform_release_systemd_state.py")
                 transaction_tool = changed_release / "tools/platform_release_transaction.py"
                 transaction_tool.write_bytes(transaction_source.read_bytes())
-                os.chmod(transaction_tool, 0o755)
+                # Release Python helpers are immutable data files and are
+                # invoked through the selected Python interpreter. Keep the
+                # adjacent transaction validator at the same 0444 mode as
+                # the release-local runtime installer.
+                os.chmod(transaction_tool, 0o444)
                 (changed_release / "tools/platform_release_systemd_state.py").write_bytes(
                     systemd_state_source.read_bytes()
                 )
@@ -4798,7 +4808,7 @@ os._exit(0)
                     )
                     recovery_tool = failed_release / "tools/platform_release_transaction.py"
                     recovery_tool.write_bytes(transaction_source.read_bytes())
-                    os.chmod(recovery_tool, 0o755)
+                    os.chmod(recovery_tool, 0o444)
                     (failed_release / "tools/platform_release_systemd_state.py").write_bytes(
                         systemd_state_source.read_bytes()
                     )
@@ -4852,13 +4862,21 @@ os._exit(0)
                         ("snapshot-placed", "staged"),
                         ("staged", "migration-pending"),
                         ("migration-pending", "migration-failed"),
-                        ("migration-failed", "recovery-authorized"),
                     ):
                         result = run_transaction_with(recovery_tool,
                             "phase", "--state", str(recovery_state),
                             "--expected", expected, "--phase", phase,
                         )
                         self.assertEqual(result.returncode, 0, result.stderr)
+                    result = run_transaction_with(
+                        recovery_tool,
+                        "authorize-recovery",
+                        "--state",
+                        str(recovery_state),
+                        "--confirm",
+                        "MIGRATION_NOT_REVERSED",
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
                     result = run_transaction_with(
                         recovery_tool, "recover", "--retain", "--state", str(recovery_state),
                     )
@@ -7004,7 +7022,6 @@ os._exit(0)
                     previous_pointer.unlink()
                     previous_pointer.symlink_to(release)
                     shared = app_dir / "shared"
-                    shared.mkdir(mode=0o700)
                     state = shared / ".release-operation.json"
                     snapshot = rollback_origin / ".rollback/shared-venv-before-install"
                     create_args = [
@@ -7100,7 +7117,9 @@ os._exit(0)
                             ),
                         ):
                             migration_reconcile = runtime.reconcile(
-                                app_dir, rollback_transaction=state
+                                app_dir,
+                                rollback_transaction=state,
+                                transaction_source_release=rollback_origin,
                             )
                             self.assertEqual(
                                 migration_reconcile["source_sha"], source_sha
@@ -7311,7 +7330,9 @@ os._exit(0)
                             ),
                         ):
                             migration_reconcile = runtime.reconcile(
-                                app_dir, rollback_transaction=state
+                                app_dir,
+                                rollback_transaction=state,
+                                transaction_source_release=rollback_origin,
                             )
                             self.assertEqual(
                                 migration_reconcile["source_sha"], source_sha
@@ -7333,13 +7354,11 @@ os._exit(0)
                             )
                         )
                     result = run_transaction(
-                        "phase",
+                        "authorize-recovery",
                         "--state",
                         str(state),
-                        "--expected",
-                        "migration-failed",
-                        "--phase",
-                        "recovery-authorized",
+                        "--confirm",
+                        "MIGRATION_NOT_REVERSED",
                     )
                     self.assertEqual(result.returncode, 0, result.stderr)
                     result = run_transaction("recover", "--retain", "--state", str(state))

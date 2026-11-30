@@ -549,7 +549,7 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
         # receipt validators.
         gate_tool = self.tools / "platform_nginx_public_gate.py"
         gate_tool.write_text(textwrap.dedent("""\
-            import hashlib, json, os, sys
+            import hashlib, importlib.util, json, os, sys, time
             from pathlib import Path
             with Path(__file__).with_suffix(".events").open("a") as events:
                 events.write(" ".join(sys.argv[1:]) + "\\n")
@@ -562,30 +562,70 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
                 else: i += 1
             app = Path(opts.get("--app-dir", ""))
             shared = app / "shared"
+            gate_spec = importlib.util.spec_from_file_location("fixture_real_gate", "GATE_SOURCE_PATH")
+            gate_module = importlib.util.module_from_spec(gate_spec)
+            gate_spec.loader.exec_module(gate_module)
+            fixture_vhost = shared / ".fixture-nginx-vhost"
+            fixture_snippet = shared / ".fixture-nginx-snippet"
+            fixture_vhost.write_text("fixture maintenance vhost\\n", encoding="ascii")
+            fixture_vhost.chmod(0o644)
+            fixture_snippet.write_bytes(gate_module.PUBLIC_GATE_CLOSED_BYTES)
+            fixture_snippet.chmod(0o644)
+            gate_module.VHOST_AVAILABLE = fixture_vhost
+            gate_module.PUBLIC_GATE_SNIPPET = fixture_snippet
             state_path = Path(opts.get("--transaction-state", shared / ".release-operation.json"))
             receipt_path = Path(opts.get("--receipt", shared / ".release-public-gate.json"))
             state_raw = state_path.read_bytes()
             tx = json.loads(state_raw)
             if command == "close":
-                if receipt_path.exists() or receipt_path.is_symlink():
-                    prior_gate = json.loads(receipt_path.read_bytes())
-                    if prior_gate.get("state") not in {"closed", "opened"} or prior_gate.get("operation") != "install":
+                prior_gate = json.loads(receipt_path.read_bytes())
+                if (
+                    prior_gate.get("state") == "closed"
+                    and prior_gate.get("operation") == "rollback"
+                    and prior_gate.get("operation_id") == tx.get("operation_id")
+                ):
+                    pass
+                elif prior_gate.get("state") == "opened" and prior_gate.get("operation") == "install":
+                    prior_digest = hashlib.sha256(receipt_path.read_bytes()).hexdigest()
+                    if prior_digest != tx.get("public_gate_prior_open_receipt_sha256"):
                         raise SystemExit(1)
-                gate = {
-                    "schema_version": 1, "kind": "platform-public-gate", "operation": "rollback", "state": "closed",
-                    "operation_id": tx["operation_id"], "app_dir": str(app),
-                    "candidate_release": tx["public_gate_target_release"],
-                    "candidate_source_sha": tx["public_gate_target_source_sha"],
-                    "candidate_artifact_sha256": tx["public_gate_target_artifact_sha256"],
-                    "candidate_ci_receipt_sha256": tx["public_gate_target_ci_receipt_sha256"],
-                    "baseline_ci_receipt_sha256": tx["baseline_ci_receipt_sha256"],
-                    "baseline_compatibility_receipt_sha256": tx["baseline_compatibility_receipt_sha256"],
-                    "prior_open_receipt_sha256": tx["public_gate_prior_open_receipt_sha256"],
-                    "current_before": tx["current_before"], "previous_before": tx["previous_before"],
-                    "quiesce_state_sha256": hashlib.sha256(state_raw).hexdigest(),
-                }
-                raw = (json.dumps(gate, sort_keys=True, separators=(",", ":")) + "\\n").encode()
-                receipt_path.write_bytes(raw); receipt_path.chmod(0o600)
+                    gate = dict(prior_gate)
+                    for key in ("closed_receipt_sha256", "opened_unix_ns", "candidate_vhost_identity",
+                                "gate_snippet_open_identity", "candidate_host_proof_sha256"):
+                        gate.pop(key, None)
+                    close_time = time.time_ns()
+                    gate.update({
+                        "schema_version": 2, "kind": "platform-public-gate", "operation": "rollback",
+                        "state": "closed", "operation_id": tx["operation_id"], "app_dir": str(app),
+                        "candidate_release": tx["public_gate_target_release"],
+                        "candidate_source_sha": tx["public_gate_target_source_sha"],
+                        "candidate_artifact_sha256": tx["public_gate_target_artifact_sha256"],
+                        "candidate_ci_receipt_sha256": tx["public_gate_target_ci_receipt_sha256"],
+                        "baseline_ci_receipt_sha256": tx["baseline_ci_receipt_sha256"],
+                        "baseline_compatibility_receipt_sha256": tx["baseline_compatibility_receipt_sha256"],
+                        "prior_open_receipt_sha256": prior_digest,
+                        "current_before": tx["current_before"], "previous_before": tx["previous_before"],
+                        "quiesce_state_sha256": hashlib.sha256(state_raw).hexdigest(),
+                        "vhost_path": str(fixture_vhost),
+                        "vhost_before": {"sha256": hashlib.sha256(fixture_vhost.read_bytes()).hexdigest(),
+                            "device": fixture_vhost.stat().st_dev, "inode": fixture_vhost.stat().st_ino,
+                            "mode": 0o644, "owner": fixture_vhost.stat().st_uid},
+                        "gate_snippet_before": gate_module._file_identity(fixture_snippet),
+                        "maintenance_sha256": "a" * 64, "nginx_master_pid": 101, "old_workers": [],
+                        "drain_timeout_seconds": 120, "created_unix_ns": close_time - 1,
+                        "closed_unix_ns": close_time,
+                        "maintenance_vhost_identity": gate_module._file_identity(fixture_vhost),
+                        "gate_snippet_current_identity": gate_module._file_identity(fixture_snippet),
+                        "nginx_generation_stop_proof": {"unit": "nginx.service", "unit_sha256": "b" * 64,
+                            "old_master_pid": 101, "stopped_control_group": "/system.slice/nginx.service",
+                            "generation_absent": True, "listeners_absent": [80, 443, 8443],
+                            "new_master_pid": 102, "verified_unix_ns": close_time},
+                    })
+                    gate["closed_receipt_sha256"] = hashlib.sha256(gate_module._json_bytes(gate)).hexdigest()
+                    raw = gate_module._json_bytes(gate)
+                    receipt_path.write_bytes(raw); receipt_path.chmod(0o600)
+                else:
+                    raise SystemExit(1)
             elif command == "verify-closed":
                 gate = json.loads(receipt_path.read_bytes())
                 if gate.get("state") != "closed": raise SystemExit(1)
@@ -610,8 +650,13 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
                     if not marker.exists():
                         marker.write_text("failed once", encoding="ascii")
                         raise SystemExit(1)
-                gate = json.loads(receipt_path.read_bytes()); gate["state"] = "opened"
-                receipt_path.write_text(json.dumps(gate, sort_keys=True, separators=(",", ":"))+"\\n"); receipt_path.chmod(0o600)
+                gate = json.loads(receipt_path.read_bytes())
+                fixture_snippet.write_bytes(gate_module.PUBLIC_GATE_OPEN_BYTES)
+                host_proof_digest = tx.get("candidate_host_receipt_sha256")
+                if not isinstance(host_proof_digest, str): raise SystemExit(1)
+                gate_module._record_opened(
+                    receipt_path, gate, gate["closed_receipt_sha256"], host_proof_digest,
+                )
             elif command == "stage-baseline-current":
                 pass
             elif command == "open-baseline-current":
@@ -632,7 +677,9 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
                 receipt_path.write_text(json.dumps(gate, sort_keys=True, separators=(",", ":"))+"\\n"); receipt_path.chmod(0o600)
             else: raise SystemExit(2)
         """), encoding="ascii")
-        gate_cli_source = gate_tool.read_text(encoding="ascii")
+        gate_cli_source = gate_tool.read_text(encoding="ascii").replace(
+            "GATE_SOURCE_PATH", str(TOOLS_ROOT / "platform_nginx_public_gate.py"),
+        )
         gate_tool.write_text(
             "import hashlib, json\nfrom pathlib import Path\n"
             "def _static_tree_digest(candidate):\n"
@@ -800,7 +847,7 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
         )
         validator.write_text(source, encoding="utf-8")
 
-        _opened_install_fixture(
+        gate_path, _stage_path, _proof_path, _vhost_path, _snippet_path = _opened_install_fixture(
             app=self.app,
             candidate=self.p_release,
             current_before=self.e_release,
@@ -814,6 +861,39 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
             nginx_root=self.root / "nginx",
         )
 
+        # Fail at the fixture boundary if the synthetic receipt set is not
+        # accepted as a real opened P install. The rollback shell below must
+        # then exercise create-rollback-from-opened-install against this exact
+        # authority, with no failed-forward transaction journal present.
+        opened_receipt = json.loads(gate_path.read_bytes())
+        self.assertEqual(opened_receipt["state"], "opened")
+        self.assertFalse(self.state.exists())
+        validator_module = runpy.run_path(str(validator))
+        validator_module["verify_opened_gate"](
+            app_dir=self.app,
+            source_sha=self.p_sha,
+            release_slug=self.p_slug,
+            archive_sha256=self.p_archive_sha,
+            candidate_receipt_sha256=self.p_receipt_sha,
+            baseline_source_sha=self.e_sha,
+            baseline_release_slug=self.e_slug,
+            baseline_archive_sha256=self.e_archive_sha,
+            baseline_receipt_sha256=self.e_receipt_sha,
+            baseline_compatibility_receipt_sha256=self.compatibility_sha,
+        )
+        with mock.patch.object(
+            transaction, "_candidate_receipt_helpers", return_value=validator_module
+        ):
+            transaction._verify_forward_install_authority(
+                self.app,
+                current_release=self.p_release,
+                baseline_release=self.e_release,
+                candidate_ci_digest=self.p_receipt_sha,
+                baseline_ci_digest=self.e_receipt_sha,
+                compatibility_digest=self.compatibility_sha,
+                require_opened=True,
+            )
+
         # E and P application-owned privileged entrypoints are decoys. The
         # rollback must stay on the stable C helper after current changes.
         bomb = self.root / "release-owned-rollback-ran"
@@ -825,6 +905,20 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
             decoy.chmod(0o755)
         return rollback, systemctl_log, original_identity
 
+    def _opened_rollback_diagnostic(self, result: subprocess.CompletedProcess[str]) -> str:
+        phase = "absent"
+        if self.state.is_file():
+            try:
+                phase = str(json.loads(self.state.read_bytes()).get("phase", "unknown"))
+            except (OSError, ValueError, TypeError):
+                phase = "unreadable"
+        events = self.tools / "platform_nginx_public_gate.events"
+        event_text = events.read_text(encoding="ascii") if events.is_file() else ""
+        return (
+            result.stdout + result.stderr
+            + f"\nopened rollback journal phase={phase}; gate events={event_text!r}"
+        )
+
     def test_opened_install_rollback_preserves_unchanged_shared_venv(self) -> None:
         rollback, _systemctl_log, venv_identity = self._prepare_opened_install_rollback(transition="none")
         stable_helper_digest = hashlib.sha256(rollback.read_bytes()).hexdigest()
@@ -833,7 +927,7 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
             timeout=120, check=False,
             env={"PATH": "/usr/bin:/bin", "HOME": "/root", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"},
         )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.returncode, 0, self._opened_rollback_diagnostic(result))
         self.assertIn("RELEASE_ROLLBACK schema=1 status=passed class=rollback", result.stdout)
         self.assertEqual((self.app / "current").resolve(), self.e_release)
         self.assertEqual((self.app / "previous").resolve(), self.p_release)
@@ -852,7 +946,7 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
             timeout=120, check=False,
             env={"PATH": "/usr/bin:/bin", "HOME": "/root", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"},
         )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.returncode, 0, self._opened_rollback_diagnostic(result))
         self.assertIn("RELEASE_ROLLBACK schema=1 status=passed class=rollback", result.stdout)
         self.assertEqual((self.app / "current").resolve(), self.e_release)
         self.assertEqual((self.app / "previous").resolve(), self.p_release)

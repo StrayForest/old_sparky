@@ -5629,7 +5629,7 @@ class LiveQaWrapperContractTests(unittest.TestCase):
             )
         run.assert_not_called()
         popen.assert_not_called()
-        self.assertEqual(stderr.getvalue(), "remote workflow input is invalid\n")
+        self.assertEqual(stderr.getvalue(), "")
         self.assertNotIn("$(id)", stderr.getvalue())
 
         # A deploy handoff without the final immutable host-tools contract is
@@ -5648,7 +5648,7 @@ class LiveQaWrapperContractTests(unittest.TestCase):
                 2,
             )
         run.assert_not_called()
-        self.assertEqual(stderr.getvalue(), "remote workflow input is invalid\n")
+        self.assertEqual(stderr.getvalue(), "")
 
         with tempfile.TemporaryDirectory() as directory:
             tools_root = Path(directory)

@@ -1582,7 +1582,7 @@ abort_retained_release() {
   case "$retained_phase" in
     prepared|venv-transitioned|snapshot-placed|current-switched|previous-switched|\
     pointers-switched|staged|migration-pending|migration-failed|migration-applied|activation-pending|\
-    services-restarted|nginx-pending|nginx-applied|smoke-passed|\
+    services-restarted|nginx-pending|host-smoke-passed|nginx-applied|smoke-passed|\
     systemd-activation-pending|systemd-activated|activation-committed|\
     recovery-authorized|recovery-restored|filesystem-restored-services-pending)
       ;;
@@ -1649,7 +1649,7 @@ abort_retained_release() {
           [[ ! -e "$APP_DIR/current" && ! -L "$APP_DIR/current" ]] && phase_topology_ok=1
           ;;
         pointers-switched|current-switched|activation-pending|services-restarted|\
-        nginx-pending|nginx-applied|smoke-passed|systemd-activation-pending|\
+        nginx-pending|host-smoke-passed|nginx-applied|smoke-passed|systemd-activation-pending|\
         systemd-activated|activation-committed|recovery-authorized|\
         filesystem-restored-services-pending)
           candidate_from_receipt="$(printf '%s' "$TRANSACTION_JSON" | json_field candidate_release)"
@@ -1680,8 +1680,9 @@ abort_retained_release() {
           # immediately before candidate/receipt cleanup.
           verify_initial_systemd_with_fresh_deadline || return 1
           ;;
-        migration-pending|migration-failed|migration-applied|activation-pending|\
-        services-restarted|nginx-pending|nginx-applied|smoke-passed|\
+        migration-pending|migration-failed|migration-applied|previous-switched|\
+        current-switched|pointers-switched|activation-pending|services-restarted|\
+        nginx-pending|host-smoke-passed|nginx-applied|smoke-passed|\
         systemd-activation-pending|systemd-activated|activation-committed)
           # Restore and verify the receipt-bound baseline before writing the
           # recovery-authorized marker.  If this process dies here, the old
@@ -1742,18 +1743,19 @@ abort_retained_release() {
     original_current="$original_previous"
   fi
   case "$retained_phase" in
-    migration-pending|migration-failed|migration-applied|activation-pending|\
-    services-restarted|nginx-pending|nginx-applied|smoke-passed|activation-committed)
+    migration-pending|migration-failed|migration-applied|previous-switched|\
+    current-switched|pointers-switched|activation-pending|services-restarted|\
+    nginx-pending|host-smoke-passed|nginx-applied|smoke-passed|\
+    systemd-activation-pending|systemd-activated|activation-committed)
+      # Pointer/topology evidence cannot establish database rollback. Every
+      # migration-uncertain phase requires the explicit operator confirmation.
       /usr/bin/python3 -I "$TRANSACTION_TOOL" authorize-recovery \
         --state "$TRANSACTION_STATE" \
         --confirm MIGRATION_NOT_REVERSED >/dev/null 2>/dev/null
       ;;
-    prepared|venv-transitioned|snapshot-placed|current-switched|previous-switched|\
-    pointers-switched|staged|recovery-authorized|recovery-restored)
-      # No database mutation has been attempted in these phases. A process
-      # killed after promotion but before migration can therefore use the
-      # same explicit abort command without pretending that a migration was
-      # reversed.
+    prepared|venv-transitioned|snapshot-placed|staged|recovery-authorized|recovery-restored)
+      # These phases are outside the migration-uncertain set and need no
+      # migration rollback confirmation.
       ;;
     *)
     public_status failed recovery >&2

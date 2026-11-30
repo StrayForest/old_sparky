@@ -5050,9 +5050,9 @@ fail 'private lock detail must not cross the public channel'
 
             self.addCleanup(cleanup_fixture)
             target_sha = "a" * 40
-            run_id = str(os.getpid())
+            run_id = str(time.time_ns())
             artifact = Path(f"/tmp/old-sparky-platform-artifact-{run_id}-1")
-            if artifact.exists() or artifact.is_symlink():
+            while artifact.exists() or artifact.is_symlink():
                 run_id = str(int(run_id) + 1)
                 artifact = Path(f"/tmp/old-sparky-platform-artifact-{run_id}-1")
             release_slug = f"gha-{run_id}-1-{target_sha[:12]}"
@@ -5800,10 +5800,17 @@ fail 'private lock detail must not cross the public channel'
             # A successful candidate follows the same runner but removes only
             # its exact completed capture after writing the metadata durably.
             success_candidate = root / "success-candidate"
-            success_candidate.write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
-            success_candidate.chmod(0o700)
             success_run_id = str(int(run_id) + 1)
             success_slug = f"gha-{success_run_id}-{attempt}-{target_sha[:12]}"
+            success_candidate.write_text(
+                "#!/bin/sh\n"
+                "printf '%s\\n' "
+                f"'RELEASE_DEPLOY schema=1 status=passed class=candidate-gated-deployment "
+                f"release_slug={success_slug} source_sha={target_sha}'\n"
+                "exit 0\n",
+                encoding="ascii",
+            )
+            success_candidate.chmod(0o700)
             succeeded = self._run_candidate_diagnostic_runner(
                 runner,
                 candidate=success_candidate,
@@ -6885,6 +6892,7 @@ fail 'private lock detail must not cross the public channel'
                         baseline_archive_sha,
                         compatibility_receipt,
                     ) = prepare_artifact()
+                    runtime_entries_before = {p.name for p in runtime.iterdir()}
                     bootstrap_record.unlink(missing_ok=True)
                     command = [
                         str(supervisor),
@@ -6947,7 +6955,7 @@ fail 'private lock detail must not cross the public channel'
                     )
                     self.assertEqual(
                         {p.name for p in runtime.iterdir()},
-                        {runtime_sentinel.name},
+                        runtime_entries_before,
                     )
                     if failure == "chmod":
                         bootstrap = Path(bootstrap_record.read_text().strip())
@@ -7102,12 +7110,10 @@ fail 'private lock detail must not cross the public channel'
             "release_preflight --defer-active-alembic-revision-check", stage
         )
         self.assertLess(stage, second_deferred)
-        post_activation_preflight = deploy.rfind("release_preflight")
-        self.assertEqual(post_activation_preflight, second_deferred)
-        self.assertNotIn(
-            "--defer-active-alembic-revision-check",
-            deploy[post_activation_preflight + len("release_preflight"):],
-            "the staged checks defer only the active graph comparison",
+        self.assertEqual(
+            deploy.count("--defer-active-alembic-revision-check"),
+            2,
+            "only the initial and staged pre-migration gates defer active graph parity",
         )
 
         supervisor = (TOOLS_DIR / "platform_production_deploy_supervisor.sh").read_text(

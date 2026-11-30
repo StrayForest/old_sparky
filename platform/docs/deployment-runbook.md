@@ -429,10 +429,10 @@ The candidate remains untrusted evidence: recovery never executes or deletes it 
 After snapshot restoration/readiness verification, it consumes only the matching quiesce receipt; the inspect action supports a bound retry after that receipt is consumed. Mismatches retain receipts and candidate bytes.
 Quarantine preserves storage use. A later, separate `prune_quarantined_candidate` recovery action may remove only the exact candidate whose original receipt is `receipt_consumed`; use the signed workflow and its exact failed-deployment tuple, never a caller-supplied slug or direct helper invocation. The action binds the immutable original receipt digest and F candidate identity to a new U cleanup run/bundle intent, checks current/previous releases and the protected LiveQA provider closure under both canonical locks, and requires no pending release sidecars/jobs plus stable service, Nginx and readiness checks. It stages the candidate by same-filesystem no-replace rename, rechecks its root-owned no-follow tree snapshot and mount boundaries, then deletes only that staged inode. The old quarantine receipt remains unchanged; a durable U-bound deleted intent makes exact replay a no-op, while an interrupted deletion resumes only that same staged inode. Any identity, provider, tree, pointer or health mismatch retains the remaining evidence for a later exact retry. See the [quarantine-pruning decision](adr/quarantined-candidate-pruning.md). Never invoke recovery helpers directly or normal deploy.
 
-For code/runtime rollback after reviewing database compatibility, the guarded
-abort restores recorded pointers/venv and never downgrades Alembic. Invoke only
-the helper at the validated receipt's immutable `candidate_release` path after
-verifying its recorded digest:
+Generic recovery refuses `migration-applied`, `previous-switched`, `current-switched`,
+`pointers-switched` and later uncertain phases; resume forward first. The rollback CLI cannot convert pointer phases into a rollback transaction.
+Use `--abort-retained` only for supported recorded topology with operator-confirmed `MIGRATION_NOT_REVERSED` and compatibility review; a current-only host with no previous pointer is unsupported, so retain its journal and resume forward.
+It restores pointers/venv without Alembic downgrade; invoke only the verified immutable helper:
 
 ```bash
 /opt/oldsparky/platform/releases/<candidate-slug>/tools/platform_release_deploy.sh \

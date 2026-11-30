@@ -203,9 +203,13 @@ transaction records `previous-switched`; after `current` is switched it
 records `current-switched`, then `pointers-switched` and
 `activation-pending`. A crash between either symlink update is therefore
 recovered from the phase-specific topology rather than inferred from the live
-links. In the narrow interval before `current-switched` is persisted,
-`previous-switched` authorizes exactly either the previous-only pair or the
-fully promoted pair; the immutable validator rejects every other combination.
+links. If the `previous` symlink changes before `previous-switched` is
+persisted, `migration-applied` also accepts the exact previous-only pair
+`(current_before, current_before)`, alongside the unchanged original pair and
+the fully promoted pair. In the narrow interval before `current-switched` is
+persisted, `previous-switched` authorizes exactly either the previous-only
+pair or the fully promoted pair; the immutable validator rejects every other
+combination.
 Mutable systemd calls are individually bounded so a wedged manager leaves this
 durable phase available for retry.
 
@@ -357,10 +361,18 @@ the original transaction and evidence and follow the documented recovery path.
   readiness, pointer or identity mismatch retains the receipt for another
   recovery attempt. The confirmation is an operator statement that the
   database migration was not reversed and compatibility has been reviewed.
-- `migration-applied` and every later phase retain the candidate and state on
-  failure. Do not delete the state file, downgrade Alembic, or run a second
-  unrelated install. Resume first; rollback remains a code/runtime operation
-  and never reverses database migrations automatically.
+- `migration-applied` and the pointer-promotion phases `previous-switched`,
+  `current-switched` and `pointers-switched` retain the candidate and state on
+  failure. Generic recovery refuses to restore the old filesystem in these
+  phases because database migration outcome may be uncertain. Resume the same
+  deployment so pointer promotion can continue idempotently. The rollback CLI
+  does not convert these pointer phases into a rollback transaction. The
+  `--abort-retained` path is available only for supported recorded topologies
+  after an operator confirms `MIGRATION_NOT_REVERSED` and reviews compatibility;
+  a current-only host with no previous pointer is unsupported and must resume
+  forward. For any refusal, retain the journal. Do not delete the state file,
+  downgrade Alembic, or start an unrelated install. Rollback remains a
+  code/runtime operation and never reverses database migrations automatically.
 - A clean first-install failure in `activation-pending` or any later phase
   retains the candidate and operation receipt. The failure handler restores
   and verifies the receipt-bound seven-unit baseline before returning. A

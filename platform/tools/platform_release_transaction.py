@@ -309,6 +309,9 @@ MIGRATION_OUTCOME_UNCERTAIN_PHASES = {
     "migration-pending",
     "migration-failed",
     "migration-applied",
+    "previous-switched",
+    "current-switched",
+    "pointers-switched",
     "activation-pending",
     "services-restarted",
     "nginx-pending",
@@ -3587,11 +3590,19 @@ def _verify_recovery_pointers(record: dict[str, object]) -> None:
             "restart-pending": ((candidate, desired_previous),),
             "rollback-runtime-pending": ((candidate, desired_previous),),
             "rollback-runtime-applied": ((candidate, desired_previous),),
-            "recovery-authorized": ((candidate, desired_previous),),
+            "recovery-authorized": (),
             "staged": ((candidate, desired_previous),),
             "migration-pending": ((candidate, desired_previous),),
             "migration-failed": ((candidate, desired_previous),),
-            "migration-applied": ((candidate, desired_previous),),
+            # The first pointer syscall may complete before the wrapper can
+            # persist ``previous-switched``. In that exact crash window the
+            # prior phase is still migration-applied and both links name the
+            # former current release. Do not accept this pair on a first
+            # install where no current pointer exists.
+            "migration-applied": (
+                ((candidate, desired_previous),)
+                + (((current_before, current_before),) if current_before is not None else ())
+            ),
             "activation-pending": ((candidate, desired_previous),),
             "services-restarted": ((candidate, desired_previous),),
             "nginx-pending": ((candidate, desired_previous),),
@@ -3603,6 +3614,23 @@ def _verify_recovery_pointers(record: dict[str, object]) -> None:
             "recovery-restored": ((None, None),),
             "legacy-services-restored": ((None, None),),
         }
+        if phase == "recovery-authorized":
+            authorized_from = record.get("recovery_authorized_from_phase")
+            if authorized_from in MIGRATION_OUTCOME_UNCERTAIN_PHASES:
+                # Explicit operator authorization keeps the exact topology
+                # accepted for its recorded migration phase.  Only the two
+                # non-null old-current pointer windows may also name the old
+                # release at both pointers; first-install records retain only
+                # their original candidate topology.
+                authorized_pairs = phase_pairs.get(authorized_from, ())
+                if (
+                    current_before is not None
+                    and authorized_from in {"migration-applied", "previous-switched"}
+                ):
+                    old_current_pair = (current_before, current_before)
+                    if old_current_pair not in authorized_pairs:
+                        authorized_pairs = (*authorized_pairs, old_current_pair)
+                phase_pairs[phase] = authorized_pairs
         allowed = (original, *phase_pairs.get(phase, ()))
     else:
         rollback_current = cast(Path | None, record["previous_before_path"])

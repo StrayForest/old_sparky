@@ -312,8 +312,11 @@ class ReleaseHardeningContractTests(unittest.TestCase):
             'run_candidate_controller "$TOOLS_DIR/platform_run_alembic.sh" upgrade head'
         )
         lock_call = deploy.rindex("acquire_release_lock\n")
-        preflight = deploy.index("  release_preflight\n")
+        preflight = deploy.index(
+            "run_release_preflight_quiet --defer-active-alembic-revision-check"
+        )
         self.assertLess(lock_call, preflight)
+        self.assertLess(preflight, quiesce_call)
         self.assertLess(quiesce_call, stage)
         self.assertLess(stage, migration)
         self.assertIn("release_preflight", deploy[stage:migration])
