@@ -27,6 +27,10 @@ import zipfile
 from tools import platform_workflow_input_guard, platform_workflow_remote_dispatch
 from tools import platform_live_user_qa_dispatch
 from tools import platform_live_qa_guard
+from tests.test_platform_candidate_acceptance_receipt import (
+    _baseline_compatibility_receipt,
+    _gate_envelope,
+)
 from tools.platform_workflow_input_guard import (
     WorkflowInputError,
     validate_confirmation,
@@ -2773,7 +2777,7 @@ class LiveQaWrapperContractTests(unittest.TestCase):
                 0,
             )
         self.assertEqual(stdout.getvalue(), "control+qa@example.invalid\n")
-        self.assertEqual(stderr.getvalue(), "remote workflow input is invalid\n")
+        self.assertEqual(stderr.getvalue(), "")
 
         invalid_payloads = (
             '{"schema":1,"control_email":"private@example.invalid","extra":0}\n',
@@ -5526,6 +5530,71 @@ class LiveQaWrapperContractTests(unittest.TestCase):
             "attestation_job_id": "654321",
         }
         valid_deploy = {**valid, "schema": 2, "host_tools": host_tools}
+        target_sha = "a" * 40
+        target_slug = "gha-123456-2-" + target_sha[:12]
+        baseline_sha = "b" * 40
+        baseline_slug = "gha-123457-1-" + baseline_sha[:12]
+        classifier_id, classifier_attempt = "789", "1"
+        security_digest = "d" * 64
+        target_gate = _gate_envelope(
+            source_sha=target_sha,
+            release_slug=target_slug,
+            archive_sha256="b" * 64,
+            outer_id="456",
+            outer_digest="sha256:" + "c" * 64,
+            origin_run_id="123456",
+            origin_attempt="2",
+            qa_run_id="123456",
+            qa_attempt="2",
+            classifier_run_id=classifier_id,
+            classifier_attempt=classifier_attempt,
+            security_digest=security_digest,
+            baseline_proof_digest="none",
+        )
+        baseline_gate = _gate_envelope(
+            source_sha=baseline_sha,
+            release_slug=baseline_slug,
+            archive_sha256="6" * 64,
+            outer_id="654",
+            outer_digest="sha256:" + "5" * 64,
+            origin_run_id="123457",
+            origin_attempt="1",
+            qa_run_id="123456",
+            qa_attempt="2",
+            classifier_run_id=classifier_id,
+            classifier_attempt=classifier_attempt,
+            security_digest=security_digest,
+            baseline_proof_digest="none",
+        )
+        baseline_identity = {
+            "schema": 1,
+            "source_sha": baseline_sha,
+            "release_slug": baseline_slug,
+            "release_json_sha256": "9" * 64,
+            "current_link_dev": 7,
+            "current_link_ino": 8,
+            "release_dev": 7,
+            "release_ino": 9,
+            "pending_operation": False,
+        }
+        compatibility_receipt, compatibility_sha = _baseline_compatibility_receipt(
+            baseline_gate["archive_origin"], target_gate["archive_origin"]
+        )
+        valid_candidate_deploy = {
+            **valid_deploy,
+            "schema": 6,
+            "mode": "deploy",
+            "baseline_identity": baseline_identity,
+            "candidate_gate": target_gate,
+            "baseline_candidate_gate": baseline_gate,
+            "security_provenance_digest": security_digest,
+            "baseline_runtime_proof_digest": "none",
+            "baseline_compatibility_receipt": compatibility_receipt,
+            "baseline_compatibility_receipt_sha256": compatibility_sha,
+        }
+        self.assertEqual(
+            validate_deployment_payload(valid_candidate_deploy)["mode"], "deploy"
+        )
         self.assertEqual(
             validate_deployment_payload({
                 **valid_deploy,
@@ -5655,8 +5724,73 @@ class LiveQaWrapperContractTests(unittest.TestCase):
             helper = tools_root / "platform_production_deploy_supervisor.sh"
             helper.write_text("#!/bin/sh\n", encoding="utf-8")
             helper.chmod(0o555)
+            stored_receipts: dict[str, dict[str, str]] = {}
+            stored_compatibility: dict[str, str] | None = None
+
+            def store_candidate_receipt(
+                payload: dict[str, object], *, slot: str,
+                expected_source_sha: str, expected_release_slug: str,
+            ) -> dict[str, str] | None:
+                envelope = payload[slot]
+                if not isinstance(envelope, dict):
+                    return None
+                receipt = envelope["receipt"]
+                archive = envelope["archive_origin"]
+                raw = (json.dumps(
+                    receipt, ensure_ascii=True, sort_keys=True, separators=(",", ":")
+                ) + "\n").encode("ascii")
+                digest = hashlib.sha256(raw).hexdigest()
+                if (
+                    envelope["receipt_sha256"] != digest
+                    or archive["source_sha"] != expected_source_sha
+                    or archive["release_slug"] != expected_release_slug
+                    or receipt["source_sha"] != expected_source_sha
+                    or receipt["release_slug"] != expected_release_slug
+                ):
+                    return None
+                path = (
+                    tools_root / "candidate-acceptance" / slot
+                    / expected_release_slug / f"{digest}.json"
+                )
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(raw)
+                path.chmod(0o600)
+                result = {
+                    "path": str(path), "sha256": digest,
+                    "source_sha": expected_source_sha,
+                    "release_slug": expected_release_slug,
+                    "artifact_sha256": str(archive["artifact_sha256"]),
+                }
+                stored_receipts[slot] = result
+                return result
+
+            def store_compatibility_receipt(
+                payload: dict[str, object],
+            ) -> dict[str, str] | None:
+                nonlocal stored_compatibility
+                receipt = payload["baseline_compatibility_receipt"]
+                digest = payload["baseline_compatibility_receipt_sha256"]
+                baseline = payload["baseline_candidate_gate"]["archive_origin"]
+                raw = (json.dumps(
+                    receipt, ensure_ascii=True, sort_keys=True, separators=(",", ":")
+                ) + "\n").encode("ascii")
+                actual_digest = hashlib.sha256(raw).hexdigest()
+                if actual_digest != digest:
+                    return None
+                path = (
+                    tools_root / "baseline-compatibility"
+                    / str(baseline["release_slug"]) / f"{actual_digest}.json"
+                )
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(raw)
+                path.chmod(0o600)
+                stored_compatibility = {"path": str(path), "sha256": actual_digest}
+                return stored_compatibility
+
+            store_candidate = Mock(side_effect=store_candidate_receipt)
+            store_compatibility = Mock(side_effect=store_compatibility_receipt)
             stdin = TextIOWrapper(
-                BytesIO((json.dumps(valid_deploy) + "\n").encode("utf-8")),
+                BytesIO((json.dumps(valid_candidate_deploy) + "\n").encode("utf-8")),
                 encoding="utf-8",
             )
             with patch.object(platform_workflow_remote_dispatch.sys, "stdin", stdin), \
@@ -5664,6 +5798,8 @@ class LiveQaWrapperContractTests(unittest.TestCase):
                 patch.object(platform_workflow_remote_dispatch, "DEPLOY_HELPER", helper), \
                 patch.object(platform_workflow_remote_dispatch, "_trusted_generation", return_value=True), \
                 patch.object(platform_workflow_remote_dispatch, "_verify_host_tools_contract", return_value=True), \
+                patch.object(platform_workflow_remote_dispatch, "_store_candidate_gate_receipt", store_candidate), \
+                patch.object(platform_workflow_remote_dispatch, "_store_baseline_compatibility_receipt", store_compatibility), \
                 patch.object(
                     platform_workflow_remote_dispatch, "_run_bounded_child", return_value=0
                 ) as run_child:
@@ -5672,20 +5808,75 @@ class LiveQaWrapperContractTests(unittest.TestCase):
                     0,
                 )
             self.assertEqual(
+                [
+                    (call.kwargs["slot"], call.kwargs["expected_source_sha"],
+                     call.kwargs["expected_release_slug"])
+                    for call in store_candidate.call_args_list
+                ],
+                [
+                    ("candidate_gate", target_sha, target_slug),
+                    ("baseline_candidate_gate", baseline_sha, baseline_slug),
+                ],
+            )
+            store_compatibility.assert_called_once_with(valid_candidate_deploy)
+            candidate_storage = stored_receipts["candidate_gate"]
+            baseline_storage = stored_receipts["baseline_candidate_gate"]
+            self.assertIsNotNone(stored_compatibility)
+            compatibility_storage = stored_compatibility
+            self.assertEqual(
+                candidate_storage,
+                {
+                    "path": candidate_storage["path"],
+                    "sha256": valid_candidate_deploy["candidate_gate"]["receipt_sha256"],
+                    "source_sha": target_sha,
+                    "release_slug": target_slug,
+                    "artifact_sha256": valid_candidate_deploy["candidate_gate"]["archive_origin"]["artifact_sha256"],
+                },
+            )
+            self.assertEqual(
+                baseline_storage,
+                {
+                    "path": baseline_storage["path"],
+                    "sha256": valid_candidate_deploy["baseline_candidate_gate"]["receipt_sha256"],
+                    "source_sha": baseline_sha,
+                    "release_slug": baseline_slug,
+                    "artifact_sha256": valid_candidate_deploy["baseline_candidate_gate"]["archive_origin"]["artifact_sha256"],
+                },
+            )
+            assert compatibility_storage is not None
+            self.assertEqual(
+                compatibility_storage["sha256"],
+                valid_candidate_deploy["baseline_compatibility_receipt_sha256"],
+            )
+            baseline_json = json.dumps(
+                baseline_identity, ensure_ascii=True, sort_keys=True, separators=(",", ":")
+            ).encode("ascii")
+            self.assertEqual(
                 run_child.call_args.args[0],
                 [
                     "/usr/bin/sudo",
                     "-n",
                     "--",
                     str(helper),
-                    valid["target_sha"],
-                    valid["release_slug"],
-                    valid["mode"],
-                    valid["artifact_remote_dir"],
-                    valid["runtime_profile"],
+                    valid_candidate_deploy["target_sha"],
+                    valid_candidate_deploy["release_slug"],
+                    valid_candidate_deploy["mode"],
+                    valid_candidate_deploy["artifact_remote_dir"],
+                    valid_candidate_deploy["runtime_profile"],
                     host_tools["host_tools_sha"],
                     host_tools["manifest_sha256"],
                     host_tools["capabilities_sha256"],
+                    base64.b64encode(baseline_json).decode("ascii"),
+                    candidate_storage["path"],
+                    candidate_storage["sha256"],
+                    candidate_storage["artifact_sha256"],
+                    baseline_storage["path"],
+                    baseline_storage["sha256"],
+                    baseline_storage["artifact_sha256"],
+                    baseline_sha,
+                    baseline_slug,
+                    compatibility_storage["path"],
+                    compatibility_storage["sha256"],
                 ],
             )
             self.assertEqual(
@@ -5693,9 +5884,9 @@ class LiveQaWrapperContractTests(unittest.TestCase):
                 {
                     "timeout_seconds": platform_workflow_remote_dispatch.DEPLOY_OPERATION_TIMEOUT_SECONDS,
                     "expected_release_marker": (
-                        valid_deploy["mode"],
-                        valid_deploy["release_slug"],
-                        valid_deploy["target_sha"],
+                        valid_candidate_deploy["mode"],
+                        valid_candidate_deploy["release_slug"],
+                        valid_candidate_deploy["target_sha"],
                     ),
                 },
             )

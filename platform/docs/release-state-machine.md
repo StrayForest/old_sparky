@@ -258,6 +258,13 @@ pointer/venv switch
     -> rollback-runtime-applied
 ```
 
+A rollback from a completed P install is authorized by the exact opened-gate
+receipt digest, the target E acceptance receipt, and their compatibility proof.
+It has no failed-forward transaction journal; that journal remains mandatory
+for rollback converted from an explicitly authorized failed install. The
+transaction validator accepts the opened-install provenance only when the
+complete P/E receipt tuple and prior-open digest are present.
+
 The rollback target's systemd units and Nginx configuration are installed while
 the receipt is in `rollback-runtime-pending`, before any restart or smoke.
 Before the restored release can restart, the transaction purges the fixed

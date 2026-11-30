@@ -8,12 +8,18 @@ The standalone `deadlock-operator-storage-retention.timer` runs
 `deadlock-operator-storage-retention.service` daily at 07:00, after backup and
 platform maintenance. The service is separate from backup creation and
 verified-pair rotation. The normal reviewed release path installs both units
-through `platform_install_systemd_units.sh` under `/etc/systemd/system`. On
-ordinary upgrades, after successful smoke checks and the durable
-`activation-committed` phase, the deploy finalizer enables and starts this
-required timer and verifies it enabled and active. This required timer is
+through `platform_install_systemd_units.sh` under `/etc/systemd/system`. On a
+first install, that installer enables and starts the timer at
+`systemd-activation-pending`; the deploy flow reasserts and verifies its
+enabled/active state at `nginx-pending`. On upgrades, the deploy flow enables,
+starts and verifies it at `nginx-pending`. Both phases run while public routing
+is closed and before private host proof and gate opening. This is a host-level
+maintenance timer, separate from application services and outside the
+seven-unit first-install baseline and release rollback receipt; application
+rollback does not disable or restore its state. Its unit files are shared-host
+configuration, so use the reviewed release procedure for updates. The timer is
 re-enabled if an operator disabled it; other timer states are left unchanged.
-Retries in that phase safely repeat the same operation. The implementation
+Retried deployment phases safely repeat the same operation. The implementation
 owner is
 [`platform_operator_storage_retention.py`](../tools/platform_operator_storage_retention.py).
 

@@ -1111,6 +1111,27 @@ def _release_target(
     return path
 
 
+def _has_opened_install_rollback_provenance(
+    record: dict[str, object], *, previous_before: Path, gate_target: Path | None,
+) -> bool:
+    """Recognize the exact opened-install lineage already verified at creation."""
+    return (
+        record.get("operation") == "rollback"
+        and gate_target is not None
+        and gate_target == previous_before
+        and isinstance(record.get("public_gate_prior_open_receipt_sha256"), str)
+        and isinstance(record.get("candidate_source_sha"), str)
+        and isinstance(record.get("candidate_artifact_sha256"), str)
+        and isinstance(record.get("candidate_ci_receipt_sha256"), str)
+        and isinstance(record.get("baseline_ci_receipt_sha256"), str)
+        and isinstance(record.get("baseline_compatibility_receipt_sha256"), str)
+        and isinstance(record.get("public_gate_target_source_sha"), str)
+        and isinstance(record.get("public_gate_target_artifact_sha256"), str)
+        and isinstance(record.get("public_gate_target_ci_receipt_sha256"), str)
+        and isinstance(record.get("public_gate_target_ci_receipt_path"), str)
+    )
+
+
 def _validate_record(
     state: Path,
     record: dict[str, object],
@@ -1348,7 +1369,10 @@ def _validate_record(
         "rollback-runtime-pending", "rollback-cache-purged", "services-restarted",
         "host-smoke-passed", "nginx-applied", "rollback-runtime-applied",
     } and record.get("baseline_compatibility_receipt_sha256") is not None:
-        raise TransactionError("gated rollback target identity is missing")
+        if not _has_opened_install_rollback_provenance(
+            record, previous_before=previous_before, gate_target=gate_target_path
+        ):
+            raise TransactionError("gated rollback target identity is missing")
     current_before_identity = record.get("current_before_identity")
     previous_before_identity = record.get("previous_before_identity")
     candidate_identity = record.get("candidate_identity")

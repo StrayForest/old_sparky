@@ -6006,10 +6006,12 @@ fail 'private lock detail must not cross the public channel'
                 f"release_slug={preflight_slug}\n"
             )
             preflight_candidate.write_text(
-                "#!/usr/bin/python3\n"
+                "#!/bin/bash\n"
+                "exec /usr/bin/python3 - <<'PREFLIGHT'\n"
                 "import sys\n"
                 f"sys.stderr.write({preflight_record!r})\n"
-                "raise SystemExit(1)\n",
+                "raise SystemExit(1)\n"
+                "PREFLIGHT\n",
                 encoding="ascii",
             )
             preflight_candidate.chmod(0o700)
@@ -6064,10 +6066,12 @@ fail 'private lock detail must not cross the public channel'
                     )
                     stage_candidate = root / f"liveqa-preflight-{stage}"
                     stage_candidate.write_text(
-                        "#!/usr/bin/python3\n"
+                        "#!/bin/bash\n"
+                        "exec /usr/bin/python3 - <<'PREFLIGHT_STAGE'\n"
                         "import sys\n"
                         f"sys.stderr.write({stage_record!r})\n"
-                        "raise SystemExit(1)\n",
+                        "raise SystemExit(1)\n"
+                        "PREFLIGHT_STAGE\n",
                         encoding="ascii",
                     )
                     stage_candidate.chmod(0o700)

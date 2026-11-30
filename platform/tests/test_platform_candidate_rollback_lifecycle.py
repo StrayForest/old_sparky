@@ -607,6 +607,36 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
             gate_spec = importlib.util.spec_from_file_location("fixture_real_gate", "GATE_SOURCE_PATH")
             gate_module = importlib.util.module_from_spec(gate_spec)
             gate_spec.loader.exec_module(gate_module)
+            def load_gate_receipt(path):
+                try:
+                    return gate_module._load_receipt(path)
+                except Exception as exc:
+                    try:
+                        value = json.loads(path.read_bytes())
+                        required = {
+                            "schema_version", "state", "operation", "operation_id", "app_dir",
+                            "current_before", "previous_before", "candidate_release", "candidate_source_sha",
+                            "candidate_artifact_sha256", "candidate_ci_receipt_sha256", "baseline_ci_receipt_sha256",
+                            "baseline_compatibility_receipt_sha256", "prior_open_receipt_sha256",
+                            "quiesce_state_sha256", "vhost_path", "vhost_before", "gate_snippet_before",
+                            "maintenance_sha256", "nginx_master_pid", "old_workers", "drain_timeout_seconds",
+                            "created_unix_ns",
+                        }
+                        state_fields = {
+                            "closed": {"closed_unix_ns", "maintenance_vhost_identity", "closed_receipt_sha256",
+                                "gate_snippet_current_identity", "nginx_generation_stop_proof"},
+                            "opened": {"closed_unix_ns", "maintenance_vhost_identity", "closed_receipt_sha256",
+                                "gate_snippet_current_identity", "nginx_generation_stop_proof", "opened_unix_ns",
+                                "candidate_vhost_identity", "gate_snippet_open_identity", "candidate_host_proof_sha256"},
+                        }
+                        state = value.get("state")
+                        missing = sorted(required - set(value))
+                        extra = sorted(set(value) - required - state_fields.get(state, set()))
+                        details = f"state={state!r} schema={value.get('schema_version')!r} missing={missing} extra={extra}"
+                    except Exception as detail_error:
+                        details = f"receipt_fields_unavailable={type(detail_error).__name__}"
+                    raise SystemExit(f"fixture receipt rejected: {details}; error={type(exc).__name__}") from exc
+
             fixture_vhost = shared / ".fixture-nginx-vhost"
             fixture_snippet = shared / ".fixture-nginx-snippet"
             fixture_vhost.write_text("fixture maintenance vhost\\n", encoding="ascii")
@@ -621,7 +651,7 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
             tx = json.loads(state_raw)
             if command == "close":
                 prior_raw = receipt_path.read_bytes()
-                prior_gate = gate_module._load_receipt(receipt_path)
+                prior_gate = load_gate_receipt(receipt_path)
                 if (
                     prior_gate.get("state") == "closed"
                     and prior_gate.get("operation") == "rollback"
@@ -717,7 +747,7 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
                         gate.pop(key, None)
                     close_time = time.time_ns()
                     gate.update({
-                        "schema_version": 2, "kind": "platform-public-gate", "operation": "rollback",
+                        "schema_version": 2, "operation": "rollback",
                         "state": "closed", "operation_id": tx["operation_id"], "app_dir": str(app),
                         "candidate_release": tx["public_gate_target_release"],
                         "candidate_source_sha": tx["public_gate_target_source_sha"],
@@ -751,11 +781,11 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
                     )
                     raw = gate_module._json_bytes(gate)
                     receipt_path.write_bytes(raw); receipt_path.chmod(0o600)
-                    gate_module._load_receipt(receipt_path)
+                    load_gate_receipt(receipt_path)
                 else:
                     raise SystemExit(1)
             elif command == "verify-closed":
-                gate = gate_module._load_receipt(receipt_path)
+                gate = load_gate_receipt(receipt_path)
                 if gate.get("state") != "closed": raise SystemExit(1)
             elif command == "stage-candidate-public":
                 gate_raw = receipt_path.read_bytes(); gate = json.loads(gate_raw)
@@ -917,6 +947,15 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
         )
         self.assertEqual(script_source.count("set -euo pipefail\n"), 1)
         script_source = script_source.replace("set -euo pipefail\n", trace_setup, 1)
+        private_cli_error = self.root / "opened-rollback-transaction-private.stderr"
+        create_opened = '    --transition "$TRANSACTION_TRANSITION" >/dev/null 2>/dev/null || {\n'
+        self.assertEqual(script_source.count(create_opened), 1)
+        script_source = script_source.replace(
+            create_opened,
+            '    --transition "$TRANSACTION_TRANSITION" >/dev/null 2>'
+            f"'{private_cli_error}' || {{\n",
+            1,
+        )
         rollback = self.tools / "platform_release_rollback.sh"
         rollback.write_text(script_source, encoding="utf-8")
         rollback.chmod(0o755)
@@ -1051,6 +1090,16 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
                 phase = "unreadable"
         events = self.tools / "platform_nginx_public_gate.events"
         event_text = events.read_text(encoding="ascii") if events.is_file() else ""
+        private_error_path = self.root / "opened-rollback-transaction-private.stderr"
+        private_error_text = ""
+        if private_error_path.is_file():
+            try:
+                private_lines = private_error_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                private_error_text = "\nopened rollback transaction private stderr (tail):\n" + "\n".join(private_lines[-20:])
+                if len(private_error_text) > 4_000:
+                    private_error_text = private_error_text[-4_000:]
+            except OSError:
+                private_error_text = "\nopened rollback transaction private stderr unavailable"
         trace_path = self.root / "rollback-shell-xtrace.log"
         trace_text = ""
         if trace_path.is_file():
@@ -1064,6 +1113,7 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
         return (
             result.stdout + result.stderr
             + f"\nopened rollback journal phase={phase}; gate events={event_text!r}"
+            + private_error_text
             + trace_text
         )
 

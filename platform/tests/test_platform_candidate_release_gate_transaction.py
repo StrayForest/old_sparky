@@ -29,6 +29,43 @@ def write_json(path: Path, value: dict) -> bytes:
 
 
 class CandidateReleaseGateTransactionTests(unittest.TestCase):
+    def test_opened_install_rollback_provenance_is_complete_and_exact(self) -> None:
+        baseline = Path("/srv/platform/releases/baseline")
+        candidate = Path("/srv/platform/releases/candidate")
+        record = {
+            "operation": "rollback",
+            "public_gate_prior_open_receipt_sha256": "a" * 64,
+            "candidate_source_sha": "b" * 40,
+            "candidate_artifact_sha256": "c" * 64,
+            "candidate_ci_receipt_sha256": "d" * 64,
+            "baseline_ci_receipt_sha256": "e" * 64,
+            "baseline_compatibility_receipt_sha256": "f" * 64,
+            "public_gate_target_source_sha": "1" * 40,
+            "public_gate_target_artifact_sha256": "2" * 64,
+            "public_gate_target_ci_receipt_sha256": "3" * 64,
+            "public_gate_target_ci_receipt_path": "/srv/platform/shared/receipt.json",
+        }
+        self.assertTrue(
+            MODULE._has_opened_install_rollback_provenance(
+                record, previous_before=baseline, gate_target=baseline
+            )
+        )
+
+        # A failed-install rollback must still supply its forward journal, and
+        # neither a missing open receipt digest nor a different target can
+        # claim this provenance.
+        for changed, target in (
+            ({**record, "public_gate_prior_open_receipt_sha256": None}, baseline),
+            (record, candidate),
+            ({**record, "public_gate_target_ci_receipt_path": None}, baseline),
+        ):
+            with self.subTest(changed=changed, target=target):
+                self.assertFalse(
+                    MODULE._has_opened_install_rollback_provenance(
+                        changed, previous_before=baseline, gate_target=target
+                    )
+                )
+
     def test_migration_applied_recovery_accepts_only_previous_pointer_syscall_gap(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

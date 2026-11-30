@@ -1125,6 +1125,8 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             "first-install-pointer-window",
             complete_snapshot=True,
         )
+        systemctl = self.write_initial_systemctl()
+        self.run_transaction("capture-initial-systemd", "--systemctl", str(systemctl))
         self.run_transaction("phase", "--expected", "staged", "--phase", "migration-pending")
         self.run_transaction(
             "phase", "--expected", "migration-pending", "--phase", "migration-applied"
@@ -1133,9 +1135,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             "phase", "--expected", "migration-applied", "--phase", "current-switched"
         )
         (self.app_dir / "current").symlink_to(candidate)
-        systemctl, systemctl_log = self.write_failing_systemctl(
-            "first-install-pointer-window"
-        )
+        systemctl_log = self.root / "systemctl.log"
 
         journal = (self.shared / STATE_NAME).read_bytes()
         result = self.run_script(
@@ -1153,7 +1153,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         self.assertTrue(candidate.is_dir())
         self.assertEqual((self.app_dir / "current").resolve(), candidate)
         self.assertFalse((self.app_dir / "previous").exists())
-        self.assertFalse(systemctl_log.exists())
+        self.assert_no_systemctl_mutations(systemctl_log)
 
         self.run_transaction(
             "authorize-recovery", "--confirm", "MIGRATION_NOT_REVERSED"
@@ -1170,7 +1170,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertFalse(systemctl_log.exists())
+        self.assert_no_systemctl_mutations(systemctl_log)
         self.assertFalse((self.shared / STATE_NAME).exists())
         self.assertFalse(candidate.exists())
         self.assertFalse((self.app_dir / "current").exists())
@@ -1394,11 +1394,19 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
                 bind_transaction=False,
             )
             self.install_isolated_public_gate_cli()
+            quiesce_boundary = (
+                "  timing_record quiesce start\n"
+                "  quiesce_runtime_writers\n"
+                "  timing_record quiesce end\n"
+            )
             interrupted = self.copy_initial_deploy_with_fault(
                 f"quiesce-{topology}-kill.sh",
                 systemctl,
-                "  quiesce_runtime_writers\n",
-                '  quiesce_runtime_writers\n  /bin/kill -KILL "$$"\n',
+                quiesce_boundary,
+                "  timing_record quiesce start\n"
+                "  quiesce_runtime_writers\n"
+                '  /bin/kill -KILL "$$"\n'
+                "  timing_record quiesce end\n",
             )
             result = self.run_script(
                 interrupted,
@@ -3202,10 +3210,14 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
                 )
 
                 self.assertNotEqual(result.returncode, 0)
-                self.assertIn(
-                    "RECOVERY_CHECK schema=1 status=failed check=verify_units",
-                    result.stderr,
-                )
+                private_contexts = [
+                    json.loads(line.removeprefix("RUNTIME_PRIVATE_CONTEXT "))
+                    for line in result.stderr.splitlines()
+                    if line.startswith("RUNTIME_PRIVATE_CONTEXT ")
+                ]
+                self.assertEqual(len(private_contexts), 1)
+                self.assertEqual(private_contexts[0]["component"], "systemd_units")
+                self.assertEqual(private_contexts[0]["returncode"], exit_code)
                 self.assertTrue(systemctl_log.exists())
                 self.assertTrue(
                     receipt.exists(),
@@ -4080,7 +4092,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         self.add_runtime_stubs(current)
         self.add_runtime_stubs(previous)
         runtime_args_log = self.root / "rollback-restart-runtime-args.txt"
-        runtime_installer = previous / "tools/platform_live_qa_runtime_install.py"
+        runtime_installer = generation / "platform_live_qa_runtime_install.py"
         (self.app_dir / "current").symlink_to(current)
         (self.app_dir / "previous").symlink_to(previous)
         self.add_fake_venv(self.shared / "venv", marker="rollback")
@@ -4154,6 +4166,18 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         self.assertEqual((self.app_dir / "previous").resolve(), current)
         runtime_args = runtime_args_log.read_text(encoding="utf-8").splitlines()
         self.assertEqual(runtime_args[0], str(runtime_installer))
+        runtime_manifest = json.loads(
+            (generation / "manifest.json").read_text(encoding="ascii")
+        )
+        runtime_record = next(
+            record
+            for record in runtime_manifest["files"]
+            if record["path"] == runtime_installer.name
+        )
+        self.assertEqual(
+            runtime_record["sha256"],
+            hashlib.sha256(runtime_installer.read_bytes()).hexdigest(),
+        )
         self.assertIn("reconcile", runtime_args[1])
         self.assertNotIn("--rollback-reconcile-transaction", runtime_args[1])
 
@@ -5155,21 +5179,34 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
                 )
 
     def test_rollback_restores_previous_units_and_nginx_before_completion(self) -> None:
-        current = self.add_release("current")
-        previous = self.add_release("previous")
-        (current / "RELEASE.json").write_text(
-            json.dumps({"source_git_commit": "d" * 40}) + "\n", encoding="ascii"
-        )
-        (previous / "RELEASE.json").write_text(
-            json.dumps({"source_git_commit": "6343099bb7686671bdef49d0c4ecd10f21ef19d2"})
-            + "\n",
-            encoding="ascii",
-        )
+        current_sha = "d" * 40
+        previous_sha = "6343099bb7686671bdef49d0c4ecd10f21ef19d2"
+        current = self.add_release(f"gha-122-1-{current_sha[:12]}")
+        previous = self.add_release(f"gha-123-1-{previous_sha[:12]}")
+        for release, source_sha in (
+            (current, current_sha),
+            (previous, previous_sha),
+        ):
+            metadata = release / "RELEASE.json"
+            metadata.chmod(0o644)
+            metadata.write_text(
+                json.dumps({
+                    "release_slug": release.name,
+                    "source_git_commit": source_sha,
+                }) + "\n",
+                encoding="ascii",
+            )
+            metadata.chmod(0o444)
         (self.app_dir / "current").symlink_to(current)
         (self.app_dir / "previous").symlink_to(previous)
         self.add_runtime_stubs(current)
         self.add_runtime_stubs(previous)
         self.prepare_rollback_venv(current)
+        self.candidate_gate_env = self.install_candidate_gate_receipts(
+            previous, current, bind_transaction=False
+        )
+        self.install_isolated_public_gate_cli()
+        self.install_isolated_candidate_host_smoke()
         units_state = self.root / "units.state"
         nginx_state = self.root / "nginx.state"
         units_state.write_text("current\n")
@@ -5190,8 +5227,8 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             rollback,
             "--app-dir",
             str(self.app_dir),
-            "--no-restart",
             env={
+                **self.candidate_gate_env,
                 "PLATFORM_TEST_UNITS_STATE": str(units_state),
                 "PLATFORM_TEST_UNITS_LABEL": "previous",
                 "PLATFORM_TEST_NGINX_STATE": str(nginx_state),
@@ -5266,7 +5303,6 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             interrupted,
             "--app-dir",
             str(self.app_dir),
-            "--no-restart",
             env=self.runtime_env(label="previous"),
             check=False,
         )
@@ -5310,7 +5346,6 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             interrupted,
             "--app-dir",
             str(self.app_dir),
-            "--no-restart",
             env=self.runtime_env(label="previous"),
             check=False,
         )
@@ -5494,6 +5529,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             "--resume",
             "--app-dir",
             str(self.app_dir),
+            env=self.runtime_env(label="candidate"),
             check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -5560,7 +5596,6 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
                     interrupted,
                     "--app-dir",
                     str(self.app_dir),
-                    "--no-restart",
                     env=self.runtime_env(label="previous"),
                     check=False,
                 )
@@ -5742,7 +5777,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         previous = self.add_release("recovery-helper-previous-p")
         marker = self.root / "release-helper-decoy-executed"
         stable_recovery = self.shared / ".release-recovery"
-        stable_recovery.mkdir(mode=0o755)
+        self.assertTrue(stable_recovery.is_dir())
         stable_helper_log = self.root / "stable-recovery-helper.log"
         stable_helper = stable_recovery / "platform_release_rollback.sh"
         stable_helper.write_text(
@@ -5880,12 +5915,16 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             service_state_required=True,
         )
         (current / "RELEASE.json").write_text(
-            json.dumps({"source_git_commit": "6343099bb7686671bdef49d0c4ecd10f21ef19d2"})
+            json.dumps({
+                "release_slug": current.name,
+                "source_git_commit": "6343099bb7686671bdef49d0c4ecd10f21ef19d2",
+            })
             + "\n",
             encoding="ascii",
         )
         (candidate / "RELEASE.json").write_text(
-            json.dumps({"source_git_commit": "d" * 40}) + "\n",
+            json.dumps({"release_slug": candidate.name, "source_git_commit": "d" * 40})
+            + "\n",
             encoding="ascii",
         )
         self.add_runtime_stubs(current)
@@ -6020,12 +6059,13 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             }
         )
         deploy = self.copy_deploy_migration_script(systemctl)
+        gate_env = self.install_candidate_gate_receipts(candidate, current)
         result = self.run_script(
             deploy,
             "--resume",
             "--app-dir",
             str(self.app_dir),
-            env=self.runtime_env(label="previous"),
+            env={**self.runtime_env(label="previous"), **gate_env},
             check=False,
         )
 
@@ -6385,7 +6425,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
 
         for marker in (
             "systemd-activation-pending systemd-activated",
-            "systemd-activated activation-committed",
+            "smoke-passed activation-committed",
         ):
             with self.subTest(marker=marker):
                 self.tearDown()
@@ -6449,7 +6489,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
 
         for marker in (
             "systemd-activation-pending systemd-activated",
-            "systemd-activated activation-committed",
+            "smoke-passed activation-committed",
         ):
             with self.subTest(marker=marker):
                 self.tearDown()
@@ -7155,10 +7195,16 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
     def test_sigkill_after_snapshot_leaves_abortable_receipt_without_transaction(
         self,
     ) -> None:
-        current, _previous, _candidate = self.prepare_install_state(
+        current, _previous, candidate = self.prepare_install_state(
             with_fake_python=True,
             service_state_required=True,
+            current_release_slug="gha-122-1-bbbbbbbbbbbb",
+            current_source_sha="b" * 40,
+            candidate_release_slug="gha-123-1-aaaaaaaaaaaa",
+            candidate_source_sha="a" * 40,
         )
+        gate_env = self.install_candidate_gate_receipts(candidate, current)
+        self.install_isolated_public_gate_cli()
         self.add_runtime_stubs(current)
         (self.shared / STATE_NAME).unlink()
         artifact = self.root / "release.tar.gz"
@@ -7185,6 +7231,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             str(artifact),
             "--app-dir",
             str(self.app_dir),
+            env=gate_env,
             check=False,
         )
 
@@ -7691,8 +7738,22 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         return candidate, systemctl, self.root / "systemd-enabled.json"
 
     def prepare_rollback_state(self) -> tuple[Path, Path]:
-        current = self.add_release("rollback-current")
-        previous = self.add_release("rollback-previous")
+        current_sha = "d" * 40
+        previous_sha = "6343099bb7686671bdef49d0c4ecd10f21ef19d2"
+        current = self.add_release(f"gha-122-1-{current_sha[:12]}")
+        previous = self.add_release(f"gha-123-1-{previous_sha[:12]}")
+        for release, source_sha in ((current, current_sha), (previous, previous_sha)):
+            metadata = release / "RELEASE.json"
+            metadata.chmod(0o644)
+            metadata.write_text(
+                json.dumps({
+                    "release_slug": release.name,
+                    "source_git_commit": source_sha,
+                })
+                + "\n",
+                encoding="ascii",
+            )
+            metadata.chmod(0o444)
         (self.app_dir / "current").symlink_to(current)
         (self.app_dir / "previous").symlink_to(previous)
         self.add_runtime_stubs(current)
@@ -7708,6 +7769,11 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         (rollback / "previous-release").chmod(0o600)
         (rollback / "venv-transition").write_text("snapshot\n")
         (rollback / "venv-transition").chmod(0o600)
+        self.candidate_gate_env = self.install_candidate_gate_receipts(
+            previous, current, bind_transaction=False
+        )
+        self.install_isolated_public_gate_cli()
+        self.install_isolated_candidate_host_smoke()
         return current, previous
 
     def runtime_env(self, *, label: str) -> dict[str, str]:
@@ -7725,17 +7791,44 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
 
     def write_fake_systemctl(self) -> Path:
         path = self.root / "systemctl"
+        timer_state = self.root / "operator-retention-timer.state"
+        timer_enabled = self.root / "operator-retention-timer.enabled"
+        timer_state.write_text("inactive\n", encoding="ascii")
+        timer_enabled.write_text("disabled\n", encoding="ascii")
         path.write_text(
             "#!/usr/bin/env bash\n"
             "set -euo pipefail\n"
-            "case \"${1:-}\" in\n"
-            "  is-active) printf '%s\\n' active ;;\n"
-            "  is-enabled) printf '%s\\n' enabled ;;\n"
-            "esac\n"
+            "action=\"${1:-}\"; unit=\"${@: -1}\"\n"
+            "if [[ \"$unit\" == deadlock-operator-storage-retention.timer ]]; then\n"
+            "  case \"$action\" in\n"
+            f"    is-active) value=\"$(cat {str(timer_state)!r})\"; printf '%s\\n' \"$value\"; [[ \"$value\" == active ]] ;;\n"
+            f"    is-enabled) value=\"$(cat {str(timer_enabled)!r})\"; printf '%s\\n' \"$value\"; [[ \"$value\" == enabled ]] ;;\n"
+            f"    enable) printf 'enabled\\n' > {str(timer_enabled)!r} ;;\n"
+            f"    start) printf 'active\\n' > {str(timer_state)!r} ;;\n"
+            "  esac\n"
+            "else\n"
+            "  case \"$action\" in\n"
+            "    is-active) printf '%s\\n' active ;;\n"
+            "    is-enabled) printf '%s\\n' enabled ;;\n"
+            "  esac\n"
+            "fi\n"
             "exit 0\n"
         )
         path.chmod(0o755)
         return path
+
+    def assert_no_systemctl_mutations(self, log_path: Path) -> None:
+        if not log_path.exists():
+            return
+        mutation_actions = {
+            "daemon-reload", "disable", "enable", "reload", "restart", "start", "stop"
+        }
+        mutations = [
+            line
+            for line in log_path.read_text(encoding="utf-8").splitlines()
+            if line.strip() and line.split(maxsplit=1)[0] in mutation_actions
+        ]
+        self.assertEqual(mutations, [])
 
     def recovery_provenance(self) -> dict[str, object]:
         return {
@@ -9200,6 +9293,8 @@ output.chmod(0o600)
             "deadlock-cloudflare-ips.timer",
             "deadlock-health-monitor.service",
             "deadlock-health-monitor.timer",
+            "deadlock-operator-storage-retention.service",
+            "deadlock-operator-storage-retention.timer",
         )
         static_units = {
             "deadlock-maintenance.service",
@@ -9207,6 +9302,7 @@ output.chmod(0o600)
             "deadlock-offsite-backup.service",
             "deadlock-cloudflare-ips.service",
             "deadlock-health-monitor.service",
+            "deadlock-operator-storage-retention.service",
         }
         enabled_path.write_text(
             json.dumps(
@@ -9297,6 +9393,8 @@ output.chmod(0o600)
             "        os.kill(os.getpid(), 9)\n"
             "    raise SystemExit(0)\n"
             "if action in {\"daemon-reload\", \"reload\"}:\n"
+            "    with log_path.open(\"a\", encoding=\"utf-8\") as stream:\n"
+            "        stream.write(f\"{action}\\n\")\n"
             "    raise SystemExit(0)\n"
             "raise SystemExit(0)\n"
         )
@@ -9315,6 +9413,7 @@ output.chmod(0o600)
                 "deadlock-logrotate.timer": "inactive",
                 "deadlock-cloudflare-ips.timer": "inactive",
                 "deadlock-health-monitor.timer": "inactive",
+                "deadlock-operator-storage-retention.timer": "inactive",
             }
         )
         enabled_path = self.root / "systemd-enabled.json"
@@ -9327,6 +9426,7 @@ output.chmod(0o600)
             "deadlock-logrotate.timer",
             "deadlock-cloudflare-ips.timer",
             "deadlock-health-monitor.timer",
+            "deadlock-operator-storage-retention.timer",
         ):
             enabled[unit] = "disabled"
         enabled_path.write_text(json.dumps(enabled, sort_keys=True))
