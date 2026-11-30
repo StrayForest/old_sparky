@@ -11,26 +11,30 @@ belong in the linked owner documents below.
 ## Live and pending state
 
 - Production runs application source
-  `a5886cd6c23818f587bfcaafb2a52c206139b595` in release
-  `gha-46328727166-1-a5886cd6c238`. Exact-SHA Security run `46327655593`,
-  source-bound restore-verified backup `46328571381`, AUTO run
-  `46328405775` and normal automatic deployment child `46328727166` passed.
+  `e587696c3e320ae32484d5b3ba826b94745af5ec` in release
+  `gha-46333083805-1-e587696c3e32`. Exact-SHA Security run `46331985220`,
+  source-bound restore-verified backup `46332903980`, AUTO run
+  `46332819070` and normal automatic deployment child `46333083805` passed.
   The previous application source is
-  `0745f3932d5a15b23e54e22756b7c7ab74d80b5e` in release
-  `gha-46322127422-1-0745f3932d5a`. The separately installed shared
+  `a5886cd6c23818f587bfcaafb2a52c206139b595` in release
+  `gha-46328727166-1-a5886cd6c238`. The separately installed shared
   host-tools generation remains
   `72fe25d48bb306daf8d7f3edca631d0bb1a336ea`; the host-tools pin and app
   release are separate identities.
-- The normal release measured push-to-child completion at 17:44–17:51,
-  depending on the push command boundary; Security was 7:20, the Web DAG was
-  6:47 and the deploy child was 7:07. The deploy-only build and host-capability
-  jobs overlapped for 1:50. The source-bound phase report passed but was
-  partial: `pointer_activation` has a start and no end, so its duration is
-  unavailable. The public probe collected 13 samples per endpoint at a
-  maximum 18.434-second gap and observed HTTP 502 responses on both the web
-  and public API endpoints. It later observed successful responses again;
-  these samples do not establish an exact continuous outage interval. Do not
-  claim zero downtime. See the [host-tools provisioning ADR](adr/production-host-tools-provisioning.md)
+- For e587, push-to-production-workflow completion was 17:37 from the push
+  command end and 17:52 from its start; the push command ended at 00:57:40Z and
+  the child completed at 01:15:17Z. Security took 8:20, the Web DAG 5:41 and
+  the production child 6:36. The deploy-only build and host-capability jobs
+  overlapped for 1:39. The source-bound phase report was complete, including
+  `pointer_activation` at 1.652 seconds. The public probe collected 13 samples
+  per endpoint at a maximum 16.826-second gap; each endpoint returned HTTP
+  200 six times and HTTP 502 seven times. The last paired success was at
+  01:12:23.478Z and the next paired success at 01:14:24.151Z, a 120.673-second
+  sampling bracket that includes the observed failures. This is sampled
+  availability evidence, not an exact continuous downtime measurement. Do
+  not claim zero downtime. The preceding a588 release measured Security at
+  7:20, Web DAG at 6:47, child at 7:07 and build/host-capability overlap at
+  1:50. See the [host-tools provisioning ADR](adr/production-host-tools-provisioning.md)
   and [deployment runbook](deployment-runbook.md) for source-bound procedures.
 - Installed-origin API acceptance for patch `1848664643342973` passed: the
   Russian patch detail returns 27 changes, with the leaderboard heading at
@@ -58,20 +62,32 @@ belong in the linked owner documents below.
 - After successful roster provisioning, the deployed release includes
   automatic exact cleanup for a confirmed terminal Public failure and
   preserves the fixed browser-output protocol.
-- Post-deploy QA for current source
-  `a5886cd6c23818f587bfcaafb2a52c206139b595` passed: ordered QA parent
-  `46329435822`, public child/live-launch sanity `46329459696`, and exact-source
-  UserQA `46330227802`. Exact fixture cleanup completed. The post-UserQA
-  credential-file cleanup removed only the two documented root files using
-  the validated `browser_counts.marker_sha256` binding. Pre-apply storage
-  diagnostics `46330611496` passed all nine health checks and showed four
-  planned release removals. Bounded maintenance apply `46330950951` completed
-  successfully, removed those four release candidates, retained both
-  protected pointers, and verified the backup restore. Post-apply diagnostics
-  `46331243829` passed all nine health checks; current and previous releases
-  remain `a5886cd6c238` and `0745f3932d5a`. The exact installed-unit retention
-  preview is `status=ok`, `mode=dry-run`, with zero remaining deletions; the
-  live-QA cache preview also has zero candidates. See the [CSP/live-QA runbook](csp-live-qa-runbook.md),
+- The previous a588 QA cycle passed: ordered parent `46329435822`, public
+  child `46329459696`, and UserQA `46330227802`. Fixture and post-UserQA
+  credential cleanup completed. Storage apply `46330950951` removed four
+  planned release candidates while retaining protected pointers and verifying
+  the backup restore; post-apply diagnostics `46331243829` passed all nine
+  health checks with zero remaining retention deletions.
+- The current e587 automatic QA parent `46333755408` failed. Public child
+  `46333784154` passed; UserQA `46334549743` failed in `live_user_journey` at
+  its final browser-failure assertion after recording one aborted external
+  Google Ads request during the bracket checkpoint. The sanitized evidence
+  does not establish why that request was aborted. No API failure was recorded.
+  The original attempt remains failed and earns no QA credit. Its exact
+  cleanup receipt proves fixture absence. Fresh-marker Public run
+  `46336198616` and separate exact-source UserQA run `46336946758` passed;
+  UserQA reported complete coverage, zero failed tests and the expected
+  marker binding. The validated browser-count marker digest was used for
+  exact post-UserQA credential cleanup, and both documented root files are
+  absent. Post-QA diagnostics `46337412644` passed all nine health checks and
+  verified the backup restore. Its broad release preview listed four
+  candidates, while the maintenance unit's effective plan applied one
+  production-release deletion in `46337678072`; current and previous stayed
+  protected. The preview count includes three service-pinned releases, so it
+  is not the apply deletion count. Post-apply diagnostics `46338003949` passed
+  all nine health checks; the effective maintenance dry-run showed zero
+  further deletions. The broad preview still lists the three pinned releases.
+  See the [CSP/live-QA runbook](csp-live-qa-runbook.md),
   [post-UserQA cleanup procedure](liveqa-post-userqa-cleanup.md), and
   [operations runbook](operations-runbook.md#retention-and-disk-safety).
 - The 11-cell production matrix is complete, but cell 9 failed its stress
