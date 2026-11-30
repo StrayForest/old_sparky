@@ -21,6 +21,14 @@ belong in the linked owner documents below.
   host-tools generation remains
   `72fe25d48bb306daf8d7f3edca631d0bb1a336ea`; the host-tools pin and app
   release are separate identities.
+- Candidate-release gating is being implemented in the current shared working
+  tree and is not deployed. The active `dev` baseline for that work is
+  `b0f85a2739c05da8a7306007db15c6a9a567fe7a`; production remains app source
+  `e587696c3e320ae32484d5b3ba826b94745af5ec` with installed host-tools
+  generation `72fe25d48bb306daf8d7f3edca631d0bb1a336ea`. Do not treat dirty
+  candidate-gate code or a future C closure as a live pin or acceptance pass.
+  Commit C before creating any P pin that names it; until then, the installed
+  C2 generation remains the production control plane.
 - For e587, push-to-production-workflow completion was 17:37 from the push
   command end and 17:52 from its start; the push command ended at 00:57:40Z and
   the child completed at 01:15:17Z. Security took 8:20, the Web DAG 5:41 and
@@ -58,6 +66,12 @@ belong in the linked owner documents below.
   [backup and restore runbook](backup-restore-runbook.md).
 
 ## QA and cleanup gates
+
+The records below describe the deployed e587 generation and its historical
+post-deploy QA. They are not candidate-acceptance receipts for a future
+release. Under the pending gate design, the exact target and original E
+baseline are accepted in CI before host mutation; Public and UserQA remain
+explicit diagnostics and do not gate or automatically follow publication.
 
 - After successful roster provisioning, the deployed release includes
   automatic exact cleanup for a confirmed terminal Public failure and

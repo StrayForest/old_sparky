@@ -31,6 +31,7 @@ from tools.platform_test_catalog import (
     EXPECTED_SNAPSHOT,
     INTENTIONAL_SKIP_IDS,
     TEST_ENVIRONMENT_REQUIREMENTS,
+    TEST_EXECUTABLE_REQUIREMENTS,
     TEST_NONROOT_PID_NAMESPACE_REQUIREMENTS,
     TestCase as CatalogTestCase,
     VERIFICATION_CONTOUR,
@@ -39,6 +40,7 @@ from tools.platform_test_catalog import (
     discover_test_cases,
     test_id_digest,
     test_environment_requirement_issues,
+    test_executable_requirement_issues,
     test_execution_requirement_issues,
 )
 from tools.platform_load import (
@@ -549,6 +551,57 @@ class PlatformVerificationContractTests(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, "LOCAL GATE BLOCKED"):
                     _preflight_execution_environment((root_owned_case,))
                 _preflight_execution_environment((unrelated_performance_case,))
+
+    def test_required_nginx_executable_is_registered_and_blocks_privileged_dispatch(self) -> None:
+        module = "test_platform_nginx_public_gate"
+        self.assertEqual(
+            registry_payload()["backend_test_catalog"]["test_executable_requirements"][module],
+            ["nginx"],
+        )
+        test_id = next(
+            case.test_id
+            for case in discover_test_cases()
+            if case.module == module
+        )
+        missing = f"tests.{module} requires executable nginx"
+        with patch("tools.platform_test_catalog.shutil.which", return_value=None):
+            self.assertEqual(test_executable_requirement_issues([test_id]), [missing])
+            with (
+                patch("tools.platform_verify._require_backend_privileged_root"),
+                patch("tools.platform_verify._validated_privileged_environment") as env,
+                patch("tools.platform_verify._run") as run,
+            ):
+                with self.assertRaisesRegex(VerificationError, "LOCAL GATE BLOCKED"):
+                    dispatch("backend-privileged", ("--focused", test_id))
+                env.assert_not_called()
+                run.assert_not_called()
+        with patch("tools.platform_test_catalog.shutil.which", return_value="/usr/sbin/nginx"):
+            self.assertEqual(test_executable_requirement_issues([test_id]), [])
+
+    def test_rendered_candidate_nginx_gate_requires_nginx_and_openssl(self) -> None:
+        module = "test_platform_candidate_nginx_rendered_integration"
+        requirements = registry_payload()["backend_test_catalog"]["test_executable_requirements"][module]
+        self.assertEqual(requirements, ["nginx", "openssl"])
+        test_id = next(
+            case.test_id
+            for case in discover_test_cases()
+            if case.module == module
+        )
+        with patch("tools.platform_test_catalog.shutil.which", side_effect=[None, "/usr/bin/openssl"]):
+            self.assertEqual(
+                test_executable_requirement_issues([test_id]),
+                [f"tests.{module} requires executable nginx"],
+            )
+        with patch("tools.platform_test_catalog.shutil.which", side_effect=["/usr/sbin/nginx", None]):
+            self.assertEqual(
+                test_executable_requirement_issues([test_id]),
+                [f"tests.{module} requires executable openssl"],
+            )
+        with patch(
+            "tools.platform_test_catalog.shutil.which",
+            side_effect=["/usr/sbin/nginx", "/usr/bin/openssl"],
+        ):
+            self.assertEqual(test_executable_requirement_issues([test_id]), [])
 
     def test_failed_subtests_record_one_parent_execution_without_hiding_failures(self) -> None:
         class FailingSubtests(unittest.TestCase):
@@ -1581,7 +1634,13 @@ class PlatformVerificationContractTests(unittest.TestCase):
                 sentinel.wait()
         self.assertEqual(MIGRATION_SUBPROCESS_TIMEOUT_SECONDS, 180.0)
 
-    def test_invalid_resource_config_fails_before_client_imports(self) -> None:
+    @patch(
+        "tools.platform_test_catalog.test_executable_requirement_issues",
+        return_value=[],
+    )
+    def test_invalid_resource_config_fails_before_client_imports(
+        self, _executable_preflight
+    ) -> None:
         unsafe_environment = {
             "PLATFORM_ENVIRONMENT": "test",
             "PLATFORM_DB_SCHEMA": "platform",
@@ -1921,6 +1980,10 @@ class PlatformVerificationContractTests(unittest.TestCase):
                 patch("tools.platform_verify._tool", side_effect=fake_tool),
                 patch("tools.platform_verify._run", side_effect=capture_run),
                 patch(
+                    "tools.platform_test_catalog.test_executable_requirement_issues",
+                    return_value=[],
+                ),
+                patch(
                     "tools.platform_verify._cleanup_timed_out_backend_privileged_resources"
                 ) as cleanup,
             ):
@@ -1964,6 +2027,10 @@ class PlatformVerificationContractTests(unittest.TestCase):
                 patch("tools.platform_verify._tool", side_effect=fake_tool),
                 patch("tools.platform_verify._run", side_effect=capture_run),
                 patch(
+                    "tools.platform_test_catalog.test_executable_requirement_issues",
+                    return_value=[],
+                ),
+                patch(
                     "tools.platform_verify._cleanup_timed_out_backend_privileged_resources"
                 ) as cleanup,
             ):
@@ -2000,6 +2067,10 @@ class PlatformVerificationContractTests(unittest.TestCase):
                 patch("tools.platform_verify._tool", side_effect=fake_tool),
                 patch("tools.platform_verify._run", side_effect=capture_run),
                 patch(
+                    "tools.platform_test_catalog.test_executable_requirement_issues",
+                    return_value=[],
+                ),
+                patch(
                     "tools.platform_verify._cleanup_timed_out_backend_privileged_resources"
                 ) as cleanup,
             ):
@@ -2032,6 +2103,10 @@ class PlatformVerificationContractTests(unittest.TestCase):
                 patch("tools.platform_verify.PLATFORM_ROOT", checkout_root),
                 patch("tools.platform_verify._tool", side_effect=fake_tool),
                 patch("tools.platform_verify._run", side_effect=capture_run),
+                patch(
+                    "tools.platform_test_catalog.test_executable_requirement_issues",
+                    return_value=[],
+                ),
                 patch(
                     "tools.platform_verify._cleanup_timed_out_backend_privileged_resources"
                 ) as cleanup,
@@ -2067,6 +2142,10 @@ class PlatformVerificationContractTests(unittest.TestCase):
                 patch("tools.platform_verify._tool", side_effect=fake_tool),
                 patch("tools.platform_verify._run", side_effect=capture_run),
                 patch(
+                    "tools.platform_test_catalog.test_executable_requirement_issues",
+                    return_value=[],
+                ),
+                patch(
                     "tools.platform_verify._cleanup_timed_out_backend_privileged_resources"
                 ),
             ):
@@ -2091,6 +2170,10 @@ class PlatformVerificationContractTests(unittest.TestCase):
                 patch("tools.platform_verify.PLATFORM_ROOT", checkout_root),
                 patch("tools.platform_verify._tool", side_effect=fake_tool),
                 patch("tools.platform_verify._run", side_effect=capture_run),
+                patch(
+                    "tools.platform_test_catalog.test_executable_requirement_issues",
+                    return_value=[],
+                ),
                 patch(
                     "tools.platform_verify._cleanup_timed_out_backend_privileged_resources"
                 ),
@@ -2134,6 +2217,10 @@ class PlatformVerificationContractTests(unittest.TestCase):
                 patch("tools.platform_verify.PLATFORM_ROOT", checkout_root),
                 patch("tools.platform_verify._tool", side_effect=fake_tool),
                 patch("tools.platform_verify._run", side_effect=capture_run),
+                patch(
+                    "tools.platform_test_catalog.test_executable_requirement_issues",
+                    return_value=[],
+                ),
                 patch(
                     "tools.platform_verify._cleanup_timed_out_backend_privileged_resources"
                 ),

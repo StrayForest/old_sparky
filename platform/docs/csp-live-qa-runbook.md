@@ -4,8 +4,8 @@
 - Owner: Production operator
 - Last reviewed: 2026-11-21
 
-This is the special CSP/browser/live-user QA path. Normal production release
-and install-transaction recovery are owned by
+This document owns CSP policy and explicit production browser/user diagnostics.
+Normal candidate acceptance, release and install-transaction recovery are owned by
 [`deployment-runbook.md`](deployment-runbook.md); application rollback and
 interrupted rollback recovery are owned by the
 [production rollback runbook](production-rollback-runbook.md).
@@ -51,57 +51,52 @@ repeats this check and refuses malformed archives before extraction:
 
 ## Stage and activate
 
-The automatic release path performs install, readiness and smoke checks. Do
-not invoke low-level deploy or preflight commands for a normal release; use
-the deployment runbook's exceptional recovery path only when its exact
-conditions apply.
+Normal release activation is automatic and follows the
+[`deployment runbook`](deployment-runbook.md). The C-only host-tools update does
+not activate application deployment. The follow-on P source must add exact
+target and original-baseline E acceptance before deployment can pass; Public QA
+and authenticated UserQA do not substitute for that evidence. Once P activates
+the flow and the verified C generation is provisioned, its controller closes
+public Nginx and drains old workers before it changes runtimes or release
+pointers. It starts API,
+web, worker and required timers with final production configuration behind the
+closed gate, validates the exact installed Nginx configuration, and opens the
+fixed public gate only after bound host readiness evidence passes.
 
-Do not print the shared environment. Use `--skip-python-deps` only after
-dependency compatibility has been verified against the existing shared venv.
-Normal installs reuse it only after the root verifier proves release and
-transaction identities, dependency and wheelhouse bytes, interpreter ABI,
-installed records/scripts/bytecode, `pip check` and exact freeze; any mismatch
-uses the offline rebuild and full rollback snapshot.
-That mode now publishes a root-only rollback receipt containing the exact
-pre-install release target, an `unchanged` transition marker and the accepted
-artifact-freeze digest. A normal rollback then proves the shared venv still
-matches that freeze and switches only the release pointers; missing, modified
-or mismatched receipt data fails closed. Do not use `--skip-venv-restore` to
-bypass a receipt failure.
-`platform_install_systemd_units.sh` also runs the reviewed service-user
-preparer for the newly current release before restart; this creates and owns
-the intentionally unbundled `.next/cache` mount target plus the existing
-shared worker/media runtime directories. Never restart `deadlock-web` against
-a new release before that preparation succeeds.
-Pass `--expected-csp-mode enforce` for the release. The nonce-capable web
-process owns the document policy and Nginx remains CSP-free; do not run smoke
-until the new web process is ready and the validated Nginx pair is active.
+The current no-domain host capability preflight is separate from this future
+application release flow. It verifies the installed host-tools generation and
+does not prove HTTPS, domain/SNI or public CDN routing. C CI/pin does not
+install the candidate closure; installed C2 remains in control until the
+documented exceptional provisioning flow, and a later P must pin exact C and
+provide both acceptance lanes.
+
+Do not print the shared environment, invoke low-level deploy/preflight tools on
+the normal route, or operate the public gate outside the controller. Recovery
+and rollback use their linked owner runbooks. Enforced CSP stays mandatory;
+the nonce-capable web process owns the document policy and Nginx remains
+CSP-free.
 
 ## Nginx changes
 
-The installer validates and atomically installs the vhost plus shared security
-snippet. It rolls both back on failure.
-
-Nginx policy installation and deploy smoke are part of the reviewed automatic
-release path. Do not invoke the low-level installer on a normal release; use
-the deployment runbook's exceptional recovery procedure only when its exact
-preconditions apply.
-
-The CSP mode is mandatory and must be `enforce` for every production release.
-The loopback/SNI smoke requires ready health `200`; the public smoke requires
-the intentionally private health endpoint to return `403` with the shared
-non-document security headers. The automatic deployment workflow owns those
-checks for a normal release.
+The fixed C controller owns Nginx installation and gate transitions. It first
+closes the public vhost and verifies old worker drain, stages the validated
+candidate config without reload, then validates the installed config and
+dependencies before reloading while still closed. Any failed or ambiguous
+transition keeps the gate closed and the durable operation record. The local
+private Host/SNI checks are read-only; the public CDN route is a read-only
+post-open monitor because edge cache state cannot be proven before opening.
 
 ## CSP production change
 
-1. Build and activate one immutable release with the enforced policy described
-   in the [security runbook](security-runbook.md). Do not deploy a temporary
+1. Build one immutable release with the enforced policy described in the
+   [security runbook](security-runbook.md). Do not deploy a temporary
    Report-Only policy.
-2. Run all release/security gates, both live-user contours below and the
-   complete applicable QA/performance contour. A passing deploy smoke or only
-   one live-user contour is not the release gate.
-3. Observe the enforced release for at least 24 hours. There must be no
+2. Require exact-SHA Security/classifier success and the exact target plus
+   baseline E candidate receipts before production mutation. The acceptance
+   suite requires all ten exact browser IDs to pass, with no skip or flake and
+   proven fixture cleanup. Public and UserQA workflows below are explicit
+   diagnostics, not publication gates.
+3. After the fixed gate opens, observe the enforced release. There must be no
    unexplained first-party CSP report, missing/duplicate/wrong-mode header,
    nonce/cache failure, new 5xx/service warning, queue/DB pressure or accepted
    performance regression. Classify browser-extension noise without weakening
@@ -114,10 +109,15 @@ AdSense style-attribute exception are intentional parts of the documented
 policy; do not add unrelated sources to silence a report. The exact policy,
 ownership and report limiter are in the [security runbook](security-runbook.md).
 
-## CSP live-user gates
+## Explicit live diagnostics
 
-Each release requires exact-source `npm run test:auth-lifecycle-e2e`, public tournament/roster/bracket QA,
-then authenticated UserQA; Public QA does not exercise auth or Turnstile. See the [auth E2E reference](auth-lifecycle-e2e.md) for fixture/privacy. Use a fresh marker, avoid overlap, and run optional human diagnostics only after UserQA proves cleanup and absence.
+Public browser and authenticated UserQA workflows remain available for
+operator-requested diagnostics. They do not run automatically after candidate
+acceptance or public-gate opening and do not determine whether a release may
+be published. Use their exact cleanup and absence procedures below whenever
+an operator explicitly starts a destructive workflow. Public QA does not
+exercise auth or Turnstile. The candidate browser acceptance and its exact
+suite are owned by [test-suite governance](test-suite-governance.md).
 
 The trusted `platform_live_browser_qa.sh public` stdout is a fixed three-line protocol (counts, child diagnostic, teardown); success text is stderr-only, and extra/missing lines fail closed before Public failure cleanup.
 
@@ -560,18 +560,15 @@ the full boundary.
 
 After successful public QA and UserQA cleanup/absence, follow the [post-UserQA credential-file cleanup](liveqa-post-userqa-cleanup.md). It binds removal to the exact successful UserQA marker digest and active app/LiveQA source and removes only the fixed bundle and mailbox helper under both canonical locks. If a human diagnostic ran, also remove its manual state/inventory only after its exact absence proof. Never retain, commit or log retired credentials.
 
-## Post-deploy gate
+## Post-open monitoring
 
-- Alembic is at head; API, worker, web and Nginx are active without new
-  warning-or-higher journal entries; home/auth/API/Next static/assets/404 checks pass.
-- Exact-source `web-hermetic` auth suite passes; public QA then authenticated
-  UserQA pass with exact cleanup/absence proof.
-- Support/product paths pass; CDN/R2 and cache behavior are valid; disk, memory,
-  queue, DB pool and backup freshness remain in budget.
-- `current` resolves to the new release and `previous` to the rollback release.
-
-Update only the current state in the roadmap. Store detailed output in private
-reports rather than documentation.
+The successful host receipt binds the release, source, pointers, configuration,
+CI proof and public-gate transaction. After opening, monitor public edge and
+availability read-only and record only source-bound metadata. Do not make
+mandatory runtime or pointer changes after exposure; close the gate and use
+the release transaction's recovery path if monitoring finds a release fault.
+Cloudflare can serve cached old bytes until its cache naturally changes; the
+candidate itself is never seeded before acceptance and host proof pass.
 
 ## Rollback
 

@@ -1,0 +1,1328 @@
+from __future__ import annotations
+
+import hashlib
+import base64
+import json
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+import tempfile
+import unittest
+import textwrap
+from unittest import mock
+
+from tests.test_platform_candidate_deploy_lifecycle import _acceptance_receipt, _json_bytes
+from tools import platform_release_transaction as transaction
+from tools import platform_workflow_input_guard as input_guard
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+TOOLS_ROOT = REPO_ROOT / "platform" / "tools"
+
+
+class CandidateRollbackLifecycleTests(unittest.TestCase):
+    """Exercise typed rollback authority using private temporary release state."""
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(prefix="candidate-rollback-lifecycle-", dir="/root")
+        self.root = Path(self.temp.name)
+        self.app = self.root / "platform"
+        self.shared = self.app / "shared"
+        self.releases = self.app / "releases"
+        self.shared.mkdir(parents=True)
+        self.releases.mkdir()
+        (self.shared / ".env.platform").write_text(
+            "PLATFORM_TESTING=1\nPLATFORM_REDIS_URL=redis://fixture.invalid:6379/0\n",
+            encoding="ascii",
+        )
+        (self.shared / ".env.platform").chmod(0o600)
+        self.tools = self.root / "trusted-tools"
+        self.tools.mkdir()
+        for name in (
+            "platform_release_transaction.py", "platform_release_systemd_state.py",
+            "platform_candidate_acceptance_receipt.py",
+        ):
+            shutil.copy2(TOOLS_ROOT / name, self.tools / name)
+        validator = self.tools / "platform_candidate_acceptance_receipt.py"
+        validator_source = validator.read_text(encoding="utf-8").replace(
+            'APP_DIR = Path("/opt/oldsparky/platform")',
+            f"APP_DIR = Path({str(self.app)!r})",
+        )
+        validator.write_text(validator_source, encoding="utf-8")
+
+        self.e_sha = "b" * 40
+        self.e_slug = f"gha-122-1-{self.e_sha[:12]}"
+        self.e_archive_sha = "9" * 64
+        self.f_sha = "c" * 40
+        self.f_slug = f"gha-121-1-{self.f_sha[:12]}"
+        self.f_archive_sha = "8" * 64
+        self.p_sha = "a" * 40
+        self.p_slug = f"gha-123-2-{self.p_sha[:12]}"
+        self.p_archive = self.root / f"{self.p_slug}.tar.gz"
+        self.p_archive.write_bytes(b"private synthetic candidate archive")
+        self.p_archive_sha = hashlib.sha256(self.p_archive.read_bytes()).hexdigest()
+
+        self.e_release = self._release(self.e_slug, self.e_sha, self.e_archive_sha)
+        self.f_release = self._release(self.f_slug, self.f_sha, self.f_archive_sha)
+        self.p_release = self._release(self.p_slug, self.p_sha, self.p_archive_sha)
+        self.p_tools = self.p_release / "tools"
+        self.p_tools.mkdir()
+        shutil.copy2(TOOLS_ROOT / "platform_safe_env_exec.py", self.p_tools / "platform_safe_env_exec.py")
+        (self.p_tools / "platform_safe_env_exec.py").chmod(0o555)
+        (self.app / "current").symlink_to(self.e_release)
+        (self.app / "previous").symlink_to(self.f_release)
+
+        self.e_receipt_path, self.e_receipt_sha = self._store_acceptance(
+            self.e_release, self.e_sha, self.e_slug, self.e_archive_sha, "122", "1"
+        )
+        self.p_receipt_path, self.p_receipt_sha = self._store_acceptance(
+            self.p_release, self.p_sha, self.p_slug, self.p_archive_sha, "123", "2"
+        )
+        self.compatibility_path, self.compatibility_sha = self._store_compatibility()
+        self.state = self.shared / ".release-operation.json"
+        self._create_failed_forward_install()
+
+    def tearDown(self) -> None:
+        self.temp.cleanup()
+
+    def _release(self, slug: str, source: str, artifact: str) -> Path:
+        release = self.releases / slug
+        release.mkdir()
+        (release / "RELEASE.json").write_text(json.dumps({
+            "release_slug": slug,
+            "source_git_commit": source,
+            "artifact_format_version": 1,
+        }) + "\n", encoding="ascii")
+        (release / "RELEASE.json").chmod(0o444)
+        return release
+
+    def _store_private(self, path: Path, raw: bytes) -> tuple[Path, str]:
+        digest = hashlib.sha256(raw).hexdigest()
+        destination = path.parent / digest if path.suffix == "" else path
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(raw)
+        destination.chmod(0o600)
+        return destination, digest
+
+    def _store_acceptance(
+        self, release: Path, source: str, slug: str, artifact: str,
+        run_id: str, attempt: str,
+    ) -> tuple[Path, str]:
+        raw = _acceptance_receipt(source, slug, artifact, run_id, attempt)
+        digest = hashlib.sha256(raw).hexdigest()
+        path = self.shared / "candidate-acceptance" / slug / f"{digest}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(raw)
+        path.chmod(0o600)
+        return path, digest
+
+    def _store_compatibility(self) -> tuple[Path, str]:
+        def identity(release: Path, source: str, artifact: str, run: str, attempt: str) -> dict[str, str]:
+            raw = (release / "RELEASE.json").read_bytes()
+            return {
+                "source_sha": source,
+                "release_slug": release.name,
+                "artifact_sha256": artifact,
+                "release_json_sha256": hashlib.sha256(raw).hexdigest(),
+                "outer_artifact_id": "9001",
+                "outer_artifact_digest": "sha256:" + "c" * 64,
+                "run_id": run,
+                "run_attempt": attempt,
+            }
+
+        value = {
+            "schema_version": 1,
+            "kind": "platform-candidate-baseline-compatibility",
+            "status": "passed",
+            "baseline": identity(self.e_release, self.e_sha, self.e_archive_sha, "122", "1"),
+            "candidate": identity(self.p_release, self.p_sha, self.p_archive_sha, "123", "2"),
+            "alembic": {
+                "baseline_head": "head_a", "candidate_head": "head_a",
+                "baseline_revisions_sha256": "7" * 64,
+                "candidate_revisions_sha256": "7" * 64,
+                "revision_count": 1,
+            },
+            "checks": dict(input_guard.BASELINE_COMPATIBILITY_CHECKS),
+        }
+        raw = _json_bytes(value)
+        input_guard.validate_baseline_compatibility_receipt(
+            value, hashlib.sha256(raw).hexdigest(),
+            baseline_archive=value["baseline"], candidate_archive=value["candidate"],
+        )
+        digest = hashlib.sha256(raw).hexdigest()
+        path = self.shared / "baseline-compatibility" / self.e_slug / f"{digest}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(raw)
+        path.chmod(0o600)
+        return path, digest
+
+    def _transaction(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["/usr/bin/python3", "-I", str(self.tools / "platform_release_transaction.py"), *args],
+            text=True, capture_output=True, timeout=10, check=False,
+        )
+
+    def _phase(self, expected: str, phase: str) -> None:
+        result = self._transaction("phase", "--state", str(self.state), "--expected", expected, "--phase", phase)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def _create_failed_forward_install(self) -> None:
+        rollback = self.p_release / ".rollback"
+        rollback.mkdir()
+        freeze = self.p_release / "requirements-platform.freeze.txt"
+        freeze.write_text("pip==fixture\n", encoding="ascii")
+        freeze.chmod(0o444)
+        for name, value in (
+            ("previous-release", f"{self.e_release}\n"),
+            ("venv-transition", "unchanged\n"),
+            ("shared-freeze.sha256", hashlib.sha256(freeze.read_bytes()).hexdigest() + "\n"),
+        ):
+            path = rollback / name
+            path.write_text(value, encoding="ascii")
+            path.chmod(0o600)
+        shared_venv = self.shared / "venv"
+        (shared_venv / "bin").mkdir(parents=True)
+        (shared_venv / "bin/python").symlink_to("/usr/bin/python3.12")
+
+        result = self._transaction(
+            "create", "--state", str(self.state), "--operation", "install",
+            "--app-dir", str(self.app), "--current-before", str(self.e_release),
+            "--previous-before", str(self.f_release),
+            "--candidate-release", str(self.p_release), "--shared-venv", str(shared_venv),
+            "--peer", str(self.shared / f".venv-install-{self.p_slug}.0000"),
+            "--snapshot", str(rollback / "shared-venv-before-install"), "--transition", "none",
+        )
+        if result.returncode != 0:
+            try:
+                transaction.create_record(
+                    self.state, operation="install", app_dir=self.app,
+                    current_before=str(self.e_release), previous_before=str(self.f_release),
+                    candidate_release=self.p_release, shared_venv=shared_venv,
+                    peer=self.shared / f".venv-install-{self.p_slug}.0000",
+                    snapshot=rollback / "shared-venv-before-install", transition="none",
+                    remove_env_on_recovery=False,
+                )
+            except Exception as exc:
+                self.fail(result.stdout + result.stderr + " direct API: " + repr(exc))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr + f" phase={transaction._load_record(self.state)['phase']}")
+        for expected, phase in (("prepared", "venv-transitioned"), ("venv-transitioned", "staged")):
+            result = self._transaction("phase", "--state", str(self.state), "--expected", expected, "--phase", phase)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        result = self._transaction(
+            "record-services", "--state", str(self.state),
+            "--service-state", "deadlock-api=active", "--service-state", "deadlock-worker=active",
+            "--service-state", "deadlock-web=active", "--timer-active-before", "active",
+            "--service-enabled", "deadlock-api=enabled", "--service-enabled", "deadlock-worker=enabled",
+            "--service-enabled", "deadlock-web=enabled", "--timer-enabled-before", "enabled",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for expected, phase in (("staged", "migration-pending"), ("migration-pending", "migration-applied")):
+            result = self._transaction("phase", "--state", str(self.state), "--expected", expected, "--phase", phase)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        # The failed-install journal carries the actual target and baseline CI
+        # identities plus the exact E→P compatibility digest from the hosted proof.
+        record = transaction._load_record(self.state)
+        record.update({
+            "candidate_source_sha": self.p_sha,
+            "candidate_artifact_sha256": self.p_archive_sha,
+            "candidate_ci_receipt_sha256": self.p_receipt_sha,
+            "baseline_ci_receipt_sha256": self.e_receipt_sha,
+            "baseline_compatibility_receipt_sha256": self.compatibility_sha,
+        })
+        gate = {
+            "schema_version": 1,
+            "kind": "platform-public-gate",
+            "operation": "install",
+            "state": "closed",
+            "operation_id": "a" * 32,
+            "app_dir": str(self.app),
+            "candidate_release": str(self.p_release),
+            "candidate_source_sha": self.p_sha,
+            "candidate_artifact_sha256": self.p_archive_sha,
+            "candidate_ci_receipt_sha256": self.p_receipt_sha,
+            "baseline_ci_receipt_sha256": self.e_receipt_sha,
+            "baseline_compatibility_receipt_sha256": self.compatibility_sha,
+            "quiesce_state_sha256": "d" * 64,
+            "current_before": str(self.e_release),
+            "previous_before": str(self.f_release),
+        }
+        gate_path = self.shared / ".release-public-gate.json"
+        gate_raw = _json_bytes(gate)
+        gate_path.write_bytes(gate_raw)
+        gate_path.chmod(0o600)
+        record["public_gate_operation_id"] = gate["operation_id"]
+        record["public_gate_receipt_sha256"] = hashlib.sha256(gate_raw).hexdigest()
+        record["public_gate_quiesce_sha256"] = "d" * 64
+        transaction._write_record(self.state, transaction._record_for_write(record), creating=False)
+        pointer_steps = (
+            ("switch-pointer", "--state", str(self.state), "--name", "previous", "--target", str(self.e_release)),
+        )
+        for args in pointer_steps:
+            result = self._transaction(*args)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for expected, phase in (
+            ("migration-applied", "previous-switched"),
+        ):
+            result = self._transaction("phase", "--state", str(self.state), "--expected", expected, "--phase", phase)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for args in (("switch-pointer", "--state", str(self.state), "--name", "current", "--target", str(self.p_release)),):
+            result = self._transaction(*args)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for expected, phase in (
+            ("previous-switched", "current-switched"),
+            ("current-switched", "pointers-switched"),
+            ("pointers-switched", "activation-pending"),
+            ("activation-pending", "services-restarted"),
+            ("services-restarted", "nginx-pending"),
+        ):
+            result = self._transaction("phase", "--state", str(self.state), "--expected", expected, "--phase", phase)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        result = self._transaction(
+            "authorize-recovery", "--state", str(self.state), "--confirm", "MIGRATION_NOT_REVERSED",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_failed_install_rollback_binds_exact_e_receipt_and_preserves_p_lineage(self) -> None:
+        result = self._transaction("create-rollback-from-install", "--state", str(self.state), "--app-dir", str(self.app))
+        if result.returncode != 0:
+            diagnostics: list[str] = []
+            try:
+                isolated_transaction = runpy.run_path(str(self.tools / "platform_release_transaction.py"))
+                validate = isolated_transaction["_validate_record"]
+                def diagnose(state: Path, candidate_record: dict[str, object]) -> dict[str, object]:
+                    expected = set(isolated_transaction["RECORD_KEYS"])
+                    diagnostics.append(
+                        f"missing={sorted(expected - set(candidate_record))}; extra={sorted(set(candidate_record) - expected)}"
+                    )
+                    return validate(state, candidate_record)
+                isolated_transaction["create_rollback_from_install"].__globals__["_validate_record"] = diagnose
+                isolated_transaction["create_rollback_from_install"](self.state, app_dir=self.app)
+            except Exception as exc:
+                self.fail(result.stdout + result.stderr + " direct API: " + repr(exc) + " " + ";".join(diagnostics))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        record = transaction._load_record(self.state)
+        self.assertEqual(record["operation"], "rollback")
+        self.assertEqual(record["phase"], "prepared")
+        self.assertEqual(record["candidate_release"], str(self.p_release))
+        self.assertEqual(record["candidate_ci_receipt_sha256"], self.p_receipt_sha)
+        self.assertEqual(record["baseline_ci_receipt_sha256"], self.e_receipt_sha)
+        self.assertEqual(record["public_gate_target_release"], str(self.e_release))
+        self.assertEqual(record["public_gate_target_source_sha"], self.e_sha)
+        self.assertEqual(record["public_gate_target_artifact_sha256"], self.e_archive_sha)
+        self.assertEqual(record["public_gate_target_ci_receipt_sha256"], self.e_receipt_sha)
+        self.assertEqual((self.app / "current").resolve(), self.p_release)
+        self.assertEqual((self.app / "previous").resolve(), self.e_release)
+        evidence = self.shared / "forward-release-evidence" / f"{record['forward_install_journal_sha256']}.json"
+        self.assertTrue(evidence.is_file())
+        self.assertEqual(hashlib.sha256(evidence.read_bytes()).hexdigest(), record["forward_install_journal_sha256"])
+        self._exercise_rollback_gate_to_e_open(record)
+
+    def _reset_to_authorized_pre_switch_install(self, *, changed_venv: bool) -> tuple[dict[str, object], tuple[int, int]]:
+        """Model an authorized pre-pointer failure while preserving exact venv identities."""
+        current = self.app / "current"
+        previous = self.app / "previous"
+        previous.unlink()
+        current.unlink()
+        current.symlink_to(self.e_release)
+        previous.symlink_to(self.f_release)
+        original_venv = self.shared / "venv"
+        original_identity = transaction._identity(transaction._safe_directory(original_venv, label="fixture venv"))
+        record = transaction._load_record(self.state)
+        record["phase"] = "recovery-authorized"
+        record["recovery_authorized_from_phase"] = "migration-applied"
+
+        if changed_venv:
+            peer = self.shared / f".venv-install-{self.p_slug}.0000"
+            snapshot = self.p_release / ".rollback" / "shared-venv-before-install"
+            peer.mkdir()
+            (peer / "bin").mkdir()
+            (peer / "bin" / "python").symlink_to("/usr/bin/python3.12")
+            peer_identity = transaction._identity(transaction._safe_directory(peer, label="fixture candidate venv"))
+            record["transition"] = "exchange"
+            record["peer"] = str(peer)
+            record["snapshot"] = str(snapshot)
+            record["shared_before"] = original_identity
+            record["peer_before"] = peer_identity
+            transaction._rename_exchange(original_venv, peer)
+            peer.rename(snapshot)
+
+        transaction._write_record(self.state, transaction._record_for_write(record), creating=False)
+        return record, (original_identity["dev"], original_identity["ino"])
+
+    def test_pre_switch_restore_reuses_unchanged_e_venv_without_snapshot(self) -> None:
+        _record, e_venv_identity = self._reset_to_authorized_pre_switch_install(changed_venv=False)
+        snapshot = self.p_release / ".rollback" / "shared-venv-before-install-snapshot"
+        self.assertFalse(snapshot.exists())
+
+        result = self._transaction(
+            "restore-current-from-install", "--state", str(self.state), "--app-dir", str(self.app),
+            "--systemd-state", str(self.shared / ".release-systemd-state.json"),
+            "--systemctl", "/usr/bin/systemctl",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(transaction._load_record(self.state)["phase"], "baseline-current-restore-pending")
+        self.assertEqual((self.shared / "venv").stat().st_ino, e_venv_identity[1])
+        self.assertFalse(snapshot.exists())
+        self.assertEqual((self.app / "current").resolve(), self.e_release)
+        self.assertEqual((self.app / "previous").resolve(), self.f_release)
+
+    def test_pre_switch_restore_uses_exact_saved_e_venv_identity_and_rejects_missing_snapshot(self) -> None:
+        record, e_venv_identity = self._reset_to_authorized_pre_switch_install(changed_venv=True)
+        snapshot = Path(str(record["snapshot"]))
+        self.assertTrue(snapshot.is_dir())
+        result = self._transaction(
+            "restore-current-from-install", "--state", str(self.state), "--app-dir", str(self.app),
+            "--systemd-state", str(self.shared / ".release-systemd-state.json"),
+            "--systemctl", "/usr/bin/systemctl",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.shared / "venv").stat().st_ino, e_venv_identity[1])
+        self.assertTrue(snapshot.exists(), "forward candidate venv remains retained as exact snapshot evidence")
+
+        # A fresh fixture with the same post-exchange identities but no exact
+        # E snapshot must fail before replacing the live shared venv.
+        self.tearDown()
+        self.setUp()
+        missing_record, _ = self._reset_to_authorized_pre_switch_install(changed_venv=True)
+        missing_snapshot = Path(str(missing_record["snapshot"]))
+        missing_snapshot.rename(self.root / "detached-e-venv-snapshot")
+        live_candidate_identity = (self.shared / "venv").stat().st_ino
+        refused = self._transaction(
+            "restore-current-from-install", "--state", str(self.state), "--app-dir", str(self.app),
+            "--systemd-state", str(self.shared / ".release-systemd-state.json"),
+            "--systemctl", "/usr/bin/systemctl",
+        )
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("RELEASE_TRANSACTION schema=1 status=failed class=transaction", refused.stderr)
+        isolated = runpy.run_path(str(self.tools / "platform_release_transaction.py"))
+        with self.assertRaisesRegex(isolated["TransactionError"], "original shared venv identity is missing"):
+            isolated["restore_current_from_install"](
+                self.state, app_dir=self.app,
+                systemd_state=self.shared / ".release-systemd-state.json",
+                systemctl="/usr/bin/systemctl",
+            )
+        self.assertEqual((self.shared / "venv").stat().st_ino, live_candidate_identity)
+        self.assertEqual(transaction._load_record(self.state)["phase"], "recovery-authorized")
+
+    def _prepare_actual_rollback_shell(self) -> tuple[Path, Path]:
+        # This is a temp copy of the immutable C helper. Redirect the single
+        # hard-coded systemctl identity assertion to the injected absolute
+        # fake path; no production switch or shared host binary is changed.
+        transaction_copy = self.tools / "platform_release_transaction.py"
+        transaction_source = transaction_copy.read_text(encoding="utf-8").replace(
+            'if systemctl != "/usr/bin/systemctl":',
+            'if not Path(systemctl).is_absolute():',
+            1,
+        )
+        transaction_source = transaction_source.replace(
+            '    record["phase"] = phase\n    _write_record(state, _record_for_write(record), creating=False)\n',
+            '    record["phase"] = phase\n    _write_record(state, _record_for_write(record), creating=False)\n'
+            '    if phase == "nginx-applied" and os.environ.get("PLATFORM_TEST_CRASH_AFTER_NGINX_APPLIED") == "1":\n'
+            '        raise TransactionError("simulated crash after opened rollback phase persisted")\n',
+            1,
+        )
+        transaction_copy.write_text(transaction_source, encoding="utf-8")
+        helper_paths = (
+            "tools/platform_install_systemd_units.sh", "tools/platform_install_nginx.py",
+            "tools/platform_deploy_smoke.py", "tools/platform_live_qa_runtime_install.py",
+            "tools/platform_install_logging.sh", "tools/platform_prepare_service_user.sh",
+            "tools/platform_render_service_envs.py", "tools/platform_deploy_smoke_impl.py",
+            "tools/platform_safe_env_exec.py", "tools/platform_release_restore_runtime.sh",
+            "tools/platform_release_systemd_state.py", "tools/platform_release_transaction.py",
+            "tools/platform_release_lock.sh",
+        )
+        for release in (self.e_release, self.p_release):
+            tools_dir = release / "tools"
+            tools_dir.mkdir(exist_ok=True)
+            for relative in helper_paths:
+                shutil.copy2(TOOLS_ROOT / Path(relative).name, tools_dir / Path(relative).name)
+            (tools_dir / "platform_release_recovery_shim.sh").write_bytes(
+                (TOOLS_ROOT / "platform_release_recovery_shim.sh").read_bytes()
+            )
+            (tools_dir / "platform_release_recovery_shim.sh").chmod(0o555)
+        shutil.copy2(TOOLS_ROOT / "platform_release_recovery_shim.sh", self.tools / "platform_release_recovery_shim.sh")
+
+        # Keep the actual purge transaction and interpreter, but make the
+        # release-owned async cache adapter a no-op so no Redis connection is
+        # possible in this isolated test.
+        adapter = self.p_release / "apps/platform_api/app/services/tournament_profile_access.py"
+        adapter.parent.mkdir(parents=True)
+        adapter.write_text(
+            "async def purge_legacy_profile_access_cache():\n    return 0\n",
+            encoding="ascii",
+        )
+        adapter.chmod(0o444)
+
+        # The rollback shell compares the live environment's freeze against
+        # the release-bound freeze. Capture that exact read-only result here.
+        freeze = subprocess.run(
+            ["/usr/bin/python3.12", "-I", "-m", "pip", "freeze", "--all"],
+            text=True, capture_output=True, timeout=20, check=True,
+            env={"PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "PIP_CONFIG_FILE": "/dev/null",
+                 "PIP_DISABLE_PIP_VERSION_CHECK": "1", "PIP_NO_INDEX": "1"},
+        ).stdout
+        freeze = "".join(sorted(line for line in freeze.splitlines(keepends=True) if line.strip()))
+        freeze_path = self.p_release / "requirements-platform.freeze.txt"
+        freeze_path.write_text(freeze, encoding="utf-8")
+        freeze_path.chmod(0o444)
+        rollback_dir = self.p_release / ".rollback"
+        (rollback_dir / "shared-freeze.sha256").write_text(
+            hashlib.sha256(freeze_path.read_bytes()).hexdigest() + "\n", encoding="ascii"
+        )
+        (rollback_dir / "shared-freeze.sha256").chmod(0o600)
+        baseline_rollback = self.e_release / ".rollback"
+        baseline_rollback.mkdir(exist_ok=True)
+        for name, value in (
+            ("previous-release", f"{self.f_release}\n"),
+            ("venv-transition", "unchanged\n"),
+            ("shared-freeze.sha256", hashlib.sha256(freeze_path.read_bytes()).hexdigest() + "\n"),
+        ):
+            path = baseline_rollback / name
+            path.write_text(value, encoding="ascii")
+            path.chmod(0o600)
+        baseline_freeze = self.e_release / "requirements-platform.freeze.txt"
+        baseline_freeze.write_bytes(freeze_path.read_bytes())
+        baseline_freeze.chmod(0o444)
+        baseline_static = self.e_release / "apps/platform_web/.next/static/chunks"
+        baseline_static.mkdir(parents=True)
+        (baseline_static / "fixture.js").write_text("window.fixture = true;\n", encoding="ascii")
+        (baseline_static / "fixture.js").chmod(0o444)
+
+        # All helper calls in this shell copy remain inside the test process.
+        systemctl_state = self.root / "fake-systemd-state.json"
+        systemctl_enabled = self.root / "fake-systemd-enabled.json"
+        systemctl_generation = self.root / "fake-systemd-generation.txt"
+        systemctl_log = self.root / "fake-systemd.log"
+        owned = ["deadlock-api", "deadlock-worker", "deadlock-web", "deadlock-cloudflare-ips.timer"]
+        systemctl_state.write_text(json.dumps({unit: "active" for unit in owned}), encoding="ascii")
+        systemctl_enabled.write_text(json.dumps({unit: "enabled" for unit in owned}), encoding="ascii")
+        systemctl_generation.write_text("0\n", encoding="ascii")
+        systemctl_log.write_text("", encoding="ascii")
+        systemctl = self.root / "fake-systemctl"
+        systemctl.write_text(textwrap.dedent(f"""\
+            #!/usr/bin/python3
+            import json, sys
+            from pathlib import Path
+            state_path = Path({str(systemctl_state)!r})
+            enabled_path = Path({str(systemctl_enabled)!r})
+            generation_path = Path({str(systemctl_generation)!r})
+            log_path = Path({str(systemctl_log)!r})
+            states = json.loads(state_path.read_text())
+            enabled = json.loads(enabled_path.read_text())
+            argv = sys.argv[1:]
+            action = argv[0] if argv else ""
+            units = [v for v in argv[1:] if not v.startswith("-")]
+            def key(unit, values):
+                return unit if unit in values else unit.removesuffix(".service")
+            def log():
+                with log_path.open("a") as stream: stream.write(" ".join(argv) + "\\n")
+            if action in {{"is-active", "is-enabled"}}:
+                log()
+                values = states if action == "is-active" else enabled
+                value = values.get(key(units[0], values), "inactive" if action == "is-active" else "disabled")
+                print(value)
+                raise SystemExit(0 if value in {{"active", "enabled", "static"}} else (3 if value == "inactive" else 1))
+            if action in {{"enable", "disable", "start", "stop", "restart"}}:
+                log()
+                target = "enabled" if action == "enable" else "disabled"
+                if action in {{"enable", "disable"}}:
+                    for unit in units: enabled[key(unit, enabled)] = target
+                    enabled_path.write_text(json.dumps(enabled))
+                else:
+                    for unit in units: states[key(unit, states)] = "inactive" if action == "stop" else "active"
+                    state_path.write_text(json.dumps(states))
+                    if action in {{"start", "restart"}}:
+                        generation_path.write_text(str(int(generation_path.read_text()) + 1) + "\\n")
+                raise SystemExit(0)
+            raise SystemExit(0)
+        """), encoding="ascii")
+        systemctl.chmod(0o755)
+
+        # Fake only Nginx's privileged service boundary. The controller still
+        # runs the real rollback shell, transaction CLI, and stage/host proof
+        # receipt validators.
+        gate_tool = self.tools / "platform_nginx_public_gate.py"
+        gate_tool.write_text(textwrap.dedent("""\
+            import hashlib, json, os, sys
+            from pathlib import Path
+            with Path(__file__).with_suffix(".events").open("a") as events:
+                events.write(" ".join(sys.argv[1:]) + "\\n")
+            command, *rest = sys.argv[1:]
+            opts = {}
+            i = 0
+            while i < len(rest):
+                key = rest[i]
+                if key.startswith("--") and i + 1 < len(rest): opts[key] = rest[i + 1]; i += 2
+                else: i += 1
+            app = Path(opts.get("--app-dir", ""))
+            shared = app / "shared"
+            state_path = Path(opts.get("--transaction-state", shared / ".release-operation.json"))
+            receipt_path = Path(opts.get("--receipt", shared / ".release-public-gate.json"))
+            state_raw = state_path.read_bytes()
+            tx = json.loads(state_raw)
+            if command == "close":
+                if receipt_path.exists() or receipt_path.is_symlink():
+                    prior_gate = json.loads(receipt_path.read_bytes())
+                    if prior_gate.get("state") != "closed" or prior_gate.get("operation") != "install":
+                        raise SystemExit(1)
+                gate = {
+                    "schema_version": 1, "kind": "platform-public-gate", "operation": "rollback", "state": "closed",
+                    "operation_id": tx["operation_id"], "app_dir": str(app),
+                    "candidate_release": tx["public_gate_target_release"],
+                    "candidate_source_sha": tx["public_gate_target_source_sha"],
+                    "candidate_artifact_sha256": tx["public_gate_target_artifact_sha256"],
+                    "candidate_ci_receipt_sha256": tx["public_gate_target_ci_receipt_sha256"],
+                    "baseline_ci_receipt_sha256": tx["baseline_ci_receipt_sha256"],
+                    "baseline_compatibility_receipt_sha256": tx["baseline_compatibility_receipt_sha256"],
+                    "prior_open_receipt_sha256": tx["public_gate_prior_open_receipt_sha256"],
+                    "current_before": tx["current_before"], "previous_before": tx["previous_before"],
+                    "quiesce_state_sha256": hashlib.sha256(state_raw).hexdigest(),
+                }
+                raw = (json.dumps(gate, sort_keys=True, separators=(",", ":")) + "\\n").encode()
+                receipt_path.write_bytes(raw); receipt_path.chmod(0o600)
+            elif command == "verify-closed":
+                gate = json.loads(receipt_path.read_bytes())
+                if gate.get("state") != "closed": raise SystemExit(1)
+            elif command == "stage-candidate-public":
+                gate_raw = receipt_path.read_bytes(); gate = json.loads(gate_raw)
+                stage = {"schema_version": 1, "kind": "platform-public-gate-stage",
+                    "operation_id": gate["operation_id"], "closed_receipt_sha256": hashlib.sha256(gate_raw).hexdigest(),
+                    "candidate_release": tx["public_gate_target_release"],
+                    "candidate_source_sha": tx["public_gate_target_source_sha"],
+                    "candidate_artifact_sha256": tx["public_gate_target_artifact_sha256"],
+                    "candidate_ci_receipt_sha256": tx["public_gate_target_ci_receipt_sha256"],
+                    "candidate_vhost_sha256": "1"*64, "candidate_source_vhost_sha256": "2"*64,
+                    "candidate_renderer_sha256": "3"*64, "candidate_nginx_dependencies_sha256": "4"*64,
+                    "candidate_static_sha256": "5"*64, "public_listener_inventory_sha256": "6"*64,
+                    "candidate_unit_config_sha256": "7"*64}
+                path = shared / ".release-public-gate-stage.json"
+                path.write_text(json.dumps(stage, sort_keys=True, separators=(",", ":"))+"\\n"); path.chmod(0o600)
+            elif command == "open":
+                fail_marker = os.environ.get("PLATFORM_TEST_GATE_OPEN_FAIL_MARKER")
+                if fail_marker:
+                    marker = Path(fail_marker)
+                    if not marker.exists():
+                        marker.write_text("failed once", encoding="ascii")
+                        raise SystemExit(1)
+                gate = json.loads(receipt_path.read_bytes()); gate["state"] = "opened"
+                receipt_path.write_text(json.dumps(gate, sort_keys=True, separators=(",", ":"))+"\\n"); receipt_path.chmod(0o600)
+            elif command == "stage-baseline-current":
+                pass
+            elif command == "open-baseline-current":
+                fail_marker = os.environ.get("PLATFORM_TEST_BASELINE_OPEN_FAIL_MARKER")
+                if fail_marker:
+                    marker = Path(fail_marker)
+                    if not marker.exists():
+                        marker.write_text("failed once", encoding="ascii")
+                        raise SystemExit(1)
+                gate = json.loads(receipt_path.read_bytes())
+                proof_path = Path(opts["--candidate-pass-receipt"])
+                proof_raw = proof_path.read_bytes(); proof = json.loads(proof_raw)
+                gate.update({"state": "baseline-restored", "baseline_target_release": proof["baseline_release"],
+                    "baseline_target_source_sha": proof["baseline_source_sha"],
+                    "baseline_target_artifact_sha256": proof["baseline_artifact_sha256"],
+                    "baseline_target_ci_receipt_sha256": proof["baseline_ci_receipt_sha256"],
+                    "baseline_host_proof_sha256": hashlib.sha256(proof_raw).hexdigest()})
+                receipt_path.write_text(json.dumps(gate, sort_keys=True, separators=(",", ":"))+"\\n"); receipt_path.chmod(0o600)
+            else: raise SystemExit(2)
+        """), encoding="ascii")
+        gate_cli_source = gate_tool.read_text(encoding="ascii")
+        gate_tool.write_text(
+            "import hashlib, json\nfrom pathlib import Path\n"
+            "def _static_tree_digest(candidate):\n"
+            "    root = candidate / 'apps/platform_web/.next/static'\n"
+            "    rows = []\n"
+            "    for path in sorted(root.rglob('*')):\n"
+            "        if path.is_file():\n"
+            "            raw = path.read_bytes()\n"
+            "            rows.append((path.relative_to(root).as_posix(), len(raw), hashlib.sha256(raw).hexdigest()))\n"
+            "    encoded = (json.dumps({'files': rows}, sort_keys=True, separators=(',', ':')) + '\\n').encode('ascii')\n"
+            "    return hashlib.sha256(encoded).hexdigest()\n"
+            "if __name__ == '__main__':\n"
+            + textwrap.indent(gate_cli_source, "    "),
+            encoding="ascii",
+        )
+
+        # Runtime, host-smoke and lock adapters are deterministic temp fakes.
+        runtime = self.tools / "platform_release_restore_runtime.sh"
+        runtime_log = self.root / "runtime-events.log"
+        runtime.write_text(
+            "#!/usr/bin/env bash\nset -euo pipefail\nprintf '%s\\n' \"$*\" >> " + repr(str(runtime_log)) + "\n",
+            encoding="ascii",
+        )
+        runtime.chmod(0o755)
+        (self.tools / "platform_live_qa_runtime_install.py").write_text(
+            "#!/usr/bin/python3\nimport sys\nraise SystemExit(0 if sys.argv[1:2] == ['rollback-check'] else 0)\n",
+            encoding="ascii",
+        )
+        (self.tools / "platform_live_qa_runtime_install.py").chmod(0o555)
+        host_smoke = self.tools / "platform_candidate_host_smoke.py"
+        host_source = textwrap.dedent("""\
+            import hashlib, json, sys
+            from pathlib import Path
+            args = sys.argv[1:]
+            values = {}
+            i = 0
+            while i < len(args):
+                if args[i].startswith("--"): values[args[i]] = args[i+1]; i += 2
+                else: i += 1
+            app = Path(values["--app-dir"]); shared = app / "shared"
+            tx = json.loads(Path(values["--transaction-state"]).read_bytes())
+            gate_path = Path(values["--gate-receipt"]); gate_raw = gate_path.read_bytes(); gate = json.loads(gate_raw)
+            if args[:1] == ["baseline-current"]:
+                import runpy
+                target = Path(tx["current_before"])
+                baseline_receipt_path = shared / "candidate-acceptance" / target.name / (tx["baseline_ci_receipt_sha256"] + ".json")
+                baseline_receipt = json.loads(baseline_receipt_path.read_bytes())
+                gate_tools = runpy.run_path("GATE_TOOLS_PATH")
+                checks = {name: True for name in ("api_health_live", "api_health_ready", "api_root_json", "web_root_bounded", "canonical_host_sni", "candidate_static_digest", "candidate_nginx_config_valid", "final_service_config", "profiler_unset", "maintenance_all_routes_closed", "public_candidate_unreachable", "read_only_probe_set")}
+                proof = {"schema_version": 1, "kind": "platform-baseline-current-host-gate", "status": "passed",
+                    "operation_id": gate["operation_id"], "gate_receipt_sha256": hashlib.sha256(gate_raw).hexdigest(),
+                    "transaction_sha256": hashlib.sha256(Path(values["--transaction-state"]).read_bytes()).hexdigest(),
+                    "baseline_release": str(target), "baseline_source_sha": baseline_receipt["source_sha"],
+                    "baseline_artifact_sha256": baseline_receipt["artifact_sha256"],
+                    "baseline_ci_receipt_sha256": tx["baseline_ci_receipt_sha256"],
+                    "baseline_compatibility_receipt_sha256": tx["baseline_compatibility_receipt_sha256"],
+                    "candidate_ci_receipt_sha256": tx["candidate_ci_receipt_sha256"],
+                    "candidate_unit_config_sha256": "7"*64, "maintenance_config_sha256": "8"*64,
+                    "public_listener_inventory_sha256": "9"*64,
+                    "service_main_pids": {
+                        "deadlock-api.service": 100 + int(Path("PID_GENERATION_PATH").read_text()) * 3 + 1,
+                        "deadlock-worker.service": 100 + int(Path("PID_GENERATION_PATH").read_text()) * 3 + 2,
+                        "deadlock-web.service": 100 + int(Path("PID_GENERATION_PATH").read_text()) * 3 + 3,
+                    },
+                    "checks": checks, "baseline_static_sha256": gate_tools["_static_tree_digest"](target),
+                    "baseline_timer_active": "active" if tx["timer_active_before"] else "inactive",
+                    "baseline_timer_enabled": tx["timer_enabled_before"]}
+                output = Path(values["--output"]); output.write_text(json.dumps(proof, sort_keys=True, separators=(",", ":"))+"\\n"); output.chmod(0o600)
+                raise SystemExit(0)
+            stage_path = shared / ".release-public-gate-stage.json"; stage_raw = stage_path.read_bytes(); stage = json.loads(stage_raw)
+            checks = {name: True for name in ("api_health_live", "api_health_ready", "api_root_json", "web_root_bounded", "canonical_host_sni", "candidate_static_digest", "candidate_nginx_config_valid", "final_service_config", "profiler_unset", "maintenance_all_routes_closed", "public_candidate_unreachable", "read_only_probe_set")}
+            proof = {"schema_version": 1, "kind": "platform-candidate-host-gate", "status": "passed",
+                "operation_id": gate["operation_id"], "gate_receipt_sha256": hashlib.sha256(gate_raw).hexdigest(),
+                "candidate_release": tx["public_gate_target_release"], "candidate_source_sha": tx["public_gate_target_source_sha"],
+                "candidate_artifact_sha256": tx["public_gate_target_artifact_sha256"],
+                "candidate_ci_receipt_sha256": tx["public_gate_target_ci_receipt_sha256"],
+                "current_before": tx["current_before"], "previous_before": tx["previous_before"], "checks": checks,
+                "public_gate_stage_receipt_sha256": hashlib.sha256(stage_raw).hexdigest(),
+                "baseline_ci_receipt_sha256": tx["baseline_ci_receipt_sha256"],
+                "baseline_compatibility_receipt_sha256": tx["baseline_compatibility_receipt_sha256"],
+                "candidate_vhost_sha256": stage["candidate_vhost_sha256"],
+                "candidate_source_vhost_sha256": stage["candidate_source_vhost_sha256"],
+                "candidate_renderer_sha256": stage["candidate_renderer_sha256"],
+                "candidate_nginx_dependencies_sha256": stage["candidate_nginx_dependencies_sha256"],
+                "candidate_static_sha256": stage["candidate_static_sha256"],
+                "public_listener_inventory_sha256": stage["public_listener_inventory_sha256"],
+                "candidate_unit_config_sha256": stage["candidate_unit_config_sha256"]}
+            output = Path(values["--output"]); output.write_text(json.dumps(proof, sort_keys=True, separators=(",", ":"))+"\\n"); output.chmod(0o600)
+        """).replace("GATE_TOOLS_PATH", str(TOOLS_ROOT / "platform_nginx_public_gate.py"))
+        host_source = host_source.replace("PID_GENERATION_PATH", str(systemctl_generation))
+        host_smoke.write_text(host_source, encoding="ascii")
+        (self.tools / "platform_release_lock.sh").write_text(
+            "platform_release_lock_supervise() { PLATFORM_RELEASE_LOCK_SUPERVISED=1; export PLATFORM_RELEASE_LOCK_SUPERVISED; }\n"
+            "platform_release_lock_open() { return 0; }\n"
+            "platform_release_lock_close() { return 0; }\n",
+            encoding="ascii",
+        )
+
+        script_source = (TOOLS_ROOT / "platform_release_rollback.sh").read_text(encoding="utf-8")
+        script_source = script_source.replace('SYSTEMCTL_BIN="/usr/bin/systemctl"', f'SYSTEMCTL_BIN="{systemctl}"')
+        rollback = self.tools / "platform_release_rollback.sh"
+        rollback.write_text(script_source, encoding="utf-8")
+        rollback.chmod(0o755)
+        return rollback, systemctl_log
+
+    def test_actual_rollback_shell_uses_temporary_services_and_gated_target_proof(self) -> None:
+        rollback, systemctl_log = self._prepare_actual_rollback_shell()
+        # The operator wrapper owns the explicit migration-recovery action;
+        # start from the durable uncertain phase it is meant to authorize.
+        forward = transaction._load_record(self.state)
+        forward["phase"] = "nginx-pending"
+        forward["recovery_authorized_from_phase"] = None
+        transaction._write_record(self.state, transaction._record_for_write(forward), creating=False)
+        result = subprocess.run(
+            [str(rollback), "--app-dir", str(self.app)],
+            text=True, capture_output=True, timeout=120, check=False,
+            env={"PATH": "/usr/bin:/bin", "HOME": "/root", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"},
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("RELEASE_ROLLBACK schema=1 status=passed class=rollback", result.stdout)
+        self.assertEqual(result.stdout.rstrip().splitlines()[-1].split()[0], "RELEASE_ROLLBACK")
+        self.assertEqual((self.app / "current").resolve(), self.e_release)
+        self.assertEqual((self.app / "previous").resolve(), self.p_release)
+        self.assertFalse(self.state.exists())
+        self.assertIn("is-active deadlock-api", systemctl_log.read_text(encoding="ascii"))
+
+    def test_actual_rollback_shell_replays_already_authorized_install(self) -> None:
+        rollback, _systemctl_log = self._prepare_actual_rollback_shell()
+        # setUp leaves a valid post-switch transaction at recovery-authorized,
+        # modeling a controller death after durable authorization.
+        record = transaction._load_record(self.state)
+        self.assertEqual(record["phase"], "recovery-authorized")
+        self.assertEqual(record["recovery_authorized_from_phase"], "nginx-pending")
+        result = subprocess.run(
+            [str(rollback), "--app-dir", str(self.app)],
+            text=True, capture_output=True, timeout=120, check=False,
+            env={"PATH": "/usr/bin:/bin", "HOME": "/root", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"},
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("RELEASE_ROLLBACK schema=1 status=passed class=rollback", result.stdout)
+        self.assertEqual((self.app / "current").resolve(), self.e_release)
+        self.assertFalse(self.state.exists())
+
+    def test_actual_gated_rollback_recovery_resumes_to_e_instead_of_clearing_closed_journal(self) -> None:
+        rollback, _systemctl_log = self._prepare_actual_rollback_shell()
+        converted = self._transaction(
+            "create-rollback-from-install", "--state", str(self.state), "--app-dir", str(self.app)
+        )
+        self.assertEqual(converted.returncode, 0, converted.stdout + converted.stderr)
+        self.assertEqual(transaction._load_record(self.state)["phase"], "prepared")
+
+        # Simulate interruption after typed rollback conversion, before the
+        # original rollback caller has completed gate close/runtime changes.
+        # Recovery must continue the exact E target and only unlink after a
+        # fresh E host proof has opened the public gate.
+        result = subprocess.run(
+            [str(rollback), "--recover-pending", "--app-dir", str(self.app)],
+            text=True, capture_output=True, timeout=120, check=False,
+            env={"PATH": "/usr/bin:/bin", "HOME": "/root", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"},
+        )
+        events = self.tools / "platform_nginx_public_gate.py.events"
+        event_text = events.read_text(encoding="ascii") if events.exists() else ""
+        phase = transaction._load_record(self.state).get("phase") if self.state.exists() else "removed"
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr + f" gate_events={event_text!r} phase={phase}")
+        self.assertIn("RELEASE_ROLLBACK schema=1 status=passed class=recovery", result.stdout)
+        self.assertEqual((self.app / "current").resolve(), self.e_release)
+        self.assertEqual((self.app / "previous").resolve(), self.p_release)
+        gate = json.loads((self.shared / ".release-public-gate.json").read_bytes())
+        self.assertEqual(gate["state"], "opened")
+        self.assertEqual(gate["candidate_release"], str(self.e_release))
+        self.assertFalse(self.state.exists())
+
+    def test_gated_recovery_fails_closed_for_legacy_filesystem_restored_phase(self) -> None:
+        rollback, _systemctl_log, _e_venv_identity = self._prepare_gated_rollback_phase("rollback-cache-purged")
+        restored = self._transaction(
+            "recover", "--retain", "--runtime-pending", "--state", str(self.state),
+        )
+        self.assertEqual(restored.returncode, 0, restored.stdout + restored.stderr)
+        self.assertEqual(transaction._load_record(self.state)["phase"], "filesystem-restored-runtime-pending")
+        self.assertEqual((self.app / "current").resolve(), self.p_release)
+        self.assertEqual((self.app / "previous").resolve(), self.e_release)
+
+        result = subprocess.run(
+            [str(rollback), "--recover-pending", "--app-dir", str(self.app)],
+            text=True, capture_output=True, timeout=120, check=False,
+            env={"PATH": "/usr/bin:/bin", "HOME": "/root", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"},
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("class=candidate_gate", result.stdout + result.stderr)
+        self.assertEqual(transaction._load_record(self.state)["phase"], "filesystem-restored-runtime-pending")
+        gate = json.loads((self.shared / ".release-public-gate.json").read_bytes())
+        self.assertEqual(gate["state"], "closed")
+        self.assertEqual(gate["candidate_release"], str(self.e_release))
+
+    def _prepare_gated_rollback_phase(
+        self, target_phase: str, *, changed_venv: bool = False,
+    ) -> tuple[Path, Path, tuple[int, int] | None]:
+        rollback, systemctl_log = self._prepare_actual_rollback_shell()
+        e_venv_identity: tuple[int, int] | None = None
+        if changed_venv:
+            forward_record, identity = self._reset_to_authorized_pre_switch_install(changed_venv=True)
+            forward_record["recovery_authorized_from_phase"] = "nginx-pending"
+            transaction._write_record(self.state, transaction._record_for_write(forward_record), creating=False)
+            (self.app / "current").unlink()
+            (self.app / "current").symlink_to(self.p_release)
+            (self.app / "previous").unlink()
+            (self.app / "previous").symlink_to(self.e_release)
+            e_venv_identity = identity
+        converted = self._transaction(
+            "create-rollback-from-install", "--state", str(self.state), "--app-dir", str(self.app)
+        )
+        conversion_diagnostics = ""
+        if converted.returncode != 0:
+            try:
+                transaction.create_rollback_from_install(self.state, app_dir=self.app)
+            except Exception as exc:
+                conversion_diagnostics = f" direct={exc!r}"
+        self.assertEqual(converted.returncode, 0, converted.stdout + converted.stderr + conversion_diagnostics)
+        record = transaction._load_record(self.state)
+        self.assertEqual(record["phase"], "prepared")
+        self.assertEqual(record["transition"], "exchange" if changed_venv else "none")
+        self.assertIn(target_phase, {
+            "venv-transitioned", "current-switched", "pointers-switched",
+            "rollback-runtime-pending", "rollback-cache-purged", "services-restarted",
+            "prepared-exchange-already-switched",
+            "venv-transitioned-current-already-switched",
+            "current-switched-previous-already-switched",
+        })
+
+        # Persist the same initial closed gate and transaction binding as the
+        # production shell, using only the test's local Nginx boundary.
+        gate_tool = self.tools / "platform_nginx_public_gate.py"
+        closed = subprocess.run(
+            ["/usr/bin/python3", "-I", str(gate_tool), "close",
+             "--app-dir", str(self.app), "--expected-current", str(self.p_release),
+             "--expected-previous", str(self.e_release), "--candidate-release", str(self.e_release),
+             "--candidate-source-sha", self.e_sha, "--candidate-artifact-sha256", self.e_archive_sha,
+             "--transaction-state", str(self.state), "--receipt", str(self.shared / ".release-public-gate.json"),
+             "--drain-timeout-seconds", "120"],
+            text=True, capture_output=True, timeout=10, check=False,
+        )
+        self.assertEqual(closed.returncode, 0, closed.stdout + closed.stderr)
+        bound = self._transaction(
+            "bind-public-gate-close", "--state", str(self.state),
+            "--gate-receipt", str(self.shared / ".release-public-gate.json"),
+        )
+        self.assertEqual(bound.returncode, 0, bound.stdout + bound.stderr)
+        systemd_capture = subprocess.run(
+            ["/usr/bin/python3", "-I", str(self.tools / "platform_release_systemd_state.py"),
+             "capture-transaction", "--state", str(self.shared / ".release-systemd-state.json"),
+             "--transaction", str(self.state), "--helper-release", str(self.e_release),
+             "--app-dir", str(self.app), "--require-helper-manifest", "--systemctl", str(self.root / "fake-systemctl")],
+            text=True, capture_output=True, timeout=10, check=False,
+        )
+        self.assertEqual(systemd_capture.returncode, 0, systemd_capture.stdout + systemd_capture.stderr)
+
+        if record["transition"] == "exchange":
+            exchanged = self._transaction("exchange", "--state", str(self.state))
+            self.assertEqual(exchanged.returncode, 0, exchanged.stdout + exchanged.stderr)
+        else:
+            self.assertEqual(record["transition"], "none")
+        if target_phase == "prepared-exchange-already-switched":
+            return rollback, systemctl_log, e_venv_identity
+        self._phase("prepared", "venv-transitioned")
+        if target_phase == "venv-transitioned":
+            return rollback, systemctl_log, e_venv_identity
+        switched = self._transaction(
+            "switch-pointer", "--state", str(self.state), "--name", "current", "--target", str(self.e_release)
+        )
+        self.assertEqual(switched.returncode, 0, switched.stdout + switched.stderr)
+        if target_phase == "venv-transitioned-current-already-switched":
+            return rollback, systemctl_log, e_venv_identity
+        self._phase("venv-transitioned", "current-switched")
+        if target_phase == "current-switched":
+            return rollback, systemctl_log, e_venv_identity
+
+        switched_previous = self._transaction(
+            "switch-pointer", "--state", str(self.state), "--name", "previous", "--target", str(self.p_release)
+        )
+        self.assertEqual(switched_previous.returncode, 0, switched_previous.stdout + switched_previous.stderr)
+        if target_phase == "current-switched-previous-already-switched":
+            return rollback, systemctl_log, e_venv_identity
+        self._phase("current-switched", "pointers-switched")
+        if target_phase == "pointers-switched":
+            return rollback, systemctl_log, e_venv_identity
+        self._phase("pointers-switched", "rollback-runtime-pending")
+        if target_phase == "rollback-runtime-pending":
+            return rollback, systemctl_log, e_venv_identity
+
+        encoded_redis = base64.b64encode(b"redis://fixture.invalid:6379/0").decode("ascii")
+
+        def fake_external_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+            command = [str(value) for value in args]
+            if "export-b64" in command:
+                return subprocess.CompletedProcess(args, 0, stdout=f"PLATFORM_REDIS_URL\t{encoded_redis}\n".encode("ascii"))
+            return subprocess.CompletedProcess(args, 0, stdout=b"")
+
+        with mock.patch.object(transaction.subprocess, "run", side_effect=fake_external_run):
+            transaction.purge_legacy_profile_access_cache(self.state)
+        self.assertIsNotNone(transaction._load_record(self.state)["profile_access_cache_purge_proof"])
+        self._phase("rollback-runtime-pending", "rollback-cache-purged")
+        if target_phase == "rollback-cache-purged":
+            return rollback, systemctl_log, e_venv_identity
+        self._phase("rollback-cache-purged", "services-restarted")
+        if target_phase == "services-restarted":
+            return rollback, systemctl_log, e_venv_identity
+        return rollback, systemctl_log, e_venv_identity
+
+    def test_actual_gated_rollback_recovery_resumes_after_current_pointer_switch(self) -> None:
+        rollback, _systemctl_log, e_venv_identity = self._prepare_gated_rollback_phase(
+            "current-switched", changed_venv=True,
+        )
+        self.assertEqual((self.app / "current").resolve(), self.e_release)
+        self.assertEqual((self.app / "previous").resolve(), self.e_release)
+        self.assertEqual(transaction._load_record(self.state)["phase"], "current-switched")
+
+        result = subprocess.run(
+            [str(rollback), "--recover-pending", "--app-dir", str(self.app)],
+            text=True, capture_output=True, timeout=120, check=False,
+            env={"PATH": "/usr/bin:/bin", "HOME": "/root", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"},
+        )
+        gate_events = self.tools / "platform_nginx_public_gate.py.events"
+        gate_event_text = gate_events.read_text(encoding="ascii") if gate_events.exists() else ""
+        final_phase = transaction._load_record(self.state).get("phase") if self.state.exists() else "removed"
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr + f" phase={final_phase} gate_events={gate_event_text!r}")
+        self.assertIn("RELEASE_ROLLBACK schema=1 status=passed class=recovery", result.stdout)
+        self.assertEqual((self.app / "current").resolve(), self.e_release)
+        self.assertEqual((self.app / "previous").resolve(), self.p_release)
+        if e_venv_identity is not None:
+            self.assertEqual((self.shared / "venv").stat().st_ino, e_venv_identity[1])
+        gate = json.loads((self.shared / ".release-public-gate.json").read_bytes())
+        self.assertEqual(gate["state"], "opened")
+        self.assertEqual(gate["candidate_release"], str(self.e_release))
+        self.assertFalse(self.state.exists())
+
+    def test_actual_gated_rollback_recovery_resumes_after_cache_purge(self) -> None:
+        rollback, _systemctl_log, _e_venv_identity = self._prepare_gated_rollback_phase("rollback-cache-purged")
+        record = transaction._load_record(self.state)
+        self.assertEqual(record["phase"], "rollback-cache-purged")
+        self.assertIsNotNone(record["profile_access_cache_purge_proof"])
+        self.assertEqual((self.app / "current").resolve(), self.e_release)
+        self.assertEqual((self.app / "previous").resolve(), self.p_release)
+
+        result = subprocess.run(
+            [str(rollback), "--recover-pending", "--app-dir", str(self.app)],
+            text=True, capture_output=True, timeout=120, check=False,
+            env={"PATH": "/usr/bin:/bin", "HOME": "/root", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"},
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("RELEASE_ROLLBACK schema=1 status=passed class=recovery", result.stdout)
+        self.assertEqual((self.app / "current").resolve(), self.e_release)
+        self.assertEqual((self.app / "previous").resolve(), self.p_release)
+        gate = json.loads((self.shared / ".release-public-gate.json").read_bytes())
+        self.assertEqual(gate["state"], "opened")
+        self.assertEqual(gate["candidate_release"], str(self.e_release))
+        self.assertFalse(self.state.exists())
+
+    def test_actual_gated_rollback_recovery_resumes_after_services_restart(self) -> None:
+        rollback, _systemctl_log, _e_venv_identity = self._prepare_gated_rollback_phase("services-restarted")
+        self.assertEqual(transaction._load_record(self.state)["phase"], "services-restarted")
+        result = subprocess.run(
+            [str(rollback), "--recover-pending", "--app-dir", str(self.app)],
+            text=True, capture_output=True, timeout=120, check=False,
+            env={"PATH": "/usr/bin:/bin", "HOME": "/root", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"},
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("RELEASE_ROLLBACK schema=1 status=passed class=recovery", result.stdout)
+        self.assertEqual((self.app / "current").resolve(), self.e_release)
+        self.assertEqual((self.app / "previous").resolve(), self.p_release)
+        gate = json.loads((self.shared / ".release-public-gate.json").read_bytes())
+        self.assertEqual(gate["state"], "opened")
+        self.assertEqual(gate["candidate_release"], str(self.e_release))
+        self.assertFalse(self.state.exists())
+
+    def test_actual_gated_rollback_replays_persisted_host_pass_after_open_failure(self) -> None:
+        rollback, _systemctl_log, _e_venv_identity = self._prepare_gated_rollback_phase("services-restarted")
+        marker = self.root / "gate-open-fail-marker"
+        first_env = {
+            "PATH": "/usr/bin:/bin", "HOME": "/root", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
+            "PLATFORM_TEST_GATE_OPEN_FAIL_MARKER": str(marker),
+        }
+        first = subprocess.run(
+            [str(rollback), "--recover-pending", "--app-dir", str(self.app)],
+            text=True, capture_output=True, timeout=120, check=False, env=first_env,
+        )
+        self.assertNotEqual(first.returncode, 0, first.stdout + first.stderr)
+        self.assertEqual(transaction._load_record(self.state)["phase"], "host-smoke-passed")
+        gate = json.loads((self.shared / ".release-public-gate.json").read_bytes())
+        self.assertEqual(gate["state"], "closed")
+        self.assertTrue((self.shared / ".candidate-host-gate.json").is_file())
+
+        retry = subprocess.run(
+            [str(rollback), "--recover-pending", "--app-dir", str(self.app)],
+            text=True, capture_output=True, timeout=120, check=False,
+            env={"PATH": "/usr/bin:/bin", "HOME": "/root", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"},
+        )
+        self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+        self.assertIn("RELEASE_ROLLBACK schema=1 status=passed class=recovery", retry.stdout)
+        self.assertEqual((self.app / "current").resolve(), self.e_release)
+        self.assertEqual((self.app / "previous").resolve(), self.p_release)
+        gate = json.loads((self.shared / ".release-public-gate.json").read_bytes())
+        self.assertEqual(gate["state"], "opened")
+        self.assertFalse(self.state.exists())
+
+    def test_actual_gated_rollback_replays_after_opened_nginx_phase_persisted(self) -> None:
+        rollback, _systemctl_log, _e_venv_identity = self._prepare_gated_rollback_phase("services-restarted")
+        first = subprocess.run(
+            [str(rollback), "--recover-pending", "--app-dir", str(self.app)],
+            text=True, capture_output=True, timeout=120, check=False,
+            env={"PATH": "/usr/bin:/bin", "HOME": "/root", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
+                 "PLATFORM_TEST_CRASH_AFTER_NGINX_APPLIED": "1"},
+        )
+        self.assertNotEqual(first.returncode, 0, first.stdout + first.stderr)
+        self.assertEqual(transaction._load_record(self.state)["phase"], "nginx-applied")
+        gate = json.loads((self.shared / ".release-public-gate.json").read_bytes())
+        self.assertEqual(gate["state"], "opened")
+
+        retry = subprocess.run(
+            [str(rollback), "--recover-pending", "--app-dir", str(self.app)],
+            text=True, capture_output=True, timeout=120, check=False,
+            env={"PATH": "/usr/bin:/bin", "HOME": "/root", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"},
+        )
+        self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+        self.assertIn("RELEASE_ROLLBACK schema=1 status=passed class=recovery", retry.stdout)
+        self.assertFalse(self.state.exists())
+        gate = json.loads((self.shared / ".release-public-gate.json").read_bytes())
+        self.assertEqual(gate["state"], "opened")
+
+    def test_actual_gated_rollback_recovery_resumes_at_each_pre_cache_phase(self) -> None:
+        phases = (
+            "prepared-exchange-already-switched",
+            "venv-transitioned", "venv-transitioned-current-already-switched",
+            "current-switched", "current-switched-previous-already-switched",
+            "pointers-switched", "rollback-runtime-pending",
+        )
+        for index, phase in enumerate(phases):
+            with self.subTest(phase=phase):
+                if index > 0:
+                    self.tearDown()
+                    self.setUp()
+                rollback, _systemctl_log, _e_venv_identity = self._prepare_gated_rollback_phase(
+                    phase, changed_venv=(phase == "prepared-exchange-already-switched"),
+                )
+                expected_phase = {
+                    "prepared-exchange-already-switched": "prepared",
+                    "venv-transitioned-current-already-switched": "venv-transitioned",
+                    "current-switched-previous-already-switched": "current-switched",
+                }.get(phase, phase)
+                self.assertEqual(transaction._load_record(self.state)["phase"], expected_phase)
+                result = subprocess.run(
+                    [str(rollback), "--recover-pending", "--app-dir", str(self.app)],
+                    text=True, capture_output=True, timeout=120, check=False,
+                    env={"PATH": "/usr/bin:/bin", "HOME": "/root", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"},
+                )
+                gate_event_path = self.tools / "platform_nginx_public_gate.py.events"
+                gate_event_text = gate_event_path.read_text(encoding="ascii") if gate_event_path.exists() else ""
+                self.assertEqual(
+                    result.returncode, 0,
+                    result.stdout + result.stderr + f" phase={expected_phase} gate_events={gate_event_text!r}",
+                )
+                self.assertIn("RELEASE_ROLLBACK schema=1 status=passed class=recovery", result.stdout)
+                self.assertEqual((self.app / "current").resolve(), self.e_release)
+                self.assertEqual((self.app / "previous").resolve(), self.p_release)
+                gate = json.loads((self.shared / ".release-public-gate.json").read_bytes())
+                self.assertEqual(gate["state"], "opened")
+                self.assertEqual(gate["candidate_release"], str(self.e_release))
+                self.assertFalse(self.state.exists())
+
+    def test_actual_rollback_shell_restores_pre_switch_e_and_opens_after_fresh_proof(self) -> None:
+        rollback, systemctl_log = self._prepare_actual_rollback_shell()
+        _record, e_venv_identity = self._reset_to_authorized_pre_switch_install(changed_venv=False)
+        result = subprocess.run(
+            [str(rollback), "--app-dir", str(self.app)],
+            text=True, capture_output=True, timeout=120, check=False,
+            env={"PATH": "/usr/bin:/bin", "HOME": "/root", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"},
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("RELEASE_ROLLBACK schema=1 status=passed class=recovery", result.stdout)
+        self.assertEqual((self.app / "current").resolve(), self.e_release)
+        self.assertEqual((self.app / "previous").resolve(), self.f_release)
+        self.assertEqual((self.shared / "venv").stat().st_ino, e_venv_identity[1])
+        self.assertFalse(self.state.exists())
+        self.assertFalse((self.shared / ".release-systemd-state.json").exists())
+        self.assertIn("is-active deadlock-api", systemctl_log.read_text(encoding="ascii"))
+
+    def test_actual_current_e_recovery_rebuilds_host_proof_after_restart_before_open(self) -> None:
+        rollback, _systemctl_log = self._prepare_actual_rollback_shell()
+        self._reset_to_authorized_pre_switch_install(changed_venv=False)
+        fail_marker = self.root / "baseline-open-fail-marker"
+        first = subprocess.run(
+            [str(rollback), "--app-dir", str(self.app)],
+            text=True, capture_output=True, timeout=120, check=False,
+            env={"PATH": "/usr/bin:/bin", "HOME": "/root", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
+                 "PLATFORM_TEST_BASELINE_OPEN_FAIL_MARKER": str(fail_marker)},
+        )
+        self.assertNotEqual(first.returncode, 0, first.stdout + first.stderr)
+        self.assertEqual(transaction._load_record(self.state)["phase"], "baseline-current-restore-pending")
+        gate = json.loads((self.shared / ".release-public-gate.json").read_bytes())
+        self.assertEqual(gate["state"], "closed")
+        proof_path = self.shared / ".baseline-current-host-gate.json"
+        first_proof_raw = proof_path.read_bytes()
+        first_proof = json.loads(first_proof_raw)
+        self.assertEqual(first_proof["service_main_pids"]["deadlock-api.service"], 100 + int((self.root / "fake-systemd-generation.txt").read_text()) * 3 + 1)
+
+        retry = subprocess.run(
+            [str(rollback), "--app-dir", str(self.app)],
+            text=True, capture_output=True, timeout=120, check=False,
+            env={"PATH": "/usr/bin:/bin", "HOME": "/root", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"},
+        )
+        self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+        self.assertIn("RELEASE_ROLLBACK schema=1 status=passed class=recovery", retry.stdout)
+        second_proof_raw = proof_path.read_bytes()
+        second_proof = json.loads(second_proof_raw)
+        self.assertNotEqual(hashlib.sha256(first_proof_raw).hexdigest(), hashlib.sha256(second_proof_raw).hexdigest())
+        self.assertNotEqual(
+            first_proof["service_main_pids"]["deadlock-api.service"],
+            second_proof["service_main_pids"]["deadlock-api.service"],
+        )
+        self.assertEqual((self.app / "current").resolve(), self.e_release)
+        gate = json.loads((self.shared / ".release-public-gate.json").read_bytes())
+        self.assertEqual(gate["state"], "baseline-restored")
+        self.assertFalse(self.state.exists())
+
+    def test_pre_switch_completion_replay_unlinks_only_after_exact_restored_proof(self) -> None:
+        rollback, _systemctl_log = self._prepare_actual_rollback_shell()
+        self._reset_to_authorized_pre_switch_install(changed_venv=False)
+        transaction_tool = self.tools / "platform_release_transaction.py"
+        source = transaction_tool.read_text(encoding="utf-8")
+        needle = (
+            '    if phase == "baseline-current-restore-pending":\n'
+            '        record["phase"] = "baseline-current-restored"\n'
+            '        _write_record(state, _record_for_write(record), creating=False)\n'
+            '    state.unlink()\n'
+        )
+        replacement = needle.replace(
+            '    state.unlink()\n',
+            '    if os.environ.get("PLATFORM_TEST_CRASH_AFTER_BASELINE_TERMINAL_WRITE") == "1":\n'
+            '        raise TransactionError("simulated crash after persisted baseline restore")\n'
+            '    state.unlink()\n',
+        )
+        self.assertIn(needle, source)
+        transaction_tool.write_text(source.replace(needle, replacement, 1), encoding="utf-8")
+        transaction_tool.chmod(0o555)
+        first = subprocess.run(
+            [str(rollback), "--app-dir", str(self.app)], text=True, capture_output=True,
+            timeout=120, check=False,
+            env={"PATH": "/usr/bin:/bin", "HOME": "/root", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
+                 "PLATFORM_TEST_CRASH_AFTER_BASELINE_TERMINAL_WRITE": "1"},
+        )
+        self.assertNotEqual(first.returncode, 0, first.stdout + first.stderr)
+        persisted = transaction._load_record(self.state)
+        self.assertEqual(persisted["phase"], "baseline-current-restored")
+        gate = json.loads((self.shared / ".release-public-gate.json").read_bytes())
+        self.assertEqual(gate["state"], "baseline-restored")
+
+        second = subprocess.run(
+            [str(rollback), "--app-dir", str(self.app)], text=True, capture_output=True,
+            timeout=120, check=False,
+            env={"PATH": "/usr/bin:/bin", "HOME": "/root", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"},
+        )
+        self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+        self.assertIn("RELEASE_ROLLBACK schema=1 status=passed class=recovery", second.stdout)
+        self.assertFalse(self.state.exists())
+        self.assertFalse((self.shared / ".release-systemd-state.json").exists())
+
+    def _exercise_rollback_gate_to_e_open(self, record: dict[str, object]) -> None:
+        events: list[str] = []
+        gate_path = self.shared / ".release-public-gate.json"
+        gate = {
+            "schema_version": 1, "kind": "platform-public-gate", "operation": "rollback",
+            "state": "closed", "operation_id": "b" * 32,
+            "candidate_release": str(self.e_release),
+            "candidate_source_sha": self.e_sha,
+            "candidate_artifact_sha256": self.e_archive_sha,
+            "candidate_ci_receipt_sha256": self.e_receipt_sha,
+            "baseline_ci_receipt_sha256": self.e_receipt_sha,
+            "baseline_compatibility_receipt_sha256": self.compatibility_sha,
+            "prior_open_receipt_sha256": None,
+            "current_before": str(self.p_release),
+            "previous_before": str(self.e_release),
+            "quiesce_state_sha256": hashlib.sha256(self.state.read_bytes()).hexdigest(),
+        }
+        gate_path.write_bytes(_json_bytes(gate))
+        gate_path.chmod(0o600)
+        bound = self._transaction(
+            "bind-public-gate-close", "--state", str(self.state), "--gate-receipt", str(gate_path),
+        )
+        self.assertEqual(bound.returncode, 0, bound.stdout + bound.stderr)
+        events.append("close-bind-verified")
+
+        self._phase("prepared", "venv-transitioned")
+        for name, target in (("current", self.e_release), ("previous", self.p_release)):
+            result = self._transaction(
+                "switch-pointer", "--state", str(self.state), "--name", name, "--target", str(target),
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            events.append("pointer:" + name)
+            if name == "current":
+                self._phase("venv-transitioned", "current-switched")
+        self._phase("current-switched", "pointers-switched")
+        self._phase("pointers-switched", "rollback-runtime-pending")
+        events.append("restore-e-runtime")
+
+        isolated_transaction = runpy.run_path(str(self.tools / "platform_release_transaction.py"))
+        encoded_redis = base64.b64encode(b"redis://fixture.invalid:6379/0").decode("ascii")
+        def fake_external_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+            command = [str(value) for value in args]
+            if "export-b64" in command:
+                return subprocess.CompletedProcess(args, 0, stdout=f"PLATFORM_REDIS_URL\t{encoded_redis}\n".encode("ascii"))
+            return subprocess.CompletedProcess(args, 0, stdout=b"")
+        with mock.patch.object(isolated_transaction["subprocess"], "run", side_effect=fake_external_run):
+            isolated_transaction["purge_legacy_profile_access_cache"](self.state)
+        self.assertIsNotNone(transaction._load_record(self.state)["profile_access_cache_purge_proof"])
+        events.append("cache-purge-proof")
+        self._phase("rollback-runtime-pending", "rollback-cache-purged")
+        self._phase("rollback-cache-purged", "services-restarted")
+        events.append("e-services-ready")
+
+        stage_fields = {
+            "candidate_vhost_sha256": "1" * 64,
+            "candidate_source_vhost_sha256": "2" * 64,
+            "candidate_renderer_sha256": "3" * 64,
+            "candidate_nginx_dependencies_sha256": "4" * 64,
+            "candidate_static_sha256": "5" * 64,
+            "public_listener_inventory_sha256": "6" * 64,
+            "candidate_unit_config_sha256": "7" * 64,
+        }
+        stage = {
+            "schema_version": 1, "kind": "platform-public-gate-stage",
+            "operation_id": gate["operation_id"],
+            "closed_receipt_sha256": hashlib.sha256(gate_path.read_bytes()).hexdigest(),
+            "candidate_release": str(self.e_release),
+            "candidate_source_sha": self.e_sha,
+            "candidate_artifact_sha256": self.e_archive_sha,
+            "candidate_ci_receipt_sha256": self.e_receipt_sha,
+            **stage_fields,
+        }
+        stage_path = self.shared / ".release-public-gate-stage.json"
+        stage_path.write_bytes(_json_bytes(stage))
+        stage_path.chmod(0o600)
+        result = self._transaction(
+            "record-candidate-public-stage", "--state", str(self.state),
+            "--stage-receipt", str(stage_path), "--gate-receipt", str(gate_path),
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        events.append("stage-e-public")
+
+        checks = {
+            "api_health_live", "api_health_ready", "api_root_json", "web_root_bounded",
+            "canonical_host_sni", "candidate_static_digest", "candidate_nginx_config_valid",
+            "final_service_config", "profiler_unset", "maintenance_all_routes_closed",
+            "public_candidate_unreachable", "read_only_probe_set",
+        }
+        proof = {
+            "schema_version": 1, "kind": "platform-candidate-host-gate", "status": "passed",
+            "operation_id": gate["operation_id"],
+            "gate_receipt_sha256": hashlib.sha256(gate_path.read_bytes()).hexdigest(),
+            "candidate_release": str(self.e_release),
+            "candidate_source_sha": self.e_sha,
+            "candidate_artifact_sha256": self.e_archive_sha,
+            "candidate_ci_receipt_sha256": self.e_receipt_sha,
+            "current_before": str(self.p_release), "previous_before": str(self.e_release),
+            "checks": {name: True for name in checks},
+            "public_gate_stage_receipt_sha256": hashlib.sha256(stage_path.read_bytes()).hexdigest(),
+            "baseline_ci_receipt_sha256": self.e_receipt_sha,
+            "baseline_compatibility_receipt_sha256": self.compatibility_sha,
+            **stage_fields,
+        }
+        proof_path = self.shared / ".candidate-host-gate.json"
+        proof_path.write_bytes(_json_bytes(proof))
+        proof_path.chmod(0o600)
+        result = self._transaction(
+            "record-candidate-host-pass", "--state", str(self.state), "--proof", str(proof_path),
+            "--stage-receipt", str(stage_path), "--gate-receipt", str(gate_path),
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        events.append("e-host-pass-persisted")
+
+        gate["state"] = "opened"
+        gate_path.write_bytes(_json_bytes(gate))
+        gate_path.chmod(0o600)
+        events.append("open-e-after-host-pass")
+        self._phase("host-smoke-passed", "nginx-applied")
+        self._phase("nginx-applied", "rollback-runtime-applied")
+        result = self._transaction("complete", "--retain-receipt", "--state", str(self.state))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        result = self._transaction("complete", "--state", str(self.state))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(self.state.exists())
+        self.assertEqual((self.app / "current").resolve(), self.e_release)
+        self.assertEqual((self.app / "previous").resolve(), self.p_release)
+        self.assertLess(events.index("close-bind-verified"), events.index("pointer:current"))
+        self.assertLess(events.index("e-services-ready"), events.index("stage-e-public"))
+        self.assertLess(events.index("e-host-pass-persisted"), events.index("open-e-after-host-pass"))
+
+
+if __name__ == "__main__":
+    unittest.main()

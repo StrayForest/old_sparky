@@ -17,6 +17,14 @@ EXPECTED_CSP_MODE="enforce"
 EDGE_ORIGIN="https://127.0.0.1"
 EDGE_HOST="old-sparky.com"
 PUBLIC_EDGE_ORIGIN="https://old-sparky.com"
+CANDIDATE_SOURCE_SHA="${PLATFORM_CANDIDATE_SOURCE_SHA:-}"
+CANDIDATE_ARTIFACT_SHA256="${PLATFORM_CANDIDATE_ARTIFACT_SHA256:-}"
+CANDIDATE_CI_RECEIPT_PATH="${PLATFORM_CANDIDATE_CI_RECEIPT_PATH:-}"
+CANDIDATE_CI_RECEIPT_SHA256="${PLATFORM_CANDIDATE_CI_RECEIPT_SHA256:-}"
+BASELINE_COMPATIBILITY_RECEIPT_PATH="${PLATFORM_BASELINE_COMPATIBILITY_RECEIPT_PATH:-}"
+BASELINE_COMPATIBILITY_RECEIPT_SHA256="${PLATFORM_BASELINE_COMPATIBILITY_RECEIPT_SHA256:-}"
+BASELINE_CI_RECEIPT_PATH="${PLATFORM_BASELINE_CI_RECEIPT_PATH:-}"
+BASELINE_CI_RECEIPT_SHA256="${PLATFORM_BASELINE_CI_RECEIPT_SHA256:-}"
 SYSTEMCTL_BIN="/usr/bin/systemctl"
 SYSTEMCTL_TIMEOUT_BIN="/usr/bin/timeout"
 SYSTEMD_CALL_TIMEOUT_SECONDS=30
@@ -155,6 +163,7 @@ INSTALL_TOOL="$TOOLS_DIR/platform_release_install.sh"
 TRANSACTION_TOOL="$TOOLS_DIR/platform_release_transaction.py"
 TIMING_TOOL="$TOOLS_DIR/platform_release_timing.py"
 RUNTIME_RESTORE_TOOL="$TOOLS_DIR/platform_release_restore_runtime.sh"
+PUBLIC_GATE_TOOL="$TOOLS_DIR/platform_nginx_public_gate.py"
 LOCK_HELPER="$TOOLS_DIR/platform_release_lock.sh"
 if [[ ! -f "$LOCK_HELPER" || -L "$LOCK_HELPER" ]]; then
   public_status failed lock >&2
@@ -337,10 +346,11 @@ candidate_env() {
   export PLATFORM_PYTHON_BIN="$SHARED_VENV/bin/python"
   export PLATFORM_SHARED_DIR="$SHARED_DIR"
   export PLATFORM_APP_DIR="$APP_DIR"
+  export PLATFORM_ROOT_DIR="$CANDIDATE"
   export PYTHONPATH="$CANDIDATE${PYTHONPATH:+:$PYTHONPATH}"
 }
 
-run_candidate() {
+run_candidate_controller() {
   candidate_env
   (cd "$CANDIDATE" && "$@") >/dev/null 2>/dev/null
 }
@@ -569,10 +579,10 @@ restore_previous_runtime() {
       && "$phase" == "recovery-restored" \
       && "$(readlink -f "$APP_DIR/current" 2>/dev/null || true)" == "$current_before" \
       && ( -z "$previous_before" || "$(readlink -f "$APP_DIR/previous" 2>/dev/null || true)" == "$previous_before" ) \
-      && -f "$candidate_release/tools/platform_live_qa_runtime_install.py" \
-      && ! -L "$candidate_release/tools/platform_live_qa_runtime_install.py" ]]; then
+      && -f "$TOOLS_DIR/platform_live_qa_runtime_install.py" \
+      && ! -L "$TOOLS_DIR/platform_live_qa_runtime_install.py" ]]; then
       local recovery_check_status
-      if /usr/bin/python3 -I -B "$candidate_release/tools/platform_live_qa_runtime_install.py" \
+      if /usr/bin/python3 -I -B "$TOOLS_DIR/platform_live_qa_runtime_install.py" \
         recovery-check --app-dir "$APP_DIR" --target-release "$release" \
         --transaction "$TRANSACTION_STATE" >/dev/null 2>/dev/null; then
         # The authenticated candidate owns the provider transition code. Its
@@ -596,7 +606,7 @@ restore_previous_runtime() {
     --app-dir "$APP_DIR" \
     --release "$release" \
     --transaction "$TRANSACTION_STATE" \
-    --live-qa-runtime-installer "${rollback_installer_release:-$release}/tools/platform_live_qa_runtime_install.py" \
+    --live-qa-runtime-installer "$TOOLS_DIR/platform_live_qa_runtime_install.py" \
     "${rollback_reconcile_args[@]}" \
     --no-restart \
     --expected-csp-mode "$EXPECTED_CSP_MODE" \
@@ -978,6 +988,11 @@ prepare_quiesce_receipt() {
     --state "$QUIESCE_STATE" \
     --app-dir "$APP_DIR" \
     --candidate-release "$CANDIDATE_HINT" \
+    --candidate-source-sha "$CANDIDATE_SOURCE_SHA" \
+    --candidate-artifact-sha256 "$CANDIDATE_ARTIFACT_SHA256" \
+    --candidate-ci-receipt-sha256 "$CANDIDATE_CI_RECEIPT_SHA256" \
+    --baseline-ci-receipt-sha256 "$BASELINE_CI_RECEIPT_SHA256" \
+    --baseline-compatibility-receipt-sha256 "$BASELINE_COMPATIBILITY_RECEIPT_SHA256" \
     "${candidate_flags[@]}" \
     --service-state "deadlock-api=$DEADLOCK_API_STATE" \
     --service-state "deadlock-worker=$DEADLOCK_WORKER_STATE" \
@@ -987,6 +1002,174 @@ prepare_quiesce_receipt() {
     --service-enabled "deadlock-worker=$DEADLOCK_WORKER_ENABLED" \
     --service-enabled "deadlock-web=$DEADLOCK_WEB_ENABLED" \
     --timer-enabled-before "$CLOUDFLARE_TIMER_ENABLED" >/dev/null 2>/dev/null
+}
+
+verify_candidate_acceptance_binding() {
+  local release_slug actual_digest baseline_slug
+  release_slug="$(basename -- "$CANDIDATE_HINT")"
+  [[ "$CANDIDATE_SOURCE_SHA" =~ ^[0-9a-f]{40}$ \
+    && "$CANDIDATE_ARTIFACT_SHA256" =~ ^[0-9a-f]{64}$ \
+    && "$CANDIDATE_CI_RECEIPT_SHA256" =~ ^[0-9a-f]{64}$ \
+    && "$CANDIDATE_CI_RECEIPT_PATH" == "$SHARED_DIR/candidate-acceptance/$release_slug/$CANDIDATE_CI_RECEIPT_SHA256.json" ]] || {
+    public_status failed candidate_gate >&2
+    return 1
+  }
+  [[ -f "$CANDIDATE_CI_RECEIPT_PATH" && ! -L "$CANDIDATE_CI_RECEIPT_PATH" \
+    && "$(stat -c '%u:%g:%a:%F:%h' -- "$CANDIDATE_CI_RECEIPT_PATH" 2>/dev/null)" == "0:0:600:regular file:1" ]] || {
+    public_status failed candidate_gate >&2
+    return 1
+  }
+  actual_digest="$(/usr/bin/sha256sum -- "$CANDIDATE_CI_RECEIPT_PATH" | /usr/bin/awk '{print $1}')" || return 1
+  [[ "$actual_digest" == "$CANDIDATE_CI_RECEIPT_SHA256" ]] || {
+    public_status failed candidate_gate >&2
+    return 1
+  }
+  baseline_slug="$(basename -- "$(dirname -- "$BASELINE_CI_RECEIPT_PATH")")"
+  [[ "$baseline_slug" =~ ^gha-[1-9][0-9]{0,31}-[1-9][0-9]{0,31}-[0-9a-f]{12}$ \
+    && "$BASELINE_CI_RECEIPT_SHA256" =~ ^[0-9a-f]{64}$ \
+    && "$BASELINE_CI_RECEIPT_PATH" == "$SHARED_DIR/candidate-acceptance/$baseline_slug/$BASELINE_CI_RECEIPT_SHA256.json" \
+    && "$BASELINE_COMPATIBILITY_RECEIPT_SHA256" =~ ^[0-9a-f]{64}$ \
+    && "$BASELINE_COMPATIBILITY_RECEIPT_PATH" == "$SHARED_DIR/baseline-compatibility/$baseline_slug/$BASELINE_COMPATIBILITY_RECEIPT_SHA256.json" ]] || {
+    public_status failed candidate_gate >&2
+    return 1
+  }
+  [[ -f "$BASELINE_COMPATIBILITY_RECEIPT_PATH" && ! -L "$BASELINE_COMPATIBILITY_RECEIPT_PATH" \
+    && "$(stat -c '%u:%g:%a:%F:%h' -- "$BASELINE_COMPATIBILITY_RECEIPT_PATH" 2>/dev/null)" == "0:0:600:regular file:1" ]] || {
+    public_status failed candidate_gate >&2
+    return 1
+  }
+  actual_digest="$(/usr/bin/sha256sum -- "$BASELINE_COMPATIBILITY_RECEIPT_PATH" | /usr/bin/awk '{print $1}')" || return 1
+  [[ "$actual_digest" == "$BASELINE_COMPATIBILITY_RECEIPT_SHA256" ]] || {
+    public_status failed candidate_gate >&2
+    return 1
+  }
+  [[ -f "$BASELINE_CI_RECEIPT_PATH" && ! -L "$BASELINE_CI_RECEIPT_PATH" \
+    && "$(stat -c '%u:%g:%a:%F:%h' -- "$BASELINE_CI_RECEIPT_PATH" 2>/dev/null)" == "0:0:600:regular file:1" ]] || {
+    public_status failed candidate_gate >&2
+    return 1
+  }
+  actual_digest="$(/usr/bin/sha256sum -- "$BASELINE_CI_RECEIPT_PATH" | /usr/bin/awk '{print $1}')" || return 1
+  [[ "$actual_digest" == "$BASELINE_CI_RECEIPT_SHA256" ]] || {
+    public_status failed candidate_gate >&2
+    return 1
+  }
+  /usr/bin/python3 -I -B - "$CANDIDATE_CI_RECEIPT_PATH" "$CANDIDATE_SOURCE_SHA" \
+    "$release_slug" "$CANDIDATE_ARTIFACT_SHA256" <<'PY'
+import json
+import re
+import sys
+from pathlib import Path
+
+path, source, slug, artifact = sys.argv[1:]
+try:
+    value = json.loads(Path(path).read_text(encoding="utf-8"))
+except (OSError, UnicodeError, json.JSONDecodeError):
+    raise SystemExit(1)
+if not isinstance(value, dict):
+    raise SystemExit(1)
+checks = {"artifact_identity", "isolated_database_migration", "candidate_api_and_web",
+          "canonical_tls_and_sni", "candidate_static_assets", "public_patch_source",
+          "public_icon_reachability", "authenticated_user_journeys", "fixture_cleanup"}
+public = ("candidate:artifact-identity", "candidate:anonymous-public-routes",
+          "candidate:public-content-rendering")
+projects = ("desktop-chromium", "pixel-5-chromium", "iphone-13-webkit")
+journeys = [f"{name}@{project}" for project in projects for name in public]
+journeys.append("candidate:user-workflow@desktop-chromium")
+if (value.get("schema_version") != 1 or value.get("kind") != "platform-candidate-acceptance"
+        or value.get("status") != "passed" or value.get("source_sha") != source
+        or value.get("release_slug") != slug or value.get("artifact_sha256") != artifact
+        or value.get("public_source_id") != "https://old-sparky.com/api/v1/content/patch-index"
+        or value.get("journeys") != journeys
+        or value.get("test_counts") != {"total": 10, "passed": 10, "failed": 0, "skipped": 0, "flaky": 0}
+        or not isinstance(value.get("checks"), dict) or set(value["checks"]) != checks
+        or any(item != "passed" for item in value["checks"].values())):
+    raise SystemExit(1)
+for name in ("artifact_sha256", "public_fixture_manifest_sha256",
+             "journey_report_sha256", "cleanup_receipt_sha256"):
+    if not isinstance(value.get(name), str) or re.fullmatch(r"[0-9a-f]{64}", value[name]) is None:
+        raise SystemExit(1)
+if not isinstance(value.get("outer_artifact_digest"), str) or re.fullmatch(r"sha256:[0-9a-f]{64}", value["outer_artifact_digest"]) is None:
+    raise SystemExit(1)
+for name in ("outer_artifact_id", "workflow_run_id", "workflow_run_attempt",
+             "classifier_run_id", "classifier_run_attempt"):
+    if not isinstance(value.get(name), str) or re.fullmatch(r"[1-9][0-9]*", value[name]) is None:
+        raise SystemExit(1)
+PY
+}
+
+ensure_public_gate_closed() {
+  local expected_current expected_previous gate_receipt
+  [[ -f "$PUBLIC_GATE_TOOL" && ! -L "$PUBLIC_GATE_TOOL" ]] || {
+    public_status failed candidate_gate >&2
+    return 1
+  }
+  expected_current="$(/usr/bin/python3 -I - "$TRANSACTION_STATE" <<'PY'
+import json, sys
+from pathlib import Path
+try:
+    value=json.loads(Path(sys.argv[1]).read_text(encoding="ascii"))
+except (OSError, UnicodeError, json.JSONDecodeError):
+    raise SystemExit(1)
+target=value.get("current_before")
+print(target if isinstance(target,str) else "none")
+PY
+)" || return 1
+  expected_previous="$(/usr/bin/python3 -I - "$TRANSACTION_STATE" <<'PY'
+import json, sys
+from pathlib import Path
+try:
+    value=json.loads(Path(sys.argv[1]).read_text(encoding="ascii"))
+except (OSError, UnicodeError, json.JSONDecodeError):
+    raise SystemExit(1)
+target=value.get("previous_before")
+print(target if isinstance(target,str) else "none")
+PY
+)" || return 1
+  gate_receipt="$SHARED_DIR/.release-public-gate.json"
+  if [[ -e "$gate_receipt" || -L "$gate_receipt" ]]; then
+    local gate_state
+    gate_state="$(/usr/bin/python3 -I - "$gate_receipt" <<'PY'
+import json, sys
+from pathlib import Path
+try:
+    value=json.loads(Path(sys.argv[1]).read_text(encoding="ascii"))
+except (OSError, UnicodeError, json.JSONDecodeError):
+    raise SystemExit(1)
+if not isinstance(value, dict):
+    raise SystemExit(1)
+print(value.get("state", ""))
+PY
+)" || return 1
+    if [[ "$gate_state" == closing ]]; then
+      /usr/bin/python3 -I -B "$PUBLIC_GATE_TOOL" close \
+        --app-dir "$APP_DIR" --expected-current "$expected_current" \
+        --expected-previous "$expected_previous" --candidate-release "$CANDIDATE_HINT" \
+        --candidate-source-sha "$CANDIDATE_SOURCE_SHA" \
+        --candidate-artifact-sha256 "$CANDIDATE_ARTIFACT_SHA256" \
+        --transaction-state "$TRANSACTION_STATE" --receipt "$gate_receipt" \
+        --drain-timeout-seconds 120 >/dev/null 2>/dev/null || return 1
+    fi
+    /usr/bin/python3 -I "$TRANSACTION_TOOL" bind-public-gate-close \
+      --state "$TRANSACTION_STATE" --gate-receipt "$gate_receipt" >/dev/null 2>/dev/null || return 1
+    /usr/bin/python3 -I -B "$PUBLIC_GATE_TOOL" verify-closed \
+      --app-dir "$APP_DIR" --expected-current "$expected_current" \
+      --expected-previous "$expected_previous" --candidate-release "$CANDIDATE_HINT" \
+      --transaction-state "$TRANSACTION_STATE" --receipt "$gate_receipt" >/dev/null 2>/dev/null || return 1
+  else
+    /usr/bin/python3 -I -B "$PUBLIC_GATE_TOOL" close \
+      --app-dir "$APP_DIR" --expected-current "$expected_current" \
+      --expected-previous "$expected_previous" --candidate-release "$CANDIDATE_HINT" \
+      --candidate-source-sha "$CANDIDATE_SOURCE_SHA" \
+      --candidate-artifact-sha256 "$CANDIDATE_ARTIFACT_SHA256" \
+      --transaction-state "$TRANSACTION_STATE" --receipt "$gate_receipt" \
+      --drain-timeout-seconds 120 >/dev/null 2>/dev/null || return 1
+    /usr/bin/python3 -I "$TRANSACTION_TOOL" bind-public-gate-close \
+      --state "$TRANSACTION_STATE" --gate-receipt "$gate_receipt" >/dev/null 2>/dev/null || return 1
+    /usr/bin/python3 -I -B "$PUBLIC_GATE_TOOL" verify-closed \
+      --app-dir "$APP_DIR" --expected-current "$expected_current" \
+      --expected-previous "$expected_previous" --candidate-release "$CANDIDATE_HINT" \
+      --transaction-state "$TRANSACTION_STATE" --receipt "$gate_receipt" >/dev/null 2>/dev/null || return 1
+  fi
 }
 
 verify_quiesce_receipt() {
@@ -1146,6 +1329,10 @@ quiesce_runtime_writers() {
       verify_quiesce_receipt
     fi
   fi
+  ensure_public_gate_closed || {
+    public_status failed candidate_gate >&2
+    return 1
+  }
   # The durable receipt is now on disk. Every subsequent stop/stage operation
   # therefore has an explicit service state to recover, including SIGKILL.
   WRITERS_QUIESCED=1
@@ -1656,6 +1843,16 @@ if [[ "$RESUME" -eq 0 ]]; then
       exit 1
       ;;
   esac
+  CANDIDATE_SOURCE_SHA="${CANDIDATE_SOURCE_SHA:-${PLATFORM_EXPECTED_TARGET_SHA:-}}"
+  actual_archive_sha="$(/usr/bin/sha256sum -- "$ARTIFACT" | /usr/bin/awk '{print $1}')" || {
+    public_status failed candidate_gate >&2
+    exit 1
+  }
+  [[ "$actual_archive_sha" == "$CANDIDATE_ARTIFACT_SHA256" ]] || {
+    public_status failed candidate_gate >&2
+    exit 1
+  }
+  verify_candidate_acceptance_binding || exit 1
   if transaction_path_present; then
     public_status failed pending_operation >&2
     exit 3
@@ -1720,6 +1917,10 @@ if [[ "$RESUME" -eq 0 ]]; then
   # never inherit the release lock descriptor.
   timing_record stage start
   "$INSTALL_TOOL" --stage-only "$ARTIFACT" "$APP_DIR"
+  ensure_public_gate_closed || {
+    public_status failed candidate_gate >&2
+    exit 1
+  }
   timing_record stage end
 fi
 
@@ -1789,6 +1990,27 @@ PY
 if [[ -n "$candidate_sha" ]]; then
   PUBLIC_SOURCE_SHA="$candidate_sha"
 fi
+if [[ "$RESUME" -eq 1 ]]; then
+  CANDIDATE_SOURCE_SHA="$(printf '%s' "$TRANSACTION_JSON" | json_field candidate_source_sha)"
+  CANDIDATE_ARTIFACT_SHA256="$(printf '%s' "$TRANSACTION_JSON" | json_field candidate_artifact_sha256)"
+  CANDIDATE_CI_RECEIPT_SHA256="$(printf '%s' "$TRANSACTION_JSON" | json_field candidate_ci_receipt_sha256)"
+  CANDIDATE_CI_RECEIPT_PATH="$SHARED_DIR/candidate-acceptance/$candidate_slug/$CANDIDATE_CI_RECEIPT_SHA256.json"
+  BASELINE_CI_RECEIPT_SHA256="$(printf '%s' "$TRANSACTION_JSON" | json_field baseline_ci_receipt_sha256)"
+  BASELINE_COMPATIBILITY_RECEIPT_SHA256="${PLATFORM_BASELINE_COMPATIBILITY_RECEIPT_SHA256:-}"
+  BASELINE_COMPATIBILITY_RECEIPT_PATH="${PLATFORM_BASELINE_COMPATIBILITY_RECEIPT_PATH:-}"
+  BASELINE_CI_RECEIPT_PATH="${PLATFORM_BASELINE_CI_RECEIPT_PATH:-}"
+  BASELINE_CI_RECEIPT_PATH="$SHARED_DIR/candidate-acceptance/$(basename -- "$(dirname -- "$BASELINE_CI_RECEIPT_PATH")")/$BASELINE_CI_RECEIPT_SHA256.json"
+  recorded_compatibility_sha="$(printf '%s' "$TRANSACTION_JSON" | json_field baseline_compatibility_receipt_sha256)"
+  [[ "$recorded_compatibility_sha" == "$BASELINE_COMPATIBILITY_RECEIPT_SHA256" ]] || {
+    public_status failed candidate_gate >&2
+    exit 1
+  }
+fi
+[[ "$CANDIDATE_SOURCE_SHA" == "$PUBLIC_SOURCE_SHA" ]] || {
+  public_status failed candidate_gate >&2
+  exit 1
+}
+verify_candidate_acceptance_binding || exit 1
 
 if [[ -z "$TIMING_STATE" \
   && "$PUBLIC_SOURCE_SHA" =~ ^[0-9a-f]{40}$ \
@@ -1811,7 +2033,7 @@ if [[ "$RESUME" -eq 1 \
 fi
 if [[ "$RESUME" -eq 1 && ( "$phase" == "staged" \
   || "$phase" == "migration-pending" || "$phase" == "migration-failed" ) ]]; then
-  live_qa_preflight="$CANDIDATE/tools/platform_live_qa_runtime_install.py"
+  live_qa_preflight="$TOOLS_DIR/platform_live_qa_runtime_install.py"
   if [[ -n "$CURRENT_BEFORE" ]] && {
     [[ ! -f "$live_qa_preflight" || -L "$live_qa_preflight" ]] \
       || ! /usr/bin/python3 -I -B "$live_qa_preflight" \
@@ -1835,7 +2057,7 @@ if [[ "$phase" == "staged" || "$phase" == "migration-pending" || "$phase" == "mi
   # The installer repeats this check at publication under the same release
   # lock; this early gate keeps an incompatible candidate off current.
   if [[ -n "$CURRENT_BEFORE" ]]; then
-    live_qa_preflight="$CANDIDATE/tools/platform_live_qa_runtime_install.py"
+    live_qa_preflight="$TOOLS_DIR/platform_live_qa_runtime_install.py"
     if [[ ! -f "$live_qa_preflight" || -L "$live_qa_preflight" ]] \
       || ! "$SHARED_VENV/bin/python" -I -B "$live_qa_preflight" \
         preflight --app-dir "$APP_DIR" --release "$CANDIDATE" >/dev/null; then
@@ -1856,7 +2078,7 @@ case "$phase" in
       :
       set_phase migration-failed migration-pending
     fi
-    if run_candidate tools/platform_run_alembic.sh upgrade head >/dev/null 2>/dev/null; then
+    if run_candidate_controller "$TOOLS_DIR/platform_run_alembic.sh" upgrade head; then
       :
     else
       migration_status="$?"
@@ -1867,7 +2089,7 @@ case "$phase" in
     phase=migration-applied
     ;;
   migration-applied|previous-switched|current-switched|pointers-switched|\
-  activation-pending|services-restarted|nginx-pending|nginx-applied|\
+  activation-pending|services-restarted|nginx-pending|host-smoke-passed|nginx-applied|\
   smoke-passed|systemd-activation-pending|systemd-activated|activation-committed)
     ;;
   *)
@@ -1933,7 +2155,7 @@ if [[ "$phase" == "activation-pending" ]]; then
   # The trusted live-QA payload is part of activation identity. Reconcile it
   # while the canonical release lock is still held, before any post-activation
   # readiness or smoke work can observe the new current release.
-  LIVE_QA_RUNTIME_INSTALLER="$CANDIDATE/tools/platform_live_qa_runtime_install.py"
+  LIVE_QA_RUNTIME_INSTALLER="$TOOLS_DIR/platform_live_qa_runtime_install.py"
   if [[ ! -f "$LIVE_QA_RUNTIME_INSTALLER" || -L "$LIVE_QA_RUNTIME_INSTALLER" ]]; then
     public_status failed liveqa_runtime >&2
     exit 1
@@ -1954,10 +2176,12 @@ if [[ "$phase" == "activation-pending" ]]; then
   # clean first install performs its persistent activation only after smoke
   # has passed and the durable systemd-activation-pending phase is recorded.
   if [[ "$INITIAL_INSTALL" -eq 1 ]]; then
-    PLATFORM_ENABLE_SYSTEMD_UNITS=0 run_initial_systemd_candidate \
-      tools/platform_install_systemd_units.sh
+    PLATFORM_ENABLE_SYSTEMD_UNITS=0 PLATFORM_SYSTEMD_SOURCE_DIR="$CANDIDATE/deploy/systemd" \
+      run_initial_systemd_candidate "$TOOLS_DIR/platform_install_systemd_units.sh"
   else
-    PLATFORM_ENABLE_SYSTEMD_UNITS=0 run_candidate tools/platform_install_systemd_units.sh
+    candidate_env
+    PLATFORM_ENABLE_SYSTEMD_UNITS=0 PLATFORM_SYSTEMD_SOURCE_DIR="$CANDIDATE/deploy/systemd" \
+      "$TOOLS_DIR/platform_install_systemd_units.sh" >/dev/null 2>/dev/null
   fi
   timing_record restart start
   run_systemctl restart deadlock-api deadlock-worker deadlock-web \
@@ -1990,61 +2214,9 @@ if [[ "$phase" == "activation-pending" ]]; then
   phase=services-restarted
 fi
 
-if [[ "$phase" == "services-restarted" ]]; then
-  set_phase services-restarted nginx-pending
-  phase=nginx-pending
-fi
-
-if [[ "$phase" == "nginx-pending" ]]; then
-  timing_record nginx start
-  candidate_env
-  "$SHARED_VENV/bin/python" "$CANDIDATE/tools/platform_install_nginx.py" \
-    --json >/dev/null 2>/dev/null
-  if ! "$SHARED_VENV/bin/python" "$CANDIDATE/tools/platform_install_nginx.py" \
-    --apply --reload --json >/dev/null 2>/dev/null; then
-    if [[ -n "$CURRENT_BEFORE" && -f "$CURRENT_BEFORE/tools/platform_install_nginx.py" ]]; then
-      :
-      if ! "$SHARED_VENV/bin/python" "$CURRENT_BEFORE/tools/platform_install_nginx.py" \
-        --apply --reload --json >/dev/null 2>/dev/null; then
-        public_status failed recovery >&2
-      fi
-    fi
-    exit 1
-  fi
-  set_phase nginx-pending nginx-applied
-  phase=nginx-applied
-  timing_record nginx end
-fi
-
-if [[ "$phase" == "nginx-applied" ]]; then
-  timing_record smoke start
-  candidate_env
-  "$SHARED_VENV/bin/python" "$CANDIDATE/tools/platform_deploy_smoke.py" \
-    --app-dir "$APP_DIR" \
-    --env-file "$SHARED_DIR/.env.platform" \
-    --edge-origin "$EDGE_ORIGIN" \
-    --edge-host "$EDGE_HOST" \
-    --edge-insecure-loopback \
-    --expected-csp-mode "$EXPECTED_CSP_MODE" >/dev/null 2>/dev/null
-  "$SHARED_VENV/bin/python" "$CANDIDATE/tools/platform_deploy_smoke.py" \
-    --app-dir "$APP_DIR" \
-    --env-file "$SHARED_DIR/.env.platform" \
-    --edge-origin "$PUBLIC_EDGE_ORIGIN" \
-    --expected-csp-mode "$EXPECTED_CSP_MODE" >/dev/null 2>/dev/null
-  release_preflight
-  set_phase nginx-applied smoke-passed
-  phase=smoke-passed
-  timing_record smoke end
-fi
-
-if [[ "$phase" == "smoke-passed" ]]; then
-  if [[ "$INITIAL_INSTALL" -eq 1 ]]; then
-    set_phase smoke-passed systemd-activation-pending
-    phase=systemd-activation-pending
-  else
-    set_phase smoke-passed activation-committed
-    phase=activation-committed
-  fi
+if [[ "$phase" == "services-restarted" && "$INITIAL_INSTALL" -eq 1 ]]; then
+  set_phase services-restarted systemd-activation-pending
+  phase=systemd-activation-pending
 fi
 
 if [[ "$phase" == "systemd-activation-pending" ]]; then
@@ -2059,8 +2231,8 @@ if [[ "$phase" == "systemd-activation-pending" ]]; then
     public_status failed systemd >&2
     exit 1
   }
-  PLATFORM_ENABLE_SYSTEMD_UNITS=1 run_initial_systemd_candidate \
-    tools/platform_install_systemd_units.sh
+  PLATFORM_ENABLE_SYSTEMD_UNITS=1 PLATFORM_SYSTEMD_SOURCE_DIR="$CANDIDATE/deploy/systemd" \
+    run_initial_systemd_candidate "$TOOLS_DIR/platform_install_systemd_units.sh"
   run_systemctl restart deadlock-api deadlock-worker deadlock-web \
     >/dev/null 2>/dev/null || {
     public_status failed service_state >&2
@@ -2109,9 +2281,140 @@ if [[ "$phase" == "systemd-activated" ]]; then
     exit 1
   }
   systemd_operation_end
-  set_phase systemd-activated activation-committed
+  phase=systemd-activated
+fi
+
+if [[ "$phase" == "systemd-activated" ]]; then
+  # Initial-install unit enablement and timer activation are part of the final
+  # production configuration. Complete and verify them while public routing is
+  # still held by the maintenance gate, then proceed to Nginx staging.
+  set_phase systemd-activated nginx-pending || exit 1
+  phase=nginx-pending
+fi
+
+if [[ "$phase" == "services-restarted" ]]; then
+  set_phase services-restarted nginx-pending
+  phase=nginx-pending
+fi
+
+if [[ "$phase" == "nginx-pending" ]]; then
+  # The required operator-retention timer is part of final runtime config.
+  # Enable/start it under the still-closed public gate before host proof.
+  run_systemctl enable deadlock-operator-storage-retention.timer \
+    >/dev/null 2>/dev/null || {
+      public_status failed service_state >&2
+      exit 1
+    }
+  require_unit_enabled deadlock-operator-storage-retention.timer || exit 1
+  run_systemctl start deadlock-operator-storage-retention.timer \
+    >/dev/null 2>/dev/null || {
+      public_status failed service_state >&2
+      exit 1
+    }
+  require_unit_state deadlock-operator-storage-retention.timer active || exit 1
+fi
+
+if [[ "$phase" == "nginx-pending" ]]; then
+  timing_record nginx start
+  candidate_env
+  # Install the exact candidate Nginx files without reloading. The independent
+  # maintenance gate stays closed until syntax, effective config, private
+  # origin, final services and read-only host probes all pass.
+  "$SHARED_VENV/bin/python" "$TOOLS_DIR/platform_install_nginx.py" \
+    --source "$CANDIDATE/deploy/nginx/deadlock-platform.conf" \
+    --candidate-root "$CANDIDATE" \
+    --main-source "$CANDIDATE/deploy/nginx/nginx.conf" \
+    --snippet-source "$CANDIDATE/deploy/nginx/snippets/deadlock-platform-security-headers.conf" \
+    --apply --json >/dev/null 2>/dev/null || {
+      public_status failed nginx_stage >&2
+      exit 1
+    }
+  expected_current="${CURRENT_BEFORE:-none}"
+  expected_previous="$(printf '%s' "$TRANSACTION_JSON" | json_field previous_before)"
+  expected_previous="${expected_previous:-none}"
+  /usr/bin/python3 -I -B "$PUBLIC_GATE_TOOL" stage-candidate-public \
+    --app-dir "$APP_DIR" --expected-current "$expected_current" \
+    --expected-previous "$expected_previous" \
+    --candidate-release "$CANDIDATE" --transaction-state "$TRANSACTION_STATE" \
+    --receipt "$SHARED_DIR/.release-public-gate.json" --drain-timeout-seconds 120 \
+    >/dev/null 2>/dev/null || {
+      public_status failed candidate_gate >&2
+      exit 1
+    }
+  /usr/bin/python3 -I "$TRANSACTION_TOOL" record-candidate-public-stage \
+    --state "$TRANSACTION_STATE" \
+    --stage-receipt "$SHARED_DIR/.release-public-gate-stage.json" \
+    --gate-receipt "$SHARED_DIR/.release-public-gate.json" >/dev/null 2>/dev/null || {
+      public_status failed candidate_gate >&2
+      exit 1
+    }
+  timing_record nginx end
+  phase=nginx-pending
+fi
+
+if [[ "$phase" == "nginx-pending" ]]; then
+  timing_record smoke start
+  "$SHARED_VENV/bin/python" "$TOOLS_DIR/platform_candidate_host_smoke.py" \
+    --app-dir "$APP_DIR" --candidate-release "$CANDIDATE" \
+    --transaction-state "$TRANSACTION_STATE" \
+    --gate-receipt "$SHARED_DIR/.release-public-gate.json" \
+    --stage-receipt "$SHARED_DIR/.release-public-gate-stage.json" \
+    --output "$SHARED_DIR/.candidate-host-gate.json" >/dev/null 2>/dev/null || {
+      public_status failed candidate_host_smoke >&2
+      exit 1
+    }
+  /usr/bin/python3 -I "$TRANSACTION_TOOL" record-candidate-host-pass \
+    --state "$TRANSACTION_STATE" --proof "$SHARED_DIR/.candidate-host-gate.json" \
+    --stage-receipt "$SHARED_DIR/.release-public-gate-stage.json" \
+    --gate-receipt "$SHARED_DIR/.release-public-gate.json" >/dev/null 2>/dev/null || {
+      public_status failed candidate_gate >&2
+      exit 1
+    }
+  phase=host-smoke-passed
+fi
+
+if [[ "$phase" == "host-smoke-passed" ]]; then
+  expected_current="${CURRENT_BEFORE:-none}"
+  expected_previous="$(printf '%s' "$TRANSACTION_JSON" | json_field previous_before)"
+  expected_previous="${expected_previous:-none}"
+  /usr/bin/python3 -I -B "$PUBLIC_GATE_TOOL" open \
+    --app-dir "$APP_DIR" --expected-current "$expected_current" \
+    --expected-previous "$expected_previous" --candidate-release "$CANDIDATE" \
+    --transaction-state "$TRANSACTION_STATE" \
+    --receipt "$SHARED_DIR/.release-public-gate.json" \
+    --candidate-pass-receipt "$SHARED_DIR/.candidate-host-gate.json" \
+    --drain-timeout-seconds 120 >/dev/null 2>/dev/null || {
+      public_status failed candidate_gate >&2
+      exit 1
+    }
+  /usr/bin/python3 -I "$TRANSACTION_TOOL" phase \
+    --state "$TRANSACTION_STATE" --expected host-smoke-passed --phase nginx-applied \
+    >/dev/null 2>/dev/null || exit 1
+  phase=nginx-applied
+fi
+
+if [[ "$phase" == "nginx-applied" ]]; then
+  # Public-edge parity is a post-open availability monitor; all mandatory
+  # candidate acceptance and host-origin gates are already bound above.
+  timing_record smoke start
+  "$SHARED_VENV/bin/python" "$TOOLS_DIR/platform_deploy_smoke.py" \
+    --app-dir "$APP_DIR" \
+    --env-file "$SHARED_DIR/.env.platform" \
+    --edge-origin "$PUBLIC_EDGE_ORIGIN" \
+    --expected-csp-mode "$EXPECTED_CSP_MODE" >/dev/null 2>/dev/null || {
+      public_status failed edge_monitor >&2
+      exit 1
+    }
+  set_phase nginx-applied smoke-passed
+  phase=smoke-passed
+  timing_record smoke end
+fi
+
+if [[ "$phase" == "smoke-passed" ]]; then
+  set_phase smoke-passed activation-committed
   phase=activation-committed
 fi
+
 
 if [[ "$phase" == "activation-committed" ]]; then
   timing_record commit start
@@ -2119,23 +2422,6 @@ if [[ "$phase" == "activation-committed" ]]; then
     public_status failed systemd >&2
     exit 1
   }
-  if [[ "$INITIAL_INSTALL" -eq 0 ]]; then
-    # Upgrades install unit files without changing managed enablement. This
-    # required timer is new in the release set, so enable it only after both
-    # smoke paths and the durable activation-committed transition have passed.
-    run_systemctl enable deadlock-operator-storage-retention.timer \
-      >/dev/null 2>/dev/null || {
-      public_status failed service_state >&2
-      exit 1
-    }
-    require_unit_enabled deadlock-operator-storage-retention.timer || exit 1
-    run_systemctl start deadlock-operator-storage-retention.timer \
-      >/dev/null 2>/dev/null || {
-      public_status failed service_state >&2
-      exit 1
-    }
-    require_unit_state deadlock-operator-storage-retention.timer active || exit 1
-  fi
   verify_initial_systemd_activation || {
     public_status failed systemd >&2
     exit 1
@@ -2157,5 +2443,14 @@ if [[ -n "$TIMING_STATE" && -f "$TIMING_STATE" && ! -L "$TIMING_STATE" ]]; then
 fi
 platform_release_lock_close
 trap - EXIT
-public_status passed deployment
 [[ -z "$TIMING_MARKER" ]] || printf '%s\n' "$TIMING_MARKER"
+if [[ -n "${TIMING_STATE:-}" && -n "${TIMING_RUN_ID:-}" \
+  && "${TIMING_EXPORTED:-0}" != 1 && -f "$TIMING_STATE" && ! -L "$TIMING_STATE" ]]; then
+  TIMING_EXPORTED=1
+  /usr/bin/python3 -I -B "$TIMING_TOOL" export \
+    --state "$TIMING_STATE" --run-id "$TIMING_RUN_ID" \
+    --run-attempt "$TIMING_RUN_ATTEMPT" --source-sha "$TIMING_SOURCE_SHA" \
+    --release-slug "$TIMING_RELEASE_SLUG" --outcome passed >&1 || true
+fi
+printf 'RELEASE_DEPLOY schema=1 status=passed class=candidate-gated-deployment release_slug=%s source_sha=%s\n' \
+  "$PUBLIC_RELEASE_SLUG" "$PUBLIC_SOURCE_SHA"

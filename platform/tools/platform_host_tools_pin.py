@@ -25,7 +25,7 @@ SCHEMA = 1
 EXPECTED_REPOSITORY = "StrayForest/old_sparky"
 PIN_RELATIVE_PATH = Path("platform/contracts/host_tools_pin.json")
 MAX_PIN_BYTES = 16 * 1024
-MAX_CLOSURE_FILES = 32
+MAX_CLOSURE_FILES = 43
 MAX_FILE_BYTES = 512 * 1024
 MAX_SOURCE_CONTRACT_BYTES = 64 * 1024
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -50,9 +50,43 @@ LEGACY_HOST_TOOL_NAMES = (
 CPU_DIAGNOSTIC_HOST_TOOL_NAMES = LEGACY_HOST_TOOL_NAMES + (
     "platform_cpu_diagnostic_plan.py",
 )
+TRUSTED_CANDIDATE_RELEASE_CONTROL_NAMES = (
+    "platform_release_deploy.sh",
+    "platform_release_rollback.sh",
+    "platform_release_install.sh",
+    "platform_release_transaction.py",
+    "platform_release_systemd_state.py",
+    "platform_release_restore_runtime.sh",
+    "platform_release_timing.py",
+    "platform_release_venv_capacity.py",
+    "platform_validate_wheelhouse.py",
+    "platform_verify_venv_reuse.py",
+    "platform_install_nginx.py",
+    "platform_deploy_smoke.py",
+    "platform_deploy_smoke_impl.py",
+    "platform_install_systemd_units.sh",
+    "platform_prepare_service_user.sh",
+    "platform_install_logging.sh",
+    "platform_live_qa_runtime_install.py",
+    "platform_nginx_public_gate.py",
+    "platform_candidate_host_smoke.py",
+    "platform_api_worker_service_recovery.py",
+    "platform_candidate_acceptance_receipt.py",
+    "platform_release_active_artifact_proof.py",
+    "platform_release_recovery_shim.sh",
+    "platform_release_lock_exec.sh",
+    "platform_run_alembic.sh",
+    "platform_release_capture_probe.py",
+    "platform_runtime_common.sh",
+    "platform_release_migration_guard.py",
+)
+CANDIDATE_RELEASE_HOST_TOOL_NAMES = (
+    CPU_DIAGNOSTIC_HOST_TOOL_NAMES + TRUSTED_CANDIDATE_RELEASE_CONTROL_NAMES
+)
 SUPPORTED_HOST_TOOL_LAYOUTS = (
     LEGACY_HOST_TOOL_NAMES,
     CPU_DIAGNOSTIC_HOST_TOOL_NAMES,
+    CANDIDATE_RELEASE_HOST_TOOL_NAMES,
 )
 
 
@@ -299,6 +333,13 @@ def _bundle_file_names(source_root: Path, *, release_layout: bool = False) -> tu
             "RETAINED_LOAD_ARTIFACT_FILES",
             "CPU_DIAGNOSTIC_CONTROL_FILES",
         ),
+        (
+            "PREPARE_ARTIFACT_FILES",
+            "PRODUCTION_DEPLOY_CONTROL_FILES",
+            "RETAINED_LOAD_ARTIFACT_FILES",
+            "CPU_DIAGNOSTIC_CONTROL_FILES",
+            "CANDIDATE_RELEASE_CONTROL_FILES",
+        ),
     }
     if (
         declared_groups not in allowed_declarations
@@ -311,6 +352,7 @@ def _bundle_file_names(source_root: Path, *, release_layout: bool = False) -> tu
         "PRODUCTION_DEPLOY_CONTROL_FILES",
         "RETAINED_LOAD_ARTIFACT_FILES",
         "CPU_DIAGNOSTIC_CONTROL_FILES",
+        "CANDIDATE_RELEASE_CONTROL_FILES",
     }
     groups_by_name: dict[str, str] = {}
     for match in group_pattern.finditer(source):
@@ -325,9 +367,10 @@ def _bundle_file_names(source_root: Path, *, release_layout: bool = False) -> tu
         "RETAINED_LOAD_ARTIFACT_FILES",
     }
     extended_group_names = legacy_group_names | {"CPU_DIAGNOSTIC_CONTROL_FILES"}
+    candidate_group_names = extended_group_names | {"CANDIDATE_RELEASE_CONTROL_FILES"}
     if (
-        frozenset(declared_groups) not in {frozenset(legacy_group_names), frozenset(extended_group_names)}
-        or frozenset(groups_by_name) not in {frozenset(legacy_group_names), frozenset(extended_group_names)}
+        frozenset(declared_groups) not in {frozenset(legacy_group_names), frozenset(extended_group_names), frozenset(candidate_group_names)}
+        or frozenset(groups_by_name) not in {frozenset(legacy_group_names), frozenset(extended_group_names), frozenset(candidate_group_names)}
         or not set(declared_groups) <= set(groups_by_name)
     ):
         raise HostToolsPinError("host-tools closure declaration is invalid")
@@ -383,7 +426,11 @@ def _validate_closure(
         records.append(record)
     expected_paths = tuple(str(record["path"]) for record in records)
     names = _bundle_file_names(source_root, release_layout=release_layout)
-    if expected_paths != tuple(f"platform/tools/{name}" for name in names):
+    supported_paths = {
+        tuple(f"platform/tools/{name}" for name in layout)
+        for layout in SUPPORTED_HOST_TOOL_LAYOUTS
+    }
+    if expected_paths not in supported_paths:
         raise HostToolsPinError("host-tools closure baseline does not match helper")
     platform_dir = source_root if release_layout else source_root / "platform"
     tools_dir = platform_dir / "tools"

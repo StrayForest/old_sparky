@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 from tools.platform_ci_classifier import (
     CANDIDATE_PACKAGING_FILES,
     CANDIDATE_PACKAGING_REASON,
+    HOST_TOOLS_PROVISIONING_FILES,
     DOCS_ONLY_GATE_IDS,
     DOCS_ONLY_REASON,
     DOCS_PREFIX,
@@ -32,6 +33,7 @@ from tools.platform_ci_classifier import (
     RECOVERY_BOOTSTRAP_REASON,
     STORAGE_OPERATIONS_FILES,
     STORAGE_OPERATIONS_TRIGGER_FILES,
+    _is_candidate_packaging_only,
     ClassifierError,
     classify,
     classify_cumulative_baseline_paths,
@@ -83,7 +85,7 @@ def _is_runtime_guidance_reconcile_union(files: Sequence[str]) -> bool:
     """Recognize the closed runtime-guidance plus verified tooling no-op family."""
 
     route_files = route_files_without_root_guide(files)
-    tooling_triggers = RECOVERY_BOOTSTRAP_FILES | CANDIDATE_PACKAGING_FILES
+    tooling_triggers = RECOVERY_BOOTSTRAP_FILES | CANDIDATE_PACKAGING_FILES | HOST_TOOLS_PROVISIONING_FILES
     tooling_files = tooling_triggers | RECOVERY_BOOTSTRAP_COMPANION_FILES
     guidance_files = PROJECT_GUIDANCE_FILES | PROJECT_GUIDANCE_RUNTIME_FILES
     allowed_files = tooling_files | guidance_files
@@ -409,11 +411,7 @@ def classify_cumulative_baseline(
         and incremental_manifest.get("reason") == RECOVERY_BOOTSTRAP_REASON
     )
     candidate_packaging_only = bool(
-        any(path in CANDIDATE_PACKAGING_FILES for path in incremental_route_files)
-        and all(
-            path in CANDIDATE_PACKAGING_FILES or path.startswith("platform/docs/")
-            for path in incremental_route_files
-        )
+        _is_candidate_packaging_only(incremental_route_files)
         and incremental_manifest.get("reason") == CANDIDATE_PACKAGING_REASON
     )
     project_guidance_source = bool(
@@ -590,11 +588,7 @@ def classify_cumulative_baseline(
         )
         candidate_no_op = bool(
             cumulative.get("reason") == CANDIDATE_PACKAGING_REASON
-            and any(path in CANDIDATE_PACKAGING_FILES for path in cumulative_route_files)
-            and all(
-                path in CANDIDATE_PACKAGING_FILES or path.startswith("platform/docs/")
-                for path in cumulative_route_files
-            )
+            and _is_candidate_packaging_only(cumulative_route_files)
         )
         runtime_guidance_reconcile_no_op = bool(
             cumulative.get("reason") == RECOVERY_BOOTSTRAP_REASON
@@ -700,8 +694,7 @@ def validate_cumulative_reconcile_route(route: object) -> dict[str, bool]:
             and manifest["deployable"] is False
         )
         candidate_family = bool(
-            any(path in CANDIDATE_PACKAGING_FILES for path in route_files)
-            and all(path in CANDIDATE_PACKAGING_FILES or path.startswith(DOCS_PREFIX) for path in route_files)
+            _is_candidate_packaging_only(route_files)
             and manifest.get("reason") == CANDIDATE_PACKAGING_REASON
             and manifest["runtime_sensitive"] is False
             and manifest["deployable"] is False

@@ -158,8 +158,46 @@ TRANSACTION_KEYS: Final = frozenset(
         "timer_enabled_before",
         "systemd_state_before",
         "profile_access_cache_purge_proof",
+        "candidate_source_sha",
+        "candidate_artifact_sha256",
+        "candidate_ci_receipt_sha256",
+        "baseline_ci_receipt_sha256",
+        "baseline_compatibility_receipt_sha256",
+        "public_gate_target_release",
+        "public_gate_target_source_sha",
+        "public_gate_target_artifact_sha256",
+        "public_gate_target_ci_receipt_sha256",
+        "public_gate_target_ci_receipt_path",
+        "public_gate_prior_open_receipt_sha256",
+        "forward_install_journal_sha256",
+        "recovery_authorized_from_phase",
+        "public_gate_operation_id",
+        "public_gate_receipt_sha256",
+        "public_gate_quiesce_sha256",
+        "public_gate_stage_receipt_sha256",
+        "candidate_host_receipt_sha256",
     }
 )
+TRANSACTION_KEYS_V2: Final = TRANSACTION_KEYS - {
+    "candidate_source_sha",
+    "candidate_artifact_sha256",
+    "candidate_ci_receipt_sha256",
+    "baseline_ci_receipt_sha256",
+    "baseline_compatibility_receipt_sha256",
+    "public_gate_target_release",
+    "public_gate_target_source_sha",
+    "public_gate_target_artifact_sha256",
+    "public_gate_target_ci_receipt_sha256",
+    "public_gate_target_ci_receipt_path",
+    "public_gate_prior_open_receipt_sha256",
+    "forward_install_journal_sha256",
+    "recovery_authorized_from_phase",
+    "public_gate_operation_id",
+    "public_gate_receipt_sha256",
+    "public_gate_quiesce_sha256",
+    "public_gate_stage_receipt_sha256",
+    "candidate_host_receipt_sha256",
+}
 TRANSACTION_KEYS_WITHOUT_SYSTEMD_STATE: Final = TRANSACTION_KEYS - {
     "systemd_state_before"
 }
@@ -586,10 +624,14 @@ def _read_transaction(
         TRANSACTION_KEYS_WITHOUT_SYSTEMD_STATE,
         TRANSACTION_KEYS_WITHOUT_PROFILE_CACHE_PURGE_PROOF,
         TRANSACTION_KEYS_WITHOUT_SYSTEMD_AND_PROFILE_CACHE_PURGE_PROOF,
+        TRANSACTION_KEYS_V2,
+        TRANSACTION_KEYS_V2 - {"systemd_state_before"},
+        TRANSACTION_KEYS_V2 - {"profile_access_cache_purge_proof"},
+        TRANSACTION_KEYS_V2 - {"systemd_state_before", "profile_access_cache_purge_proof"},
     ):
         raise StateError("release transaction schema is invalid")
     _validate_initial_systemd_snapshot(record)
-    if record.get("version") != 2 or record.get("operation") not in {"install", "rollback"}:
+    if record.get("version") not in {2, 3} or record.get("operation") not in {"install", "rollback"}:
         raise StateError("release transaction is not a supported recovery")
     operation_id = record.get("operation_id")
     if not isinstance(operation_id, str) or OPERATION_ID_PATTERN.fullmatch(operation_id) is None:
@@ -1352,7 +1394,45 @@ def _cloudflare_source_sha(release: Path) -> str:
     return source_sha
 
 
-def _cloudflare_exec_start(value: str) -> tuple[str, ...]:
+def _trusted_cloudflare_exec_start(app_dir: Path) -> tuple[str, ...]:
+    tools_dir = Path(__file__).resolve().parent
+    return (
+        "/bin/bash", str(tools_dir / "platform_release_lock_exec.sh"),
+        "--app-dir", str(app_dir), "--",
+        "/usr/bin/python3", "-I", "-B", str(tools_dir / "platform_update_cloudflare_ips.py"),
+        "--apply", "--reload",
+    )
+
+
+def render_trusted_cloudflare_service(app_dir: Path) -> bytes:
+    tools_dir = Path(__file__).resolve().parent
+    text = f"""[Unit]
+Description=Validate and refresh Cloudflare origin IP ranges for Nginx
+After=network-online.target nginx.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=210s
+User=root
+Group=root
+WorkingDirectory={app_dir}/current
+Environment=PLATFORM_APP_DIR={app_dir}
+Environment=PLATFORM_ENV_FILE={app_dir}/shared/.env.platform
+Environment=PLATFORM_PYTHON_BIN={app_dir}/shared/venv/bin/python
+ExecStart=/bin/bash {tools_dir}/platform_release_lock_exec.sh --app-dir {app_dir} -- /usr/bin/python3 -I -B {tools_dir}/platform_update_cloudflare_ips.py --apply --reload
+UMask=0022
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/etc/nginx /run /var/log/nginx
+LockPersonality=true
+"""
+    return text.encode("ascii")
+
+
+def _cloudflare_exec_start(value: str, app_dir: Path) -> tuple[str, ...]:
     if not value.startswith("{ ") or not value.endswith(" }"):
         raise StateError("Cloudflare unit ExecStart is malformed")
     fields: dict[str, str] = {}
@@ -1375,49 +1455,91 @@ def _cloudflare_exec_start(value: str) -> tuple[str, ...]:
         argv = tuple(shlex.split(fields["argv[]"], posix=True))
     except ValueError as exc:
         raise StateError("Cloudflare unit ExecStart is malformed") from exc
-    expected = (
-        "/bin/bash", "/opt/oldsparky/platform/current/tools/platform_release_lock_exec.sh",
-        "--app-dir", "/opt/oldsparky/platform", "--",
-        "/opt/oldsparky/platform/shared/venv/bin/python",
-        "/opt/oldsparky/platform/current/tools/platform_update_cloudflare_ips.py",
-        "--apply", "--reload",
-    )
+    expected = _trusted_cloudflare_exec_start(app_dir)
     if fields["path"] != expected[0] or argv != expected:
         raise StateError("Cloudflare unit command identity changed")
     return argv
 
 
 def _source_cloudflare_exec_start(release: Path) -> tuple[tuple[str, ...], str]:
-    path = release / "deploy/systemd/deadlock-cloudflare-ips.service"
-    raw = _read_cloudflare_source_file(path, maximum=64 * 1024, label="Cloudflare source unit")
-    try:
-        lines = raw.decode("ascii", errors="strict").splitlines()
-    except UnicodeError as exc:
-        raise StateError("Cloudflare source unit is malformed") from exc
-    service = False
-    exec_values: list[str] = []
-    for line in lines:
-        if line.startswith("[") and line.endswith("]"):
-            service = line == "[Service]"
-        elif service and line.startswith("ExecStart="):
-            exec_values.append(line.partition("=")[2])
-    if len(exec_values) != 1:
-        raise StateError("Cloudflare source unit command is ambiguous")
-    try:
-        argv = tuple(shlex.split(exec_values[0], posix=True))
-    except ValueError as exc:
-        raise StateError("Cloudflare source unit command is malformed") from exc
-    expected = (
-        "/bin/bash", "/opt/oldsparky/platform/current/tools/platform_release_lock_exec.sh",
-        "--app-dir", "/opt/oldsparky/platform", "--",
-        "/opt/oldsparky/platform/shared/venv/bin/python",
-        "/opt/oldsparky/platform/current/tools/platform_update_cloudflare_ips.py",
-        "--apply", "--reload",
-    )
-    if argv != expected:
-        raise StateError("Cloudflare source unit command identity changed")
-    return argv, hashlib.sha256(raw).hexdigest()
+    # The artifact's root service unit is ignored. The installed service is
+    # generated by the immutable C installer and may only call the C lock and
+    # Cloudflare updater tools.
+    app_dir = release.parent.parent
+    raw = render_trusted_cloudflare_service(app_dir)
+    return _trusted_cloudflare_exec_start(app_dir), hashlib.sha256(raw).hexdigest()
 
+
+def candidate_unit_config_digest(app_dir: Path) -> str:
+    """Hash installed release-service files plus the loaded systemd config.
+
+    Every path/property set is closed. File bytes and effective systemd
+    properties are jointly bound so a stale daemon-reload or drop-in cannot
+    pass the final host gate.
+    """
+    service_properties = (
+        "Id", "FragmentPath", "DropInPaths", "NeedDaemonReload", "LoadState", "User", "Group",
+        "WorkingDirectory", "ExecStart", "EnvironmentFiles",
+    )
+    runtime_service_properties = (
+        "Id", "FragmentPath", "DropInPaths", "NeedDaemonReload", "LoadState", "ActiveState", "SubState",
+        "User", "Group", "WorkingDirectory", "ExecStart", "EnvironmentFiles",
+    )
+    timer_properties = (
+        "Id", "FragmentPath", "DropInPaths", "NeedDaemonReload", "LoadState", "ActiveState", "SubState",
+        "Unit", "UnitFileState",
+    )
+    units: dict[str, tuple[str, ...]] = {
+        "deadlock-api.service": runtime_service_properties,
+        "deadlock-web.service": runtime_service_properties,
+        "deadlock-worker.service": runtime_service_properties,
+        "deadlock-cloudflare-ips.service": (
+            "Id", "FragmentPath", "DropInPaths", "NeedDaemonReload", "LoadState", "ExecStart", "UnitFileState",
+        ),
+        "deadlock-maintenance.service": service_properties,
+        "deadlock-logrotate.service": service_properties,
+        "deadlock-offsite-backup.service": service_properties,
+        "deadlock-health-monitor.service": service_properties,
+        "deadlock-operator-storage-retention.service": service_properties,
+        "deadlock-cloudflare-ips.timer": timer_properties,
+        "deadlock-maintenance.timer": timer_properties,
+        "deadlock-logrotate.timer": timer_properties,
+        "deadlock-health-monitor.timer": timer_properties,
+        "deadlock-operator-storage-retention.timer": timer_properties,
+        "deadlock-offsite-backup.timer": timer_properties,
+    }
+    timer_targets = {
+        "deadlock-cloudflare-ips.timer": "deadlock-cloudflare-ips.service",
+        "deadlock-maintenance.timer": "deadlock-maintenance.service",
+        "deadlock-logrotate.timer": "deadlock-logrotate.service",
+        "deadlock-health-monitor.timer": "deadlock-health-monitor.service",
+        "deadlock-operator-storage-retention.timer": "deadlock-operator-storage-retention.service",
+        "deadlock-offsite-backup.timer": "deadlock-offsite-backup.service",
+    }
+    rows: list[dict[str, object]] = []
+    for unit, properties in units.items():
+        observed = _fixed_show(unit, properties)
+        expected_path = Path("/etc/systemd/system") / unit
+        if (observed.get("Id") != unit or observed.get("FragmentPath") != str(expected_path)
+                or observed.get("DropInPaths") not in {"", "-", "[]"}
+                or observed.get("NeedDaemonReload", "no") != "no"
+                or (unit in timer_targets and observed.get("Unit") != timer_targets[unit])):
+            raise StateError("Installed service unit path or drop-in inventory is unexpected")
+        raw = _read_cloudflare_source_file(expected_path, maximum=128 * 1024, label="installed service unit")
+        info = expected_path.lstat()
+        if stat.S_IMODE(info.st_mode) != 0o644:
+            raise StateError("Installed service unit mode is unsafe")
+        if unit == CLOUDFLARE_UNIT:
+            argv = _cloudflare_exec_start(observed.get("ExecStart", ""), app_dir)
+            if argv != _trusted_cloudflare_exec_start(app_dir) or raw != render_trusted_cloudflare_service(app_dir):
+                raise StateError("Installed Cloudflare service differs from immutable C template")
+        rows.append({
+            "unit": unit,
+            "properties": observed,
+            "fragment_sha256": hashlib.sha256(raw).hexdigest(),
+        })
+    canonical = json.dumps(rows, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("ascii")
+    return hashlib.sha256(canonical).hexdigest()
 
 def _read_cloudflare_source_file(path: Path, *, maximum: int, label: str) -> bytes:
     descriptor = -1
@@ -1741,7 +1863,7 @@ def reset_cloudflare_pending_guard(
         # canonical receipt restore when the observation itself is unavailable.
         return {"outcome": "skip"}
     try:
-        loaded_argv = _cloudflare_exec_start(unit["ExecStart"])
+        loaded_argv = _cloudflare_exec_start(unit["ExecStart"], app_dir)
         source_argv, source_unit_sha = _source_cloudflare_exec_start(current)
     except StateError:
         return {"outcome": "skip"}

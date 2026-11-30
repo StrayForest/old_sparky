@@ -108,6 +108,11 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         default=DEFAULT_SNIPPET_DESTINATION,
     )
+    parser.add_argument(
+        "--candidate-root",
+        type=Path,
+        help="Immutable release root for the trusted private prepublication listener.",
+    )
     parser.add_argument("--nginx-bin", default="nginx")
     parser.add_argument("--json", action="store_true", dest="as_json")
     return parser.parse_args()
@@ -502,6 +507,71 @@ def atomic_symlink(target: str, destination: Path) -> None:
         temporary.unlink(missing_ok=True)
 
 
+PUBLIC_GATE_INCLUDE = "include /etc/nginx/snippets/oldsparky-public-gate.conf;"
+
+
+def render_candidate_vhost(source_bytes: bytes, candidate_root: Path) -> bytes:
+    """Add trusted gate routing and the private origin for one exact release."""
+    if not candidate_root.is_absolute() or candidate_root.resolve(strict=True) != candidate_root:
+        raise ValueError("Candidate root must be an existing canonical absolute path.")
+    if not re.fullmatch(r"gha-[1-9][0-9]{0,31}-[1-9][0-9]{0,31}-[0-9a-f]{12}", candidate_root.name):
+        raise ValueError("Candidate root is not a canonical release directory.")
+    try:
+        source_text = source_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("Candidate Nginx vhost is not UTF-8.") from exc
+    if "8443" in source_text or PUBLIC_GATE_INCLUDE in source_text:
+        raise ValueError("Application vhost contains a trusted candidate-only directive.")
+    rendered, count = re.subn(
+        r"(?m)^server \{\s*$",
+        "server {\n    " + PUBLIC_GATE_INCLUDE,
+        source_text,
+    )
+    if count != 3:
+        raise ValueError("Candidate vhost server inventory differs from the reviewed topology.")
+    root = str(candidate_root)
+    private = f'''
+
+# Managed by immutable host-tools candidate renderer.
+server {{
+    listen 127.0.0.1:8443 ssl;
+    server_name old-sparky.com;
+    server_tokens off;
+    ssl_certificate /opt/oldsparky/platform/shared/tls/old-sparky.com-origin.pem;
+    ssl_certificate_key /opt/oldsparky/platform/shared/tls/old-sparky.com-origin.key;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_ciphers "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-RSA-AES256-GCM-SHA384";
+    ssl_prefer_server_ciphers off;
+    ssl_session_tickets off;
+    include /etc/nginx/snippets/deadlock-platform-security-headers.conf;
+    location /_next/static/ {{
+        alias {root}/apps/platform_web/.next/static/;
+        try_files $uri =404;
+    }}
+    location /assets/ {{
+        alias {root}/apps/platform_web/public/assets/;
+        try_files $uri =404;
+    }}
+    location /api/ {{
+        proxy_pass http://platform_api;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_cache off;
+    }}
+    location / {{
+        proxy_pass http://platform_web;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_cache off;
+        proxy_no_cache 1;
+    }}
+}}
+'''
+    return (rendered.rstrip() + private).encode("utf-8")
+
+
 def snapshot_path(path: Path) -> PathSnapshot:
     if path.is_symlink():
         return PathSnapshot(kind="symlink", target=os.readlink(path))
@@ -647,6 +717,8 @@ def main() -> int:
     args = parse_args()
     if args.reload and not args.apply:
         raise ValueError("--reload requires --apply.")
+    if args.apply and args.candidate_root is None:
+        raise ValueError("--apply requires a trusted --candidate-root for gated rendering.")
     prerequisites = check_prerequisites()
     validate_candidate(
         args.source,
@@ -657,21 +729,27 @@ def main() -> int:
     validate_main_config(args.main_source)
     changed = False
     if args.apply:
-        changed = install(
-            args.source,
-            args.available,
-            args.enabled,
-            args.nginx_bin,
-            args.reload,
-            snippet_source=args.snippet_source,
-            snippet_destination=args.snippet_destination,
-            main_source=args.main_source,
-            main_destination=args.main_destination,
-        )
+        assert args.candidate_root is not None
+        rendered = render_candidate_vhost(args.source.read_bytes(), args.candidate_root)
+        with tempfile.TemporaryDirectory(prefix="oldsparky-candidate-vhost-") as temp_dir:
+            rendered_source = Path(temp_dir) / "deadlock-platform.conf"
+            rendered_source.write_bytes(rendered)
+            changed = install(
+                rendered_source,
+                args.available,
+                args.enabled,
+                args.nginx_bin,
+                args.reload,
+                snippet_source=args.snippet_source,
+                snippet_destination=args.snippet_destination,
+                main_source=args.main_source,
+                main_destination=args.main_destination,
+            )
     result = {
         "ok": True,
         "mode": "apply" if args.apply else "dry-run",
         "candidate": str(args.source),
+        "candidate_root": str(args.candidate_root) if args.candidate_root else None,
         "main_candidate": str(args.main_source),
         "snippet_candidate": str(args.snippet_source),
         "available": str(args.available),

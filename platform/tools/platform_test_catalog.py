@@ -18,6 +18,7 @@ from dataclasses import dataclass
 import hashlib
 import os
 from pathlib import Path
+import shutil
 import sys
 import threading
 from typing import Callable, Iterable, Mapping
@@ -108,6 +109,30 @@ TEST_NONROOT_PID_NAMESPACE_REQUIREMENTS: frozenset[str] = frozenset(
         "tests.test_platform_cpu_profile.ReadyVoteCpuProfilerTests.test_cpu_pair_worker_entry_uses_supervised_namespace_before_rejecting_payload",
     }
 )
+
+# The isolated Nginx integration test is part of the privileged host-tool
+# contour.  Refuse the contour before unittest can convert its skip guard into
+# a green run when the required executable is absent.
+TEST_EXECUTABLE_REQUIREMENTS: Mapping[str, tuple[str, ...]] = {
+    "test_platform_nginx_public_gate": ("nginx",),
+    "test_platform_candidate_nginx_rendered_integration": ("nginx", "openssl"),
+}
+
+
+def test_executable_requirement_issues(test_ids: Iterable[str]) -> list[str]:
+    """Return missing executable prerequisites for selected catalog IDs."""
+
+    issues: list[str] = []
+    selected_modules = {
+        test_id.split(".", 2)[1]
+        for test_id in test_ids
+        if test_id.startswith("tests.")
+    }
+    for module in sorted(selected_modules):
+        for executable in TEST_EXECUTABLE_REQUIREMENTS.get(module, ()):
+            if shutil.which(executable) is None:
+                issues.append(f"tests.{module} requires executable {executable}")
+    return issues
 
 
 def test_environment_requirement_issues(
@@ -265,6 +290,11 @@ KNOWN_TEST_MODULES = frozenset(
     test_platform_backup_restore_drill
     test_platform_backup_success_guard
     test_platform_bracket_graph_api
+    test_platform_candidate_acceptance_receipt
+    test_platform_candidate_deploy_lifecycle
+    test_platform_candidate_nginx_rendered_integration
+    test_platform_candidate_release_gate_transaction
+    test_platform_candidate_rollback_lifecycle
     test_platform_cdn_check
     test_platform_ci_classifier
     test_platform_cleanup_live_user_qa
@@ -355,6 +385,7 @@ KNOWN_TEST_MODULES = frozenset(
     test_platform_profile_read_models
     test_platform_profile_workspace
     test_platform_profiles_api
+    test_platform_nginx_public_gate
     test_platform_provision_live_csp_qa
     test_platform_public_contact_privacy
     test_platform_public_content
@@ -469,6 +500,11 @@ PERFORMANCE_MODULES = frozenset(
 PRIVILEGED_MODULES = frozenset(
     {
         "test_platform_api_cpu_plan_permissions",
+        "test_platform_candidate_acceptance_receipt",
+        "test_platform_candidate_nginx_rendered_integration",
+        "test_platform_candidate_deploy_lifecycle",
+        "test_platform_candidate_release_gate_transaction",
+        "test_platform_candidate_rollback_lifecycle",
         "test_platform_cleanup_live_user_qa",
         "test_platform_cleanup_retained_matrix",
         "test_platform_live_qa_guard",
@@ -478,6 +514,7 @@ PRIVILEGED_MODULES = frozenset(
         "test_platform_live_user_qa_browser_gate_evidence",
         "test_platform_manual_live_auth_qa",
         "test_platform_media_processor",
+        "test_platform_nginx_public_gate",
         "test_platform_provision_live_csp_qa",
         "test_platform_recover_live_user_qa",
         "test_platform_recover_retained_report",
@@ -701,16 +738,16 @@ TEST_CONTOUR_OVERRIDES: Mapping[tuple[str, str, str], str] = {
 # the sorted current IDs to these digests; a new test therefore needs an
 # explicit catalog update instead of silently inheriting a module default.
 EXPECTED_SNAPSHOT: Mapping[str, object] = {
-    "module_count": 179,
-    "module_digest": "e9f7885d99fdb0e1c6b6460665711a0f487c403be39bae12c237f1402256c09d",
-    "test_count": 2552,
-    "test_id_digest": "03a5635a3ae44ca5e81f15b98173fe16155e539f8322b0140cf0a562fb263354",
-    "backend_test_count": 2470,
-    "backend_test_id_digest": "1d8140f95d2217b28e2a0dad2383e15b3a5b13a31319a71ad58dd17de1b63ba4",
-    "verification_test_count": 82,
-    "verification_test_id_digest": "a3735833658f540c5074b1a71d947ccb55415be55effe8aad650bdda0c636421",
-    "verification_classifier_test_count": 45,
-    "verification_classifier_test_id_digest": "ab973c8912f9e6244fe995d6bfaf60c5e70b5ff441fcf205af5c351119e080c9",
+    "module_count": 185,
+    "module_digest": "ef9ba325a886cc03c4c02ec6456d18505e41fe8e1b1a31eceb26f1959c6b084b",
+    "test_count": 2629,
+    "test_id_digest": "3139945c2be90fc3e1effa5121f9089040010fbe5cb3d31950b8c4e56317d988",
+    "backend_test_count": 2544,
+    "backend_test_id_digest": "9b9e2bf477b1f315c7e1078f8f192e955a8caa649d8ceb4596083100122610c3",
+    "verification_test_count": 85,
+    "verification_test_id_digest": "2915ea5c1daf7bb80336a206d66972e2cf015a7b66b325463d8da2e65eba2e0e",
+    "verification_classifier_test_count": 46,
+    "verification_classifier_test_id_digest": "c002b706da82bd1307dace5dc6b1852dd62c42bac5179767bd3d5648cb072444",
 }
 
 # Keep each executable contour's boundary independently snapshotted.  The
@@ -722,7 +759,7 @@ CONTOUR_RATIONALE: Mapping[str, str] = {
     "backend-unit": "pure unit/domain/backend behavior without external operator resources",
     "backend-tool-contract": "hermetic repository tools, backup restore diagnostics, source-bound artifact proofs and read-only release-capture diagnostics without root-owned host state",
     "backend-integration": "PostgreSQL/Redis workflows and concurrency behavior",
-    "backend-privileged": "root/service-identity, release/install/systemd, artifact ownership, privileged wrappers, verified ephemeral scratch PostgreSQL diagnostics, root-owned API plan-directory permission fixtures and API/worker service-recovery fixtures",
+    "backend-privileged": "root/service-identity, release/install/systemd, artifact ownership, privileged wrappers, candidate transaction ordering, root-owned candidate acceptance receipts, isolated Nginx public-gate and C-rendered application-vhost integration with fail-closed Nginx/OpenSSL prerequisites, verified ephemeral scratch PostgreSQL diagnostics, root-owned API plan-directory permission fixtures and API/worker service-recovery fixtures",
     "performance-contract": "deterministic load, observer and acceptance contracts",
     VERIFICATION_CONTOUR: "registry, workflow and profile ownership self-tests",
 }
@@ -736,8 +773,8 @@ EXPECTED_CONTOUR_SNAPSHOT: Mapping[str, Mapping[str, object]] = {
     "backend-tool-contract": {
         "module_count": 56,
         "module_digest": "dab3f0b049342a8c967241f958085a5e507e102e4471b4910a67704babe28460",
-        "test_count": 732,
-        "test_id_digest": "0bee65b04d3a0d1e45bbfd2d557c88e091073a17b9e8374346b4be801b669add",
+        "test_count": 733,
+        "test_id_digest": "932c0593c2723cd62897e7a38971b3b8d6c69ba77de29905d1d67fe4de978c7f",
     },
     "backend-integration": {
         "module_count": 43,
@@ -746,10 +783,10 @@ EXPECTED_CONTOUR_SNAPSHOT: Mapping[str, Mapping[str, object]] = {
         "test_id_digest": "5781a1726251b11c11854ba59d4ac535bced809472a4b0effe9f9c1fc6b0f346",
     },
     "backend-privileged": {
-        "module_count": 29,
-        "module_digest": "8b4eb526f3618ea103adb7791b3067ec088c0a1cc3bc760b9692d44bf47386fc",
-        "test_count": 768,
-        "test_id_digest": "22ce47782a50b5fb851459170b5ee21628d3625a7c88a15ca2e2caf4b7f52e4f",
+        "module_count": 35,
+        "module_digest": "f2f29e4f33abadb314ec5d8d4b4b7ec274acf84526994d694d05282330e6d742",
+        "test_count": 841,
+        "test_id_digest": "5274c3cdbb99e6bd0c644d2afdda0b1f55802d0103728bd79660e18d2a27cbae",
     },
     "performance-contract": {
         "module_count": 13,
@@ -760,8 +797,8 @@ EXPECTED_CONTOUR_SNAPSHOT: Mapping[str, Mapping[str, object]] = {
     VERIFICATION_CONTOUR: {
         "module_count": 3,
         "module_digest": "bc3b5eb1bc4e61842407a5e9edd6ab07f4bb21581ac2663b4754f6dcdaf5c02c",
-        "test_count": 82,
-        "test_id_digest": "a3735833658f540c5074b1a71d947ccb55415be55effe8aad650bdda0c636421",
+        "test_count": 85,
+        "test_id_digest": "2915ea5c1daf7bb80336a206d66972e2cf015a7b66b325463d8da2e65eba2e0e",
     },
 }
 EXPECTED_MODULE_COUNT = int(EXPECTED_SNAPSHOT["module_count"])
@@ -1227,6 +1264,10 @@ def registry_payload() -> dict[str, object]:
         "test_environment_requirements": {
             test_id: dict(sorted(requirements.items()))
             for test_id, requirements in sorted(TEST_ENVIRONMENT_REQUIREMENTS.items())
+        },
+        "test_executable_requirements": {
+            module: list(executables)
+            for module, executables in sorted(TEST_EXECUTABLE_REQUIREMENTS.items())
         },
         "test_execution_requirements": {
             test_id: {

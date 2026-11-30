@@ -1,0 +1,951 @@
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+from tests import platform_test_lock_support as lock_support
+from tools import platform_candidate_acceptance_receipt as receipt
+from tools import platform_prepare_artifact_dir as prepare_artifact
+from tools import platform_release_transaction as transaction
+from tools import platform_workflow_input_guard as input_guard
+from tools import platform_nginx_public_gate as public_gate
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+TOOLS_ROOT = REPO_ROOT / "platform" / "tools"
+
+
+def _json_bytes(value: dict[str, object]) -> bytes:
+    return (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+
+
+def _acceptance_receipt(source: str, slug: str, archive_sha: str, run: str, attempt: str) -> bytes:
+    value: dict[str, object] = {
+        "schema_version": 1,
+        "kind": "platform-candidate-acceptance",
+        "status": "passed",
+        "source_sha": source,
+        "release_slug": slug,
+        "artifact_sha256": archive_sha,
+        "outer_artifact_id": "9001",
+        "outer_artifact_digest": "sha256:" + "c" * 64,
+        "workflow_run_id": run,
+        "workflow_run_attempt": attempt,
+        "classifier_run_id": "9002",
+        "classifier_run_attempt": "1",
+        "security_provenance_digest": "d" * 64,
+        "baseline_runtime_proof_digest": None,
+        "public_source_id": receipt.PUBLIC_SOURCE,
+        "public_fixture_manifest_sha256": "e" * 64,
+        "journey_report_sha256": "f" * 64,
+        "cleanup_receipt_sha256": "0" * 64,
+        "journeys": list(receipt.EXPECTED_JOURNEYS),
+        "test_counts": dict(receipt.EXPECTED_COUNTS),
+        "checks": {key: "passed" for key in receipt.EXPECTED_CHECKS},
+    }
+    raw = _json_bytes(value)
+    receipt.validate_receipt(raw, expected={
+        "source_sha": source,
+        "release_slug": slug,
+        "archive_sha256": archive_sha,
+        "outer_artifact_id": "9001",
+        "outer_artifact_digest": "sha256:" + "c" * 64,
+        "archive_origin_run_id": run,
+        "archive_origin_run_attempt": attempt,
+        "workflow_run_id": run,
+        "workflow_run_attempt": attempt,
+        "classifier_run_id": "9002",
+        "classifier_run_attempt": "1",
+        "security_provenance_digest": "d" * 64,
+        "baseline_proof_digest": "none",
+        "candidate_receipt_sha256": hashlib.sha256(raw).hexdigest(),
+    })
+    return raw
+
+
+class CandidateDeployLifecycleTests(unittest.TestCase):
+    """Exercise the real deploy controller through its pre-mutation gate."""
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(prefix="candidate-deploy-lifecycle-", dir="/root")
+        self.root = Path(self.temp.name)
+        self.lock = lock_support.create_test_lock("candidate-deploy-lifecycle")
+        self.app = self.root / "platform"
+        self.shared = self.app / "shared"
+        self.releases = self.app / "releases"
+        self.shared.mkdir(parents=True)
+        self.releases.mkdir()
+        (self.shared / ".env.platform").write_text("PLATFORM_TESTING=1\n", encoding="ascii")
+        (self.shared / ".env.platform").chmod(0o600)
+        test_python = self.shared / "venv" / "bin" / "python"
+        test_python.parent.mkdir(parents=True)
+        test_python.write_text(
+            "#!/usr/bin/env bash\nset -eu\n"
+            "case \"$1\" in *platform_deploy_smoke.py) printf 'smoke\\n' >> \"$PLATFORM_TEST_EVENT_LOG\" ;; *) exit 8 ;; esac\n",
+            encoding="ascii",
+        )
+        test_python.chmod(0o755)
+        self.tools = self.root / "trusted-tools"
+        self.tools.mkdir()
+        for name in (
+            "platform_release_deploy.sh",
+            "platform_release_transaction.py",
+            "platform_release_systemd_state.py",
+            "platform_release_timing.py",
+            "platform_release_restore_runtime.sh",
+            "platform_nginx_public_gate.py",
+        ):
+            shutil.copy2(TOOLS_ROOT / name, self.tools / name)
+        lock_helper = (TOOLS_ROOT / "platform_release_lock.sh").read_text(encoding="utf-8")
+        lock_helper = lock_helper.replace(
+            "/run/lock/oldsparky-platform-release.lock", str(self.lock.path)
+        )
+        lock_path = self.tools / "platform_release_lock.sh"
+        lock_path.write_text(lock_helper, encoding="utf-8")
+        lock_path.chmod(0o755)
+        self.preflight_log = self.root / "preflight-events.jsonl"
+        preflight = self.tools / "platform_release_preflight.sh"
+        preflight.write_text(
+            "#!/usr/bin/env bash\n"
+            "set -eu\n"
+            f"printf '%s\\n' preflight >> {str(self.preflight_log)!r}\n"
+            "exit 41\n",
+            encoding="ascii",
+        )
+        preflight.chmod(0o755)
+
+        self.target_sha = "a" * 40
+        self.target_slug = f"gha-123-2-{self.target_sha[:12]}"
+        self.baseline_sha = "b" * 40
+        self.baseline_slug = f"gha-122-1-{self.baseline_sha[:12]}"
+        baseline = self.releases / self.baseline_slug
+        baseline.mkdir()
+        (baseline / "RELEASE.json").write_text(
+            json.dumps({"release_slug": self.baseline_slug, "source_git_commit": self.baseline_sha}),
+            encoding="ascii",
+        )
+        (self.app / "current").symlink_to(baseline)
+        self.archive = self.root / f"{self.target_slug}.tar.gz"
+        self.archive.write_bytes(b"fixture archive; artifact validation is downstream of receipts\n")
+        self.archive_sha = hashlib.sha256(self.archive.read_bytes()).hexdigest()
+
+        self.candidate_receipt = self._store_receipt(
+            f"candidate-acceptance/{self.target_slug}",
+            _acceptance_receipt(self.target_sha, self.target_slug, self.archive_sha, "123", "2"),
+        )
+        baseline_archive_sha = "9" * 64
+        self.baseline_receipt = self._store_receipt(
+            f"candidate-acceptance/{self.baseline_slug}",
+            _acceptance_receipt(self.baseline_sha, self.baseline_slug, baseline_archive_sha, "122", "1"),
+        )
+        def archive_identity(
+            source: str, slug: str, archive_sha: str, run: str, attempt: str,
+            artifact_id: str, outer_digest: str,
+        ) -> dict[str, str]:
+            return {
+                "source_sha": source,
+                "release_slug": slug,
+                "artifact_sha256": archive_sha,
+                "release_json_sha256": "6" * 64,
+                "outer_artifact_id": artifact_id,
+                "outer_artifact_digest": outer_digest,
+                "run_id": run,
+                "run_attempt": attempt,
+            }
+
+        compat_value = {
+            "schema_version": 1,
+            "kind": "platform-candidate-baseline-compatibility",
+            "status": "passed",
+            "baseline": archive_identity(
+                self.baseline_sha, self.baseline_slug, baseline_archive_sha, "122", "1",
+                "9000", "sha256:" + "b" * 64,
+            ),
+            "candidate": archive_identity(
+                self.target_sha, self.target_slug, self.archive_sha, "123", "2",
+                "9001", "sha256:" + "c" * 64,
+            ),
+            "alembic": {
+                "baseline_head": "head_a", "candidate_head": "head_a",
+                "baseline_revisions_sha256": "7" * 64,
+                "candidate_revisions_sha256": "7" * 64,
+                "revision_count": 1,
+            },
+            "checks": dict(input_guard.BASELINE_COMPATIBILITY_CHECKS),
+        }
+        compat_raw = _json_bytes(compat_value)
+        input_guard.validate_baseline_compatibility_receipt(
+            compat_value,
+            hashlib.sha256(compat_raw).hexdigest(),
+            baseline_archive=compat_value["baseline"],
+            candidate_archive=compat_value["candidate"],
+        )
+        self.compat_receipt = self._store_receipt(
+            f"baseline-compatibility/{self.baseline_slug}", compat_raw
+        )
+
+    def tearDown(self) -> None:
+        self.lock.cleanup()
+        self.temp.cleanup()
+
+    def _store_receipt(self, relative_parent: str, raw: bytes) -> Path:
+        digest = hashlib.sha256(raw).hexdigest()
+        path = self.shared / relative_parent / f"{digest}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(raw)
+        path.chmod(0o600)
+        return path
+
+    def _environment(self, *, compatibility_sha: str | None = None) -> dict[str, str]:
+        compat_digest = compatibility_sha or hashlib.sha256(self.compat_receipt.read_bytes()).hexdigest()
+        return {
+            "PLATFORM_CANDIDATE_SOURCE_SHA": self.target_sha,
+            "PLATFORM_CANDIDATE_ARTIFACT_SHA256": self.archive_sha,
+            "PLATFORM_CANDIDATE_CI_RECEIPT_PATH": str(self.candidate_receipt),
+            "PLATFORM_CANDIDATE_CI_RECEIPT_SHA256": self.candidate_receipt.stem,
+            "PLATFORM_BASELINE_SOURCE_SHA": self.baseline_sha,
+            "PLATFORM_BASELINE_ARTIFACT_SHA256": "9" * 64,
+            "PLATFORM_BASELINE_CI_RECEIPT_PATH": str(self.baseline_receipt),
+            "PLATFORM_BASELINE_CI_RECEIPT_SHA256": self.baseline_receipt.stem,
+            "PLATFORM_BASELINE_COMPATIBILITY_RECEIPT_PATH": str(self.compat_receipt),
+            "PLATFORM_BASELINE_COMPATIBILITY_RECEIPT_SHA256": compat_digest,
+        }
+
+    def _run(self, env: dict[str, str], *, resume: bool = False) -> subprocess.CompletedProcess[str]:
+        child_env = {
+            "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
+            "HOME": str(self.root),
+            **env,
+        }
+        args = ["--resume", "--app-dir", str(self.app)] if resume else [
+            "--artifact", str(self.archive), "--app-dir", str(self.app),
+        ]
+        return subprocess.run(
+            [
+                "/bin/bash", str(self.tools / "platform_release_deploy.sh"), *args,
+            ],
+            text=True,
+            capture_output=True,
+            env=child_env,
+            timeout=60,
+            check=False,
+        )
+
+    def test_missing_wrong_digest_and_skipped_compatibility_proof_fail_before_preflight(self) -> None:
+        cases = (
+            ("candidate receipt missing", "candidate-missing"),
+            ("candidate receipt digest mismatch", "candidate-wrong-digest"),
+            ("baseline receipt missing", "baseline-missing"),
+            ("baseline receipt digest mismatch", "baseline-wrong-digest"),
+            ("compatibility receipt missing", "compatibility-missing"),
+            ("compatibility receipt digest mismatch", "compatibility-wrong-digest"),
+            ("compatibility proof skipped", "compatibility-skipped"),
+        )
+        for label, variant in cases:
+            with self.subTest(case=label):
+                if self.preflight_log.exists():
+                    self.preflight_log.unlink()
+                env = self._environment()
+                if variant == "candidate-missing":
+                    env["PLATFORM_CANDIDATE_CI_RECEIPT_PATH"] = str(self.shared / "missing.json")
+                elif variant == "candidate-wrong-digest":
+                    env["PLATFORM_CANDIDATE_CI_RECEIPT_SHA256"] = "0" * 64
+                elif variant == "baseline-missing":
+                    env["PLATFORM_BASELINE_CI_RECEIPT_PATH"] = str(self.shared / "missing.json")
+                elif variant == "baseline-wrong-digest":
+                    env["PLATFORM_BASELINE_CI_RECEIPT_SHA256"] = "0" * 64
+                elif variant == "compatibility-missing":
+                    env["PLATFORM_BASELINE_COMPATIBILITY_RECEIPT_PATH"] = str(self.shared / "missing.json")
+                elif variant == "compatibility-wrong-digest":
+                    env["PLATFORM_BASELINE_COMPATIBILITY_RECEIPT_SHA256"] = "0" * 64
+                elif variant == "compatibility-skipped":
+                    env.pop("PLATFORM_BASELINE_COMPATIBILITY_RECEIPT_PATH", None)
+                    env.pop("PLATFORM_BASELINE_COMPATIBILITY_RECEIPT_SHA256", None)
+                result = self._run(env)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("class=candidate_gate", result.stderr)
+                self.assertFalse(self.preflight_log.exists(), result.stdout + result.stderr)
+                self.assertEqual((self.app / "current").resolve(), self.releases / self.baseline_slug)
+                self.assertFalse((self.shared / ".release-operation.json").exists())
+
+    def test_exact_target_baseline_and_compatibility_receipts_reach_preflight_before_mutation(self) -> None:
+        result = self._run(self._environment())
+        self.assertEqual(result.returncode, 41, result.stdout + result.stderr)
+        self.assertEqual(self.preflight_log.read_text(encoding="ascii"), "preflight\n")
+        self.assertEqual((self.app / "current").resolve(), self.releases / self.baseline_slug)
+        self.assertFalse((self.shared / ".release-operation.json").exists())
+
+    def test_artifact_path_closes_before_quiesce_and_opens_only_after_host_pass(self) -> None:
+        """Run the real controller from artifact through commit with host tools isolated."""
+        events = self.root / "fresh-events.log"
+        service_state = self.root / "services.json"
+        service_state.write_text(json.dumps({
+            "active": {
+                "deadlock-api": True, "deadlock-worker": True, "deadlock-web": True,
+                "deadlock-cloudflare-ips.timer": True,
+                "deadlock-operator-storage-retention.timer": False,
+            },
+            "enabled": {
+                "deadlock-api": True, "deadlock-worker": True, "deadlock-web": True,
+                "deadlock-cloudflare-ips.timer": True,
+                "deadlock-operator-storage-retention.timer": False,
+            },
+        }), encoding="ascii")
+
+        # Redirect only calls whose real effects are host systemd, curl, the
+        # installer and public-gate/Nginx. The controller and journal remain real.
+        deploy = self.tools / "platform_release_deploy.sh"
+        deploy_text = deploy.read_text(encoding="utf-8")
+        systemctl = self.root / "systemctl-fixture"
+        deploy_text = deploy_text.replace('SYSTEMCTL_BIN="/usr/bin/systemctl"', f'SYSTEMCTL_BIN="{systemctl}"')
+        deploy_text = deploy_text.replace("/usr/bin/curl", str(self.root / "curl-fixture"))
+        deploy.write_text(deploy_text, encoding="utf-8")
+        deploy.chmod(0o755)
+
+        def write_executable(path: Path, source: str) -> None:
+            path.write_text(source, encoding="utf-8")
+            path.chmod(0o755)
+
+        write_executable(systemctl, """#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+state_path = Path(os.environ['PLATFORM_TEST_SERVICE_STATE'])
+state = json.loads(state_path.read_text())
+args = sys.argv[1:]
+with open(os.environ['PLATFORM_TEST_EVENT_LOG'], 'a') as out: out.write('systemd:' + ' '.join(args) + '\\n')
+op, *units = args
+status = 0
+for unit in units:
+    if op == 'is-active':
+        value = state['active'].get(unit, False)
+        print('active' if value else 'inactive')
+        status = 0 if value else 3
+    elif op == 'is-enabled':
+        value = state['enabled'].get(unit, False)
+        print('enabled' if value else 'disabled')
+        status = 0 if value else 1
+    elif op in ('start', 'restart'): state['active'][unit] = True
+    elif op == 'stop': state['active'][unit] = False
+    elif op == 'enable': state['enabled'][unit] = True
+    elif op == 'disable': state['enabled'][unit] = False
+state_path.write_text(json.dumps(state))
+raise SystemExit(status)
+""")
+        write_executable(self.root / "curl-fixture", """#!/usr/bin/env bash
+printf 'ready\\n' >> "$PLATFORM_TEST_EVENT_LOG"
+exit 0
+""")
+
+        preflight = self.tools / "platform_release_preflight.sh"
+        write_executable(preflight, "#!/usr/bin/env bash\nprintf 'preflight\\n' >> \"$PLATFORM_TEST_EVENT_LOG\"\nexit 0\n")
+        runtime = self.tools / "platform_live_qa_runtime_install.py"
+        write_executable(runtime, """#!/usr/bin/env python3
+import os, sys
+with open(os.environ['PLATFORM_TEST_EVENT_LOG'], 'a') as out: out.write('runtime:' + sys.argv[1] + '\\n')
+""")
+        migration = self.tools / "platform_run_alembic.sh"
+        write_executable(migration, "#!/usr/bin/env bash\nprintf 'migration\\n' >> \"$PLATFORM_TEST_EVENT_LOG\"\nexit 0\n")
+        units = self.tools / "platform_install_systemd_units.sh"
+        write_executable(units, "#!/usr/bin/env bash\nprintf 'unit-install\\n' >> \"$PLATFORM_TEST_EVENT_LOG\"\nexit 0\n")
+        installer = self.tools / "platform_release_install.sh"
+        write_executable(installer, f"""#!/usr/bin/env bash
+set -eu
+archive="$2"; app="$3"; slug="$(basename "$archive" .tar.gz)"
+tool_dir="$(cd "$(dirname "$0")" && pwd)"
+candidate="$app/releases/$slug"
+printf 'stage\\n' >> "$PLATFORM_TEST_EVENT_LOG"
+mkdir -p "$candidate/.rollback"
+printf 'fixture\\n' > "$candidate/requirements-platform.freeze.txt"
+chmod 0444 "$candidate/requirements-platform.freeze.txt"
+printf '%s\\n' "$app/releases/{self.baseline_slug}" > "$candidate/.rollback/previous-release"
+printf 'unchanged\\n' > "$candidate/.rollback/venv-transition"
+sha256sum "$candidate/requirements-platform.freeze.txt" | awk '{{print $1}}' > "$candidate/.rollback/shared-freeze.sha256"
+chmod 0600 "$candidate/.rollback/previous-release" "$candidate/.rollback/venv-transition" "$candidate/.rollback/shared-freeze.sha256"
+printf '{{"release_slug":"{self.target_slug}","source_git_commit":"{self.target_sha}"}}\\n' > "$candidate/RELEASE.json"
+/usr/bin/python3 -I "$tool_dir/platform_release_transaction.py" promote-quiesce --state "$app/shared/.release-operation.json" --candidate-release "$candidate" --shared-venv "$app/shared/venv" --peer "$app/shared/.venv-install-{self.target_slug}.none" --snapshot "$candidate/.rollback/shared-venv-before-install" --transition none
+/usr/bin/python3 -I "$tool_dir/platform_release_transaction.py" phase --state "$app/shared/.release-operation.json" --expected prepared --phase venv-transitioned
+/usr/bin/python3 -I "$tool_dir/platform_release_transaction.py" phase --state "$app/shared/.release-operation.json" --expected venv-transitioned --phase staged
+""")
+
+        # Fake gate command writes the exact private receipt schemas consumed
+        # by the real transaction reader; close captures the durable journal
+        # digest before any fake service stop happens.
+        gate = self.tools / "platform_nginx_public_gate.py"
+        write_executable(gate, """#!/usr/bin/env python3
+import hashlib, json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+command = args[0]
+opts = dict(zip(args[1::2], args[2::2]))
+shared = Path(opts['--app-dir']) / 'shared'
+state_path = Path(opts['--transaction-state'])
+gate_path = Path(opts['--receipt'])
+events = Path(os.environ['PLATFORM_TEST_EVENT_LOG'])
+def log(name):
+    with events.open('a') as out: out.write(name + '\\n')
+if command == 'close':
+    state = json.loads(state_path.read_text())
+    raw = state_path.read_bytes()
+    value = {'schema_version':1,'kind':'platform-public-gate','operation':'install','state':'closed',
+      'operation_id':'a'*32,'candidate_release':state['candidate_release'],
+      'candidate_source_sha':state['candidate_source_sha'],'candidate_artifact_sha256':state['candidate_artifact_sha256'],
+      'candidate_ci_receipt_sha256':state['candidate_ci_receipt_sha256'],
+      'baseline_compatibility_receipt_sha256':state['baseline_compatibility_receipt_sha256'],
+      'baseline_ci_receipt_sha256':state['baseline_ci_receipt_sha256'],
+      'current_before':state['current_before'],'previous_before':state['previous_before'],
+      'quiesce_state_sha256':hashlib.sha256(raw).hexdigest()}
+    gate_path.write_text(json.dumps(value,sort_keys=True,separators=(',',':'))+'\\n'); gate_path.chmod(0o600); log('close')
+elif command == 'verify-closed': log('verify-closed')
+elif command == 'stage-candidate-public':
+    state = json.loads(state_path.read_text()); gate = json.loads(gate_path.read_text())
+    fields = {'candidate_vhost_sha256':'1'*64,'candidate_source_vhost_sha256':'2'*64,'candidate_renderer_sha256':'3'*64,'candidate_nginx_dependencies_sha256':'4'*64,'candidate_static_sha256':'5'*64,'public_listener_inventory_sha256':'6'*64,'candidate_unit_config_sha256':'7'*64}
+    value = {'schema_version':1,'kind':'platform-public-gate-stage','operation_id':gate['operation_id'],'closed_receipt_sha256':hashlib.sha256(gate_path.read_bytes()).hexdigest(),'candidate_release':state['candidate_release'],'candidate_source_sha':state['candidate_source_sha'],'candidate_artifact_sha256':state['candidate_artifact_sha256'],'candidate_ci_receipt_sha256':state['candidate_ci_receipt_sha256'],**fields}
+    path = shared / '.release-public-gate-stage.json'; path.write_text(json.dumps(value,sort_keys=True,separators=(',',':'))+'\\n'); path.chmod(0o600); log('stage-public')
+elif command == 'open':
+    gate = json.loads(gate_path.read_text()); gate['state'] = 'opened'; gate_path.write_text(json.dumps(gate,sort_keys=True,separators=(',',':'))+'\\n'); gate_path.chmod(0o600); log('open')
+else: raise SystemExit(9)
+""")
+        host_smoke = self.tools / "platform_candidate_host_smoke.py"
+        write_executable(host_smoke, """#!/usr/bin/env python3
+import hashlib, json, os, sys
+from pathlib import Path
+args = dict(zip(sys.argv[1::2], sys.argv[2::2]))
+app=Path(args['--app-dir']); shared=app/'shared'; state=json.loads(Path(args['--transaction-state']).read_text())
+gate_path=Path(args['--gate-receipt']); stage_path=Path(args['--stage-receipt']); gate=json.loads(gate_path.read_text()); stage=json.loads(stage_path.read_text())
+fields=('candidate_vhost_sha256','candidate_source_vhost_sha256','candidate_renderer_sha256','candidate_nginx_dependencies_sha256','candidate_static_sha256','public_listener_inventory_sha256','candidate_unit_config_sha256')
+checks=('api_health_live','api_health_ready','api_root_json','web_root_bounded','canonical_host_sni','candidate_static_digest','candidate_nginx_config_valid','final_service_config','profiler_unset','maintenance_all_routes_closed','public_candidate_unreachable','read_only_probe_set')
+proof={'schema_version':1,'kind':'platform-candidate-host-gate','status':'passed','operation_id':gate['operation_id'],'gate_receipt_sha256':hashlib.sha256(gate_path.read_bytes()).hexdigest(),'candidate_release':state['candidate_release'],'candidate_source_sha':state['candidate_source_sha'],'candidate_artifact_sha256':state['candidate_artifact_sha256'],'candidate_ci_receipt_sha256':state['candidate_ci_receipt_sha256'],'current_before':state['current_before'],'previous_before':state['previous_before'],'checks':{name:True for name in checks},'public_gate_stage_receipt_sha256':hashlib.sha256(stage_path.read_bytes()).hexdigest(),'baseline_compatibility_receipt_sha256':state['baseline_compatibility_receipt_sha256'],'baseline_ci_receipt_sha256':state['baseline_ci_receipt_sha256']}
+proof.update({name:stage[name] for name in fields}); out=Path(args['--output']); out.write_text(json.dumps(proof,sort_keys=True,separators=(',',':'))+'\\n'); out.chmod(0o600)
+with open(os.environ['PLATFORM_TEST_EVENT_LOG'],'a') as stream: stream.write('host-pass\\n')
+""")
+        venv_python = self.shared / "venv" / "bin" / "python"
+        write_executable(venv_python, """#!/usr/bin/env python3
+import os, sys
+script = next((item for item in sys.argv[1:] if item.endswith('.py')), '')
+name = script.split('/')[-1]
+action = next((item for item in sys.argv[1:] if item in ('preflight','apply','reconcile')), '')
+if name == 'platform_candidate_host_smoke.py':
+    import runpy
+    sys.argv = [script] + sys.argv[sys.argv.index(script) + 1:]
+    runpy.run_path(script, run_name='__main__')
+    raise SystemExit(0)
+event = {'platform_install_nginx.py':'nginx-install','platform_deploy_smoke.py':'edge-smoke',
+         'platform_live_qa_runtime_install.py':'runtime:'+action}.get(name)
+if event is None: raise SystemExit(8)
+with open(os.environ['PLATFORM_TEST_EVENT_LOG'],'a') as out: out.write(event+'\\n')
+""")
+
+        result = self._run({
+            **self._environment(),
+            "PLATFORM_EXPECTED_TARGET_SHA": self.target_sha,
+            "PLATFORM_TEST_EVENT_LOG": str(events),
+            "PLATFORM_TEST_SERVICE_STATE": str(service_state),
+            "PLATFORM_PUBLIC_EDGE_ORIGIN": "https://edge.invalid",
+            # The real supervisor injects this bounded budget before invoking
+            # the controller; this direct controller fixture supplies the same
+            # contract with a short-lived monotonic deadline.
+            "PLATFORM_CANDIDATE_DEADLINE_MONOTONIC_NS": str(time.monotonic_ns() + 3600 * 1_000_000_000),
+        })
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        observed = events.read_text(encoding="ascii").splitlines()
+        self.assertLess(observed.index("close"), observed.index("systemd:stop deadlock-cloudflare-ips.timer"))
+        self.assertLess(observed.index("systemd:stop deadlock-api deadlock-worker deadlock-web"), observed.index("stage"))
+        self.assertLess(observed.index("runtime:reconcile"), observed.index("nginx-install"))
+        self.assertLess(observed.index("host-pass"), observed.index("open"))
+        self.assertLess(observed.index("open"), observed.index("edge-smoke"))
+        open_index = observed.index("open")
+        self.assertLess(observed.index("systemd:restart deadlock-api deadlock-worker deadlock-web"), open_index)
+        readiness_events = [i for i, event in enumerate(observed) if event == "ready"]
+        self.assertGreaterEqual(len(readiness_events), 2)
+        self.assertLess(readiness_events[-1], open_index)
+        self.assertFalse(any(event.startswith("systemd:") for event in observed[open_index + 1:]), observed)
+        self.assertEqual((self.app / "current").resolve(), self.releases / self.target_slug)
+        self.assertFalse((self.shared / ".release-operation.json").exists())
+        marker = f"RELEASE_DEPLOY schema=1 status=passed class=candidate-gated-deployment release_slug={self.target_slug} source_sha={self.target_sha}"
+        self.assertEqual(result.stdout.splitlines()[-1], marker)
+        self.assertTrue(any(line.startswith("RELEASE_PHASE_TIMING schema=1 payload_b64=") for line in result.stdout.splitlines()[:-1]))
+
+    def test_host_pass_blocks_api_death_and_resume_emits_final_candidate_marker(self) -> None:
+        candidate = self.releases / self.target_slug
+        candidate.mkdir()
+        rollback = candidate / ".rollback"
+        rollback.mkdir()
+        freeze = candidate / "requirements-platform.freeze.txt"
+        freeze.write_text("pip==fixture\n", encoding="ascii")
+        freeze.chmod(0o444)
+        (rollback / "previous-release").write_text(f"{self.releases / self.baseline_slug}\n", encoding="ascii")
+        (rollback / "previous-release").chmod(0o600)
+        (rollback / "venv-transition").write_text("unchanged\n", encoding="ascii")
+        (rollback / "venv-transition").chmod(0o600)
+        (rollback / "shared-freeze.sha256").write_text(
+            hashlib.sha256(freeze.read_bytes()).hexdigest() + "\n", encoding="ascii"
+        )
+        (rollback / "shared-freeze.sha256").chmod(0o600)
+        (candidate / "RELEASE.json").write_text(
+            json.dumps({"release_slug": self.target_slug, "source_git_commit": self.target_sha}),
+            encoding="ascii",
+        )
+        state = self.shared / ".release-operation.json"
+        transaction.create_record(
+            state,
+            operation="install",
+            app_dir=self.app,
+            current_before=str(self.releases / self.baseline_slug),
+            previous_before="",
+            candidate_release=candidate,
+            shared_venv=self.shared / "venv",
+            peer=self.shared / f".venv-install-{self.target_slug}.0000",
+            snapshot=rollback / "shared-venv-before-install",
+            transition="none",
+            remove_env_on_recovery=False,
+        )
+        transaction.set_phase(state, expected="prepared", phase="venv-transitioned")
+        transaction.set_phase(state, expected="venv-transitioned", phase="staged")
+        transaction.record_services(
+            state,
+            service_states=[
+                "deadlock-api=active", "deadlock-worker=active", "deadlock-web=active",
+            ],
+            timer_active_before="active",
+            service_enabled=[
+                "deadlock-api=enabled", "deadlock-worker=enabled", "deadlock-web=enabled",
+            ],
+            timer_enabled_before="enabled",
+        )
+        record = transaction._load_record(state)
+        operation_id = str(record["operation_id"])
+        compatibility_sha = hashlib.sha256(self.compat_receipt.read_bytes()).hexdigest()
+        gate_path = self.shared / ".release-public-gate.json"
+        stage_path = self.shared / ".release-public-gate-stage.json"
+        proof_path = self.shared / ".candidate-host-gate.json"
+        fields = {
+            "candidate_vhost_sha256": "1" * 64,
+            "candidate_source_vhost_sha256": "2" * 64,
+            "candidate_renderer_sha256": "3" * 64,
+            "candidate_nginx_dependencies_sha256": "4" * 64,
+            "candidate_static_sha256": "5" * 64,
+            "public_listener_inventory_sha256": "6" * 64,
+            "candidate_unit_config_sha256": "7" * 64,
+        }
+        quiesce_digest = "8" * 64
+        gate_raw = _json_bytes({
+            "state": "closed",
+            "operation": "install",
+            "operation_id": operation_id,
+            "candidate_release": str(candidate),
+            "candidate_source_sha": self.target_sha,
+            "candidate_artifact_sha256": self.archive_sha,
+            "candidate_ci_receipt_sha256": self.candidate_receipt.stem,
+            "baseline_ci_receipt_sha256": self.baseline_receipt.stem,
+            "baseline_compatibility_receipt_sha256": compatibility_sha,
+            "current_before": str(self.releases / self.baseline_slug),
+            "previous_before": None,
+            "quiesce_state_sha256": quiesce_digest,
+        })
+        gate_path.write_bytes(gate_raw)
+        gate_path.chmod(0o600)
+        gate_digest = hashlib.sha256(gate_raw).hexdigest()
+        stage_raw = _json_bytes({
+            "schema_version": 1,
+            "kind": "platform-public-gate-stage",
+            "operation_id": operation_id,
+            "closed_receipt_sha256": gate_digest,
+            "candidate_release": str(candidate),
+            "candidate_source_sha": self.target_sha,
+            "candidate_artifact_sha256": self.archive_sha,
+            "candidate_ci_receipt_sha256": self.candidate_receipt.stem,
+            **fields,
+        })
+        stage_path.write_bytes(stage_raw)
+        stage_path.chmod(0o600)
+        record.update({
+            "phase": "nginx-pending",
+            "candidate_source_sha": self.target_sha,
+            "candidate_artifact_sha256": self.archive_sha,
+            "candidate_ci_receipt_sha256": self.candidate_receipt.stem,
+            "baseline_ci_receipt_sha256": self.baseline_receipt.stem,
+            "baseline_compatibility_receipt_sha256": compatibility_sha,
+            "public_gate_operation_id": operation_id,
+            "public_gate_receipt_sha256": gate_digest,
+            "public_gate_quiesce_sha256": quiesce_digest,
+        })
+        transaction._write_record(state, transaction._record_for_write(record), creating=False)
+        transaction.record_candidate_public_stage(state, stage_path=stage_path, gate_path=gate_path)
+        proof = {
+            "schema_version": 1,
+            "kind": "platform-candidate-host-gate",
+            "status": "passed",
+            "operation_id": operation_id,
+            "gate_receipt_sha256": gate_digest,
+            "candidate_release": str(candidate),
+            "candidate_source_sha": self.target_sha,
+            "candidate_artifact_sha256": self.archive_sha,
+            "candidate_ci_receipt_sha256": self.candidate_receipt.stem,
+            "current_before": str(self.releases / self.baseline_slug),
+            "previous_before": None,
+            "checks": {name: True for name in transaction.EXPECTED_HOST_CHECKS}
+            if hasattr(transaction, "EXPECTED_HOST_CHECKS")
+            else {name: True for name in (
+                "api_health_live", "api_health_ready", "api_root_json", "web_root_bounded",
+                "canonical_host_sni", "candidate_static_digest", "candidate_nginx_config_valid",
+                "final_service_config", "profiler_unset", "maintenance_all_routes_closed",
+                "public_candidate_unreachable", "read_only_probe_set",
+            )},
+            "public_gate_stage_receipt_sha256": hashlib.sha256(stage_raw).hexdigest(),
+            **fields,
+            "baseline_ci_receipt_sha256": self.baseline_receipt.stem,
+            "baseline_compatibility_receipt_sha256": compatibility_sha,
+        }
+        proof_raw = _json_bytes(proof)
+        proof_path.write_bytes(proof_raw)
+        proof_path.chmod(0o600)
+        transaction.record_candidate_host_pass(
+            state, proof_path=proof_path, stage_path=stage_path, gate_path=gate_path
+        )
+        persisted = transaction._load_record(state)
+        self.assertEqual(persisted["phase"], "host-smoke-passed")
+        self.assertEqual(persisted["candidate_host_receipt_sha256"], hashlib.sha256(proof_raw).hexdigest())
+        self.assertEqual(json.loads(gate_path.read_text(encoding="ascii"))["state"], "closed")
+
+        baseline = self.releases / self.baseline_slug
+        (self.app / "current").unlink()
+        (self.app / "current").symlink_to(candidate)
+        (self.app / "previous").symlink_to(baseline)
+        snippet = self.root / "gate-snippet.conf"
+        snippet.write_bytes(public_gate.PUBLIC_GATE_CLOSED_BYTES)
+        snippet.chmod(0o644)
+        def api_died_after_host_pass(*, maintenance: bool) -> None:
+            self.assertTrue(maintenance)
+            raise public_gate.GateError("candidate API stopped after persisted host PASS")
+
+        with (
+            mock.patch.object(public_gate, "_checked_absolute_directory", return_value=self.app),
+            mock.patch.object(public_gate, "_checked_directory"),
+            mock.patch.object(public_gate, "_canonical_release", return_value=candidate),
+            mock.patch.object(public_gate, "_load_receipt", return_value={"state": "closed"}),
+            mock.patch.object(public_gate, "_verify_staged_candidate"),
+            mock.patch.object(public_gate, "_verify_bindings"),
+            mock.patch.object(
+                public_gate, "_pointer_target",
+                side_effect=lambda _app, name: candidate if name == "current" else baseline,
+            ),
+            mock.patch.object(public_gate, "_parse_pointer_argument", return_value=baseline),
+            mock.patch.object(public_gate, "_transaction_state", return_value=(persisted, b"fixture")),
+            mock.patch.object(public_gate, "_closed_receipt_digest", return_value=gate_digest),
+            mock.patch.object(public_gate, "_candidate_acceptance_receipt"),
+            mock.patch.object(
+                public_gate, "_read_regular",
+                side_effect=lambda path, **_kwargs: (
+                    (public_gate.PUBLIC_GATE_CLOSED_BYTES, snippet.stat())
+                    if path == public_gate.PUBLIC_GATE_SNIPPET
+                    else (proof_raw, proof_path.stat())
+                ),
+            ),
+            mock.patch.object(
+                public_gate, "_validate_stage_receipt_for_transaction",
+                return_value=(json.loads(stage_raw), hashlib.sha256(stage_raw).hexdigest()),
+            ),
+            mock.patch.object(public_gate, "_validate_host_proof"),
+            mock.patch.object(public_gate, "_run") as run_nginx,
+            mock.patch.object(public_gate, "_local_probes", side_effect=api_died_after_host_pass),
+        ):
+            with self.assertRaisesRegex(
+                public_gate.GateError, "API stopped after persisted host PASS"
+            ):
+                public_gate.open_gate(
+                    app_dir=self.app,
+                    expected_current=str(baseline),
+                    expected_previous="none",
+                    candidate_release=candidate,
+                    transaction_state_path=state,
+                    receipt_path=gate_path,
+                    candidate_pass_receipt=proof_path,
+                )
+        self.assertEqual(run_nginx.call_args_list[0].args[0], [public_gate.NGINX_BIN, "-t"])
+        self.assertFalse(any("reload" in call.args[0] for call in run_nginx.call_args_list))
+        self.assertEqual(snippet.read_bytes(), public_gate.PUBLIC_GATE_CLOSED_BYTES)
+        self.assertEqual(json.loads(gate_path.read_text(encoding="ascii"))["state"], "closed")
+        self.assertEqual(transaction._load_record(state)["phase"], "host-smoke-passed")
+
+        events = self.root / "resume-events.log"
+        fake_gate = self.tools / "platform_nginx_public_gate.py"
+        fake_gate.write_text(
+            "import json, os, sys\n"
+            "if len(sys.argv) < 2 or sys.argv[1] != 'open': raise SystemExit(9)\n"
+            "args = dict(zip(sys.argv[2::2], sys.argv[3::2]))\n"
+            "path = args['--receipt']; value = json.load(open(path)); value['state'] = 'opened'; open(path,'w').write(json.dumps(value,sort_keys=True,separators=(',',':'))+'\\n')\n"
+            "with open(os.environ['PLATFORM_TEST_EVENT_LOG'], 'a', encoding='ascii') as stream:\n"
+            "    stream.write('open\\n')\n",
+            encoding="ascii",
+        )
+        (self.tools / "platform_deploy_smoke.py").write_text("# controlled smoke boundary\n", encoding="ascii")
+        resumed = self._run(
+            {**self._environment(), "PLATFORM_TEST_EVENT_LOG": str(events)}, resume=True
+        )
+        self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
+        self.assertEqual(events.read_text(encoding="ascii").splitlines(), ["open", "smoke"])
+        marker = (
+            f"RELEASE_DEPLOY schema=1 status=passed class=candidate-gated-deployment "
+            f"release_slug={self.target_slug} source_sha={self.target_sha}"
+        )
+        self.assertEqual(resumed.stdout.splitlines()[-1], marker)
+        self.assertTrue(
+            any(line.startswith("RELEASE_PHASE_TIMING schema=1 payload_b64=")
+                for line in resumed.stdout.splitlines()[:-1]),
+            resumed.stdout,
+        )
+        self.assertFalse((self.shared / ".release-operation.json").exists())
+        self.assertFalse((self.shared / ".systemctl-events.log").exists())
+
+    def test_real_supervisor_accepts_nineteen_args_and_skips_legacy_restarts_after_open_proof(self) -> None:
+        run_id = str(os.getpid())
+        artifact_dir = Path(f"/tmp/old-sparky-platform-artifact-{run_id}-1")
+        if artifact_dir.exists() or artifact_dir.is_symlink():
+            run_id = str(os.getpid() + 1)
+            artifact_dir = Path(f"/tmp/old-sparky-platform-artifact-{run_id}-1")
+        release_lock = lock_support.create_test_lock("candidate-supervisor-release")
+        retained_lock = lock_support.create_test_lock("candidate-supervisor-retained")
+        try:
+            target_sha = "c" * 40
+            baseline_sha = "b" * 40
+            previous_sha = "d" * 40
+            target_slug = f"gha-{run_id}-1-{target_sha[:12]}"
+            baseline_slug = f"gha-122-1-{baseline_sha[:12]}"
+            previous_slug = f"gha-121-1-{previous_sha[:12]}"
+            baseline = self.releases / baseline_slug
+            previous = self.releases / previous_slug
+            previous.mkdir()
+            (self.app / "previous").symlink_to(previous)
+
+            systemctl_log = self.root / "supervisor-systemctl.log"
+            systemctl = self.root / "systemctl-fixture"
+            systemctl.write_text(
+                "#!/usr/bin/env bash\nset -eu\n"
+                "printf '%s\\n' \"$*\" >> \"$PLATFORM_TEST_SYSTEMCTL_LOG\"\n"
+                "case \"$1\" in is-active) printf 'active\\n' ;; is-enabled) printf 'enabled\\n' ;; *) exit 0 ;; esac\n",
+                encoding="ascii",
+            )
+            systemctl.chmod(0o755)
+            nginx = self.root / "nginx-fixture"
+            nginx.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="ascii")
+            nginx.chmod(0o755)
+            curl = self.root / "supervisor-curl-fixture"
+            curl.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="ascii")
+            curl.chmod(0o755)
+
+            host_tools_sha = "e" * 40
+            host_tools_dir = self.shared / "host-tools" / host_tools_sha
+            host_tools_dir.mkdir(parents=True)
+            required_helpers = (
+                "platform_workflow_remote_dispatch.py", "platform_workflow_input_guard.py",
+                "platform_prepare_artifact_dir.py", "platform_retained_load_export_executor.py",
+                "platform_cpu_diagnostic_plan.py", "platform_release_preflight.sh",
+                "platform_validate_release_artifact.py", "platform_safe_env_exec.py",
+                "platform_render_service_envs.py", "platform_validate_edge_policy.py",
+                "platform_update_cloudflare_ips.py", "platform_configure_shared_env.py",
+                "platform_storage_evidence_summary.py", "platform_release_deploy.sh",
+                "platform_release_rollback.sh", "platform_release_install.sh",
+                "platform_release_transaction.py", "platform_release_systemd_state.py",
+                "platform_release_restore_runtime.sh", "platform_release_timing.py",
+                "platform_release_venv_capacity.py", "platform_validate_wheelhouse.py",
+                "platform_verify_venv_reuse.py", "platform_install_nginx.py",
+                "platform_deploy_smoke.py", "platform_deploy_smoke_impl.py",
+                "platform_install_systemd_units.sh", "platform_prepare_service_user.sh",
+                "platform_install_logging.sh", "platform_live_qa_runtime_install.py",
+                "platform_nginx_public_gate.py", "platform_candidate_host_smoke.py",
+                "platform_api_worker_service_recovery.py", "platform_candidate_acceptance_receipt.py",
+                "platform_release_active_artifact_proof.py", "platform_release_recovery_shim.sh",
+                "platform_release_lock_exec.sh", "platform_run_alembic.sh",
+                "platform_release_capture_probe.py", "platform_runtime_common.sh",
+                "platform_release_migration_guard.py", "platform_production_deploy_supervisor.sh",
+            )
+            for name in required_helpers:
+                destination = host_tools_dir / name
+                shutil.copyfile(TOOLS_ROOT / name, destination)
+                destination.chmod(0o555)
+            lock_helper = (TOOLS_ROOT / "platform_release_lock.sh").read_text(encoding="utf-8")
+            lock_helper = lock_helper.replace(
+                "/run/lock/oldsparky-platform-release.lock", str(release_lock.path)
+            ).replace(
+                "/run/lock/oldsparky-retained-load-matrix.lock", str(retained_lock.path)
+            )
+            lock_path = host_tools_dir / "platform_release_lock.sh"
+            lock_path.write_text(lock_helper, encoding="utf-8")
+            lock_path.chmod(0o555)
+            fake_preflight_log = self.root / "supervisor-preflight.log"
+            preflight = host_tools_dir / "platform_release_preflight.sh"
+            preflight.write_text(
+                "#!/usr/bin/env bash\n"
+                f"printf '%s\\n' preflight >> {str(fake_preflight_log)!r}\n"
+                "exit 0\n",
+                encoding="ascii",
+            )
+            preflight.chmod(0o555)
+            validator = host_tools_dir / "platform_validate_release_artifact.py"
+            validator.write_text("raise SystemExit(0)\n", encoding="ascii")
+            validator.chmod(0o555)
+            controller_events = self.root / "supervisor-controller-events.log"
+            controller = host_tools_dir / "platform_release_deploy.sh"
+            controller.write_text(
+                "#!/usr/bin/env bash\nset -eu\n"
+                "printf 'controller\\n' >> \"$PLATFORM_TEST_CONTROLLER_EVENTS\"\n"
+                f"printf '%s\\n' 'RELEASE_DEPLOY schema=1 status=passed class=candidate-gated-deployment release_slug={target_slug} source_sha={target_sha}'\n",
+                encoding="ascii",
+            )
+            controller.chmod(0o555)
+            verifier = host_tools_dir / "platform_candidate_acceptance_receipt.py"
+            verifier.write_text(
+                "import json, os, sys\n"
+                "args = dict(zip(sys.argv[2::2], sys.argv[3::2]))\n"
+                "with open(os.environ['PLATFORM_TEST_CONTROLLER_EVENTS'], 'a', encoding='ascii') as stream: stream.write('verify-opened\\n')\n"
+                "print(json.dumps({'state':'opened','source_sha':args['--expected-source-sha'],'release_slug':args['--expected-release-slug'],'artifact_sha256':args['--expected-archive-sha256'],'candidate_receipt_sha256':args['--expected-candidate-receipt-sha256'],'baseline_ci_receipt_sha256':args['--expected-baseline-receipt-sha256'],'baseline_compatibility_receipt_sha256':args['--expected-baseline-compatibility-receipt-sha256'],'operation_id':'a'*32,'closed_receipt_sha256':'b'*64}, separators=(',',':')))\n",
+                encoding="ascii",
+            )
+            verifier.chmod(0o555)
+            supervisor = host_tools_dir / "platform_production_deploy_supervisor.sh"
+            supervisor_text = supervisor.read_text(encoding="utf-8")
+            supervisor_text = supervisor_text.replace("/opt/oldsparky/platform", str(self.app))
+            supervisor_text = supervisor_text.replace('SYSTEMCTL_BIN="/usr/bin/systemctl"', f'SYSTEMCTL_BIN="{systemctl}"')
+            supervisor_text = supervisor_text.replace('NGINX_BIN="/usr/sbin/nginx"', f'NGINX_BIN="{nginx}"')
+            supervisor_text = supervisor_text.replace("curl --fail", f"{curl} --fail")
+            supervisor.write_text(supervisor_text, encoding="utf-8")
+            supervisor.chmod(0o555)
+            host_tools_dir.chmod(0o555)
+
+            prepare_artifact.prepare(str(artifact_dir))
+            archive = artifact_dir / f"{target_slug}.tar.gz"
+            archive_buffer = io.BytesIO()
+            with tarfile.open(fileobj=archive_buffer, mode="w:gz") as bundle:
+                release_json = json.dumps({
+                    "release_slug": target_slug, "source_git_commit": target_sha,
+                }).encode("ascii")
+                member = tarfile.TarInfo(f"{target_slug}/RELEASE.json")
+                member.size = len(release_json)
+                member.mode = 0o444
+                bundle.addfile(member, io.BytesIO(release_json))
+            archive.write_bytes(archive_buffer.getvalue())
+            archive_sha = hashlib.sha256(archive.read_bytes()).hexdigest()
+            (artifact_dir / f"{target_slug}.tar.gz.sha256").write_text(
+                f"{archive_sha}  {target_slug}.tar.gz\n", encoding="ascii"
+            )
+            (artifact_dir / "RELEASE.provenance.json").write_text(
+                json.dumps({
+                    "schema": 1,
+                    "artifact_file": f"{target_slug}.tar.gz",
+                    "artifact_sha256": archive_sha,
+                    "source_git_commit": target_sha,
+                }),
+                encoding="ascii",
+            )
+
+            target_receipt_raw = _acceptance_receipt(
+                target_sha, target_slug, archive_sha, run_id, "1"
+            )
+            candidate_receipt_sha = hashlib.sha256(target_receipt_raw).hexdigest()
+            candidate_receipt_path = self.shared / f"candidate-acceptance/{target_slug}/{candidate_receipt_sha}.json"
+            candidate_receipt_path.parent.mkdir(parents=True, exist_ok=True)
+            candidate_receipt_path.write_bytes(target_receipt_raw)
+            candidate_receipt_path.chmod(0o600)
+            baseline_archive_sha = "9" * 64
+            baseline_receipt_sha = self.baseline_receipt.stem
+            baseline_receipt_path = self.baseline_receipt
+            baseline_identity = {
+                "source_sha": baseline_sha,
+                "release_slug": baseline_slug,
+                "artifact_sha256": baseline_archive_sha,
+                "release_json_sha256": "6" * 64,
+                "outer_artifact_id": "9001",
+                "outer_artifact_digest": "sha256:" + "c" * 64,
+                "run_id": "122",
+                "run_attempt": "1",
+            }
+            candidate_identity = {
+                "source_sha": target_sha,
+                "release_slug": target_slug,
+                "artifact_sha256": archive_sha,
+                "release_json_sha256": hashlib.sha256(release_json).hexdigest(),
+                "outer_artifact_id": "9001",
+                "outer_artifact_digest": "sha256:" + "c" * 64,
+                "run_id": run_id,
+                "run_attempt": "1",
+            }
+            compat_value = {
+                "schema_version": 1,
+                "kind": "platform-candidate-baseline-compatibility",
+                "status": "passed",
+                "baseline": baseline_identity,
+                "candidate": candidate_identity,
+                "alembic": {
+                    "baseline_head": "head_a", "candidate_head": "head_a",
+                    "baseline_revisions_sha256": "7" * 64,
+                    "candidate_revisions_sha256": "7" * 64,
+                    "revision_count": 1,
+                },
+                "checks": dict(input_guard.BASELINE_COMPATIBILITY_CHECKS),
+            }
+            compat_raw = _json_bytes(compat_value)
+            input_guard.validate_baseline_compatibility_receipt(
+                compat_value, hashlib.sha256(compat_raw).hexdigest(),
+                baseline_archive=baseline_identity, candidate_archive=candidate_identity,
+            )
+            compatibility_sha = hashlib.sha256(compat_raw).hexdigest()
+            compatibility_path = self.shared / f"baseline-compatibility/{baseline_slug}/{compatibility_sha}.json"
+            compatibility_path.parent.mkdir(parents=True, exist_ok=True)
+            compatibility_path.write_bytes(compat_raw)
+            compatibility_path.chmod(0o600)
+
+            args = [
+                target_sha, target_slug, "deploy", str(artifact_dir), "baseline",
+                host_tools_sha, "4" * 64, "5" * 64, "",
+                str(candidate_receipt_path),
+                candidate_receipt_sha, archive_sha,
+                str(baseline_receipt_path),
+                baseline_receipt_sha, baseline_archive_sha, baseline_sha, baseline_slug,
+                str(compatibility_path),
+                compatibility_sha,
+            ]
+            result = subprocess.run(
+                ["/bin/bash", str(supervisor), *args],
+                text=True,
+                capture_output=True,
+                env={
+                    "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
+                    "HOME": str(self.root),
+                    "PLATFORM_TEST_SYSTEMCTL_LOG": str(systemctl_log),
+                    "PLATFORM_TEST_CONTROLLER_EVENTS": str(controller_events),
+                },
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertNotIn("deployment input is invalid", result.stderr)
+            self.assertIn(
+                f"RELEASE_DEPLOY schema=1 status=passed class=deployment release_slug={target_slug} source_sha={target_sha}",
+                result.stdout,
+            )
+            self.assertEqual(fake_preflight_log.read_text(encoding="ascii"), "preflight\npreflight\n")
+            self.assertTrue(systemctl_log.exists())
+            self.assertTrue(all("is-active" in line for line in systemctl_log.read_text().splitlines()))
+            self.assertEqual(controller_events.read_text(encoding="ascii").splitlines(), ["controller", "verify-opened"])
+            self.assertEqual((self.app / "current").resolve(), baseline)
+            self.assertEqual((self.app / "previous").resolve(), previous)
+            self.assertFalse(artifact_dir.exists())
+        finally:
+            if artifact_dir.is_dir() and not artifact_dir.is_symlink():
+                shutil.rmtree(artifact_dir)
+            retained_lock.cleanup()
+            release_lock.cleanup()
+
+
+if __name__ == "__main__":
+    unittest.main()

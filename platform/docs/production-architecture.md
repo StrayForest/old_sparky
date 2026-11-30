@@ -266,24 +266,58 @@ FastAPI exposes no `/api/v1/uploads/*` media-serving route and has no uploads `S
 
 ## Release and recovery
 
-The GitHub production workflow builds, publishes and attests the immutable
-release artifact and its hash-locked wheelhouse. The VPS verifies the
-published digest/source commit and installs that artifact; it does not resolve
-dependencies or build from a source checkout.
-`platform_release_deploy.sh` stages it, makes the migration decision, then
-retains a durable receipt through pointer activation, runtime readiness, Nginx
-apply and smoke before committing. DB changes are expand-first. Rollback
-switches code and never downgrades Alembic automatically. See
+GitHub builds an immutable archive containing app bytes and verifies its
+source/provenance. When the candidate-gated flow is activated, a fixed installed
+C host-tools generation owns dispatch, receipt validation, routing, install
+and rollback; it does not execute controller scripts from the target archive.
+The C-only update does not activate application deployment. The follow-on P
+workflow must produce separate acceptance receipts for the exact target and
+original immutable E baseline in
+isolated `platformdb_candidate` and Redis; until P pins this C generation, C
+rejects deployment before host mutation. Each receipt must bind archive origin
+separately from its producer run, and trusted C persists validated copies under
+`shared/candidate-acceptance/<slug>/<receipt_sha256>.json`.
+
+C is a non-runtime host-tools source: its CI and source pin do not install it.
+Installed C2 remains authoritative until the documented exceptional
+provisioning flow installs a verified generation. The current no-domain host
+capability preflight checks that generation and local capabilities only; it
+does not establish application HTTPS/domain/SNI or public-edge behavior.
+
+After the exact C generation is provisioned and P supplies both acceptance
+lanes, C writes durable transaction state under the canonical release lock,
+closes the public Nginx gate and confirms that old workers have drained before
+quiescing or changing venvs, pointers or static files. This candidate has no
+app migrations; before any DB mutation, exactly one authenticated E head must
+equal exactly one P head. Missing, multiple or divergent heads fail closed. A
+future schema-changing release is blocked until a separate proof runs E
+against the target-migrated schema; a fresh baseline DB is not rollback proof. C starts
+the actual final API, web and worker with production configuration behind the
+closed gate, validates required timers, then stages and reloads the exact
+installed Nginx config while public access remains closed. Only a host-bound
+proof of final config, service readiness, private Host/SNI probes and closed
+gate permits opening the fixed public gate. Failure retains the transaction
+and leaves the origin closed or restores the verified old release. Rollback
+does not downgrade Alembic. See the
+[`deployment runbook`](deployment-runbook.md) and
 [`release-state-machine.md`](release-state-machine.md).
 
-Live User QA separates three identities. The app release (`TARGET_SHA`) owns its
-source-bound suite and configuration; the pinned `HOST_TOOLS_SHA` generation
-supplies trusted host-control helpers; a separately validated Live QA engine
-provider (`provider_sha`) owns Node, Playwright, browsers and sandbox. The wrapper
-exposes suite and engine through distinct read-only aliases rather than copying
-provider bytes into the app release. See the
-[`host-tools provisioning ADR`](adr/production-host-tools-provisioning.md) and
+After opening, public edge and availability checks are read-only monitors.
+Cloudflare can return previously cached old bytes; candidate bytes are not
+seeded before required evidence passes. The public CDN route cannot be proven
+before the gate opens, so it is not prepublication evidence. Public and
+authenticated UserQA workflows remain explicit diagnostics and do not
+automatically follow passing candidate acceptance. See the
 [`CSP/live-QA runbook`](csp-live-qa-runbook.md).
+
+After P adds the acceptance workflow, the candidate suite has ten exact browser
+IDs: artifact identity, anonymous public routes and public content rendering on
+desktop Chromium, Pixel 5 Chromium and iPhone 13 WebKit, plus a desktop
+Chromium user workflow. All IDs
+must pass with no skip or flake and QA fixtures must be absent after cleanup.
+Archive origin and QA producer identity remain separate receipt fields. The
+[`host-tools provisioning ADR`](adr/production-host-tools-provisioning.md)
+continues to own host bundle generation and pin lifecycle.
 
 Daily maintenance restore-verifies DB backups before pruning known artifacts. Off-host encrypted backup remains an operator gate until separate bucket/token and offline key-recovery evidence exist.
 

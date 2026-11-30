@@ -22,6 +22,7 @@ import yaml
 from tools.platform_ci_classifier import (
     CANDIDATE_PACKAGING_FILES,
     CANDIDATE_PACKAGING_REASON,
+    HOST_TOOLS_PROVISIONING_FILES,
     DOCS_ONLY_GATE_IDS,
     DOCS_ONLY_REASON,
     FULL_GATE_IDS,
@@ -36,6 +37,7 @@ from tools.platform_ci_classifier import (
     STORAGE_OPERATIONS_REASON,
     STORAGE_OPERATIONS_TRIGGER_FILES,
     WEB_PR_GATE_IDS,
+    _is_host_tools_provisioning_only,
     _is_recovery_bootstrap_only,
     ClassifierError,
     SECURITY_WORKFLOW_NAME,
@@ -428,8 +430,8 @@ class PlatformCiClassifierTests(unittest.TestCase):
             target_sha=self.TARGET_SHA,
             branch="dev",
         )
-        self.assertTrue(audited_701_with_tool["deployable"])
-        self.assertTrue(audited_701_with_tool["runtime_sensitive"])
+        self.assertFalse(audited_701_with_tool["deployable"])
+        self.assertFalse(audited_701_with_tool["runtime_sensitive"])
         self.assertFalse(audited_701_with_tool["fallback"])
         audited_701_unknown = classify(
             [*audited_701_files, ".agents/skills/unowned/SKILL.md"],
@@ -730,6 +732,88 @@ class PlatformCiClassifierTests(unittest.TestCase):
         tampered["digest"] = manifest_digest(tampered)
         with self.assertRaises(ClassifierError):
             validate_manifest(tampered)
+
+    def test_host_tools_provisioning_is_full_ci_and_non_runtime_for_c_then_p_is_separate(self) -> None:
+        expected_c = {
+            "platform/tools/platform_host_tools_bundle.py",
+            "platform/tools/platform_host_tools_installed_check.py",
+            "platform/tools/platform_host_tools_pin.py",
+            "platform/tools/platform_host_tools_provision_operator.py",
+            "platform/tools/platform_install_nginx.py",
+            "platform/tools/platform_install_systemd_units.sh",
+            "platform/tools/platform_production_deploy_supervisor.sh",
+            "platform/tools/platform_release_deploy.sh",
+            "platform/tools/platform_release_restore_runtime.sh",
+            "platform/tools/platform_release_rollback.sh",
+            "platform/tools/platform_release_systemd_state.py",
+            "platform/tools/platform_release_transaction.py",
+            "platform/tools/platform_workflow_input_guard.py",
+            "platform/tools/platform_workflow_remote_dispatch.py",
+            "platform/tools/platform_ci_classifier.py",
+            "platform/tools/platform_deploy_baseline.py",
+            "platform/tools/platform_production_classifier_artifact.py",
+            "platform/tools/platform_nginx_public_gate.py",
+            "platform/tools/platform_candidate_host_smoke.py",
+            "platform/tools/platform_candidate_acceptance_receipt.py",
+            "platform/tools/platform_test_catalog.py",
+            "platform/tools/platform_verify.py",
+            "platform/tests/test_platform_host_tools_bundle.py",
+            "platform/tests/test_platform_release_build_contract.py",
+            "platform/tests/test_platform_release_recovery_boundaries.py",
+            "platform/tests/test_platform_verification_contract.py",
+            "platform/tests/test_platform_ci_classifier.py",
+            "platform/tests/test_platform_workflow_provenance.py",
+            "platform/tests/test_platform_candidate_release_gate_transaction.py",
+            "platform/tests/test_platform_candidate_deploy_lifecycle.py",
+            "platform/tests/test_platform_candidate_nginx_rendered_integration.py",
+            "platform/tests/test_platform_nginx_public_gate.py",
+            "platform/tests/test_platform_candidate_acceptance_receipt.py",
+            "platform/tests/test_platform_candidate_rollback_lifecycle.py",
+            ".github/workflows/platform-security.yml",
+        }
+        self.assertEqual(HOST_TOOLS_PROVISIONING_FILES, expected_c)
+        for p_only in (
+            ".github/workflows/platform-production-deploy.yml",
+            "platform/tools/platform_candidate_acceptance.py",
+            "platform/tools/platform_candidate_baseline.py",
+            "platform/tools/platform_candidate_qa_fixtures.py",
+            "platform/tests/test_platform_candidate_workflow_contract.py",
+        ):
+            self.assertNotIn(p_only, HOST_TOOLS_PROVISIONING_FILES)
+        files = sorted(HOST_TOOLS_PROVISIONING_FILES | {"platform/docs/deployment-runbook.md"})
+        manifest = classify(
+            files,
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        self.assertEqual(manifest["class"], "full")
+        self.assertEqual(manifest["expected_gates"], list(FULL_GATE_IDS))
+        self.assertFalse(manifest["deployable"])
+        self.assertFalse(manifest["fallback"])
+        self.assertFalse(manifest["runtime_sensitive"])
+        self.assertEqual(manifest["reason"], CANDIDATE_PACKAGING_REASON)
+        validate_manifest(manifest, expected_target_sha=self.TARGET_SHA)
+        c_baseline_route = classify_cumulative_baseline(
+            manifest, files, expected_target_sha=self.TARGET_SHA
+        )
+        self.assertEqual(
+            validate_cumulative_reconcile_route(c_baseline_route),
+            {"no_op": True, "runtime_required": False},
+        )
+
+        with_activation = classify(
+            files + [".github/workflows/platform-production-deploy.yml"],
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        self.assertTrue(with_activation["deployable"])
+        self.assertTrue(with_activation["runtime_sensitive"])
+        self.assertFalse(_is_host_tools_provisioning_only(
+            files + [".github/workflows/platform-production-deploy.yml"]
+        ))
+        validate_manifest(with_activation, expected_target_sha=self.TARGET_SHA)
 
     def test_pr117_first_parent_push_and_pr_ranges_generate_non_deployable_manifest(self) -> None:
         self.assertNotEqual(PR117_HEAD_SHA, PR117_MERGE_SHA)
@@ -1183,7 +1267,8 @@ class PlatformCiClassifierTests(unittest.TestCase):
         )
         self.assertEqual(non_app_platform["class"], "full")
         self.assertFalse(non_app_platform["fallback"])
-        self.assertTrue(non_app_platform["deployable"])
+        self.assertFalse(non_app_platform["deployable"])
+        self.assertFalse(non_app_platform["runtime_sensitive"])
 
         unknown_agent = classify(
             [app_path, *skill_paths, ".agents/skills/unreviewed/SKILL.md"],
@@ -2390,8 +2475,9 @@ class PlatformCiClassifierTests(unittest.TestCase):
             branch="dev",
         )
         self.assertEqual(dispatcher_only["class"], "full")
-        self.assertTrue(dispatcher_only["deployable"])
-        self.assertTrue(dispatcher_only["runtime_sensitive"])
+        self.assertFalse(dispatcher_only["deployable"])
+        self.assertFalse(dispatcher_only["runtime_sensitive"])
+        self.assertEqual(dispatcher_only["reason"], CANDIDATE_PACKAGING_REASON)
         self.assertEqual(
             self._run_auto_deploy_manifest_contract(dispatcher_only)[
                 "route_recovery_bootstrap_only"
@@ -3020,6 +3106,20 @@ class PlatformCiClassifierTests(unittest.TestCase):
             self.assertEqual(
                 accepted_candidate_skip["reason"], CANDIDATE_PACKAGING_REASON
             )
+            host_tools = classify(
+                sorted(HOST_TOOLS_PROVISIONING_FILES),
+                event="push",
+                target_sha=self.TARGET_SHA,
+                branch="dev",
+            )
+            host_archive = self._write_production_classifier_archive(root, host_tools)
+            accepted_host_tools = validate_production_classifier_manifest(
+                host_archive,
+                target_sha=self.TARGET_SHA,
+                require_candidate_packaging=True,
+            )
+            self.assertEqual(accepted_host_tools["reason"], CANDIDATE_PACKAGING_REASON)
+            self.assertFalse(accepted_host_tools["runtime_sensitive"])
             candidate_skip_cli = subprocess.run(
                 [
                     sys.executable,

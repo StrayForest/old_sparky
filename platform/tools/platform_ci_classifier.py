@@ -194,6 +194,49 @@ PROJECT_GUIDANCE_RUNTIME_FILES = frozenset(
 # suite without turning a successful ``dev`` push into a production release.
 # Keep non-doc paths explicit so a new helper or workflow requires a deliberate
 # review of its production authority.
+HOST_TOOLS_PROVISIONING_FILES = frozenset(
+    {
+        # C source changes the trusted release/routing controller. It is
+        # deliberately a no-runtime CI route: P separately pins and activates
+        # this immutable source after its production workflow is ready.
+        "platform/tools/platform_host_tools_bundle.py",
+        "platform/tools/platform_host_tools_installed_check.py",
+        "platform/tools/platform_host_tools_pin.py",
+        "platform/tools/platform_host_tools_provision_operator.py",
+        "platform/tools/platform_install_nginx.py",
+        "platform/tools/platform_install_systemd_units.sh",
+        "platform/tools/platform_production_deploy_supervisor.sh",
+        "platform/tools/platform_release_deploy.sh",
+        "platform/tools/platform_release_restore_runtime.sh",
+        "platform/tools/platform_release_rollback.sh",
+        "platform/tools/platform_release_systemd_state.py",
+        "platform/tools/platform_release_transaction.py",
+        "platform/tools/platform_workflow_input_guard.py",
+        "platform/tools/platform_workflow_remote_dispatch.py",
+        "platform/tools/platform_ci_classifier.py",
+        "platform/tools/platform_deploy_baseline.py",
+        "platform/tools/platform_production_classifier_artifact.py",
+        "platform/tools/platform_nginx_public_gate.py",
+        "platform/tools/platform_candidate_host_smoke.py",
+        "platform/tools/platform_candidate_acceptance_receipt.py",
+        "platform/tools/platform_test_catalog.py",
+        "platform/tools/platform_verify.py",
+        "platform/tests/test_platform_host_tools_bundle.py",
+        "platform/tests/test_platform_release_build_contract.py",
+        "platform/tests/test_platform_release_recovery_boundaries.py",
+        "platform/tests/test_platform_verification_contract.py",
+        "platform/tests/test_platform_ci_classifier.py",
+        "platform/tests/test_platform_workflow_provenance.py",
+        "platform/tests/test_platform_candidate_release_gate_transaction.py",
+        "platform/tests/test_platform_candidate_deploy_lifecycle.py",
+        "platform/tests/test_platform_candidate_nginx_rendered_integration.py",
+        "platform/tests/test_platform_nginx_public_gate.py",
+        "platform/tests/test_platform_candidate_acceptance_receipt.py",
+        "platform/tests/test_platform_candidate_rollback_lifecycle.py",
+        ".github/workflows/platform-security.yml",
+    }
+)
+
 CANDIDATE_PACKAGING_FILES = frozenset(
     {
         ".github/workflows/platform-host-tools-candidate.yml",
@@ -521,9 +564,25 @@ def _is_candidate_packaging_only(files: Sequence[str]) -> bool:
 
     files = route_files_without_root_guide(files)
     return bool(
-        any(path in CANDIDATE_PACKAGING_FILES for path in files)
+        _is_host_tools_provisioning_only(files)
+        or (
+            any(path in CANDIDATE_PACKAGING_FILES for path in files)
+            and all(
+                path in CANDIDATE_PACKAGING_FILES or path.startswith(DOCS_PREFIX)
+                for path in files
+            )
+        )
+    )
+
+
+def _is_host_tools_provisioning_only(files: Sequence[str]) -> bool:
+    """Recognize the exact trusted C controller source family plus docs."""
+
+    files = route_files_without_root_guide(files)
+    return bool(
+        any(path in HOST_TOOLS_PROVISIONING_FILES for path in files)
         and all(
-            path in CANDIDATE_PACKAGING_FILES or path.startswith(DOCS_PREFIX)
+            path in HOST_TOOLS_PROVISIONING_FILES or path.startswith(DOCS_PREFIX)
             for path in files
         )
     )
@@ -829,6 +888,12 @@ def classify(
         route_files = route_files_with_project_guidance_companions(normalised)
         route_class, expected_gates, reason, fallback = _route_for_files(route_files)
     runtime_sensitive = runtime_sensitive or fallback
+    host_tools_provisioning_only = _is_host_tools_provisioning_only(route_files)
+    if host_tools_provisioning_only and not fallback:
+        # C changes the pinned host controller but does not activate app bytes.
+        # Keep its route full-CI and non-deployable while allowing the next P
+        # source to pin it without AUTO opening an app deployment.
+        runtime_sensitive = False
     candidate_packaging_only = _is_candidate_packaging_only(route_files)
     recovery_bootstrap_only = _is_recovery_bootstrap_only(route_files)
     storage_operations_only = _is_storage_operations_only(route_files)
@@ -968,7 +1033,10 @@ def validate_manifest(
     expected_runtime_sensitive = (
         manifest["fallback"]
         or event not in {"pull_request", "push"}
-        or any(path in RUNTIME_SENSITIVE_FILES for path in files)
+        or (
+            any(path in RUNTIME_SENSITIVE_FILES for path in files)
+            and not _is_host_tools_provisioning_only(files)
+        )
         or storage_operations_only
     )
     if runtime_sensitive != expected_runtime_sensitive:

@@ -46,12 +46,14 @@ QUARANTINE_RECEIPT_SCHEMA = 1
 QUARANTINE_PRUNE_INTENT_SCHEMA = 1
 QUARANTINE_MAX_ENTRIES = 100_000
 QUARANTINE_MAX_BYTES = 8 * 1024 * 1024 * 1024
-STATE_VERSION = 2
+STATE_VERSION = 3
+LEGACY_STATE_VERSION = 2
 # Version 1 is the narrow operation-less receipt written before the installer
 # transaction exists.  It predates enabled-state capture and is retained only
 # for exact compatibility; all newly-created receipts are version 2.
 LEGACY_QUIESCE_STATE_VERSION = 1
-QUIESCE_STATE_VERSION = 2
+QUIESCE_STATE_VERSION = 3
+LEGACY_QUIESCE_STATE_VERSION_V2 = 2
 RENAME_EXCHANGE = 2
 AT_FDCWD = -100
 SLUG_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,179}$")
@@ -199,6 +201,7 @@ PHASES = {
     "activation-pending",
     "services-restarted",
     "nginx-pending",
+    "host-smoke-passed",
     "nginx-applied",
     "smoke-passed",
     "systemd-activation-pending",
@@ -209,6 +212,8 @@ PHASES = {
     "rollback-cache-purged",
     "rollback-runtime-pending",
     "rollback-runtime-applied",
+    "baseline-current-restore-pending",
+    "baseline-current-restored",
     "filesystem-restored-runtime-pending",
     "filesystem-restored-services-pending",
     "recovery-restored",
@@ -243,12 +248,14 @@ PHASE_TRANSITIONS = {
     "activation-pending": {"services-restarted", "recovery-authorized"},
     "services-restarted": {
         "nginx-pending",
+        "systemd-activation-pending",
         "nginx-applied",
         "smoke-passed",
         "recovery-authorized",
     },
-    "nginx-pending": {"nginx-applied", "recovery-authorized"},
-    "nginx-applied": {"smoke-passed", "recovery-authorized"},
+    "nginx-pending": {"host-smoke-passed", "recovery-authorized"},
+    "host-smoke-passed": {"nginx-applied", "rollback-runtime-applied", "recovery-authorized"},
+    "nginx-applied": {"smoke-passed", "rollback-runtime-applied", "recovery-authorized"},
     "smoke-passed": {
         "systemd-activation-pending",
         "activation-committed",
@@ -261,6 +268,7 @@ PHASE_TRANSITIONS = {
     },
     "systemd-activated": {
         "systemd-activation-pending",
+        "nginx-pending",
         "activation-committed",
         "recovery-authorized",
     },
@@ -282,6 +290,8 @@ PHASE_TRANSITIONS = {
         "recovery-authorized",
     },
     "rollback-runtime-applied": {"recovery-authorized"},
+    "baseline-current-restore-pending": {"baseline-current-restored"},
+    "baseline-current-restored": set(),
     "filesystem-restored-runtime-pending": {"recovery-restored"},
     "filesystem-restored-services-pending": {"recovery-restored"},
     "recovery-restored": set(),
@@ -302,12 +312,18 @@ MIGRATION_OUTCOME_UNCERTAIN_PHASES = {
     "activation-pending",
     "services-restarted",
     "nginx-pending",
+    "host-smoke-passed",
     "nginx-applied",
     "smoke-passed",
     "systemd-activation-pending",
     "systemd-activated",
     "activation-committed",
 }
+POST_SWITCH_INSTALL_RECOVERY_PHASES = frozenset({
+    "activation-pending", "services-restarted", "nginx-pending", "host-smoke-passed",
+    "nginx-applied", "smoke-passed", "systemd-activation-pending", "systemd-activated",
+    "activation-committed",
+})
 INITIAL_SYSTEMD_PHASES = frozenset(
     {
         "staged",
@@ -317,6 +333,7 @@ INITIAL_SYSTEMD_PHASES = frozenset(
         "activation-pending",
         "services-restarted",
         "nginx-pending",
+        "host-smoke-passed",
         "nginx-applied",
         "smoke-passed",
         "systemd-activation-pending",
@@ -364,11 +381,56 @@ RECORD_KEYS = {
     "timer_enabled_before",
     "systemd_state_before",
     "profile_access_cache_purge_proof",
+    "candidate_source_sha",
+    "candidate_artifact_sha256",
+    "candidate_ci_receipt_sha256",
+    "baseline_ci_receipt_sha256",
+    "baseline_compatibility_receipt_sha256",
+    "public_gate_operation_id",
+    "public_gate_receipt_sha256",
+    "public_gate_quiesce_sha256",
+    "public_gate_stage_receipt_sha256",
+    "candidate_host_receipt_sha256",
+    "public_gate_target_release",
+    "public_gate_target_source_sha",
+    "public_gate_target_artifact_sha256",
+    "public_gate_target_ci_receipt_sha256",
+    "public_gate_target_ci_receipt_path",
+    "public_gate_prior_open_receipt_sha256",
+    "forward_install_journal_sha256",
+    "recovery_authorized_from_phase",
+}
+RECORD_KEYS_V2 = RECORD_KEYS - {
+    "candidate_source_sha",
+    "candidate_artifact_sha256",
+    "candidate_ci_receipt_sha256",
+    "baseline_ci_receipt_sha256",
+    "baseline_compatibility_receipt_sha256",
+    "public_gate_operation_id",
+    "public_gate_receipt_sha256",
+    "public_gate_quiesce_sha256",
+    "public_gate_stage_receipt_sha256",
+    "candidate_host_receipt_sha256",
+    "public_gate_target_release",
+    "public_gate_target_source_sha",
+    "public_gate_target_artifact_sha256",
+    "public_gate_target_ci_receipt_sha256",
+    "public_gate_target_ci_receipt_path",
+    "public_gate_prior_open_receipt_sha256",
+    "forward_install_journal_sha256",
+    "recovery_authorized_from_phase",
 }
 RECORD_KEYS_WITHOUT_PROFILE_CACHE_PURGE_PROOF = RECORD_KEYS - {
     "profile_access_cache_purge_proof"
 }
 LEGACY_RECORD_KEYS = RECORD_KEYS - {
+    "operation_id",
+    "service_enabled_before",
+    "timer_enabled_before",
+    "systemd_state_before",
+    "profile_access_cache_purge_proof",
+}
+LEGACY_RECORD_KEYS_V2 = RECORD_KEYS_V2 - {
     "operation_id",
     "service_enabled_before",
     "timer_enabled_before",
@@ -395,8 +457,30 @@ QUIESCE_RECORD_KEYS = {
     "quiesced_services",
     "timer_active_before",
     "timer_enabled_before",
+    "candidate_source_sha",
+    "candidate_artifact_sha256",
+    "candidate_ci_receipt_sha256",
+    "baseline_ci_receipt_sha256",
+    "baseline_compatibility_receipt_sha256",
+    "public_gate_operation_id",
+    "public_gate_receipt_sha256",
+    "public_gate_quiesce_sha256",
+}
+QUIESCE_RECORD_KEYS_V2 = QUIESCE_RECORD_KEYS - {
+    "candidate_source_sha",
+    "candidate_artifact_sha256",
+    "candidate_ci_receipt_sha256",
+    "baseline_ci_receipt_sha256",
+    "baseline_compatibility_receipt_sha256",
+    "public_gate_operation_id",
+    "public_gate_receipt_sha256",
+    "public_gate_quiesce_sha256",
 }
 LEGACY_QUIESCE_RECORD_KEYS = QUIESCE_RECORD_KEYS - {
+    "service_enabled_before",
+    "timer_enabled_before",
+}
+LEGACY_QUIESCE_RECORD_KEYS_V2 = QUIESCE_RECORD_KEYS_V2 - {
     "service_enabled_before",
     "timer_enabled_before",
 }
@@ -1028,8 +1112,13 @@ def _validate_record(
     state: Path,
     record: dict[str, object],
 ) -> dict[str, object]:
+    record_keys = frozenset(record)
     legacy_recovery = (
-        set(record) == LEGACY_RECORD_KEYS
+        record_keys in {
+            frozenset(LEGACY_RECORD_KEYS), frozenset(LEGACY_RECORD_KEYS_V2),
+            frozenset(LEGACY_RECORD_KEYS - {"recovery_authorized_from_phase"}),
+            frozenset(LEGACY_RECORD_KEYS_V2 - {"recovery_authorized_from_phase"}),
+        }
         and record.get("phase") == "recovery-restored"
     )
     accepted_record_keys = {
@@ -1037,16 +1126,80 @@ def _validate_record(
         frozenset(RECORD_KEYS_WITHOUT_SYSTEMD_STATE),
         frozenset(RECORD_KEYS_WITHOUT_PROFILE_CACHE_PURGE_PROOF),
         frozenset(RECORD_KEYS_WITHOUT_SYSTEMD_AND_PROFILE_CACHE_PURGE_PROOF),
+        frozenset(RECORD_KEYS_V2),
+        frozenset(RECORD_KEYS_V2 - {"systemd_state_before"}),
+        frozenset(RECORD_KEYS_V2 - {"profile_access_cache_purge_proof"}),
+        frozenset(RECORD_KEYS_V2 - {"systemd_state_before", "profile_access_cache_purge_proof"}),
+        # Schema-v3 receipts emitted before the baseline CI receipt binding was
+        # added remain readable for guarded legacy recovery, but cannot pass a
+        # new candidate-gate completion check.
+        frozenset(RECORD_KEYS - {"baseline_ci_receipt_sha256"}),
+        frozenset(RECORD_KEYS_WITHOUT_SYSTEMD_STATE - {"baseline_ci_receipt_sha256"}),
+        frozenset(RECORD_KEYS_WITHOUT_PROFILE_CACHE_PURGE_PROOF - {"baseline_ci_receipt_sha256"}),
+        frozenset(RECORD_KEYS_WITHOUT_SYSTEMD_AND_PROFILE_CACHE_PURGE_PROOF - {"baseline_ci_receipt_sha256"}),
     }
+    prior_gate_binding_fields = {
+        "public_gate_target_release",
+        "public_gate_target_source_sha",
+        "public_gate_target_artifact_sha256",
+        "public_gate_target_ci_receipt_sha256",
+        "public_gate_target_ci_receipt_path",
+        "public_gate_prior_open_receipt_sha256",
+        "forward_install_journal_sha256",
+        "recovery_authorized_from_phase",
+    }
+    accepted_record_keys.update(
+        keys - prior_gate_binding_fields for keys in tuple(accepted_record_keys)
+    )
     if (
-        frozenset(record) not in accepted_record_keys and not legacy_recovery
-    ) or record.get("version") != STATE_VERSION:
+        record_keys not in accepted_record_keys and not legacy_recovery
+    ) or record.get("version") not in {STATE_VERSION, LEGACY_STATE_VERSION}:
         raise TransactionError("release operation record schema is invalid")
+    if record.get("version") == LEGACY_STATE_VERSION:
+        if record_keys not in {
+            frozenset(RECORD_KEYS_V2),
+            frozenset(RECORD_KEYS_V2 - {"systemd_state_before"}),
+            frozenset(RECORD_KEYS_V2 - {"profile_access_cache_purge_proof"}),
+            frozenset(RECORD_KEYS_V2 - {"systemd_state_before", "profile_access_cache_purge_proof"}),
+        } and not legacy_recovery:
+            raise TransactionError("legacy release operation record schema is invalid")
+        record = {
+            **record,
+            "version": STATE_VERSION,
+            "candidate_source_sha": None,
+            "candidate_artifact_sha256": None,
+            "candidate_ci_receipt_sha256": None,
+            "baseline_ci_receipt_sha256": None,
+            "baseline_compatibility_receipt_sha256": None,
+            "public_gate_operation_id": None,
+            "public_gate_receipt_sha256": None,
+            "public_gate_quiesce_sha256": None,
+            "public_gate_operation_id": None,
+            "public_gate_receipt_sha256": None,
+            "public_gate_quiesce_sha256": None,
+            "public_gate_stage_receipt_sha256": None,
+            "candidate_host_receipt_sha256": None,
+            "public_gate_target_release": None,
+            "public_gate_target_source_sha": None,
+            "public_gate_target_artifact_sha256": None,
+            "public_gate_target_ci_receipt_sha256": None,
+            "public_gate_target_ci_receipt_path": None,
+            "public_gate_prior_open_receipt_sha256": None,
+            "forward_install_journal_sha256": None,
+            "recovery_authorized_from_phase": None,
+        }
     if "systemd_state_before" not in record:
         # Existing v2 receipts predate first-install systemd activation. Keep
         # them readable, but normalize the optional field in memory so every
         # subsequent durable write has one unambiguous schema.
         record = {**record, "systemd_state_before": None}
+    if "baseline_ci_receipt_sha256" not in record:
+        record = {**record, "baseline_ci_receipt_sha256": None}
+    if "recovery_authorized_from_phase" not in record:
+        record["recovery_authorized_from_phase"] = None
+    for field in prior_gate_binding_fields:
+        if field not in record:
+            record[field] = None
     if "profile_access_cache_purge_proof" not in record:
         # Receipts written before cache-purge proof was introduced remain
         # readable for rollback, but cannot authorize cache-sensitive
@@ -1074,12 +1227,38 @@ def _validate_record(
         raise TransactionError("release operation type is invalid")
     if phase not in PHASES:
         raise TransactionError("release operation phase is invalid")
+    authorized_from = record.get("recovery_authorized_from_phase")
+    if phase in {"recovery-authorized", "baseline-current-restore-pending", "baseline-current-restored"}:
+        if operation != "install" or authorized_from not in MIGRATION_OUTCOME_UNCERTAIN_PHASES:
+            raise TransactionError("recovery authorization has no exact migration failure phase")
+    elif authorized_from is not None:
+        raise TransactionError("recovery authorization provenance is unexpected")
     if phase == "rollback-cache-purged" and operation != "rollback":
         raise TransactionError("legacy cache purge phase is rollback-only")
     if transition not in {"exchange", "create", "none"}:
         raise TransactionError("release venv transition is invalid")
     if type(record.get("remove_env_on_recovery")) is not bool:
         raise TransactionError("release env recovery flag is invalid")
+    for field, length in (("candidate_source_sha", 40), ("candidate_artifact_sha256", 64),
+                          ("candidate_ci_receipt_sha256", 64), ("baseline_ci_receipt_sha256", 64),
+                          ("public_gate_receipt_sha256", 64),
+                          ("baseline_compatibility_receipt_sha256", 64),
+                          ("public_gate_target_source_sha", 40),
+                          ("public_gate_target_artifact_sha256", 64),
+                          ("public_gate_target_ci_receipt_sha256", 64),
+                          ("public_gate_prior_open_receipt_sha256", 64),
+                          ("forward_install_journal_sha256", 64),
+                          ("public_gate_quiesce_sha256", 64), ("public_gate_stage_receipt_sha256", 64),
+                          ("candidate_host_receipt_sha256", 64)):
+        value = record.get(field)
+        if value is not None and (not isinstance(value, str) or re.fullmatch(rf"[0-9a-f]{{{length}}}", value) is None):
+            raise TransactionError(f"release {field} is invalid")
+    gate_operation_id = record.get("public_gate_operation_id")
+    if gate_operation_id is not None and (
+        not isinstance(gate_operation_id, str)
+        or OPERATION_ID_PATTERN.fullmatch(gate_operation_id) is None
+    ):
+        raise TransactionError("release public gate operation identity is invalid")
     _validate_service_snapshot(record)
     _validate_initial_systemd_snapshot(record)
 
@@ -1113,6 +1292,49 @@ def _validate_record(
         raise TransactionError("rollback candidate does not match original current")
     if operation == "rollback" and previous_before is None:
         raise TransactionError("rollback target is missing")
+    gate_target_value = record.get("public_gate_target_release")
+    gate_target_path = _release_target(
+        gate_target_value, releases, label="public gate target release"
+    )
+    gate_target_fields = (
+        gate_target_path,
+        record.get("public_gate_target_source_sha"),
+        record.get("public_gate_target_artifact_sha256"),
+        record.get("public_gate_target_ci_receipt_sha256"),
+        record.get("public_gate_target_ci_receipt_path"),
+    )
+    if any(value is not None for value in gate_target_fields):
+        if (
+            operation != "rollback"
+            or any(value is None for value in gate_target_fields)
+            or gate_target_path != previous_before
+            or not isinstance(record.get("public_gate_target_source_sha"), str)
+            or not isinstance(record.get("public_gate_target_artifact_sha256"), str)
+            or not isinstance(record.get("public_gate_target_ci_receipt_sha256"), str)
+        ):
+            raise TransactionError("public gate rollback target identity is incomplete")
+        expected_target_receipt = (
+            shared / "candidate-acceptance" / gate_target_path.name
+            / f"{record['public_gate_target_ci_receipt_sha256']}.json"
+        )
+        if record.get("public_gate_target_ci_receipt_path") != str(expected_target_receipt):
+            raise TransactionError("public gate target acceptance-receipt path is not canonical")
+    forward_digest = record.get("forward_install_journal_sha256")
+    if forward_digest is not None:
+        if not isinstance(forward_digest, str) or not (
+            operation == "rollback" or (operation == "install" and phase in {"baseline-current-restore-pending", "baseline-current-restored"})
+        ):
+            raise TransactionError("forward install evidence binding is invalid")
+        forward_path = shared / "forward-release-evidence" / f"{forward_digest}.json"
+        forward_raw = _read_private_state_bytes(forward_path, label="forward install evidence")
+        if hashlib.sha256(forward_raw).hexdigest() != forward_digest:
+            raise TransactionError("forward install evidence digest differs")
+    elif operation == "rollback" and phase in {
+        "prepared", "venv-transitioned", "current-switched", "pointers-switched",
+        "rollback-runtime-pending", "rollback-cache-purged", "services-restarted",
+        "host-smoke-passed", "nginx-applied", "rollback-runtime-applied",
+    } and record.get("baseline_compatibility_receipt_sha256") is not None:
+        raise TransactionError("gated rollback target identity is missing")
     current_before_identity = record.get("current_before_identity")
     previous_before_identity = record.get("previous_before_identity")
     candidate_identity = record.get("candidate_identity")
@@ -1213,12 +1435,29 @@ def _validate_quiesce_record(
     version = record.get("version")
     if version == QUIESCE_STATE_VERSION:
         expected_keys = QUIESCE_RECORD_KEYS
+        accepted_keys = {frozenset(QUIESCE_RECORD_KEYS), frozenset(QUIESCE_RECORD_KEYS - {"baseline_ci_receipt_sha256"})}
+    elif version == LEGACY_QUIESCE_STATE_VERSION_V2:
+        expected_keys = QUIESCE_RECORD_KEYS_V2
+        accepted_keys = {frozenset(QUIESCE_RECORD_KEYS_V2)}
     elif version == LEGACY_QUIESCE_STATE_VERSION:
         expected_keys = LEGACY_QUIESCE_RECORD_KEYS
+        accepted_keys = {frozenset(LEGACY_QUIESCE_RECORD_KEYS)}
     else:
         expected_keys = set()
-    if set(record) != expected_keys:
+        accepted_keys = set()
+    if frozenset(record) not in accepted_keys:
         raise TransactionError("pre-quiesce receipt schema is invalid")
+    if version in {LEGACY_QUIESCE_STATE_VERSION, LEGACY_QUIESCE_STATE_VERSION_V2}:
+        record = {
+            **record,
+            "candidate_source_sha": None,
+            "candidate_artifact_sha256": None,
+            "candidate_ci_receipt_sha256": None,
+            "baseline_ci_receipt_sha256": None,
+            "baseline_compatibility_receipt_sha256": None,
+        }
+    elif "baseline_ci_receipt_sha256" not in record:
+        record = {**record, "baseline_ci_receipt_sha256": None}
     if record.get("operation") != "install":
         raise TransactionError("pre-quiesce receipt operation is invalid")
     if record.get("phase") != "quiesce-pending":
@@ -1255,6 +1494,25 @@ def _validate_quiesce_record(
         raise TransactionError("pre-quiesce candidate release is missing")
     if candidate in {current_before, previous_before}:
         raise TransactionError("pre-quiesce candidate is already active")
+    for field, length in (("candidate_source_sha", 40), ("candidate_artifact_sha256", 64),
+                          ("candidate_ci_receipt_sha256", 64), ("baseline_ci_receipt_sha256", 64),
+                          ("baseline_compatibility_receipt_sha256", 64)):
+        value = record.get(field)
+        if value is not None and (not isinstance(value, str) or re.fullmatch(rf"[0-9a-f]{{{length}}}", value) is None):
+            raise TransactionError(f"pre-quiesce {field} is invalid")
+    gate_operation_id = record.get("public_gate_operation_id")
+    if gate_operation_id is not None and (
+        not isinstance(gate_operation_id, str)
+        or OPERATION_ID_PATTERN.fullmatch(gate_operation_id) is None
+    ):
+        raise TransactionError("pre-quiesce public gate operation identity is invalid")
+    for field in ("public_gate_receipt_sha256", "public_gate_quiesce_sha256"):
+        value = record.get(field)
+        if value is not None and (not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None):
+            raise TransactionError(f"pre-quiesce {field} is invalid")
+    gate_values = (gate_operation_id, record.get("public_gate_receipt_sha256"), record.get("public_gate_quiesce_sha256"))
+    if any(value is not None for value in gate_values) and not all(value is not None for value in gate_values):
+        raise TransactionError("pre-quiesce public gate evidence is incomplete")
     shared_env = shared / ".env.platform"
     shared_env_before = record.get("shared_env_before")
     if shared_env_before is not None:
@@ -1428,10 +1686,879 @@ def create_record(
         "timer_active_before": None,
         "timer_enabled_before": None,
         "systemd_state_before": None,
+        "candidate_source_sha": None,
+        "candidate_artifact_sha256": None,
+        "candidate_ci_receipt_sha256": None,
+        "baseline_ci_receipt_sha256": None,
+        "baseline_compatibility_receipt_sha256": None,
+        "public_gate_operation_id": None,
+        "public_gate_receipt_sha256": None,
+        "public_gate_quiesce_sha256": None,
+        "public_gate_stage_receipt_sha256": None,
+        "candidate_host_receipt_sha256": None,
+        "public_gate_target_release": None,
+        "public_gate_target_source_sha": None,
+        "public_gate_target_artifact_sha256": None,
+        "public_gate_target_ci_receipt_sha256": None,
+        "public_gate_target_ci_receipt_path": None,
+        "public_gate_prior_open_receipt_sha256": None,
+        "forward_install_journal_sha256": None,
+        "recovery_authorized_from_phase": None,
         "profile_access_cache_purge_proof": None,
     }
     validated = _validate_record(state, record)
     _write_record(state, _record_for_write(validated), creating=True)
+
+
+def _read_candidate_gate_file(path: Path, expected: Path, *, label: str) -> tuple[dict[str, object], str]:
+    if path != expected:
+        raise TransactionError(f"{label} path is not canonical")
+    try:
+        metadata = path.lstat()
+        if (not stat.S_ISREG(metadata.st_mode) or stat.S_ISLNK(metadata.st_mode)
+                or metadata.st_uid != 0 or metadata.st_gid != 0
+                or stat.S_IMODE(metadata.st_mode) != 0o600 or metadata.st_nlink != 1
+                or metadata.st_size > 128 * 1024):
+            raise TransactionError(f"{label} file owner or mode is unsafe")
+        raw = path.read_bytes()
+        after = path.lstat()
+    except OSError as exc:
+        raise TransactionError(f"{label} file is unavailable") from exc
+    if (metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns) != (
+            after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
+        raise TransactionError(f"{label} file changed while being read")
+    try:
+        value = json.loads(raw.decode("ascii"), object_pairs_hook=_strict_object)
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise TransactionError(f"{label} JSON is malformed") from exc
+    if not isinstance(value, dict):
+        raise TransactionError(f"{label} JSON is not an object")
+    return cast(dict[str, object], value), hashlib.sha256(raw).hexdigest()
+
+
+def _candidate_receipt_helpers(app: Path) -> dict[str, object]:
+    helper_path = Path(__file__).resolve().with_name("platform_candidate_acceptance_receipt.py")
+    try:
+        namespace = runpy.run_path(str(helper_path))
+    except Exception as exc:
+        raise TransactionError("candidate acceptance validator is unavailable") from exc
+    namespace["APP_DIR"] = app
+    return namespace
+
+
+def _read_receipt_json(helpers: dict[str, object], path: Path, *, label: str) -> tuple[bytes, dict[str, object]]:
+    reader = cast(object, helpers.get("_read_root_private"))
+    parser = cast(object, helpers.get("_strict_json"))
+    if not callable(reader) or not callable(parser):
+        raise TransactionError("candidate receipt validators are unavailable")
+    try:
+        raw = cast(bytes, reader(path, limit=256 * 1024))
+        value = cast(dict[str, object], parser(raw, f"{label}_invalid"))
+    except Exception as exc:
+        raise TransactionError(f"{label} is not an authenticated private receipt") from exc
+    return raw, value
+
+
+def _candidate_acceptance_identity(
+    helpers: dict[str, object], app: Path, release: Path, digest: str
+) -> tuple[bytes, dict[str, object]]:
+    if re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+        raise TransactionError("candidate acceptance digest is invalid")
+    path = app / "shared/candidate-acceptance" / release.name / f"{digest}.json"
+    raw, value = _read_receipt_json(helpers, path, label="candidate acceptance receipt")
+    if hashlib.sha256(raw).hexdigest() != digest:
+        raise TransactionError("candidate acceptance receipt digest differs")
+    source = value.get("source_sha")
+    slug = value.get("release_slug")
+    artifact = value.get("artifact_sha256")
+    slug_match = re.fullmatch(r"gha-([1-9][0-9]{0,31})-([1-9][0-9]{0,31})-([0-9a-f]{12})", slug) if isinstance(slug, str) else None
+    if (
+        not isinstance(source, str) or re.fullmatch(r"[0-9a-f]{40}", source) is None
+        or slug != release.name or slug_match is None or slug_match.group(3) != source[:12]
+        or not isinstance(artifact, str) or re.fullmatch(r"[0-9a-f]{64}", artifact) is None
+    ):
+        raise TransactionError("candidate acceptance receipt release identity differs")
+    expected = {
+        "source_sha": source,
+        "release_slug": slug,
+        "archive_sha256": artifact,
+        "outer_artifact_id": value.get("outer_artifact_id"),
+        "outer_artifact_digest": value.get("outer_artifact_digest"),
+        "archive_origin_run_id": slug_match.group(1),
+        "archive_origin_run_attempt": slug_match.group(2),
+        "workflow_run_id": value.get("workflow_run_id"),
+        "workflow_run_attempt": value.get("workflow_run_attempt"),
+        "classifier_run_id": value.get("classifier_run_id"),
+        "classifier_run_attempt": value.get("classifier_run_attempt"),
+        "security_provenance_digest": value.get("security_provenance_digest") or "none",
+        "baseline_proof_digest": value.get("baseline_runtime_proof_digest") or "none",
+        "candidate_receipt_sha256": digest,
+    }
+    validator = cast(object, helpers.get("validate_receipt"))
+    if not callable(validator):
+        raise TransactionError("candidate receipt validator is unavailable")
+    try:
+        validated = cast(dict[str, object], validator(raw, expected=expected))
+    except Exception as exc:
+        raise TransactionError("candidate acceptance receipt content is invalid") from exc
+    return raw, validated
+
+
+def _release_json_identity(release: Path) -> tuple[bytes, dict[str, object]]:
+    path = release / "RELEASE.json"
+    try:
+        metadata = path.lstat()
+        if (
+            not stat.S_ISREG(metadata.st_mode) or stat.S_ISLNK(metadata.st_mode)
+            or metadata.st_uid != 0 or metadata.st_gid != 0
+            or stat.S_IMODE(metadata.st_mode) != 0o444 or metadata.st_nlink != 1
+            or metadata.st_size < 1 or metadata.st_size > 256 * 1024
+        ):
+            raise TransactionError("release metadata owner or mode is unsafe")
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+    except OSError as exc:
+        raise TransactionError("release metadata is unavailable") from exc
+    try:
+        opened = os.fstat(descriptor)
+        if (opened.st_dev, opened.st_ino) != (metadata.st_dev, metadata.st_ino):
+            raise TransactionError("release metadata changed before reading")
+        raw = os.read(descriptor, 256 * 1024 + 1)
+        after = os.fstat(descriptor)
+        if len(raw) != opened.st_size or after.st_mtime_ns != opened.st_mtime_ns:
+            raise TransactionError("release metadata changed while reading")
+    finally:
+        os.close(descriptor)
+    try:
+        value = json.loads(raw.decode("ascii"), object_pairs_hook=_strict_object)
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise TransactionError("release metadata JSON is invalid") from exc
+    if not isinstance(value, dict):
+        raise TransactionError("release metadata JSON is not an object")
+    return raw, cast(dict[str, object], value)
+
+
+def _verify_compatibility_pair(
+    helpers: dict[str, object], app: Path, baseline_release: Path, candidate_release: Path,
+    baseline_ci_digest: str, candidate_ci_digest: str, compatibility_digest: str,
+) -> tuple[dict[str, object], dict[str, object], dict[str, object]]:
+    if any(re.fullmatch(r"[0-9a-f]{64}", value) is None for value in (
+        baseline_ci_digest, candidate_ci_digest, compatibility_digest
+    )):
+        raise TransactionError("rollback acceptance or compatibility digest is invalid")
+    baseline_raw, baseline = _candidate_acceptance_identity(
+        helpers, app, baseline_release, baseline_ci_digest
+    )
+    candidate_raw, candidate = _candidate_acceptance_identity(
+        helpers, app, candidate_release, candidate_ci_digest
+    )
+    compatibility_path = (
+        app / "shared/baseline-compatibility" / baseline_release.name
+        / f"{compatibility_digest}.json"
+    )
+    compatibility_raw, compatibility = _read_receipt_json(
+        helpers, compatibility_path, label="baseline compatibility receipt"
+    )
+    if hashlib.sha256(compatibility_raw).hexdigest() != compatibility_digest:
+        raise TransactionError("baseline compatibility receipt digest differs")
+    baseline_identity = compatibility.get("baseline")
+    candidate_identity = compatibility.get("candidate")
+    if not isinstance(baseline_identity, dict) or not isinstance(candidate_identity, dict):
+        raise TransactionError("baseline compatibility tuple is malformed")
+    expected_identity_keys = {
+        "source_sha", "release_slug", "artifact_sha256", "release_json_sha256",
+        "outer_artifact_id", "outer_artifact_digest", "run_id", "run_attempt",
+    }
+    if set(baseline_identity) != expected_identity_keys or set(candidate_identity) != expected_identity_keys:
+        raise TransactionError("baseline compatibility tuple fields are invalid")
+    for release, receipt, identity, label in (
+        (baseline_release, baseline, baseline_identity, "baseline"),
+        (candidate_release, candidate, candidate_identity, "candidate"),
+    ):
+        release_raw, release_data = _release_json_identity(release)
+        slug_match = re.fullmatch(r"gha-([1-9][0-9]{0,31})-([1-9][0-9]{0,31})-([0-9a-f]{12})", release.name)
+        expected_run = (slug_match.group(1), slug_match.group(2)) if slug_match else (None, None)
+        if (
+            identity.get("release_slug") != release.name
+            or identity.get("source_sha") != receipt.get("source_sha")
+            or identity.get("artifact_sha256") != receipt.get("artifact_sha256")
+            or identity.get("outer_artifact_id") != receipt.get("outer_artifact_id")
+            or identity.get("outer_artifact_digest") != receipt.get("outer_artifact_digest")
+            or identity.get("run_id") != expected_run[0]
+            or identity.get("run_attempt") != expected_run[1]
+            or identity.get("release_json_sha256") != hashlib.sha256(release_raw).hexdigest()
+            or release_data.get("release_slug") != release.name
+            or release_data.get("source_git_commit") != receipt.get("source_sha")
+            or type(release_data.get("artifact_format_version")) is not int
+            or release_data.get("artifact_format_version") != 1
+        ):
+            raise TransactionError(f"baseline compatibility {label} identity differs from its receipt")
+    verifier = cast(object, helpers.get("verify_and_store_baseline_compatibility"))
+    if not callable(verifier):
+        raise TransactionError("baseline compatibility validator is unavailable")
+    try:
+        verifier(
+            app_dir=app, raw=compatibility_raw, receipt_sha256=compatibility_digest,
+            baseline=baseline_identity, candidate=candidate_identity, persist=False,
+        )
+    except Exception as exc:
+        raise TransactionError("baseline compatibility receipt is invalid") from exc
+    return baseline, candidate, compatibility
+
+
+def _verify_forward_install_authority(
+    app: Path,
+    *,
+    current_release: Path,
+    baseline_release: Path,
+    candidate_ci_digest: str,
+    baseline_ci_digest: str,
+    compatibility_digest: str,
+    require_opened: bool,
+    transaction: dict[str, object] | None = None,
+) -> tuple[dict[str, object], dict[str, object], str | None]:
+    helpers = _candidate_receipt_helpers(app)
+    baseline, candidate, _compatibility = _verify_compatibility_pair(
+        helpers, app, baseline_release, current_release,
+        baseline_ci_digest, candidate_ci_digest, compatibility_digest,
+    )
+    current_pointer = _read_pointer(app, "current")
+    previous_pointer = _read_pointer(app, "previous")
+    if current_pointer != current_release or previous_pointer != baseline_release:
+        raise TransactionError("live pointers do not match the P-to-E rollback topology")
+    gate_path = app / "shared" / ".release-public-gate.json"
+    gate, gate_digest = _read_candidate_gate_file(
+        gate_path, app / "shared" / ".release-public-gate.json", label="prior opened public gate"
+    )
+    expected_candidate = {
+        "operation": "install",
+        "app_dir": str(app),
+        "candidate_release": str(current_release),
+        "candidate_source_sha": candidate.get("source_sha"),
+        "candidate_artifact_sha256": candidate.get("artifact_sha256"),
+        "candidate_ci_receipt_sha256": candidate_ci_digest,
+        "baseline_ci_receipt_sha256": baseline_ci_digest,
+        "baseline_compatibility_receipt_sha256": compatibility_digest,
+    }
+    if transaction is not None:
+        expected_candidate["current_before"] = transaction.get("current_before")
+        expected_candidate["previous_before"] = transaction.get("previous_before")
+    if any(gate.get(field) != value for field, value in expected_candidate.items()):
+        raise TransactionError("prior install gate does not bind exact P and E acceptance")
+    if require_opened and gate.get("state") != "opened":
+        raise TransactionError("prior P install has no durable opened gate proof")
+    if gate.get("state") == "opened":
+        verifier = cast(object, helpers.get("verify_opened_gate"))
+        if not callable(verifier):
+            raise TransactionError("opened candidate gate verifier is unavailable")
+        try:
+            verifier(
+                app_dir=app,
+                source_sha=str(candidate["source_sha"]),
+                release_slug=current_release.name,
+                archive_sha256=str(candidate["artifact_sha256"]),
+                candidate_receipt_sha256=candidate_ci_digest,
+                baseline_source_sha=str(baseline["source_sha"]),
+                baseline_release_slug=baseline_release.name,
+                baseline_archive_sha256=str(baseline["artifact_sha256"]),
+                baseline_receipt_sha256=baseline_ci_digest,
+                baseline_compatibility_receipt_sha256=compatibility_digest,
+            )
+        except Exception as exc:
+            raise TransactionError("prior opened P gate evidence is invalid") from exc
+    elif not require_opened:
+        if gate.get("state") not in {"closed", "opened"}:
+            raise TransactionError("failed P install has no closed or opened gate journal")
+        if transaction is None:
+            raise TransactionError("failed P install authority has no transaction journal")
+        if gate.get("operation_id") != transaction.get("public_gate_operation_id"):
+            raise TransactionError("failed P gate operation identity differs from its journal")
+        if gate.get("baseline_ci_receipt_sha256") != transaction.get("baseline_ci_receipt_sha256"):
+            raise TransactionError("failed P baseline receipt digest differs from its journal")
+        if gate.get("baseline_compatibility_receipt_sha256") != transaction.get("baseline_compatibility_receipt_sha256"):
+            raise TransactionError("failed P compatibility digest differs from its journal")
+        if gate.get("state") == "closed" and gate_digest != transaction.get("public_gate_receipt_sha256"):
+            raise TransactionError("failed P closed gate digest differs from its journal")
+        if gate.get("state") == "opened" and gate.get("closed_receipt_sha256") != transaction.get("public_gate_receipt_sha256"):
+            raise TransactionError("failed P opened gate does not preserve its closed receipt binding")
+    return baseline, candidate, gate_digest if gate.get("state") == "opened" else None
+
+
+def _verify_saved_baseline_authority(
+    record: dict[str, object], app: Path
+) -> tuple[dict[str, object], dict[str, object], dict[str, object]]:
+    """Verify original E/P acceptance and compatibility bytes without requiring P to be installed."""
+    baseline_release = Path(cast(str, record.get("current_before")))
+    candidate_release = Path(cast(str, record.get("candidate_release")))
+    baseline_digest = record.get("baseline_ci_receipt_sha256")
+    candidate_digest = record.get("candidate_ci_receipt_sha256")
+    compatibility_digest = record.get("baseline_compatibility_receipt_sha256")
+    if not all(isinstance(value, str) for value in (baseline_digest, candidate_digest, compatibility_digest)):
+        raise TransactionError("saved E/P acceptance bindings are incomplete")
+    helpers = _candidate_receipt_helpers(app)
+    _baseline_raw, baseline = _candidate_acceptance_identity(helpers, app, baseline_release, cast(str, baseline_digest))
+    _candidate_raw, candidate = _candidate_acceptance_identity(helpers, app, candidate_release, cast(str, candidate_digest))
+    release_raw, release_data = _release_json_identity(baseline_release)
+    if (release_data.get("release_slug") != baseline_release.name
+            or release_data.get("source_git_commit") != baseline.get("source_sha")):
+        raise TransactionError("saved E release manifest identity differs")
+    compatibility_path = app / "shared/baseline-compatibility" / baseline_release.name / f"{compatibility_digest}.json"
+    compatibility_raw, compatibility = _read_receipt_json(helpers, compatibility_path, label="baseline compatibility receipt")
+    if hashlib.sha256(compatibility_raw).hexdigest() != compatibility_digest:
+        raise TransactionError("baseline compatibility receipt digest differs")
+    baseline_tuple = compatibility.get("baseline")
+    candidate_tuple = compatibility.get("candidate")
+    tuple_keys = {"source_sha", "release_slug", "artifact_sha256", "release_json_sha256", "outer_artifact_id", "outer_artifact_digest", "run_id", "run_attempt"}
+    if not isinstance(baseline_tuple, dict) or not isinstance(candidate_tuple, dict) or set(baseline_tuple) != tuple_keys or set(candidate_tuple) != tuple_keys:
+        raise TransactionError("saved baseline compatibility tuple is malformed")
+    def matches_receipt(identity: dict[str, object], receipt: dict[str, object], slug: str) -> bool:
+        match = re.fullmatch(r"gha-([1-9][0-9]{0,31})-([1-9][0-9]{0,31})-[0-9a-f]{12}", slug)
+        return bool(match and identity.get("release_slug") == slug
+                    and identity.get("source_sha") == receipt.get("source_sha")
+                    and identity.get("artifact_sha256") == receipt.get("artifact_sha256")
+                    and identity.get("outer_artifact_id") == receipt.get("outer_artifact_id")
+                    and identity.get("outer_artifact_digest") == receipt.get("outer_artifact_digest")
+                    and identity.get("run_id") == match.group(1)
+                    and identity.get("run_attempt") == match.group(2))
+    if (not matches_receipt(baseline_tuple, baseline, baseline_release.name)
+            or not matches_receipt(candidate_tuple, candidate, candidate_release.name)
+            or baseline_tuple.get("release_json_sha256") != hashlib.sha256(release_raw).hexdigest()):
+        raise TransactionError("saved E/P compatibility tuple differs from authenticated acceptance")
+    verifier = cast(object, helpers.get("verify_and_store_baseline_compatibility"))
+    if not callable(verifier):
+        raise TransactionError("baseline compatibility validator is unavailable")
+    try:
+        verifier(app_dir=app, raw=compatibility_raw, receipt_sha256=cast(str, compatibility_digest),
+                 baseline=baseline_tuple, candidate=candidate_tuple, persist=False)
+    except Exception as exc:
+        raise TransactionError("saved baseline compatibility receipt is invalid") from exc
+    return baseline, candidate, compatibility
+
+
+def restore_current_from_install(state: Path, *, app_dir: Path, systemd_state: Path, systemctl: str) -> None:
+    """Prepare the unchanged E pointer under maintenance after a pre-switch install failure."""
+    if os.geteuid() != 0:
+        raise TransactionError("release transactions require root")
+    if systemctl != "/usr/bin/systemctl":
+        raise TransactionError("baseline-current restore requires the fixed systemctl path")
+    record = _load_record(state)
+    app = Path(app_dir)
+    _safe_directory(app, label="application directory")
+    if state != app / "shared" / STATE_NAME or record.get("operation") != "install":
+        raise TransactionError("baseline-current restore requires the canonical install journal")
+    if record.get("phase") not in {"recovery-authorized", "baseline-current-restore-pending"}:
+        raise TransactionError("baseline-current restore requires authorized install recovery")
+    if (record.get("phase") == "recovery-authorized"
+            and record.get("recovery_authorized_from_phase") in POST_SWITCH_INSTALL_RECOVERY_PHASES):
+        raise TransactionError("baseline-current restore cannot use a post-switch install phase")
+    baseline_release = Path(cast(str, record.get("current_before")))
+    if _read_pointer(app, "current") != baseline_release or _read_pointer(app, "previous") != _release_target(record.get("previous_before"), app / "releases", label="previous release"):
+        raise TransactionError("baseline-current restore is only valid before pointer switch")
+    _restore_venv(record)
+    _verify_saved_baseline_authority(record, app)
+    expected_systemd_state = app / "shared" / SYSTEMD_STATE_NAME
+    if systemd_state != expected_systemd_state or _lexists(systemd_state):
+        raise TransactionError("baseline-current restore cannot reuse a rollback systemd receipt")
+    gate_path = app / "shared" / ".release-public-gate.json"
+    gate, gate_digest = _read_candidate_gate_file(gate_path, gate_path, label="closed install gate")
+    if (gate.get("state") != "closed" or gate.get("operation") != "install"
+            or gate.get("operation_id") != record.get("public_gate_operation_id")
+            or gate_digest != record.get("public_gate_receipt_sha256")
+            or gate.get("quiesce_state_sha256") != record.get("public_gate_quiesce_sha256")
+            or gate.get("current_before") != str(baseline_release)
+            or gate.get("baseline_ci_receipt_sha256") != record.get("baseline_ci_receipt_sha256")
+            or gate.get("baseline_compatibility_receipt_sha256") != record.get("baseline_compatibility_receipt_sha256")):
+        raise TransactionError("closed gate does not bind the exact E baseline")
+    if record.get("forward_install_journal_sha256") is None:
+        raw = _read_private_state_bytes(state, label="forward install journal")
+        record["forward_install_journal_sha256"] = _write_forward_evidence(app, raw)
+    record["phase"] = "baseline-current-restore-pending"
+    _write_record(state, _record_for_write(record), creating=False)
+
+
+def restore_baseline_current_services(state: Path, *, systemctl: str) -> None:
+    """Restore the exact pre-install owned service and timer state under E."""
+    systemctl = _systemctl_path(systemctl)
+    record = _load_record(state)
+    app = cast(Path, record["app"])
+    if (record.get("operation") != "install" or record.get("phase") != "baseline-current-restore-pending"
+            or _read_pointer(app, "current") != record.get("current_before_path")
+            or _read_pointer(app, "previous") != record.get("previous_before_path")):
+        raise TransactionError("install transaction is not ready to restore baseline services")
+    validate_service_snapshot(state, require="present")
+    _restore_venv(record)
+    service_state = cast(dict[str, str], record["service_state_before"])
+    service_enabled = cast(dict[str, str], record["service_enabled_before"])
+    for unit in SERVICE_UNITS:
+        enabled = service_enabled[unit]
+        _run_systemctl(systemctl, "enable" if enabled == "enabled" else "disable", unit)
+        if _read_systemctl_enabled(systemctl, unit) != enabled:
+            raise TransactionError("baseline service enablement was not restored")
+        expected = service_state[unit]
+        _run_systemctl(systemctl, "restart" if expected == "active" else "stop", unit)
+        if _read_systemctl_state(systemctl, unit) != expected:
+            raise TransactionError("baseline service state was not restored")
+    timer_active = "active" if record["timer_active_before"] else "inactive"
+    timer_enabled = cast(str, record["timer_enabled_before"])
+    _run_systemctl(systemctl, "enable" if timer_enabled == "enabled" else "disable", "deadlock-cloudflare-ips.timer")
+    if _read_systemctl_enabled(systemctl, "deadlock-cloudflare-ips.timer") != timer_enabled:
+        raise TransactionError("baseline timer enablement was not restored")
+    _run_systemctl(systemctl, "start" if timer_active == "active" else "stop", "deadlock-cloudflare-ips.timer")
+    if _read_systemctl_state(systemctl, "deadlock-cloudflare-ips.timer") != timer_active:
+        raise TransactionError("baseline timer state was not restored")
+
+
+def complete_baseline_current_restore(state: Path) -> None:
+    record = _load_record(state)
+    phase = record.get("phase")
+    if record.get("operation") != "install" or phase not in {
+        "baseline-current-restore-pending", "baseline-current-restored"
+    }:
+        raise TransactionError("baseline-current restore is not pending")
+    app = Path(cast(str, record["app_dir"]))
+    gate_path = app / "shared" / ".release-public-gate.json"
+    gate, _ = _read_candidate_gate_file(gate_path, gate_path, label="restored baseline gate")
+    if gate.get("state") != "baseline-restored" or gate.get("operation_id") != record.get("public_gate_operation_id"):
+        raise TransactionError("public gate has no exact baseline-restored proof")
+    baseline, _candidate, _compatibility = _verify_saved_baseline_authority(record, app)
+    proof_digest = gate.get("baseline_host_proof_sha256")
+    if not isinstance(proof_digest, str) or re.fullmatch(r"[0-9a-f]{64}", proof_digest) is None:
+        raise TransactionError("baseline-restored gate has no exact baseline host proof digest")
+    proof_reader = runpy.run_path(
+        str(Path(__file__).resolve().with_name("platform_candidate_acceptance_receipt.py"))
+    )["read_bound_host_proof"]
+    try:
+        proof_raw = proof_reader(
+            app / "shared", proof_name=".baseline-current-host-gate.json",
+            proof_sha256=proof_digest, operation_id=cast(str, gate.get("operation_id")),
+            kind="platform-baseline-current-host-gate",
+        )
+        proof = json.loads(proof_raw.decode("ascii"))
+    except Exception as exc:
+        raise TransactionError("exact baseline-current host proof is unavailable or invalid") from exc
+    if not isinstance(proof, dict):
+        raise TransactionError("baseline-current host proof is malformed")
+    transaction_raw = _read_private_state_bytes(state, label="baseline-current transaction")
+    proof_transaction_raw = transaction_raw
+    if phase == "baseline-current-restored":
+        pending_projection = dict(record)
+        pending_projection["phase"] = "baseline-current-restore-pending"
+        proof_transaction_raw = (
+            json.dumps(_record_for_write(pending_projection), ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+            + "\n"
+        ).encode("ascii")
+    gate_helpers = runpy.run_path(str(Path(__file__).resolve().with_name("platform_nginx_public_gate.py")))
+    target = Path(cast(str, record["current_before"]))
+    if (_read_pointer(app, "current") != target
+            or _read_pointer(app, "previous") != _release_target(record.get("previous_before"), app / "releases", label="previous release")
+            or gate.get("baseline_target_release") != str(target)
+            or gate.get("baseline_target_source_sha") != baseline.get("source_sha")
+            or gate.get("baseline_target_artifact_sha256") != baseline.get("artifact_sha256")
+            or gate.get("baseline_target_ci_receipt_sha256") != record.get("baseline_ci_receipt_sha256")
+            or gate.get("baseline_host_proof_sha256") != proof_digest
+            or proof.get("kind") != "platform-baseline-current-host-gate"
+            or proof.get("status") != "passed"
+            or proof.get("baseline_release") != str(target)
+            or proof.get("baseline_source_sha") != baseline.get("source_sha")
+            or proof.get("baseline_artifact_sha256") != baseline.get("artifact_sha256")
+            or proof.get("baseline_ci_receipt_sha256") != record.get("baseline_ci_receipt_sha256")
+            or proof.get("baseline_static_sha256") != gate_helpers["_static_tree_digest"](target)
+            or proof.get("baseline_timer_active") != ("active" if record.get("timer_active_before") is True else "inactive")
+            or proof.get("baseline_timer_enabled") != record.get("timer_enabled_before")
+            or proof.get("transaction_sha256") != hashlib.sha256(proof_transaction_raw).hexdigest()):
+        raise TransactionError("baseline current pointer or proof identity changed during restore")
+    if phase == "baseline-current-restore-pending":
+        record["phase"] = "baseline-current-restored"
+        _write_record(state, _record_for_write(record), creating=False)
+    state.unlink()
+    _fsync_directory(state.parent)
+
+
+def _write_forward_evidence(app: Path, raw: bytes) -> str:
+    digest = hashlib.sha256(raw).hexdigest()
+    shared = app / "shared"
+    directory = shared / "forward-release-evidence"
+    try:
+        if not _lexists(directory):
+            os.mkdir(directory, 0o700)
+            _fsync_directory(shared)
+        _safe_directory(directory, label="forward release evidence directory")
+        target = directory / f"{digest}.json"
+        if _lexists(target):
+            existing = _read_private_state_bytes(target, label="forward release evidence")
+            if existing != raw:
+                raise TransactionError("forward release evidence content address collided")
+            return digest
+        descriptor = os.open(
+            target,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        try:
+            os.fchown(descriptor, 0, 0)
+            view = memoryview(raw)
+            while view:
+                written = os.write(descriptor, view)
+                if written <= 0:
+                    raise TransactionError("forward release evidence could not be written")
+                view = view[written:]
+            os.fchmod(descriptor, 0o600)
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        _fsync_directory(directory)
+        return digest
+    except OSError as exc:
+        raise TransactionError("forward release evidence could not be persisted") from exc
+
+
+def _bind_rollback_target(
+    record: dict[str, object], app: Path, target_release: Path, baseline: dict[str, object],
+    baseline_ci_digest: str, compatibility_digest: str,
+) -> None:
+    record["baseline_ci_receipt_sha256"] = baseline_ci_digest
+    record["baseline_compatibility_receipt_sha256"] = compatibility_digest
+    record["public_gate_target_release"] = str(target_release)
+    record["public_gate_target_source_sha"] = baseline.get("source_sha")
+    record["public_gate_target_artifact_sha256"] = baseline.get("artifact_sha256")
+    record["public_gate_target_ci_receipt_sha256"] = baseline_ci_digest
+    record["public_gate_target_ci_receipt_path"] = str(
+        app / "shared/candidate-acceptance" / target_release.name / f"{baseline_ci_digest}.json"
+    )
+
+
+def create_rollback_from_opened_install(
+    state: Path, *, app_dir: Path, shared_venv: Path, peer: Path,
+    snapshot: Path, transition: str,
+) -> None:
+    """Create a rollback only from the exact successful P opened receipt."""
+    if os.geteuid() != 0:
+        raise TransactionError("release transactions require root")
+    app = _safe_directory(app_dir, label="application directory")
+    shared = app_dir / "shared"
+    if state != shared / STATE_NAME:
+        raise TransactionError("opened-install rollback state path is invalid")
+    if _lexists(state):
+        raise TransactionError("a release operation is already pending")
+    current_release = _read_pointer(app_dir, "current")
+    baseline_release = _read_pointer(app_dir, "previous")
+    if current_release is None or baseline_release is None or current_release == baseline_release:
+        raise TransactionError("P-to-E rollback pointers are unavailable")
+    gate_path = shared / ".release-public-gate.json"
+    gate, _ = _read_candidate_gate_file(gate_path, gate_path, label="opened P gate")
+    candidate_ci_digest = gate.get("candidate_ci_receipt_sha256")
+    baseline_ci_digest = gate.get("baseline_ci_receipt_sha256")
+    compatibility_digest = gate.get("baseline_compatibility_receipt_sha256")
+    if not all(isinstance(value, str) for value in (candidate_ci_digest, baseline_ci_digest, compatibility_digest)):
+        raise TransactionError("opened P gate acceptance bindings are incomplete")
+    baseline, candidate, prior_open_digest = _verify_forward_install_authority(
+        app_dir, current_release=current_release, baseline_release=baseline_release,
+        candidate_ci_digest=cast(str, candidate_ci_digest),
+        baseline_ci_digest=cast(str, baseline_ci_digest),
+        compatibility_digest=cast(str, compatibility_digest), require_opened=True,
+    )
+    if transition not in {"exchange", "none"}:
+        raise TransactionError("opened-install rollback venv transition is unsupported")
+    expected_peer = current_release / ".rollback/shared-venv-before-install"
+    expected_snapshot = expected_peer
+    if peer != expected_peer or snapshot != expected_snapshot:
+        raise TransactionError("opened-install rollback venv snapshot path is not canonical")
+    create_record(
+        state,
+        operation="rollback",
+        app_dir=app_dir,
+        current_before=str(current_release),
+        previous_before=str(baseline_release),
+        candidate_release=current_release,
+        shared_venv=shared_venv,
+        peer=peer,
+        snapshot=snapshot,
+        transition=transition,
+        remove_env_on_recovery=False,
+    )
+    record = _load_record(state)
+    record["candidate_source_sha"] = candidate.get("source_sha")
+    record["candidate_artifact_sha256"] = candidate.get("artifact_sha256")
+    record["candidate_ci_receipt_sha256"] = candidate_ci_digest
+    record["public_gate_prior_open_receipt_sha256"] = prior_open_digest
+    _bind_rollback_target(
+        record, app_dir, baseline_release, baseline,
+        cast(str, baseline_ci_digest), cast(str, compatibility_digest),
+    )
+    validated = _validate_record(state, record)
+    _write_record(state, _record_for_write(validated), creating=False)
+
+
+def create_rollback_from_install(state: Path, *, app_dir: Path) -> None:
+    """Convert an explicitly authorized failed install into P-to-E rollback."""
+    record = _load_record(state)
+    app = Path(cast(str, record["app_dir"]))
+    if state != app / "shared" / STATE_NAME or app != app_dir:
+        raise TransactionError("failed-install rollback state path is invalid")
+    if record.get("operation") != "install" or record.get("phase") != "recovery-authorized":
+        raise TransactionError("failed-install rollback requires explicit recovery authorization")
+    if record.get("recovery_authorized_from_phase") not in POST_SWITCH_INSTALL_RECOVERY_PHASES:
+        raise TransactionError("failed install was not authorized from a post-switch phase")
+    candidate_release = Path(cast(str, record["candidate_release"]))
+    baseline_release = Path(cast(str, record["current_before"]))
+    if _read_pointer(app, "current") != candidate_release or _read_pointer(app, "previous") != baseline_release:
+        raise TransactionError("failed-install rollback requires current P and previous E")
+    candidate_ci_digest = record.get("candidate_ci_receipt_sha256")
+    baseline_ci_digest = record.get("baseline_ci_receipt_sha256")
+    compatibility_digest = record.get("baseline_compatibility_receipt_sha256")
+    if not all(isinstance(value, str) for value in (candidate_ci_digest, baseline_ci_digest, compatibility_digest)):
+        raise TransactionError("failed-install acceptance bindings are incomplete")
+    baseline, candidate, _prior_open_digest = _verify_forward_install_authority(
+        app, current_release=candidate_release, baseline_release=baseline_release,
+        candidate_ci_digest=cast(str, candidate_ci_digest),
+        baseline_ci_digest=cast(str, baseline_ci_digest),
+        compatibility_digest=cast(str, compatibility_digest), require_opened=False,
+        transaction=record,
+    )
+    raw_forward = _read_private_state_bytes(state, label="failed forward install journal")
+    forward_digest = _write_forward_evidence(app, raw_forward)
+    rollback = {key: record[key] for key in RECORD_KEYS}
+    rollback_snapshot = candidate_release / ".rollback/shared-venv-before-install"
+    rollback_transition = "exchange" if record.get("transition") == "exchange" else "none"
+    if rollback_transition == "exchange" and not _lexists(rollback_snapshot):
+        raise TransactionError("failed-install rollback has no exact retained E venv snapshot")
+    rollback.update({
+        "operation_id": uuid4().hex,
+        "operation": "rollback",
+        "phase": "prepared",
+        "recovery_authorized_from_phase": None,
+        "current_before": str(candidate_release),
+        "previous_before": str(baseline_release),
+        "current_before_identity": _identity(_safe_directory(candidate_release, label="current P release")),
+        "previous_before_identity": _identity(_safe_directory(baseline_release, label="baseline E release")),
+        "candidate_release": str(candidate_release),
+        "peer": str(rollback_snapshot),
+        "snapshot": str(rollback_snapshot),
+        "transition": rollback_transition,
+        "candidate_identity": _identity(_safe_directory(candidate_release, label="current P release")),
+        "shared_before": _identity(_safe_directory(Path(cast(str, record["shared_venv"])), label="shared venv"))
+            if _lexists(Path(cast(str, record["shared_venv"]))) else None,
+        "peer_before": _identity(_safe_directory(candidate_release / ".rollback/shared-venv-before-install", label="rollback venv snapshot"))
+            if _lexists(candidate_release / ".rollback/shared-venv-before-install") else None,
+        "systemd_state_before": None,
+        "service_state_before": None,
+        "service_enabled_before": None,
+        "quiesced_services": None,
+        "timer_active_before": None,
+        "timer_enabled_before": None,
+        "profile_access_cache_purge_proof": None,
+        "public_gate_operation_id": None,
+        "public_gate_receipt_sha256": None,
+        "public_gate_quiesce_sha256": None,
+        "public_gate_stage_receipt_sha256": None,
+        "candidate_host_receipt_sha256": None,
+        "public_gate_target_release": None,
+        "public_gate_target_source_sha": None,
+        "public_gate_target_artifact_sha256": None,
+        "public_gate_target_ci_receipt_sha256": None,
+        "public_gate_target_ci_receipt_path": None,
+        "public_gate_prior_open_receipt_sha256": None,
+        "forward_install_journal_sha256": forward_digest,
+    })
+    _bind_rollback_target(
+        rollback, app, baseline_release, baseline,
+        cast(str, baseline_ci_digest), cast(str, compatibility_digest),
+    )
+    validated = _validate_record(state, rollback)
+    _write_record(state, _record_for_write(validated), creating=False)
+
+
+def bind_public_gate_close(state: Path, *, gate_path: Path) -> None:
+    """Bind an install or rollback closed gate to the exact journal bytes."""
+    app = state.parent.parent
+    shared = app / "shared"
+    if state != shared / STATE_NAME:
+        raise TransactionError("public gate binding requires the canonical operation state path")
+    gate, gate_digest = _read_candidate_gate_file(
+        gate_path, shared / ".release-public-gate.json", label="public gate receipt"
+    )
+    if gate.get("state") != "closed" or gate.get("operation") not in {"install", "rollback"}:
+        raise TransactionError("public gate is not a closed release receipt")
+    # The first close is intentionally bound to the pre-quiesce record. It is
+    # the durable ordering point before any writer stop or candidate staging.
+    try:
+        record = _load_quiesce_record(state)
+        quiesce = True
+    except TransactionError:
+        record = _load_record(state)
+        quiesce = False
+    expected = {
+        "operation_id": gate.get("operation_id"),
+        "public_gate_receipt_sha256": gate_digest,
+        "public_gate_quiesce_sha256": gate.get("quiesce_state_sha256"),
+    }
+    if gate.get("operation") == "install":
+        identity_matches = (
+            gate.get("candidate_release") == record.get("candidate_release")
+            and gate.get("candidate_source_sha") == record.get("candidate_source_sha")
+            and gate.get("candidate_artifact_sha256") == record.get("candidate_artifact_sha256")
+            and gate.get("candidate_ci_receipt_sha256") == record.get("candidate_ci_receipt_sha256")
+            and gate.get("baseline_compatibility_receipt_sha256") == record.get("baseline_compatibility_receipt_sha256")
+            and gate.get("baseline_ci_receipt_sha256") == record.get("baseline_ci_receipt_sha256")
+            and gate.get("current_before") == record.get("current_before")
+            and gate.get("previous_before") == record.get("previous_before")
+        )
+        expected_phase = "quiesce-pending" if quiesce else "prepared"
+        if record.get("operation") != "install":
+            raise TransactionError("public gate cannot bind this install phase")
+    else:
+        identity_matches = (
+            gate.get("candidate_release") == record.get("public_gate_target_release")
+            and gate.get("candidate_source_sha") == record.get("public_gate_target_source_sha")
+            and gate.get("candidate_artifact_sha256") == record.get("public_gate_target_artifact_sha256")
+            and gate.get("candidate_ci_receipt_sha256") == record.get("public_gate_target_ci_receipt_sha256")
+            and gate.get("baseline_compatibility_receipt_sha256") == record.get("baseline_compatibility_receipt_sha256")
+            and gate.get("baseline_ci_receipt_sha256") == record.get("baseline_ci_receipt_sha256")
+            and gate.get("current_before") == record.get("current_before")
+            and gate.get("previous_before") == record.get("previous_before")
+            and gate.get("prior_open_receipt_sha256") == record.get("public_gate_prior_open_receipt_sha256")
+        )
+        if (quiesce or record.get("operation") != "rollback" or record.get("phase") != "prepared"
+                or record.get("public_gate_target_release") is None):
+            raise TransactionError("public gate cannot bind this rollback phase")
+    if (not identity_matches
+            or not isinstance(record.get("baseline_ci_receipt_sha256"), str)
+            or re.fullmatch(r"[0-9a-f]{64}", cast(str, record["baseline_ci_receipt_sha256"])) is None):
+        raise TransactionError("closed public gate does not bind the exact release journal")
+    existing = (record.get("public_gate_operation_id"), record.get("public_gate_receipt_sha256"),
+                record.get("public_gate_quiesce_sha256"))
+    if any(value is not None for value in existing):
+        if existing == (expected["operation_id"], expected["public_gate_receipt_sha256"],
+                        expected["public_gate_quiesce_sha256"]):
+            return
+        raise TransactionError("public gate close binding changed")
+    if gate.get("operation") == "install" and record.get("phase") != expected_phase:
+        raise TransactionError("public gate cannot bind this install phase")
+    raw_before = state.read_bytes()
+    observed_quiesce_digest = hashlib.sha256(raw_before).hexdigest()
+    if gate.get("quiesce_state_sha256") != observed_quiesce_digest:
+        raise TransactionError("closed public gate does not bind the exact pre-quiesce journal")
+    record["public_gate_operation_id"] = expected["operation_id"]
+    record["public_gate_receipt_sha256"] = expected["public_gate_receipt_sha256"]
+    record["public_gate_quiesce_sha256"] = expected["public_gate_quiesce_sha256"]
+    writer = _quiesce_record_for_write if quiesce else _record_for_write
+    _write_record(state, writer(record), creating=False)
+
+
+def record_candidate_public_stage(state: Path, *, stage_path: Path, gate_path: Path) -> None:
+    record = _load_record(state)
+    app = Path(cast(str, record["app_dir"]))
+    shared = app / "shared"
+    allowed_phase = "nginx-pending" if record.get("operation") == "install" else "services-restarted"
+    if record.get("operation") not in {"install", "rollback"} or record["phase"] != allowed_phase:
+        raise TransactionError("candidate Nginx stage is not at the verified target-services phase")
+    stage, stage_digest = _read_candidate_gate_file(
+        stage_path, shared / ".release-public-gate-stage.json", label="candidate public stage"
+    )
+    gate, gate_digest = _read_candidate_gate_file(
+        gate_path, shared / ".release-public-gate.json", label="public gate receipt"
+    )
+    required = {
+        "schema_version", "kind", "operation_id", "closed_receipt_sha256", "candidate_release",
+        "candidate_source_sha", "candidate_artifact_sha256", "candidate_ci_receipt_sha256", "candidate_vhost_sha256",
+        "candidate_source_vhost_sha256", "candidate_renderer_sha256",
+        "candidate_nginx_dependencies_sha256", "candidate_static_sha256", "public_listener_inventory_sha256",
+        "candidate_unit_config_sha256",
+    }
+    candidate = record.get("candidate_release") if record.get("operation") == "install" else record.get("public_gate_target_release")
+    target_source = record.get("candidate_source_sha") if record.get("operation") == "install" else record.get("public_gate_target_source_sha")
+    target_artifact = record.get("candidate_artifact_sha256") if record.get("operation") == "install" else record.get("public_gate_target_artifact_sha256")
+    target_ci = record.get("candidate_ci_receipt_sha256") if record.get("operation") == "install" else record.get("public_gate_target_ci_receipt_sha256")
+    if (set(stage) != required or stage.get("schema_version") != 1
+            or stage.get("kind") != "platform-public-gate-stage"
+            or stage.get("operation_id") != record.get("public_gate_operation_id")
+            or stage.get("closed_receipt_sha256") != gate_digest
+            or gate.get("state") != "closed"
+            or candidate != stage.get("candidate_release")
+            or target_source != stage.get("candidate_source_sha")
+            or target_artifact != stage.get("candidate_artifact_sha256")
+            or target_ci != stage.get("candidate_ci_receipt_sha256")
+            or record.get("public_gate_receipt_sha256") != gate_digest
+            or gate.get("candidate_ci_receipt_sha256") != target_ci
+            or gate.get("baseline_ci_receipt_sha256") != record.get("baseline_ci_receipt_sha256")):
+        raise TransactionError("candidate public stage does not bind the closed transaction")
+    for field in ("candidate_vhost_sha256", "candidate_source_vhost_sha256", "candidate_renderer_sha256",
+                  "candidate_nginx_dependencies_sha256", "candidate_static_sha256",
+                  "public_listener_inventory_sha256", "candidate_unit_config_sha256"):
+        if not isinstance(stage.get(field), str) or re.fullmatch(r"[0-9a-f]{64}", cast(str, stage[field])) is None:
+            raise TransactionError("candidate public stage digest is invalid")
+    if record.get("public_gate_stage_receipt_sha256") not in {None, stage_digest}:
+        raise TransactionError("candidate public stage digest changed")
+    record["public_gate_stage_receipt_sha256"] = stage_digest
+    _write_record(state, _record_for_write(record), creating=False)
+
+
+def record_candidate_host_pass(state: Path, *, proof_path: Path, stage_path: Path, gate_path: Path) -> None:
+    record = _load_record(state)
+    app = Path(cast(str, record["app_dir"]))
+    shared = app / "shared"
+    allowed_phase = "nginx-pending" if record.get("operation") == "install" else "services-restarted"
+    if record.get("operation") not in {"install", "rollback"} or record["phase"] != allowed_phase:
+        raise TransactionError("candidate host pass is not at the verified target-services phase")
+    proof, proof_digest = _read_candidate_gate_file(
+        proof_path, shared / ".candidate-host-gate.json", label="candidate host proof"
+    )
+    stage, stage_digest = _read_candidate_gate_file(
+        stage_path, shared / ".release-public-gate-stage.json", label="candidate public stage"
+    )
+    gate, gate_digest = _read_candidate_gate_file(
+        gate_path, shared / ".release-public-gate.json", label="public gate receipt"
+    )
+    checks = {
+        "api_health_live", "api_health_ready", "api_root_json", "web_root_bounded", "canonical_host_sni",
+        "candidate_static_digest", "candidate_nginx_config_valid", "final_service_config", "profiler_unset",
+        "maintenance_all_routes_closed", "public_candidate_unreachable", "read_only_probe_set",
+    }
+    required = {
+        "schema_version", "kind", "status", "operation_id", "gate_receipt_sha256", "candidate_release",
+        "candidate_source_sha", "candidate_artifact_sha256", "candidate_ci_receipt_sha256", "current_before", "previous_before", "checks",
+        "public_gate_stage_receipt_sha256", "candidate_vhost_sha256", "candidate_nginx_dependencies_sha256",
+        "candidate_source_vhost_sha256", "candidate_renderer_sha256",
+        "candidate_static_sha256", "public_listener_inventory_sha256", "candidate_unit_config_sha256",
+        "baseline_compatibility_receipt_sha256",
+        "baseline_ci_receipt_sha256",
+    }
+    target_source = record.get("candidate_source_sha") if record.get("operation") == "install" else record.get("public_gate_target_source_sha")
+    target_artifact = record.get("candidate_artifact_sha256") if record.get("operation") == "install" else record.get("public_gate_target_artifact_sha256")
+    target_ci = record.get("candidate_ci_receipt_sha256") if record.get("operation") == "install" else record.get("public_gate_target_ci_receipt_sha256")
+    target_release = record.get("candidate_release") if record.get("operation") == "install" else record.get("public_gate_target_release")
+    if (set(proof) != required or proof.get("schema_version") != 1
+            or proof.get("kind") != "platform-candidate-host-gate" or proof.get("status") != "passed"
+            or not isinstance(proof.get("checks"), dict) or set(cast(dict, proof["checks"])) != checks
+            or any(cast(dict, proof["checks"]).get(name) is not True for name in checks)
+            or proof.get("operation_id") != gate.get("operation_id")
+            or proof.get("gate_receipt_sha256") != gate_digest
+            or proof.get("candidate_release") != target_release
+            or proof.get("candidate_release") != stage.get("candidate_release")
+            or proof.get("candidate_source_sha") != target_source
+            or proof.get("candidate_artifact_sha256") != target_artifact
+            or proof.get("candidate_ci_receipt_sha256") != target_ci
+            or stage.get("candidate_ci_receipt_sha256") != target_ci
+            or proof.get("public_gate_stage_receipt_sha256") != stage_digest
+            or stage_digest != record.get("public_gate_stage_receipt_sha256")
+            or record.get("public_gate_receipt_sha256") != gate_digest
+            or proof.get("baseline_compatibility_receipt_sha256") != record.get("baseline_compatibility_receipt_sha256")
+            or proof.get("baseline_ci_receipt_sha256") != record.get("baseline_ci_receipt_sha256")
+            or gate.get("state") != "closed"):
+        raise TransactionError("candidate host proof does not match the closed exact candidate")
+    for field in ("candidate_vhost_sha256", "candidate_source_vhost_sha256", "candidate_renderer_sha256",
+                  "candidate_nginx_dependencies_sha256", "candidate_static_sha256",
+                  "public_listener_inventory_sha256", "candidate_unit_config_sha256"):
+        if proof.get(field) != stage.get(field):
+            raise TransactionError("candidate host proof configuration identity differs")
+    unit_digest = proof.get("candidate_unit_config_sha256")
+    if not isinstance(unit_digest, str) or re.fullmatch(r"[0-9a-f]{64}", unit_digest) is None:
+        raise TransactionError("candidate service configuration digest is invalid")
+    if record.get("candidate_host_receipt_sha256") not in {None, proof_digest}:
+        raise TransactionError("candidate host proof digest changed")
+    record["candidate_host_receipt_sha256"] = proof_digest
+    record["phase"] = "host-smoke-passed"
+    _write_record(state, _record_for_write(record), creating=False)
 
 
 def set_phase(state: Path, *, expected: str, phase: str) -> None:
@@ -1557,6 +2684,11 @@ def prepare_quiesce(
     service_enabled: list[str],
     timer_enabled_before: str,
     candidate_may_exist: bool,
+    candidate_source_sha: str | None = None,
+    candidate_artifact_sha256: str | None = None,
+    candidate_ci_receipt_sha256: str | None = None,
+    baseline_ci_receipt_sha256: str | None = None,
+    baseline_compatibility_receipt_sha256: str | None = None,
 ) -> None:
     """Persist the pre-stop runtime snapshot before staging can mutate files."""
 
@@ -1616,6 +2748,14 @@ def prepare_quiesce(
         "quiesced_services": list(SERVICE_UNITS),
         "timer_active_before": timer_value,
         "timer_enabled_before": timer_enabled_value,
+        "candidate_source_sha": candidate_source_sha,
+        "candidate_artifact_sha256": candidate_artifact_sha256,
+        "candidate_ci_receipt_sha256": candidate_ci_receipt_sha256,
+        "baseline_ci_receipt_sha256": baseline_ci_receipt_sha256,
+        "baseline_compatibility_receipt_sha256": baseline_compatibility_receipt_sha256,
+        "public_gate_operation_id": None,
+        "public_gate_receipt_sha256": None,
+        "public_gate_quiesce_sha256": None,
     }
     validated = _validate_quiesce_record(state, record)
     _write_record(state, _quiesce_record_for_write(validated), creating=True)
@@ -1697,6 +2837,16 @@ def promote_quiesce(
         "timer_active_before": pre["timer_active_before"],
         "timer_enabled_before": pre["timer_enabled_before"],
         "systemd_state_before": None,
+        "candidate_source_sha": pre["candidate_source_sha"],
+        "candidate_artifact_sha256": pre["candidate_artifact_sha256"],
+        "candidate_ci_receipt_sha256": pre["candidate_ci_receipt_sha256"],
+        "baseline_ci_receipt_sha256": pre["baseline_ci_receipt_sha256"],
+        "baseline_compatibility_receipt_sha256": pre["baseline_compatibility_receipt_sha256"],
+        "public_gate_operation_id": pre["public_gate_operation_id"],
+        "public_gate_receipt_sha256": pre["public_gate_receipt_sha256"],
+        "public_gate_quiesce_sha256": pre["public_gate_quiesce_sha256"],
+        "public_gate_stage_receipt_sha256": None,
+        "candidate_host_receipt_sha256": None,
     }
     validated = _validate_record(state, record)
     _write_record(state, _record_for_write(validated), creating=False)
@@ -2162,6 +3312,7 @@ def authorize_recovery(state: Path, *, confirmation: str) -> None:
         raise TransactionError(
             f"release operation phase does not require migration recovery authorization: {phase}"
         )
+    record["recovery_authorized_from_phase"] = phase
     record["phase"] = "recovery-authorized"
     _write_record(state, _record_for_write(record), creating=False)
 
@@ -2209,9 +3360,18 @@ def exchange_recorded_venvs(state: Path) -> None:
     peer = cast(Path, record["peer_path"])
     shared_before = cast(dict[str, int], record["shared_before"])
     peer_before = cast(dict[str, int], record["peer_before"])
-    if not _matches(shared, shared_before) or not _matches(peer, peer_before):
-        raise TransactionError("release venv inputs changed before exchange")
-    _rename_exchange(shared, peer)
+    if _matches(shared, shared_before) and _matches(peer, peer_before):
+        _rename_exchange(shared, peer)
+        return
+    # The rename exchange and transaction phase write are separate durable
+    # operations. On retry, accept only the exact reversed inode identities
+    # recorded before exchange; do not exchange them a second time.
+    if _matches(shared, peer_before) and _matches(peer, shared_before):
+        _fsync_directory(shared.parent)
+        if peer.parent != shared.parent:
+            _fsync_directory(peer.parent)
+        return
+    raise TransactionError("release venv inputs changed before exchange")
 
 
 def rename_recorded_venv(state: Path, *, mode: str) -> None:
@@ -2308,6 +3468,25 @@ def switch_pointer(state: Path, *, name: str, target_value: str) -> None:
     }
     if target not in allowed:
         raise TransactionError("release pointer target is outside the transaction")
+    current_live = _read_pointer(app, "current")
+    previous_live = _read_pointer(app, "previous")
+    if record.get("operation") == "rollback":
+        gate_target = _release_target(
+            record.get("public_gate_target_release"), releases, label="gated rollback target"
+        )
+        current_before = _release_target(
+            record.get("current_before"), releases, label="rollback original current"
+        )
+        if (name == "current" and record.get("phase") == "venv-transitioned"
+                and target == gate_target and current_live == target
+                and previous_live == current_before):
+            # The symlink exchange and phase write are separate durable
+            # operations. Accept only the exact post-syscall topology.
+            return
+        if (name == "previous" and record.get("phase") == "current-switched"
+                and target == current_before and current_live == gate_target
+                and previous_live == target):
+            return
     _set_pointer(app, name, target)
 
 
@@ -4814,6 +5993,37 @@ def _build_parser() -> argparse.ArgumentParser:
         "--transition", required=True, choices=("exchange", "create", "none")
     )
     create.add_argument("--remove-env-on-recovery", action="store_true")
+    opened_rollback = commands.add_parser("create-rollback-from-opened-install")
+    opened_rollback.add_argument("--state", required=True, type=Path)
+    opened_rollback.add_argument("--app-dir", required=True, type=Path)
+    opened_rollback.add_argument("--shared-venv", required=True, type=Path)
+    opened_rollback.add_argument("--peer", required=True, type=Path)
+    opened_rollback.add_argument("--snapshot", required=True, type=Path)
+    opened_rollback.add_argument("--transition", required=True, choices=("exchange", "none"))
+    failed_rollback = commands.add_parser("create-rollback-from-install")
+    failed_rollback.add_argument("--state", required=True, type=Path)
+    failed_rollback.add_argument("--app-dir", required=True, type=Path)
+    restore_baseline = commands.add_parser("restore-current-from-install")
+    restore_baseline.add_argument("--state", required=True, type=Path)
+    restore_baseline.add_argument("--app-dir", required=True, type=Path)
+    restore_baseline.add_argument("--systemd-state", required=True, type=Path)
+    restore_baseline.add_argument("--systemctl", required=True)
+    complete_baseline = commands.add_parser("complete-baseline-current-restore")
+    complete_baseline.add_argument("--state", required=True, type=Path)
+    restore_baseline_services = commands.add_parser("restore-baseline-current-services")
+    restore_baseline_services.add_argument("--state", required=True, type=Path)
+    restore_baseline_services.add_argument("--systemctl", required=True)
+
+    stage_bind = commands.add_parser("record-candidate-public-stage")
+    stage_bind.add_argument("--state", required=True, type=Path)
+    stage_bind.add_argument("--stage-receipt", required=True, type=Path)
+    stage_bind.add_argument("--gate-receipt", required=True, type=Path)
+
+    host_pass = commands.add_parser("record-candidate-host-pass")
+    host_pass.add_argument("--state", required=True, type=Path)
+    host_pass.add_argument("--proof", required=True, type=Path)
+    host_pass.add_argument("--stage-receipt", required=True, type=Path)
+    host_pass.add_argument("--gate-receipt", required=True, type=Path)
 
     phase = commands.add_parser("phase")
     phase.add_argument("--state", required=True, type=Path)
@@ -4856,6 +6066,11 @@ def _build_parser() -> argparse.ArgumentParser:
     prepare_quiesce_parser.add_argument(
         "--timer-enabled-before", required=True, choices=("enabled", "disabled")
     )
+    prepare_quiesce_parser.add_argument("--candidate-source-sha")
+    prepare_quiesce_parser.add_argument("--candidate-artifact-sha256")
+    prepare_quiesce_parser.add_argument("--candidate-ci-receipt-sha256")
+    prepare_quiesce_parser.add_argument("--baseline-ci-receipt-sha256")
+    prepare_quiesce_parser.add_argument("--baseline-compatibility-receipt-sha256")
     promote_quiesce_parser = commands.add_parser("promote-quiesce")
     promote_quiesce_parser.add_argument("--state", required=True, type=Path)
     promote_quiesce_parser.add_argument(
@@ -4895,6 +6110,9 @@ def _build_parser() -> argparse.ArgumentParser:
         quarantine_parser.add_argument("--recovery-run-id", required=True)
         quarantine_parser.add_argument("--recovery-run-attempt", required=True)
         quarantine_parser.add_argument("--bundle-sha", required=True)
+    bind_public_gate_close_parser = commands.add_parser("bind-public-gate-close")
+    bind_public_gate_close_parser.add_argument("--state", required=True, type=Path)
+    bind_public_gate_close_parser.add_argument("--gate-receipt", required=True, type=Path)
     prune_quarantine_parser = commands.add_parser("prune-quarantined-candidate")
     prune_quarantine_parser.add_argument("--state", required=True, type=Path)
     prune_quarantine_parser.add_argument("--failed-deploy-run-id", required=True)
@@ -5015,6 +6233,28 @@ def main() -> int:
                 transition=args.transition,
                 remove_env_on_recovery=args.remove_env_on_recovery,
             )
+        elif args.command == "create-rollback-from-opened-install":
+            create_rollback_from_opened_install(
+                args.state, app_dir=args.app_dir, shared_venv=args.shared_venv,
+                peer=args.peer, snapshot=args.snapshot, transition=args.transition,
+            )
+        elif args.command == "create-rollback-from-install":
+            create_rollback_from_install(args.state, app_dir=args.app_dir)
+        elif args.command == "restore-current-from-install":
+            restore_current_from_install(
+                args.state, app_dir=args.app_dir, systemd_state=args.systemd_state, systemctl=args.systemctl,
+            )
+        elif args.command == "complete-baseline-current-restore":
+            complete_baseline_current_restore(args.state)
+        elif args.command == "restore-baseline-current-services":
+            restore_baseline_current_services(args.state, systemctl=args.systemctl)
+        elif args.command == "record-candidate-public-stage":
+            record_candidate_public_stage(args.state, stage_path=args.stage_receipt, gate_path=args.gate_receipt)
+        elif args.command == "bind-public-gate-close":
+            bind_public_gate_close(args.state, gate_path=args.gate_receipt)
+        elif args.command == "record-candidate-host-pass":
+            record_candidate_host_pass(args.state, proof_path=args.proof,
+                                       stage_path=args.stage_receipt, gate_path=args.gate_receipt)
         elif args.command == "phase":
             set_phase(args.state, expected=args.expected, phase=args.phase)
         elif args.command == "record-services":
@@ -5035,6 +6275,11 @@ def main() -> int:
                 service_enabled=args.service_enabled,
                 timer_enabled_before=args.timer_enabled_before,
                 candidate_may_exist=args.candidate_may_exist,
+                candidate_source_sha=args.candidate_source_sha,
+                candidate_artifact_sha256=args.candidate_artifact_sha256,
+                candidate_ci_receipt_sha256=args.candidate_ci_receipt_sha256,
+                baseline_ci_receipt_sha256=args.baseline_ci_receipt_sha256,
+                baseline_compatibility_receipt_sha256=args.baseline_compatibility_receipt_sha256,
             )
         elif args.command == "promote-quiesce":
             promote_quiesce(
@@ -5176,6 +6421,15 @@ def main() -> int:
                             "current_before": record["current_before"],
                             "previous_before": record["previous_before"],
                             "candidate_release": record["candidate_release"],
+                            # Exact candidate identity fields are required by
+                            # the trusted C resume path after a crash at
+                            # host-smoke-passed. Keep this typed projection
+                            # additive for v1/v2 receipts (null when absent).
+                            "candidate_source_sha": record.get("candidate_source_sha"),
+                            "candidate_artifact_sha256": record.get("candidate_artifact_sha256"),
+                            "candidate_ci_receipt_sha256": record.get("candidate_ci_receipt_sha256"),
+                            "baseline_ci_receipt_sha256": record.get("baseline_ci_receipt_sha256"),
+                            "baseline_compatibility_receipt_sha256": record.get("baseline_compatibility_receipt_sha256"),
                             "service_state_before": record["service_state_before"],
                             "service_enabled_before": record.get("service_enabled_before"),
                             "quiesced_services": record["quiesced_services"],
@@ -5280,6 +6534,23 @@ def main() -> int:
                             "current_before": record["current_before"],
                             "previous_before": record["previous_before"],
                             "candidate_release": record["candidate_release"],
+                            "transition": record.get("transition"),
+                            "candidate_source_sha": record.get("candidate_source_sha"),
+                            "candidate_artifact_sha256": record.get("candidate_artifact_sha256"),
+                            "candidate_ci_receipt_sha256": record.get("candidate_ci_receipt_sha256"),
+                            "baseline_ci_receipt_sha256": record.get("baseline_ci_receipt_sha256"),
+                            "baseline_compatibility_receipt_sha256": record.get("baseline_compatibility_receipt_sha256"),
+                            "public_gate_target_release": record.get("public_gate_target_release"),
+                            "public_gate_target_source_sha": record.get("public_gate_target_source_sha"),
+                            "public_gate_target_artifact_sha256": record.get("public_gate_target_artifact_sha256"),
+                            "public_gate_target_ci_receipt_sha256": record.get("public_gate_target_ci_receipt_sha256"),
+                            "public_gate_target_ci_receipt_path": record.get("public_gate_target_ci_receipt_path"),
+                            "public_gate_prior_open_receipt_sha256": record.get("public_gate_prior_open_receipt_sha256"),
+                            "public_gate_operation_id": record.get("public_gate_operation_id"),
+                            "public_gate_receipt_sha256": record.get("public_gate_receipt_sha256"),
+                            "public_gate_quiesce_sha256": record.get("public_gate_quiesce_sha256"),
+                            "public_gate_stage_receipt_sha256": record.get("public_gate_stage_receipt_sha256"),
+                            "candidate_host_receipt_sha256": record.get("candidate_host_receipt_sha256"),
                             "service_state_before": record["service_state_before"],
                             "service_enabled_before": record["service_enabled_before"],
                             "quiesced_services": record["quiesced_services"],

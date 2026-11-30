@@ -22,7 +22,7 @@ invalid_input() {
   exit 2
 }
 
-if (( $# != 5 && $# != 7 && $# != 8 && $# != 9 )); then
+if (( $# != 5 && $# != 7 && $# != 8 && $# != 9 && $# != 19 )); then
   invalid_input
 fi
 target_sha="$1"
@@ -35,6 +35,16 @@ host_manifest_sha=""
 host_capabilities_sha=""
 baseline_identity_b64=""
 expected_runtime_profile=""
+candidate_gate_receipt_path=""
+candidate_gate_receipt_sha256=""
+candidate_archive_sha256=""
+baseline_gate_receipt_path=""
+baseline_gate_receipt_sha256=""
+baseline_archive_sha256=""
+baseline_source_sha=""
+baseline_release_slug=""
+baseline_compatibility_receipt_path=""
+baseline_compatibility_receipt_sha256=""
 if (( $# == 7 )) && [[ "$deploy_mode" == "profile-switch" ]]; then
   expected_runtime_profile="$6"
   host_tools_sha="$7"
@@ -47,6 +57,21 @@ elif (( $# == 9 )); then
   host_manifest_sha="$7"
   host_capabilities_sha="$8"
   baseline_identity_b64="$9"
+elif (( $# == 19 )) && [[ "$deploy_mode" == "deploy" ]]; then
+  host_tools_sha="$6"
+  host_manifest_sha="$7"
+  host_capabilities_sha="$8"
+  baseline_identity_b64="$9"
+  candidate_gate_receipt_path="${10}"
+  candidate_gate_receipt_sha256="${11}"
+  candidate_archive_sha256="${12}"
+  baseline_gate_receipt_path="${13}"
+  baseline_gate_receipt_sha256="${14}"
+  baseline_archive_sha256="${15}"
+  baseline_source_sha="${16}"
+  baseline_release_slug="${17}"
+  baseline_compatibility_receipt_path="${18}"
+  baseline_compatibility_receipt_sha256="${19}"
 fi
 
 runtime=/opt/oldsparky/platform
@@ -118,6 +143,17 @@ service_is_active() {
     3:inactive) return 3 ;;
     *) return 4 ;;
   esac
+}
+
+verify_candidate_gate_file() {
+  local path="$1" expected_sha="$2" metadata actual
+  [[ "$expected_sha" =~ ^[0-9a-f]{64}$ ]] || return 1
+  metadata="$(/usr/bin/stat -c '%F:%u:%g:%h:%a:%s' -- "$path" 2>/dev/null)" || return 1
+  [[ "$metadata" =~ ^"regular file":0:0:1:600:([1-9][0-9]*)$ ]] || return 1
+  (( BASH_REMATCH[1] <= 1000000 )) || return 1
+  actual="$(/usr/bin/sha256sum -- "$path" 2>/dev/null)" || return 1
+  [[ "${actual%% *}" == "$expected_sha" ]] || return 1
+  [[ "$(/usr/bin/stat -c '%F:%u:%g:%h:%a:%s' -- "$path" 2>/dev/null)" == "$metadata" ]]
 }
 
 emit_failure_marker() {
@@ -250,6 +286,9 @@ case "$deploy_mode" in
   preflight|deploy|profile-switch) ;;
   *) invalid_input ;;
 esac
+if [[ "$deploy_mode" == "deploy" && $# -ne 19 ]]; then
+  invalid_input
+fi
 case "$runtime_profile" in
   baseline|ready-vote-static-4|ready-vote-static-6|ready-vote-static-8|ready-vote-cprofile|ready-vote-static-12|ready-vote-static-16|ready-vote-adaptive-v2|api-3x16|api-1x48|read-mix-cprofile|authenticated-read-admission-32|authenticated-read-admission-24x8|authenticated-read-admission-24x8-native|pool-pre-ping-off|web-ssr-diagnostics|web-ssr-native-transport|web-ssr-workers-2|uvicorn-classic|uvicorn-optimized|api-pool-12|api-pool-16|api-pool-20|api-pool-24) ;;
   *) invalid_input ;;
@@ -563,7 +602,35 @@ for host_helper in \
   platform_render_service_envs.py \
   platform_validate_edge_policy.py \
   platform_update_cloudflare_ips.py \
-  platform_configure_shared_env.py; do
+  platform_configure_shared_env.py \
+  platform_release_deploy.sh \
+  platform_release_rollback.sh \
+  platform_release_install.sh \
+  platform_release_transaction.py \
+  platform_release_systemd_state.py \
+  platform_release_restore_runtime.sh \
+  platform_release_timing.py \
+  platform_release_venv_capacity.py \
+  platform_validate_wheelhouse.py \
+  platform_verify_venv_reuse.py \
+  platform_install_nginx.py \
+  platform_deploy_smoke.py \
+  platform_deploy_smoke_impl.py \
+  platform_install_systemd_units.sh \
+  platform_prepare_service_user.sh \
+  platform_install_logging.sh \
+  platform_live_qa_runtime_install.py \
+  platform_nginx_public_gate.py \
+  platform_candidate_host_smoke.py \
+  platform_api_worker_service_recovery.py \
+  platform_candidate_acceptance_receipt.py \
+  platform_release_active_artifact_proof.py \
+  platform_release_recovery_shim.sh \
+  platform_release_lock_exec.sh \
+  platform_run_alembic.sh \
+  platform_release_capture_probe.py \
+  platform_runtime_common.sh \
+  platform_release_migration_guard.py; do
   require_host_helper "$host_tools_dir/$host_helper"
 done
 # This shared host-tool member is consumed by the storage, backup and recovery
@@ -608,6 +675,34 @@ expected_files = {
     "platform_update_cloudflare_ips.py",
     "platform_configure_shared_env.py",
     "platform_storage_evidence_summary.py",
+    "platform_release_deploy.sh",
+    "platform_release_rollback.sh",
+    "platform_release_install.sh",
+    "platform_release_transaction.py",
+    "platform_release_systemd_state.py",
+    "platform_release_restore_runtime.sh",
+    "platform_release_timing.py",
+    "platform_release_venv_capacity.py",
+    "platform_validate_wheelhouse.py",
+    "platform_verify_venv_reuse.py",
+    "platform_install_nginx.py",
+    "platform_deploy_smoke.py",
+    "platform_deploy_smoke_impl.py",
+    "platform_install_systemd_units.sh",
+    "platform_prepare_service_user.sh",
+    "platform_install_logging.sh",
+    "platform_live_qa_runtime_install.py",
+    "platform_nginx_public_gate.py",
+    "platform_candidate_host_smoke.py",
+    "platform_api_worker_service_recovery.py",
+    "platform_candidate_acceptance_receipt.py",
+    "platform_release_active_artifact_proof.py",
+    "platform_release_recovery_shim.sh",
+    "platform_release_lock_exec.sh",
+    "platform_run_alembic.sh",
+    "platform_release_capture_probe.py",
+    "platform_runtime_common.sh",
+    "platform_release_migration_guard.py",
     "capabilities.txt",
 }
 if set(path.name for path in root.iterdir()) != expected_files | {"manifest.json"}:
@@ -848,6 +943,52 @@ fi
     set_failure_context artifact artifact checksum_mismatch
     fail "CI release artifact digest mismatch"
   }
+actual_archive_sha256="$(/usr/bin/sha256sum -- "$artifact_path" | /usr/bin/cut -d ' ' -f 1)" \
+  || {
+    set_failure_context artifact artifact checksum_mismatch
+    fail "CI release artifact digest could not be read"
+  }
+if [[ "$deploy_mode" == "deploy" ]]; then
+  [[ "$candidate_archive_sha256" =~ ^[0-9a-f]{64}$ \
+    && "$actual_archive_sha256" == "$candidate_archive_sha256" \
+    && "$candidate_gate_receipt_path" == "$runtime/shared/candidate-acceptance/$release_slug/$candidate_gate_receipt_sha256.json" \
+    && "$baseline_release_slug" =~ ^gha-[1-9][0-9]{0,31}-[1-9][0-9]{0,31}-[0-9a-f]{12}$ \
+    && "$baseline_source_sha" =~ ^[0-9a-f]{40}$ \
+    && "$baseline_release_slug" == *"-${baseline_source_sha:0:12}" \
+    && "$baseline_gate_receipt_path" == "$runtime/shared/candidate-acceptance/$baseline_release_slug/$baseline_gate_receipt_sha256.json" \
+    && "$baseline_compatibility_receipt_sha256" =~ ^[0-9a-f]{64}$ \
+    && "$baseline_compatibility_receipt_path" == "$runtime/shared/baseline-compatibility/$baseline_release_slug/$baseline_compatibility_receipt_sha256.json" ]] \
+    || {
+      set_failure_context deployment candidate candidate_missing
+      fail "candidate acceptance receipt identity is invalid"
+    }
+  verify_candidate_gate_file "$candidate_gate_receipt_path" "$candidate_gate_receipt_sha256" \
+    || {
+      set_failure_context deployment candidate candidate_missing
+      fail "candidate acceptance receipt is unavailable"
+    }
+  verify_candidate_gate_file "$baseline_gate_receipt_path" "$baseline_gate_receipt_sha256" \
+    || {
+      set_failure_context deployment candidate candidate_missing
+      fail "baseline acceptance receipt is unavailable"
+    }
+  verify_candidate_gate_file "$baseline_compatibility_receipt_path" "$baseline_compatibility_receipt_sha256" \
+    || {
+      set_failure_context deployment candidate candidate_missing
+      fail "baseline compatibility receipt is unavailable"
+    }
+  export PLATFORM_EXPECTED_TARGET_SHA="$target_sha"
+  export PLATFORM_CANDIDATE_SOURCE_SHA="$target_sha"
+  export PLATFORM_CANDIDATE_ARTIFACT_SHA256="$candidate_archive_sha256"
+  export PLATFORM_CANDIDATE_CI_RECEIPT_PATH="$candidate_gate_receipt_path"
+  export PLATFORM_CANDIDATE_CI_RECEIPT_SHA256="$candidate_gate_receipt_sha256"
+  export PLATFORM_BASELINE_SOURCE_SHA="$baseline_source_sha"
+  export PLATFORM_BASELINE_ARTIFACT_SHA256="$baseline_archive_sha256"
+  export PLATFORM_BASELINE_CI_RECEIPT_PATH="$baseline_gate_receipt_path"
+  export PLATFORM_BASELINE_CI_RECEIPT_SHA256="$baseline_gate_receipt_sha256"
+  export PLATFORM_BASELINE_COMPATIBILITY_RECEIPT_PATH="$baseline_compatibility_receipt_path"
+  export PLATFORM_BASELINE_COMPATIBILITY_RECEIPT_SHA256="$baseline_compatibility_receipt_sha256"
+fi
 if bootstrap_dir="$(mktemp -d /tmp/old-sparky-release-bootstrap.XXXXXX)"; then
   :
 else
@@ -967,10 +1108,10 @@ set_failure_context preflight preflight preflight_failed
   || fail "production preflight failed"
 
 set_failure_context deployment candidate candidate_missing
-candidate_deploy="$bootstrap_dir/$artifact_slug/tools/platform_release_deploy.sh"
-if [[ ! -f "$candidate_deploy" || -L "$candidate_deploy" || ! -x "$candidate_deploy" ]]; then
-  fail "candidate release deploy tool is missing"
-fi
+candidate_deploy="$host_tools_dir/platform_release_deploy.sh"
+candidate_deploy_metadata="$(/usr/bin/stat -c '%F:%u:%g:%h:%a' -- "$candidate_deploy" 2>/dev/null || true)"
+[[ "$candidate_deploy_metadata" == 'regular file:0:0:1:555' ]] \
+  || fail "trusted release deploy controller is unavailable"
 if candidate_result="$(
   /usr/bin/python3.12 -I -B - \
     "$candidate_deploy" "$artifact_path" "$runtime" "$release_slug" \
@@ -1263,11 +1404,7 @@ try:
     child_env["PLATFORM_CANDIDATE_DEADLINE_MONOTONIC_NS"] = str(
         int(capture_deadline * 1_000_000_000)
     )
-    command = [
-        candidate, "--artifact", artifact, "--app-dir", runtime,
-        "--edge-origin", "https://127.0.0.1", "--edge-host", "old-sparky.com",
-        "--expected-csp-mode", "enforce",
-    ]
+    command = ["/bin/bash", candidate, "--artifact", artifact, "--app-dir", runtime]
     child = subprocess.Popen(
         command,
         stdin=subprocess.DEVNULL,
@@ -1447,6 +1584,21 @@ if capture_state == "complete" and stdout_observed <= capture_limit:
             raw_stdout = os.read(stdout_fd, capture_limit + 1)
         finally:
             os.close(stdout_fd)
+        release_marker_prefix = b"RELEASE_DEPLOY schema=1 status="
+        release_markers = [
+            line for line in raw_stdout.splitlines(keepends=True)
+            if line.startswith(release_marker_prefix)
+        ]
+        expected_release_marker = (
+            f"RELEASE_DEPLOY schema=1 status=passed class=candidate-gated-deployment "
+            f"release_slug={release_slug} source_sha={source_sha}\n"
+        ).encode("ascii")
+        if exit_status == 0 and (
+            len(release_markers) != 1
+            or release_markers[0] != expected_release_marker
+            or not raw_stdout.endswith(expected_release_marker)
+        ):
+            capture_state = "protocol_failed"
         marker_prefix = b"RELEASE_PHASE_TIMING schema=1 payload_b64="
         timing_lines = [
             line for line in raw_stdout.splitlines(keepends=True)
@@ -1597,7 +1749,7 @@ print(
 PY
   2>/dev/null
 )"; then
-if [[ "$candidate_result" =~ ^candidate_status=(none|0|[1-9][0-9]?|1[0-9]{2}|2[0-4][0-9]|25[0-5])\ capture_state=(complete|truncated|write_failed|read_failed|inherited_pipe_open|descendant_processes_open|metadata_failed|cleanup_failed|cleanup_unreaped|spawn_failed|setup_failed|timeout|interrupted)\ install_diag_state=(classified|unknown)\ install_diag_reason=(matched|missing|malformed|duplicate|truncated|capture_incomplete|status_mismatch)\ install_class=(argument|privilege|artifact|checksum|environment|layout|production_guard|pending_operation|duplicate|pointer|cleanup|liveqa_runtime_recovery|recovery|venv_policy|venv|rollback_metadata|wheelhouse|liveqa_runtime|unknown)\ install_stage=(artifact_validation|wheelhouse_validation|venv_policy_parse|venv_policy_preconditions|venv_policy_proof|venv_policy_space|disk_guard|environment_prepare|venv_setup|transaction_stage|runtime_prepare|runtime_preflight_lock|runtime_preflight_bootstrap_identity|runtime_preflight_candidate_metadata|runtime_preflight_artifact|runtime_preflight_runtime_inventory|runtime_preflight_runtime_manifest|runtime_preflight_runtime_filemap|runtime_preflight_runtime_members|runtime_preflight_active_runtime_inventory|runtime_preflight_active_runtime_manifest|runtime_preflight_active_runtime_filemap|runtime_preflight_active_runtime_members|runtime_preflight_active_manifest|runtime_preflight_active_payload|runtime_preflight_provider_binding|runtime_preflight_provider_protection|runtime_preflight_provider_tree|runtime_preflight_tool_inventory|runtime_preflight_source_trees|runtime_preflight_source_apparmor|runtime_preflight_capacity|runtime_preflight_artifact_reserve|unknown)\ install_exit=(none|[1-9][0-9]{0,2})$ ]]; then
+if [[ "$candidate_result" =~ ^candidate_status=(none|0|[1-9][0-9]?|1[0-9]{2}|2[0-4][0-9]|25[0-5])\ capture_state=(complete|truncated|write_failed|read_failed|inherited_pipe_open|descendant_processes_open|metadata_failed|cleanup_failed|cleanup_unreaped|spawn_failed|setup_failed|timeout|interrupted|protocol_failed)\ install_diag_state=(classified|unknown)\ install_diag_reason=(matched|missing|malformed|duplicate|truncated|capture_incomplete|status_mismatch)\ install_class=(argument|privilege|artifact|checksum|environment|layout|production_guard|pending_operation|duplicate|pointer|cleanup|liveqa_runtime_recovery|recovery|venv_policy|venv|rollback_metadata|wheelhouse|liveqa_runtime|unknown)\ install_stage=(artifact_validation|wheelhouse_validation|venv_policy_parse|venv_policy_preconditions|venv_policy_proof|venv_policy_space|disk_guard|environment_prepare|venv_setup|transaction_stage|runtime_prepare|runtime_preflight_lock|runtime_preflight_bootstrap_identity|runtime_preflight_candidate_metadata|runtime_preflight_artifact|runtime_preflight_runtime_inventory|runtime_preflight_runtime_manifest|runtime_preflight_runtime_filemap|runtime_preflight_runtime_members|runtime_preflight_active_runtime_inventory|runtime_preflight_active_runtime_manifest|runtime_preflight_active_runtime_filemap|runtime_preflight_active_runtime_members|runtime_preflight_active_manifest|runtime_preflight_active_payload|runtime_preflight_provider_binding|runtime_preflight_provider_protection|runtime_preflight_provider_tree|runtime_preflight_tool_inventory|runtime_preflight_source_trees|runtime_preflight_source_apparmor|runtime_preflight_capacity|runtime_preflight_artifact_reserve|unknown)\ install_exit=(none|[1-9][0-9]{0,2})$ ]]; then
   candidate_status="${BASH_REMATCH[1]}"
   candidate_capture_state="${BASH_REMATCH[2]}"
   install_diag_state="${BASH_REMATCH[3]}"
@@ -1678,6 +1830,69 @@ platform_release_lock_supervisor_holds \
     set_failure_context deployment candidate lock_lost
     fail "the platform release lock was lost"
   }
+
+# Candidate-gated C control owns every runtime mutation, private check and
+# public gate transition. Re-verify its durable opened proof after transaction
+# cleanup, then return without running the legacy profile/restart block below.
+opened_gate_proof="$(/usr/bin/python3.12 -I -B \
+  "$host_tools_dir/platform_candidate_acceptance_receipt.py" verify-opened \
+  --app-dir "$runtime" \
+  --expected-source-sha "$target_sha" \
+  --expected-release-slug "$release_slug" \
+  --expected-archive-sha256 "$candidate_archive_sha256" \
+  --expected-candidate-receipt-sha256 "$candidate_gate_receipt_sha256" \
+  --expected-baseline-source-sha "$baseline_source_sha" \
+  --expected-baseline-release-slug "$baseline_release_slug" \
+  --expected-baseline-archive-sha256 "$baseline_archive_sha256" \
+  --expected-baseline-receipt-sha256 "$baseline_gate_receipt_sha256" \
+  --expected-baseline-compatibility-receipt-sha256 "$baseline_compatibility_receipt_sha256" \
+  2>/dev/null)" || {
+  set_failure_context deployment readiness activation_failed
+  fail "candidate controller did not leave a valid opened public-gate proof"
+}
+OPENED_GATE_PROOF="$opened_gate_proof" \
+EXPECTED_TARGET_SHA="$target_sha" \
+EXPECTED_RELEASE_SLUG="$release_slug" \
+EXPECTED_ARCHIVE_SHA256="$candidate_archive_sha256" \
+EXPECTED_CANDIDATE_RECEIPT_SHA256="$candidate_gate_receipt_sha256" \
+EXPECTED_BASELINE_CI_RECEIPT_SHA256="$baseline_gate_receipt_sha256" \
+EXPECTED_BASELINE_COMPATIBILITY_RECEIPT_SHA256="$baseline_compatibility_receipt_sha256" \
+/usr/bin/python3.12 -I -B - <<'PY' || {
+import json
+import os
+import re
+import sys
+
+try:
+    value = json.loads(os.environ["OPENED_GATE_PROOF"])
+except (KeyError, json.JSONDecodeError):
+    raise SystemExit(1)
+expected = {
+    "state": "opened",
+    "source_sha": os.environ["EXPECTED_TARGET_SHA"],
+    "release_slug": os.environ["EXPECTED_RELEASE_SLUG"],
+    "artifact_sha256": os.environ["EXPECTED_ARCHIVE_SHA256"],
+    "candidate_receipt_sha256": os.environ["EXPECTED_CANDIDATE_RECEIPT_SHA256"],
+    "baseline_ci_receipt_sha256": os.environ["EXPECTED_BASELINE_CI_RECEIPT_SHA256"],
+    "baseline_compatibility_receipt_sha256": os.environ["EXPECTED_BASELINE_COMPATIBILITY_RECEIPT_SHA256"],
+}
+if (
+    not isinstance(value, dict)
+    or set(value) != set(expected) | {"operation_id", "closed_receipt_sha256"}
+    or any(value.get(key) != wanted for key, wanted in expected.items())
+    or not isinstance(value.get("operation_id"), str)
+    or re.fullmatch(r"[0-9a-f]{32}", value["operation_id"]) is None
+    or not isinstance(value.get("closed_receipt_sha256"), str)
+    or re.fullmatch(r"[0-9a-f]{64}", value["closed_receipt_sha256"]) is None
+):
+    raise SystemExit(1)
+PY
+  set_failure_context deployment readiness activation_failed
+  fail "candidate opened-gate proof did not match the verified release identity"
+}
+printf 'RELEASE_DEPLOY schema=1 status=passed class=deployment release_slug=%s source_sha=%s\n' \
+  "$release_slug" "$target_sha"
+exit 0
 
 set_failure_context deployment readiness runtime_profile_failed
 case "$runtime_profile" in

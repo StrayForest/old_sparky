@@ -1,0 +1,1349 @@
+from __future__ import annotations
+
+import importlib.util
+import contextlib
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+import unittest
+from unittest import mock
+
+
+SCRIPT_PATH = Path(__file__).resolve().parents[1] / "tools" / "platform_nginx_public_gate.py"
+SPEC = importlib.util.spec_from_file_location("platform_nginx_public_gate", SCRIPT_PATH)
+assert SPEC is not None and SPEC.loader is not None
+MODULE = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = MODULE
+SPEC.loader.exec_module(MODULE)
+
+
+def _stat(*, mode: int, uid: int = 0, nlink: int = 1, dev: int = 1, ino: int = 2) -> os.stat_result:
+    return os.stat_result((mode, ino, dev, nlink, uid, 0, 0, 0, 0, 0))
+
+
+class PlatformNginxPublicGateTests(unittest.TestCase):
+    def test_maintenance_renderer_denies_ipv4_ipv6_http_and_https_without_content_routes(self) -> None:
+        rendered = MODULE.render_maintenance_config().decode("ascii")
+        MODULE._listen_signature(rendered.encode("ascii"))
+        for directive in (
+            "listen 80 default_server;",
+            "listen [::]:80 default_server;",
+            "listen 443 ssl http2 default_server;",
+            "listen [::]:443 ssl http2 default_server;",
+            'return 503 "platform-origin-maintenance";',
+            "add_header Cache-Control \"no-store\" always;",
+        ):
+            with self.subTest(directive=directive):
+                self.assertIn(directive, rendered)
+        self.assertNotIn("proxy_pass", rendered)
+        self.assertNotIn("root ", rendered)
+        self.assertNotIn("X-Platform", rendered)
+
+    def test_effective_dump_requires_every_public_server_block_to_be_closed(self) -> None:
+        good = '''
+http {
+  server {
+    listen 80 default_server;
+    return 503 "maintenance";
+  }
+  server {
+    listen [::]:80 default_server;
+    return 503 "maintenance";
+  }
+  server {
+    listen 443 ssl default_server;
+    return 503 "maintenance";
+  }
+  server {
+    listen [::]:443 ssl default_server;
+    return 503 "maintenance";
+  }
+}
+'''
+        MODULE._validate_public_config_dump(good, maintenance=True)
+        bypass = good.replace('    return 503 "maintenance";\n  }\n  server {\n    listen 443', '    proxy_pass http://candidate;\n  }\n  server {\n    listen 443')
+        with self.assertRaisesRegex(MODULE.GateError, "not closed"):
+            MODULE._validate_public_config_dump(bypass, maintenance=True)
+
+    def test_effective_dump_detects_explicit_ipv4_and_nondefault_public_listeners(self) -> None:
+        for listen in ("listen 0.0.0.0:80;", "listen [::]:443 ssl;", "listen 192.0.2.4:443 ssl;"):
+            with self.subTest(listen=listen):
+                config = f"http {{\n  server {{\n    {listen}\n    return 503;\n  }}\n}}\n"
+                with self.assertRaises(MODULE.GateError):
+                    MODULE._validate_public_config_dump(config, maintenance=True)
+
+    def test_old_worker_drain_is_bound_to_pid_and_start_time(self) -> None:
+        identities = {
+            101: (9001, "S"),
+            102: (7002, "S"),
+            103: None,
+        }
+        old = {
+            101: {"pid": 101, "start_time": 9001},
+            102: {"pid": 102, "start_time": 7001},
+            103: {"pid": 103, "start_time": 9003},
+        }
+        with mock.patch.object(MODULE, "_process_identity", side_effect=lambda pid: identities[pid]):
+            self.assertFalse(MODULE._old_workers_drained(old))
+            identities[101] = None
+            self.assertTrue(MODULE._old_workers_drained(old))
+
+    def test_old_worker_drain_fails_closed_at_its_bounded_deadline(self) -> None:
+        worker = {101: {"pid": 101, "start_time": 9001}}
+        with (
+            mock.patch.object(MODULE, "_old_workers_drained", return_value=False),
+            mock.patch.object(MODULE.time, "monotonic", side_effect=(10.0, 12.0)),
+            mock.patch.object(MODULE.time, "sleep"),
+        ):
+            with self.assertRaisesRegex(MODULE.GateError, "did not drain"):
+                MODULE._wait_for_drain(worker, timeout=1)
+
+    def test_stop_generation_proof_catches_respawned_established_worker(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            cgroup_root = Path(temporary)
+            group = cgroup_root / "system.slice" / "nginx.service"
+            group.mkdir(parents=True)
+            process_file = group / "cgroup.procs"
+            process_file.write_text("321\n", encoding="ascii")
+            properties = {"ControlGroup": "/system.slice/nginx.service"}
+            with mock.patch.object(MODULE, "CGROUP_ROOT", cgroup_root):
+                with self.assertRaisesRegex(MODULE.GateError, "process remains"):
+                    MODULE._assert_nginx_unit_generation_absent(properties)
+                # This PID represents a worker respawned after the durable
+                # close intent; it remains in the unit cgroup even if it has
+                # already closed listening sockets but still owns keepalive.
+                process_file.write_text("", encoding="ascii")
+                MODULE._assert_nginx_unit_generation_absent(properties)
+
+    def test_failed_open_reclose_stops_candidate_generation_before_closed_start(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            cgroup_root = Path(temporary)
+            group = cgroup_root / "system.slice" / "nginx.service"
+            group.mkdir(parents=True)
+            process_file = group / "cgroup.procs"
+            process_file.write_text("", encoding="ascii")
+            events: list[list[str]] = []
+            receipt_path = Path(temporary) / "shared" / ".release-public-gate.json"
+            receipt = {"app_dir": str(Path(temporary)), "operation_id": "f" * 32,
+                       "closed_receipt_sha256": "e" * 64}
+            receipt_raw = MODULE._json_bytes(receipt)
+
+            def run(command: list[str], *, timeout: int) -> bytes:
+                del timeout
+                events.append(command)
+                if command == [MODULE.SYSTEMCTL_BIN, "stop", "nginx.service"]:
+                    # Model an old-config worker respawned after any earlier
+                    # worker snapshot; it may hold keepalive after close.
+                    process_file.write_text("4321\n", encoding="ascii")
+                return b""
+
+            def persist(_path: Path, _receipt: dict[str, object], _raw: bytes, *, state: str,
+                        generation_proof: dict[str, object] | None = None,
+                        old_master_pid: int | None = None) -> dict[str, object]:
+                del generation_proof
+                events.append(["marker", state, old_master_pid])
+                return {}
+
+            real_read = MODULE._read_regular
+
+            def read_regular(path: Path, *, expected_owner: int | None = None):
+                if path == receipt_path:
+                    return receipt_raw, _stat(mode=stat.S_IFREG | 0o600)
+                return real_read(path, expected_owner=expected_owner)
+
+            properties = {
+                "ActiveState": "active", "SubState": "running", "MainPID": "100",
+                "ControlGroup": "/system.slice/nginx.service",
+            }
+            inactive = {
+                "ActiveState": "inactive", "SubState": "dead", "MainPID": "0",
+                "ControlGroup": "/system.slice/nginx.service",
+            }
+            with (
+                mock.patch.object(MODULE, "CGROUP_ROOT", cgroup_root),
+                mock.patch.object(MODULE, "_atomic_write_root_file", side_effect=lambda *_: events.append(["closed-snippet"])),
+                mock.patch.object(MODULE, "_nginx_unit_identity", side_effect=[
+                    (properties, "a" * 64, 100), (properties, "a" * 64, 100), (inactive, "a" * 64, 0),
+                ]),
+                mock.patch.object(MODULE, "_run", side_effect=run),
+                mock.patch.object(MODULE, "_check_config_dump"),
+                mock.patch.object(MODULE, "_assert_public_listeners_absent"),
+                mock.patch.object(MODULE, "_local_probes"),
+                mock.patch.object(MODULE, "_read_regular", side_effect=read_regular),
+                mock.patch.object(MODULE, "_load_reclose_marker", return_value=None),
+                mock.patch.object(MODULE, "_persist_reclose_marker", side_effect=persist),
+                mock.patch.object(MODULE, "_master_pid") as master,
+            ):
+                with self.assertRaisesRegex(MODULE.GateError, "process remains"):
+                    MODULE._restore_gate_closed_after_open_failure(timeout=30, receipt_path=receipt_path, receipt=receipt)
+            self.assertEqual(events[0][:2], ["marker", "reclosing"])
+            self.assertEqual(events[1], ["closed-snippet"])
+            self.assertEqual(events[2], [MODULE.NGINX_BIN, "-t"])
+            self.assertEqual(events[3], [MODULE.SYSTEMCTL_BIN, "stop", "nginx.service"])
+            self.assertFalse(any(command == [MODULE.SYSTEMCTL_BIN, "start", "nginx.service"] for command in events))
+            master.assert_not_called()
+
+    def test_reclose_intent_replays_after_closed_snippet_write_before_reload(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            app = Path(temporary) / "platform"
+            shared = app / "shared"
+            shared.mkdir(parents=True)
+            receipt_path = shared / ".release-public-gate.json"
+            receipt = {
+                "schema_version": 2, "state": "opened", "operation": "install",
+                "operation_id": "a" * 32, "app_dir": str(app),
+                "closed_receipt_sha256": "b" * 64,
+            }
+            receipt_path.write_bytes(MODULE._json_bytes(receipt))
+            receipt_path.chmod(0o600)
+            vhost = Path(temporary) / "vhost.conf"
+            vhost.write_bytes(b"trusted-vhost\n")
+            snippet = Path(temporary) / "public-gate.conf"
+            snippet.write_bytes(MODULE.PUBLIC_GATE_OPEN_BYTES)
+            group = Path(temporary) / "cgroup" / "system.slice" / "nginx.service"
+            group.mkdir(parents=True)
+            (group / "cgroup.procs").write_text("", encoding="ascii")
+            transaction = {"public_gate_operation_id": receipt["operation_id"],
+                           "public_gate_receipt_sha256": "c" * 64}
+            unit_properties = {
+                "ActiveState": "active", "SubState": "running", "MainPID": "100",
+                "ControlGroup": "/system.slice/nginx.service",
+            }
+            stopped_properties = {
+                "ActiveState": "inactive", "SubState": "dead", "MainPID": "0",
+                "ControlGroup": "/system.slice/nginx.service",
+            }
+            events: list[str] = []
+            run_count = 0
+
+            def run(command: list[str], *, timeout: int) -> bytes:
+                nonlocal run_count
+                del timeout
+                events.append("run:" + " ".join(command))
+                if run_count == 0:
+                    run_count += 1
+                    raise MODULE.GateError("simulated crash after closed snippet write")
+                run_count += 1
+                if command == [MODULE.SYSTEMCTL_BIN, "stop", "nginx.service"]:
+                    events.append("unit-stopped")
+                return b""
+
+            with (
+                mock.patch.object(MODULE, "PUBLIC_GATE_SNIPPET", snippet),
+                mock.patch.object(MODULE, "VHOST_AVAILABLE", vhost),
+                mock.patch.object(MODULE, "CGROUP_ROOT", Path(temporary) / "cgroup"),
+                mock.patch.object(MODULE, "_transaction_state", return_value=(transaction, b"typed transaction")),
+                mock.patch.object(MODULE, "_closed_receipt_digest", return_value="b" * 64),
+                mock.patch.object(MODULE, "_nginx_unit_identity", side_effect=[
+                    (unit_properties, "d" * 64, 100), (unit_properties, "d" * 64, 100),
+                    (stopped_properties, "d" * 64, 0),
+                ]),
+                mock.patch.object(MODULE, "_run", side_effect=run),
+                mock.patch.object(MODULE, "_check_config_dump"),
+                mock.patch.object(MODULE, "_assert_public_listeners_absent"),
+                mock.patch.object(MODULE, "_wait_for_active_closed_nginx"),
+                mock.patch.object(MODULE, "_local_probes"),
+                mock.patch.object(MODULE, "_master_pid", return_value=200),
+            ):
+                with self.assertRaisesRegex(MODULE.GateError, "simulated crash"):
+                    MODULE._restore_gate_closed_after_open_failure(30, receipt_path, receipt)
+                marker_path = shared / MODULE.RECLOSE_MARKER_NAME
+                interrupted = json.loads(marker_path.read_bytes())
+                self.assertEqual(interrupted["state"], "reclosing")
+                self.assertEqual(snippet.read_bytes(), MODULE.PUBLIC_GATE_CLOSED_BYTES)
+                self.assertFalse(any(event == "unit-stopped" for event in events))
+
+                proof = MODULE._restore_gate_closed_after_open_failure(30, receipt_path, receipt)
+                resumed = json.loads(marker_path.read_bytes())
+                self.assertEqual(resumed["state"], "closed")
+                self.assertEqual(resumed["generation_stop_proof"], proof)
+                self.assertIn("unit-stopped", events)
+                self.assertLess(events.index("unit-stopped"), next(
+                    index for index, event in enumerate(events)
+                    if event == "run:/usr/sbin/nginx -t" and index > events.index("unit-stopped")
+                ))
+
+    def test_reclose_marker_restarts_only_after_stop_generation_proof(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            app = Path(temporary) / "platform"
+            shared = app / "shared"
+            shared.mkdir(parents=True)
+            receipt_path = shared / ".release-public-gate.json"
+            receipt = {"schema_version": 2, "state": "opened", "operation": "rollback",
+                       "operation_id": "a" * 32, "app_dir": str(app),
+                       "closed_receipt_sha256": "b" * 64}
+            receipt_path.write_bytes(MODULE._json_bytes(receipt))
+            receipt_path.chmod(0o600)
+            vhost = Path(temporary) / "vhost.conf"
+            vhost.write_bytes(b"maintenance vhost\n")
+            snippet = Path(temporary) / "public-gate.conf"
+            snippet.write_bytes(MODULE.PUBLIC_GATE_OPEN_BYTES)
+            cgroup_root = Path(temporary) / "cgroup"
+            group = cgroup_root / "system.slice" / "nginx.service"
+            group.mkdir(parents=True)
+            cgroup_procs = group / "cgroup.procs"
+            cgroup_procs.write_text("", encoding="ascii")
+            transaction = {"public_gate_operation_id": receipt["operation_id"],
+                           "public_gate_receipt_sha256": "c" * 64}
+            properties = {"ActiveState": "active", "SubState": "running", "MainPID": "100",
+                          "ControlGroup": "/system.slice/nginx.service"}
+            inactive = {"ActiveState": "inactive", "SubState": "dead", "MainPID": "0",
+                        "ControlGroup": "/system.slice/nginx.service"}
+            running = True
+            master_pid = 100
+            events: list[str] = []
+            first_stop = True
+
+            def unit_identity(*, active: bool):
+                if active:
+                    if not running:
+                        raise MODULE.GateError("unit is inactive")
+                    return dict(properties, MainPID=str(master_pid)), "d" * 64, master_pid
+                if running:
+                    raise MODULE.GateError("unit is active")
+                return inactive, "d" * 64, 0
+
+            def run(command: list[str], *, timeout: int) -> bytes:
+                nonlocal running, first_stop, master_pid
+                del timeout
+                if command == [MODULE.SYSTEMCTL_BIN, "stop", "nginx.service"]:
+                    events.append("stop")
+                    running = False
+                    if first_stop:
+                        first_stop = False
+                        raise MODULE.GateError("simulated crash after nginx stop")
+                elif command == [MODULE.SYSTEMCTL_BIN, "start", "nginx.service"]:
+                    events.append("start")
+                    running = True
+                    master_pid = 200
+                else:
+                    events.append("check")
+                return b""
+
+            with (
+                mock.patch.object(MODULE, "PUBLIC_GATE_SNIPPET", snippet),
+                mock.patch.object(MODULE, "VHOST_AVAILABLE", vhost),
+                mock.patch.object(MODULE, "CGROUP_ROOT", cgroup_root),
+                mock.patch.object(MODULE, "_transaction_state", return_value=(transaction, b"typed transaction")),
+                mock.patch.object(MODULE, "_nginx_unit_identity", side_effect=unit_identity),
+                mock.patch.object(MODULE, "_run", side_effect=run),
+                mock.patch.object(MODULE, "_check_config_dump"),
+                mock.patch.object(MODULE, "_assert_public_listeners_absent", side_effect=lambda: events.append("listeners-absent")),
+                mock.patch.object(MODULE, "_wait_for_active_closed_nginx"),
+                mock.patch.object(MODULE, "_local_probes"),
+                mock.patch.object(MODULE, "_master_pid", return_value=200),
+            ):
+                with self.assertRaisesRegex(MODULE.GateError, "simulated crash after nginx stop"):
+                    MODULE._restore_gate_closed_after_open_failure(30, receipt_path, receipt)
+                marker_path = shared / MODULE.RECLOSE_MARKER_NAME
+                interrupted = json.loads(marker_path.read_bytes())
+                self.assertEqual(interrupted["state"], "reclosing")
+                self.assertEqual(interrupted["old_master_pid"], 100)
+                self.assertFalse(running)
+                self.assertFalse(cgroup_procs.read_text(encoding="ascii").strip())
+
+                # The typed marker authorizes replay only after nginx.service
+                # is inactive and its entire cgroup and public listeners are absent.
+                proof_marker = MODULE._resume_reclose_marker(receipt_path, receipt, 30)
+                self.assertEqual(proof_marker["state"], "closed")
+                self.assertEqual(proof_marker["generation_stop_proof"]["old_master_pid"], 100)
+                self.assertEqual(proof_marker["generation_stop_proof"]["new_master_pid"], 200)
+                self.assertTrue(running)
+                self.assertLess(events.index("listeners-absent"), events.index("start"))
+
+            # A still-populated unit cgroup blocks restart even with a valid
+            # inactive receipt; keep this boundary local to the temporary fixture.
+            running = False
+            cgroup_procs.write_text("4321\n", encoding="ascii")
+            with (
+                mock.patch.object(MODULE, "CGROUP_ROOT", cgroup_root),
+                mock.patch.object(MODULE, "_nginx_unit_identity", side_effect=unit_identity),
+                mock.patch.object(MODULE, "_run", side_effect=run),
+            ):
+                with self.assertRaisesRegex(MODULE.GateError, "process remains"):
+                    MODULE._replace_nginx_generation_with_closed_config(
+                        30, candidate=True, expected_master=100, allow_inactive_resume=True,
+                    )
+            self.assertNotIn("start", events[events.index("start") + 1:])
+
+    def test_emergency_marker_replay_never_reactivates_nginx(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            app = Path(temporary) / "platform"
+            shared = app / "shared"
+            shared.mkdir(parents=True)
+            receipt_path = shared / ".release-public-gate.json"
+            receipt = {"app_dir": str(app), "operation_id": "a" * 32,
+                       "closed_receipt_sha256": "b" * 64, "state": "opened"}
+            receipt_raw = MODULE._json_bytes(receipt)
+            receipt_path.write_bytes(receipt_raw)
+            receipt_path.chmod(0o600)
+            marker = {
+                "schema_version": 1, "kind": "platform-nginx-reclose-marker",
+                "state": "emergency-stopping", "operation_id": receipt["operation_id"],
+                "gate_receipt_sha256": hashlib.sha256(receipt_raw).hexdigest(),
+                "closed_receipt_sha256": receipt["closed_receipt_sha256"],
+                "transaction_gate_receipt_sha256": "c" * 64,
+                "requested_unix_ns": 1, "emergency_stop_requested_unix_ns": 2,
+            }
+            marker_path = shared / MODULE.RECLOSE_MARKER_NAME
+            marker_path.write_bytes(MODULE._json_bytes(marker))
+            marker_path.chmod(0o600)
+            transaction = {
+                "public_gate_operation_id": receipt["operation_id"],
+                "public_gate_receipt_sha256": marker["transaction_gate_receipt_sha256"],
+            }
+            with (
+                mock.patch.object(MODULE, "_emergency_stop_nginx", return_value={"state": "failed-closed"}) as stop,
+                mock.patch.object(MODULE, "_transaction_state", return_value=(transaction, b"transaction")),
+                self.assertRaisesRegex(MODULE.GateError, "emergency-stop marker forbids opening"),
+            ):
+                MODULE._resume_reclose_marker(receipt_path, receipt, timeout=30)
+            stop.assert_called_once_with(receipt_path, receipt)
+
+    def test_opened_receipt_replay_clears_only_its_exact_closed_reclose_marker(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            app = Path(temporary) / "platform"
+            shared = app / "shared"
+            shared.mkdir(parents=True)
+            receipt_path = shared / ".release-public-gate.json"
+            closed = {"schema_version": 2, "state": "closed", "operation": "rollback",
+                      "operation_id": "a" * 32, "app_dir": str(app),
+                      "closed_receipt_sha256": "b" * 64}
+            closed_raw = MODULE._json_bytes(closed)
+            receipt_path.write_bytes(closed_raw)
+            receipt_path.chmod(0o600)
+            marker_path = shared / MODULE.RECLOSE_MARKER_NAME
+            marker = {
+                "schema_version": 1, "kind": "platform-nginx-reclose-marker", "state": "closed",
+                "operation_id": closed["operation_id"],
+                "gate_receipt_sha256": hashlib.sha256(closed_raw).hexdigest(),
+                "closed_receipt_sha256": closed["closed_receipt_sha256"],
+                "transaction_gate_receipt_sha256": "c" * 64, "requested_unix_ns": 1,
+                "generation_stop_proof": {
+                    "unit": "nginx.service", "unit_sha256": "d" * 64, "old_master_pid": 101,
+                    "stopped_control_group": "/system.slice/nginx.service", "generation_absent": True,
+                    "listeners_absent": [80, 443, 8443], "new_master_pid": 102,
+                    "verified_unix_ns": 2,
+                },
+                "maintenance_vhost_identity": {}, "gate_snippet_current_identity": {}, "closed_unix_ns": 3,
+            }
+            marker_path.write_bytes(MODULE._json_bytes(marker))
+            marker_path.chmod(0o600)
+            with mock.patch.object(MODULE, "_file_identity", return_value={"inode": 5}):
+                opened = MODULE._record_opened(receipt_path, closed, closed["closed_receipt_sha256"], "d" * 64)
+            self.assertEqual(opened["state"], "opened")
+            self.assertFalse(marker_path.exists())
+
+            marker["operation_id"] = "f" * 32
+            marker_path.write_bytes(MODULE._json_bytes(marker))
+            marker_path.chmod(0o600)
+            with self.assertRaisesRegex(MODULE.GateError, "does not bind the exact gate operation"):
+                MODULE._clear_reclose_marker(receipt_path, opened)
+            self.assertTrue(marker_path.exists())
+
+    def test_double_reload_failure_stops_only_the_guarded_dedicated_edge(self) -> None:
+        receipt_path = Path("/opt/oldsparky/platform/shared/.release-public-gate.json")
+        receipt = {
+            "state": "closed",
+            "operation_id": "a" * 32,
+            "closed_receipt_sha256": "b" * 64,
+        }
+        with (
+            mock.patch.object(MODULE, "_restore_gate_closed_after_open_failure", side_effect=MODULE.GateError("reload failed")),
+            mock.patch.object(MODULE, "_emergency_stop_nginx", return_value={"state": "failed-closed"}) as emergency,
+        ):
+            with self.assertRaisesRegex(MODULE.GateError, "nginx.service was stopped"):
+                MODULE._restore_closed_or_stop(receipt_path, receipt, timeout=10)
+        emergency.assert_called_once_with(receipt_path, receipt)
+
+    def test_emergency_stop_persists_intent_before_unit_stop_and_final_proof(self) -> None:
+        receipt_path = Path("/opt/oldsparky/platform/shared/.release-public-gate.json")
+        receipt = {
+            "schema_version": 2,
+            "app_dir": "/opt/oldsparky/platform",
+            "state": "closed",
+            "operation": "install",
+            "operation_id": "a" * 32,
+            "closed_receipt_sha256": "b" * 64,
+            "closed_unix_ns": 1,
+            "maintenance_vhost_identity": {},
+            "gate_snippet_current_identity": {},
+        }
+        events: list[str] = []
+        properties = {"ActiveState": "inactive", "SubState": "dead"}
+        fake_stat = _stat(mode=stat.S_IFREG | 0o644)
+        intent_marker = {
+            "state": "emergency-stopping", "requested_unix_ns": 2,
+            "emergency_stop_requested_unix_ns": 2,
+        }
+        receipt_raw = MODULE._json_bytes(receipt)
+        with (
+            mock.patch.object(MODULE, "_nginx_unit_identity", side_effect=[({}, "c" * 64, 321), (properties, "c" * 64, 0)]),
+            mock.patch.object(MODULE, "_closed_receipt_digest", return_value="b" * 64),
+            mock.patch.object(MODULE, "_atomic_write_root_file", side_effect=lambda *_args, **_kwargs: events.append("closed-snippet")),
+            mock.patch.object(MODULE, "_reclose_marker_path", return_value=Path("/tmp/reclose-marker.json")),
+            mock.patch.object(MODULE, "_persist_reclose_marker", side_effect=lambda *_args, **_kwargs: (events.append("intent"), intent_marker)[1]),
+            mock.patch.object(MODULE, "_atomic_private_json", side_effect=lambda _path, value: events.append("proof")),
+            mock.patch.object(MODULE, "_run", side_effect=lambda *_args, **_kwargs: events.append("stop")),
+            mock.patch.object(MODULE, "_assert_nginx_unit_generation_absent", side_effect=lambda *_args: events.append("cgroup-absent")),
+            mock.patch.object(MODULE, "_assert_public_listeners_absent", side_effect=lambda: events.append("listeners-absent")),
+            mock.patch.object(MODULE, "_read_regular", side_effect=[(receipt_raw, _stat(mode=stat.S_IFREG | 0o600)), (MODULE.PUBLIC_GATE_CLOSED_BYTES, fake_stat)]),
+            mock.patch.object(MODULE.time, "time_ns", side_effect=(2, 3, 4)),
+        ):
+            failed = MODULE._emergency_stop_nginx(receipt_path, receipt)
+        self.assertEqual(failed["state"], "failed-closed")
+        self.assertEqual(events, ["intent", "closed-snippet", "stop", "cgroup-absent", "listeners-absent", "proof"])
+
+    def test_receipt_loader_rejects_extra_fields_and_wrong_mode(self) -> None:
+        value = {
+            "schema_version": 2,
+            "state": "closing",
+            "operation": "install",
+            "operation_id": "a" * 32,
+            "app_dir": "/opt/oldsparky/platform",
+            "current_before": None,
+            "previous_before": None,
+            "candidate_release": "/opt/oldsparky/platform/releases/candidate",
+            "candidate_source_sha": "b" * 40,
+            "candidate_artifact_sha256": "c" * 64,
+            "candidate_ci_receipt_sha256": "a" * 64,
+            "baseline_compatibility_receipt_sha256": "8" * 64,
+            "baseline_ci_receipt_sha256": "9" * 64,
+            "prior_open_receipt_sha256": None,
+            "quiesce_state_sha256": "d" * 64,
+            "vhost_path": "/etc/nginx/sites-available/deadlock-platform",
+            "vhost_before": {},
+            "gate_snippet_before": None,
+            "maintenance_sha256": "e" * 64,
+            "nginx_master_pid": 10,
+            "old_workers": [],
+            "drain_timeout_seconds": 10,
+            "created_unix_ns": 1,
+        }
+        raw = json.dumps(value).encode()
+        fake_stat = _stat(mode=stat.S_IFREG | 0o600)
+        with mock.patch.object(MODULE, "_read_regular", return_value=(raw, fake_stat)):
+            self.assertEqual(MODULE._load_receipt(Path("/private/receipt"))["state"], "closing")
+        value["unowned"] = True
+        raw = json.dumps(value).encode()
+        with mock.patch.object(MODULE, "_read_regular", return_value=(raw, fake_stat)):
+            with self.assertRaisesRegex(MODULE.GateError, "fields are incomplete"):
+                MODULE._load_receipt(Path("/private/receipt"))
+        with mock.patch.object(MODULE, "_read_regular", return_value=(json.dumps(value).encode(), _stat(mode=stat.S_IFREG | 0o644))):
+            with self.assertRaisesRegex(MODULE.GateError, "owner or mode"):
+                MODULE._load_receipt(Path("/private/receipt"))
+
+    def test_open_requires_exact_persisted_host_proof_and_every_true_check(self) -> None:
+        candidate = Path("/opt/oldsparky/platform/releases/candidate")
+        receipt = {
+            "operation_id": "a" * 32,
+            "candidate_release": str(candidate),
+            "candidate_source_sha": "b" * 40,
+            "candidate_artifact_sha256": "c" * 64,
+            "baseline_compatibility_receipt_sha256": "8" * 64,
+            "baseline_ci_receipt_sha256": "9" * 64,
+            "candidate_ci_receipt_sha256": "9" * 64,
+            "current_before": "/opt/oldsparky/platform/releases/old",
+            "previous_before": None,
+            "quiesce_state_sha256": "d" * 64,
+        }
+        receipt_digest = "e" * 64
+        proof = {
+            "schema_version": 1,
+            "kind": "platform-candidate-host-gate",
+            "status": "passed",
+            "operation_id": receipt["operation_id"],
+            "gate_receipt_sha256": receipt_digest,
+            "candidate_release": str(candidate),
+            "candidate_source_sha": receipt["candidate_source_sha"],
+            "candidate_artifact_sha256": receipt["candidate_artifact_sha256"],
+            "candidate_ci_receipt_sha256": receipt["candidate_ci_receipt_sha256"],
+            "current_before": receipt["current_before"],
+            "previous_before": None,
+            "checks": {key: True for key in MODULE.REQUIRED_HOST_CHECKS},
+            "public_gate_stage_receipt_sha256": "f" * 64,
+            "candidate_vhost_sha256": "1" * 64,
+            "candidate_source_vhost_sha256": "6" * 64,
+            "candidate_renderer_sha256": "7" * 64,
+            "candidate_nginx_dependencies_sha256": "2" * 64,
+            "candidate_static_sha256": "3" * 64,
+            "public_listener_inventory_sha256": "4" * 64,
+            "candidate_unit_config_sha256": "5" * 64,
+            "baseline_compatibility_receipt_sha256": "8" * 64,
+            "baseline_ci_receipt_sha256": "9" * 64,
+        }
+        proof_raw = MODULE._json_bytes(proof)
+        state = {
+            "app_dir": "/opt/oldsparky/platform",
+            "candidate_host_receipt_sha256": MODULE._sha256(proof_raw),
+            "public_gate_operation_id": receipt["operation_id"],
+            "public_gate_receipt_sha256": receipt_digest,
+            "public_gate_quiesce_sha256": receipt["quiesce_state_sha256"],
+            "candidate_release": str(candidate),
+            "candidate_source_sha": receipt["candidate_source_sha"],
+            "candidate_artifact_sha256": receipt["candidate_artifact_sha256"],
+            "candidate_ci_receipt_sha256": receipt["candidate_ci_receipt_sha256"],
+            "baseline_compatibility_receipt_sha256": "8" * 64,
+            "baseline_ci_receipt_sha256": "9" * 64,
+            "current_before": receipt["current_before"],
+            "previous_before": None,
+        }
+        stage = {
+            "closed_receipt_sha256": receipt_digest,
+            "candidate_vhost_sha256": proof["candidate_vhost_sha256"],
+            "candidate_source_vhost_sha256": proof["candidate_source_vhost_sha256"],
+            "candidate_renderer_sha256": proof["candidate_renderer_sha256"],
+            "candidate_nginx_dependencies_sha256": proof["candidate_nginx_dependencies_sha256"],
+            "candidate_static_sha256": proof["candidate_static_sha256"],
+            "public_listener_inventory_sha256": proof["public_listener_inventory_sha256"],
+        }
+        state["public_gate_stage_receipt_sha256"] = proof["public_gate_stage_receipt_sha256"]
+        with mock.patch.object(MODULE, "_candidate_unit_config_sha", return_value="5" * 64):
+            MODULE._validate_host_proof(proof, proof_raw, state, receipt, receipt_digest, stage, proof["public_gate_stage_receipt_sha256"], candidate)
+        state["candidate_host_receipt_sha256"] = "f" * 64
+        with mock.patch.object(MODULE, "_candidate_unit_config_sha", return_value="5" * 64):
+            with self.assertRaisesRegex(MODULE.GateError, "does not bind"):
+                MODULE._validate_host_proof(proof, proof_raw, state, receipt, receipt_digest, stage, proof["public_gate_stage_receipt_sha256"], candidate)
+        state["candidate_host_receipt_sha256"] = MODULE._sha256(proof_raw)
+        forged = dict(proof)
+        forged["checks"] = dict(proof["checks"], public_candidate_unreachable=False)
+        forged_raw = MODULE._json_bytes(forged)
+        state["candidate_host_receipt_sha256"] = MODULE._sha256(forged_raw)
+        with self.assertRaisesRegex(MODULE.GateError, "failed or non-boolean"):
+            MODULE._validate_host_proof(forged, forged_raw, state, receipt, receipt_digest, stage, proof["public_gate_stage_receipt_sha256"], candidate)
+        extra = dict(proof, caller_says_pass=True)
+        with self.assertRaisesRegex(MODULE.GateError, "missing or unexpected"):
+            MODULE._validate_host_proof(extra, MODULE._json_bytes(extra), state, receipt, receipt_digest, stage, proof["public_gate_stage_receipt_sha256"], candidate)
+
+    def test_staged_release_metadata_binds_immutable_slug_and_source(self) -> None:
+        candidate = Path("/opt/oldsparky/platform/releases/gha-123-1-abcdef123456")
+        metadata = {
+            "artifact_format_version": 1,
+            "release_slug": candidate.name,
+            "source_git_commit": "a" * 40,
+        }
+        raw = MODULE._json_bytes(metadata)
+        metadata_stat = _stat(mode=stat.S_IFREG | 0o444)
+        with mock.patch.object(MODULE, "_read_regular", return_value=(raw, metadata_stat)):
+            MODULE._verify_staged_candidate(candidate, "a" * 40)
+        with mock.patch.object(MODULE, "_read_regular", return_value=(raw, metadata_stat)):
+            with self.assertRaisesRegex(MODULE.GateError, "does not match"):
+                MODULE._verify_staged_candidate(candidate, "b" * 40)
+
+    def test_absent_future_candidate_is_allowed_only_when_internal_phase_allows_it(self) -> None:
+        app = Path("/opt/oldsparky/platform")
+        candidate = app / "releases" / "gha-123-1-abcdef123456"
+        with (
+            mock.patch.object(MODULE, "_checked_absolute_directory", return_value=app),
+            mock.patch.object(MODULE, "_checked_directory", return_value=_stat(mode=stat.S_IFDIR | 0o755)),
+            mock.patch.object(MODULE.os.path, "lexists", return_value=False),
+        ):
+            self.assertEqual(MODULE._candidate_path(candidate, app, allow_absent=True), (candidate, False))
+            with self.assertRaisesRegex(MODULE.GateError, "has not been staged"):
+                MODULE._candidate_path(candidate, app, allow_absent=False)
+
+    def test_close_persists_intent_before_vhost_mutation_and_keeps_crash_state(self) -> None:
+        app = Path("/opt/oldsparky/platform")
+        old = app / "releases" / "old"
+        candidate = app / "releases" / "candidate"
+        receipt_path = app / "shared" / ".release-public-gate.json"
+        transaction_path = app / "shared" / ".release-operation.json"
+        transaction = {
+            "operation": "install",
+            "phase": "quiesce-pending",
+            "candidate_release": str(candidate),
+            "candidate_source_sha": "b" * 40,
+            "candidate_artifact_sha256": "c" * 64,
+            "candidate_ci_receipt_sha256": "9" * 64,
+            "baseline_compatibility_receipt_sha256": "8" * 64,
+            "baseline_ci_receipt_sha256": "9" * 64,
+            "current_before": str(old),
+            "previous_before": None,
+        }
+        events: list[tuple[str, object]] = []
+        fake_file_stat = _stat(mode=stat.S_IFREG | 0o644, ino=22)
+
+        def persist(_path: Path, value: dict[str, object]) -> None:
+            events.append(("intent", value["state"]))
+
+        def mutate(_info: os.stat_result, _digest: str, _content: bytes) -> None:
+            self.assertEqual(events, [("intent", "closing")])
+            events.append(("vhost", "maintenance"))
+
+        with (
+            mock.patch.object(MODULE.os, "geteuid", return_value=0),
+            mock.patch.object(MODULE, "_checked_absolute_directory", return_value=app),
+            mock.patch.object(MODULE, "_checked_directory", return_value=_stat(mode=stat.S_IFDIR | 0o755)),
+            mock.patch.object(MODULE, "_canonical_release", side_effect=lambda path, _app: Path(path)),
+            mock.patch.object(MODULE, "_parse_pointer_argument", side_effect=lambda value, _app: None if value == "none" else Path(value)),
+            mock.patch.object(MODULE, "_pointer_target", side_effect=[old, None]),
+            mock.patch.object(MODULE, "_transaction_state", return_value=(transaction, MODULE._json_bytes(transaction))),
+            mock.patch.object(MODULE, "_check_enabled_link"),
+            mock.patch.object(MODULE, "_candidate_acceptance_receipt"),
+            mock.patch.object(MODULE, "_read_regular", return_value=(b"old nginx config", fake_file_stat)),
+            mock.patch.object(MODULE, "_master_pid", return_value=10),
+            mock.patch.object(MODULE, "_workers", return_value={11: {"pid": 11, "start_time": 7, "title_sha256": "f" * 64}}),
+            mock.patch.object(MODULE, "_nginx_unit_identity", return_value=({"ActiveState": "active"}, "a" * 64, 10)),
+            mock.patch.object(MODULE, "_atomic_private_json", side_effect=persist),
+            mock.patch.object(MODULE, "_write_vhost_if_unchanged", side_effect=mutate),
+            mock.patch.object(MODULE, "_run", side_effect=MODULE.GateError("simulated reload interruption")),
+        ):
+            with self.assertRaisesRegex(MODULE.GateError, "simulated reload interruption"):
+                MODULE.close_gate(
+                    app_dir=app,
+                    expected_current=str(old),
+                    expected_previous="none",
+                    candidate_release=candidate,
+                    candidate_source_sha="b" * 40,
+                    candidate_artifact_sha256="c" * 64,
+                    transaction_state_path=transaction_path,
+                    receipt_path=receipt_path,
+                    drain_timeout_seconds=30,
+                )
+        self.assertEqual(events, [("intent", "closing"), ("vhost", "maintenance")])
+
+    def test_new_install_supersedes_opened_p_with_independent_baseline_ci_identity(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/root") as raw_root:
+            app = Path(raw_root) / "app"
+            shared = app / "shared"
+            previous = app / "releases" / "e-release"
+            current = app / "releases" / "p-release"
+            app.mkdir()
+            (shared / "baseline-compatibility" / previous.name).mkdir(parents=True)
+            old_baseline = {
+                "source_sha": "e" * 40, "release_slug": previous.name,
+                "artifact_sha256": "1" * 64, "release_json_sha256": "2" * 64,
+                "outer_artifact_id": "10", "outer_artifact_digest": "sha256:" + "3" * 64,
+                "run_id": "4", "run_attempt": "5",
+            }
+            old_candidate = {
+                "source_sha": "p" * 40, "release_slug": current.name,
+                "artifact_sha256": "4" * 64, "release_json_sha256": "5" * 64,
+                "outer_artifact_id": "20", "outer_artifact_digest": "sha256:" + "6" * 64,
+                "run_id": "7", "run_attempt": "8",
+            }
+            compatibility_raw = MODULE._json_bytes({"baseline": old_baseline, "candidate": old_candidate})
+            prior_compat_digest = hashlib.sha256(compatibility_raw).hexdigest()
+            compatibility_path = shared / "baseline-compatibility" / previous.name / f"{prior_compat_digest}.json"
+            compatibility_path.write_bytes(compatibility_raw)
+            compatibility_path.chmod(0o600)
+            new_baseline = {
+                "source_sha": old_candidate["source_sha"],
+                "release_slug": current.name,
+                "artifact_sha256": old_candidate["artifact_sha256"],
+            }
+            receipt = {
+                "state": "opened", "operation": "install", "app_dir": str(app),
+                "candidate_release": str(current), "current_before": str(previous),
+                "candidate_source_sha": old_candidate["source_sha"],
+                "candidate_artifact_sha256": old_candidate["artifact_sha256"],
+                "candidate_ci_receipt_sha256": "a" * 64,
+                "baseline_ci_receipt_sha256": "b" * 64,
+                "baseline_compatibility_receipt_sha256": prior_compat_digest,
+                "candidate_vhost_identity": {"device": 1, "inode": 2},
+                "gate_snippet_open_identity": {"device": 3, "inode": 4},
+            }
+            receipt_raw = MODULE._json_bytes(receipt)
+            new_compat_digest = "d" * 64
+            state = {"baseline_ci_receipt_sha256": "e" * 64,
+                     "baseline_compatibility_receipt_sha256": new_compat_digest}
+            verifier_calls: list[dict[str, object]] = []
+            namespace = {
+                "verify_and_store_baseline_compatibility": lambda **values: None,
+                "verify_opened_gate": lambda **values: verifier_calls.append(values),
+            }
+            real_read = MODULE._read_regular
+
+            def read_regular(path: Path, *, expected_owner: int | None = None):
+                if path == MODULE.PUBLIC_GATE_SNIPPET:
+                    return MODULE.PUBLIC_GATE_OPEN_BYTES, _stat(mode=stat.S_IFREG | 0o644)
+                return real_read(path, expected_owner=expected_owner)
+
+            with (
+                mock.patch.object(MODULE, "_saved_install_baseline", return_value=(new_baseline, {}, {})),
+                mock.patch.object(MODULE, "_pointer_target", side_effect=lambda _app, name: current if name == "current" else previous),
+                mock.patch.object(MODULE, "_file_identity", side_effect=[receipt["candidate_vhost_identity"], receipt["gate_snippet_open_identity"]]),
+                mock.patch.object(MODULE, "_read_regular", side_effect=read_regular),
+                mock.patch.object(MODULE, "_archive_prior_open_gate", return_value=hashlib.sha256(receipt_raw).hexdigest()),
+                mock.patch.object(MODULE.runpy, "run_path", return_value=namespace),
+            ):
+                digest = MODULE._verify_prior_open_for_new_install(
+                    app, state, receipt, receipt_raw, current=current, previous=previous,
+                )
+            self.assertEqual(digest, hashlib.sha256(receipt_raw).hexdigest())
+            self.assertNotEqual(receipt["candidate_ci_receipt_sha256"], state["baseline_ci_receipt_sha256"])
+            self.assertNotEqual(prior_compat_digest, new_compat_digest)
+            self.assertEqual(verifier_calls[0]["candidate_receipt_sha256"], receipt["candidate_ci_receipt_sha256"])
+            self.assertEqual(verifier_calls[0]["baseline_receipt_sha256"], receipt["baseline_ci_receipt_sha256"])
+
+    def test_new_install_supersedes_baseline_restored_e_with_independent_ci_identity(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/root") as raw_root:
+            app = Path(raw_root) / "app"
+            shared = app / "shared"
+            current = app / "releases" / "e-release"
+            app.mkdir()
+            shared.mkdir()
+            old_ci_digest = "a" * 64
+            prior_compat_digest = "b" * 64
+            proof_fields = {
+                "schema_version": 1, "kind": "platform-baseline-current-host-gate", "status": "passed",
+                "operation_id": "1" * 32, "gate_receipt_sha256": "2" * 64,
+                "transaction_sha256": "3" * 64, "baseline_release": str(current),
+                "baseline_source_sha": "e" * 40, "baseline_artifact_sha256": "4" * 64,
+                "baseline_ci_receipt_sha256": old_ci_digest,
+                "baseline_compatibility_receipt_sha256": prior_compat_digest,
+                "candidate_ci_receipt_sha256": "5" * 64, "candidate_unit_config_sha256": "6" * 64,
+                "baseline_static_sha256": "7" * 64, "maintenance_config_sha256": "8" * 64,
+                "public_listener_inventory_sha256": "9" * 64,
+                "service_main_pids": {"deadlock-api.service": 10},
+                "checks": {name: True for name in MODULE.REQUIRED_HOST_CHECKS},
+                "baseline_timer_active": "active", "baseline_timer_enabled": "enabled",
+            }
+            proof_raw = MODULE._json_bytes(proof_fields)
+            proof_path = shared / ".baseline-current-host-gate.json"
+            proof_path.write_bytes(proof_raw)
+            proof_path.chmod(0o600)
+            receipt = {
+                "state": "baseline-restored", "operation": "install", "app_dir": str(app),
+                "operation_id": proof_fields["operation_id"], "baseline_target_release": str(current),
+                "baseline_target_source_sha": "e" * 40,
+                "baseline_target_artifact_sha256": "4" * 64,
+                "baseline_target_ci_receipt_sha256": old_ci_digest,
+                "baseline_host_proof_sha256": hashlib.sha256(proof_raw).hexdigest(),
+                "baseline_compatibility_receipt_sha256": prior_compat_digest,
+                "candidate_ci_receipt_sha256": proof_fields["candidate_ci_receipt_sha256"],
+                "closed_receipt_sha256": proof_fields["gate_receipt_sha256"],
+                "candidate_vhost_identity": {"device": 1, "inode": 2},
+                "gate_snippet_open_identity": {"device": 3, "inode": 4},
+            }
+            receipt_raw = MODULE._json_bytes(receipt)
+            new_baseline = {
+                "source_sha": receipt["baseline_target_source_sha"],
+                "release_slug": current.name,
+                "artifact_sha256": receipt["baseline_target_artifact_sha256"],
+            }
+            new_state = {"baseline_ci_receipt_sha256": "c" * 64}
+            fake_candidate = {"source_sha": "p" * 40, "artifact_sha256": "d" * 64}
+            real_read = MODULE._read_regular
+
+            def read_regular(path: Path, *, expected_owner: int | None = None):
+                if path == MODULE.PUBLIC_GATE_SNIPPET:
+                    return MODULE.PUBLIC_GATE_OPEN_BYTES, _stat(mode=stat.S_IFREG | 0o644)
+                return real_read(path, expected_owner=expected_owner)
+
+            with (
+                mock.patch.object(MODULE, "_saved_install_baseline", return_value=(new_baseline, fake_candidate, {})),
+                mock.patch.object(MODULE, "_pointer_target", side_effect=lambda _app, name: current if name == "current" else None),
+                mock.patch.object(MODULE, "_file_identity", side_effect=[receipt["candidate_vhost_identity"], receipt["gate_snippet_open_identity"]]),
+                mock.patch.object(MODULE, "_read_regular", side_effect=read_regular),
+                mock.patch.object(MODULE, "_candidate_acceptance_receipt", return_value={
+                    "source_sha": receipt["baseline_target_source_sha"],
+                    "artifact_sha256": receipt["baseline_target_artifact_sha256"],
+                }) as acceptance,
+                mock.patch.object(MODULE, "_read_bound_host_proof", return_value=proof_raw),
+                mock.patch.object(MODULE, "_archive_prior_open_gate", return_value=hashlib.sha256(receipt_raw).hexdigest()),
+            ):
+                digest = MODULE._verify_prior_baseline_restored_for_new_install(
+                    app, new_state, receipt, receipt_raw, current=current, previous=None,
+                )
+            self.assertEqual(digest, hashlib.sha256(receipt_raw).hexdigest())
+            self.assertNotEqual(old_ci_digest, new_state["baseline_ci_receipt_sha256"])
+            acceptance.assert_called_once()
+
+    def test_close_gate_dispatches_authenticated_opened_rollback_supersession(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_root:
+            app = Path(raw_root) / "app"
+            releases = app / "releases"
+            shared = app / "shared"
+            releases.mkdir(parents=True)
+            shared.mkdir()
+            e_release = releases / "e-release"
+            p_release = releases / "p-release"
+            q_release = releases / "q-release"
+            e_release.mkdir()
+            p_release.mkdir()
+            receipt_path = shared / ".release-public-gate.json"
+            receipt_path.write_bytes(b"opened rollback receipt\n")
+            receipt = {"state": "opened", "operation": "rollback", "operation_id": "a" * 32}
+            state = {
+                "operation": "install", "phase": "quiesce-pending",
+                "candidate_release": str(q_release), "candidate_source_sha": "c" * 40,
+                "candidate_artifact_sha256": "1" * 64, "candidate_ci_receipt_sha256": "2" * 64,
+                "baseline_ci_receipt_sha256": "3" * 64,
+                "baseline_compatibility_receipt_sha256": "4" * 64,
+                "current_before": str(e_release), "previous_before": str(p_release),
+            }
+            receipt_raw = receipt_path.read_bytes()
+            stat_value = _stat(mode=stat.S_IFREG | 0o644)
+            writes: list[dict[str, object]] = []
+
+            def read_regular(path: Path, *, expected_owner: int | None = None):
+                del expected_owner
+                if path == receipt_path:
+                    return receipt_raw, _stat(mode=stat.S_IFREG | 0o600)
+                return b"active nginx configuration\n", stat_value
+
+            with (
+                mock.patch.object(MODULE.os, "geteuid", return_value=0),
+                mock.patch.object(MODULE, "_checked_absolute_directory", return_value=app),
+                mock.patch.object(MODULE, "_checked_directory"),
+                mock.patch.object(MODULE, "_transaction_state", return_value=(state, b"transaction")),
+                mock.patch.object(MODULE, "_candidate_path", return_value=(q_release, False)),
+                mock.patch.object(MODULE, "_load_receipt", return_value=receipt),
+                mock.patch.object(MODULE, "_read_regular", side_effect=read_regular),
+                mock.patch.object(MODULE, "_pointer_target", side_effect=lambda _app, name: e_release if name == "current" else p_release),
+                mock.patch.object(MODULE, "_transaction_candidate_identity", return_value=(str(q_release), "c" * 40, "1" * 64, "2" * 64)),
+                mock.patch.object(MODULE, "_candidate_acceptance_receipt", return_value={}),
+                mock.patch.object(MODULE, "_verify_prior_open_rollback_for_new_install", return_value="5" * 64) as prior,
+                mock.patch.object(MODULE, "_check_enabled_link"),
+                mock.patch.object(MODULE, "_nginx_unit_identity", return_value=({"ActiveState": "active"}, "6" * 64, 101)),
+                mock.patch.object(MODULE, "_workers", return_value={}),
+                mock.patch.object(MODULE, "_atomic_private_json", side_effect=lambda _path, value: writes.append(value.copy())),
+                mock.patch.object(MODULE, "_atomic_write_root_file"),
+                mock.patch.object(MODULE, "_write_vhost_if_unchanged"),
+                mock.patch.object(MODULE, "_run", side_effect=MODULE.GateError("stop after durable close intent")),
+            ):
+                with self.assertRaisesRegex(MODULE.GateError, "stop after durable close intent"):
+                    MODULE.close_gate(
+                        app_dir=app, expected_current=str(e_release), expected_previous=str(p_release),
+                        candidate_release=q_release, candidate_source_sha="c" * 40,
+                        candidate_artifact_sha256="1" * 64,
+                        transaction_state_path=shared / ".release-operation.json",
+                        receipt_path=receipt_path, drain_timeout_seconds=30,
+                    )
+            prior.assert_called_once_with(
+                app, state, receipt, receipt_raw, current=e_release, previous=p_release,
+            )
+            self.assertEqual(writes[0]["prior_open_receipt_sha256"], "5" * 64)
+
+    def test_close_gate_adopts_exact_closed_rollback_receipt_before_transaction_bind(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            app = Path(temporary) / "platform"
+            shared = app / "shared"
+            releases = app / "releases"
+            shared.mkdir(parents=True)
+            releases.mkdir()
+            p_release, e_release = releases / "p-release", releases / "e-release"
+            p_release.mkdir()
+            e_release.mkdir()
+            receipt_path = shared / ".release-public-gate.json"
+            transaction_path = shared / ".release-operation.json"
+            state = {
+                "operation": "rollback", "phase": "prepared",
+                "public_gate_target_release": str(e_release),
+                "public_gate_target_source_sha": "a" * 40,
+                "public_gate_target_artifact_sha256": "1" * 64,
+                "public_gate_target_ci_receipt_sha256": "2" * 64,
+                "baseline_ci_receipt_sha256": "3" * 64,
+                "baseline_compatibility_receipt_sha256": "4" * 64,
+                "current_before": str(p_release), "previous_before": str(e_release),
+            }
+            state_raw = MODULE._json_bytes(state)
+            maintenance = MODULE.render_maintenance_config()
+            proof = {
+                "unit": "nginx.service", "unit_sha256": "5" * 64,
+                "old_master_pid": 100, "stopped_control_group": "/system.slice/nginx.service",
+                "generation_absent": True, "listeners_absent": [80, 443, 8443],
+                "new_master_pid": 200, "verified_unix_ns": 6,
+            }
+            receipt = {
+                "schema_version": 2, "state": "closed", "operation": "rollback",
+                "operation_id": "b" * 32, "app_dir": str(app),
+                "current_before": str(p_release), "previous_before": str(e_release),
+                "candidate_release": str(e_release), "candidate_source_sha": "a" * 40,
+                "candidate_artifact_sha256": "1" * 64, "candidate_ci_receipt_sha256": "2" * 64,
+                "baseline_ci_receipt_sha256": "3" * 64,
+                "baseline_compatibility_receipt_sha256": "4" * 64,
+                "prior_open_receipt_sha256": "7" * 64,
+                "quiesce_state_sha256": hashlib.sha256(state_raw).hexdigest(),
+                "vhost_path": str(MODULE.VHOST_AVAILABLE),
+                "vhost_before": {"sha256": "8" * 64, "device": 1, "inode": 2, "mode": 0o644, "owner": 0},
+                "gate_snippet_before": None, "maintenance_sha256": hashlib.sha256(maintenance).hexdigest(),
+                "nginx_master_pid": 100, "old_workers": [], "drain_timeout_seconds": 30,
+                "created_unix_ns": 1, "closed_unix_ns": 2,
+                "maintenance_vhost_identity": {"sha256": "9" * 64, "mode": 0o644, "owner": 0},
+                "closed_receipt_sha256": "c" * 64,
+                "gate_snippet_current_identity": {"sha256": "d" * 64, "mode": 0o644, "owner": 0},
+                "nginx_generation_stop_proof": proof,
+            }
+            gate_snippet = Path(temporary) / "public-gate.conf"
+            gate_snippet.write_bytes(MODULE.PUBLIC_GATE_CLOSED_BYTES)
+            gate_snippet.chmod(0o644)
+            vhost = Path(temporary) / "vhost.conf"
+            vhost.write_bytes(maintenance)
+            vhost.chmod(0o644)
+            receipt["vhost_path"] = str(vhost)
+            original_raw = MODULE._json_bytes(receipt)
+            receipt_path.write_bytes(original_raw)
+            receipt_path.chmod(0o600)
+            properties = {"ActiveState": "active", "SubState": "running", "MainPID": "200",
+                          "ControlGroup": "/system.slice/nginx.service"}
+            identity_by_path = {
+                vhost: receipt["maintenance_vhost_identity"],
+                gate_snippet: receipt["gate_snippet_current_identity"],
+            }
+
+            real_read = MODULE._read_regular
+
+            def read_regular(path: Path, *, expected_owner: int | None = None):
+                if path == MODULE.PUBLIC_GATE_SNIPPET:
+                    return MODULE.PUBLIC_GATE_CLOSED_BYTES, _stat(mode=stat.S_IFREG | 0o644)
+                if path == MODULE.VHOST_AVAILABLE:
+                    return maintenance, _stat(mode=stat.S_IFREG | 0o644)
+                return real_read(path, expected_owner=expected_owner)
+            state["baseline_ci_receipt_sha256"] = "e" * 64
+            with (
+                mock.patch.object(MODULE.os, "geteuid", return_value=0),
+                mock.patch.object(MODULE, "PUBLIC_GATE_SNIPPET", gate_snippet),
+                mock.patch.object(MODULE, "VHOST_AVAILABLE", vhost),
+                mock.patch.object(MODULE, "_transaction_state", return_value=(state, state_raw)),
+                mock.patch.object(MODULE, "_pointer_target", side_effect=lambda _app, name: p_release if name == "current" else e_release),
+                mock.patch.object(MODULE, "_transaction_candidate_identity", return_value=(str(e_release), "a" * 40, "1" * 64, "2" * 64)),
+                mock.patch.object(MODULE, "_candidate_acceptance_receipt", return_value={}),
+                mock.patch.object(MODULE, "_verify_staged_candidate"),
+                mock.patch.object(MODULE, "_check_enabled_link"),
+                mock.patch.object(MODULE, "_read_regular", side_effect=read_regular),
+                mock.patch.object(MODULE, "_file_identity", side_effect=lambda path: identity_by_path[path]),
+                mock.patch.object(MODULE, "_nginx_unit_identity", return_value=(properties, "5" * 64, 200)),
+                mock.patch.object(MODULE, "_check_config_dump"),
+                mock.patch.object(MODULE, "_local_probes"),
+                mock.patch.object(MODULE, "_atomic_private_json") as persist,
+                mock.patch.object(MODULE, "_replace_nginx_generation_with_closed_config") as replace,
+            ):
+                with self.assertRaisesRegex(MODULE.GateError, "Interrupted public-gate intent"):
+                    MODULE.close_gate(
+                        app_dir=app, expected_current=str(p_release), expected_previous=str(e_release),
+                        candidate_release=e_release, candidate_source_sha="a" * 40,
+                        candidate_artifact_sha256="1" * 64, transaction_state_path=transaction_path,
+                        receipt_path=receipt_path, drain_timeout_seconds=30,
+                    )
+                self.assertEqual(receipt_path.read_bytes(), original_raw)
+                state["baseline_ci_receipt_sha256"] = "3" * 64
+                result = MODULE.close_gate(
+                    app_dir=app, expected_current=str(p_release), expected_previous=str(e_release),
+                    candidate_release=e_release, candidate_source_sha="a" * 40,
+                    candidate_artifact_sha256="1" * 64, transaction_state_path=transaction_path,
+                    receipt_path=receipt_path, drain_timeout_seconds=30,
+                )
+            self.assertEqual(result["operation_id"], receipt["operation_id"])
+            self.assertEqual(result["receipt_sha256"], hashlib.sha256(original_raw).hexdigest())
+            self.assertEqual(receipt_path.read_bytes(), original_raw)
+            persist.assert_not_called()
+            replace.assert_not_called()
+
+    def test_opened_rollback_supersession_keeps_old_and_new_acceptance_lineages_distinct(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_root:
+            app = Path(raw_root) / "app"
+            shared = app / "shared"
+            releases = app / "releases"
+            shared.mkdir(parents=True)
+            releases.mkdir()
+            e_release, p_release = releases / "e-release", releases / "p-release"
+            e_release.mkdir()
+            p_release.mkdir()
+            compatibility_dir = shared / "baseline-compatibility" / e_release.name
+            archive_dir = shared / "public-gate-receipts"
+            compatibility_dir.mkdir(parents=True)
+            archive_dir.mkdir()
+            e_tuple = {"source_sha": "a" * 40, "release_slug": e_release.name,
+                       "artifact_sha256": "1" * 64, "release_json_sha256": "2" * 64,
+                       "outer_artifact_id": "10", "outer_artifact_digest": "sha256:" + "3" * 64,
+                       "run_id": "11", "run_attempt": "1"}
+            p_tuple = {"source_sha": "b" * 40, "release_slug": p_release.name,
+                       "artifact_sha256": "4" * 64, "release_json_sha256": "5" * 64,
+                       "outer_artifact_id": "20", "outer_artifact_digest": "sha256:" + "6" * 64,
+                       "run_id": "21", "run_attempt": "1"}
+            old_compat_raw = MODULE._json_bytes({"baseline": e_tuple, "candidate": p_tuple})
+            old_compat_digest = hashlib.sha256(old_compat_raw).hexdigest()
+            compatibility_path = compatibility_dir / f"{old_compat_digest}.json"
+            compatibility_path.write_bytes(old_compat_raw)
+            compatibility_path.chmod(0o600)
+            prior_p = {
+                "schema_version": 2, "state": "opened", "operation": "install",
+                "operation_id": "1" * 32, "app_dir": str(app),
+                "candidate_release": str(p_release), "current_before": str(e_release),
+                "candidate_source_sha": p_tuple["source_sha"],
+                "candidate_artifact_sha256": p_tuple["artifact_sha256"],
+                "candidate_ci_receipt_sha256": "7" * 64,
+                "baseline_ci_receipt_sha256": "8" * 64,
+                "baseline_compatibility_receipt_sha256": old_compat_digest,
+            }
+            prior_p_closed = dict(prior_p)
+            prior_p_closed["state"] = "closed"
+            prior_p["closed_receipt_sha256"] = hashlib.sha256(MODULE._json_bytes(prior_p_closed)).hexdigest()
+            prior_p_raw = MODULE._json_bytes(prior_p)
+            prior_p_digest = hashlib.sha256(prior_p_raw).hexdigest()
+            (archive_dir / f"{prior_p_digest}.json").write_bytes(prior_p_raw)
+            (archive_dir / f"{prior_p_digest}.json").chmod(0o600)
+
+            receipt = {
+                "schema_version": 2, "state": "opened", "operation": "rollback",
+                "operation_id": "9" * 32, "app_dir": str(app),
+                "candidate_release": str(e_release), "current_before": str(p_release),
+                "previous_before": str(e_release), "candidate_source_sha": e_tuple["source_sha"],
+                "candidate_artifact_sha256": e_tuple["artifact_sha256"],
+                "candidate_ci_receipt_sha256": "a" * 64,
+                "baseline_ci_receipt_sha256": "8" * 64,
+                "baseline_compatibility_receipt_sha256": old_compat_digest,
+                "prior_open_receipt_sha256": prior_p_digest,
+                "closed_receipt_sha256": "0" * 64,
+                "candidate_vhost_identity": {"inode": 10},
+                "gate_snippet_open_identity": {"inode": 11},
+            }
+            receipt_closed = dict(receipt)
+            receipt_closed["state"] = "closed"
+            for field in ("opened_unix_ns", "candidate_vhost_identity", "gate_snippet_open_identity"):
+                receipt_closed.pop(field, None)
+            receipt["closed_receipt_sha256"] = hashlib.sha256(MODULE._json_bytes(receipt_closed)).hexdigest()
+            proof = {
+                "kind": "platform-candidate-host-gate", "status": "passed",
+                "operation_id": receipt["operation_id"], "gate_receipt_sha256": receipt["closed_receipt_sha256"],
+                "candidate_release": str(e_release), "candidate_source_sha": e_tuple["source_sha"],
+                "candidate_artifact_sha256": e_tuple["artifact_sha256"],
+                "candidate_ci_receipt_sha256": receipt["candidate_ci_receipt_sha256"],
+                "baseline_ci_receipt_sha256": "8" * 64,
+                "baseline_compatibility_receipt_sha256": old_compat_digest,
+                "current_before": str(p_release), "previous_before": str(e_release),
+                "checks": {name: True for name in MODULE.REQUIRED_HOST_CHECKS},
+                "candidate_static_sha256": "c" * 64, "candidate_unit_config_sha256": "d" * 64,
+            }
+            proof_path = shared / MODULE.HOST_PROOF_NAME
+            proof_raw = MODULE._json_bytes(proof)
+            receipt["candidate_host_proof_sha256"] = hashlib.sha256(proof_raw).hexdigest()
+            receipt_raw = MODULE._json_bytes(receipt)
+            proof_path.write_bytes(proof_raw)
+            proof_path.chmod(0o600)
+            new_baseline = {"source_sha": e_tuple["source_sha"], "release_slug": e_release.name,
+                            "artifact_sha256": e_tuple["artifact_sha256"]}
+            new_state = {"baseline_ci_receipt_sha256": "e" * 64,
+                         "baseline_compatibility_receipt_sha256": "f" * 64}
+            acceptances = {
+                e_release.name: {"source_sha": e_tuple["source_sha"], "artifact_sha256": e_tuple["artifact_sha256"]},
+                p_release.name: {"source_sha": p_tuple["source_sha"], "artifact_sha256": p_tuple["artifact_sha256"]},
+            }
+            acceptance_calls: list[dict[str, object]] = []
+            compatibility_calls: list[dict[str, object]] = []
+            identities = iter((receipt["candidate_vhost_identity"], receipt["gate_snippet_open_identity"]))
+            real_read = MODULE._read_regular
+
+            def read_regular(path: Path, *, expected_owner: int | None = None):
+                if path == MODULE.PUBLIC_GATE_SNIPPET:
+                    return MODULE.PUBLIC_GATE_OPEN_BYTES, _stat(mode=stat.S_IFREG | 0o644)
+                return real_read(path, expected_owner=expected_owner)
+
+            def acceptance(_app: Path, identity: dict[str, object], target: Path):
+                acceptance_calls.append(identity)
+                return acceptances[target.name]
+
+            namespace = {"verify_and_store_baseline_compatibility": lambda **values: compatibility_calls.append(values)}
+            with (
+                mock.patch.object(MODULE, "_saved_install_baseline", return_value=(new_baseline, {}, {})),
+                mock.patch.object(MODULE, "_pointer_target", side_effect=lambda _app, name: e_release if name == "current" else p_release),
+                mock.patch.object(MODULE, "_file_identity", side_effect=lambda _path: next(identities)),
+                mock.patch.object(MODULE, "_read_regular", side_effect=read_regular),
+                mock.patch.object(MODULE, "_candidate_acceptance_receipt", side_effect=acceptance),
+                mock.patch.object(MODULE.runpy, "run_path", return_value=namespace),
+                mock.patch.object(MODULE, "_candidate_config_inputs", return_value=(b"vhost", b"deps", b"rendered", "a" * 40, "b" * 64)),
+                mock.patch.object(MODULE, "_verify_candidate_configs_installed"),
+                mock.patch.object(MODULE, "_static_tree_digest", return_value="c" * 64),
+                mock.patch.object(MODULE, "_candidate_unit_config_sha", return_value="d" * 64),
+                mock.patch.object(MODULE, "_read_bound_host_proof", return_value=proof_raw),
+                mock.patch.object(MODULE, "_archive_prior_open_gate", return_value=hashlib.sha256(receipt_raw).hexdigest()),
+            ):
+                digest = MODULE._verify_prior_open_rollback_for_new_install(
+                    app, new_state, receipt, receipt_raw, current=e_release, previous=p_release,
+                )
+            self.assertEqual(digest, hashlib.sha256(receipt_raw).hexdigest())
+            self.assertEqual(len(acceptance_calls), 3)
+            self.assertNotEqual(receipt["candidate_ci_receipt_sha256"], new_state["baseline_ci_receipt_sha256"])
+            self.assertNotEqual(old_compat_digest, new_state["baseline_compatibility_receipt_sha256"])
+            self.assertEqual(compatibility_calls[0]["baseline"]["release_slug"], e_release.name)
+            self.assertEqual(compatibility_calls[0]["candidate"]["release_slug"], p_release.name)
+
+    def test_cli_requires_exact_private_gate_and_transaction_inputs(self) -> None:
+        args = MODULE.parse_args(
+            [
+                "open",
+                "--app-dir",
+                "/opt/oldsparky/platform",
+                "--expected-current",
+                "/opt/oldsparky/platform/releases/old",
+                "--expected-previous",
+                "none",
+                "--candidate-release",
+                "/opt/oldsparky/platform/releases/new",
+                "--transaction-state",
+                "/opt/oldsparky/platform/shared/.release-operation.json",
+                "--receipt",
+                "/opt/oldsparky/platform/shared/.release-public-gate.json",
+                "--candidate-pass-receipt",
+                "/opt/oldsparky/platform/shared/.candidate-host-gate.json",
+            ]
+        )
+        self.assertEqual(args.command, "open")
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            MODULE.parse_args(["open", "--app-dir", "/tmp/app"])
+
+        stage_args = MODULE.parse_args(
+            [
+                "stage-candidate-public",
+                "--app-dir", "/opt/oldsparky/platform",
+                "--expected-current", "/opt/oldsparky/platform/releases/old",
+                "--expected-previous", "none",
+                "--candidate-release", "/opt/oldsparky/platform/releases/new",
+                "--transaction-state", "/opt/oldsparky/platform/shared/.release-operation.json",
+                "--receipt", "/opt/oldsparky/platform/shared/.release-public-gate.json",
+                "--drain-timeout-seconds", "120",
+            ]
+        )
+        self.assertEqual(stage_args.command, "stage-candidate-public")
+
+    def test_real_nginx_closed_gate_overrides_candidate_locations_and_stays_nocache(self) -> None:
+        if shutil.which("nginx") is None:
+            self.fail("LOCAL GATE BLOCKED: nginx is required for the isolated public-gate integration test")
+        with tempfile.TemporaryDirectory(prefix="platform-public-gate-") as temporary:
+            prefix = Path(temporary)
+            (prefix / "logs").mkdir()
+            (prefix / "conf").mkdir()
+            (prefix / "snippets").mkdir()
+            with socket.socket() as reserve:
+                reserve.bind(("127.0.0.1", 0))
+                port = reserve.getsockname()[1]
+            (prefix / "snippets" / "gate.conf").write_bytes(MODULE.PUBLIC_GATE_CLOSED_BYTES)
+            (prefix / "conf" / "nginx.conf").write_text(
+                f"""pid {prefix}/logs/nginx.pid;
+error_log {prefix}/logs/error.log notice;
+daemon off;
+events {{ worker_connections 64; }}
+http {{
+    access_log off;
+    server {{
+        listen 127.0.0.1:{port};
+        server_name localhost;
+        include {prefix}/snippets/gate.conf;
+        location /candidate {{ return 200 \\\"candidate-bytes\\\"; }}
+    }}
+}}
+""",
+                encoding="utf-8",
+            )
+            binary = shutil.which("nginx") or "nginx"
+            checked = subprocess.run(
+                [binary, "-p", str(prefix) + "/", "-c", "conf/nginx.conf", "-t"],
+                capture_output=True,
+                timeout=10,
+                check=False,
+            )
+            self.assertEqual(checked.returncode, 0, checked.stderr.decode(errors="replace"))
+            process = subprocess.Popen(
+                [binary, "-p", str(prefix) + "/", "-c", "conf/nginx.conf"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                def request() -> tuple[int, dict[str, str], bytes] | None:
+                    try:
+                        with urllib.request.urlopen(f"http://127.0.0.1:{port}/candidate", timeout=0.5) as reply:
+                            return reply.status, dict(reply.headers.items()), reply.read(1024)
+                    except urllib.error.HTTPError as error:
+                        return error.code, dict(error.headers.items()), error.read(1024)
+                    except OSError:
+                        return None
+
+                response: tuple[int, dict[str, str], bytes] | None = None
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    if process.poll() is not None:
+                        self.fail("isolated nginx exited before serving the gate")
+                    response = request()
+                    if response is None:
+                        time.sleep(0.05)
+                        continue
+                    break
+                self.assertIsNotNone(response, "isolated nginx did not become ready")
+                assert response is not None
+                status, headers, body = response
+                self.assertEqual(status, 503)
+                self.assertEqual(headers.get("Retry-After"), "60")
+                self.assertIn("no-store", headers.get("Cache-Control", ""))
+                self.assertLessEqual(len(body), 1024)
+                self.assertNotIn(b"candidate-bytes", body)
+
+                snippet = prefix / "snippets" / "gate.conf"
+                snippet.write_bytes(MODULE.PUBLIC_GATE_OPEN_BYTES)
+                opened = subprocess.run(
+                    [binary, "-p", str(prefix) + "/", "-c", "conf/nginx.conf", "-t"],
+                    capture_output=True,
+                    timeout=10,
+                    check=False,
+                )
+                self.assertEqual(opened.returncode, 0, opened.stderr.decode(errors="replace"))
+                reloaded = subprocess.run(
+                    [binary, "-p", str(prefix) + "/", "-c", "conf/nginx.conf", "-s", "reload"],
+                    capture_output=True,
+                    timeout=10,
+                    check=False,
+                )
+                self.assertEqual(reloaded.returncode, 0, reloaded.stderr.decode(errors="replace"))
+                deadline = time.monotonic() + 5
+                opened_response = None
+                while time.monotonic() < deadline:
+                    opened_response = request()
+                    if opened_response is not None and opened_response[0] == 200:
+                        break
+                    time.sleep(0.05)
+                self.assertIsNotNone(opened_response)
+                assert opened_response is not None
+                self.assertEqual(opened_response[0], 200)
+                self.assertIn(b"candidate-bytes", opened_response[2])
+
+                snippet.write_bytes(MODULE.PUBLIC_GATE_CLOSED_BYTES)
+                closed = subprocess.run(
+                    [binary, "-p", str(prefix) + "/", "-c", "conf/nginx.conf", "-t"],
+                    capture_output=True,
+                    timeout=10,
+                    check=False,
+                )
+                self.assertEqual(closed.returncode, 0, closed.stderr.decode(errors="replace"))
+                reclosed = subprocess.run(
+                    [binary, "-p", str(prefix) + "/", "-c", "conf/nginx.conf", "-s", "reload"],
+                    capture_output=True,
+                    timeout=10,
+                    check=False,
+                )
+                self.assertEqual(reclosed.returncode, 0, reclosed.stderr.decode(errors="replace"))
+                deadline = time.monotonic() + 5
+                closed_response = None
+                while time.monotonic() < deadline:
+                    closed_response = request()
+                    if closed_response is not None and closed_response[0] == 503:
+                        break
+                    time.sleep(0.05)
+                self.assertIsNotNone(closed_response)
+                assert closed_response is not None
+                self.assertEqual(closed_response[0], 503)
+                self.assertIn("no-store", closed_response[1].get("Cache-Control", ""))
+            finally:
+                if process.poll() is None:
+                    process.send_signal(signal.SIGQUIT)
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=5)
+
+
+if __name__ == "__main__":
+    unittest.main()

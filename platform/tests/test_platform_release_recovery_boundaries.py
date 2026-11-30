@@ -3158,12 +3158,11 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         invocation = "179af136423f48e190994de6fba470af"
         start = datetime.now(ZoneInfo("Europe/Helsinki")).replace(microsecond=0) - timedelta(seconds=2)
         next_elapse = start + timedelta(hours=2)
+        trusted_tools = Path(systemd_state.__file__).resolve().parent
         exec_start = (
-            "{ path=/bin/bash ; argv[]=/bin/bash "
-            "/opt/oldsparky/platform/current/tools/platform_release_lock_exec.sh "
+            f"{{ path=/bin/bash ; argv[]=/bin/bash {trusted_tools}/platform_release_lock_exec.sh "
             "--app-dir /opt/oldsparky/platform -- "
-            "/opt/oldsparky/platform/shared/venv/bin/python "
-            "/opt/oldsparky/platform/current/tools/platform_update_cloudflare_ips.py "
+            f"/usr/bin/python3 -I -B {trusted_tools}/platform_update_cloudflare_ips.py "
             "--apply --reload ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; "
             "pid=0 ; code=(null) ; status=0/0 }"
         )

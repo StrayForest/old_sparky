@@ -62,40 +62,16 @@ override for `@next/eslint-plugin-next`; remove that override after upstream
 releases a patched `braces` dependency. Run `tools/platform_verify.py
 web-quality` from `platform/`; the helper requires Node 26.3.1.
 
-The first eight gates are deterministic and form the full-route CI aggregate. The conditional `release-runtime` gate is
-deterministic as well, but is intentionally excluded from `platform_verify.py ci`: the classifier enables it for an exact
-runtime-sensitive path change, a fail-closed fallback, an exact baseline-runtime proof, or every deployable full push to `dev`.
-This ensures that a later test-only push cannot deploy atop undelivered runtime changes without producing exact-target runtime
-proof. In the local `ci` aggregate, migration cleanup drops the disposable schema, so a validated test URL/schema and migration
-lock guard an Alembic-head re-upgrade before backend preflight; unsafe targets stop the aggregate, and standalone migration
-behavior is unchanged. On pull requests and `merge_group`, `release-runtime` is fixture-only: it builds staged runtime from pinned
-ZIP fixtures under `python -I`, then checks file-map/mode parity, ordered paths, archive validation and install behavior.
-Compact-v2 fixtures verify the source-suite/provider digests, provider retention, validator agreement and fixed read-only unit
-aliases; collision, identity-bound cleanup and UID paths are covered without a live browser. The gate has no production network,
-credentials or deployment authority. `release-runtime-real` runs only for sensitive/fallback trusted routes and authenticated
-`baseline-runtime` proofs; ordinary deployable `dev` pushes build and attest the immutable artifact in secret-free CI after source proofs, in parallel with production host-capability preflight. `production` still requires both jobs and every source proof before transfer or install. Its PR route binds merge
-SHA, ordered base/head parents and same-repository refs; a fresh runner checks out the exact tested SHA and invokes the full builder.
-It validates the archive checksum and `RELEASE.json` provenance read-only, emits bounded status/digest data and removes identified
-temporary output/cache in its exit trap. The same-repository PR route uploads a short-lived JSON size projection bound to source, run and
-archive; the release archive, logs and build tree are never uploaded. The job receives no production secrets or SSH material and
-does not deploy; `status-final` independently requires the fixture job and real job on routes where each is required. Ordinary/docs
-routes keep the real job skipped as selected by the classifier; there is no schedule trigger. The
-canonical builder keeps its output in a private root-owned `0600` log and emits allowlisted `RELEASE_BUILD_PHASE` markers to a
-separate private stream. The real job parses only that bounded stream with `--marker-log`, then prints normalized phase/reason,
-cleanup state and return codes. Missing, malformed, oversized, mutable or untrusted markers fail closed; raw logs are never
-parsed, printed or uploaded. Identity-checked cleanup removes both files; cleanup failures remain fail-closed.
-The workflow contract verifies the exact identity-checked cleanup path; deletion-failure simulation is intentionally not mocked
-because it would replace the root-owned filesystem boundary with a test double. The builder's cleanup trap preserves the original
-failure status and emits a failed `complete` marker, so diagnostic success cannot turn a failed build into a green gate. A parser
-rejection is reported only with the bounded reason enum `oversized`, `metadata`, `control`, `encoding`, `marker`, `sequence` or
-`missing`. `platform_verify.py ci` can execute only the always-on deterministic gates and never connects to production, creates
-production fixtures, opens a production browser or starts a load generator. The latter four remain discoverable governance groups
-but are workflow-only.
+The first eight deterministic gates form local `ci`; runtime-sensitive/deploy
+routes also require conditional `release-runtime`. Local `ci` never touches
+production/browser; pin resolution uses full history and fails closed.
 
-The security workflow runs credential-free `host-tools-pin-preflight` before applicable test jobs. It resolves the exact-SHA pin against full history; downstream jobs require its success, and status finalization fails closed on a skipped prerequisite. The resolver result is not an input to the backup-verifier artifact.
-
-The hosted auth lifecycle E2E implementation, isolation contract and limits
-are documented in [Auth lifecycle E2E](auth-lifecycle-e2e.md).
+The C host-tools source includes a closed candidate proof validator and
+privileged origin-gate tests. It does not activate the production candidate
+acceptance workflow. The follow-on P source must add exact-artifact target and
+baseline acceptance before the deployment route can pass; provisioned C alone
+rejects the older deployment input before host mutation. Public/UserQA remain
+explicit diagnostics; see the separate [auth E2E](auth-lifecycle-e2e.md).
 
 ## Backend catalog and contours
 
@@ -142,7 +118,10 @@ a ping. Missing migrations or roles return `LOCAL GATE BLOCKED`; the migration g
 the canonical wrapper restores the current schema. Test-runner teardown preserves the marker while truncating data, so
 `upgrade head` alone cannot restore roles. Follow the [disposable database recovery procedure](development-guide.md#restore-disposable-backend-integration-database).
 `backend-privileged` requires
-root and disposable Redis DB 15, but not PostgreSQL. The verifier resolves the safe dotenv once and passes the validated mapping
+root, disposable Redis DB 15 and the `nginx` executable for the mandatory
+isolated public-gate integration test; it does not require PostgreSQL. The
+catalog preflight fails closed before test discovery when Nginx is missing.
+The verifier resolves the safe dotenv once and passes the validated mapping
 to the child and timeout cleanup. CI provisions Redis 7 for both lanes; teardown flushes only DB 15. On timeout, the parent reaps
 its direct child before reacquiring the privileged lock; cleanup errors do not replace timeout 124. `backend-integration` and
 `backend-privileged` are serial because they share database, Redis or host-identity resources; the aggregate preserves that
@@ -245,7 +224,7 @@ trusted-push authority. The exact candidate allowlist is owned by the
 | known `docs-only` | `docs`, `verification-contract` | `false` | never deployable; auto-deploy is a successful no-op |
 | exact deployment runbook, production host-tools provisioning ADR and recovery-bootstrap-only family, excluding the active LiveQA guard and runtime builder | all first eight gates | `false` | the deployment runbook has this route so policy changes use full-gate baseline reconcile with a source-bound backup; the child authenticates the full cumulative range, producing a no-op only for an allowed cumulative no-op and releasing an app only for a deployable full range; active payload/runtime-builder fixes use the runtime-sensitive ordinary full route so a reviewed `dev` push builds and installs them |
 | known `out-of-scope` | `verification-contract` | `false` | never deployable; auto-deploy is a successful no-op |
-| known full candidate-packaging-only path set (candidate workflow/helper, contract test/catalog/verification updates and platform docs) | all first eight gates | `false` | the incremental manifest never grants deploy authority. AUTO sends a trusted push through authenticated baseline reconciliation with the source-bound backup; it is a no-op only when the full active-baseline-to-target range is itself the closed candidate-packaging family. A cumulative deployable app route follows the ordinary release path. |
+| known full candidate-packaging-only path set (candidate workflow/helper, contract test/catalog/verification updates, trusted host-tools provisioning controller, and platform docs) | all first eight gates | `false` | the incremental manifest never grants deploy authority. The closed `HOST_TOOLS_PROVISIONING_FILES` set includes the C controller/renderer/proof tools and tests; P activation workflow and pin are outside it. AUTO sends a trusted push through authenticated baseline reconciliation with the source-bound backup; it is a no-op only when the full active-baseline-to-target range is itself the closed candidate-packaging family. A cumulative deployable app route follows the ordinary release path. |
 | exact storage-operations family (diagnostics/maintenance workflow or exact storage-retention skill, plus only its closed classifier/AUTO/recovery-workflow/tests/catalog set and docs) | all first eight gates plus runtime-sensitive gates | `false` | full verification, non-deployable; AUTO takes no-deploy; producer uploads an attested skip receipt; publisher checks exact producer/parent CI evidence and performs no host-bundle or marker action |
 | exact project-guidance variants (the enumerated AGENTS files, project skills, references, metadata and two exact performance owner documents in [`platform_ci_classifier.py`](../tools/platform_ci_classifier.py), plus only `platform/docs/**`) | all first eight gates; the storage-retention skill variant also uses runtime-sensitive gates | `false` | non-deployable; AUTO takes no-deploy and recovery-bootstrap authenticates a source-bound skip receipt. The storage-retention skill variant keeps `runtime_sensitive=true`; adding or renaming any owner path requires an explicit allowlist and contract-test update |
 | cumulative runtime-guidance plus known recovery/candidate tooling (the closed guidance, recovery-bootstrap and candidate-packaging sets above, including only the two exact renamed performance sources) | all first eight gates plus runtime-sensitive gates | `false` | non-deployable authenticated baseline reconcile with the source-bound backup; a no-op requires the entire baseline-to-target range to remain inside those closed sets, preserves `runtime_sensitive=true`, and requires the exact baseline runtime proof and source-bound receipt |

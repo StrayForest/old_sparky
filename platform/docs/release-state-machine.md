@@ -15,6 +15,16 @@ install. The low-level installer is a filesystem primitive; direct server
 execution is limited to explicitly authorized recovery or rollback under the
 deployment runbook.
 
+The candidate-gated flow below is the required target architecture, not an
+active job in the C-only source tree. C is a non-runtime host-tools closure:
+its CI/pin does not install it, and production remains controlled by installed
+C2 until the documented exceptional provisioning flow completes. A later P
+must pin the exact committed C SHA and add target plus original immutable E
+acceptance before this flow can run. The current no-domain host capability
+preflight proves only the installed host-tools generation and its local
+capabilities; it does not prove application-domain HTTPS, SNI or public-edge
+availability.
+
 The normal deploy-only builder depends on exact dispatch/classifier validation
 and may run while host readiness is in progress. Baseline/recovery builders
 keep their baseline/runtime proof dependencies; authenticated no-op routes do
@@ -24,9 +34,12 @@ host-capability preflight before transfer or install.
 ## State flow
 
 ```text
+authenticated exact-SHA target + baseline candidate-acceptance receipts
+    -> validate immutable target/baseline/compatibility proof
 canonical release lock `/run/lock/oldsparky-platform-release.lock`
  (held for the whole operation)
-    -> pre-quiesce transaction receipt (.release-operation.json, quiesce-pending)
+    -> pre-quiesce transaction + exact baseline CI/compatibility digests
+    -> close public origin gate and bind close receipt to transaction
     -> quiesce writers
 candidate artifact
     -> staged
@@ -36,16 +49,45 @@ candidate artifact
     -> activation-pending
     -> services-restarted
     -> nginx-pending
+    -> private canonical Host/SNI, API/web/worker and static host proof
+    -> open public origin gate
     -> nginx-applied
-    -> smoke-passed
+    -> post-open edge availability monitor
     -> systemd-activation-pending (initial install only)
     -> systemd-activated (initial install only)
     -> activation-committed
 ```
 
 The deploy wrapper acquires the release-independent lock before preflight and
-holds that one lock through pre-quiesce receipt creation, quiesce, staging,
-migration, activation and abort/recovery. The low-level installer reuses an
+holds that one lock through pre-quiesce receipt creation, public gate closure,
+quiesce, staging, migration, activation and abort/recovery. The gate is bound
+to the exact pre-quiesce journal before writers stop or staging begins. Candidate
+code, services and static assets remain behind the closed gate through migration,
+pointer changes, final production service configuration, private canonical
+Host/SNI probes and host-proof persistence. The gate opens only after every
+required candidate and host check passes. The public-edge probe runs after open
+as an availability monitor; it is not acceptance credit. The old maintenance
+worker drain after open is availability cleanup; a replay does not claim that
+drain completed. Existing CDN caches
+may still return older cached content while origin routes return maintenance
+responses, but no new candidate bytes are reachable before the origin gate opens.
+To make the close durable across Nginx worker respawns, the trusted controller
+validates the maintenance config, stops the dedicated Nginx unit, proves the
+old cgroup and public listeners are empty, then starts the closed generation and
+probes all maintenance routes before recording the closed receipt. This brief
+Nginx restart happens while the old application is intact and precedes quiesce
+or shared-runtime changes.
+If an open attempt fails, a separate root-owned reclose marker records the
+intent before the snippet changes and binds the subsequent empty-generation
+stop/start proof to the immutable gate receipt. The transaction-bound gate
+receipt is not rewritten. Recovery validates the marker and closed generation
+before continuing; an emergency-stop marker remains fail-closed. The marker is
+removed only by a verified open/supersession path. Operators must not delete or
+edit it manually.
+Opened receipts retain the exact host-proof digest. When a later operation
+rotates a canonical proof, the old bytes remain in the matching digest-named
+evidence directory and readers accept only the digest named by that receipt.
+The low-level installer reuses an
 inherited release-lock file descriptor when called by the wrapper; direct
 first-install,
 rollback, runtime-restore and recovery invocations acquire the same lock
@@ -330,15 +372,19 @@ the original transaction and evidence and follow the documented recovery path.
   after Nginx has been mutated but before `nginx-applied`, abort recovery first
   restores the recorded pointers/venv and then reinstalls the previous
   release's units and Nginx configuration before restart/readiness/smoke.
-- A rollback runtime failure retains `rollback-runtime-pending` (or its later
-  phase). Recovery first durably restores the filesystem and venv, recording
+- A legacy ungated rollback runtime failure retains
+  `rollback-runtime-pending` (or its later phase). Recovery first durably
+  restores the filesystem and venv, recording
   `filesystem-restored-runtime-pending` before invoking any runtime or systemd
   helper. A retry at that marker replays the bound runtime/systemd restore and
   only then advances to `recovery-restored` and the two-phase receipt cleanup.
-  Recovery resumes an already committed `rollback-cache-purged` operation and
-  refuses a legacy `restart-pending` receipt without purge proof; otherwise it
-  restores the exact pre-rollback pointers, venv, units and Nginx while both
-  the rollback transaction and the systemd-state receipt remain durable.
+  After P activates candidate-gated deployment, its rollback instead resumes
+  forward to the authenticated E target from each typed phase, including
+  `prepared`, pointer transitions,
+  `rollback-cache-purged`, and host proof/open replay. It retains the closed
+  public gate and both receipts until E passes private host checks and the
+  bound open succeeds; it never restores P and clears the journal under 503.
+  Both paths refuse a legacy `restart-pending` receipt without purge proof.
   Recovery is invoked through the shared bundle, including when `current`
   already resolves to the previous release. A missing, stale or malformed
   systemd-state receipt never authorizes an enable/start operation.

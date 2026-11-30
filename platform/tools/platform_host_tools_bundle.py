@@ -22,12 +22,13 @@ import zipfile
 
 
 SCHEMA = 1
-TOOLSET_VERSION = "production-host-tools-v4"
+TOOLSET_VERSION = "production-host-tools-v5"
 MAX_BUNDLE_BYTES = 4 * 1024 * 1024
 MAX_ARTIFACT_ARCHIVE_BYTES = 8 * 1024 * 1024
 MAX_FILE_BYTES = 512 * 1024
 MAX_SOURCE_CONTRACT_BYTES = 64 * 1024
-MAX_FILE_COUNT = 32
+LEGACY_MAX_FILE_COUNT = 32
+MAX_FILE_COUNT = 43
 MEMBER_ROOT = "platform-host-tools"
 SOURCE_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -58,9 +59,43 @@ RETAINED_LOAD_ARTIFACT_FILES = (
     "platform_retained_load_export_executor.py",
 )
 CPU_DIAGNOSTIC_CONTROL_FILES = ("platform_cpu_diagnostic_plan.py",)
+# The candidate-release control plane is release-independent. These members
+# are copied into the immutable C generation and never loaded from the target
+# E/P application artifact. Keep the literal closure closed and review every
+# caller/import whenever one member is added.
+CANDIDATE_RELEASE_CONTROL_FILES = (
+    "platform_release_deploy.sh",
+    "platform_release_rollback.sh",
+    "platform_release_install.sh",
+    "platform_release_transaction.py",
+    "platform_release_systemd_state.py",
+    "platform_release_restore_runtime.sh",
+    "platform_release_timing.py",
+    "platform_release_venv_capacity.py",
+    "platform_validate_wheelhouse.py",
+    "platform_verify_venv_reuse.py",
+    "platform_install_nginx.py",
+    "platform_deploy_smoke.py",
+    "platform_deploy_smoke_impl.py",
+    "platform_install_systemd_units.sh",
+    "platform_prepare_service_user.sh",
+    "platform_install_logging.sh",
+    "platform_live_qa_runtime_install.py",
+    "platform_nginx_public_gate.py",
+    "platform_candidate_host_smoke.py",
+    "platform_api_worker_service_recovery.py",
+    "platform_candidate_acceptance_receipt.py",
+    "platform_release_active_artifact_proof.py",
+    "platform_release_recovery_shim.sh",
+    "platform_release_lock_exec.sh",
+    "platform_run_alembic.sh",
+    "platform_release_capture_probe.py",
+    "platform_runtime_common.sh",
+    "platform_release_migration_guard.py",
+)
 # The installed legacy generation remains a fixed 14-file, three-component
-# contract.  The current diagnostic generation extends that exact tuple by
-# one fixed member; neither supported layout is derived from the active tuple.
+# contract. The diagnostic and candidate-release layouts each extend that
+# exact contract with their own fixed ordered members.
 LEGACY_HOST_TOOL_FILES = (
     PREPARE_ARTIFACT_FILES
     + PRODUCTION_DEPLOY_CONTROL_FILES
@@ -69,17 +104,20 @@ LEGACY_HOST_TOOL_FILES = (
 CPU_DIAGNOSTIC_HOST_TOOL_FILES = (
     LEGACY_HOST_TOOL_FILES + CPU_DIAGNOSTIC_CONTROL_FILES
 )
+CANONICAL_HOST_TOOL_FILES = CPU_DIAGNOSTIC_HOST_TOOL_FILES
 HOST_TOOL_FILES = (
     PREPARE_ARTIFACT_FILES
     + PRODUCTION_DEPLOY_CONTROL_FILES
     + RETAINED_LOAD_ARTIFACT_FILES
     + CPU_DIAGNOSTIC_CONTROL_FILES
+    + CANDIDATE_RELEASE_CONTROL_FILES
 )
 COMPONENT_FILES = {
     "prepare_artifact": PREPARE_ARTIFACT_FILES,
     "production_deploy_control": PRODUCTION_DEPLOY_CONTROL_FILES,
     "retained_load_artifact_cleanup": RETAINED_LOAD_ARTIFACT_FILES,
     "cpu_diagnostic_control": CPU_DIAGNOSTIC_CONTROL_FILES,
+    "candidate_release_control": CANDIDATE_RELEASE_CONTROL_FILES,
 }
 CAPABILITIES = (
     "artifact_prepare",
@@ -93,6 +131,9 @@ CAPABILITIES = (
     "python_isolated",
     "python_bytecode_disabled",
     "cpu_diagnostic_plan_control",
+    "candidate_acceptance_receipt",
+    "candidate_public_gate",
+    "trusted_release_control",
 )
 LEGACY_COMPONENT_FILES = {
     "prepare_artifact": PREPARE_ARTIFACT_FILES,
@@ -117,8 +158,20 @@ CPU_DIAGNOSTIC_COMPONENT_FILES = {
     "retained_load_artifact_cleanup": RETAINED_LOAD_ARTIFACT_FILES,
     "cpu_diagnostic_control": CPU_DIAGNOSTIC_CONTROL_FILES,
 }
-CPU_DIAGNOSTIC_CAPABILITIES = CAPABILITIES
-SUPPORTED_HOST_TOOL_FILES = frozenset(CPU_DIAGNOSTIC_HOST_TOOL_FILES)
+CPU_DIAGNOSTIC_CAPABILITIES = tuple(
+    value for value in CAPABILITIES if value not in {
+        "candidate_acceptance_receipt", "candidate_public_gate", "trusted_release_control",
+    }
+)
+CANONICAL_COMPONENT_FILES = {
+    "prepare_artifact": PREPARE_ARTIFACT_FILES,
+    "production_deploy_control": PRODUCTION_DEPLOY_CONTROL_FILES,
+    "retained_load_artifact_cleanup": RETAINED_LOAD_ARTIFACT_FILES,
+    "cpu_diagnostic_control": CPU_DIAGNOSTIC_CONTROL_FILES,
+    "candidate_release_control": CANDIDATE_RELEASE_CONTROL_FILES,
+}
+CANONICAL_CAPABILITIES = CAPABILITIES
+SUPPORTED_HOST_TOOL_FILES = frozenset(HOST_TOOL_FILES)
 SUPPORTED_LAYOUTS = (
     {
         "files": LEGACY_HOST_TOOL_FILES,
@@ -131,6 +184,12 @@ SUPPORTED_LAYOUTS = (
         "components": CPU_DIAGNOSTIC_COMPONENT_FILES,
         "capabilities": CPU_DIAGNOSTIC_CAPABILITIES,
         "toolset_version": "production-host-tools-v4",
+    },
+    {
+        "files": HOST_TOOL_FILES,
+        "components": CANONICAL_COMPONENT_FILES,
+        "capabilities": CANONICAL_CAPABILITIES,
+        "toolset_version": "production-host-tools-v5",
     },
 )
 EXECUTABLE_MODE = 0o555
@@ -288,7 +347,11 @@ def _manifest(
         "limits": {
             "max_bundle_bytes": MAX_BUNDLE_BYTES,
             "max_file_bytes": MAX_FILE_BYTES,
-            "max_file_count": MAX_FILE_COUNT,
+            "max_file_count": (
+                MAX_FILE_COUNT
+                if selected["toolset_version"] == "production-host-tools-v5"
+                else LEGACY_MAX_FILE_COUNT
+            ),
         },
         "files": records,
     }
@@ -361,6 +424,11 @@ def _source_layout(source_root: Path) -> dict[str, object]:
         (
             "PREPARE_ARTIFACT_FILES", "PRODUCTION_DEPLOY_CONTROL_FILES",
             "RETAINED_LOAD_ARTIFACT_FILES", "CPU_DIAGNOSTIC_CONTROL_FILES",
+        ),
+        (
+            "PREPARE_ARTIFACT_FILES", "PRODUCTION_DEPLOY_CONTROL_FILES",
+            "RETAINED_LOAD_ARTIFACT_FILES", "CPU_DIAGNOSTIC_CONTROL_FILES",
+            "CANDIDATE_RELEASE_CONTROL_FILES",
         ),
     )
     if group_order not in expected_orders:
@@ -573,7 +641,11 @@ def _validate_manifest(
     expected_limits = {
         "max_bundle_bytes": MAX_BUNDLE_BYTES,
         "max_file_bytes": MAX_FILE_BYTES,
-        "max_file_count": MAX_FILE_COUNT,
+        "max_file_count": (
+            MAX_FILE_COUNT
+            if selected["toolset_version"] == "production-host-tools-v5"
+            else LEGACY_MAX_FILE_COUNT
+        ),
     }
     if (
         not isinstance(limits, dict)
@@ -828,7 +900,7 @@ def verify_installed_generation(
 
     if SOURCE_SHA_RE.fullmatch(expected_source_sha) is None:
         raise HostToolsBundleError("expected host-tools source SHA is invalid")
-    if expected_toolset_version != TOOLSET_VERSION:
+    if expected_toolset_version not in {layout["toolset_version"] for layout in SUPPORTED_LAYOUTS}:
         raise HostToolsBundleError("expected host-tools toolset version is unsupported")
     if type(expected_uid) is not int or expected_uid < 0 or type(expected_gid) is not int or expected_gid < 0:
         raise HostToolsBundleError("expected host-tools owner is invalid")

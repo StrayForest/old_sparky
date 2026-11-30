@@ -3661,7 +3661,7 @@ class PlatformReleaseBuildContractTests(unittest.TestCase):
         profile_branch = supervisor[branch:branch_end]
         self.assertIn("run_profile_switch", profile_branch)
         self.assertNotIn("platform_release_preflight.sh", profile_branch)
-        self.assertLess(branch, supervisor.index('candidate_deploy="$bootstrap_dir/$artifact_slug/tools/platform_release_deploy.sh"'))
+        self.assertLess(branch, supervisor.index('candidate_deploy="$host_tools_dir/platform_release_deploy.sh"'))
 
         profile_function = supervisor[
             supervisor.index("run_profile_switch() {"):supervisor.index("restart_api_and_wait() {")

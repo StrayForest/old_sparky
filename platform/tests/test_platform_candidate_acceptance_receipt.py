@@ -1,0 +1,716 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import stat
+import tempfile
+import unittest
+from unittest import mock
+from types import SimpleNamespace
+
+from tools import platform_candidate_acceptance_receipt as receipt
+from tools import platform_candidate_host_smoke as host_smoke
+from tools import platform_workflow_input_guard as input_guard
+from tools import platform_workflow_remote_dispatch as dispatcher
+
+
+SOURCE_SHA = "a" * 40
+RELEASE_SLUG = "gha-123-2-" + SOURCE_SHA[:12]
+ARCHIVE_SHA = "b" * 64
+OUTER_DIGEST = "sha256:" + "c" * 64
+EXPECTED = {
+    "source_sha": SOURCE_SHA,
+    "release_slug": RELEASE_SLUG,
+    "archive_sha256": ARCHIVE_SHA,
+    "outer_artifact_id": "456",
+    "outer_artifact_digest": OUTER_DIGEST,
+    "archive_origin_run_id": "123",
+    "archive_origin_run_attempt": "2",
+    "workflow_run_id": "123",
+    "workflow_run_attempt": "2",
+    "classifier_run_id": "789",
+    "classifier_run_attempt": "1",
+    "security_provenance_digest": "d" * 64,
+    "baseline_proof_digest": "none",
+}
+
+
+def _candidate_receipt() -> dict[str, object]:
+    return {
+        "schema_version": 1,
+        "kind": "platform-candidate-acceptance",
+        "status": "passed",
+        "source_sha": SOURCE_SHA,
+        "release_slug": RELEASE_SLUG,
+        "artifact_sha256": ARCHIVE_SHA,
+        "outer_artifact_id": "456",
+        "outer_artifact_digest": OUTER_DIGEST,
+        "workflow_run_id": "123",
+        "workflow_run_attempt": "2",
+        "classifier_run_id": "789",
+        "classifier_run_attempt": "1",
+        "security_provenance_digest": "d" * 64,
+        "baseline_runtime_proof_digest": None,
+        "public_source_id": receipt.PUBLIC_SOURCE,
+        "public_fixture_manifest_sha256": "e" * 64,
+        "journey_report_sha256": "f" * 64,
+        "cleanup_receipt_sha256": "0" * 64,
+        "journeys": list(receipt.EXPECTED_JOURNEYS),
+        "test_counts": dict(receipt.EXPECTED_COUNTS),
+        "checks": {key: "passed" for key in receipt.EXPECTED_CHECKS},
+    }
+
+
+def _bytes(value: dict[str, object]) -> bytes:
+    return (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+
+
+def _expected_for(raw: bytes, **overrides: str) -> dict[str, str]:
+    return {
+        **EXPECTED,
+        "candidate_receipt_sha256": hashlib.sha256(raw).hexdigest(),
+        **overrides,
+    }
+
+
+def _gate_envelope(
+    *, source_sha: str, release_slug: str, archive_sha256: str,
+    outer_id: str, outer_digest: str, origin_run_id: str, origin_attempt: str,
+    qa_run_id: str, qa_attempt: str, classifier_run_id: str,
+    classifier_attempt: str, security_digest: str, baseline_proof_digest: str,
+) -> dict[str, object]:
+    value = _candidate_receipt()
+    value.update({
+        "source_sha": source_sha,
+        "release_slug": release_slug,
+        "artifact_sha256": archive_sha256,
+        "outer_artifact_id": outer_id,
+        "outer_artifact_digest": outer_digest,
+        "workflow_run_id": qa_run_id,
+        "workflow_run_attempt": qa_attempt,
+        "classifier_run_id": classifier_run_id,
+        "classifier_run_attempt": classifier_attempt,
+        "security_provenance_digest": security_digest,
+        "baseline_runtime_proof_digest": None if baseline_proof_digest == "none" else baseline_proof_digest,
+    })
+    raw = _bytes(value)
+    origin = {
+        "source_sha": source_sha,
+        "release_slug": release_slug,
+        "release_json_sha256": "9" * 64,
+        "artifact_sha256": archive_sha256,
+        "outer_artifact_id": outer_id,
+        "outer_artifact_digest": outer_digest,
+        "run_id": origin_run_id,
+        "run_attempt": origin_attempt,
+    }
+    return {
+        "schema_version": 1,
+        "receipt": value,
+        "receipt_sha256": hashlib.sha256(raw).hexdigest(),
+        "receipt_artifact_id": "222",
+        "receipt_artifact_digest": "sha256:" + "8" * 64,
+        "workflow_run_id": qa_run_id,
+        "workflow_run_attempt": qa_attempt,
+        "archive_origin": origin,
+    }
+
+
+def _baseline_compatibility_receipt(
+    baseline_archive: dict[str, object], candidate_archive: dict[str, object],
+) -> tuple[dict[str, object], str]:
+    value: dict[str, object] = {
+        "schema_version": 1,
+        "kind": "platform-candidate-baseline-compatibility",
+        "status": "passed",
+        "baseline": dict(baseline_archive),
+        "candidate": dict(candidate_archive),
+        "alembic": {
+            "baseline_head": "revision_1", "candidate_head": "revision_1",
+            "baseline_revisions_sha256": "a" * 64, "candidate_revisions_sha256": "a" * 64,
+            "revision_count": 0,
+        },
+        "checks": dict(input_guard.BASELINE_COMPATIBILITY_CHECKS),
+    }
+    raw = _bytes(value)
+    return value, hashlib.sha256(raw).hexdigest()
+
+
+class CandidateAcceptanceReceiptTests(unittest.TestCase):
+    def test_host_proof_rotation_archives_exact_bytes_and_recovers_partial_canonical(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/root") as temporary:
+            shared = Path(temporary) / "shared"
+            shared.mkdir(mode=0o700)
+            canonical = shared / ".candidate-host-gate.json"
+            first = {
+                "schema_version": 1, "kind": "platform-candidate-host-gate",
+                "status": "passed", "operation_id": "1" * 32,
+            }
+            second = {**first, "operation_id": "2" * 32}
+            third = {**first, "operation_id": "3" * 32}
+            raw_first = (json.dumps(first, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+            host_smoke._write_proof(canonical, first)
+            first_digest = hashlib.sha256(raw_first).hexdigest()
+            host_smoke._write_proof(canonical, second)
+            archive = shared / "candidate-host-evidence" / f"{first_digest}.json"
+            self.assertEqual(archive.read_bytes(), raw_first)
+            self.assertEqual(
+                receipt.read_bound_host_proof(
+                    shared, proof_name=canonical.name, proof_sha256=first_digest,
+                    operation_id=first["operation_id"], kind=first["kind"],
+                ),
+                raw_first,
+            )
+
+            partial = b'{"kind":"platform-candidate-host-gate"'
+            canonical.write_bytes(partial)
+            canonical.chmod(0o600)
+            host_smoke._write_proof(canonical, third)
+            partial_digest = hashlib.sha256(partial).hexdigest()
+            self.assertEqual(
+                (shared / "candidate-host-evidence" / f"{partial_digest}.json").read_bytes(),
+                partial,
+            )
+            self.assertEqual(canonical.read_bytes(), (json.dumps(
+                third, sort_keys=True, separators=(",", ":")
+            ) + "\n").encode("ascii"))
+
+    def test_validates_exact_closed_receipt_with_separate_inner_and_outer_digests(self) -> None:
+        raw = _bytes(_candidate_receipt())
+        value = receipt.validate_receipt(raw, expected=_expected_for(raw))
+        self.assertEqual(value["artifact_sha256"], ARCHIVE_SHA)
+        self.assertEqual(value["outer_artifact_digest"], OUTER_DIGEST)
+
+    def test_rejects_duplicate_keys_noncanonical_json_and_unexpected_fields(self) -> None:
+        duplicate = b'{"schema_version":1,"schema_version":1}\n'
+        with self.assertRaisesRegex(receipt.ReceiptError, "duplicate_key"):
+            receipt.validate_receipt(duplicate, expected=_expected_for(duplicate))
+        noncanonical = json.dumps(_candidate_receipt(), indent=2).encode()
+        with self.assertRaisesRegex(receipt.ReceiptError, "encoding_invalid"):
+            receipt.validate_receipt(noncanonical, expected=_expected_for(noncanonical))
+        extra = _candidate_receipt()
+        extra["caller_claim"] = True
+        with self.assertRaisesRegex(receipt.ReceiptError, "fields_invalid"):
+            raw = _bytes(extra)
+            receipt.validate_receipt(raw, expected=_expected_for(raw))
+
+    def test_binds_inner_archive_digest_and_exact_run_attempt_independently(self) -> None:
+        value = _candidate_receipt()
+        value["artifact_sha256"] = "9" * 64
+        raw = _bytes(value)
+        with self.assertRaisesRegex(receipt.ReceiptError, "source_or_run_binding"):
+            receipt.validate_receipt(raw, expected=_expected_for(raw))
+        value = _candidate_receipt()
+        value["outer_artifact_digest"] = "sha256:" + "9" * 64
+        raw = _bytes(value)
+        with self.assertRaisesRegex(receipt.ReceiptError, "source_or_run_binding"):
+            receipt.validate_receipt(raw, expected=_expected_for(raw))
+        value = _candidate_receipt()
+        value["workflow_run_attempt"] = "1"
+        raw = _bytes(value)
+        with self.assertRaisesRegex(receipt.ReceiptError, "source_or_run_binding"):
+            receipt.validate_receipt(raw, expected=_expected_for(raw))
+
+    def test_requires_all_ten_journeys_integer_counts_and_nine_passing_checks(self) -> None:
+        value = _candidate_receipt()
+        value["journeys"] = list(receipt.EXPECTED_JOURNEYS[:-1])
+        raw = _bytes(value)
+        with self.assertRaisesRegex(receipt.ReceiptError, "journey_coverage"):
+            receipt.validate_receipt(raw, expected=_expected_for(raw))
+        value = _candidate_receipt()
+        value["test_counts"] = {**receipt.EXPECTED_COUNTS, "passed": True}
+        raw = _bytes(value)
+        with self.assertRaisesRegex(receipt.ReceiptError, "test_counts"):
+            receipt.validate_receipt(raw, expected=_expected_for(raw))
+        value = _candidate_receipt()
+        value["checks"] = dict(value["checks"], fixture_cleanup="failed")
+        raw = _bytes(value)
+        with self.assertRaisesRegex(receipt.ReceiptError, "checks_invalid"):
+            receipt.validate_receipt(raw, expected=_expected_for(raw))
+
+    def test_optional_proof_digests_are_bound_without_normalizing_receipt_bytes(self) -> None:
+        value = _candidate_receipt()
+        value["security_provenance_digest"] = "sha256:" + "d" * 64
+        raw = _bytes(value)
+        expected = _expected_for(raw, security_provenance_digest="sha256:" + "d" * 64)
+        self.assertEqual(receipt.validate_receipt(raw, expected=expected)["status"], "passed")
+        value["security_provenance_digest"] = "d" * 64
+        raw = _bytes(value)
+        with self.assertRaisesRegex(receipt.ReceiptError, "proof_binding"):
+            receipt.validate_receipt(raw, expected=_expected_for(raw, security_provenance_digest="sha256:" + "d" * 64))
+
+    def test_content_addressed_storage_is_idempotent_and_never_overwrites(self) -> None:
+        raw = _bytes(_candidate_receipt())
+        digest = hashlib.sha256(raw).hexdigest()
+        with tempfile.TemporaryDirectory(dir="/root") as temporary:
+            shared = Path(temporary) / "shared"
+            shared.mkdir(mode=0o755)
+            first = receipt._persist(raw, store_dir=shared, slug=RELEASE_SLUG, digest=digest)
+            metadata = first.lstat()
+            self.assertEqual(stat.S_IMODE(metadata.st_mode), 0o600)
+            self.assertEqual(metadata.st_uid, 0)
+            self.assertEqual(first.read_bytes(), raw)
+            self.assertEqual(receipt._persist(raw, store_dir=shared, slug=RELEASE_SLUG, digest=digest), first)
+            with self.assertRaisesRegex(receipt.ReceiptError, "existing_entry_unsafe|content_address_collision"):
+                receipt._persist(raw + b" ", store_dir=shared, slug=RELEASE_SLUG, digest=digest)
+            self.assertEqual(first.read_bytes(), raw)
+
+    def test_private_input_rejects_symlink_and_wrong_mode(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/root") as temporary:
+            root = Path(temporary)
+            actual = root / "receipt.json"
+            actual.write_bytes(_bytes(_candidate_receipt()))
+            actual.chmod(0o600)
+            link = root / "link.json"
+            link.symlink_to(actual)
+            with self.assertRaisesRegex(receipt.ReceiptError, "input_unavailable"):
+                receipt.read_private_input(link)
+            actual.chmod(0o644)
+            with self.assertRaisesRegex(receipt.ReceiptError, "input_unsafe"):
+                receipt.read_private_input(actual)
+
+    def test_cli_result_is_closed_and_production_root_is_fixed(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/root") as temporary:
+            root = Path(temporary)
+            app = root / "app"
+            shared = app / "shared"
+            shared.mkdir(parents=True, mode=0o755)
+            source = root / "input.json"
+            raw = _bytes(_candidate_receipt())
+            source.write_bytes(raw)
+            source.chmod(0o600)
+            with mock.patch.object(receipt, "APP_DIR", app), mock.patch.object(receipt.os, "geteuid", return_value=0):
+                result = receipt.verify_and_store(app_dir=app, receipt_input=source, expected=_expected_for(raw))
+            self.assertEqual(set(result), {"path", "sha256", "source_sha", "release_slug", "artifact_sha256"})
+            self.assertEqual(result["sha256"], hashlib.sha256(raw).hexdigest())
+            self.assertEqual(Path(result["path"]).read_bytes(), raw)
+
+    def test_readonly_opened_gate_verifier_binds_gate_host_proof_and_ci_receipt(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/root") as temporary:
+            root = Path(temporary)
+            app = root / "platform"
+            shared = app / "shared"
+            releases = app / "releases"
+            shared.mkdir(parents=True, mode=0o700)
+            releases.mkdir(mode=0o755)
+            candidate = releases / RELEASE_SLUG
+            candidate.mkdir(mode=0o555)
+            raw_candidate = _bytes(_candidate_receipt())
+            candidate_receipt_sha = hashlib.sha256(raw_candidate).hexdigest()
+            receipt._persist(raw_candidate, store_dir=shared, slug=RELEASE_SLUG, digest=candidate_receipt_sha)
+            baseline_source_sha = "9" * 40
+            baseline_release_slug = "gha-789-1-" + baseline_source_sha[:12]
+            baseline_archive_sha = "8" * 64
+            baseline_value = _candidate_receipt()
+            baseline_value.update({
+                "source_sha": baseline_source_sha, "release_slug": baseline_release_slug,
+                "artifact_sha256": baseline_archive_sha, "outer_artifact_id": "654",
+                "outer_artifact_digest": "sha256:" + "7" * 64,
+            })
+            baseline_raw = _bytes(baseline_value)
+            baseline_receipt_sha = hashlib.sha256(baseline_raw).hexdigest()
+            receipt._persist(baseline_raw, store_dir=shared, slug=baseline_release_slug, digest=baseline_receipt_sha)
+            baseline_origin = {
+                "source_sha": baseline_source_sha, "release_slug": baseline_release_slug,
+                "artifact_sha256": baseline_archive_sha, "release_json_sha256": "5" * 64,
+                "outer_artifact_id": "654", "outer_artifact_digest": "sha256:" + "7" * 64,
+                "run_id": "789", "run_attempt": "1",
+            }
+            candidate_origin = {
+                "source_sha": SOURCE_SHA, "release_slug": RELEASE_SLUG,
+                "artifact_sha256": ARCHIVE_SHA, "release_json_sha256": "4" * 64,
+                "outer_artifact_id": "456", "outer_artifact_digest": OUTER_DIGEST,
+                "run_id": "123", "run_attempt": "2",
+            }
+            compatibility, compatibility_sha = _baseline_compatibility_receipt(baseline_origin, candidate_origin)
+            compatibility_raw = _bytes(compatibility)
+            receipt._persist(
+                compatibility_raw, store_dir=shared, slug=baseline_release_slug,
+                digest=compatibility_sha, collection="baseline-compatibility",
+            )
+
+            nginx_dir = root / "etc" / "nginx"
+            (nginx_dir / "sites-available").mkdir(parents=True, mode=0o755)
+            (nginx_dir / "snippets").mkdir(mode=0o755)
+            vhost_path = nginx_dir / "sites-available" / "deadlock-platform"
+            gate_snippet_path = nginx_dir / "snippets" / "oldsparky-public-gate.conf"
+            vhost_raw = b"candidate-vhost\n"
+            gate_raw = b"# Public-origin maintenance gate open.\n"
+            vhost_path.write_bytes(vhost_raw)
+            gate_snippet_path.write_bytes(gate_raw)
+            vhost_path.chmod(0o644)
+            gate_snippet_path.chmod(0o644)
+            vhost_identity = {"sha256": hashlib.sha256(vhost_raw).hexdigest(), "mode": 0o644, "owner": 0}
+            open_identity = {"sha256": hashlib.sha256(gate_raw).hexdigest(), "mode": 0o644, "owner": 0}
+            operation_id = "1" * 32
+            closed = {
+                "schema_version": 2, "state": "closed", "operation": "install", "operation_id": operation_id,
+                "app_dir": str(app), "current_before": str(releases / "old"), "previous_before": str(releases / "older"),
+                "candidate_release": str(candidate), "candidate_source_sha": SOURCE_SHA,
+                "candidate_artifact_sha256": ARCHIVE_SHA, "quiesce_state_sha256": "2" * 64,
+                "candidate_ci_receipt_sha256": candidate_receipt_sha,
+                "vhost_path": "/etc/nginx/sites-available/deadlock-platform", "vhost_before": None,
+                "gate_snippet_before": None, "maintenance_sha256": "3" * 64, "nginx_master_pid": 123,
+                "old_workers": [], "drain_timeout_seconds": 120, "created_unix_ns": 1,
+                "closed_unix_ns": 2, "maintenance_vhost_identity": {"sha256": "4" * 64, "mode": 0o644, "owner": 0},
+                "baseline_compatibility_receipt_sha256": compatibility_sha,
+                "baseline_ci_receipt_sha256": baseline_receipt_sha,
+            }
+            closed_digest = hashlib.sha256(_bytes(closed)).hexdigest()
+            opened = dict(closed)
+            opened.update({
+                "state": "opened", "closed_receipt_sha256": closed_digest, "opened_unix_ns": 3, "candidate_vhost_identity": vhost_identity,
+                "gate_snippet_open_identity": open_identity,
+            })
+
+            stage = {
+                "schema_version": 1, "kind": "platform-public-gate-stage", "operation_id": operation_id,
+                "closed_receipt_sha256": closed_digest, "candidate_release": str(candidate),
+                "candidate_source_sha": SOURCE_SHA, "candidate_artifact_sha256": ARCHIVE_SHA,
+                "candidate_vhost_sha256": vhost_identity["sha256"], "candidate_nginx_dependencies_sha256": "6" * 64,
+                "candidate_source_vhost_sha256": "a" * 64, "candidate_renderer_sha256": "b" * 64,
+                "candidate_static_sha256": "7" * 64, "public_listener_inventory_sha256": "8" * 64,
+                "candidate_unit_config_sha256": "9" * 64,
+            }
+            stage_raw = _bytes(stage)
+            (shared / ".release-public-gate-stage.json").write_bytes(stage_raw)
+            (shared / ".release-public-gate-stage.json").chmod(0o600)
+            proof = {
+                "schema_version": 1, "kind": "platform-candidate-host-gate", "status": "passed",
+                "operation_id": operation_id, "gate_receipt_sha256": closed_digest,
+                "candidate_release": str(candidate), "candidate_source_sha": SOURCE_SHA,
+                "candidate_artifact_sha256": ARCHIVE_SHA, "current_before": closed["current_before"],
+                "candidate_ci_receipt_sha256": candidate_receipt_sha,
+                "previous_before": closed["previous_before"],
+                "checks": {key: True for key in receipt.EXPECTED_HOST_CHECKS},
+                "public_gate_stage_receipt_sha256": hashlib.sha256(stage_raw).hexdigest(),
+                "candidate_vhost_sha256": stage["candidate_vhost_sha256"],
+                "candidate_source_vhost_sha256": stage["candidate_source_vhost_sha256"],
+                "candidate_renderer_sha256": stage["candidate_renderer_sha256"],
+                "candidate_nginx_dependencies_sha256": stage["candidate_nginx_dependencies_sha256"],
+                "candidate_static_sha256": stage["candidate_static_sha256"],
+                "public_listener_inventory_sha256": stage["public_listener_inventory_sha256"],
+                "candidate_unit_config_sha256": "9" * 64,
+                "baseline_compatibility_receipt_sha256": compatibility_sha,
+                "baseline_ci_receipt_sha256": baseline_receipt_sha,
+            }
+            proof_raw = _bytes(proof)
+            opened["candidate_host_proof_sha256"] = hashlib.sha256(proof_raw).hexdigest()
+            (shared / ".release-public-gate.json").write_bytes(_bytes(opened))
+            (shared / ".release-public-gate.json").chmod(0o600)
+            (shared / ".candidate-host-gate.json").write_bytes(proof_raw)
+            (shared / ".candidate-host-gate.json").chmod(0o600)
+            host_smoke._write_content_addressed(
+                shared / "candidate-host-evidence" / f"{hashlib.sha256(proof_raw).hexdigest()}.json",
+                proof_raw,
+            )
+            # The archive is an exact fallback if the canonical slot has since
+            # been rotated by a later operation.
+            (shared / ".candidate-host-gate.json").write_bytes(b'{"status":"passed"}\n')
+
+            with (
+                mock.patch.object(receipt, "APP_DIR", app),
+                mock.patch.object(receipt, "PUBLIC_VHOST_PATH", vhost_path),
+                mock.patch.object(receipt, "PUBLIC_GATE_SNIPPET_PATH", gate_snippet_path),
+                mock.patch.object(receipt, "_candidate_unit_config_digest", return_value="9" * 64),
+            ):
+                result = receipt.verify_opened_gate(
+                    app_dir=app, source_sha=SOURCE_SHA, release_slug=RELEASE_SLUG,
+                    archive_sha256=ARCHIVE_SHA, candidate_receipt_sha256=candidate_receipt_sha,
+                    baseline_source_sha=baseline_source_sha, baseline_release_slug=baseline_release_slug,
+                    baseline_archive_sha256=baseline_archive_sha, baseline_receipt_sha256=baseline_receipt_sha,
+                    baseline_compatibility_receipt_sha256=compatibility_sha,
+                )
+            self.assertEqual(result["state"], "opened")
+            self.assertEqual(result["closed_receipt_sha256"], closed_digest)
+
+            (shared / "candidate-host-evidence" / f"{hashlib.sha256(proof_raw).hexdigest()}.json").unlink()
+            proof["checks"][next(iter(receipt.EXPECTED_HOST_CHECKS))] = False
+            (shared / ".candidate-host-gate.json").write_bytes(_bytes(proof))
+            with (
+                mock.patch.object(receipt, "APP_DIR", app),
+                mock.patch.object(receipt, "PUBLIC_VHOST_PATH", vhost_path),
+                mock.patch.object(receipt, "PUBLIC_GATE_SNIPPET_PATH", gate_snippet_path),
+                mock.patch.object(receipt, "_candidate_unit_config_digest", return_value="9" * 64),
+                self.assertRaisesRegex(receipt.ReceiptError, "candidate_gate_file_unavailable"),
+            ):
+                receipt.verify_opened_gate(
+                    app_dir=app, source_sha=SOURCE_SHA, release_slug=RELEASE_SLUG,
+                    archive_sha256=ARCHIVE_SHA, candidate_receipt_sha256=candidate_receipt_sha,
+                    baseline_source_sha=baseline_source_sha, baseline_release_slug=baseline_release_slug,
+                    baseline_archive_sha256=baseline_archive_sha, baseline_receipt_sha256=baseline_receipt_sha,
+                    baseline_compatibility_receipt_sha256=compatibility_sha,
+                )
+
+    def test_baseline_compatibility_proof_is_private_content_addressed_and_bound_to_both_archives(self) -> None:
+        baseline_archive = {
+            "source_sha": "9" * 40, "release_slug": "gha-987-1-" + "9" * 12,
+            "artifact_sha256": "6" * 64, "release_json_sha256": "5" * 64,
+            "outer_artifact_id": "654", "outer_artifact_digest": "sha256:" + "4" * 64,
+            "run_id": "987", "run_attempt": "1",
+        }
+        candidate_archive = {
+            "source_sha": SOURCE_SHA, "release_slug": RELEASE_SLUG,
+            "artifact_sha256": ARCHIVE_SHA, "release_json_sha256": "3" * 64,
+            "outer_artifact_id": "456", "outer_artifact_digest": OUTER_DIGEST,
+            "run_id": "123", "run_attempt": "2",
+        }
+        value, digest = _baseline_compatibility_receipt(baseline_archive, candidate_archive)
+        raw = _bytes(value)
+        with tempfile.TemporaryDirectory(dir="/root") as temporary:
+            app = Path(temporary) / "platform"
+            shared = app / "shared"
+            shared.mkdir(parents=True, mode=0o750)
+            with mock.patch.object(receipt, "APP_DIR", app), mock.patch.object(receipt.os, "geteuid", return_value=0):
+                result = receipt.verify_and_store_baseline_compatibility(
+                    app_dir=app, raw=raw, receipt_sha256=digest,
+                    baseline=baseline_archive, candidate=candidate_archive,
+                )
+                same = receipt.verify_and_store_baseline_compatibility(
+                    app_dir=app, raw=raw, receipt_sha256=digest,
+                    baseline=baseline_archive, candidate=candidate_archive,
+                )
+                changed = dict(candidate_archive, artifact_sha256="7" * 64)
+                with self.assertRaisesRegex(receipt.ReceiptError, "identity_binding_invalid"):
+                    receipt.verify_and_store_baseline_compatibility(
+                        app_dir=app, raw=raw, receipt_sha256=digest,
+                        baseline=baseline_archive, candidate=changed,
+                    )
+            self.assertEqual(result, same)
+            self.assertEqual(result["path"], str(shared / "baseline-compatibility" / baseline_archive["release_slug"] / f"{digest}.json"))
+            stored = Path(result["path"])
+            self.assertEqual(stored.read_bytes(), raw)
+            self.assertEqual(stat.S_IMODE(stored.stat().st_mode), 0o600)
+            self.assertEqual(stored.stat().st_uid, 0)
+
+    def test_runtime_deploy_binds_target_and_baseline_archive_slots_separately(self) -> None:
+        target_sha = "a" * 40
+        target_slug = "gha-123-2-" + target_sha[:12]
+        baseline_sha = "87547df2abd4aa06a07f4dd4b4f730e9912707e1"
+        baseline_slug = "gha-987-1-" + baseline_sha[:12]
+        qa_run_id, qa_attempt = "37120000000", "1"
+        classifier_id, classifier_attempt = "789", "1"
+        security_digest = "d" * 64
+        target_gate = _gate_envelope(
+            source_sha=target_sha, release_slug=target_slug, archive_sha256="b" * 64,
+            outer_id="456", outer_digest="sha256:" + "c" * 64,
+            origin_run_id="123", origin_attempt="2", qa_run_id=qa_run_id,
+            qa_attempt=qa_attempt, classifier_run_id=classifier_id,
+            classifier_attempt=classifier_attempt, security_digest=security_digest,
+            baseline_proof_digest="none",
+        )
+        baseline_gate = _gate_envelope(
+            source_sha=baseline_sha, release_slug=baseline_slug, archive_sha256="6" * 64,
+            outer_id="654", outer_digest="sha256:" + "5" * 64,
+            origin_run_id="987", origin_attempt="1", qa_run_id=qa_run_id,
+            qa_attempt=qa_attempt, classifier_run_id=classifier_id,
+            classifier_attempt=classifier_attempt, security_digest=security_digest,
+            baseline_proof_digest="none",
+        )
+        baseline = {
+            "schema": 1,
+            "source_sha": baseline_sha,
+            "release_slug": baseline_slug,
+            "release_json_sha256": "9" * 64,
+            "current_link_dev": 7,
+            "current_link_ino": 8,
+            "release_dev": 7,
+            "release_ino": 9,
+            "pending_operation": False,
+        }
+        host_tools = {
+            "schema": "1", "target_sha": target_sha, "host_tools_sha": "b" * 40,
+            "artifact_id": "123456", "artifact_name": "platform-host-tools-bundle-123456-2",
+            "artifact_size": "4096", "artifact_digest": "c" * 64,
+            "bundle_sha256": "d" * 64, "manifest_sha256": "e" * 64,
+            "capabilities_sha256": "f" * 64, "files_contract_sha256": "0" * 64,
+            "modes_contract_sha256": "1" * 64,
+            "signer_workflow": input_guard.HOST_TOOLS_SIGNER_WORKFLOW,
+            "source_ref": "refs/heads/dev", "source_digest": target_sha,
+            "attestation_run_id": "123456", "attestation_run_attempt": "2",
+            "attestation_job_id": "123457",
+        }
+        compatibility, compatibility_sha = _baseline_compatibility_receipt(
+            baseline_gate["archive_origin"], target_gate["archive_origin"],
+        )
+        payload = {
+            "schema": 6, "mode": "deploy", "runtime_profile": "baseline",
+            "release_slug": target_slug, "target_sha": target_sha,
+            "artifact_remote_dir": "/tmp/old-sparky-platform-artifact-37120000000-1",
+            "classifier_run_id": classifier_id,
+            "classifier_run_attempt": classifier_attempt,
+            "web_compression": "enabled", "host_tools": host_tools,
+            "baseline_identity": baseline, "candidate_gate": target_gate,
+            "baseline_candidate_gate": baseline_gate,
+            "security_provenance_digest": security_digest,
+            "baseline_runtime_proof_digest": "none",
+            "baseline_compatibility_receipt": compatibility,
+            "baseline_compatibility_receipt_sha256": compatibility_sha,
+        }
+        validated = input_guard.validate_deployment_payload(payload)
+        self.assertEqual(validated["candidate_gate"]["receipt"]["source_sha"], target_sha)
+        self.assertEqual(validated["baseline_candidate_gate"]["receipt"]["source_sha"], baseline_sha)
+        self.assertEqual(validated["candidate_gate"]["archive_origin"]["run_id"], "123")
+        self.assertEqual(validated["baseline_candidate_gate"]["archive_origin"]["run_id"], "987")
+        self.assertEqual(validated["baseline_compatibility_receipt_sha256"], compatibility_sha)
+
+        for slot, field, bad in (
+            ("candidate_gate", "receipt_sha256", "0" * 64),
+            ("candidate_gate", "receipt_artifact_digest", "sha256:bad"),
+            ("baseline_candidate_gate", "archive_origin", {"run_id": "987"}),
+            ("baseline_compatibility_receipt_sha256", None, "0" * 64),
+        ):
+            invalid = dict(payload)
+            if field is None:
+                invalid[slot] = bad
+            else:
+                invalid[slot] = {**payload[slot], field: bad}
+            with self.subTest(slot=slot, field=field), self.assertRaises(input_guard.WorkflowInputError):
+                input_guard.validate_deployment_payload(invalid)
+
+    def test_runtime_deploy_without_both_gate_slots_is_refused(self) -> None:
+        # Legacy deployment-shaped inputs remain readable for preflight, but
+        # app activation must carry both candidate and baseline acceptance.
+        payload = {
+            "schema": 3, "mode": "deploy", "runtime_profile": "baseline",
+            "release_slug": "gha-123-1-aaaaaaaaaaaa", "target_sha": "a" * 40,
+            "artifact_remote_dir": "/tmp/old-sparky-platform-artifact-123-1",
+            "classifier_run_id": "123", "classifier_run_attempt": "1",
+            "web_compression": "enabled",
+            "host_tools": {
+                "schema": "1", "target_sha": "a" * 40, "host_tools_sha": "b" * 40,
+                "artifact_id": "123456", "artifact_name": "platform-host-tools-bundle-123456-2",
+                "artifact_size": "4096", "artifact_digest": "c" * 64,
+                "bundle_sha256": "d" * 64, "manifest_sha256": "e" * 64,
+                "capabilities_sha256": "f" * 64, "files_contract_sha256": "0" * 64,
+                "modes_contract_sha256": "1" * 64,
+                "signer_workflow": input_guard.HOST_TOOLS_SIGNER_WORKFLOW,
+                "source_ref": "refs/heads/dev", "source_digest": "a" * 40,
+                "attestation_run_id": "123456", "attestation_run_attempt": "2",
+                "attestation_job_id": "123457",
+            },
+            "baseline_identity": {
+                "schema": 1, "source_sha": "87547df2abd4aa06a07f4dd4b4f730e9912707e1",
+                "release_slug": "gha-987-1-87547df2abd4",
+                "release_json_sha256": "2" * 64, "current_link_dev": 7,
+                "current_link_ino": 8, "release_dev": 7, "release_ino": 9,
+                "pending_operation": False,
+            },
+        }
+        with self.assertRaises(input_guard.WorkflowInputError):
+            input_guard.validate_deployment_payload(payload)
+
+    def test_dispatcher_sends_exact_receipt_bytes_to_fixed_root_store_helper(self) -> None:
+        source_sha = SOURCE_SHA
+        release_slug = RELEASE_SLUG
+        envelope = _gate_envelope(
+            source_sha=source_sha, release_slug=release_slug,
+            archive_sha256=ARCHIVE_SHA, outer_id="456", outer_digest=OUTER_DIGEST,
+            origin_run_id="123", origin_attempt="2", qa_run_id="3000", qa_attempt="1",
+            classifier_run_id="789", classifier_attempt="1",
+            security_digest="d" * 64, baseline_proof_digest="none",
+        )
+        raw = _bytes(envelope["receipt"])
+        digest = hashlib.sha256(raw).hexdigest()
+        expected_path = f"{dispatcher.RUNTIME_ROOT}/shared/candidate-acceptance/{release_slug}/{digest}.json"
+        result = {
+            "path": expected_path,
+            "sha256": digest,
+            "source_sha": source_sha,
+            "release_slug": release_slug,
+            "artifact_sha256": ARCHIVE_SHA,
+        }
+        with (
+            mock.patch.object(dispatcher, "_trusted_helper", return_value=True),
+            mock.patch.object(dispatcher.subprocess, "run", return_value=SimpleNamespace(
+                returncode=0,
+                stdout=(json.dumps(result, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii"),
+            )) as run,
+        ):
+            stored = dispatcher._store_candidate_gate_receipt(
+                {
+                    "candidate_gate": envelope,
+                    "classifier_run_id": "789",
+                    "classifier_run_attempt": "1",
+                    "security_provenance_digest": "d" * 64,
+                    "baseline_runtime_proof_digest": "none",
+                },
+                slot="candidate_gate",
+                expected_source_sha=source_sha,
+                expected_release_slug=release_slug,
+            )
+        self.assertIsNotNone(stored)
+        self.assertEqual(stored["path"], expected_path)
+        self.assertEqual(run.call_args.kwargs["input"], raw)
+        self.assertIn(str(dispatcher.CANDIDATE_ACCEPTANCE_RECEIPT_HELPER), run.call_args.args[0])
+        self.assertNotIn("--receipt-input", run.call_args.args[0])
+
+    def test_dispatcher_persists_baseline_compatibility_into_fixed_content_addressed_slot(self) -> None:
+        target = _gate_envelope(
+            source_sha=SOURCE_SHA, release_slug=RELEASE_SLUG, archive_sha256=ARCHIVE_SHA,
+            outer_id="456", outer_digest=OUTER_DIGEST, origin_run_id="123", origin_attempt="2",
+            qa_run_id="3000", qa_attempt="1", classifier_run_id="789", classifier_attempt="1",
+            security_digest="d" * 64, baseline_proof_digest="none",
+        )
+        baseline_sha = "9" * 40
+        baseline_slug = "gha-987-1-" + baseline_sha[:12]
+        baseline = _gate_envelope(
+            source_sha=baseline_sha, release_slug=baseline_slug, archive_sha256="6" * 64,
+            outer_id="654", outer_digest="sha256:" + "5" * 64, origin_run_id="987", origin_attempt="1",
+            qa_run_id="3000", qa_attempt="1", classifier_run_id="789", classifier_attempt="1",
+            security_digest="d" * 64, baseline_proof_digest="none",
+        )
+        value, digest = _baseline_compatibility_receipt(baseline["archive_origin"], target["archive_origin"])
+        raw = _bytes(value)
+        path = f"{dispatcher.RUNTIME_ROOT}/shared/baseline-compatibility/{baseline_slug}/{digest}.json"
+        result = {"path": path, "sha256": digest}
+        with (
+            mock.patch.object(dispatcher, "_trusted_helper", return_value=True),
+            mock.patch.object(dispatcher.subprocess, "run", return_value=SimpleNamespace(
+                returncode=0,
+                stdout=(json.dumps(result, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii"),
+            )) as run,
+        ):
+            stored = dispatcher._store_baseline_compatibility_receipt({
+                "candidate_gate": target, "baseline_candidate_gate": baseline,
+                "baseline_compatibility_receipt": value,
+                "baseline_compatibility_receipt_sha256": digest,
+            })
+        self.assertEqual(stored, result)
+        self.assertEqual(run.call_args.kwargs["input"], raw)
+        argv = run.call_args.args[0]
+        self.assertIn("verify-baseline-compatibility-stdin", argv)
+        self.assertIn("--expected-baseline-b64", argv)
+        self.assertNotIn("--receipt-input", argv)
+
+    def test_supervisor_gated_argv_is_closed_and_returns_before_legacy_mutations(self) -> None:
+        source = (Path(dispatcher.__file__).with_name("platform_production_deploy_supervisor.sh")).read_text()
+        self.assertIn("$# != 19", source)
+        self.assertIn('elif (( $# == 19 )) && [[ "$deploy_mode" == "deploy" ]]; then', source)
+        expected_positions = {
+            'candidate_gate_receipt_path="${10}"',
+            'candidate_gate_receipt_sha256="${11}"',
+            'candidate_archive_sha256="${12}"',
+            'baseline_gate_receipt_path="${13}"',
+            'baseline_gate_receipt_sha256="${14}"',
+            'baseline_archive_sha256="${15}"',
+            'baseline_source_sha="${16}"',
+            'baseline_release_slug="${17}"',
+            'baseline_compatibility_receipt_path="${18}"',
+            'baseline_compatibility_receipt_sha256="${19}"',
+        }
+        self.assertTrue(expected_positions <= {line.strip() for line in source.splitlines()})
+        self.assertIn("--expected-baseline-compatibility-receipt-sha256", source)
+        self.assertIn("class=candidate-gated-deployment", source)
+        verifier = source.index("candidate controller did not leave a valid opened public-gate proof")
+        legacy_mutations = source.index('case "$runtime_profile" in', verifier)
+        early_exit = source.index("exit 0", verifier)
+        self.assertLess(early_exit, legacy_mutations)
+        self.assertIn("PLATFORM_BASELINE_COMPATIBILITY_RECEIPT_PATH", source)
+        self.assertIn("PLATFORM_BASELINE_COMPATIBILITY_RECEIPT_SHA256", source)
+
+
+if __name__ == "__main__":
+    unittest.main()

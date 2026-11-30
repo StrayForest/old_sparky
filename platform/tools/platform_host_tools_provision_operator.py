@@ -57,9 +57,13 @@ EXPECTED_PARENT_MEMBERS = {
 }
 CAPABILITIES_OUTPUT_RE = re.compile(
     rb"HOST_TOOLS schema=1 source_sha=([0-9a-f]{40}) generation=([0-9a-f]{40}) "
-    rb"dispatcher=4 artifact_prepare=2 supervisor=3 input_guard=2 "
+    rb"(?:dispatcher=4 artifact_prepare=2 supervisor=3 input_guard=2 "
     rb"release_baseline=1 retained_load_export_cleanup=1 retained_load_source_binding=1 "
     rb"cpu_diagnostic_plan_control=1 python_isolated=1 python_bytecode_disabled=1\n"
+    rb"|dispatcher=5 artifact_prepare=2 supervisor=4 input_guard=3 "
+    rb"release_baseline=1 retained_load_export_cleanup=1 retained_load_source_binding=1 "
+    rb"cpu_diagnostic_plan_control=1 candidate_acceptance_receipt=1 candidate_public_gate=1 "
+    rb"trusted_release_control=1 python_isolated=1 python_bytecode_disabled=1\n)"
 )
 MAX_PREFLIGHT_STEPS = 100
 PREFLIGHT_FAILURE_STEP_NAMES = frozenset({
@@ -983,7 +987,7 @@ def validate_bundle_contract(bundle_path: Path, raw_contracts: dict[str, bytes],
     manifest = summary["manifest"]
     members = summary["members"]
     toolset = manifest.get("toolset_version")
-    if toolset != "production-host-tools-v4" or len(members) != 17:
+    if toolset != "production-host-tools-v5" or len(members) != 45:
         stop("host_tools_layout_not_supported")
     if raw_contracts.get("contract/source_sha") != (host_tools_sha + "\n").encode("ascii"):
         stop("outer_contract_source_mismatch")

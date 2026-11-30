@@ -36,6 +36,7 @@ if __package__:
         PROJECT_GUIDANCE_RUNTIME_REASON,
         STORAGE_OPERATIONS_REASON,
         _is_out_of_scope,
+        _is_candidate_packaging_only as _is_candidate_packaging_files,
         _is_project_guidance_only,
         _is_project_guidance_runtime_only,
         _is_storage_operations_only,
@@ -59,6 +60,7 @@ else:  # Executed as a script under Python isolated mode on a runner.
     )
     CANDIDATE_PACKAGING_FILES = _CI_CLASSIFIER_MODULE.CANDIDATE_PACKAGING_FILES
     CANDIDATE_PACKAGING_REASON = _CI_CLASSIFIER_MODULE.CANDIDATE_PACKAGING_REASON
+    _is_candidate_packaging_files = _CI_CLASSIFIER_MODULE._is_candidate_packaging_only
     DOCS_ONLY_GATE_IDS = _CI_CLASSIFIER_MODULE.DOCS_ONLY_GATE_IDS
     DOCS_ONLY_REASON = _CI_CLASSIFIER_MODULE.DOCS_ONLY_REASON
     OUT_OF_SCOPE_GATE_IDS = _CI_CLASSIFIER_MODULE.OUT_OF_SCOPE_GATE_IDS
@@ -518,15 +520,7 @@ def _is_recovery_bootstrap_only(files: Sequence[object]) -> bool:
 
 
 def _is_candidate_packaging_only(files: Sequence[object]) -> bool:
-    route_files = route_files_without_root_guide(files)
-    return bool(
-        any(path in CANDIDATE_PACKAGING_FILES for path in route_files)
-        and all(
-            path in CANDIDATE_PACKAGING_FILES
-            or (isinstance(path, str) and path.startswith(DOCS_PREFIX))
-            for path in route_files
-        )
-    )
+    return _is_candidate_packaging_files(files)
 
 
 def _is_docs_only(files: Sequence[object]) -> bool:

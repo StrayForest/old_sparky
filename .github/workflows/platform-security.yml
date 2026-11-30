@@ -758,6 +758,13 @@ jobs:
           node-version: "26.3.1"
       - name: Install canonical hash-locked Python CI environment
         run: platform/tools/platform_install_ci_python.sh
+      - name: Install required Nginx integration-test executables
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends nginx-core openssl
+          test -x /usr/sbin/nginx
+          test -x /usr/bin/openssl
       - name: Provision fixed root-owned global verification lock
         run: |
           set -euo pipefail

@@ -286,9 +286,9 @@ on_exit() {
 }
 trap on_exit EXIT
 
-UNITS_TOOL="$RELEASE/tools/platform_install_systemd_units.sh"
-NGINX_TOOL="$RELEASE/tools/platform_install_nginx.py"
-SMOKE_TOOL="$RELEASE/tools/platform_deploy_smoke.py"
+UNITS_TOOL="$TOOLS_DIR/platform_install_systemd_units.sh"
+NGINX_TOOL="$TOOLS_DIR/platform_install_nginx.py"
+SMOKE_TOOL="$TOOLS_DIR/platform_deploy_smoke.py"
 SYSTEMD_STATE_TOOL="$TOOLS_DIR/platform_release_systemd_state.py"
 SHARED_VENV="$APP_DIR/shared/venv"
 if [[ ! -x "$UNITS_TOOL" || ! -f "$NGINX_TOOL" || ! -x "$SHARED_VENV/bin/python" ]]; then
@@ -332,10 +332,11 @@ else
     exit 1
   fi
   if [[ -z "$LIVE_QA_RUNTIME_INSTALLER" ]]; then
-    LIVE_QA_RUNTIME_INSTALLER="$RELEASE/tools/platform_live_qa_runtime_install.py"
+    LIVE_QA_RUNTIME_INSTALLER="$TOOLS_DIR/platform_live_qa_runtime_install.py"
   fi
   if [[ ! -f "$LIVE_QA_RUNTIME_INSTALLER" || -L "$LIVE_QA_RUNTIME_INSTALLER" \
-    || "$LIVE_QA_RUNTIME_INSTALLER" != /* ]]; then
+    || "$LIVE_QA_RUNTIME_INSTALLER" != "$TOOLS_DIR/platform_live_qa_runtime_install.py" \
+    || ! -x "$LIVE_QA_RUNTIME_INSTALLER" ]]; then
     public_status failed liveqa_runtime >&2
     exit 1
   fi
@@ -367,7 +368,7 @@ prepare_runtime_private() {
   PLATFORM_APP_DIR="$APP_DIR" run_private_command systemd_units "$UNITS_TOOL"
   set +e
   PLATFORM_APP_DIR="$APP_DIR" run_private_command nginx_apply \
-    "$SHARED_VENV/bin/python" "$NGINX_TOOL" --apply --reload --json
+    "$SHARED_VENV/bin/python" "$NGINX_TOOL" --apply --json
   nginx_status="$?"
   set -e
 }

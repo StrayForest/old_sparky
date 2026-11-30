@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SYSTEMD_SRC_DIR="$ROOT_DIR/deploy/systemd"
+SYSTEMD_SRC_DIR="${PLATFORM_SYSTEMD_SOURCE_DIR:-$ROOT_DIR/deploy/systemd}"
 SYSTEMD_DEST_DIR="${PLATFORM_SYSTEMD_DIR:-/etc/systemd/system}"
 APP_DIR="${PLATFORM_APP_DIR:-/opt/oldsparky/platform}"
 ENABLE_SYSTEMD_UNITS="${PLATFORM_ENABLE_SYSTEMD_UNITS:-1}"
@@ -854,8 +854,53 @@ for unit_name in "${RETIRED_UNITS[@]}"; do
   fi
 done
 
+TRUSTED_C_TOOLS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+install_trusted_cloudflare_service() {
+  local temporary="$SYSTEMD_DEST_DIR/.deadlock-cloudflare-ips.service.candidate.$$"
+  [[ ! -e "$temporary" && ! -L "$temporary" ]] || return 1
+  umask 077
+  if ! cat >"$temporary" <<EOF
+[Unit]
+Description=Validate and refresh Cloudflare origin IP ranges for Nginx
+After=network-online.target nginx.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=210s
+User=root
+Group=root
+WorkingDirectory=$APP_DIR/current
+Environment=PLATFORM_APP_DIR=$APP_DIR
+Environment=PLATFORM_ENV_FILE=$APP_DIR/shared/.env.platform
+Environment=PLATFORM_PYTHON_BIN=$APP_DIR/shared/venv/bin/python
+ExecStart=/bin/bash $TRUSTED_C_TOOLS_DIR/platform_release_lock_exec.sh --app-dir $APP_DIR -- /usr/bin/python3 -I -B $TRUSTED_C_TOOLS_DIR/platform_update_cloudflare_ips.py --apply --reload
+UMask=0022
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/etc/nginx /run /var/log/nginx
+LockPersonality=true
+EOF
+  then
+    rm -f -- "$temporary"
+    return 1
+  fi
+  if ! chmod 0600 "$temporary" \
+    || ! install -o root -g root -m 0644 "$temporary" "$SYSTEMD_DEST_DIR/deadlock-cloudflare-ips.service"; then
+    rm -f -- "$temporary"
+    return 1
+  fi
+  rm -f -- "$temporary"
+}
+
 for unit_name in "${CURRENT_UNITS[@]}"; do
-  install -o root -g root -m 0644 "$SYSTEMD_SRC_DIR/$unit_name" "$SYSTEMD_DEST_DIR/$unit_name"
+  if [[ "$unit_name" == "deadlock-cloudflare-ips.service" ]]; then
+    install_trusted_cloudflare_service
+  else
+    install -o root -g root -m 0644 "$SYSTEMD_SRC_DIR/$unit_name" "$SYSTEMD_DEST_DIR/$unit_name"
+  fi
 done
 
 if [[ "$SYSTEMD_DEST_DIR" == "/etc/systemd/system" ]]; then

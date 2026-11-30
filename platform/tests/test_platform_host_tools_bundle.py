@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import importlib.util
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -2344,7 +2345,7 @@ class HostToolsBundleTests(unittest.TestCase):
         self.assertEqual(contract["host_tools_sha"], PIN_SHA)
         self.assertEqual(
             tuple(record["path"] for record in contract["closure"]),
-            tuple(f"platform/tools/{name}" for name in bundle.HOST_TOOL_FILES),
+            tuple(f"platform/tools/{name}" for name in pin.CPU_DIAGNOSTIC_HOST_TOOL_NAMES),
         )
         with tempfile.TemporaryDirectory() as temporary:
             source_root = Path(temporary)
@@ -2482,8 +2483,27 @@ class HostToolsBundleTests(unittest.TestCase):
         self.assertNotIn("25c67089fdfca99f58d801cc529bb0e987f5ecf8", adr)
 
     def _installed_generation_fixture(self, root: Path) -> Path:
+        source_root = root / "pinned-source"
+        pinned_tools = source_root / "platform" / "tools"
+        pinned_tools.mkdir(parents=True)
+        contract = pin._read_pin(REPO_ROOT)
+        for record in contract["closure"]:
+            name = Path(record["path"]).name
+            path = pinned_tools / name
+            path.write_bytes(self._pinned_source_bytes(f"platform/tools/{name}"))
+            path.chmod(int(record["mode"]))
+        for name in ("platform_host_tools_bundle.py", "platform_host_tools_pin.py"):
+            path = pinned_tools / name
+            path.write_bytes(self._pinned_source_bytes(f"platform/tools/{name}"))
+            path.chmod(stat.S_IMODE((TOOLS_ROOT / name).stat().st_mode))
+        bundle_path = pinned_tools / "platform_host_tools_bundle.py"
+        spec = importlib.util.spec_from_file_location("pinned_host_tools_bundle_fixture", bundle_path)
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        pinned_bundle = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pinned_bundle)
         archive = root / "host-tools.zip"
-        bundle.build_bundle(REPO_ROOT, PIN_SHA, archive)
+        pinned_bundle.build_bundle(source_root, PIN_SHA, archive)
         verified = bundle.verify_bundle(archive, expected_source_sha=PIN_SHA)
         generation = root / "installed-generation"
         generation.mkdir()
@@ -2506,7 +2526,15 @@ class HostToolsBundleTests(unittest.TestCase):
             source = REPO_ROOT / relative
             target = source_root / relative
             target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source, target)
+            if relative in {
+                "platform/tools/platform_host_tools_pin.py",
+                "platform/tools/platform_host_tools_bundle.py",
+                "platform/contracts/host_tools_pin.json",
+            }:
+                target.write_bytes(self._pinned_source_bytes(relative))
+                target.chmod(stat.S_IMODE(source.stat().st_mode))
+            else:
+                shutil.copy2(source, target)
         subprocess.run(["/usr/bin/git", "-C", str(source_root), "init", "--quiet"], check=True)
         subprocess.run(
             ["/usr/bin/git", "-C", str(source_root), "config", "user.name", "Host-tools fixture"], check=True,
@@ -2615,7 +2643,7 @@ class HostToolsBundleTests(unittest.TestCase):
         return bundle.verify_installed_generation(
             generation,
             expected_source_sha=PIN_SHA,
-            expected_toolset_version=bundle.TOOLSET_VERSION,
+            expected_toolset_version="production-host-tools-v4",
             expected_uid=os.geteuid(),
             expected_gid=os.getegid(),
         )
@@ -2631,12 +2659,21 @@ class HostToolsBundleTests(unittest.TestCase):
             json.dumps(contract, sort_keys=True, separators=(",", ":")) + "\n",
             encoding="ascii",
         )
-        for name in (*bundle.HOST_TOOL_FILES, "platform_host_tools_bundle.py"):
+        names = tuple(Path(record["path"]).name for record in contract["closure"])
+        for name in (*names, "platform_host_tools_bundle.py", "platform_host_tools_pin.py"):
             source = TOOLS_ROOT / name
             target = tools_dir / name
-            target.write_bytes(source.read_bytes())
+            target.write_bytes(self._pinned_source_bytes(f"platform/tools/{name}"))
             target.chmod(stat.S_IMODE(source.stat().st_mode))
         return release
+
+    @staticmethod
+    def _pinned_source_bytes(relative: str) -> bytes:
+        completed = subprocess.run(
+            ["/usr/bin/git", "-C", str(REPO_ROOT), "show", f"{PIN_SHA}:{relative}"],
+            check=True, capture_output=True,
+        )
+        return completed.stdout
 
     def test_operator_lock_bootstrap_binds_active_pin_and_immutable_generation(self) -> None:
         with tempfile.TemporaryDirectory(prefix="host-tools-lock-bootstrap-") as temporary:
@@ -2783,7 +2820,7 @@ class HostToolsBundleTests(unittest.TestCase):
             try:
                 result = self._verify_installed_fixture(generation)
                 self.assertEqual(result["source_sha"], PIN_SHA)
-                self.assertEqual(result["files_verified"], len(bundle.HOST_TOOL_FILES))
+                self.assertEqual(result["files_verified"], len(pin.CPU_DIAGNOSTIC_HOST_TOOL_NAMES))
                 self.assertIs(result["normalized_modes_verified"], True)
                 source_member = REPO_ROOT / "platform/tools/platform_validate_edge_policy.py"
                 installed_member = generation / source_member.name
@@ -3211,14 +3248,11 @@ class HostToolsBundleTests(unittest.TestCase):
                 relative = str(record["path"])
                 destination = full / relative
                 destination.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(REPO_ROOT / relative, destination)
+                destination.write_bytes(self._pinned_source_bytes(relative))
                 destination.chmod(int(record["mode"]))
             declaration = full / "platform/tools/platform_host_tools_bundle.py"
             declaration.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(
-                REPO_ROOT / "platform/tools/platform_host_tools_bundle.py",
-                declaration,
-            )
+            declaration.write_bytes(self._pinned_source_bytes("platform/tools/platform_host_tools_bundle.py"))
 
             def fixture_git(repository: Path, *arguments: str) -> str:
                 completed = subprocess.run(
@@ -3862,7 +3896,7 @@ class HostToolsBundleTests(unittest.TestCase):
                 manifest["components"],
                 {key: list(value) for key, value in bundle.COMPONENT_FILES.items()},
             )
-            trusted_v4_capabilities = (
+            trusted_v5_capabilities = (
                 "artifact_prepare",
                 "input_guard",
                 "production_dispatcher",
@@ -3874,8 +3908,11 @@ class HostToolsBundleTests(unittest.TestCase):
                 "python_isolated",
                 "python_bytecode_disabled",
                 "cpu_diagnostic_plan_control",
+                "candidate_acceptance_receipt",
+                "candidate_public_gate",
+                "trusted_release_control",
             )
-            self.assertEqual(manifest["capabilities"], list(trusted_v4_capabilities))
+            self.assertEqual(manifest["capabilities"], list(trusted_v5_capabilities))
             with zipfile.ZipFile(first) as archive:
                 capability_lines = archive.read("platform-host-tools/capabilities.txt")
                 self.assertEqual(
@@ -3884,9 +3921,10 @@ class HostToolsBundleTests(unittest.TestCase):
                         for line in capability_lines.decode("ascii").splitlines()
                         if line.startswith("capability=")
                     ],
-                    list(trusted_v4_capabilities),
+                    list(trusted_v5_capabilities),
                 )
-            self.assertNotIn("platform_release_deploy.sh", bundle.HOST_TOOL_FILES)
+            self.assertIn("platform_release_deploy.sh", bundle.HOST_TOOL_FILES)
+            self.assertIn("platform_release_capture_probe.py", bundle.HOST_TOOL_FILES)
             self.assertNotIn("platform_run_api.sh", bundle.HOST_TOOL_FILES)
             contract = root / "contract"
             bundle.write_contract_files(first_summary, contract)
@@ -3901,13 +3939,13 @@ class HostToolsBundleTests(unittest.TestCase):
                 len((contract / "files.sha256").read_text().splitlines()),
                 len(bundle.HOST_TOOL_FILES) + 1,
             )
-            self.assertEqual(first_summary["manifest"]["toolset_version"], "production-host-tools-v4")
+            self.assertEqual(first_summary["manifest"]["toolset_version"], "production-host-tools-v5")
             self.assertIn(
                 "platform_cpu_diagnostic_plan.py",
                 [record["path"].removeprefix("platform-host-tools/") for record in manifest["files"]],
             )
 
-            # The trusted T builder accepts only the fixed v4 capability
+            # The trusted T builder accepts only the fixed v5 capability
             # order. Reordered or extra capabilities must not be normalized
             # as an equivalent set.
             wrong_order_source = self._source_fixture(root / "wrong-order")
@@ -3957,12 +3995,25 @@ class HostToolsBundleTests(unittest.TestCase):
             self.assertFalse(extra_capability_archive.exists())
 
             # Exercise the immutable v3 compatibility layout as an explicit
-            # legacy declaration. The production v4 active declaration above
+            # legacy declaration. The production v5 active declaration above
             # is never extended to manufacture its own expected layout.
             legacy_source = self._source_fixture(root / "legacy")
             legacy_tools = legacy_source / "platform" / "tools"
             helper = legacy_tools / "platform_host_tools_bundle.py"
             helper_text = helper.read_text(encoding="utf-8")
+            helper_text = helper_text.replace(
+                "    + CPU_DIAGNOSTIC_CONTROL_FILES\n    + CANDIDATE_RELEASE_CONTROL_FILES\n)",
+                "    + CPU_DIAGNOSTIC_CONTROL_FILES\n)",
+                1,
+            )
+            self.assertIn('    "candidate_release_control": CANDIDATE_RELEASE_CONTROL_FILES,\n', helper_text)
+            helper_text = helper_text.replace(
+                '    "candidate_release_control": CANDIDATE_RELEASE_CONTROL_FILES,\n', "", 1
+            )
+            for capability in (
+                "candidate_acceptance_receipt", "candidate_public_gate", "trusted_release_control",
+            ):
+                helper_text = helper_text.replace(f'    "{capability}",\n', "", 1)
             self.assertIn(
                 'CPU_DIAGNOSTIC_CONTROL_FILES = ("platform_cpu_diagnostic_plan.py",)',
                 helper_text,
@@ -3980,7 +4031,7 @@ class HostToolsBundleTests(unittest.TestCase):
             self.assertIn('    "cpu_diagnostic_plan_control",\n', helper_text)
             helper_text = helper_text.replace('    "cpu_diagnostic_plan_control",\n', "", 1)
             helper_text = helper_text.replace(
-                'TOOLSET_VERSION = "production-host-tools-v4"',
+                'TOOLSET_VERSION = "production-host-tools-v5"',
                 'TOOLSET_VERSION = "production-host-tools-v3"',
                 1,
             )
@@ -4366,10 +4417,11 @@ raise SystemExit(module.main(["host-capabilities"]))
 
             expected = (
                 f"HOST_TOOLS schema=1 source_sha={SOURCE_SHA} generation={SOURCE_SHA} "
-                "dispatcher=4 artifact_prepare=2 supervisor=3 input_guard=2 "
+                "dispatcher=5 artifact_prepare=2 supervisor=4 input_guard=3 "
                 "release_baseline=1 retained_load_export_cleanup=1 "
                 "retained_load_source_binding=1 "
-                "cpu_diagnostic_plan_control=1 "
+                "cpu_diagnostic_plan_control=1 candidate_acceptance_receipt=1 "
+                "candidate_public_gate=1 trusted_release_control=1 "
                 "python_isolated=1 python_bytecode_disabled=1\n"
             )
             bounded = limited_run("-I", "-B")
@@ -4829,7 +4881,7 @@ raise SystemExit(module.main(["host-capabilities"]))
             bundle.RETAINED_LOAD_ARTIFACT_FILES,
             ("platform_retained_load_export_executor.py",),
         )
-        self.assertNotIn("platform_release_deploy.sh", bundle.HOST_TOOL_FILES)
+        self.assertIn("platform_release_deploy.sh", bundle.HOST_TOOL_FILES)
         self.assertNotIn("platform_run_api.sh", bundle.HOST_TOOL_FILES)
         self.assertIn("platform_prepare_artifact_dir.py", dispatcher_source)
         self.assertIn("platform_retained_load_export_executor.py", dispatcher_source)
@@ -5036,7 +5088,7 @@ raise SystemExit(module.main(["host-capabilities"]))
         supervisor = re.sub(r"for host_helper in \\\n.*?done\n", "", supervisor, flags=re.DOTALL)
         tools["platform_production_deploy_supervisor.sh"] = supervisor
         reference = re.compile(
-            r"(?:\$host_tools_dir/|\$SCRIPT_DIR/|ACTIVE_TOOLS_DIR\s*/\s*['\"]|"
+            r"(?:\$host_tools_dir/|\$TOOLS_DIR/|\$SCRIPT_DIR/|\$RECOVERY_BUNDLE_DIR/|tools/|ACTIVE_TOOLS_DIR\s*/\s*['\"]|"
             r"with_name\(['\"]|from\s+(?:\.\s*)?)(?P<name>"
             r"platform_[A-Za-z0-9_.-]+\.(?:py|sh))"
         )
@@ -5058,6 +5110,34 @@ raise SystemExit(module.main(["host-capabilities"]))
             "platform_live_launch_supervisor.sh",
             "platform_live_user_qa_dispatch.py",
             "platform_live_launch_trusted.sh",
+            # The active-artifact reader and final service-state reader consume
+            # these bounded, authenticated app data helpers for identity or
+            # read-only diagnostics; they do not grant routing authority.
+            "platform_nginx_error_summary.py",
+            "platform_web_runtime_diagnostics_summary.py",
+            "platform_media_migration_diagnostics_summary.py",
+            "platform_health_monitor.py",
+            "platform_disk_policy.py",
+            # Candidate migration hooks remain app data and run only under the
+            # fixed C Alembic policy wrapper after its compatibility gate.
+            "platform_tournament_list_read_model_recovery.py",
+            # These names are carried in the authenticated live-QA runtime
+            # package manifest by the C installer; they remain separately
+            # provisioned QA helpers rather than release control modules.
+            "platform_live_user_qa_trusted.sh",
+            "platform_live_launch_trusted.sh",
+            "platform_live_launch_supervisor.sh",
+            "platform_live_user_qa_dispatch.py",
+            "platform_live_browser_qa.sh",
+            "platform_provision_live_csp_qa.sh",
+            "platform_provision_live_csp_qa.py",
+            "platform_install_live_qa_user.sh",
+            "platform_live_qa_guard.py",
+            "platform_live_qa_machine_lock.py",
+            "platform_live_qa_mailbox_helper.py",
+            "platform_cleanup_retained_orphan.py",
+            "platform_recover_retained_report.py",
+            "platform_cleanup_retained_matrix.py",
         }
         self.assertNotIn(dispatcher.RETAINED_LOAD_CLEANUP_HELPER_NAME, names)
         self.assertIn(dispatcher.RETAINED_LOAD_CLEANUP_HELPER_NAME, boundary_allowlist)
@@ -5077,7 +5157,11 @@ raise SystemExit(module.main(["host-capabilities"]))
         self.assertTrue(discovered <= local_tools)
         self.assertEqual(discovered - names - boundary_allowlist, set())
         reachable = set()
-        frontier = {"platform_workflow_remote_dispatch.py", "platform_production_deploy_supervisor.sh"}
+        frontier = {
+            "platform_workflow_remote_dispatch.py",
+            "platform_production_deploy_supervisor.sh",
+            "platform_release_rollback.sh",
+        }
         while frontier:
             name = frontier.pop()
             if name in reachable:
@@ -5085,7 +5169,7 @@ raise SystemExit(module.main(["host-capabilities"]))
             reachable.add(name)
             frontier.update((graph[name] & names) - reachable)
         self.assertEqual(reachable, names)
-        self.assertNotIn("platform_release_restore_runtime.sh", names)
+        self.assertIn("platform_release_restore_runtime.sh", names)
 
         mutated = dict(tools)
         mutated["platform_release_preflight.sh"] += (
@@ -5166,7 +5250,7 @@ raise SystemExit(module.main(["host-capabilities"]))
             (REPO_ROOT / pin.PIN_RELATIVE_PATH).read_text(encoding="utf-8")
         )
         expected_paths = {
-            f"platform/tools/{name}" for name in bundle.HOST_TOOL_FILES
+            f"platform/tools/{name}" for name in pin.CPU_DIAGNOSTIC_HOST_TOOL_NAMES
         }
         checked_in_pin_records = pin_payload["closure"]
         self.assertEqual(
@@ -5211,7 +5295,7 @@ raise SystemExit(module.main(["host-capabilities"]))
             {
                 "path": f"platform/tools/{record['path']}",
                 "sha256": record["sha256"],
-                "mode": source_modes[record["path"]],
+                    "mode": source_modes.get(record["path"], 0o755),
             }
             for record in generation_manifest["files"]
             if record["path"] != "capabilities.txt"

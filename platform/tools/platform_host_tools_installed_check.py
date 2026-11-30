@@ -30,7 +30,7 @@ SHA_RE = re.compile(r"[0-9a-f]{40}\Z")
 PATH_RE = re.compile(r"(?:platform_[A-Za-z0-9_.-]+\.(?:py|sh)|capabilities\.txt|manifest\.json)\Z")
 USER_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}\Z")
 HOST_RE = re.compile(r"[A-Za-z0-9.-]{1,253}\Z")
-MAX_CONTRACT_ROWS = 32
+MAX_CONTRACT_ROWS = 48
 MAX_REMOTE_OUTPUT = 16384
 REMOTE_DIAGNOSTIC_STAGES = frozenset(
     {
@@ -104,7 +104,11 @@ def main():
     payload = json.loads(base64.b64decode(sys.argv[1], validate=True))
     required = {"generation", "source_sha", "toolset_version", "manifest_sha256", "capabilities_sha256", "expected_member_count", "members"}
     if not isinstance(payload, dict) or set(payload) != required: raise RuntimeError("input contract schema mismatch")
-    expected_member_count = {"production-host-tools-v3": 16, "production-host-tools-v4": 17}.get(payload["toolset_version"])
+    expected_member_count = {
+        "production-host-tools-v3": 16,
+        "production-host-tools-v4": 17,
+        "production-host-tools-v5": 45,
+    }.get(payload["toolset_version"])
     if type(payload["expected_member_count"]) is not int or payload["expected_member_count"] != expected_member_count: raise RuntimeError("inventory size contract mismatch")
     held = []
     try:
@@ -130,6 +134,8 @@ def main():
             capability = f"HOST_TOOLS schema=1 source_sha={sha} generation={sha} dispatcher=4 artifact_prepare=2 supervisor=3 input_guard=2 release_baseline=1 retained_load_export_cleanup=1 retained_load_source_binding=1 python_isolated=1 python_bytecode_disabled=1\n"
         elif payload["toolset_version"] == "production-host-tools-v4":
             capability = f"HOST_TOOLS schema=1 source_sha={sha} generation={sha} dispatcher=4 artifact_prepare=2 supervisor=3 input_guard=2 release_baseline=1 retained_load_export_cleanup=1 retained_load_source_binding=1 cpu_diagnostic_plan_control=1 python_isolated=1 python_bytecode_disabled=1\n"
+        elif payload["toolset_version"] == "production-host-tools-v5":
+            capability = f"HOST_TOOLS schema=1 source_sha={sha} generation={sha} dispatcher=5 artifact_prepare=2 supervisor=4 input_guard=3 release_baseline=1 retained_load_export_cleanup=1 retained_load_source_binding=1 cpu_diagnostic_plan_control=1 candidate_acceptance_receipt=1 candidate_public_gate=1 trusted_release_control=1 python_isolated=1 python_bytecode_disabled=1\n"
         else: raise RuntimeError("toolset version invalid")
         # capabilities.txt is the structured, hash-bound bundle contract.
         # The dispatcher self-test below emits a separate one-line summary.
@@ -456,7 +462,13 @@ def _locked_final_generation_check(
     """Return false only when a canonical lock is busy; validate under both."""
 
     members = _locked_generation_members(digests, toolset_version, manifest_hash, capabilities_hash)
-    expected_member_count = 16 if toolset_version == "production-host-tools-v3" else 17
+    expected_member_count = {
+        "production-host-tools-v3": 16,
+        "production-host-tools-v4": 17,
+        "production-host-tools-v5": 45,
+    }.get(toolset_version)
+    if expected_member_count is None:
+        raise VerificationError("host-tools toolset version is invalid")
     payload = {
         "generation": generation,
         "source_sha": sha,
@@ -520,7 +532,7 @@ def verify_installed_generation(
 ) -> tuple[Path, Path, bool]:
     if type(wait_seconds) is not int or not 0 <= wait_seconds <= 1800:
         raise VerificationError("host-tools generation wait is invalid")
-    if SHA_RE.fullmatch(sha) is None or toolset_version not in {"production-host-tools-v3", "production-host-tools-v4"}:
+    if SHA_RE.fullmatch(sha) is None or toolset_version not in {"production-host-tools-v3", "production-host-tools-v4", "production-host-tools-v5"}:
         raise VerificationError("host-tools generation pin is invalid")
     host, user, key = (os.environ.get(name, "") for name in ("PROD_SSH_HOST", "PROD_SSH_USER", "PROD_SSH_KEY"))
     runner_temp = Path(os.environ.get("RUNNER_TEMP", ""))
@@ -643,11 +655,19 @@ def verify_installed_generation(
                 "supervisor=3 input_guard=2 release_baseline=1 retained_load_export_cleanup=1 "
                 "retained_load_source_binding=1 python_isolated=1 python_bytecode_disabled=1\n"
             )
-        else:
+        elif toolset_version == "production-host-tools-v4":
             expected_capability = (
                 f"HOST_TOOLS schema=1 source_sha={sha} generation={sha} dispatcher=4 artifact_prepare=2 "
                 "supervisor=3 input_guard=2 release_baseline=1 retained_load_export_cleanup=1 "
                 "retained_load_source_binding=1 cpu_diagnostic_plan_control=1 python_isolated=1 python_bytecode_disabled=1\n"
+            )
+        else:
+            expected_capability = (
+                f"HOST_TOOLS schema=1 source_sha={sha} generation={sha} dispatcher=5 artifact_prepare=2 "
+                "supervisor=4 input_guard=3 release_baseline=1 retained_load_export_cleanup=1 "
+                "retained_load_source_binding=1 cpu_diagnostic_plan_control=1 "
+                "candidate_acceptance_receipt=1 candidate_public_gate=1 trusted_release_control=1 "
+                "python_isolated=1 python_bytecode_disabled=1\n"
             )
         dispatcher = f"{generation}/platform_workflow_remote_dispatch.py"
         capability_output = _remote(

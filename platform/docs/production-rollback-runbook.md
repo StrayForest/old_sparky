@@ -2,7 +2,7 @@
 
 - Status: Active how-to
 - Owner: Production operator
-- Last reviewed: 2026-11-13
+- Last reviewed: 2026-11-30
 
 Use this procedure for an explicitly authorized production application rollback.
 It switches the application release pointers to the exact verified previous
@@ -130,9 +130,12 @@ as independent; loopback health does not establish public-edge success.
 ## Rollback
 
 Confirm the exact `current` and `previous` release identities against the
-failed release and intended target. The helper path below resolves through
-`current` before the pointer changes; do not select a rollback helper through
-the newly restored `current` afterward.
+failed release and intended target. Resolve `HOST_TOOLS_SHA` from the verified
+installed-generation entry in [`CURRENT.md`](CURRENT.md), and require the exact
+generation directory and rollback controller to be root-owned, immutable and
+present before preview. Never select a privileged rollback controller through
+`current/tools`; that path belongs to the application release and may contain
+an older controller.
 
 Preview first. The dry run must exit successfully and report
 `RELEASE_ROLLBACK status=review class=rollback` for the intended exact previous
@@ -142,8 +145,15 @@ receipts and logs and use the documented recovery workflow for an interrupted
 transaction.
 
 ```bash
-cd /opt/oldsparky/platform/current
-run_private dry-run tools/platform_release_rollback.sh --dry-run || exit 1
+HOST_TOOLS_SHA='<exact verified installed generation SHA from CURRENT.md>'
+HOST_TOOLS_DIR="/opt/oldsparky/platform/shared/host-tools/$HOST_TOOLS_SHA"
+test -d "$HOST_TOOLS_DIR" && test ! -L "$HOST_TOOLS_DIR" || exit 1
+test -f "$HOST_TOOLS_DIR/platform_release_rollback.sh" \
+  && test ! -L "$HOST_TOOLS_DIR/platform_release_rollback.sh" \
+  && test -x "$HOST_TOOLS_DIR/platform_release_rollback.sh" || exit 1
+test "$(stat -c '%u:%g:%a' "$HOST_TOOLS_DIR")" = '0:0:555' || exit 1
+test "$(stat -c '%u:%g:%a' "$HOST_TOOLS_DIR/platform_release_rollback.sh")" = '0:0:555' || exit 1
+run_private dry-run "$HOST_TOOLS_DIR/platform_release_rollback.sh" --dry-run || exit 1
 ```
 
 After reviewing the dry run, database compatibility and preflight, apply by
@@ -155,8 +165,7 @@ retry blindly, edit pointers, clear receipts, invoke an installer or run
 systemd commands by hand.
 
 ```bash
-cd /opt/oldsparky/platform/current
-run_private apply tools/platform_release_rollback.sh || exit 1
+run_private apply "$HOST_TOOLS_DIR/platform_release_rollback.sh" || exit 1
 ```
 
 The rollback tool prepares a root-owned shared recovery bundle and a
@@ -177,11 +186,17 @@ shim as recovery control code:
 
 The wrapper resumes the recorded rollback phase, validates the operation-ID
 and systemd receipt pair before systemd or runtime work, and completes receipt
-cleanup in two phases. A crash after receipt clear is finished from the
-transaction phase without querying systemd. The legacy shim remains only for
-normal rollback handoff compatibility and is not an operation-ID recovery
-authority. Recovery resumes only `rollback-cache-purged`; legacy
-`restart-pending` receipts fail closed without purge proof.
+cleanup in two phases. A gate-bound P-to-E rollback resumes toward its exact
+authenticated E target from every durable rollback phase; it never restores P
+and clears the journal while public origin routing is still closed. The gate
+opens only after E runtime readiness, private origin/static checks and a fresh
+host proof pass. Before-switch E recovery repeats the final restart, Nginx stage
+and host proof under the closed gate on every retry, so a stored proof cannot
+reuse stale service PIDs. A crash after receipt clear is finished from the transaction
+phase without querying systemd. The legacy shim remains only for normal
+rollback handoff compatibility and is not an operation-ID recovery authority.
+Legacy ungated recovery remains phase-specific; `restart-pending` receipts
+without purge proof fail closed.
 
 ## After rollback
 

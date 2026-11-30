@@ -70,6 +70,7 @@ from tools.platform_deploy_baseline import (  # noqa: E402
 from tools.platform_ci_classifier import (  # noqa: E402
     CANDIDATE_PACKAGING_FILES,
     CANDIDATE_PACKAGING_REASON,
+    HOST_TOOLS_PROVISIONING_FILES,
     DOCS_ONLY_GATE_IDS,
     FULL_GATE_IDS,
     RECOVERY_BOOTSTRAP_FILES,
@@ -2039,6 +2040,31 @@ class WorkflowProvenanceTests(unittest.TestCase):
                 [candidate_path, shared_path, "unowned/private-secret.txt"],
                 expected_target_sha=self.SHA,
             )
+
+    def test_host_tools_c_source_is_cumulative_non_runtime_noop_and_p_activation_is_not(self) -> None:
+        docs_path = "platform/docs/deployment-runbook.md"
+        host_paths = sorted(HOST_TOOLS_PROVISIONING_FILES | {docs_path})
+        incremental = classify(
+            host_paths, event="push", branch="dev", target_sha=self.SHA
+        )
+        self.assertEqual(incremental["reason"], CANDIDATE_PACKAGING_REASON)
+        self.assertFalse(incremental["deployable"])
+        self.assertFalse(incremental["runtime_sensitive"])
+        reconcile = classify_cumulative_baseline(
+            incremental, host_paths, expected_target_sha=self.SHA
+        )
+        self.assertTrue(reconcile["no_op"])
+        self.assertEqual(
+            validate_cumulative_reconcile_route(reconcile),
+            {"no_op": True, "runtime_required": False},
+        )
+
+        p_paths = [*host_paths, ".github/workflows/platform-production-deploy.yml"]
+        activated = classify(
+            p_paths, event="push", branch="dev", target_sha=self.SHA
+        )
+        self.assertTrue(activated["runtime_sensitive"])
+        self.assertTrue(activated["deployable"])
 
     def test_exact_baseline_runtime_proof_is_accepted(self) -> None:
         result = self._validate_baseline_runtime_payload(self._baseline_runtime_payload())
@@ -4031,7 +4057,7 @@ class WorkflowProvenanceTests(unittest.TestCase):
                 )
 
         deployable_nonruntime_route = classify(
-            ["platform/tools/platform_verify.py"],
+            ["platform/tools/platform_production_qa.py"],
             event="push",
             target_sha=self.SHA,
             branch="dev",

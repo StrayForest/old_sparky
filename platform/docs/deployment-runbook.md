@@ -15,7 +15,7 @@ Use this document for the normal immutable release path. CSP mode changes and pr
 3. When the release changes the pinned host-tools closure, normally complete the host-tools ADR's **C→P** route before backup or AUTO: exact-P full CI, read-only `mode=preflight`, canonical provisioning/self-test, then fresh same-P capability preflight. The operator supports route (a) only; never pass it an AUTO-parent or child artifact. If host-tools are unchanged, retain and verify the installed pinned C.
 4. For a deployable app release, the operator owns exactly one `operation=create` dispatch; AUTO never creates the backup. After exact Security PASS and any required host-tools route above, inspect for a successful receipt or active producer bound to the same Security run/attempt/SHA: reuse the receipt or wait for that producer. If neither exists and there is no failed/cancelled or duplicate match, confirm `dev` is unchanged and the shared slot unowned, then dispatch once using the [backup procedure](backup-restore-runbook.md#local-verified-backup). AUTO polls for that exact source-bound restore-verified receipt, then dispatches the app child. Strict docs-only reconciliation uses its separate no-backup proof path.
    Narrow exception: if the original AUTO is already waiting on exact missing-**C** readiness, one source-bound create may run during that bounded wait only with the backup runtime already installed and all Security/current-`dev`/slot/helper checks passing. Let AUTO reach the authenticated terminal refusal before provisioning; follow the [host-tools ADR retry](adr/production-host-tools-provisioning.md#pre-child-fallback). This does not authorize provisioning from a live waiter or its artifact.
-5. Confirm migration compatibility, healthy services and at least `max(5 GiB, 10% of total)` free / at most 90% used; protect `current`/`previous`. Never manually deploy. Other routes use their own procedures; local tests do not replace release gates.
+5. Confirm disk and protected pointers; the child proves E-to-P compatibility before mutation. Local tests do not replace that exact-source proof; never manually deploy.
 
 If Auto's proof wait ends, a matching run failed/cancelled, multiple matches exist, or `dev` moved, stop and follow the [backup recovery procedure](backup-restore-runbook.md#local-verified-backup); never duplicate or manually deploy.
 
@@ -82,22 +82,27 @@ to `dev`. The chain is:
    recovery-bootstrap no-op does not advance/reset the active baseline or remove
    range paths. Any other class invalidates this route; use a separate valid route with required gates, backup and proofs. Other routes keep source-bound backup; the recovery-bootstrap skip receipt is separate from the authenticated no-op receipt for the unchanged app.
    `platform/docs/deployment-runbook.md` is itself an exact recovery-bootstrap member, so policy edits use full-gate baseline reconciliation with a source-bound backup; the strict docs-only no-backup route does not apply. The family also includes `platform/tools/platform_cpu_diagnostic_pair.py` as a runner-side diagnostic entry point; it is not imported by application packages. `.agents/skills/platform-storage-retention/SKILL.md` is an approved companion only when a recovery-bootstrap trigger is also present; by itself it stays in the storage-operations route. The exact project-guidance/runtime plus recovery-tooling union has priority over the overlapping recovery-only and storage-recovery family predicates, and requires the same source-bound backup plus baseline-runtime proof. The authenticated no-op applies only when every cumulative changed path remains in a closed family or its named companions/documentation. A cumulative range may also combine only the exact project-guidance/runtime, recovery-bootstrap and candidate-packaging sets plus documentation in the [route table](test-suite-governance.md#ci-route-and-release-authority); this no-op keeps `runtime_sensitive=true` and requires the exact baseline-runtime proof, source-bound backup and baseline-runtime proof receipt. Unknown paths still fail closed, and app/runtime changes use the deployable release route.
-5. After dispatch and classifier validation, the normal deploy-only builder
-   builds the immutable `TARGET_SHA` artifact independently of host readiness;
-   baseline/recovery builds retain their baseline/runtime gates, and a no-op
-   avoids building. The shared builder has no production environment or SSH
-   credentials and revalidates the closed source handoff; it grants no install
-   authority. `production` requires the selected artifact and host preflight, repeats
-   exact-SHA validation before its first write, re-reads current `dev`, and
-   verifies the signed artifact before transfer. Classifier data stays bounded
-   mode-0600 JSON; an immutable trusted-`dev` parser rejects malformed, stale
-   or non-deployable input without printing it. A moved `dev` aborts before
-   transfer/install; successful production smoke remains required. See the
-   [timing and availability contract](release-state-machine.md#release-timing-and-availability-evidence).
+5. This C-only commit does not activate app deployment. The follow-on P source
+   must add exact-artifact target and authenticated E-baseline acceptance, then
+   pin this committed C generation. Until P is reviewed and pinned, the current
+   deployment input lacks the required target/baseline receipts and trusted C
+   rejects it before host mutation. Do not dispatch or install manually.
+   The candidate runner must use isolated PostgreSQL/Redis, carry authenticated
+   archive-origin and producer identities separately, pass every required
+   browser journey without skip/flake, and prove fixture absence. Trusted C
+   stores verified receipts under
+   `shared/candidate-acceptance/<slug>/<receipt_sha256>.json` as root-owned
+   mode `0600`. A moved `dev` aborts before transfer/install.
 6. `build-host-tools` resolves exact-source `host_tools_pin.json`, validates
    ancestry/closure and creates the pinned handoff using full history without
    persisted credentials. Environment-approved `host-capability-preflight`
-   verifies the artifact and provisioned `/opt/oldsparky/platform/shared/host-tools/<HOST_TOOLS_SHA>` via root SSH, fixed tools, metadata, capability and digest checks. A missing/mismatched generation blocks production writes even if the secret-free candidate build completed.
+   verifies the exact provisioned host-tools generation and its metadata,
+   capabilities and member digests; a mismatch blocks production writes. This
+   is a no-domain host preflight, not application HTTPS/SNI or public-edge
+   acceptance. The C-only source and its CI/pin do not install C; installed C2
+   remains authoritative until the documented exceptional provisioning flow.
+   A later P must pin the exact committed C SHA and add the target and original
+   immutable E acceptance job before candidate-gated deployment can pass.
    The 15-member bundle's `cpu_diagnostic_plan_control=1` is in the [host-tools
    ADR](adr/production-host-tools-provisioning.md); dispatchers use
    `/usr/bin/python3.12 -I -B`.
@@ -118,7 +123,14 @@ to `dev`. The chain is:
    run the runner-side verifier on the host, weaken the contract, change retry
    behavior, or treat the diagnostic as authorization to provision or deploy.
    The automatic release chain remains the only normal deployment path.
-   For installer/evidence/validator changes, follow the host-tools ADR's **C→P** sequence: backward-compatible validator C, pin-only P, exact-P CI and read-only preflight, signed bundle verification, out-of-band provisioning, installed self-test and successful exact-P preflight. If the cumulative app range cannot deploy with strict reuse, withhold P's backup and do not retry that ineligible parent or use baseline reconciliation. The ADR separately defines the bounded verifier-not-ready pre-child cancellation and same-AUTO retry. A pin or bundle is not installation proof. The ADR owns provisioning/rollback; shared-venv reuse and managed LiveQA runtime procedures are in the [CSP and live-QA runbook](csp-live-qa-runbook.md). Candidate preflight diagnosis is in the [runtime preflight diagnostic guide](liveqa-runtime-preflight-diagnostics.md).
+   For installer/evidence/validator changes, C is the committed host-control
+   closure, including the fixed public-gate controller; only a later pin-only P
+   may name that exact committed C. Do not pin an uncommitted closure. Require
+   exact-P CI, signed bundle verification, approved provisioning, installed
+   self-test and fresh exact-P preflight before the pin is usable. A pin or
+   bundle is not installation proof. If the cumulative app range cannot deploy
+   with strict reuse, withhold P's backup and follow the host-tools ADR recovery
+   path. The ADR owns provisioning and rollback.
 
 ### Recovery-bootstrap baseline reconciliation
 
@@ -348,67 +360,50 @@ and conclusion, then requires the `platform-security-build` status to point to
 the same run URL; a missing, stale or mixed-attempt pair is rejected.
 
 The web mode above does not change the active release, database, Redis, Nginx configuration or application data. Failures emit only a closed `RECOVERY_FAILURE` stage and optional fixed class; raw remote stdout/stderr are deleted by the runner.
-Use that bounded marker with the retained transaction receipt and systemd journal; do not retry or weaken preflight until the exact failure stage is verified. For API/worker-only recovery on the current immutable release, follow the [service recovery runbook](service-recovery-runbook.md). For exact, source-bound bytecode-only drift in the active LiveQA payload, use the [payload repair runbook](liveqa-payload-repair-runbook.md); normal AUTO, backup, deployment and canonical Public QA remain required.
+Use that bounded marker with the retained transaction receipt and systemd journal; do not retry or weaken preflight until the exact failure stage is verified. For API/worker-only recovery on the current immutable release, follow the [service recovery runbook](service-recovery-runbook.md). For exact, source-bound bytecode-only drift in the active LiveQA payload, use the [payload repair runbook](liveqa-payload-repair-runbook.md). Every new release still needs the automatic chain, source-bound backup and candidate acceptance; explicit Public/UserQA diagnostics do not substitute for those gates.
 
 ## Release state, activation and recovery
 
-The workflow's guarded wrapper acquires the release-independent lock at
-`/run/lock/oldsparky-platform-release.lock` before preflight and holds it
-through staging, migration, activation, smoke and abort/recovery. This stable
-lock is created/validated before a first bootstrap creates
-`APP_DIR/releases/shared`; installer, deploy, rollback, runtime restore and
-recovery use this same identity (with an inherited FD when nested). Before the
-first stop or stage side effect it atomically writes
-`shared/.release-operation.json` in `phase=quiesce-pending` with the original
-API/worker/web/timer state, pointer identities and candidate path. After
-staging, that same receipt is promoted to the operation schema before
-migration. Never print service environments or secrets. With `--apply`, pass reviewed candidate slugs; under lock, set drift aborts before deletion. Current/previous and 14-day backup protections remain.
+The installed C host-tools generation owns dispatch, routing, install and
+rollback; the app archive supplies no controller scripts. The follow-on P
+workflow must provide separate target and E receipts; C rejects deployment
+before host mutation until they are present and validated. C stores them under
+`shared/candidate-acceptance/<slug>/<receipt_sha256>.json` as root-owned
+mode-0600 files. The trusted workflow binds the original baseline through
+`PLATFORM_BASELINE_SOURCE_SHA`, `PLATFORM_BASELINE_ARTIFACT_SHA256`,
+`PLATFORM_BASELINE_CI_RECEIPT_PATH` and
+`PLATFORM_BASELINE_CI_RECEIPT_SHA256`.
 
-The production deploy workflow acquires the release lock before the retained
-load lock (`/run/lock/oldsparky-retained-load-matrix.lock`) and keeps both
-through candidate activation, runtime-profile changes, service
-restart/readiness, final smoke and the commit boundary. Retained-load and
-cleanup take only the load lock; storage maintenance acquires release then
-load; rollback, release recovery and service recovery take only the release
-lock. This is the only lock ordering and has no reverse edge. Release recovery
-passes its inherited release-lock file descriptor through
-rollback and runtime restoration, so Nginx and readiness are not changed after
-the lock is released.
+After P activates the acceptance path and the verified C generation is
+provisioned, under `/run/lock/oldsparky-platform-release.lock`, C records the transaction,
+closes the public Nginx gate and proves old workers drained before quiescing or
+changing venvs, pointers or static assets. This candidate has no app migrations:
+before DB writes exactly one authenticated E head must equal exactly one P
+head. Missing, multiple or divergent heads fail closed. Future schema changes
+remain blocked until E is proven on the P-migrated schema; a fresh DB is not
+rollback evidence.
 
-The wrapper leaves a durable transaction until migration, restart/readiness,
-Nginx apply and both smoke paths pass. It prepares service-owned runtime paths
-before restart and refreshes scoped env files. A rollback or recovery runtime
-restore installs unit files with `PLATFORM_ENABLE_SYSTEMD_UNITS=0`; restoring
-unit files never implicitly enables or starts a service or timer. On a clean
-first install, the staged operation receipt first captures the exact inactive
-and disabled state of the seven application/service timers. The initial
-activation boundary then prepares unit files with enablement disabled, and only
-after smoke restores that baseline, enables the intended units, verifies all
-seven enabled/active states, reconciles the live-QA runtime, and reruns
-readiness. Live-QA runtime reconciliation uses a separate 600-second maximum,
-clamped against the exact candidate-supervisor deadline with a 600-second
-post-reconcile reserve and timeout-reaping grace. The supervisor, remote
-dispatcher and workflow SSH bounds are 1800, 1950 and 2100 seconds; the
-production job has a 65-minute deadline covering artifact preparation and
-transfer as well. The initial-install systemd sequence keeps its 120-second
-aggregate and 30-second per-call caps, starting only after reconciliation
-succeeds. A reconciliation timeout retains the candidate and receipt for
-retry. The normal activation path owns the reviewed
-health, Cloudflare and maintenance timer enablement, and installs the
-off-site-backup unit/timer without silently enabling off-site backup before its
-manual restore-drill gate. For ordinary upgrades, unit installation keeps
-enablement unchanged. After both smoke paths pass and the transaction reaches
-`activation-committed`, the deploy finalizer enables and starts only the
-required `deadlock-operator-storage-retention.timer`, verifies it enabled and
-active, then completes the transaction. A retry in that committed phase
-repeats this idempotent activation; it does not enable or restart other timers.
-See the [read-only systemd capture-precondition probe](release-state-machine.md#read-only-systemd-capture-precondition-probe) before retrying a receipt-capture failure.
+C stages the archive, starts the actual API/web/worker and required timers with
+final production settings behind the closed gate, then validates and reloads
+the installed Nginx config while closed. Its readonly private Host/SNI probes
+at `127.0.0.1:8443` cover API live/ready/fixed root and bounded nonhydrated web
+root/static content; final service settings, worker ping, timers and closed
+gate are bound to the same transaction. C opens only the fixed gate snippet
+after all checks. Success requires the exact final line
+`RELEASE_DEPLOY schema=1 status=passed class=candidate-gated-deployment release_slug=<exact-slug> source_sha=<exact-full-SHA>`
+and independently verified root-owned mode-0600 opened
+`.release-public-gate.json`, `.candidate-host-gate.json` and CI receipt tuple.
+The opened receipt pins the host-proof SHA; rotations remain at
+`shared/candidate-host-evidence/<sha>.json` or
+`shared/baseline-current-host-evidence/<sha>.json`, resolved only by that SHA.
+The supervisor performs no legacy profile/restart/health mutations after that
+marker. Any missing, failed, skipped or malformed proof retains recovery state
+and leaves the origin closed. If close cannot be reproved after a failed
+open/reclose, C stops only its dedicated `nginx.service` and verifies public
+listeners absent.
+Failed-open recovery persists root-owned `shared/.release-public-gate-reclose.json` before changing the snippet; it binds the closed Nginx generation to the unchanged gate receipt. Recovery validates it; never edit or remove the marker.
 
-New shared venvs and pip code use a local `umask 022` subshell so API/worker
-identities can traverse/read them; outer `umask 077` protects receipts, temp files and service envs.
-Candidate cache cleanup permits service-owned entries only after
-`legacy-services-restored`, fresh readiness and web `KillMode=control-group`;
-dirfd/no-follow checks stay within that subtree. Other entries stay root-owned; unsafe state retains the receipt.
+Production takes release before retained-load; storage follows the same order. Rollback and recovery hold release through restoration/readiness. Unit installation does not start services or timers; first-install activation remains receipt-bound. Never print service environments or secrets.
 
 If candidate activation fails, the workflow retains the receipt and records
 read-only filesystem, inode, mount and API sandbox facts, a sanitized systemd snapshot, and the last three minutes of API, worker and web journals.
@@ -557,26 +552,30 @@ Draft publication and public convergence are separate checks: a successful Worke
 
 ## Smoke
 
-After production deploy or rollback, require preflight plus independent
-origin/SNI and public-edge smoke checks. The exact commands, private exit/log
-capture and rollback-specific additive migration condition are owned by the
+The host-bound receipt proves private Host/SNI API live, ready and fixed-root
+responses, bounded web/static checks, worker readiness, final service config,
+required timers and closed-gate state before opening. After open, public-edge
+and old-worker drains are availability monitors. Replay does not claim drain
+completion; neither replaces pre-open proof or triggers required mutations. Cloudflare may
+serve cached old bytes while its cache converges. Rollback preflight and
+post-rollback checks remain owned by the
 [production rollback runbook](production-rollback-runbook.md#preflight-and-smoke).
-
-Remote production deploy/preflight also requires a complete structured
-`RELEASE_DEPLOY schema=1` marker. A zero SSH exit without that marker is a
-transport failure and cannot be reported as a successful deployment.
+Require the complete final `RELEASE_DEPLOY schema=1 status=passed
+class=candidate-gated-deployment release_slug=<exact-slug>
+source_sha=<exact-full-SHA>` marker; SSH success alone is not deployment
+success. The marker is emitted only after the closed-gate host proof has passed,
+the public gate is open, and the controller has committed the transaction.
 
 ## Nginx-only changes
 
-```bash
-cd /opt/oldsparky/platform/current
-/opt/oldsparky/platform/shared/venv/bin/python \
-  tools/platform_install_nginx.py --json
-/opt/oldsparky/platform/shared/venv/bin/python \
-  tools/platform_install_nginx.py --apply --reload --json
-```
-
-Dry-run is the default. Apply only after policy validation and `nginx -t` succeed.
+Nginx public routing belongs to fixed C. Before quiesce, shared-venv swap or
+pointer change, C verifies maintenance config, stops dedicated `nginx.service`,
+proves its cgroup and public 80/443/8443 listeners are empty, then starts the
+closed config and confirms bounded 503 probes. This restart removes old worker
+generations; reload alone is insufficient. C stages candidate config without
+reload and opens it only after exact private host proof. Never edit the gate
+snippet or execute the target archive's Nginx installer; use the automatic
+release chain and the [rollback runbook](production-rollback-runbook.md).
 
 ## Rollback
 
@@ -592,7 +591,7 @@ Failed or missing gates stop the chain before production side effects.
 
 ## Special release contours (open only when applicable)
 
-- CSP candidate/enforcement changes, automated auth lifecycle CI, post-deploy browser QA, optional production Turnstile diagnostics, AppArmor Chromium sandbox and CSP observation gates: [`csp-live-qa-runbook.md`](csp-live-qa-runbook.md).
+- CSP candidate/enforcement changes, candidate browser suite, explicit production browser/UserQA diagnostics, optional Turnstile diagnostics, AppArmor Chromium sandbox and post-open CSP observation: [`csp-live-qa-runbook.md`](csp-live-qa-runbook.md).
 - Live public browser workflows follow [`test-suite-governance.md`](test-suite-governance.md). Use the dedicated server wrapper over SSH; never run production Playwright on GitHub.
   CI hermetic and live-QA builders share pinned browser archives; update mirrors only after exact size/SHA-256 match, preserving redirect/hash checks.
 - Backup/restore: [`backup-restore-runbook.md`](backup-restore-runbook.md).

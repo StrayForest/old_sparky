@@ -127,6 +127,7 @@ RETAINED_LOAD_CLEANUP_HELPER_NAME = "platform_production_retained_load_cleanup_q
 LIVE_HELPER = ACTIVE_TOOLS_DIR / "platform_live_launch_supervisor.sh"
 LIVE_USER_QA_HELPER = ACTIVE_TOOLS_DIR / "platform_live_user_qa_dispatch.py"
 CPU_DIAGNOSTIC_PLAN_HELPER = ACTIVE_TOOLS_DIR / "platform_cpu_diagnostic_plan.py"
+CANDIDATE_ACCEPTANCE_RECEIPT_HELPER = ACTIVE_TOOLS_DIR / "platform_candidate_acceptance_receipt.py"
 CPU_DIAGNOSTIC_OUTPUT_CAP = 32_768
 CPU_DIAGNOSTIC_FAILURE_CAP = 512
 CPU_DIAGNOSTIC_FAILURE_NGINX_MAX_RECORDS = 8
@@ -767,6 +768,34 @@ HOST_TOOL_FILES = (
     "platform_configure_shared_env.py",
     "platform_storage_evidence_summary.py",
     "platform_cpu_diagnostic_plan.py",
+    "platform_release_deploy.sh",
+    "platform_release_rollback.sh",
+    "platform_release_install.sh",
+    "platform_release_transaction.py",
+    "platform_release_systemd_state.py",
+    "platform_release_restore_runtime.sh",
+    "platform_release_timing.py",
+    "platform_release_venv_capacity.py",
+    "platform_validate_wheelhouse.py",
+    "platform_verify_venv_reuse.py",
+    "platform_install_nginx.py",
+    "platform_deploy_smoke.py",
+    "platform_deploy_smoke_impl.py",
+    "platform_install_systemd_units.sh",
+    "platform_prepare_service_user.sh",
+    "platform_install_logging.sh",
+    "platform_live_qa_runtime_install.py",
+    "platform_nginx_public_gate.py",
+    "platform_candidate_host_smoke.py",
+    "platform_api_worker_service_recovery.py",
+    "platform_candidate_acceptance_receipt.py",
+    "platform_release_active_artifact_proof.py",
+    "platform_release_recovery_shim.sh",
+    "platform_release_lock_exec.sh",
+    "platform_run_alembic.sh",
+    "platform_release_capture_probe.py",
+    "platform_runtime_common.sh",
+    "platform_release_migration_guard.py",
 )
 HOST_TOOLS_INVENTORY = frozenset((*HOST_TOOL_FILES, "manifest.json", "capabilities.txt"))
 HEX_DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -1064,6 +1093,162 @@ def _fail() -> int:
     # workflow stream.  The caller may retain a separate fixed summary.
     print("remote workflow input is invalid", file=sys.stderr)
     return 2
+
+
+def _store_candidate_gate_receipt(
+    payload: dict[str, object],
+    *,
+    slot: str,
+    expected_source_sha: str,
+    expected_release_slug: str,
+) -> dict[str, str] | None:
+    """Persist one already-validated receipt through the fixed root helper."""
+
+    envelope = payload.get(slot)
+    if not isinstance(envelope, dict) or not _trusted_helper(CANDIDATE_ACCEPTANCE_RECEIPT_HELPER):
+        return None
+    receipt = envelope.get("receipt")
+    archive = envelope.get("archive_origin")
+    if not isinstance(receipt, dict) or not isinstance(archive, dict):
+        return None
+    try:
+        raw = (
+            json.dumps(receipt, ensure_ascii=True, allow_nan=False, sort_keys=True, separators=(",", ":"))
+            + "\n"
+        ).encode("ascii")
+    except (TypeError, ValueError, UnicodeError):
+        return None
+    expected = {
+        "source_sha": expected_source_sha,
+        "release_slug": expected_release_slug,
+        "archive_sha256": archive.get("artifact_sha256"),
+        "outer_artifact_id": archive.get("outer_artifact_id"),
+        "outer_artifact_digest": archive.get("outer_artifact_digest"),
+        "archive_origin_run_id": archive.get("run_id"),
+        "archive_origin_run_attempt": archive.get("run_attempt"),
+        "workflow_run_id": envelope.get("workflow_run_id"),
+        "workflow_run_attempt": envelope.get("workflow_run_attempt"),
+        "classifier_run_id": payload.get("classifier_run_id"),
+        "classifier_run_attempt": payload.get("classifier_run_attempt"),
+        "security_provenance_digest": payload.get("security_provenance_digest"),
+        "baseline_proof_digest": payload.get("baseline_runtime_proof_digest"),
+        "candidate_receipt_sha256": envelope.get("receipt_sha256"),
+    }
+    arguments = [
+        SUDO, "-n", "--", SYSTEM_PYTHON, "-I", "-B",
+        str(CANDIDATE_ACCEPTANCE_RECEIPT_HELPER), "verify-and-store-stdin",
+        "--app-dir", str(RUNTIME_ROOT),
+        "--expected-source-sha", str(expected["source_sha"]),
+        "--expected-release-slug", str(expected["release_slug"]),
+        "--expected-archive-sha256", str(expected["archive_sha256"]),
+        "--expected-outer-artifact-id", str(expected["outer_artifact_id"]),
+        "--expected-outer-artifact-digest", str(expected["outer_artifact_digest"]),
+        "--expected-archive-origin-run-id", str(expected["archive_origin_run_id"]),
+        "--expected-archive-origin-run-attempt", str(expected["archive_origin_run_attempt"]),
+        "--expected-workflow-run-id", str(expected["workflow_run_id"]),
+        "--expected-workflow-run-attempt", str(expected["workflow_run_attempt"]),
+        "--expected-classifier-run-id", str(expected["classifier_run_id"]),
+        "--expected-classifier-run-attempt", str(expected["classifier_run_attempt"]),
+        "--expected-security-provenance-digest", str(expected["security_provenance_digest"]),
+        "--expected-baseline-proof-digest", str(expected["baseline_proof_digest"]),
+        "--expected-candidate-receipt-sha256", str(expected["candidate_receipt_sha256"]),
+    ]
+    try:
+        completed = subprocess.run(
+            arguments,
+            input=raw,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            cwd="/",
+            env={"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C", "LC_ALL": "C"},
+            timeout=30,
+            check=False,
+            close_fds=True,
+            start_new_session=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0 or len(completed.stdout) > 4096:
+        return None
+    try:
+        stored = json.loads(completed.stdout.decode("ascii"), object_pairs_hook=_reject_duplicate_json_keys)
+    except (UnicodeError, json.JSONDecodeError, ValueError):
+        return None
+    expected_digest = hashlib.sha256(raw).hexdigest()
+    expected_path = f"{RUNTIME_ROOT}/shared/candidate-acceptance/{expected_release_slug}/{expected_digest}.json"
+    if (
+        not isinstance(stored, dict)
+        or set(stored) != {"path", "sha256", "source_sha", "release_slug", "artifact_sha256"}
+        or stored.get("path") != expected_path
+        or stored.get("sha256") != expected_digest
+        or stored.get("source_sha") != expected_source_sha
+        or stored.get("release_slug") != expected_release_slug
+        or stored.get("artifact_sha256") != archive.get("artifact_sha256")
+    ):
+        return None
+    return {
+        "path": expected_path,
+        "sha256": expected_digest,
+        "source_sha": expected_source_sha,
+        "release_slug": expected_release_slug,
+        "artifact_sha256": str(archive["artifact_sha256"]),
+    }
+
+
+def _store_baseline_compatibility_receipt(payload: dict[str, object]) -> dict[str, str] | None:
+    """Persist the exact authenticated baseline-to-candidate compatibility proof."""
+    receipt = payload.get("baseline_compatibility_receipt")
+    digest = payload.get("baseline_compatibility_receipt_sha256")
+    baseline_envelope = payload.get("baseline_candidate_gate")
+    candidate_envelope = payload.get("candidate_gate")
+    if (
+        not isinstance(receipt, dict) or not isinstance(digest, str)
+        or not isinstance(baseline_envelope, dict) or not isinstance(candidate_envelope, dict)
+        or not _trusted_helper(CANDIDATE_ACCEPTANCE_RECEIPT_HELPER)
+    ):
+        return None
+    baseline_archive = baseline_envelope.get("archive_origin")
+    candidate_archive = candidate_envelope.get("archive_origin")
+    if not isinstance(baseline_archive, dict) or not isinstance(candidate_archive, dict):
+        return None
+    try:
+        raw = (json.dumps(receipt, ensure_ascii=True, allow_nan=False, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+        fields = ("source_sha", "release_slug", "artifact_sha256", "release_json_sha256", "outer_artifact_id", "outer_artifact_digest", "run_id", "run_attempt")
+        baseline_expected = {field: baseline_archive[field] for field in fields}
+        candidate_expected = {field: candidate_archive[field] for field in fields}
+        baseline_encoded = base64.b64encode(json.dumps(baseline_expected, sort_keys=True, separators=(",", ":")).encode("ascii")).decode("ascii")
+        candidate_encoded = base64.b64encode(json.dumps(candidate_expected, sort_keys=True, separators=(",", ":")).encode("ascii")).decode("ascii")
+    except (KeyError, TypeError, ValueError, UnicodeError):
+        return None
+    arguments = [
+        SUDO, "-n", "--", SYSTEM_PYTHON, "-I", "-B",
+        str(CANDIDATE_ACCEPTANCE_RECEIPT_HELPER), "verify-baseline-compatibility-stdin",
+        "--app-dir", str(RUNTIME_ROOT), "--expected-baseline-b64", baseline_encoded,
+        "--expected-candidate-b64", candidate_encoded, "--expected-receipt-sha256", digest,
+    ]
+    try:
+        completed = subprocess.run(
+            arguments, input=raw, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            cwd="/", env={"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C", "LC_ALL": "C"},
+            timeout=30, check=False, close_fds=True, start_new_session=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0 or len(completed.stdout) > 4096:
+        return None
+    try:
+        stored = json.loads(completed.stdout.decode("ascii"), object_pairs_hook=_reject_duplicate_json_keys)
+    except (UnicodeError, json.JSONDecodeError, ValueError):
+        return None
+    expected_digest = hashlib.sha256(raw).hexdigest()
+    expected_path = f"{RUNTIME_ROOT}/shared/baseline-compatibility/{baseline_expected['release_slug']}/{expected_digest}.json"
+    if (
+        not isinstance(stored, dict) or set(stored) != {"path", "sha256"}
+        or stored.get("path") != expected_path or stored.get("sha256") != expected_digest
+        or expected_digest != digest
+    ):
+        return None
+    return {"path": expected_path, "sha256": expected_digest}
 
 
 def _run_sudo(
@@ -3834,10 +4019,11 @@ def _host_capabilities() -> int:
     print(
         "HOST_TOOLS schema=1 "
         f"source_sha={ACTIVE_TOOLS_DIR.name} generation={ACTIVE_TOOLS_DIR.name} "
-        "dispatcher=4 artifact_prepare=2 supervisor=3 input_guard=2 "
+        "dispatcher=5 artifact_prepare=2 supervisor=4 input_guard=3 "
         "release_baseline=1 retained_load_export_cleanup=1 "
         "retained_load_source_binding=1 "
         "cpu_diagnostic_plan_control=1 "
+        "candidate_acceptance_receipt=1 candidate_public_gate=1 trusted_release_control=1 "
         "python_isolated=1 python_bytecode_disabled=1"
     )
     return 0
@@ -4704,6 +4890,38 @@ def main(argv: list[str] | None = None) -> int:
                     separators=(",", ":"),
                 ).encode("ascii")
                 baseline_argument = [base64.b64encode(baseline_json).decode("ascii")]
+            candidate_gate_arguments: list[str] = []
+            if payload["mode"] == "deploy":
+                baseline_identity = payload.get("baseline_identity")
+                if not isinstance(baseline_identity, dict):
+                    return _fail()
+                candidate_receipt = _store_candidate_gate_receipt(
+                    payload,
+                    slot="candidate_gate",
+                    expected_source_sha=str(payload["target_sha"]),
+                    expected_release_slug=str(payload["release_slug"]),
+                )
+                baseline_receipt = _store_candidate_gate_receipt(
+                    payload,
+                    slot="baseline_candidate_gate",
+                    expected_source_sha=str(baseline_identity["source_sha"]),
+                    expected_release_slug=str(baseline_identity["release_slug"]),
+                )
+                compatibility_receipt = _store_baseline_compatibility_receipt(payload)
+                if candidate_receipt is None or baseline_receipt is None or compatibility_receipt is None:
+                    return _fail()
+                candidate_gate_arguments = [
+                    candidate_receipt["path"],
+                    candidate_receipt["sha256"],
+                    candidate_receipt["artifact_sha256"],
+                    baseline_receipt["path"],
+                    baseline_receipt["sha256"],
+                    baseline_receipt["artifact_sha256"],
+                    baseline_receipt["source_sha"],
+                    baseline_receipt["release_slug"],
+                    compatibility_receipt["path"],
+                    compatibility_receipt["sha256"],
+                ]
             return _run_sudo(
                 DEPLOY_HELPER,
                 [
@@ -4722,6 +4940,7 @@ def main(argv: list[str] | None = None) -> int:
                         else []
                     ),
                     *baseline_argument,
+                    *candidate_gate_arguments,
                 ],
                 timeout_seconds=DEPLOY_OPERATION_TIMEOUT_SECONDS,
                 expected_release_marker=(

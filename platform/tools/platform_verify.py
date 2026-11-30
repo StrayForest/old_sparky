@@ -399,6 +399,7 @@ def _preflight_backend_test_environment(
         selected_ids = {case.test_id for case in cases}
     issues = catalog.test_environment_requirement_issues(selected_ids, os.environ)
     issues.extend(catalog.test_execution_requirement_issues(selected_ids))
+    issues.extend(catalog.test_executable_requirement_issues(selected_ids))
     if issues:
         raise VerificationError("LOCAL GATE BLOCKED: " + " | ".join(issues))
 
@@ -660,6 +661,7 @@ _IMPACT_SOURCE_ROUTES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("platform/tools/platform_release_", ("backend-privileged", "backend-tool-contract")),
     ("platform/tools/platform_backup_", ("backend-privileged", "backend-tool-contract")),
     ("platform/tools/platform_external_load_", ("backend-tool-contract", "performance-contract")),
+    ("platform/tools/platform_candidate_", ("backend-privileged", "backend-tool-contract")),
     ("platform/tools/platform_verify", ("verification-contract", "backend-tool-contract")),
     ("platform/tools/platform_test_catalog.py", ("verification-contract", "backend-tool-contract")),
     ("platform/tools/platform_test_runner.py", ("verification-contract", "backend-tool-contract", "backend-privileged")),
