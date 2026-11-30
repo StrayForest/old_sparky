@@ -4154,7 +4154,7 @@ except lock.VerificationLockError as exc:
                     for issue in _production_secret_scope_issues(workflow_with_optional_deploy)
                 )
             )
-        timing_upload = "      - name: Upload private release timing evidence\n        if: ${{ always() && inputs.mode == 'deploy' }}\n        continue-on-error: true\n"
+        timing_upload = "      - name: Upload private release timing evidence\n        if: ${{ always() }}\n        continue-on-error: true\n"
         with self.subTest(release_timing_failure="evidence remains best-effort"):
             self.assertTrue(
                 any(

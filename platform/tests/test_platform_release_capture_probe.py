@@ -2653,7 +2653,9 @@ class ReleaseCaptureProbeTests(unittest.TestCase):
                     "AVAILABILITY_HELPER_SOURCE_SHA": mode_outputs["helper_source_sha"],
                 }
                 mode_consumer = run_shell(consumer_script, mode_consumer_env)
-                self.assertEqual(mode_consumer.returncode, 0, mode_consumer.stderr, mode)
+                self.assertEqual(
+                    mode_consumer.returncode, 0, f"{mode}: {mode_consumer.stderr}"
+                )
 
                 mode_availability = mode_temp / f"platform-release-availability-{mode_run_id}-1.json"
                 mode_phase = mode_temp / f"platform-release-phase-{mode_run_id}-1.txt"
@@ -2702,7 +2704,9 @@ class ReleaseCaptureProbeTests(unittest.TestCase):
                         "phase_marker": str(mode_phase),
                     },
                 )
-                self.assertEqual(captured_phase.returncode, 0, captured_phase.stderr, mode)
+                self.assertEqual(
+                    captured_phase.returncode, 0, f"{mode}: {captured_phase.stderr}"
+                )
                 self.assertEqual(mode_phase.read_text(encoding="ascii"), mode_phase_line + "\n")
                 self.assertEqual(mode_phase.stat().st_mode & 0o777, 0o600)
                 mode_assembled = run_shell(
@@ -2712,7 +2716,9 @@ class ReleaseCaptureProbeTests(unittest.TestCase):
                         "TARGET_SHA": mode_trusted_sha,
                     },
                 )
-                self.assertEqual(mode_assembled.returncode, 0, mode_assembled.stderr, mode)
+                self.assertEqual(
+                    mode_assembled.returncode, 0, f"{mode}: {mode_assembled.stderr}"
+                )
                 mode_report_value = json.loads(mode_report.read_text(encoding="ascii"))
                 self.assertEqual(mode_report_value["run_id"], mode_run_id)
                 self.assertEqual(mode_report_value["source_sha"], mode_trusted_sha)
@@ -2728,7 +2734,9 @@ class ReleaseCaptureProbeTests(unittest.TestCase):
                         "GITHUB_RUN_ATTEMPT": "1",
                     },
                 )
-                self.assertEqual(mode_cleaned.returncode, 0, mode_cleaned.stderr, mode)
+                self.assertEqual(
+                    mode_cleaned.returncode, 0, f"{mode}: {mode_cleaned.stderr}"
+                )
                 self.assertFalse(mode_report.exists())
 
     def test_release_timing_collector_rejects_mismatched_probe_identity(self) -> None:
