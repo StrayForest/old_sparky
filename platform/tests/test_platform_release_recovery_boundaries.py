@@ -5139,7 +5139,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
                 == expected_transaction
                 and "--live-qa-runtime-installer" in args
                 and args[args.index("--live-qa-runtime-installer") + 1]
-                == str(current / "tools/platform_live_qa_runtime_install.py")
+                == str(self.tools_dir / "platform_live_qa_runtime_install.py")
                 for args in recorded_restore_calls
             ),
             recorded_restore_calls,
@@ -5835,7 +5835,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
                 == expected_reconcile
                 and "--live-qa-runtime-installer" in args
                 and args[args.index("--live-qa-runtime-installer") + 1]
-                == str(candidate / "tools/platform_live_qa_runtime_install.py")
+                == str(self.tools_dir / "platform_live_qa_runtime_install.py")
                 for args in recorded_restore_calls
             ),
             recorded_restore_calls,

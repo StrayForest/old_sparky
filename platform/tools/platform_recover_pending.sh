@@ -983,7 +983,7 @@ if [[ "$pending_operation" == "rollback" ]]; then
       PLATFORM_ENABLE_SYSTEMD_UNITS=0 "$RESTORE_TOOL" \
         --app-dir "$APP_DIR" --release "$original_current" --no-restart \
         --systemd-state "$SYSTEMD_STATE" --transaction "$STATE" \
-        --live-qa-runtime-installer "$original_current/tools/platform_live_qa_runtime_install.py" \
+        --live-qa-runtime-installer "$TOOLS_DIR/platform_live_qa_runtime_install.py" \
         --systemctl "$SYSTEMCTL_BIN" --expected-csp-mode enforce \
         --edge-origin https://127.0.0.1 --edge-host old-sparky.com \
         --public-edge-origin https://old-sparky.com \
@@ -1021,18 +1021,22 @@ if [[ "$pending_operation" == "rollback" ]]; then
       [[ "$pending_release" == "$original_previous" ]] \
         || { public_status failed topology >&2; exit 1; }
       runtime_reconcile_args=()
-      runtime_installer="$pending_release/tools/platform_live_qa_runtime_install.py"
+      runtime_installer="$TOOLS_DIR/platform_live_qa_runtime_install.py"
       # A missing or malformed manifest cannot opt into the legacy bridge.
-      # Keep the ordinary target installer as the strict default; the restore
-      # path validates the selected immutable release before accepting it.
+      # The immutable C installer is executable code; release-local runtime
+      # trees are data inputs bound to the transaction.
       pending_source_sha="$(/usr/bin/cat "$pending_release/RELEASE.json" | json_field source_git_commit || true)"
       if [[ "$pending_release" == "$original_previous" \
         && "$pending_source_sha" == "6343099bb7686671bdef49d0c4ecd10f21ef19d2" ]]; then
-        # Reconcile the exact M8 target with the transaction-bound current
-        # release's compatible installer. The legacy target's own installer
-        # cannot accept the narrowly scoped reconcile option.
-        runtime_installer="$original_current/tools/platform_live_qa_runtime_install.py"
-        runtime_reconcile_args=(--rollback-reconcile-transaction "$STATE")
+        # Reconcile the exact M8 target with the immutable recovery-generation
+        # installer. The legacy target's own installer cannot accept this
+        # narrowly scoped reconcile option. Bind its runtime data to the
+        # transaction's original current release explicitly.
+        runtime_installer="$TOOLS_DIR/platform_live_qa_runtime_install.py"
+        runtime_reconcile_args=(
+          --rollback-reconcile-transaction "$STATE"
+          --transaction-source-release "$original_current"
+        )
       fi
       PLATFORM_ENABLE_SYSTEMD_UNITS=0 "$RESTORE_TOOL" \
         --app-dir "$APP_DIR" --release "$pending_release" --no-restart \
@@ -1861,7 +1865,7 @@ fi
 PLATFORM_ENABLE_SYSTEMD_UNITS=0 "$RESTORE_TOOL" \
   --app-dir "$APP_DIR" --release "$current_release" \
   --systemd-state "$SYSTEMD_STATE" --transaction "$STATE" \
-  --live-qa-runtime-installer "$current_release/tools/platform_live_qa_runtime_install.py" \
+  --live-qa-runtime-installer "$TOOLS_DIR/platform_live_qa_runtime_install.py" \
   "${source_bound_args[@]}" \
   --systemctl "$SYSTEMCTL_BIN" --expected-csp-mode enforce \
   --edge-origin https://127.0.0.1 --edge-host old-sparky.com \

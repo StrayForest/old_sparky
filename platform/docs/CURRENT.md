@@ -22,12 +22,14 @@ belong in the linked owner documents below.
   `72fe25d48bb306daf8d7f3edca631d0bb1a336ea`; the host-tools pin and app
   release are separate identities.
 - Candidate-release gating C is published on `dev` at
-  `48b829788814d116aca0603b819d762b63ad5fc9` but is not provisioned or active.
-  Its exact-SHA `Platform security and build` run `46404257303` failed the
-  strict host-tools pin preflight before any owner gate or production action:
-  the old C2 pin was being resolved against the changed C candidate source.
-  A follow-up adds a separate no-output C bootstrap validator while preserving
-  strict pin resolution for ordinary routes. Production remains app source
+  `c5c7b83dd7ff4e1b5668a378c2e2369fb4e27a35` but is not provisioned or active.
+  Its exact-SHA `Platform security and build` run `46431539380` failed in the
+  privileged and recovery-boundaries jobs; the other required jobs passed.
+  Recovery-boundaries exposed a mismatch between the immutable C recovery
+  helper path and the release-local LiveQA helper supplied to it, while the
+  privileged shard exposed stale test contracts and fixture failures. A
+  successor is correcting those paths and tests; it has not been published or
+  verified. Production remains app source
   `e587696c3e320ae32484d5b3ba826b94745af5ec` with installed host-tools
   generation `72fe25d48bb306daf8d7f3edca631d0bb1a336ea`. A reviewed source,
   passing C CI, or a P pin does not prove C installed. The installed C2

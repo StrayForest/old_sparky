@@ -3483,9 +3483,17 @@ def _rollback_transaction_record(
     if transaction_state != app_dir / "shared" / ".release-operation.json":
         raise InstallerError("rollback runtime transaction path is invalid")
     _regular(transaction_state, mode=0o600, maximum=MAX_ACTIVE_MANIFEST_BYTES)
-    installer_release = Path(__file__).resolve().parent.parent
-    transaction_tool = installer_release / "tools" / "platform_release_transaction.py"
-    _regular(transaction_tool, mode=0o755, maximum=MAX_FILE_BYTES)
+    trusted_helper = Path(__file__).resolve()
+    trusted_helper_metadata = _regular(trusted_helper, maximum=MAX_FILE_BYTES)
+    trusted_helper_mode = stat.S_IMODE(trusted_helper_metadata.st_mode)
+    if trusted_helper_mode not in {0o444, 0o755}:
+        raise InstallerError("rollback runtime helper mode is invalid")
+    trusted_helper_dir = trusted_helper.parent
+    installer_release = trusted_helper_dir.parent
+    transaction_tool = trusted_helper_dir / "platform_release_transaction.py"
+    transaction_metadata = _regular(transaction_tool, maximum=MAX_FILE_BYTES)
+    if stat.S_IMODE(transaction_metadata.st_mode) != trusted_helper_mode:
+        raise InstallerError("rollback runtime transaction helper mode is invalid")
     try:
         status = subprocess.run(
             [
@@ -3524,6 +3532,7 @@ def _rollback_reconcile_is_authorized(
     app_dir: Path,
     transaction_state: Path,
     target_release: Path,
+    transaction_source_release: Path | None = None,
 ) -> bool:
     """Authorize a transaction-bound restore, returning legacy-suite status."""
 
@@ -3539,6 +3548,12 @@ def _rollback_reconcile_is_authorized(
         raise InstallerError("rollback runtime transaction does not authorize reconcile")
     current_before = Path(current_before_raw)
     previous_before = Path(previous_before_raw) if isinstance(previous_before_raw, str) else None
+    source_release = installer_release if transaction_source_release is None else transaction_source_release
+    if (
+        not source_release.is_absolute()
+        or source_release.resolve(strict=True) != source_release
+    ):
+        raise InstallerError("rollback runtime transaction release binding is invalid")
     if (
         not current_before.is_absolute()
         or current_before.resolve(strict=True) != current_before
@@ -3554,7 +3569,7 @@ def _rollback_reconcile_is_authorized(
             }
             and previous_before is not None
             and candidate == current_before
-            and installer_release == current_before
+            and source_release == current_before
             and target_release.resolve(strict=True) == previous_before
             and current_before.resolve(strict=True) == current_before
             and (app_dir / "current").resolve(strict=True) == previous_before
@@ -3571,7 +3586,7 @@ def _rollback_reconcile_is_authorized(
             legacy_install_recovery_phase
             and candidate.is_absolute()
             and candidate.resolve(strict=True) == candidate
-            and installer_release == candidate
+            and source_release == candidate
             and target_release.resolve(strict=True) == current_before
             and (app_dir / "current").resolve(strict=True) == current_before
             and (
@@ -3586,10 +3601,10 @@ def _rollback_reconcile_is_authorized(
     if not authorized:
         raise InstallerError("rollback runtime transaction release binding is invalid")
     _installer, _installer_sha, _installer_slug = _safe_release(
-        app_dir, installer_release,
+        app_dir, source_release,
     )
     installer_metadata = _regular(
-        installer_release / "tools" / "platform_live_qa_runtime_install.py",
+        source_release / "tools" / "platform_live_qa_runtime_install.py",
         maximum=MAX_FILE_BYTES,
     )
     if installer_metadata.st_nlink != 1:
@@ -3601,10 +3616,10 @@ def _rollback_reconcile_is_authorized(
         return False
     if operation == "rollback":
         _installer, installer_sha, _installer_slug = _safe_release(
-            app_dir, installer_release,
+            app_dir, source_release,
         )
         current_runtime = _validate_runtime_source(
-            installer_release / "liveqa-runtime", source_sha=installer_sha,
+            source_release / "liveqa-runtime", source_sha=installer_sha,
         )
         target_runtime = _validate_runtime_source(
             target_release / "liveqa-runtime", source_sha=target_sha,
@@ -4046,6 +4061,7 @@ def reconcile(
     app_dir: Path,
     *,
     rollback_transaction: Path | None = None,
+    transaction_source_release: Path | None = None,
 ) -> dict[str, object]:
     """Rebuild the active generation from the immutable production release."""
 
@@ -4057,7 +4073,10 @@ def reconcile(
             app_dir,
             rollback_transaction,
             release,
+            transaction_source_release,
         )
+    elif transaction_source_release is not None:
+        raise InstallerError("transaction source release requires a rollback transaction")
     if legacy_rollback and source_sha != LEGACY_RUNTIME_REPORTER_SOURCE_SHA:
         raise InstallerError("rollback runtime target is not the legacy source")
     return install(
@@ -4131,6 +4150,7 @@ def parser() -> argparse.ArgumentParser:
     reconcile_parser = subparsers.add_parser("reconcile")
     reconcile_parser.add_argument("--app-dir", type=Path, default=APP_DIR)
     reconcile_parser.add_argument("--rollback-transaction", type=Path)
+    reconcile_parser.add_argument("--transaction-source-release", type=Path)
     rollback_check_parser = subparsers.add_parser("rollback-check")
     rollback_check_parser.add_argument("--app-dir", type=Path, default=APP_DIR)
     rollback_check_parser.add_argument("--target-release", type=Path, required=True)
@@ -4200,6 +4220,7 @@ def main(argv: list[str] | None = None) -> int:
             manifest = reconcile(
                 args.app_dir,
                 rollback_transaction=args.rollback_transaction,
+                transaction_source_release=args.transaction_source_release,
             )
             print(f"LIVE_QA_RUNTIME_RECONCILE status=passed source_sha={manifest['source_sha']}")
         elif args.command == "rollback-check":

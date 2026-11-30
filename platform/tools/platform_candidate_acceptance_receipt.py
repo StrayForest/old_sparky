@@ -641,21 +641,17 @@ def verify_opened_gate(*, app_dir: Path, source_sha: str, release_slug: str,
         "previous_before", "candidate_release", "candidate_source_sha", "candidate_artifact_sha256",
         "candidate_ci_receipt_sha256",
         "baseline_ci_receipt_sha256",
+        "baseline_compatibility_receipt_sha256",
         "candidate_host_proof_sha256",
-        "quiesce_state_sha256", "vhost_path", "vhost_before", "gate_snippet_before",
+        "prior_open_receipt_sha256", "quiesce_state_sha256", "vhost_path", "vhost_before", "gate_snippet_before",
         "maintenance_sha256", "nginx_master_pid", "old_workers", "drain_timeout_seconds",
         "created_unix_ns", "closed_unix_ns", "maintenance_vhost_identity",
-        "closed_receipt_sha256", "opened_unix_ns", "candidate_vhost_identity",
-        "gate_snippet_open_identity",
+        "closed_receipt_sha256", "gate_snippet_current_identity", "nginx_generation_stop_proof",
+        "opened_unix_ns", "candidate_vhost_identity", "gate_snippet_open_identity",
     }
-    optional_gate_keys = {"baseline_compatibility_receipt_sha256"}
     candidate_path = app_dir / "releases" / release_slug
     if (
-        set(gate) not in (
-            gate_required, gate_required | {"gate_snippet_current_identity"},
-            gate_required | optional_gate_keys,
-            gate_required | optional_gate_keys | {"gate_snippet_current_identity"},
-        )
+        set(gate) != gate_required
         or type(gate.get("schema_version")) is not int
         or gate.get("schema_version") != 2 or gate.get("state") != "opened"
         or gate.get("operation") != "install" or gate.get("app_dir") != str(app_dir)
@@ -673,6 +669,48 @@ def verify_opened_gate(*, app_dir: Path, source_sha: str, release_slug: str,
         or gate.get("baseline_ci_receipt_sha256") != baseline_receipt_sha256
     ):
         _stop("candidate_gate_receipt_binding_invalid")
+    prior_open_digest = gate.get("prior_open_receipt_sha256")
+    if prior_open_digest is not None and (
+        not isinstance(prior_open_digest, str) or not HEX_RE.fullmatch(prior_open_digest)
+    ):
+        _stop("candidate_gate_prior_open_receipt_invalid")
+    generation = gate.get("nginx_generation_stop_proof")
+    generation_keys = {
+        "unit", "unit_sha256", "old_master_pid", "stopped_control_group",
+        "generation_absent", "listeners_absent", "new_master_pid", "verified_unix_ns",
+    }
+    if (
+        not isinstance(generation, dict) or set(generation) != generation_keys
+        or generation.get("unit") != "nginx.service"
+        or not isinstance(generation.get("unit_sha256"), str)
+        or not HEX_RE.fullmatch(generation["unit_sha256"])
+        or type(generation.get("old_master_pid")) is not int
+        or generation["old_master_pid"] <= 1
+        or generation["old_master_pid"] != gate.get("nginx_master_pid")
+        or not isinstance(generation.get("stopped_control_group"), str)
+        or not generation["stopped_control_group"]
+        or generation.get("generation_absent") is not True
+        or generation.get("listeners_absent") != [80, 443, 8443]
+        or type(generation.get("new_master_pid")) is not int
+        or generation["new_master_pid"] <= 1
+        or generation["new_master_pid"] == generation["old_master_pid"]
+        or type(generation.get("verified_unix_ns")) is not int
+        or generation["verified_unix_ns"] <= 0
+        or generation["verified_unix_ns"] > gate.get("closed_unix_ns", 0)
+    ):
+        _stop("candidate_gate_generation_proof_invalid")
+    closed_snippet_identity = gate.get("gate_snippet_current_identity")
+    if (
+        not isinstance(closed_snippet_identity, dict)
+        or set(closed_snippet_identity) != {"sha256", "mode", "owner"}
+        or not isinstance(closed_snippet_identity.get("sha256"), str)
+        or not HEX_RE.fullmatch(closed_snippet_identity["sha256"])
+        or type(closed_snippet_identity.get("mode")) is not int
+        or closed_snippet_identity.get("mode") != 0o644
+        or type(closed_snippet_identity.get("owner")) is not int
+        or closed_snippet_identity.get("owner") != 0
+    ):
+        _stop("candidate_gate_closed_snippet_identity_invalid")
     if _json_bytes(gate) != gate_raw:
         _stop("candidate_gate_receipt_encoding_invalid")
     closed = dict(gate)

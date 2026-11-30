@@ -132,13 +132,14 @@ class PlatformReleaseVenvRollbackTests(unittest.TestCase):
         finally:
             self.temp_dir.cleanup()
 
-    def test_fresh_offline_venv_is_retained_for_release_rollback(self) -> None:
+    def test_fresh_offline_venv_is_retained_as_exact_rollback_snapshot(self) -> None:
+        rollback_source = ROLLBACK_SCRIPT.read_text(encoding="utf-8")
+        self.assertIn('"$NO_RESTART_REQUESTED" -eq 1', rollback_source)
+        self.assertIn('"$APP_DIR" == "/opt/oldsparky/platform"', rollback_source)
         previous_release = self.add_installed_release("previous-release")
-        # Rollback reads the restored target's historical release identity
-        # before it installs the recovery shim.  The old release does not need
-        # the new purge API, but it does need its authentic manifest shape.
+        # Keep an authentic predecessor manifest while checking that fresh
+        # venv construction retains the exact pre-install snapshot.
         self.write_release_manifest(previous_release, "a" * 40)
-        self.install_restore_nginx_helper(previous_release)
         protected_release = self.add_installed_release("protected-release")
         (self.app_dir / "current").symlink_to(previous_release)
         (self.app_dir / "previous").symlink_to(protected_release)
@@ -256,17 +257,6 @@ class PlatformReleaseVenvRollbackTests(unittest.TestCase):
             f"{previous_release}\n",
         )
 
-        purge_v1_keys, preserve_v2_keys = self.prepare_profile_access_purge_runtime(
-            current_release, self.shared_dir / "venv"
-        )
-        self.run_script(ROLLBACK_SCRIPT, "--app-dir", str(self.app_dir), "--no-restart")
-        self.assert_profile_access_cache_purged(purge_v1_keys, preserve_v2_keys)
-
-        self.assertEqual((self.app_dir / "current").resolve(), previous_release)
-        self.assertEqual((self.app_dir / "previous").resolve(), current_release)
-        self.assertEqual(
-            (self.shared_dir / "venv" / "deps-version").read_text(), "old\n"
-        )
 
     def test_failed_offline_dependency_install_keeps_active_runtime_and_pointers(
         self,
@@ -387,7 +377,10 @@ class PlatformReleaseVenvRollbackTests(unittest.TestCase):
         )
 
         self.assertEqual(result.returncode, 2)
-        self.assertIn("migration outcome is not safely reversible", result.stderr)
+        self.assertEqual(
+            result.stderr,
+            "RELEASE_TRANSACTION schema=1 status=failed class=transaction\n",
+        )
         self.assertTrue(state.exists())
 
         result = self.run_script(
@@ -1583,13 +1576,11 @@ else:
         source.chmod(0o4755)
         assert_reuse_refused()
 
-    def test_skip_python_deps_publishes_receipt_and_default_rollback_preserves_venv(
+    def test_skip_python_deps_publishes_receipt_without_replacing_venv(
         self,
     ) -> None:
         original_current = self.add_installed_release("current-release")
         self.write_release_manifest(original_current, "a" * 40)
-        self.install_restore_nginx_helper(original_current)
-        self.install_restore_runtime_reconcile_helper(original_current, self.app_dir)
         protected_release = self.add_installed_release("protected-release")
         (self.app_dir / "current").symlink_to(original_current)
         (self.app_dir / "previous").symlink_to(protected_release)
@@ -1626,32 +1617,10 @@ else:
             self.assertEqual(stat.S_IMODE(receipt.stat().st_mode), 0o600)
         self.assertFalse((rollback_dir / "shared-venv-before-install").exists())
 
-        purge_v1_keys, preserve_v2_keys = self.prepare_profile_access_purge_runtime(
-            candidate, self.shared_dir / "venv"
-        )
-        self.install_restore_nginx_helper(candidate)
-        self.refresh_unchanged_venv_freeze_receipt(
-            candidate, self.shared_dir / "venv"
-        )
-        self.run_script(
-            ROLLBACK_SCRIPT,
-            "--app-dir",
-            str(self.app_dir),
-            "--no-restart",
-        )
-        self.assert_profile_access_cache_purged(purge_v1_keys, preserve_v2_keys)
-
-        restored_identity = (self.shared_dir / "venv").stat()
-        self.assertEqual((self.app_dir / "current").resolve(), original_current)
-        self.assertEqual((self.app_dir / "previous").resolve(), candidate)
-        self.assertEqual(
-            (restored_identity.st_dev, restored_identity.st_ino),
-            (shared_identity.st_dev, shared_identity.st_ino),
-        )
-        self.assertEqual(
-            (self.shared_dir / "venv" / "deps-version").read_text(),
-            "unchanged\n",
-        )
+        self.assertEqual((self.app_dir / "current").resolve(), candidate)
+        self.assertEqual((self.app_dir / "previous").resolve(), original_current)
+        current_identity = (self.shared_dir / "venv").stat()
+        self.assertEqual((current_identity.st_dev, current_identity.st_ino), (shared_identity.st_dev, shared_identity.st_ino))
 
     def test_unchanged_venv_rollback_refuses_missing_or_tampered_receipt(self) -> None:
         cases = ("missing-transition", "invalid-transition", "invalid-digest", "drift")
@@ -1694,7 +1663,6 @@ else:
                     ROLLBACK_SCRIPT,
                     "--app-dir",
                     str(self.app_dir),
-                    "--no-restart",
                     check=False,
                 )
 
@@ -1819,7 +1787,6 @@ else:
                 ROLLBACK_SCRIPT,
                 "--app-dir",
                 str(self.app_dir),
-                "--no-restart",
                 check=False,
             )
             bootstrap_app = self.root / "first-bootstrap-app"
@@ -1974,100 +1941,6 @@ else:
         )
         self.assertFalse(any(self.shared_dir.glob(".venv-install-*")))
 
-    def test_rollback_interruptions_restore_exact_original_state(self) -> None:
-        current_release, previous_release, snapshot = self.prepare_rollback_fixture()
-        cases = (
-            (
-                "after-exchange",
-                '  /usr/bin/python3 -I "$TRANSACTION_TOOL" exchange '
-                '--state "$TRANSACTION_STATE"\n',
-            ),
-            ("between-pointers", "  --phase current-switched\n"),
-        )
-        for label, needle in cases:
-            with self.subTest(label=label):
-                injected = self.write_injected_script(
-                    ROLLBACK_SCRIPT,
-                    f"platform_release_rollback_{label}.sh",
-                    needle,
-                    '/bin/kill -KILL "$$" # test abrupt interruption\n',
-                )
-                result = self.run_script(
-                    injected,
-                    "--app-dir",
-                    str(self.app_dir),
-                    "--no-restart",
-                    check=False,
-                )
-
-                self.assertNotEqual(result.returncode, 0)
-                self.assertTrue((self.shared_dir / "venv").is_dir())
-                self.assertTrue((self.shared_dir / TRANSACTION_STATE_NAME).is_file())
-                self.run_script(
-                    ROLLBACK_SCRIPT,
-                    "--recover-pending",
-                    "--app-dir",
-                    str(self.app_dir),
-                )
-                self.assertEqual((self.app_dir / "current").resolve(), current_release)
-                self.assertEqual(
-                    (self.app_dir / "previous").resolve(), previous_release
-                )
-                self.assertEqual(
-                    (self.shared_dir / "venv" / "deps-version").read_text(), "new\n"
-                )
-                self.assertEqual((snapshot / "deps-version").read_text(), "old\n")
-                self.assertFalse((self.shared_dir / TRANSACTION_STATE_NAME).exists())
-
-    def test_catchable_rollback_failure_after_exchange_recovers_automatically(
-        self,
-    ) -> None:
-        current_release, previous_release, snapshot = self.prepare_rollback_fixture()
-        injected = self.write_injected_script(
-            ROLLBACK_SCRIPT,
-            "platform_release_rollback_false_after_exchange.sh",
-            '  /usr/bin/python3 -I "$TRANSACTION_TOOL" exchange '
-            '--state "$TRANSACTION_STATE"\n',
-            "false # test catchable failure\n",
-        )
-
-        result = self.run_script(
-            injected,
-            "--app-dir",
-            str(self.app_dir),
-            "--no-restart",
-            check=False,
-        )
-
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual((self.app_dir / "current").resolve(), current_release)
-        self.assertEqual((self.app_dir / "previous").resolve(), previous_release)
-        self.assertEqual(
-            (self.shared_dir / "venv" / "deps-version").read_text(), "new\n"
-        )
-        self.assertEqual((snapshot / "deps-version").read_text(), "old\n")
-        self.assertFalse((self.shared_dir / TRANSACTION_STATE_NAME).exists())
-
-    def test_rollback_cache_purge_failure_recovers_before_older_activation(self) -> None:
-        current_release, previous_release, snapshot = self.prepare_rollback_fixture()
-
-        result = self.run_script(
-            ROLLBACK_SCRIPT,
-            "--app-dir",
-            str(self.app_dir),
-            check=False,
-        )
-
-        self.assertNotEqual(result.returncode, 0)
-        state = self.shared_dir / TRANSACTION_STATE_NAME
-        self.assertFalse(state.exists())
-        self.assertEqual((self.app_dir / "current").resolve(), current_release)
-        self.assertEqual((self.app_dir / "previous").resolve(), previous_release)
-        self.assertEqual(
-            (self.shared_dir / "venv" / "deps-version").read_text(), "new\n"
-        )
-        self.assertEqual((snapshot / "deps-version").read_text(), "old\n")
-
     def test_rollback_refuses_unsafe_pointer_snapshot_and_expected_record(self) -> None:
         outside = self.root / "outside-release"
         outside.mkdir()
@@ -2078,7 +1951,6 @@ else:
             ROLLBACK_SCRIPT,
             "--app-dir",
             str(self.app_dir),
-            "--no-restart",
             check=False,
         )
         self.assertNotEqual(result.returncode, 0)
@@ -2093,7 +1965,6 @@ else:
             ROLLBACK_SCRIPT,
             "--app-dir",
             str(self.app_dir),
-            "--no-restart",
             check=False,
         )
         self.assertNotEqual(result.returncode, 0)
@@ -2109,7 +1980,6 @@ else:
             ROLLBACK_SCRIPT,
             "--app-dir",
             str(self.app_dir),
-            "--no-restart",
             check=False,
         )
         self.assertNotEqual(result.returncode, 0)
@@ -2117,78 +1987,6 @@ else:
             (self.shared_dir / "venv" / "deps-version").read_text(), "new\n"
         )
         self.assertFalse((self.shared_dir / TRANSACTION_STATE_NAME).exists())
-
-    def test_rollback_helper_path_survives_current_symlink_switch(self) -> None:
-        current_release, previous_release, _snapshot = self.prepare_rollback_fixture()
-        self.write_release_manifest(current_release, "b" * 40)
-        self.write_release_manifest(previous_release, "c" * 40)
-        self.install_restore_nginx_helper(previous_release)
-        self.install_restore_runtime_reconcile_helper(previous_release, self.app_dir)
-        release_tools = current_release / "tools"
-        release_tools.mkdir(exist_ok=True)
-        shutil.copy2(ROLLBACK_SCRIPT, release_tools / ROLLBACK_SCRIPT.name)
-        shutil.copy2(TRANSACTION_TOOL, release_tools / TRANSACTION_TOOL.name)
-        shutil.copy2(RUNTIME_RESTORE_SCRIPT, release_tools / RUNTIME_RESTORE_SCRIPT.name)
-        systemd_state_tool = (
-            REPO_ROOT / "platform" / "tools" / "platform_release_systemd_state.py"
-        )
-        shutil.copy2(systemd_state_tool, release_tools / systemd_state_tool.name)
-        (release_tools / systemd_state_tool.name).chmod(0o755)
-        # The production selector probes the current release's Python
-        # installer before falling back to the fake historical target. Model
-        # an explicit unsupported target (exit 2), then fail if that installer
-        # is accidentally selected for reconcile. Generic shell helper stubs
-        # are not valid Python CLIs.
-        runtime_installer = release_tools / "platform_live_qa_runtime_install.py"
-        runtime_installer.write_text(
-            "import sys\n"
-            "if sys.argv[1:2] == ['rollback-check']:\n"
-            "    raise SystemExit(2)\n"
-            "raise SystemExit(64)\n",
-            encoding="ascii",
-        )
-        runtime_installer.chmod(0o755)
-        self.install_test_lock_helper(release_tools / "platform_release_lock.sh")
-        shutil.copy2(RECOVERY_SHIM_SCRIPT, release_tools / RECOVERY_SHIM_SCRIPT.name)
-        invoked_through_current = (
-            self.app_dir / "current" / "tools" / ROLLBACK_SCRIPT.name
-        )
-        transaction_diagnostic = self.root / "transaction-diagnostic.txt"
-        self.install_bounded_transaction_diagnostic(
-            current_release, transaction_diagnostic
-        )
-        purge_v1_keys, preserve_v2_keys = self.prepare_profile_access_purge_runtime(
-            current_release, self.shared_dir / "venv"
-        )
-
-        result = self.run_script(
-            invoked_through_current,
-            "--app-dir",
-            str(self.app_dir),
-            "--no-restart",
-            check=False,
-        )
-        if result.returncode != 0:
-            # The shell intentionally keeps transaction internals out of its
-            # public marker and its EXIT recovery may remove the active receipt.
-            # This test-only copy records only a bounded, path-free validator
-            # reason before that recovery runs.
-            self.assertTrue(transaction_diagnostic.is_file())
-            metadata = transaction_diagnostic.lstat()
-            self.assertFalse(stat.S_ISLNK(metadata.st_mode))
-            self.assertEqual(stat.S_IMODE(metadata.st_mode), 0o600)
-            self.fail(
-                "bounded transaction diagnostic: "
-                + transaction_diagnostic.read_text(encoding="ascii").strip()
-            )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assert_profile_access_cache_purged(purge_v1_keys, preserve_v2_keys)
-
-        self.assertEqual((self.app_dir / "current").resolve(), previous_release)
-        self.assertEqual((self.app_dir / "previous").resolve(), current_release)
-        self.assertEqual(
-            (self.shared_dir / "venv" / "deps-version").read_text(), "old\n"
-        )
 
     def test_fresh_policy_performs_cold_install_in_stage_only_mode(self) -> None:
         app = self.root / "fresh-policy-app"

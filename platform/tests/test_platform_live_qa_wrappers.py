@@ -5496,7 +5496,7 @@ class LiveQaWrapperContractTests(unittest.TestCase):
     def test_deployment_payload_is_bounded_and_dispatch_has_fixed_argv(self) -> None:
         valid = {
             "schema": 1,
-            "mode": "deploy",
+            "mode": "preflight",
             "runtime_profile": "baseline",
             "release_slug": "gha-123456-2-aaaaaaaaaaaa",
             "target_sha": "a" * 40,
@@ -5535,6 +5535,7 @@ class LiveQaWrapperContractTests(unittest.TestCase):
         )
         for invalid_payload in (
             {**valid, "schema": 2},
+            {**valid_deploy, "mode": "deploy"},
             {**valid_deploy, "schema": 1},
             {**valid_deploy, "schema": 3},
         ):

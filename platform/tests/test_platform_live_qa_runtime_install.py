@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shlex
 import shutil
 import stat
@@ -52,6 +53,20 @@ GUARD_SPEC = importlib.util.spec_from_file_location(
 assert GUARD_SPEC is not None and GUARD_SPEC.loader is not None
 guard = importlib.util.module_from_spec(GUARD_SPEC)
 GUARD_SPEC.loader.exec_module(guard)
+
+
+def _recover_cli_diagnostic(tool: Path, state: Path) -> str:
+    """Expose a sanitized recover failure only inside its failing test fixture."""
+    namespace = runpy.run_path(str(tool))
+    recover = namespace.get("recover")
+    if not callable(recover):
+        return "direct transaction recover API is unavailable"
+    try:
+        recover(state, retain=True)
+    except Exception as exc:  # test-only diagnostic; the CLI assertion still fails
+        detail = str(exc).replace("\n", " ")[:400]
+        return f"{type(exc).__name__}: {detail}"
+    return "direct transaction recover API succeeded despite CLI failure"
 
 
 @unittest.skipUnless(os.geteuid() == 0, "installer contract requires root-owned test paths")
@@ -242,7 +257,9 @@ class LiveQaRuntimeInstallTests(unittest.TestCase):
         normal_quiesce = deploy.index("  quiesce_runtime_writers\n", bootstrap_preflight)
         resume_preflight = deploy.index('preflight --app-dir "$APP_DIR" --release "$CANDIDATE"')
         resume_quiesce = deploy.index("  quiesce_runtime_writers\n", resume_preflight)
-        migration = deploy.index('run_candidate tools/platform_run_alembic.sh upgrade head')
+        migration = deploy.index(
+            'run_candidate_controller "$TOOLS_DIR/platform_run_alembic.sh" upgrade head'
+        )
         pointer = deploy.index('--name current --target "$CANDIDATE"')
         self.assertLess(bootstrap_preflight, normal_quiesce)
         self.assertLess(bootstrap_preflight, preflight_diag)
@@ -404,10 +421,12 @@ class LiveQaRuntimeInstallTests(unittest.TestCase):
     def test_release_rollback_selects_current_installer_only_after_receipt_proof(self) -> None:
         rollback = (SCRIPT.parent / "platform_release_rollback.sh").read_text(encoding="utf-8")
         deploy = (SCRIPT.parent / "platform_release_deploy.sh").read_text(encoding="utf-8")
+        recovery = (SCRIPT.parent / "platform_recover_pending.sh").read_text(encoding="utf-8")
         self.assertIn("rollback-check", rollback)
         self.assertIn("--target-release \"$release\"", rollback)
         self.assertIn("--rollback-transaction \"$TRANSACTION_STATE\"", rollback)
-        self.assertIn('"$check_status" -ne 2', rollback)
+        self.assertIn('public_status failed runtime >&2', rollback)
+        self.assertNotIn('"$check_status" -eq 2', rollback)
         self.assertIn('"$previous_before" != "$release"', rollback)
         self.assertIn('"$candidate_release" != "$CURRENT_TARGET"', rollback)
         self.assertNotIn("e2e94c2a728c6648ab9c617118db806cc4c0d314", rollback)
@@ -415,6 +434,29 @@ class LiveQaRuntimeInstallTests(unittest.TestCase):
         self.assertIn("--target-release \"$release\"", deploy)
         self.assertIn("--transaction \"$TRANSACTION_STATE\"", deploy)
         self.assertNotIn("e2e94c2a728c6648ab9c617118db806cc4c0d314", deploy)
+        self.assertEqual(
+            recovery.count(
+                '--live-qa-runtime-installer "$TOOLS_DIR/platform_live_qa_runtime_install.py"'
+            ),
+            3,
+        )
+        self.assertIn(
+            '--transaction-source-release "$original_current"',
+            recovery,
+        )
+        parsed = runtime.parser().parse_args(
+            [
+                "reconcile",
+                "--rollback-transaction",
+                "/tmp/app/shared/.release-operation.json",
+                "--transaction-source-release",
+                "/tmp/app/releases/source",
+            ]
+        )
+        self.assertEqual(
+            parsed.transaction_source_release,
+            Path("/tmp/app/releases/source"),
+        )
 
     @staticmethod
     def _source_tree_fixture(root: Path, *, cache_relative: str | None = None) -> Path:
@@ -4820,7 +4862,12 @@ os._exit(0)
                     result = run_transaction_with(
                         recovery_tool, "recover", "--retain", "--state", str(recovery_state),
                     )
-                    self.assertEqual(result.returncode, 0, result.stderr)
+                    diagnostic = (
+                        "\nfixture-only direct recover diagnostic: "
+                        + _recover_cli_diagnostic(recovery_tool, recovery_state)
+                        if result.returncode != 0 else ""
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr + diagnostic)
                     recovery_installer = failed_release / "tools/platform_live_qa_runtime_install.py"
                     with (
                         mock.patch.object(runtime, "__file__", str(recovery_installer)),
@@ -6939,6 +6986,17 @@ os._exit(0)
                     transaction_systemd_tool = rollback_tools / "platform_release_systemd_state.py"
                     transaction_systemd_tool.write_bytes(transaction_systemd_state.read_bytes())
                     os.chmod(transaction_systemd_tool, 0o755)
+                    recovery_generation = app_dir / "shared/.release-recovery/generations" / ("d" * 64)
+                    recovery_generation.mkdir(mode=0o700, parents=True)
+                    recovery_helper = recovery_generation / "platform_live_qa_runtime_install.py"
+                    recovery_helper.write_bytes(SCRIPT.read_bytes())
+                    os.chmod(recovery_helper, 0o444)
+                    generation_transaction = recovery_generation / "platform_release_transaction.py"
+                    generation_transaction.write_bytes(transaction_source.read_bytes())
+                    os.chmod(generation_transaction, 0o444)
+                    generation_systemd = recovery_generation / "platform_release_systemd_state.py"
+                    generation_systemd.write_bytes(transaction_systemd_state.read_bytes())
+                    os.chmod(generation_systemd, 0o444)
                     current_pointer = app_dir / "current"
                     previous_pointer = app_dir / "previous"
                     current_pointer.unlink()
@@ -7047,6 +7105,46 @@ os._exit(0)
                             self.assertEqual(
                                 migration_reconcile["source_sha"], source_sha
                             )
+                    # Immutable C code must keep its transaction validator in
+                    # the recovery generation while release data comes only
+                    # from the exact journal-bound current_before release.
+                    with mock.patch.object(runtime, "__file__", str(recovery_helper)):
+                        self.assertTrue(
+                            runtime._rollback_reconcile_is_authorized(
+                                app_dir,
+                                state,
+                                release,
+                                transaction_source_release=rollback_origin,
+                            )
+                        )
+                        for source_release in (None, release):
+                            with self.subTest(
+                                generation_source=source_release,
+                                operation="rollback",
+                            ), self.assertRaisesRegex(
+                                runtime.InstallerError,
+                                "rollback runtime transaction release binding is invalid",
+                            ):
+                                runtime._rollback_reconcile_is_authorized(
+                                    app_dir,
+                                    state,
+                                    release,
+                                    transaction_source_release=source_release,
+                                )
+                        generation_transaction.chmod(0o755)
+                        try:
+                            with self.assertRaisesRegex(
+                                runtime.InstallerError,
+                                "rollback runtime transaction helper mode is invalid",
+                            ):
+                                runtime._rollback_reconcile_is_authorized(
+                                    app_dir,
+                                    state,
+                                    release,
+                                    transaction_source_release=rollback_origin,
+                                )
+                        finally:
+                            generation_transaction.chmod(0o444)
 
                     # A byte-identical installer copied from a different
                     # release is not authorized by the transaction receipt.
@@ -7177,6 +7275,29 @@ os._exit(0)
                             runtime._rollback_reconcile_is_authorized(
                                 app_dir, state, previous_release
                             )
+                    with mock.patch.object(runtime, "__file__", str(recovery_helper)):
+                        self.assertTrue(
+                            runtime._rollback_reconcile_is_authorized(
+                                app_dir,
+                                state,
+                                release,
+                                transaction_source_release=rollback_origin,
+                            )
+                        )
+                        for source_release in (None, release):
+                            with self.subTest(
+                                generation_source=source_release,
+                                operation="install",
+                            ), self.assertRaisesRegex(
+                                runtime.InstallerError,
+                                "rollback runtime transaction release binding is invalid",
+                            ):
+                                runtime._rollback_reconcile_is_authorized(
+                                    app_dir,
+                                    state,
+                                    release,
+                                    transaction_source_release=source_release,
+                                )
                         with (
                             mock.patch.object(
                                 runtime,
@@ -7222,7 +7343,12 @@ os._exit(0)
                     )
                     self.assertEqual(result.returncode, 0, result.stderr)
                     result = run_transaction("recover", "--retain", "--state", str(state))
-                    self.assertEqual(result.returncode, 0, result.stderr)
+                    diagnostic = (
+                        "\nfixture-only direct recover diagnostic: "
+                        + _recover_cli_diagnostic(transaction_tool, state)
+                        if result.returncode != 0 else ""
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr + diagnostic)
                     recovered = run_transaction("status", "--state", str(state), "--json")
                     self.assertEqual(recovered.returncode, 0, recovered.stderr)
                     self.assertEqual(json.loads(recovered.stdout)["phase"], "recovery-restored")

@@ -452,12 +452,12 @@ Rollback has a separate root-owned
 records the exact active (`active|inactive`) and enablement
 (`enabled|disabled|static`) state of every unit owned by the platform unit
 installer. The transaction and systemd receipts share one immutable
-`operation_id` and are validated together against both canonical release
-paths/inode identities before any runtime helper, systemd operation or receipt
-clear. The receipt also carries digest manifests for both rollback targets,
-including the live-QA runtime installer; runtime restoration must name the
-target whose manifest is being executed. It is retained on an installer,
-restart, smoke or interruption failure.
+`operation_id` and bind both canonical release paths/inode identities before
+any runtime helper, systemd operation or receipt clear. The systemd receipt
+also carries digest manifests for both rollback targets' live-QA runtime data.
+Recovery uses the immutable C helper and retains the operation ID and exact target bindings. Only the M8 rollback reconcile passes
+`--transaction-source-release`, bound to `current_before`; the restored target
+remains bound to `previous_before`, and the receipt is retained on failure.
 Recovery restores only that closed owned set, first without `--now` enablement
 and then to the recorded active state; an unsupported or malformed state fails
 closed. `--no-restart` installs the files with activation disabled and verifies
@@ -469,7 +469,7 @@ bound runtime/systemd restore before advancing to `recovery-restored`, so a
 crash in that window cannot skip runtime repair. A legacy v2
 `install`/`recovery-restored` receipt with no operation ID is recoverable only
 when the systemd receipt is absent and the candidate is inactive; that bridge
-performs receipt cleanup only and never executes retained release helpers. Runtime rollback uses each non-legacy target's immutable installer; only the exact M8 source SHA may use the transaction-bound current/candidate installer for rollback or install recovery while the original pointer topology matches. Normal candidate install, active-runtime validation and all other targets remain strict.
+performs receipt cleanup only and never executes retained release helpers.
 
 The legacy production release-abort workflow is only a compatibility bridge.
 It accepts the exact operation-less v2 `install`/`recovery-restored` receipt,

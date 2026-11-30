@@ -13,6 +13,7 @@ import textwrap
 from unittest import mock
 
 from tests.test_platform_candidate_deploy_lifecycle import _acceptance_receipt, _json_bytes
+from tests.test_platform_candidate_acceptance_receipt import _opened_install_fixture
 from tools import platform_release_transaction as transaction
 from tools import platform_workflow_input_guard as input_guard
 
@@ -449,7 +450,11 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
         adapter = self.p_release / "apps/platform_api/app/services/tournament_profile_access.py"
         adapter.parent.mkdir(parents=True)
         adapter.write_text(
-            "async def purge_legacy_profile_access_cache():\n    return 0\n",
+            "import os\n"
+            "async def purge_legacy_profile_access_cache():\n"
+            "    if os.environ.get('PLATFORM_TEST_FAIL_CACHE_PURGE') == '1':\n"
+            "        raise RuntimeError('injected isolated cache purge failure')\n"
+            "    return 0\n",
             encoding="ascii",
         )
         adapter.chmod(0o444)
@@ -564,7 +569,7 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
             if command == "close":
                 if receipt_path.exists() or receipt_path.is_symlink():
                     prior_gate = json.loads(receipt_path.read_bytes())
-                    if prior_gate.get("state") != "closed" or prior_gate.get("operation") != "install":
+                    if prior_gate.get("state") not in {"closed", "opened"} or prior_gate.get("operation") != "install":
                         raise SystemExit(1)
                 gate = {
                     "schema_version": 1, "kind": "platform-public-gate", "operation": "rollback", "state": "closed",
@@ -732,6 +737,213 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
         rollback.write_text(script_source, encoding="utf-8")
         rollback.chmod(0o755)
         return rollback, systemctl_log
+
+    def _prepare_opened_install_rollback(self, *, transition: str) -> tuple[Path, Path, tuple[int, int]]:
+        """Build a real opened-P gate, then prepare the trusted C rollback shell."""
+        self.state.unlink(missing_ok=True)
+        for name in (
+            ".release-public-gate.json", ".release-public-gate-stage.json",
+            ".candidate-host-gate.json", ".release-systemd-state.json",
+        ):
+            (self.shared / name).unlink(missing_ok=True)
+        (self.app / "current").unlink()
+        (self.app / "current").symlink_to(self.p_release)
+        (self.app / "previous").unlink()
+        (self.app / "previous").symlink_to(self.e_release)
+
+        rollback, systemctl_log = self._prepare_actual_rollback_shell()
+        snapshot = self.p_release / ".rollback" / "shared-venv-before-install"
+        transition_file = self.p_release / ".rollback" / "venv-transition"
+        freeze_digest_path = self.p_release / ".rollback" / "shared-freeze.sha256"
+        shared_venv = self.shared / "venv"
+        if transition == "exchange":
+            snapshot.mkdir(parents=True)
+            (snapshot / "bin").mkdir()
+            (snapshot / "bin" / "python").symlink_to("/usr/bin/python3.12")
+            (snapshot / "deps-version").write_text("old\n", encoding="ascii")
+            snapshot.chmod(0o755)
+            transition_file.write_text("snapshot\n", encoding="ascii")
+            transition_file.chmod(0o600)
+            freeze_digest_path.unlink(missing_ok=True)
+            (shared_venv / "deps-version").write_text("new\n", encoding="ascii")
+        elif transition == "none":
+            snapshot.unlink(missing_ok=True)
+            transition_file.write_text("unchanged\n", encoding="ascii")
+            transition_file.chmod(0o600)
+            current_freeze = self.p_release / "requirements-platform.freeze.txt"
+            freeze_digest_path.write_text(
+                hashlib.sha256(current_freeze.read_bytes()).hexdigest() + "\n", encoding="ascii"
+            )
+            freeze_digest_path.chmod(0o600)
+            (shared_venv / "deps-version").write_text("unchanged\n", encoding="ascii")
+        else:
+            self.fail(f"unsupported fixture transition: {transition}")
+        shared_venv_identity = shared_venv.stat()
+        original_identity = (shared_venv_identity.st_dev, shared_venv_identity.st_ino)
+
+        validator = self.tools / "platform_candidate_acceptance_receipt.py"
+        source = validator.read_text(encoding="utf-8")
+        source = source.replace(
+            'PUBLIC_VHOST_PATH = Path("/etc/nginx/sites-available/deadlock-platform")',
+            'PUBLIC_VHOST_PATH = Path("' + str(self.root / "nginx/sites-available/deadlock-platform") + '")',
+        )
+        source = source.replace(
+            'PUBLIC_GATE_SNIPPET_PATH = Path("/etc/nginx/snippets/oldsparky-public-gate.conf")',
+            'PUBLIC_GATE_SNIPPET_PATH = Path("' + str(self.root / "nginx/snippets/oldsparky-public-gate.conf") + '")',
+        )
+        source = source.replace(
+            'def _candidate_unit_config_digest(app_dir: Path) -> str:\n'
+            '    module = runpy.run_path(str(SYSTEMD_STATE_HELPER_PATH))\n'
+            '    return module["candidate_unit_config_digest"](app_dir)',
+            'def _candidate_unit_config_digest(app_dir: Path) -> str:\n'
+            '    return "9" * 64',
+        )
+        validator.write_text(source, encoding="utf-8")
+
+        _opened_install_fixture(
+            app=self.app,
+            candidate=self.p_release,
+            current_before=self.e_release,
+            previous_before=self.f_release,
+            candidate_source_sha=self.p_sha,
+            candidate_archive_sha=self.p_archive_sha,
+            candidate_receipt_sha=self.p_receipt_sha,
+            baseline_archive_sha=self.e_archive_sha,
+            baseline_receipt_sha=self.e_receipt_sha,
+            compatibility_sha=self.compatibility_sha,
+            nginx_root=self.root / "nginx",
+        )
+
+        # E and P application-owned privileged entrypoints are decoys. The
+        # rollback must stay on the stable C helper after current changes.
+        bomb = self.root / "release-owned-rollback-ran"
+        for release in (self.e_release, self.p_release):
+            tools_dir = release / "tools"
+            tools_dir.mkdir(exist_ok=True)
+            decoy = tools_dir / "platform_release_rollback.sh"
+            decoy.write_text(f"#!/bin/sh\nprintf reached > {str(bomb)!r}\nexit 91\n", encoding="ascii")
+            decoy.chmod(0o755)
+        return rollback, systemctl_log, original_identity
+
+    def test_opened_install_rollback_preserves_unchanged_shared_venv(self) -> None:
+        rollback, _systemctl_log, venv_identity = self._prepare_opened_install_rollback(transition="none")
+        stable_helper_digest = hashlib.sha256(rollback.read_bytes()).hexdigest()
+        result = subprocess.run(
+            [str(rollback), "--app-dir", str(self.app)], text=True, capture_output=True,
+            timeout=120, check=False,
+            env={"PATH": "/usr/bin:/bin", "HOME": "/root", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"},
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("RELEASE_ROLLBACK schema=1 status=passed class=rollback", result.stdout)
+        self.assertEqual((self.app / "current").resolve(), self.e_release)
+        self.assertEqual((self.app / "previous").resolve(), self.p_release)
+        after = (self.shared / "venv").stat()
+        self.assertEqual((after.st_dev, after.st_ino), venv_identity)
+        self.assertEqual(hashlib.sha256(rollback.read_bytes()).hexdigest(), stable_helper_digest)
+        self.assertFalse((self.root / "release-owned-rollback-ran").exists())
+        self.assertFalse(self.state.exists())
+
+    def test_opened_install_rollback_exchanges_exact_saved_baseline_venv(self) -> None:
+        rollback, _systemctl_log, _candidate_identity = self._prepare_opened_install_rollback(transition="exchange")
+        snapshot = self.p_release / ".rollback" / "shared-venv-before-install"
+        baseline_identity = snapshot.stat()
+        result = subprocess.run(
+            [str(rollback), "--app-dir", str(self.app)], text=True, capture_output=True,
+            timeout=120, check=False,
+            env={"PATH": "/usr/bin:/bin", "HOME": "/root", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"},
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("RELEASE_ROLLBACK schema=1 status=passed class=rollback", result.stdout)
+        self.assertEqual((self.app / "current").resolve(), self.e_release)
+        self.assertEqual((self.app / "previous").resolve(), self.p_release)
+        restored = (self.shared / "venv").stat()
+        self.assertEqual((restored.st_dev, restored.st_ino), (baseline_identity.st_dev, baseline_identity.st_ino))
+        self.assertEqual((self.shared / "venv" / "deps-version").read_text(encoding="ascii"), "old\n")
+        self.assertFalse((self.root / "release-owned-rollback-ran").exists())
+        self.assertFalse(self.state.exists())
+
+    def test_opened_install_rollback_recovers_after_exchange_and_pointer_interruptions(self) -> None:
+        cases = (
+            (
+                "after-exchange",
+                '        /usr/bin/python3 -I "$TRANSACTION_TOOL" exchange \\\n'
+                '          --state "$TRANSACTION_STATE" >/dev/null 2>/dev/null || return 1\n',
+            ),
+            (
+                "between-pointers",
+                '    /usr/bin/python3 -I "$TRANSACTION_TOOL" phase \\\n'
+                '      --state "$TRANSACTION_STATE" --expected venv-transitioned --phase current-switched \\\n'
+                '      >/dev/null 2>/dev/null || return 1\n',
+            ),
+        )
+        for index, (label, needle) in enumerate(cases):
+            with self.subTest(boundary=label):
+                if index:
+                    self.tearDown()
+                    self.setUp()
+                rollback, _log, _candidate_identity = self._prepare_opened_install_rollback(transition="exchange")
+                source = rollback.read_text(encoding="utf-8")
+                self.assertEqual(source.count(needle), 1, f"durable boundary changed: {label}")
+                rollback.write_text(
+                    source.replace(needle, needle + '    /bin/kill -KILL "$$" # injected transaction interruption\n', 1),
+                    encoding="utf-8",
+                )
+                rollback.chmod(0o755)
+                interrupted = subprocess.run(
+                    [str(rollback), "--app-dir", str(self.app)], text=True, capture_output=True,
+                    timeout=120, check=False,
+                    env={"PATH": "/usr/bin:/bin", "HOME": "/root", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"},
+                )
+                self.assertNotEqual(interrupted.returncode, 0, interrupted.stdout + interrupted.stderr)
+                self.assertTrue(self.state.is_file())
+                recovered = subprocess.run(
+                    [str(rollback), "--recover-pending", "--app-dir", str(self.app)],
+                    text=True, capture_output=True, timeout=120, check=False,
+                    env={"PATH": "/usr/bin:/bin", "HOME": "/root", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"},
+                )
+                self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
+                self.assertIn("class=recovery", recovered.stdout)
+                self.assertEqual((self.app / "current").resolve(), self.e_release)
+                self.assertEqual((self.app / "previous").resolve(), self.p_release)
+                self.assertEqual((self.shared / "venv" / "deps-version").read_text(encoding="ascii"), "old\n")
+                self.assertFalse(self.state.exists())
+
+    def test_opened_install_catchable_failure_after_exchange_restores_exact_preoperation_state(self) -> None:
+        rollback, _log, _candidate_identity = self._prepare_opened_install_rollback(transition="exchange")
+        source = rollback.read_text(encoding="utf-8")
+        needle = (
+            '        /usr/bin/python3 -I "$TRANSACTION_TOOL" exchange \\\n'
+            '          --state "$TRANSACTION_STATE" >/dev/null 2>/dev/null || return 1\n'
+        )
+        self.assertEqual(source.count(needle), 1)
+        rollback.write_text(source.replace(needle, needle + "        false # injected catchable failure after venv exchange\n", 1), encoding="utf-8")
+        rollback.chmod(0o755)
+        result = subprocess.run(
+            [str(rollback), "--app-dir", str(self.app)], text=True, capture_output=True,
+            timeout=120, check=False,
+            env={"PATH": "/usr/bin:/bin", "HOME": "/root", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"},
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.app / "current").resolve(), self.p_release)
+        self.assertEqual((self.app / "previous").resolve(), self.e_release)
+        self.assertEqual((self.shared / "venv" / "deps-version").read_text(encoding="ascii"), "new\n")
+        self.assertEqual((self.p_release / ".rollback/shared-venv-before-install/deps-version").read_text(encoding="ascii"), "old\n")
+        self.assertFalse(self.state.exists())
+
+    def test_opened_install_cache_purge_failure_recovers_before_activation(self) -> None:
+        rollback, _log, _candidate_identity = self._prepare_opened_install_rollback(transition="exchange")
+        result = subprocess.run(
+            [str(rollback), "--app-dir", str(self.app)], text=True, capture_output=True,
+            timeout=120, check=False,
+            env={"PATH": "/usr/bin:/bin", "HOME": "/root", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
+                 "PLATFORM_TEST_FAIL_CACHE_PURGE": "1"},
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.app / "current").resolve(), self.p_release)
+        self.assertEqual((self.app / "previous").resolve(), self.e_release)
+        self.assertEqual((self.shared / "venv" / "deps-version").read_text(encoding="ascii"), "new\n")
+        self.assertEqual((self.p_release / ".rollback/shared-venv-before-install/deps-version").read_text(encoding="ascii"), "old\n")
+        self.assertFalse(self.state.exists())
 
     def test_actual_rollback_shell_uses_temporary_services_and_gated_target_proof(self) -> None:
         rollback, systemctl_log = self._prepare_actual_rollback_shell()

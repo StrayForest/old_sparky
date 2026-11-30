@@ -6,13 +6,13 @@ import json
 import hashlib
 import io
 import re
-import os
 from pathlib import Path
 import sys
 import tempfile
 import subprocess
 import textwrap
 import unittest
+import uuid
 import zipfile
 import warnings
 
@@ -1614,10 +1614,14 @@ class RemoteWorkflowGuardContractTests(unittest.TestCase):
         self.assertIn("os.O_NOFOLLOW", helper)
         self.assertIn("os.fstat(child_fd)", helper)
 
-        run_id = str(os.getpid())
+        run_id = str((uuid.uuid4().int % (10**30 - 1)) + 1)
+        while any(
+            Path(f"/tmp/old-sparky-platform-artifact-{run_id}-{attempt}").exists()
+            or Path(f"/tmp/old-sparky-platform-artifact-{run_id}-{attempt}").is_symlink()
+            for attempt in (1, 2, 3, 4)
+        ):
+            run_id = str((uuid.uuid4().int % (10**30 - 1)) + 1)
         path = Path(f"/tmp/old-sparky-platform-artifact-{run_id}-1")
-        if path.exists() or path.is_symlink():
-            self.skipTest("test artifact directory name is already occupied")
         try:
             platform_prepare_artifact_dir.prepare(str(path))
             metadata = path.lstat()
@@ -1656,8 +1660,6 @@ class RemoteWorkflowGuardContractTests(unittest.TestCase):
                 existing.rmdir()
 
         target = Path(f"/tmp/old-sparky-platform-artifact-{run_id}-2")
-        if target.exists() or target.is_symlink():
-            self.skipTest("test symlink artifact directory name is already occupied")
         target.mkdir()
         link = Path(f"/tmp/old-sparky-platform-artifact-{run_id}-3")
         try:

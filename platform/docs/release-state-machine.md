@@ -272,11 +272,13 @@ Before the rollback pointer switch, the tool creates the separate root-owned
 `shared/.release-systemd-state.json` receipt. It contains the exact active and
 enablement state of the closed platform-owned service/timer set and the
 pre-rollback release identities. Both receipts carry one immutable operation ID;
-the systemd receipt also carries digest manifests for the helpers of both
-rollback targets, including the runtime installer and recovery orchestrator.
-Recovery validates IDs, paths, inode identities and the manifest for the
-explicit target before any helper or systemd action, restores enablement
-without `--now`, then restores active state only for the recorded units.
+the systemd receipt also carries digest manifests for both rollback targets'
+runtime data. Recovery executes the immutable C runtime helper. Only the M8
+rollback reconcile passes `--transaction-source-release`, bound to journal
+`current_before`; its restored target remains `previous_before`. Recovery
+validates IDs, paths, inode identities and the target manifest before helper
+or systemd action, then restores enablement without `--now` and active state
+only for the recorded units.
 Unsupported or malformed state is fail-closed. Completion is two-phase:
 `complete --retain-receipt`, systemd clear, then final `complete`; a crash
 after clear leaves a retryable transaction and no guessed service transition.

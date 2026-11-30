@@ -24,6 +24,7 @@ NGINX_TIMEOUT_BIN="/usr/bin/timeout"
 NGINX_CONFIG_TIMEOUT_SECONDS=30
 LIVE_QA_RUNTIME_INSTALLER=""
 ROLLBACK_RECONCILE_TRANSACTION=""
+TRANSACTION_SOURCE_RELEASE=""
 PRESERVE_LEGACY_LIVE_QA=0
 SOURCE_BOUND_LIVEQA_REUSE=0
 SOURCE_BOUND_LIVEQA_DIR="/tmp/oldsparky-source-bound-liveqa-proof"
@@ -135,6 +136,11 @@ while [[ $# -gt 0 ]]; do
     --rollback-reconcile-transaction)
       [[ $# -ge 2 ]] || { public_status failed argument >&2; exit 1; }
       ROLLBACK_RECONCILE_TRANSACTION="$2"
+      shift 2
+      ;;
+    --transaction-source-release)
+      [[ $# -ge 2 ]] || { public_status failed argument >&2; exit 1; }
+      TRANSACTION_SOURCE_RELEASE="$2"
       shift 2
       ;;
     --preserve-legacy-live-qa)
@@ -316,7 +322,8 @@ if [[ "$PRESERVE_LEGACY_LIVE_QA" -eq 1 ]]; then
     || ! -f "$TRANSACTION_STATE" || -L "$TRANSACTION_STATE" \
     || -n "$SYSTEMD_STATE" || "$PREPARE_ONLY_MODE" -ne 1 \
     || "$RUN_RESTART" -ne 0 || "$RUN_SMOKE" -ne 0 \
-    || -n "$LIVE_QA_RUNTIME_INSTALLER" ]]; then
+    || -n "$LIVE_QA_RUNTIME_INSTALLER" \
+    || -n "$TRANSACTION_SOURCE_RELEASE" ]]; then
     public_status failed legacy_liveqa_authority >&2
     exit 1
   fi
@@ -328,6 +335,11 @@ else
     && ( "$ROLLBACK_RECONCILE_TRANSACTION" != "$TRANSACTION_STATE" \
       || -z "$TRANSACTION_STATE" \
       || -z "$LIVE_QA_RUNTIME_INSTALLER" ) ]]; then
+    public_status failed liveqa_runtime >&2
+    exit 1
+  fi
+  if [[ -n "$TRANSACTION_SOURCE_RELEASE" \
+    && -z "$ROLLBACK_RECONCILE_TRANSACTION" ]]; then
     public_status failed liveqa_runtime >&2
     exit 1
   fi
@@ -538,9 +550,14 @@ PY
   fi
   if [[ "$reuse_active_liveqa" -ne 1 ]]; then
     if [[ -n "$ROLLBACK_RECONCILE_TRANSACTION" ]]; then
+      transaction_source_args=()
+      if [[ -n "$TRANSACTION_SOURCE_RELEASE" ]]; then
+        transaction_source_args=(--transaction-source-release "$TRANSACTION_SOURCE_RELEASE")
+      fi
       run_private_command runtime_reconcile "$SHARED_VENV/bin/python" -I "$LIVE_QA_RUNTIME_INSTALLER" \
         reconcile --app-dir "$APP_DIR" \
-        --rollback-transaction "$ROLLBACK_RECONCILE_TRANSACTION"
+        --rollback-transaction "$ROLLBACK_RECONCILE_TRANSACTION" \
+        "${transaction_source_args[@]}"
     else
       run_private_command runtime_reconcile "$SHARED_VENV/bin/python" -I "$LIVE_QA_RUNTIME_INSTALLER" \
         reconcile --app-dir "$APP_DIR"

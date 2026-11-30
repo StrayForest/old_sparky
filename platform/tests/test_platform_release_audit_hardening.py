@@ -308,7 +308,9 @@ class ReleaseHardeningContractTests(unittest.TestCase):
             "quiesce_runtime_writers", deploy.index('if [[ "$RESUME" -eq 0 ]]')
         )
         stage = deploy.index('"$INSTALL_TOOL" --stage-only')
-        migration = deploy.index("tools/platform_run_alembic.sh upgrade head")
+        migration = deploy.index(
+            'run_candidate_controller "$TOOLS_DIR/platform_run_alembic.sh" upgrade head'
+        )
         lock_call = deploy.rindex("acquire_release_lock\n")
         preflight = deploy.index("  release_preflight\n")
         self.assertLess(lock_call, preflight)

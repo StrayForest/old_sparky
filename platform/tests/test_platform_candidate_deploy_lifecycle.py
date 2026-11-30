@@ -624,15 +624,64 @@ with open(os.environ['PLATFORM_TEST_EVENT_LOG'],'a') as out: out.write(event+'\\
         snippet = self.root / "gate-snippet.conf"
         snippet.write_bytes(public_gate.PUBLIC_GATE_CLOSED_BYTES)
         snippet.chmod(0o644)
-        def api_died_after_host_pass(*, maintenance: bool) -> None:
-            self.assertTrue(maintenance)
+        def api_died_after_host_pass() -> None:
             raise public_gate.GateError("candidate API stopped after persisted host PASS")
+
+        closed_receipt = json.loads(gate_raw)
+        closed_receipt.update({
+            "schema_version": public_gate.RECEIPT_SCHEMA,
+            "state": "closed",
+            "app_dir": str(self.app),
+            "prior_open_receipt_sha256": None,
+            "vhost_path": str(public_gate.VHOST_AVAILABLE),
+            "vhost_before": {
+                "sha256": "9" * 64,
+                "device": 1,
+                "inode": 1,
+                "mode": 0o644,
+                "owner": 0,
+            },
+            "gate_snippet_before": None,
+            "maintenance_sha256": "a" * 64,
+            "nginx_master_pid": 123,
+            "old_workers": [],
+            "drain_timeout_seconds": 120,
+            "created_unix_ns": 1,
+            "closed_unix_ns": 2,
+            "maintenance_vhost_identity": {
+                "path": str(public_gate.VHOST_AVAILABLE),
+                "sha256": "a" * 64,
+                "device": 1,
+                "inode": 2,
+                "mode": 0o644,
+                "owner": 0,
+            },
+            "closed_receipt_sha256": gate_digest,
+            "gate_snippet_current_identity": {
+                "path": str(public_gate.PUBLIC_GATE_SNIPPET),
+                "sha256": hashlib.sha256(public_gate.PUBLIC_GATE_CLOSED_BYTES).hexdigest(),
+                "device": 1,
+                "inode": 3,
+                "mode": 0o644,
+                "owner": 0,
+            },
+            "nginx_generation_stop_proof": {
+                "unit": "nginx.service",
+                "unit_sha256": "b" * 64,
+                "old_master_pid": 122,
+                "stopped_control_group": "/system.slice/nginx.service",
+                "generation_absent": True,
+                "listeners_absent": [80, 443, 8443],
+                "new_master_pid": 123,
+                "verified_unix_ns": 2,
+            },
+        })
 
         with (
             mock.patch.object(public_gate, "_checked_absolute_directory", return_value=self.app),
             mock.patch.object(public_gate, "_checked_directory"),
             mock.patch.object(public_gate, "_canonical_release", return_value=candidate),
-            mock.patch.object(public_gate, "_load_receipt", return_value={"state": "closed"}),
+            mock.patch.object(public_gate, "_load_receipt", return_value=closed_receipt),
             mock.patch.object(public_gate, "_verify_staged_candidate"),
             mock.patch.object(public_gate, "_verify_bindings"),
             mock.patch.object(

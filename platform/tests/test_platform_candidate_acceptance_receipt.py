@@ -1,16 +1,19 @@
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
-from pathlib import Path
 import stat
 import tempfile
 import unittest
-from unittest import mock
+from collections.abc import Callable
+from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 from tools import platform_candidate_acceptance_receipt as receipt
 from tools import platform_candidate_host_smoke as host_smoke
+from tools import platform_nginx_public_gate as public_gate
 from tools import platform_workflow_input_guard as input_guard
 from tools import platform_workflow_remote_dispatch as dispatcher
 
@@ -135,6 +138,141 @@ def _baseline_compatibility_receipt(
     }
     raw = _bytes(value)
     return value, hashlib.sha256(raw).hexdigest()
+
+
+def _opened_install_fixture(
+    *,
+    app: Path,
+    candidate: Path,
+    current_before: Path,
+    previous_before: Path,
+    candidate_source_sha: str,
+    candidate_archive_sha: str,
+    candidate_receipt_sha: str,
+    baseline_archive_sha: str,
+    baseline_receipt_sha: str,
+    compatibility_sha: str,
+    nginx_root: Path,
+) -> tuple[Path, Path, Path, Path, Path]:
+    """Write a complete, opened install proof set under caller-owned temp roots."""
+    shared = app / "shared"
+    nginx_available = nginx_root / "sites-available"
+    nginx_snippets = nginx_root / "snippets"
+    nginx_available.mkdir(parents=True, exist_ok=True)
+    nginx_snippets.mkdir(parents=True, exist_ok=True)
+    vhost_path = nginx_available / "deadlock-platform"
+    gate_snippet_path = nginx_snippets / "oldsparky-public-gate.conf"
+    vhost_raw = b"candidate-vhost\n"
+    gate_raw = b"# Public-origin maintenance gate open.\n"
+    vhost_path.write_bytes(vhost_raw)
+    gate_snippet_path.write_bytes(gate_raw)
+    vhost_path.chmod(0o644)
+    gate_snippet_path.chmod(0o644)
+    operation_id = "1" * 32
+    closed = {
+        "schema_version": 2,
+        "state": "closed",
+        "operation": "install",
+        "operation_id": operation_id,
+        "app_dir": str(app),
+        "current_before": str(current_before),
+        "previous_before": str(previous_before),
+        "candidate_release": str(candidate),
+        "candidate_source_sha": candidate_source_sha,
+        "candidate_artifact_sha256": candidate_archive_sha,
+        "candidate_ci_receipt_sha256": candidate_receipt_sha,
+        "baseline_ci_receipt_sha256": baseline_receipt_sha,
+        "baseline_compatibility_receipt_sha256": compatibility_sha,
+        "prior_open_receipt_sha256": None,
+        "quiesce_state_sha256": "2" * 64,
+        "vhost_path": str(vhost_path),
+        "vhost_before": None,
+        "gate_snippet_before": None,
+        "maintenance_sha256": "3" * 64,
+        "nginx_master_pid": 123,
+        "old_workers": [],
+        "drain_timeout_seconds": 120,
+        "created_unix_ns": 1,
+        "closed_unix_ns": 2,
+        "maintenance_vhost_identity": {
+            "sha256": "4" * 64, "mode": 0o644, "owner": 0,
+        },
+        "gate_snippet_current_identity": {
+            "sha256": hashlib.sha256(public_gate.PUBLIC_GATE_CLOSED_BYTES).hexdigest(),
+            "mode": 0o644,
+            "owner": 0,
+        },
+        "nginx_generation_stop_proof": {
+            "unit": "nginx.service",
+            "unit_sha256": "5" * 64,
+            "old_master_pid": 123,
+            "stopped_control_group": "/system.slice/nginx.service",
+            "generation_absent": True,
+            "listeners_absent": [80, 443, 8443],
+            "new_master_pid": 124,
+            "verified_unix_ns": 2,
+        },
+    }
+    closed_digest = hashlib.sha256(_bytes(closed)).hexdigest()
+    stage_fields = {
+        "candidate_vhost_sha256": hashlib.sha256(vhost_raw).hexdigest(),
+        "candidate_source_vhost_sha256": "a" * 64,
+        "candidate_renderer_sha256": "b" * 64,
+        "candidate_nginx_dependencies_sha256": "6" * 64,
+        "candidate_static_sha256": "7" * 64,
+        "public_listener_inventory_sha256": "8" * 64,
+        "candidate_unit_config_sha256": "9" * 64,
+    }
+    stage = {
+        "schema_version": 1,
+        "kind": "platform-public-gate-stage",
+        "operation_id": operation_id,
+        "closed_receipt_sha256": closed_digest,
+        "candidate_release": str(candidate),
+        "candidate_source_sha": candidate_source_sha,
+        "candidate_artifact_sha256": candidate_archive_sha,
+        **stage_fields,
+    }
+    stage_raw = _bytes(stage)
+    proof = {
+        "schema_version": 1,
+        "kind": "platform-candidate-host-gate",
+        "status": "passed",
+        "operation_id": operation_id,
+        "gate_receipt_sha256": closed_digest,
+        "candidate_release": str(candidate),
+        "candidate_source_sha": candidate_source_sha,
+        "candidate_artifact_sha256": candidate_archive_sha,
+        "candidate_ci_receipt_sha256": candidate_receipt_sha,
+        "current_before": str(current_before),
+        "previous_before": str(previous_before),
+        "checks": {key: True for key in receipt.EXPECTED_HOST_CHECKS},
+        "public_gate_stage_receipt_sha256": hashlib.sha256(stage_raw).hexdigest(),
+        "baseline_compatibility_receipt_sha256": compatibility_sha,
+        "baseline_ci_receipt_sha256": baseline_receipt_sha,
+        **stage_fields,
+    }
+    proof_raw = _bytes(proof)
+    gate_path = shared / ".release-public-gate.json"
+    stage_path = shared / ".release-public-gate-stage.json"
+    proof_path = shared / ".candidate-host-gate.json"
+    gate_path.write_bytes(_bytes(closed))
+    stage_path.write_bytes(stage_raw)
+    proof_path.write_bytes(proof_raw)
+    for path in (gate_path, stage_path, proof_path):
+        path.chmod(0o600)
+    host_smoke._write_content_addressed(
+        shared / "candidate-host-evidence" / f"{hashlib.sha256(proof_raw).hexdigest()}.json",
+        proof_raw,
+    )
+    with (
+        mock.patch.object(public_gate, "VHOST_AVAILABLE", vhost_path),
+        mock.patch.object(public_gate, "PUBLIC_GATE_SNIPPET", gate_snippet_path),
+    ):
+        public_gate._record_opened(
+            gate_path, closed, closed_digest, hashlib.sha256(proof_raw).hexdigest(),
+        )
+    return gate_path, stage_path, proof_path, vhost_path, gate_snippet_path
 
 
 class CandidateAcceptanceReceiptTests(unittest.TestCase):
@@ -330,84 +468,27 @@ class CandidateAcceptanceReceiptTests(unittest.TestCase):
                 digest=compatibility_sha, collection="baseline-compatibility",
             )
 
-            nginx_dir = root / "etc" / "nginx"
-            (nginx_dir / "sites-available").mkdir(parents=True, mode=0o755)
-            (nginx_dir / "snippets").mkdir(mode=0o755)
-            vhost_path = nginx_dir / "sites-available" / "deadlock-platform"
-            gate_snippet_path = nginx_dir / "snippets" / "oldsparky-public-gate.conf"
-            vhost_raw = b"candidate-vhost\n"
-            gate_raw = b"# Public-origin maintenance gate open.\n"
-            vhost_path.write_bytes(vhost_raw)
-            gate_snippet_path.write_bytes(gate_raw)
-            vhost_path.chmod(0o644)
-            gate_snippet_path.chmod(0o644)
-            vhost_identity = {"sha256": hashlib.sha256(vhost_raw).hexdigest(), "mode": 0o644, "owner": 0}
-            open_identity = {"sha256": hashlib.sha256(gate_raw).hexdigest(), "mode": 0o644, "owner": 0}
-            operation_id = "1" * 32
-            closed = {
-                "schema_version": 2, "state": "closed", "operation": "install", "operation_id": operation_id,
-                "app_dir": str(app), "current_before": str(releases / "old"), "previous_before": str(releases / "older"),
-                "candidate_release": str(candidate), "candidate_source_sha": SOURCE_SHA,
-                "candidate_artifact_sha256": ARCHIVE_SHA, "quiesce_state_sha256": "2" * 64,
-                "candidate_ci_receipt_sha256": candidate_receipt_sha,
-                "vhost_path": "/etc/nginx/sites-available/deadlock-platform", "vhost_before": None,
-                "gate_snippet_before": None, "maintenance_sha256": "3" * 64, "nginx_master_pid": 123,
-                "old_workers": [], "drain_timeout_seconds": 120, "created_unix_ns": 1,
-                "closed_unix_ns": 2, "maintenance_vhost_identity": {"sha256": "4" * 64, "mode": 0o644, "owner": 0},
-                "baseline_compatibility_receipt_sha256": compatibility_sha,
-                "baseline_ci_receipt_sha256": baseline_receipt_sha,
-            }
-            closed_digest = hashlib.sha256(_bytes(closed)).hexdigest()
-            opened = dict(closed)
-            opened.update({
-                "state": "opened", "closed_receipt_sha256": closed_digest, "opened_unix_ns": 3, "candidate_vhost_identity": vhost_identity,
-                "gate_snippet_open_identity": open_identity,
-            })
-
-            stage = {
-                "schema_version": 1, "kind": "platform-public-gate-stage", "operation_id": operation_id,
-                "closed_receipt_sha256": closed_digest, "candidate_release": str(candidate),
-                "candidate_source_sha": SOURCE_SHA, "candidate_artifact_sha256": ARCHIVE_SHA,
-                "candidate_vhost_sha256": vhost_identity["sha256"], "candidate_nginx_dependencies_sha256": "6" * 64,
-                "candidate_source_vhost_sha256": "a" * 64, "candidate_renderer_sha256": "b" * 64,
-                "candidate_static_sha256": "7" * 64, "public_listener_inventory_sha256": "8" * 64,
-                "candidate_unit_config_sha256": "9" * 64,
-            }
-            stage_raw = _bytes(stage)
-            (shared / ".release-public-gate-stage.json").write_bytes(stage_raw)
-            (shared / ".release-public-gate-stage.json").chmod(0o600)
-            proof = {
-                "schema_version": 1, "kind": "platform-candidate-host-gate", "status": "passed",
-                "operation_id": operation_id, "gate_receipt_sha256": closed_digest,
-                "candidate_release": str(candidate), "candidate_source_sha": SOURCE_SHA,
-                "candidate_artifact_sha256": ARCHIVE_SHA, "current_before": closed["current_before"],
-                "candidate_ci_receipt_sha256": candidate_receipt_sha,
-                "previous_before": closed["previous_before"],
-                "checks": {key: True for key in receipt.EXPECTED_HOST_CHECKS},
-                "public_gate_stage_receipt_sha256": hashlib.sha256(stage_raw).hexdigest(),
-                "candidate_vhost_sha256": stage["candidate_vhost_sha256"],
-                "candidate_source_vhost_sha256": stage["candidate_source_vhost_sha256"],
-                "candidate_renderer_sha256": stage["candidate_renderer_sha256"],
-                "candidate_nginx_dependencies_sha256": stage["candidate_nginx_dependencies_sha256"],
-                "candidate_static_sha256": stage["candidate_static_sha256"],
-                "public_listener_inventory_sha256": stage["public_listener_inventory_sha256"],
-                "candidate_unit_config_sha256": "9" * 64,
-                "baseline_compatibility_receipt_sha256": compatibility_sha,
-                "baseline_ci_receipt_sha256": baseline_receipt_sha,
-            }
-            proof_raw = _bytes(proof)
-            opened["candidate_host_proof_sha256"] = hashlib.sha256(proof_raw).hexdigest()
-            (shared / ".release-public-gate.json").write_bytes(_bytes(opened))
-            (shared / ".release-public-gate.json").chmod(0o600)
-            (shared / ".candidate-host-gate.json").write_bytes(proof_raw)
-            (shared / ".candidate-host-gate.json").chmod(0o600)
-            host_smoke._write_content_addressed(
-                shared / "candidate-host-evidence" / f"{hashlib.sha256(proof_raw).hexdigest()}.json",
-                proof_raw,
+            gate_path, _stage_path, proof_path, vhost_path, gate_snippet_path = _opened_install_fixture(
+                app=app,
+                candidate=candidate,
+                current_before=releases / "old",
+                previous_before=releases / "older",
+                candidate_source_sha=SOURCE_SHA,
+                candidate_archive_sha=ARCHIVE_SHA,
+                candidate_receipt_sha=candidate_receipt_sha,
+                baseline_archive_sha=baseline_archive_sha,
+                baseline_receipt_sha=baseline_receipt_sha,
+                compatibility_sha=compatibility_sha,
+                nginx_root=root / "etc" / "nginx",
             )
+            opened = json.loads(gate_path.read_bytes())
+            self.assertEqual(public_gate._load_receipt(gate_path), opened)
+            closed_digest = opened["closed_receipt_sha256"]
+            proof_raw = proof_path.read_bytes()
+            proof = json.loads(proof_raw)
             # The archive is an exact fallback if the canonical slot has since
             # been rotated by a later operation.
-            (shared / ".candidate-host-gate.json").write_bytes(b'{"status":"passed"}\n')
+            proof_path.write_bytes(b'{"status":"passed"}\n')
 
             with (
                 mock.patch.object(receipt, "APP_DIR", app),
@@ -425,9 +506,54 @@ class CandidateAcceptanceReceiptTests(unittest.TestCase):
             self.assertEqual(result["state"], "opened")
             self.assertEqual(result["closed_receipt_sha256"], closed_digest)
 
+            def reject_gate_mutation(
+                mutate: Callable[[dict[str, object]], object], reason: str,
+            ) -> None:
+                changed_gate = copy.deepcopy(opened)
+                mutate(changed_gate)
+                gate_path.write_bytes(_bytes(changed_gate))
+                gate_path.chmod(0o600)
+                with (
+                    mock.patch.object(receipt, "APP_DIR", app),
+                    mock.patch.object(receipt, "PUBLIC_VHOST_PATH", vhost_path),
+                    mock.patch.object(receipt, "PUBLIC_GATE_SNIPPET_PATH", gate_snippet_path),
+                    mock.patch.object(receipt, "_candidate_unit_config_digest", return_value="9" * 64),
+                    self.assertRaisesRegex(receipt.ReceiptError, reason),
+                ):
+                    receipt.verify_opened_gate(
+                        app_dir=app, source_sha=SOURCE_SHA, release_slug=RELEASE_SLUG,
+                        archive_sha256=ARCHIVE_SHA, candidate_receipt_sha256=candidate_receipt_sha,
+                        baseline_source_sha=baseline_source_sha, baseline_release_slug=baseline_release_slug,
+                        baseline_archive_sha256=baseline_archive_sha, baseline_receipt_sha256=baseline_receipt_sha,
+                        baseline_compatibility_receipt_sha256=compatibility_sha,
+                    )
+                gate_path.write_bytes(_bytes(opened))
+                gate_path.chmod(0o600)
+
+            reject_gate_mutation(
+                lambda value: value.pop("prior_open_receipt_sha256"),
+                "candidate_gate_receipt_binding_invalid",
+            )
+            reject_gate_mutation(
+                lambda value: value.pop("nginx_generation_stop_proof"),
+                "candidate_gate_receipt_binding_invalid",
+            )
+            reject_gate_mutation(
+                lambda value: value["nginx_generation_stop_proof"].update(
+                    listeners_absent=[80, 443]
+                ),
+                "candidate_gate_generation_proof_invalid",
+            )
+            reject_gate_mutation(
+                lambda value: value["nginx_generation_stop_proof"].update(
+                    old_master_pid=999
+                ),
+                "candidate_gate_generation_proof_invalid",
+            )
+
             (shared / "candidate-host-evidence" / f"{hashlib.sha256(proof_raw).hexdigest()}.json").unlink()
             proof["checks"][next(iter(receipt.EXPECTED_HOST_CHECKS))] = False
-            (shared / ".candidate-host-gate.json").write_bytes(_bytes(proof))
+            proof_path.write_bytes(_bytes(proof))
             with (
                 mock.patch.object(receipt, "APP_DIR", app),
                 mock.patch.object(receipt, "PUBLIC_VHOST_PATH", vhost_path),

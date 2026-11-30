@@ -216,6 +216,8 @@ HOST_TOOLS_PROVISIONING_FILES = frozenset(
         "platform/tools/platform_release_systemd_state.py",
         "platform/tools/platform_release_timing.py",
         "platform/tools/platform_release_transaction.py",
+        "platform/tools/platform_recover_pending.sh",
+        "platform/tools/platform_live_qa_runtime_install.py",
         "platform/tools/platform_workflow_input_guard.py",
         "platform/tools/platform_workflow_remote_dispatch.py",
         "platform/tools/platform_ci_classifier.py",
@@ -241,6 +243,11 @@ HOST_TOOLS_PROVISIONING_FILES = frozenset(
         "platform/tests/test_platform_nginx_public_gate.py",
         "platform/tests/test_platform_candidate_acceptance_receipt.py",
         "platform/tests/test_platform_candidate_rollback_lifecycle.py",
+        "platform/tests/test_platform_live_qa_runtime_install.py",
+        "platform/tests/test_platform_live_qa_wrappers.py",
+        "platform/tests/test_platform_release_audit_hardening.py",
+        "platform/tests/test_platform_release_venv_rollback.py",
+        "platform/tests/test_platform_remote_workflow_guards.py",
         ".github/workflows/platform-security.yml",
         ".github/workflows/platform-production-recovery-bootstrap-abort.yml",
         ".github/workflows/platform-production-release-recover.yml",
@@ -272,6 +279,20 @@ CANDIDATE_PACKAGING_FILES = frozenset(
 )
 CANDIDATE_PACKAGING_REASON = (
     "trusted candidate-packaging change requires full verification and is non-deployable"
+)
+
+LIVE_QA_RUNTIME_C_FILES = frozenset(
+    {
+        "platform/tools/platform_live_qa_runtime_install.py",
+        "platform/tests/test_platform_live_qa_runtime_install.py",
+    }
+)
+C_RUNTIME_ENTRYPOINTS = frozenset(
+    {
+        "platform/tools/platform_recover_pending.sh",
+        "platform/tools/platform_release_restore_runtime.sh",
+        "platform/tools/platform_recovery_bootstrap.py",
+    }
 )
 
 # Recovery-bootstrap changes are intentionally a full-CI route with no
@@ -589,8 +610,16 @@ def _is_host_tools_provisioning_only(files: Sequence[str]) -> bool:
     """Recognize the exact trusted C controller source family plus docs."""
 
     files = route_files_without_root_guide(files)
+    # Runtime-sensitive helpers stay on the deployable route when changed on
+    # their own. They are source-only in C only alongside an immutable C
+    # recovery/controller entry point that packages and executes that code.
+    has_unbundled_live_qa_runtime = any(path in LIVE_QA_RUNTIME_C_FILES for path in files)
     return bool(
         any(path in HOST_TOOLS_PROVISIONING_FILES for path in files)
+        and (
+            not has_unbundled_live_qa_runtime
+            or any(path in C_RUNTIME_ENTRYPOINTS for path in files)
+        )
         and all(
             path in HOST_TOOLS_PROVISIONING_FILES or path.startswith(DOCS_PREFIX)
             for path in files

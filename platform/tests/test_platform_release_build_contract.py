@@ -567,8 +567,7 @@ class PlatformReleaseBuildContractTests(unittest.TestCase):
         )
 
     def _install_supervisor_fixture(
-        self,
-        root: Path, *, include_cpu_diagnostic_tool: bool = False
+        self, root: Path
     ) -> tuple[Path, Path, Path, Path]:
         """Install an exact supervisor copy under the production path shape.
 
@@ -655,24 +654,12 @@ class PlatformReleaseBuildContractTests(unittest.TestCase):
             """
         )
 
-        host_tool_files = (
-            "platform_workflow_remote_dispatch.py",
-            "platform_workflow_input_guard.py",
-            "platform_prepare_artifact_dir.py",
-            "platform_retained_load_export_executor.py",
-            "platform_production_deploy_supervisor.sh",
-            "platform_release_lock.sh",
-            "platform_release_preflight.sh",
-            "platform_validate_release_artifact.py",
-            "platform_safe_env_exec.py",
-            "platform_render_service_envs.py",
-            "platform_validate_edge_policy.py",
-            "platform_configure_shared_env.py",
-            "platform_update_cloudflare_ips.py",
-            "platform_storage_evidence_summary.py",
-        )
-        if include_cpu_diagnostic_tool:
-            host_tool_files += ("platform_cpu_diagnostic_plan.py",)
+        from tools import platform_host_tools_bundle
+
+        # The deployed C supervisor requires the complete immutable generation.
+        # The fixture used to model only the v4 subset, which now fails before
+        # the intended injected preflight/cleanup boundary.
+        host_tool_files = platform_host_tools_bundle.HOST_TOOL_FILES
         for name in host_tool_files:
             destination = generation_dir / name
             if name == "platform_release_lock.sh":
@@ -1874,13 +1861,21 @@ class PlatformReleaseBuildContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="host-tools-deploy-layout-") as temporary:
             fixture_root = Path(temporary)
             layouts = host_tools_bundle.SUPPORTED_LAYOUTS
-            v3_layout, v4_layout = layouts
+            layouts_by_version = {
+                str(layout["toolset_version"]): layout for layout in layouts
+            }
+            v3_layout = layouts_by_version["production-host-tools-v3"]
+            v4_layout = layouts_by_version["production-host-tools-v4"]
+            v5_layout = layouts_by_version["production-host-tools-v5"]
             v3_paths = prepare_contract(fixture_root / "v3", v3_layout)
             v4_paths = prepare_contract(fixture_root / "v4", v4_layout)
+            v5_paths = prepare_contract(fixture_root / "v5", v5_layout)
             v3_valid = run_embedded_validator(v3_paths)
             v4_valid = run_embedded_validator(v4_paths)
             self.assertEqual(v3_valid.returncode, 0, v3_valid.stderr)
             self.assertEqual(v4_valid.returncode, 0, v4_valid.stderr)
+            v5_rejected = run_embedded_validator(v5_paths)
+            self.assertNotEqual(v5_rejected.returncode, 0)
             self.assertNotIn("platform_cpu_diagnostic_plan.py", v3_paths[-1].read_text(encoding="ascii"))
             self.assertIn("platform_cpu_diagnostic_plan.py", v4_paths[-1].read_text(encoding="ascii"))
 
@@ -3502,7 +3497,7 @@ class PlatformReleaseBuildContractTests(unittest.TestCase):
             "platform_retained_load_lock_open", release_supervisor
         )
         candidate = workflow.index(
-            'candidate_deploy="$bootstrap_dir/$artifact_slug/tools/platform_release_deploy.sh"'
+            'candidate_deploy="$host_tools_dir/platform_release_deploy.sh"'
         )
         profile = workflow.index('case "$runtime_profile" in', candidate)
         final_lock_check = workflow.index(
@@ -5043,7 +5038,7 @@ fail 'private lock detail must not cross the public channel'
         with tempfile.TemporaryDirectory() as temporary:
             fixture_root = Path(temporary)
             fixture, release_lock, retained_lock, generation_dir = self._install_supervisor_fixture(
-                fixture_root, include_cpu_diagnostic_tool=True
+                fixture_root
             )
 
             def cleanup_fixture() -> None:
@@ -5693,12 +5688,14 @@ fail 'private lock detail must not cross the public channel'
 
             noisy_candidate = root / "noisy-candidate"
             noisy_candidate.write_text(
-                "#!/usr/bin/python3\n"
+                "#!/usr/bin/env bash\n"
+                "exec /usr/bin/python3 - <<'PYNOISY'\n"
                 "import os\n"
                 "os.write(1, ('CANDIDATE_DEADLINE=' + os.environ.get('PLATFORM_CANDIDATE_DEADLINE_MONOTONIC_NS', '') + '\\n').encode())\n"
                 "os.write(1, b'PRIVATE_CANDIDATE_STDOUT_SENTINEL' + b'x' * 70000)\n"
                 "os.write(2, b'PRIVATE_CANDIDATE_STDERR_SENTINEL' + b'y' * 70000)\n"
-                "raise SystemExit(23)\n",
+                "raise SystemExit(23)\n"
+                "PYNOISY\n",
                 encoding="ascii",
             )
             noisy_candidate.chmod(0o700)
@@ -6672,9 +6669,7 @@ fail 'private lock detail must not cross the public channel'
         with tempfile.TemporaryDirectory(prefix="deploy-artifact-errors-") as tmp:
             fixture_root = Path(tmp)
             supervisor, release_lock, retained_lock, generation_dir = (
-                self._install_supervisor_fixture(
-                    fixture_root, include_cpu_diagnostic_tool=True
-                )
+                self._install_supervisor_fixture(fixture_root)
             )
 
             def cleanup_fixture() -> None:
@@ -6755,8 +6750,25 @@ fail 'private lock detail must not cross the public channel'
                 run_id = str(int(run_id) + 1)
                 artifact_dir = Path(f"/tmp/old-sparky-platform-artifact-{run_id}-1")
             release_slug = f"gha-{run_id}-1-{target_sha[:12]}"
+            baseline_sha = "b" * 40
+            baseline_run_id = str(int(run_id) + 1)
+            baseline_slug = f"gha-{baseline_run_id}-1-{baseline_sha[:12]}"
 
-            def prepare_artifact() -> None:
+            from tests.test_platform_candidate_deploy_lifecycle import (
+                _acceptance_receipt,
+                _json_bytes,
+            )
+
+            def store_receipt(relative: str, raw: bytes) -> tuple[Path, str]:
+                digest = hashlib.sha256(raw).hexdigest()
+                path = runtime / "shared" / relative / f"{digest}.json"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(raw)
+                os.chown(path, 0, 0)
+                os.chmod(path, 0o600)
+                return path, digest
+
+            def prepare_artifact() -> tuple[Path, str, Path, Path, str, Path]:
                 artifact_dir.mkdir(mode=0o700)
                 os.chown(artifact_dir, 0, 0)
                 os.chmod(artifact_dir, 0o700)
@@ -6781,6 +6793,80 @@ fail 'private lock detail must not cross the public channel'
                 provenance.write_text("{}\n", encoding="ascii")
                 os.chown(provenance, 0, 0)
                 os.chmod(provenance, 0o600)
+                candidate_archive_sha = hashlib.sha256(artifact.read_bytes()).hexdigest()
+                candidate_receipt, _candidate_receipt_sha = store_receipt(
+                    f"candidate-acceptance/{release_slug}",
+                    _acceptance_receipt(
+                        target_sha, release_slug, candidate_archive_sha, run_id, "1"
+                    ),
+                )
+                baseline_archive_sha = "9" * 64
+                baseline_receipt, _baseline_receipt_sha = store_receipt(
+                    f"candidate-acceptance/{baseline_slug}",
+                    _acceptance_receipt(
+                        baseline_sha,
+                        baseline_slug,
+                        baseline_archive_sha,
+                        baseline_run_id,
+                        "1",
+                    ),
+                )
+
+                def identity(
+                    source: str, slug: str, archive_sha: str, origin_run: str
+                ) -> dict[str, str]:
+                    return {
+                        "source_sha": source,
+                        "release_slug": slug,
+                        "artifact_sha256": archive_sha,
+                        "release_json_sha256": "6" * 64,
+                        "outer_artifact_id": "9001",
+                        "outer_artifact_digest": "sha256:" + "c" * 64,
+                        "run_id": origin_run,
+                        "run_attempt": "1",
+                    }
+
+                compatibility = {
+                    "schema_version": 1,
+                    "kind": "platform-candidate-baseline-compatibility",
+                    "status": "passed",
+                    "baseline": identity(
+                        baseline_sha, baseline_slug, baseline_archive_sha, baseline_run_id
+                    ),
+                    "candidate": identity(
+                        target_sha, release_slug, candidate_archive_sha, run_id
+                    ),
+                    "alembic": {
+                        "baseline_head": "head_a",
+                        "candidate_head": "head_a",
+                        "baseline_revisions_sha256": "7" * 64,
+                        "candidate_revisions_sha256": "7" * 64,
+                        "revision_count": 1,
+                    },
+                    "checks": dict(
+                        platform_workflow_input_guard.BASELINE_COMPATIBILITY_CHECKS
+                    ),
+                }
+                compatibility_raw = _json_bytes(compatibility)
+                platform_workflow_input_guard.validate_baseline_compatibility_receipt(
+                    compatibility,
+                    hashlib.sha256(compatibility_raw).hexdigest(),
+                    baseline_archive=compatibility["baseline"],
+                    candidate_archive=compatibility["candidate"],
+                )
+                compatibility_path, _compatibility_sha = store_receipt(
+                    f"baseline-compatibility/{baseline_slug}", compatibility_raw
+                )
+                self.assertEqual(candidate_receipt.parent.name, release_slug)
+                self.assertEqual(baseline_receipt.parent.name, baseline_slug)
+                return (
+                    artifact,
+                    candidate_archive_sha,
+                    candidate_receipt,
+                    baseline_receipt,
+                    baseline_archive_sha,
+                    compatibility_path,
+                )
 
             def cleanup_artifact() -> None:
                 if artifact_dir.is_dir() and not artifact_dir.is_symlink():
@@ -6791,7 +6877,14 @@ fail 'private lock detail must not cross the public channel'
 
             for failure, child_status, reason in failure_cases:
                 with self.subTest(failure=failure):
-                    prepare_artifact()
+                    (
+                        artifact,
+                        candidate_archive_sha,
+                        candidate_receipt,
+                        baseline_receipt,
+                        baseline_archive_sha,
+                        compatibility_receipt,
+                    ) = prepare_artifact()
                     bootstrap_record.unlink(missing_ok=True)
                     command = [
                         str(supervisor),
@@ -6800,6 +6893,20 @@ fail 'private lock detail must not cross the public channel'
                         "deploy",
                         str(artifact_dir),
                         "baseline",
+                        generation_dir.name,
+                        "0" * 64,
+                        "1" * 64,
+                        "",
+                        str(candidate_receipt),
+                        hashlib.sha256(candidate_receipt.read_bytes()).hexdigest(),
+                        candidate_archive_sha,
+                        str(baseline_receipt),
+                        hashlib.sha256(baseline_receipt.read_bytes()).hexdigest(),
+                        baseline_archive_sha,
+                        baseline_sha,
+                        baseline_slug,
+                        str(compatibility_receipt),
+                        hashlib.sha256(compatibility_receipt.read_bytes()).hexdigest(),
                     ]
                     expected_marker = (
                         "RELEASE_DEPLOY schema=1 status=failed class=artifact "
@@ -6855,7 +6962,7 @@ fail 'private lock detail must not cross the public channel'
             fixture_root = Path(temporary)
             supervisor, release_lock, retained_lock, generation_dir = (
                 self._install_supervisor_fixture(
-                    fixture_root, include_cpu_diagnostic_tool=True
+                    fixture_root
                 )
             )
 
@@ -6996,11 +7103,11 @@ fail 'private lock detail must not cross the public channel'
         )
         self.assertLess(stage, second_deferred)
         post_activation_preflight = deploy.rfind("release_preflight")
-        self.assertGreater(post_activation_preflight, second_deferred)
+        self.assertEqual(post_activation_preflight, second_deferred)
         self.assertNotIn(
             "--defer-active-alembic-revision-check",
-            deploy[post_activation_preflight:],
-            "post-activation preflight must check the active candidate graph",
+            deploy[post_activation_preflight + len("release_preflight"):],
+            "the staged checks defer only the active graph comparison",
         )
 
         supervisor = (TOOLS_DIR / "platform_production_deploy_supervisor.sh").read_text(
@@ -10003,7 +10110,10 @@ cleanup
 
     def test_deployment_handoff_accepts_only_closed_baseline_tuple(self) -> None:
         from tools.platform_workflow_input_guard import WorkflowInputError
-        from tools.platform_workflow_input_guard import validate_deployment_payload
+        from tools.platform_workflow_input_guard import (
+            validate_deployment_payload,
+            validate_release_baseline_payload,
+        )
 
         target_sha = "a" * 40
         host_tools = {
@@ -10037,7 +10147,25 @@ cleanup
             "release_ino": 9,
             "pending_operation": False,
         }
-        payload = {
+        validated = validate_release_baseline_payload(baseline)
+        self.assertEqual(validated, baseline)
+
+        for field, invalid_value in (
+            ("pending_operation", True),
+            ("source_sha", "not-a-source-sha"),
+            ("current_link_ino", True),
+        ):
+            with self.subTest(field=field):
+                invalid = {**baseline, field: invalid_value}
+                with self.assertRaises(WorkflowInputError):
+                    validate_release_baseline_payload(invalid)
+        extra = {**baseline, "caller_claim": "ignored"}
+        with self.assertRaises(WorkflowInputError):
+            validate_release_baseline_payload(extra)
+        # The former schema-3 host-tools-plus-baseline tuple is not a runtime
+        # deployment authorization. Deploys now require the exact accepted
+        # candidate, active-baseline and compatibility evidence envelope.
+        preflight = {
             "schema": 3,
             "mode": "deploy",
             "runtime_profile": "baseline",
@@ -10050,26 +10178,6 @@ cleanup
             "host_tools": host_tools,
             "baseline_identity": baseline,
         }
-        validated = validate_deployment_payload(payload)
-        self.assertEqual(validated["schema"], "3")
-        self.assertEqual(validated["baseline_identity"], baseline)
-
-        for field, invalid_value in (
-            ("pending_operation", True),
-            ("source_sha", "not-a-source-sha"),
-            ("current_link_ino", True),
-        ):
-            with self.subTest(field=field):
-                invalid = dict(payload)
-                invalid["baseline_identity"] = {**baseline, field: invalid_value}
-                with self.assertRaises(WorkflowInputError):
-                    validate_deployment_payload(invalid)
-        extra = dict(payload)
-        extra["baseline_identity"] = {**baseline, "caller_claim": "ignored"}
-        with self.assertRaises(WorkflowInputError):
-            validate_deployment_payload(extra)
-        preflight = dict(payload)
-        preflight["mode"] = "preflight"
         with self.assertRaises(WorkflowInputError):
             validate_deployment_payload(preflight)
 
