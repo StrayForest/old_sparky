@@ -2355,6 +2355,105 @@ class ReleaseCaptureProbeTests(unittest.TestCase):
             self.assertEqual(report_value["release_phases"]["operation_id"], "b" * 32)
             self.assertEqual(report_value["release_phases"]["phase_status"], "partial")
 
+        # Execute the production pointer-transition block itself. A healthy
+        # two-pointer upgrade must close the phase only after the durable
+        # pointers-switched boundary; a failed transition remains partial.
+        deploy_path = Path(__file__).resolve().parents[1] / "tools/platform_release_deploy.sh"
+        deploy_source = deploy_path.read_text(encoding="utf-8")
+        pointer_block = deploy_source.split('phase="$(transaction_phase)"\n', 1)[1].split(
+            '\nif [[ "$phase" == "activation-pending" ]]; then', 1
+        )[0]
+        shell_fixture = textwrap.dedent("""\
+            set -euo pipefail
+            phase=migration-applied
+            transaction_phase() { printf '%s\\n' "$phase"; }
+            set_phase() {
+              [[ "$phase" == "$1" ]] || return 1
+              [[ "${FAIL_TO:-}" != "$2" ]] || return 1
+              phase="$2"
+            }
+            timing_record() { printf '%s %s\\n' "$1" "$2"; }
+        """) + pointer_block + '\nprintf \'FINAL %s\\n\' "$phase"\n'
+        with tempfile.TemporaryDirectory() as directory:
+            fixture_shared = Path(directory) / "shared"
+            fixture_shared.mkdir(mode=0o700)
+            fixture_state = fixture_shared / f".release-timing-{identity['release_slug']}.json"
+            fixture_real_lstat = Path.lstat
+
+            def fixture_root_owned_lstat(path: Path):
+                info = fixture_real_lstat(path)
+                if path in {fixture_shared, fixture_state}:
+                    return SimpleNamespace(
+                        st_mode=info.st_mode,
+                        st_uid=0,
+                        st_gid=0,
+                        st_nlink=info.st_nlink,
+                        st_size=info.st_size,
+                    )
+                return info
+
+            transaction_tool = Path(directory) / "transaction-tool.py"
+            transaction_tool.write_text(
+                "#!/usr/bin/python3\nraise SystemExit(0)\n", encoding="utf-8"
+            )
+
+            def run_pointer_fixture(fail_to: str = "") -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    ["bash", "-c", shell_fixture],
+                    env={
+                        **os.environ,
+                        "TRANSACTION_TOOL": str(transaction_tool),
+                        "TRANSACTION_STATE": str(Path(directory) / "transaction.json"),
+                        "CURRENT_BEFORE": "/releases/old",
+                        "CANDIDATE": "/releases/candidate",
+                        "FAIL_TO": fail_to,
+                    },
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+
+            healthy = run_pointer_fixture()
+            self.assertEqual(healthy.returncode, 0, healthy.stderr)
+            self.assertEqual(
+                healthy.stdout.splitlines(),
+                ["pointer_activation start", "pointer_activation end", "FINAL activation-pending"],
+            )
+            interrupted = run_pointer_fixture("current-switched")
+            self.assertEqual(interrupted.returncode, 1, interrupted.stderr)
+            self.assertEqual(interrupted.stdout.splitlines(), ["pointer_activation start"])
+
+            # Feed both real shell outcomes through the source-bound sidecar:
+            # successful pointer activation is complete; a failed transition
+            # remains partial and has no fabricated end timestamp.
+            with patch.object(Path, "lstat", fixture_root_owned_lstat):
+                for result, expected_status in (
+                    (healthy, "complete"),
+                    (interrupted, "partial"),
+                ):
+                    release_timing.init(SimpleNamespace(state=str(fixture_state), **identity))
+                    for line in result.stdout.splitlines():
+                        if line.startswith("pointer_activation "):
+                            _, edge = line.split()
+                            release_timing.record(SimpleNamespace(
+                                state=str(fixture_state), phase="pointer_activation", edge=edge,
+                                operation_id="c" * 32, **identity,
+                            ))
+                    marker_output = io.StringIO()
+                    with redirect_stdout(marker_output):
+                        release_timing.export(SimpleNamespace(
+                            state=str(fixture_state), outcome="passed", **identity,
+                        ))
+                    timing_payload = json.loads(base64.b64decode(
+                        marker_output.getvalue().strip().split("payload_b64=", 1)[1]
+                    ))
+                    self.assertEqual(timing_payload["phase_status"], expected_status)
+                    pointer_phase = timing_payload["phases"]["pointer_activation"]
+                    if expected_status == "complete":
+                        self.assertIsNotNone(pointer_phase["end_at"])
+                    else:
+                        self.assertIsNone(pointer_phase["end_at"])
+
         # Exercise the deployed workflow's actual source staging, output bridge,
         # checkout cleanup, consumer guard, collection and private cleanup. The
         # fixture is a local Git repository; no Actions, network or SSH services

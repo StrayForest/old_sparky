@@ -1904,9 +1904,6 @@ case "$phase" in
     fi
     ;;
 esac
-if [[ "$phase" == "pointers-switched" || "$phase" == "activation-pending" ]]; then
-  timing_record pointer_activation end
-fi
 case "$phase" in
   previous-switched)
     /usr/bin/python3 -I "$TRANSACTION_TOOL" switch-pointer \
@@ -1922,6 +1919,9 @@ case "$phase" in
     phase=pointers-switched
     ;;
 esac
+if [[ "$phase" == "pointers-switched" || "$phase" == "activation-pending" ]]; then
+  timing_record pointer_activation end
+fi
 case "$phase" in
   pointers-switched)
     set_phase pointers-switched activation-pending || exit 1
