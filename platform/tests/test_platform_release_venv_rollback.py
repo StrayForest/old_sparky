@@ -349,6 +349,27 @@ class PlatformReleaseVenvRollbackTests(unittest.TestCase):
             "--phase",
             "migration-pending",
         )
+        self.run_script(
+            TRANSACTION_TOOL,
+            "phase",
+            "--state",
+            str(state),
+            "--expected",
+            "migration-pending",
+            "--phase",
+            "migration-applied",
+        )
+        self.run_script(
+            TRANSACTION_TOOL,
+            "switch-pointer",
+            "--state",
+            str(state),
+            "--name",
+            "previous",
+            "--target",
+            str(current_release),
+        )
+        typed_state = state.read_bytes()
 
         # A pre-upgrade receipt is not guessed into the new service-state
         # schema. Recovery must fail closed until an operator has a compatible
@@ -402,6 +423,21 @@ class PlatformReleaseVenvRollbackTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 2)
         self.assertTrue(state.exists())
+        rejected_legacy_authorization = self.run_script(
+            TRANSACTION_TOOL,
+            "authorize-recovery",
+            "--state",
+            str(state),
+            "--confirm",
+            "MIGRATION_NOT_REVERSED",
+            check=False,
+        )
+        self.assertEqual(rejected_legacy_authorization.returncode, 2)
+        self.assertTrue(state.exists())
+        # A schema-v2 receipt cannot gain typed recovery authority from a
+        # confirmation alone. Restore the valid schema-v3 receipt to exercise
+        # the explicit migration-not-reversed path separately.
+        state.write_bytes(typed_state)
         self.run_script(
             TRANSACTION_TOOL,
             "authorize-recovery",
@@ -1769,6 +1805,32 @@ else:
 
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual((self.app_dir / "current").resolve(), current_release)
+        self.assertEqual((self.app_dir / "previous").resolve(), current_release)
+        state = self.shared_dir / TRANSACTION_STATE_NAME
+        self.assertTrue(state.is_file())
+        before_recovery = state.read_bytes()
+        generic_recovery = self.run_script(
+            TRANSACTION_TOOL,
+            "recover",
+            "--retain",
+            "--state",
+            str(state),
+            check=False,
+        )
+        self.assertEqual(generic_recovery.returncode, 2)
+        self.assertEqual(state.read_bytes(), before_recovery)
+        self.assertEqual((self.app_dir / "current").resolve(), current_release)
+        self.assertEqual((self.app_dir / "previous").resolve(), current_release)
+        self.run_script(
+            TRANSACTION_TOOL,
+            "authorize-recovery",
+            "--state",
+            str(state),
+            "--confirm",
+            "MIGRATION_NOT_REVERSED",
+        )
+        self.run_script(TRANSACTION_TOOL, "recover", "--state", str(state))
+        self.assertEqual((self.app_dir / "current").resolve(), current_release)
         self.assertEqual((self.app_dir / "previous").resolve(), protected_release)
         self.assertEqual(
             (self.shared_dir / "venv" / "deps-version").read_text(), "old\n"
@@ -1864,13 +1926,50 @@ else:
 
                 self.assertNotEqual(result.returncode, 0)
                 self.assertTrue((self.shared_dir / "venv").is_dir())
-                self.assertTrue((self.shared_dir / TRANSACTION_STATE_NAME).is_file())
-                self.run_script(
-                    ROLLBACK_SCRIPT,
-                    "--recover-pending",
-                    "--app-dir",
-                    str(self.app_dir),
-                )
+                state = self.shared_dir / TRANSACTION_STATE_NAME
+                self.assertTrue(state.is_file())
+                if label == "after-previous-pointer":
+                    self.assertEqual(
+                        (self.app_dir / "current").resolve(), current_release
+                    )
+                    self.assertEqual(
+                        (self.app_dir / "previous").resolve(), current_release
+                    )
+                    before_recovery = state.read_bytes()
+                    generic_recovery = self.run_script(
+                        TRANSACTION_TOOL,
+                        "recover",
+                        "--retain",
+                        "--state",
+                        str(state),
+                        check=False,
+                    )
+                    self.assertEqual(generic_recovery.returncode, 2)
+                    self.assertEqual(state.read_bytes(), before_recovery)
+                    self.assertEqual(
+                        (self.app_dir / "current").resolve(), current_release
+                    )
+                    self.assertEqual(
+                        (self.app_dir / "previous").resolve(), current_release
+                    )
+                    self.run_script(
+                        TRANSACTION_TOOL,
+                        "authorize-recovery",
+                        "--state",
+                        str(state),
+                        "--confirm",
+                        "MIGRATION_NOT_REVERSED",
+                    )
+                    self.run_script(
+                        TRANSACTION_TOOL, "recover", "--state", str(state)
+                    )
+                else:
+                    self.run_script(
+                        ROLLBACK_SCRIPT,
+                        "--recover-pending",
+                        "--app-dir",
+                        str(self.app_dir),
+                    )
                 self.assertEqual((self.app_dir / "current").resolve(), current_release)
                 if previous_present:
                     self.assertEqual(

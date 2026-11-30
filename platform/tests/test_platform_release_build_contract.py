@@ -5078,15 +5078,62 @@ fail 'private lock detail must not cross the public channel'
 
             self.addCleanup(cleanup_artifact)
 
+            def deploy_args(profile: str) -> list[str]:
+                candidate_receipt_sha = "d" * 64
+                candidate_archive_sha = "e" * 64
+                baseline_receipt_sha = "f" * 64
+                baseline_archive_sha = "a" * 64
+                compatibility_sha = "b" * 64
+                baseline_sha = "c" * 40
+                baseline_slug = f"gha-987-1-{baseline_sha[:12]}"
+                runtime = fixture_root / "runtime"
+                host_tools_sha = generation_dir.name
+                manifest_sha = "9" * 64
+                capabilities_sha = "8" * 64
+                return [
+                    target_sha,
+                    release_slug,
+                    "deploy",
+                    str(artifact),
+                    profile,
+                    host_tools_sha,
+                    manifest_sha,
+                    capabilities_sha,
+                    "e30=",  # canonical base64 for the deliberately incomplete identity
+                    str(
+                        runtime
+                        / "shared/candidate-acceptance"
+                        / release_slug
+                        / f"{candidate_receipt_sha}.json"
+                    ),
+                    candidate_receipt_sha,
+                    candidate_archive_sha,
+                    str(
+                        runtime
+                        / "shared/candidate-acceptance"
+                        / baseline_slug
+                        / f"{baseline_receipt_sha}.json"
+                    ),
+                    baseline_receipt_sha,
+                    baseline_archive_sha,
+                    baseline_sha,
+                    baseline_slug,
+                    str(
+                        runtime
+                        / "shared/baseline-compatibility"
+                        / baseline_slug
+                        / f"{compatibility_sha}.json"
+                    ),
+                    compatibility_sha,
+                ]
+
             def run(*arguments: str) -> subprocess.CompletedProcess[str]:
+                if arguments == (release_slug, "deploy"):
+                    supervisor_args = deploy_args("baseline")
+                else:
+                    supervisor_args = [target_sha, *arguments, str(artifact), "baseline"]
                 return subprocess.run(
-                    [
-                        str(fixture),
-                        target_sha,
-                        *arguments,
-                        str(artifact),
-                        "baseline",
-                    ],
+                    [str(fixture), *supervisor_args],
                     env={
                         **os.environ,
                         "PLATFORM_TEST_RUNTIME": str(fixture_root / "runtime"),
@@ -5107,14 +5154,7 @@ fail 'private lock detail must not cross the public channel'
                 self.assertEqual(sentinel.read_bytes(), b"must-survive-early-failure\n")
 
             rejected_profile = subprocess.run(
-                [
-                    str(fixture),
-                    target_sha,
-                    release_slug,
-                    "deploy",
-                    str(artifact),
-                    "invalid-profile",
-                ],
+                [str(fixture), *deploy_args("invalid-profile")],
                 env={
                     **os.environ,
                     "PLATFORM_TEST_RUNTIME": str(fixture_root / "runtime"),
@@ -5157,7 +5197,7 @@ fail 'private lock detail must not cross the public channel'
 
             cleaned = run(release_slug, "deploy")
             self.assertNotEqual(cleaned.returncode, 0)
-            self.assertFalse(artifact.exists())
+            self.assertFalse(artifact.exists(), cleaned.stdout + cleaned.stderr)
             self.assertFalse(artifact.is_symlink())
 
     def _assert_supervisor_fixture_guard_blocks_unsupported_contexts(self) -> None:
@@ -5877,11 +5917,13 @@ fail 'private lock detail must not cross the public channel'
                 "release_slug={slug}\n"
             )
             diagnostic_candidate.write_text(
-                "#!/usr/bin/python3\n"
+                "#!/bin/bash\n"
+                "exec /usr/bin/python3 - <<'PYDIAGNOSTIC'\n"
                 "import sys\n"
                 f"sys.stderr.write({accepted_diag!r}.format(slug={diagnostic_expected_slug!r}))\n"
                 f"sys.stderr.write({cleanup_marker!r}.format(slug={diagnostic_expected_slug!r}))\n"
-                "raise SystemExit(23)\n",
+                "raise SystemExit(23)\n"
+                "PYDIAGNOSTIC\n",
                 encoding="ascii",
             )
             diagnostic_candidate.chmod(0o700)
@@ -7111,9 +7153,14 @@ fail 'private lock detail must not cross the public channel'
         )
         self.assertLess(stage, second_deferred)
         self.assertEqual(
-            deploy.count("--defer-active-alembic-revision-check"),
-            2,
-            "only the initial and staged pre-migration gates defer active graph parity",
+            deploy.count("run_release_preflight_quiet --defer-active-alembic-revision-check"),
+            1,
+            "only the initial pre-migration gate defers active graph parity",
+        )
+        self.assertEqual(
+            deploy.count("release_preflight --defer-active-alembic-revision-check"),
+            1,
+            "only the staged pre-migration gate defers active graph parity",
         )
 
         supervisor = (TOOLS_DIR / "platform_production_deploy_supervisor.sh").read_text(

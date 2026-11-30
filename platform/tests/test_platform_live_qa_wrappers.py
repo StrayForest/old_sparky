@@ -2773,7 +2773,7 @@ class LiveQaWrapperContractTests(unittest.TestCase):
                 0,
             )
         self.assertEqual(stdout.getvalue(), "control+qa@example.invalid\n")
-        self.assertEqual(stderr.getvalue(), "")
+        self.assertEqual(stderr.getvalue(), "remote workflow input is invalid\n")
 
         invalid_payloads = (
             '{"schema":1,"control_email":"private@example.invalid","extra":0}\n',
@@ -5629,7 +5629,7 @@ class LiveQaWrapperContractTests(unittest.TestCase):
             )
         run.assert_not_called()
         popen.assert_not_called()
-        self.assertEqual(stderr.getvalue(), "")
+        self.assertEqual(stderr.getvalue(), "remote workflow input is invalid\n")
         self.assertNotIn("$(id)", stderr.getvalue())
 
         # A deploy handoff without the final immutable host-tools contract is

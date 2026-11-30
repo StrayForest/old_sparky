@@ -45,6 +45,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.root = Path(self.temp_dir.name)
         self._release_lock = None
+        self._failure_diagnostics: list[dict[str, object]] = []
         try:
             self._release_lock = lock_support.create_test_lock("recovery")
             self.release_lock_path = self._release_lock.path
@@ -70,6 +71,32 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         try:
+            outcome = getattr(self, "_outcome", None)
+            result = getattr(outcome, "result", None)
+            recorded = (
+                list(getattr(result, "failures", ()))
+                + list(getattr(result, "errors", ()))
+            )
+            if self._failure_diagnostics and any(
+                test is self or getattr(test, "test_case", None) is self
+                for test, _ in recorded
+            ):
+                # The directory is private to this fixture and is removed
+                # immediately below. Surface only bounded synthetic state so
+                # a failed assertion can identify the first child failure.
+                diagnostic = self._failure_diagnostics[-1]
+                diagnostic_path = self.root / ".recovery-failure-diagnostic.json"
+                diagnostic_path.write_text(
+                    json.dumps(diagnostic, sort_keys=True, separators=(",", ":"))
+                    + "\n",
+                    encoding="ascii",
+                )
+                diagnostic_path.chmod(0o600)
+                sys.stderr.write(
+                    "RECOVERY_FIXTURE_FAILURE_DIAGNOSTIC "
+                    + json.dumps(diagnostic, sort_keys=True, separators=(",", ":"))
+                    + "\n"
+                )
             if self._release_lock is not None:
                 self._release_lock.cleanup()
         finally:
@@ -5708,27 +5735,75 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
     def test_content_addressed_c_recovery_helper_identity_survives_pointer_flip(
         self,
     ) -> None:
-        """The C recovery authority stays fixed while release pointers move."""
+        """The bootstrap entrypoint and stable rollback shim stay C-bound."""
 
         generation = self.install_recovery_generation()
         current = self.add_release("recovery-helper-current-e")
         previous = self.add_release("recovery-helper-previous-p")
         marker = self.root / "release-helper-decoy-executed"
+        stable_recovery = self.shared / ".release-recovery"
+        stable_recovery.mkdir(mode=0o755)
+        stable_helper_log = self.root / "stable-recovery-helper.log"
+        stable_helper = stable_recovery / "platform_release_rollback.sh"
+        stable_helper.write_text(
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            f"printf '%s\\n' \"$*\" >> {str(stable_helper_log)!r}\n"
+            f"current=$(/usr/bin/readlink -f -- {str(self.app_dir / 'current')!r})\n"
+            f"previous=$(/usr/bin/readlink -f -- {str(self.app_dir / 'previous')!r})\n"
+            f"printf 'pointers=%s,%s\\n' \"$current\" \"$previous\" >> {str(stable_helper_log)!r}\n",
+            encoding="utf-8",
+        )
+        stable_helper.chmod(0o755)
+        lock_helper = stable_recovery / "platform_release_lock.sh"
+        lock_helper.write_text(
+            "PLATFORM_RELEASE_LOCK_CONFLICT_EXIT_CODE=73\n"
+            "platform_release_lock_supervise() { export PLATFORM_RELEASE_LOCK_SUPERVISED=1; }\n"
+            "platform_release_lock_open() { return 0; }\n"
+            "platform_release_lock_close() { :; }\n",
+            encoding="ascii",
+        )
+        lock_helper.chmod(0o755)
+        shim_source = self.tools_dir / "platform_release_recovery_shim.sh"
+        trusted_shim = self.root / "trusted-c-platform-release-recovery-shim.sh"
+        shutil.copy2(shim_source, trusted_shim)
+        trusted_shim.chmod(0o755)
         for release, label in ((current, "E"), (previous, "P")):
             tools = release / "tools"
             tools.mkdir()
-            decoy = tools / "platform_release_rollback.sh"
-            decoy.write_text(
-                "#!/usr/bin/env bash\n"
-                f"printf '%s\\n' {label!r} >> {str(marker)!r}\n"
-                "exit 99\n",
-                encoding="utf-8",
-            )
-            decoy.chmod(0o755)
+            for name in (recovery.ENTRYPOINT, "platform_release_rollback.sh"):
+                decoy = tools / name
+                decoy.write_text(
+                    "#!/usr/bin/env bash\n"
+                    f"printf '%s\\n' {label!r} >> {str(marker)!r}\n"
+                    "exit 99\n",
+                    encoding="utf-8",
+                )
+                decoy.chmod(0o755)
         (self.app_dir / "current").symlink_to(current)
         (self.app_dir / "previous").symlink_to(previous)
 
-        helper = generation / "platform_release_rollback.sh"
+        shim_env = {
+            "PATH": "/usr/bin:/bin",
+            "HOME": str(self.root),
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8",
+            "PLATFORM_APP_DIR": str(self.app_dir),
+        }
+        result = subprocess.run(
+            [str(trusted_shim), "--app-dir", str(self.app_dir), "--fixture-token", "before"],
+            text=True,
+            capture_output=True,
+            timeout=10,
+            check=False,
+            env=shim_env,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        before_log = stable_helper_log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(before_log[0], f"--app-dir {self.app_dir} --fixture-token before")
+        self.assertEqual(before_log[1], f"pointers={current},{previous}")
+
+        helper = generation / recovery.ENTRYPOINT
         self.assertTrue(helper.is_file())
         helper_sha = hashlib.sha256(helper.read_bytes()).hexdigest()
         recovery._validate_generation_tree(
@@ -5740,22 +5815,33 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         helper_record = next(
             record
             for record in manifest["files"]
-            if record["path"] == "platform_release_rollback.sh"
+            if record["path"] == recovery.ENTRYPOINT
         )
+        self.assertEqual(manifest["entrypoint"], recovery.ENTRYPOINT)
         self.assertEqual(helper_record["sha256"], helper_sha)
-        self.assertEqual(helper.read_bytes(), ROLLBACK_SCRIPT.read_bytes())
-        shim = (self.tools_dir / "platform_release_recovery_shim.sh").read_text(
+        self.assertEqual(helper_record["mode"], recovery.EXECUTABLE_MODE)
+        self.assertEqual(
+            helper.read_bytes(), (self.tools_dir / recovery.ENTRYPOINT).read_bytes()
+        )
+
+        # The rollback shim is a separate host-tools member, installed as a
+        # stable release handoff. It dispatches to shared/.release-recovery,
+        # never through the mutable current release tools directory.
+        shim_source = (self.tools_dir / "platform_release_recovery_shim.sh").read_text(
             encoding="utf-8"
         )
+        self.assertIn('RECOVERY_DIR="$SHARED_DIR/.release-recovery"', shim_source)
         self.assertIn(
-            'RECOVERY_TOOL="$RECOVERY_DIR/platform_release_rollback.sh"', shim
+            'RECOVERY_TOOL="$RECOVERY_DIR/platform_release_rollback.sh"',
+            shim_source,
         )
-        self.assertIn('exec "$RECOVERY_TOOL" "${ORIGINAL_ARGS[@]}"', shim)
-        self.assertNotIn('current/tools/platform_release_rollback.sh', shim)
+        self.assertIn('exec "$RECOVERY_TOOL" "${ORIGINAL_ARGS[@]}"', shim_source)
+        self.assertNotIn('current/tools/platform_release_rollback.sh', shim_source)
 
         # Model the durable pointer flip without dispatching through either
-        # release's mutable tools directory.  The selected recovery authority
-        # remains the verified, content-addressed C generation.
+        # release's mutable tools directory. The bootstrap entrypoint remains
+        # in the verified generation, while the rollback shim remains bound
+        # to the stable shared recovery bundle.
         for name, target in (("current", previous), ("previous", current)):
             temporary = self.app_dir / f".{name}.pointer-test"
             temporary.symlink_to(target)
@@ -5763,6 +5849,18 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
 
         self.assertEqual((self.app_dir / "current").resolve(), previous)
         self.assertEqual((self.app_dir / "previous").resolve(), current)
+        result = subprocess.run(
+            [str(trusted_shim), "--app-dir", str(self.app_dir), "--fixture-token", "after-pointer-flip"],
+            text=True,
+            capture_output=True,
+            timeout=10,
+            check=False,
+            env=shim_env,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        after_log = stable_helper_log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(after_log[2], f"--app-dir {self.app_dir} --fixture-token after-pointer-flip")
+        self.assertEqual(after_log[3], f"pointers={previous},{current}")
         self.assertEqual(generation.parent, self.shared / ".release-recovery" / "generations")
         recovery._validate_generation_tree(
             generation,
@@ -8096,9 +8194,8 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         script = self.bind_test_systemctl(script, systemctl)
         script = script.replace("/usr/bin/curl", "/usr/bin/true")
         if needle is not None:
-            self.assertIn(needle, script)
             assert replacement is not None
-            script = script.replace(needle, replacement, 1)
+            script = self.replace_unique_fault_needle(script, needle, replacement)
         target = self.root / name
         target.write_text(script)
         target.chmod(0o755)
@@ -8130,9 +8227,9 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         self, name: str, needle: str, replacement: str
     ) -> Path:
         script = RUNTIME_RESTORE_SCRIPT.read_text()
-        self.assertIn(needle, script)
+        script = self.replace_unique_fault_needle(script, needle, replacement)
         target = self.root / name
-        target.write_text(script.replace(needle, replacement, 1))
+        target.write_text(script)
         target.chmod(0o755)
         self.install_test_lock_helper(target.parent / "platform_release_lock.sh")
         shutil.copy2(
@@ -8971,9 +9068,9 @@ output.chmod(0o600)
         script = self.script_with_physical_tools(source)
         script = self.bind_test_systemctl(script, systemctl)
         script = script.replace("/usr/bin/curl", "/usr/bin/true")
-        self.assertIn(needle, script)
+        script = self.replace_unique_fault_needle(script, needle, replacement)
         target = self.root / name
-        target.write_text(script.replace(needle, replacement, 1))
+        target.write_text(script)
         target.chmod(0o755)
         return target
 
@@ -9077,8 +9174,7 @@ output.chmod(0o600)
             'preflight_output="$(/usr/bin/true',
             1,
         )
-        self.assertIn(needle, script)
-        script = script.replace(needle, replacement, 1)
+        script = self.replace_unique_fault_needle(script, needle, replacement)
         script = self.bind_test_systemctl(script, systemctl)
         script = script.replace("/usr/bin/curl", "/usr/bin/true")
         target = self.root / name
@@ -9242,6 +9338,80 @@ output.chmod(0o600)
         self.assertIn(needle, script)
         return script.replace(needle, f'TOOLS_DIR="{self.tools_dir}"', 1)
 
+    def replace_unique_fault_needle(
+        self, script: str, needle: str, replacement: str
+    ) -> str:
+        count = script.count(needle)
+        self.assertEqual(
+            count,
+            1,
+            f"fault injection must bind one source boundary; found {count} matches",
+        )
+        instrumented = script.replace(needle, replacement, 1)
+        self.assertEqual(
+            instrumented.count(replacement),
+            1,
+            "fault injection replacement must remain uniquely identifiable",
+        )
+        return instrumented
+
+    def _failure_state_snapshot(
+        self,
+        script: Path,
+        command: list[str],
+        returncode: int,
+        stdout: str,
+        stderr: str,
+    ) -> dict[str, object]:
+        def tail(path: Path, limit: int = 1200) -> str | None:
+            try:
+                return path.read_text(encoding="utf-8", errors="replace")[-limit:]
+            except OSError:
+                return None
+
+        state_path = self.shared / STATE_NAME
+        state_bytes: bytes | None = None
+        phase: object = None
+        try:
+            state_bytes = state_path.read_bytes()
+            phase = json.loads(state_bytes).get("phase")
+        except (OSError, ValueError):
+            pass
+        pointers: dict[str, str | None] = {}
+        for name in ("current", "previous"):
+            pointer = self.app_dir / name
+            try:
+                pointers[name] = os.readlink(pointer) if pointer.is_symlink() else None
+            except OSError:
+                pointers[name] = None
+        fixture_files = {}
+        for name in (
+            "systemd-state.json",
+            "systemd-enabled.json",
+            "systemctl.log",
+            "isolated-c-systemd-installer.log",
+        ):
+            value = tail(self.root / name, 1200)
+            if value is not None:
+                fixture_files[name] = value
+        return {
+            "returncode": returncode,
+            "script": script.name,
+            "command": [
+                Path(value).name if index == 0 else value
+                for index, value in enumerate(command)
+            ],
+            "stdout_tail": stdout[-1200:],
+            "stderr_tail": stderr[-1200:],
+            "journal_present": state_bytes is not None,
+            "journal_phase": phase,
+            "journal_sha256": (
+                hashlib.sha256(state_bytes).hexdigest() if state_bytes else None
+            ),
+            "pointers": pointers,
+            "fixture_state": fixture_files,
+        }
+
     def bind_test_systemctl(self, script: str, systemctl: Path) -> str:
         script = script.replace("/usr/bin/systemctl", str(systemctl))
         assignment = f'SYSTEMCTL_BIN="{systemctl}"'
@@ -9290,7 +9460,9 @@ output.chmod(0o600)
         # Recovery helpers include the real C unit installer. Keep its write
         # destination inside this test's temp tree even when a child helper
         # defaults to /etc/systemd/system.
-        command_env["PLATFORM_SYSTEMD_DIR"] = str(self.root / "systemd-destination")
+        systemd_destination = self.root / "systemd-destination"
+        systemd_destination.mkdir(exist_ok=True)
+        command_env["PLATFORM_SYSTEMD_DIR"] = str(systemd_destination)
         if script.name == RECOVERY_WRAPPER.name:
             # The immutable wrapper intentionally emits a public status only;
             # tests may capture the first private guard from their temp
@@ -9318,6 +9490,13 @@ output.chmod(0o600)
             check=False,
             timeout=120,
         )
+        if result.returncode != 0:
+            self._failure_diagnostics.append(
+                self._failure_state_snapshot(
+                    script, command, result.returncode, result.stdout, result.stderr
+                )
+            )
+            del self._failure_diagnostics[:-3]
         if signal.getsignal(signal.SIGTERM) != inherited_sigterm:
             raise AssertionError("release test child changed the parent SIGTERM disposition")
         if check and result.returncode != 0:

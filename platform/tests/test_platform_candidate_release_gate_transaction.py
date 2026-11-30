@@ -120,7 +120,7 @@ class CandidateReleaseGateTransactionTests(unittest.TestCase):
             (app / "current").unlink()
             (app / "current").symlink_to(candidate)
             (app / "previous").unlink()
-            (app / "previous").symlink_to(previous_before)
+            (app / "previous").symlink_to(current_before)
             MODULE._verify_recovery_pointers(record)
 
             record["recovery_authorized_from_phase"] = "previous-switched"

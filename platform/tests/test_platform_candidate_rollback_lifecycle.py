@@ -14,6 +14,7 @@ from unittest import mock
 
 from tests.test_platform_candidate_deploy_lifecycle import _acceptance_receipt, _json_bytes
 from tests.test_platform_candidate_acceptance_receipt import _opened_install_fixture
+from tools import platform_nginx_public_gate as public_gate
 from tools import platform_release_transaction as transaction
 from tools import platform_workflow_input_guard as input_guard
 
@@ -231,27 +232,68 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
             "baseline_ci_receipt_sha256": self.e_receipt_sha,
             "baseline_compatibility_receipt_sha256": self.compatibility_sha,
         })
-        gate = {
-            "schema_version": 1,
-            "kind": "platform-public-gate",
+        fixture_vhost = self.shared / ".fixture-nginx-vhost"
+        fixture_snippet = self.shared / ".fixture-nginx-snippet"
+        fixture_vhost.write_text("fixture maintenance vhost\n", encoding="ascii")
+        fixture_vhost.chmod(0o644)
+        fixture_snippet.write_bytes(public_gate.PUBLIC_GATE_CLOSED_BYTES)
+        fixture_snippet.chmod(0o644)
+        vhost_info = fixture_vhost.stat()
+        close_time = 1_800_000_000_000_000_000
+        close_intent = {
+            "schema_version": public_gate.RECEIPT_SCHEMA,
+            "state": "closing",
             "operation": "install",
-            "state": "closed",
             "operation_id": "a" * 32,
             "app_dir": str(self.app),
+            "current_before": str(self.e_release),
+            "previous_before": str(self.f_release),
             "candidate_release": str(self.p_release),
             "candidate_source_sha": self.p_sha,
             "candidate_artifact_sha256": self.p_archive_sha,
             "candidate_ci_receipt_sha256": self.p_receipt_sha,
             "baseline_ci_receipt_sha256": self.e_receipt_sha,
             "baseline_compatibility_receipt_sha256": self.compatibility_sha,
+            "prior_open_receipt_sha256": None,
             "quiesce_state_sha256": "d" * 64,
-            "current_before": str(self.e_release),
-            "previous_before": str(self.f_release),
+            "vhost_path": str(fixture_vhost),
+            "vhost_before": {
+                "sha256": hashlib.sha256(fixture_vhost.read_bytes()).hexdigest(),
+                "device": vhost_info.st_dev,
+                "inode": vhost_info.st_ino,
+                "mode": 0o644,
+                "owner": vhost_info.st_uid,
+            },
+            "gate_snippet_before": public_gate._file_identity(fixture_snippet),
+            "maintenance_sha256": "e" * 64,
+            "nginx_master_pid": 101,
+            "old_workers": [],
+            "drain_timeout_seconds": 120,
+            "created_unix_ns": close_time - 1,
+        }
+        gate = {
+            **close_intent,
+            "state": "closed",
+            "closed_unix_ns": close_time,
+            "closed_receipt_sha256": hashlib.sha256(public_gate._json_bytes(close_intent)).hexdigest(),
+            "maintenance_vhost_identity": public_gate._file_identity(fixture_vhost),
+            "gate_snippet_current_identity": public_gate._file_identity(fixture_snippet),
+            "nginx_generation_stop_proof": {
+                "unit": "nginx.service",
+                "unit_sha256": "b" * 64,
+                "old_master_pid": 99,
+                "stopped_control_group": "/system.slice/nginx.service",
+                "generation_absent": True,
+                "listeners_absent": [80, 443, 8443],
+                "new_master_pid": 101,
+                "verified_unix_ns": close_time,
+            },
         }
         gate_path = self.shared / ".release-public-gate.json"
         gate_raw = _json_bytes(gate)
         gate_path.write_bytes(gate_raw)
         gate_path.chmod(0o600)
+        self.assertEqual(public_gate._load_receipt(gate_path), gate)
         record["public_gate_operation_id"] = gate["operation_id"]
         record["public_gate_receipt_sha256"] = hashlib.sha256(gate_raw).hexdigest()
         record["public_gate_quiesce_sha256"] = "d" * 64
@@ -578,17 +620,97 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
             state_raw = state_path.read_bytes()
             tx = json.loads(state_raw)
             if command == "close":
-                prior_gate = json.loads(receipt_path.read_bytes())
+                prior_raw = receipt_path.read_bytes()
+                prior_gate = gate_module._load_receipt(receipt_path)
                 if (
                     prior_gate.get("state") == "closed"
                     and prior_gate.get("operation") == "rollback"
                     and prior_gate.get("operation_id") == tx.get("operation_id")
                 ):
-                    pass
-                elif prior_gate.get("state") == "opened" and prior_gate.get("operation") == "install":
+                    if (
+                        prior_gate.get("app_dir") != str(app)
+                        or prior_gate.get("candidate_release") != tx.get("public_gate_target_release")
+                        or prior_gate.get("candidate_source_sha") != tx.get("public_gate_target_source_sha")
+                        or prior_gate.get("candidate_artifact_sha256") != tx.get("public_gate_target_artifact_sha256")
+                        or prior_gate.get("candidate_ci_receipt_sha256") != tx.get("public_gate_target_ci_receipt_sha256")
+                        or prior_gate.get("baseline_ci_receipt_sha256") != tx.get("baseline_ci_receipt_sha256")
+                        or prior_gate.get("baseline_compatibility_receipt_sha256") != tx.get("baseline_compatibility_receipt_sha256")
+                        or prior_gate.get("current_before") != tx.get("current_before")
+                        or prior_gate.get("previous_before") != tx.get("previous_before")
+                        or prior_gate.get("current_before") != opts.get("--expected-current")
+                        or prior_gate.get("previous_before") != opts.get("--expected-previous")
+                        or prior_gate.get("candidate_release") != opts.get("--candidate-release")
+                        or (str((app / "current").resolve()) if (app / "current").exists() else None)
+                            != tx.get("current_before")
+                        or (str((app / "previous").resolve()) if (app / "previous").exists() else None)
+                            != tx.get("previous_before")
+                        or prior_gate.get("prior_open_receipt_sha256") != tx.get("public_gate_prior_open_receipt_sha256")
+                        or prior_gate.get("maintenance_vhost_identity") != gate_module._file_identity(fixture_vhost)
+                    ):
+                        raise SystemExit("same-operation closed receipt binding mismatch")
+                    bound_receipt = tx.get("public_gate_receipt_sha256")
+                    if bound_receipt is None:
+                        if (
+                            tx.get("public_gate_operation_id") is not None
+                            or tx.get("public_gate_quiesce_sha256") is not None
+                            or prior_gate.get("quiesce_state_sha256")
+                                != hashlib.sha256(state_raw).hexdigest()
+                        ):
+                            raise SystemExit("unbound closed receipt quiesce mismatch")
+                    elif (
+                        bound_receipt != hashlib.sha256(prior_raw).hexdigest()
+                        or tx.get("public_gate_operation_id") != prior_gate.get("operation_id")
+                        or tx.get("public_gate_quiesce_sha256")
+                            != prior_gate.get("quiesce_state_sha256")
+                    ):
+                        raise SystemExit("bound closed receipt digest mismatch")
+                    if receipt_path.read_bytes() != prior_raw:
+                        raise SystemExit("closed receipt changed during adoption")
+                    raise SystemExit(0)
+                elif (prior_gate.get("operation") == "install"
+                      and prior_gate.get("state") in {"opened", "closed"}):
                     prior_digest = hashlib.sha256(receipt_path.read_bytes()).hexdigest()
-                    if prior_digest != tx.get("public_gate_prior_open_receipt_sha256"):
-                        raise SystemExit(1)
+                    if prior_gate.get("state") == "opened":
+                        if prior_digest != tx.get("public_gate_prior_open_receipt_sha256"):
+                            raise SystemExit(1)
+                    else:
+                        forward_digest = tx.get("forward_install_journal_sha256")
+                        evidence_path = shared / "forward-release-evidence" / f"{forward_digest}.json"
+                        try:
+                            forward_raw = evidence_path.read_bytes()
+                            forward = json.loads(forward_raw)
+                        except (OSError, json.JSONDecodeError, TypeError):
+                            raise SystemExit(1)
+                        if (
+                            not isinstance(forward_digest, str)
+                            or hashlib.sha256(forward_raw).hexdigest() != forward_digest
+                            or forward.get("operation") != "install"
+                            or forward.get("recovery_authorized_from_phase") not in {
+                                "activation-pending", "services-restarted", "nginx-pending",
+                                "host-smoke-passed", "nginx-applied", "smoke-passed",
+                                "systemd-activation-pending", "systemd-activated", "activation-committed",
+                            }
+                            or forward.get("public_gate_receipt_sha256") != prior_digest
+                            or forward.get("public_gate_operation_id") != prior_gate.get("operation_id")
+                            or prior_gate.get("candidate_release") != forward.get("candidate_release")
+                            or prior_gate.get("candidate_source_sha") != forward.get("candidate_source_sha")
+                            or prior_gate.get("candidate_artifact_sha256") != forward.get("candidate_artifact_sha256")
+                            or prior_gate.get("candidate_ci_receipt_sha256") != forward.get("candidate_ci_receipt_sha256")
+                            or prior_gate.get("baseline_ci_receipt_sha256") != forward.get("baseline_ci_receipt_sha256")
+                            or prior_gate.get("baseline_compatibility_receipt_sha256") != forward.get("baseline_compatibility_receipt_sha256")
+                            or prior_gate.get("quiesce_state_sha256") != forward.get("public_gate_quiesce_sha256")
+                            or tx.get("current_before") != forward.get("candidate_release")
+                            or tx.get("previous_before") != forward.get("current_before")
+                        ):
+                            raise SystemExit(1)
+                        archive_dir = shared / "public-gate-receipts"
+                        archive_dir.mkdir(mode=0o700, exist_ok=True)
+                        archive = archive_dir / f"{prior_digest}.json"
+                        if archive.exists() and archive.read_bytes() != receipt_path.read_bytes():
+                            raise SystemExit(1)
+                        if not archive.exists():
+                            archive.write_bytes(receipt_path.read_bytes())
+                            archive.chmod(0o600)
                     gate = dict(prior_gate)
                     for key in ("closed_receipt_sha256", "opened_unix_ns", "candidate_vhost_identity",
                                 "gate_snippet_open_identity", "candidate_host_proof_sha256"):
@@ -603,7 +725,9 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
                         "candidate_ci_receipt_sha256": tx["public_gate_target_ci_receipt_sha256"],
                         "baseline_ci_receipt_sha256": tx["baseline_ci_receipt_sha256"],
                         "baseline_compatibility_receipt_sha256": tx["baseline_compatibility_receipt_sha256"],
-                        "prior_open_receipt_sha256": prior_digest,
+                        "prior_open_receipt_sha256": (
+                            prior_digest if prior_gate.get("state") == "opened" else None
+                        ),
                         "current_before": tx["current_before"], "previous_before": tx["previous_before"],
                         "quiesce_state_sha256": hashlib.sha256(state_raw).hexdigest(),
                         "vhost_path": str(fixture_vhost),
@@ -621,13 +745,17 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
                             "generation_absent": True, "listeners_absent": [80, 443, 8443],
                             "new_master_pid": 102, "verified_unix_ns": close_time},
                     })
-                    gate["closed_receipt_sha256"] = hashlib.sha256(gate_module._json_bytes(gate)).hexdigest()
+                    gate["closed_receipt_sha256"] = (
+                        prior_digest if prior_gate.get("state") == "closed"
+                        else hashlib.sha256(gate_module._json_bytes(gate)).hexdigest()
+                    )
                     raw = gate_module._json_bytes(gate)
                     receipt_path.write_bytes(raw); receipt_path.chmod(0o600)
+                    gate_module._load_receipt(receipt_path)
                 else:
                     raise SystemExit(1)
             elif command == "verify-closed":
-                gate = json.loads(receipt_path.read_bytes())
+                gate = gate_module._load_receipt(receipt_path)
                 if gate.get("state") != "closed": raise SystemExit(1)
             elif command == "stage-candidate-public":
                 gate_raw = receipt_path.read_bytes(); gate = json.loads(gate_raw)
@@ -780,6 +908,15 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
 
         script_source = (TOOLS_ROOT / "platform_release_rollback.sh").read_text(encoding="utf-8")
         script_source = script_source.replace('SYSTEMCTL_BIN="/usr/bin/systemctl"', f'SYSTEMCTL_BIN="{systemctl}"')
+        xtrace_path = self.root / "rollback-shell-xtrace.log"
+        trace_setup = (
+            "set -euo pipefail\n"
+            f"exec 9>>{str(xtrace_path)!r}\n"
+            "BASH_XTRACEFD=9\n"
+            "set -x\n"
+        )
+        self.assertEqual(script_source.count("set -euo pipefail\n"), 1)
+        script_source = script_source.replace("set -euo pipefail\n", trace_setup, 1)
         rollback = self.tools / "platform_release_rollback.sh"
         rollback.write_text(script_source, encoding="utf-8")
         rollback.chmod(0o755)
@@ -914,9 +1051,20 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
                 phase = "unreadable"
         events = self.tools / "platform_nginx_public_gate.events"
         event_text = events.read_text(encoding="ascii") if events.is_file() else ""
+        trace_path = self.root / "rollback-shell-xtrace.log"
+        trace_text = ""
+        if trace_path.is_file():
+            try:
+                lines = trace_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                trace_text = "\nrollback shell private trace (tail):\n" + "\n".join(lines[-80:])
+                if len(trace_text) > 12_000:
+                    trace_text = trace_text[-12_000:]
+            except OSError:
+                trace_text = "\nrollback shell private trace unavailable"
         return (
             result.stdout + result.stderr
             + f"\nopened rollback journal phase={phase}; gate events={event_text!r}"
+            + trace_text
         )
 
     def test_opened_install_rollback_preserves_unchanged_shared_venv(self) -> None:
