@@ -2,7 +2,7 @@
 
 - Status: Active source of current production state
 - Owner: Platform maintainers
-- Last reviewed: 2026-11-29
+- Last reviewed: 2026-11-30
 
 Read this page for live pins, pending release work, open QA gates and hard
 operational limits. Product contracts, procedures and detailed run evidence
@@ -11,16 +11,19 @@ belong in the linked owner documents below.
 ## Live and pending state
 
 - Production runs application source
-  `4badd9f20cce103a56cacc6cb80e64d678a812b2` in automatic release
-  `gha-46312698104-1-4badd9f20cce`. Exact-SHA Security run
-  `46308301430`, source-bound restore-verified backup `46310219851`, AUTO run
-  `46309051827` attempt 2 and deployment `46312698104` succeeded. The previous
-  actual deployment is source `407c34112b46f54eeb3c8c0766e4538dc0d799ec` in
-  release `gha-46288689978-1-407c34112b46`. The separately installed shared
+  `0745f3932d5a15b23e54e22756b7c7ab74d80b5e` in release
+  `gha-46322127422-1-0745f3932d5a`. Exact-SHA Security run `46321161956`,
+  source-bound restore-verified backup `46321957498`, AUTO run
+  `46321901977` and deployment/baseline-reconcile child `46322127422` passed.
+  The previous application source was
+  `4badd9f20cce103a56cacc6cb80e64d678a812b2` in release
+  `gha-46312698104-1-4badd9f20cce`. The separately installed shared
   host-tools generation is `72fe25d48bb306daf8d7f3edca631d0bb1a336ea`; the
-  host-tools pin and app release are separate identities. This release's
-  source-bound timing artifact reported `source_unavailable`, so no phase
-  duration or public downtime interval was measured. See the
+  host-tools pin and app release are separate identities. This
+  baseline-reconcile run did not emit the runner-side phase/availability
+  artifact, so its phase durations and public availability interval are
+  unavailable. Do not interpret that as zero downtime. The telemetry mode
+  coverage is being corrected before the next measured release. See the
   [host-tools provisioning ADR](adr/production-host-tools-provisioning.md) and
   [deployment runbook](deployment-runbook.md) for their source-bound procedures.
 - Installed-origin API acceptance for patch `1848664643342973` passed: the
@@ -50,13 +53,16 @@ belong in the linked owner documents below.
   automatic exact cleanup for a confirmed terminal Public failure and
   preserves the fixed browser-output protocol.
 - Post-deploy QA for current source
-  `4badd9f20cce103a56cacc6cb80e64d678a812b2` passed: parent run
-  `46313476081` completed its ordered Public and UserQA checks and fixture
-  cleanup; UserQA run `46314219428` succeeded. Live launch sanity
-  `46313498390` passed. Read-only storage diagnostics `46314535787` confirmed
-  the active source, all nine health checks, a restore-verified backup and an
-  `ok` dry-run retention preview. No manual retention apply was needed.
-  See the [CSP/live-QA runbook](csp-live-qa-runbook.md).
+  `0745f3932d5a15b23e54e22756b7c7ab74d80b5e` passed: standalone Public QA
+  `46323522370`, UserQA `46324303772`, and live launch sanity passed. Exact
+  UserQA fixture cleanup completed, and the post-UserQA credential-file
+  cleanup removed only the two documented root files. Read-only storage
+  diagnostics `46324659879` confirmed the active source, all nine health
+  checks, a restore-verified backup and an `ok` installed-unit retention
+  preview with zero eligible release candidates. The generic inventory's six
+  release records were retained, not deletion candidates; no retention apply
+  was needed. See the [CSP/live-QA runbook](csp-live-qa-runbook.md) and
+  [post-UserQA cleanup procedure](liveqa-post-userqa-cleanup.md).
 - The pre-apply storage diagnostic `46273039188` was bound to active source
   `0f4033caf489a9c5a4c696092bc896c6b7e8aa70` and previous source
   `63eca86b8a723942470240414ff3b4edb8c0793f`; health was `ok` across all nine

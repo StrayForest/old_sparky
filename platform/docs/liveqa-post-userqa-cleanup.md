@@ -5,11 +5,12 @@
 
 Use this after the standalone public QA and exact-source UserQA workflows both
 pass for the same active app and LiveQA payload. The validated UserQA report
-must show complete success, `app_sha` equal to the active source SHA, and its
-`counts.marker_sha256`. The trusted UserQA wrapper only publishes its success
-marker after the exact inventory cleanup, database absence verification, and
-root-state removal succeed. If UserQA failed or cleanup state remains, stop and
-use the exact-state recovery procedure in the [CSP/live QA runbook](csp-live-qa-runbook.md).
+must show complete success, top-level `app_target_sha` equal to the active
+source SHA, and `browser_counts.app_sha` equal to that same SHA. The trusted
+UserQA wrapper only publishes its success marker after the exact inventory
+cleanup, database absence verification, and root-state removal succeed. If
+UserQA failed or cleanup state remains, stop and use the exact-state recovery
+procedure in the [CSP/live QA runbook](csp-live-qa-runbook.md).
 
 This procedure removes only `/root/.oldsparky/liveqa/csp-live-qa.json` and
 `/root/.oldsparky/liveqa/platform_live_qa_mailbox_helper.py`. It does not edit
@@ -26,9 +27,10 @@ LiveQA pointer. If either the bundle or helper remains, or the helper is
 present but invalid, preflight fails closed. Do not restore it from the
 checkout or a local copy.
 
-Set `S` to the exact installed app/payload SHA, and `MARKER_SHA` to
-`counts.marker_sha256` from the validated successful UserQA report. Do not use
-the raw marker or any credential as an argument. Run as root; the release-lock
+Set `S` to the exact installed app/payload SHA, and `MARKER_SHA` to the full
+64-character `browser_counts.marker_sha256` from the validated successful
+UserQA report. Do not use the raw marker or any credential as an argument.
+Run as root; the release-lock
 executor acquires the application lock and the embedded script takes the
 existing LiveQA machine lock. It verifies active source/payload identity,
 absence of recovery/gate/manual state, the fixed root-owned directory and
