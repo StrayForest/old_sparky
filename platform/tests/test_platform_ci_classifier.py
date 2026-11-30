@@ -39,6 +39,7 @@ from tools.platform_ci_classifier import (
     STORAGE_OPERATIONS_TRIGGER_FILES,
     WEB_PR_GATE_IDS,
     _is_host_tools_provisioning_only,
+    _is_host_tools_c_bootstrap_only,
     _is_recovery_bootstrap_only,
     ClassifierError,
     SECURITY_WORKFLOW_NAME,
@@ -2590,6 +2591,7 @@ class PlatformCiClassifierTests(unittest.TestCase):
         self.assertEqual(host_only["class"], "full")
         self.assertFalse(host_only["deployable"])
         self.assertFalse(host_only["runtime_sensitive"])
+        self.assertFalse(_is_host_tools_c_bootstrap_only(host_only["files"]))
         self.assertEqual(host_only["reason"], RECOVERY_BOOTSTRAP_REASON)
         host_only_route = classify_cumulative_baseline(
             host_only,
@@ -2600,6 +2602,53 @@ class PlatformCiClassifierTests(unittest.TestCase):
             validate_cumulative_reconcile_route(host_only_route),
             {"no_op": True, "runtime_required": False},
         )
+
+        # C10's exact source/test/doc subset overlaps both closed families.
+        # The source-only C bootstrap must win so Security validates the C2
+        # pin and candidate closure independently instead of running strict
+        # pin resolution against the changed candidate source tree.
+        c10_overlap = [
+            "platform/docs/CURRENT.md",
+            "platform/tests/test_platform_live_qa_wrappers.py",
+            "platform/tests/test_platform_release_build_contract.py",
+            "platform/tests/test_platform_release_recovery_boundaries.py",
+            "platform/tools/platform_release_transaction.py",
+        ]
+        self.assertTrue(_is_host_tools_provisioning_only(c10_overlap))
+        self.assertTrue(_is_host_tools_c_bootstrap_only(c10_overlap))
+        self.assertTrue(_is_recovery_bootstrap_only(c10_overlap))
+        c10_route = classify(
+            c10_overlap,
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        self.assertEqual(c10_route["class"], "full")
+        self.assertEqual(c10_route["expected_gates"], list(FULL_GATE_IDS))
+        self.assertEqual(c10_route["reason"], CANDIDATE_PACKAGING_REASON)
+        self.assertFalse(c10_route["runtime_sensitive"])
+        self.assertFalse(c10_route["deployable"])
+        self.assertFalse(c10_route["fallback"])
+        c10_auto_route = self._run_auto_deploy_manifest_contract(c10_route)
+        self.assertEqual(c10_auto_route["route_deployable"], "false")
+        self.assertEqual(c10_auto_route["route_recovery_bootstrap_only"], "false")
+
+        # Recovery-only changes outside the exact C host-tools family retain
+        # the ordinary recovery-bootstrap route and strict resolver path.
+        ordinary_recovery = classify(
+            [".github/workflows/platform-production-recovery-bootstrap-build.yml"],
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        self.assertTrue(_is_recovery_bootstrap_only(ordinary_recovery["files"]))
+        self.assertFalse(_is_host_tools_provisioning_only(ordinary_recovery["files"]))
+        self.assertFalse(_is_host_tools_c_bootstrap_only(ordinary_recovery["files"]))
+        self.assertEqual(ordinary_recovery["reason"], RECOVERY_BOOTSTRAP_REASON)
+        self.assertFalse(ordinary_recovery["deployable"])
+        self.assertFalse(ordinary_recovery["fallback"])
+        ordinary_auto_route = self._run_auto_deploy_manifest_contract(ordinary_recovery)
+        self.assertEqual(ordinary_auto_route["route_recovery_bootstrap_only"], "true")
 
         supervisor = "platform/tools/platform_production_deploy_supervisor.sh"
         self.assertNotIn(supervisor, RECOVERY_BOOTSTRAP_FILES)
@@ -2668,12 +2717,14 @@ class PlatformCiClassifierTests(unittest.TestCase):
         self.assertEqual(deploy_auto["route_recovery_bootstrap_only"], "false")
 
         genuine_bootstrap = classify(
-            ["platform/tools/platform_recovery_bootstrap.py"],
+            [".github/workflows/platform-production-recovery-bootstrap-build.yml"],
             event="push",
             target_sha=self.TARGET_SHA,
             branch="dev",
         )
         self.assertFalse(genuine_bootstrap["deployable"])
+        self.assertTrue(_is_recovery_bootstrap_only(genuine_bootstrap["files"]))
+        self.assertFalse(_is_host_tools_c_bootstrap_only(genuine_bootstrap["files"]))
         self.assertEqual(genuine_bootstrap["reason"], RECOVERY_BOOTSTRAP_REASON)
         bootstrap_route = classify_cumulative_baseline(
             genuine_bootstrap,
@@ -2846,7 +2897,7 @@ class PlatformCiClassifierTests(unittest.TestCase):
             target_sha=self.TARGET_SHA,
             branch="dev",
         )
-        self.assertEqual(exact_idle_capture["reason"], RECOVERY_BOOTSTRAP_REASON)
+        self.assertEqual(exact_idle_capture["reason"], CANDIDATE_PACKAGING_REASON)
         self.assertFalse(exact_idle_capture["runtime_sensitive"])
         self.assertFalse(exact_idle_capture["deployable"])
         self.assertFalse(exact_idle_capture["fallback"])
@@ -2864,7 +2915,7 @@ class PlatformCiClassifierTests(unittest.TestCase):
                     str(exact_archive),
                     "--target-sha",
                     self.TARGET_SHA,
-                    "--require-recovery-bootstrap",
+                    "--require-candidate-packaging",
                 ],
                 check=False,
                 capture_output=True,

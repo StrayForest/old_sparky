@@ -37,6 +37,7 @@ if __package__:
         STORAGE_OPERATIONS_REASON,
         _is_out_of_scope,
         _is_candidate_packaging_only as _is_candidate_packaging_files,
+        _is_host_tools_c_bootstrap_only,
         _is_project_guidance_only,
         _is_project_guidance_runtime_only,
         _is_storage_operations_only,
@@ -68,6 +69,7 @@ else:  # Executed as a script under Python isolated mode on a runner.
     PROJECT_GUIDANCE_RUNTIME_REASON = _CI_CLASSIFIER_MODULE.PROJECT_GUIDANCE_RUNTIME_REASON
     STORAGE_OPERATIONS_REASON = _CI_CLASSIFIER_MODULE.STORAGE_OPERATIONS_REASON
     _is_out_of_scope = _CI_CLASSIFIER_MODULE._is_out_of_scope
+    _is_host_tools_c_bootstrap_only = _CI_CLASSIFIER_MODULE._is_host_tools_c_bootstrap_only
     _is_project_guidance_only = _CI_CLASSIFIER_MODULE._is_project_guidance_only
     _is_project_guidance_runtime_only = _CI_CLASSIFIER_MODULE._is_project_guidance_runtime_only
     _is_storage_operations_only = _CI_CLASSIFIER_MODULE._is_storage_operations_only
@@ -600,6 +602,7 @@ def validate_manifest(
     ):
         raise _fail("manifest")
     recovery_bootstrap_only = _is_recovery_bootstrap_only(files)
+    host_tools_c_bootstrap_only = _is_host_tools_c_bootstrap_only(files)
     candidate_packaging_only = _is_candidate_packaging_only(files)
     storage_operations_only = _is_storage_operations_only(files)
     project_guidance_only = _is_project_guidance_only(files)
@@ -734,7 +737,7 @@ def validate_manifest(
         raise _fail("manifest")
     if type(manifest.get("deployable")) is not bool:
         raise _fail("manifest")
-    if recovery_bootstrap_only:
+    if recovery_bootstrap_only and not host_tools_c_bootstrap_only:
         if (
             manifest["deployable"] is not False
             or manifest.get("reason") != RECOVERY_BOOTSTRAP_REASON

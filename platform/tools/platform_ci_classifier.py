@@ -640,6 +640,18 @@ def _is_host_tools_provisioning_only(files: Sequence[str]) -> bool:
     )
 
 
+def _is_host_tools_c_bootstrap_only(files: Sequence[str]) -> bool:
+    """Require the exact C source family plus docs, without companions."""
+
+    return bool(
+        _is_host_tools_provisioning_only(files)
+        and all(
+            path in HOST_TOOLS_PROVISIONING_FILES or path.startswith(DOCS_PREFIX)
+            for path in files
+        )
+    )
+
+
 def _is_recovery_bootstrap_only(files: Sequence[str]) -> bool:
     """Return whether files are recovery paths plus approved companions/docs."""
 
@@ -941,6 +953,7 @@ def classify(
         route_class, expected_gates, reason, fallback = _route_for_files(route_files)
     runtime_sensitive = runtime_sensitive or fallback
     host_tools_provisioning_only = _is_host_tools_provisioning_only(route_files)
+    host_tools_c_bootstrap_only = _is_host_tools_c_bootstrap_only(normalised)
     if host_tools_provisioning_only and not fallback:
         # C changes the pinned host controller but does not activate app bytes.
         # Keep its route full-CI and non-deployable while allowing the next P
@@ -955,7 +968,14 @@ def classify(
         route_class = "full"
         expected_gates = FULL_GATE_IDS
         fallback = False
-    if recovery_bootstrap_only:
+    if host_tools_c_bootstrap_only:
+        # A C source package may overlap the recovery-bootstrap file family.
+        # Select the non-activating C bootstrap route for that exact closed
+        # host-tools set so the immutable C2 pin is validated independently of
+        # the candidate C closure. Ordinary recovery-bootstrap ranges retain
+        # their existing route and strict resolver behavior.
+        reason = CANDIDATE_PACKAGING_REASON
+    elif recovery_bootstrap_only:
         reason = RECOVERY_BOOTSTRAP_REASON
     elif candidate_packaging_only:
         reason = CANDIDATE_PACKAGING_REASON

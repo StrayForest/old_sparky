@@ -1172,7 +1172,7 @@ class WorkflowProvenanceTests(unittest.TestCase):
             target_sha=self.SHA,
         )
         self.assertEqual(
-            baseline_validator_alone["reason"], RECOVERY_BOOTSTRAP_REASON
+            baseline_validator_alone["reason"], CANDIDATE_PACKAGING_REASON
         )
         self.assertFalse(baseline_validator_alone["fallback"])
 
@@ -1381,7 +1381,7 @@ class WorkflowProvenanceTests(unittest.TestCase):
         )
         self.assertFalse(d_incremental["fallback"])
         self.assertFalse(d_incremental["deployable"])
-        self.assertEqual(d_incremental["reason"], RECOVERY_BOOTSTRAP_REASON)
+        self.assertEqual(d_incremental["reason"], CANDIDATE_PACKAGING_REASON)
 
         x_to_prospective_d_paths = [*x_to_c_paths, *d_incremental_paths]
         direct_event_route = classify(
@@ -1745,7 +1745,7 @@ class WorkflowProvenanceTests(unittest.TestCase):
             branch="dev",
             target_sha=self.SHA,
         )
-        self.assertEqual(source_fix_incremental["reason"], RECOVERY_BOOTSTRAP_REASON)
+        self.assertEqual(source_fix_incremental["reason"], CANDIDATE_PACKAGING_REASON)
         self.assertFalse(source_fix_incremental["fallback"])
         self.assertFalse(source_fix_incremental["deployable"])
         future18_paths = [
@@ -1767,7 +1767,7 @@ class WorkflowProvenanceTests(unittest.TestCase):
                 self.assertTrue(canonical["deployable"])
                 self.assertFalse(canonical["fallback"])
                 result = classify_cumulative_baseline(
-                    source_fix_incremental,
+                    historical_incremental,
                     paths,
                     expected_target_sha=self.SHA,
                 )
@@ -1790,7 +1790,7 @@ class WorkflowProvenanceTests(unittest.TestCase):
             ".github/workflows/platform-production-recovery-bootstrap-publish.yml",
         ]
         triggerless = classify_cumulative_baseline(
-            source_fix_incremental,
+            historical_incremental,
             triggerless_recovery_paths,
             expected_target_sha=self.SHA,
         )
@@ -1798,7 +1798,7 @@ class WorkflowProvenanceTests(unittest.TestCase):
         self.assertEqual(triggerless["manifest"]["reason"], RECOVERY_BOOTSTRAP_REASON)
 
         app_mixed = classify_cumulative_baseline(
-            source_fix_incremental,
+            historical_incremental,
             [*future18_paths, "platform/apps/platform_api/app/main.py"],
             expected_target_sha=self.SHA,
         )
@@ -1809,7 +1809,7 @@ class WorkflowProvenanceTests(unittest.TestCase):
 
         with self.assertRaises(ProvenanceError):
             classify_cumulative_baseline(
-                source_fix_incremental,
+                historical_incremental,
                 [*future18_paths, "unowned/private-source.txt"],
                 expected_target_sha=self.SHA,
             )
