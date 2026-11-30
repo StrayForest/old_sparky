@@ -11,21 +11,27 @@ belong in the linked owner documents below.
 ## Live and pending state
 
 - Production runs application source
+  `a5886cd6c23818f587bfcaafb2a52c206139b595` in release
+  `gha-46328727166-1-a5886cd6c238`. Exact-SHA Security run `46327655593`,
+  source-bound restore-verified backup `46328571381`, AUTO run
+  `46328405775` and normal automatic deployment child `46328727166` passed.
+  The previous application source is
   `0745f3932d5a15b23e54e22756b7c7ab74d80b5e` in release
-  `gha-46322127422-1-0745f3932d5a`. Exact-SHA Security run `46321161956`,
-  source-bound restore-verified backup `46321957498`, AUTO run
-  `46321901977` and deployment/baseline-reconcile child `46322127422` passed.
-  The previous application source was
-  `4badd9f20cce103a56cacc6cb80e64d678a812b2` in release
-  `gha-46312698104-1-4badd9f20cce`. The separately installed shared
-  host-tools generation is `72fe25d48bb306daf8d7f3edca631d0bb1a336ea`; the
-  host-tools pin and app release are separate identities. This
-  baseline-reconcile run did not emit the runner-side phase/availability
-  artifact, so its phase durations and public availability interval are
-  unavailable. Do not interpret that as zero downtime. The telemetry mode
-  coverage is being corrected before the next measured release. See the
-  [host-tools provisioning ADR](adr/production-host-tools-provisioning.md) and
-  [deployment runbook](deployment-runbook.md) for their source-bound procedures.
+  `gha-46322127422-1-0745f3932d5a`. The separately installed shared
+  host-tools generation remains
+  `72fe25d48bb306daf8d7f3edca631d0bb1a336ea`; the host-tools pin and app
+  release are separate identities.
+- The normal release measured push-to-child completion at 17:44–17:51,
+  depending on the push command boundary; Security was 7:20, the Web DAG was
+  6:47 and the deploy child was 7:07. The deploy-only build and host-capability
+  jobs overlapped for 1:50. The source-bound phase report passed but was
+  partial: `pointer_activation` has a start and no end, so its duration is
+  unavailable. The public probe collected 13 samples per endpoint at a
+  maximum 18.434-second gap and observed HTTP 502 responses on both the web
+  and public API endpoints. It later observed successful responses again;
+  these samples do not establish an exact continuous outage interval. Do not
+  claim zero downtime. See the [host-tools provisioning ADR](adr/production-host-tools-provisioning.md)
+  and [deployment runbook](deployment-runbook.md) for source-bound procedures.
 - Installed-origin API acceptance for patch `1848664643342973` passed: the
   Russian patch detail returns 27 changes, with the leaderboard heading at
   index 21, its four descriptions at indexes 22–25, and the Beta Season 2
@@ -53,29 +59,20 @@ belong in the linked owner documents below.
   automatic exact cleanup for a confirmed terminal Public failure and
   preserves the fixed browser-output protocol.
 - Post-deploy QA for current source
-  `0745f3932d5a15b23e54e22756b7c7ab74d80b5e` passed: standalone Public QA
-  `46323522370`, UserQA `46324303772`, and live launch sanity passed. Exact
-  UserQA fixture cleanup completed, and the post-UserQA credential-file
-  cleanup removed only the two documented root files. Read-only storage
-  diagnostics `46324659879` confirmed the active source, all nine health
-  checks, a restore-verified backup and an `ok` installed-unit retention
-  preview with zero eligible release candidates. The generic inventory's six
-  release records were retained, not deletion candidates; no retention apply
-  was needed. See the [CSP/live-QA runbook](csp-live-qa-runbook.md) and
-  [post-UserQA cleanup procedure](liveqa-post-userqa-cleanup.md).
-- The pre-apply storage diagnostic `46273039188` was bound to active source
-  `0f4033caf489a9c5a4c696092bc896c6b7e8aa70` and previous source
-  `63eca86b8a723942470240414ff3b4edb8c0793f`; health was `ok` across all nine
-  checks and the release lock was clear. Retention apply `46273803803` passed
-  with active/previous unchanged and `protected_plus_latest_verified`; it
-  removed two old release candidates and no QA runtime, source or transient
-  candidates. A new backup passed checksum, Alembic and restore verification
-  across 39 tables. Free space after apply is 14,431,109,120 bytes (63.9%
-  used). Post-apply diagnostic `46274030944` passed all nine health checks;
-  the release lock is clear with zero holders. The new backup is 0.021 hours
-  old. Installed-unit retention preview is `status=ok`, `mode=dry-run`, with
-  zero candidates in each deletion category. The maintenance timer is active,
-  waiting and enabled. See the
+  `a5886cd6c23818f587bfcaafb2a52c206139b595` passed: ordered QA parent
+  `46329435822`, public child/live-launch sanity `46329459696`, and exact-source
+  UserQA `46330227802`. Exact fixture cleanup completed. The post-UserQA
+  credential-file cleanup removed only the two documented root files using
+  the validated `browser_counts.marker_sha256` binding. Pre-apply storage
+  diagnostics `46330611496` passed all nine health checks and showed four
+  planned release removals. Bounded maintenance apply `46330950951` completed
+  successfully, removed those four release candidates, retained both
+  protected pointers, and verified the backup restore. Post-apply diagnostics
+  `46331243829` passed all nine health checks; current and previous releases
+  remain `a5886cd6c238` and `0745f3932d5a`. The exact installed-unit retention
+  preview is `status=ok`, `mode=dry-run`, with zero remaining deletions; the
+  live-QA cache preview also has zero candidates. See the [CSP/live-QA runbook](csp-live-qa-runbook.md),
+  [post-UserQA cleanup procedure](liveqa-post-userqa-cleanup.md), and
   [operations runbook](operations-runbook.md#retention-and-disk-safety).
 - The 11-cell production matrix is complete, but cell 9 failed its stress
   contract with unknown capacity attribution; no server capacity ceiling is

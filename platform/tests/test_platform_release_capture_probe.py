@@ -2360,9 +2360,22 @@ class ReleaseCaptureProbeTests(unittest.TestCase):
         # pointers-switched boundary; a failed transition remains partial.
         deploy_path = Path(__file__).resolve().parents[1] / "tools/platform_release_deploy.sh"
         deploy_source = deploy_path.read_text(encoding="utf-8")
-        pointer_block = deploy_source.split('phase="$(transaction_phase)"\n', 1)[1].split(
-            '\nif [[ "$phase" == "activation-pending" ]]; then', 1
-        )[0]
+        pointer_start = '\nphase="$(transaction_phase)"\n'
+        pointer_end = '\nif [[ "$phase" == "activation-pending" ]]; then'
+        self.assertEqual(deploy_source.count(pointer_start), 1)
+        self.assertEqual(deploy_source.count(pointer_end), 1)
+        pointer_start_index = deploy_source.index(pointer_start)
+        pointer_end_index = deploy_source.index(pointer_end, pointer_start_index)
+        pointer_block = deploy_source[pointer_start_index + 1 : pointer_end_index]
+        self.assertTrue(
+            pointer_block.startswith(
+                'phase="$(transaction_phase)"\n'
+                'if [[ "$phase" == "migration-applied" || "$phase" == "previous-switched" \\\n'
+                '  || "$phase" == "current-switched" || "$phase" == "pointers-switched" ]]; then'
+            )
+        )
+        self.assertEqual(pointer_block.count("timing_record pointer_activation start"), 1)
+        self.assertEqual(pointer_block.count("timing_record pointer_activation end"), 1)
         shell_fixture = textwrap.dedent("""\
             set -euo pipefail
             phase=migration-applied
