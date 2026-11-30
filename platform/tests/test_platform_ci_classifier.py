@@ -2412,6 +2412,38 @@ class PlatformCiClassifierTests(unittest.TestCase):
         self.assertFalse(installer_with_recovery_entrypoint["deployable"])
         self.assertFalse(installer_with_recovery_entrypoint["runtime_sensitive"])
 
+        deploy_controller = "platform/tools/platform_release_deploy.sh"
+        installer_with_deploy_controller = classify(
+            [installer, deploy_controller],
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        self.assertTrue(
+            _is_host_tools_provisioning_only([installer, deploy_controller])
+        )
+        self.assertEqual(installer_with_deploy_controller["class"], "full")
+        self.assertEqual(
+            installer_with_deploy_controller["reason"], CANDIDATE_PACKAGING_REASON
+        )
+        self.assertFalse(installer_with_deploy_controller["fallback"])
+        self.assertFalse(installer_with_deploy_controller["deployable"])
+        self.assertFalse(installer_with_deploy_controller["runtime_sensitive"])
+
+        installer_with_app_change = classify(
+            [
+                installer,
+                deploy_controller,
+                "platform/tools/platform_live_qa_guard.py",
+            ],
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        self.assertFalse(installer_with_app_change["fallback"])
+        self.assertTrue(installer_with_app_change["deployable"])
+        self.assertTrue(installer_with_app_change["runtime_sensitive"])
+
         helper_manifest = classify(
             [live_engine_preflight],
             event="push",
@@ -2603,35 +2635,44 @@ class PlatformCiClassifierTests(unittest.TestCase):
             {"no_op": True, "runtime_required": False},
         )
 
-        # C10's exact source/test/doc subset overlaps both closed families.
-        # The source-only C bootstrap must win so Security validates the C2
-        # pin and candidate closure independently instead of running strict
-        # pin resolution against the changed candidate source tree.
-        c10_overlap = [
+        # C12's exact source/test/doc subset pairs the bundled LiveQA helper
+        # with its actual immutable controller. The source-only C bootstrap
+        # validates the C2 pin and candidate closure independently instead
+        # of running strict pin resolution against changed candidate source.
+        c12_overlap = [
             "platform/docs/CURRENT.md",
+            "platform/docs/deployment-runbook.md",
+            "platform/docs/release-state-machine.md",
+            "platform/docs/test-suite-governance.md",
+            "platform/tests/test_platform_candidate_rollback_lifecycle.py",
+            "platform/tests/test_platform_ci_classifier.py",
+            "platform/tests/test_platform_live_qa_runtime_install.py",
             "platform/tests/test_platform_live_qa_wrappers.py",
             "platform/tests/test_platform_release_build_contract.py",
             "platform/tests/test_platform_release_recovery_boundaries.py",
-            "platform/tools/platform_release_transaction.py",
+            "platform/tools/platform_live_qa_runtime_install.py",
+            "platform/tools/platform_release_deploy.sh",
+            "platform/tools/platform_ci_classifier.py",
+            "platform/tools/platform_test_catalog.py",
         ]
-        self.assertTrue(_is_host_tools_provisioning_only(c10_overlap))
-        self.assertTrue(_is_host_tools_c_bootstrap_only(c10_overlap))
-        self.assertTrue(_is_recovery_bootstrap_only(c10_overlap))
-        c10_route = classify(
-            c10_overlap,
+        self.assertTrue(_is_host_tools_provisioning_only(c12_overlap))
+        self.assertTrue(_is_host_tools_c_bootstrap_only(c12_overlap))
+        self.assertFalse(_is_recovery_bootstrap_only(c12_overlap))
+        c12_route = classify(
+            c12_overlap,
             event="push",
             target_sha=self.TARGET_SHA,
             branch="dev",
         )
-        self.assertEqual(c10_route["class"], "full")
-        self.assertEqual(c10_route["expected_gates"], list(FULL_GATE_IDS))
-        self.assertEqual(c10_route["reason"], CANDIDATE_PACKAGING_REASON)
-        self.assertFalse(c10_route["runtime_sensitive"])
-        self.assertFalse(c10_route["deployable"])
-        self.assertFalse(c10_route["fallback"])
-        c10_auto_route = self._run_auto_deploy_manifest_contract(c10_route)
-        self.assertEqual(c10_auto_route["route_deployable"], "false")
-        self.assertEqual(c10_auto_route["route_recovery_bootstrap_only"], "false")
+        self.assertEqual(c12_route["class"], "full")
+        self.assertEqual(c12_route["expected_gates"], list(FULL_GATE_IDS))
+        self.assertEqual(c12_route["reason"], CANDIDATE_PACKAGING_REASON)
+        self.assertFalse(c12_route["runtime_sensitive"])
+        self.assertFalse(c12_route["deployable"])
+        self.assertFalse(c12_route["fallback"])
+        c12_auto_route = self._run_auto_deploy_manifest_contract(c12_route)
+        self.assertEqual(c12_auto_route["route_deployable"], "false")
+        self.assertEqual(c12_auto_route["route_recovery_bootstrap_only"], "false")
 
         # Recovery-only changes outside the exact C host-tools family retain
         # the ordinary recovery-bootstrap route and strict resolver path.

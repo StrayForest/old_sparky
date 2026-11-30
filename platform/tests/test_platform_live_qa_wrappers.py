@@ -5819,7 +5819,9 @@ class LiveQaWrapperContractTests(unittest.TestCase):
                     ("baseline_candidate_gate", baseline_sha, baseline_slug),
                 ],
             )
-            store_compatibility.assert_called_once_with(valid_candidate_deploy)
+            store_compatibility.assert_called_once_with(
+                validate_deployment_payload(valid_candidate_deploy)
+            )
             candidate_storage = stored_receipts["candidate_gate"]
             baseline_storage = stored_receipts["baseline_candidate_gate"]
             self.assertIsNotNone(stored_compatibility)

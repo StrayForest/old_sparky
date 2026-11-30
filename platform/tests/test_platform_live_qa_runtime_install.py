@@ -434,6 +434,11 @@ class LiveQaRuntimeInstallTests(unittest.TestCase):
         self.assertIn("recovery-check", deploy)
         self.assertIn("--target-release \"$release\"", deploy)
         self.assertIn("--transaction \"$TRANSACTION_STATE\"", deploy)
+        self.assertEqual(
+            deploy.count('--transaction-source-release "$candidate_release"'),
+            3,
+            "the check and both install-recovery reconcile branches must bind the journal candidate",
+        )
         self.assertNotIn("e2e94c2a728c6648ab9c617118db806cc4c0d314", deploy)
         self.assertEqual(
             recovery.count(
@@ -4886,7 +4891,24 @@ os._exit(0)
                         if result.returncode != 0 else ""
                     )
                     self.assertEqual(result.returncode, 0, result.stderr + diagnostic)
-                    recovery_installer = failed_release / "tools/platform_live_qa_runtime_install.py"
+                    # Exercise the helper from immutable C's recovery generation;
+                    # all candidate-release paths below are data identities.
+                    recovery_generation = (
+                        shared / ".release-recovery" / "generations" / ("c" * 64)
+                    )
+                    recovery_generation.mkdir(mode=0o700, parents=True)
+                    recovery_installer = (
+                        recovery_generation / "platform_live_qa_runtime_install.py"
+                    )
+                    recovery_installer.write_bytes(SCRIPT.read_bytes())
+                    os.chmod(recovery_installer, 0o444)
+                    trusted_transaction_tool = (
+                        recovery_generation / "platform_release_transaction.py"
+                    )
+                    trusted_transaction_tool.write_bytes(
+                        SCRIPT.with_name("platform_release_transaction.py").read_bytes()
+                    )
+                    os.chmod(trusted_transaction_tool, 0o444)
                     with (
                         mock.patch.object(runtime, "__file__", str(recovery_installer)),
                         mock.patch.object(
@@ -4899,11 +4921,53 @@ os._exit(0)
                             CHROMIUM_SANDBOX_SHA256=sandbox_sha,
                         ),
                     ):
+                        for source_release, target_release in (
+                            (None, repaired_release),
+                            (repaired_release, repaired_release),
+                            (failed_release, changed_release),
+                        ):
+                            with self.subTest(
+                                recovery_source=source_release,
+                                recovery_target=target_release,
+                            ), self.assertRaisesRegex(
+                                runtime.InstallerError,
+                                "rollback runtime transaction release binding is invalid",
+                            ):
+                                runtime.recovery_check(
+                                    app_dir,
+                                    recovery_state,
+                                    target_release,
+                                    transaction_source_release=source_release,
+                                )
+                        stdout = io.StringIO()
+                        with (
+                            mock.patch.object(runtime, "_require_release_lock"),
+                            redirect_stdout(stdout),
+                        ):
+                            status = runtime.main([
+                                "recovery-check",
+                                "--app-dir", str(app_dir),
+                                "--target-release", str(repaired_release),
+                                "--transaction", str(recovery_state),
+                                "--transaction-source-release", str(failed_release),
+                            ])
+                        self.assertEqual(status, 0)
+                        self.assertEqual(
+                            stdout.getvalue(),
+                            "LIVE_QA_RUNTIME_RECOVERY_CHECK status=passed\n",
+                        )
                         self.assertTrue(
-                            runtime.recovery_check(app_dir, recovery_state, repaired_release)
+                            runtime.recovery_check(
+                                app_dir,
+                                recovery_state,
+                                repaired_release,
+                                transaction_source_release=failed_release,
+                            )
                         )
                         recovered = runtime.reconcile(
-                            app_dir, rollback_transaction=recovery_state,
+                            app_dir,
+                            rollback_transaction=recovery_state,
+                            transaction_source_release=failed_release,
                         )
                         self.assertEqual(recovered["source_sha"], repaired_sha)
                     self.assertEqual(runtime._read_manifest()["source_sha"], repaired_sha)

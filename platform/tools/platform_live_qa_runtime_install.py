@@ -3696,6 +3696,8 @@ def recovery_check(
     app_dir: Path,
     transaction_state: Path,
     target_release: Path,
+    *,
+    transaction_source_release: Path | None = None,
 ) -> bool:
     """Prove current-candidate recovery for a retained failed install."""
 
@@ -3708,7 +3710,7 @@ def recovery_check(
     ):
         raise InstallerError("install recovery check requires a retained restored phase")
     legacy = _rollback_reconcile_is_authorized(
-        app_dir, transaction_state, target_release,
+        app_dir, transaction_state, target_release, transaction_source_release,
     )
     if legacy:
         return False
@@ -4159,6 +4161,7 @@ def parser() -> argparse.ArgumentParser:
     recovery_check_parser.add_argument("--app-dir", type=Path, default=APP_DIR)
     recovery_check_parser.add_argument("--target-release", type=Path, required=True)
     recovery_check_parser.add_argument("--transaction", type=Path, required=True)
+    recovery_check_parser.add_argument("--transaction-source-release", type=Path)
     retention_parser = subparsers.add_parser("retention")
     retention_parser.add_argument("--app-dir", type=Path, default=APP_DIR)
     retention_parser.add_argument("--apply", action="store_true")
@@ -4238,6 +4241,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.app_dir,
                 args.transaction,
                 args.target_release,
+                transaction_source_release=args.transaction_source_release,
             )
             if not applicable:
                 print("LIVE_QA_RUNTIME_RECOVERY_CHECK status=not_applicable")

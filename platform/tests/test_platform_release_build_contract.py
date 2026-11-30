@@ -6459,8 +6459,18 @@ fail 'private lock detail must not cross the public channel'
             self.assertEqual(symlink_sentinel.read_bytes(), b"trusted target remains untouched\n")
 
             missing_candidate = root / "does-not-exist"
+            missing_shell = root / "missing-bash"
+            self.assertFalse(missing_shell.exists())
+            missing_spawn_runner, substitutions = runner.replace(
+                'command = ["/bin/bash", candidate,',
+                f"command = [{str(missing_shell)!r}, candidate,",
+                1,
+            ), runner.count('command = ["/bin/bash", candidate,')
+            self.assertEqual(substitutions, 1)
             spawn_failed, spawn_slug, spawn_dir = invoke(
-                missing_candidate, int(run_id) + 4
+                missing_candidate,
+                int(run_id) + 4,
+                runner_source=missing_spawn_runner,
             )
             self.assertEqual(
                 spawn_failed.stdout,

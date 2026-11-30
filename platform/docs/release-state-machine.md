@@ -272,8 +272,9 @@ legacy profile-access cache namespaces and records `rollback-cache-purged`.
 That phase is the durable proof that the old runtime cannot reuse stale v1
 authorization projections. Recovery resumes restart only from this phase; an
 older `restart-pending` receipt lacks purge proof and fails closed with its receipts
-retained. A purge failure leaves services stopped and recovery restores the
-pre-rollback runtime instead of activating the old release.
+retained. In a candidate-gated rollback, a purge failure retains the closed
+gate and transaction; recovery resumes toward the authenticated E target and
+does not restore P while the public gate remains closed.
 `--no-restart` still restores units and Nginx but deliberately omits service
 restart and smoke. Runtime restore always invokes the unit installer with
 `PLATFORM_ENABLE_SYSTEMD_UNITS=0`, so restoring unit files never enables or
@@ -284,9 +285,12 @@ Before the rollback pointer switch, the tool creates the separate root-owned
 enablement state of the closed platform-owned service/timer set and the
 pre-rollback release identities. Both receipts carry one immutable operation ID;
 the systemd receipt also carries digest manifests for both rollback targets'
-runtime data. Recovery executes the immutable C runtime helper. Only the M8
-rollback reconcile passes `--transaction-source-release`, bound to journal
-`current_before`; its restored target remains `previous_before`. Recovery
+runtime data. Recovery executes the immutable C runtime helper. The M8 rollback
+reconcile passes `--transaction-source-release`, bound to journal
+`current_before`; its restored target remains `previous_before`. Retained-install
+recovery passes the same option to `recovery-check` and its following rollback
+reconcile, bound to the journal candidate; the recovery target remains
+`current_before`. Recovery
 validates IDs, paths, inode identities and the target manifest before helper
 or systemd action, then restores enablement without `--now` and active state
 only for the recorded units.

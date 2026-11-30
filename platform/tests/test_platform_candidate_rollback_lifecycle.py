@@ -448,7 +448,9 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
         self.assertEqual((self.shared / "venv").stat().st_ino, live_candidate_identity)
         self.assertEqual(transaction._load_record(self.state)["phase"], "recovery-authorized")
 
-    def _prepare_actual_rollback_shell(self) -> tuple[Path, Path]:
+    def _prepare_actual_rollback_shell(
+        self, *, cache_purge_fail_once_marker: Path | None = None
+    ) -> tuple[Path, Path]:
         # This is a temp copy of the immutable C helper. Redirect the single
         # hard-coded systemctl identity assertion to the injected absolute
         # fake path; no production switch or shared host binary is changed.
@@ -465,6 +467,23 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
             '        raise TransactionError("simulated crash after opened rollback phase persisted")\n',
             1,
         )
+        if cache_purge_fail_once_marker is not None:
+            purge_dispatch = (
+                '        elif args.command == "purge-legacy-profile-access-cache":\n'
+                '            purge_legacy_profile_access_cache(args.state)\n'
+            )
+            injected_dispatch = (
+                '        elif args.command == "purge-legacy-profile-access-cache":\n'
+                f'            failure_marker = Path({str(cache_purge_fail_once_marker)!r})\n'
+                '            if not failure_marker.exists():\n'
+                '                failure_marker.write_text("reached\\n", encoding="ascii")\n'
+                '                raise TransactionError("injected one-shot cache purge failure")\n'
+                '            purge_legacy_profile_access_cache(args.state)\n'
+            )
+            self.assertEqual(transaction_source.count(purge_dispatch), 1)
+            transaction_source = transaction_source.replace(
+                purge_dispatch, injected_dispatch, 1
+            )
         transaction_copy.write_text(transaction_source, encoding="utf-8")
         helper_paths = (
             "tools/platform_install_systemd_units.sh", "tools/platform_install_nginx.py",
@@ -961,7 +980,12 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
         rollback.chmod(0o755)
         return rollback, systemctl_log
 
-    def _prepare_opened_install_rollback(self, *, transition: str) -> tuple[Path, Path, tuple[int, int]]:
+    def _prepare_opened_install_rollback(
+        self,
+        *,
+        transition: str,
+        cache_purge_fail_once_marker: Path | None = None,
+    ) -> tuple[Path, Path, tuple[int, int]]:
         """Build a real opened-P gate, then prepare the trusted C rollback shell."""
         self.state.unlink(missing_ok=True)
         for name in (
@@ -974,7 +998,9 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
         (self.app / "previous").unlink()
         (self.app / "previous").symlink_to(self.e_release)
 
-        rollback, systemctl_log = self._prepare_actual_rollback_shell()
+        rollback, systemctl_log = self._prepare_actual_rollback_shell(
+            cache_purge_fail_once_marker=cache_purge_fail_once_marker
+        )
         snapshot = self.p_release / ".rollback" / "shared-venv-before-install"
         transition_file = self.p_release / ".rollback" / "venv-transition"
         freeze_digest_path = self.p_release / ".rollback" / "shared-freeze.sha256"
@@ -1158,14 +1184,12 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
         cases = (
             (
                 "after-exchange",
-                '        /usr/bin/python3 -I "$TRANSACTION_TOOL" exchange \\\n'
-                '          --state "$TRANSACTION_STATE" >/dev/null 2>/dev/null || return 1\n',
+                '  /usr/bin/python3 -I "$TRANSACTION_TOOL" exchange --state "$TRANSACTION_STATE"\n',
             ),
             (
                 "between-pointers",
-                '    /usr/bin/python3 -I "$TRANSACTION_TOOL" phase \\\n'
-                '      --state "$TRANSACTION_STATE" --expected venv-transitioned --phase current-switched \\\n'
-                '      >/dev/null 2>/dev/null || return 1\n',
+                '  --expected venv-transitioned \\\n'
+                '  --phase current-switched\n',
             ),
         )
         for index, (label, needle) in enumerate(cases):
@@ -1176,8 +1200,15 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
                 rollback, _log, _candidate_identity = self._prepare_opened_install_rollback(transition="exchange")
                 source = rollback.read_text(encoding="utf-8")
                 self.assertEqual(source.count(needle), 1, f"durable boundary changed: {label}")
+                marker = self.root / f"rollback-fault-{label}.reached"
                 rollback.write_text(
-                    source.replace(needle, needle + '    /bin/kill -KILL "$$" # injected transaction interruption\n', 1),
+                    source.replace(
+                        needle,
+                        needle
+                        + f"  printf '%s\\n' reached > {str(marker)!r}\n"
+                        + '  /bin/kill -KILL "$$" # injected transaction interruption\n',
+                        1,
+                    ),
                     encoding="utf-8",
                 )
                 rollback.chmod(0o755)
@@ -1187,6 +1218,24 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
                     env={"PATH": "/usr/bin:/bin", "HOME": "/root", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"},
                 )
                 self.assertNotEqual(interrupted.returncode, 0, interrupted.stdout + interrupted.stderr)
+                self.assertEqual(interrupted.returncode, -9)
+                self.assertEqual(marker.read_text(encoding="ascii"), "reached\n")
+                interrupted_record = transaction._load_record(self.state)
+                self.assertEqual(
+                    interrupted_record["phase"],
+                    "prepared" if label == "after-exchange" else "current-switched",
+                )
+                if label == "after-exchange":
+                    self.assertEqual((self.app / "current").resolve(), self.p_release)
+                    self.assertEqual((self.app / "previous").resolve(), self.e_release)
+                else:
+                    self.assertEqual((self.app / "current").resolve(), self.e_release)
+                    self.assertEqual((self.app / "previous").resolve(), self.e_release)
+                closed_gate = json.loads(
+                    (self.shared / ".release-public-gate.json").read_bytes()
+                )
+                self.assertEqual(closed_gate["state"], "closed")
+                self.assertEqual(closed_gate["candidate_release"], str(self.e_release))
                 self.assertTrue(self.state.is_file())
                 recovered = subprocess.run(
                     [str(rollback), "--recover-pending", "--app-dir", str(self.app)],
@@ -1198,17 +1247,31 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
                 self.assertEqual((self.app / "current").resolve(), self.e_release)
                 self.assertEqual((self.app / "previous").resolve(), self.p_release)
                 self.assertEqual((self.shared / "venv" / "deps-version").read_text(encoding="ascii"), "old\n")
+                opened_gate = json.loads(
+                    (self.shared / ".release-public-gate.json").read_bytes()
+                )
+                self.assertEqual(opened_gate["state"], "opened")
+                self.assertEqual(opened_gate["candidate_release"], str(self.e_release))
                 self.assertFalse(self.state.exists())
 
-    def test_opened_install_catchable_failure_after_exchange_restores_exact_preoperation_state(self) -> None:
+    def test_opened_install_catchable_failure_retains_closed_state_and_resumes_to_e(self) -> None:
         rollback, _log, _candidate_identity = self._prepare_opened_install_rollback(transition="exchange")
         source = rollback.read_text(encoding="utf-8")
         needle = (
-            '        /usr/bin/python3 -I "$TRANSACTION_TOOL" exchange \\\n'
-            '          --state "$TRANSACTION_STATE" >/dev/null 2>/dev/null || return 1\n'
+            '  /usr/bin/python3 -I "$TRANSACTION_TOOL" exchange --state "$TRANSACTION_STATE"\n'
         )
         self.assertEqual(source.count(needle), 1)
-        rollback.write_text(source.replace(needle, needle + "        false # injected catchable failure after venv exchange\n", 1), encoding="utf-8")
+        marker = self.root / "rollback-catchable-failure.reached"
+        rollback.write_text(
+            source.replace(
+                needle,
+                needle
+                + f"  printf '%s\\n' reached > {str(marker)!r}\n"
+                + "  false # injected catchable failure after venv exchange\n",
+                1,
+            ),
+            encoding="utf-8",
+        )
         rollback.chmod(0o755)
         result = subprocess.run(
             [str(rollback), "--app-dir", str(self.app)], text=True, capture_output=True,
@@ -1216,25 +1279,76 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
             env={"PATH": "/usr/bin:/bin", "HOME": "/root", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"},
         )
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(marker.read_text(encoding="ascii"), "reached\n")
+        self.assertIn("RELEASE_ROLLBACK schema=1 status=failed class=recovery", result.stderr)
+        self.assertEqual(transaction._load_record(self.state)["phase"], "prepared")
         self.assertEqual((self.app / "current").resolve(), self.p_release)
         self.assertEqual((self.app / "previous").resolve(), self.e_release)
-        self.assertEqual((self.shared / "venv" / "deps-version").read_text(encoding="ascii"), "new\n")
-        self.assertEqual((self.p_release / ".rollback/shared-venv-before-install/deps-version").read_text(encoding="ascii"), "old\n")
+        self.assertEqual((self.shared / "venv" / "deps-version").read_text(encoding="ascii"), "old\n")
+        self.assertEqual((self.p_release / ".rollback/shared-venv-before-install/deps-version").read_text(encoding="ascii"), "new\n")
+        self.assertTrue((self.shared / ".release-systemd-state.json").is_file())
+        closed_gate = json.loads((self.shared / ".release-public-gate.json").read_bytes())
+        self.assertEqual(closed_gate["state"], "closed")
+        self.assertEqual(closed_gate["candidate_release"], str(self.e_release))
+
+        recovered = subprocess.run(
+            [str(rollback), "--recover-pending", "--app-dir", str(self.app)],
+            text=True,
+            capture_output=True,
+            timeout=120,
+            check=False,
+            env={"PATH": "/usr/bin:/bin", "HOME": "/root", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"},
+        )
+        self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
+        self.assertIn("RELEASE_ROLLBACK schema=1 status=passed class=recovery", recovered.stdout)
+        self.assertEqual((self.app / "current").resolve(), self.e_release)
+        self.assertEqual((self.app / "previous").resolve(), self.p_release)
+        self.assertEqual((self.shared / "venv" / "deps-version").read_text(encoding="ascii"), "old\n")
+        opened_gate = json.loads((self.shared / ".release-public-gate.json").read_bytes())
+        self.assertEqual(opened_gate["state"], "opened")
+        self.assertEqual(opened_gate["candidate_release"], str(self.e_release))
         self.assertFalse(self.state.exists())
 
-    def test_opened_install_cache_purge_failure_recovers_before_activation(self) -> None:
-        rollback, _log, _candidate_identity = self._prepare_opened_install_rollback(transition="exchange")
+    def test_opened_install_cache_purge_failure_retains_closed_state_and_resumes_to_e(self) -> None:
+        marker = self.root / "rollback-cache-purge-failure.reached"
+        rollback, _log, _candidate_identity = self._prepare_opened_install_rollback(
+            transition="exchange", cache_purge_fail_once_marker=marker
+        )
         result = subprocess.run(
             [str(rollback), "--app-dir", str(self.app)], text=True, capture_output=True,
             timeout=120, check=False,
-            env={"PATH": "/usr/bin:/bin", "HOME": "/root", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
-                 "PLATFORM_TEST_FAIL_CACHE_PURGE": "1"},
+            env={"PATH": "/usr/bin:/bin", "HOME": "/root", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"},
         )
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual((self.app / "current").resolve(), self.p_release)
-        self.assertEqual((self.app / "previous").resolve(), self.e_release)
-        self.assertEqual((self.shared / "venv" / "deps-version").read_text(encoding="ascii"), "new\n")
-        self.assertEqual((self.p_release / ".rollback/shared-venv-before-install/deps-version").read_text(encoding="ascii"), "old\n")
+        self.assertEqual(marker.read_text(encoding="ascii"), "reached\n")
+        self.assertIn("RELEASE_ROLLBACK schema=1 status=failed class=cache_purge", result.stderr)
+        self.assertIn("RELEASE_ROLLBACK schema=1 status=failed class=recovery", result.stderr)
+        self.assertEqual(transaction._load_record(self.state)["phase"], "rollback-runtime-pending")
+        self.assertEqual((self.app / "current").resolve(), self.e_release)
+        self.assertEqual((self.app / "previous").resolve(), self.p_release)
+        self.assertEqual((self.shared / "venv" / "deps-version").read_text(encoding="ascii"), "old\n")
+        self.assertEqual((self.p_release / ".rollback/shared-venv-before-install/deps-version").read_text(encoding="ascii"), "new\n")
+        self.assertTrue((self.shared / ".release-systemd-state.json").is_file())
+        closed_gate = json.loads((self.shared / ".release-public-gate.json").read_bytes())
+        self.assertEqual(closed_gate["state"], "closed")
+        self.assertEqual(closed_gate["candidate_release"], str(self.e_release))
+
+        recovered = subprocess.run(
+            [str(rollback), "--recover-pending", "--app-dir", str(self.app)],
+            text=True,
+            capture_output=True,
+            timeout=120,
+            check=False,
+            env={"PATH": "/usr/bin:/bin", "HOME": "/root", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"},
+        )
+        self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
+        self.assertIn("RELEASE_ROLLBACK schema=1 status=passed class=recovery", recovered.stdout)
+        self.assertEqual((self.app / "current").resolve(), self.e_release)
+        self.assertEqual((self.app / "previous").resolve(), self.p_release)
+        self.assertEqual((self.shared / "venv" / "deps-version").read_text(encoding="ascii"), "old\n")
+        opened_gate = json.loads((self.shared / ".release-public-gate.json").read_bytes())
+        self.assertEqual(opened_gate["state"], "opened")
+        self.assertEqual(opened_gate["candidate_release"], str(self.e_release))
         self.assertFalse(self.state.exists())
 
     def test_actual_rollback_shell_uses_temporary_services_and_gated_target_proof(self) -> None:

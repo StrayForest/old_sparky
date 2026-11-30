@@ -21,15 +21,16 @@ belong in the linked owner documents below.
   host-tools generation remains
   `72fe25d48bb306daf8d7f3edca631d0bb1a336ea`; the host-tools pin and app
   release are separate identities.
-- Candidate-release gating C10 is published on `dev` at
-  `a9433625cefea570939cec3722b3d70f35fb905a` but is not provisioned or active.
-  Exact-SHA `Platform security and build` run `46497325855` failed at host-tools
-  pin preflight before required verification jobs ran: the C10 changed-file
-  set overlapped the host-tools source and recovery-bootstrap families, and
-  classification selected the ordinary recovery-bootstrap resolver path.
-  C11 corrects that exact closed-set precedence while keeping ordinary
-  recovery-bootstrap changes on strict resolution. Production remains app
-  source `e587696c3e320ae32484d5b3ba826b94745af5ec` with installed host-tools
+- Candidate-release gating C11 is published on `dev` at
+  `26aff7946f7b7c174bad0a7243a6fd99fcd71a3f` but is not provisioned or active.
+  Exact-SHA `Platform security and build` run `46506248991` passed classifier,
+  bootstrap preflight, security, Python, migration, docs, verification,
+  integration, DB-free and web gates, but failed both hosted privileged
+  shards. The recovery-boundaries shard reported 92 tests with 5 failures and
+  31 errors; the remaining shard reported 756 tests with 6 failures and one
+  declared intentional skip. C12 fixture corrections are in progress. No
+  provisioning or P activation has occurred. Production remains app source
+  `e587696c3e320ae32484d5b3ba826b94745af5ec` with installed host-tools
   generation `72fe25d48bb306daf8d7f3edca631d0bb1a336ea`. A reviewed source,
   passing C CI, or a P pin does not prove C installed. The installed C2
   generation remains the production control plane until the exact P

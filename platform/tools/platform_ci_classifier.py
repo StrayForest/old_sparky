@@ -298,6 +298,10 @@ HOST_TOOLS_RUNTIME_TEST_FILES = frozenset(
 )
 C_RUNTIME_ENTRYPOINTS = frozenset(
     {
+        # The immutable release controller may pair with the C LiveQA helper
+        # for receipt-bound retained-install recovery. It is not a general
+        # exemption for app or unrelated runtime changes.
+        "platform/tools/platform_release_deploy.sh",
         "platform/tools/platform_recover_pending.sh",
         "platform/tools/platform_release_restore_runtime.sh",
         "platform/tools/platform_recovery_bootstrap.py",

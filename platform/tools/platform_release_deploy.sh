@@ -572,7 +572,10 @@ restore_previous_runtime() {
         || "$phase" == "migration-applied" \
         || "$phase" == "recovery-restored" ) ]]; then
       rollback_installer_release="$candidate_release"
-      rollback_reconcile_args=(--rollback-reconcile-transaction "$TRANSACTION_STATE")
+      rollback_reconcile_args=(
+        --rollback-reconcile-transaction "$TRANSACTION_STATE"
+        --transaction-source-release "$candidate_release"
+      )
     elif [[ "$operation" == "install" \
       && "$release" == "$current_before" \
       && -n "$candidate_release" \
@@ -584,12 +587,16 @@ restore_previous_runtime() {
       local recovery_check_status
       if /usr/bin/python3 -I -B "$TOOLS_DIR/platform_live_qa_runtime_install.py" \
         recovery-check --app-dir "$APP_DIR" --target-release "$release" \
-        --transaction "$TRANSACTION_STATE" >/dev/null 2>/dev/null; then
-        # The authenticated candidate owns the provider transition code. Its
-        # read-only check validates this retained receipt, restored pointer
-        # pair and target provider before the old payload is reactivated.
+        --transaction "$TRANSACTION_STATE" \
+        --transaction-source-release "$candidate_release" >/dev/null 2>/dev/null; then
+        # Immutable C code owns the provider transition. The retained journal
+        # binds its source data to the exact candidate before the old payload
+        # is reactivated.
         rollback_installer_release="$candidate_release"
-        rollback_reconcile_args=(--rollback-reconcile-transaction "$TRANSACTION_STATE")
+        rollback_reconcile_args=(
+          --rollback-reconcile-transaction "$TRANSACTION_STATE"
+          --transaction-source-release "$candidate_release"
+        )
       else
         recovery_check_status=$?
         if [[ "$recovery_check_status" -ne 2 ]]; then

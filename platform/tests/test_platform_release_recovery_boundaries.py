@@ -1118,7 +1118,10 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
     def test_immutable_recovery_wrapper_first_install_requires_authorization_after_current_switch(
         self,
     ) -> None:
-        generation = self.install_recovery_generation()
+        branch_trace_path = self.root / "first-install-branch-trace.txt"
+        generation = self.install_recovery_generation(
+            branch_trace_path=branch_trace_path
+        )
         candidate = self.create_wrapper_transaction(
             None,
             None,
@@ -1138,12 +1141,21 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         systemctl_log = self.root / "systemctl.log"
 
         journal = (self.shared / STATE_NAME).read_bytes()
+        trace_id = "first-install-current-switched-authorization-check"
+        trace_path = self.root / "first-install-systemctl-trace.jsonl"
+        wrapper_path = generation / RECOVERY_WRAPPER.name
+        manifest_path = generation / "manifest.json"
         result = self.run_script(
             generation / RECOVERY_WRAPPER.name,
             "--app-dir",
             str(self.app_dir),
             "--systemctl",
             str(systemctl),
+            env={
+                "PLATFORM_TEST_SYSTEMCTL_TRACE": str(trace_path),
+                "PLATFORM_TEST_SYSTEMCTL_TRACE_ID": trace_id,
+                "PLATFORM_TEST_RECOVERY_BRANCH_TRACE": str(branch_trace_path),
+            },
             check=False,
         )
 
@@ -1153,7 +1165,31 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         self.assertTrue(candidate.is_dir())
         self.assertEqual((self.app_dir / "current").resolve(), candidate)
         self.assertFalse((self.app_dir / "previous").exists())
-        self.assert_no_systemctl_mutations(systemctl_log)
+        trace_entries = [
+            json.loads(line)
+            for line in trace_path.read_text(encoding="utf-8").splitlines()
+        ] if trace_path.exists() else []
+        diagnostic = {
+            "invocation_id": trace_id,
+            "source_wrapper_sha256": hashlib.sha256(
+                (self.tools_dir / RECOVERY_WRAPPER.name).read_bytes()
+            ).hexdigest(),
+            "wrapper_sha256": hashlib.sha256(wrapper_path.read_bytes()).hexdigest(),
+            "manifest_sha256": hashlib.sha256(manifest_path.read_bytes()).hexdigest(),
+            "phase": self.state_phase(),
+            "current_before": None,
+            "previous_before": None,
+            "current_pointer": os.readlink(self.app_dir / "current"),
+            "branch_trace": (
+                branch_trace_path.read_text(encoding="utf-8")[-512:]
+                if branch_trace_path.exists()
+                else "missing"
+            ),
+            "transaction_sha256": hashlib.sha256(journal).hexdigest(),
+            "systemctl_trace": trace_entries[:32],
+            "wrapper_stderr_tail": result.stderr[-800:],
+        }
+        self.assert_no_systemctl_mutations(systemctl_log, diagnostic=diagnostic)
 
         self.run_transaction(
             "authorize-recovery", "--confirm", "MIGRATION_NOT_REVERSED"
@@ -3323,7 +3359,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         trusted_tools = Path(systemd_state.__file__).resolve().parent
         exec_start = (
             f"{{ path=/bin/bash ; argv[]=/bin/bash {trusted_tools}/platform_release_lock_exec.sh "
-            "--app-dir /opt/oldsparky/platform -- "
+            f"--app-dir {self.app_dir} -- "
             f"/usr/bin/python3 -I -B {trusted_tools}/platform_update_cloudflare_ips.py "
             "--apply --reload ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; "
             "pid=0 ; code=(null) ; status=0/0 }"
@@ -5922,6 +5958,9 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         )
         self.add_runtime_stubs(current)
         self.add_runtime_stubs(candidate)
+        self.install_isolated_public_gate_cli()
+        gate_env = self.install_candidate_gate_receipts(candidate, current)
+        self.close_and_bind_candidate_public_gate(candidate)
         # The child must run through the recorded venv launcher so Python
         # keeps the venv prefix under -I, while that launcher resolves to the
         # fixed system interpreter accepted by the transaction guard.
@@ -6052,7 +6091,6 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             }
         )
         deploy = self.copy_deploy_migration_script(systemctl)
-        gate_env = self.install_candidate_gate_receipts(candidate, current)
         result = self.run_script(
             deploy,
             "--resume",
@@ -7196,12 +7234,16 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             candidate_release_slug="gha-123-1-aaaaaaaaaaaa",
             candidate_source_sha="a" * 40,
         )
-        gate_env = self.install_candidate_gate_receipts(candidate, current)
+        artifact = self.root / "release.tar.gz"
+        artifact.write_bytes(b"not reached")
+        gate_env = self.install_candidate_gate_receipts(
+            candidate,
+            current,
+            target_archive_sha=hashlib.sha256(artifact.read_bytes()).hexdigest(),
+        )
         self.install_isolated_public_gate_cli()
         self.add_runtime_stubs(current)
         (self.shared / STATE_NAME).unlink()
-        artifact = self.root / "release.tar.gz"
-        artifact.write_bytes(b"not reached")
         systemctl = self.write_stateful_systemctl(
             {
                 "deadlock-api": "active",
@@ -7717,12 +7759,12 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         systemctl = self.write_initial_systemctl()
         self.install_isolated_c_systemd_installer(candidate, systemctl)
         self.install_isolated_public_gate_cli()
-        self.install_isolated_candidate_host_smoke()
         self.candidate_gate_env = self.install_candidate_gate_receipts(
             candidate, None
         )
         self.close_and_bind_candidate_public_gate(candidate)
         self.run_transaction("rename", "--mode", "activate-created")
+        self.install_isolated_candidate_host_smoke()
         self.run_transaction(
             "phase", "--expected", "prepared", "--phase", "venv-transitioned"
         )
@@ -7847,7 +7889,9 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         path.chmod(0o755)
         return path
 
-    def assert_no_systemctl_mutations(self, log_path: Path) -> None:
+    def assert_no_systemctl_mutations(
+        self, log_path: Path, *, diagnostic: dict[str, object] | None = None
+    ) -> None:
         if not log_path.exists():
             return
         mutation_actions = {
@@ -7858,7 +7902,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             for line in log_path.read_text(encoding="utf-8").splitlines()
             if line.strip() and line.split(maxsplit=1)[0] in mutation_actions
         ]
-        self.assertEqual(mutations, [])
+        self.assertEqual(mutations, [], json.dumps(diagnostic, sort_keys=True))
 
     def recovery_provenance(self) -> dict[str, object]:
         return {
@@ -7879,6 +7923,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         *,
         release_lock_marker: Path | None = None,
         retained_lock_path: Path | None = None,
+        branch_trace_path: Path | None = None,
     ) -> Path:
         source_tools = self.root / "recovery-source" / "platform" / "tools"
         source_tools.mkdir(parents=True)
@@ -7887,6 +7932,29 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             destination = source_tools / name
             shutil.copy2(source, destination, follow_symlinks=False)
             destination.chmod(0o755 if name.endswith(".sh") else 0o644)
+        if branch_trace_path is not None:
+            wrapper = source_tools / RECOVERY_WRAPPER.name
+            wrapper_source = wrapper.read_text(encoding="utf-8")
+            branch_boundary = (
+                '    esac\n'
+                '    if [[ "$initial_systemd_authority" -eq 1 ]]; then\n'
+            )
+            self.assertEqual(wrapper_source.count(branch_boundary), 1)
+            branch_marker = (
+                '    esac\n'
+                '    if [[ -n "${PLATFORM_TEST_RECOVERY_BRANCH_TRACE:-}" ]]; then\n'
+                '      printf "phase=%s operation=%s initial_systemd_authority=%s current_before=%s previous_before=%s\\n" '
+                '"$transaction_phase" "$pending_operation" "$initial_systemd_authority" '
+                '"${original_current:-none}" "${original_previous:-none}" '
+                '>> "$PLATFORM_TEST_RECOVERY_BRANCH_TRACE"\n'
+                '    fi\n'
+                '    if [[ "$initial_systemd_authority" -eq 1 ]]; then\n'
+            )
+            wrapper.write_text(
+                wrapper_source.replace(branch_boundary, branch_marker, 1),
+                encoding="utf-8",
+            )
+            wrapper.chmod(0o755)
         self.assertIn("platform_prepare_service_user.sh", recovery.RECOVERY_FILES)
         self.write_isolated_service_user_provisioner(source_tools)
         lock_helper = source_tools / "platform_release_lock.sh"
@@ -9045,7 +9113,7 @@ output.chmod(0o600)
             "if [[ \"${1:-}\" == *platform_deploy_smoke.py && -n \"${PLATFORM_TEST_EDGE_MONITOR_STATE:-}\" ]]; then\n"
             "  printf '%s\\n' called > \"$PLATFORM_TEST_EDGE_MONITOR_STATE\"\n"
             "fi\n"
-            "exit 0\n",
+            "exit 0\n"
         )
         python_parent = python.parent.resolve()
         if not python_parent.is_relative_to(self.root.resolve()):
@@ -9530,6 +9598,14 @@ output.chmod(0o600)
             "argv = sys.argv[1:]\n"
             "action = argv[0] if argv else \"\"\n"
             "units = [value for value in argv[1:] if not value.startswith(\"-\")]\n"
+            "trace_path = os.getenv(\"PLATFORM_TEST_SYSTEMCTL_TRACE\")\n"
+            "if trace_path and action in {\"daemon-reload\", \"disable\", \"enable\", \"reload\", \"restart\", \"start\", \"stop\"}:\n"
+            "    try:\n"
+            "        parent_cmdline = Path(f\"/proc/{os.getppid()}/cmdline\").read_bytes()[:512].replace(b\"\\0\", b\" \").decode(\"utf-8\", errors=\"replace\")\n"
+            "    except OSError:\n"
+            "        parent_cmdline = \"unavailable\"\n"
+            "    with Path(trace_path).open(\"a\", encoding=\"utf-8\") as stream:\n"
+            "        stream.write(json.dumps({\"invocation_id\": os.getenv(\"PLATFORM_TEST_SYSTEMCTL_TRACE_ID\"), \"action\": action, \"units\": units[:16], \"caller\": parent_cmdline[:512]}) + \"\\n\")\n"
             "sleep_seconds = os.getenv(\"PLATFORM_TEST_SYSTEMCTL_SLEEP_SECONDS\")\n"
             "sleep_action = os.getenv(\"PLATFORM_TEST_SYSTEMCTL_SLEEP_ACTION\")\n"
             "if sleep_seconds and (not sleep_action or sleep_action == action):\n"
