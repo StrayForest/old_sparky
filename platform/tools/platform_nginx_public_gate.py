@@ -2167,14 +2167,15 @@ def _validate_stage_receipt_for_transaction(
 
 
 def _closed_receipt_digest(receipt: dict[str, Any], path: Path) -> str:
-    if "closed_receipt_sha256" in receipt:
+    state = receipt.get("state")
+    if state == "opened":
         digest = receipt.get("closed_receipt_sha256")
         if not _is_hex(digest, (64,)):
             raise GateError("Public gate receipt closed-state digest is malformed")
         return digest
-    if receipt.get("state") != "closed":
-        raise GateError("Public gate receipt has no closed-state binding")
-    return _sha256(_read_regular(path, expected_owner=0)[0])
+    if state == "closed":
+        return _sha256(_read_regular(path, expected_owner=0)[0])
+    raise GateError("Public gate receipt has no closed-state binding")
 
 
 def _verify_closed_receipt_is_live(receipt: dict[str, Any], receipt_path: Path) -> str:

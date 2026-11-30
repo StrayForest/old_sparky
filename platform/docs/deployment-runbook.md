@@ -429,10 +429,11 @@ The candidate remains untrusted evidence: recovery never executes or deletes it 
 After snapshot restoration/readiness verification, it consumes only the matching quiesce receipt; the inspect action supports a bound retry after that receipt is consumed. Mismatches retain receipts and candidate bytes.
 Quarantine preserves storage use. A later, separate `prune_quarantined_candidate` recovery action may remove only the exact candidate whose original receipt is `receipt_consumed`; use the signed workflow and its exact failed-deployment tuple, never a caller-supplied slug or direct helper invocation. The action binds the immutable original receipt digest and F candidate identity to a new U cleanup run/bundle intent, checks current/previous releases and the protected LiveQA provider closure under both canonical locks, and requires no pending release sidecars/jobs plus stable service, Nginx and readiness checks. It stages the candidate by same-filesystem no-replace rename, rechecks its root-owned no-follow tree snapshot and mount boundaries, then deletes only that staged inode. The old quarantine receipt remains unchanged; a durable U-bound deleted intent makes exact replay a no-op, while an interrupted deletion resumes only that same staged inode. Any identity, provider, tree, pointer or health mismatch retains the remaining evidence for a later exact retry. See the [quarantine-pruning decision](adr/quarantined-candidate-pruning.md). Never invoke recovery helpers directly or normal deploy.
 
-Generic recovery refuses `migration-applied`, `previous-switched`, `current-switched`,
-`pointers-switched` and later uncertain phases; resume forward first. The rollback CLI cannot convert pointer phases into a rollback transaction.
-Use `--abort-retained` only for supported recorded topology with operator-confirmed `MIGRATION_NOT_REVERSED` and compatibility review; a current-only host with no previous pointer is unsupported, so retain its journal and resume forward.
-It restores pointers/venv without Alembic downgrade; invoke only the verified immutable helper:
+Generic recovery refuses migration-uncertain phases; resume forward first. The
+rollback CLI cannot convert pointer phases into a rollback transaction.
+`--abort-retained` requires a supported topology, a verified transaction-bound closed gate, and operator confirmation of `MIGRATION_NOT_REVERSED` plus compatibility review.
+At or after `host-smoke-passed`, or if open state is ambiguous, abort refuses before runtime restoration; retain and resume the same transaction.
+A current-only host without a previous pointer is unsupported for migration-uncertain abort. Invoke only the verified immutable helper:
 
 ```bash
 /opt/oldsparky/platform/releases/<candidate-slug>/tools/platform_release_deploy.sh \
@@ -529,25 +530,24 @@ dies during an unlink, directory removal, or final record removal, the next
 retry validates only the identity-bound remaining paths and converges cleanup;
 it never adopts an unknown backup or clears an unsafe record.
 
-For an interrupted first install with no `current`, release recovery selects
-the exact root-owned, immutable recovery generation bound to the supplied
-security run/attempt and recovery build run/attempt/job evidence. If that
-content address or capability is unavailable, recovery fails closed; it never
-scans for a latest or sole generation and never resolves helpers from a missing
-current release. A staged operation-ID receipt requires its complete,
-transaction-bound `systemd_state_before` snapshot. Recovery validates the
-receipt and restores/verifies that baseline before candidate or transaction
-cleanup; a stale `.release-systemd-state.json`, missing snapshot or incomplete
-pair is retained without systemd mutation. Failures are retryable and never
-delete the candidate before the baseline proof. The separate operation-less
-pre-promotion v1/v2 compatibility bridge has no operation ID and no systemd
-receipt; only that bridge performs the documented zero-systemd no-op for an
-all-inactive/disabled first-install snapshot. A deliberate current-only
-topology has no first-install systemd receipt, but its immutable receipt must
-contain the complete pre-quiesce API/worker/web/timer snapshot; recovery
-restores those exact states before cleanup and retries from a durable
-`filesystem-restored-services-pending` phase after an interruption. Partial or
-missing current-only snapshots remain retained before any systemd call.
+For an interrupted first install with no `current`, select only the exact
+root-owned immutable recovery generation bound to the supplied security and
+recovery evidence; never resolve helpers from a missing current release. A
+staged receipt requires the complete transaction-bound `systemd_state_before`
+snapshot. Before the gate opens, restore that baseline only when the
+transaction-bound closed receipt proves the gate is closed; stale, missing or
+incomplete receipts remain retained without systemd mutation. At
+`host-smoke-passed`, a matching opened receipt must bind the operation,
+candidate and persisted host proof before recovery advances to
+`nginx-applied`. If open state is ambiguous, retain the transaction and
+candidate without runtime restoration. After authenticated opening,
+`nginx-applied`, `smoke-passed` and `activation-committed` resume forward
+through activation and receipt cleanup; they never restore the initial
+baseline or rewind. Use the same transaction's resume path, not a separate
+install. The operation-less v1/v2 bridge remains a systemd-free no-op for its
+all-inactive first-install snapshot. Current-only recovery requires a complete
+pre-quiesce snapshot and retries from `filesystem-restored-services-pending`;
+partial snapshots remain retained before any systemd call.
 
 Draft publication and public convergence are separate checks: a successful Worker publish does not prove that every edge serves the new asset. The build job passes the upload actions' artifact IDs and binds the bundle manifest to the target SHA and build run/attempt; the release job consumes those IDs instead of reconstructing names from its own attempt, which can differ after a rerun. Smoke polls a bounded number of times for HTTP 200 and the exact expected body hash, recording response-specific cache/edge headers on mismatch; a `HIT` header alone does not establish stale content. If artifact lookup fails before any Cloudflare write, verify the source and absence of an active run, then use one canonical fresh dispatch to rebuild and publish; do not rerun failed jobs against attempt-derived names or substitute artifacts.
 

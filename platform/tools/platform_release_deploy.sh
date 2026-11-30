@@ -10,6 +10,7 @@ APP_DIR="${PLATFORM_APP_DIR:-/opt/oldsparky/platform}"
 ARTIFACT=""
 RESUME=0
 ABORT_RETAINED=0
+ABORT_GATE_GUARD_REFUSED=0
 CONFIRM_MIGRATION_NOT_REVERSED=0
 PUBLIC_RELEASE_SLUG="unavailable"
 PUBLIC_SOURCE_SHA="unavailable"
@@ -292,6 +293,248 @@ liveqa_preflight_diagnostic_stage() {
 transaction_json() {
   /usr/bin/python3 -I "$TRANSACTION_TOOL" status \
     --state "$TRANSACTION_STATE" --json 2>/dev/null
+}
+
+public_gate_receipt_state_for_transaction() {
+  local transaction_record
+  transaction_record="$(transaction_json)" || return 1
+  printf '%s\n' "$transaction_record" | /usr/bin/python3 -I -c '
+import hashlib
+import json
+import os
+import re
+import stat
+import sys
+
+gate_path, stage_path, proof_path, reclose_path = sys.argv[1:]
+max_bytes = 1024 * 1024
+
+def unique_pairs(pairs):
+    value = {}
+    for key, item in pairs:
+        if key in value:
+            raise ValueError
+        value[key] = item
+    return value
+
+def require(condition):
+    if not condition:
+        raise ValueError
+
+def identity(info):
+    return (
+        info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
+        info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+    )
+
+def read_private(path):
+    before = os.lstat(path)
+    require(stat.S_ISREG(before.st_mode))
+    require(before.st_uid == 0 and before.st_gid == 0)
+    require(stat.S_IMODE(before.st_mode) == 0o600 and before.st_nlink == 1)
+    require(0 <= before.st_size <= max_bytes)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    descriptor = os.open(path, flags)
+    try:
+        opened = os.fstat(descriptor)
+        require(identity(opened) == identity(before))
+        chunks = []
+        size = 0
+        while True:
+            chunk = os.read(descriptor, min(65536, max_bytes + 1 - size))
+            if not chunk:
+                break
+            size += len(chunk)
+            require(size <= max_bytes)
+            chunks.append(chunk)
+        after = os.fstat(descriptor)
+        current = os.stat(path, follow_symlinks=False)
+        require(identity(after) == identity(opened) == identity(current))
+        raw = b"".join(chunks)
+        require(len(raw) == opened.st_size)
+        return raw
+    finally:
+        os.close(descriptor)
+
+def parse_json(raw):
+    value = json.loads(raw.decode("ascii"), object_pairs_hook=unique_pairs)
+    require(isinstance(value, dict))
+    return value
+
+def is_hex(value, length):
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{%d}" % length, value) is not None
+
+def require_file_identity(value):
+    require(isinstance(value, dict) and set(value) == {"sha256", "mode", "owner"})
+    require(is_hex(value.get("sha256"), 64))
+    require(type(value.get("mode")) is int and 0 <= value["mode"] <= 0o7777)
+    require(type(value.get("owner")) is int and value["owner"] == 0)
+
+def read_link_target(path):
+    before = os.lstat(path)
+    require(stat.S_ISLNK(before.st_mode) and before.st_uid == 0 and before.st_gid == 0)
+    target = os.readlink(path)
+    after = os.lstat(path)
+    require(identity(before) == identity(after))
+    if not os.path.isabs(target):
+        target = os.path.join(os.path.dirname(path), target)
+    return os.path.realpath(target)
+
+try:
+    transaction = json.load(sys.stdin, object_pairs_hook=unique_pairs)
+    require(isinstance(transaction, dict))
+    require(transaction.get("operation") == "install")
+    require(transaction.get("current_before") is None or isinstance(transaction.get("current_before"), str))
+    require(transaction.get("previous_before") is None or isinstance(transaction.get("previous_before"), str))
+    try:
+        os.lstat(reclose_path)
+    except FileNotFoundError:
+        pass
+    else:
+        raise ValueError
+
+    gate_raw = read_private(gate_path)
+    gate = parse_json(gate_raw)
+    state = gate.get("state")
+    gate_required = {
+        "schema_version", "state", "operation", "operation_id", "app_dir",
+        "current_before", "previous_before", "candidate_release", "candidate_source_sha",
+        "candidate_artifact_sha256", "candidate_ci_receipt_sha256", "baseline_ci_receipt_sha256",
+        "baseline_compatibility_receipt_sha256", "prior_open_receipt_sha256",
+        "quiesce_state_sha256", "vhost_path", "vhost_before", "gate_snippet_before",
+        "maintenance_sha256", "nginx_master_pid", "old_workers", "drain_timeout_seconds",
+        "created_unix_ns",
+    }
+    gate_state_fields = {
+        "closed": {
+            "closed_unix_ns", "maintenance_vhost_identity", "closed_receipt_sha256",
+            "gate_snippet_current_identity", "nginx_generation_stop_proof",
+        },
+        "opened": {
+            "closed_unix_ns", "maintenance_vhost_identity", "closed_receipt_sha256",
+            "gate_snippet_current_identity", "nginx_generation_stop_proof", "opened_unix_ns",
+            "candidate_vhost_identity", "gate_snippet_open_identity", "candidate_host_proof_sha256",
+        },
+    }
+    require(state in gate_state_fields and set(gate) == gate_required | gate_state_fields[state])
+    require(type(gate.get("schema_version")) is int and gate["schema_version"] == 2)
+    require(gate.get("operation") == "install")
+    require(is_hex(gate.get("operation_id"), 32))
+    require(is_hex(gate.get("candidate_source_sha"), 40))
+    for field in (
+        "candidate_artifact_sha256", "candidate_ci_receipt_sha256",
+        "baseline_ci_receipt_sha256", "baseline_compatibility_receipt_sha256",
+        "quiesce_state_sha256", "maintenance_sha256",
+    ):
+        require(is_hex(gate.get(field), 64))
+    require(gate.get("prior_open_receipt_sha256") is None or is_hex(gate.get("prior_open_receipt_sha256"), 64))
+    require(isinstance(gate.get("candidate_release"), str) and isinstance(gate.get("app_dir"), str))
+    require(type(gate.get("created_unix_ns")) is int and gate["created_unix_ns"] > 0)
+    require(type(gate.get("nginx_master_pid")) is int and gate["nginx_master_pid"] > 1)
+    require(type(gate.get("drain_timeout_seconds")) is int and 1 <= gate["drain_timeout_seconds"] <= 600)
+    require(isinstance(gate.get("old_workers"), list))
+    vhost_before = gate.get("vhost_before")
+    require(isinstance(vhost_before, dict) and set(vhost_before) == {"sha256", "device", "inode", "mode", "owner"})
+    require(is_hex(vhost_before.get("sha256"), 64))
+    for field in ("device", "inode", "mode", "owner"):
+        require(type(vhost_before.get(field)) is int and vhost_before[field] >= 0)
+    require(vhost_before["owner"] == 0 and vhost_before["mode"] <= 0o7777)
+    require(gate.get("gate_snippet_before") is None or isinstance(gate.get("gate_snippet_before"), dict))
+    require_file_identity(gate.get("maintenance_vhost_identity"))
+    require_file_identity(gate.get("gate_snippet_current_identity"))
+    require(type(gate.get("closed_unix_ns")) is int and gate["closed_unix_ns"] > gate["created_unix_ns"])
+    generation = gate.get("nginx_generation_stop_proof")
+    generation_fields = {
+        "unit", "unit_sha256", "old_master_pid", "stopped_control_group",
+        "generation_absent", "listeners_absent", "new_master_pid", "verified_unix_ns",
+    }
+    require(isinstance(generation, dict) and set(generation) == generation_fields)
+    require(generation.get("unit") == "nginx.service" and is_hex(generation.get("unit_sha256"), 64))
+    require(type(generation.get("old_master_pid")) is int and generation["old_master_pid"] > 1)
+    require(type(generation.get("new_master_pid")) is int and generation["new_master_pid"] > 1)
+    require(generation["new_master_pid"] != generation["old_master_pid"])
+    require(isinstance(generation.get("stopped_control_group"), str) and bool(generation["stopped_control_group"]))
+    require(generation.get("generation_absent") is True)
+    require(generation.get("listeners_absent") == [80, 443, 8443])
+    require(type(generation.get("verified_unix_ns")) is int and generation["verified_unix_ns"] > 0)
+    require(is_hex(gate.get("closed_receipt_sha256"), 64))
+    if state == "opened":
+        require(is_hex(gate.get("candidate_host_proof_sha256"), 64))
+        require(type(gate.get("opened_unix_ns")) is int and gate["opened_unix_ns"] > gate["closed_unix_ns"])
+        require_file_identity(gate.get("candidate_vhost_identity"))
+        require_file_identity(gate.get("gate_snippet_open_identity"))
+        require(gate["gate_snippet_open_identity"]["mode"] == 0o644)
+
+    bindings = {
+        "operation_id": "public_gate_operation_id",
+        "app_dir": "app_dir",
+        "candidate_release": "candidate_release",
+        "candidate_source_sha": "candidate_source_sha",
+        "candidate_artifact_sha256": "candidate_artifact_sha256",
+        "candidate_ci_receipt_sha256": "candidate_ci_receipt_sha256",
+        "baseline_ci_receipt_sha256": "baseline_ci_receipt_sha256",
+        "baseline_compatibility_receipt_sha256": "baseline_compatibility_receipt_sha256",
+        "quiesce_state_sha256": "public_gate_quiesce_sha256",
+        "current_before": "current_before",
+        "previous_before": "previous_before",
+    }
+    for gate_field, transaction_field in bindings.items():
+        require(gate.get(gate_field) == transaction.get(transaction_field))
+    closed_digest = transaction.get("public_gate_receipt_sha256")
+    require(is_hex(closed_digest, 64))
+
+    proof_digest = transaction.get("candidate_host_receipt_sha256")
+    stage_digest = transaction.get("public_gate_stage_receipt_sha256")
+    phase = transaction.get("phase")
+    post_host_phases = {"host-smoke-passed", "nginx-applied", "smoke-passed", "activation-committed"}
+    # The transaction tool records stage and proof digests only after schema
+    # and operation binding validation; compare their exact protected bytes.
+    if stage_digest is not None:
+        require(is_hex(stage_digest, 64))
+        stage_raw = read_private(stage_path)
+        require(hashlib.sha256(stage_raw).hexdigest() == stage_digest)
+    else:
+        require(proof_digest is None and phase not in post_host_phases)
+
+    if proof_digest is not None:
+        require(is_hex(proof_digest, 64) and stage_digest is not None)
+        proof_raw = read_private(proof_path)
+        require(hashlib.sha256(proof_raw).hexdigest() == proof_digest)
+    else:
+        require(phase not in post_host_phases)
+
+    if state == "closed":
+        require(hashlib.sha256(gate_raw).hexdigest() == closed_digest)
+        print("closed")
+    else:
+        require(phase in post_host_phases)
+        require(gate.get("closed_receipt_sha256") == closed_digest)
+        require(is_hex(gate.get("closed_receipt_sha256"), 64))
+        require(gate.get("candidate_host_proof_sha256") == proof_digest)
+        require(is_hex(gate.get("candidate_host_proof_sha256"), 64))
+        app_dir = transaction.get("app_dir")
+        candidate = transaction.get("candidate_release")
+        require(isinstance(app_dir, str) and isinstance(candidate, str))
+        current = os.path.join(app_dir, "current")
+        previous = os.path.join(app_dir, "previous")
+        require(read_link_target(current) == candidate)
+        expected_previous = transaction.get("current_before") or transaction.get("previous_before")
+        if expected_previous is None:
+            try:
+                os.lstat(previous)
+            except FileNotFoundError:
+                pass
+            else:
+                raise ValueError
+        else:
+            require(read_link_target(previous) == expected_previous)
+        print("opened")
+except (OSError, UnicodeError, json.JSONDecodeError, ValueError, TypeError, KeyError, IndexError):
+    raise SystemExit(1)
+' "$SHARED_DIR/.release-public-gate.json" \
+  "$SHARED_DIR/.release-public-gate-stage.json" \
+  "$SHARED_DIR/.candidate-host-gate.json" \
+  "$SHARED_DIR/.release-public-gate-reclose.json" 2>/dev/null
 }
 
 TIMING_STATE=""
@@ -1474,9 +1717,41 @@ recover_failure_transaction() {
 
 recover_failure_uncertain_transaction() {
   if [[ "$INITIAL_INSTALL" -eq 1 ]]; then
-    # A clean install has no prior runtime to restore. Its transaction-bound
-    # systemd snapshot is the only authority, and it must be restored before
-    # leaving the candidate/receipt retained for an explicit retry or abort.
+    local retained_phase gate_state
+    retained_phase="$(printf '%s' "$TRANSACTION_JSON" | json_field phase)" || return 1
+    case "$retained_phase" in
+      host-smoke-passed)
+        gate_state="$(public_gate_receipt_state_for_transaction)" || return 1
+        if [[ "$gate_state" == opened ]]; then
+          # The gate receipt is the durable publication authority when the
+          # open completed just before the phase write or a process crash.
+          # Adopt that already-accepted runtime using metadata only.
+          /usr/bin/python3 -I "$TRANSACTION_TOOL" phase \
+            --state "$TRANSACTION_STATE" \
+            --expected host-smoke-passed --phase nginx-applied \
+            >/dev/null 2>/dev/null || return 1
+          return 0
+        fi
+        # A closed receipt does not prove the live gate remained closed across
+        # an interrupted open. Retain the candidate and let a bound resume
+        # continue the gate protocol without restoring systemd under uncertainty.
+        return 1
+        ;;
+      nginx-applied|smoke-passed|activation-committed)
+        gate_state="$(public_gate_receipt_state_for_transaction)" || return 1
+        [[ "$gate_state" == opened ]] || return 1
+        # Publication is durable. Keep the candidate runtime and receipt for
+        # post-open monitoring or finalization; do not restore or rewind units.
+        return 0
+        ;;
+      *)
+        gate_state="$(public_gate_receipt_state_for_transaction)" || return 1
+        [[ "$gate_state" == closed ]] || return 1
+        ;;
+    esac
+    # Before candidate host proof, the authenticated transaction-bound close
+    # receipt and phase ordering prove the open step was not reachable.
+    # Restore the captured initial baseline only at this closed boundary.
     systemd_operation_reset || return 1
     local restore_status=0
     restore_initial_systemd_baseline || restore_status=$?
@@ -1566,8 +1841,14 @@ on_exit() {
   if [[ "$exit_status" -ne 0 ]]; then
     set +e
     timing_record recovery start
-    recover_after_failure
-    recovery_status="$?"
+    if [[ "$ABORT_GATE_GUARD_REFUSED" -eq 1 ]]; then
+      # The explicit abort was refused before mutation. Do not let the generic
+      # EXIT recovery path reinterpret the same ambiguous publication state.
+      recovery_status=1
+    else
+      recover_after_failure
+      recovery_status="$?"
+    fi
     timing_record recovery end
     set -e
     if [[ "$recovery_status" -ne 0 ]]; then
@@ -1598,12 +1879,29 @@ abort_retained_release() {
       return 1
       ;;
   esac
-  local original_current original_previous phase_topology_ok candidate_from_receipt
+  local original_current original_previous phase_topology_ok candidate_from_receipt gate_state
   # Validate the immutable pre-migration snapshot before changing pointers or
   # the venv. An absent/invalid snapshot must not even enter filesystem
   # recovery, because there is no safe service state to restore afterward.
   TRANSACTION_JSON="$(transaction_json)"
   set_initial_install_from_transaction
+  case "$retained_phase" in
+    host-smoke-passed|nginx-applied|smoke-passed|activation-committed)
+      # The open/phase-write boundary is ambiguous at host-smoke-passed. Once
+      # host proof is durable, abort cannot restore either first-install or
+      # prior-release runtime; retain the transaction for forward resume.
+      ABORT_GATE_GUARD_REFUSED=1
+      return 1
+      ;;
+  esac
+  gate_state="$(public_gate_receipt_state_for_transaction)" || {
+    ABORT_GATE_GUARD_REFUSED=1
+    return 1
+  }
+  [[ "$gate_state" == closed ]] || {
+    ABORT_GATE_GUARD_REFUSED=1
+    return 1
+  }
   original_current="$(printf '%s' "$TRANSACTION_JSON" | json_field current_before)"
   original_previous="$(printf '%s' "$TRANSACTION_JSON" | json_field previous_before)"
   if [[ "$(printf '%s' "$TRANSACTION_JSON" | json_field operation)" == "install" \
@@ -2036,6 +2334,36 @@ if [[ -z "$TIMING_STATE" \
 fi
 
 phase="$(printf '%s' "$TRANSACTION_JSON" | json_field phase)"
+if [[ "$INITIAL_INSTALL" -eq 1 ]]; then
+  case "$phase" in
+    host-smoke-passed)
+      gate_state="$(public_gate_receipt_state_for_transaction)" || {
+        public_status failed candidate_gate >&2
+        exit 1
+      }
+      if [[ "$gate_state" == opened ]]; then
+        /usr/bin/python3 -I "$TRANSACTION_TOOL" phase \
+          --state "$TRANSACTION_STATE" \
+          --expected host-smoke-passed --phase nginx-applied \
+          >/dev/null 2>/dev/null || {
+            public_status failed candidate_gate >&2
+            exit 1
+          }
+        phase=nginx-applied
+      fi
+      ;;
+    nginx-applied|smoke-passed|activation-committed)
+      gate_state="$(public_gate_receipt_state_for_transaction)" || {
+        public_status failed candidate_gate >&2
+        exit 1
+      }
+      [[ "$gate_state" == opened ]] || {
+        public_status failed candidate_gate >&2
+        exit 1
+      }
+      ;;
+  esac
+fi
 if [[ "$RESUME" -eq 1 \
   || "$phase" != "prepared" ]]; then
   load_recorded_service_state
@@ -2426,6 +2754,16 @@ fi
 
 
 if [[ "$phase" == "activation-committed" ]]; then
+  if [[ "$INITIAL_INSTALL" -eq 1 ]]; then
+    gate_state="$(public_gate_receipt_state_for_transaction)" || {
+      public_status failed candidate_gate >&2
+      exit 1
+    }
+    [[ "$gate_state" == opened ]] || {
+      public_status failed candidate_gate >&2
+      exit 1
+    }
+  fi
   timing_record commit start
   systemd_operation_reset || {
     public_status failed systemd >&2

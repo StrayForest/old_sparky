@@ -2,7 +2,7 @@
 
 - Status: Active source of current production state
 - Owner: Platform maintainers
-- Last reviewed: 2026-11-30
+- Last reviewed: 2026-12-01
 
 Read this page for live pins, pending release work, open QA gates and hard
 operational limits. Product contracts, procedures and detailed run evidence
@@ -21,16 +21,16 @@ belong in the linked owner documents below.
   host-tools generation remains
   `72fe25d48bb306daf8d7f3edca631d0bb1a336ea`; the host-tools pin and app
   release are separate identities.
-- Candidate-release gating C11 is published on `dev` at
-  `26aff7946f7b7c174bad0a7243a6fd99fcd71a3f` but is not provisioned or active.
-  Exact-SHA `Platform security and build` run `46506248991` passed classifier,
+- Candidate-release gating C12 is published on `dev` at
+  `37c52e62b50009415ca13d9df26c10c051841f35` but is not provisioned or active.
+  Exact-SHA `Platform security and build` run `46522728418` passed classifier,
   bootstrap preflight, security, Python, migration, docs, verification,
   integration, DB-free and web gates, but failed both hosted privileged
-  shards. The recovery-boundaries shard reported 92 tests with 5 failures and
-  31 errors; the remaining shard reported 756 tests with 6 failures and one
-  declared intentional skip. C12 fixture corrections are in progress. No
-  provisioning or P activation has occurred. Production remains app source
-  `e587696c3e320ae32484d5b3ba826b94745af5ec` with installed host-tools
+  shards. The recovery-boundaries shard reported 92 tests with 12 failures and
+  3 errors; the remaining shard reported 756 tests with 5 failures and one
+  declared intentional skip. C13 recovery and fixture corrections are in
+  progress. No provisioning or P activation has occurred. Production remains
+  app source `e587696c3e320ae32484d5b3ba826b94745af5ec` with installed host-tools
   generation `72fe25d48bb306daf8d7f3edca631d0bb1a336ea`. A reviewed source,
   passing C CI, or a P pin does not prove C installed. The installed C2
   generation remains the production control plane until the exact P

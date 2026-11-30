@@ -146,10 +146,17 @@ dispatcher 1950 seconds, and the workflow SSH call 2100 seconds. A reconcile
 timeout or non-zero result leaves the candidate and receipt retained. For a
 clean initial install, the existing 120-second systemd-operation deadline
 starts only after reconciliation succeeds; individual systemd calls remain
-capped at 30 seconds. Failures after `systemd-activated` or
-`activation-committed` first restore and verify the captured baseline, then
-rewind to `systemd-activation-pending` so the next resume does not require
-units that recovery has already stopped. A stale or incomplete legacy
+capped at 30 seconds. Before the gate opens, first-install failure recovery
+may restore the captured baseline only after the transaction-bound closed
+receipt verifies that the gate is closed. `host-smoke-passed` is the open-
+attempt boundary: if the transaction-bound opened receipt validates against
+the operation, candidate and persisted host-proof digest, recovery advances
+to `nginx-applied` and resumes forward. If the receipt does not prove a valid
+open or closed state, retain the candidate, proof and transaction without
+restoring runtime state. After authenticated opening, `nginx-applied`,
+`smoke-passed` and `activation-committed` retain the accepted candidate and
+resume forward through activation and receipt cleanup; they never restore the
+initial baseline or rewind the phase. A stale or incomplete legacy
 `.release-systemd-state.json` alongside an initial transaction is rejected
 before cleanup; only the transaction-bound `systemd_state_before` snapshot is
 accepted.
@@ -378,21 +385,21 @@ the original transaction and evidence and follow the documented recovery path.
   phases because database migration outcome may be uncertain. Resume the same
   deployment so pointer promotion can continue idempotently. The rollback CLI
   does not convert these pointer phases into a rollback transaction. The
-  `--abort-retained` path is available only for supported recorded topologies
-  after an operator confirms `MIGRATION_NOT_REVERSED` and reviews compatibility;
-  a current-only host with no previous pointer is unsupported and must resume
-  forward. For any refusal, retain the journal. Do not delete the state file,
+  `--abort-retained` is limited to supported topologies with a verified
+  transaction-bound closed gate and operator confirmation
+  `MIGRATION_NOT_REVERSED` plus compatibility review. At or after
+  `host-smoke-passed`, or whenever open state is ambiguous, abort refuses
+  before runtime restoration; retain and resume the same transaction. A
+  current-only host with no previous pointer remains unsupported for this
+  migration-uncertain abort. For any refusal, retain the journal. Do not
+  delete the state file,
   downgrade Alembic, or start an unrelated install. Rollback remains a
   code/runtime operation and never reverses database migrations automatically.
-- A clean first-install failure in `activation-pending` or any later phase
-  retains the candidate and operation receipt. The failure handler restores
-  and verifies the receipt-bound seven-unit baseline before returning. A
-  failure after a durable activation marker rewinds the marker to
-  `systemd-activation-pending`; retry is therefore idempotent and never
-  assumes that stopped units are still active. Abort at `staged` or
-  `recovery-restored` proves the exact baseline before completing filesystem
-  cleanup. If that proof, its timeout budget, or the receipt pair fails, no
-  candidate or receipt is removed.
+- Initial-install failure recovery follows the publication boundary above:
+  restore the baseline only with a verified closed receipt; for ambiguous or
+  opened state, retain the same transaction for resume. `staged` and
+  `recovery-restored` aborts prove the baseline before cleanup; failed proof
+  retains the candidate and receipt.
   A service-owned web cache inside an inactive candidate is the sole ownership
   exception: cleanup requires the verified `legacy-services-restored` phase,
   API/web readiness and loaded web-unit `KillMode=control-group`; all other

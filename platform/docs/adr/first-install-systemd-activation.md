@@ -51,13 +51,19 @@ The restore, installer, live-QA reconcile, enable/restart, readiness and
 verification sequence has one aggregate 120-second shell deadline. Each
 systemctl, installer or reconcile call is independently capped at 30 seconds
 and receives only the remaining
-deadline. A failure retains the candidate and receipt. The exit handler
-restores and verifies the baseline before returning and rewinds
-`systemd-activated` or `activation-committed` to
-`systemd-activation-pending`, so a retry never requires units that recovery
-already stopped. `staged` and `recovery-restored` aborts verify the exact
-baseline before transaction cleanup. Recovery bootstrap and pending recovery
-use the same transaction validator and restore-before-cleanup ordering.
+deadline. Before the public gate opens, failure recovery may restore and verify
+the captured baseline only when the transaction-bound closed receipt proves
+the gate is closed. Once the authenticated opened receipt is recorded, phases
+`nginx-applied`, `smoke-passed` and `activation-committed` retain the accepted
+candidate and resume forward; recovery does not restore the initial baseline
+or rewind those phases. `host-smoke-passed` is the open-attempt boundary: an
+opened receipt that validates against the transaction, candidate and
+persisted host proof authorizes advancing to `nginx-applied`; otherwise the
+candidate, proof and transaction remain retained without runtime restoration.
+A valid closed receipt may continue through the existing resume path.
+`staged` and `recovery-restored` aborts verify the exact baseline before
+transaction cleanup. Recovery bootstrap and pending recovery use the same
+transaction validator and receipt-bound ordering.
 
 ## Consequences
 

@@ -4909,6 +4909,13 @@ os._exit(0)
                         SCRIPT.with_name("platform_release_transaction.py").read_bytes()
                     )
                     os.chmod(trusted_transaction_tool, 0o444)
+                    trusted_systemd_state_tool = (
+                        recovery_generation / "platform_release_systemd_state.py"
+                    )
+                    trusted_systemd_state_tool.write_bytes(
+                        SCRIPT.with_name("platform_release_systemd_state.py").read_bytes()
+                    )
+                    os.chmod(trusted_systemd_state_tool, 0o444)
                     with (
                         mock.patch.object(runtime, "__file__", str(recovery_installer)),
                         mock.patch.object(

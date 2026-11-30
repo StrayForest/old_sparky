@@ -453,6 +453,47 @@ http {
                 MODULE._clear_reclose_marker(receipt_path, opened)
             self.assertTrue(marker_path.exists())
 
+    def test_closed_receipt_digest_uses_raw_closed_bytes_and_opened_binding(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            receipt_path = Path(temporary) / ".release-public-gate.json"
+            intent_digest = "a" * 64
+            closed = {
+                "state": "closed",
+                "closed_receipt_sha256": intent_digest,
+                "closed_unix_ns": 2,
+            }
+            closed_raw = MODULE._json_bytes(closed)
+            receipt_path.write_bytes(closed_raw)
+            receipt_path.chmod(0o600)
+            closed_digest = hashlib.sha256(closed_raw).hexdigest()
+
+            root_owned_stat = _stat(mode=stat.S_IFREG | 0o600, uid=0)
+            with mock.patch.object(
+                MODULE,
+                "_read_regular",
+                return_value=(closed_raw, root_owned_stat),
+            ):
+                self.assertEqual(
+                    MODULE._closed_receipt_digest(closed, receipt_path),
+                    closed_digest,
+                )
+            self.assertNotEqual(closed_digest, intent_digest)
+
+            opened = {
+                **closed,
+                "state": "opened",
+                "closed_receipt_sha256": closed_digest,
+                "opened_unix_ns": 3,
+            }
+            opened_raw = MODULE._json_bytes(opened)
+            receipt_path.write_bytes(opened_raw)
+            receipt_path.chmod(0o600)
+
+            self.assertEqual(
+                MODULE._closed_receipt_digest(opened, receipt_path), closed_digest
+            )
+            self.assertNotEqual(hashlib.sha256(opened_raw).hexdigest(), closed_digest)
+
     def test_double_reload_failure_stops_only_the_guarded_dedicated_edge(self) -> None:
         receipt_path = Path("/opt/oldsparky/platform/shared/.release-public-gate.json")
         receipt = {

@@ -5900,7 +5900,7 @@ class LiveQaWrapperContractTests(unittest.TestCase):
             helper.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
             helper.chmod(0o555)
             stdin = TextIOWrapper(
-                BytesIO((json.dumps(valid_deploy) + "\n").encode("utf-8")),
+                BytesIO((json.dumps(valid_candidate_deploy) + "\n").encode("utf-8")),
                 encoding="utf-8",
             )
             child = Mock(pid=1236)
