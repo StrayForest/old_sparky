@@ -5534,7 +5534,8 @@ class LiveQaWrapperContractTests(unittest.TestCase):
         target_slug = "gha-123456-2-" + target_sha[:12]
         baseline_sha = "b" * 40
         baseline_slug = "gha-123457-1-" + baseline_sha[:12]
-        classifier_id, classifier_attempt = "789", "1"
+        classifier_id = valid["classifier_run_id"]
+        classifier_attempt = valid["classifier_run_attempt"]
         security_digest = "d" * 64
         target_gate = _gate_envelope(
             source_sha=target_sha,

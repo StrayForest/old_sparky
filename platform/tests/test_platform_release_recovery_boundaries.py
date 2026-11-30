@@ -5910,22 +5910,15 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
     def test_migration_failure_restores_only_pre_active_services_and_retains_receipt(
         self,
     ) -> None:
+        current_source_sha = "6343099bb7686671bdef49d0c4ecd10f21ef19d2"
+        candidate_source_sha = "d" * 40
         current, _previous, candidate = self.prepare_install_state(
             with_fake_python=True,
             service_state_required=True,
-        )
-        (current / "RELEASE.json").write_text(
-            json.dumps({
-                "release_slug": current.name,
-                "source_git_commit": "6343099bb7686671bdef49d0c4ecd10f21ef19d2",
-            })
-            + "\n",
-            encoding="ascii",
-        )
-        (candidate / "RELEASE.json").write_text(
-            json.dumps({"release_slug": candidate.name, "source_git_commit": "d" * 40})
-            + "\n",
-            encoding="ascii",
+            current_release_slug=f"gha-122-1-{current_source_sha[:12]}",
+            current_source_sha=current_source_sha,
+            candidate_release_slug=f"gha-123-1-{candidate_source_sha[:12]}",
+            candidate_source_sha=candidate_source_sha,
         )
         self.add_runtime_stubs(current)
         self.add_runtime_stubs(candidate)
@@ -7633,19 +7626,55 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
     def prepare_deploy_state(self, phase: str) -> tuple[Path, Path, Path]:
         current, previous, candidate = self.prepare_install_state(
             with_fake_python=True,
+            defer_staging=True,
             current_release_slug="gha-122-1-bbbbbbbbbbbb",
             current_source_sha="b" * 40,
             candidate_release_slug="gha-123-1-aaaaaaaaaaaa",
             candidate_source_sha="a" * 40,
         )
         self.add_runtime_stubs(candidate)
-        self.advance_install_state(candidate, current, phase=phase)
-        self.switch_pointer("previous", current)
-        self.switch_pointer("current", candidate)
         self.candidate_gate_env = self.install_candidate_gate_receipts(candidate, current)
-        self.install_isolated_c_systemd_installer(candidate, self.write_fake_systemctl())
         self.install_isolated_public_gate_cli()
         self.install_isolated_candidate_host_smoke()
+        self.close_and_bind_candidate_public_gate(candidate)
+        self.advance_install_state(candidate, current, phase="staged")
+        self.run_transaction(
+            "record-services",
+            "--service-state",
+            "deadlock-api=active",
+            "--service-state",
+            "deadlock-worker=active",
+            "--service-state",
+            "deadlock-web=active",
+            "--timer-active-before",
+            "active",
+        )
+        if phase == "activation-pending":
+            self.advance_install_state(candidate, current, phase=phase)
+            self.switch_pointer("previous", current)
+            self.switch_pointer("current", candidate)
+        else:
+            self.advance_install_state(candidate, current, phase="services-restarted")
+            self.switch_pointer("previous", current)
+            self.switch_pointer("current", candidate)
+            self.run_transaction(
+                "phase",
+                "--expected",
+                "services-restarted",
+                "--phase",
+                "nginx-pending",
+            )
+            self.stage_and_open_candidate_host_gate(candidate)
+            self.run_transaction(
+                "phase",
+                "--expected",
+                "host-smoke-passed",
+                "--phase",
+                "nginx-applied",
+            )
+            if phase != "nginx-applied":
+                self.advance_install_state(candidate, current, phase=phase)
+        self.install_isolated_c_systemd_installer(candidate, self.write_fake_systemctl())
         return current, previous, candidate
 
     def prepare_initial_systemd_activation_state(
@@ -7684,6 +7713,15 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             "--transition",
             "create",
         )
+        self.add_runtime_stubs(candidate)
+        systemctl = self.write_initial_systemctl()
+        self.install_isolated_c_systemd_installer(candidate, systemctl)
+        self.install_isolated_public_gate_cli()
+        self.install_isolated_candidate_host_smoke()
+        self.candidate_gate_env = self.install_candidate_gate_receipts(
+            candidate, None
+        )
+        self.close_and_bind_candidate_public_gate(candidate)
         self.run_transaction("rename", "--mode", "activate-created")
         self.run_transaction(
             "phase", "--expected", "prepared", "--phase", "venv-transitioned"
@@ -7691,11 +7729,6 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         self.run_transaction(
             "phase", "--expected", "venv-transitioned", "--phase", "staged"
         )
-        self.add_runtime_stubs(candidate)
-        systemctl = self.write_initial_systemctl()
-        self.install_isolated_c_systemd_installer(candidate, systemctl)
-        self.install_isolated_public_gate_cli()
-        self.install_isolated_candidate_host_smoke()
         self.run_transaction("capture-initial-systemd", "--systemctl", str(systemctl))
         self.run_transaction(
             "record-services",
@@ -7731,9 +7764,6 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         )
         self.run_transaction(
             "phase", "--expected", "pointers-switched", "--phase", "activation-pending"
-        )
-        self.candidate_gate_env = self.install_candidate_gate_receipts(
-            candidate, None
         )
         return candidate, systemctl, self.root / "systemd-enabled.json"
 
@@ -8413,6 +8443,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         *,
         with_fake_python: bool = False,
         service_state_required: bool = False,
+        defer_staging: bool = False,
         current_release_slug: str | None = None,
         current_source_sha: str | None = None,
         candidate_release_slug: str | None = None,
@@ -8456,7 +8487,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             previous,
             service_state_required=service_state_required,
         )
-        if not service_state_required:
+        if not service_state_required and not defer_staging:
             self.run_transaction(
                 "phase", "--expected", "prepared", "--phase", "venv-transitioned"
             )
@@ -8801,6 +8832,138 @@ else:
         gate.chmod(0o755)
         return gate
 
+    def close_and_bind_candidate_public_gate(self, candidate: Path) -> None:
+        """Create the closed test receipt and bind it through the real journal CLI."""
+
+        state_path = self.shared / STATE_NAME
+        state = json.loads(state_path.read_text(encoding="ascii"))
+        receipt_path = self.shared / ".release-public-gate.json"
+        self.run_script(
+            self.tools_dir / "platform_nginx_public_gate.py",
+            "close",
+            "--app-dir",
+            str(self.app_dir),
+            "--expected-current",
+            state.get("current_before") or "none",
+            "--expected-previous",
+            state.get("previous_before") or "none",
+            "--candidate-release",
+            str(candidate),
+            "--candidate-source-sha",
+            state["candidate_source_sha"],
+            "--candidate-artifact-sha256",
+            state["candidate_artifact_sha256"],
+            "--transaction-state",
+            str(state_path),
+            "--receipt",
+            str(receipt_path),
+            "--drain-timeout-seconds",
+            "120",
+        )
+        self.run_transaction(
+            "bind-public-gate-close", "--gate-receipt", str(receipt_path)
+        )
+        self.run_script(
+            self.tools_dir / "platform_nginx_public_gate.py",
+            "verify-closed",
+            "--app-dir",
+            str(self.app_dir),
+            "--expected-current",
+            state.get("current_before") or "none",
+            "--expected-previous",
+            state.get("previous_before") or "none",
+            "--candidate-release",
+            str(candidate),
+            "--transaction-state",
+            str(state_path),
+            "--receipt",
+            str(receipt_path),
+            "--drain-timeout-seconds",
+            "120",
+        )
+
+    def stage_and_open_candidate_host_gate(self, candidate: Path) -> None:
+        """Stage and bind the existing isolated host proof at nginx-pending."""
+
+        gate_tool = self.tools_dir / "platform_nginx_public_gate.py"
+        state_path = self.shared / STATE_NAME
+        state = json.loads(state_path.read_text(encoding="ascii"))
+        gate_path = self.shared / ".release-public-gate.json"
+        stage_path = self.shared / ".release-public-gate-stage.json"
+        proof_path = self.shared / ".candidate-host-gate.json"
+        expected_current = state.get("current_before") or "none"
+        expected_previous = state.get("previous_before") or "none"
+        self.run_script(
+            gate_tool,
+            "stage-candidate-public",
+            "--app-dir",
+            str(self.app_dir),
+            "--expected-current",
+            expected_current,
+            "--expected-previous",
+            expected_previous,
+            "--candidate-release",
+            str(candidate),
+            "--transaction-state",
+            str(state_path),
+            "--receipt",
+            str(gate_path),
+            "--drain-timeout-seconds",
+            "120",
+        )
+        self.run_transaction(
+            "record-candidate-public-stage",
+            "--stage-receipt",
+            str(stage_path),
+            "--gate-receipt",
+            str(gate_path),
+        )
+        self.run_script(
+            self.shared / "venv" / "bin" / "python",
+            str(self.tools_dir / "platform_candidate_host_smoke.py"),
+            "--app-dir",
+            str(self.app_dir),
+            "--candidate-release",
+            str(candidate),
+            "--transaction-state",
+            str(state_path),
+            "--gate-receipt",
+            str(gate_path),
+            "--stage-receipt",
+            str(stage_path),
+            "--output",
+            str(proof_path),
+        )
+        self.run_transaction(
+            "record-candidate-host-pass",
+            "--proof",
+            str(proof_path),
+            "--stage-receipt",
+            str(stage_path),
+            "--gate-receipt",
+            str(gate_path),
+        )
+        self.run_script(
+            gate_tool,
+            "open",
+            "--app-dir",
+            str(self.app_dir),
+            "--expected-current",
+            expected_current,
+            "--expected-previous",
+            expected_previous,
+            "--candidate-release",
+            str(candidate),
+            "--transaction-state",
+            str(state_path),
+            "--receipt",
+            str(gate_path),
+            "--candidate-pass-receipt",
+            str(proof_path),
+            "--drain-timeout-seconds",
+            "120",
+        )
+
     def install_isolated_candidate_host_smoke(self) -> None:
         """Write a closed-receipt-bound host proof without probing the host."""
 
@@ -8870,7 +9033,7 @@ output.chmod(0o600)
 """, encoding="ascii")
         smoke.chmod(0o444)
         python = self.shared / "venv" / "bin" / "python"
-        python.write_text(
+        launcher = (
             "#!/usr/bin/env bash\n"
             "set -euo pipefail\n"
             "if [[ \"${1:-}\" == \"-I\" && \"${2:-}\" == *platform_live_qa_runtime_install.py ]]; then\n"
@@ -8883,9 +9046,26 @@ output.chmod(0o600)
             "  printf '%s\\n' called > \"$PLATFORM_TEST_EDGE_MONITOR_STATE\"\n"
             "fi\n"
             "exit 0\n",
-            encoding="utf-8",
         )
-        python.chmod(0o755)
+        python_parent = python.parent.resolve()
+        if not python_parent.is_relative_to(self.root.resolve()):
+            raise AssertionError("candidate smoke launcher escaped the test root")
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=python_parent,
+            prefix=".python-candidate-host-smoke-",
+            delete=False,
+        ) as staged_launcher:
+            staged_launcher.write(launcher)
+            staged_path = Path(staged_launcher.name)
+        try:
+            staged_path.chmod(0o755)
+            # Atomic replacement changes only the fixture directory entry; it
+            # never follows a pre-existing launcher symlink to its target.
+            os.replace(staged_path, python)
+        finally:
+            staged_path.unlink(missing_ok=True)
 
     def advance_install_state(self, candidate: Path, current: Path, *, phase: str) -> None:
         phases = (

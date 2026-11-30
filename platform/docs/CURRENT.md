@@ -21,19 +21,19 @@ belong in the linked owner documents below.
   host-tools generation remains
   `72fe25d48bb306daf8d7f3edca631d0bb1a336ea`; the host-tools pin and app
   release are separate identities.
-- Candidate-release gating C8 is published on `dev` at
-  `d13e548548d9718bee305a2fcb1f2bc512b31865` but is not provisioned or active.
-  Its exact-SHA `Platform security and build` run `46477362086` failed in both
-  privileged shards; the other required jobs passed. The privileged recovery
-  shard ran 92 tests and reported 28 failures and 5 errors. The remaining
-  shard ran 755 tests and reported 25 failures and one catalog-declared skip.
-  C9 fixture diagnostics are in progress; no passing C9 hosted run exists yet.
-  Production remains app source `e587696c3e320ae32484d5b3ba826b94745af5ec`
-  with installed host-tools generation
-  `72fe25d48bb306daf8d7f3edca631d0bb1a336ea`. A reviewed source, passing C CI,
-  or a P pin does not prove C installed. The installed C2 generation remains
-  the production control plane until the exact P preflight/provision/fresh-
-  preflight sequence in the [host-tools provisioning ADR](adr/production-host-tools-provisioning.md)
+- Candidate-release gating C9 is published on `dev` at
+  `f0cec915b75c35177017b6ebf63f8b77d0094ec1` but is not provisioned or active.
+  Exact-SHA `Platform security and build` run `46487439240` failed in both
+  privileged shards; the other required jobs passed. Recovery ran 92 tests
+  (21 failures, 6 errors); the remaining shard ran 756 tests (14 failures,
+  1 error, 1 catalog-declared skip). Follow-up source and fixture fixes are
+  being prepared as C10; no passing C9 hosted run exists. Production remains
+  app source `e587696c3e320ae32484d5b3ba826b94745af5ec` with installed
+  host-tools generation `72fe25d48bb306daf8d7f3edca631d0bb1a336ea`. A
+  reviewed source, passing C CI, or a P pin does not prove C installed. The
+  installed C2 generation remains the production control plane until the
+  exact P preflight/provision/fresh-preflight sequence in the
+  [host-tools provisioning ADR](adr/production-host-tools-provisioning.md)
   succeeds.
 - For e587, push-to-production-workflow completion was 17:37 from the push
   command end and 17:52 from its start; the push command ended at 00:57:40Z and

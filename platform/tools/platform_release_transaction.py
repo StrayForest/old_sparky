@@ -2319,7 +2319,7 @@ def create_rollback_from_opened_install(
         record, app_dir, baseline_release, baseline,
         cast(str, baseline_ci_digest), cast(str, compatibility_digest),
     )
-    validated = _validate_record(state, record)
+    validated = _validate_record(state, _record_for_write(record))
     _write_record(state, _record_for_write(validated), creating=False)
 
 

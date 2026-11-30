@@ -6156,10 +6156,12 @@ fail 'private lock detail must not cross the public channel'
                     case_slug = f"gha-{case_run_id}-{attempt}-{target_sha[:12]}"
                     candidate = root / f"liveqa-preflight-{case}"
                     candidate.write_text(
-                        "#!/usr/bin/python3\n"
+                        "#!/usr/bin/env bash\n"
+                        "exec /usr/bin/python3 - <<'PYREJECTED'\n"
                         "import sys\n"
                         f"sys.stderr.write({record!r}.format(slug={case_slug!r}))\n"
-                        "raise SystemExit(1)\n",
+                        "raise SystemExit(1)\n"
+                        "PYREJECTED\n",
                         encoding="ascii",
                     )
                     candidate.chmod(0o700)
@@ -6198,10 +6200,12 @@ fail 'private lock detail must not cross the public channel'
                     case_run_id = diagnostic_run_id + index
                     expected_slug = f"gha-{case_run_id}-{attempt}-{target_sha[:12]}"
                     candidate.write_text(
-                        "#!/usr/bin/python3\n"
+                        "#!/usr/bin/env bash\n"
+                        "exec /usr/bin/python3 - <<'PYDIAGNOSTIC_CASE'\n"
                         "import sys\n"
                         f"sys.stderr.write({record!r}.format(slug={expected_slug!r}))\n"
-                        "raise SystemExit(23)\n",
+                        "raise SystemExit(23)\n"
+                        "PYDIAGNOSTIC_CASE\n",
                         encoding="ascii",
                     )
                     candidate.chmod(0o700)
@@ -6240,11 +6244,13 @@ fail 'private lock detail must not cross the public channel'
                 f"gha-{truncated_run_id}-{attempt}-{target_sha[:12]}"
             )
             truncated_candidate.write_text(
-                "#!/usr/bin/python3\n"
+                "#!/usr/bin/env bash\n"
+                "exec /usr/bin/python3 - <<'PYTRUNCATED'\n"
                 "import sys\n"
                 f"sys.stderr.write({accepted_diag!r}.format(slug={truncated_expected_slug!r}))\n"
                 "sys.stderr.write('x' * 70000)\n"
-                "raise SystemExit(23)\n",
+                "raise SystemExit(23)\n"
+                "PYTRUNCATED\n",
                 encoding="ascii",
             )
             truncated_candidate.chmod(0o700)
@@ -6282,12 +6288,14 @@ fail 'private lock detail must not cross the public channel'
             signal_candidate = root / "signal-candidate"
             signal_candidate_state = root / "signal-candidate-term-disposition"
             signal_candidate.write_text(
-                "#!/usr/bin/python3\n"
+                "#!/usr/bin/env bash\n"
+                "exec /usr/bin/python3 - <<'PYSIGNAL'\n"
                 "import os, signal\n"
                 f"mask = signal.pthread_sigmask(signal.SIG_BLOCK, set())\n"
                 f"with open({str(signal_candidate_state)!r}, 'w', encoding='ascii') as state_file:\n"
                 "    state_file.write(f'{signal.getsignal(signal.SIGTERM)},{int(signal.SIGTERM in mask)}')\n"
-                "os.kill(os.getpid(), signal.SIGTERM)\n",
+                "os.kill(os.getpid(), signal.SIGTERM)\n"
+                "PYSIGNAL\n",
                 encoding="ascii",
             )
             signal_candidate.chmod(0o700)
@@ -6492,14 +6500,16 @@ fail 'private lock detail must not cross the public channel'
             timeout_pid_file = root / "timeout-descendant.pid"
             self.addCleanup(cleanup_pid_file, timeout_pid_file)
             timeout_candidate.write_text(
-                "#!/usr/bin/python3\n"
+                "#!/usr/bin/env bash\n"
+                "exec /usr/bin/python3 - <<'PYTIMEOUT'\n"
                 "import os, time\n"
                 "pid = os.fork()\n"
                 "if pid == 0:\n"
                 "    time.sleep(30)\n"
                 "    os._exit(0)\n"
                 f"open({str(timeout_pid_file)!r}, 'w').write(str(pid))\n"
-                "time.sleep(30)\n",
+                "time.sleep(30)\n"
+                "PYTIMEOUT\n",
                 encoding="ascii",
             )
             timeout_candidate.chmod(0o700)
@@ -6558,10 +6568,12 @@ fail 'private lock detail must not cross the public channel'
 
             stuck_candidate = root / "stuck-candidate"
             stuck_candidate.write_text(
-                "#!/usr/bin/python3\n"
+                "#!/usr/bin/env bash\n"
+                "exec /usr/bin/python3 - <<'PYSTUCK'\n"
                 "import signal, time\n"
                 "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-                "while True: time.sleep(1)\n",
+                "while True: time.sleep(1)\n"
+                "PYSTUCK\n",
                 encoding="ascii",
             )
             stuck_candidate.chmod(0o700)
@@ -6637,14 +6649,16 @@ fail 'private lock detail must not cross the public channel'
             inherited_pid_file = root / "inherited-descendant.pid"
             self.addCleanup(cleanup_pid_file, inherited_pid_file)
             inherited_candidate.write_text(
-                "#!/usr/bin/python3\n"
+                "#!/usr/bin/env bash\n"
+                "exec /usr/bin/python3 - <<'PYINHERITED'\n"
                 "import os, time\n"
                 "pid = os.fork()\n"
                 "if pid == 0:\n"
                 "    time.sleep(30)\n"
                 "    os._exit(0)\n"
                 f"open({str(inherited_pid_file)!r}, 'w').write(str(pid))\n"
-                "os._exit(0)\n",
+                "os._exit(0)\n"
+                "PYINHERITED\n",
                 encoding="ascii",
             )
             inherited_candidate.chmod(0o700)
