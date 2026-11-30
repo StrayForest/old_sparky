@@ -507,7 +507,7 @@ def _locked_generation_members(
     digests: list[tuple[str, str]], toolset_version: str,
     manifest_hash: str, capabilities_hash: str,
 ) -> list[dict[str, object]]:
-    """Build the exact v3/v4 installed inventory, with root files only once."""
+    """Build the exact supported-generation inventory, with root files once."""
 
     members = [
         {"name": name, "sha256": digest, "mode": 0o555}
@@ -519,7 +519,11 @@ def _locked_generation_members(
         {"name": "capabilities.txt", "sha256": capabilities_hash, "mode": 0o444},
     ))
     names = [item["name"] for item in members]
-    expected_count = {"production-host-tools-v3": 16, "production-host-tools-v4": 17}.get(toolset_version)
+    expected_count = {
+        "production-host-tools-v3": 16,
+        "production-host-tools-v4": 17,
+        "production-host-tools-v5": 45,
+    }.get(toolset_version)
     if expected_count is None or len(names) != expected_count or len(set(names)) != expected_count:
         raise VerificationError("host-tools locked inventory cardinality is invalid")
     if sum(item["name"] == "capabilities.txt" and item["mode"] == 0o444 for item in members) != 1:

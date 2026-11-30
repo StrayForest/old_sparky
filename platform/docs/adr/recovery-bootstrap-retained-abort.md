@@ -82,6 +82,16 @@ for the two-pointer systemd contract, while release-specific data-plane
 helpers are accepted only through the systemd manifest bound to the recorded
 release.
 
+The closed recovery bundle includes the C-owned systemd/Nginx installers and
+their fixed helper closure, so runtime restoration never falls back to an
+installer under `current/tools`. Release-bound `deploy/systemd` and
+`deploy/nginx` files are passed as data to those verified C helpers; helper
+paths and file digests/modes are covered by the recovery manifest. The runtime
+installer also uses the bundled service-environment renderer and smoke tools.
+This closure is 23 tool files plus the manifest and remains within the fixed
+32-file and 8 MiB bounds. A missing or altered member blocks recovery before
+unit or Nginx mutation.
+
 For a two-pointer operation-ID `install` whose original release lacks both
 managed-LiveQA inputs, `recover_pending` may fail before filesystem recovery
 because its old helper manifest is incomplete. The authorized recovery-only

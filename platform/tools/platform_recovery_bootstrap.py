@@ -144,6 +144,16 @@ RECOVERY_FILES = (
     "platform_maintenance_failure_evidence.py",
     "platform_release_capture_probe.py",
     "platform_release_active_artifact_proof.py",
+    "platform_install_systemd_units.sh",
+    "platform_install_nginx.py",
+    "platform_install_logging.sh",
+    "platform_prepare_service_user.sh",
+    "platform_render_service_envs.py",
+    "platform_release_lock_exec.sh",
+    "platform_update_cloudflare_ips.py",
+    "platform_deploy_smoke.py",
+    "platform_deploy_smoke_impl.py",
+    "platform_safe_env_exec.py",
 )
 
 

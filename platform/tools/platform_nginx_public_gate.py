@@ -1079,30 +1079,23 @@ def _http_response(address: str, route: str, *, port: int = 80) -> tuple[int, by
             pass
 
 
-def _local_probes(*, maintenance: bool) -> None:
-    # The static path probes the route class without relying on an invented
-    # build artifact; candidate bytes are checked through the private origin by
-    # platform_candidate_host_smoke.py before opening.
+def _local_probes() -> None:
+    # These loopback probes prove the closed maintenance route only. Candidate
+    # acceptance is completed against the private origin before the gate opens.
     routes = ("/", "/api/v1/health/ready", "/_next/static/", "/robots.txt")
     certificate = _origin_certificate_der()
     for address in ("127.0.0.1", "::1"):
         for route in routes:
             status, body, headers = _http_response(address, route)
-            if maintenance:
-                if status != 503 or body != b"platform-origin-maintenance":
-                    raise GateError("An HTTP origin listener is not serving the maintenance response")
-                if headers.get("cache-control") != "no-store":
-                    raise GateError("HTTP maintenance response is not marked no-store")
-            elif status != 301:
-                raise GateError("Candidate HTTP origin listener did not redirect to canonical HTTPS")
+            if status != 503 or body != b"platform-origin-maintenance":
+                raise GateError("An HTTP origin listener is not serving the maintenance response")
+            if headers.get("cache-control") != "no-store":
+                raise GateError("HTTP maintenance response is not marked no-store")
             status, body, headers = _https_response(address, route, certificate)
-            if maintenance:
-                if status != 503 or body != b"platform-origin-maintenance":
-                    raise GateError("A TLS origin listener is not serving the maintenance response")
-                if headers.get("cache-control") != "no-store":
-                    raise GateError("TLS maintenance response is not marked no-store")
-            elif status != 200:
-                raise GateError("Candidate TLS origin route did not return HTTP 200")
+            if status != 503 or body != b"platform-origin-maintenance":
+                raise GateError("A TLS origin listener is not serving the maintenance response")
+            if headers.get("cache-control") != "no-store":
+                raise GateError("TLS maintenance response is not marked no-store")
 
 
 def _check_enabled_link() -> None:
@@ -1852,7 +1845,7 @@ def _handoff_closed_forward_install(
     _check_enabled_link()
     _run([NGINX_BIN, "-t"], timeout=30)
     _check_config_dump(maintenance=True)
-    _local_probes(maintenance=True)
+    _local_probes()
     _archive_prior_open_gate(app, raw)
     unit_properties, unit_digest, master = _nginx_unit_identity(active=True)
     generation = receipt.get("nginx_generation_stop_proof")
@@ -2083,7 +2076,7 @@ def stage_candidate_public(
     candidate_vhost = candidate / "deploy" / "nginx" / "deadlock-platform.conf"
     vhost_source, _ = _read_regular(candidate_vhost, expected_owner=0)
     try:
-        candidate_text = vhost_source.decode("utf-8")
+        vhost_source.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise GateError("Candidate Nginx vhost is not UTF-8") from exc
     _candidate_vhost_sha, _candidate_dependencies_sha, rendered_vhost, _source_sha, _renderer_sha = _candidate_config_inputs(candidate)
@@ -2102,7 +2095,7 @@ def stage_candidate_public(
     old_workers = _workers(_master_pid())
     _run([NGINX_BIN, "-s", "reload"], timeout=30)
     _wait_for_drain(old_workers, drain_timeout_seconds)
-    _local_probes(maintenance=True)
+    _local_probes()
     _check_gate_snippet_closed()
     _private_candidate_listener_probe(candidate)
     effective_sha256, inventory = _check_config_dump(maintenance=True, candidate=True)
@@ -2203,7 +2196,7 @@ def _verify_closed_receipt_is_live(receipt: dict[str, Any], receipt_path: Path) 
     if receipt.get("gate_snippet_current_identity") != _file_identity(PUBLIC_GATE_SNIPPET):
         raise GateError("Persisted closed gate snippet identity drifted")
     _check_config_dump(maintenance=True)
-    _local_probes(maintenance=True)
+    _local_probes()
     raw, _ = _read_regular(receipt_path, expected_owner=0)
     return _sha256(raw)
 
@@ -2564,7 +2557,7 @@ def verify_closed(
     )
     if expected_snippet_identity != _file_identity(PUBLIC_GATE_SNIPPET):
         raise GateError("Closed public gate snippet identity drifted")
-    _local_probes(maintenance=True)
+    _local_probes()
     receipt_raw, _ = _read_regular(receipt_path, expected_owner=0)
     transaction_receipt_digest = (
         reclose_marker.get("transaction_gate_receipt_sha256")
@@ -2854,7 +2847,7 @@ def _replace_nginx_generation_with_closed_config(
     _check_config_dump(maintenance=True, candidate=candidate)
     _run([SYSTEMCTL_BIN, "start", "nginx.service"], timeout=timeout)
     _wait_for_active_closed_nginx(unit_digest, timeout)
-    _local_probes(maintenance=True)
+    _local_probes()
     return {
         "unit": "nginx.service",
         "unit_sha256": unit_digest,
@@ -3023,7 +3016,7 @@ def _resume_reclose_marker(receipt_path: Path, receipt: dict[str, Any], timeout:
     if (unit_properties.get("ControlGroup") != proof.get("stopped_control_group")
             or unit_digest != proof.get("unit_sha256") or master != proof.get("new_master_pid")):
         raise GateError("Nginx live generation differs from the verified reclose marker")
-    _local_probes(maintenance=True)
+    _local_probes()
     return marker
 
 
@@ -3037,7 +3030,7 @@ def _emergency_stop_nginx(receipt_path: Path, receipt: dict[str, Any]) -> dict[s
         _assert_public_listeners_absent()
         main_pid = 0
         active = False
-    closed_digest = _closed_receipt_digest(receipt, receipt_path)
+    _closed_receipt_digest(receipt, receipt_path)
     receipt_raw, _ = _read_regular(receipt_path, expected_owner=0)
     marker_path = _reclose_marker_path(receipt)
     intent = _persist_reclose_marker(
@@ -3210,7 +3203,7 @@ def open_gate(
         return _record_opened(receipt_path, receipt, receipt_digest, host_proof_digest)
     if gate_bytes != PUBLIC_GATE_CLOSED_BYTES:
         raise GateError("Public gate snippet has unexpected bytes")
-    _local_probes(maintenance=True)
+    _local_probes()
     old_workers = _workers(_master_pid())
     try:
         _atomic_write_root_file(PUBLIC_GATE_SNIPPET, PUBLIC_GATE_OPEN_BYTES)
@@ -3324,7 +3317,7 @@ def open_baseline_current(
         if (proof.get("maintenance_config_sha256") != closed_config_digest
                 or proof.get("public_listener_inventory_sha256") != closed_listener_digest):
             raise GateError("Baseline-current host proof no longer matches the loaded closed config")
-        _local_probes(maintenance=True)
+        _local_probes()
         old_workers = _workers(_master_pid())
         try:
             _atomic_write_root_file(PUBLIC_GATE_SNIPPET, PUBLIC_GATE_OPEN_BYTES)
@@ -3390,7 +3383,7 @@ def stage_baseline_current(
     workers = _workers(_master_pid())
     _run([SYSTEMCTL_BIN, "reload", "nginx.service"], timeout=drain_timeout_seconds)
     _wait_for_drain(workers, drain_timeout_seconds)
-    _local_probes(maintenance=True)
+    _local_probes()
     _check_config_dump(maintenance=True, candidate=True)
     _private_candidate_listener_probe(baseline)
     return {"operation_id": receipt["operation_id"], "candidate_release": str(baseline), "state": "staged-closed"}

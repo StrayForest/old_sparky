@@ -1056,6 +1056,16 @@ jobs:
               "platform-recovery-bootstrap/platform_maintenance_failure_evidence.py",
               "platform-recovery-bootstrap/platform_release_capture_probe.py",
               "platform-recovery-bootstrap/platform_release_active_artifact_proof.py",
+              "platform-recovery-bootstrap/platform_install_systemd_units.sh",
+              "platform-recovery-bootstrap/platform_install_nginx.py",
+              "platform-recovery-bootstrap/platform_install_logging.sh",
+              "platform-recovery-bootstrap/platform_prepare_service_user.sh",
+              "platform-recovery-bootstrap/platform_render_service_envs.py",
+              "platform-recovery-bootstrap/platform_release_lock_exec.sh",
+              "platform-recovery-bootstrap/platform_update_cloudflare_ips.py",
+              "platform-recovery-bootstrap/platform_deploy_smoke.py",
+              "platform-recovery-bootstrap/platform_deploy_smoke_impl.py",
+              "platform-recovery-bootstrap/platform_safe_env_exec.py",
           }
           with zipfile.ZipFile(bundle) as source:
               infos = source.infolist()
@@ -1112,7 +1122,7 @@ jobs:
                           pass
                       raise
           PY
-          for name in manifest.json platform_abort_retained_only.sh platform_live_qa_guard.py platform_live_qa_runtime_install.py platform_recovery_bootstrap.py platform_release_retention.py platform_release_lock.sh platform_release_restore_runtime.sh platform_release_systemd_state.py platform_release_transaction.py platform_recover_pending.sh platform_maintenance_failure_evidence.py platform_release_capture_probe.py platform_release_active_artifact_proof.py; do
+          for name in manifest.json platform_abort_retained_only.sh platform_live_qa_guard.py platform_live_qa_runtime_install.py platform_recovery_bootstrap.py platform_release_retention.py platform_release_lock.sh platform_release_restore_runtime.sh platform_release_systemd_state.py platform_release_transaction.py platform_recover_pending.sh platform_maintenance_failure_evidence.py platform_release_capture_probe.py platform_release_active_artifact_proof.py platform_install_systemd_units.sh platform_install_nginx.py platform_install_logging.sh platform_prepare_service_user.sh platform_render_service_envs.py platform_release_lock_exec.sh platform_update_cloudflare_ips.py platform_deploy_smoke.py platform_deploy_smoke_impl.py platform_safe_env_exec.py; do
             if [[ "$name" == *.sh ]]; then
               validate_stage_file "$payload/$name" 555
             else

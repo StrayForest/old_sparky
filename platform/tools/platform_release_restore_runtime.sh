@@ -336,7 +336,8 @@ else
   fi
   if [[ ! -f "$LIVE_QA_RUNTIME_INSTALLER" || -L "$LIVE_QA_RUNTIME_INSTALLER" \
     || "$LIVE_QA_RUNTIME_INSTALLER" != "$TOOLS_DIR/platform_live_qa_runtime_install.py" \
-    || ! -x "$LIVE_QA_RUNTIME_INSTALLER" ]]; then
+    || "$(stat -c '%F:%u:%g:%h:%a' "$LIVE_QA_RUNTIME_INSTALLER" 2>/dev/null || true)" \
+      != "regular file:0:0:1:444" ]]; then
     public_status failed liveqa_runtime >&2
     exit 1
   fi
@@ -365,10 +366,17 @@ prepare_runtime_private() {
   # must override that default explicitly before it can touch systemd.
   export PLATFORM_ENABLE_SYSTEMD_UNITS=0
   export PLATFORM_SYSTEMCTL_BIN="$SYSTEMCTL_BIN"
-  PLATFORM_APP_DIR="$APP_DIR" run_private_command systemd_units "$UNITS_TOOL"
+  PLATFORM_APP_DIR="$APP_DIR" \
+    PLATFORM_SYSTEMD_SOURCE_DIR="$RELEASE/deploy/systemd" \
+    PLATFORM_DEPLOY_SOURCE_DIR="$RELEASE/deploy" \
+    run_private_command systemd_units "$UNITS_TOOL"
   set +e
   PLATFORM_APP_DIR="$APP_DIR" run_private_command nginx_apply \
-    "$SHARED_VENV/bin/python" "$NGINX_TOOL" --apply --json
+    "$SHARED_VENV/bin/python" "$NGINX_TOOL" \
+    --source "$RELEASE/deploy/nginx/deadlock-platform.conf" \
+    --main-source "$RELEASE/deploy/nginx/nginx.conf" \
+    --snippet-source "$RELEASE/deploy/nginx/snippets/deadlock-platform-security-headers.conf" \
+    --apply --json
   nginx_status="$?"
   set -e
 }

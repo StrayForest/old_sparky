@@ -1346,8 +1346,8 @@ def validate_baseline_compatibility_receipt(
                 raise _invalid()
         return result
 
-    baseline = identity(value.get("baseline"), baseline_archive)
-    candidate = identity(value.get("candidate"), candidate_archive)
+    identity(value.get("baseline"), baseline_archive)
+    identity(value.get("candidate"), candidate_archive)
     alembic = _require_mapping(value.get("alembic"))
     _require_exact_keys(alembic, BASELINE_COMPATIBILITY_ALEMBIC_KEYS)
     baseline_head = _require_string(alembic, "baseline_head")

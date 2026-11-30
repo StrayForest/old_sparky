@@ -2,6 +2,7 @@
 set -euo pipefail
 
 APP_DIR="${PLATFORM_APP_DIR:-/opt/oldsparky/platform}"
+TRUSTED_C_TOOLS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 APPLY=0
 
 while [[ $# -gt 0 ]]; do
@@ -230,7 +231,7 @@ chown -R oldsparky-web:oldsparky-web "$WEB_CACHE_DIR"
 find "$WEB_CACHE_DIR" -xdev -type d -exec chmod 0750 {} +
 find "$WEB_CACHE_DIR" -xdev -type f -exec chmod 0640 {} +
 
-python3 "$APP_DIR/current/tools/platform_render_service_envs.py" \
+python3 "$TRUSTED_C_TOOLS_DIR/platform_render_service_envs.py" \
   --source "$CANONICAL_ENV" \
   --output-dir "$RUNTIME_ENV_DIR" \
   --apply

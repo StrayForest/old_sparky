@@ -373,9 +373,11 @@ mode-0600 files. The trusted workflow binds the original baseline through
 `PLATFORM_BASELINE_CI_RECEIPT_SHA256`.
 
 After P activates the acceptance path and the verified C generation is
-provisioned, under `/run/lock/oldsparky-platform-release.lock`, C records the transaction,
-closes the public Nginx gate and proves old workers drained before quiescing or
-changing venvs, pointers or static assets. This candidate has no app migrations:
+provisioned, C records the transaction and closes Nginx under
+`/run/lock/oldsparky-platform-release.lock` before quiescing or changing runtime state.
+Only a closed receipt plus live 503 probes proves maintenance closure; a failed
+close may leave an unused snippet while E still serves. Retain state and use
+the recovery workflow; do not edit Nginx files manually. This candidate has no app migrations:
 before DB writes exactly one authenticated E head must equal exactly one P
 head. Missing, multiple or divergent heads fail closed. Future schema changes
 remain blocked until E is proven on the P-migrated schema; a fresh DB is not
@@ -443,6 +445,7 @@ It restores only services recorded active before quiesce; failures retain the
 receipt. After pointer rollback never select helpers through `current/tools`
 or the restored release. If the transaction-bound helper cannot be verified,
 leave the receipt retained and use the documented immutable recovery entrypoint.
+Its bundle carries the verified C installers/renderer/smoke helpers; authenticated release `deploy/systemd` and `deploy/nginx` files are inputs only.
 
 Rollback has a separate root-owned
 `shared/.release-systemd-state.json` receipt. Before switching pointers it

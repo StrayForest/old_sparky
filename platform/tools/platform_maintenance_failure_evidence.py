@@ -503,7 +503,7 @@ def _validate_transaction_context(
         raise EvidenceError("release transaction receipt schema is invalid") from exc
     companion_present = systemd is not None
     if (
-        operation.get("version") != 2
+        operation.get("version") != _TRANSACTION_VALIDATOR["STATE_VERSION"]
         or operation.get("phase") != "recovery-restored"
         or operation.get("operation") not in {"install", "rollback"}
         or operation.get("app_dir") != str(app_dir)

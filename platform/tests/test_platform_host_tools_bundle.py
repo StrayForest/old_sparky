@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import importlib.util
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -946,7 +945,9 @@ class HostToolsBundleTests(unittest.TestCase):
             installed_check._run(child, timeout=3, max_output=128)
         self.assertLess(time.monotonic() - started, 2)
 
-    def _assert_locked_final_check_executes_structured_v4_capabilities(self) -> None:
+    def _assert_locked_final_check_executes_structured_capabilities(
+        self, *, toolset_version: str | None = None,
+    ) -> None:
         with tempfile.TemporaryDirectory(prefix="locked-host-tools-") as temporary:
             root = Path(temporary)
             lock_dir = root / "locks"
@@ -963,15 +964,42 @@ class HostToolsBundleTests(unittest.TestCase):
                 path.write_bytes(b"")
                 path.chmod(0o600)
 
-            layout = bundle._layout_for_files(bundle.CPU_DIAGNOSTIC_HOST_TOOL_FILES)
-            expected_summary = (
-                f"HOST_TOOLS schema=1 source_sha={SOURCE_SHA} generation={SOURCE_SHA} dispatcher=4 "
-                "artifact_prepare=2 supervisor=3 input_guard=2 release_baseline=1 "
-                "retained_load_export_cleanup=1 retained_load_source_binding=1 "
-                "cpu_diagnostic_plan_control=1 python_isolated=1 python_bytecode_disabled=1\n"
-            )
+            if toolset_version is None:
+                active_pin = pin._read_pin(REPO_ROOT)
+                active_paths = {
+                    str(record["path"]).removeprefix("platform/tools/")
+                    for record in active_pin["closure"]
+                }
+                layout = next(
+                    item for item in bundle.SUPPORTED_LAYOUTS if set(item["files"]) == active_paths
+                )
+            else:
+                layout = next(
+                    item for item in bundle.SUPPORTED_LAYOUTS
+                    if item["toolset_version"] == toolset_version
+                )
+            active_toolset_version = str(layout["toolset_version"])
+            expected_summary_by_version = {
+                "production-host-tools-v4": (
+                    f"HOST_TOOLS schema=1 source_sha={SOURCE_SHA} generation={SOURCE_SHA} dispatcher=4 "
+                    "artifact_prepare=2 supervisor=3 input_guard=2 release_baseline=1 "
+                    "retained_load_export_cleanup=1 retained_load_source_binding=1 "
+                    "cpu_diagnostic_plan_control=1 python_isolated=1 python_bytecode_disabled=1\n"
+                ),
+                "production-host-tools-v5": (
+                    f"HOST_TOOLS schema=1 source_sha={SOURCE_SHA} generation={SOURCE_SHA} dispatcher=5 "
+                    "artifact_prepare=2 supervisor=4 input_guard=3 release_baseline=1 "
+                    "retained_load_export_cleanup=1 retained_load_source_binding=1 "
+                    "cpu_diagnostic_plan_control=1 candidate_acceptance_receipt=1 candidate_public_gate=1 "
+                    "trusted_release_control=1 python_isolated=1 python_bytecode_disabled=1\n"
+                ),
+            }
+            expected_summary = expected_summary_by_version[str(layout["toolset_version"])]
             structured_capabilities = bundle._capabilities_text(SOURCE_SHA, layout)
-            self.assertIn(b"schema=1\ntoolset_version=production-host-tools-v4\n", structured_capabilities)
+            self.assertIn(
+                f"schema=1\ntoolset_version={layout['toolset_version']}\n".encode("ascii"),
+                structured_capabilities,
+            )
             self.assertIn(b"capability=cpu_diagnostic_plan_control\n", structured_capabilities)
             self.assertNotEqual(structured_capabilities, expected_summary.encode("ascii"))
 
@@ -1012,14 +1040,14 @@ class HostToolsBundleTests(unittest.TestCase):
             manifest_hash = hashlib.sha256(manifest).hexdigest()
             members = installed_check._locked_generation_members(
                 digests,
-                "production-host-tools-v4",
+                active_toolset_version,
                 manifest_hash,
                 capability_hash,
             )
             payload = {
                 "generation": str(generation),
                 "source_sha": SOURCE_SHA,
-                "toolset_version": "production-host-tools-v4",
+                "toolset_version": active_toolset_version,
                 "manifest_sha256": manifest_hash,
                 "capabilities_sha256": capability_hash,
                 "expected_member_count": len(members),
@@ -1370,7 +1398,12 @@ class HostToolsBundleTests(unittest.TestCase):
                                     ["/usr/bin/ssh"], **locked_args
                                 )
 
-            self._assert_locked_final_check_executes_structured_v4_capabilities()
+            self._assert_locked_final_check_executes_structured_capabilities(
+                toolset_version="production-host-tools-v4"
+            )
+            self._assert_locked_final_check_executes_structured_capabilities(
+                toolset_version="production-host-tools-v5"
+            )
 
             # The deploy workflow can precreate this directory from its own
             # banner-tolerant scan before calling the shared verifier. Reuse
@@ -1600,6 +1633,26 @@ class HostToolsBundleTests(unittest.TestCase):
             )
             self.assertEqual(len(v3_members), 16)
             self.assertEqual(len({row["name"] for row in v3_members}), 16)
+            v5_contract_rows = [
+                (f"{index:064x}", f"platform_candidate_tool_{index}.py")
+                for index in range(43)
+            ] + [("d" * 64, "capabilities.txt")]
+            v5_members = installed_check._locked_generation_members(
+                v5_contract_rows, "production-host-tools-v5", "b" * 64, "c" * 64
+            )
+            self.assertEqual(len(v5_members), 45)
+            self.assertEqual(len({row["name"] for row in v5_members}), 45)
+            self.assertEqual(
+                [row for row in v5_members if row["name"] == "capabilities.txt"],
+                [{"name": "capabilities.txt", "sha256": "c" * 64, "mode": 0o444}],
+            )
+            with self.assertRaises(installed_check.VerificationError):
+                installed_check._locked_generation_members(
+                    v5_contract_rows[:-2] + [v5_contract_rows[-1]],
+                    "production-host-tools-v5",
+                    "b" * 64,
+                    "c" * 64,
+                )
             with self.assertRaises(installed_check.VerificationError):
                 installed_check._locked_generation_members(
                     v4_contract_rows, "production-host-tools-v3", "b" * 64, "c" * 64
@@ -2344,9 +2397,20 @@ class HostToolsBundleTests(unittest.TestCase):
         self.assertEqual(contract["schema"], 1)
         self.assertEqual(contract["repository"], pin.EXPECTED_REPOSITORY)
         self.assertEqual(contract["host_tools_sha"], PIN_SHA)
+        pinned_paths = tuple(record["path"] for record in contract["closure"])
+        active_layout = next(
+            (
+                layout
+                for layout in bundle.SUPPORTED_LAYOUTS
+                if {f"platform/tools/{name}" for name in layout["files"]}
+                == set(pinned_paths)
+            ),
+            None,
+        )
+        self.assertIsNotNone(active_layout, "active pin must use a supported generation layout")
         self.assertEqual(
-            tuple(record["path"] for record in contract["closure"]),
-            tuple(f"platform/tools/{name}" for name in pin.CPU_DIAGNOSTIC_HOST_TOOL_NAMES),
+            pinned_paths,
+            tuple(f"platform/tools/{name}" for name in active_layout["files"]),
         )
         with tempfile.TemporaryDirectory() as temporary:
             source_root = Path(temporary)
@@ -2615,7 +2679,6 @@ class HostToolsBundleTests(unittest.TestCase):
         staged_root.mkdir()
         staged = self._installed_generation_fixture(
             staged_root,
-            toolset_version="production-host-tools-v4",
             source_from_pin=True,
         )
         shutil.copytree(staged, generation_root / PIN_SHA, copy_function=shutil.copy2)

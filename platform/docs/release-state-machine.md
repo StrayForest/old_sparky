@@ -77,6 +77,10 @@ old cgroup and public listeners are empty, then starts the closed generation and
 probes all maintenance routes before recording the closed receipt. This brief
 Nginx restart happens while the old application is intact and precedes quiesce
 or shared-runtime changes.
+Only a persisted closed receipt plus live 503 probes establishes maintenance
+closure. A failure before the vhost switch can leave an unused snippet on disk
+while the prior release continues serving; retain the transaction and use the
+locked recovery workflow rather than treating that partial disk state as closed.
 If an open attempt fails, a separate root-owned reclose marker records the
 intent before the snippet changes and binds the subsequent empty-generation
 stop/start proof to the immutable gate receipt. The transaction-bound gate

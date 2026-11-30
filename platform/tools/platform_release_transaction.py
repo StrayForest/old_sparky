@@ -1174,9 +1174,6 @@ def _validate_record(
             "public_gate_operation_id": None,
             "public_gate_receipt_sha256": None,
             "public_gate_quiesce_sha256": None,
-            "public_gate_operation_id": None,
-            "public_gate_receipt_sha256": None,
-            "public_gate_quiesce_sha256": None,
             "public_gate_stage_receipt_sha256": None,
             "candidate_host_receipt_sha256": None,
             "public_gate_target_release": None,
@@ -1228,11 +1225,25 @@ def _validate_record(
     if phase not in PHASES:
         raise TransactionError("release operation phase is invalid")
     authorized_from = record.get("recovery_authorized_from_phase")
-    if phase in {"recovery-authorized", "baseline-current-restore-pending", "baseline-current-restored"}:
+    if phase in {
+        "recovery-authorized",
+        "baseline-current-restore-pending",
+        "baseline-current-restored",
+    }:
         if operation != "install" or authorized_from not in MIGRATION_OUTCOME_UNCERTAIN_PHASES:
             raise TransactionError("recovery authorization has no exact migration failure phase")
     elif authorized_from is not None:
-        raise TransactionError("recovery authorization provenance is unexpected")
+        # Keep the durable authorization origin while a permitted recovery is
+        # staged for service restoration or retained cleanup.  These writes
+        # follow the authorized pointer/venv restore, so a crash/reload must
+        # still be attributable to the exact migration-uncertain phase that
+        # crossed the first-mutation barrier.
+        if (
+            operation != "install"
+            or phase not in {"filesystem-restored-services-pending", "recovery-restored"}
+            or authorized_from not in MIGRATION_OUTCOME_UNCERTAIN_PHASES
+        ):
+            raise TransactionError("recovery authorization provenance is unexpected")
     if phase == "rollback-cache-purged" and operation != "rollback":
         raise TransactionError("legacy cache purge phase is rollback-only")
     if transition not in {"exchange", "create", "none"}:
@@ -1434,16 +1445,12 @@ def _validate_quiesce_record(
 ) -> dict[str, object]:
     version = record.get("version")
     if version == QUIESCE_STATE_VERSION:
-        expected_keys = QUIESCE_RECORD_KEYS
         accepted_keys = {frozenset(QUIESCE_RECORD_KEYS), frozenset(QUIESCE_RECORD_KEYS - {"baseline_ci_receipt_sha256"})}
     elif version == LEGACY_QUIESCE_STATE_VERSION_V2:
-        expected_keys = QUIESCE_RECORD_KEYS_V2
         accepted_keys = {frozenset(QUIESCE_RECORD_KEYS_V2)}
     elif version == LEGACY_QUIESCE_STATE_VERSION:
-        expected_keys = LEGACY_QUIESCE_RECORD_KEYS
         accepted_keys = {frozenset(LEGACY_QUIESCE_RECORD_KEYS)}
     else:
-        expected_keys = set()
         accepted_keys = set()
     if frozenset(record) not in accepted_keys:
         raise TransactionError("pre-quiesce receipt schema is invalid")
@@ -2234,7 +2241,7 @@ def create_rollback_from_opened_install(
     """Create a rollback only from the exact successful P opened receipt."""
     if os.geteuid() != 0:
         raise TransactionError("release transactions require root")
-    app = _safe_directory(app_dir, label="application directory")
+    _safe_directory(app_dir, label="application directory")
     shared = app_dir / "shared"
     if state != shared / STATE_NAME:
         raise TransactionError("opened-install rollback state path is invalid")

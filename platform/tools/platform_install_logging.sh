@@ -2,11 +2,12 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-JOURNALD_SRC="$ROOT_DIR/deploy/journald/60-deadlock-platform-retention.conf"
+DEPLOY_SOURCE_DIR="${PLATFORM_DEPLOY_SOURCE_DIR:-$ROOT_DIR/deploy}"
+JOURNALD_SRC="$DEPLOY_SOURCE_DIR/journald/60-deadlock-platform-retention.conf"
 JOURNALD_DEST_DIR="${PLATFORM_JOURNALD_DIR:-/etc/systemd/journald.conf.d}"
-RSYSLOG_SRC="$ROOT_DIR/deploy/rsyslog/05-deadlock-platform.conf"
+RSYSLOG_SRC="$DEPLOY_SOURCE_DIR/rsyslog/05-deadlock-platform.conf"
 RSYSLOG_DEST_DIR="${PLATFORM_RSYSLOG_DIR:-/etc/rsyslog.d}"
-LOGROTATE_SRC_DIR="$ROOT_DIR/deploy/logrotate"
+LOGROTATE_SRC_DIR="$DEPLOY_SOURCE_DIR/logrotate"
 LOGROTATE_DEST_DIR="${PLATFORM_LOGROTATE_DIR:-/etc/logrotate.d}"
 SYSTEMCTL_BIN="${PLATFORM_SYSTEMCTL_BIN:-/usr/bin/systemctl}"
 SYSTEMCTL_TIMEOUT_BIN="/usr/bin/timeout"

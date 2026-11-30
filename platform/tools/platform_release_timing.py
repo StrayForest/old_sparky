@@ -153,6 +153,18 @@ def record(args: argparse.Namespace) -> None:
         if value["operation_id"] not in (None, args.operation_id):
             raise ValueError("release timing operation identity changed")
         value["operation_id"] = args.operation_id
+    if args.edge == "end":
+        existing_phase = value["phases"].get(args.phase)
+        if (
+            not isinstance(existing_phase, dict)
+            or "start_monotonic_ns" not in existing_phase
+        ):
+            # A retry can begin with a fresh sidecar after an earlier
+            # invocation already exported and removed its own timing file.
+            # Keep this report partial instead of inventing an unmatched
+            # start or writing a malformed end-only phase.
+            _write(path, value)
+            return
     phase = value["phases"].setdefault(args.phase, {})
     key = f"{args.edge}_at"
     if key not in phase:

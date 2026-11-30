@@ -31,7 +31,6 @@ from tools.platform_test_catalog import (
     EXPECTED_SNAPSHOT,
     INTENTIONAL_SKIP_IDS,
     TEST_ENVIRONMENT_REQUIREMENTS,
-    TEST_EXECUTABLE_REQUIREMENTS,
     TEST_NONROOT_PID_NAMESPACE_REQUIREMENTS,
     TestCase as CatalogTestCase,
     VERIFICATION_CONTOUR,
@@ -3062,6 +3061,16 @@ except lock.VerificationLockError as exc:
         self.assertNotIn("sudo -EH env XDG_RUNTIME_DIR= bash -lc", workflow)
         workflow_data = yaml.safe_load(workflow)
         self.assertEqual(workflow_data["jobs"]["backend-static"]["runs-on"], "ubuntu-latest")
+        backend_static_checkout = next(
+            step
+            for step in workflow_data["jobs"]["backend-static"]["steps"]
+            if step.get("uses", "").startswith("actions/checkout@")
+        )
+        self.assertEqual(
+            backend_static_checkout.get("with", {}).get("fetch-depth"),
+            0,
+            "DB-free backend contracts require immutable pinned Git objects",
+        )
         self.assertEqual(workflow_data["jobs"]["backend-integration"]["runs-on"], "ubuntu-latest")
         self.assertEqual(workflow_data["jobs"]["release-runtime"]["runs-on"], "ubuntu-latest")
         self.assertEqual(workflow_data["jobs"]["release-runtime-real"]["runs-on"], "ubuntu-latest")

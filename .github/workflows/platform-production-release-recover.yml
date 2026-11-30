@@ -1662,6 +1662,16 @@ jobs:
             "platform_release_retention.py:444" \
             "platform_release_capture_probe.py:444" \
             "platform_release_active_artifact_proof.py:444" \
+            "platform_install_systemd_units.sh:555" \
+            "platform_install_nginx.py:444" \
+            "platform_install_logging.sh:555" \
+            "platform_prepare_service_user.sh:555" \
+            "platform_render_service_envs.py:444" \
+            "platform_release_lock_exec.sh:555" \
+            "platform_update_cloudflare_ips.py:444" \
+            "platform_deploy_smoke.py:444" \
+            "platform_deploy_smoke_impl.py:444" \
+            "platform_safe_env_exec.py:444" \
             "platform_recover_pending.sh:555"; do
             helper_name="${helper_spec%%:*}"
             helper_mode="${helper_spec##*:}"

@@ -1461,7 +1461,7 @@ class PlatformReleaseBuildContractTests(unittest.TestCase):
             REPO_ROOT / "platform/tools/platform_release_install.sh"
         ).read_text()
 
-        prepare = '"$ROOT_DIR/tools/platform_prepare_service_user.sh"'
+        prepare = '"$TRUSTED_C_TOOLS_DIR/platform_prepare_service_user.sh"'
         self.assertIn(prepare, systemd_installer)
         prepare_index = systemd_installer.index(prepare)
         daemon_reload_index = systemd_installer.index(
@@ -7079,7 +7079,14 @@ fail 'private lock detail must not cross the public channel'
             candidate_deploy[strict_post_smoke:],
         )
         service_installer = (TOOLS_DIR / "platform_install_systemd_units.sh").read_text()
-        self.assertIn('"$ROOT_DIR/tools/platform_prepare_service_user.sh"', service_installer)
+        self.assertIn(
+            '"$TRUSTED_C_TOOLS_DIR/platform_prepare_service_user.sh"',
+            service_installer,
+        )
+        self.assertIn(
+            '"$TRUSTED_C_TOOLS_DIR/platform_install_logging.sh"',
+            service_installer,
+        )
         self.assertIn("  --apply", service_installer)
         self.assertIn(
             "--defer-active-alembic-revision-check",

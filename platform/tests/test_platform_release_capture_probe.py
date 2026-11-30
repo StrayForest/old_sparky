@@ -2312,6 +2312,10 @@ class ReleaseCaptureProbeTests(unittest.TestCase):
                     state=str(state), phase="quiesce", edge="start", operation_id="b" * 32,
                     **identity,
                 ))
+                release_timing.record(SimpleNamespace(
+                    state=str(state), phase="pointer_activation", edge="end",
+                    operation_id="b" * 32, **identity,
+                ))
                 stdout = io.StringIO()
                 with redirect_stdout(stdout):
                     release_timing.export(SimpleNamespace(
@@ -2326,6 +2330,7 @@ class ReleaseCaptureProbeTests(unittest.TestCase):
             self.assertEqual(payload["outcome"], "failed")
             self.assertEqual(payload["phase_status"], "partial")
             self.assertIsNone(payload["phases"]["quiesce"]["end_at"])
+            self.assertNotIn("pointer_activation", payload["phases"])
             availability = Path(directory) / "availability.json"
             phase_marker = Path(directory) / "phase-marker.txt"
             report = Path(directory) / "report.json"

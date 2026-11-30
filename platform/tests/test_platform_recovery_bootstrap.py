@@ -259,6 +259,19 @@ class RecoveryBootstrapBundleTests(unittest.TestCase):
 
     def test_build_is_closed_deterministic_and_digest_bound(self) -> None:
         self.assertIn("platform_release_retention.py", recovery.RECOVERY_FILES)
+        for trusted_helper in (
+            "platform_install_systemd_units.sh",
+            "platform_install_nginx.py",
+            "platform_install_logging.sh",
+            "platform_prepare_service_user.sh",
+            "platform_render_service_envs.py",
+            "platform_release_lock_exec.sh",
+            "platform_update_cloudflare_ips.py",
+            "platform_deploy_smoke.py",
+            "platform_deploy_smoke_impl.py",
+            "platform_safe_env_exec.py",
+        ):
+            self.assertIn(trusted_helper, recovery.RECOVERY_FILES)
         first = self.build()
         original = self.bundle.read_bytes()
         second_bundle = self.root / "bundle-2.zip"
@@ -2458,10 +2471,22 @@ class RecoveryBootstrapContractTests(unittest.TestCase):
             REPO_ROOT / "platform/tools/platform_release_restore_runtime.sh"
         ).read_text(encoding="utf-8")
         self.assertIn(
-            'PLATFORM_APP_DIR="$APP_DIR" run_private_command systemd_units "$UNITS_TOOL"',
+            'PLATFORM_SYSTEMD_SOURCE_DIR="$RELEASE/deploy/systemd"',
             runtime_restore,
         )
-        self.assertIn('"$NGINX_TOOL" --apply --reload --json', runtime_restore)
+        self.assertIn(
+            'PLATFORM_DEPLOY_SOURCE_DIR="$RELEASE/deploy"',
+            runtime_restore,
+        )
+        self.assertIn(
+            'run_private_command systemd_units "$UNITS_TOOL"',
+            runtime_restore,
+        )
+        self.assertIn(
+            '--source "$RELEASE/deploy/nginx/deadlock-platform.conf"',
+            runtime_restore,
+        )
+        self.assertIn('"$NGINX_TOOL" \\', runtime_restore)
         self.assertIn('RUNTIME_PRIVATE_CAPTURE="${PLATFORM_RUNTIME_PRIVATE_CAPTURE:-0}"', runtime_restore)
         self.assertIn('prepare_runtime_private >/dev/null 2>/dev/null', runtime_restore)
         self.assertIn("if run_systemctl is-active --quiet deadlock-api >/dev/null 2>/dev/null; then", runtime_restore)
@@ -2777,6 +2802,7 @@ class RecoveryBootstrapContractTests(unittest.TestCase):
                     f"NGINX_BIN={shlex.quote(str(fake_nginx))}",
                     f"SYSTEMCTL_BIN={shlex.quote(str(fake_systemctl))}",
                     'APP_DIR="/tmp/fake-app"',
+                    'RELEASE="/tmp/fake-app/releases/current"',
                     'PREPARE_RUNTIME=1',
                     'RUN_RESTART=0',
                     'nginx_status=0',

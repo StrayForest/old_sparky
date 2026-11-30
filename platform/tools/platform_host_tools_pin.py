@@ -507,7 +507,7 @@ def _validate_closure(
             raise HostToolsPinError("host-tools closure record is invalid")
         records.append(record)
     expected_paths = tuple(str(record["path"]) for record in records)
-    names = _bundle_file_names(source_root, release_layout=release_layout)
+    _bundle_file_names(source_root, release_layout=release_layout)
     supported_paths = {
         tuple(f"platform/tools/{name}" for name in layout)
         for layout in SUPPORTED_HOST_TOOL_LAYOUTS

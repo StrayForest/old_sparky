@@ -904,10 +904,11 @@ for unit_name in "${CURRENT_UNITS[@]}"; do
 done
 
 if [[ "$SYSTEMD_DEST_DIR" == "/etc/systemd/system" ]]; then
-  "$ROOT_DIR/tools/platform_install_logging.sh"
+  PLATFORM_DEPLOY_SOURCE_DIR="${PLATFORM_DEPLOY_SOURCE_DIR:-$ROOT_DIR/deploy}" \
+    "$TRUSTED_C_TOOLS_DIR/platform_install_logging.sh"
 fi
 
-"$ROOT_DIR/tools/platform_prepare_service_user.sh" \
+"$TRUSTED_C_TOOLS_DIR/platform_prepare_service_user.sh" \
   --app-dir "$APP_DIR" \
   --apply
 run_systemctl daemon-reload
