@@ -231,6 +231,7 @@ def _opened_install_fixture(
         "candidate_release": str(candidate),
         "candidate_source_sha": candidate_source_sha,
         "candidate_artifact_sha256": candidate_archive_sha,
+        "candidate_ci_receipt_sha256": candidate_receipt_sha,
         **stage_fields,
     }
     stage_raw = _bytes(stage)
@@ -468,7 +469,7 @@ class CandidateAcceptanceReceiptTests(unittest.TestCase):
                 digest=compatibility_sha, collection="baseline-compatibility",
             )
 
-            gate_path, _stage_path, proof_path, vhost_path, gate_snippet_path = _opened_install_fixture(
+            gate_path, stage_path, proof_path, vhost_path, gate_snippet_path = _opened_install_fixture(
                 app=app,
                 candidate=candidate,
                 current_before=releases / "old",
@@ -481,8 +482,11 @@ class CandidateAcceptanceReceiptTests(unittest.TestCase):
                 compatibility_sha=compatibility_sha,
                 nginx_root=root / "etc" / "nginx",
             )
+            opened_raw = gate_path.read_bytes()
             opened = json.loads(gate_path.read_bytes())
             self.assertEqual(public_gate._load_receipt(gate_path), opened)
+            stage_raw = stage_path.read_bytes()
+            stage = json.loads(stage_raw)
             closed_digest = opened["closed_receipt_sha256"]
             proof_raw = proof_path.read_bytes()
             proof = json.loads(proof_raw)
@@ -529,6 +533,64 @@ class CandidateAcceptanceReceiptTests(unittest.TestCase):
                     )
                 gate_path.write_bytes(_bytes(opened))
                 gate_path.chmod(0o600)
+
+            def reject_stage_mutation(
+                mutate: Callable[[dict[str, object]], object],
+            ) -> None:
+                changed_stage = copy.deepcopy(stage)
+                mutate(changed_stage)
+                changed_stage_raw = _bytes(changed_stage)
+                changed_proof = copy.deepcopy(proof)
+                changed_proof["public_gate_stage_receipt_sha256"] = hashlib.sha256(
+                    changed_stage_raw
+                ).hexdigest()
+                changed_proof_raw = _bytes(changed_proof)
+                changed_proof_sha = hashlib.sha256(changed_proof_raw).hexdigest()
+                evidence_path = (
+                    shared / "candidate-host-evidence" / f"{changed_proof_sha}.json"
+                )
+                host_smoke._write_content_addressed(evidence_path, changed_proof_raw)
+                changed_gate = copy.deepcopy(opened)
+                changed_gate["candidate_host_proof_sha256"] = changed_proof_sha
+                stage_path.write_bytes(changed_stage_raw)
+                stage_path.chmod(0o600)
+                gate_path.write_bytes(_bytes(changed_gate))
+                gate_path.chmod(0o600)
+                try:
+                    with (
+                        mock.patch.object(receipt, "APP_DIR", app),
+                        mock.patch.object(receipt, "PUBLIC_VHOST_PATH", vhost_path),
+                        mock.patch.object(receipt, "PUBLIC_GATE_SNIPPET_PATH", gate_snippet_path),
+                        mock.patch.object(receipt, "_candidate_unit_config_digest", return_value="9" * 64),
+                        self.assertRaisesRegex(
+                            receipt.ReceiptError, "candidate_gate_stage_binding_invalid"
+                        ),
+                    ):
+                        receipt.verify_opened_gate(
+                            app_dir=app, source_sha=SOURCE_SHA, release_slug=RELEASE_SLUG,
+                            archive_sha256=ARCHIVE_SHA, candidate_receipt_sha256=candidate_receipt_sha,
+                            baseline_source_sha=baseline_source_sha, baseline_release_slug=baseline_release_slug,
+                            baseline_archive_sha256=baseline_archive_sha, baseline_receipt_sha256=baseline_receipt_sha,
+                            baseline_compatibility_receipt_sha256=compatibility_sha,
+                        )
+                finally:
+                    gate_path.write_bytes(opened_raw)
+                    gate_path.chmod(0o600)
+                    stage_path.write_bytes(stage_raw)
+                    stage_path.chmod(0o600)
+                    evidence_path.unlink()
+
+            reject_stage_mutation(
+                lambda value: value.pop("candidate_ci_receipt_sha256"),
+            )
+            wrong_candidate_receipt_sha = "f" * 64
+            if wrong_candidate_receipt_sha == candidate_receipt_sha:
+                wrong_candidate_receipt_sha = "e" * 64
+            reject_stage_mutation(
+                lambda value: value.update(
+                    candidate_ci_receipt_sha256=wrong_candidate_receipt_sha
+                ),
+            )
 
             reject_gate_mutation(
                 lambda value: value.pop("prior_open_receipt_sha256"),

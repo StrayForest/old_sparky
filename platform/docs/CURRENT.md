@@ -21,22 +21,16 @@ belong in the linked owner documents below.
   host-tools generation remains
   `72fe25d48bb306daf8d7f3edca631d0bb1a336ea`; the host-tools pin and app
   release are separate identities.
-- Candidate-release gating C13 at
-  `1fd174dbcf7a1d6621dc68b416eaebbbb6d6cfef` failed exact-SHA `Platform
-  security and build` run `46542004078`: its recovery-boundaries shard reported
-  93 tests, 36 failures and 5 errors after the test generated an invalid public
-  gate helper. C14 at `6692d9b34edf613f16797a17f999f619f08a505e` fixes the
-  escaped helper literals but also failed exact-SHA run `46544313005`. Its
-  recovery-boundaries shard reported 93 tests, 21 failures and 5 errors; five
-  traces identify the test app path under world-writable `/tmp` as an unsafe
-  ancestor for the production receipt verifier. The other 21 fixture commands
-  also used `/tmp` app roots, but their sanitized outputs do not establish an
-  individual private guard. Web hermetic core failed at the auth lifecycle's
-  password-change/relogin URL assertion (`auth-lifecycle-e2e.spec.ts:213`);
-  the sanitized report does not establish why. C15 moves this privileged test
-  fixture under a root-owned temporary parent and updates this state record; it
-  is awaiting review and exact-SHA CI. The prepared P source remains held and
-  unpublished; no P pin, provisioning or app activation has occurred.
+- Candidate-release gating C15 at
+  `02132ad62fbf2202f88fbcf95eb67479225bbeec` failed exact-SHA `Platform
+  security and build` run `46549260963`. Its recovery-boundaries shard reported
+  93 tests, 26 failures and no errors; the backend aggregate and final status
+  also failed. All other required gates passed, including the host-tools C2
+  preflight. Web hermetic core passed, with the auth lifecycle reporting one
+  test passed and none failed. That pass on unchanged auth inputs does not
+  explain C14's earlier failure. C16 recovery-fixture and acceptance-receipt
+  updates are in progress. The prepared P source remains held and unpublished;
+  no P pin, provisioning or app activation has occurred.
   Production remains app source `e587696c3e320ae32484d5b3ba826b94745af5ec`
   with installed host-tools generation
   `72fe25d48bb306daf8d7f3edca631d0bb1a336ea`. The installed C2 generation

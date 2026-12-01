@@ -788,7 +788,8 @@ def verify_opened_gate(*, app_dir: Path, source_sha: str, release_slug: str,
     stage = _strict_json(stage_raw, "candidate_gate_stage_json_invalid")
     stage_keys = {
         "schema_version", "kind", "operation_id", "closed_receipt_sha256", "candidate_release",
-        "candidate_source_sha", "candidate_artifact_sha256", "candidate_vhost_sha256",
+        "candidate_source_sha", "candidate_artifact_sha256", "candidate_ci_receipt_sha256",
+        "candidate_vhost_sha256",
         "candidate_source_vhost_sha256", "candidate_renderer_sha256",
         "candidate_nginx_dependencies_sha256", "candidate_static_sha256", "public_listener_inventory_sha256",
         "candidate_unit_config_sha256",
@@ -801,6 +802,7 @@ def verify_opened_gate(*, app_dir: Path, source_sha: str, release_slug: str,
         or stage.get("candidate_release") != str(candidate_path)
         or stage.get("candidate_source_sha") != source_sha
         or stage.get("candidate_artifact_sha256") != archive_sha256
+        or stage.get("candidate_ci_receipt_sha256") != candidate_receipt_sha256
         or stage.get("candidate_vhost_sha256") != gate["candidate_vhost_identity"]["sha256"]
         or hashlib.sha256(stage_raw).hexdigest() != proof.get("public_gate_stage_receipt_sha256")
         or any(stage.get(field) != proof.get(field) for field in (

@@ -6951,15 +6951,11 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
                 self.tearDown()
                 self.setUp()
                 if phase == "staged":
-                    candidate = self.create_wrapper_transaction(
-                        None,
-                        None,
-                        "first-install-abort-staged-baseline",
-                        complete_snapshot=True,
-                    )
-                    systemctl = self.write_initial_systemctl()
-                    self.run_transaction(
-                        "capture-initial-systemd", "--systemctl", str(systemctl)
+                    candidate, systemctl, _enabled_path = (
+                        self.prepare_initial_systemd_activation_state(
+                            "first-install-abort-staged-baseline",
+                            target_phase="staged",
+                        )
                     )
                 else:
                     candidate, systemctl, _enabled_path = self.prepare_initial_systemd_activation_state(
@@ -7469,15 +7465,8 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
     def test_mutable_abort_retained_staged_nullable_topologies(self) -> None:
         """The staged map covers current-only cleanup and rejects drift."""
 
-        current = self.add_release("mutable-current-only-staged-current")
-        (self.app_dir / "current").symlink_to(current)
-        self.add_runtime_stubs(current)
-        self.add_fake_venv(self.shared / "venv", marker="mutable-current-only")
-        candidate = self.create_wrapper_transaction(
-            current,
-            None,
-            "mutable-current-only-staged",
-            complete_snapshot=True,
+        current, candidate = self.prepare_current_only_staged_transaction(
+            "mutable-current-only-staged"
         )
         self.prepare_wrapper_cache_purge(candidate)
         systemctl = self.write_stateful_systemctl(
@@ -7505,13 +7494,8 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
 
         self.tearDown()
         self.setUp()
-        current = self.add_release("mutable-current-only-staged-invalid-current")
-        (self.app_dir / "current").symlink_to(current)
-        candidate = self.create_wrapper_transaction(
-            current,
-            None,
-            "mutable-current-only-staged-invalid",
-            complete_snapshot=True,
+        current, candidate = self.prepare_current_only_staged_transaction(
+            "mutable-current-only-staged-invalid"
         )
         candidate_pointer = self.app_dir / "current"
         candidate_pointer.unlink()
@@ -7551,6 +7535,12 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             current,
             target_archive_sha=hashlib.sha256(artifact.read_bytes()).hexdigest(),
         )
+        # The fresh deploy first records a pre-quiesce receipt for this target.
+        # Keep the authenticated archive/acceptance metadata, but leave the
+        # candidate pathname absent until the installer promotes it.
+        self.assertEqual(candidate.parent, self.releases)
+        self.assertFalse(candidate.is_symlink())
+        shutil.rmtree(candidate)
         self.install_isolated_public_gate_cli()
         self.add_runtime_stubs(current)
         (self.shared / STATE_NAME).unlink()
@@ -8056,8 +8046,10 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         return current, previous, candidate
 
     def prepare_initial_systemd_activation_state(
-        self, label: str
+        self, label: str, *, target_phase: str = "activation-pending"
     ) -> tuple[Path, Path, Path]:
+        if target_phase not in {"staged", "activation-pending"}:
+            raise AssertionError(f"unsupported initial-install fixture phase: {target_phase}")
         candidate_source_sha = hashlib.sha1(label.encode("ascii")).hexdigest()
         candidate_slug = f"gha-123-1-{candidate_source_sha[:12]}"
         candidate = self.add_release(candidate_slug)
@@ -8127,6 +8119,8 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             "--timer-enabled-before",
             "disabled",
         )
+        if target_phase == "staged":
+            return candidate, systemctl, self.root / "systemd-enabled.json"
         self.run_transaction(
             "phase", "--expected", "staged", "--phase", "migration-pending"
         )
@@ -8302,12 +8296,17 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
 
         self.install_isolated_public_gate_cli()
         self.install_isolated_candidate_host_smoke()
+        runtime_installer = self.tools_dir / "platform_live_qa_runtime_install.py"
+        self.assertTrue(runtime_installer.is_file())
+        self.assertFalse(runtime_installer.is_symlink())
+        runtime_installer.chmod(0o555)
         if create_transaction:
             # The real transaction command derives E as the only rollback
             # target from the authenticated opened P receipt. The C-side gate
             # double then closes and binds this rollback operation to E before
             # any exchange or pointer transition can occur.
-            self.run_transaction(
+            self.run_script(
+                self.tools_dir / "platform_release_transaction.py",
                 "create-rollback-from-opened-install",
                 "--app-dir",
                 str(self.app_dir),
@@ -8319,6 +8318,8 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
                 str(snapshot),
                 "--transition",
                 "exchange",
+                "--state",
+                str(self.shared / STATE_NAME),
             )
             self.close_and_bind_rollback_public_gate(previous)
         return current, previous
@@ -8599,6 +8600,98 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
                 "disabled" if current is None else "enabled",
             )
         return candidate
+
+    def prepare_current_only_staged_transaction(self, label: str) -> tuple[Path, Path]:
+        """Build current-only staged authority with a bound closed gate."""
+
+        baseline_source_sha = hashlib.sha1(f"{label}-baseline".encode("ascii")).hexdigest()
+        candidate_source_sha = hashlib.sha1(f"{label}-candidate".encode("ascii")).hexdigest()
+        current = self.add_release(f"gha-122-1-{baseline_source_sha[:12]}")
+        candidate = self.add_release(f"gha-123-1-{candidate_source_sha[:12]}")
+
+        for release, source_sha in (
+            (current, baseline_source_sha),
+            (candidate, candidate_source_sha),
+        ):
+            metadata = release / "RELEASE.json"
+            metadata.chmod(0o644)
+            metadata.write_text(
+                json.dumps({
+                    "release_slug": release.name,
+                    "source_git_commit": source_sha,
+                })
+                + "\n",
+                encoding="ascii",
+            )
+            metadata.chmod(0o444)
+
+        (self.app_dir / "current").symlink_to(current)
+        self.add_runtime_stubs(current)
+        self.add_fake_venv(self.shared / "venv", marker=label)
+
+        rollback = candidate / ".rollback"
+        rollback.mkdir()
+        freeze = candidate / "requirements-platform.freeze.txt"
+        freeze.write_text("pip==test\n", encoding="ascii")
+        freeze.chmod(0o444)
+        (rollback / "previous-release").write_text(f"{current}\n", encoding="ascii")
+        (rollback / "previous-release").chmod(0o600)
+        (rollback / "venv-transition").write_text("unchanged\n", encoding="ascii")
+        (rollback / "venv-transition").chmod(0o600)
+        (rollback / "shared-freeze.sha256").write_text(
+            f"{hashlib.sha256(freeze.read_bytes()).hexdigest()}\n",
+            encoding="ascii",
+        )
+        (rollback / "shared-freeze.sha256").chmod(0o600)
+
+        self.run_transaction(
+            "create",
+            "--operation",
+            "install",
+            "--app-dir",
+            str(self.app_dir),
+            "--current-before",
+            str(current),
+            "--previous-before",
+            "",
+            "--candidate-release",
+            str(candidate),
+            "--shared-venv",
+            str(self.shared / "venv"),
+            "--peer",
+            str(self.shared / f".venv-install-{candidate.name}.0000"),
+            "--snapshot",
+            str(rollback / "shared-venv-before-install"),
+            "--transition",
+            "none",
+        )
+        self.candidate_gate_env = self.install_candidate_gate_receipts(
+            candidate, current
+        )
+        self.install_isolated_public_gate_cli()
+        self.close_and_bind_candidate_public_gate(candidate)
+        self.run_transaction("phase", "--expected", "prepared", "--phase", "venv-transitioned")
+        self.run_transaction("phase", "--expected", "venv-transitioned", "--phase", "staged")
+        self.run_transaction(
+            "record-services",
+            "--service-state",
+            "deadlock-api=inactive",
+            "--service-state",
+            "deadlock-worker=inactive",
+            "--service-state",
+            "deadlock-web=inactive",
+            "--timer-active-before",
+            "inactive",
+            "--service-enabled",
+            "deadlock-api=enabled",
+            "--service-enabled",
+            "deadlock-worker=enabled",
+            "--service-enabled",
+            "deadlock-web=enabled",
+            "--timer-enabled-before",
+            "enabled",
+        )
+        return current, candidate
 
     def create_wrapper_rollback_transaction(
         self, current: Path, previous: Path, *, phase: str
@@ -9341,7 +9434,7 @@ if command == 'close':
         'owner': 0,
     }
     value = {
-        'schema_version': 2, 'kind': 'platform-public-gate',
+        'schema_version': 2,
         'operation': operation, 'state': 'closed', 'operation_id': operation_id,
         'app_dir': str(app),
         'candidate_release': target_release,
