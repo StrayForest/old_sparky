@@ -9329,7 +9329,7 @@ if command == 'close':
                 stream.write(prior_raw)
     vhost_path = app / 'test-nginx/sites-available/deadlock-platform'
     vhost_path.parent.mkdir(parents=True, exist_ok=True)
-    vhost_before_raw = b'fixture prior vhost\n'
+    vhost_before_raw = b'fixture prior vhost\\n'
     vhost_path.write_bytes(vhost_before_raw)
     vhost_path.chmod(0o644)
     vhost_info = vhost_path.stat()
@@ -9372,7 +9372,7 @@ if command == 'close':
             'new_master_pid': 124, 'verified_unix_ns': 2,
         },
     }
-    closed_raw = (json.dumps(value, sort_keys=True, separators=(',', ':')) + '\n').encode('ascii')
+    closed_raw = (json.dumps(value, sort_keys=True, separators=(',', ':')) + '\\n').encode('ascii')
     value['closed_receipt_sha256'] = hashlib.sha256(closed_raw).hexdigest()
     write_private(receipt_path, value)
 elif command == 'verify-closed':
