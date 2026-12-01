@@ -21,15 +21,15 @@ belong in the linked owner documents below.
   host-tools generation remains
   `72fe25d48bb306daf8d7f3edca631d0bb1a336ea`; the host-tools pin and app
   release are separate identities.
-- Candidate-release gating C15 at
-  `02132ad62fbf2202f88fbcf95eb67479225bbeec` failed exact-SHA `Platform
-  security and build` run `46549260963`. Its recovery-boundaries shard reported
-  93 tests, 26 failures and no errors; the backend aggregate and final status
+- Candidate-release gating C16 at
+  `62bad1fb17e9d49e20ecf94b86c126c278f2dc6e` failed exact-SHA `Platform
+  security and build` run `46556138746`. Its recovery-boundaries shard reported
+  93 tests, 8 failures and no errors; the backend aggregate and final status
   also failed. All other required gates passed, including the host-tools C2
-  preflight. Web hermetic core passed, with the auth lifecycle reporting one
-  test passed and none failed. That pass on unchanged auth inputs does not
-  explain C14's earlier failure. C16 recovery-fixture and acceptance-receipt
-  updates are in progress. The prepared P source remains held and unpublished;
+  preflight and web hermetic core. C17 carries seven recovery-fixture
+  corrections and adds copied-CLI diagnostic instrumentation for the remaining
+  rollback cache-purge failure; its root cause remains unknown. The exact-SHA
+  hosted result is pending. The prepared P source remains held and unpublished;
   no P pin, provisioning or app activation has occurred.
   Production remains app source `e587696c3e320ae32484d5b3ba826b94745af5ec`
   with installed host-tools generation

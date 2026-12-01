@@ -4982,6 +4982,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         legacy_runtime_sha = live_qa_runtime.LEGACY_RUNTIME_REPORTER_SOURCE_SHA
         current, _previous, candidate = self.prepare_install_state(
             with_fake_python=True,
+            defer_staging=True,
             current_release_slug=f"gha-122-1-{legacy_runtime_sha[:12]}",
             current_source_sha=legacy_runtime_sha,
             candidate_release_slug="gha-123-1-aaaaaaaaaaaa",
@@ -4990,6 +4991,20 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         gate_env = self.install_candidate_gate_receipts(candidate, current)
         self.add_runtime_stubs(current)
         self.add_runtime_stubs(candidate)
+        self.install_isolated_public_gate_cli()
+        self.close_and_bind_candidate_public_gate(candidate)
+        self.advance_install_state(candidate, current, phase="staged")
+        self.run_transaction(
+            "record-services",
+            "--service-state",
+            "deadlock-api=active",
+            "--service-state",
+            "deadlock-worker=active",
+            "--service-state",
+            "deadlock-web=active",
+            "--timer-active-before",
+            "active",
+        )
         self.advance_install_state(candidate, current, phase="services-restarted")
         self.switch_pointer("previous", current)
         self.switch_pointer("current", candidate)
@@ -5249,6 +5264,19 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
                 )
 
     def test_rollback_restores_previous_units_and_nginx_before_completion(self) -> None:
+        diagnostic_path = self.root / ".cache-purge-diagnostic.jsonl"
+        diagnostic_fd = os.open(
+            diagnostic_path,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+        )
+        os.close(diagnostic_fd)
+        diagnostic_metadata = diagnostic_path.lstat()
+        self.assertTrue(stat.S_ISREG(diagnostic_metadata.st_mode))
+        self.assertEqual(diagnostic_metadata.st_uid, 0)
+        self.assertEqual(diagnostic_metadata.st_nlink, 1)
+        self.assertEqual(stat.S_IMODE(diagnostic_metadata.st_mode), 0o600)
+        self._cache_purge_diagnostic_path = diagnostic_path
         current, previous = self.prepare_rollback_state(create_transaction=False)
         units_state = self.root / "units.state"
         nginx_state = self.root / "nginx.state"
@@ -5272,6 +5300,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             str(self.app_dir),
             env={
                 **self.candidate_gate_env,
+                "PLATFORM_TEST_CACHE_PURGE_DIAGNOSTIC_PATH": str(diagnostic_path),
                 "PLATFORM_TEST_UNITS_STATE": str(units_state),
                 "PLATFORM_TEST_UNITS_LABEL": "previous",
                 "PLATFORM_TEST_NGINX_STATE": str(nginx_state),
@@ -5344,6 +5373,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         interrupted.chmod(0o755)
         result = self.run_script(
             interrupted,
+            "--recover-pending",
             "--app-dir",
             str(self.app_dir),
             env=self.runtime_env(label="previous"),
@@ -5387,6 +5417,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         )
         result = self.run_script(
             interrupted,
+            "--recover-pending",
             "--app-dir",
             str(self.app_dir),
             env=self.runtime_env(label="previous"),
@@ -5637,6 +5668,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
                 )
                 result = self.run_script(
                     interrupted,
+                    "--recover-pending",
                     "--app-dir",
                     str(self.app_dir),
                     env=self.runtime_env(label="previous"),
@@ -6912,6 +6944,17 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.state_phase(), "systemd-activation-pending")
         self.assertTrue(candidate.exists())
+        calls_before_abort = (self.root / "systemctl.log").read_text(
+            encoding="utf-8"
+        ).splitlines()
+        api_enable_before_abort = next(
+            index for index, call in enumerate(calls_before_abort)
+            if call.startswith("enable deadlock-api.service")
+        )
+        timer_enable_before_abort = next(
+            index for index, call in enumerate(calls_before_abort)
+            if call.startswith("enable deadlock-maintenance.timer")
+        )
         abort = self.copy_abort_script_with_systemctl(systemctl)
         result = self.run_script(
             abort,
@@ -6928,21 +6971,23 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         enabled = json.loads(enabled_path.read_text(encoding="utf-8"))
         self.assertEqual(enabled["deadlock-api.service"], "disabled")
         self.assertEqual(enabled["deadlock-maintenance.timer"], "disabled")
-        systemctl_calls = (self.root / "systemctl.log").read_text(encoding="utf-8").splitlines()
-        self.assertNotIn("offsite", "\n".join(systemctl_calls))
+        systemctl_calls = (self.root / "systemctl.log").read_text(
+            encoding="utf-8"
+        ).splitlines()
+        self.assertEqual(systemctl_calls[: len(calls_before_abort)], calls_before_abort)
+        abort_calls = systemctl_calls[len(calls_before_abort) :]
+        self.assertIn("stop deadlock-api.service", abort_calls)
+        self.assertIn("disable deadlock-api.service", abort_calls)
+        self.assertIn("disable deadlock-maintenance.timer", abort_calls)
+        self.assertNotIn("offsite", "\n".join(abort_calls))
         self.assertLess(
-            next(
-                index for index, call in enumerate(systemctl_calls)
-                if call.startswith("enable deadlock-api.service")
-            ),
-            systemctl_calls.index("stop deadlock-api.service"),
+            api_enable_before_abort,
+            len(calls_before_abort) + abort_calls.index("stop deadlock-api.service"),
         )
         self.assertLess(
-            next(
-                index for index, call in enumerate(systemctl_calls)
-                if call.startswith("enable deadlock-maintenance.timer")
-            ),
-            systemctl_calls.index("disable deadlock-maintenance.timer"),
+            timer_enable_before_abort,
+            len(calls_before_abort)
+            + abort_calls.index("disable deadlock-maintenance.timer"),
         )
 
     def test_first_install_abort_verifies_baseline_at_staged_and_restored_phases(self) -> None:
@@ -7797,26 +7842,24 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
     def test_abort_restart_failure_retains_receipt_and_repeated_abort_recovers(self) -> None:
         """Retry recorded systemd restoration with the scoped runtime stub."""
 
+        legacy_runtime_sha = live_qa_runtime.LEGACY_RUNTIME_REPORTER_SOURCE_SHA
         current, _previous, candidate = self.prepare_install_state(
             with_fake_python=True,
             service_state_required=True,
+            current_release_slug=f"gha-122-1-{legacy_runtime_sha[:12]}",
+            current_source_sha=legacy_runtime_sha,
+            candidate_release_slug="gha-123-1-aaaaaaaaaaaa",
+            candidate_source_sha="a" * 40,
         )
         # This test uses the custom runtime-restore stub to isolate its
         # systemd retry boundary. Typed source/provider recovery is exercised
         # by the dedicated live-QA runtime tests.
-        for release in (current, candidate):
-            metadata_path = release / "RELEASE.json"
-            metadata = json.loads(metadata_path.read_text(encoding="ascii"))
-            metadata["release_slug"] = release.name
-            if release == current:
-                metadata["source_git_commit"] = live_qa_runtime.LEGACY_RUNTIME_REPORTER_SOURCE_SHA
-            metadata_path.chmod(0o644)
-            metadata_path.write_text(
-                json.dumps(metadata, sort_keys=True) + "\n", encoding="ascii"
-            )
-            metadata_path.chmod(0o444)
         self.add_runtime_stubs(current)
         self.add_runtime_stubs(candidate)
+        self.prepare_wrapper_cache_purge(candidate)
+        self.candidate_gate_env = self.install_candidate_gate_receipts(candidate, current)
+        self.install_isolated_public_gate_cli()
+        self.close_and_bind_candidate_public_gate(candidate)
         self.advance_install_state(candidate, current, phase="staged")
         self.run_transaction(
             "record-services",
@@ -7833,7 +7876,6 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         self.run_transaction(
             "phase", "--expected", "migration-pending", "--phase", "migration-failed"
         )
-        self.prepare_wrapper_cache_purge(candidate)
         systemctl = self.write_stateful_systemctl(
             {
                 "deadlock-api": "inactive",
@@ -8164,10 +8206,162 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         if self.state_phase() != target_phase:
             raise AssertionError(f"initial activation fixture did not reach {target_phase}")
 
+    def install_test_cache_purge_diagnostic_cli(self) -> None:
+        """Add opt-in, private failure-location breadcrumbs to the C test copy."""
+
+        transaction_tool = self.tools_dir / "platform_release_transaction.py"
+        source = transaction_tool.read_text(encoding="utf-8")
+
+        def source_literal(value: str) -> str:
+            return f"        {json.dumps(value)}\n"
+
+        child_mark = (
+            "exec('def mark(code):\\n"
+            "    path = os.environ.get(\"PLATFORM_TEST_CACHE_PURGE_DIAGNOSTIC_PATH\")\\n"
+            "    if path is None: return\\n"
+            "    descriptor = None\\n"
+            "    try:\\n"
+            "        descriptor = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)\\n"
+            "        metadata = os.fstat(descriptor)\\n"
+            "        if not (stat.S_ISREG(metadata.st_mode) and metadata.st_uid == 0 and metadata.st_nlink == 1 and stat.S_IMODE(metadata.st_mode) == 0o600): return\\n"
+            "        os.write(descriptor, (code + chr(10)).encode(\"ascii\"))\\n"
+            "    except OSError:\\n"
+            "        pass\\n"
+            "    finally:\\n"
+            "        if descriptor is not None:\\n"
+            "            try: os.close(descriptor)\\n"
+            "            except OSError: pass'); "
+        )
+        child_replacements = (
+            (
+                '        "import asyncio, pathlib, sys; "\n',
+                source_literal("import asyncio, json, os, pathlib, stat, sys; ")
+                + source_literal(child_mark)
+                + source_literal("mark('s'); "),
+            ),
+            (
+                '        "from app.services.tournament_profile_access import purge_legacy_profile_access_cache; "\n',
+                source_literal(
+                    "from app.services.tournament_profile_access import "
+                    "purge_legacy_profile_access_cache; "
+                )
+                + source_literal("mark('i'); ")
+                + source_literal("mark('c'); "),
+            ),
+            (
+                '        "result = asyncio.run(purge_legacy_profile_access_cache()); "\n',
+                source_literal("result = asyncio.run(purge_legacy_profile_access_cache()); ")
+                + source_literal("mark('r'); "),
+            ),
+            (
+                '        "raise SystemExit(0 if type(result) is int and result >= 0 else 1)"\n',
+                source_literal(
+                    "mark('v' if type(result) is int and result >= 0 else 'x'); "
+                )
+                + source_literal(
+                    "raise SystemExit(0 if type(result) is int and result >= 0 else 1)"
+                ),
+            ),
+        )
+        for original, replacement in child_replacements:
+            self.assertEqual(source.count(original), 1)
+            source = source.replace(original, replacement, 1)
+
+        child_env = (
+            '    child_env = {\n'
+            '        "HOME": "/root",\n'
+            '        "PATH": "/usr/bin:/bin",\n'
+            '        "PLATFORM_REDIS_URL": redis_url,\n'
+            '        "PLATFORM_SHARED_DIR": str(shared),\n'
+            '        "PLATFORM_ENVIRONMENT": "production",\n'
+            '    }\n'
+        )
+        child_env_with_diagnostic = child_env + (
+            '    test_diagnostic_path = os.environ.get(\n'
+            '        "PLATFORM_TEST_CACHE_PURGE_DIAGNOSTIC_PATH"\n'
+            '    )\n'
+            '    if test_diagnostic_path is not None:\n'
+            '        child_env["PLATFORM_TEST_CACHE_PURGE_DIAGNOSTIC_PATH"] = test_diagnostic_path\n'
+        )
+        self.assertEqual(source.count(child_env), 1)
+        source = source.replace(child_env, child_env_with_diagnostic, 1)
+
+        diagnostic_helper = """\
+def _platform_test_cache_purge_trace(command, error):
+    if command != "purge-legacy-profile-access-cache":
+        return
+    diagnostic_path = os.environ.get("PLATFORM_TEST_CACHE_PURGE_DIAGNOSTIC_PATH")
+    if not diagnostic_path:
+        return
+    allowed_functions = {
+        "main", "purge_legacy_profile_access_cache",
+        "_cache_purge_runtime_paths", "_cache_purge_runtime",
+        "_profile_access_cache_purge_proof_binding",
+        "_require_profile_access_cache_purge_proof",
+        "_load_record", "_optional_safe_private_file",
+        "_safe_directory", "_write_record",
+    }
+    frames = []
+    trace = error.__traceback__
+    while trace is not None and len(frames) < 8:
+        function = trace.tb_frame.f_code.co_name
+        if (function in allowed_functions
+                and trace.tb_frame.f_code.co_filename == __file__):
+            frames.append([function, trace.tb_lineno])
+        trace = trace.tb_next
+    descriptor = None
+    try:
+        descriptor = os.open(
+            diagnostic_path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW
+        )
+        metadata = os.fstat(descriptor)
+        if not (
+            stat.S_ISREG(metadata.st_mode)
+            and metadata.st_uid == 0
+            and metadata.st_nlink == 1
+            and stat.S_IMODE(metadata.st_mode) == 0o600
+        ):
+            return
+        payload = {"schema": 1, "kind": "transaction_error", "frames": frames}
+        raw = (json.dumps(payload, sort_keys=True, separators=(",", ":")) + chr(10)).encode("ascii")
+        os.write(descriptor, raw)
+    except OSError:
+        pass
+    finally:
+        if descriptor is not None:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+"""
+        main_needle = "def main() -> int:\n"
+        self.assertEqual(source.count(main_needle), 1)
+        source = source.replace(main_needle, diagnostic_helper + main_needle, 1)
+
+        exception_handler = (
+            '    except TransactionError as exc:\n'
+            '        # Error details can contain private release/shared paths from the\n'
+        )
+        exception_handler_with_diagnostic = (
+            '    except OSError as exc:\n'
+            '        _platform_test_cache_purge_trace(args.command, exc)\n'
+            '        raise\n'
+            '    except TransactionError as exc:\n'
+            '        _platform_test_cache_purge_trace(args.command, exc)\n'
+            '        # Error details can contain private release/shared paths from the\n'
+        )
+        self.assertEqual(source.count(exception_handler), 1)
+        source = source.replace(exception_handler, exception_handler_with_diagnostic, 1)
+        transaction_tool.write_text(source, encoding="utf-8")
+
     def prepare_rollback_state(
         self, *, create_transaction: bool = True
     ) -> tuple[Path, Path]:
         """Prepare published P→E authority and optionally a gated rollback."""
+
+        diagnostic_path = getattr(self, "_cache_purge_diagnostic_path", None)
+        if not create_transaction and diagnostic_path is not None:
+            self.install_test_cache_purge_diagnostic_cli()
 
         current_sha = "d" * 40
         previous_sha = "6343099bb7686671bdef49d0c4ecd10f21ef19d2"
@@ -10622,6 +10816,105 @@ output.chmod(0o600)
         )
         return instrumented
 
+    def _read_cache_purge_diagnostic(self) -> dict[str, object]:
+        path = getattr(self, "_cache_purge_diagnostic_path", None)
+        if not isinstance(path, Path):
+            return {"status": "disabled"}
+        descriptor: int | None = None
+        try:
+            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+            metadata = os.fstat(descriptor)
+            if (
+                not stat.S_ISREG(metadata.st_mode)
+                or metadata.st_uid != 0
+                or metadata.st_nlink != 1
+                or stat.S_IMODE(metadata.st_mode) != 0o600
+            ):
+                return {"status": "invalid_file"}
+            if metadata.st_size > 4096:
+                return {"status": "oversized"}
+            chunks: list[bytes] = []
+            remaining = 4097
+            while remaining:
+                chunk = os.read(descriptor, remaining)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            raw = b"".join(chunks)
+        except OSError:
+            return {"status": "unavailable"}
+        finally:
+            if descriptor is not None:
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    pass
+
+        if len(raw) > 4096:
+            return {"status": "oversized", "events": []}
+        if not raw:
+            return {"status": "empty", "events": []}
+        if not raw.endswith(b"\n"):
+            return {"status": "invalid_event", "events": []}
+        lines = raw.splitlines()
+        if len(lines) > 12:
+            return {"status": "oversized", "events": []}
+
+        allowed_functions = {
+            "main",
+            "purge_legacy_profile_access_cache",
+            "_cache_purge_runtime_paths",
+            "_cache_purge_runtime",
+            "_profile_access_cache_purge_proof_binding",
+            "_require_profile_access_cache_purge_proof",
+            "_load_record",
+            "_optional_safe_private_file",
+            "_safe_directory",
+            "_write_record",
+        }
+        child_stages = {
+            b"s": "child_started",
+            b"i": "child_imported",
+            b"c": "child_call_started",
+            b"r": "child_call_returned",
+            b"v": "child_result_valid",
+            b"x": "child_result_invalid",
+        }
+        events: list[dict[str, object]] = []
+        for line in lines:
+            if line in child_stages:
+                events.append({"kind": "child_stage", "stage": child_stages[line]})
+                continue
+            try:
+                event = json.loads(line.decode("ascii"))
+            except (UnicodeDecodeError, ValueError):
+                return {"status": "invalid_event", "events": []}
+            if (
+                type(event) is not dict
+                or set(event) != {"schema", "kind", "frames"}
+                or type(event.get("schema")) is not int
+                or event.get("schema") != 1
+                or event.get("kind") != "transaction_error"
+                or type(event.get("frames")) is not list
+                or len(event["frames"]) > 8
+            ):
+                return {"status": "invalid_event", "events": []}
+            frames: list[list[object]] = []
+            for frame in event["frames"]:
+                if (
+                    type(frame) is not list
+                    or len(frame) != 2
+                    or type(frame[0]) is not str
+                    or frame[0] not in allowed_functions
+                    or type(frame[1]) is not int
+                    or not 1 <= frame[1] <= 20_000
+                ):
+                    return {"status": "invalid_event", "events": []}
+                frames.append([frame[0], frame[1]])
+            events.append({"kind": event["kind"], "frames": frames})
+        return {"status": "ok", "events": events}
+
     def _failure_state_snapshot(
         self,
         script: Path,
@@ -10661,7 +10954,7 @@ output.chmod(0o600)
             value = tail(self.root / name, 1200)
             if value is not None:
                 fixture_files[name] = value
-        return {
+        snapshot: dict[str, object] = {
             "returncode": returncode,
             "script": script.name,
             "command": [
@@ -10678,6 +10971,9 @@ output.chmod(0o600)
             "pointers": pointers,
             "fixture_state": fixture_files,
         }
+        if isinstance(getattr(self, "_cache_purge_diagnostic_path", None), Path):
+            snapshot["cache_purge_diagnostic"] = self._read_cache_purge_diagnostic()
+        return snapshot
 
     def bind_test_systemctl(self, script: str, systemctl: Path) -> str:
         script = script.replace("/usr/bin/systemctl", str(systemctl))
