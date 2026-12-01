@@ -21,22 +21,29 @@ belong in the linked owner documents below.
   host-tools generation remains
   `72fe25d48bb306daf8d7f3edca631d0bb1a336ea`; the host-tools pin and app
   release are separate identities.
-- Candidate-release gating C12 is published on `dev` at
-  `37c52e62b50009415ca13d9df26c10c051841f35` but is not provisioned or active.
-  Exact-SHA `Platform security and build` run `46522728418` passed classifier,
-  bootstrap preflight, security, Python, migration, docs, verification,
-  integration, DB-free and web gates, but failed both hosted privileged
-  shards. The recovery-boundaries shard reported 92 tests with 12 failures and
-  3 errors; the remaining shard reported 756 tests with 5 failures and one
-  declared intentional skip. C13 recovery and fixture corrections are in
-  progress. No provisioning or P activation has occurred. Production remains
-  app source `e587696c3e320ae32484d5b3ba826b94745af5ec` with installed host-tools
-  generation `72fe25d48bb306daf8d7f3edca631d0bb1a336ea`. A reviewed source,
-  passing C CI, or a P pin does not prove C installed. The installed C2
-  generation remains the production control plane until the exact P
+- Candidate-release gating C13 at
+  `1fd174dbcf7a1d6621dc68b416eaebbbb6d6cfef` failed exact-SHA `Platform
+  security and build` run `46542004078`: its recovery-boundaries shard reported
+  93 tests, 36 failures and 5 errors after the test generated an invalid public
+  gate helper. C14 at `6692d9b34edf613f16797a17f999f619f08a505e` fixes the
+  escaped helper literals but also failed exact-SHA run `46544313005`. Its
+  recovery-boundaries shard reported 93 tests, 21 failures and 5 errors; five
+  traces identify the test app path under world-writable `/tmp` as an unsafe
+  ancestor for the production receipt verifier. The other 21 fixture commands
+  also used `/tmp` app roots, but their sanitized outputs do not establish an
+  individual private guard. Web hermetic core failed at the auth lifecycle's
+  password-change/relogin URL assertion (`auth-lifecycle-e2e.spec.ts:213`);
+  the sanitized report does not establish why. C15 moves this privileged test
+  fixture under a root-owned temporary parent and updates this state record; it
+  is awaiting review and exact-SHA CI. The prepared P source remains held and
+  unpublished; no P pin, provisioning or app activation has occurred.
+  Production remains app source `e587696c3e320ae32484d5b3ba826b94745af5ec`
+  with installed host-tools generation
+  `72fe25d48bb306daf8d7f3edca631d0bb1a336ea`. The installed C2 generation
+  remains the production control plane. A reviewed source, passing C CI, or P
+  pin does not prove C installed; use the exact P
   preflight/provision/fresh-preflight sequence in the
-  [host-tools provisioning ADR](adr/production-host-tools-provisioning.md)
-  succeeds.
+  [host-tools provisioning ADR](adr/production-host-tools-provisioning.md).
 - For e587, push-to-production-workflow completion was 17:37 from the push
   command end and 17:52 from its start; the push command ended at 00:57:40Z and
   the child completed at 01:15:17Z. Security took 8:20, the Web DAG 5:41 and

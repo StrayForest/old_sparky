@@ -44,7 +44,7 @@ STATE_NAME = ".release-operation.json"
 
 class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.temp_dir = tempfile.TemporaryDirectory()
+        self.temp_dir = tempfile.TemporaryDirectory(dir="/root")
         self.root = Path(self.temp_dir.name)
         self._release_lock = None
         self._failure_diagnostics: list[dict[str, object]] = []
