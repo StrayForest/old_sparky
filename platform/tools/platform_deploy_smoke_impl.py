@@ -13,6 +13,7 @@ import os
 import pathlib
 import pwd
 import re
+import runpy
 import secrets
 import stat
 import subprocess
@@ -75,6 +76,18 @@ CSP_HEADER_BY_MODE = {
     "enforce": "Content-Security-Policy",
 }
 CSP_HEADER_NAMES = tuple(CSP_HEADER_BY_MODE.values())
+EDGE_MONITOR_REQUIRED_CHECKS = (
+    "edge_api_ready",
+    "edge_web_root",
+    "edge_web_auth_login",
+    "edge_web_auth_register",
+    "edge_web_css",
+    "edge_security_auth",
+    "edge_security_asset_cache_busted",
+    "edge_security_apple_icon_cache_busted",
+    "edge_security_404",
+    "edge_csp_nonce_rotation",
+)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -91,6 +104,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--edge-insecure-loopback",
         action="store_true",
         help="Skip TLS verification only when --edge-origin resolves literally to loopback.",
+    )
+    parser.add_argument(
+        "--private-candidate-edge",
+        action="store_true",
+        help="Use the pinned 127.0.0.1:8443 candidate listener with canonical Host and SNI.",
+    )
+    parser.add_argument(
+        "--edge-monitor-only",
+        action="store_true",
+        help="Run only the bounded public-edge GET monitor; no DB or report POST probes.",
     )
     parser.add_argument("--api-origin", default=DEFAULT_API_ORIGIN)
     parser.add_argument("--web-origin", default=DEFAULT_WEB_ORIGIN)
@@ -129,6 +152,20 @@ def validate_edge_options(args: argparse.Namespace) -> None:
             is_loopback = parsed.hostname == "localhost"
         if not is_loopback:
             raise ValueError("TLS verification may be skipped only for a literal loopback origin.")
+    if args.private_candidate_edge and args.edge_monitor_only:
+        raise ValueError("Private candidate smoke and public edge monitor are mutually exclusive.")
+    if args.private_candidate_edge and (
+        args.edge_origin != "https://old-sparky.com:8443"
+        or args.edge_host is not None
+        or args.edge_insecure_loopback
+    ):
+        raise ValueError("Private candidate edge must use canonical HTTPS Host/SNI on port 8443.")
+    if args.edge_monitor_only and (
+        args.edge_origin != "https://old-sparky.com"
+        or args.edge_host is not None
+        or args.edge_insecure_loopback
+    ):
+        raise ValueError("Public edge monitor must use the canonical verified HTTPS origin.")
 
 
 def edge_origin_is_loopback(origin: str) -> bool:
@@ -139,6 +176,54 @@ def edge_origin_is_loopback(origin: str) -> bool:
         return ipaddress.ip_address(hostname).is_loopback
     except ValueError:
         return hostname.lower() == "localhost"
+
+
+class _PinnedCandidateEdgeTransport(httpx.AsyncBaseTransport):
+    """Route canonical edge URLs only to the pinned private candidate listener."""
+
+    def __init__(self) -> None:
+        gate_path = pathlib.Path(__file__).resolve().with_name("platform_nginx_public_gate.py")
+        gate = runpy.run_path(str(gate_path))
+        self._exchange = gate["_https_exchange"]
+        self._certificate = gate["_origin_certificate_der"]()
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if (
+            request.url.scheme != "https"
+            or request.url.host != "old-sparky.com"
+            or request.url.port != 8443
+            or request.url.username is not None
+            or request.url.password is not None
+        ):
+            raise ValueError("Private candidate transport rejected a noncanonical origin.")
+        route = request.url.raw_path.decode("ascii")
+        if not route.startswith("/") or len(route) > 8192:
+            raise ValueError("Private candidate transport rejected an unsafe route.")
+        body = await request.aread()
+        if request.method == "POST":
+            if request.headers.get("content-type") != "application/csp-report":
+                raise ValueError("Private candidate transport rejected an unreviewed POST.")
+            request_headers = {"Content-Type": "application/csp-report"}
+        elif request.method == "GET" and not body:
+            request_headers = {}
+        else:
+            raise ValueError("Private candidate transport permits only body-free GET and CSP-report POST.")
+        status, response_body, response_headers = await asyncio.to_thread(
+            self._exchange,
+            "127.0.0.1",
+            route,
+            self._certificate,
+            port=8443,
+            method=request.method,
+            request_headers=request_headers,
+            body=body,
+        )
+        return httpx.Response(
+            status_code=status,
+            headers=response_headers,
+            content=response_body,
+            request=request,
+        )
 
 
 def load_env(path: pathlib.Path) -> dict[str, str]:
@@ -717,9 +802,120 @@ async def check_http_security_headers(
         return {"name": name, "ok": False, "detail": str(exc)}
 
 
+async def run_edge_monitor(args: argparse.Namespace) -> list[dict[str, object]]:
+    """Check only public-edge GET behavior after the origin gate is open."""
+    timeout = httpx.Timeout(args.timeout)
+    async with httpx.AsyncClient(
+        timeout=timeout,
+        follow_redirects=False,
+        trust_env=False,
+    ) as client:
+        results = await asyncio.gather(
+            check_http_json(
+                client,
+                "edge_api_ready",
+                f"{args.edge_origin}/api/v1/health/ready",
+                expected_status=403,
+                require_security_headers=True,
+            ),
+            check_http_document(
+                client,
+                "edge_web_root",
+                f"{args.edge_origin}/",
+                expected_status=200,
+                expected_csp_mode=args.expected_csp_mode,
+                contains="Old Sparky Arena",
+                require_common_security_headers=True,
+                require_adsense_markup=True,
+            ),
+            check_http_document(
+                client,
+                "edge_web_auth_login",
+                f"{args.edge_origin}/auth/login",
+                expected_status=200,
+                expected_csp_mode=args.expected_csp_mode,
+                contains="Профиль, регистрации и управление турнирами.",
+                require_common_security_headers=True,
+            ),
+            check_http_document(
+                client,
+                "edge_web_auth_register",
+                f"{args.edge_origin}/auth/register",
+                expected_status=200,
+                expected_csp_mode=args.expected_csp_mode,
+                contains="Зарегистрируйтесь в web-платформе",
+                require_common_security_headers=True,
+            ),
+            check_next_css_asset(
+                client,
+                "edge_web_css",
+                args.edge_origin,
+                require_security_headers=True,
+            ),
+            check_http_security_headers(
+                client,
+                "edge_security_auth",
+                f"{args.edge_origin}/api/v1/auth/session",
+                expected_status=401,
+            ),
+            check_http_security_headers(
+                client,
+                "edge_security_asset_cache_busted",
+                (
+                    f"{args.edge_origin}/assets/main_logo/"
+                    "old-sparky-arena-logo-v3.webp"
+                    f"?csp-smoke={secrets.token_hex(8)}"
+                ),
+                expected_status=200,
+            ),
+            check_http_security_headers(
+                client,
+                "edge_security_apple_icon_cache_busted",
+                f"{args.edge_origin}/apple-icon.png?csp-smoke={secrets.token_hex(8)}",
+                expected_status=200,
+            ),
+            check_http_document(
+                client,
+                "edge_security_404",
+                f"{args.edge_origin}/__platform_deploy_smoke_missing__",
+                expected_status=404,
+                expected_csp_mode=args.expected_csp_mode,
+                require_common_security_headers=True,
+            ),
+            check_csp_nonce_rotation(
+                client,
+                "edge_csp_nonce_rotation",
+                f"{args.edge_origin}/",
+                expected_csp_mode=args.expected_csp_mode,
+            ),
+        )
+    return list(results)
+
+
+def _emit_results(args: argparse.Namespace, results: list[dict[str, object]]) -> int:
+    names = [item.get("name") for item in results]
+    check_set_ok = (
+        len(names) == len(set(names))
+        and (not args.edge_monitor_only or set(names) == set(EDGE_MONITOR_REQUIRED_CHECKS))
+    )
+    payload = {"ok": check_set_ok and all(item["ok"] for item in results), "results": results}
+    if args.as_json:
+        print(json.dumps(payload, ensure_ascii=True, indent=2))
+    else:
+        for item in results:
+            status = "OK" if item["ok"] else "FAIL"
+            print(f"[{status}] {item['name']}: {item['detail']}")
+        if not check_set_ok:
+            print("[FAIL] edge_monitor_check_set: unexpected or duplicate check identifiers")
+    return 0 if payload["ok"] else 1
+
+
 async def main() -> int:
     args = parse_args()
     validate_edge_options(args)
+    if args.edge_monitor_only:
+        return _emit_results(args, await run_edge_monitor(args))
+
     app_dir = pathlib.Path(args.app_dir)
     env_file = pathlib.Path(args.env_file) if args.env_file else app_dir / "shared/.env.platform"
 
@@ -752,14 +948,21 @@ async def main() -> int:
 
     timeout = httpx.Timeout(args.timeout)
     edge_headers = {"Host": args.edge_host} if args.edge_host else None
-    edge_health_is_local = edge_origin_is_loopback(args.edge_origin)
+    edge_health_is_local = args.private_candidate_edge or edge_origin_is_loopback(args.edge_origin)
+    edge_transport = _PinnedCandidateEdgeTransport() if args.private_candidate_edge else None
     async with (
-        httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client,
         httpx.AsyncClient(
             timeout=timeout,
-            follow_redirects=True,
+            follow_redirects=not args.private_candidate_edge,
+            trust_env=not args.private_candidate_edge,
+        ) as client,
+        httpx.AsyncClient(
+            timeout=timeout,
+            follow_redirects=not args.private_candidate_edge,
             headers=edge_headers,
             verify=not args.edge_insecure_loopback,
+            trust_env=not args.private_candidate_edge,
+            transport=edge_transport,
         ) as edge_client,
     ):
         results.extend(
@@ -888,16 +1091,7 @@ async def main() -> int:
             )
         )
 
-    payload = {"ok": all(item["ok"] for item in results), "results": results}
-
-    if args.as_json:
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
-    else:
-        for item in results:
-            status = "OK" if item["ok"] else "FAIL"
-            print(f"[{status}] {item['name']}: {item['detail']}")
-
-    return 0 if payload["ok"] else 1
+    return _emit_results(args, results)
 
 
 if __name__ == "__main__":

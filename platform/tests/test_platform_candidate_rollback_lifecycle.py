@@ -858,7 +858,9 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
             "GATE_SOURCE_PATH", str(TOOLS_ROOT / "platform_nginx_public_gate.py"),
         )
         gate_tool.write_text(
-            "import hashlib, json\nfrom pathlib import Path\n"
+            "import hashlib, json, runpy\nfrom pathlib import Path\n"
+            "def _validate_candidate_host_proof_contract(proof, *, allow_legacy_prior_open=False):\n"
+            f"    return runpy.run_path({str(TOOLS_ROOT / 'platform_nginx_public_gate.py')!r})['_validate_candidate_host_proof_contract'](proof, allow_legacy_prior_open=allow_legacy_prior_open)\n"
             "def _static_tree_digest(candidate):\n"
             "    root = candidate / 'apps/platform_web/.next/static'\n"
             "    rows = []\n"
@@ -888,7 +890,7 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
         (self.tools / "platform_live_qa_runtime_install.py").chmod(0o555)
         host_smoke = self.tools / "platform_candidate_host_smoke.py"
         host_source = textwrap.dedent("""\
-            import hashlib, json, sys
+            import hashlib, json, runpy, sys
             from pathlib import Path
             args = sys.argv[1:]
             values = {}
@@ -905,7 +907,7 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
                 baseline_receipt_path = shared / "candidate-acceptance" / target.name / (tx["baseline_ci_receipt_sha256"] + ".json")
                 baseline_receipt = json.loads(baseline_receipt_path.read_bytes())
                 gate_tools = runpy.run_path("GATE_TOOLS_PATH")
-                checks = {name: True for name in ("api_health_live", "api_health_ready", "api_root_json", "web_root_bounded", "canonical_host_sni", "candidate_static_digest", "candidate_nginx_config_valid", "final_service_config", "profiler_unset", "maintenance_all_routes_closed", "public_candidate_unreachable", "read_only_probe_set")}
+                checks = {name: True for name in gate_tools["REQUIRED_BASELINE_HOST_CHECKS"]}
                 proof = {"schema_version": 1, "kind": "platform-baseline-current-host-gate", "status": "passed",
                     "operation_id": gate["operation_id"], "gate_receipt_sha256": hashlib.sha256(gate_raw).hexdigest(),
                     "transaction_sha256": hashlib.sha256(Path(values["--transaction-state"]).read_bytes()).hexdigest(),
@@ -927,16 +929,30 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
                 output = Path(values["--output"]); output.write_text(json.dumps(proof, sort_keys=True, separators=(",", ":"))+"\\n"); output.chmod(0o600)
                 raise SystemExit(0)
             stage_path = shared / ".release-public-gate-stage.json"; stage_raw = stage_path.read_bytes(); stage = json.loads(stage_raw)
-            checks = {name: True for name in ("api_health_live", "api_health_ready", "api_root_json", "web_root_bounded", "canonical_host_sni", "candidate_static_digest", "candidate_nginx_config_valid", "final_service_config", "profiler_unset", "maintenance_all_routes_closed", "public_candidate_unreachable", "read_only_probe_set")}
-            proof = {"schema_version": 1, "kind": "platform-candidate-host-gate", "status": "passed",
+            gate_tools = runpy.run_path("GATE_TOOLS_PATH")
+            preopen = {"schema_version": 1, "kind": "platform-candidate-preopen-deploy-smoke", "status": "passed",
+                "operation_id": gate["operation_id"], "candidate_release": tx["public_gate_target_release"],
+                "candidate_source_sha": tx["public_gate_target_source_sha"],
+                "candidate_artifact_sha256": tx["public_gate_target_artifact_sha256"],
+                "candidate_ci_receipt_sha256": tx["public_gate_target_ci_receipt_sha256"],
+                "expected_csp_mode": "enforce", "check_set_version": gate_tools["PREOPEN_DEPLOY_SMOKE_CHECK_SET_VERSION"],
+                "check_ids": list(gate_tools["PREOPEN_DEPLOY_SMOKE_CHECKS"]),
+                "checks": {name: True for name in gate_tools["PREOPEN_DEPLOY_SMOKE_CHECKS"]}, "result_sha256": "a"*64,
+                "private_edge": {"scheme": "https", "host": "old-sparky.com", "connect_address": "127.0.0.1",
+                    "port": 8443, "tls_server_name": "old-sparky.com", "certificate_sha256": "b"*64,
+                    "readiness_policy_sha256": "c"*64}}
+            proof = {"schema_version": 2, "kind": "platform-candidate-host-gate", "status": "passed",
                 "operation_id": gate["operation_id"], "gate_receipt_sha256": hashlib.sha256(gate_raw).hexdigest(),
                 "candidate_release": tx["public_gate_target_release"], "candidate_source_sha": tx["public_gate_target_source_sha"],
                 "candidate_artifact_sha256": tx["public_gate_target_artifact_sha256"],
                 "candidate_ci_receipt_sha256": tx["public_gate_target_ci_receipt_sha256"],
-                "current_before": tx["current_before"], "previous_before": tx["previous_before"], "checks": checks,
+                "current_before": tx["current_before"], "previous_before": tx["previous_before"],
+                "checks": {name: True for name in gate_tools["REQUIRED_HOST_CHECKS"]},
                 "public_gate_stage_receipt_sha256": hashlib.sha256(stage_raw).hexdigest(),
                 "baseline_ci_receipt_sha256": tx["baseline_ci_receipt_sha256"],
                 "baseline_compatibility_receipt_sha256": tx["baseline_compatibility_receipt_sha256"],
+                "preopen_deploy_smoke": preopen,
+                "preopen_deploy_smoke_sha256": hashlib.sha256((json.dumps(preopen, sort_keys=True, separators=(",", ":"))+"\\n").encode()).hexdigest(),
                 "candidate_vhost_sha256": stage["candidate_vhost_sha256"],
                 "candidate_source_vhost_sha256": stage["candidate_source_vhost_sha256"],
                 "candidate_renderer_sha256": stage["candidate_renderer_sha256"],
@@ -1893,14 +1909,32 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         events.append("stage-e-public")
 
-        checks = {
-            "api_health_live", "api_health_ready", "api_root_json", "web_root_bounded",
-            "canonical_host_sni", "candidate_static_digest", "candidate_nginx_config_valid",
-            "final_service_config", "profiler_unset", "maintenance_all_routes_closed",
-            "public_candidate_unreachable", "read_only_probe_set",
+        preopen = {
+            "schema_version": 1,
+            "kind": "platform-candidate-preopen-deploy-smoke",
+            "status": "passed",
+            "operation_id": gate["operation_id"],
+            "candidate_release": str(self.e_release),
+            "candidate_source_sha": self.e_sha,
+            "candidate_artifact_sha256": self.e_archive_sha,
+            "candidate_ci_receipt_sha256": self.e_receipt_sha,
+            "expected_csp_mode": "enforce",
+            "check_set_version": public_gate.PREOPEN_DEPLOY_SMOKE_CHECK_SET_VERSION,
+            "check_ids": list(public_gate.PREOPEN_DEPLOY_SMOKE_CHECKS),
+            "checks": {name: True for name in public_gate.PREOPEN_DEPLOY_SMOKE_CHECKS},
+            "result_sha256": "a" * 64,
+            "private_edge": {
+                "scheme": "https",
+                "host": "old-sparky.com",
+                "connect_address": "127.0.0.1",
+                "port": 8443,
+                "tls_server_name": "old-sparky.com",
+                "certificate_sha256": "b" * 64,
+                "readiness_policy_sha256": "c" * 64,
+            },
         }
         proof = {
-            "schema_version": 1, "kind": "platform-candidate-host-gate", "status": "passed",
+            "schema_version": 2, "kind": "platform-candidate-host-gate", "status": "passed",
             "operation_id": gate["operation_id"],
             "gate_receipt_sha256": hashlib.sha256(gate_path.read_bytes()).hexdigest(),
             "candidate_release": str(self.e_release),
@@ -1908,10 +1942,12 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
             "candidate_artifact_sha256": self.e_archive_sha,
             "candidate_ci_receipt_sha256": self.e_receipt_sha,
             "current_before": str(self.p_release), "previous_before": str(self.e_release),
-            "checks": {name: True for name in checks},
+            "checks": {name: True for name in public_gate.REQUIRED_HOST_CHECKS},
             "public_gate_stage_receipt_sha256": hashlib.sha256(stage_path.read_bytes()).hexdigest(),
             "baseline_ci_receipt_sha256": self.e_receipt_sha,
             "baseline_compatibility_receipt_sha256": self.compatibility_sha,
+            "preopen_deploy_smoke": preopen,
+            "preopen_deploy_smoke_sha256": hashlib.sha256(_json_bytes(preopen)).hexdigest(),
             **stage_fields,
         }
         proof_path = self.shared / ".candidate-host-gate.json"

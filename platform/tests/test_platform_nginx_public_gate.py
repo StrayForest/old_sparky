@@ -588,6 +588,38 @@ http {
 
     def test_open_requires_exact_persisted_host_proof_and_every_true_check(self) -> None:
         candidate = Path("/opt/oldsparky/platform/releases/candidate")
+        rendered_vhost = b"""http {
+    satisfy any;
+    auth_request /conf.d-authorizer;
+server {
+    listen 443 ssl;
+    server_name old-sparky.com;
+    location = /api/v1/health/ready {
+        satisfy all;
+        allow 127.0.0.1;
+        allow ::1;
+        deny all;
+        auth_basic off;
+        proxy_pass http://platform_api;
+        include /etc/nginx/proxy_params;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Request-ID $request_id;
+        proxy_set_header X-Platform-SSR-Trace "";
+        proxy_set_header X-Platform-SSR-Request-Id "";
+        proxy_set_header X-Platform-SSR-CF-Ray "";
+        proxy_set_header X-Platform-SSR-Proxy-Start-Ms "";
+        proxy_set_header X-Platform-SSR-Request-Start-Ms "";
+        proxy_set_header X-Platform-Timeout-Diagnostic-ID "";
+        proxy_cache off;
+        include /etc/nginx/snippets/deadlock-platform-security-headers.conf;
+        add_header Cache-Control "no-store" always;
+    }
+}
+}
+"""
+        readiness_digest = MODULE._candidate_readiness_access_policy_digest(rendered_vhost)
+        certificate = b"pinned-test-origin-certificate"
+        certificate_digest = MODULE._sha256(certificate)
         receipt = {
             "operation_id": "a" * 32,
             "candidate_release": str(candidate),
@@ -601,8 +633,33 @@ http {
             "quiesce_state_sha256": "d" * 64,
         }
         receipt_digest = "e" * 64
+        stage_vhost_digest = MODULE._sha256(rendered_vhost)
+        preopen = {
+            "schema_version": MODULE.PREOPEN_DEPLOY_SMOKE_SCHEMA,
+            "kind": "platform-candidate-preopen-deploy-smoke",
+            "status": "passed",
+            "operation_id": receipt["operation_id"],
+            "candidate_release": str(candidate),
+            "candidate_source_sha": receipt["candidate_source_sha"],
+            "candidate_artifact_sha256": receipt["candidate_artifact_sha256"],
+            "candidate_ci_receipt_sha256": receipt["candidate_ci_receipt_sha256"],
+            "expected_csp_mode": "enforce",
+            "check_set_version": MODULE.PREOPEN_DEPLOY_SMOKE_CHECK_SET_VERSION,
+            "check_ids": list(MODULE.PREOPEN_DEPLOY_SMOKE_CHECKS),
+            "checks": {name: True for name in MODULE.PREOPEN_DEPLOY_SMOKE_CHECKS},
+            "result_sha256": "a" * 64,
+            "private_edge": {
+                "scheme": "https",
+                "host": "old-sparky.com",
+                "connect_address": "127.0.0.1",
+                "port": 8443,
+                "tls_server_name": "old-sparky.com",
+                "certificate_sha256": certificate_digest,
+                "readiness_policy_sha256": readiness_digest,
+            },
+        }
         proof = {
-            "schema_version": 1,
+            "schema_version": 2,
             "kind": "platform-candidate-host-gate",
             "status": "passed",
             "operation_id": receipt["operation_id"],
@@ -615,7 +672,7 @@ http {
             "previous_before": None,
             "checks": {key: True for key in MODULE.REQUIRED_HOST_CHECKS},
             "public_gate_stage_receipt_sha256": "f" * 64,
-            "candidate_vhost_sha256": "1" * 64,
+            "candidate_vhost_sha256": stage_vhost_digest,
             "candidate_source_vhost_sha256": "6" * 64,
             "candidate_renderer_sha256": "7" * 64,
             "candidate_nginx_dependencies_sha256": "2" * 64,
@@ -624,6 +681,8 @@ http {
             "candidate_unit_config_sha256": "5" * 64,
             "baseline_compatibility_receipt_sha256": "8" * 64,
             "baseline_ci_receipt_sha256": "9" * 64,
+            "preopen_deploy_smoke": preopen,
+            "preopen_deploy_smoke_sha256": MODULE._sha256(MODULE._json_bytes(preopen)),
         }
         proof_raw = MODULE._json_bytes(proof)
         state = {
@@ -651,7 +710,14 @@ http {
             "public_listener_inventory_sha256": proof["public_listener_inventory_sha256"],
         }
         state["public_gate_stage_receipt_sha256"] = proof["public_gate_stage_receipt_sha256"]
-        with mock.patch.object(MODULE, "_candidate_unit_config_sha", return_value="5" * 64):
+        with (
+            mock.patch.object(MODULE, "_candidate_unit_config_sha", return_value="5" * 64),
+            mock.patch.object(
+                MODULE, "_candidate_config_inputs",
+                return_value=(stage_vhost_digest, "2" * 64, rendered_vhost, "6" * 64, "7" * 64),
+            ),
+            mock.patch.object(MODULE, "_origin_certificate_der", return_value=certificate),
+        ):
             MODULE._validate_host_proof(proof, proof_raw, state, receipt, receipt_digest, stage, proof["public_gate_stage_receipt_sha256"], candidate)
         state["candidate_host_receipt_sha256"] = "f" * 64
         with mock.patch.object(MODULE, "_candidate_unit_config_sha", return_value="5" * 64):
@@ -662,11 +728,91 @@ http {
         forged["checks"] = dict(proof["checks"], public_candidate_unreachable=False)
         forged_raw = MODULE._json_bytes(forged)
         state["candidate_host_receipt_sha256"] = MODULE._sha256(forged_raw)
-        with self.assertRaisesRegex(MODULE.GateError, "failed or non-boolean"):
+        with self.assertRaisesRegex(MODULE.GateError, "check set is incomplete, unknown or failed"):
             MODULE._validate_host_proof(forged, forged_raw, state, receipt, receipt_digest, stage, proof["public_gate_stage_receipt_sha256"], candidate)
         extra = dict(proof, caller_says_pass=True)
         with self.assertRaisesRegex(MODULE.GateError, "missing or unexpected"):
             MODULE._validate_host_proof(extra, MODULE._json_bytes(extra), state, receipt, receipt_digest, stage, proof["public_gate_stage_receipt_sha256"], candidate)
+
+        downgraded = {key: value for key, value in proof.items() if not key.startswith("preopen_deploy_smoke")}
+        downgraded["schema_version"] = 1
+        downgraded["checks"] = {
+            key: value for key, value in proof["checks"].items()
+            if key in MODULE.LEGACY_REQUIRED_HOST_CHECKS
+        }
+        with self.assertRaisesRegex(MODULE.GateError, "not valid for this operation"):
+            MODULE._validate_candidate_host_proof_contract(downgraded)
+
+        malformed = json.loads(MODULE._json_bytes(proof))
+        malformed["preopen_deploy_smoke"]["check_ids"].append("unexpected")
+        malformed["preopen_deploy_smoke_sha256"] = MODULE._sha256(
+            MODULE._json_bytes(malformed["preopen_deploy_smoke"])
+        )
+        with self.assertRaisesRegex(MODULE.GateError, "source or mode binding differs"):
+            MODULE._validate_candidate_host_proof_contract(malformed)
+
+        malformed = json.loads(MODULE._json_bytes(proof))
+        malformed["preopen_deploy_smoke"]["checks"]["database_select_1"] = 1
+        malformed["preopen_deploy_smoke_sha256"] = MODULE._sha256(
+            MODULE._json_bytes(malformed["preopen_deploy_smoke"])
+        )
+        with self.assertRaisesRegex(MODULE.GateError, "check set is incomplete or failed"):
+            MODULE._validate_candidate_host_proof_contract(malformed)
+
+        malformed = json.loads(MODULE._json_bytes(proof))
+        malformed["preopen_deploy_smoke"]["result_sha256"] = "f" * 64
+        with self.assertRaisesRegex(MODULE.GateError, "does not bind the exact pre-open"):
+            MODULE._validate_candidate_host_proof_contract(malformed)
+
+        malformed = json.loads(MODULE._json_bytes(proof))
+        malformed["preopen_deploy_smoke"]["candidate_source_sha"] = "d" * 40
+        malformed["preopen_deploy_smoke_sha256"] = MODULE._sha256(
+            MODULE._json_bytes(malformed["preopen_deploy_smoke"])
+        )
+        malformed_raw = MODULE._json_bytes(malformed)
+        state["candidate_host_receipt_sha256"] = MODULE._sha256(malformed_raw)
+        with (
+            mock.patch.object(MODULE, "_candidate_unit_config_sha", return_value="5" * 64),
+            mock.patch.object(
+                MODULE, "_candidate_config_inputs",
+                return_value=(stage_vhost_digest, "2" * 64, rendered_vhost, "6" * 64, "7" * 64),
+            ),
+            mock.patch.object(MODULE, "_origin_certificate_der", return_value=certificate),
+            self.assertRaisesRegex(MODULE.GateError, "cannot be revalidated"),
+        ):
+            MODULE._validate_host_proof(
+                malformed, malformed_raw, state, receipt, receipt_digest, stage,
+                proof["public_gate_stage_receipt_sha256"], candidate,
+            )
+
+        for altered in (
+            rendered_vhost.replace(b"allow ::1;", b"allow 203.0.113.8;"),
+            rendered_vhost.replace(b"satisfy all;", b"satisfy any;"),
+            rendered_vhost.replace(b"auth_basic off;", b'auth_basic "candidate";'),
+            rendered_vhost.replace(
+                b"server_name old-sparky.com;",
+                b"server_name old-sparky.com;\n    auth_request /private-auth;",
+            ),
+            rendered_vhost.replace(
+                b"proxy_pass http://platform_api;",
+                b"auth_request /auth;\n        proxy_pass http://platform_api;",
+            ),
+            rendered_vhost.replace(
+                b"proxy_pass http://platform_api;",
+                b"return 200;\n        proxy_pass http://platform_api;",
+            ),
+            rendered_vhost.replace(
+                b"proxy_pass http://platform_api;",
+                b"rewrite ^ /? last;\n        proxy_pass http://platform_api;",
+            ),
+            rendered_vhost.replace(
+                b"proxy_pass http://platform_api;",
+                b"if ($request_method = GET) {\n            return 200;\n        }\n"
+                b"        proxy_pass http://platform_api;",
+            ),
+        ):
+            with self.subTest(rendered=altered), self.assertRaises(MODULE.GateError):
+                MODULE._candidate_readiness_access_policy_digest(altered)
 
     def test_staged_release_metadata_binds_immutable_slug_and_source(self) -> None:
         candidate = Path("/opt/oldsparky/platform/releases/gha-123-1-abcdef123456")
@@ -849,7 +995,7 @@ http {
                 "baseline_static_sha256": "7" * 64, "maintenance_config_sha256": "8" * 64,
                 "public_listener_inventory_sha256": "9" * 64,
                 "service_main_pids": {"deadlock-api.service": 10},
-                "checks": {name: True for name in MODULE.REQUIRED_HOST_CHECKS},
+                "checks": {name: True for name in MODULE.REQUIRED_BASELINE_HOST_CHECKS},
                 "baseline_timer_active": "active", "baseline_timer_enabled": "enabled",
             }
             proof_raw = MODULE._json_bytes(proof_fields)
@@ -1149,6 +1295,7 @@ http {
                 receipt_closed.pop(field, None)
             receipt["closed_receipt_sha256"] = hashlib.sha256(MODULE._json_bytes(receipt_closed)).hexdigest()
             proof = {
+                "schema_version": 1,
                 "kind": "platform-candidate-host-gate", "status": "passed",
                 "operation_id": receipt["operation_id"], "gate_receipt_sha256": receipt["closed_receipt_sha256"],
                 "candidate_release": str(e_release), "candidate_source_sha": e_tuple["source_sha"],
@@ -1157,8 +1304,14 @@ http {
                 "baseline_ci_receipt_sha256": "8" * 64,
                 "baseline_compatibility_receipt_sha256": old_compat_digest,
                 "current_before": str(p_release), "previous_before": str(e_release),
-                "checks": {name: True for name in MODULE.REQUIRED_HOST_CHECKS},
+                "checks": {name: True for name in MODULE.LEGACY_REQUIRED_HOST_CHECKS},
+                "public_gate_stage_receipt_sha256": "0" * 64,
+                "candidate_vhost_sha256": "1" * 64,
+                "candidate_source_vhost_sha256": "2" * 64,
+                "candidate_renderer_sha256": "3" * 64,
+                "candidate_nginx_dependencies_sha256": "4" * 64,
                 "candidate_static_sha256": "c" * 64, "candidate_unit_config_sha256": "d" * 64,
+                "public_listener_inventory_sha256": "5" * 64,
             }
             proof_path = shared / MODULE.HOST_PROOF_NAME
             proof_raw = MODULE._json_bytes(proof)

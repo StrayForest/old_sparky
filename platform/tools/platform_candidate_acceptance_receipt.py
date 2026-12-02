@@ -62,12 +62,6 @@ EXPECTED_CHECKS = frozenset({
     "canonical_tls_and_sni", "candidate_static_assets", "public_patch_source",
     "public_icon_reachability", "authenticated_user_journeys", "fixture_cleanup",
 })
-EXPECTED_HOST_CHECKS = frozenset({
-    "api_health_live", "api_health_ready", "api_root_json", "web_root_bounded",
-    "canonical_host_sni", "candidate_static_digest", "candidate_nginx_config_valid",
-    "final_service_config", "profiler_unset", "maintenance_all_routes_closed",
-    "public_candidate_unreachable", "read_only_probe_set",
-})
 PUBLIC_SOURCE = "https://old-sparky.com/api/v1/content/patch-index"
 
 
@@ -740,24 +734,18 @@ def verify_opened_gate(*, app_dir: Path, source_sha: str, release_slug: str,
         operation_id=gate["operation_id"], kind="platform-candidate-host-gate",
     )
     proof = _strict_json(proof_raw, "candidate_host_proof_json_invalid")
-    proof_keys = {
-        "schema_version", "kind", "status", "operation_id", "gate_receipt_sha256",
-        "candidate_release", "candidate_source_sha", "candidate_artifact_sha256", "current_before",
-        "candidate_ci_receipt_sha256",
-        "previous_before", "checks", "public_gate_stage_receipt_sha256", "candidate_vhost_sha256",
-        "candidate_source_vhost_sha256", "candidate_renderer_sha256",
-        "candidate_nginx_dependencies_sha256", "candidate_static_sha256", "public_listener_inventory_sha256",
-        "candidate_unit_config_sha256",
-        "baseline_compatibility_receipt_sha256",
-        "baseline_ci_receipt_sha256",
-    }
-    checks = proof.get("checks")
+    gate_helpers = runpy.run_path(
+        str(Path(__file__).resolve().with_name("platform_nginx_public_gate.py"))
+    )
+    try:
+        preopen = gate_helpers["_validate_candidate_host_proof_contract"](
+            proof,
+            allow_legacy_prior_open=True,
+        )
+    except Exception:
+        _stop("candidate_host_proof_binding_invalid")
     if (
-        set(proof) != proof_keys or type(proof.get("schema_version")) is not int
-        or proof.get("schema_version") != 1 or proof.get("kind") != "platform-candidate-host-gate"
-        or proof.get("status") != "passed" or not isinstance(checks, dict)
-        or set(checks) != EXPECTED_HOST_CHECKS or any(value is not True for value in checks.values())
-        or proof.get("operation_id") != gate["operation_id"]
+        proof.get("operation_id") != gate["operation_id"]
         or proof.get("gate_receipt_sha256") != gate["closed_receipt_sha256"]
         or proof.get("candidate_release") != str(candidate_path)
         or proof.get("candidate_source_sha") != source_sha
@@ -767,6 +755,16 @@ def verify_opened_gate(*, app_dir: Path, source_sha: str, release_slug: str,
         or proof.get("baseline_ci_receipt_sha256") != baseline_receipt_sha256
     ):
         _stop("candidate_host_proof_binding_invalid")
+    if preopen is not None:
+        if (
+            preopen.get("operation_id") != gate["operation_id"]
+            or preopen.get("candidate_release") != str(candidate_path)
+            or preopen.get("candidate_source_sha") != source_sha
+            or preopen.get("candidate_artifact_sha256") != archive_sha256
+            or preopen.get("candidate_ci_receipt_sha256") != candidate_receipt_sha256
+            or preopen.get("expected_csp_mode") != "enforce"
+        ):
+            _stop("candidate_host_proof_binding_invalid")
     for field in ("candidate_vhost_sha256", "candidate_nginx_dependencies_sha256", "candidate_static_sha256", "public_listener_inventory_sha256", "public_gate_stage_receipt_sha256"):
         if not isinstance(proof.get(field), str) or not HEX_RE.fullmatch(proof[field]):
             _stop("candidate_host_proof_digest_invalid")

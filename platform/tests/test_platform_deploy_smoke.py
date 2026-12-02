@@ -113,6 +113,120 @@ class PlatformDeploySmokeTests(unittest.TestCase):
         self.assertFalse(MODULE.edge_origin_is_loopback("https://old-sparky.com"))
         self.assertTrue(MODULE.edge_origin_is_loopback("http://localhost"))
 
+        private = MODULE.parse_args([
+            "--expected-csp-mode", "enforce", "--edge-origin",
+            "https://old-sparky.com:8443", "--private-candidate-edge",
+        ])
+        MODULE.validate_edge_options(private)
+        for options in (
+            ["--edge-origin", "https://127.0.0.1:8443"],
+            ["--edge-origin", "https://old-sparky.com:8443", "--edge-host", "attacker.invalid"],
+            ["--edge-origin", "https://old-sparky.com:8443", "--edge-insecure-loopback"],
+        ):
+            args = MODULE.parse_args(["--expected-csp-mode", "enforce", "--private-candidate-edge", *options])
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                MODULE.validate_edge_options(args)
+
+        certificate = b"pinned-test-certificate"
+        exchange_calls: list[tuple[object, ...]] = []
+
+        def fake_exchange(address: str, route: str, expected: bytes, **kwargs: object):
+            exchange_calls.append((address, route, expected, kwargs))
+            return 204, b"", [("Content-Type", "application/json")]
+
+        helpers = {
+            "_https_exchange": fake_exchange,
+            "_origin_certificate_der": lambda: certificate,
+        }
+        with mock.patch.object(MODULE.runpy, "run_path", return_value=helpers):
+            transport = MODULE._PinnedCandidateEdgeTransport()
+            response = MODULE.asyncio.run(
+                transport.handle_async_request(
+                    httpx.Request("GET", "https://old-sparky.com:8443/api/v1/health/ready")
+                )
+            )
+            self.assertEqual(response.status_code, 204)
+            self.assertEqual(exchange_calls[0][:3], ("127.0.0.1", "/api/v1/health/ready", certificate))
+            self.assertEqual(exchange_calls[0][3], {
+                "port": 8443, "method": "GET", "request_headers": {}, "body": b"",
+            })
+            body = b'{"csp-report":{}}'
+            post = httpx.Request(
+                "POST",
+                "https://old-sparky.com:8443/api/v1/security/csp-report",
+                content=body,
+                headers={"Content-Type": "application/csp-report"},
+            )
+            MODULE.asyncio.run(transport.handle_async_request(post))
+            self.assertEqual(exchange_calls[1][3], {
+                "port": 8443,
+                "method": "POST",
+                "request_headers": {"Content-Type": "application/csp-report"},
+                "body": body,
+            })
+            with self.assertRaisesRegex(ValueError, "noncanonical origin"):
+                MODULE.asyncio.run(
+                    transport.handle_async_request(
+                        httpx.Request("GET", "https://attacker.invalid:8443/")
+                    )
+                )
+
+        monitor = MODULE.parse_args([
+            "--expected-csp-mode", "enforce", "--edge-origin",
+            "https://old-sparky.com", "--edge-monitor-only",
+        ])
+        MODULE.validate_edge_options(monitor)
+        requests: list[str] = []
+        original_async_client = httpx.AsyncClient
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request.method)
+            return httpx.Response(200, request=request)
+
+        def client_factory(**kwargs: object) -> httpx.AsyncClient:
+            return original_async_client(
+                transport=httpx.MockTransport(handler),
+                timeout=kwargs["timeout"],
+                follow_redirects=kwargs["follow_redirects"],
+                trust_env=kwargs["trust_env"],
+            )
+
+        async def get_only_probe(client: httpx.AsyncClient, name: str, url: str, **_: object) -> dict[str, object]:
+            await client.get(url)
+            return {"name": name, "ok": True}
+
+        with (
+            mock.patch.object(MODULE.httpx, "AsyncClient", side_effect=client_factory),
+            mock.patch.object(MODULE, "check_http_json", side_effect=get_only_probe),
+            mock.patch.object(MODULE, "check_http_document", side_effect=get_only_probe),
+            mock.patch.object(MODULE, "check_next_css_asset", side_effect=get_only_probe),
+            mock.patch.object(MODULE, "check_http_security_headers", side_effect=get_only_probe),
+            mock.patch.object(MODULE, "check_csp_nonce_rotation", side_effect=get_only_probe),
+            mock.patch.object(MODULE, "check_csp_report_endpoint", side_effect=AssertionError("monitor cannot POST")),
+        ):
+            results = MODULE.asyncio.run(MODULE.run_edge_monitor(monitor))
+
+        self.assertEqual({item["name"] for item in results}, set(MODULE.EDGE_MONITOR_REQUIRED_CHECKS))
+        self.assertEqual(len(results), len(MODULE.EDGE_MONITOR_REQUIRED_CHECKS))
+        self.assertTrue(requests)
+        self.assertEqual(set(requests), {"GET"})
+
+        monitor_results = [{"name": "edge_api_ready", "ok": True, "detail": {}}]
+        with (
+            mock.patch.object(MODULE, "parse_args", return_value=monitor),
+            mock.patch.object(MODULE, "validate_edge_options"),
+            mock.patch.object(MODULE, "run_edge_monitor", new=mock.AsyncMock(return_value=monitor_results)),
+            mock.patch.object(MODULE, "_emit_results", return_value=0) as emit,
+            mock.patch.object(MODULE, "load_env", side_effect=AssertionError("monitor cannot load runtime env")) as load_env,
+            mock.patch.object(MODULE, "check_db", side_effect=AssertionError("monitor cannot query the database")) as check_db,
+            mock.patch.object(MODULE, "check_csp_report_endpoint", side_effect=AssertionError("monitor cannot POST")) as report_post,
+        ):
+            self.assertEqual(MODULE.asyncio.run(MODULE.main()), 0)
+        emit.assert_called_once_with(monitor, monitor_results)
+        load_env.assert_not_called()
+        check_db.assert_not_called()
+        report_post.assert_not_called()
+
     def test_remote_origin_cannot_disable_tls_verification(self) -> None:
         args = MODULE.parse_args(
             [

@@ -49,7 +49,7 @@ candidate artifact
     -> activation-pending
     -> services-restarted
     -> nginx-pending
-    -> private canonical Host/SNI, API/web/worker and static host proof
+    -> private host proof + pre-open deploy-smoke and readiness-policy receipts
     -> open public origin gate
     -> nginx-applied
     -> post-open edge availability monitor
@@ -58,19 +58,20 @@ candidate artifact
     -> activation-committed
 ```
 
-The deploy wrapper acquires the release-independent lock before preflight and
-holds that one lock through pre-quiesce receipt creation, public gate closure,
-quiesce, staging, migration, activation and abort/recovery. The gate is bound
-to the exact pre-quiesce journal before writers stop or staging begins. Candidate
-code, services and static assets remain behind the closed gate through migration,
-pointer changes, final production service configuration, private canonical
-Host/SNI probes and host-proof persistence. The gate opens only after every
-required candidate and host check passes. The public-edge probe runs after open
-as an availability monitor; it is not acceptance credit. The old maintenance
-worker drain after open is availability cleanup; a replay does not claim that
-drain completed. Existing CDN caches
-may still return older cached content while origin routes return maintenance
-responses, but no new candidate bytes are reachable before the origin gate opens.
+The deploy wrapper holds the release-independent lock through preflight,
+closure, migration, activation and recovery. Candidate code and assets stay
+behind the closed gate through final service configuration and private host
+proof. Before opening, schema-2 host proof binds a schema-1 ordered 33-check
+pre-open smoke receipt and rendered readiness policy. Checks cover identity,
+services, DB `SELECT 1`, private TLS API/web, headers and CSP. C validates one
+exact 18-directive readiness block and changes only `satisfy any` to
+`satisfy all` in candidate bytes. The gate requires that exact tuple, rejects
+extra directives and server-level `auth_request`, and binds its digest and
+certificate for the pinned loopback endpoint. The application vhost source
+remains unchanged. The post-open edge monitor is GET-only and informational;
+failure cannot fail or roll back a passed release. Worker drain is cleanup;
+replay does not claim completion. CDN caches may converge later, but candidate
+bytes are unreachable before gate opening.
 To make the close durable across Nginx worker respawns, the trusted controller
 validates the maintenance config, stops the dedicated Nginx unit, proves the
 old cgroup and public listeners are empty, then starts the closed generation and

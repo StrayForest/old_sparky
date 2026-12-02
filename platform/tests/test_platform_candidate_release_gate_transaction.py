@@ -4,6 +4,7 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import runpy
 import sys
 import tempfile
 import unittest
@@ -14,11 +15,7 @@ SPEC = importlib.util.spec_from_file_location("candidate_gate_transaction", SCRI
 assert SPEC is not None and SPEC.loader is not None
 MODULE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MODULE)
-CHECKS = (
-    "api_health_live", "api_health_ready", "api_root_json", "web_root_bounded", "canonical_host_sni",
-    "candidate_static_digest", "candidate_nginx_config_valid", "final_service_config", "profiler_unset",
-    "maintenance_all_routes_closed", "public_candidate_unreachable", "read_only_probe_set",
-)
+GATE = runpy.run_path(str(SCRIPT.with_name("platform_nginx_public_gate.py")))
 
 
 def write_json(path: Path, value: dict) -> bytes:
@@ -26,6 +23,69 @@ def write_json(path: Path, value: dict) -> bytes:
     path.write_bytes(raw)
     path.chmod(0o600)
     return raw
+
+
+def preopen_receipt(operation_id: str, release: str, source: str, artifact: str, ci: str) -> dict:
+    value = {
+        "schema_version": 1,
+        "kind": "platform-candidate-preopen-deploy-smoke",
+        "status": "passed",
+        "operation_id": operation_id,
+        "candidate_release": release,
+        "candidate_source_sha": source,
+        "candidate_artifact_sha256": artifact,
+        "candidate_ci_receipt_sha256": ci,
+        "expected_csp_mode": "enforce",
+        "check_set_version": GATE["PREOPEN_DEPLOY_SMOKE_CHECK_SET_VERSION"],
+        "check_ids": list(GATE["PREOPEN_DEPLOY_SMOKE_CHECKS"]),
+        "checks": {name: True for name in GATE["PREOPEN_DEPLOY_SMOKE_CHECKS"]},
+        "result_sha256": "a" * 64,
+        "private_edge": {
+            "scheme": "https",
+            "host": "old-sparky.com",
+            "connect_address": "127.0.0.1",
+            "port": 8443,
+            "tls_server_name": "old-sparky.com",
+            "certificate_sha256": "b" * 64,
+            "readiness_policy_sha256": "c" * 64,
+        },
+    }
+    return value
+
+
+def candidate_proof(
+    operation_id: str, release: str, source: str, artifact: str, ci: str,
+    gate_digest: str, stage_raw: bytes, stage: dict, compatibility: str, baseline_ci: str,
+) -> dict:
+    preopen = preopen_receipt(operation_id, release, source, artifact, ci)
+    proof = {
+        "schema_version": 2,
+        "kind": "platform-candidate-host-gate",
+        "status": "passed",
+        "operation_id": operation_id,
+        "gate_receipt_sha256": gate_digest,
+        "candidate_release": release,
+        "candidate_source_sha": source,
+        "candidate_artifact_sha256": artifact,
+        "candidate_ci_receipt_sha256": ci,
+        "current_before": None,
+        "previous_before": None,
+        "checks": {name: True for name in GATE["REQUIRED_HOST_CHECKS"]},
+        "public_gate_stage_receipt_sha256": hashlib.sha256(stage_raw).hexdigest(),
+        **{key: stage[key] for key in (
+            "candidate_vhost_sha256", "candidate_source_vhost_sha256", "candidate_renderer_sha256",
+            "candidate_nginx_dependencies_sha256", "candidate_static_sha256",
+            "public_listener_inventory_sha256",
+        )},
+        "candidate_unit_config_sha256": stage["candidate_unit_config_sha256"],
+        "baseline_compatibility_receipt_sha256": compatibility,
+        "baseline_ci_receipt_sha256": baseline_ci,
+        "preopen_deploy_smoke": preopen,
+        "preopen_deploy_smoke_sha256": hashlib.sha256(
+            (json.dumps(preopen, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+        ).hexdigest(),
+    }
+    return proof
 
 
 class CandidateReleaseGateTransactionTests(unittest.TestCase):
@@ -270,22 +330,10 @@ class CandidateReleaseGateTransactionTests(unittest.TestCase):
             "candidate_unit_config_sha256": "1" * 64,
         }
         stage_raw = write_json(stage_path, stage)
-        proof = {
-            "schema_version": 1, "kind": "platform-candidate-host-gate", "status": "passed",
-            "operation_id": op, "gate_receipt_sha256": hashlib.sha256(gate_raw).hexdigest(),
-            "candidate_release": release, "candidate_source_sha": source, "candidate_artifact_sha256": artifact,
-            "candidate_ci_receipt_sha256": candidate_ci_sha,
-            "current_before": None, "previous_before": None, "checks": {name: True for name in CHECKS},
-            "public_gate_stage_receipt_sha256": hashlib.sha256(stage_raw).hexdigest(),
-            **{key: stage[key] for key in (
-                "candidate_vhost_sha256", "candidate_source_vhost_sha256", "candidate_renderer_sha256",
-                "candidate_nginx_dependencies_sha256",
-                "candidate_static_sha256", "public_listener_inventory_sha256",
-            )},
-            "candidate_unit_config_sha256": "1" * 64,
-            "baseline_compatibility_receipt_sha256": compatibility_sha,
-            "baseline_ci_receipt_sha256": baseline_ci_sha,
-        }
+        proof = candidate_proof(
+            op, release, source, artifact, candidate_ci_sha,
+            hashlib.sha256(gate_raw).hexdigest(), stage_raw, stage, compatibility_sha, baseline_ci_sha,
+        )
         proof_raw = write_json(proof_path, proof)
         tx = {key: None for key in MODULE.RECORD_KEYS}
         tx.update({
@@ -444,16 +492,51 @@ class CandidateReleaseGateTransactionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             shared = Path(tmp) / "platform" / "shared"
             tx, gate, stage, proof, _ = self._files(shared)
-            value = json.loads(proof.read_text())
-            value["checks"].pop("read_only_probe_set")
-            write_json(proof, value)
             tx["public_gate_stage_receipt_sha256"] = hashlib.sha256(stage.read_bytes()).hexdigest()
             state = shared / ".release-operation.json"
-            with mock.patch.object(MODULE, "_load_record", return_value=tx), \
-                    mock.patch.object(MODULE, "_write_record") as persist:
-                with self.assertRaises(MODULE.TransactionError):
-                    MODULE.record_candidate_host_pass(state, proof_path=proof, stage_path=stage, gate_path=gate)
-                persist.assert_not_called()
+
+            def reject(value: dict, expected: str = "candidate host proof") -> None:
+                write_json(proof, value)
+                with mock.patch.object(MODULE, "_load_record", return_value=tx), \
+                        mock.patch.object(MODULE, "_write_record") as persist:
+                    with self.assertRaises(MODULE.TransactionError):
+                        MODULE.record_candidate_host_pass(
+                            state, proof_path=proof, stage_path=stage, gate_path=gate
+                        )
+                    persist.assert_not_called()
+
+            valid = json.loads(proof.read_text())
+            missing_outer = json.loads(proof.read_text())
+            missing_outer["checks"].pop("candidate_preopen_deploy_smoke")
+            reject(missing_outer)
+
+            missing_nested = json.loads(proof.read_text())
+            nested = missing_nested["preopen_deploy_smoke"]
+            nested["checks"].pop("database_select_1")
+            missing_nested["preopen_deploy_smoke_sha256"] = hashlib.sha256(
+                (json.dumps(nested, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+            ).hexdigest()
+            reject(missing_nested)
+
+            wrong_source = json.loads(proof.read_text())
+            wrong_source["preopen_deploy_smoke"]["candidate_source_sha"] = "f" * 40
+            wrong_source["preopen_deploy_smoke_sha256"] = hashlib.sha256(
+                (json.dumps(wrong_source["preopen_deploy_smoke"], sort_keys=True,
+                            separators=(",", ":")) + "\n").encode("ascii")
+            ).hexdigest()
+            reject(wrong_source)
+
+            non_boolean = json.loads(proof.read_text())
+            non_boolean["checks"]["candidate_preopen_deploy_smoke"] = 1
+            reject(non_boolean)
+
+            downgraded = {key: value for key, value in valid.items() if not key.startswith("preopen_deploy_smoke")}
+            downgraded["schema_version"] = 1
+            downgraded["checks"] = {
+                key: value for key, value in valid["checks"].items()
+                if key in GATE["LEGACY_REQUIRED_HOST_CHECKS"]
+            }
+            reject(downgraded)
 
 
 if __name__ == "__main__":

@@ -2691,12 +2691,14 @@ fi
 
 if [[ "$phase" == "nginx-pending" ]]; then
   timing_record smoke start
-  "$SHARED_VENV/bin/python" "$TOOLS_DIR/platform_candidate_host_smoke.py" \
+  "$SYSTEMCTL_TIMEOUT_BIN" --signal=TERM --kill-after=5 300 \
+    "$SHARED_VENV/bin/python" "$TOOLS_DIR/platform_candidate_host_smoke.py" \
     --app-dir "$APP_DIR" --candidate-release "$CANDIDATE" \
     --transaction-state "$TRANSACTION_STATE" \
     --gate-receipt "$SHARED_DIR/.release-public-gate.json" \
     --stage-receipt "$SHARED_DIR/.release-public-gate-stage.json" \
-    --output "$SHARED_DIR/.candidate-host-gate.json" >/dev/null 2>/dev/null || {
+    --output "$SHARED_DIR/.candidate-host-gate.json" \
+    --expected-csp-mode "$EXPECTED_CSP_MODE" >/dev/null 2>/dev/null || {
       public_status failed candidate_host_smoke >&2
       exit 1
     }
@@ -2731,17 +2733,19 @@ if [[ "$phase" == "host-smoke-passed" ]]; then
 fi
 
 if [[ "$phase" == "nginx-applied" ]]; then
-  # Public-edge parity is a post-open availability monitor; all mandatory
-  # candidate acceptance and host-origin gates are already bound above.
-  timing_record smoke start
-  "$SHARED_VENV/bin/python" "$TOOLS_DIR/platform_deploy_smoke.py" \
-    --app-dir "$APP_DIR" \
-    --env-file "$SHARED_DIR/.env.platform" \
+  # This GET-only public-edge monitor reports convergence after publication.
+  # It is bounded and cannot change the result of the committed release.
+  if "$SYSTEMCTL_TIMEOUT_BIN" --signal=TERM --kill-after=5 45 \
+    "$SHARED_VENV/bin/python" "$TOOLS_DIR/platform_deploy_smoke.py" \
     --edge-origin "$PUBLIC_EDGE_ORIGIN" \
-    --expected-csp-mode "$EXPECTED_CSP_MODE" >/dev/null 2>/dev/null || {
-      public_status failed edge_monitor >&2
-      exit 1
-    }
+    --expected-csp-mode "$EXPECTED_CSP_MODE" \
+    --edge-monitor-only >/dev/null 2>/dev/null; then
+    edge_monitor_status=passed
+  else
+    edge_monitor_status=failed
+  fi
+  printf 'RELEASE_EDGE_MONITOR schema=1 status=%s release_slug=%s source_sha=%s\n' \
+    "$edge_monitor_status" "$PUBLIC_RELEASE_SLUG" "$PUBLIC_SOURCE_SHA"
   set_phase nginx-applied smoke-passed
   phase=smoke-passed
   timing_record smoke end

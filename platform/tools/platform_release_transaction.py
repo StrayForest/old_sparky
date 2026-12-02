@@ -2543,35 +2543,30 @@ def record_candidate_host_pass(state: Path, *, proof_path: Path, stage_path: Pat
     gate, gate_digest = _read_candidate_gate_file(
         gate_path, shared / ".release-public-gate.json", label="public gate receipt"
     )
-    checks = {
-        "api_health_live", "api_health_ready", "api_root_json", "web_root_bounded", "canonical_host_sni",
-        "candidate_static_digest", "candidate_nginx_config_valid", "final_service_config", "profiler_unset",
-        "maintenance_all_routes_closed", "public_candidate_unreachable", "read_only_probe_set",
-    }
-    required = {
-        "schema_version", "kind", "status", "operation_id", "gate_receipt_sha256", "candidate_release",
-        "candidate_source_sha", "candidate_artifact_sha256", "candidate_ci_receipt_sha256", "current_before", "previous_before", "checks",
-        "public_gate_stage_receipt_sha256", "candidate_vhost_sha256", "candidate_nginx_dependencies_sha256",
-        "candidate_source_vhost_sha256", "candidate_renderer_sha256",
-        "candidate_static_sha256", "public_listener_inventory_sha256", "candidate_unit_config_sha256",
-        "baseline_compatibility_receipt_sha256",
-        "baseline_ci_receipt_sha256",
-    }
+    gate_helpers = runpy.run_path(str(Path(__file__).resolve().with_name("platform_nginx_public_gate.py")))
+    try:
+        preopen = gate_helpers["_validate_candidate_host_proof_contract"](proof)
+    except Exception as exc:
+        raise TransactionError("candidate host proof schema or pre-open receipt is invalid") from exc
+    if not isinstance(preopen, dict):
+        raise TransactionError("new candidate host pass requires a schema-2 pre-open receipt")
     target_source = record.get("candidate_source_sha") if record.get("operation") == "install" else record.get("public_gate_target_source_sha")
     target_artifact = record.get("candidate_artifact_sha256") if record.get("operation") == "install" else record.get("public_gate_target_artifact_sha256")
     target_ci = record.get("candidate_ci_receipt_sha256") if record.get("operation") == "install" else record.get("public_gate_target_ci_receipt_sha256")
     target_release = record.get("candidate_release") if record.get("operation") == "install" else record.get("public_gate_target_release")
-    if (set(proof) != required or proof.get("schema_version") != 1
-            or proof.get("kind") != "platform-candidate-host-gate" or proof.get("status") != "passed"
-            or not isinstance(proof.get("checks"), dict) or set(cast(dict, proof["checks"])) != checks
-            or any(cast(dict, proof["checks"]).get(name) is not True for name in checks)
-            or proof.get("operation_id") != gate.get("operation_id")
+    if (proof.get("operation_id") != gate.get("operation_id")
             or proof.get("gate_receipt_sha256") != gate_digest
             or proof.get("candidate_release") != target_release
             or proof.get("candidate_release") != stage.get("candidate_release")
             or proof.get("candidate_source_sha") != target_source
             or proof.get("candidate_artifact_sha256") != target_artifact
             or proof.get("candidate_ci_receipt_sha256") != target_ci
+            or preopen.get("operation_id") != gate.get("operation_id")
+            or preopen.get("candidate_release") != target_release
+            or preopen.get("candidate_source_sha") != target_source
+            or preopen.get("candidate_artifact_sha256") != target_artifact
+            or preopen.get("candidate_ci_receipt_sha256") != target_ci
+            or preopen.get("expected_csp_mode") != "enforce"
             or stage.get("candidate_ci_receipt_sha256") != target_ci
             or proof.get("public_gate_stage_receipt_sha256") != stage_digest
             or stage_digest != record.get("public_gate_stage_receipt_sha256")

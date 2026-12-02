@@ -508,6 +508,26 @@ def atomic_symlink(target: str, destination: Path) -> None:
 
 
 PUBLIC_GATE_INCLUDE = "include /etc/nginx/snippets/oldsparky-public-gate.conf;"
+READINESS_SOURCE_DIRECTIVES = (
+    "satisfy any;",
+    "allow 127.0.0.1;",
+    "allow ::1;",
+    "deny all;",
+    "auth_basic off;",
+    "proxy_pass http://platform_api;",
+    "include /etc/nginx/proxy_params;",
+    "proxy_set_header X-Forwarded-Proto https;",
+    "proxy_set_header X-Request-ID $request_id;",
+    'proxy_set_header X-Platform-SSR-Trace "";',
+    'proxy_set_header X-Platform-SSR-Request-Id "";',
+    'proxy_set_header X-Platform-SSR-CF-Ray "";',
+    'proxy_set_header X-Platform-SSR-Proxy-Start-Ms "";',
+    'proxy_set_header X-Platform-SSR-Request-Start-Ms "";',
+    'proxy_set_header X-Platform-Timeout-Diagnostic-ID "";',
+    "proxy_cache off;",
+    "include /etc/nginx/snippets/deadlock-platform-security-headers.conf;",
+    'add_header Cache-Control "no-store" always;',
+)
 
 
 def render_candidate_vhost(source_bytes: bytes, candidate_root: Path) -> bytes:
@@ -522,6 +542,33 @@ def render_candidate_vhost(source_bytes: bytes, candidate_root: Path) -> bytes:
         raise ValueError("Candidate Nginx vhost is not UTF-8.") from exc
     if "8443" in source_text or PUBLIC_GATE_INCLUDE in source_text:
         raise ValueError("Application vhost contains a trusted candidate-only directive.")
+    readiness_location_pattern = re.compile(
+        r"(?m)^[ \t]*location[ \t]+=[ \t]+"
+        r"(?:\"/api/v1/health/ready\"|'/api/v1/health/ready'|/api/v1/health/ready)"
+        r"(?=[ \t{;#]|$)"
+    )
+    readiness_locations = list(readiness_location_pattern.finditer(source_text))
+    readiness_path_occurrences = source_text.count("/api/v1/health/ready")
+    readiness_source = (
+        "    location = /api/v1/health/ready {\n"
+        "        satisfy any;"
+    )
+    readiness_blocks = _extract_exact_blocks(
+        source_text, "location = /api/v1/health/ready"
+    )
+    if (
+        len(readiness_locations) != 1
+        or readiness_path_occurrences != 1
+        or len(readiness_blocks) != 1
+        or source_text.count(readiness_source) != 1
+        or tuple(readiness_blocks[0]) != READINESS_SOURCE_DIRECTIVES
+    ):
+        raise ValueError("Candidate readiness source differs from the reviewed directive set.")
+    source_text = source_text.replace(
+        readiness_source,
+        readiness_source.replace("satisfy any;", "satisfy all;"),
+        1,
+    )
     rendered, count = re.subn(
         r"(?m)^server \{\s*$",
         "server {\n    " + PUBLIC_GATE_INCLUDE,

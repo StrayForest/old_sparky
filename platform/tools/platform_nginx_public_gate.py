@@ -24,6 +24,7 @@ import stat
 import subprocess
 import sys
 import time
+from collections.abc import Mapping
 from typing import Any, cast
 
 
@@ -46,6 +47,9 @@ MAX_DRAIN_TIMEOUT = 600
 MAX_SAFE_READ_BYTES = 8 * 1024 * 1024
 RECEIPT_SCHEMA = 2
 HOST_PROOF_NAME = ".candidate-host-gate.json"
+HOST_PROOF_SCHEMA = 2
+PREOPEN_DEPLOY_SMOKE_SCHEMA = 1
+PREOPEN_DEPLOY_SMOKE_CHECK_SET_VERSION = 1
 STAGE_RECEIPT_NAME = ".release-public-gate-stage.json"
 RECLOSE_MARKER_NAME = ".release-public-gate-reclose.json"
 PUBLIC_GATE_CLOSED_BYTES = (
@@ -55,6 +59,26 @@ PUBLIC_GATE_CLOSED_BYTES = (
     b'return 503 "platform-origin-maintenance";\n'
 )
 PUBLIC_GATE_OPEN_BYTES = b"# Public-origin maintenance gate open.\n"
+CANDIDATE_READINESS_DIRECTIVES = (
+    "satisfy all",
+    "allow 127.0.0.1",
+    "allow ::1",
+    "deny all",
+    "auth_basic off",
+    "proxy_pass http://platform_api",
+    "include /etc/nginx/proxy_params",
+    "proxy_set_header X-Forwarded-Proto https",
+    "proxy_set_header X-Request-ID $request_id",
+    'proxy_set_header X-Platform-SSR-Trace ""',
+    'proxy_set_header X-Platform-SSR-Request-Id ""',
+    'proxy_set_header X-Platform-SSR-CF-Ray ""',
+    'proxy_set_header X-Platform-SSR-Proxy-Start-Ms ""',
+    'proxy_set_header X-Platform-SSR-Request-Start-Ms ""',
+    'proxy_set_header X-Platform-Timeout-Diagnostic-ID ""',
+    "proxy_cache off",
+    "include /etc/nginx/snippets/deadlock-platform-security-headers.conf",
+    'add_header Cache-Control "no-store" always',
+)
 REQUIRED_HOST_CHECKS = (
     "api_health_live",
     "api_health_ready",
@@ -68,7 +92,72 @@ REQUIRED_HOST_CHECKS = (
     "maintenance_all_routes_closed",
     "public_candidate_unreachable",
     "read_only_probe_set",
+    "candidate_preopen_deploy_smoke",
+    "candidate_readiness_access_policy",
 )
+REQUIRED_BASELINE_HOST_CHECKS = (
+    "api_health_live",
+    "api_health_ready",
+    "api_root_json",
+    "web_root_bounded",
+    "canonical_host_sni",
+    "candidate_static_digest",
+    "candidate_nginx_config_valid",
+    "final_service_config",
+    "profiler_unset",
+    "maintenance_all_routes_closed",
+    "public_candidate_unreachable",
+    "read_only_probe_set",
+)
+LEGACY_REQUIRED_HOST_CHECKS = REQUIRED_BASELINE_HOST_CHECKS
+PREOPEN_DEPLOY_SMOKE_CHECKS = (
+    "release_current",
+    "release_previous",
+    "shared_env",
+    "release_metadata",
+    "release_standalone_server",
+    "release_standalone_static",
+    "release_standalone_cache_sandbox",
+    "service:deadlock-api",
+    "service:deadlock-worker",
+    "service:deadlock-web",
+    "service:nginx",
+    "env:PLATFORM_DATABASE_URL",
+    "env:PLATFORM_WEB_ORIGIN",
+    "env:PLATFORM_REDIS_URL",
+    "env:PLATFORM_CELERY_BROKER_URL",
+    "env:PLATFORM_CELERY_RESULT_BACKEND",
+    "database_select_1",
+    "direct_api_live",
+    "direct_api_ready",
+    "direct_web_root",
+    "direct_web_css",
+    "direct_web_api_ready",
+    "edge_api_ready",
+    "edge_web_root",
+    "edge_web_auth_login",
+    "edge_web_auth_register",
+    "edge_web_css",
+    "edge_security_auth",
+    "edge_security_asset_cache_busted",
+    "edge_security_apple_icon_cache_busted",
+    "edge_security_404",
+    "edge_csp_nonce_rotation",
+    "edge_csp_report_endpoint",
+)
+HOST_PROOF_V1_FIELDS = frozenset({
+    "schema_version", "kind", "status", "operation_id", "gate_receipt_sha256",
+    "candidate_release", "candidate_source_sha", "candidate_artifact_sha256",
+    "candidate_ci_receipt_sha256", "current_before", "previous_before", "checks",
+    "public_gate_stage_receipt_sha256", "candidate_vhost_sha256",
+    "candidate_source_vhost_sha256", "candidate_renderer_sha256",
+    "candidate_nginx_dependencies_sha256", "candidate_static_sha256",
+    "public_listener_inventory_sha256", "candidate_unit_config_sha256",
+    "baseline_compatibility_receipt_sha256", "baseline_ci_receipt_sha256",
+})
+HOST_PROOF_V2_FIELDS = HOST_PROOF_V1_FIELDS | frozenset({
+    "preopen_deploy_smoke", "preopen_deploy_smoke_sha256",
+})
 ACCEPTANCE_JOURNEYS = (
     "candidate:artifact-identity@desktop-chromium",
     "candidate:anonymous-public-routes@desktop-chromium",
@@ -797,6 +886,78 @@ def _validate_public_config_dump(config_text: str, *, maintenance: bool, candida
     return inventory
 
 
+def _candidate_readiness_access_policy_digest(rendered_vhost: bytes) -> str:
+    """Require the exact rendered readiness route with loopback-only access."""
+    try:
+        text = rendered_vhost.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise GateError("Rendered candidate Nginx config is not UTF-8") from exc
+
+    location_pattern = re.compile(
+        r"(?m)^[ \t]*location[ \t]+=[ \t]+/api/v1/health/ready[ \t]*\{"
+    )
+    matching_blocks: list[tuple[str, str]] = []
+    for server_block in _public_server_blocks(text):
+        matches = list(location_pattern.finditer(server_block))
+        for match in matches:
+            depth = 1
+            quote: str | None = None
+            escaped = False
+            comment = False
+            end = match.end()
+            while end < len(server_block):
+                char = server_block[end]
+                if comment:
+                    if char == "\n":
+                        comment = False
+                elif escaped:
+                    escaped = False
+                elif quote is not None:
+                    if char == "\\":
+                        escaped = True
+                    elif char == quote:
+                        quote = None
+                elif char in ("'", '"'):
+                    quote = char
+                elif char == "#":
+                    comment = True
+                elif char == "{":
+                    depth += 1
+                    if depth > 1:
+                        raise GateError("Candidate readiness location contains a nested block")
+                elif char == "}":
+                    depth -= 1
+                    if depth == 0:
+                        matching_blocks.append((server_block, server_block[match.end():end]))
+                        break
+                end += 1
+            if depth != 0:
+                raise GateError("Candidate readiness location is unbalanced")
+    if len(matching_blocks) != 1:
+        raise GateError("Candidate Nginx config must contain one readiness access policy")
+
+    server_block, location_body = matching_blocks[0]
+    if "127.0.0.1:8443" in server_block:
+        raise GateError("Candidate readiness policy is attached to the private listener")
+    server_statements = _server_level_statements(server_block)
+    if any(
+        directive.startswith(("auth_request ", "auth_request_set "))
+        for directive in server_statements
+    ):
+        raise GateError("Candidate readiness route inherits an alternate authorization path")
+    statements = _server_level_statements("server {\n" + location_body + "\n}")
+    if tuple(statements) != CANDIDATE_READINESS_DIRECTIVES:
+        raise GateError("Candidate readiness route differs from the exact reviewed directive set")
+
+    return _sha256(_json_bytes({
+        "rendered_vhost_sha256": _sha256(rendered_vhost),
+        "route": "/api/v1/health/ready",
+        "satisfy": "all",
+        "allow": ["127.0.0.1", "::1"],
+        "deny": "all",
+    }))
+
+
 def _check_config_dump(*, maintenance: bool, candidate: bool = False) -> tuple[str, list[dict[str, Any]]]:
     try:
         result = subprocess.run(
@@ -1019,13 +1180,46 @@ def _origin_certificate_der() -> bytes:
     return der
 
 
-def _https_response(
+def _https_exchange(
     address: str,
     route: str,
     expected_certificate: bytes,
     *,
     port: int = 443,
-) -> tuple[int, bytes, dict[str, str]]:
+    method: str = "GET",
+    request_headers: Mapping[str, str] | None = None,
+    body: bytes = b"",
+) -> tuple[int, bytes, list[tuple[str, str]]]:
+    if (
+        method not in {"GET", "POST"}
+        or not route.startswith("/")
+        or "\r" in route
+        or "\n" in route
+        or not route.isascii()
+        or any(ord(char) <= 32 or ord(char) >= 127 for char in route)
+        or len(route) > 8192
+        or not isinstance(body, bytes)
+        or len(body) > 64 * 1024
+    ):
+        raise GateError("Private candidate request is outside its bounded contract")
+    headers = {"Host": "old-sparky.com", "Connection": "close"}
+    for name, value in (request_headers or {}).items():
+        if (
+            name.lower() not in {"content-type"}
+            or not name.isascii()
+            or not value.isascii()
+            or "\r" in name
+            or "\n" in name
+            or "\r" in value
+            or "\n" in value
+        ):
+            raise GateError("Private candidate request header is not allowlisted")
+        headers[name] = value
+    if method == "POST":
+        headers["Content-Length"] = str(len(body))
+    elif body:
+        raise GateError("Private candidate GET request cannot carry a body")
+
     family = socket.AF_INET6 if ":" in address else socket.AF_INET
     sock = socket.socket(family, socket.SOCK_STREAM)
     sock.settimeout(5)
@@ -1037,15 +1231,14 @@ def _https_response(
         with context.wrap_socket(sock, server_hostname="old-sparky.com") as tls:
             if tls.getpeercert(binary_form=True) != expected_certificate:
                 raise GateError("Local Nginx served a certificate outside the configured exact pin")
-            tls.sendall(
-                f"GET {route} HTTP/1.1\r\nHost: old-sparky.com\r\nConnection: close\r\n\r\n".encode("ascii")
-            )
+            request_head = "".join(f"{name}: {value}\r\n" for name, value in headers.items())
+            tls.sendall(f"{method} {route} HTTP/1.1\r\n{request_head}\r\n".encode("ascii") + body)
             response = http.client.HTTPResponse(tls)
             response.begin()
             body = response.read(1024 * 1024 + 1)
             if len(body) > 1024 * 1024:
                 raise GateError("Local origin probe response exceeded its bounded size")
-            return response.status, body, {key.lower(): value for key, value in response.getheaders()}
+            return response.status, body, response.getheaders()
     except (OSError, ssl.SSLError, http.client.HTTPException) as exc:
         raise GateError("Canonical-SNI local origin TLS probe failed") from exc
     finally:
@@ -1053,6 +1246,22 @@ def _https_response(
             sock.close()
         except OSError:
             pass
+
+
+def _https_response(
+    address: str,
+    route: str,
+    expected_certificate: bytes,
+    *,
+    port: int = 443,
+) -> tuple[int, bytes, dict[str, str]]:
+    status, body, headers = _https_exchange(
+        address,
+        route,
+        expected_certificate,
+        port=port,
+    )
+    return status, body, {key.lower(): value for key, value in headers}
 
 
 def _http_response(address: str, route: str, *, port: int = 80) -> tuple[int, bytes, dict[str, str]]:
@@ -1698,6 +1907,7 @@ def _verify_prior_open_rollback_for_new_install(
         proof = json.loads(proof_raw, object_pairs_hook=_json_no_duplicates)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise GateError("Prior rollback host proof is malformed") from exc
+    preopen = _validate_candidate_host_proof_contract(proof, allow_legacy_prior_open=True)
     checks = proof.get("checks") if isinstance(proof, dict) else None
     if (not isinstance(proof, dict) or proof.get("kind") != "platform-candidate-host-gate"
             or proof.get("status") != "passed" or proof.get("operation_id") != receipt.get("operation_id")
@@ -1710,11 +1920,12 @@ def _verify_prior_open_rollback_for_new_install(
             or proof.get("baseline_compatibility_receipt_sha256") != old_compatibility_digest
             or proof.get("current_before") != str(previous)
             or proof.get("previous_before") != str(current)
-            or not isinstance(checks, dict) or set(checks) != set(REQUIRED_HOST_CHECKS)
-            or any(value is not True for value in checks.values())):
+            or not isinstance(checks, dict)):
         raise GateError("Prior rollback host proof does not bind the exact E target")
     _source_vhost, _dependencies, rendered, _source_sha, _renderer_sha = _candidate_config_inputs(current)
     _verify_candidate_configs_installed(current, rendered)
+    if preopen is not None:
+        _validate_preopen_deploy_smoke_binding(preopen, receipt, current, rendered)
     if proof.get("candidate_static_sha256") != _static_tree_digest(current):
         raise GateError("Prior rollback host proof static identity drifted")
     if proof.get("candidate_unit_config_sha256") != _candidate_unit_config_sha(app):
@@ -1786,7 +1997,7 @@ def _verify_prior_baseline_restored_for_new_install(
                 "transaction_sha256", "candidate_unit_config_sha256", "baseline_static_sha256",
                 "maintenance_config_sha256", "public_listener_inventory_sha256",
             ))
-            or not isinstance(checks, dict) or set(checks) != set(REQUIRED_HOST_CHECKS)
+            or not isinstance(checks, dict) or set(checks) != set(REQUIRED_BASELINE_HOST_CHECKS)
             or any(value is not True for value in checks.values())):
         raise GateError("Prior E host proof does not bind the exact baseline-restored identity")
     return _archive_prior_open_gate(app, raw)
@@ -2085,6 +2296,7 @@ def stage_candidate_public(
     except UnicodeDecodeError as exc:
         raise GateError("Trusted rendered candidate Nginx config is not UTF-8") from exc
     _validate_public_config_dump(rendered_text, maintenance=False, candidate=True)
+    _candidate_readiness_access_policy_digest(rendered_vhost)
     _validate_candidate_main_source(candidate)
     _static_tree_digest(candidate)
     _check_gate_snippet_closed()
@@ -2590,6 +2802,119 @@ def _candidate_unit_config_sha(app_dir: Path) -> str:
     return systemd_state["candidate_unit_config_digest"](app_dir)
 
 
+def _validate_candidate_host_proof_contract(
+    proof: object,
+    *,
+    allow_legacy_prior_open: bool = False,
+) -> dict[str, Any] | None:
+    """Validate the versioned proof envelope; legacy is read-only historical authority."""
+    if not isinstance(proof, dict) or type(proof.get("schema_version")) is not int:
+        raise GateError("Candidate host proof schema is malformed")
+    if proof.get("kind") != "platform-candidate-host-gate" or proof.get("status") != "passed":
+        raise GateError("Candidate host proof is not a persisted PASS")
+    checks = proof.get("checks")
+    if not isinstance(checks, dict):
+        raise GateError("Candidate host proof check set is malformed")
+
+    if proof["schema_version"] == 1:
+        if (
+            not allow_legacy_prior_open
+            or set(proof) != HOST_PROOF_V1_FIELDS
+            or set(checks) != set(LEGACY_REQUIRED_HOST_CHECKS)
+            or any(value is not True for value in checks.values())
+        ):
+            raise GateError("Legacy candidate host proof is not valid for this operation")
+        return None
+
+    if proof["schema_version"] != HOST_PROOF_SCHEMA or set(proof) != HOST_PROOF_V2_FIELDS:
+        raise GateError("Candidate host proof contains missing or unexpected fields")
+    if set(checks) != set(REQUIRED_HOST_CHECKS) or any(value is not True for value in checks.values()):
+        raise GateError("Candidate host proof check set is incomplete, unknown or failed")
+
+    preopen = proof.get("preopen_deploy_smoke")
+    if not isinstance(preopen, dict) or set(preopen) != {
+        "schema_version", "kind", "status", "operation_id", "candidate_release",
+        "candidate_source_sha", "candidate_artifact_sha256", "candidate_ci_receipt_sha256",
+        "expected_csp_mode", "check_set_version", "check_ids", "checks", "result_sha256",
+        "private_edge",
+    }:
+        raise GateError("Candidate pre-open deploy-smoke receipt is missing or malformed")
+    if (
+        type(preopen.get("schema_version")) is not int
+        or preopen.get("schema_version") != PREOPEN_DEPLOY_SMOKE_SCHEMA
+        or preopen.get("kind") != "platform-candidate-preopen-deploy-smoke"
+        or preopen.get("status") != "passed"
+        or not isinstance(preopen.get("operation_id"), str)
+        or re.fullmatch(r"[0-9a-f]{32}", preopen["operation_id"]) is None
+        or not isinstance(preopen.get("candidate_release"), str)
+        or not Path(preopen["candidate_release"]).is_absolute()
+        or not _is_hex(preopen.get("candidate_source_sha"), (40,))
+        or not _is_hex(preopen.get("candidate_artifact_sha256"), (64,))
+        or not _is_hex(preopen.get("candidate_ci_receipt_sha256"), (64,))
+        or preopen.get("expected_csp_mode") != "enforce"
+        or type(preopen.get("check_set_version")) is not int
+        or preopen.get("check_set_version") != PREOPEN_DEPLOY_SMOKE_CHECK_SET_VERSION
+        or not isinstance(preopen.get("check_ids"), list)
+        or preopen.get("check_ids") != list(PREOPEN_DEPLOY_SMOKE_CHECKS)
+        or not _is_hex(preopen.get("result_sha256"), (64,))
+    ):
+        raise GateError("Candidate pre-open deploy-smoke source or mode binding differs")
+    preopen_checks = preopen.get("checks")
+    if (
+        not isinstance(preopen_checks, dict)
+        or set(preopen_checks) != set(PREOPEN_DEPLOY_SMOKE_CHECKS)
+        or any(value is not True for value in preopen_checks.values())
+    ):
+        raise GateError("Candidate pre-open deploy-smoke check set is incomplete or failed")
+    private_edge = preopen.get("private_edge")
+    if not isinstance(private_edge, dict) or set(private_edge) != {
+        "scheme", "host", "connect_address", "port", "tls_server_name",
+        "certificate_sha256", "readiness_policy_sha256",
+    }:
+        raise GateError("Candidate pre-open private-edge binding is malformed")
+    if (
+        private_edge.get("scheme") != "https"
+        or private_edge.get("host") != "old-sparky.com"
+        or private_edge.get("connect_address") != "127.0.0.1"
+        or type(private_edge.get("port")) is not int
+        or private_edge.get("port") != 8443
+        or private_edge.get("tls_server_name") != "old-sparky.com"
+        or not _is_hex(private_edge.get("certificate_sha256"), (64,))
+        or not _is_hex(private_edge.get("readiness_policy_sha256"), (64,))
+    ):
+        raise GateError("Candidate pre-open private-edge target is not the pinned loopback endpoint")
+    if proof.get("preopen_deploy_smoke_sha256") != _sha256(_json_bytes(preopen)):
+        raise GateError("Candidate host proof does not bind the exact pre-open deploy-smoke receipt")
+    return preopen
+
+
+def _validate_preopen_deploy_smoke_binding(
+    preopen: dict[str, Any],
+    receipt: dict[str, Any],
+    candidate: Path,
+    rendered_vhost: bytes,
+) -> None:
+    if (
+        preopen.get("operation_id") != receipt.get("operation_id")
+        or preopen.get("candidate_release") != str(candidate)
+        or preopen.get("candidate_source_sha") != receipt.get("candidate_source_sha")
+        or preopen.get("candidate_artifact_sha256") != receipt.get("candidate_artifact_sha256")
+        or preopen.get("candidate_ci_receipt_sha256") != receipt.get("candidate_ci_receipt_sha256")
+    ):
+        raise GateError("Candidate pre-open deploy-smoke source binding differs")
+    private_edge = preopen["private_edge"]
+    try:
+        certificate_digest = _sha256(_origin_certificate_der())
+        readiness_policy_digest = _candidate_readiness_access_policy_digest(rendered_vhost)
+    except Exception as exc:
+        raise GateError("Candidate private-edge certificate or readiness policy cannot be revalidated") from exc
+    if (
+        private_edge.get("certificate_sha256") != certificate_digest
+        or private_edge.get("readiness_policy_sha256") != readiness_policy_digest
+    ):
+        raise GateError("Candidate pre-open certificate or rendered readiness policy binding differs")
+
+
 def _validate_host_proof(
     proof: dict[str, Any],
     proof_raw: bytes,
@@ -2600,41 +2925,9 @@ def _validate_host_proof(
     stage_digest: str,
     candidate: Path,
 ) -> None:
-    expected_keys = {
-        "schema_version",
-        "kind",
-        "status",
-        "operation_id",
-        "gate_receipt_sha256",
-        "candidate_release",
-        "candidate_source_sha",
-        "candidate_artifact_sha256",
-        "candidate_ci_receipt_sha256",
-        "current_before",
-        "previous_before",
-        "checks",
-        "public_gate_stage_receipt_sha256",
-        "candidate_vhost_sha256",
-        "candidate_source_vhost_sha256",
-        "candidate_renderer_sha256",
-        "candidate_nginx_dependencies_sha256",
-        "candidate_static_sha256",
-        "public_listener_inventory_sha256",
-        "candidate_unit_config_sha256",
-        "baseline_compatibility_receipt_sha256",
-        "baseline_ci_receipt_sha256",
-    }
-    if set(proof) != expected_keys:
-        raise GateError("Candidate host proof contains missing or unexpected fields")
-    if type(proof.get("schema_version")) is not int or proof.get("schema_version") != 1 or proof.get("kind") != "platform-candidate-host-gate":
-        raise GateError("Candidate host proof schema is unsupported")
-    if proof.get("status") != "passed":
-        raise GateError("Candidate host proof is not a persisted PASS")
-    checks = proof.get("checks")
-    if not isinstance(checks, dict) or set(checks) != set(REQUIRED_HOST_CHECKS):
-        raise GateError("Candidate host proof check set is incomplete or unexpected")
-    if any(value is not True for value in checks.values()):
-        raise GateError("Candidate host proof contains a failed or non-boolean check")
+    preopen = _validate_candidate_host_proof_contract(proof)
+    if preopen is None:
+        raise GateError("New candidate open requires a schema-2 host proof")
     fields = {
         "operation_id": receipt.get("operation_id"),
         "gate_receipt_sha256": receipt_digest,
@@ -2657,6 +2950,12 @@ def _validate_host_proof(
     for field, expected in fields.items():
         if proof.get(field) != expected:
             raise GateError(f"Candidate host proof {field} binding differs")
+
+    try:
+        _vhost_sha, _dependencies_sha, rendered_vhost, _source_sha, _renderer_sha = _candidate_config_inputs(candidate)
+        _validate_preopen_deploy_smoke_binding(preopen, receipt, candidate, rendered_vhost)
+    except Exception as exc:
+        raise GateError("Candidate private-edge certificate or readiness policy cannot be revalidated") from exc
     unit_config_digest = proof.get("candidate_unit_config_sha256")
     if not _is_hex(unit_config_digest, (64,)):
         raise GateError("Candidate host proof service configuration digest is malformed")
@@ -3272,7 +3571,7 @@ def open_baseline_current(
         "baseline_timer_active", "baseline_timer_enabled",
     }
     checks = proof.get("checks") if isinstance(proof, dict) else None
-    expected_checks = set(REQUIRED_HOST_CHECKS)
+    expected_checks = set(REQUIRED_BASELINE_HOST_CHECKS)
     if (not isinstance(proof, dict) or set(proof) != proof_keys or proof.get("schema_version") != 1
             or proof.get("kind") != "platform-baseline-current-host-gate" or proof.get("status") != "passed"
             or not isinstance(checks, dict) or set(checks) != expected_checks or any(value is not True for value in checks.values())

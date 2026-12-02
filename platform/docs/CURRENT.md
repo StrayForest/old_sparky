@@ -33,38 +33,32 @@ belong in the linked owner documents below.
   `aabea94ecedb08a93294008fb6447e6ecc0d761569f4f6038198b73d9a52c0fc`, which
   selects C16 `62bad1fb17e9d49e20ecf94b86c126c278f2dc6e` and its 43-entry
   closure. P remains unpublished; no provisioning or app activation occurred.
-- Candidate C19 `34c9c500ac2276903233a9fb13e980865bc67082` failed exact-SHA
-  `Platform security and build` run `46894369100` (13:42:29–14:02:47 UTC,
-  December 2; 20m18s). Of 24 jobs, 16 passed, 4 skipped and 4 failed. The
-  DB-free contour reported 736 tests with 2 route-assertion failures; recovery
-  boundaries reported 93 tests, 5 failures and 0 errors. Backend aggregate and
-  status failures were consequent. Web-hermetic, including authentication,
-  passed. The apt job ran 13:44:44–14:00:30 (15m46s); the auth-browser job ran
-  14:00:30–14:02:11.
-  AUTO `46898126470`, recovery producer `46898126821` and publisher
-  `46898141996` were skipped; no receipts were produced. C19 is not qualified.
-  C20 restores the reviewed classifier rule: overlapping C/R changes stay C
-  unless the exact recovery publisher is present and the entire changed set is
-  recovery-only. Exact-SHA Security run `46904099229` failed on December 2
-  (14:34:08–14:47:32 UTC; 13m24s): 16 jobs passed, 4 skipped and 4 failed.
-  DB-free ran 736 tests with one owner-document literal failure; recovery
-  boundaries ran 93 tests with 5 failures. The recovery diagnostic identified
-  the copied host-smoke launcher replacing the prepared shared Python before
-  transaction binding; the C20 attempt did not pass recovery. Web-hermetic,
-  including authentication, passed; WebKit dependency installation took
-  49 seconds. AUTO `46906754836`, recovery producer `46906754541` and publisher
-  `46906774196` were skipped, with no receipts. C20 is not qualified.
-  The exact-content lock companion and its successful C19 preflight remain
-  unchanged in C20.
-- C21 aligns rollback's read-only C selector with the readable regular 0444
-  runtime helper while preserving Python sibling authority, and supplies the
-  validated candidate root to Nginx restore. Its fixture preserves and hashes
-  the real typed C helper, keeps E/snapshot launchers separate, and validates
-  the E source inventory and P/E Nginx inputs with isolated systemd/Nginx
-  stubs. Independent typed review approved the combined source changes.
-  Python-quality and verification-contract (85 tests) passed locally; web
-  inputs are unchanged. Hosted C21 Security has not run, so no recovery pass or
-  C21 qualification is claimed. Production and P remain unchanged. See the
+- The last verified live E/C2 probe was `2026-12-02T10:26:44Z`; production and
+  its installed C2 pin remain unchanged. Candidate C21
+  `ca262bf06cce6a2e93c87e61b0c54969cf0d7a65` failed exact-SHA Security run
+  `46921829324` (16:02:31–16:15:37 UTC; 13m06s): 24 jobs, 15 passed,
+  4 skipped, 5 failed. Recovery boundaries reported 93 tests with 10 failures;
+  Web core failed in `04-change-password-and-relogin`. AUTO and both recovery
+  routes were skipped without receipts. C21 is not qualified. The exact-content
+  lock companion `21a28e76f4d9b1916532853568613393769f8ee65c0ae1a9f5e392e596a54f1f`
+  remains unchanged and inherits the successful C19 preflight.
+- C22 remains unpublished. It corrects typed rollback recovery and its isolated
+  fixtures, and binds the pre-open deploy-smoke receipt plus rendered readiness
+  policy before public-gate opening. The C renderer accepts one exact
+  18-directive readiness source block and changes only `satisfy any` to
+  `satisfy all` in candidate bytes; the gate binds the rendered policy digest
+  and rejects extra readiness directives or alternate server-level auth.
+  The original non-C application Nginx config is unchanged. The post-open edge
+  monitor is GET-only and informational. Python-quality and
+  verification-contract (85 tests) passed locally after the closed C-family
+  route update; the docs gate will validate this final text. Web-quality
+  inputs are unchanged from the successful C19 run. Independent review
+  approved the source package, but C22
+  hosted checks have not run, so no qualification or P/provisioning/production
+  action is claimed. The candidate bundle has 43
+  entries; this is separate from the installed C2 pin's 15 entries. See the
+  [release state machine](release-state-machine.md),
+  [deployment runbook](deployment-runbook.md), and
   [host-tools provisioning ADR](adr/production-host-tools-provisioning.md).
 - For e587, push-to-production-workflow completion was 17:37 from the push
   command end and 17:52 from its start; the push command ended at 00:57:40Z and

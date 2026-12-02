@@ -235,8 +235,32 @@ def _opened_install_fixture(
         **stage_fields,
     }
     stage_raw = _bytes(stage)
-    proof = {
+    preopen = {
         "schema_version": 1,
+        "kind": "platform-candidate-preopen-deploy-smoke",
+        "status": "passed",
+        "operation_id": operation_id,
+        "candidate_release": str(candidate),
+        "candidate_source_sha": candidate_source_sha,
+        "candidate_artifact_sha256": candidate_archive_sha,
+        "candidate_ci_receipt_sha256": candidate_receipt_sha,
+        "expected_csp_mode": "enforce",
+        "check_set_version": public_gate.PREOPEN_DEPLOY_SMOKE_CHECK_SET_VERSION,
+        "check_ids": list(public_gate.PREOPEN_DEPLOY_SMOKE_CHECKS),
+        "checks": {key: True for key in public_gate.PREOPEN_DEPLOY_SMOKE_CHECKS},
+        "result_sha256": "a" * 64,
+        "private_edge": {
+            "scheme": "https",
+            "host": "old-sparky.com",
+            "connect_address": "127.0.0.1",
+            "port": 8443,
+            "tls_server_name": "old-sparky.com",
+            "certificate_sha256": "b" * 64,
+            "readiness_policy_sha256": "c" * 64,
+        },
+    }
+    proof = {
+        "schema_version": 2,
         "kind": "platform-candidate-host-gate",
         "status": "passed",
         "operation_id": operation_id,
@@ -247,10 +271,12 @@ def _opened_install_fixture(
         "candidate_ci_receipt_sha256": candidate_receipt_sha,
         "current_before": str(current_before),
         "previous_before": str(previous_before),
-        "checks": {key: True for key in receipt.EXPECTED_HOST_CHECKS},
+        "checks": {key: True for key in public_gate.REQUIRED_HOST_CHECKS},
         "public_gate_stage_receipt_sha256": hashlib.sha256(stage_raw).hexdigest(),
         "baseline_compatibility_receipt_sha256": compatibility_sha,
         "baseline_ci_receipt_sha256": baseline_receipt_sha,
+        "preopen_deploy_smoke": preopen,
+        "preopen_deploy_smoke_sha256": hashlib.sha256(_bytes(preopen)).hexdigest(),
         **stage_fields,
     }
     proof_raw = _bytes(proof)
@@ -510,6 +536,40 @@ class CandidateAcceptanceReceiptTests(unittest.TestCase):
             self.assertEqual(result["state"], "opened")
             self.assertEqual(result["closed_receipt_sha256"], closed_digest)
 
+            legacy = copy.deepcopy(proof)
+            legacy["schema_version"] = 1
+            legacy.pop("preopen_deploy_smoke")
+            legacy.pop("preopen_deploy_smoke_sha256")
+            legacy["checks"] = {
+                key: value for key, value in proof["checks"].items()
+                if key in public_gate.LEGACY_REQUIRED_HOST_CHECKS
+            }
+            legacy_raw = _bytes(legacy)
+            legacy_digest = hashlib.sha256(legacy_raw).hexdigest()
+            legacy_evidence = shared / "candidate-host-evidence" / f"{legacy_digest}.json"
+            host_smoke._write_content_addressed(legacy_evidence, legacy_raw)
+            legacy_opened = copy.deepcopy(opened)
+            legacy_opened["candidate_host_proof_sha256"] = legacy_digest
+            gate_path.write_bytes(_bytes(legacy_opened))
+            gate_path.chmod(0o600)
+            with (
+                mock.patch.object(receipt, "APP_DIR", app),
+                mock.patch.object(receipt, "PUBLIC_VHOST_PATH", vhost_path),
+                mock.patch.object(receipt, "PUBLIC_GATE_SNIPPET_PATH", gate_snippet_path),
+                mock.patch.object(receipt, "_candidate_unit_config_digest", return_value="9" * 64),
+            ):
+                legacy_result = receipt.verify_opened_gate(
+                    app_dir=app, source_sha=SOURCE_SHA, release_slug=RELEASE_SLUG,
+                    archive_sha256=ARCHIVE_SHA, candidate_receipt_sha256=candidate_receipt_sha,
+                    baseline_source_sha=baseline_source_sha, baseline_release_slug=baseline_release_slug,
+                    baseline_archive_sha256=baseline_archive_sha, baseline_receipt_sha256=baseline_receipt_sha,
+                    baseline_compatibility_receipt_sha256=compatibility_sha,
+                )
+            self.assertEqual(legacy_result["candidate_host_proof_sha256"], legacy_digest)
+            gate_path.write_bytes(opened_raw)
+            gate_path.chmod(0o600)
+            legacy_evidence.unlink()
+
             def reject_gate_mutation(
                 mutate: Callable[[dict[str, object]], object], reason: str,
             ) -> None:
@@ -613,8 +673,45 @@ class CandidateAcceptanceReceiptTests(unittest.TestCase):
                 "candidate_gate_generation_proof_invalid",
             )
 
+            changed_proof = copy.deepcopy(proof)
+            changed_proof["preopen_deploy_smoke"]["candidate_source_sha"] = "f" * 40
+            changed_proof["preopen_deploy_smoke_sha256"] = hashlib.sha256(
+                _bytes(changed_proof["preopen_deploy_smoke"])
+            ).hexdigest()
+            changed_proof_raw = _bytes(changed_proof)
+            changed_proof_digest = hashlib.sha256(changed_proof_raw).hexdigest()
+            changed_proof_path = (
+                shared / "candidate-host-evidence" / f"{changed_proof_digest}.json"
+            )
+            host_smoke._write_content_addressed(changed_proof_path, changed_proof_raw)
+            changed_opened = copy.deepcopy(opened)
+            changed_opened["candidate_host_proof_sha256"] = changed_proof_digest
+            gate_path.write_bytes(_bytes(changed_opened))
+            gate_path.chmod(0o600)
+            try:
+                with (
+                    mock.patch.object(receipt, "APP_DIR", app),
+                    mock.patch.object(receipt, "PUBLIC_VHOST_PATH", vhost_path),
+                    mock.patch.object(receipt, "PUBLIC_GATE_SNIPPET_PATH", gate_snippet_path),
+                    mock.patch.object(receipt, "_candidate_unit_config_digest", return_value="9" * 64),
+                    self.assertRaisesRegex(
+                        receipt.ReceiptError, "candidate_host_proof_binding_invalid"
+                    ),
+                ):
+                    receipt.verify_opened_gate(
+                        app_dir=app, source_sha=SOURCE_SHA, release_slug=RELEASE_SLUG,
+                        archive_sha256=ARCHIVE_SHA, candidate_receipt_sha256=candidate_receipt_sha,
+                        baseline_source_sha=baseline_source_sha, baseline_release_slug=baseline_release_slug,
+                        baseline_archive_sha256=baseline_archive_sha, baseline_receipt_sha256=baseline_receipt_sha,
+                        baseline_compatibility_receipt_sha256=compatibility_sha,
+                    )
+            finally:
+                gate_path.write_bytes(opened_raw)
+                gate_path.chmod(0o600)
+                changed_proof_path.unlink()
+
             (shared / "candidate-host-evidence" / f"{hashlib.sha256(proof_raw).hexdigest()}.json").unlink()
-            proof["checks"][next(iter(receipt.EXPECTED_HOST_CHECKS))] = False
+            proof["checks"][next(iter(public_gate.REQUIRED_HOST_CHECKS))] = False
             proof_path.write_bytes(_bytes(proof))
             with (
                 mock.patch.object(receipt, "APP_DIR", app),

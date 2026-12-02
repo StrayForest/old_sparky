@@ -767,6 +767,7 @@ class PlatformCiClassifierTests(unittest.TestCase):
             "platform/tools/platform_nginx_public_gate.py",
             "platform/tools/platform_candidate_host_smoke.py",
             "platform/tools/platform_candidate_acceptance_receipt.py",
+            "platform/tools/platform_deploy_smoke_impl.py",
             "platform/tools/platform_test_catalog.py",
             "platform/tools/platform_verify.py",
             "platform/tools/platform_verify_contract.py",
@@ -780,10 +781,12 @@ class PlatformCiClassifierTests(unittest.TestCase):
             "platform/tests/test_platform_workflow_provenance.py",
             "platform/tests/test_platform_candidate_release_gate_transaction.py",
             "platform/tests/test_platform_candidate_deploy_lifecycle.py",
+            "platform/tests/test_platform_deploy_smoke.py",
             "platform/tests/test_platform_candidate_nginx_rendered_integration.py",
             "platform/tests/test_platform_nginx_public_gate.py",
             "platform/tests/test_platform_candidate_acceptance_receipt.py",
             "platform/tests/test_platform_candidate_rollback_lifecycle.py",
+            "platform/tests/test_platform_install_nginx.py",
             "platform/tests/test_platform_live_qa_runtime_install.py",
             "platform/tests/test_platform_live_qa_wrappers.py",
             "platform/tests/test_platform_release_audit_hardening.py",
@@ -829,6 +832,106 @@ class PlatformCiClassifierTests(unittest.TestCase):
         self.assertFalse(manifest["runtime_sensitive"])
         self.assertEqual(manifest["reason"], CANDIDATE_PACKAGING_REASON)
         validate_manifest(manifest, expected_target_sha=self.TARGET_SHA)
+
+        c22_paths = {
+            "platform/docs/CURRENT.md",
+            "platform/docs/adr/production-host-tools-provisioning.md",
+            "platform/docs/deployment-runbook.md",
+            "platform/docs/release-state-machine.md",
+            "platform/docs/test-suite-governance.md",
+            "platform/tests/test_platform_candidate_acceptance_receipt.py",
+            "platform/tests/test_platform_candidate_deploy_lifecycle.py",
+            "platform/tests/test_platform_candidate_release_gate_transaction.py",
+            "platform/tests/test_platform_candidate_rollback_lifecycle.py",
+            "platform/tests/test_platform_deploy_smoke.py",
+            "platform/tests/test_platform_install_nginx.py",
+            "platform/tests/test_platform_nginx_public_gate.py",
+            "platform/tests/test_platform_release_recovery_boundaries.py",
+            "platform/tools/platform_candidate_acceptance_receipt.py",
+            "platform/tools/platform_candidate_host_smoke.py",
+            "platform/tools/platform_deploy_smoke_impl.py",
+            "platform/tools/platform_install_nginx.py",
+            "platform/tools/platform_nginx_public_gate.py",
+            "platform/tools/platform_release_deploy.sh",
+            "platform/tools/platform_release_transaction.py",
+            "platform/tools/platform_test_catalog.py",
+        }
+        c22_path_list = sorted(c22_paths)
+        c22_manifest = classify(
+            c22_path_list,
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        self.assertTrue(_is_host_tools_provisioning_only(c22_path_list))
+        self.assertTrue(_is_host_tools_c_bootstrap_only(c22_path_list))
+        self.assertEqual(c22_manifest["class"], "full")
+        self.assertEqual(c22_manifest["expected_gates"], list(FULL_GATE_IDS))
+        self.assertEqual(c22_manifest["reason"], CANDIDATE_PACKAGING_REASON)
+        self.assertFalse(c22_manifest["runtime_sensitive"])
+        self.assertFalse(c22_manifest["deployable"])
+        self.assertFalse(c22_manifest["fallback"])
+        validate_manifest(c22_manifest, expected_target_sha=self.TARGET_SHA)
+
+        c22_recovery_overlap = (
+            "platform/tools/platform_deploy_smoke_impl.py",
+            "platform/tools/platform_install_nginx.py",
+            "platform/tests/test_platform_install_nginx.py",
+        )
+        c22_overlap_manifest = classify(
+            c22_recovery_overlap,
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        self.assertTrue(_is_recovery_bootstrap_only(c22_recovery_overlap))
+        self.assertTrue(_is_host_tools_provisioning_only(c22_recovery_overlap))
+        self.assertTrue(_is_host_tools_c_bootstrap_only(c22_recovery_overlap))
+        self.assertEqual(c22_overlap_manifest["reason"], CANDIDATE_PACKAGING_REASON)
+        self.assertFalse(c22_overlap_manifest["runtime_sensitive"])
+        self.assertFalse(c22_overlap_manifest["deployable"])
+        c22_published_overlap = classify(
+            (*c22_recovery_overlap, publisher_companion),
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        self.assertTrue(
+            _is_recovery_bootstrap_only((*c22_recovery_overlap, publisher_companion))
+        )
+        self.assertTrue(
+            _is_host_tools_provisioning_only((*c22_recovery_overlap, publisher_companion))
+        )
+        self.assertFalse(
+            _is_host_tools_c_bootstrap_only((*c22_recovery_overlap, publisher_companion))
+        )
+        self.assertEqual(c22_published_overlap["reason"], RECOVERY_BOOTSTRAP_REASON)
+        self.assertFalse(c22_published_overlap["fallback"])
+        self.assertFalse(c22_published_overlap["deployable"])
+
+        near_sibling = (*c22_recovery_overlap, "platform/tools/platform_deploy_smoke_helpers.py")
+        self.assertFalse(_is_host_tools_provisioning_only(near_sibling))
+        self.assertFalse(_is_host_tools_c_bootstrap_only(near_sibling))
+        near_sibling_manifest = classify(
+            near_sibling,
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        self.assertNotEqual(near_sibling_manifest["reason"], CANDIDATE_PACKAGING_REASON)
+        self.assertTrue(near_sibling_manifest["deployable"])
+
+        mixed_app = sorted(c22_paths | {"platform/apps/platform_web/package.json"})
+        self.assertFalse(_is_host_tools_provisioning_only(mixed_app))
+        self.assertFalse(_is_host_tools_c_bootstrap_only(mixed_app))
+        mixed_app_manifest = classify(
+            mixed_app,
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        self.assertNotEqual(mixed_app_manifest["reason"], CANDIDATE_PACKAGING_REASON)
+        self.assertTrue(mixed_app_manifest["deployable"])
 
         publisher_only = classify(
             [publisher_companion],

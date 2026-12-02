@@ -67,6 +67,73 @@ class PlatformInstallNginxTests(unittest.TestCase):
             MODULE.DEFAULT_SNIPPET_SOURCE,
             MODULE.DEFAULT_SNIPPET_DESTINATION,
         )
+        source_text = MODULE.DEFAULT_SOURCE.read_text(encoding="utf-8")
+        readiness_source = (
+            "    location = /api/v1/health/ready {\n"
+            "        satisfy any;"
+        )
+        self.assertEqual(source_text.count(readiness_source), 1)
+        with tempfile.TemporaryDirectory() as temporary_dir:
+            candidate = Path(temporary_dir) / "gha-1-2-abcdef123456"
+            candidate.mkdir()
+            rendered_text = MODULE.render_candidate_vhost(
+                source_text.encode("utf-8"), candidate
+            ).decode("utf-8")
+            self.assertEqual(
+                rendered_text.count(
+                    "    location = /api/v1/health/ready {\n"
+                    "        satisfy all;"
+                ),
+                1,
+            )
+            self.assertIn(
+                "    location = /api/v1/csp-report {\n        satisfy any;",
+                rendered_text,
+            )
+            missing_readiness = source_text.replace(
+                readiness_source,
+                readiness_source.replace("satisfy any;", "satisfy all;"),
+                1,
+            )
+            with self.assertRaises(ValueError):
+                MODULE.render_candidate_vhost(
+                    missing_readiness.encode("utf-8"),
+                    candidate,
+                )
+            duplicate_readiness = source_text.replace(
+                readiness_source,
+                readiness_source + "\n" + readiness_source,
+                1,
+            )
+            with self.assertRaises(ValueError):
+                MODULE.render_candidate_vhost(
+                    duplicate_readiness.encode("utf-8"),
+                    candidate,
+                )
+            whitespace_duplicate = source_text.replace(
+                "    location = /api/v1/health/ready {",
+                "    location  =  /api/v1/health/ready {\n"
+                "    location = /api/v1/health/ready {",
+                1,
+            )
+            with self.assertRaises(ValueError):
+                MODULE.render_candidate_vhost(
+                    whitespace_duplicate.encode("utf-8"),
+                    candidate,
+                )
+            for injected in (
+                "        return 200;",
+                "        rewrite ^ /? last;",
+                "        if ($request_method = GET) {\n            return 200;\n        }",
+            ):
+                with self.subTest(directive=injected):
+                    altered = source_text.replace(
+                        "        satisfy any;",
+                        "        satisfy any;\n" + injected,
+                        1,
+                    )
+                    with self.assertRaisesRegex(ValueError, "reviewed directive set"):
+                        MODULE.render_candidate_vhost(altered.encode("utf-8"), candidate)
         snippet_text = MODULE.DEFAULT_SNIPPET_SOURCE.read_text(encoding="utf-8")
         self.assertNotIn("Content-Security-Policy", snippet_text)
 

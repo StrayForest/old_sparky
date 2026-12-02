@@ -553,19 +553,19 @@ Draft publication and public convergence are separate checks: a successful Worke
 
 ## Smoke
 
-The host-bound receipt proves private Host/SNI API live, ready and fixed-root
-responses, bounded web/static checks, worker readiness, final service config,
-required timers and closed-gate state before opening. After open, public-edge
-and old-worker drains are availability monitors. Replay does not claim drain
-completion; neither replaces pre-open proof or triggers required mutations. Cloudflare may
-serve cached old bytes while its cache converges. Rollback preflight and
-post-rollback checks remain owned by the
-[production rollback runbook](production-rollback-runbook.md#preflight-and-smoke).
-Require the complete final `RELEASE_DEPLOY schema=1 status=passed
+Require bound schema-2 host proof and schema-1 pre-open receipt with 33 ordered
+true checks for identity, services/settings, DB `SELECT 1`, private-TLS API/web,
+security headers and CSP. It binds `https://old-sparky.com:8443` to
+`127.0.0.1`, its certificate and readiness digest. C accepts an exact
+18-directive source block and changes only `satisfy any` to `satisfy all` in
+candidate bytes. The gate requires that
+tuple, rejects extras and server-level `auth_request`, and leaves the source
+vhost unchanged. After open, edge-monitor GETs are informational. Worker drain
+is cleanup; replay cannot claim completion. See the [production rollback runbook](production-rollback-runbook.md#preflight-and-smoke).
+Require final `RELEASE_DEPLOY schema=1 status=passed
 class=candidate-gated-deployment release_slug=<exact-slug>
-source_sha=<exact-full-SHA>` marker; SSH success alone is not deployment
-success. The marker is emitted only after the closed-gate host proof has passed,
-the public gate is open, and the controller has committed the transaction.
+source_sha=<exact-full-SHA>`; SSH success alone is not success. Emit it only
+after host proof, gate opening and transaction commit.
 
 ## Nginx-only changes
 

@@ -15,6 +15,7 @@ from unittest import mock
 
 from tests import platform_test_lock_support as lock_support
 from tools import platform_candidate_acceptance_receipt as receipt
+from tools import platform_candidate_host_smoke as candidate_host_smoke
 from tools import platform_prepare_artifact_dir as prepare_artifact
 from tools import platform_release_transaction as transaction
 from tools import platform_workflow_input_guard as input_guard
@@ -76,6 +77,91 @@ def _acceptance_receipt(source: str, slug: str, archive_sha: str, run: str, atte
 class CandidateDeployLifecycleTests(unittest.TestCase):
     """Exercise the real deploy controller through its pre-mutation gate."""
 
+    def test_preopen_smoke_receipt_requires_complete_bound_private_results(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="preopen-smoke-contract-") as temporary:
+            root = Path(temporary)
+            app = root / "platform"
+            candidate = app / "releases" / "candidate"
+            candidate.mkdir(parents=True)
+            (app / "current").symlink_to(candidate)
+            checks = [
+                {"name": name, "ok": True, "detail": {"fixture": "passed"}}
+                for name in public_gate.PREOPEN_DEPLOY_SMOKE_CHECKS
+            ]
+            payload = {"ok": True, "results": checks}
+            raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("ascii")
+            completed = subprocess.CompletedProcess(["pinned-smoke"], 0, raw, b"")
+            gate_module = {
+                "PREOPEN_DEPLOY_SMOKE_CHECKS": public_gate.PREOPEN_DEPLOY_SMOKE_CHECKS,
+                "PREOPEN_DEPLOY_SMOKE_SCHEMA": public_gate.PREOPEN_DEPLOY_SMOKE_SCHEMA,
+                "PREOPEN_DEPLOY_SMOKE_CHECK_SET_VERSION": public_gate.PREOPEN_DEPLOY_SMOKE_CHECK_SET_VERSION,
+                "_origin_certificate_der": lambda: b"pinned-certificate",
+                "_json_bytes": public_gate._json_bytes,
+                "_sha256": public_gate._sha256,
+            }
+            with (
+                mock.patch.object(candidate_host_smoke, "APP_DIR", app),
+                mock.patch.object(candidate_host_smoke.subprocess, "run", return_value=completed) as run,
+            ):
+                receipt_value = candidate_host_smoke._run_preopen_deploy_smoke(
+                    candidate,
+                    gate_module,
+                    operation_id="1" * 32,
+                    source_sha="2" * 40,
+                    artifact_sha256="3" * 64,
+                    ci_receipt_sha256="4" * 64,
+                    expected_csp_mode="enforce",
+                    readiness_policy_sha256="5" * 64,
+                )
+            command = run.call_args.args[0]
+            self.assertIn("--private-candidate-edge", command)
+            self.assertNotIn("--edge-host", command)
+            self.assertNotIn("--edge-insecure-loopback", command)
+            self.assertEqual(command[command.index("--edge-origin") + 1], "https://old-sparky.com:8443")
+            self.assertEqual(receipt_value["check_ids"], list(public_gate.PREOPEN_DEPLOY_SMOKE_CHECKS))
+            self.assertEqual(receipt_value["result_sha256"], hashlib.sha256(raw).hexdigest())
+            self.assertEqual(receipt_value["private_edge"]["connect_address"], "127.0.0.1")
+            self.assertEqual(receipt_value["private_edge"]["certificate_sha256"], hashlib.sha256(b"pinned-certificate").hexdigest())
+            self.assertEqual(receipt_value["private_edge"]["readiness_policy_sha256"], "5" * 64)
+
+            invalid_payloads = []
+            extra_envelope = json.loads(raw)
+            extra_envelope["unreviewed"] = True
+            invalid_payloads.append(json.dumps(extra_envelope).encode("ascii"))
+            extra_check_field = json.loads(raw)
+            extra_check_field["results"][0]["unreviewed"] = True
+            invalid_payloads.append(json.dumps(extra_check_field).encode("ascii"))
+            unknown = json.loads(raw)
+            unknown["results"][0]["name"] = "unexpected-check"
+            invalid_payloads.append(json.dumps(unknown).encode("ascii"))
+            missing = json.loads(raw)
+            missing["results"].pop()
+            invalid_payloads.append(json.dumps(missing).encode("ascii"))
+            duplicate = json.loads(raw)
+            duplicate["results"].append(dict(duplicate["results"][0]))
+            invalid_payloads.append(json.dumps(duplicate).encode("ascii"))
+            non_boolean = json.loads(raw)
+            non_boolean["results"][0]["ok"] = 1
+            invalid_payloads.append(json.dumps(non_boolean).encode("ascii"))
+            invalid_payloads.append(raw.replace(b'{"ok":true,', b'{"ok":true,"ok":true,', 1))
+            for bad_raw in invalid_payloads:
+                bad_completed = subprocess.CompletedProcess(["pinned-smoke"], 0, bad_raw, b"")
+                with (
+                    mock.patch.object(candidate_host_smoke, "APP_DIR", app),
+                    mock.patch.object(candidate_host_smoke.subprocess, "run", return_value=bad_completed),
+                    self.assertRaises(candidate_host_smoke.HostSmokeError),
+                ):
+                    candidate_host_smoke._run_preopen_deploy_smoke(
+                        candidate,
+                        gate_module,
+                        operation_id="1" * 32,
+                        source_sha="2" * 40,
+                        artifact_sha256="3" * 64,
+                        ci_receipt_sha256="4" * 64,
+                        expected_csp_mode="enforce",
+                        readiness_policy_sha256="5" * 64,
+                    )
+
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory(prefix="candidate-deploy-lifecycle-", dir="/root")
         self.root = Path(self.temp.name)
@@ -91,7 +177,11 @@ class CandidateDeployLifecycleTests(unittest.TestCase):
         test_python.parent.mkdir(parents=True)
         test_python.write_text(
             "#!/usr/bin/env bash\nset -eu\n"
-            "case \"$1\" in *platform_deploy_smoke.py) printf 'smoke\\n' >> \"$PLATFORM_TEST_EVENT_LOG\" ;; *) exit 8 ;; esac\n",
+            "case \"$1\" in *platform_deploy_smoke.py) "
+            "if [[ \"$*\" == *--edge-monitor-only* ]]; then "
+            "printf 'edge-monitor\\n' >> \"$PLATFORM_TEST_EVENT_LOG\"; exit 17; "
+            "else printf 'preopen-smoke\\n' >> \"$PLATFORM_TEST_EVENT_LOG\"; fi ;; "
+            "*) exit 8 ;; esac\n",
             encoding="ascii",
         )
         test_python.chmod(0o755)
@@ -382,9 +472,11 @@ printf '{{"release_slug":"{self.target_slug}","source_git_commit":"{self.target_
         # digest before any fake service stop happens.
         gate = self.tools / "platform_nginx_public_gate.py"
         write_executable(gate, """#!/usr/bin/env python3
-import hashlib, json, os, sys
+import hashlib, json, os, runpy, sys
 from pathlib import Path
-args = sys.argv[1:]
+def _validate_candidate_host_proof_contract(proof):
+    return runpy.run_path('GATE_TOOLS_PATH')['_validate_candidate_host_proof_contract'](proof)
+args = sys.argv[1:] if __name__ == '__main__' else ['__contract_import__', '--app-dir', '/tmp', '--transaction-state', '/tmp/state', '--receipt', '/tmp/receipt']
 command = args[0]
 opts = dict(zip(args[1::2], args[2::2]))
 shared = Path(opts['--app-dir']) / 'shared'
@@ -413,21 +505,36 @@ elif command == 'stage-candidate-public':
     path = shared / '.release-public-gate-stage.json'; path.write_text(json.dumps(value,sort_keys=True,separators=(',',':'))+'\\n'); path.chmod(0o600); log('stage-public')
 elif command == 'open':
     gate = json.loads(gate_path.read_text()); gate['state'] = 'opened'; gate_path.write_text(json.dumps(gate,sort_keys=True,separators=(',',':'))+'\\n'); gate_path.chmod(0o600); log('open')
+elif command == '__contract_import__': pass
 else: raise SystemExit(9)
 """)
+        gate.write_text(gate.read_text(encoding="ascii").replace(
+            "GATE_TOOLS_PATH", str(TOOLS_ROOT / "platform_nginx_public_gate.py")
+        ), encoding="ascii")
+        gate.chmod(0o755)
         host_smoke = self.tools / "platform_candidate_host_smoke.py"
         write_executable(host_smoke, """#!/usr/bin/env python3
-import hashlib, json, os, sys
+import hashlib, json, os, runpy, sys
 from pathlib import Path
 args = dict(zip(sys.argv[1::2], sys.argv[2::2]))
 app=Path(args['--app-dir']); shared=app/'shared'; state=json.loads(Path(args['--transaction-state']).read_text())
 gate_path=Path(args['--gate-receipt']); stage_path=Path(args['--stage-receipt']); gate=json.loads(gate_path.read_text()); stage=json.loads(stage_path.read_text())
+gate_tools=runpy.run_path('GATE_TOOLS_PATH')
+preopen={'schema_version':1,'kind':'platform-candidate-preopen-deploy-smoke','status':'passed',
+ 'operation_id':gate['operation_id'],'candidate_release':state['candidate_release'],
+ 'candidate_source_sha':state['candidate_source_sha'],'candidate_artifact_sha256':state['candidate_artifact_sha256'],
+ 'candidate_ci_receipt_sha256':state['candidate_ci_receipt_sha256'],'expected_csp_mode':'enforce',
+ 'check_set_version':gate_tools['PREOPEN_DEPLOY_SMOKE_CHECK_SET_VERSION'],
+ 'check_ids':list(gate_tools['PREOPEN_DEPLOY_SMOKE_CHECKS']),
+ 'checks':{name:True for name in gate_tools['PREOPEN_DEPLOY_SMOKE_CHECKS']},'result_sha256':'a'*64,
+ 'private_edge':{'scheme':'https','host':'old-sparky.com','connect_address':'127.0.0.1','port':8443,
+ 'tls_server_name':'old-sparky.com','certificate_sha256':'b'*64,'readiness_policy_sha256':'c'*64}}
 fields=('candidate_vhost_sha256','candidate_source_vhost_sha256','candidate_renderer_sha256','candidate_nginx_dependencies_sha256','candidate_static_sha256','public_listener_inventory_sha256','candidate_unit_config_sha256')
-checks=('api_health_live','api_health_ready','api_root_json','web_root_bounded','canonical_host_sni','candidate_static_digest','candidate_nginx_config_valid','final_service_config','profiler_unset','maintenance_all_routes_closed','public_candidate_unreachable','read_only_probe_set')
-proof={'schema_version':1,'kind':'platform-candidate-host-gate','status':'passed','operation_id':gate['operation_id'],'gate_receipt_sha256':hashlib.sha256(gate_path.read_bytes()).hexdigest(),'candidate_release':state['candidate_release'],'candidate_source_sha':state['candidate_source_sha'],'candidate_artifact_sha256':state['candidate_artifact_sha256'],'candidate_ci_receipt_sha256':state['candidate_ci_receipt_sha256'],'current_before':state['current_before'],'previous_before':state['previous_before'],'checks':{name:True for name in checks},'public_gate_stage_receipt_sha256':hashlib.sha256(stage_path.read_bytes()).hexdigest(),'baseline_compatibility_receipt_sha256':state['baseline_compatibility_receipt_sha256'],'baseline_ci_receipt_sha256':state['baseline_ci_receipt_sha256']}
+proof={'schema_version':2,'kind':'platform-candidate-host-gate','status':'passed','operation_id':gate['operation_id'],'gate_receipt_sha256':hashlib.sha256(gate_path.read_bytes()).hexdigest(),'candidate_release':state['candidate_release'],'candidate_source_sha':state['candidate_source_sha'],'candidate_artifact_sha256':state['candidate_artifact_sha256'],'candidate_ci_receipt_sha256':state['candidate_ci_receipt_sha256'],'current_before':state['current_before'],'previous_before':state['previous_before'],'checks':{name:True for name in gate_tools['REQUIRED_HOST_CHECKS']},'public_gate_stage_receipt_sha256':hashlib.sha256(stage_path.read_bytes()).hexdigest(),'baseline_compatibility_receipt_sha256':state['baseline_compatibility_receipt_sha256'],'baseline_ci_receipt_sha256':state['baseline_ci_receipt_sha256'],'preopen_deploy_smoke':preopen,'preopen_deploy_smoke_sha256':hashlib.sha256((json.dumps(preopen,sort_keys=True,separators=(',',':'))+'\\n').encode()).hexdigest()}
 proof.update({name:stage[name] for name in fields}); out=Path(args['--output']); out.write_text(json.dumps(proof,sort_keys=True,separators=(',',':'))+'\\n'); out.chmod(0o600)
+with open(os.environ['PLATFORM_TEST_EVENT_LOG'],'a') as stream: stream.write('preopen-smoke\\n')
 with open(os.environ['PLATFORM_TEST_EVENT_LOG'],'a') as stream: stream.write('host-pass\\n')
-""")
+""".replace("GATE_TOOLS_PATH", str(TOOLS_ROOT / "platform_nginx_public_gate.py")))
         venv_python = self.shared / "venv" / "bin" / "python"
         write_executable(venv_python, """#!/usr/bin/env python3
 import os, sys
@@ -439,7 +546,12 @@ if name == 'platform_candidate_host_smoke.py':
     sys.argv = [script] + sys.argv[sys.argv.index(script) + 1:]
     runpy.run_path(script, run_name='__main__')
     raise SystemExit(0)
-event = {'platform_install_nginx.py':'nginx-install','platform_deploy_smoke.py':'edge-smoke',
+if name == 'platform_deploy_smoke.py':
+    event = 'edge-monitor' if '--edge-monitor-only' in sys.argv else 'preopen-smoke'
+    with open(os.environ['PLATFORM_TEST_EVENT_LOG'],'a') as out: out.write(event+'\\n')
+    if '--edge-monitor-only' in sys.argv: raise SystemExit(17)
+    raise SystemExit(0)
+event = {'platform_install_nginx.py':'nginx-install',
          'platform_live_qa_runtime_install.py':'runtime:'+action}.get(name)
 if event is None: raise SystemExit(8)
 with open(os.environ['PLATFORM_TEST_EVENT_LOG'],'a') as out: out.write(event+'\\n')
@@ -461,8 +573,9 @@ with open(os.environ['PLATFORM_TEST_EVENT_LOG'],'a') as out: out.write(event+'\\
         self.assertLess(observed.index("close"), observed.index("systemd:stop deadlock-cloudflare-ips.timer"))
         self.assertLess(observed.index("systemd:stop deadlock-api deadlock-worker deadlock-web"), observed.index("stage"))
         self.assertLess(observed.index("runtime:reconcile"), observed.index("nginx-install"))
+        self.assertLess(observed.index("preopen-smoke"), observed.index("host-pass"))
         self.assertLess(observed.index("host-pass"), observed.index("open"))
-        self.assertLess(observed.index("open"), observed.index("edge-smoke"))
+        self.assertLess(observed.index("open"), observed.index("edge-monitor"))
         open_index = observed.index("open")
         self.assertLess(observed.index("systemd:restart deadlock-api deadlock-worker deadlock-web"), open_index)
         readiness_events = [i for i, event in enumerate(observed) if event == "ready"]
@@ -473,6 +586,10 @@ with open(os.environ['PLATFORM_TEST_EVENT_LOG'],'a') as out: out.write(event+'\\
         self.assertFalse((self.shared / ".release-operation.json").exists())
         marker = f"RELEASE_DEPLOY schema=1 status=passed class=candidate-gated-deployment release_slug={self.target_slug} source_sha={self.target_sha}"
         self.assertEqual(result.stdout.splitlines()[-1], marker)
+        self.assertIn(
+            f"RELEASE_EDGE_MONITOR schema=1 status=failed release_slug={self.target_slug} source_sha={self.target_sha}",
+            result.stdout.splitlines(),
+        )
         self.assertTrue(any(line.startswith("RELEASE_PHASE_TIMING schema=1 payload_b64=") for line in result.stdout.splitlines()[:-1]))
 
     def test_host_pass_blocks_api_death_and_resume_emits_final_candidate_marker(self) -> None:
@@ -581,8 +698,32 @@ with open(os.environ['PLATFORM_TEST_EVENT_LOG'],'a') as out: out.write(event+'\\
         })
         transaction._write_record(state, transaction._record_for_write(record), creating=False)
         transaction.record_candidate_public_stage(state, stage_path=stage_path, gate_path=gate_path)
-        proof = {
+        preopen = {
             "schema_version": 1,
+            "kind": "platform-candidate-preopen-deploy-smoke",
+            "status": "passed",
+            "operation_id": operation_id,
+            "candidate_release": str(candidate),
+            "candidate_source_sha": self.target_sha,
+            "candidate_artifact_sha256": self.archive_sha,
+            "candidate_ci_receipt_sha256": self.candidate_receipt.stem,
+            "expected_csp_mode": "enforce",
+            "check_set_version": public_gate.PREOPEN_DEPLOY_SMOKE_CHECK_SET_VERSION,
+            "check_ids": list(public_gate.PREOPEN_DEPLOY_SMOKE_CHECKS),
+            "checks": {name: True for name in public_gate.PREOPEN_DEPLOY_SMOKE_CHECKS},
+            "result_sha256": "a" * 64,
+            "private_edge": {
+                "scheme": "https",
+                "host": "old-sparky.com",
+                "connect_address": "127.0.0.1",
+                "port": 8443,
+                "tls_server_name": "old-sparky.com",
+                "certificate_sha256": "b" * 64,
+                "readiness_policy_sha256": "c" * 64,
+            },
+        }
+        proof = {
+            "schema_version": 2,
             "kind": "platform-candidate-host-gate",
             "status": "passed",
             "operation_id": operation_id,
@@ -593,18 +734,13 @@ with open(os.environ['PLATFORM_TEST_EVENT_LOG'],'a') as out: out.write(event+'\\
             "candidate_ci_receipt_sha256": self.candidate_receipt.stem,
             "current_before": str(self.releases / self.baseline_slug),
             "previous_before": None,
-            "checks": {name: True for name in transaction.EXPECTED_HOST_CHECKS}
-            if hasattr(transaction, "EXPECTED_HOST_CHECKS")
-            else {name: True for name in (
-                "api_health_live", "api_health_ready", "api_root_json", "web_root_bounded",
-                "canonical_host_sni", "candidate_static_digest", "candidate_nginx_config_valid",
-                "final_service_config", "profiler_unset", "maintenance_all_routes_closed",
-                "public_candidate_unreachable", "read_only_probe_set",
-            )},
+            "checks": {name: True for name in public_gate.REQUIRED_HOST_CHECKS},
             "public_gate_stage_receipt_sha256": hashlib.sha256(stage_raw).hexdigest(),
             **fields,
             "baseline_ci_receipt_sha256": self.baseline_receipt.stem,
             "baseline_compatibility_receipt_sha256": compatibility_sha,
+            "preopen_deploy_smoke": preopen,
+            "preopen_deploy_smoke_sha256": hashlib.sha256(_json_bytes(preopen)).hexdigest(),
         }
         proof_raw = _json_bytes(proof)
         proof_path.write_bytes(proof_raw)
@@ -742,7 +878,11 @@ with open(os.environ['PLATFORM_TEST_EVENT_LOG'],'a') as out: out.write(event+'\\
             {**self._environment(), "PLATFORM_TEST_EVENT_LOG": str(events)}, resume=True
         )
         self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
-        self.assertEqual(events.read_text(encoding="ascii").splitlines(), ["open", "smoke"])
+        self.assertEqual(events.read_text(encoding="ascii").splitlines(), ["open", "edge-monitor"])
+        self.assertIn(
+            f"RELEASE_EDGE_MONITOR schema=1 status=failed release_slug={self.target_slug} source_sha={self.target_sha}",
+            resumed.stdout.splitlines(),
+        )
         marker = (
             f"RELEASE_DEPLOY schema=1 status=passed class=candidate-gated-deployment "
             f"release_slug={self.target_slug} source_sha={self.target_sha}"

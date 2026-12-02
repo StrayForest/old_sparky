@@ -438,8 +438,8 @@ non-lint direct-root closure records; all 61 runtime records and root metadata r
 unchanged. Full `npm audit`, including dev dependencies, reports zero findings.
 The lock is outside the installed 43-tool closure. Only these digests qualify;
 lock-only, `package.json`, app and P changes keep ordinary classification.
-The C19 bootstrap preflight passed these digests; C20 retains the same blobs.
-That result does not qualify C19 Security or prove installation.
+The current C22 candidate retains these exact blobs and inherits C19's
+successful preflight; this does not qualify C22 Security or prove installation.
 
 AUTO refusal before dispatch must leave app/host state unchanged; do not force
 a no-op. Follow exact-P full Security,

@@ -5077,11 +5077,26 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         app_dir = self.root / "readiness-app"
         release = app_dir / "releases" / "readiness-release"
         shared = app_dir / "shared"
-        tools = release / "tools"
-        tools.mkdir(parents=True)
+        (release / "tools").mkdir(parents=True)
         (release / "RELEASE.json").write_text(
             json.dumps({"source_git_commit": "e" * 40}) + "\n", encoding="ascii"
         )
+        (release / "RELEASE.json").chmod(0o444)
+        (app_dir / "current").symlink_to(release)
+        (release / "deploy/systemd").mkdir(parents=True)
+        nginx_snippets = release / "deploy/nginx/snippets"
+        nginx_snippets.mkdir(parents=True)
+        for relative, content in (
+            ("deploy/nginx/deadlock-platform.conf", b"fixture vhost\n"),
+            ("deploy/nginx/nginx.conf", b"fixture main config\n"),
+            (
+                "deploy/nginx/snippets/deadlock-platform-security-headers.conf",
+                b"fixture security headers\n",
+            ),
+        ):
+            source = release / relative
+            source.write_bytes(content)
+            source.chmod(0o444)
         release_manifest = (release / "RELEASE.json").read_bytes()
         (app_dir / "shared").mkdir(parents=True)
         (shared / "venv/bin").mkdir(parents=True)
@@ -5089,14 +5104,6 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             "#!/usr/bin/env bash\nexit 0\n", encoding="ascii"
         )
         (shared / "venv/bin/python").chmod(0o755)
-        units_tool = tools / "platform_install_systemd_units.sh"
-        units_tool.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="ascii")
-        units_tool.chmod(0o755)
-        (tools / "platform_install_nginx.py").write_text("pass\n", encoding="ascii")
-        (tools / "platform_live_qa_runtime_install.py").write_text(
-            "pass\n", encoding="ascii"
-        )
-        (tools / "platform_deploy_smoke.py").write_text("pass\n", encoding="ascii")
         systemctl = self.write_stateful_systemctl(
             {
                 "deadlock-api": "active",
@@ -5165,12 +5172,95 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
                 script = script.replace("sleep 1", f"{sleep} 1")
                 runtime.write_text(script, encoding="utf-8")
                 runtime.chmod(0o755)
+                # The runtime resolves its trusted helpers beside the copied
+                # CLI. These bounded doubles validate their exact arguments
+                # and target; they do not substitute for the typed C coverage.
+                reconcile_marker = self.root / f"{label}-reconcile-called"
+                installer = runtime.parent / "platform_live_qa_runtime_install.py"
+                installer.write_text(
+                    "import sys\n"
+                    "from pathlib import Path\n"
+                    f"expected_app = Path({str(app_dir)!r})\n"
+                    f"expected_release = Path({str(release)!r})\n"
+                    f"marker = Path({str(reconcile_marker)!r})\n"
+                    "if sys.argv[1:] != ['reconcile', '--app-dir', str(expected_app)]:\n"
+                    "    raise SystemExit(91)\n"
+                    "if (expected_app / 'current').resolve(strict=True) != expected_release:\n"
+                    "    raise SystemExit(92)\n"
+                    "if marker.exists() or marker.is_symlink():\n"
+                    "    raise SystemExit(93)\n"
+                    "marker.write_text('reconcile\\n', encoding='ascii')\n",
+                    encoding="ascii",
+                )
+                installer.chmod(0o444)
+                installer_metadata = installer.lstat()
+                self.assertTrue(stat.S_ISREG(installer_metadata.st_mode))
+                self.assertEqual(installer_metadata.st_uid, 0)
+                self.assertEqual(installer_metadata.st_nlink, 1)
+                self.assertEqual(stat.S_IMODE(installer_metadata.st_mode), 0o444)
+
+                runtime_units_marker = self.root / f"{label}-units-restored"
+                runtime_units = runtime.parent / "platform_install_systemd_units.sh"
+                runtime_units.write_text(
+                    "#!/usr/bin/env bash\n"
+                    "set -euo pipefail\n"
+                    f"[[ $# -eq 0 && \"${{PLATFORM_APP_DIR:-}}\" == {str(app_dir)!r} \\\n"
+                    f"  && \"${{PLATFORM_SYSTEMD_SOURCE_DIR:-}}\" == {str(release / 'deploy/systemd')!r} \\\n"
+                    f"  && \"${{PLATFORM_DEPLOY_SOURCE_DIR:-}}\" == {str(release / 'deploy')!r} \\\n"
+                    "  && -d \"$PLATFORM_SYSTEMD_SOURCE_DIR\" && ! -L \"$PLATFORM_SYSTEMD_SOURCE_DIR\" \\\n"
+                    "  && -d \"$PLATFORM_DEPLOY_SOURCE_DIR\" && ! -L \"$PLATFORM_DEPLOY_SOURCE_DIR\" \\\n"
+                    "  && \"${PLATFORM_ENABLE_SYSTEMD_UNITS:-}\" == 0 ]] || exit 94\n"
+                    f"printf '%s\\n' restored > {str(runtime_units_marker)!r}\n",
+                    encoding="ascii",
+                )
+                runtime_units.chmod(0o755)
+                runtime_nginx_marker = self.root / f"{label}-nginx-applied"
+                runtime_nginx = runtime.parent / "platform_install_nginx.py"
+                nginx_arguments = [
+                    "--source", str(release / "deploy/nginx/deadlock-platform.conf"),
+                    "--main-source", str(release / "deploy/nginx/nginx.conf"),
+                    "--snippet-source", str(release / "deploy/nginx/snippets/deadlock-platform-security-headers.conf"),
+                    "--candidate-root", str(release), "--apply", "--json",
+                ]
+                runtime_nginx.write_text(
+                    "import sys\n"
+                    "from pathlib import Path\n"
+                    f"expected = {nginx_arguments!r}\n"
+                    f"marker = Path({str(runtime_nginx_marker)!r})\n"
+                    "if sys.argv[1:] != expected:\n"
+                    "    raise SystemExit(95)\n"
+                    "candidate_root = Path(expected[7])\n"
+                    "if candidate_root.is_symlink() or not candidate_root.is_dir():\n"
+                    "    raise SystemExit(97)\n"
+                    "for index in (1, 3, 5):\n"
+                    "    source = Path(expected[index])\n"
+                    "    if source.is_symlink() or not source.is_file() or source.resolve() != source:\n"
+                    "        raise SystemExit(98)\n"
+                    "if marker.exists() or marker.is_symlink():\n"
+                    "    raise SystemExit(96)\n"
+                    "marker.write_text('applied\\n', encoding='ascii')\n",
+                    encoding="ascii",
+                )
                 self.install_test_lock_helper(runtime.parent / "platform_release_lock.sh")
                 shutil.copy2(
                     SYSTEMD_STATE_TOOL,
                     runtime.parent / "platform_release_systemd_state.py",
                 )
                 (runtime.parent / "platform_release_systemd_state.py").chmod(0o755)
+                python = shared / "venv/bin/python"
+                python.write_text(
+                    "#!/usr/bin/env bash\n"
+                    "set -euo pipefail\n"
+                    f"if [[ \"${{1:-}}\" == -I && \"${{2:-}}\" == {shlex.quote(str(installer))} ]]; then\n"
+                    "  exec /usr/bin/python3 \"$@\"\n"
+                    "fi\n"
+                    f"if [[ \"${{1:-}}\" == {shlex.quote(str(runtime_nginx))} ]]; then\n"
+                    "  exec /usr/bin/python3 \"$@\"\n"
+                    "fi\n"
+                    "exit 0\n",
+                    encoding="ascii",
+                )
+                python.chmod(0o755)
 
                 result = self.run_script(
                     runtime,
@@ -5193,6 +5283,9 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
                 )
 
                 self.assertEqual(result.returncode, expected_rc, result.stderr)
+                self.assertEqual(reconcile_marker.read_text(encoding="ascii"), "reconcile\n")
+                self.assertEqual(runtime_units_marker.read_text(encoding="ascii"), "restored\n")
+                self.assertEqual(runtime_nginx_marker.read_text(encoding="ascii"), "applied\n")
                 curl_rows = [
                     line.split("\t", 1) for line in curl_calls.read_text().splitlines()
                 ]
@@ -5355,6 +5448,11 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             }
         )
         rollback = self.copy_rollback_with_systemctl(systemctl)
+        gated_step_diagnostic = self.root / "gated-recovery-step"
+        self.instrument_gated_rollback_failure_steps(
+            rollback, gated_step_diagnostic
+        )
+        fault_reached = self.root / "systemd-clear-fault-reached"
         clear_block = (
             "    clear_rollback_systemd_state\n"
             "    /usr/bin/python3 -I \"$TRANSACTION_TOOL\" complete --state \"$TRANSACTION_STATE\"\n"
@@ -5365,6 +5463,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             rollback.read_text(encoding="utf-8").replace(
                 clear_block,
                 "    clear_rollback_systemd_state\n"
+                f"    printf '%s\\n' after_systemd_clear > {shlex.quote(str(fault_reached))}\n"
                 "    /bin/kill -KILL \"$$\"\n"
                 "    /usr/bin/python3 -I \"$TRANSACTION_TOOL\" complete --state \"$TRANSACTION_STATE\"\n",
                 1,
@@ -5381,13 +5480,34 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             check=False,
         )
         self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(
+            fault_reached.is_file(),
+            gated_step_diagnostic.read_text(encoding="ascii")
+            if gated_step_diagnostic.exists()
+            else "the injected systemd-clear boundary was not reached",
+        )
+        self.assertEqual(fault_reached.read_text(encoding="ascii"), "after_systemd_clear\n")
+        self.assertFalse(
+            gated_step_diagnostic.exists(),
+            gated_step_diagnostic.read_text(encoding="ascii")
+            if gated_step_diagnostic.exists()
+            else "",
+        )
         self.assertTrue((self.shared / STATE_NAME).exists())
         self.assertEqual(self.state_phase(), "rollback-runtime-applied")
         self.assertFalse((self.shared / ".release-systemd-state.json").exists())
         self.assertEqual((self.app_dir / "current").resolve(), previous)
         self.assertEqual((self.app_dir / "previous").resolve(), current)
+        self.assertEqual(
+            json.loads((self.shared / ".release-public-gate.json").read_bytes())["state"],
+            "opened",
+        )
 
         retry = self.copy_rollback_with_systemctl(systemctl)
+        retry_step_diagnostic = self.root / "gated-recovery-retry-step"
+        self.instrument_gated_rollback_failure_steps(
+            retry, retry_step_diagnostic
+        )
         result = self.run_script(
             retry,
             "--recover-pending",
@@ -5397,11 +5517,18 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(
+            retry_step_diagnostic.exists(),
+            retry_step_diagnostic.read_text(encoding="ascii")
+            if retry_step_diagnostic.exists()
+            else "",
+        )
         self.assertFalse((self.shared / STATE_NAME).exists())
         self.assertFalse((self.shared / ".release-systemd-state.json").exists())
 
     def test_rollback_recovery_receipt_retry_after_retained_cleanup_crash(self) -> None:
         current, previous = self.prepare_rollback_state(typed_runtime=True)
+        fault_reached = self.root / "runtime-units-fault-reached"
         systemd_restore = (
             '  PLATFORM_APP_DIR="$APP_DIR" \\\n'
             '    PLATFORM_SYSTEMD_SOURCE_DIR="$RELEASE/deploy/systemd" \\\n'
@@ -5411,10 +5538,16 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         runtime = self.copy_runtime_with_fault(
             "runtime-before-recovery-retry.sh",
             systemd_restore,
-            systemd_restore + '  /bin/kill -KILL "$$"\n',
+            systemd_restore
+            + f"  printf '%s\\n' units_restore > {shlex.quote(str(fault_reached))}\n"
+            + '  /bin/kill -KILL "$$"\n',
         )
         interrupted = self.copy_rollback_with_runtime(
             "rollback-before-recovery-retry.sh", runtime
+        )
+        interrupted_step = self.root / "initial-gated-recovery-step"
+        self.instrument_gated_rollback_failure_steps(
+            interrupted, interrupted_step
         )
         result = self.run_script(
             interrupted,
@@ -5425,25 +5558,46 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             check=False,
         )
         self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(
+            fault_reached.is_file(),
+            interrupted_step.read_text(encoding="ascii")
+            if interrupted_step.exists()
+            else "the injected unit-restore boundary was not reached",
+        )
+        self.assertEqual(fault_reached.read_text(encoding="ascii"), "units_restore\n")
+        self.assertEqual(
+            interrupted_step.read_text(encoding="ascii"),
+            "phase=rollback-runtime-pending step=runtime_prepare\n",
+        )
         self.assertEqual(self.state_phase(), "rollback-runtime-pending")
         systemd_receipt = self.shared / ".release-systemd-state.json"
         self.assertTrue(systemd_receipt.is_file())
+        self.assertEqual((self.app_dir / "current").resolve(), previous)
+        self.assertEqual((self.app_dir / "previous").resolve(), current)
+        gate_receipt = self.shared / ".release-public-gate.json"
+        self.assertEqual(json.loads(gate_receipt.read_bytes())["state"], "closed")
 
-        recovery_runtime = self.write_test_runtime_restore(expected_release=current)
+        # A pending gated rollback resumes forward to the transaction's
+        # authenticated previous_release (E), while `current` still names
+        # the pre-rollback release (C).
+        recovery_runtime = self.write_test_runtime_restore(expected_release=previous)
         recovery = self.copy_rollback_with_runtime(
             "rollback-retained-cleanup-kill.sh", recovery_runtime
         )
+        recovery_step = self.root / "retained-recovery-step"
+        self.instrument_gated_rollback_failure_steps(recovery, recovery_step)
         retained_cleanup = (
-            "  /usr/bin/python3 -I \"$TRANSACTION_TOOL\" complete-recovery \\\n"
-            "    --retain-receipt \\\n"
-            "    --state \"$TRANSACTION_STATE\"\n"
+            "  /usr/bin/python3 -I \"$TRANSACTION_TOOL\" complete \\\n"
+            "    --retain-receipt --state \"$TRANSACTION_STATE\" >/dev/null 2>/dev/null || return 1\n"
         )
         recovery_text = recovery.read_text(encoding="utf-8")
         self.assertIn(retained_cleanup, recovery_text)
         recovery.write_text(
             recovery_text.replace(
                 retained_cleanup,
-                retained_cleanup + '  /bin/kill -KILL "$$"\n',
+                retained_cleanup
+                + f"  printf '%s\\n' gated_complete_retained > {shlex.quote(str(fault_reached))}\n"
+                + '  /bin/kill -KILL "$$"\n',
                 1,
             ),
             encoding="utf-8",
@@ -5454,31 +5608,46 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             "--recover-pending",
             "--app-dir",
             str(self.app_dir),
-            env=self.runtime_env(label="current"),
+            env=self.runtime_env(label="previous"),
             check=False,
         )
         self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(self.state_phase(), "recovery-restored")
+        self.assertTrue(
+            fault_reached.is_file(),
+            "the injected gated retained-completion boundary was not reached",
+        )
+        self.assertEqual(fault_reached.read_text(encoding="ascii"), "gated_complete_retained\n")
+        self.assertFalse(recovery_step.exists())
+        self.assertEqual(self.state_phase(), "rollback-runtime-applied")
         self.assertTrue(systemd_receipt.is_file())
-        self.assertEqual((self.app_dir / "current").resolve(), current)
-        self.assertEqual((self.app_dir / "previous").resolve(), previous)
+        self.assertEqual((self.app_dir / "current").resolve(), previous)
+        self.assertEqual((self.app_dir / "previous").resolve(), current)
+        self.assertEqual(json.loads(gate_receipt.read_bytes())["state"], "opened")
+        host_proof = json.loads(
+            (self.shared / ".candidate-host-gate.json").read_bytes()
+        )
+        self.assertEqual(host_proof["candidate_release"], str(previous))
 
         retry = self.copy_rollback_with_runtime(
             "rollback-retained-cleanup-retry.sh", recovery_runtime
         )
+        retry_step = self.root / "retained-cleanup-retry-step"
+        self.instrument_gated_rollback_failure_steps(retry, retry_step)
         result = self.run_script(
             retry,
             "--recover-pending",
             "--app-dir",
             str(self.app_dir),
-            env=self.runtime_env(label="current"),
+            env=self.runtime_env(label="previous"),
             check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(retry_step.exists())
         self.assertFalse((self.shared / STATE_NAME).exists())
         self.assertFalse(systemd_receipt.exists())
-        self.assertEqual((self.app_dir / "current").resolve(), current)
-        self.assertEqual((self.app_dir / "previous").resolve(), previous)
+        self.assertEqual((self.app_dir / "current").resolve(), previous)
+        self.assertEqual((self.app_dir / "previous").resolve(), current)
+        self.assertEqual(json.loads(gate_receipt.read_bytes())["state"], "opened")
 
     def test_deploy_faults_after_units_and_restart_resume_to_commit(self) -> None:
         for label, needle in (
@@ -5636,7 +5805,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         self.assertEqual((self.app_dir / "current").resolve(), candidate)
         self.assertEqual((self.app_dir / "previous").resolve(), current)
 
-    def test_rollback_faults_in_runtime_restore_recover_original_state(self) -> None:
+    def test_rollback_faults_in_runtime_restore_resume_gated_target(self) -> None:
         for label, needle in (
             (
                 "units",
@@ -5660,13 +5829,20 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
                 self.tearDown()
                 self.setUp()
                 current, previous = self.prepare_rollback_state(typed_runtime=True)
+                fault_reached = self.root / f"runtime-{label}-fault-reached"
                 runtime = self.copy_runtime_with_fault(
                     f"runtime-{label}-kill.sh",
                     needle,
-                    f'{needle}  /bin/kill -KILL "$$"\n',
+                    needle
+                    + f"  printf '%s\\n' {label} > {shlex.quote(str(fault_reached))}\n"
+                    + '  /bin/kill -KILL "$$"\n',
                 )
                 interrupted = self.copy_rollback_with_runtime(
                     f"rollback-{label}-kill.sh", runtime
+                )
+                interrupted_step = self.root / f"rollback-{label}-first-step"
+                self.instrument_gated_rollback_failure_steps(
+                    interrupted, interrupted_step
                 )
                 result = self.run_script(
                     interrupted,
@@ -5678,28 +5854,60 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
                 )
 
                 self.assertNotEqual(result.returncode, 0)
+                self.assertTrue(
+                    fault_reached.is_file(),
+                    interrupted_step.read_text(encoding="ascii")
+                    if interrupted_step.exists()
+                    else "the injected runtime-restore boundary was not reached",
+                )
+                self.assertEqual(
+                    fault_reached.read_text(encoding="ascii"), f"{label}\n"
+                )
+                self.assertEqual(
+                    interrupted_step.read_text(encoding="ascii"),
+                    "phase=rollback-runtime-pending step=runtime_prepare\n",
+                )
                 self.assertEqual(self.state_phase(), "rollback-runtime-pending")
+                self.assertEqual((self.app_dir / "current").resolve(), previous)
+                self.assertEqual((self.app_dir / "previous").resolve(), current)
+                gate_receipt = self.shared / ".release-public-gate.json"
+                self.assertEqual(json.loads(gate_receipt.read_bytes())["state"], "closed")
                 recovery_runtime = self.write_test_runtime_restore(
-                    expected_release=current
+                    expected_release=previous
                 )
                 recovery = self.copy_rollback_with_runtime(
                     f"rollback-{label}-recover.sh", recovery_runtime
+                )
+                recovery_step = self.root / f"rollback-{label}-recovery-step"
+                self.instrument_gated_rollback_failure_steps(
+                    recovery, recovery_step
                 )
                 result = self.run_script(
                     recovery,
                     "--recover-pending",
                     "--app-dir",
                     str(self.app_dir),
-                    env=self.runtime_env(label="current"),
+                    env=self.runtime_env(label="previous"),
                     check=False,
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertFalse(recovery_step.exists())
                 self.assertFalse((self.shared / STATE_NAME).exists())
-                self.assertEqual((self.app_dir / "current").resolve(), current)
-                self.assertEqual((self.app_dir / "previous").resolve(), previous)
-                self.assertEqual(
-                    (self.shared / "venv" / "deps-version").read_text(), "new\n"
+                self.assertFalse(
+                    (self.shared / ".release-systemd-state.json").exists()
                 )
+                self.assertEqual((self.app_dir / "current").resolve(), previous)
+                self.assertEqual((self.app_dir / "previous").resolve(), current)
+                self.assertEqual(
+                    (self.shared / "venv" / "deps-version").read_text(), "old\n"
+                )
+                gate = json.loads(gate_receipt.read_bytes())
+                self.assertEqual(gate["state"], "opened")
+                self.assertEqual(gate["candidate_release"], str(previous))
+                host_proof = json.loads(
+                    (self.shared / ".candidate-host-gate.json").read_bytes()
+                )
+                self.assertEqual(host_proof["candidate_release"], str(previous))
 
     def test_install_pointer_gap_refuses_generic_recovery_then_resumes_before_current_switch(
         self,
@@ -9846,25 +10054,46 @@ def _platform_test_cache_purge_trace(
     ) -> Path:
         script = RUNTIME_RESTORE_SCRIPT.read_text()
         script = self.replace_unique_fault_needle(script, needle, replacement)
-        target = self.root / name
+        target = self.tools_dir / name
+        protected_names = (
+            "platform_live_qa_runtime_install.py",
+            "platform_release_transaction.py",
+            "platform_deploy_smoke.py",
+            "platform_install_systemd_units.sh",
+            "platform_release_systemd_state.py",
+        )
+        protected_before: dict[str, tuple[str, int, int, int, int]] = {}
+        for protected_name in protected_names:
+            protected = self.tools_dir / protected_name
+            metadata = protected.lstat()
+            self.assertTrue(stat.S_ISREG(metadata.st_mode), protected_name)
+            protected_before[protected_name] = (
+                hashlib.sha256(protected.read_bytes()).hexdigest(),
+                stat.S_IMODE(metadata.st_mode),
+                metadata.st_uid,
+                metadata.st_gid,
+                metadata.st_nlink,
+            )
         target.write_text(script)
         target.chmod(0o755)
         self.install_test_lock_helper(target.parent / "platform_release_lock.sh")
-        shutil.copy2(
-            REPO_ROOT / "platform/tools/platform_release_systemd_state.py",
-            target.parent / "platform_release_systemd_state.py",
-        )
-        (target.parent / "platform_release_systemd_state.py").chmod(0o755)
-        shutil.copy2(
-            REPO_ROOT / "platform/tools/platform_install_systemd_units.sh",
-            target.parent / "platform_install_systemd_units.sh",
-        )
         self.write_isolated_service_user_provisioner(target.parent)
         rollback_release = getattr(self, "_rollback_source_release", None)
         if isinstance(rollback_release, Path):
             self.write_isolated_nginx_state_writer(
                 target.parent, rollback_release
             )
+        for protected_name, expected in protected_before.items():
+            protected = self.tools_dir / protected_name
+            metadata = protected.lstat()
+            actual = (
+                hashlib.sha256(protected.read_bytes()).hexdigest(),
+                stat.S_IMODE(metadata.st_mode),
+                metadata.st_uid,
+                metadata.st_gid,
+                metadata.st_nlink,
+            )
+            self.assertEqual(actual, expected, protected_name)
         return target
 
     def write_isolated_service_user_provisioner(self, tools_dir: Path) -> Path:
@@ -9976,6 +10205,88 @@ def _platform_test_cache_purge_trace(
         target.write_text(script)
         target.chmod(0o755)
         return target
+
+    def instrument_gated_rollback_failure_steps(
+        self, script_path: Path, diagnostic_path: Path
+    ) -> None:
+        """Record only the failed gated-recovery step and durable phase."""
+
+        script = script_path.read_text(encoding="utf-8")
+        recorder = (
+            "test_record_gated_recovery_failure() {\n"
+            "  local step=\"$1\" phase\n"
+            "  phase=\"$(transaction_json | json_field phase 2>/dev/null || true)\"\n"
+            "  case \"$phase\" in prepared|venv-transitioned|current-switched|"
+            "pointers-switched|rollback-runtime-pending|rollback-cache-purged|"
+            "services-restarted|host-smoke-passed|nginx-applied|"
+            "rollback-runtime-applied) ;; *) phase=unknown ;; esac\n"
+            "  case \"$step\" in "
+            "prepare_bundle|install_shim|prepared_guard|capture_systemd|"
+            "verify_systemd|close_gate|bind_gate|verify_gate|exchange_venv|"
+            "phase_venv|switch_current|phase_current|switch_previous|"
+            "phase_pointers|phase_runtime_pending|select_runtime_prepare|"
+            "runtime_prepare|cache_purge|phase_cache_purged|"
+            "select_runtime_restart|runtime_restart|phase_services|"
+            "runtime_smoke|verify_restarted_systemd|finish_gated|"
+            "finish_verify_systemd|finish_verify_gate|stage_public|"
+            "record_public_stage|host_smoke|record_host_proof|"
+            "open_gate|phase_nginx|phase_runtime_applied|"
+            "complete_retained|clear_systemd|complete_final) ;; "
+            "*) step=unknown ;; esac\n"
+            f"  printf 'phase=%s step=%s\\n' \"$phase\" \"$step\" > {shlex.quote(str(diagnostic_path))} || true\n"
+            "}\n"
+        )
+        insert_before = "resume_gated_rollback_before_runtime() {"
+        self.assertEqual(script.count(insert_before), 1)
+        script = script.replace(insert_before, recorder + "\n" + insert_before, 1)
+
+        def annotate_function(
+            source: str,
+            function_start: str,
+            function_end: str,
+            steps: tuple[str, ...],
+        ) -> str:
+            start = source.index(function_start)
+            end = source.index(function_end, start + len(function_start))
+            body = source[start:end]
+            self.assertEqual(body.count("|| return 1"), len(steps))
+            for step in steps:
+                body = body.replace(
+                    "|| return 1",
+                    f"|| {{ test_record_gated_recovery_failure {step}; return 1; }}",
+                    1,
+                )
+            return source[:start] + body + source[end:]
+
+        script = annotate_function(
+            script,
+            "resume_gated_rollback_before_runtime() {",
+            "recover_rollback_to_original() {",
+            (
+                "prepare_bundle", "install_shim", "prepared_guard", "capture_systemd",
+                "verify_systemd", "close_gate", "bind_gate", "verify_gate",
+                "verify_gate", "exchange_venv", "phase_venv", "switch_current",
+                "phase_current", "switch_previous", "phase_pointers",
+                "phase_runtime_pending", "select_runtime_prepare", "runtime_prepare",
+                "cache_purge", "phase_cache_purged", "select_runtime_restart",
+                "runtime_restart", "phase_services", "runtime_smoke",
+                "verify_restarted_systemd",
+            ),
+        )
+        script = annotate_function(
+            script,
+            "finish_gated_rollback() {",
+            "resume_gated_rollback_before_runtime() {",
+            (
+                "finish_verify_systemd", "finish_verify_gate", "stage_public",
+                "record_public_stage", "host_smoke", "record_host_proof",
+                "finish_verify_systemd", "open_gate", "phase_nginx",
+                "phase_runtime_applied", "complete_retained", "clear_systemd",
+                "complete_final",
+            ),
+        )
+        script_path.write_text(script, encoding="utf-8")
+        script_path.chmod(0o755)
 
     def copy_rollback_with_systemctl(
         self, systemctl: Path, runtime_restore: Path | None = None
@@ -10297,10 +10608,20 @@ def _platform_test_cache_purge_trace(
 
         gate = self.tools_dir / "platform_nginx_public_gate.py"
         gate.write_text("""#!/usr/bin/env python3
-import hashlib, json, os, stat, sys
+import hashlib, json, os, runpy, stat, sys
 from pathlib import Path
 
-args = sys.argv[1:]
+def _validate_candidate_host_proof_contract(proof, *, allow_legacy_prior_open=False):
+    return runpy.run_path('GATE_SOURCE_PATH')['_validate_candidate_host_proof_contract'](
+        proof, allow_legacy_prior_open=allow_legacy_prior_open
+    )
+
+args = sys.argv[1:] if __name__ == '__main__' else [
+    '__contract_import__', '--app-dir', '/tmp',
+    '--transaction-state', '/tmp/shared/.release-operation.json',
+    '--receipt', '/tmp/shared/.release-public-gate.json',
+    '--drain-timeout-seconds', '1',
+]
 if not args:
     raise SystemExit(2)
 command = args[0]
@@ -10309,9 +10630,9 @@ app = Path(options['--app-dir']).resolve()
 shared = app / 'shared'
 state_path = Path(options['--transaction-state']).resolve()
 receipt_path = Path(options['--receipt']).resolve()
-if state_path != shared / '.release-operation.json' or receipt_path != shared / '.release-public-gate.json':
+if command != '__contract_import__' and (state_path != shared / '.release-operation.json' or receipt_path != shared / '.release-public-gate.json'):
     raise SystemExit('gate fixture path escaped isolated app root')
-if not state_path.is_file() or state_path.is_symlink():
+if command != '__contract_import__' and (not state_path.is_file() or state_path.is_symlink()):
     raise SystemExit('transaction journal is not a regular fixture file')
 
 def read_json(path):
@@ -10330,12 +10651,14 @@ def write_private(path, value):
     temporary.replace(path)
     path.chmod(0o600)
 
-state_raw = state_path.read_bytes()
+state_raw = b'{}' if command == '__contract_import__' else state_path.read_bytes()
 state = json.loads(state_raw)
 expected_current = state.get('current_before') or 'none'
 expected_previous = state.get('previous_before') or 'none'
 operation = state.get('operation')
-if operation == 'install':
+if command == '__contract_import__':
+    target_release = target_source = target_artifact = target_ci = prior_open = None
+elif operation == 'install':
     target_release = state.get('candidate_release')
     target_source = state.get('candidate_source_sha')
     target_artifact = state.get('candidate_artifact_sha256')
@@ -10521,9 +10844,18 @@ elif command == 'open':
     gate['candidate_vhost_identity'] = {'sha256': stage_fields['candidate_vhost_sha256'], 'mode': 0o644, 'owner': 0}
     gate['gate_snippet_open_identity'] = {'sha256': '8' * 64, 'mode': 0o644, 'owner': 0}
     write_private(receipt_path, gate)
+elif command == '__contract_import__':
+    pass
 else:
     raise SystemExit('unsupported public-gate fixture command')
 """, encoding="ascii")
+        gate.write_text(
+            gate.read_text(encoding="ascii").replace(
+                "GATE_SOURCE_PATH",
+                str(REPO_ROOT / "platform/tools/platform_nginx_public_gate.py"),
+            ),
+            encoding="ascii",
+        )
         gate.chmod(0o755)
         return gate
 
@@ -10789,6 +11121,7 @@ checks = (
     'canonical_host_sni', 'candidate_static_digest', 'candidate_nginx_config_valid',
     'final_service_config', 'profiler_unset', 'maintenance_all_routes_closed',
     'public_candidate_unreachable', 'read_only_probe_set',
+    'candidate_preopen_deploy_smoke', 'candidate_readiness_access_policy',
 )
 if (gate.get('state') != 'closed'
         or gate.get('operation') != state.get('operation')
@@ -10806,8 +11139,66 @@ if (gate.get('state') != 'closed'
         or stage.get('candidate_ci_receipt_sha256') != target_ci
         or any(not isinstance(stage.get(field), str) or len(stage[field]) != 64 for field in digest_fields)):
     raise SystemExit('candidate host proof inputs are not bound')
-proof = {
+preopen_check_ids = (
+    'release_current', 'release_previous', 'shared_env', 'release_metadata',
+    'release_standalone_server', 'release_standalone_static',
+    'release_standalone_cache_sandbox', 'service:deadlock-api',
+    'service:deadlock-worker', 'service:deadlock-web', 'service:nginx',
+    'env:PLATFORM_DATABASE_URL', 'env:PLATFORM_WEB_ORIGIN',
+    'env:PLATFORM_REDIS_URL', 'env:PLATFORM_CELERY_BROKER_URL',
+    'env:PLATFORM_CELERY_RESULT_BACKEND', 'database_select_1',
+    'direct_api_live', 'direct_api_ready', 'direct_web_root', 'direct_web_css',
+    'direct_web_api_ready', 'edge_api_ready', 'edge_web_root',
+    'edge_web_auth_login', 'edge_web_auth_register', 'edge_web_css',
+    'edge_security_auth', 'edge_security_asset_cache_busted',
+    'edge_security_apple_icon_cache_busted', 'edge_security_404',
+    'edge_csp_nonce_rotation', 'edge_csp_report_endpoint',
+)
+preopen_checks = {name: True for name in preopen_check_ids}
+# This no-host-probe fixture models the command's JSON envelope and ordered
+# check names. The fake gate checks binding and schema; real certificate and
+# rendered-policy digests are revalidated by the production gate implementation.
+fixture_smoke_payload = {
+    'ok': True,
+    'results': [
+        {'name': name, 'ok': True, 'detail': {}}
+        for name in preopen_check_ids
+    ],
+}
+fixture_smoke_stdout = (
+    json.dumps(fixture_smoke_payload, ensure_ascii=True, indent=2) + '\n'
+).encode('utf-8')
+preopen = {
     'schema_version': 1,
+    'kind': 'platform-candidate-preopen-deploy-smoke',
+    'status': 'passed',
+    'operation_id': gate['operation_id'],
+    'candidate_release': target_release,
+    'candidate_source_sha': target_source,
+    'candidate_artifact_sha256': target_artifact,
+    'candidate_ci_receipt_sha256': target_ci,
+    'expected_csp_mode': 'enforce',
+    'check_set_version': 1,
+    'check_ids': list(preopen_check_ids),
+    'checks': preopen_checks,
+    'result_sha256': hashlib.sha256(fixture_smoke_stdout).hexdigest(),
+    'private_edge': {
+        'scheme': 'https',
+        'host': 'old-sparky.com',
+        'connect_address': '127.0.0.1',
+        'port': 8443,
+        'tls_server_name': 'old-sparky.com',
+        'certificate_sha256': hashlib.sha256(b'fixture certificate DER').hexdigest(),
+        'readiness_policy_sha256': hashlib.sha256(
+            b'fixture rendered candidate readiness policy'
+        ).hexdigest(),
+    },
+}
+preopen_raw = (
+    json.dumps(preopen, sort_keys=True, separators=(',', ':')) + '\n'
+).encode('utf-8')
+proof = {
+    'schema_version': 2,
     'kind': 'platform-candidate-host-gate',
     'status': 'passed',
     'operation_id': gate['operation_id'],
@@ -10819,6 +11210,8 @@ proof = {
     'current_before': state['current_before'],
     'previous_before': state['previous_before'],
     'checks': {name: True for name in checks},
+    'preopen_deploy_smoke': preopen,
+    'preopen_deploy_smoke_sha256': hashlib.sha256(preopen_raw).hexdigest(),
     'public_gate_stage_receipt_sha256': hashlib.sha256(stage_raw).hexdigest(),
     'baseline_compatibility_receipt_sha256': state['baseline_compatibility_receipt_sha256'],
     'baseline_ci_receipt_sha256': state['baseline_ci_receipt_sha256'],

@@ -224,6 +224,105 @@ def _worker_ping(candidate: Path) -> bool:
     return True
 
 
+def _run_preopen_deploy_smoke(
+    candidate: Path,
+    gate_module: dict[str, Any],
+    *,
+    operation_id: str,
+    source_sha: str,
+    artifact_sha256: str,
+    ci_receipt_sha256: str,
+    expected_csp_mode: str,
+    readiness_policy_sha256: str,
+) -> dict[str, Any]:
+    if expected_csp_mode != "enforce":
+        raise HostSmokeError("pre-open deploy smoke requires enforced CSP")
+    current = APP_DIR / "current"
+    try:
+        if current.resolve(strict=True) != candidate.resolve(strict=True):
+            raise HostSmokeError("pre-open deploy smoke current pointer is not the candidate")
+    except OSError as exc:
+        raise HostSmokeError("pre-open deploy smoke current pointer is unavailable") from exc
+
+    smoke_path = Path(__file__).resolve().with_name("platform_deploy_smoke.py")
+    command = [
+        sys.executable,
+        "-I",
+        "-B",
+        str(smoke_path),
+        "--app-dir",
+        str(APP_DIR),
+        "--env-file",
+        str(SHARED_DIR / ".env.platform"),
+        "--edge-origin",
+        "https://old-sparky.com:8443",
+        "--private-candidate-edge",
+        "--expected-csp-mode",
+        expected_csp_mode,
+        "--json",
+    ]
+    try:
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            check=False,
+            timeout=180,
+            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise HostSmokeError("pre-open deploy smoke failed or timed out") from exc
+    raw = result.stdout
+    if result.returncode != 0 or len(raw) > 1024 * 1024:
+        raise HostSmokeError("pre-open deploy smoke did not pass")
+    payload = _strict_json(raw)
+    if set(payload) != {"ok", "results"}:
+        raise HostSmokeError("pre-open deploy smoke result schema is unexpected")
+    results = payload.get("results")
+    expected_ids = tuple(gate_module["PREOPEN_DEPLOY_SMOKE_CHECKS"])
+    if payload.get("ok") is not True or not isinstance(results, list):
+        raise HostSmokeError("pre-open deploy smoke result is malformed or failed")
+    checks: dict[str, bool] = {}
+    for item in results:
+        if (
+            not isinstance(item, dict)
+            or set(item) != {"name", "ok", "detail"}
+            or not isinstance(item.get("name"), str)
+            or type(item.get("ok")) is not bool
+            or not isinstance(item.get("detail"), (str, dict))
+            or item["name"] in checks
+        ):
+            raise HostSmokeError("pre-open deploy smoke check identifiers are malformed")
+        checks[item["name"]] = item["ok"]
+    if set(checks) != set(expected_ids) or any(value is not True for value in checks.values()):
+        raise HostSmokeError("pre-open deploy smoke check set is incomplete or failed")
+
+    certificate = gate_module["_origin_certificate_der"]()
+    return {
+        "schema_version": gate_module["PREOPEN_DEPLOY_SMOKE_SCHEMA"],
+        "kind": "platform-candidate-preopen-deploy-smoke",
+        "status": "passed",
+        "operation_id": operation_id,
+        "candidate_release": str(candidate),
+        "candidate_source_sha": source_sha,
+        "candidate_artifact_sha256": artifact_sha256,
+        "candidate_ci_receipt_sha256": ci_receipt_sha256,
+        "expected_csp_mode": expected_csp_mode,
+        "check_set_version": gate_module["PREOPEN_DEPLOY_SMOKE_CHECK_SET_VERSION"],
+        "check_ids": list(expected_ids),
+        "checks": checks,
+        "result_sha256": _sha(raw),
+        "private_edge": {
+            "scheme": "https",
+            "host": "old-sparky.com",
+            "connect_address": "127.0.0.1",
+            "port": 8443,
+            "tls_server_name": "old-sparky.com",
+            "certificate_sha256": _sha(certificate),
+            "readiness_policy_sha256": readiness_policy_sha256,
+        },
+    }
+
+
 def _write_proof(path: Path, payload: dict[str, Any]) -> None:
     raw = (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
     kind = payload.get("kind")
@@ -281,7 +380,7 @@ def _write_proof(path: Path, payload: dict[str, Any]) -> None:
 
 
 def run(app_dir: Path, candidate: Path, transaction_path: Path, gate_path: Path,
-        stage_path: Path, output: Path) -> dict[str, Any]:
+        stage_path: Path, output: Path, *, expected_csp_mode: str = "enforce") -> dict[str, Any]:
     if os.geteuid() != 0:
         raise HostSmokeError("host smoke requires root")
     if app_dir != APP_DIR or candidate.parent != APP_DIR / "releases":
@@ -340,6 +439,15 @@ def run(app_dir: Path, candidate: Path, transaction_path: Path, gate_path: Path,
     static_digest = gate_module["_static_tree_digest"](candidate)
     if static_digest != stage["candidate_static_sha256"]:
         raise HostSmokeError("candidate static tree changed after Nginx stage")
+    candidate_vhost_sha, _dependencies_sha, rendered_vhost, _source_vhost_sha, _renderer_sha = (
+        gate_module["_candidate_config_inputs"](candidate)
+    )
+    if candidate_vhost_sha != stage["candidate_vhost_sha256"]:
+        raise HostSmokeError("rendered candidate Nginx config changed after stage")
+    gate_module["_verify_candidate_configs_installed"](candidate, rendered_vhost)
+    readiness_policy_sha256 = gate_module["_candidate_readiness_access_policy_digest"](
+        rendered_vhost
+    )
     api_live_status, api_live_body, api_live_headers = gate_module["_https_response"](
         "127.0.0.1", "/api/v1/health/live", certificate, port=8443)
     api_ready_status, api_ready_body, api_ready_headers = gate_module["_https_response"](
@@ -390,8 +498,18 @@ def run(app_dir: Path, candidate: Path, transaction_path: Path, gate_path: Path,
         raise HostSmokeError("final service configuration digest is invalid")
     if not worker_ready:
         raise HostSmokeError("candidate worker readiness failed")
+    preopen_deploy_smoke = _run_preopen_deploy_smoke(
+        candidate,
+        gate_module,
+        operation_id=gate["operation_id"],
+        source_sha=source_sha,
+        artifact_sha256=artifact_sha,
+        ci_receipt_sha256=ci_receipt_sha,
+        expected_csp_mode=expected_csp_mode,
+        readiness_policy_sha256=readiness_policy_sha256,
+    )
     proof = {
-        "schema_version": 1,
+        "schema_version": gate_module["HOST_PROOF_SCHEMA"],
         "kind": "platform-candidate-host-gate",
         "status": "passed",
         "operation_id": gate["operation_id"],
@@ -413,6 +531,10 @@ def run(app_dir: Path, candidate: Path, transaction_path: Path, gate_path: Path,
         "candidate_unit_config_sha256": unit_config_digest,
         "baseline_compatibility_receipt_sha256": compatibility_digest,
         "baseline_ci_receipt_sha256": baseline_ci_digest,
+        "preopen_deploy_smoke": preopen_deploy_smoke,
+        "preopen_deploy_smoke_sha256": gate_module["_sha256"](
+            gate_module["_json_bytes"](preopen_deploy_smoke)
+        ),
     }
     # These checks are established by the helper's strict stage procedure and
     # by the probes above; the only external writes are worker broker ping.
@@ -520,7 +642,7 @@ def run_baseline_current(app_dir: Path, transaction_path: Path, gate_path: Path,
     gate_module["_verify_candidate_configs_installed"](baseline, rendered_vhost)
     gate_module["_run"]([gate_module["NGINX_BIN"], "-t"], timeout=30)
     config_digest, listener_inventory = gate_module["_check_config_dump"](maintenance=True, candidate=True)
-    checks = {name: True for name in gate_module["REQUIRED_HOST_CHECKS"]}
+    checks = {name: True for name in gate_module["REQUIRED_BASELINE_HOST_CHECKS"]}
     proof = {
         "schema_version": 1,
         "kind": "platform-baseline-current-host-gate",
@@ -559,6 +681,8 @@ def main() -> int:
     parser.add_argument("--transaction-state", type=Path, required=True)
     parser.add_argument("--gate-receipt", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    if not baseline_mode:
+        parser.add_argument("--expected-csp-mode", choices=("enforce",), default="enforce")
     args = parser.parse_args()
     try:
         if baseline_mode:
@@ -566,7 +690,8 @@ def main() -> int:
             print(json.dumps(result, sort_keys=True))
             return 0
         result = run(args.app_dir, args.candidate_release, args.transaction_state,
-                     args.gate_receipt, args.stage_receipt, args.output)
+                     args.gate_receipt, args.stage_receipt, args.output,
+                     expected_csp_mode=args.expected_csp_mode)
         print(json.dumps(result, sort_keys=True))
         return 0
     except (HostSmokeError, OSError, ValueError, subprocess.SubprocessError) as exc:
