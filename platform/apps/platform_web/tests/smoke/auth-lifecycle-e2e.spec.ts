@@ -70,6 +70,23 @@ function emitAuthDiagnostic(
   }
 }
 
+type AuthLoginDiagnosticStage = "04-change-password-and-relogin";
+
+function emitAuthLoginFailure(stage: AuthLoginDiagnosticStage, status: number | null, pathname: string): void {
+  const loginStatus = Number.isInteger(status) && status !== null && status >= 100 && status <= 599
+    ? String(status)
+    : "none";
+  const path = pathname === "/" ? "home"
+    : pathname === "/auth/login" ? "login"
+      : pathname === "/profile" || pathname.startsWith("/profile/") ? "profile"
+        : "other";
+  try {
+    process.stdout.write(`AUTH_E2E_LOGIN_FAILURE stage=${stage} login_status=${loginStatus} path=${path}\n`);
+  } catch {
+    // Diagnostics must never alter the auth test result.
+  }
+}
+
 async function diagnosticSubstep<T>(
   stage: AuthDiagnosticStage,
   substep: AuthDiagnosticSubstep,
@@ -201,7 +218,11 @@ async function profileLogout(page: Page, context: BrowserContext): Promise<void>
   await expectSessionStatus(context, 401);
 }
 
-async function loginThroughUi(page: Page, password: string): Promise<void> {
+async function loginThroughUi(
+  page: Page,
+  password: string,
+  diagnosticStage?: AuthLoginDiagnosticStage
+): Promise<void> {
   await page.context().clearCookies();
   await page.goto("/auth/login?returnTo=%2Fprofile%2Fme");
   const form = page.locator("form#login-form");
@@ -209,8 +230,38 @@ async function loginThroughUi(page: Page, password: string): Promise<void> {
   await form.locator('input[name="current_password"]').fill(password);
   await form.locator('button[type="submit"]').click();
   await expect(page.locator(".auth-turnstile")).toBeVisible();
-  await deliver(page, "valid", "login");
-  await expect(page).toHaveURL(/\/profile(?:\/me)?(?:\?|$)/u);
+  let loginStatus: number | null = null;
+  const onResponse = (response: import("@playwright/test").Response): void => {
+    try {
+      const request = response.request();
+      const url = new URL(response.url());
+      if (request.method() === "POST" && url.origin === API_ORIGIN && url.pathname === "/api/v1/auth/login") {
+        loginStatus = response.status();
+      }
+    } catch {
+      // Ignore uninspectable responses; never include response details.
+    }
+  };
+  if (diagnosticStage) page.on("response", onResponse);
+  try {
+    await deliver(page, "valid", "login");
+    try {
+      await expect(page).toHaveURL(/\/profile(?:\/me)?(?:\?|$)/u);
+    } catch (error) {
+      if (diagnosticStage) {
+        let pathname = "";
+        try {
+          pathname = new URL(page.url()).pathname;
+        } catch {
+          // An unavailable URL maps to the fixed "other" category.
+        }
+        emitAuthLoginFailure(diagnosticStage, loginStatus, pathname);
+      }
+      throw error;
+    }
+  } finally {
+    if (diagnosticStage) page.off("response", onResponse);
+  }
   await expectSessionStatus(page.context(), 200);
 }
 
@@ -358,7 +409,7 @@ test("auth lifecycle uses the real API, local mail capture, and strict verificat
       await expectSessionStatus(resetPage.context(), 200);
       await profileLogout(resetPage, resetPage.context());
       await resetPage.context().clearCookies();
-      await loginThroughUi(resetPage, REGISTRATION_PASSWORD);
+      await loginThroughUi(resetPage, REGISTRATION_PASSWORD, "04-change-password-and-relogin");
       await profileLogout(resetPage, resetPage.context());
 
       const finalStats = await stats();

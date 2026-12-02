@@ -134,6 +134,7 @@ assert.match(nextLauncher, /env,\s*stdio:\s*"ignore"/u);
 assert.doesNotMatch(nextLauncher, /\.\.\.process\.env/u);
 
 assert.match(config, /testMatch:\s*"\*\*\/auth-lifecycle-e2e\.spec\.ts"/u);
+assert.doesNotMatch(config, /^\s*projects\s*:/mu);
 assert.match(config, /retries:\s*0/u);
 assert.match(config, /trace:\s*"off"/u);
 assert.match(config, /video:\s*"off"/u);
@@ -183,6 +184,7 @@ try {
 }
 assert.match(liveConfig, /testIgnore:\s*\["auth-lifecycle-e2e\.spec\.ts"\]/u);
 assert.match(reporter, /const EXPECTED_TESTS = new Set\(\[/u);
+assert.match(reporter, /const EXPECTED_PROJECT_NAME = ""/u);
 assert.match(reporter, /function isExpectedTest\(test\)/u);
 assert.match(reporter, /onError\(error\)/u);
 assert.match(reporter, /process\.argv\.includes\("--list"\)/u);
@@ -196,9 +198,14 @@ assert.match(reporter, /AUTH_E2E status=\$\{status\} tests=/u);
 assert.match(reporter, /AUTH_E2E_FAILURE test=auth-lifecycle stage=\$\{stage\} category=\$\{category\} source=\$\{source\}/u);
 assert.match(reporter, /const EXPECTED_STEPS = new Set\(\[/u);
 assert.match(reporter, /const SAFE_SUBSTEPS = new Map\(\[/u);
+assert.match(reporter, /const LOGIN_FAILURE_MARKER = \/\^AUTH_E2E_LOGIN_FAILURE/u);
 assert.match(reporter, /onStdOut\(chunk, test\)/u);
 assert.ok(spec.includes("AUTH_E2E_SUBSTEP event=start stage=${stage} step=${substep} outcome=started elapsed_ms=0"));
 assert.ok(spec.includes("AUTH_E2E_SUBSTEP event=end stage=${stage} step=${substep} outcome=${outcome} elapsed_ms=${elapsedMs}"));
+assert.match(spec, /url\.origin === API_ORIGIN && url\.pathname === "\/api\/v1\/auth\/login"/u);
+assert.match(spec, /page\.off\("response", onResponse\)/u);
+assert.match(spec, /throw error;\s*\}\s*\}\s*finally \{/u);
+assert.match(spec, /AUTH_E2E_LOGIN_FAILURE stage=\$\{stage\} login_status=\$\{loginStatus\} path=\$\{path\}/u);
 assert.match(spec, /event: "start" \| "end"/u);
 assert.match(spec, /"session-invalidation"/u);
 assert.match(spec, /"extra-context-close"/u);
@@ -212,7 +219,8 @@ assert.doesNotMatch(reporter, /process\.stdout\.write\([^\n]*error\.message/u);
 const authTitle = "auth lifecycle uses the real API, local mail capture, and strict verification";
 const authSpecPath = path.join(webRoot, "tests/smoke/auth-lifecycle-e2e.spec.ts");
 const expectedCase = (title = authTitle) => ({
-  titlePath: () => ["", "chromium", "tests/smoke/auth-lifecycle-e2e.spec.ts", title],
+  parent: { project: () => ({ name: "" }) },
+  titlePath: () => ["", "", "tests/smoke/auth-lifecycle-e2e.spec.ts", title],
   location: { file: authSpecPath, line: 177 }
 });
 function exerciseReporter({
@@ -336,6 +344,37 @@ const unassociatedOtherStage = exerciseReporter({
   authSubstepTest: null
 });
 assert.doesNotMatch(unassociatedOtherStage.output, /AUTH_E2E_SUBSTEP/u);
+const loginFailureMarker = "AUTH_E2E_LOGIN_FAILURE stage=04-change-password-and-relogin login_status=401 path=login";
+const safeLoginFailure = exerciseReporter({
+  attempts: [expectedAttempt],
+  authSubstepOutput: `${loginFailureMarker}\n`
+});
+assert.match(safeLoginFailure.output, /AUTH_E2E_LOGIN_FAILURE stage=04-change-password-and-relogin login_status=401 path=login/u);
+for (const invalidLoginMarker of [
+  "AUTH_E2E_LOGIN_FAILURE stage=unlisted login_status=401 path=login",
+  "AUTH_E2E_LOGIN_FAILURE stage=04-change-password-and-relogin login_status=600 path=login",
+  "AUTH_E2E_LOGIN_FAILURE stage=04-change-password-and-relogin login_status=401 path=https://secret.invalid/profile?token=secret-sentinel",
+  "AUTH_E2E_LOGIN_FAILURE stage=04-change-password-and-relogin login_status=401 path=login url=https://secret.invalid password=secret-sentinel",
+  "AUTH_E2E_LOGIN_FAILURE stage=04-change-password-and-relogin login_status=401 path=login body=secret-sentinel"
+]) {
+  const invalid = exerciseReporter({
+    attempts: [expectedAttempt],
+    authSubstepOutput: `${invalidLoginMarker}\n`
+  });
+  assert.doesNotMatch(invalid.output, /AUTH_E2E_LOGIN_FAILURE/u);
+  assert.doesNotMatch(invalid.output, /secret-sentinel|password=|body=|https:\/\//u);
+}
+const otherProjectCase = {
+  ...expectedCase(),
+  parent: { project: () => ({ name: "webkit" }) },
+  titlePath: () => ["", "webkit", "tests/smoke/auth-lifecycle-e2e.spec.ts", authTitle]
+};
+const otherProjectLogin = exerciseReporter({
+  cases: [otherProjectCase],
+  authSubstepOutput: `${loginFailureMarker}\n`,
+  authSubstepTest: otherProjectCase
+});
+assert.doesNotMatch(otherProjectLogin.output, /AUTH_E2E_LOGIN_FAILURE/u);
 for (const invalidMarker of [
   "AUTH_E2E_SUBSTEP event=start stage=unlisted-stage step=session-invalidation outcome=started elapsed_ms=0",
   "AUTH_E2E_SUBSTEP event=end stage=cleanup step=unknown-close outcome=failed elapsed_ms=1",
