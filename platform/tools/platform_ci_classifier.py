@@ -254,6 +254,15 @@ HOST_TOOLS_PROVISIONING_FILES = frozenset(
     }
 )
 
+# This exact evidence-only publisher may accompany a C source range, but it is
+# not installed as part of the host-tools generation. It does not qualify as a
+# C route by itself; a range must also contain an existing host-tools source
+# member. Keep the workflow in RECOVERY_BOOTSTRAP_FILES for its standalone
+# recovery-publisher route.
+HOST_TOOLS_C_ROUTE_COMPANION_FILES = frozenset(
+    {".github/workflows/platform-production-recovery-bootstrap-publish.yml"}
+)
+
 CANDIDATE_PACKAGING_FILES = frozenset(
     {
         ".github/workflows/platform-host-tools-candidate.yml",
@@ -298,10 +307,11 @@ HOST_TOOLS_RUNTIME_TEST_FILES = frozenset(
 )
 C_RUNTIME_ENTRYPOINTS = frozenset(
     {
-        # The immutable release controller may pair with the C LiveQA helper
-        # for receipt-bound retained-install recovery. It is not a general
-        # exemption for app or unrelated runtime changes.
+        # Immutable C release controllers may pair with the LiveQA helper for
+        # receipt-bound retained-install recovery or normal rollback. This is
+        # not a general exemption for app or unrelated runtime changes.
         "platform/tools/platform_release_deploy.sh",
+        "platform/tools/platform_release_rollback.sh",
         "platform/tools/platform_recover_pending.sh",
         "platform/tools/platform_release_restore_runtime.sh",
         "platform/tools/platform_recovery_bootstrap.py",
@@ -620,7 +630,7 @@ def _is_candidate_packaging_only(files: Sequence[str]) -> bool:
 
 
 def _is_host_tools_provisioning_only(files: Sequence[str]) -> bool:
-    """Recognize the exact trusted C controller source family plus docs."""
+    """Recognize C host sources, docs, and the exact publisher companion."""
 
     files = route_files_without_root_guide(files)
     # Runtime-sensitive helpers stay on the deployable route when changed on
@@ -638,19 +648,23 @@ def _is_host_tools_provisioning_only(files: Sequence[str]) -> bool:
             or any(path in C_RUNTIME_ENTRYPOINTS for path in files)
         )
         and all(
-            path in HOST_TOOLS_PROVISIONING_FILES or path.startswith(DOCS_PREFIX)
+            path in HOST_TOOLS_PROVISIONING_FILES
+            or path in HOST_TOOLS_C_ROUTE_COMPANION_FILES
+            or path.startswith(DOCS_PREFIX)
             for path in files
         )
     )
 
 
 def _is_host_tools_c_bootstrap_only(files: Sequence[str]) -> bool:
-    """Require the exact C source family plus docs, without companions."""
+    """Require C host sources, docs, and the approved publisher companion."""
 
     return bool(
         _is_host_tools_provisioning_only(files)
         and all(
-            path in HOST_TOOLS_PROVISIONING_FILES or path.startswith(DOCS_PREFIX)
+            path in HOST_TOOLS_PROVISIONING_FILES
+            or path in HOST_TOOLS_C_ROUTE_COMPANION_FILES
+            or path.startswith(DOCS_PREFIX)
             for path in files
         )
     )

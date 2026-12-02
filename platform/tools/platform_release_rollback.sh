@@ -243,7 +243,10 @@ select_rollback_runtime() {
   fi
   if [[ "$target_source_sha" == "6343099bb7686671bdef49d0c4ecd10f21ef19d2" ]]; then
     # Preserve the existing receipt-bound reporter-omission exception.
-    ROLLBACK_RECONCILE_ARGS=(--rollback-reconcile-transaction "$TRANSACTION_STATE")
+    ROLLBACK_RECONCILE_ARGS=(
+      --rollback-reconcile-transaction "$TRANSACTION_STATE"
+      --transaction-source-release "$current_before"
+    )
   fi
   if [[ ! -f "$current_installer" || -L "$current_installer" || ! -x "$current_installer" ]]; then
     public_status failed runtime >&2
@@ -256,9 +259,13 @@ select_rollback_runtime() {
   # installer; any other refusal fails closed.
   if /usr/bin/python3 -I "$current_installer" rollback-check \
     --app-dir "$APP_DIR" --target-release "$release" \
-    --rollback-transaction "$TRANSACTION_STATE" >/dev/null 2>/dev/null; then
+    --rollback-transaction "$TRANSACTION_STATE" \
+    --transaction-source-release "$current_before" >/dev/null 2>/dev/null; then
     ROLLBACK_RUNTIME_INSTALLER="$current_installer"
-    ROLLBACK_RECONCILE_ARGS=(--rollback-reconcile-transaction "$TRANSACTION_STATE")
+    ROLLBACK_RECONCILE_ARGS=(
+      --rollback-reconcile-transaction "$TRANSACTION_STATE"
+      --transaction-source-release "$current_before"
+    )
   else
     check_status=$?
     public_status failed runtime >&2

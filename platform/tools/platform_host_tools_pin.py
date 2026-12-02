@@ -589,8 +589,10 @@ def validate_c_bootstrap(
 
     This is intentionally narrower than ``resolve_pin``. It proves the active
     installed generation remains pinned to immutable C2, and independently
-    validates the exact candidate C bundle closure. It emits no SHA and never
-    supplies deployment authority.
+    validates the exact candidate C bundle closure. The classifier's exact
+    evidence-only publisher companion may accompany a host-tools source member,
+    but it is not part of the installed closure and cannot qualify by itself.
+    It emits no SHA and never supplies deployment authority.
     """
     if expected_repository != EXPECTED_REPOSITORY:
         raise HostToolsPinError("host-tools repository policy is invalid")
@@ -611,9 +613,15 @@ def validate_c_bootstrap(
         raise HostToolsPinError("C bootstrap full-gate declaration is invalid") from exc
     try:
         if __package__:
-            from .platform_ci_classifier import FULL_GATE_IDS, HOST_TOOLS_PROVISIONING_FILES
+            from .platform_ci_classifier import (
+                FULL_GATE_IDS,
+                _is_host_tools_c_bootstrap_only,
+            )
         else:  # pragma: no cover - exercised by the runner-side CLI
-            from platform_ci_classifier import FULL_GATE_IDS, HOST_TOOLS_PROVISIONING_FILES
+            from platform_ci_classifier import (
+                FULL_GATE_IDS,
+                _is_host_tools_c_bootstrap_only,
+            )
     except ImportError as exc:  # pragma: no cover - a broken verifier package
         raise HostToolsPinError("C bootstrap classifier contract is unavailable") from exc
     if gates != list(FULL_GATE_IDS):
@@ -652,11 +660,7 @@ def validate_c_bootstrap(
         raise HostToolsPinError("C bootstrap changed-file list is invalid") from exc
     if not changed_paths or len(changed_paths) != len(set(changed_paths)):
         raise HostToolsPinError("C bootstrap changed-file list is invalid")
-    allowed_changed = set(HOST_TOOLS_PROVISIONING_FILES)
-    if any(
-        path not in allowed_changed and not path.startswith("platform/docs/")
-        for path in changed_paths
-    ) or not any(path in allowed_changed for path in changed_paths):
+    if not _is_host_tools_c_bootstrap_only(changed_paths):
         raise HostToolsPinError("C bootstrap changed paths escape the closed family")
     remote_repository = _repository_from_remote(
         _git(source_root, "remote", "get-url", "origin")

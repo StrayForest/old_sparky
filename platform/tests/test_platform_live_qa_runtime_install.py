@@ -426,6 +426,17 @@ class LiveQaRuntimeInstallTests(unittest.TestCase):
         self.assertIn("rollback-check", rollback)
         self.assertIn("--target-release \"$release\"", rollback)
         self.assertIn("--rollback-transaction \"$TRANSACTION_STATE\"", rollback)
+        self.assertIn('--transaction-source-release "$current_before"', rollback)
+        self.assertRegex(
+            rollback,
+            r'--rollback-transaction "\$TRANSACTION_STATE" \\\n\s+--transaction-source-release "\$current_before"',
+        )
+        self.assertRegex(
+            rollback,
+            r'ROLLBACK_RECONCILE_ARGS=\(\s+--rollback-reconcile-transaction '
+            r'"\$TRANSACTION_STATE"\s+--transaction-source-release '
+            r'"\$current_before"\s+\)',
+        )
         self.assertIn('public_status failed runtime >&2', rollback)
         self.assertNotIn('"$check_status" -eq 2', rollback)
         self.assertIn('"$previous_before" != "$release"', rollback)
@@ -4671,6 +4682,20 @@ os._exit(0)
 
                     shared = app_dir / "shared"
                     shared.mkdir(mode=0o700)
+                    executor_tools = (
+                        shared / ".release-recovery" / "generations" / ("b" * 64) / "tools"
+                    )
+                    executor_tools.mkdir(mode=0o700, parents=True)
+                    executor_installer = (
+                        executor_tools / "platform_live_qa_runtime_install.py"
+                    )
+                    executor_installer.write_bytes(SCRIPT.read_bytes())
+                    os.chmod(executor_installer, 0o444)
+                    executor_transaction_tool = (
+                        executor_tools / "platform_release_transaction.py"
+                    )
+                    executor_transaction_tool.write_bytes(transaction_source.read_bytes())
+                    os.chmod(executor_transaction_tool, 0o444)
                     transaction_state = shared / ".release-operation.json"
                     snapshot = changed_release / ".rollback/shared-venv-before-install"
                     create = subprocess.run(
@@ -4742,9 +4767,8 @@ os._exit(0)
                         )
                         self.assertEqual(result.returncode, 0, result.stderr)
 
-                    current_installer = changed_release / "tools/platform_live_qa_runtime_install.py"
                     with (
-                        mock.patch.object(runtime, "__file__", str(current_installer)),
+                        mock.patch.object(runtime, "__file__", str(executor_installer)),
                         mock.patch.object(
                             runtime, "_validate_runtime_source",
                             wraps=ORIGINAL_VALIDATE_RUNTIME_SOURCE,
@@ -4755,19 +4779,47 @@ os._exit(0)
                             CHROMIUM_SANDBOX_SHA256=sandbox_sha,
                         ),
                     ):
+                        with self.assertRaises(runtime.InstallerError):
+                            runtime.rollback_check(
+                                app_dir, transaction_state, repaired_release,
+                            )
+                        with self.assertRaises(runtime.InstallerError):
+                            runtime.rollback_check(
+                                app_dir,
+                                transaction_state,
+                                repaired_release,
+                                transaction_source_release=repaired_release,
+                            )
                         self.assertTrue(
-                            runtime.rollback_check(app_dir, transaction_state, repaired_release)
+                            runtime.rollback_check(
+                                app_dir,
+                                transaction_state,
+                                repaired_release,
+                                transaction_source_release=changed_release,
+                            )
                         )
+                        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                            self.assertEqual(
+                                runtime.main([
+                                    "rollback-check", "--app-dir", str(app_dir),
+                                    "--target-release", str(repaired_release),
+                                    "--rollback-transaction", str(transaction_state),
+                                ]),
+                                1,
+                            )
                         self.assertEqual(
                             runtime.main([
                                 "rollback-check", "--app-dir", str(app_dir),
                                 "--target-release", str(repaired_release),
                                 "--rollback-transaction", str(transaction_state),
+                                "--transaction-source-release", str(changed_release),
                             ]),
                             0,
                         )
                         restored = runtime.reconcile(
-                            app_dir, rollback_transaction=transaction_state,
+                            app_dir,
+                            rollback_transaction=transaction_state,
+                            transaction_source_release=changed_release,
                         )
                         self.assertEqual(restored["source_sha"], repaired_sha)
                     (app_dir / "current").unlink()

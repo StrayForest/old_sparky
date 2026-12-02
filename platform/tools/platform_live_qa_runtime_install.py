@@ -3641,6 +3641,8 @@ def rollback_check(
     app_dir: Path,
     transaction_state: Path,
     target_release: Path,
+    *,
+    transaction_source_release: Path | None = None,
 ) -> bool:
     """Prove that the current installer can safely reactivate a typed target.
 
@@ -3661,7 +3663,10 @@ def rollback_check(
         raise InstallerError("typed rollback check requires a retained rollback phase")
     try:
         legacy = _rollback_reconcile_is_authorized(
-            app_dir, transaction_state, target_release,
+            app_dir,
+            transaction_state,
+            target_release,
+            transaction_source_release,
         )
     except InstallerError as exc:
         if str(exc) == "rollback runtime target is not the legacy source":
@@ -4157,6 +4162,7 @@ def parser() -> argparse.ArgumentParser:
     rollback_check_parser.add_argument("--app-dir", type=Path, default=APP_DIR)
     rollback_check_parser.add_argument("--target-release", type=Path, required=True)
     rollback_check_parser.add_argument("--rollback-transaction", type=Path, required=True)
+    rollback_check_parser.add_argument("--transaction-source-release", type=Path)
     recovery_check_parser = subparsers.add_parser("recovery-check")
     recovery_check_parser.add_argument("--app-dir", type=Path, default=APP_DIR)
     recovery_check_parser.add_argument("--target-release", type=Path, required=True)
@@ -4231,6 +4237,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.app_dir,
                 args.rollback_transaction,
                 args.target_release,
+                transaction_source_release=args.transaction_source_release,
             )
             if not applicable:
                 print("LIVE_QA_RUNTIME_ROLLBACK_CHECK status=not_applicable")

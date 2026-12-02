@@ -292,12 +292,13 @@ Before the rollback pointer switch, the tool creates the separate root-owned
 enablement state of the closed platform-owned service/timer set and the
 pre-rollback release identities. Both receipts carry one immutable operation ID;
 the systemd receipt also carries digest manifests for both rollback targets'
-runtime data. Recovery executes the immutable C runtime helper. The M8 rollback
-reconcile passes `--transaction-source-release`, bound to journal
-`current_before`; its restored target remains `previous_before`. Retained-install
-recovery passes the same option to `recovery-check` and its following rollback
-reconcile, bound to the journal candidate; the recovery target remains
-`current_before`. Recovery
+runtime data. After checking receipt operation, phase, current pointer and
+candidate, normal rollback passes journal `current_before` as
+`--transaction-source-release` to `rollback-check` and runtime restore; the
+immutable C helper path does not select the source. M8 rollback reconcile also
+passes that option bound to `current_before`, targeting `previous_before`.
+Retained-install recovery binds its journal candidate for `recovery-check` and
+rollback reconcile, targeting `current_before`. Recovery
 validates IDs, paths, inode identities and the target manifest before helper
 or systemd action, then restores enablement without `--now` and active state
 only for the recorded units.

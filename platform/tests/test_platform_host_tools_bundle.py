@@ -3988,6 +3988,7 @@ class HostToolsBundleTests(unittest.TestCase):
         root: Path,
         *,
         extra_changed_path: str | None = None,
+        changed_source_paths: tuple[str, ...] = (),
         change_pin: bool = False,
         corrupt_old_pin_record: bool = False,
         missing_candidate_member: bool = False,
@@ -4097,6 +4098,15 @@ class HostToolsBundleTests(unittest.TestCase):
             extra = source_root / extra_changed_path
             extra.parent.mkdir(parents=True, exist_ok=True)
             extra.write_text("unapproved\n", encoding="ascii")
+        for relative in changed_source_paths:
+            changed_path = source_root / relative
+            changed_path.parent.mkdir(parents=True, exist_ok=True)
+            if relative.startswith("platform/tools/") and changed_path.exists():
+                changed_path.write_bytes(
+                    changed_path.read_bytes() + b"\n# C18 source-range fixture\n"
+                )
+            else:
+                changed_path.write_text("C18 source-range fixture\n", encoding="ascii")
         subprocess.run(
             ["/usr/bin/git", "-C", str(source_root), "add", "-A"], check=True
         )
@@ -4129,9 +4139,53 @@ class HostToolsBundleTests(unittest.TestCase):
 
     def test_c_bootstrap_validation_is_no_output_and_checks_two_source_generations(self) -> None:
         with tempfile.TemporaryDirectory(prefix="c-bootstrap-valid-") as temporary:
-            source_root, before_sha, target_sha = self._c_bootstrap_git_fixture(Path(temporary))
-            result = self._validate_c_bootstrap_fixture(source_root, before_sha, target_sha)
-            self.assertIsNone(result)
+            fixture_root = Path(temporary)
+            source_ranges = (
+                (
+                    "original-six",
+                    (
+                        "platform/docs/CURRENT.md",
+                        "platform/docs/release-state-machine.md",
+                        "platform/tests/test_platform_live_qa_runtime_install.py",
+                        "platform/tests/test_platform_release_recovery_boundaries.py",
+                        "platform/tools/platform_live_qa_runtime_install.py",
+                        "platform/tools/platform_release_rollback.sh",
+                    ),
+                ),
+                (
+                    "complete-c18-composition",
+                    (
+                        ".github/workflows/platform-production-recovery-bootstrap-publish.yml",
+                        "platform/docs/CURRENT.md",
+                        "platform/docs/adr/production-host-tools-provisioning.md",
+                        "platform/docs/release-state-machine.md",
+                        "platform/docs/test-suite-governance.md",
+                        "platform/tests/test_platform_ci_classifier.py",
+                        "platform/tests/test_platform_host_tools_bundle.py",
+                        "platform/tests/test_platform_live_qa_runtime_install.py",
+                        "platform/tests/test_platform_release_recovery_boundaries.py",
+                        "platform/tools/platform_ci_classifier.py",
+                        "platform/tools/platform_host_tools_pin.py",
+                        "platform/tools/platform_live_qa_runtime_install.py",
+                        "platform/tools/platform_release_rollback.sh",
+                    ),
+                ),
+            )
+            self.assertEqual(len(pin.CANDIDATE_RELEASE_HOST_TOOL_NAMES), 43)
+            self.assertNotIn(
+                "platform-production-recovery-bootstrap-publish.yml",
+                bundle.HOST_TOOL_FILES,
+            )
+            for name, changed_paths in source_ranges:
+                with self.subTest(source_range=name):
+                    source_root, before_sha, target_sha = self._c_bootstrap_git_fixture(
+                        fixture_root / name,
+                        changed_source_paths=changed_paths,
+                    )
+                    result = self._validate_c_bootstrap_fixture(
+                        source_root, before_sha, target_sha
+                    )
+                    self.assertIsNone(result)
 
     def test_c_bootstrap_validation_rejects_untrusted_route_metadata(self) -> None:
         with tempfile.TemporaryDirectory(prefix="c-bootstrap-route-") as temporary:
@@ -4152,8 +4206,58 @@ class HostToolsBundleTests(unittest.TestCase):
                     )
 
     def test_c_bootstrap_validation_rejects_paths_pin_and_immutable_closure_drift(self) -> None:
+        installer = "platform/tools/platform_live_qa_runtime_install.py"
+        rollback = "platform/tools/platform_release_rollback.sh"
         fixtures = (
             {"extra_changed_path": "platform/apps/not-c.py"},
+            {
+                "changed_source_paths": (
+                    ".github/workflows/platform-production-recovery-bootstrap-publish.yml",
+                )
+            },
+            {
+                "changed_source_paths": (
+                    installer,
+                    rollback,
+                    ".github/workflows/platform-unreviewed-controller.yml",
+                )
+            },
+            {
+                "changed_source_paths": (
+                    installer,
+                    rollback,
+                    ".github/workflows/platform-production-deploy.yml",
+                )
+            },
+            {
+                "changed_source_paths": (
+                    installer,
+                    rollback,
+                    ".github/workflows/platform-host-tools-candidate.yml",
+                )
+            },
+            {
+                "changed_source_paths": (
+                    installer,
+                    rollback,
+                    "platform/contracts/host_tools_pin.json",
+                )
+            },
+            {
+                "changed_source_paths": (
+                    installer,
+                    rollback,
+                    ".github/workflows/platform-production-recovery-bootstrap-build.yml",
+                )
+            },
+            {"changed_source_paths": (installer,)},
+            {
+                "changed_source_paths": (
+                    installer,
+                    rollback,
+                    "platform/tools/platform_live_qa_guard.py",
+                )
+            },
             {"change_pin": True},
             {"corrupt_old_pin_record": True},
             {"missing_candidate_member": True},

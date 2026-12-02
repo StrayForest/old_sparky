@@ -21,16 +21,30 @@ belong in the linked owner documents below.
   host-tools generation remains
   `72fe25d48bb306daf8d7f3edca631d0bb1a336ea`; the host-tools pin and app
   release are separate identities.
-- Candidate-release gating C16 at
-  `62bad1fb17e9d49e20ecf94b86c126c278f2dc6e` failed exact-SHA `Platform
-  security and build` run `46556138746`. Its recovery-boundaries shard reported
-  93 tests, 8 failures and no errors; the backend aggregate and final status
-  also failed. All other required gates passed, including the host-tools C2
-  preflight and web hermetic core. C17 carries seven recovery-fixture
-  corrections and adds copied-CLI diagnostic instrumentation for the remaining
-  rollback cache-purge failure; its root cause remains unknown. The exact-SHA
-  hosted result is pending. The prepared P source remains held and unpublished;
-  no P pin, provisioning or app activation has occurred.
+- Candidate-release gating C17 at
+  `0b3eed8c576fd73a2d9c9d0a02335dc5d84251c4` failed its first exact-SHA
+  `Platform security and build` attempt, run `46564326536`. The
+  recovery-boundaries shard reported 93 tests, 5 failures, 0 errors and 0
+  skips. Every other required gate passed, including
+  authentication 1/1, and the automatic deployment run `46565731809` was
+  skipped. Security ran for 682 seconds, from 02:52:20Z to 03:03:42Z on
+  December 1; the final status updated at 03:03:43Z. C18 adds journal-bound
+  source-release validation to rollback checking and restore argument
+  forwarding, typed nonlegacy recovery fixtures, and diagnostic-only copied-CLI
+  interpreter-predicate labels. Its classifier admits the LiveQA runtime
+  helper into the source-only C route only with an immutable rollback
+  controller. The recovery-bootstrap publisher treats that workflow as an
+  exact C companion, requires a genuine host-family member and closed source
+  paths, and uses the same classifier predicate for C2 validation; a
+  publisher-only change remains on the recovery route. The exact cache-purge
+  operand cause remains unknown, and these changes do not establish that all
+  five C17 failures are fixed or pass. Independent review approved the
+  source-binding, classifier and publisher changes. The integrated C18 change
+  spans thirteen files on top of C17. Python-quality and verification-contract
+  passed on the final source; the docs gate and exact-SHA route/bootstrap proofs
+  are required before publication.
+  Production remains unchanged; the prepared P source remains held, with no P
+  pin, provisioning or app activation.
   Production remains app source `e587696c3e320ae32484d5b3ba826b94745af5ec`
   with installed host-tools generation
   `72fe25d48bb306daf8d7f3edca631d0bb1a336ea`. The installed C2 generation

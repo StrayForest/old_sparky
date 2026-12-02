@@ -21,6 +21,7 @@ from typing import cast
 from unittest import mock
 from zoneinfo import ZoneInfo
 
+from tests import platform_chromium_sandbox_fixture
 from tests import platform_test_lock_support as lock_support
 from tests.test_platform_candidate_acceptance_receipt import _opened_install_fixture
 from tools import platform_candidate_acceptance_receipt as candidate_receipt
@@ -5339,7 +5340,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         self._assert_runtime_restore_public_readiness_retry_cases()
 
     def test_rollback_crash_after_systemd_clear_retries_transaction_completion(self) -> None:
-        current, previous = self.prepare_rollback_state()
+        current, previous = self.prepare_rollback_state(typed_runtime=True)
         units_state = self.root / "units.state"
         nginx_state = self.root / "nginx.state"
         units_state.write_text("current\n")
@@ -5400,7 +5401,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         self.assertFalse((self.shared / ".release-systemd-state.json").exists())
 
     def test_rollback_recovery_receipt_retry_after_retained_cleanup_crash(self) -> None:
-        current, previous = self.prepare_rollback_state()
+        current, previous = self.prepare_rollback_state(typed_runtime=True)
         systemd_restore = (
             '  PLATFORM_APP_DIR="$APP_DIR" \\\n'
             '    PLATFORM_SYSTEMD_SOURCE_DIR="$RELEASE/deploy/systemd" \\\n'
@@ -5657,7 +5658,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             with self.subTest(label=label):
                 self.tearDown()
                 self.setUp()
-                current, previous = self.prepare_rollback_state()
+                current, previous = self.prepare_rollback_state(typed_runtime=True)
                 runtime = self.copy_runtime_with_fault(
                     f"runtime-{label}-kill.sh",
                     needle,
@@ -8286,29 +8287,71 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         self.assertEqual(source.count(child_env), 1)
         source = source.replace(child_env, child_env_with_diagnostic, 1)
 
+        unsafe_interpreter_guard = (
+            '    ):\n'
+            '        raise TransactionError("cache purge candidate interpreter is unsafe")\n'
+        )
+        unsafe_interpreter_guard_with_diagnostic = (
+            '    ):\n'
+            '        _platform_test_cache_purge_trace(\n'
+            '            "purge-legacy-profile-access-cache", None,\n'
+            '            [label for failed, label in (\n'
+            '                (not (stat.S_ISLNK(python_metadata.st_mode)\n'
+            '                      or stat.S_ISREG(python_metadata.st_mode)), "python_entry_type"),\n'
+            '                (not stat.S_ISREG(resolved_metadata.st_mode), "resolved_target_type"),\n'
+            '                (resolved_metadata.st_uid != 0, "owner"),\n'
+            '                (bool(stat.S_IMODE(resolved_metadata.st_mode) & 0o022), "mode"),\n'
+            '                (not os.access(resolved_python, os.X_OK), "executable"),\n'
+            '                (resolved_python != Path("/usr/bin/python3.12"), "path"),\n'
+            '            ) if failed],\n'
+            '        )\n'
+            '        raise TransactionError("cache purge candidate interpreter is unsafe")\n'
+        )
+        self.assertEqual(source.count(unsafe_interpreter_guard), 1)
+        source = source.replace(
+            unsafe_interpreter_guard, unsafe_interpreter_guard_with_diagnostic, 1
+        )
+
         diagnostic_helper = """\
-def _platform_test_cache_purge_trace(command, error):
+def _platform_test_cache_purge_trace(command, error=None, failed_predicates=None):
     if command != "purge-legacy-profile-access-cache":
         return
     diagnostic_path = os.environ.get("PLATFORM_TEST_CACHE_PURGE_DIAGNOSTIC_PATH")
     if not diagnostic_path:
         return
-    allowed_functions = {
-        "main", "purge_legacy_profile_access_cache",
-        "_cache_purge_runtime_paths", "_cache_purge_runtime",
-        "_profile_access_cache_purge_proof_binding",
-        "_require_profile_access_cache_purge_proof",
-        "_load_record", "_optional_safe_private_file",
-        "_safe_directory", "_write_record",
-    }
-    frames = []
-    trace = error.__traceback__
-    while trace is not None and len(frames) < 8:
-        function = trace.tb_frame.f_code.co_name
-        if (function in allowed_functions
-                and trace.tb_frame.f_code.co_filename == __file__):
-            frames.append([function, trace.tb_lineno])
-        trace = trace.tb_next
+    if failed_predicates is None:
+        allowed_functions = {
+            "main", "purge_legacy_profile_access_cache",
+            "_cache_purge_runtime_paths", "_cache_purge_runtime",
+            "_profile_access_cache_purge_proof_binding",
+            "_require_profile_access_cache_purge_proof",
+            "_load_record", "_optional_safe_private_file",
+            "_safe_directory", "_write_record",
+        }
+        frames = []
+        trace = error.__traceback__
+        while trace is not None and len(frames) < 8:
+            function = trace.tb_frame.f_code.co_name
+            if (function in allowed_functions
+                    and trace.tb_frame.f_code.co_filename == __file__):
+                frames.append([function, trace.tb_lineno])
+            trace = trace.tb_next
+        payload = {"schema": 1, "kind": "transaction_error", "frames": frames}
+    else:
+        allowed_predicates = {
+            "python_entry_type", "resolved_target_type", "owner",
+            "mode", "executable", "path",
+        }
+        if (type(failed_predicates) is not list
+                or any(type(value) is not str or value not in allowed_predicates
+                       for value in failed_predicates)
+                or len(set(failed_predicates)) != len(failed_predicates)):
+            return
+        payload = {
+            "schema": 1,
+            "kind": "interpreter_guard",
+            "failed": failed_predicates,
+        }
     descriptor = None
     try:
         descriptor = os.open(
@@ -8322,7 +8365,6 @@ def _platform_test_cache_purge_trace(command, error):
             and stat.S_IMODE(metadata.st_mode) == 0o600
         ):
             return
-        payload = {"schema": 1, "kind": "transaction_error", "frames": frames}
         raw = (json.dumps(payload, sort_keys=True, separators=(",", ":")) + chr(10)).encode("ascii")
         os.write(descriptor, raw)
     except OSError:
@@ -8354,8 +8396,298 @@ def _platform_test_cache_purge_trace(command, error):
         source = source.replace(exception_handler, exception_handler_with_diagnostic, 1)
         transaction_tool.write_text(source, encoding="utf-8")
 
+    def prepare_typed_rollback_runtime(
+        self, current: Path, previous: Path
+    ) -> None:
+        """Build a strict source-only P/E runtime and protected E provider."""
+
+        trusted = self.root / "liveqa"
+        payload_root = trusted / "releases"
+        previous_sha = json.loads(
+            (previous / "RELEASE.json").read_text(encoding="ascii")
+        )["source_git_commit"]
+        payload = payload_root / previous_sha
+        runtime_tool = self.tools_dir / "platform_live_qa_runtime_install.py"
+        runtime_source = runtime_tool.read_text(encoding="utf-8")
+        replacements = (
+            (
+                'RELEASE_LOCK_PATH = Path("/run/lock/oldsparky-platform-release.lock")',
+                f"RELEASE_LOCK_PATH = Path({str(self.release_lock_path)!r})",
+            ),
+            (
+                'TRUSTED_ROOT = Path("/root/.oldsparky/liveqa")',
+                f"TRUSTED_ROOT = Path({str(trusted)!r})",
+            ),
+        )
+        for original, replacement in replacements:
+            self.assertEqual(runtime_source.count(original), 1)
+            runtime_source = runtime_source.replace(original, replacement, 1)
+        runtime_tool.chmod(0o644)
+        runtime_tool.write_text(runtime_source, encoding="utf-8")
+        runtime_tool.chmod(0o444)
+
+        def write_fixture_file(path: Path, content: bytes, mode: int = 0o444) -> None:
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            path.write_bytes(content)
+            path.chmod(mode)
+
+        engine_source = self.root / "typed-runtime-engine"
+        package_lock_by_release: dict[Path, bytes] = {
+            current: b'{"lockfileVersion":3,"name":"fixture-current"}\n',
+            previous: b'{"lockfileVersion":3,"name":"fixture-previous"}\n',
+        }
+        engine_files_by_release: dict[Path, dict[str, str]] = {}
+        engine_tree_by_release: dict[Path, str] = {}
+        for release in (current, previous):
+            lock_bytes = package_lock_by_release[release]
+            if engine_source.exists():
+                shutil.rmtree(engine_source)
+            engine_source.mkdir(mode=0o700)
+            engine_files = {
+                "node/bin/node": (b"fixture node\n", 0o555),
+                "browsers/chromium-1228/chrome-linux64/chrome": (
+                    b"fixture chrome\n",
+                    0o555,
+                ),
+                "browsers/chromium_headless_shell-1228/shell": (
+                    b"fixture headless shell\n",
+                    0o555,
+                ),
+                "browsers/webkit-2311/browser": (b"fixture webkit\n", 0o555),
+                "browsers/ffmpeg-1011/ffmpeg": (b"fixture ffmpeg\n", 0o555),
+                "web/node_modules/@playwright/test/package.json": (
+                    b'{"name":"@playwright/test"}\n',
+                    0o444,
+                ),
+                "web/node_modules/playwright/package.json": (
+                    b'{"name":"playwright"}\n',
+                    0o444,
+                ),
+                "web/node_modules/playwright-core/package.json": (
+                    b'{"name":"playwright-core"}\n',
+                    0o444,
+                ),
+            }
+            for relative, (content, mode) in engine_files.items():
+                write_fixture_file(engine_source / relative, content, mode)
+            sandbox_path = (
+                engine_source
+                / live_qa_runtime.RUNTIME_SANDBOX_RELATIVE.as_posix()
+            )
+            write_fixture_file(
+                sandbox_path,
+                platform_chromium_sandbox_fixture.read_bytes(),
+                0o4755,
+            )
+            write_fixture_file(engine_source / "web/package-lock.json", lock_bytes)
+            live_qa_runtime._normalize_tree(
+                engine_source,
+                sandbox_relative=live_qa_runtime.RUNTIME_SANDBOX_RELATIVE,
+            )
+            lock_sha = live_qa_runtime._digest_regular(
+                engine_source / "web/package-lock.json"
+            )
+            engine_file_map = live_qa_runtime._runtime_file_map(
+                engine_source,
+                prefixes=("node/", "browsers/", "web/node_modules/"),
+                links={},
+            )
+            engine_sha = live_qa_runtime._engine_map_digest(
+                engine_file_map,
+                {},
+                node_version="26.3.1",
+                package_lock_sha256=lock_sha,
+            )
+            engine_files_by_release[release] = engine_file_map
+            engine_tree_by_release[release] = engine_sha
+
+            runtime_source = release / "liveqa-runtime"
+            suite_files = {
+                "web/package-lock.json": lock_bytes,
+                "web/playwright.live.config.ts": b"export default {};\n",
+                "web/tests/smoke/live-launch.spec.ts": b"export {};\n",
+                "web/tests/smoke/live-user-journey.spec.ts": b"export {};\n",
+                "web/tests/support/live-qa-origin.ts": b"export {};\n",
+                "web/tests/support/live-qa-sandbox.ts": b"export {};\n",
+                "web/tests/support/live-count-reporter.cjs": b"module.exports = {};\n",
+                "web/tests/support/live-engine-preflight.cjs": b"module.exports = {};\n",
+            }
+            for relative, content in suite_files.items():
+                write_fixture_file(runtime_source / relative, content)
+            live_qa_runtime._normalize_tree(
+                runtime_source,
+                sandbox_relative=live_qa_runtime.RUNTIME_SANDBOX_RELATIVE,
+            )
+            suite_file_map = live_qa_runtime._runtime_file_map(
+                runtime_source,
+                prefixes=("web/",),
+                excluded_prefixes=("web/node_modules/",),
+            )
+            manifest = {
+                "version": 3,
+                "node_version": "26.3.1",
+                "package_lock_sha256": lock_sha,
+                "engine_tree_sha256": engine_sha,
+                "engine_files": engine_file_map,
+                "engine_links": {},
+                "suite_tree_sha256": live_qa_runtime._file_map_digest(
+                    suite_file_map,
+                    domain=b"oldsparky-liveqa-suite-v1\0",
+                ),
+                "suite_files": suite_file_map,
+            }
+            write_fixture_file(
+                runtime_source / live_qa_runtime.RUNTIME_MANIFEST_RELATIVE.as_posix(),
+                (
+                    json.dumps(manifest, sort_keys=True, separators=(",", ":"))
+                    + "\n"
+                ).encode("ascii"),
+            )
+            live_qa_runtime._normalize_tree(
+                runtime_source,
+                sandbox_relative=live_qa_runtime.RUNTIME_SANDBOX_RELATIVE,
+            )
+            runtime_source.chmod(0o555)
+            self.assertEqual(
+                live_qa_runtime._validate_runtime_source(
+                    runtime_source,
+                    source_sha=json.loads(
+                        (release / "RELEASE.json").read_text(encoding="ascii")
+                    )["source_git_commit"],
+                ),
+                manifest,
+            )
+
+        trusted.mkdir(mode=0o700)
+        payload_root.mkdir(mode=0o755)
+        payload.mkdir(mode=0o700)
+        (payload / "platform/tools").mkdir(mode=0o700, parents=True)
+        for relative in live_qa_runtime.TOOL_FILES:
+            source = REPO_ROOT / "platform/tools" / relative
+            target = payload / "platform/tools" / relative
+            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            live_qa_runtime._copy_regular(
+                source,
+                target,
+                executable=(
+                    relative.endswith(".sh")
+                    or relative == "platform_validate_release_artifact.py"
+                ),
+            )
+        apparmor_source = (
+            REPO_ROOT
+            / "platform"
+            / live_qa_runtime.SOURCE_FILES[0]
+        )
+        apparmor_target = payload / "platform" / live_qa_runtime.SOURCE_FILES[0]
+        live_qa_runtime._copy_regular(
+            apparmor_source, apparmor_target, executable=False
+        )
+        shutil.copytree(
+            previous / "liveqa-runtime",
+            payload / "runtime",
+            copy_function=shutil.copy2,
+        )
+        provider_root = payload / "provider-runtime"
+        shutil.copytree(engine_source, provider_root, copy_function=shutil.copy2)
+        previous_lock_sha = live_qa_runtime._digest_regular(
+            previous / "liveqa-runtime/web/package-lock.json"
+        )
+        provider_record = {
+            "version": 2,
+            "source_sha": previous_sha,
+            "provider_sha": previous_sha,
+            "engine_tree_sha256": engine_tree_by_release[previous],
+            "node_version": "26.3.1",
+            "package_lock_sha256": previous_lock_sha,
+            "engine_files": engine_files_by_release[previous],
+            "engine_links": {},
+        }
+        write_fixture_file(
+            payload / "runtime-provider.json",
+            (
+                json.dumps(provider_record, sort_keys=True, separators=(",", ":"))
+                + "\n"
+            ).encode("ascii"),
+        )
+        write_fixture_file(payload / "source-sha", f"{previous_sha}\n".encode("ascii"))
+        live_qa_runtime._normalize_tree(payload)
+        payload.chmod(0o555)
+
+        trusted_entrypoints = (
+            ("platform_live_user_qa_trusted.sh", "platform_live_user_qa_trusted.sh", 0o755),
+            ("platform_live_launch_trusted.sh", "platform_live_launch_trusted.sh", 0o755),
+            ("platform_live_user_qa_dispatch.py", "platform_live_user_qa_dispatch.py", 0o500),
+            ("platform_workflow_remote_dispatch.py", "platform_workflow_remote_dispatch.py", 0o555),
+            ("platform_validate_release_artifact.py", "platform_validate_release_artifact.py", 0o555),
+            ("platform_workflow_input_guard.py", "platform_workflow_input_guard.py", 0o555),
+            ("platform_release_lock_exec.sh", "platform_release_lock_exec.sh", 0o555),
+            ("platform_release_lock.sh", "platform_release_lock.sh", 0o444),
+            ("platform_live_qa_mailbox_helper.py", "platform_live_qa_mailbox_helper.py", 0o500),
+        )
+        trusted_paths: dict[str, Path] = {}
+        for source_name, target_name, mode in trusted_entrypoints:
+            target = trusted / target_name
+            shutil.copyfile(payload / "platform/tools" / source_name, target)
+            target.chmod(mode)
+            trusted_paths[target_name] = target
+        active_manifest_path = trusted / "active-manifest.json"
+        active_pointer = trusted / "active"
+        with mock.patch.multiple(
+            live_qa_runtime,
+            APP_DIR=self.app_dir,
+            TRUSTED_ROOT=trusted,
+            PAYLOAD_ROOT=payload_root,
+            ACTIVE_MANIFEST=active_manifest_path,
+            ACTIVE_POINTER=active_pointer,
+            CSP_LIVE_QA_BUNDLE_PATH=trusted / "csp-live-qa.json",
+            HELPER_PATH=trusted_paths["platform_live_user_qa_trusted.sh"],
+            LAUNCH_HELPER_PATH=trusted_paths["platform_live_launch_trusted.sh"],
+            DISPATCHER_PATH=trusted_paths["platform_live_user_qa_dispatch.py"],
+            REMOTE_DISPATCHER_PATH=trusted_paths["platform_workflow_remote_dispatch.py"],
+            RELEASE_VALIDATOR_PATH=trusted_paths["platform_validate_release_artifact.py"],
+            REMOTE_INPUT_GUARD_PATH=trusted_paths["platform_workflow_input_guard.py"],
+            RELEASE_LOCK_EXEC_PATH=trusted_paths["platform_release_lock_exec.sh"],
+            RELEASE_LOCK_HELPER_PATH=trusted_paths["platform_release_lock.sh"],
+            MAILBOX_HELPER_PATH=trusted_paths["platform_live_qa_mailbox_helper.py"],
+        ):
+            payload_tree_sha, payload_files = live_qa_runtime._tree_digest(
+                payload, allowed_links={}
+            )
+            live_qa_runtime._write_manifest(
+                active_manifest_path,
+                {
+                    "version": 1,
+                    "source_sha": previous_sha,
+                    "release_slug": previous.name,
+                    "payload": str(payload),
+                    "payload_tree_sha256": payload_tree_sha,
+                    "files": payload_files,
+                },
+            )
+            live_qa_runtime._write_active_pointer(payload)
+            accepted = live_qa_runtime._read_manifest()
+            live_qa_runtime._validate_payload(
+                accepted,
+                app_dir=self.app_dir,
+                allow_post_userqa_mailbox_helper_omission=True,
+                allow_legacy_release_validator_omission=True,
+                allow_legacy_runtime_reporter_omission=True,
+            )
+            planned, provider_source = live_qa_runtime._runtime_provider_plan(
+                self.app_dir,
+                candidate_source_sha=previous_sha,
+                expected_manifest=json.loads(
+                    (previous / "liveqa-runtime/runtime-manifest.json").read_text(
+                        encoding="ascii"
+                    )
+                ),
+            )
+            self.assertIsNone(provider_source)
+            self.assertEqual(planned["provider_sha"], previous_sha)
+
     def prepare_rollback_state(
-        self, *, create_transaction: bool = True
+        self, *, create_transaction: bool = True, typed_runtime: bool = False
     ) -> tuple[Path, Path]:
         """Prepare published P→E authority and optionally a gated rollback."""
 
@@ -8364,7 +8696,11 @@ def _platform_test_cache_purge_trace(command, error):
             self.install_test_cache_purge_diagnostic_cli()
 
         current_sha = "d" * 40
-        previous_sha = "6343099bb7686671bdef49d0c4ecd10f21ef19d2"
+        previous_sha = (
+            "b" * 40
+            if typed_runtime
+            else "6343099bb7686671bdef49d0c4ecd10f21ef19d2"
+        )
         prior_sha = "8" * 40
         current = self.add_release(f"gha-122-1-{current_sha[:12]}")
         previous = self.add_release(f"gha-123-1-{previous_sha[:12]}")
@@ -8391,6 +8727,8 @@ def _platform_test_cache_purge_trace(command, error):
         self.add_runtime_stubs(current)
         self.add_runtime_stubs(previous)
         self.add_runtime_stubs(prior)
+        if typed_runtime:
+            self.prepare_typed_rollback_runtime(current, previous)
         self.add_fake_venv(self.shared / "venv", marker="new")
         self.write_fake_python(self.shared / "venv" / "bin" / "python")
         rollback = current / ".rollback"
@@ -10881,6 +11219,14 @@ output.chmod(0o600)
             b"v": "child_result_valid",
             b"x": "child_result_invalid",
         }
+        interpreter_predicates = (
+            "python_entry_type",
+            "resolved_target_type",
+            "owner",
+            "mode",
+            "executable",
+            "path",
+        )
         events: list[dict[str, object]] = []
         for line in lines:
             if line in child_stages:
@@ -10892,27 +11238,47 @@ output.chmod(0o600)
                 return {"status": "invalid_event", "events": []}
             if (
                 type(event) is not dict
-                or set(event) != {"schema", "kind", "frames"}
                 or type(event.get("schema")) is not int
                 or event.get("schema") != 1
-                or event.get("kind") != "transaction_error"
-                or type(event.get("frames")) is not list
-                or len(event["frames"]) > 8
             ):
                 return {"status": "invalid_event", "events": []}
-            frames: list[list[object]] = []
-            for frame in event["frames"]:
+            if event.get("kind") == "transaction_error":
                 if (
-                    type(frame) is not list
-                    or len(frame) != 2
-                    or type(frame[0]) is not str
-                    or frame[0] not in allowed_functions
-                    or type(frame[1]) is not int
-                    or not 1 <= frame[1] <= 20_000
+                    set(event) != {"schema", "kind", "frames"}
+                    or type(event.get("frames")) is not list
+                    or len(event["frames"]) > 8
                 ):
                     return {"status": "invalid_event", "events": []}
-                frames.append([frame[0], frame[1]])
-            events.append({"kind": event["kind"], "frames": frames})
+                frames: list[list[object]] = []
+                for frame in event["frames"]:
+                    if (
+                        type(frame) is not list
+                        or len(frame) != 2
+                        or type(frame[0]) is not str
+                        or frame[0] not in allowed_functions
+                        or type(frame[1]) is not int
+                        or not 1 <= frame[1] <= 20_000
+                    ):
+                        return {"status": "invalid_event", "events": []}
+                    frames.append([frame[0], frame[1]])
+                events.append({"kind": event["kind"], "frames": frames})
+            elif event.get("kind") == "interpreter_guard":
+                failed = event.get("failed")
+                if (
+                    set(event) != {"schema", "kind", "failed"}
+                    or type(failed) is not list
+                    or not failed
+                    or len(failed) > len(interpreter_predicates)
+                    or any(type(value) is not str for value in failed)
+                    or any(value not in interpreter_predicates for value in failed)
+                    or len(set(failed)) != len(failed)
+                    or failed
+                    != [value for value in interpreter_predicates if value in set(failed)]
+                ):
+                    return {"status": "invalid_event", "events": []}
+                events.append({"kind": event["kind"], "failed": failed})
+            else:
+                return {"status": "invalid_event", "events": []}
         return {"status": "ok", "events": events}
 
     def _failure_state_snapshot(

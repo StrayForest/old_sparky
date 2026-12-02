@@ -22,6 +22,7 @@ import yaml
 from tools.platform_ci_classifier import (
     CANDIDATE_PACKAGING_FILES,
     CANDIDATE_PACKAGING_REASON,
+    HOST_TOOLS_C_ROUTE_COMPANION_FILES,
     HOST_TOOLS_PROVISIONING_FILES,
     HOST_TOOLS_RUNTIME_TEST_FILES,
     DOCS_ONLY_GATE_IDS,
@@ -791,8 +792,17 @@ class PlatformCiClassifierTests(unittest.TestCase):
             ".github/workflows/platform-production-release-recover.yml",
         }
         self.assertEqual(HOST_TOOLS_PROVISIONING_FILES, expected_c)
+        publisher_companion = (
+            ".github/workflows/platform-production-recovery-bootstrap-publish.yml"
+        )
+        self.assertEqual(
+            HOST_TOOLS_C_ROUTE_COMPANION_FILES, {publisher_companion}
+        )
+        self.assertNotIn(publisher_companion, HOST_TOOLS_PROVISIONING_FILES)
         for p_only in (
             ".github/workflows/platform-production-deploy.yml",
+            ".github/workflows/platform-host-tools-candidate.yml",
+            "platform/contracts/host_tools_pin.json",
             "platform/tools/platform_candidate_acceptance.py",
             "platform/tools/platform_candidate_baseline.py",
             "platform/tools/platform_candidate_qa_fixtures.py",
@@ -813,6 +823,31 @@ class PlatformCiClassifierTests(unittest.TestCase):
         self.assertFalse(manifest["runtime_sensitive"])
         self.assertEqual(manifest["reason"], CANDIDATE_PACKAGING_REASON)
         validate_manifest(manifest, expected_target_sha=self.TARGET_SHA)
+
+        publisher_only = classify(
+            [publisher_companion],
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        self.assertFalse(_is_host_tools_provisioning_only([publisher_companion]))
+        self.assertFalse(_is_host_tools_c_bootstrap_only([publisher_companion]))
+        self.assertTrue(_is_recovery_bootstrap_only([publisher_companion]))
+        self.assertEqual(publisher_only["reason"], RECOVERY_BOOTSTRAP_REASON)
+        self.assertFalse(publisher_only["deployable"])
+
+        companion_manifest = classify(
+            sorted(set(files) | {publisher_companion}),
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        self.assertTrue(_is_host_tools_provisioning_only(companion_manifest["files"]))
+        self.assertTrue(_is_host_tools_c_bootstrap_only(companion_manifest["files"]))
+        self.assertEqual(companion_manifest["reason"], CANDIDATE_PACKAGING_REASON)
+        self.assertFalse(companion_manifest["runtime_sensitive"])
+        self.assertFalse(companion_manifest["deployable"])
+        validate_manifest(companion_manifest, expected_target_sha=self.TARGET_SHA)
         c_baseline_route = classify_cumulative_baseline(
             manifest, files, expected_target_sha=self.TARGET_SHA
         )
@@ -820,6 +855,67 @@ class PlatformCiClassifierTests(unittest.TestCase):
             validate_cumulative_reconcile_route(c_baseline_route),
             {"no_op": True, "runtime_required": False},
         )
+
+        c18_complete_paths = [
+            ".github/workflows/platform-production-recovery-bootstrap-publish.yml",
+            "platform/docs/CURRENT.md",
+            "platform/docs/adr/production-host-tools-provisioning.md",
+            "platform/docs/release-state-machine.md",
+            "platform/docs/test-suite-governance.md",
+            "platform/tests/test_platform_ci_classifier.py",
+            "platform/tests/test_platform_host_tools_bundle.py",
+            "platform/tests/test_platform_live_qa_runtime_install.py",
+            "platform/tests/test_platform_release_recovery_boundaries.py",
+            "platform/tools/platform_ci_classifier.py",
+            "platform/tools/platform_host_tools_pin.py",
+            "platform/tools/platform_live_qa_runtime_install.py",
+            "platform/tools/platform_release_rollback.sh",
+        ]
+        c18_incremental = classify(
+            c18_complete_paths,
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        self.assertEqual(c18_incremental["files"], sorted(c18_complete_paths))
+        self.assertEqual(c18_incremental["class"], "full")
+        self.assertEqual(c18_incremental["expected_gates"], list(FULL_GATE_IDS))
+        self.assertEqual(c18_incremental["reason"], CANDIDATE_PACKAGING_REASON)
+        self.assertFalse(c18_incremental["fallback"])
+        self.assertFalse(c18_incremental["runtime_sensitive"])
+        self.assertFalse(c18_incremental["deployable"])
+        validate_manifest(c18_incremental, expected_target_sha=self.TARGET_SHA)
+
+        c18_cumulative = classify_cumulative_baseline(
+            c18_incremental,
+            c18_complete_paths,
+            expected_target_sha=self.TARGET_SHA,
+        )
+        self.assertTrue(c18_cumulative["no_op"])
+        self.assertEqual(
+            validate_cumulative_reconcile_route(c18_cumulative),
+            {"no_op": True, "runtime_required": False},
+        )
+        c18_cumulative_manifest = c18_cumulative["manifest"]
+        self.assertIsInstance(c18_cumulative_manifest, dict)
+        self.assertEqual(c18_cumulative_manifest["files"], sorted(c18_complete_paths))
+        self.assertEqual(c18_cumulative_manifest["class"], "full")
+        self.assertEqual(
+            c18_cumulative_manifest["expected_gates"], list(FULL_GATE_IDS)
+        )
+        self.assertEqual(
+            c18_cumulative_manifest["reason"], CANDIDATE_PACKAGING_REASON
+        )
+        self.assertFalse(c18_cumulative_manifest["fallback"])
+        self.assertFalse(c18_cumulative_manifest["runtime_sensitive"])
+        self.assertFalse(c18_cumulative_manifest["deployable"])
+        c18_auto = self._run_auto_deploy_manifest_contract(c18_cumulative_manifest)
+        self.assertEqual(c18_auto["route_class"], "full")
+        self.assertEqual(c18_auto["route_deployable"], "false")
+        self.assertEqual(c18_auto["route_candidate_packaging_only"], "true")
+        self.assertEqual(c18_auto["route_recovery_bootstrap_only"], "false")
+        self.assertEqual(c18_auto["route_fallback"], "false")
+        self.assertEqual(c18_auto["route_reason"], CANDIDATE_PACKAGING_REASON)
 
         with_activation = classify(
             files + [".github/workflows/platform-production-deploy.yml"],
@@ -2430,6 +2526,134 @@ class PlatformCiClassifierTests(unittest.TestCase):
         self.assertFalse(installer_with_deploy_controller["deployable"])
         self.assertFalse(installer_with_deploy_controller["runtime_sensitive"])
 
+        rollback_controller = "platform/tools/platform_release_rollback.sh"
+        installer_with_rollback_controller = classify(
+            [installer, rollback_controller],
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        self.assertTrue(
+            _is_host_tools_provisioning_only([installer, rollback_controller])
+        )
+        self.assertFalse(installer_with_rollback_controller["fallback"])
+        self.assertEqual(
+            installer_with_rollback_controller["reason"], CANDIDATE_PACKAGING_REASON
+        )
+        self.assertFalse(installer_with_rollback_controller["deployable"])
+        self.assertFalse(installer_with_rollback_controller["runtime_sensitive"])
+
+        # Keep the original C18 source range literal: classifier/test/workflow
+        # edits must not become the anchor that makes this range source-only.
+        c18_source_paths = [
+            "platform/docs/CURRENT.md",
+            "platform/docs/release-state-machine.md",
+            "platform/tests/test_platform_live_qa_runtime_install.py",
+            "platform/tests/test_platform_release_recovery_boundaries.py",
+            installer,
+            rollback_controller,
+        ]
+        self.assertTrue(_is_host_tools_provisioning_only(c18_source_paths))
+        self.assertTrue(_is_host_tools_c_bootstrap_only(c18_source_paths))
+        self.assertFalse(_is_recovery_bootstrap_only(c18_source_paths))
+        c18_route = classify(
+            c18_source_paths,
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        self.assertEqual(c18_route["files"], sorted(c18_source_paths))
+        self.assertEqual(c18_route["class"], "full")
+        self.assertEqual(c18_route["expected_gates"], list(FULL_GATE_IDS))
+        self.assertEqual(c18_route["reason"], CANDIDATE_PACKAGING_REASON)
+        self.assertFalse(c18_route["fallback"])
+        self.assertFalse(c18_route["deployable"])
+        self.assertFalse(c18_route["runtime_sensitive"])
+        validate_manifest(c18_route, expected_target_sha=self.TARGET_SHA)
+
+        c18_actual_paths = [
+            ".github/workflows/platform-production-recovery-bootstrap-publish.yml",
+            "platform/docs/CURRENT.md",
+            "platform/docs/release-state-machine.md",
+            "platform/docs/test-suite-governance.md",
+            "platform/tests/test_platform_ci_classifier.py",
+            "platform/tests/test_platform_host_tools_bundle.py",
+            "platform/tests/test_platform_live_qa_runtime_install.py",
+            "platform/tests/test_platform_release_recovery_boundaries.py",
+            "platform/tools/platform_ci_classifier.py",
+            installer,
+            rollback_controller,
+        ]
+        self.assertTrue(_is_host_tools_provisioning_only(c18_actual_paths))
+        self.assertTrue(_is_host_tools_c_bootstrap_only(c18_actual_paths))
+        c18_actual_route = classify(
+            c18_actual_paths,
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        self.assertEqual(c18_actual_route["files"], sorted(c18_actual_paths))
+        self.assertEqual(c18_actual_route["reason"], CANDIDATE_PACKAGING_REASON)
+        self.assertEqual(c18_actual_route["expected_gates"], list(FULL_GATE_IDS))
+        self.assertFalse(c18_actual_route["fallback"])
+        self.assertFalse(c18_actual_route["runtime_sensitive"])
+        self.assertFalse(c18_actual_route["deployable"])
+        validate_manifest(c18_actual_route, expected_target_sha=self.TARGET_SHA)
+
+        # The complete reviewed C18 composition includes the exact recovery
+        # publisher companion, the shared C2 source validator, and its owner
+        # ADR. Keep every changed path literal so the test cannot pass through
+        # edits to the classifier or workflow alone.
+        c18_complete_source_paths = [
+            ".github/workflows/platform-production-recovery-bootstrap-publish.yml",
+            "platform/docs/CURRENT.md",
+            "platform/docs/adr/production-host-tools-provisioning.md",
+            "platform/docs/release-state-machine.md",
+            "platform/docs/test-suite-governance.md",
+            "platform/tests/test_platform_ci_classifier.py",
+            "platform/tests/test_platform_host_tools_bundle.py",
+            "platform/tests/test_platform_live_qa_runtime_install.py",
+            "platform/tests/test_platform_release_recovery_boundaries.py",
+            "platform/tools/platform_ci_classifier.py",
+            "platform/tools/platform_host_tools_pin.py",
+            installer,
+            rollback_controller,
+        ]
+        self.assertTrue(
+            _is_host_tools_provisioning_only(c18_complete_source_paths)
+        )
+        self.assertTrue(_is_host_tools_c_bootstrap_only(c18_complete_source_paths))
+        complete_c18_route = classify(
+            c18_complete_source_paths,
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        self.assertEqual(
+            complete_c18_route["files"], sorted(c18_complete_source_paths)
+        )
+        self.assertEqual(complete_c18_route["class"], "full")
+        self.assertEqual(complete_c18_route["expected_gates"], list(FULL_GATE_IDS))
+        self.assertEqual(complete_c18_route["reason"], CANDIDATE_PACKAGING_REASON)
+        self.assertFalse(complete_c18_route["fallback"])
+        self.assertFalse(complete_c18_route["runtime_sensitive"])
+        self.assertFalse(complete_c18_route["deployable"])
+        validate_manifest(complete_c18_route, expected_target_sha=self.TARGET_SHA)
+
+        for excluded_path in (
+            ".github/workflows/platform-unreviewed-controller.yml",
+            ".github/workflows/platform-production-deploy.yml",
+            ".github/workflows/platform-host-tools-candidate.yml",
+            "platform/contracts/host_tools_pin.json",
+            ".github/workflows/platform-production-recovery-bootstrap-build.yml",
+        ):
+            with self.subTest(excluded_path=excluded_path):
+                excluded_range = [installer, rollback_controller, excluded_path]
+                self.assertFalse(
+                    _is_host_tools_provisioning_only(excluded_range)
+                )
+                self.assertFalse(_is_host_tools_c_bootstrap_only(excluded_range))
+
         installer_with_app_change = classify(
             [
                 installer,
@@ -2443,6 +2667,16 @@ class PlatformCiClassifierTests(unittest.TestCase):
         self.assertFalse(installer_with_app_change["fallback"])
         self.assertTrue(installer_with_app_change["deployable"])
         self.assertTrue(installer_with_app_change["runtime_sensitive"])
+
+        installer_rollback_with_app_change = classify(
+            [installer, rollback_controller, live_qa_guard],
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        self.assertFalse(installer_rollback_with_app_change["fallback"])
+        self.assertTrue(installer_rollback_with_app_change["deployable"])
+        self.assertTrue(installer_rollback_with_app_change["runtime_sensitive"])
 
         helper_manifest = classify(
             [live_engine_preflight],
@@ -3264,6 +3498,34 @@ class PlatformCiClassifierTests(unittest.TestCase):
             )
             self.assertEqual(accepted_host_tools["reason"], CANDIDATE_PACKAGING_REASON)
             self.assertFalse(accepted_host_tools["runtime_sensitive"])
+            c18_companion_paths = [
+                ".github/workflows/platform-production-recovery-bootstrap-publish.yml",
+                "platform/docs/CURRENT.md",
+                "platform/docs/release-state-machine.md",
+                "platform/docs/test-suite-governance.md",
+                "platform/tests/test_platform_ci_classifier.py",
+                "platform/tests/test_platform_host_tools_bundle.py",
+                "platform/tests/test_platform_live_qa_runtime_install.py",
+                "platform/tests/test_platform_release_recovery_boundaries.py",
+                "platform/tools/platform_ci_classifier.py",
+                "platform/tools/platform_live_qa_runtime_install.py",
+                "platform/tools/platform_release_rollback.sh",
+            ]
+            c18_companion_manifest = classify(
+                c18_companion_paths,
+                event="push",
+                target_sha=self.TARGET_SHA,
+                branch="dev",
+            )
+            c18_companion_archive = self._write_production_classifier_archive(
+                root, c18_companion_manifest
+            )
+            accepted_c18_companion = validate_production_classifier_manifest(
+                c18_companion_archive,
+                target_sha=self.TARGET_SHA,
+                require_candidate_packaging=True,
+            )
+            self.assertEqual(accepted_c18_companion, c18_companion_manifest)
             candidate_skip_cli = subprocess.run(
                 [
                     sys.executable,
@@ -5340,6 +5602,11 @@ class PlatformCiClassifierTests(unittest.TestCase):
         self.assertIn("--require-out-of-scope", recovery_publisher_workflow)
         self.assertIn("--require-candidate-packaging", recovery_publisher_workflow)
         self.assertIn("--require-project-guidance", recovery_publisher_workflow)
+        self.assertIn(
+            "PUBLISHER_WORKFLOW_SHA: ${{ github.workflow_sha }}",
+            recovery_publisher_workflow,
+        )
+        self.assertIn("ref: ${{ env.PUBLISHER_WORKFLOW_SHA }}", recovery_publisher_workflow)
         blocks = _workflow_python_blocks(
             RECOVERY_PUBLISH_WORKFLOW,
             "Authenticate route skip receipt and parent classifier proof",
@@ -5352,6 +5619,13 @@ class PlatformCiClassifierTests(unittest.TestCase):
         self.assertEqual(
             _python_set_assignment(blocks[2], "triggers"),
             set(STORAGE_OPERATIONS_TRIGGER_FILES),
+        )
+        self.assertIn(
+            'Path("trusted-source/platform/tools").resolve()', blocks[2]
+        )
+        self.assertIn(
+            "from platform_ci_classifier import _is_candidate_packaging_only",
+            blocks[2],
         )
         manifest = classify(
             sorted(STORAGE_OPERATIONS_FILES),
@@ -5378,6 +5652,16 @@ class PlatformCiClassifierTests(unittest.TestCase):
             root = Path(temporary)
             output = root / "output"
             output.touch()
+            trusted_tools = root / "trusted-source" / "platform" / "tools"
+            trusted_tools.mkdir(parents=True)
+            for name in (
+                "platform_ci_classifier.py",
+                "platform_workflow_provenance.py",
+            ):
+                (trusted_tools / name).write_bytes(
+                    (REPO_ROOT / "platform" / "tools" / name).read_bytes()
+                )
+            self.assertFalse(trusted_tools.is_symlink())
             def receipt_check(
                 payload: dict[str, object],
                 *,
@@ -5449,11 +5733,6 @@ class PlatformCiClassifierTests(unittest.TestCase):
             }
             project_guidance_name = (
                 f"platform-recovery-bootstrap-skip-project-guidance-runtime-sensitive-{self.TARGET_SHA}-77-3-401-2.json"
-            )
-            (root / "trusted-source" / "platform").mkdir(parents=True)
-            (root / "trusted-source" / "platform" / "tools").symlink_to(
-                REPO_ROOT / "platform" / "tools",
-                target_is_directory=True,
             )
             project_receipt_accepted = receipt_check(
                 project_guidance_receipt,
@@ -5735,6 +6014,7 @@ class PlatformCiClassifierTests(unittest.TestCase):
                     "candidate-packaging",
                 ],
                 input=blocks[2],
+                cwd=root,
                 text=True,
                 capture_output=True,
                 check=False,
@@ -5742,6 +6022,156 @@ class PlatformCiClassifierTests(unittest.TestCase):
             )
             self.assertEqual(candidate_proof.returncode, 0, candidate_proof.stderr)
             self.assertIn("route_authenticated=true", output.read_text(encoding="ascii"))
+
+            c18_source_paths = [
+                ".github/workflows/platform-production-recovery-bootstrap-publish.yml",
+                "platform/docs/CURRENT.md",
+                "platform/docs/release-state-machine.md",
+                "platform/docs/test-suite-governance.md",
+                "platform/tests/test_platform_ci_classifier.py",
+                "platform/tests/test_platform_host_tools_bundle.py",
+                "platform/tests/test_platform_live_qa_runtime_install.py",
+                "platform/tests/test_platform_release_recovery_boundaries.py",
+                "platform/tools/platform_ci_classifier.py",
+                "platform/tools/platform_live_qa_runtime_install.py",
+                "platform/tools/platform_release_rollback.sh",
+            ]
+            c18_manifest = classify(
+                c18_source_paths,
+                event="push",
+                target_sha=self.TARGET_SHA,
+                branch="dev",
+            )
+            self.assertEqual(c18_manifest["reason"], CANDIDATE_PACKAGING_REASON)
+            self.assertEqual(c18_manifest["files"], sorted(c18_source_paths))
+            self.assertFalse(c18_manifest["deployable"])
+            self.assertFalse(c18_manifest["runtime_sensitive"])
+            c18_archive = self._write_production_classifier_archive(
+                root, c18_manifest
+            )
+            accepted_c18 = validate_production_classifier_manifest(
+                c18_archive,
+                target_sha=self.TARGET_SHA,
+                require_candidate_packaging=True,
+            )
+            self.assertEqual(accepted_c18, c18_manifest)
+            c18_encoded = base64.b64encode(
+                json.dumps(
+                    c18_manifest, sort_keys=True, separators=(",", ":")
+                ).encode("ascii")
+            ).decode("ascii")
+            c18_environment = {
+                **environment,
+                "ROUTE_FAMILY": "candidate-packaging",
+                "CLASSIFIER_DIGEST": c18_manifest["digest"],
+                "ROUTE_FILES_SHA256": hashlib.sha256(
+                    json.dumps(
+                        sorted(c18_manifest["files"]), separators=(",", ":")
+                    ).encode("utf-8")
+                ).hexdigest(),
+            }
+            c18_proof = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-",
+                    c18_encoded,
+                    str(output),
+                    "candidate-packaging",
+                ],
+                input=blocks[2],
+                cwd=root,
+                text=True,
+                capture_output=True,
+                check=False,
+                env=c18_environment,
+            )
+            self.assertEqual(c18_proof.returncode, 0, c18_proof.stderr)
+            self.assertIn("route_authenticated=true", output.read_text(encoding="ascii"))
+
+            for invalid_paths in (
+                ["platform/tools/platform_live_qa_runtime_install.py"],
+                [".github/workflows/platform-production-recovery-bootstrap-publish.yml"],
+                [
+                    "platform/tools/platform_live_qa_runtime_install.py",
+                    "platform/tools/platform_release_rollback.sh",
+                    "platform/tools/platform_live_qa_guard.py",
+                ],
+            ):
+                invalid_manifest = classify(
+                    invalid_paths,
+                    event="push",
+                    target_sha=self.TARGET_SHA,
+                    branch="dev",
+                )
+                invalid_encoded = base64.b64encode(
+                    json.dumps(
+                        invalid_manifest, sort_keys=True, separators=(",", ":")
+                    ).encode("ascii")
+                ).decode("ascii")
+                invalid_environment = {
+                    **c18_environment,
+                    "CLASSIFIER_DIGEST": invalid_manifest["digest"],
+                    "ROUTE_FILES_SHA256": hashlib.sha256(
+                        json.dumps(
+                            sorted(invalid_manifest["files"]), separators=(",", ":")
+                        ).encode("utf-8")
+                    ).hexdigest(),
+                }
+                rejected_route = subprocess.run(
+                    [
+                        sys.executable,
+                        "-I",
+                        "-",
+                        invalid_encoded,
+                        str(output),
+                        "candidate-packaging",
+                    ],
+                    input=blocks[2],
+                    cwd=root,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                    env=invalid_environment,
+                )
+                self.assertNotEqual(rejected_route.returncode, 0)
+
+            noncanonical_manifest = dict(c18_manifest)
+            noncanonical_manifest["files"] = [
+                *c18_manifest["files"], c18_manifest["files"][0]
+            ]
+            noncanonical_manifest["digest"] = manifest_digest(noncanonical_manifest)
+            noncanonical_encoded = base64.b64encode(
+                json.dumps(
+                    noncanonical_manifest, sort_keys=True, separators=(",", ":")
+                ).encode("ascii")
+            ).decode("ascii")
+            noncanonical_environment = {
+                **c18_environment,
+                "CLASSIFIER_DIGEST": noncanonical_manifest["digest"],
+                "ROUTE_FILES_SHA256": hashlib.sha256(
+                    json.dumps(
+                        sorted(noncanonical_manifest["files"]), separators=(",", ":")
+                    ).encode("utf-8")
+                ).hexdigest(),
+            }
+            noncanonical_proof = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-",
+                    noncanonical_encoded,
+                    str(output),
+                    "candidate-packaging",
+                ],
+                input=blocks[2],
+                cwd=root,
+                text=True,
+                capture_output=True,
+                check=False,
+                env=noncanonical_environment,
+            )
+            self.assertNotEqual(noncanonical_proof.returncode, 0)
             self.assertIn("--require-out-of-scope", RECOVERY_PUBLISH_WORKFLOW.read_text(encoding="utf-8"))
             bad_docs_digest = subprocess.run(
                 [sys.executable, "-I", "-", docs_encoded, str(output), "docs-only"],
