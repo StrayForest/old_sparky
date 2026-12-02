@@ -5469,19 +5469,28 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             rollback, gated_step_diagnostic
         )
         fault_reached = self.root / "systemd-clear-fault-reached"
+        # This fixture binds an opened public gate, so target the gated
+        # completion path's systemd-clear seam, not the non-gated fallback.
         clear_block = (
-            "    clear_rollback_systemd_state\n"
-            "    /usr/bin/python3 -I \"$TRANSACTION_TOOL\" complete --state \"$TRANSACTION_STATE\"\n"
+            "  /usr/bin/python3 -I \"$TRANSACTION_TOOL\" complete \\\n"
+            "    --retain-receipt --state \"$TRANSACTION_STATE\" >/dev/null 2>/dev/null || return 1\n"
+            "  clear_rollback_systemd_state || return 1\n"
+            "  /usr/bin/python3 -I \"$TRANSACTION_TOOL\" complete \\\n"
+            "    --state \"$TRANSACTION_STATE\" >/dev/null 2>/dev/null || return 1\n"
         )
-        self.assertIn(clear_block, rollback.read_text(encoding="utf-8"))
+        rollback_text = rollback.read_text(encoding="utf-8")
+        self.assertEqual(rollback_text.count(clear_block), 1)
         interrupted = self.root / "rollback-after-systemd-clear.sh"
         interrupted.write_text(
-            rollback.read_text(encoding="utf-8").replace(
+            rollback_text.replace(
                 clear_block,
-                "    clear_rollback_systemd_state\n"
-                f"    printf '%s\\n' after_systemd_clear > {shlex.quote(str(fault_reached))}\n"
-                "    /bin/kill -KILL \"$$\"\n"
-                "    /usr/bin/python3 -I \"$TRANSACTION_TOOL\" complete --state \"$TRANSACTION_STATE\"\n",
+                "  /usr/bin/python3 -I \"$TRANSACTION_TOOL\" complete \\\n"
+                "    --retain-receipt --state \"$TRANSACTION_STATE\" >/dev/null 2>/dev/null || return 1\n"
+                "  clear_rollback_systemd_state || return 1\n"
+                f"  printf '%s\\n' after_systemd_clear > {shlex.quote(str(fault_reached))}\n"
+                "  /bin/kill -KILL \"$$\"\n"
+                "  /usr/bin/python3 -I \"$TRANSACTION_TOOL\" complete \\\n"
+                "    --state \"$TRANSACTION_STATE\" >/dev/null 2>/dev/null || return 1\n",
                 1,
             ),
             encoding="utf-8",
@@ -9384,14 +9393,6 @@ def _platform_test_cache_purge_trace(
         rollback.mkdir()
         snapshot = rollback / "shared-venv-before-install"
         self.add_fake_venv(snapshot, marker="old")
-        if typed_runtime:
-            snapshot_python = snapshot / "bin" / "python"
-            snapshot_python.write_text(
-                "#!/usr/bin/env bash\n"
-                "exec /usr/bin/python3.12 \"$@\"\n",
-                encoding="ascii",
-            )
-            snapshot_python.chmod(0o755)
         self.prepare_wrapper_cache_purge(current)
         (rollback / "previous-release").write_text(f"{previous}\n")
         (rollback / "previous-release").chmod(0o600)
@@ -11948,6 +11949,10 @@ output.chmod(0o600)
         )
         if venv_root is not None:
             launcher += (
+                "if [[ \"${1:-}\" == \"-I\" && \"${2:-}\" == *runtime-reconcile-observer.py \\\n"
+                "    && \"${3:-}\" == *platform_live_qa_runtime_install.py ]]; then\n"
+                "  exec /usr/bin/python3.12 \"$@\"\n"
+                "fi\n"
                 "if [[ \"${1:-}\" == *platform_install_nginx.py ]]; then\n"
                 "  exec /usr/bin/python3 \"$@\"\n"
                 "fi\n"
