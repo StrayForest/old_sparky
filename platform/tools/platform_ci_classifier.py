@@ -262,6 +262,10 @@ HOST_TOOLS_PROVISIONING_FILES = frozenset(
 HOST_TOOLS_C_ROUTE_COMPANION_FILES = frozenset(
     {".github/workflows/platform-production-recovery-bootstrap-publish.yml"}
 )
+HOST_TOOLS_C_LOCK_COMPANION_PATH = "platform/apps/platform_web/package-lock.json"
+HOST_TOOLS_C_LOCK_COMPANION_FILES = frozenset(
+    {HOST_TOOLS_C_LOCK_COMPANION_PATH}
+)
 
 CANDIDATE_PACKAGING_FILES = frozenset(
     {
@@ -630,7 +634,7 @@ def _is_candidate_packaging_only(files: Sequence[str]) -> bool:
 
 
 def _is_host_tools_provisioning_only(files: Sequence[str]) -> bool:
-    """Recognize C host sources, docs, and the exact publisher companion."""
+    """Recognize C sources, docs, and the exact publisher/lock companions."""
 
     files = route_files_without_root_guide(files)
     # Runtime-sensitive helpers stay on the deployable route when changed on
@@ -650,6 +654,7 @@ def _is_host_tools_provisioning_only(files: Sequence[str]) -> bool:
         and all(
             path in HOST_TOOLS_PROVISIONING_FILES
             or path in HOST_TOOLS_C_ROUTE_COMPANION_FILES
+            or path in HOST_TOOLS_C_LOCK_COMPANION_FILES
             or path.startswith(DOCS_PREFIX)
             for path in files
         )
@@ -657,13 +662,15 @@ def _is_host_tools_provisioning_only(files: Sequence[str]) -> bool:
 
 
 def _is_host_tools_c_bootstrap_only(files: Sequence[str]) -> bool:
-    """Require C host sources, docs, and the approved publisher companion."""
+    """Require C sources unless the whole set already belongs to recovery."""
 
     return bool(
         _is_host_tools_provisioning_only(files)
+        and not _is_recovery_bootstrap_only(files)
         and all(
             path in HOST_TOOLS_PROVISIONING_FILES
             or path in HOST_TOOLS_C_ROUTE_COMPANION_FILES
+            or path in HOST_TOOLS_C_LOCK_COMPANION_FILES
             or path.startswith(DOCS_PREFIX)
             for path in files
         )

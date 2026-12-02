@@ -8208,10 +8208,98 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             raise AssertionError(f"initial activation fixture did not reach {target_phase}")
 
     def install_test_cache_purge_diagnostic_cli(self) -> None:
-        """Add opt-in, private failure-location breadcrumbs to the C test copy."""
+        """Bind the fixed interpreter and add private cache-purge breadcrumbs."""
 
         transaction_tool = self.tools_dir / "platform_release_transaction.py"
         source = transaction_tool.read_text(encoding="utf-8")
+
+        def require_root_system_directory(path: Path) -> None:
+            metadata = path.lstat()
+            self.assertTrue(stat.S_ISDIR(metadata.st_mode), str(path))
+            self.assertEqual(metadata.st_uid, 0, str(path))
+            self.assertFalse(stat.S_IMODE(metadata.st_mode) & 0o022, str(path))
+            self.assertEqual(path.resolve(strict=True), path, str(path))
+
+        def require_root_system_python(path: Path) -> None:
+            metadata = path.lstat()
+            self.assertTrue(stat.S_ISREG(metadata.st_mode), str(path))
+            self.assertEqual(metadata.st_uid, 0, str(path))
+            self.assertEqual(metadata.st_nlink, 1, str(path))
+            self.assertFalse(stat.S_IMODE(metadata.st_mode) & 0o022, str(path))
+            self.assertFalse(
+                metadata.st_mode & (stat.S_ISUID | stat.S_ISGID | stat.S_ISVTX),
+                str(path),
+            )
+            self.assertTrue(os.access(path, os.X_OK), str(path))
+            self.assertEqual(path.resolve(strict=True), path, str(path))
+
+        fixed_python_entrypoint = Path("/usr/bin/python3.12")
+        for directory in (Path("/"), Path("/usr"), Path("/usr/bin")):
+            require_root_system_directory(directory)
+        entrypoint_metadata = fixed_python_entrypoint.lstat()
+        if stat.S_ISLNK(entrypoint_metadata.st_mode):
+            # Symlink mode bits have no meaning on Linux.  Bind only a
+            # root-owned link with a single link, and walk its target without
+            # accepting another symlink or any writable parent directory.
+            self.assertEqual(
+                entrypoint_metadata.st_uid, 0, str(fixed_python_entrypoint)
+            )
+            self.assertEqual(
+                entrypoint_metadata.st_nlink, 1, str(fixed_python_entrypoint)
+            )
+            link_target = Path(os.readlink(fixed_python_entrypoint))
+            target_cursor = (
+                Path("/")
+                if link_target.is_absolute()
+                else fixed_python_entrypoint.parent
+            )
+            target_components = [
+                part for part in link_target.parts if part not in {"/", ""}
+            ]
+            self.assertTrue(target_components, str(fixed_python_entrypoint))
+            canonical_target: Path | None = None
+            for index, component in enumerate(target_components):
+                is_final = index == len(target_components) - 1
+                if component == "..":
+                    self.assertFalse(is_final, str(fixed_python_entrypoint))
+                    target_cursor = target_cursor.parent
+                    continue
+                if component == ".":
+                    continue
+                target_cursor /= component
+                if is_final:
+                    canonical_target = target_cursor
+                    break
+                require_root_system_directory(target_cursor)
+            self.assertIsNotNone(canonical_target, str(fixed_python_entrypoint))
+            assert canonical_target is not None
+            require_root_system_python(canonical_target)
+            for directory in reversed(canonical_target.parents):
+                require_root_system_directory(directory)
+            self.assertEqual(
+                fixed_python_entrypoint.resolve(strict=True),
+                canonical_target,
+                str(fixed_python_entrypoint),
+            )
+            expected_python = canonical_target
+        else:
+            self.assertTrue(
+                stat.S_ISREG(entrypoint_metadata.st_mode), str(fixed_python_entrypoint)
+            )
+            require_root_system_python(fixed_python_entrypoint)
+            expected_python = fixed_python_entrypoint
+
+        expected_python_check = (
+            '        or resolved_python != Path("/usr/bin/python3.12")\n'
+        )
+        bound_python_check = (
+            f"        or resolved_python != Path({str(expected_python)!r})\n"
+        )
+        self.assertEqual(source.count(expected_python_check), 1)
+        # Bind only the expected resolved path in this test copy.  The command
+        # still invokes `/usr/bin/python3.12`; repository production guards and
+        # the safe-env regular-file contract remain unchanged.
+        source = source.replace(expected_python_check, bound_python_check, 1)
 
         def source_literal(value: str) -> str:
             return f"        {json.dumps(value)}\n"
@@ -8302,7 +8390,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             '                (resolved_metadata.st_uid != 0, "owner"),\n'
             '                (bool(stat.S_IMODE(resolved_metadata.st_mode) & 0o022), "mode"),\n'
             '                (not os.access(resolved_python, os.X_OK), "executable"),\n'
-            '                (resolved_python != Path("/usr/bin/python3.12"), "path"),\n'
+            f'                (resolved_python != Path({str(expected_python)!r}), "path"),\n'
             '            ) if failed],\n'
             '        )\n'
             '        raise TransactionError("cache purge candidate interpreter is unsafe")\n'
@@ -8407,6 +8495,42 @@ def _platform_test_cache_purge_trace(command, error=None, failed_predicates=None
             (previous / "RELEASE.json").read_text(encoding="ascii")
         )["source_git_commit"]
         payload = payload_root / previous_sha
+
+        # The privileged shard builds this fixture as root, while the checked-
+        # out source files remain owned by the Actions runner.  Stage only the
+        # trusted payload inputs so the production copier sees root-owned
+        # regular files without relaxing its metadata contract.  Keep this
+        # pristine snapshot separate from self.tools_dir, which the fixture
+        # patches below for its isolated runtime paths.
+        typed_source_root = self.root / "typed-runtime-source"
+        typed_source_root.mkdir(mode=0o700)
+
+        def stage_typed_source(relative: str) -> Path:
+            source = REPO_ROOT / "platform" / relative
+            source_metadata = source.lstat()
+            self.assertTrue(stat.S_ISREG(source_metadata.st_mode), str(source))
+            target = typed_source_root / relative
+            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            shutil.copy2(source, target, follow_symlinks=False)
+            staged_metadata = target.lstat()
+            self.assertTrue(stat.S_ISREG(staged_metadata.st_mode), str(target))
+            self.assertEqual(staged_metadata.st_uid, 0, str(target))
+            self.assertEqual(staged_metadata.st_gid, 0, str(target))
+            self.assertEqual(staged_metadata.st_nlink, 1, str(target))
+            self.assertEqual(
+                stat.S_IMODE(staged_metadata.st_mode),
+                stat.S_IMODE(source_metadata.st_mode),
+                str(target),
+            )
+            self.assertEqual(target.read_bytes(), source.read_bytes(), str(target))
+            return target
+
+        staged_tool_sources = {
+            relative: stage_typed_source(f"tools/{relative}")
+            for relative in live_qa_runtime.TOOL_FILES
+        }
+        apparmor_source = stage_typed_source(live_qa_runtime.SOURCE_FILES[0])
+
         runtime_tool = self.tools_dir / "platform_live_qa_runtime_install.py"
         runtime_source = runtime_tool.read_text(encoding="utf-8")
         replacements = (
@@ -8563,7 +8687,7 @@ def _platform_test_cache_purge_trace(command, error=None, failed_predicates=None
         payload.mkdir(mode=0o700)
         (payload / "platform/tools").mkdir(mode=0o700, parents=True)
         for relative in live_qa_runtime.TOOL_FILES:
-            source = REPO_ROOT / "platform/tools" / relative
+            source = staged_tool_sources[relative]
             target = payload / "platform/tools" / relative
             target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             live_qa_runtime._copy_regular(
@@ -8574,11 +8698,6 @@ def _platform_test_cache_purge_trace(command, error=None, failed_predicates=None
                     or relative == "platform_validate_release_artifact.py"
                 ),
             )
-        apparmor_source = (
-            REPO_ROOT
-            / "platform"
-            / live_qa_runtime.SOURCE_FILES[0]
-        )
         apparmor_target = payload / "platform" / live_qa_runtime.SOURCE_FILES[0]
         live_qa_runtime._copy_regular(
             apparmor_source, apparmor_target, executable=False

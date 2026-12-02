@@ -43,6 +43,7 @@ from tools.platform_verify_contract import (
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TOOLS_ROOT = REPO_ROOT / "platform" / "tools"
 SOURCE_SHA = "d974c8b0536683d0ca8d6f1aca8331a215023fd4"
+C_WEB_LOCK_BASE_SOURCE_SHA = "f426674892f69c34bfe4670b3c3d473af754cd9c"
 # Keep the fixture anchored to the repository's reviewed generation.  The
 # provenance lifecycle intentionally changes this value in a later pin-only
 # commit, so a test-side hard-coded SHA would make that commit alter unrelated
@@ -3989,6 +3990,13 @@ class HostToolsBundleTests(unittest.TestCase):
         *,
         extra_changed_path: str | None = None,
         changed_source_paths: tuple[str, ...] = (),
+        seed_pin_validator_before_range: bool = False,
+        write_candidate_c_sources: bool = True,
+        tamper_web_lock_before: bool = False,
+        tamper_web_lock_target: bool = False,
+        tamper_web_package_manifest: bool = False,
+        omit_web_lock_before: bool = False,
+        omit_web_package_manifest: bool = False,
         change_pin: bool = False,
         corrupt_old_pin_record: bool = False,
         missing_candidate_member: bool = False,
@@ -4068,24 +4076,73 @@ class HostToolsBundleTests(unittest.TestCase):
             json.dumps(active_pin, sort_keys=True, separators=(",", ":")) + "\n",
             encoding="ascii",
         )
+        seeded_source_paths = []
+        web_lock_path = ci_classifier.HOST_TOOLS_C_LOCK_COMPANION_PATH
+        if web_lock_path in changed_source_paths:
+            web_package_root = source_root / "platform/apps/platform_web"
+            web_package_root.mkdir(parents=True)
+            web_package_path = pin.C_WEB_PACKAGE_JSON_PATH
+            web_package_bytes = (REPO_ROOT / web_package_path).read_bytes()
+            if hashlib.sha256(web_package_bytes).hexdigest() != pin.C_WEB_PACKAGE_JSON_SHA256:
+                raise AssertionError("reviewed web package manifest fixture digest changed")
+            if tamper_web_package_manifest:
+                web_package_bytes += b"\n# fixture mutation\n"
+            if not omit_web_package_manifest:
+                (source_root / web_package_path).write_bytes(web_package_bytes)
+                seeded_source_paths.append(web_package_path)
+            if not omit_web_lock_before:
+                old_web_lock = subprocess.run(
+                    [
+                        "/usr/bin/git", "-C", str(REPO_ROOT), "show",
+                        f"{C_WEB_LOCK_BASE_SOURCE_SHA}:{web_lock_path}",
+                    ],
+                    check=True,
+                    capture_output=True,
+                ).stdout
+                if hashlib.sha256(old_web_lock).hexdigest() != pin.C_WEB_PACKAGE_LOCK_BASE_SHA256:
+                    raise AssertionError("reviewed baseline web lock fixture digest changed")
+                if tamper_web_lock_before:
+                    old_web_lock += b"\n# fixture mutation\n"
+                (source_root / web_lock_path).write_bytes(old_web_lock)
+                seeded_source_paths.append(web_lock_path)
+        if seed_pin_validator_before_range:
+            pin_validator = tools / "platform_host_tools_pin.py"
+            pin_validator.write_bytes(
+                (TOOLS_ROOT / "platform_host_tools_pin.py").read_bytes()
+            )
+            os.chmod(pin_validator, 0o644)
         subprocess.run(
             ["/usr/bin/git", "-C", str(source_root), "add", "platform/contracts/host_tools_pin.json"],
             check=True,
         )
+        if seed_pin_validator_before_range:
+            subprocess.run(
+                [
+                    "/usr/bin/git", "-C", str(source_root), "add",
+                    "platform/tools/platform_host_tools_pin.py",
+                ],
+                check=True,
+            )
+        for seeded_path in seeded_source_paths:
+            subprocess.run(
+                ["/usr/bin/git", "-C", str(source_root), "add", seeded_path],
+                check=True,
+            )
         subprocess.run(
             ["/usr/bin/git", "-C", str(source_root), "commit", "--quiet", "-m", "active C2 pin"],
             check=True,
         )
         before_sha = git("rev-parse", "HEAD")
 
-        (tools / "platform_host_tools_bundle.py").write_bytes(
-            (TOOLS_ROOT / "platform_host_tools_bundle.py").read_bytes()
-        )
-        (tools / "platform_host_tools_pin.py").write_bytes(
-            (TOOLS_ROOT / "platform_host_tools_pin.py").read_bytes()
-        )
-        os.chmod(tools / "platform_host_tools_bundle.py", 0o644)
-        os.chmod(tools / "platform_host_tools_pin.py", 0o644)
+        if write_candidate_c_sources:
+            (tools / "platform_host_tools_bundle.py").write_bytes(
+                (TOOLS_ROOT / "platform_host_tools_bundle.py").read_bytes()
+            )
+            (tools / "platform_host_tools_pin.py").write_bytes(
+                (TOOLS_ROOT / "platform_host_tools_pin.py").read_bytes()
+            )
+            os.chmod(tools / "platform_host_tools_bundle.py", 0o644)
+            os.chmod(tools / "platform_host_tools_pin.py", 0o644)
         if missing_candidate_member:
             (tools / pin.CANDIDATE_RELEASE_HOST_TOOL_NAMES[-1]).unlink()
         if change_pin:
@@ -4101,7 +4158,14 @@ class HostToolsBundleTests(unittest.TestCase):
         for relative in changed_source_paths:
             changed_path = source_root / relative
             changed_path.parent.mkdir(parents=True, exist_ok=True)
-            if relative.startswith("platform/tools/") and changed_path.exists():
+            if relative == ci_classifier.HOST_TOOLS_C_LOCK_COMPANION_PATH:
+                web_lock_bytes = (
+                    REPO_ROOT / ci_classifier.HOST_TOOLS_C_LOCK_COMPANION_PATH
+                ).read_bytes()
+                if tamper_web_lock_target:
+                    web_lock_bytes += b"\n# fixture mutation\n"
+                changed_path.write_bytes(web_lock_bytes)
+            elif relative.startswith("platform/tools/") and changed_path.exists():
                 changed_path.write_bytes(
                     changed_path.read_bytes() + b"\n# C18 source-range fixture\n"
                 )
@@ -4170,8 +4234,21 @@ class HostToolsBundleTests(unittest.TestCase):
                         "platform/tools/platform_release_rollback.sh",
                     ),
                 ),
+                (
+                    "c19-reviewed-web-lock-companion",
+                    (
+                        ".github/workflows/platform-production-recovery-bootstrap-publish.yml",
+                        "platform/tools/platform_live_qa_runtime_install.py",
+                        "platform/tools/platform_release_rollback.sh",
+                        ci_classifier.HOST_TOOLS_C_LOCK_COMPANION_PATH,
+                    ),
+                ),
             )
             self.assertEqual(len(pin.CANDIDATE_RELEASE_HOST_TOOL_NAMES), 43)
+            self.assertNotIn(
+                ci_classifier.HOST_TOOLS_C_LOCK_COMPANION_PATH,
+                ci_classifier.HOST_TOOLS_PROVISIONING_FILES,
+            )
             self.assertNotIn(
                 "platform-production-recovery-bootstrap-publish.yml",
                 bundle.HOST_TOOL_FILES,
@@ -4208,11 +4285,18 @@ class HostToolsBundleTests(unittest.TestCase):
     def test_c_bootstrap_validation_rejects_paths_pin_and_immutable_closure_drift(self) -> None:
         installer = "platform/tools/platform_live_qa_runtime_install.py"
         rollback = "platform/tools/platform_release_rollback.sh"
+        web_lock_path = ci_classifier.HOST_TOOLS_C_LOCK_COMPANION_PATH
+        web_package_manifest_path = pin.C_WEB_PACKAGE_JSON_PATH
+        publisher_companion = (
+            ".github/workflows/platform-production-recovery-bootstrap-publish.yml"
+        )
         fixtures = (
             {"extra_changed_path": "platform/apps/not-c.py"},
             {
+                "seed_pin_validator_before_range": True,
+                "write_candidate_c_sources": False,
                 "changed_source_paths": (
-                    ".github/workflows/platform-production-recovery-bootstrap-publish.yml",
+                    publisher_companion,
                 )
             },
             {
@@ -4247,6 +4331,22 @@ class HostToolsBundleTests(unittest.TestCase):
                 "changed_source_paths": (
                     installer,
                     rollback,
+                    web_lock_path,
+                    web_package_manifest_path,
+                )
+            },
+            {
+                "changed_source_paths": (
+                    installer,
+                    rollback,
+                    web_lock_path,
+                    "platform/contracts/host_tools_pin.json",
+                )
+            },
+            {
+                "changed_source_paths": (
+                    installer,
+                    rollback,
                     ".github/workflows/platform-production-recovery-bootstrap-build.yml",
                 )
             },
@@ -4269,8 +4369,92 @@ class HostToolsBundleTests(unittest.TestCase):
                 source_root, before_sha, target_sha = self._c_bootstrap_git_fixture(
                     Path(temporary), **fixture_options
                 )
-                with self.assertRaises(pin.HostToolsPinError):
-                    self._validate_c_bootstrap_fixture(source_root, before_sha, target_sha)
+                if fixture_options.get("write_candidate_c_sources") is False:
+                    changed = subprocess.run(
+                        [
+                            "/usr/bin/git", "-C", str(source_root), "diff",
+                            "--name-only", "--no-renames", "-z",
+                            before_sha, target_sha, "--",
+                        ],
+                        check=True,
+                        capture_output=True,
+                    ).stdout
+                    self.assertEqual(
+                        [
+                            path.decode("utf-8", errors="strict")
+                            for path in changed.rstrip(b"\0").split(b"\0")
+                            if path
+                        ],
+                        [publisher_companion],
+                    )
+                    target_validator = subprocess.run(
+                        [
+                            "/usr/bin/git", "-C", str(source_root), "show",
+                            f"{target_sha}:platform/tools/platform_host_tools_pin.py",
+                        ],
+                        check=True,
+                        capture_output=True,
+                    ).stdout
+                    self.assertEqual(
+                        target_validator,
+                        (TOOLS_ROOT / "platform_host_tools_pin.py").read_bytes(),
+                    )
+                    with self.assertRaises(pin.HostToolsPinError) as rejected:
+                        self._validate_c_bootstrap_fixture(
+                            source_root, before_sha, target_sha
+                        )
+                    self.assertEqual(
+                        str(rejected.exception),
+                        "C bootstrap changed paths escape the closed family",
+                    )
+                else:
+                    with self.assertRaises(pin.HostToolsPinError):
+                        self._validate_c_bootstrap_fixture(
+                            source_root, before_sha, target_sha
+                        )
+
+        web_lock_changed_paths = (
+            publisher_companion,
+            installer,
+            rollback,
+            web_lock_path,
+        )
+        invalid_web_lock_sources = (
+            (
+                {"tamper_web_lock_before": True},
+                "C web package lock baseline digest is not approved",
+            ),
+            (
+                {"tamper_web_lock_target": True},
+                "C web package lock target digest is not approved",
+            ),
+            (
+                {"tamper_web_package_manifest": True},
+                "C web package manifest digest is not approved",
+            ),
+            (
+                {"omit_web_lock_before": True},
+                "C web package lock source blob is unavailable",
+            ),
+            (
+                {"omit_web_package_manifest": True},
+                "C web package manifest source blob is unavailable",
+            ),
+        )
+        for fixture_options, expected_error in invalid_web_lock_sources:
+            with self.subTest(fixture_options=fixture_options), tempfile.TemporaryDirectory(
+                prefix="c-web-lock-negative-"
+            ) as temporary:
+                source_root, before_sha, target_sha = self._c_bootstrap_git_fixture(
+                    Path(temporary),
+                    changed_source_paths=web_lock_changed_paths,
+                    **fixture_options,
+                )
+                with self.assertRaises(pin.HostToolsPinError) as rejected:
+                    self._validate_c_bootstrap_fixture(
+                        source_root, before_sha, target_sha
+                    )
+                self.assertEqual(str(rejected.exception), expected_error)
 
     def test_bundle_is_deterministic_and_separates_closures(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

@@ -419,17 +419,33 @@ authority.
 
 ## C2 to v5 candidate-controller bootstrap
 
-The C-only `validate-c-bootstrap` route parses the immutable active pin's
-bundle declaration, verifies its declared closure against those Git blobs, and
-checks the target's exact 43-tool v5 closure; it needs no live-E/SSH access and emits no
-SHA or activation authority.
-Other routes retain strict `resolve`; full gates always run. C's AUTO may
-terminally refuse strict resolution before dispatch and must leave app/host
-state unchanged; do not force a no-op. Then exact-P Security, signed preflight,
-the terminal missing-C readiness refusal, C2-mediated provisioning, fresh P
-preflight and the original AUTO retry follow the
+`validate-c-bootstrap` verifies the immutable active pin and exact target
+43-tool v5 closure without live-E/SSH access; it emits no SHA or authority.
+All eight Security gates still apply.
+
+The sole web exception is `platform/apps/platform_web/package-lock.json`,
+admitted only beside a genuine C host-tools source member in an otherwise
+closed C/docs/approved-companion range. It verifies immutable Git blobs:
+
+- Lock SHA-256: `1cc9b72de6e8bc978aae575c5c8f171da2613422fc048e31a8aff6ef1cc5c835`
+  → `21a28e76f4d9b1916532853568613393769f8ee65c0ae1a9f5e392e596a54f1f`.
+- Base and target `package.json` SHA-256:
+  `706893652085c101d89720cf68aee9b1b2d42462607a61948b8a624edf4577f5`.
+
+The audit covers 42 approved lint-fix records, all dev-only, with zero
+intersection against 112 non-lint direct-root closure records. All 61 runtime
+records and root metadata are unchanged; full `npm audit`, including dev
+dependencies, reports zero findings. The lockfile is outside the installed
+43-tool closure. These digests permit no general lockfile, package, app or P
+allowance; lock-only and `package.json` changes retain normal classification.
+A range wholly within the closed recovery-bootstrap family keeps that route.
+
+Other routes retain strict `resolve`. AUTO may refuse before dispatch and must
+leave app and host state unchanged; do not force a no-op. Follow exact-P full
+Security, signed preflight, terminal missing-C refusal, C2 provisioning, fresh
+P preflight and AUTO retry in the
 [deployment runbook](../deployment-runbook.md#normal-production-deploy-through-github-actions).
-A source pin or passing C CI does not prove installation.
+A source pin or passing CI does not prove installation.
 
 ## Intentional host-tools bump lifecycle
 
@@ -442,35 +458,8 @@ Changes to any member of the host-control closure, its closure declaration or
 the bundle helper must be handled as a reviewed **C → P** source sequence,
 never by pinning the commit that carries the pin itself:
 
-The 2026-10-09 performance candidate uses source commit
-`93f8a8e0f7a2cb32d2444e2d69ae5c09ba669dee` as **C**. Its host-tools closure
-delta is limited to `platform_configure_shared_env.py` and
-`platform_validate_release_artifact.py`; the application and browser-runtime
-changes remain outside that 14-member closure. The pin-bearing **P** records
-the raw SHA-256 digests and Git modes of all 14 files from **C**. This source
-identity alone does not establish installation or deployment.
-
-The follow-on CPU diagnostic controller uses source **C** `80af72d5fec4c868897baf3cd0172af1c17b3fa6` and pin-only **E** `4af43c5afd84af29bd40d91e9e3002ab540142c5`; E selects the exact 15-member, four-component v4 closure and records its source modes and digests. This does not establish installation: verified T at `7e5769ba3f8596cb9950735f3685835013eb1085` still used v3; exact-SHA CI, approved provisioning and a post-provision capability check remain required.
-
-The source-quality correction **C2** `7c4a4b43434b3d104c060778583f44d0bb22e682`, descended from **E**, changes only the dispatcher and CPU-plan controller bytes; the 15-member v4 layout and capabilities are unchanged. Pin-only **E2** `801e785840adce76528389e47cd22cfa9c6b62d5` names C2 and records its exact closure digests. Neither commit proves C2 provisioned or installed.
-
-The capability-order compatibility correction uses **C3** `16eee656fbca10c485728b34b8490917b4de64a2`, descended from **E2**; it changes only the v4 capability tuple order accepted by the trusted builder, leaving the 15-member closure, capability set and component groups unchanged. Pin-only **E3** `dfb291ca0ca31e001aecc58f2c75e4e06eddf26b` names C3 and records its closure digests; resolver selection does not prove provisioning or installation.
-
-Source **C4** `6d9f593e2214dacfda55d119b2090e7264ef1ab7` adds external-load cleanup diagnostics/finalization; its only 15-member host-tools closure change is `platform_workflow_remote_dispatch.py`. Pin-only **P4** `2082b89780e7990bace7f5b00a60382b89971a8f` selects C4 with the exact closure digest. Exact-P CI, read-only preflight/signed bundle, approved provisioning and installed self-test remain required; neither SHA proves installation.
-
-The bounded SSR follow-up uses source **C5** `d2afef17db081bf435514fa59b6e1d1b3e41c838`: it bounds server-side read-only workspace/auth requests, adds sampled admission-shed aggregates and their public projection, and restores the SSR workspace-error flag with `authenticated-read-admission-24x8`. Its only host-tools change is the supervisor restore selector; the other 14 pinned helpers, modes, v4 layout and capability contract are unchanged. Pin-only **P5** `a2e8dfaa16962074c59047428d22ed2f823cd521` selects C5 and records that supervisor digest. CI, signed artifact verification, approved provisioning and deployment remain separate required evidence.
-
-The populated-quiesce follow-up uses **C6** `af425b0500d72fd7dbd9a1a48fd35c5d37a59b48` and pin-only **P6** `112653973b37e38e06293c8c4cde8ab2854062a4`; it changes dispatcher/supervisor, preserves signed populated candidates, and still aborts on empty-only mismatch. The START/DONE barrier uses **C7** `56036d18604df69da2f8ac79ce7196142a803a0f` and **P7** `c5f80abdc41ac012ec97cf305c01340cfa4aec09`. Each requires its exact CI, signed preflight, approved provisioning and installed self-test; neither pin proves installation.
-
-The CPU diagnostic evidence follow-up uses **C8** `f0f4b460ea56075febab9b53ce42c21d776d6675` and **P8** `cf90411596ae4cca7a810727d74740d4437b64d5`. Cleanup compatibility is **C9** `c47001f296857f2c64c44336bdeb777a289048d0` / **P9** `5af9efb79796fd4a22398f6047919f5923637804`, retaining plan refusal and complete fallback rows. Transport propagation is **C10** `ce3b53b995ba046e4e1b2f64c61fbcfa39308732` / **P10** `6bcb428a56a7c66f836d0c00286d29cac328fd93`; it adds the web auth-transport selector to the renderer.
-
-The bounded memory-observer and typed-handoff correction uses **C11** `d6ba6ce0826242047494919ba3faf50274f09e7a` and pin-only **P11** `9c0838086d4415ff8cb443312f8edc2381b9bf44`. C11 changes only the dispatcher in the 15-member closure; P11 updates that digest and `host_tools_sha`, while retaining C10's renderer digest. Relative to P9, the cumulative closure changes only the renderer and dispatcher. C11 bounds memory-watch duration/output, fixes row framing and cleanup projection, and adds typed mode binding plus bounded failure evidence without granting diagnostic credit. Exact-P11 CI, signed preflight, approved provisioning and installed self-test remain required; source pins do not prove provisioning or active host behavior.
-
-The SSR memory-row framing correction uses **C12** `fd190e146c81cd90e361dbdc64eaca50c4271de5` and pin-only **P12** `4e7534a6960919706b9df4c5c221948a0a4ff888`. C12 changes only the dispatcher within the 15-member closure: it validates and strips the fixed helper row prefix before parsing, while malformed rows remain fail-closed. P12 changes only that member digest and `host_tools_sha`; the exact 15-member closure and C10 renderer digest remain. C12/P12 select source only and do not establish installation or active host behavior; exact-P12 CI, signed preflight, approved provisioning and installed self-test are still required.
-
-The bounded SSR memory-watch lead heartbeat uses **C13** `eaac4337dab1ab75ce50eb160fafb37007630e3d` and pin-only **P13** `1449b0c18937bd6ebf81a641e0dd59e8eb5802a6`. C13 keeps the 250ms guard cadence through the pre-OFF lead; P13 updates only the CPU-plan digest and `host_tools_sha` in the unchanged 15-member closure. Source selection does not prove installation or active host behavior; exact-P13 CI, signed preflight, approved provisioning and installed self-test remain required.
-
-The bounded cleanup-failure diagnostics use source **C14** `314afc65d3c3d8ef88e3a9f3f60501c6af10e976`; pin-only **P14** `97fdac9212892c4e03290013687807b506ecc833` selects C14 and records its exact 15-member closure. Follow-on source **Q** `9a31db68f70d38fb80d5c52b831a74ec142db894`, descended from C14 before P14, retries the SSR control read only for a securely verified atomic-replacement race; it does not change the pinned host-tools closure. The unavailable memory-row defaults use source **C15** `c2aa9d69bda7aea4ccfc6e2a8a05e7769ece9d96`; pin-only **P15** `8799396cd21e1388d4bcd8c1f82afb2840e191b7` records C15's exact 15-member v4 closure, changing only the CPU diagnostic plan digest and `host_tools_sha`. This selects source only and does not prove installation: production runs application source M `f48d0c53bfd6617e07f8d1c0020d769338ec9c51` with installed host generation C14. Exact-P15 CI, signed preflight, approved provisioning and installed self-test remain required before C15 is used.
+Historical C/P checkpoint details are omitted; `CURRENT.md` owns installed-state
+evidence. Apply each future closure change with the C → P procedure below.
 
 1. Commit **C** changes the host-control closure. The previously installed pin
    cannot authorize the modified closure, so ordinary deployment remains

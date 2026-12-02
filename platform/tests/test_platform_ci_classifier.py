@@ -23,6 +23,8 @@ from tools.platform_ci_classifier import (
     CANDIDATE_PACKAGING_FILES,
     CANDIDATE_PACKAGING_REASON,
     HOST_TOOLS_C_ROUTE_COMPANION_FILES,
+    HOST_TOOLS_C_LOCK_COMPANION_FILES,
+    HOST_TOOLS_C_LOCK_COMPANION_PATH,
     HOST_TOOLS_PROVISIONING_FILES,
     HOST_TOOLS_RUNTIME_TEST_FILES,
     DOCS_ONLY_GATE_IDS,
@@ -795,10 +797,14 @@ class PlatformCiClassifierTests(unittest.TestCase):
         publisher_companion = (
             ".github/workflows/platform-production-recovery-bootstrap-publish.yml"
         )
+        lock_companion = "platform/apps/platform_web/package-lock.json"
+        self.assertEqual(HOST_TOOLS_C_LOCK_COMPANION_PATH, lock_companion)
+        self.assertEqual(HOST_TOOLS_C_LOCK_COMPANION_FILES, {lock_companion})
         self.assertEqual(
             HOST_TOOLS_C_ROUTE_COMPANION_FILES, {publisher_companion}
         )
         self.assertNotIn(publisher_companion, HOST_TOOLS_PROVISIONING_FILES)
+        self.assertNotIn(lock_companion, HOST_TOOLS_PROVISIONING_FILES)
         for p_only in (
             ".github/workflows/platform-production-deploy.yml",
             ".github/workflows/platform-host-tools-candidate.yml",
@@ -848,6 +854,70 @@ class PlatformCiClassifierTests(unittest.TestCase):
         self.assertFalse(companion_manifest["runtime_sensitive"])
         self.assertFalse(companion_manifest["deployable"])
         validate_manifest(companion_manifest, expected_target_sha=self.TARGET_SHA)
+
+        lock_companion_manifest = classify(
+            sorted(set(files) | {lock_companion}),
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        self.assertTrue(
+            _is_host_tools_provisioning_only(lock_companion_manifest["files"])
+        )
+        self.assertTrue(
+            _is_host_tools_c_bootstrap_only(lock_companion_manifest["files"])
+        )
+        self.assertEqual(
+            lock_companion_manifest["reason"], CANDIDATE_PACKAGING_REASON
+        )
+        self.assertEqual(
+            lock_companion_manifest["expected_gates"], list(FULL_GATE_IDS)
+        )
+        self.assertFalse(lock_companion_manifest["fallback"])
+        self.assertFalse(lock_companion_manifest["runtime_sensitive"])
+        self.assertFalse(lock_companion_manifest["deployable"])
+        lock_cumulative = classify_cumulative_baseline(
+            manifest,
+            sorted(set(files) | {lock_companion}),
+            expected_target_sha=self.TARGET_SHA,
+        )
+        self.assertEqual(
+            validate_cumulative_reconcile_route(lock_cumulative),
+            {"no_op": True, "runtime_required": False},
+        )
+
+        lock_only = classify(
+            [lock_companion],
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        self.assertFalse(_is_host_tools_provisioning_only([lock_companion]))
+        self.assertFalse(_is_host_tools_c_bootstrap_only([lock_companion]))
+        self.assertNotEqual(lock_only["reason"], CANDIDATE_PACKAGING_REASON)
+        self.assertTrue(lock_only["deployable"])
+
+        package_manifest_path = "platform/apps/platform_web/package.json"
+        for excluded_companion_mix in (
+            [*files, lock_companion, package_manifest_path],
+            [*files, lock_companion, "platform/contracts/host_tools_pin.json"],
+        ):
+            with self.subTest(excluded_companion_mix=excluded_companion_mix[-1]):
+                self.assertFalse(
+                    _is_host_tools_provisioning_only(excluded_companion_mix)
+                )
+                self.assertFalse(
+                    _is_host_tools_c_bootstrap_only(excluded_companion_mix)
+                )
+                ordinary = classify(
+                    excluded_companion_mix,
+                    event="push",
+                    target_sha=self.TARGET_SHA,
+                    branch="dev",
+                )
+                self.assertNotEqual(ordinary["reason"], CANDIDATE_PACKAGING_REASON)
+                self.assertTrue(ordinary["deployable"])
+
         c_baseline_route = classify_cumulative_baseline(
             manifest, files, expected_target_sha=self.TARGET_SHA
         )
@@ -3164,6 +3234,7 @@ class PlatformCiClassifierTests(unittest.TestCase):
             "platform/docs/operations-runbook.md",
             "platform/tests/test_platform_recovery_bootstrap.py",
             "platform/tools/platform_maintenance_failure_evidence.py",
+            "platform/tools/platform_host_tools_pin.py",
             "platform/tools/platform_test_catalog.py",
         ]
         exact_idle_capture = classify(
@@ -6023,7 +6094,7 @@ class PlatformCiClassifierTests(unittest.TestCase):
             self.assertEqual(candidate_proof.returncode, 0, candidate_proof.stderr)
             self.assertIn("route_authenticated=true", output.read_text(encoding="ascii"))
 
-            c18_source_paths = [
+            former_recovery_paths = [
                 ".github/workflows/platform-production-recovery-bootstrap-publish.yml",
                 "platform/docs/CURRENT.md",
                 "platform/docs/release-state-machine.md",
@@ -6033,49 +6104,122 @@ class PlatformCiClassifierTests(unittest.TestCase):
                 "platform/tests/test_platform_live_qa_runtime_install.py",
                 "platform/tests/test_platform_release_recovery_boundaries.py",
                 "platform/tools/platform_ci_classifier.py",
-                "platform/tools/platform_live_qa_runtime_install.py",
                 "platform/tools/platform_release_rollback.sh",
             ]
-            c18_manifest = classify(
-                c18_source_paths,
+            former_recovery_manifest = classify(
+                former_recovery_paths,
                 event="push",
                 target_sha=self.TARGET_SHA,
                 branch="dev",
             )
-            self.assertEqual(c18_manifest["reason"], CANDIDATE_PACKAGING_REASON)
-            self.assertEqual(c18_manifest["files"], sorted(c18_source_paths))
-            self.assertFalse(c18_manifest["deployable"])
-            self.assertFalse(c18_manifest["runtime_sensitive"])
-            c18_archive = self._write_production_classifier_archive(
-                root, c18_manifest
+            self.assertTrue(_is_recovery_bootstrap_only(former_recovery_paths))
+            self.assertFalse(_is_host_tools_c_bootstrap_only(former_recovery_paths))
+            self.assertEqual(
+                former_recovery_manifest["reason"], RECOVERY_BOOTSTRAP_REASON
             )
-            accepted_c18 = validate_production_classifier_manifest(
-                c18_archive,
+            self.assertEqual(
+                former_recovery_manifest["files"], sorted(former_recovery_paths)
+            )
+            self.assertFalse(former_recovery_manifest["deployable"])
+            self.assertFalse(former_recovery_manifest["fallback"])
+
+            triggerless_recovery_paths = [
+                "platform/tools/platform_deploy_baseline.py",
+                "platform/tests/test_platform_workflow_provenance.py",
+                ".github/workflows/platform-production-recovery-bootstrap-publish.yml",
+            ]
+            historical_incremental = classify(
+                [triggerless_recovery_paths[-1]],
+                event="push",
+                target_sha=self.TARGET_SHA,
+                branch="dev",
+            )
+            self.assertEqual(
+                historical_incremental["reason"], RECOVERY_BOOTSTRAP_REASON
+            )
+            triggerless_recovery = classify_cumulative_baseline(
+                historical_incremental,
+                triggerless_recovery_paths,
+                expected_target_sha=self.TARGET_SHA,
+            )
+            self.assertTrue(triggerless_recovery["no_op"])
+            self.assertEqual(
+                triggerless_recovery["manifest"]["reason"],
+                RECOVERY_BOOTSTRAP_REASON,
+            )
+            self.assertEqual(
+                validate_cumulative_reconcile_route(triggerless_recovery),
+                {"no_op": True, "runtime_required": False},
+            )
+
+            c19_source_paths = [
+                ".github/workflows/platform-production-recovery-bootstrap-publish.yml",
+                "platform/docs/CURRENT.md",
+                "platform/docs/adr/production-host-tools-provisioning.md",
+                "platform/docs/release-state-machine.md",
+                "platform/docs/test-suite-governance.md",
+                "platform/tests/test_platform_ci_classifier.py",
+                "platform/tests/test_platform_host_tools_bundle.py",
+                "platform/tests/test_platform_live_qa_runtime_install.py",
+                "platform/tests/test_platform_release_recovery_boundaries.py",
+                "platform/tools/platform_ci_classifier.py",
+                "platform/tools/platform_host_tools_pin.py",
+                "platform/tools/platform_live_qa_runtime_install.py",
+                "platform/tools/platform_release_rollback.sh",
+                HOST_TOOLS_C_LOCK_COMPANION_PATH,
+            ]
+            c19_manifest = classify(
+                c19_source_paths,
+                event="push",
+                target_sha=self.TARGET_SHA,
+                branch="dev",
+            )
+            self.assertEqual(c19_manifest["files"], sorted(c19_source_paths))
+            self.assertTrue(_is_host_tools_c_bootstrap_only(c19_source_paths))
+            self.assertEqual(c19_manifest["reason"], CANDIDATE_PACKAGING_REASON)
+            self.assertEqual(c19_manifest["expected_gates"], list(FULL_GATE_IDS))
+            self.assertFalse(c19_manifest["fallback"])
+            self.assertFalse(c19_manifest["runtime_sensitive"])
+            self.assertFalse(c19_manifest["deployable"])
+            c19_cumulative = classify_cumulative_baseline(
+                c19_manifest,
+                c19_source_paths,
+                expected_target_sha=self.TARGET_SHA,
+            )
+            self.assertEqual(
+                validate_cumulative_reconcile_route(c19_cumulative),
+                {"no_op": True, "runtime_required": False},
+            )
+            c19_archive = self._write_production_classifier_archive(
+                root, c19_manifest
+            )
+            accepted_c19 = validate_production_classifier_manifest(
+                c19_archive,
                 target_sha=self.TARGET_SHA,
                 require_candidate_packaging=True,
             )
-            self.assertEqual(accepted_c18, c18_manifest)
-            c18_encoded = base64.b64encode(
+            self.assertEqual(accepted_c19, c19_manifest)
+            c19_encoded = base64.b64encode(
                 json.dumps(
-                    c18_manifest, sort_keys=True, separators=(",", ":")
+                    c19_manifest, sort_keys=True, separators=(",", ":")
                 ).encode("ascii")
             ).decode("ascii")
-            c18_environment = {
+            c19_environment = {
                 **environment,
                 "ROUTE_FAMILY": "candidate-packaging",
-                "CLASSIFIER_DIGEST": c18_manifest["digest"],
+                "CLASSIFIER_DIGEST": c19_manifest["digest"],
                 "ROUTE_FILES_SHA256": hashlib.sha256(
                     json.dumps(
-                        sorted(c18_manifest["files"]), separators=(",", ":")
+                        sorted(c19_manifest["files"]), separators=(",", ":")
                     ).encode("utf-8")
                 ).hexdigest(),
             }
-            c18_proof = subprocess.run(
+            c19_proof = subprocess.run(
                 [
                     sys.executable,
                     "-I",
                     "-",
-                    c18_encoded,
+                    c19_encoded,
                     str(output),
                     "candidate-packaging",
                 ],
@@ -6084,9 +6228,9 @@ class PlatformCiClassifierTests(unittest.TestCase):
                 text=True,
                 capture_output=True,
                 check=False,
-                env=c18_environment,
+                env=c19_environment,
             )
-            self.assertEqual(c18_proof.returncode, 0, c18_proof.stderr)
+            self.assertEqual(c19_proof.returncode, 0, c19_proof.stderr)
             self.assertIn("route_authenticated=true", output.read_text(encoding="ascii"))
 
             for invalid_paths in (
@@ -6110,7 +6254,7 @@ class PlatformCiClassifierTests(unittest.TestCase):
                     ).encode("ascii")
                 ).decode("ascii")
                 invalid_environment = {
-                    **c18_environment,
+                    **c19_environment,
                     "CLASSIFIER_DIGEST": invalid_manifest["digest"],
                     "ROUTE_FILES_SHA256": hashlib.sha256(
                         json.dumps(
@@ -6136,9 +6280,9 @@ class PlatformCiClassifierTests(unittest.TestCase):
                 )
                 self.assertNotEqual(rejected_route.returncode, 0)
 
-            noncanonical_manifest = dict(c18_manifest)
+            noncanonical_manifest = dict(c19_manifest)
             noncanonical_manifest["files"] = [
-                *c18_manifest["files"], c18_manifest["files"][0]
+                *c19_manifest["files"], c19_manifest["files"][0]
             ]
             noncanonical_manifest["digest"] = manifest_digest(noncanonical_manifest)
             noncanonical_encoded = base64.b64encode(
@@ -6147,7 +6291,7 @@ class PlatformCiClassifierTests(unittest.TestCase):
                 ).encode("ascii")
             ).decode("ascii")
             noncanonical_environment = {
-                **c18_environment,
+                **c19_environment,
                 "CLASSIFIER_DIGEST": noncanonical_manifest["digest"],
                 "ROUTE_FILES_SHA256": hashlib.sha256(
                     json.dumps(

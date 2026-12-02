@@ -4696,6 +4696,13 @@ os._exit(0)
                     )
                     executor_transaction_tool.write_bytes(transaction_source.read_bytes())
                     os.chmod(executor_transaction_tool, 0o444)
+                    executor_systemd_state_tool = (
+                        executor_tools / "platform_release_systemd_state.py"
+                    )
+                    executor_systemd_state_tool.write_bytes(
+                        systemd_state_source.read_bytes()
+                    )
+                    os.chmod(executor_systemd_state_tool, 0o444)
                     transaction_state = shared / ".release-operation.json"
                     snapshot = changed_release / ".rollback/shared-venv-before-install"
                     create = subprocess.run(

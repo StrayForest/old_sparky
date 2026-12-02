@@ -31,6 +31,16 @@ MAX_SOURCE_CONTRACT_BYTES = 64 * 1024
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 PATH_RE = re.compile(r"^platform/tools/platform_[A-Za-z0-9_.-]+\.(?:py|sh)$")
+C_WEB_PACKAGE_LOCK_BASE_SHA256 = (
+    "1cc9b72de6e8bc978aae575c5c8f171da2613422fc048e31a8aff6ef1cc5c835"
+)
+C_WEB_PACKAGE_LOCK_TARGET_SHA256 = (
+    "21a28e76f4d9b1916532853568613393769f8ee65c0ae1a9f5e392e596a54f1f"
+)
+C_WEB_PACKAGE_JSON_SHA256 = (
+    "706893652085c101d89720cf68aee9b1b2d42462607a61948b8a624edf4577f5"
+)
+C_WEB_PACKAGE_JSON_PATH = "platform/apps/platform_web/package.json"
 LEGACY_HOST_TOOL_NAMES = (
     "platform_workflow_remote_dispatch.py",
     "platform_workflow_input_guard.py",
@@ -217,6 +227,45 @@ def _git_blob(source_root: Path, commit: str, path: str) -> tuple[int, bytes]:
         raise HostToolsPinError("host-tools source tree entry is not a regular file")
     contents = _git_bytes(source_root, "show", f"{commit}:{path}", max_bytes=MAX_FILE_BYTES)
     return mode & 0o777, contents
+
+
+def _validate_c_web_lock_companion(
+    source_root: Path,
+    before_sha: str,
+    target_sha: str,
+    *,
+    lock_path: str,
+) -> None:
+    """Bind the one reviewed C web-lock refresh to immutable Git blobs."""
+
+    try:
+        before_mode, before_lock = _git_blob(source_root, before_sha, lock_path)
+        target_mode, target_lock = _git_blob(source_root, target_sha, lock_path)
+    except HostToolsPinError as exc:
+        raise HostToolsPinError("C web package lock source blob is unavailable") from exc
+    if before_mode != 0o644 or target_mode != 0o644:
+        raise HostToolsPinError("C web package lock source mode is invalid")
+    if hashlib.sha256(before_lock).hexdigest() != C_WEB_PACKAGE_LOCK_BASE_SHA256:
+        raise HostToolsPinError("C web package lock baseline digest is not approved")
+    if hashlib.sha256(target_lock).hexdigest() != C_WEB_PACKAGE_LOCK_TARGET_SHA256:
+        raise HostToolsPinError("C web package lock target digest is not approved")
+
+    try:
+        before_package_mode, before_package = _git_blob(
+            source_root, before_sha, C_WEB_PACKAGE_JSON_PATH
+        )
+        target_package_mode, target_package = _git_blob(
+            source_root, target_sha, C_WEB_PACKAGE_JSON_PATH
+        )
+    except HostToolsPinError as exc:
+        raise HostToolsPinError("C web package manifest source blob is unavailable") from exc
+    if before_package_mode != 0o644 or target_package_mode != 0o644:
+        raise HostToolsPinError("C web package manifest source mode is invalid")
+    if (
+        hashlib.sha256(before_package).hexdigest() != C_WEB_PACKAGE_JSON_SHA256
+        or hashlib.sha256(target_package).hexdigest() != C_WEB_PACKAGE_JSON_SHA256
+    ):
+        raise HostToolsPinError("C web package manifest digest is not approved")
 
 
 def _validate_git_closure(
@@ -615,11 +664,13 @@ def validate_c_bootstrap(
         if __package__:
             from .platform_ci_classifier import (
                 FULL_GATE_IDS,
+                HOST_TOOLS_C_LOCK_COMPANION_PATH,
                 _is_host_tools_c_bootstrap_only,
             )
         else:  # pragma: no cover - exercised by the runner-side CLI
             from platform_ci_classifier import (
                 FULL_GATE_IDS,
+                HOST_TOOLS_C_LOCK_COMPANION_PATH,
                 _is_host_tools_c_bootstrap_only,
             )
     except ImportError as exc:  # pragma: no cover - a broken verifier package
@@ -667,6 +718,13 @@ def validate_c_bootstrap(
     )
     if remote_repository != expected_repository:
         raise HostToolsPinError("host-tools source repository does not match policy")
+    if HOST_TOOLS_C_LOCK_COMPANION_PATH in changed_paths:
+        _validate_c_web_lock_companion(
+            source_root,
+            before_sha,
+            target_sha,
+            lock_path=HOST_TOOLS_C_LOCK_COMPANION_PATH,
+        )
 
     target_pin_bytes = _git_bytes(
         source_root, "show", f"{target_sha}:{PIN_RELATIVE_PATH.as_posix()}",

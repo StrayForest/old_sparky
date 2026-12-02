@@ -2,7 +2,7 @@
 
 - Status: Active source of current production state
 - Owner: Platform maintainers
-- Last reviewed: 2026-12-01
+- Last reviewed: 2026-12-02
 
 Read this page for live pins, pending release work, open QA gates and hard
 operational limits. Product contracts, procedures and detailed run evidence
@@ -21,35 +21,27 @@ belong in the linked owner documents below.
   host-tools generation remains
   `72fe25d48bb306daf8d7f3edca631d0bb1a336ea`; the host-tools pin and app
   release are separate identities.
-- Candidate-release gating C17 at
-  `0b3eed8c576fd73a2d9c9d0a02335dc5d84251c4` failed its first exact-SHA
-  `Platform security and build` attempt, run `46564326536`. The
-  recovery-boundaries shard reported 93 tests, 5 failures, 0 errors and 0
-  skips. Every other required gate passed, including
-  authentication 1/1, and the automatic deployment run `46565731809` was
-  skipped. Security ran for 682 seconds, from 02:52:20Z to 03:03:42Z on
-  December 1; the final status updated at 03:03:43Z. C18 adds journal-bound
-  source-release validation to rollback checking and restore argument
-  forwarding, typed nonlegacy recovery fixtures, and diagnostic-only copied-CLI
-  interpreter-predicate labels. Its classifier admits the LiveQA runtime
-  helper into the source-only C route only with an immutable rollback
-  controller. The recovery-bootstrap publisher treats that workflow as an
-  exact C companion, requires a genuine host-family member and closed source
-  paths, and uses the same classifier predicate for C2 validation; a
-  publisher-only change remains on the recovery route. The exact cache-purge
-  operand cause remains unknown, and these changes do not establish that all
-  five C17 failures are fixed or pass. Independent review approved the
-  source-binding, classifier and publisher changes. The integrated C18 change
-  spans thirteen files on top of C17. Python-quality and verification-contract
-  passed on the final source; the docs gate and exact-SHA route/bootstrap proofs
-  are required before publication.
-  Production remains unchanged; the prepared P source remains held, with no P
-  pin, provisioning or app activation.
+- Candidate C18 `f426674892f69c34bfe4670b3c3d473af754cd9c` failed exact-SHA
+  `Platform security and build` run `46877432261`; it is not qualified. The
+  run lasted 22m27s (12:04:21Z–12:26:48Z, December 2), with 24 jobs: 14 passed,
+  4 skipped and 6 failed. Web-hermetic and authentication passed; automatic
+  deploy `46881178395`, recovery-bootstrap producer `46881178284` and publisher
+  `46881193525` were skipped. C19 has ten reviewed source, test and owner-
+  document paths on top of C18. The change binds the genuine candidate range
+  to the exact companion lock and immutable C2 pin, while closed recovery-
+  family changes retain the recovery route and their fixtures remain separate.
+  The pin is `bc2948d00b0cd40442a2d54abf80de089d69ce0f0ae4fb4efd2ee80fe45c5587`
+  with a 43-file closure. Python-quality, verification-contract (85 tests) and
+  all eight web-quality checks passed, as did the docs gate. Hosted Security
+  and route/bootstrap proofs have not run for C19, so deployment qualification
+  is pending. Production and P remain held; no P pin, provisioning or app
+  activation has occurred.
   Production remains app source `e587696c3e320ae32484d5b3ba826b94745af5ec`
   with installed host-tools generation
-  `72fe25d48bb306daf8d7f3edca631d0bb1a336ea`. The installed C2 generation
-  remains the production control plane. A reviewed source, passing C CI, or P
-  pin does not prove C installed; use the exact P
+  `72fe25d48bb306daf8d7f3edca631d0bb1a336ea` and installed C2 control plane.
+  The prepared P source `fe3bd8bef16adf8cec6d4582c6721cc3d9239cd5` remains
+  unpublished; no P pin, provisioning or app activation has occurred. A
+  reviewed C source or P pin does not prove installation; use the exact P
   preflight/provision/fresh-preflight sequence in the
   [host-tools provisioning ADR](adr/production-host-tools-provisioning.md).
 - For e587, push-to-production-workflow completion was 17:37 from the push
