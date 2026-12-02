@@ -13,10 +13,12 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import uuid
 from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import cast
 from unittest import mock
 from zoneinfo import ZoneInfo
@@ -5485,6 +5487,90 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             encoding="utf-8",
         )
         interrupted.chmod(0o755)
+        readiness_requests: list[tuple[int, str]] = []
+        expected_readiness_requests = {
+            (8010, "/api/v1/health/ready"),
+            (3000, "/"),
+        }
+
+        class ReadinessHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
+                endpoint = (cast(ThreadingHTTPServer, self.server).server_port, self.path)
+                readiness_requests.append(endpoint)
+                if endpoint == (8010, "/api/v1/health/ready"):
+                    status = 200
+                    content_type = "application/json"
+                    body = json.dumps(
+                        {"status": "ok", "service": "deadlock-platform-api"},
+                        separators=(",", ":"),
+                    ).encode("ascii")
+                elif endpoint == (3000, "/"):
+                    status = 200
+                    content_type = "text/html; charset=utf-8"
+                    body = b"<!doctype html><html><body>ok</body></html>"
+                else:
+                    status = 404
+                    content_type = "text/plain; charset=utf-8"
+                    body = b"not found\n"
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, _format: str, *args: object) -> None:
+                return None
+
+        class NoReuseLoopbackHTTPServer(ThreadingHTTPServer):
+            allow_reuse_address = False
+            allow_reuse_port = False
+            daemon_threads = True
+            block_on_close = False
+
+        readiness_servers: list[ThreadingHTTPServer] = []
+        readiness_threads: list[tuple[ThreadingHTTPServer, threading.Thread]] = []
+
+        def stop_readiness_servers() -> None:
+            try:
+                for server, thread in reversed(readiness_threads):
+                    server.shutdown()
+                    thread.join(timeout=2)
+            finally:
+                for server in readiness_servers:
+                    server.server_close()
+            self.assertFalse(
+                any(thread.is_alive() for _, thread in readiness_threads),
+                "loopback readiness server did not stop within two seconds",
+            )
+
+        self.addCleanup(stop_readiness_servers)
+        for port in (8010, 3000):
+            readiness_servers.append(
+                NoReuseLoopbackHTTPServer(("127.0.0.1", port), ReadinessHandler)
+            )
+        for server in readiness_servers:
+            started = threading.Event()
+
+            def serve(
+                server: ThreadingHTTPServer = server,
+                started: threading.Event = started,
+            ) -> None:
+                started.set()
+                server.serve_forever(poll_interval=0.05)
+
+            thread = threading.Thread(
+                target=serve,
+                name=f"rollback-readiness-{server.server_port}",
+                daemon=True,
+            )
+            thread.start()
+            readiness_threads.append((server, thread))
+            self.assertTrue(
+                started.wait(timeout=2),
+                f"loopback readiness server on {server.server_port} did not start",
+            )
+
         result = self.run_script(
             interrupted,
             "--recover-pending",
@@ -5506,6 +5592,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             self.runtime_reconcile_execution_summary(),
             "runtime_reconcile_execution=verified outcome=returned child_status=0",
         )
+        self.assertEqual(set(readiness_requests), expected_readiness_requests)
         self.assertEqual(fault_reached.read_text(encoding="ascii"), "after_systemd_clear\n")
         self.assertFalse(
             gated_step_diagnostic.exists(),
@@ -5537,6 +5624,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(set(readiness_requests), expected_readiness_requests)
         self.assertFalse(
             retry_step_diagnostic.exists(),
             retry_step_diagnostic.read_text(encoding="ascii")
@@ -9296,6 +9384,14 @@ def _platform_test_cache_purge_trace(
         rollback.mkdir()
         snapshot = rollback / "shared-venv-before-install"
         self.add_fake_venv(snapshot, marker="old")
+        if typed_runtime:
+            snapshot_python = snapshot / "bin" / "python"
+            snapshot_python.write_text(
+                "#!/usr/bin/env bash\n"
+                "exec /usr/bin/python3.12 \"$@\"\n",
+                encoding="ascii",
+            )
+            snapshot_python.chmod(0o755)
         self.prepare_wrapper_cache_purge(current)
         (rollback / "previous-release").write_text(f"{previous}\n")
         (rollback / "previous-release").chmod(0o600)
