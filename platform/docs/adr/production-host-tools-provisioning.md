@@ -459,9 +459,9 @@ modes and digests. Never self-pin P; follow the verified procedure below.
 Historical C/P checkpoint details are omitted; `CURRENT.md` owns installed-state
 evidence. Apply each future closure change with the C → P procedure below.
 
-1. Commit **C** changes the host-control closure. The previously installed pin
-   cannot authorize the modified closure, so ordinary deployment remains
-   blocked.
+1. Commit **C** changes the host-control closure. Push **C** to `dev`;
+   its exact-SHA full `Platform security and build` push run must pass before
+   creating **P**. PR/`workflow_dispatch` runs do not qualify; the installed pin cannot authorize **C**, so deployment remains blocked.
 2. Commit **P**, descended from **C** in the same reviewed change, updates the
    host pin: `host_tools_sha` selects **C** and the exact closure baseline
    records its paths, modes and digests. The pin/resolver is the C source of

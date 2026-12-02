@@ -565,7 +565,8 @@ class CandidateAcceptanceReceiptTests(unittest.TestCase):
                     baseline_archive_sha256=baseline_archive_sha, baseline_receipt_sha256=baseline_receipt_sha,
                     baseline_compatibility_receipt_sha256=compatibility_sha,
                 )
-            self.assertEqual(legacy_result["candidate_host_proof_sha256"], legacy_digest)
+            self.assertEqual(legacy_result["state"], "opened")
+            self.assertEqual(legacy_result["closed_receipt_sha256"], closed_digest)
             gate_path.write_bytes(opened_raw)
             gate_path.chmod(0o600)
             legacy_evidence.unlink()

@@ -720,9 +720,16 @@ server {
         ):
             MODULE._validate_host_proof(proof, proof_raw, state, receipt, receipt_digest, stage, proof["public_gate_stage_receipt_sha256"], candidate)
         state["candidate_host_receipt_sha256"] = "f" * 64
-        with mock.patch.object(MODULE, "_candidate_unit_config_sha", return_value="5" * 64):
-            with self.assertRaisesRegex(MODULE.GateError, "does not bind"):
-                MODULE._validate_host_proof(proof, proof_raw, state, receipt, receipt_digest, stage, proof["public_gate_stage_receipt_sha256"], candidate)
+        with (
+            mock.patch.object(MODULE, "_candidate_unit_config_sha", return_value="5" * 64),
+            mock.patch.object(
+                MODULE, "_candidate_config_inputs",
+                return_value=(stage_vhost_digest, "2" * 64, rendered_vhost, "6" * 64, "7" * 64),
+            ),
+            mock.patch.object(MODULE, "_origin_certificate_der", return_value=certificate),
+            self.assertRaisesRegex(MODULE.GateError, "does not bind"),
+        ):
+            MODULE._validate_host_proof(proof, proof_raw, state, receipt, receipt_digest, stage, proof["public_gate_stage_receipt_sha256"], candidate)
         state["candidate_host_receipt_sha256"] = MODULE._sha256(proof_raw)
         forged = dict(proof)
         forged["checks"] = dict(proof["checks"], public_candidate_unreachable=False)

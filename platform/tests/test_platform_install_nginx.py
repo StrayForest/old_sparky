@@ -87,7 +87,7 @@ class PlatformInstallNginxTests(unittest.TestCase):
                 1,
             )
             self.assertIn(
-                "    location = /api/v1/csp-report {\n        satisfy any;",
+                "    location = /api/v1/security/csp-report {\n        satisfy any;",
                 rendered_text,
             )
             missing_readiness = source_text.replace(

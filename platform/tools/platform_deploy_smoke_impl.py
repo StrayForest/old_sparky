@@ -192,8 +192,7 @@ class _PinnedCandidateEdgeTransport(httpx.AsyncBaseTransport):
             request.url.scheme != "https"
             or request.url.host != "old-sparky.com"
             or request.url.port != 8443
-            or request.url.username is not None
-            or request.url.password is not None
+            or bool(request.url.userinfo)
         ):
             raise ValueError("Private candidate transport rejected a noncanonical origin.")
         route = request.url.raw_path.decode("ascii")

@@ -43,7 +43,7 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
         self.tools.mkdir()
         for name in (
             "platform_release_transaction.py", "platform_release_systemd_state.py",
-            "platform_candidate_acceptance_receipt.py",
+            "platform_candidate_acceptance_receipt.py", "platform_nginx_public_gate.py",
         ):
             shutil.copy2(TOOLS_ROOT / name, self.tools / name)
         validator = self.tools / "platform_candidate_acceptance_receipt.py"
@@ -490,6 +490,7 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
             "tools/platform_deploy_smoke.py", "tools/platform_live_qa_runtime_install.py",
             "tools/platform_install_logging.sh", "tools/platform_prepare_service_user.sh",
             "tools/platform_render_service_envs.py", "tools/platform_deploy_smoke_impl.py",
+            "tools/platform_nginx_public_gate.py",
             "tools/platform_safe_env_exec.py", "tools/platform_release_restore_runtime.sh",
             "tools/platform_release_systemd_state.py", "tools/platform_release_transaction.py",
             "tools/platform_release_lock.sh",

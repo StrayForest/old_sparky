@@ -164,12 +164,19 @@ class PlatformDeploySmokeTests(unittest.TestCase):
                 "request_headers": {"Content-Type": "application/csp-report"},
                 "body": body,
             })
-            with self.assertRaisesRegex(ValueError, "noncanonical origin"):
-                MODULE.asyncio.run(
-                    transport.handle_async_request(
-                        httpx.Request("GET", "https://attacker.invalid:8443/")
+            for origin in (
+                "https://attacker.invalid:8443/",
+                "https://user:password@old-sparky.com:8443/",
+                "https://user@old-sparky.com:8443/",
+                "https://:password@old-sparky.com:8443/",
+            ):
+                with self.subTest(origin=origin), self.assertRaisesRegex(
+                    ValueError, "noncanonical origin"
+                ):
+                    MODULE.asyncio.run(
+                        transport.handle_async_request(httpx.Request("GET", origin))
                     )
-                )
+            self.assertEqual(len(exchange_calls), 2)
 
         monitor = MODULE.parse_args([
             "--expected-csp-mode", "enforce", "--edge-origin",

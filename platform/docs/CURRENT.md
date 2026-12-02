@@ -42,22 +42,27 @@ belong in the linked owner documents below.
   routes were skipped without receipts. C21 is not qualified. The exact-content
   lock companion `21a28e76f4d9b1916532853568613393769f8ee65c0ae1a9f5e392e596a54f1f`
   remains unchanged and inherits the successful C19 preflight.
-- C22 remains unpublished. It corrects typed rollback recovery and its isolated
-  fixtures, and binds the pre-open deploy-smoke receipt plus rendered readiness
-  policy before public-gate opening. The C renderer accepts one exact
+- C22 `21e19bdeb9c0922b488becfbc0034c09a2709e7a` is published to `dev` but
+  unqualified. It corrects typed rollback recovery and its isolated fixtures,
+  and binds the pre-open deploy-smoke receipt plus rendered readiness policy
+  before public-gate opening. The C renderer accepts one exact
   18-directive readiness source block and changes only `satisfy any` to
   `satisfy all` in candidate bytes; the gate binds the rendered policy digest
   and rejects extra readiness directives or alternate server-level auth.
   The original non-C application Nginx config is unchanged. The post-open edge
-  monitor is GET-only and informational. Python-quality and
-  verification-contract (85 tests) passed locally after the closed C-family
-  route update; the docs gate will validate this final text. Web-quality
-  inputs are unchanged from the successful C19 run. Independent review
-  approved the source package, but C22
-  hosted checks have not run, so no qualification or P/provisioning/production
-  action is claimed. The candidate bundle has 43
-  entries; this is separate from the installed C2 pin's 15 entries. See the
-  [release state machine](release-state-machine.md),
+  monitor is GET-only and informational. Exact-SHA Security run `46946175272/1`
+  ran 19:00:13–19:11:28 UTC on 2026-12-02 and failed: 24 jobs (15 passed,
+  4 skipped, 5 failed), 36 check runs and 7 suites. The DB-free contours ran
+  736 tests with 1 failure and 1 error; remaining privileged contours ran 758
+  tests with 2 failures and 1 error; recovery boundaries ran 93 tests with 25
+  failures. AUTO, host-tools candidate, Draft Cloudflare, and recovery-bootstrap
+  build/publish runs were skipped; no production deploy child or C22 recovery
+  receipt was produced. Python-quality, verification-contract (85 tests), and
+  docs passed locally before publication; Web-quality inputs are unchanged
+  from the successful C19 run. Independent review approved the source package.
+  C23 must pass a new exact-SHA Security run before P/pin/provisioning or
+  production action. The candidate bundle has 43 entries; this is separate
+  from the installed C2 pin's 15 entries. See the [release state machine](release-state-machine.md),
   [deployment runbook](deployment-runbook.md), and
   [host-tools provisioning ADR](adr/production-host-tools-provisioning.md).
 - For e587, push-to-production-workflow completion was 17:37 from the push

@@ -5177,7 +5177,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
                 # and target; they do not substitute for the typed C coverage.
                 reconcile_marker = self.root / f"{label}-reconcile-called"
                 installer = runtime.parent / "platform_live_qa_runtime_install.py"
-                installer.write_text(
+                installer_source = (
                     "import sys\n"
                     "from pathlib import Path\n"
                     f"expected_app = Path({str(app_dir)!r})\n"
@@ -5189,9 +5189,10 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
                     "    raise SystemExit(92)\n"
                     "if marker.exists() or marker.is_symlink():\n"
                     "    raise SystemExit(93)\n"
-                    "marker.write_text('reconcile\\n', encoding='ascii')\n",
-                    encoding="ascii",
+                    "marker.write_text('reconcile\\n', encoding='ascii')\n"
                 )
+                compile(installer_source, str(installer), "exec")
+                installer.write_text(installer_source, encoding="ascii")
                 installer.chmod(0o444)
                 installer_metadata = installer.lstat()
                 self.assertTrue(stat.S_ISREG(installer_metadata.st_mode))
@@ -5222,7 +5223,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
                     "--snippet-source", str(release / "deploy/nginx/snippets/deadlock-platform-security-headers.conf"),
                     "--candidate-root", str(release), "--apply", "--json",
                 ]
-                runtime_nginx.write_text(
+                runtime_nginx_source = (
                     "import sys\n"
                     "from pathlib import Path\n"
                     f"expected = {nginx_arguments!r}\n"
@@ -5238,9 +5239,10 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
                     "        raise SystemExit(98)\n"
                     "if marker.exists() or marker.is_symlink():\n"
                     "    raise SystemExit(96)\n"
-                    "marker.write_text('applied\\n', encoding='ascii')\n",
-                    encoding="ascii",
+                    "marker.write_text('applied\\n', encoding='ascii')\n"
                 )
+                compile(runtime_nginx_source, str(runtime_nginx), "exec")
+                runtime_nginx.write_text(runtime_nginx_source, encoding="ascii")
                 self.install_test_lock_helper(runtime.parent / "platform_release_lock.sh")
                 shutil.copy2(
                     SYSTEMD_STATE_TOOL,
@@ -5434,6 +5436,10 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
 
     def test_rollback_crash_after_systemd_clear_retries_transaction_completion(self) -> None:
         current, previous = self.prepare_rollback_state(typed_runtime=True)
+        self.instrument_runtime_private_failure(
+            self.tools_dir / RUNTIME_RESTORE_SCRIPT.name,
+            "rollback-systemd-clear",
+        )
         units_state = self.root / "units.state"
         nginx_state = self.root / "nginx.state"
         units_state.write_text("current\n")
@@ -5541,6 +5547,9 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             systemd_restore
             + f"  printf '%s\\n' units_restore > {shlex.quote(str(fault_reached))}\n"
             + '  /bin/kill -KILL "$$"\n',
+        )
+        self.instrument_runtime_private_failure(
+            runtime, "rollback-retained-cleanup"
         )
         interrupted = self.copy_rollback_with_runtime(
             "rollback-before-recovery-retry.sh", runtime
@@ -5836,6 +5845,9 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
                     needle
                     + f"  printf '%s\\n' {label} > {shlex.quote(str(fault_reached))}\n"
                     + '  /bin/kill -KILL "$$"\n',
+                )
+                self.instrument_runtime_private_failure(
+                    runtime, f"rollback-runtime-{label}"
                 )
                 interrupted = self.copy_rollback_with_runtime(
                     f"rollback-{label}-kill.sh", runtime
@@ -9295,6 +9307,7 @@ def _platform_test_cache_purge_trace(
         for source, replacement in replacements:
             self.assertEqual(validator_source.count(source), 1)
             validator_source = validator_source.replace(source, replacement, 1)
+        compile(validator_source, str(validator), "exec")
         validator.write_text(validator_source, encoding="utf-8")
 
         gate_path, _stage_path, _proof_path, _vhost_path, _snippet_path = (
@@ -10288,6 +10301,141 @@ def _platform_test_cache_purge_trace(
         script_path.write_text(script, encoding="utf-8")
         script_path.chmod(0o755)
 
+    def instrument_runtime_private_failure(
+        self, runtime_path: Path, label: str
+    ) -> Path:
+        """Record only the first allowlisted private runtime failure enum."""
+
+        diagnostic_path = self.root / f".{label}-runtime-private-diagnostic.json"
+        diagnostic_fd = os.open(
+            diagnostic_path,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+        )
+        os.close(diagnostic_fd)
+        metadata = diagnostic_path.lstat()
+        self.assertTrue(stat.S_ISREG(metadata.st_mode))
+        self.assertEqual(metadata.st_uid, os.geteuid())
+        self.assertEqual(metadata.st_nlink, 1)
+        self.assertEqual(stat.S_IMODE(metadata.st_mode), 0o600)
+        self._runtime_private_diagnostic_path = diagnostic_path
+
+        recorder_python = """import json
+import os
+import stat
+import sys
+
+filename, component, failure_class = sys.argv[1:]
+components = {
+    "systemd_state_validate", "runtime_artifact_proof", "runtime_reconcile",
+    "systemd_units", "nginx_apply", "nginx_config_test", "nginx_reload",
+    "systemd_restore_enabled", "systemd_state_restore", "systemd_restart",
+    "systemd_active_api", "systemd_active_worker", "systemd_active_web",
+    "readiness_internal", "readiness_public", "smoke_internal", "smoke_external",
+}
+classes = {
+    "argument", "privilege", "lock", "layout", "tooling", "systemd_state",
+    "transaction_state", "legacy_liveqa_authority", "liveqa_runtime", "nginx",
+    "runtime",
+}
+if component == "preflight":
+    if failure_class not in classes:
+        raise SystemExit(1)
+    payload = {"class": failure_class, "component": component, "result": "failed"}
+elif component in components and not failure_class:
+    payload = {"component": component, "result": "failed"}
+else:
+    raise SystemExit(1)
+
+descriptor = os.open(filename, os.O_WRONLY | os.O_NOFOLLOW)
+try:
+    metadata = os.fstat(descriptor)
+    if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.geteuid()
+            or metadata.st_nlink != 1 or stat.S_IMODE(metadata.st_mode) != 0o600
+            or metadata.st_size != 0):
+        raise SystemExit(1)
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("ascii") + b"\\n"
+    written = 0
+    while written < len(encoded):
+        count = os.write(descriptor, encoded[written:])
+        if count <= 0:
+            raise SystemExit(1)
+        written += count
+    os.fsync(descriptor)
+finally:
+    os.close(descriptor)
+"""
+        compile(recorder_python, "runtime_private_failure_recorder.py", "exec")
+        recorder = (
+            "test_record_runtime_private_failure() {\n"
+            "  local component=\"$1\" failure_class=\"${2:-}\"\n"
+            "  case \"$component\" in\n"
+            "    preflight|systemd_state_validate|runtime_artifact_proof|runtime_reconcile|"
+            "systemd_units|nginx_apply|nginx_config_test|nginx_reload|"
+            "systemd_restore_enabled|systemd_state_restore|systemd_restart|"
+            "systemd_active_api|systemd_active_worker|systemd_active_web|"
+            "readiness_internal|readiness_public|smoke_internal|smoke_external) ;;\n"
+            "    *) return 1 ;;\n"
+            "  esac\n"
+            f"  /usr/bin/python3 -I -c {shlex.quote(recorder_python)} "
+            f"{shlex.quote(str(diagnostic_path))} \"$component\" \"$failure_class\"\n"
+            "}\n"
+        )
+        source = runtime_path.read_text(encoding="utf-8")
+        public_status = (
+            'public_status() {\n'
+            '  local status="$1"\n'
+            '  local class="${2:-runtime}"\n'
+        )
+        self.assertEqual(source.count(public_status), 1)
+        source = source.replace(
+            public_status,
+            recorder
+            + public_status
+            + '  if [[ "$status" == "failed" ]]; then\n'
+            + '    test_record_runtime_private_failure preflight "$class" || true\n'
+            + "  fi\n",
+            1,
+        )
+        direct_command = (
+            '  if [[ "$RUNTIME_PRIVATE_CAPTURE" != "1" ]]; then\n'
+            '    "$@" >/dev/null 2>&1\n'
+            '    return $?\n'
+            '  fi\n'
+        )
+        self.assertEqual(source.count(direct_command), 1)
+        source = source.replace(
+            direct_command,
+            '  if [[ "$RUNTIME_PRIVATE_CAPTURE" != "1" ]]; then\n'
+            '    if "$@" >/dev/null 2>&1; then\n'
+            '      return 0\n'
+            '    else\n'
+            '      status="$?"\n'
+            '      test_record_runtime_private_failure "$component" "" || true\n'
+            '      return "$status"\n'
+            '    fi\n'
+            '  fi\n',
+            1,
+        )
+        status_capture = (
+            '  if (( status == 0 )); then\n'
+            '    rm -f -- "$marker_path"\n'
+            '    return 0\n'
+            '  fi\n'
+        )
+        self.assertEqual(source.count(status_capture), 1)
+        source = source.replace(
+            status_capture,
+            '  if (( status != 0 )); then\n'
+            '    test_record_runtime_private_failure "$component" "" || true\n'
+            '  fi\n'
+            + status_capture,
+            1,
+        )
+        runtime_path.write_text(source, encoding="utf-8")
+        runtime_path.chmod(0o755)
+        return diagnostic_path
+
     def copy_rollback_with_systemctl(
         self, systemctl: Path, runtime_restore: Path | None = None
     ) -> Path:
@@ -10607,7 +10755,7 @@ def _platform_test_cache_purge_trace(
         """
 
         gate = self.tools_dir / "platform_nginx_public_gate.py"
-        gate.write_text("""#!/usr/bin/env python3
+        gate_source = """#!/usr/bin/env python3
 import hashlib, json, os, runpy, stat, sys
 from pathlib import Path
 
@@ -10848,14 +10996,13 @@ elif command == '__contract_import__':
     pass
 else:
     raise SystemExit('unsupported public-gate fixture command')
-""", encoding="ascii")
-        gate.write_text(
-            gate.read_text(encoding="ascii").replace(
-                "GATE_SOURCE_PATH",
-                str(REPO_ROOT / "platform/tools/platform_nginx_public_gate.py"),
-            ),
-            encoding="ascii",
+"""
+        gate_source = gate_source.replace(
+            "GATE_SOURCE_PATH",
+            str(REPO_ROOT / "platform/tools/platform_nginx_public_gate.py"),
         )
+        compile(gate_source, str(gate), "exec")
+        gate.write_text(gate_source, encoding="ascii")
         gate.chmod(0o755)
         return gate
 
@@ -11078,7 +11225,7 @@ else:
             self.assertTrue(stat.S_ISREG(runtime_metadata.st_mode))
             self.assertFalse(runtime.is_symlink())
         smoke = self.tools_dir / "platform_candidate_host_smoke.py"
-        smoke.write_text("""import hashlib, json, sys
+        smoke_source = """import hashlib, json, sys
 from pathlib import Path
 
 options = dict(zip(sys.argv[1::2], sys.argv[2::2]))
@@ -11166,7 +11313,7 @@ fixture_smoke_payload = {
     ],
 }
 fixture_smoke_stdout = (
-    json.dumps(fixture_smoke_payload, ensure_ascii=True, indent=2) + '\n'
+    json.dumps(fixture_smoke_payload, ensure_ascii=True, indent=2) + '\\n'
 ).encode('utf-8')
 preopen = {
     'schema_version': 1,
@@ -11195,7 +11342,7 @@ preopen = {
     },
 }
 preopen_raw = (
-    json.dumps(preopen, sort_keys=True, separators=(',', ':')) + '\n'
+    json.dumps(preopen, sort_keys=True, separators=(',', ':')) + '\\n'
 ).encode('utf-8')
 proof = {
     'schema_version': 2,
@@ -11220,7 +11367,10 @@ proof = {
 raw = (json.dumps(proof, sort_keys=True, separators=(',', ':')) + '\\n').encode('ascii')
 output.write_bytes(raw)
 output.chmod(0o600)
-""", encoding="ascii")
+"""
+        # Compile the exact generated source without executing this fixture.
+        compile(smoke_source, str(smoke), "exec")
+        smoke.write_text(smoke_source, encoding="ascii")
         smoke.chmod(0o444)
         python = (
             self.shared / "venv" if venv_root is None else venv_root
@@ -12232,9 +12382,75 @@ output.chmod(0o600)
             "pointers": pointers,
             "fixture_state": fixture_files,
         }
+        runtime_private_failure = self._read_runtime_private_failure()
+        if runtime_private_failure is not None:
+            snapshot["runtime_private_failure"] = runtime_private_failure
         if isinstance(getattr(self, "_cache_purge_diagnostic_path", None), Path):
             snapshot["cache_purge_diagnostic"] = self._read_cache_purge_diagnostic()
         return snapshot
+
+    def _read_runtime_private_failure(self) -> dict[str, str] | None:
+        path = getattr(self, "_runtime_private_diagnostic_path", None)
+        if not isinstance(path, Path):
+            return None
+        descriptor = -1
+        try:
+            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+            metadata = os.fstat(descriptor)
+            if (
+                not stat.S_ISREG(metadata.st_mode)
+                or metadata.st_uid != os.geteuid()
+                or metadata.st_nlink != 1
+                or stat.S_IMODE(metadata.st_mode) != 0o600
+                or metadata.st_size > 256
+            ):
+                return {"result": "invalid"}
+            with os.fdopen(descriptor, "rb") as stream:
+                descriptor = -1
+                raw = stream.read(257)
+            if not raw:
+                return None
+            if len(raw) > 256:
+                return {"result": "invalid"}
+            value = json.loads(raw.decode("ascii"))
+        except (OSError, UnicodeError, ValueError):
+            return {"result": "invalid"}
+        finally:
+            if descriptor >= 0:
+                os.close(descriptor)
+        if type(value) is not dict or value.get("result") != "failed":
+            return {"result": "invalid"}
+        component = value.get("component")
+        if component == "preflight":
+            if set(value) != {"component", "class", "result"}:
+                return {"result": "invalid"}
+            failure_class = value.get("class")
+            if type(failure_class) is not str or failure_class not in {
+                "argument", "privilege", "lock", "layout", "tooling",
+                "systemd_state", "transaction_state", "legacy_liveqa_authority",
+                "liveqa_runtime", "nginx", "runtime",
+            }:
+                return {"result": "invalid"}
+            return {
+                "component": "preflight",
+                "class": failure_class,
+                "result": "failed",
+            }
+        if (
+            set(value) != {"component", "result"}
+            or type(component) is not str
+            or component
+            not in {
+                "systemd_state_validate", "runtime_artifact_proof",
+                "runtime_reconcile", "systemd_units", "nginx_apply",
+                "nginx_config_test", "nginx_reload", "systemd_restore_enabled",
+                "systemd_state_restore", "systemd_restart", "systemd_active_api",
+                "systemd_active_worker", "systemd_active_web", "readiness_internal",
+                "readiness_public", "smoke_internal", "smoke_external",
+            }
+        ):
+            return {"result": "invalid"}
+        return {"component": component, "result": "failed"}
 
     def bind_test_systemctl(self, script: str, systemctl: Path) -> str:
         script = script.replace("/usr/bin/systemctl", str(systemctl))
