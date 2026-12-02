@@ -5499,7 +5499,12 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             (gated_step_diagnostic.read_text(encoding="ascii")
             if gated_step_diagnostic.exists()
             else "the injected systemd-clear boundary was not reached")
-            + "; " + self.runtime_reconcile_stage_failure_summary(),
+            + "; " + self.runtime_reconcile_stage_failure_summary()
+            + "; " + self.runtime_private_failure_summary(),
+        )
+        self.assertEqual(
+            self.runtime_reconcile_execution_summary(),
+            "runtime_reconcile_execution=verified outcome=returned child_status=0",
         )
         self.assertEqual(fault_reached.read_text(encoding="ascii"), "after_systemd_clear\n")
         self.assertFalse(
@@ -5584,7 +5589,12 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             (interrupted_step.read_text(encoding="ascii")
             if interrupted_step.exists()
             else "the injected unit-restore boundary was not reached")
-            + "; " + self.runtime_reconcile_stage_failure_summary(),
+            + "; " + self.runtime_reconcile_stage_failure_summary()
+            + "; " + self.runtime_private_failure_summary(),
+        )
+        self.assertEqual(
+            self.runtime_reconcile_execution_summary(),
+            "runtime_reconcile_execution=verified outcome=returned child_status=0",
         )
         self.assertEqual(fault_reached.read_text(encoding="ascii"), "units_restore\n")
         self.assertEqual(
@@ -5608,18 +5618,27 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         )
         recovery_step = self.root / "retained-recovery-step"
         self.instrument_gated_rollback_failure_steps(recovery, recovery_step)
-        retained_cleanup = (
-            "  /usr/bin/python3 -I \"$TRANSACTION_TOOL\" complete \\\n"
-            "    --retain-receipt --state \"$TRANSACTION_STATE\" >/dev/null 2>/dev/null || return 1\n"
-        )
         recovery_text = recovery.read_text(encoding="utf-8")
-        self.assertIn(retained_cleanup, recovery_text)
+        recover_pending_branch = (
+            '  elif [[ "$PENDING_OPERATION" == "rollback" \\\n'
+            '    && "$PENDING_PHASE" == "rollback-cache-purged" ]]; then\n'
+        )
+        retained_cleanup = (
+            '    /usr/bin/python3 -I "$TRANSACTION_TOOL" complete \\\n'
+            '      --retain-receipt --state "$TRANSACTION_STATE"\n'
+        )
+        self.assertEqual(recovery_text.count(recover_pending_branch), 1)
+        recover_pending_body = recovery_text.split(recover_pending_branch, 1)[1].split(
+            "\n  elif ", 1
+        )[0]
+        self.assertEqual(recover_pending_body.count(retained_cleanup), 1)
+        self.assertEqual(recovery_text.count(retained_cleanup), 1)
         recovery.write_text(
             recovery_text.replace(
                 retained_cleanup,
                 retained_cleanup
-                + f"  printf '%s\\n' gated_complete_retained > {shlex.quote(str(fault_reached))}\n"
-                + '  /bin/kill -KILL "$$"\n',
+                + f"    printf '%s\\n' gated_complete_retained > {shlex.quote(str(fault_reached))}\n"
+                + '    /bin/kill -KILL "$$"\n',
                 1,
             ),
             encoding="utf-8",
@@ -5887,7 +5906,12 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
                     (interrupted_step.read_text(encoding="ascii")
                     if interrupted_step.exists()
                     else "the injected runtime-restore boundary was not reached")
-                    + "; " + self.runtime_reconcile_stage_failure_summary(),
+                    + "; " + self.runtime_reconcile_stage_failure_summary()
+                    + "; " + self.runtime_private_failure_summary(),
+                )
+                self.assertEqual(
+                    self.runtime_reconcile_execution_summary(),
+                    "runtime_reconcile_execution=verified outcome=returned child_status=0",
                 )
                 self.assertEqual(
                     fault_reached.read_text(encoding="ascii"), f"{label}\n"
@@ -10352,6 +10376,20 @@ def _platform_test_cache_purge_trace(
         self.assertEqual(stat.S_IMODE(diagnostic_metadata.st_mode), 0o600)
         self._runtime_reconcile_stage_diagnostic = diagnostic_path
 
+        execution_path = self.root / f".{label}-runtime-reconcile-execution.json"
+        execution_fd = os.open(
+            execution_path,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+        )
+        os.close(execution_fd)
+        execution_metadata = execution_path.lstat()
+        self.assertTrue(stat.S_ISREG(execution_metadata.st_mode))
+        self.assertEqual(execution_metadata.st_uid, os.geteuid())
+        self.assertEqual(execution_metadata.st_nlink, 1)
+        self.assertEqual(stat.S_IMODE(execution_metadata.st_mode), 0o600)
+        self._runtime_reconcile_execution_diagnostic = execution_path
+
         observer_path = self.root / f".{label}-runtime-reconcile-observer.py"
         observer_template = """from pathlib import Path
 import hashlib
@@ -10364,6 +10402,7 @@ import sys
 HELPER = Path(HELPER_PATH_LITERAL)
 HELPER_SHA256 = EXPECTED_SHA256_LITERAL
 DIAGNOSTIC = Path(DIAGNOSTIC_PATH_LITERAL)
+EXECUTION_DIAGNOSTIC = Path(EXECUTION_DIAGNOSTIC_PATH_LITERAL)
 OBSERVER_COMPONENT = "runtime_reconcile_observer"
 OBSERVER_STAGES = {"observer_setup", "observer_setup_identity"}
 INSTALL_STAGES = {
@@ -10447,26 +10486,41 @@ try:
     runtime_globals = runpy.run_path(
         str(HELPER), run_name="oldsparky_runtime_reconcile_observer",
     )
+    runtime_main = runtime_globals.get("main")
+    runtime_module_globals = (
+        runtime_main.__globals__ if callable(runtime_main) else None
+    )
     required_functions = (
         "main", "_require_release_lock", "_active_release",
         "_rollback_reconcile_is_authorized", "_safe_release", "install",
         "_run_install_stage", "_install_stage_start",
     )
-    if (runtime_globals.get("__file__") != str(HELPER)
-            or any(not callable(runtime_globals.get(name))
-                   or runtime_globals[name].__globals__ is not runtime_globals
+    if (not isinstance(runtime_module_globals, dict)
+            or runtime_module_globals.get("__file__") != str(HELPER)
+            or any(not callable(runtime_module_globals.get(name))
+                   or runtime_module_globals[name].__globals__ is not runtime_module_globals
                    for name in required_functions)):
         raise RuntimeError("observer globals are not the runtime module globals")
 except BaseException:
     fail_observer("observer_setup")
 
+if (len(forwarded_args) != 7
+        or forwarded_args[0] != "reconcile"
+        or forwarded_args[1] != "--app-dir"
+        or not forwarded_args[2]
+        or forwarded_args[3] != "--rollback-transaction"
+        or not forwarded_args[4]
+        or forwarded_args[5] != "--transaction-source-release"
+        or not forwarded_args[6]):
+    fail_observer("observer_setup")
+
 sys.argv[:] = [str(HELPER), *forwarded_args]
-runtime_globals["__name__"] = "__main__"
+runtime_module_globals["__name__"] = "__main__"
 stage_state = {"install": None}
 lock_state = {"calls": 0}
 
 def watch_failure(name, stage):
-    original = runtime_globals[name]
+    original = runtime_module_globals[name]
     def observed(*args, **kwargs):
         if name == "_require_release_lock":
             lock_state["calls"] += 1
@@ -10479,7 +10533,7 @@ def watch_failure(name, stage):
         except BaseException:
             record("runtime_reconcile", failure_stage)
             raise
-    runtime_globals[name] = observed
+    runtime_module_globals[name] = observed
 
 for name, stage in (
     ("_require_release_lock", "main_lock"),
@@ -10489,8 +10543,8 @@ for name, stage in (
 ):
     watch_failure(name, stage)
 
-original_run_install_stage = runtime_globals["_run_install_stage"]
-original_install_stage_start = runtime_globals["_install_stage_start"]
+original_run_install_stage = runtime_module_globals["_run_install_stage"]
+original_install_stage_start = runtime_module_globals["_install_stage_start"]
 
 def observe_install_stage(stage, operation):
     stage_state["install"] = stage if stage in INSTALL_STAGES else None
@@ -10505,16 +10559,65 @@ def observe_install_stage_start(stage):
     stage_state["install"] = stage if stage in INSTALL_STAGES else None
     return original_install_stage_start(stage)
 
-runtime_globals["_run_install_stage"] = observe_install_stage
-runtime_globals["_install_stage_start"] = observe_install_stage_start
+runtime_module_globals["_run_install_stage"] = observe_install_stage
+runtime_module_globals["_install_stage_start"] = observe_install_stage_start
+
+def normalized_child_status(value):
+    if value is None:
+        return 0
+    if type(value) is int:
+        return value & 255
+    return 1
+
+def record_execution(outcome, child_status):
+    try:
+        descriptor = os.open(
+            EXECUTION_DIAGNOSTIC, os.O_WRONLY | os.O_NOFOLLOW,
+        )
+        try:
+            metadata = os.fstat(descriptor)
+            if (not stat.S_ISREG(metadata.st_mode)
+                    or metadata.st_uid != os.geteuid()
+                    or metadata.st_nlink != 1
+                    or stat.S_IMODE(metadata.st_mode) != 0o600
+                    or metadata.st_size != 0):
+                return
+            encoded = json.dumps(
+                {
+                    "actual_main_entered": True,
+                    "child_status": child_status,
+                    "helper_sha256": HELPER_SHA256,
+                    "main_outcome": outcome,
+                    "prepare_only_invocation": True,
+                    "setup_verified": True,
+                },
+                sort_keys=True, separators=(",", ":"),
+            ).encode("ascii") + b"\\n"
+            offset = 0
+            while offset < len(encoded):
+                written = os.write(descriptor, encoded[offset:])
+                if written <= 0:
+                    return
+                offset += written
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+    except BaseException:
+        return
 
 try:
-    status = runtime_globals["main"]()
-except BaseException:
+    status = runtime_module_globals["main"]()
+except BaseException as error:
+    child_status = normalized_child_status(
+        error.code if isinstance(error, SystemExit) else 1
+    )
+    record_execution("raised", child_status)
     if not recorded:
         stage = "install_" + stage_state["install"] if stage_state["install"] in INSTALL_STAGES else "reconcile_entrypoint_failure"
         record("runtime_reconcile", stage)
     raise
+child_status = normalized_child_status(status)
+record_execution("returned", child_status)
 if status != 0 and not recorded:
     stage = "install_" + stage_state["install"] if stage_state["install"] in INSTALL_STAGES else "reconcile_return_failure"
     record("runtime_reconcile", stage)
@@ -10524,6 +10627,8 @@ raise SystemExit(status)
             "HELPER_PATH_LITERAL", repr(str(installer))
         ).replace(
             "EXPECTED_SHA256_LITERAL", repr(expected_sha256)
+        ).replace(
+            "EXECUTION_DIAGNOSTIC_PATH_LITERAL", repr(str(execution_path))
         ).replace(
             "DIAGNOSTIC_PATH_LITERAL", repr(str(diagnostic_path))
         )
@@ -10599,6 +10704,70 @@ raise SystemExit(status)
             return "runtime_reconcile_observer_stage=invalid"
         except (OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError):
             return "runtime_reconcile_observer_stage=invalid"
+
+    def runtime_reconcile_execution_summary(self) -> str:
+        path = getattr(self, "_runtime_reconcile_execution_diagnostic", None)
+        if not isinstance(path, Path):
+            return "runtime_reconcile_execution=missing"
+        descriptor = -1
+        try:
+            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+            metadata = os.fstat(descriptor)
+            if (
+                not stat.S_ISREG(metadata.st_mode)
+                or metadata.st_uid != os.geteuid()
+                or metadata.st_nlink != 1
+                or stat.S_IMODE(metadata.st_mode) != 0o600
+                or metadata.st_size > 512
+            ):
+                return "runtime_reconcile_execution=invalid"
+            with os.fdopen(descriptor, "rb") as stream:
+                descriptor = -1
+                raw = stream.read(513)
+            if not raw or len(raw) > 512:
+                return "runtime_reconcile_execution=missing"
+            value = json.loads(raw.decode("ascii"))
+            expected_sha256 = getattr(self, "_typed_runtime_installer_sha256", None)
+            if (
+                type(value) is not dict
+                or set(value) != {
+                    "actual_main_entered", "child_status", "helper_sha256",
+                    "main_outcome", "prepare_only_invocation", "setup_verified",
+                }
+                or value.get("actual_main_entered") is not True
+                or value.get("prepare_only_invocation") is not True
+                or value.get("setup_verified") is not True
+                or value.get("helper_sha256") != expected_sha256
+                or value.get("main_outcome") not in {"returned", "raised"}
+                or type(value.get("child_status")) is not int
+                or not 0 <= value["child_status"] <= 255
+            ):
+                return "runtime_reconcile_execution=invalid"
+            return (
+                "runtime_reconcile_execution=verified "
+                f"outcome={value['main_outcome']} child_status={value['child_status']}"
+            )
+        except (OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError):
+            return "runtime_reconcile_execution=invalid"
+        finally:
+            if descriptor >= 0:
+                os.close(descriptor)
+
+    def runtime_private_failure_summary(self) -> str:
+        value = self._read_runtime_private_failure()
+        if value is None:
+            return "runtime_private_failure=not-recorded"
+        if value.get("result") != "failed":
+            return "runtime_private_failure=invalid"
+        if value.get("component") == "preflight":
+            return (
+                "runtime_private_failure=failed component=preflight "
+                f"class={value['class']}"
+            )
+        component = value.get("component")
+        if type(component) is str:
+            return f"runtime_private_failure=failed component={component}"
+        return "runtime_private_failure=invalid"
 
     def instrument_runtime_private_failure(
         self, runtime_path: Path, label: str

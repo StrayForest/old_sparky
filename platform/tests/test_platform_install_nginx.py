@@ -148,10 +148,12 @@ class PlatformInstallNginxTests(unittest.TestCase):
             ):
                 with self.subTest(directive=injected):
                     altered = source_text.replace(
-                        "        satisfy any;",
-                        "        satisfy any;\n" + injected,
+                        readiness_source,
+                        readiness_source + "\n" + injected,
                         1,
                     )
+                    self.assertNotEqual(altered, source_text)
+                    self.assertIn(readiness_source + "\n" + injected, altered)
                     with self.assertRaisesRegex(ValueError, "reviewed directive set"):
                         MODULE.render_candidate_vhost(altered.encode("utf-8"), candidate)
         snippet_text = MODULE.DEFAULT_SNIPPET_SOURCE.read_text(encoding="utf-8")
