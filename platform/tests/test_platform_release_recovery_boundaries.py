@@ -8208,98 +8208,11 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             raise AssertionError(f"initial activation fixture did not reach {target_phase}")
 
     def install_test_cache_purge_diagnostic_cli(self) -> None:
-        """Bind the fixed interpreter and add private cache-purge breadcrumbs."""
+        """Add private cache-purge breadcrumbs to this test's copied helper."""
 
         transaction_tool = self.tools_dir / "platform_release_transaction.py"
         source = transaction_tool.read_text(encoding="utf-8")
-
-        def require_root_system_directory(path: Path) -> None:
-            metadata = path.lstat()
-            self.assertTrue(stat.S_ISDIR(metadata.st_mode), str(path))
-            self.assertEqual(metadata.st_uid, 0, str(path))
-            self.assertFalse(stat.S_IMODE(metadata.st_mode) & 0o022, str(path))
-            self.assertEqual(path.resolve(strict=True), path, str(path))
-
-        def require_root_system_python(path: Path) -> None:
-            metadata = path.lstat()
-            self.assertTrue(stat.S_ISREG(metadata.st_mode), str(path))
-            self.assertEqual(metadata.st_uid, 0, str(path))
-            self.assertEqual(metadata.st_nlink, 1, str(path))
-            self.assertFalse(stat.S_IMODE(metadata.st_mode) & 0o022, str(path))
-            self.assertFalse(
-                metadata.st_mode & (stat.S_ISUID | stat.S_ISGID | stat.S_ISVTX),
-                str(path),
-            )
-            self.assertTrue(os.access(path, os.X_OK), str(path))
-            self.assertEqual(path.resolve(strict=True), path, str(path))
-
         fixed_python_entrypoint = Path("/usr/bin/python3.12")
-        for directory in (Path("/"), Path("/usr"), Path("/usr/bin")):
-            require_root_system_directory(directory)
-        entrypoint_metadata = fixed_python_entrypoint.lstat()
-        if stat.S_ISLNK(entrypoint_metadata.st_mode):
-            # Symlink mode bits have no meaning on Linux.  Bind only a
-            # root-owned link with a single link, and walk its target without
-            # accepting another symlink or any writable parent directory.
-            self.assertEqual(
-                entrypoint_metadata.st_uid, 0, str(fixed_python_entrypoint)
-            )
-            self.assertEqual(
-                entrypoint_metadata.st_nlink, 1, str(fixed_python_entrypoint)
-            )
-            link_target = Path(os.readlink(fixed_python_entrypoint))
-            target_cursor = (
-                Path("/")
-                if link_target.is_absolute()
-                else fixed_python_entrypoint.parent
-            )
-            target_components = [
-                part for part in link_target.parts if part not in {"/", ""}
-            ]
-            self.assertTrue(target_components, str(fixed_python_entrypoint))
-            canonical_target: Path | None = None
-            for index, component in enumerate(target_components):
-                is_final = index == len(target_components) - 1
-                if component == "..":
-                    self.assertFalse(is_final, str(fixed_python_entrypoint))
-                    target_cursor = target_cursor.parent
-                    continue
-                if component == ".":
-                    continue
-                target_cursor /= component
-                if is_final:
-                    canonical_target = target_cursor
-                    break
-                require_root_system_directory(target_cursor)
-            self.assertIsNotNone(canonical_target, str(fixed_python_entrypoint))
-            assert canonical_target is not None
-            require_root_system_python(canonical_target)
-            for directory in reversed(canonical_target.parents):
-                require_root_system_directory(directory)
-            self.assertEqual(
-                fixed_python_entrypoint.resolve(strict=True),
-                canonical_target,
-                str(fixed_python_entrypoint),
-            )
-            expected_python = canonical_target
-        else:
-            self.assertTrue(
-                stat.S_ISREG(entrypoint_metadata.st_mode), str(fixed_python_entrypoint)
-            )
-            require_root_system_python(fixed_python_entrypoint)
-            expected_python = fixed_python_entrypoint
-
-        expected_python_check = (
-            '        or resolved_python != Path("/usr/bin/python3.12")\n'
-        )
-        bound_python_check = (
-            f"        or resolved_python != Path({str(expected_python)!r})\n"
-        )
-        self.assertEqual(source.count(expected_python_check), 1)
-        # Bind only the expected resolved path in this test copy.  The command
-        # still invokes `/usr/bin/python3.12`; repository production guards and
-        # the safe-env regular-file contract remain unchanged.
-        source = source.replace(expected_python_check, bound_python_check, 1)
 
         def source_literal(value: str) -> str:
             return f"        {json.dumps(value)}\n"
@@ -8381,18 +8294,39 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         )
         unsafe_interpreter_guard_with_diagnostic = (
             '    ):\n'
-            '        _platform_test_cache_purge_trace(\n'
-            '            "purge-legacy-profile-access-cache", None,\n'
-            '            [label for failed, label in (\n'
-            '                (not (stat.S_ISLNK(python_metadata.st_mode)\n'
-            '                      or stat.S_ISREG(python_metadata.st_mode)), "python_entry_type"),\n'
-            '                (not stat.S_ISREG(resolved_metadata.st_mode), "resolved_target_type"),\n'
-            '                (resolved_metadata.st_uid != 0, "owner"),\n'
-            '                (bool(stat.S_IMODE(resolved_metadata.st_mode) & 0o022), "mode"),\n'
-            '                (not os.access(resolved_python, os.X_OK), "executable"),\n'
-            f'                (resolved_python != Path({str(expected_python)!r}), "path"),\n'
-            '            ) if failed],\n'
-            '        )\n'
+            '        try:\n'
+            '            _test_path_context = _platform_test_cache_purge_context(\n'
+            '                record, venv, python_metadata, resolved_python,\n'
+            '                Path("/usr/bin/python3.12"),\n'
+            f'                Path({str(fixed_python_entrypoint)!r}),\n'
+            f'                Path({str(self.root)!r}),\n'
+            '            )\n'
+            '        except Exception:\n'
+            '            _test_path_context = {\n'
+            '                "entry_kind": "unavailable",\n'
+            '                "fixed_entrypoint_kind": "unavailable",\n'
+            '                "selected_venv_location": "unavailable",\n'
+            '                "selected_identity_role": "unavailable",\n'
+            '                "resolved_path_relation": "unavailable",\n'
+            '                "resolved_matches_fixed_canonical": None,\n'
+            '                "guard_expected_matches_fixed_canonical": None,\n'
+            '            }\n'
+            '        try:\n'
+            '            _platform_test_cache_purge_trace(\n'
+            '                "purge-legacy-profile-access-cache", None,\n'
+            '                [label for failed, label in (\n'
+            '                    (not (stat.S_ISLNK(python_metadata.st_mode)\n'
+            '                          or stat.S_ISREG(python_metadata.st_mode)), "python_entry_type"),\n'
+            '                    (not stat.S_ISREG(resolved_metadata.st_mode), "resolved_target_type"),\n'
+            '                    (resolved_metadata.st_uid != 0, "owner"),\n'
+            '                    (bool(stat.S_IMODE(resolved_metadata.st_mode) & 0o022), "mode"),\n'
+            '                    (not os.access(resolved_python, os.X_OK), "executable"),\n'
+            '                    (resolved_python != Path("/usr/bin/python3.12"), "path"),\n'
+            '                ) if failed],\n'
+            '                path_context=_test_path_context,\n'
+            '            )\n'
+            '        except Exception:\n'
+            '            pass\n'
             '        raise TransactionError("cache purge candidate interpreter is unsafe")\n'
         )
         self.assertEqual(source.count(unsafe_interpreter_guard), 1)
@@ -8401,7 +8335,107 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         )
 
         diagnostic_helper = """\
-def _platform_test_cache_purge_trace(command, error=None, failed_predicates=None):
+def _platform_test_cache_purge_context(
+    record, venv, python_metadata, resolved_python,
+    guard_expected_path, fixed_entrypoint, fixture_root,
+):
+    context = {
+        "entry_kind": "unavailable",
+        "fixed_entrypoint_kind": "unavailable",
+        "selected_venv_location": "unavailable",
+        "selected_identity_role": "unavailable",
+        "resolved_path_relation": "unavailable",
+        "resolved_matches_fixed_canonical": None,
+        "guard_expected_matches_fixed_canonical": None,
+    }
+    try:
+        mode = python_metadata.st_mode
+        if stat.S_ISLNK(mode):
+            context["entry_kind"] = "symlink"
+        elif stat.S_ISREG(mode):
+            context["entry_kind"] = "regular"
+        else:
+            context["entry_kind"] = "other"
+
+        try:
+            fixed_metadata = fixed_entrypoint.lstat()
+        except FileNotFoundError:
+            context["fixed_entrypoint_kind"] = "missing"
+        except OSError:
+            pass
+        else:
+            if stat.S_ISLNK(fixed_metadata.st_mode):
+                context["fixed_entrypoint_kind"] = "symlink"
+            elif stat.S_ISREG(fixed_metadata.st_mode):
+                context["fixed_entrypoint_kind"] = "regular"
+            else:
+                context["fixed_entrypoint_kind"] = "other"
+
+        if record.get("snapshot_path") == venv:
+            context["selected_venv_location"] = "snapshot"
+        elif record.get("peer_path") == venv:
+            context["selected_venv_location"] = "peer"
+        elif record.get("shared_venv_path") == venv:
+            context["selected_venv_location"] = "shared"
+        else:
+            context["selected_venv_location"] = "other"
+
+        operation = record.get("operation")
+        transition = record.get("transition")
+        if operation == "rollback":
+            role = "shared_before"
+        elif operation == "install" and transition in {"exchange", "create"}:
+            role = "peer_before"
+        elif operation == "install":
+            role = "shared_before"
+        else:
+            role = "other"
+        if role == "other":
+            context["selected_identity_role"] = role
+        elif isinstance(record.get(role), dict):
+            context["selected_identity_role"] = role
+
+        fixed_canonical = None
+        try:
+            fixed_canonical = fixed_entrypoint.resolve(strict=True)
+        except OSError:
+            pass
+        if fixed_canonical is not None:
+            context["resolved_matches_fixed_canonical"] = (
+                resolved_python == fixed_canonical
+            )
+            context["guard_expected_matches_fixed_canonical"] = (
+                guard_expected_path == fixed_canonical
+            )
+            if resolved_python == fixed_canonical and resolved_python != fixed_entrypoint:
+                context["resolved_path_relation"] = "fixed_canonical_target"
+            elif resolved_python == fixed_entrypoint:
+                context["resolved_path_relation"] = "fixed_entrypoint"
+
+        if context["resolved_path_relation"] == "unavailable":
+            if resolved_python == fixture_root or fixture_root in resolved_python.parents:
+                context["resolved_path_relation"] = "fixture_tree"
+            else:
+                hosted_toolcache = Path("/opt/hostedtoolcache")
+                if resolved_python == hosted_toolcache or hosted_toolcache in resolved_python.parents:
+                    context["resolved_path_relation"] = "hosted_toolcache"
+                else:
+                    context["resolved_path_relation"] = "other"
+    except Exception:
+        return {
+            "entry_kind": "unavailable",
+            "fixed_entrypoint_kind": "unavailable",
+            "selected_venv_location": "unavailable",
+            "selected_identity_role": "unavailable",
+            "resolved_path_relation": "unavailable",
+            "resolved_matches_fixed_canonical": None,
+            "guard_expected_matches_fixed_canonical": None,
+        }
+    return context
+
+def _platform_test_cache_purge_trace(
+    command, error=None, failed_predicates=None, path_context=None
+):
     if command != "purge-legacy-profile-access-cache":
         return
     diagnostic_path = os.environ.get("PLATFORM_TEST_CACHE_PURGE_DIAGNOSTIC_PATH")
@@ -8435,10 +8469,51 @@ def _platform_test_cache_purge_trace(command, error=None, failed_predicates=None
                        for value in failed_predicates)
                 or len(set(failed_predicates)) != len(failed_predicates)):
             return
+        context_keys = {
+            "entry_kind", "fixed_entrypoint_kind", "selected_venv_location",
+            "selected_identity_role", "resolved_path_relation",
+            "resolved_matches_fixed_canonical",
+            "guard_expected_matches_fixed_canonical",
+        }
+        unavailable_context = {
+            "entry_kind": "unavailable",
+            "fixed_entrypoint_kind": "unavailable",
+            "selected_venv_location": "unavailable",
+            "selected_identity_role": "unavailable",
+            "resolved_path_relation": "unavailable",
+            "resolved_matches_fixed_canonical": None,
+            "guard_expected_matches_fixed_canonical": None,
+        }
+        if (
+            type(path_context) is not dict
+            or set(path_context) != context_keys
+            or path_context.get("entry_kind") not in {
+                "symlink", "regular", "other", "unavailable",
+            }
+            or path_context.get("fixed_entrypoint_kind") not in {
+                "regular", "symlink", "missing", "other", "unavailable",
+            }
+            or path_context.get("selected_venv_location") not in {
+                "shared", "peer", "snapshot", "other", "unavailable",
+            }
+            or path_context.get("selected_identity_role") not in {
+                "shared_before", "peer_before", "other", "unavailable",
+            }
+            or path_context.get("resolved_path_relation") not in {
+                "fixed_entrypoint", "fixed_canonical_target", "fixture_tree",
+                "hosted_toolcache", "other", "unavailable",
+            }
+            or path_context.get("resolved_matches_fixed_canonical") is not None
+            and type(path_context.get("resolved_matches_fixed_canonical")) is not bool
+            or path_context.get("guard_expected_matches_fixed_canonical") is not None
+            and type(path_context.get("guard_expected_matches_fixed_canonical")) is not bool
+        ):
+            path_context = unavailable_context
         payload = {
             "schema": 1,
             "kind": "interpreter_guard",
             "failed": failed_predicates,
+            **path_context,
         }
     descriptor = None
     try:
@@ -11346,6 +11421,30 @@ output.chmod(0o600)
             "executable",
             "path",
         )
+        interpreter_context_enums = {
+            "entry_kind": {"symlink", "regular", "other", "unavailable"},
+            "fixed_entrypoint_kind": {
+                "regular", "symlink", "missing", "other", "unavailable",
+            },
+            "selected_venv_location": {
+                "shared", "peer", "snapshot", "other", "unavailable",
+            },
+            "selected_identity_role": {
+                "shared_before", "peer_before", "other", "unavailable",
+            },
+            "resolved_path_relation": {
+                "fixed_entrypoint", "fixed_canonical_target", "fixture_tree",
+                "hosted_toolcache", "other", "unavailable",
+            },
+        }
+        interpreter_context_booleans = (
+            "resolved_matches_fixed_canonical",
+            "guard_expected_matches_fixed_canonical",
+        )
+        interpreter_context_keys = set(interpreter_context_enums) | set(
+            interpreter_context_booleans
+        )
+        interpreter_event_keys = {"schema", "kind", "failed"} | interpreter_context_keys
         events: list[dict[str, object]] = []
         for line in lines:
             if line in child_stages:
@@ -11384,7 +11483,7 @@ output.chmod(0o600)
             elif event.get("kind") == "interpreter_guard":
                 failed = event.get("failed")
                 if (
-                    set(event) != {"schema", "kind", "failed"}
+                    set(event) != interpreter_event_keys
                     or type(failed) is not list
                     or not failed
                     or len(failed) > len(interpreter_predicates)
@@ -11395,7 +11494,19 @@ output.chmod(0o600)
                     != [value for value in interpreter_predicates if value in set(failed)]
                 ):
                     return {"status": "invalid_event", "events": []}
-                events.append({"kind": event["kind"], "failed": failed})
+                context = {
+                    key: event.get(key) for key in interpreter_context_keys
+                }
+                if any(
+                    type(context[key]) is not str
+                    or context[key] not in allowed
+                    for key, allowed in interpreter_context_enums.items()
+                ) or any(
+                    context[key] is not None and type(context[key]) is not bool
+                    for key in interpreter_context_booleans
+                ):
+                    return {"status": "invalid_event", "events": []}
+                events.append({"kind": event["kind"], "failed": failed, **context})
             else:
                 return {"status": "invalid_event", "events": []}
         return {"status": "ok", "events": events}

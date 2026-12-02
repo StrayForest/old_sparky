@@ -21,29 +21,38 @@ belong in the linked owner documents below.
   host-tools generation remains
   `72fe25d48bb306daf8d7f3edca631d0bb1a336ea`; the host-tools pin and app
   release are separate identities.
-- Candidate C18 `f426674892f69c34bfe4670b3c3d473af754cd9c` failed exact-SHA
-  `Platform security and build` run `46877432261`; it is not qualified. The
-  run lasted 22m27s (12:04:21Z–12:26:48Z, December 2), with 24 jobs: 14 passed,
-  4 skipped and 6 failed. Web-hermetic and authentication passed; automatic
-  deploy `46881178395`, recovery-bootstrap producer `46881178284` and publisher
-  `46881193525` were skipped. C19 has ten reviewed source, test and owner-
-  document paths on top of C18. The change binds the genuine candidate range
-  to the exact companion lock and immutable C2 pin, while closed recovery-
-  family changes retain the recovery route and their fixtures remain separate.
-  The pin is `bc2948d00b0cd40442a2d54abf80de089d69ce0f0ae4fb4efd2ee80fe45c5587`
-  with a 43-file closure. Python-quality, verification-contract (85 tests) and
-  all eight web-quality checks passed, as did the docs gate. Hosted Security
-  and route/bootstrap proofs have not run for C19, so deployment qualification
-  is pending. Production and P remain held; no P pin, provisioning or app
-  activation has occurred.
-  Production remains app source `e587696c3e320ae32484d5b3ba826b94745af5ec`
+- Production remains app source `e587696c3e320ae32484d5b3ba826b94745af5ec`
   with installed host-tools generation
-  `72fe25d48bb306daf8d7f3edca631d0bb1a336ea` and installed C2 control plane.
-  The prepared P source `fe3bd8bef16adf8cec6d4582c6721cc3d9239cd5` remains
-  unpublished; no P pin, provisioning or app activation has occurred. A
-  reviewed C source or P pin does not prove installation; use the exact P
-  preflight/provision/fresh-preflight sequence in the
-  [host-tools provisioning ADR](adr/production-host-tools-provisioning.md).
+  `72fe25d48bb306daf8d7f3edca631d0bb1a336ea`. The unchanged production pin
+  file SHA-256 is
+  `bc2948d00b0cd40442a2d54abf80de089d69ce0f0ae4fb4efd2ee80fe45c5587`; it
+  selects installed C2 and lists 15 source entries. The installed manifest has
+  16 entries including metadata. The candidate C bundle has 43 entries; that
+  count does not describe the installed C2 pin. Held P source
+  `fe3bd8bef16adf8cec6d4582c6721cc3d9239cd5` has pin-file SHA-256
+  `aabea94ecedb08a93294008fb6447e6ecc0d761569f4f6038198b73d9a52c0fc`, which
+  selects C16 `62bad1fb17e9d49e20ecf94b86c126c278f2dc6e` and its 43-entry
+  closure. P remains unpublished; no provisioning or app activation occurred.
+- Candidate C19 `34c9c500ac2276903233a9fb13e980865bc67082` failed exact-SHA
+  `Platform security and build` run `46894369100` (13:42:29–14:02:47 UTC,
+  December 2; 20m18s). Of 24 jobs, 16 passed, 4 skipped and 4 failed. The
+  DB-free contour reported 736 tests with 2 route-assertion failures; recovery
+  boundaries reported 93 tests, 5 failures and 0 errors. Backend aggregate and
+  status failures were consequent. Web-hermetic, including authentication,
+  passed. The apt job ran 13:44:44–14:00:30 (15m46s); the auth-browser job ran
+  14:00:30–14:02:11.
+  AUTO `46898126470`, recovery producer `46898126821` and publisher
+  `46898141996` were skipped; no receipts were produced. C19 is not qualified.
+  C20 restores the reviewed classifier rule: overlapping C/R changes stay C
+  unless the exact recovery publisher is present and the entire changed set is
+  recovery-only. Its recovery-boundaries change adds bounded failure fields to
+  the copied fixture diagnostic while preserving the original interpreter
+  guard and cleanup; production runtime behavior is unchanged. Independent
+  review approved both changes. Python-quality and verification-contract
+  (85 tests) passed. This diagnostic does not establish a recovery fix or pass;
+  hosted C20 Security has not run, and C20 is not qualified.
+  The exact-content lock companion and its successful C19 preflight remain
+  unchanged in C20. See the [host-tools provisioning ADR](adr/production-host-tools-provisioning.md).
 - For e587, push-to-production-workflow completion was 17:37 from the push
   command end and 17:52 from its start; the push command ended at 00:57:40Z and
   the child completed at 01:15:17Z. Security took 8:20, the Web DAG 5:41 and

@@ -419,9 +419,10 @@ authority.
 
 ## C2 to v5 candidate-controller bootstrap
 
-`validate-c-bootstrap` verifies the immutable active pin and exact target
-43-tool v5 closure without live-E/SSH access; it emits no SHA or authority.
-All eight Security gates still apply.
+`validate-c-bootstrap` verifies the immutable active pin and exact 43-member
+candidate bundle without live-E/SSH access; it emits no SHA or authority. The
+C2 pin lists 15 source entries; its installed manifest has 16 entries including
+metadata. All eight Security gates still apply.
 
 The sole web exception is `platform/apps/platform_web/package-lock.json`,
 admitted only beside a genuine C host-tools source member in an otherwise
@@ -432,31 +433,28 @@ closed C/docs/approved-companion range. It verifies immutable Git blobs:
 - Base and target `package.json` SHA-256:
   `706893652085c101d89720cf68aee9b1b2d42462607a61948b8a624edf4577f5`.
 
-The audit covers 42 approved lint-fix records, all dev-only, with zero
-intersection against 112 non-lint direct-root closure records. All 61 runtime
-records and root metadata are unchanged; full `npm audit`, including dev
-dependencies, reports zero findings. The lockfile is outside the installed
-43-tool closure. These digests permit no general lockfile, package, app or P
-allowance; lock-only and `package.json` changes retain normal classification.
-A range wholly within the closed recovery-bootstrap family keeps that route.
+Audit: 42 approved lint-fix records are dev-only and do not intersect 112
+non-lint direct-root closure records; all 61 runtime records and root metadata remain
+unchanged. Full `npm audit`, including dev dependencies, reports zero findings.
+The lock is outside the installed 43-tool closure. Only these digests qualify;
+lock-only, `package.json`, app and P changes keep ordinary classification.
+The C19 bootstrap preflight passed these digests; C20 retains the same blobs.
+That result does not qualify C19 Security or prove installation.
 
-Other routes retain strict `resolve`. AUTO may refuse before dispatch and must
-leave app and host state unchanged; do not force a no-op. Follow exact-P full
-Security, signed preflight, terminal missing-C refusal, C2 provisioning, fresh
-P preflight and AUTO retry in the
+AUTO refusal before dispatch must leave app/host state unchanged; do not force
+a no-op. Follow exact-P full Security,
+signed preflight, eligible terminal missing-C refusal, C2 provisioning, fresh
+preflight and AUTO retry in the
 [deployment runbook](../deployment-runbook.md#normal-production-deploy-through-github-actions).
 A source pin or passing CI does not prove installation.
 
 ## Intentional host-tools bump lifecycle
 
-The active v4 closure has 15 source files in four components (17 packaged
-members including manifest and capabilities). Its CPU component contains only
-`platform_cpu_diagnostic_plan.py` and capability `cpu_diagnostic_plan_control=1`.
-The historical bumps below require exact-SHA CI, signed preflight, provisioning
-and installed self-test; source selection alone never proves installation.
-Changes to any member of the host-control closure, its closure declaration or
-the bundle helper must be handled as a reviewed **C → P** source sequence,
-never by pinning the commit that carries the pin itself:
+C2's v4 closure has 15 source files and 17 packaged members, including its
+manifest and capabilities. Its CPU control is `platform_cpu_diagnostic_plan.py`
+with capability `cpu_diagnostic_plan_control=1`.
+For a closure change, create C then descendant P, which pins C's exact files,
+modes and digests. Never self-pin P; follow the verified procedure below.
 
 Historical C/P checkpoint details are omitted; `CURRENT.md` owns installed-state
 evidence. Apply each future closure change with the C → P procedure below.
@@ -586,4 +584,16 @@ Source **C** `5849001b78aed824527f474c4c3586108019c402` updates the 15-member v4
 Source **C** `c635240ba9e146e12e1d3a4d43c65224bf87553e` adds bounded private public-browser failure reports and makes validated failed counts fail the outer launch even when Playwright exits zero. Pin-only **P** `e78b290344d288ae9b137390871b3d28187ade09` records its exact 15-member closure, including dispatcher SHA-256 `5d62f944185af3926705b563844ff819268cf7827ca9d7cb5b01398a8da12da6`. Exact-P CI, signed preflight, approved provisioning and installed self-test remain required. At PR preparation on 2026-10-20, installed **C** was `5849001b78aed824527f474c4c3586108019c402` per CURRENT; this is historical state, not activation proof.
 The current pinned dispatcher/supervisor route includes the bounded A↔B runtime-profile workflow. The pin-only change refreshes the exact 15-member v4 closure; it does not establish installation. Exact-target CI, the signed host-tools artifact, approved provisioning and installed-generation self-test remain required before using the route.
 ## Current pin verification and provisioning
-Ordinary deployable routes strictly resolve `platform/contracts/host_tools_pin.json` from the exact checkout with `/usr/bin/python3.12 -I platform/tools/platform_host_tools_pin.py resolve --source-root "$PWD" --target-sha "$TARGET_SHA" --expected-repository StrayForest/old_sparky`. Record the resolver-selected source in the operation receipts. The classifier selects the guarded candidate-source bootstrap only when the complete change set matches the closed C host-tools provisioning family plus docs, including when those paths also overlap the recovery-bootstrap family. The exact recovery-bootstrap publisher workflow is an artifact-only C route companion when at least one host-tools source member is present. It keeps its recovery-bootstrap identity and exact publisher-SHA checkout, has read-only contents/actions permissions, and is not part of the installed 43-tool closure; publisher-only changes retain their recovery-bootstrap route. P activation workflow and pin paths remain outside the C family. This companion does not change the operator command, pin contract or installed tool list. That preflight runs `validate-c-bootstrap` against immutable C2 pin records and the exact candidate closure; it emits no SHA, grants no activation authority, and has no live E or SSH dependency. Recovery-bootstrap changes outside the exact C host-tools family and every ordinary deployable route keep strict resolution. AUTO also keeps strict resolution and may terminate before dispatch when the installed C2 pin cannot resolve the candidate closure; verify no application or host mutation. Follow the deployment runbook’s exact-P preflight, eligible missing-C refusal, C2-mediated provisioning, fresh preflight and AUTO retry sequence. `CURRENT.md` owns the installed active generation.
+Ordinary deployable routes strictly resolve
+`platform/contracts/host_tools_pin.json` from the exact checkout with
+`/usr/bin/python3.12 -I platform/tools/platform_host_tools_pin.py resolve --source-root "$PWD" --target-sha "$TARGET_SHA" --expected-repository StrayForest/old_sparky`.
+Record the resolved source in receipts. Closed C ranges use `validate-c-bootstrap`;
+in C/R overlap, R takes precedence only when the exact publisher is present and
+the entire set is recovery-only. The publisher is read-only and outside the
+installed 43-tool closure; P activation workflow and pin stay outside C.
+Validation binds immutable C2 pin records and the exact bundle without SHA
+output, activation authority or live E/SSH. Other routes use strict resolution.
+If installed C2 cannot resolve the bundle, AUTO may refuse before dispatch;
+verify no app or host mutation. Follow the deployment runbook's exact-P
+preflight, eligible missing-C refusal, provisioning, fresh preflight and retry.
+`CURRENT.md` owns installed state.

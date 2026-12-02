@@ -842,6 +842,75 @@ class PlatformCiClassifierTests(unittest.TestCase):
         self.assertEqual(publisher_only["reason"], RECOVERY_BOOTSTRAP_REASON)
         self.assertFalse(publisher_only["deployable"])
 
+        historic_c_overlaps = (
+            ("platform/tools/platform_deploy_baseline.py",),
+            (
+                "platform/tests/test_platform_workflow_provenance.py",
+                "platform/tools/platform_deploy_baseline.py",
+            ),
+        )
+        for overlap_paths in historic_c_overlaps:
+            with self.subTest(historic_c_overlap=overlap_paths):
+                overlap = classify(
+                    overlap_paths,
+                    event="push",
+                    target_sha=self.TARGET_SHA,
+                    branch="dev",
+                )
+                self.assertTrue(_is_recovery_bootstrap_only(overlap_paths))
+                self.assertTrue(_is_host_tools_provisioning_only(overlap_paths))
+                self.assertTrue(_is_host_tools_c_bootstrap_only(overlap_paths))
+                self.assertEqual(overlap["reason"], CANDIDATE_PACKAGING_REASON)
+                self.assertEqual(overlap["expected_gates"], list(FULL_GATE_IDS))
+                self.assertFalse(overlap["fallback"])
+                self.assertFalse(overlap["runtime_sensitive"])
+                self.assertFalse(overlap["deployable"])
+
+        triggerless_recovery_paths = (
+            "platform/tools/platform_deploy_baseline.py",
+            "platform/tests/test_platform_workflow_provenance.py",
+            publisher_companion,
+        )
+        triggerless_recovery = classify(
+            triggerless_recovery_paths,
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        self.assertTrue(_is_recovery_bootstrap_only(triggerless_recovery_paths))
+        self.assertTrue(
+            _is_host_tools_provisioning_only(triggerless_recovery_paths)
+        )
+        self.assertFalse(_is_host_tools_c_bootstrap_only(triggerless_recovery_paths))
+        self.assertEqual(
+            triggerless_recovery["reason"], RECOVERY_BOOTSTRAP_REASON
+        )
+        self.assertFalse(triggerless_recovery["fallback"])
+        self.assertFalse(triggerless_recovery["deployable"])
+
+        recovery_incremental_paths = (
+            ".github/workflows/platform-production-recovery-bootstrap-build.yml",
+            "platform/docs/deployment-runbook.md",
+            "platform/tests/test_platform_ci_classifier.py",
+            "platform/tests/test_platform_recovery_bootstrap.py",
+            "platform/tools/platform_ci_classifier.py",
+            "platform/tools/platform_deploy_baseline.py",
+            "platform/tools/platform_production_classifier_artifact.py",
+        )
+        recovery_incremental = classify(
+            recovery_incremental_paths,
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        self.assertTrue(_is_recovery_bootstrap_only(recovery_incremental_paths))
+        self.assertFalse(_is_host_tools_c_bootstrap_only(recovery_incremental_paths))
+        self.assertEqual(
+            recovery_incremental["reason"], RECOVERY_BOOTSTRAP_REASON
+        )
+        self.assertFalse(recovery_incremental["fallback"])
+        self.assertFalse(recovery_incremental["deployable"])
+
         companion_manifest = classify(
             sorted(set(files) | {publisher_companion}),
             event="push",

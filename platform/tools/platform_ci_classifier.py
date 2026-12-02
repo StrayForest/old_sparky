@@ -662,11 +662,16 @@ def _is_host_tools_provisioning_only(files: Sequence[str]) -> bool:
 
 
 def _is_host_tools_c_bootstrap_only(files: Sequence[str]) -> bool:
-    """Require C sources unless the whole set already belongs to recovery."""
+    """Keep the publisher's recovery route for wholly recovery-only ranges."""
 
+    files = route_files_without_root_guide(files)
+    recovery_publisher_only = bool(
+        any(path in HOST_TOOLS_C_ROUTE_COMPANION_FILES for path in files)
+        and _is_recovery_bootstrap_only(files)
+    )
     return bool(
         _is_host_tools_provisioning_only(files)
-        and not _is_recovery_bootstrap_only(files)
+        and not recovery_publisher_only
         and all(
             path in HOST_TOOLS_PROVISIONING_FILES
             or path in HOST_TOOLS_C_ROUTE_COMPANION_FILES
