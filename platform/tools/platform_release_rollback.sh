@@ -248,7 +248,8 @@ select_rollback_runtime() {
       --transaction-source-release "$current_before"
     )
   fi
-  if [[ ! -f "$current_installer" || -L "$current_installer" || ! -x "$current_installer" ]]; then
+  if [[ ! -f "$current_installer" || -L "$current_installer" \
+    || ! -r "$current_installer" ]]; then
     public_status failed runtime >&2
     return 1
   fi

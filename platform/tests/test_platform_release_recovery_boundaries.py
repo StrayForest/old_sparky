@@ -5292,7 +5292,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
                 "deadlock-cloudflare-ips.service": "inactive",
             }
         )
-        runtime_restore = self.write_test_runtime_restore()
+        runtime_restore = self.write_test_runtime_restore(expected_release=previous)
         rollback = self.copy_rollback_with_systemctl(systemctl, runtime_restore)
 
         result = self.run_script(
@@ -5429,7 +5429,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         systemd_receipt = self.shared / ".release-systemd-state.json"
         self.assertTrue(systemd_receipt.is_file())
 
-        recovery_runtime = self.write_test_runtime_restore()
+        recovery_runtime = self.write_test_runtime_restore(expected_release=current)
         recovery = self.copy_rollback_with_runtime(
             "rollback-retained-cleanup-kill.sh", recovery_runtime
         )
@@ -5652,6 +5652,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
                 '    --source "$RELEASE/deploy/nginx/deadlock-platform.conf" \\\n'
                 '    --main-source "$RELEASE/deploy/nginx/nginx.conf" \\\n'
                 '    --snippet-source "$RELEASE/deploy/nginx/snippets/deadlock-platform-security-headers.conf" \\\n'
+                '    --candidate-root "$RELEASE" \\\n'
                 '    --apply --json\n',
             ),
         ):
@@ -5678,7 +5679,9 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
 
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(self.state_phase(), "rollback-runtime-pending")
-                recovery_runtime = self.write_test_runtime_restore()
+                recovery_runtime = self.write_test_runtime_restore(
+                    expected_release=current
+                )
                 recovery = self.copy_rollback_with_runtime(
                     f"rollback-{label}-recover.sh", recovery_runtime
                 )
@@ -8605,6 +8608,78 @@ def _platform_test_cache_purge_trace(
             for relative in live_qa_runtime.TOOL_FILES
         }
         apparmor_source = stage_typed_source(live_qa_runtime.SOURCE_FILES[0])
+        nginx_source_relatives = (
+            "deploy/nginx/deadlock-platform.conf",
+            "deploy/nginx/nginx.conf",
+            "deploy/nginx/snippets/deadlock-platform-security-headers.conf",
+        )
+        staged_nginx_sources = {
+            relative: stage_typed_source(relative)
+            for relative in nginx_source_relatives
+        }
+
+        def ignore_source_tree_caches(
+            _directory: str, names: list[str]
+        ) -> set[str]:
+            return {name for name in names if name == "__pycache__"}
+
+        staged_source_trees: dict[str, Path] = {}
+        for relative in live_qa_runtime.SOURCE_TREES:
+            source = REPO_ROOT / "platform" / relative
+            staged = typed_source_root / "platform" / relative
+            staged.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            shutil.copytree(
+                source,
+                staged,
+                copy_function=shutil.copy2,
+                ignore=ignore_source_tree_caches,
+                symlinks=True,
+            )
+            staged_source_trees[relative] = staged
+
+        # E carries the exact runtime-source inventory validated by rollback
+        # reconciliation. Keep fixture stubs in C's copied tools directory;
+        # overlapping E names are the release's real source bytes.
+        previous_tools = previous / "tools"
+        for relative, source in staged_tool_sources.items():
+            target = previous_tools / relative
+            shutil.copy2(source, target, follow_symlinks=False)
+            target_metadata = target.lstat()
+            source_metadata = source.lstat()
+            self.assertTrue(stat.S_ISREG(target_metadata.st_mode), str(target))
+            self.assertEqual(target_metadata.st_uid, 0, str(target))
+            self.assertEqual(target_metadata.st_gid, 0, str(target))
+            self.assertEqual(target_metadata.st_nlink, 1, str(target))
+            self.assertEqual(
+                stat.S_IMODE(target_metadata.st_mode),
+                stat.S_IMODE(source_metadata.st_mode),
+                str(target),
+            )
+            self.assertEqual(target.read_bytes(), source.read_bytes(), str(target))
+
+        for relative, source in staged_source_trees.items():
+            target = previous / relative
+            target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+            shutil.copytree(
+                source,
+                target,
+                copy_function=shutil.copy2,
+                symlinks=True,
+            )
+            live_qa_runtime._validate_source_tree(previous, relative)
+
+        release_apparmor = previous / live_qa_runtime.SOURCE_FILES[0]
+        release_apparmor.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        shutil.copy2(apparmor_source, release_apparmor, follow_symlinks=False)
+        self.assertEqual(
+            release_apparmor.read_bytes(), apparmor_source.read_bytes()
+        )
+        for release in (current, previous):
+            for relative, source in staged_nginx_sources.items():
+                target = release / relative
+                target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+                shutil.copy2(source, target, follow_symlinks=False)
+                self.assertEqual(target.read_bytes(), source.read_bytes(), str(target))
 
         runtime_tool = self.tools_dir / "platform_live_qa_runtime_install.py"
         runtime_source = runtime_tool.read_text(encoding="utf-8")
@@ -8624,6 +8699,15 @@ def _platform_test_cache_purge_trace(
         runtime_tool.chmod(0o644)
         runtime_tool.write_text(runtime_source, encoding="utf-8")
         runtime_tool.chmod(0o444)
+        transaction_tool = self.tools_dir / "platform_release_transaction.py"
+        transaction_tool.chmod(0o444)
+        for trusted_tool in (runtime_tool, transaction_tool):
+            metadata = trusted_tool.lstat()
+            self.assertTrue(stat.S_ISREG(metadata.st_mode), str(trusted_tool))
+            self.assertEqual(metadata.st_uid, 0, str(trusted_tool))
+            self.assertEqual(metadata.st_gid, 0, str(trusted_tool))
+            self.assertEqual(metadata.st_nlink, 1, str(trusted_tool))
+            self.assertEqual(stat.S_IMODE(metadata.st_mode), 0o444, str(trusted_tool))
 
         def write_fixture_file(path: Path, content: bytes, mode: int = 0o444) -> None:
             path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -8921,8 +9005,29 @@ def _platform_test_cache_purge_trace(
         self.add_runtime_stubs(current)
         self.add_runtime_stubs(previous)
         self.add_runtime_stubs(prior)
+        typed_runtime_installer = (
+            self.tools_dir / "platform_live_qa_runtime_install.py"
+        )
+        typed_runtime_installer_sha256: str | None = None
         if typed_runtime:
             self.prepare_typed_rollback_runtime(current, previous)
+            self.assertEqual(
+                stat.S_IMODE(typed_runtime_installer.lstat().st_mode), 0o444
+            )
+            self.assertEqual(
+                stat.S_IMODE(
+                    (self.tools_dir / "platform_release_transaction.py").lstat().st_mode
+                ),
+                0o444,
+            )
+            typed_runtime_installer_sha256 = hashlib.sha256(
+                typed_runtime_installer.read_bytes()
+            ).hexdigest()
+        else:
+            self.stage_rollback_nginx_inputs(previous)
+        self._rollback_source_release = previous
+        self.write_isolated_service_user_provisioner(self.tools_dir)
+        self.write_isolated_nginx_state_writer(self.tools_dir, previous)
         self.add_fake_venv(self.shared / "venv", marker="new")
         self.write_fake_python(self.shared / "venv" / "bin" / "python")
         rollback = current / ".rollback"
@@ -9021,18 +9126,66 @@ def _platform_test_cache_purge_trace(
         self.assertFalse((self.shared / STATE_NAME).exists())
 
         self.install_isolated_public_gate_cli()
-        self.install_isolated_candidate_host_smoke()
+        self.install_isolated_candidate_host_smoke(
+            venv_root=snapshot,
+            preserve_runtime_installer=typed_runtime,
+        )
+        if typed_runtime:
+            self.assertIsNotNone(typed_runtime_installer_sha256)
+            self.assertEqual(
+                hashlib.sha256(typed_runtime_installer.read_bytes()).hexdigest(),
+                typed_runtime_installer_sha256,
+            )
+            self.assertEqual(
+                stat.S_IMODE(typed_runtime_installer.lstat().st_mode), 0o444
+            )
+            self.assertEqual(
+                stat.S_IMODE(
+                    (self.tools_dir / "platform_release_transaction.py").lstat().st_mode
+                ),
+                0o444,
+            )
+        shared_python = self.shared / "venv" / "bin" / "python"
+        shared_python_metadata = shared_python.lstat()
+        self.assertTrue(stat.S_ISLNK(shared_python_metadata.st_mode))
+        self.assertEqual(os.readlink(shared_python), "/usr/bin/python3.12")
+        self.assertEqual(shared_python_metadata.st_uid, 0)
+        self.assertEqual(shared_python_metadata.st_gid, 0)
+        self.assertEqual(shared_python_metadata.st_nlink, 1)
+        snapshot_python = snapshot / "bin" / "python"
+        snapshot_python_metadata = snapshot_python.lstat()
+        self.assertTrue(stat.S_ISREG(snapshot_python_metadata.st_mode))
+        self.assertEqual(snapshot_python_metadata.st_uid, 0)
+        self.assertEqual(snapshot_python_metadata.st_gid, 0)
+        self.assertEqual(snapshot_python_metadata.st_nlink, 1)
+        self.assertEqual(stat.S_IMODE(snapshot_python_metadata.st_mode), 0o755)
+        self.assertTrue(os.access(snapshot_python, os.X_OK))
         runtime_installer = self.tools_dir / "platform_live_qa_runtime_install.py"
         self.assertTrue(runtime_installer.is_file())
         self.assertFalse(runtime_installer.is_symlink())
-        runtime_installer.chmod(0o555)
+        if typed_runtime:
+            transaction_tool = self.tools_dir / "platform_release_transaction.py"
+            self.assertEqual(
+                stat.S_IMODE(runtime_installer.lstat().st_mode),
+                stat.S_IMODE(transaction_tool.lstat().st_mode),
+            )
+        else:
+            runtime_installer.chmod(0o555)
         if create_transaction:
             # The real transaction command derives E as the only rollback
             # target from the authenticated opened P receipt. The C-side gate
             # double then closes and binds this rollback operation to E before
             # any exchange or pointer transition can occur.
+            transaction_tool = self.tools_dir / "platform_release_transaction.py"
+            transaction_launcher = (
+                Path("/usr/bin/python3") if typed_runtime else transaction_tool
+            )
+            transaction_launcher_args = (
+                ("-I", str(transaction_tool)) if typed_runtime else ()
+            )
             self.run_script(
-                self.tools_dir / "platform_release_transaction.py",
+                transaction_launcher,
+                *transaction_launcher_args,
                 "create-rollback-from-opened-install",
                 "--app-dir",
                 str(self.app_dir),
@@ -9051,10 +9204,14 @@ def _platform_test_cache_purge_trace(
         return current, previous
 
     def runtime_env(self, *, label: str) -> dict[str, str]:
+        systemd_directory = self.root / "systemd-destination"
+        systemd_directory.mkdir(mode=0o700, exist_ok=True)
         environment = {
             "PLATFORM_CANDIDATE_DEADLINE_MONOTONIC_NS": str(
                 time.monotonic_ns() + 1800 * 1_000_000_000
             ),
+            "PLATFORM_ENABLE_SYSTEMD_UNITS": "0",
+            "PLATFORM_SYSTEMD_DIR": str(systemd_directory),
             "PLATFORM_TEST_UNITS_STATE": str(self.root / "units.state"),
             "PLATFORM_TEST_UNITS_LABEL": label,
             "PLATFORM_TEST_NGINX_STATE": str(self.root / "nginx.state"),
@@ -9703,6 +9860,11 @@ def _platform_test_cache_purge_trace(
             target.parent / "platform_install_systemd_units.sh",
         )
         self.write_isolated_service_user_provisioner(target.parent)
+        rollback_release = getattr(self, "_rollback_source_release", None)
+        if isinstance(rollback_release, Path):
+            self.write_isolated_nginx_state_writer(
+                target.parent, rollback_release
+            )
         return target
 
     def write_isolated_service_user_provisioner(self, tools_dir: Path) -> Path:
@@ -9718,6 +9880,82 @@ def _platform_test_cache_purge_trace(
         )
         helper.chmod(0o755)
         return helper
+
+    def stage_rollback_nginx_inputs(self, release: Path) -> None:
+        """Stage only the three immutable Nginx inputs used by rollback."""
+
+        for relative in (
+            "deploy/nginx/deadlock-platform.conf",
+            "deploy/nginx/nginx.conf",
+            "deploy/nginx/snippets/deadlock-platform-security-headers.conf",
+        ):
+            source = REPO_ROOT / "platform" / relative
+            source_metadata = source.lstat()
+            self.assertTrue(stat.S_ISREG(source_metadata.st_mode), str(source))
+            target = release / relative
+            target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+            shutil.copy2(source, target, follow_symlinks=False)
+            target_metadata = target.lstat()
+            self.assertTrue(stat.S_ISREG(target_metadata.st_mode), str(target))
+            self.assertEqual(target_metadata.st_uid, 0, str(target))
+            self.assertEqual(target_metadata.st_gid, 0, str(target))
+            self.assertEqual(target_metadata.st_nlink, 1, str(target))
+            self.assertEqual(target.read_bytes(), source.read_bytes(), str(target))
+
+    def write_isolated_nginx_state_writer(
+        self, tools_dir: Path, expected_release: Path | None = None
+    ) -> Path:
+        """Write a strict Nginx test stub that only records temp state."""
+
+        tool = tools_dir / "platform_install_nginx.py"
+        expected_release_literal = (
+            "None"
+            if expected_release is None
+            else f"Path({str(expected_release)!r})"
+        )
+        script = (
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            f"expected_release = {expected_release_literal}\n"
+            f"release_parent = Path({str(self.releases)!r})\n"
+            f"expected_state = Path({str(self.root / 'nginx.state')!r})\n"
+            "arguments = sys.argv[1:]\n"
+            "if len(arguments) != 10 or arguments[8:] != ['--apply', '--json']:\n"
+            "    raise SystemExit(91)\n"
+            "if arguments[0::2][:4] != [\n"
+            "    '--source', '--main-source', '--snippet-source', '--candidate-root'\n"
+            "]:\n"
+            "    raise SystemExit(92)\n"
+            "candidate_root = Path(arguments[7])\n"
+            "if (not candidate_root.is_absolute() or candidate_root.is_symlink()\n"
+            "        or candidate_root.parent != release_parent\n"
+            "        or candidate_root.resolve(strict=True) != candidate_root\n"
+            "        or not candidate_root.is_dir()):\n"
+            "    raise SystemExit(93)\n"
+            "if expected_release is not None and candidate_root != expected_release:\n"
+            "    raise SystemExit(94)\n"
+            "expected_paths = (\n"
+            "    candidate_root / 'deploy/nginx/deadlock-platform.conf',\n"
+            "    candidate_root / 'deploy/nginx/nginx.conf',\n"
+            "    candidate_root / 'deploy/nginx/snippets/deadlock-platform-security-headers.conf',\n"
+            ")\n"
+            "if tuple(arguments[index] for index in (1, 3, 5)) != tuple(map(str, expected_paths)):\n"
+            "    raise SystemExit(95)\n"
+            "if expected_release is not None and any(\n"
+            "        path.is_symlink() or not path.is_file() for path in expected_paths):\n"
+            "    raise SystemExit(96)\n"
+            "state_path = Path(os.environ.get('PLATFORM_TEST_NGINX_STATE', ''))\n"
+            "label = os.environ.get('PLATFORM_TEST_NGINX_LABEL', '')\n"
+            "if (state_path != expected_state or state_path.is_symlink()\n"
+            "        or not label or len(label) > 64 or not label.isascii()\n"
+            "        or any(not (character.isalnum() or character in '._-')\n"
+            "               for character in label)):\n"
+            "    raise SystemExit(97)\n"
+            "state_path.write_text(label + '\\n', encoding='ascii')\n"
+        )
+        tool.write_text(script, encoding="ascii")
+        tool.chmod(0o755)
+        return tool
 
     def copy_rollback_with_runtime(self, name: str, runtime: Path) -> Path:
         script = self.script_with_physical_tools(ROLLBACK_SCRIPT)
@@ -9755,23 +9993,37 @@ def _platform_test_cache_purge_trace(
         target.chmod(0o755)
         return target
 
-    def write_test_runtime_restore(self) -> Path:
+    def write_test_runtime_restore(
+        self, expected_release: Path | None = None
+    ) -> Path:
+        nginx_tool = self.write_isolated_nginx_state_writer(
+            self.tools_dir, expected_release
+        )
         path = self.root / "runtime-restore.sh"
         args_log = path.with_suffix(".args")
         path.write_text(
             "#!/usr/bin/env bash\n"
             "set -euo pipefail\n"
             f"printf '%s\\n' \"$*\" >> {str(args_log)!r}\n"
-            "APP_DIR=\"\"; RELEASE=\"\"\n"
+            "APP_DIR=\"\"; RELEASE=\"\"; "
+            "SYSTEMCTL_BIN=\"${PLATFORM_SYSTEMCTL_BIN:-/usr/bin/systemctl}\"\n"
             "while [[ $# -gt 0 ]]; do\n"
             "  case \"$1\" in\n"
             "    --app-dir) APP_DIR=\"$2\"; shift 2 ;;\n"
             "    --release) RELEASE=\"$2\"; shift 2 ;;\n"
+            "    --systemctl) SYSTEMCTL_BIN=\"$2\"; shift 2 ;;\n"
             "    *) shift ;;\n"
             "  esac\n"
             "done\n"
-            "PLATFORM_APP_DIR=\"$APP_DIR\" \"$RELEASE/tools/platform_install_systemd_units.sh\"\n"
-            "\"$APP_DIR/shared/venv/bin/python\" \"$RELEASE/tools/platform_install_nginx.py\" --apply\n"
+            "PLATFORM_APP_DIR=\"$APP_DIR\" PLATFORM_SYSTEMCTL_BIN=\"$SYSTEMCTL_BIN\" \\\n"
+            "  PLATFORM_ENABLE_SYSTEMD_UNITS=0 \\\n"
+            "  \"$RELEASE/tools/platform_install_systemd_units.sh\"\n"
+            "\"$APP_DIR/shared/venv/bin/python\" "
+            f"{str(nginx_tool)!r} \\\n"
+            '  --source "$RELEASE/deploy/nginx/deadlock-platform.conf" \\\n'
+            '  --main-source "$RELEASE/deploy/nginx/nginx.conf" \\\n'
+            '  --snippet-source "$RELEASE/deploy/nginx/snippets/deadlock-platform-security-headers.conf" \\\n'
+            '  --candidate-root "$RELEASE" --apply --json\n'
         )
         path.chmod(0o755)
         return path
@@ -10477,12 +10729,22 @@ else:
         self.stage_candidate_host_proof(candidate)
         self.open_candidate_host_gate(candidate)
 
-    def install_isolated_candidate_host_smoke(self) -> None:
-        """Write a closed-receipt-bound host proof without probing the host."""
+    def install_isolated_candidate_host_smoke(
+        self,
+        *,
+        venv_root: Path | None = None,
+        preserve_runtime_installer: bool = False,
+    ) -> None:
+        """Write an isolated host proof without probing the host."""
 
         runtime = self.tools_dir / "platform_live_qa_runtime_install.py"
-        runtime.write_text("raise SystemExit(0)\n", encoding="ascii")
-        runtime.chmod(0o444)
+        if not preserve_runtime_installer:
+            runtime.write_text("raise SystemExit(0)\n", encoding="ascii")
+            runtime.chmod(0o444)
+        else:
+            runtime_metadata = runtime.lstat()
+            self.assertTrue(stat.S_ISREG(runtime_metadata.st_mode))
+            self.assertFalse(runtime.is_symlink())
         smoke = self.tools_dir / "platform_candidate_host_smoke.py"
         smoke.write_text("""import hashlib, json, sys
 from pathlib import Path
@@ -10567,13 +10829,23 @@ output.write_bytes(raw)
 output.chmod(0o600)
 """, encoding="ascii")
         smoke.chmod(0o444)
-        python = self.shared / "venv" / "bin" / "python"
+        python = (
+            self.shared / "venv" if venv_root is None else venv_root
+        ) / "bin" / "python"
         launcher = (
             "#!/usr/bin/env bash\n"
             "set -euo pipefail\n"
             "if [[ \"${1:-}\" == \"-I\" && \"${2:-}\" == *platform_live_qa_runtime_install.py ]]; then\n"
             "  exec /usr/bin/python3 \"$@\"\n"
             "fi\n"
+        )
+        if venv_root is not None:
+            launcher += (
+                "if [[ \"${1:-}\" == *platform_install_nginx.py ]]; then\n"
+                "  exec /usr/bin/python3 \"$@\"\n"
+                "fi\n"
+            )
+        launcher += (
             "if [[ \"${1:-}\" == *platform_candidate_host_smoke.py ]]; then\n"
             f"  exec /usr/bin/python3 \"{smoke}\" \"${{@:2}}\"\n"
             "fi\n"
@@ -10919,7 +11191,7 @@ output.chmod(0o600)
             'PLATFORM_APP_DIR="$APP_DIR" "$APP_DIR/current/tools/platform_install_systemd_units.sh"',
             "/usr/bin/true",
         )
-        script = script.replace("/usr/bin/systemctl", str(systemctl))
+        script = self.bind_test_systemctl(script, systemctl)
         script = script.replace("/usr/bin/curl", "/usr/bin/true")
         target = self.root / name
         target.write_text(script)
@@ -10934,7 +11206,7 @@ output.chmod(0o600)
             f'RUNTIME_RESTORE_TOOL="{runtime_restore}"',
             1,
         )
-        script = script.replace("/usr/bin/systemctl", str(systemctl))
+        script = self.bind_test_systemctl(script, systemctl)
         script = script.replace("/usr/bin/curl", "/usr/bin/true")
         target = self.root / "abort-with-stateful-systemctl.sh"
         target.write_text(script)
@@ -11620,7 +11892,7 @@ output.chmod(0o600)
         # destination inside this test's temp tree even when a child helper
         # defaults to /etc/systemd/system.
         systemd_destination = self.root / "systemd-destination"
-        systemd_destination.mkdir(exist_ok=True)
+        systemd_destination.mkdir(mode=0o700, exist_ok=True)
         command_env["PLATFORM_SYSTEMD_DIR"] = str(systemd_destination)
         if script.name == RECOVERY_WRAPPER.name:
             # The immutable wrapper intentionally emits a public status only;

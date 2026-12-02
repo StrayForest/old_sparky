@@ -421,9 +421,24 @@ class LiveQaRuntimeInstallTests(unittest.TestCase):
 
     def test_release_rollback_selects_current_installer_only_after_receipt_proof(self) -> None:
         rollback = (SCRIPT.parent / "platform_release_rollback.sh").read_text(encoding="utf-8")
+        restore_runtime = (
+            SCRIPT.parent / "platform_release_restore_runtime.sh"
+        ).read_text(encoding="utf-8")
+        nginx_tool = (SCRIPT.parent / "platform_install_nginx.py").read_text(
+            encoding="utf-8"
+        )
         deploy = (SCRIPT.parent / "platform_release_deploy.sh").read_text(encoding="utf-8")
         recovery = (SCRIPT.parent / "platform_recover_pending.sh").read_text(encoding="utf-8")
         self.assertIn("rollback-check", rollback)
+        self.assertIn(
+            'if [[ ! -f "$current_installer" || -L "$current_installer" \\\n    || ! -r "$current_installer" ]]; then',
+            rollback,
+        )
+        self.assertNotIn('|| ! -x "$current_installer"', rollback)
+        self.assertIn(
+            '/usr/bin/python3 -I "$current_installer" rollback-check',
+            rollback,
+        )
         self.assertIn("--target-release \"$release\"", rollback)
         self.assertIn("--rollback-transaction \"$TRANSACTION_STATE\"", rollback)
         self.assertIn('--transaction-source-release "$current_before"', rollback)
@@ -465,6 +480,28 @@ class LiveQaRuntimeInstallTests(unittest.TestCase):
         self.assertIn(
             '--transaction-source-release "$original_current"',
             recovery,
+        )
+        self.assertIn('!= "regular file:0:0:1:444"', restore_runtime)
+        self.assertIn(
+            'stat -c \'%F:%u:%g:%h:%a\' "$LIVE_QA_RUNTIME_INSTALLER"',
+            restore_runtime,
+        )
+        self.assertIn(
+            '"$LIVE_QA_RUNTIME_INSTALLER" != "$TOOLS_DIR/platform_live_qa_runtime_install.py"',
+            restore_runtime,
+        )
+        self.assertIn(
+            '"$SHARED_VENV/bin/python" "$NGINX_TOOL" \\\n    --source "$RELEASE/deploy/nginx/deadlock-platform.conf" \\\n    --main-source "$RELEASE/deploy/nginx/nginx.conf" \\\n    --snippet-source "$RELEASE/deploy/nginx/snippets/deadlock-platform-security-headers.conf" \\\n    --candidate-root "$RELEASE" \\\n    --apply --json',
+            restore_runtime,
+        )
+        self.assertIn('"--candidate-root"', nginx_tool)
+        self.assertIn(
+            'if args.apply and args.candidate_root is None:',
+            nginx_tool,
+        )
+        self.assertIn(
+            'render_candidate_vhost(args.source.read_bytes(), args.candidate_root)',
+            nginx_tool,
         )
         parsed = runtime.parser().parse_args(
             [

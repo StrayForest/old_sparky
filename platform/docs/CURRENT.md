@@ -45,14 +45,27 @@ belong in the linked owner documents below.
   `46898141996` were skipped; no receipts were produced. C19 is not qualified.
   C20 restores the reviewed classifier rule: overlapping C/R changes stay C
   unless the exact recovery publisher is present and the entire changed set is
-  recovery-only. Its recovery-boundaries change adds bounded failure fields to
-  the copied fixture diagnostic while preserving the original interpreter
-  guard and cleanup; production runtime behavior is unchanged. Independent
-  review approved both changes. Python-quality and verification-contract
-  (85 tests) passed. This diagnostic does not establish a recovery fix or pass;
-  hosted C20 Security has not run, and C20 is not qualified.
+  recovery-only. Exact-SHA Security run `46904099229` failed on December 2
+  (14:34:08–14:47:32 UTC; 13m24s): 16 jobs passed, 4 skipped and 4 failed.
+  DB-free ran 736 tests with one owner-document literal failure; recovery
+  boundaries ran 93 tests with 5 failures. The recovery diagnostic identified
+  the copied host-smoke launcher replacing the prepared shared Python before
+  transaction binding; the C20 attempt did not pass recovery. Web-hermetic,
+  including authentication, passed; WebKit dependency installation took
+  49 seconds. AUTO `46906754836`, recovery producer `46906754541` and publisher
+  `46906774196` were skipped, with no receipts. C20 is not qualified.
   The exact-content lock companion and its successful C19 preflight remain
-  unchanged in C20. See the [host-tools provisioning ADR](adr/production-host-tools-provisioning.md).
+  unchanged in C20.
+- C21 aligns rollback's read-only C selector with the readable regular 0444
+  runtime helper while preserving Python sibling authority, and supplies the
+  validated candidate root to Nginx restore. Its fixture preserves and hashes
+  the real typed C helper, keeps E/snapshot launchers separate, and validates
+  the E source inventory and P/E Nginx inputs with isolated systemd/Nginx
+  stubs. Independent typed review approved the combined source changes.
+  Python-quality and verification-contract (85 tests) passed locally; web
+  inputs are unchanged. Hosted C21 Security has not run, so no recovery pass or
+  C21 qualification is claimed. Production and P remain unchanged. See the
+  [host-tools provisioning ADR](adr/production-host-tools-provisioning.md).
 - For e587, push-to-production-workflow completion was 17:37 from the push
   command end and 17:52 from its start; the push command ended at 00:57:40Z and
   the child completed at 01:15:17Z. Security took 8:20, the Web DAG 5:41 and

@@ -388,6 +388,7 @@ prepare_runtime_private() {
     --source "$RELEASE/deploy/nginx/deadlock-platform.conf" \
     --main-source "$RELEASE/deploy/nginx/nginx.conf" \
     --snippet-source "$RELEASE/deploy/nginx/snippets/deadlock-platform-security-headers.conf" \
+    --candidate-root "$RELEASE" \
     --apply --json
   nginx_status="$?"
   set -e

@@ -587,7 +587,8 @@ The current pinned dispatcher/supervisor route includes the bounded A↔B runtim
 Ordinary deployable routes strictly resolve
 `platform/contracts/host_tools_pin.json` from the exact checkout with
 `/usr/bin/python3.12 -I platform/tools/platform_host_tools_pin.py resolve --source-root "$PWD" --target-sha "$TARGET_SHA" --expected-repository StrayForest/old_sparky`.
-Record the resolved source in receipts. Closed C ranges use `validate-c-bootstrap`;
+Record the resolver-selected source in the operation receipts. Closed C ranges
+use `validate-c-bootstrap`;
 in C/R overlap, R takes precedence only when the exact publisher is present and
 the entire set is recovery-only. The publisher is read-only and outside the
 installed 43-tool closure; P activation workflow and pin stay outside C.
@@ -596,4 +597,4 @@ output, activation authority or live E/SSH. Other routes use strict resolution.
 If installed C2 cannot resolve the bundle, AUTO may refuse before dispatch;
 verify no app or host mutation. Follow the deployment runbook's exact-P
 preflight, eligible missing-C refusal, provisioning, fresh preflight and retry.
-`CURRENT.md` owns installed state.
+`CURRENT.md` owns the installed active generation.
