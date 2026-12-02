@@ -202,14 +202,37 @@ class PlatformDeploySmokeTests(unittest.TestCase):
             await client.get(url)
             return {"name": name, "ok": True}
 
+        # Exported functions retain their implementation module's globals.
         with (
-            mock.patch.object(MODULE.httpx, "AsyncClient", side_effect=client_factory),
-            mock.patch.object(MODULE, "check_http_json", side_effect=get_only_probe),
-            mock.patch.object(MODULE, "check_http_document", side_effect=get_only_probe),
-            mock.patch.object(MODULE, "check_next_css_asset", side_effect=get_only_probe),
-            mock.patch.object(MODULE, "check_http_security_headers", side_effect=get_only_probe),
-            mock.patch.object(MODULE, "check_csp_nonce_rotation", side_effect=get_only_probe),
-            mock.patch.object(MODULE, "check_csp_report_endpoint", side_effect=AssertionError("monitor cannot POST")),
+            mock.patch.object(
+                MODULE._IMPLEMENTATION.httpx,
+                "AsyncClient",
+                side_effect=client_factory,
+            ),
+            mock.patch.object(
+                MODULE._IMPLEMENTATION, "check_http_json", side_effect=get_only_probe
+            ),
+            mock.patch.object(
+                MODULE._IMPLEMENTATION, "check_http_document", side_effect=get_only_probe
+            ),
+            mock.patch.object(
+                MODULE._IMPLEMENTATION, "check_next_css_asset", side_effect=get_only_probe
+            ),
+            mock.patch.object(
+                MODULE._IMPLEMENTATION,
+                "check_http_security_headers",
+                side_effect=get_only_probe,
+            ),
+            mock.patch.object(
+                MODULE._IMPLEMENTATION,
+                "check_csp_nonce_rotation",
+                side_effect=get_only_probe,
+            ),
+            mock.patch.object(
+                MODULE._IMPLEMENTATION,
+                "check_csp_report_endpoint",
+                side_effect=AssertionError("monitor cannot POST"),
+            ),
         ):
             results = MODULE.asyncio.run(MODULE.run_edge_monitor(monitor))
 
@@ -220,15 +243,38 @@ class PlatformDeploySmokeTests(unittest.TestCase):
 
         monitor_results = [{"name": "edge_api_ready", "ok": True, "detail": {}}]
         with (
-            mock.patch.object(MODULE, "parse_args", return_value=monitor),
-            mock.patch.object(MODULE, "validate_edge_options"),
-            mock.patch.object(MODULE, "run_edge_monitor", new=mock.AsyncMock(return_value=monitor_results)),
-            mock.patch.object(MODULE, "_emit_results", return_value=0) as emit,
-            mock.patch.object(MODULE, "load_env", side_effect=AssertionError("monitor cannot load runtime env")) as load_env,
-            mock.patch.object(MODULE, "check_db", side_effect=AssertionError("monitor cannot query the database")) as check_db,
-            mock.patch.object(MODULE, "check_csp_report_endpoint", side_effect=AssertionError("monitor cannot POST")) as report_post,
+            mock.patch.object(
+                MODULE._IMPLEMENTATION,
+                "parse_args",
+                return_value=monitor,
+            ) as parse_args,
+            mock.patch.object(MODULE._IMPLEMENTATION, "validate_edge_options"),
+            mock.patch.object(
+                MODULE._IMPLEMENTATION,
+                "run_edge_monitor",
+                new=mock.AsyncMock(return_value=monitor_results),
+            ),
+            mock.patch.object(
+                MODULE._IMPLEMENTATION, "_emit_results", return_value=0
+            ) as emit,
+            mock.patch.object(
+                MODULE,
+                "load_env",
+                side_effect=AssertionError("monitor cannot load runtime env"),
+            ) as load_env,
+            mock.patch.object(
+                MODULE._IMPLEMENTATION,
+                "check_db",
+                side_effect=AssertionError("monitor cannot query the database"),
+            ) as check_db,
+            mock.patch.object(
+                MODULE._IMPLEMENTATION,
+                "check_csp_report_endpoint",
+                side_effect=AssertionError("monitor cannot POST"),
+            ) as report_post,
         ):
             self.assertEqual(MODULE.asyncio.run(MODULE.main()), 0)
+        parse_args.assert_called_once_with()
         emit.assert_called_once_with(monitor, monitor_results)
         load_env.assert_not_called()
         check_db.assert_not_called()

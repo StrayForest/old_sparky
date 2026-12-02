@@ -86,10 +86,30 @@ class PlatformInstallNginxTests(unittest.TestCase):
                 ),
                 1,
             )
-            self.assertIn(
-                "    location = /api/v1/security/csp-report {\n        satisfy any;",
-                rendered_text,
+            rendered_servers = MODULE._extract_exact_blocks(rendered_text, "server")
+            public_tls_servers = [
+                block
+                for block in rendered_servers
+                if "listen 443 ssl http2 default_server;" in block
+            ]
+            self.assertEqual(len(public_tls_servers), 1)
+            public_tls_server = public_tls_servers[0]
+            self.assertIn(MODULE.PUBLIC_GATE_INCLUDE, public_tls_server)
+            report_blocks = MODULE._extract_exact_blocks(
+                "\n".join(public_tls_server),
+                "location = /api/v1/security/csp-report",
             )
+            self.assertEqual(len(report_blocks), 1)
+            report_block = report_blocks[0]
+            self.assertEqual(
+                report_block[:3],
+                (
+                    "client_max_body_size 32k;",
+                    "limit_req zone=platform_csp_reports burst=30 nodelay;",
+                    "limit_req_status 429;",
+                ),
+            )
+            self.assertIn("proxy_pass http://platform_api;", report_block)
             missing_readiness = source_text.replace(
                 readiness_source,
                 readiness_source.replace("satisfy any;", "satisfy all;"),
