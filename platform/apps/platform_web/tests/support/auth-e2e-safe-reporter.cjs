@@ -7,6 +7,7 @@ const path = require("node:path");
 const EXPECTED_TESTS = new Set([
   "auth lifecycle uses the real API, local mail capture, and strict verification"
 ]);
+const EXPECTED_PROJECT_NAME = "";
 const EXPECTED_STEPS = new Set([
   "01-registration-verification-code",
   "02-login-and-second-session",
@@ -34,6 +35,7 @@ const SAFE_SUBSTEPS = new Map([
   ])]
 ]);
 const SUBSTEP_MARKER = /^AUTH_E2E_SUBSTEP event=(start|end) stage=([a-z0-9-]+) step=([a-z0-9-]+) outcome=(started|passed|failed) elapsed_ms=([0-9]{1,6})$/u;
+const LOGIN_FAILURE_MARKER = /^AUTH_E2E_LOGIN_FAILURE stage=(04-change-password-and-relogin) login_status=(none|[1-5][0-9]{2}) path=(login|profile|home|other)$/u;
 const SAFE_ERROR_CODES = new Set([
   "MODULE_NOT_FOUND",
   "ERR_MODULE_NOT_FOUND",
@@ -164,7 +166,10 @@ function isExpectedTest(test) {
   const file = typeof test?.location?.file === "string" ? test.location.file : "";
   const absolute = path.isAbsolute(file) ? path.normalize(file) : path.resolve(process.cwd(), file);
   const source = path.relative(process.cwd(), absolute).replaceAll("\\", "/");
-  return EXPECTED_TESTS.has(test?.titlePath?.().at(-1) ?? "")
+  const titlePath = typeof test?.titlePath === "function" ? test.titlePath() : [];
+  const project = typeof test?.parent?.project === "function" ? test.parent.project() : undefined;
+  return EXPECTED_TESTS.has(titlePath.at(-1) ?? "")
+    && project?.name === EXPECTED_PROJECT_NAME
     && source === "tests/smoke/auth-lifecycle-e2e.spec.ts";
 }
 
@@ -348,11 +353,20 @@ class AuthE2ESafeReporter {
       this.substepStdoutBuffer = "";
       this.discardSubstepStdoutLine = true;
     } else if (!("AUTH_E2E_SUBSTEP ".startsWith(this.substepStdoutBuffer)
-        || this.substepStdoutBuffer.startsWith("AUTH_E2E_SUBSTEP "))) {
+        || this.substepStdoutBuffer.startsWith("AUTH_E2E_SUBSTEP ")
+        || "AUTH_E2E_LOGIN_FAILURE ".startsWith(this.substepStdoutBuffer)
+        || this.substepStdoutBuffer.startsWith("AUTH_E2E_LOGIN_FAILURE "))) {
       this.substepStdoutBuffer = "";
     }
     for (const rawLine of lines) {
       const line = rawLine.replace(/\r$/u, "");
+      const loginFailure = LOGIN_FAILURE_MARKER.exec(line);
+      if (expectedTest && loginFailure) {
+        process.stdout.write(
+          `AUTH_E2E_LOGIN_FAILURE stage=${loginFailure[1]} login_status=${loginFailure[2]} path=${loginFailure[3]}\n`
+        );
+        continue;
+      }
       const marker = SUBSTEP_MARKER.exec(line);
       if (!marker) continue;
       const [, event, stage, substep, outcome, rawElapsed] = marker;
