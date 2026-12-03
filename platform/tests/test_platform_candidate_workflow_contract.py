@@ -383,16 +383,16 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         self.assertEqual(safe_line, "candidate-fixture: phase=prepare reason=database_url_contract")
         self.assertNotIn(private_detail, safe_line)
         self.assertNotIn("private-secret", safe_line)
-        class FakeIntegrityError(Exception):
+        class IntegrityError(Exception):
             pass
 
-        FakeIntegrityError.__module__ = "sqlalchemy.exc"
+        IntegrityError.__module__ = "sqlalchemy.exc"
         class PrivateDiagnosticError(Exception):
             pass
 
         prepare_diagnostic_cases = (
             ("prepare_imports", ImportError("private dependency detail"), "dependency"),
-            ("prepare_database_query_commit", FakeIntegrityError("private SQL and row detail"), "database_integrity"),
+            ("prepare_database_query_commit", IntegrityError("private SQL and row detail"), "database_integrity"),
             ("prepare_redis_seed", TimeoutError("private Redis address"), "timeout"),
             ("prepare_session_receipt", AttributeError("private token field"), "attribute"),
             ("prepare_engine_cleanup", OSError("private filesystem path"), "filesystem"),
