@@ -306,6 +306,7 @@ class CandidateWorkflowContractTests(unittest.TestCase):
             fixture_module._validate_postgres_server_endpoint(bridge_address, 5432)
             for server_addr, server_port in (
                 ("172.18.0.3", 5432),
+                (f"{bridge_address}/32", 5432),
                 (bridge_address, 5433),
                 ("127.0.0.1", 5432),
             ):
@@ -758,6 +759,20 @@ class CandidateWorkflowContractTests(unittest.TestCase):
             for node in fixture_tree.body
             if isinstance(node, ast.AsyncFunctionDef) and node.name == "_verify_services"
         )
+        endpoint_queries = [
+            node.args[0].value
+            for node in ast.walk(verifier)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "text"
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+            and "inet_server_addr" in node.args[0].value
+        ]
+        self.assertEqual(len(endpoint_queries), 1)
+        self.assertIn("host(inet_server_addr())", endpoint_queries[0])
+        self.assertNotIn("inet_server_addr()::text", endpoint_queries[0])
         identity_calls = [
             node
             for node in ast.walk(verifier)

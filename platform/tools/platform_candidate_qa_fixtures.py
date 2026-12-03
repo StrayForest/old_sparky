@@ -859,7 +859,7 @@ async def _verify_services(*, require_empty_redis: bool) -> tuple[dict[str, obje
             async with engine.connect() as connection:
                 row = (await connection.execute(text(
                     "SELECT current_database(), current_user, current_schema(), "
-                    "inet_server_addr()::text, inet_server_port(), current_setting('server_version_num')"
+                    "host(inet_server_addr()), inet_server_port(), current_setting('server_version_num')"
                 ))).one()
         except FixtureError:
             raise
