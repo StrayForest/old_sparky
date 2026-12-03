@@ -1115,6 +1115,10 @@ async def prepare(marker: str, receipt_path: Path) -> None:
                         private_tournament_credits=3,
                     )
                     session.add(user)
+                    # The models intentionally have no ORM relationships. Flush
+                    # each parent before queuing rows that reference its ID so
+                    # the unit of work cannot insert an FK child first.
+                    await session.flush()
                     session.add(PlayerProfile(user_id=user_id, display_name=display_name))
                     session.add(DeadlockProfile(
                         user_id=user_id,

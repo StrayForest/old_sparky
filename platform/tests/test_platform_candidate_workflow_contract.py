@@ -12,6 +12,7 @@ import tempfile
 import textwrap
 import zipfile
 import unittest
+from collections.abc import Callable
 from pathlib import Path
 from unittest import mock
 from urllib.parse import urlsplit
@@ -437,6 +438,49 @@ class CandidateWorkflowContractTests(unittest.TestCase):
             for node in fixture_tree.body
             if isinstance(node, ast.AsyncFunctionDef) and node.name == "prepare"
         )
+        role_loop = next(
+            node
+            for node in ast.walk(prepare_function)
+            if isinstance(node, ast.For)
+            and {target.id for target in ast.walk(node.target) if isinstance(target, ast.Name)}
+            == {"index", "role"}
+        )
+
+        def direct_add_index(argument_matches: Callable[[ast.expr], bool]) -> int:
+            for index, statement in enumerate(role_loop.body):
+                for call in ast.walk(statement):
+                    if (
+                        isinstance(call, ast.Call)
+                        and isinstance(call.func, ast.Attribute)
+                        and isinstance(call.func.value, ast.Name)
+                        and call.func.value.id == "session"
+                        and call.func.attr == "add"
+                        and call.args
+                        and argument_matches(call.args[0])
+                    ):
+                        return index
+            self.fail("candidate fixture insertion statement is missing")
+
+        user_add_index = direct_add_index(
+            lambda argument: isinstance(argument, ast.Name) and argument.id == "user"
+        )
+        flush_index = user_add_index + 1
+        self.assertLess(flush_index, len(role_loop.body))
+        flush_statement = role_loop.body[flush_index]
+        self.assertIsInstance(flush_statement, ast.Expr)
+        self.assertIsInstance(flush_statement.value, ast.Await)
+        flush_call = flush_statement.value.value
+        self.assertIsInstance(flush_call, ast.Call)
+        self.assertIsInstance(flush_call.func, ast.Attribute)
+        self.assertIsInstance(flush_call.func.value, ast.Name)
+        self.assertEqual((flush_call.func.value.id, flush_call.func.attr), ("session", "flush"))
+        for dependent_model in ("PlayerProfile", "DeadlockProfile", "UserSession"):
+            dependent_add_index = direct_add_index(
+                lambda argument, model=dependent_model: isinstance(argument, ast.Call)
+                and isinstance(argument.func, ast.Name)
+                and argument.func.id == model
+            )
+            self.assertGreater(dependent_add_index, flush_index)
         prepare_stages = {
             node.args[0].value
             for node in ast.walk(prepare_function)
