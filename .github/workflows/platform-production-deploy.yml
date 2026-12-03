@@ -2772,7 +2772,6 @@ jobs:
       attestations: write
     env:
       TARGET_SHA: ${{ github.sha }}
-      DEPLOY_MODE: deploy
       RUNTIME_PROFILE: ${{ inputs.runtime_profile }}
       PLATFORM_WEB_NEXT_COMPRESSION: ${{ inputs.web_compression == 'disabled' && 'false' || 'true' }}
       WEB_COMPRESSION: ${{ inputs.web_compression }}
@@ -2824,7 +2823,6 @@ jobs:
       attestations: write
     env:
       TARGET_SHA: ${{ github.sha }}
-      DEPLOY_MODE: deploy
       RUNTIME_PROFILE: ${{ inputs.runtime_profile }}
       PLATFORM_WEB_NEXT_COMPRESSION: ${{ inputs.web_compression == 'disabled' && 'false' || 'true' }}
       WEB_COMPRESSION: ${{ inputs.web_compression }}

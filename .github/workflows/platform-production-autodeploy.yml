@@ -1309,10 +1309,10 @@ jobs:
             echo "- Security/build run: $SOURCE_RUN_URL"
             echo "- Mode: \`$DISPATCH_MODE\`"
             if [[ "${{ job.status }}" == "success" ]]; then
-              if [[ "$BACKUP_REQUIRED" == "true" ]]; then
+              if [[ "$DISPATCH_MODE" == "baseline-reconcile" ]]; then
+                echo "- Result: baseline-reconcile child dispatched (backup_required=$BACKUP_REQUIRED, no_backup_noop_only=$NO_BACKUP_NOOP_ONLY); it authenticates the cumulative route before any release build or source receipt."
+              elif [[ "$BACKUP_REQUIRED" == "true" ]]; then
                 echo "- Result: normal production child dispatched after source, backup, and host readiness proofs."
-              elif [[ "$BACKUP_REQUIRED" == "false" && "$NO_BACKUP_NOOP_ONLY" == "true" && "$DISPATCH_MODE" == "baseline-reconcile" ]]; then
-                echo "- Result: no-backup no-op-only baseline child dispatched after source and host readiness proofs; it must prove cumulative no-op before any release build or receipt."
               else
                 echo "- Result: backup requirement is unresolved." >&2
                 exit 1

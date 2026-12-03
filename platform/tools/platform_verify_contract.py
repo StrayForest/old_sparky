@@ -1104,6 +1104,13 @@ def _production_secret_scope_issues(production_text: str) -> list[str]:
         issues.append("shared builder must bind the separate candidate checkout to TARGET_SHA")
     if "platform_build_release.sh" not in builder_source or 'sudo env -i' not in builder_source:
         issues.append("shared builder must invoke the hardened release builder with an allowlisted environment")
+    if (
+        "HANDOFF_MODE: preflight" not in action_source
+        or 'mode != "preflight" or payload.get("mode") != mode' not in handoff_source
+        or 'payload.get("schema") not in (1, "1")' not in handoff_source
+        or "if set(payload) != expected:" not in handoff_source
+    ):
+        issues.append("shared builder must accept only the closed schema-1 preflight bootstrap handoff")
     if '"$venv_base_python" != "$expected_python"' not in (PLATFORM_ROOT / "tools/platform_build_release.sh").read_text(encoding="utf-8"):
         issues.append("candidate release builder must bind its venv to the selected Python runtime")
     if 'payload.get("target_sha") != target_sha' not in handoff_source or 'payload.get("classifier_run_attempt") != attempt' not in handoff_source:

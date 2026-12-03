@@ -33,7 +33,7 @@ runs:
       shell: bash
       env:
         TARGET_SHA: ${{ inputs.target-sha }}
-        DEPLOY_MODE: deploy
+        HANDOFF_MODE: preflight
         RUNTIME_PROFILE: ${{ inputs.runtime-profile }}
         WEB_COMPRESSION: ${{ inputs.web-compression }}
         CLASSIFIER_RUN_ID: ${{ inputs.classifier-run-id }}
@@ -80,7 +80,6 @@ runs:
       shell: bash
       env:
         TARGET_SHA: ${{ inputs.target-sha }}
-        DEPLOY_MODE: deploy
         RUNTIME_PROFILE: ${{ inputs.runtime-profile }}
         WEB_COMPRESSION: ${{ inputs.web-compression }}
         CLASSIFIER_RUN_ID: ${{ inputs.classifier-run-id }}

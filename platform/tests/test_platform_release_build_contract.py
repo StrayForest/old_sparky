@@ -4322,11 +4322,79 @@ verify_active_profile_switch_identity
         self.assertIn('git -C "$GITHUB_WORKSPACE/target-source" rev-parse HEAD', action)
         self.assertIn('sudo cp -a "$GITHUB_WORKSPACE/target-source/."', build_script)
         self.assertIn('"$ci_build_root/platform/tools/platform_build_release.sh"', build_script)
+        self.assertIn("HANDOFF_MODE: preflight", action)
+        self.assertNotIn("DEPLOY_MODE", action)
+        self.assertIn('mode != "preflight" or payload.get("mode") != mode', handoff_script)
+        self.assertIn('payload.get("schema") not in (1, "1")', handoff_script)
+        self.assertIn("if set(payload) != expected:", handoff_script)
         self.assertIn('payload.get("target_sha") != target_sha', handoff_script)
         self.assertIn('payload.get("classifier_run_attempt") != attempt', handoff_script)
+        self.assertIn('payload.get("runtime_profile") != runtime_profile', handoff_script)
+        self.assertIn('payload.get("web_compression") != web_compression', handoff_script)
+        self.assertIn('payload.get("artifact_remote_dir")', handoff_script)
+        self.assertIn('release_slug.endswith(f"-{target_sha[:12]}")', handoff_script)
         self.assertIn("platform-release-artifact-${{ github.run_id }}-${{ github.run_attempt }}", action)
         self.assertIn("value: ${{ steps.publish.outputs.artifact-id }}", action)
         self.assertIn("value: ${{ steps.publish.outputs.artifact-digest }}", action)
+
+        target_sha = "a" * 40
+        classifier_run_id = "37120000000"
+        runtime_profile = "authenticated-read-admission-24x8"
+        bootstrap = {
+            "schema": "1",
+            "mode": "preflight",
+            "runtime_profile": runtime_profile,
+            "release_slug": f"gha-{classifier_run_id}-1-{target_sha[:12]}",
+            "target_sha": target_sha,
+            "artifact_remote_dir": "/tmp/old-sparky-platform-artifact-37120000000-1",
+            "classifier_run_id": classifier_run_id,
+            "classifier_run_attempt": "1",
+            "web_compression": "enabled",
+        }
+        with tempfile.TemporaryDirectory(prefix="release-builder-preflight-handoff-") as temporary:
+            temp_root = Path(temporary)
+            input_dir = temp_root / "deploy-input"
+            input_dir.mkdir()
+            input_path = input_dir / "platform-production-deploy-input.json"
+            env = {
+                "PATH": "/usr/bin:/bin",
+                "RUNNER_TEMP": str(temp_root),
+                "TARGET_SHA": target_sha,
+                "HANDOFF_MODE": "preflight",
+                "RUNTIME_PROFILE": runtime_profile,
+                "WEB_COMPRESSION": "enabled",
+                "CLASSIFIER_RUN_ID": classifier_run_id,
+                "CLASSIFIER_RUN_ATTEMPT": "1",
+            }
+
+            def validate_builder_input(
+                payload: dict[str, object], **overrides: str
+            ) -> subprocess.CompletedProcess[str]:
+                input_path.write_text(json.dumps(payload), encoding="utf-8")
+                input_path.chmod(0o600)
+                return subprocess.run(
+                    ["bash", str(action_dir / "validate-handoff.sh")],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    env={**env, **overrides},
+                )
+
+            accepted_bootstrap = validate_builder_input(bootstrap)
+            self.assertEqual(accepted_bootstrap.returncode, 0, accepted_bootstrap.stderr)
+            rejected_deploy_mode = validate_builder_input({**bootstrap, "mode": "deploy"})
+            self.assertNotEqual(rejected_deploy_mode.returncode, 0)
+            self.assertIn("builder handoff mode is not preflight", rejected_deploy_mode.stderr)
+            rejected_extra_field = validate_builder_input({**bootstrap, "candidate_gate": {}})
+            self.assertNotEqual(rejected_extra_field.returncode, 0)
+            self.assertIn("deployment handoff schema is not closed", rejected_extra_field.stderr)
+            rejected_target = validate_builder_input({**bootstrap, "target_sha": "b" * 40})
+            self.assertNotEqual(rejected_target.returncode, 0)
+            self.assertIn("deployment handoff exact target SHA mismatch", rejected_target.stderr)
+            rejected_builder_mode = validate_builder_input(bootstrap, HANDOFF_MODE="deploy")
+            self.assertNotEqual(rejected_builder_mode.returncode, 0)
+            self.assertIn("builder handoff mode is not preflight", rejected_builder_mode.stderr)
 
         stage_timing = production_job.index("      - name: Stage exact-source release timing helper")
         cleanup_classifier = production_job.index("      - name: Remove trusted classifier validator")
@@ -10372,7 +10440,7 @@ cleanup
         self.assertIn("DEPLOY_MODE: ${{ inputs.mode }}", dispatch_validator)
         self.assertIn("handoff_mode=preflight", dispatch_validator)
         self.assertNotIn("handoff_mode=deploy", dispatch_validator)
-        self.assertIn("DEPLOY_MODE: deploy", build)
+        self.assertNotIn("DEPLOY_MODE: deploy", build)
         self.assertNotIn("DEPLOY_MODE: ${{ inputs.mode }}", build)
 
 

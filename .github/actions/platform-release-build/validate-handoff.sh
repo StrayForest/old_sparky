@@ -1,6 +1,6 @@
 set -euo pipefail
 test -f "$RUNNER_TEMP/deploy-input/platform-production-deploy-input.json" && test ! -L "$RUNNER_TEMP/deploy-input/platform-production-deploy-input.json"
-/usr/bin/python3 - "$RUNNER_TEMP/deploy-input/platform-production-deploy-input.json" "$TARGET_SHA" "$DEPLOY_MODE" "$RUNTIME_PROFILE" "$WEB_COMPRESSION" "$CLASSIFIER_RUN_ID" "$CLASSIFIER_RUN_ATTEMPT" <<'PY'
+/usr/bin/python3 - "$RUNNER_TEMP/deploy-input/platform-production-deploy-input.json" "$TARGET_SHA" "$HANDOFF_MODE" "$RUNTIME_PROFILE" "$WEB_COMPRESSION" "$CLASSIFIER_RUN_ID" "$CLASSIFIER_RUN_ATTEMPT" <<'PY'
 import json
 from pathlib import Path
 import re
@@ -17,8 +17,8 @@ if set(payload) != expected:
     raise SystemExit("deployment handoff schema is not closed")
 if payload.get("schema") not in (1, "1"):
     raise SystemExit("deployment handoff schema version is invalid")
-if payload.get("mode") != mode or payload.get("mode") != "deploy":
-    raise SystemExit("deployment handoff mode is not deploy")
+if mode != "preflight" or payload.get("mode") != mode:
+    raise SystemExit("builder handoff mode is not preflight")
 if payload.get("runtime_profile") != runtime_profile:
     raise SystemExit("deployment handoff runtime profile mismatch")
 if payload.get("web_compression") != web_compression:
