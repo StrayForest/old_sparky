@@ -67,8 +67,10 @@ All ten journeys must pass without skips, flakes or fixture leftovers: artifact 
 public rendering across desktop Chromium, Pixel 5 Chromium and iPhone 13 WebKit, plus desktop Chromium user workflow.
 Run `./node_modules/.bin/playwright test --config tests/candidate-release/playwright.config.ts` from the
 authenticated P checkout's `platform/apps/platform_web` directory; the candidate services still serve the
-selected immutable archive. Keep the default reporter. Suite contracts belong to `web-quality`/`web-hermetic`, fixtures to
-`backend-tool-contract`, and receipt/public-gate host tests to `backend-privileged`.
+selected immutable archive. The candidate reporter stays fail-closed; failures emit at most ten fixed journey IDs
+with closed stage/family values and an unexpected-ID flag. Keep raw Playwright errors, URLs, DOM and cookie values
+out of logs. Its pure contract runs in `web-hermetic`; web suite contracts belong to `web-quality`/`web-hermetic`,
+fixtures to `backend-tool-contract`, and receipt/public-gate host tests to `backend-privileged`.
 Public fixture downloads use fixed HTTPS sources with a 15-second socket timeout and a 15-second
 absolute per-request deadline across connection, headers and body, with the existing byte caps. A `transport_timeout`
 reason identifies socket or transport timeout; `request_deadline` identifies the absolute wall-clock bound. Failures

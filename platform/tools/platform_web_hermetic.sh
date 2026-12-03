@@ -37,6 +37,10 @@ trap 'exit 143' TERM
 trap 'exit 129' HUP
 
 cd "$WEB_ROOT"
+# Candidate acceptance reporting is a pure, fixed-ID contract; it does not
+# start a browser, candidate service, API or database.
+"$TOOLS_DIR/platform_node.sh" \
+  "$WEB_ROOT/tests/candidate-release/candidate-qa-reporter-contract.cjs"
 # The auth lifecycle portion requires the exact GitHub service-container
 # targets and the CI-only settings fixture. Refuse before Next build/browser
 # provisioning when those safe, isolated services are unavailable.

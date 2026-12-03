@@ -73,6 +73,7 @@ fi
 
 if [[ "$MODE" == "core" ]]; then
   "$TOOLS_DIR/platform_node.sh" "$TOOLS_DIR/platform_web_hermetic_cleanup.cjs" preflight 3198 3199 3100 3101
+  "$TOOLS_DIR/platform_node.sh" "$WEB_ROOT/tests/candidate-release/candidate-qa-reporter-contract.cjs"
   "$TOOLS_DIR/platform_node.sh" "$WEB_ROOT/tests/support/web-hermetic-lifecycle-contract.mjs"
   "$TOOLS_DIR/platform_node.sh" "$WEB_ROOT/tests/support/live-count-reporter-contract.cjs"
   "$TOOLS_DIR/platform_node.sh" "$WEB_ROOT/tests/support/objective-screenshot-diagnostic-contract.mjs"
