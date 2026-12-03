@@ -2594,7 +2594,12 @@ class WorkflowProvenanceTests(unittest.TestCase):
         exec(compile(ast.fix_missing_locations(module), "baseline-source-jobs", "exec"), namespace)
         validate = namespace["validate_source_security_jobs"]
 
-        def rows(runtime_conclusion: str) -> list[dict[str, object]]:
+        def rows(
+            runtime_conclusion: str,
+            *,
+            fixture_conclusion: str | None = None,
+            trusted_conclusion: str | None = None,
+        ) -> list[dict[str, object]]:
             required = (
                 "Backend DB-free contours", "Backend PostgreSQL and Redis integration",
                 "Backend privileged ephemeral contour (recovery-boundaries)",
@@ -2608,29 +2613,41 @@ class WorkflowProvenanceTests(unittest.TestCase):
                 {"name": name, "status": "completed", "conclusion": "success"}
                 for name in required
             ]
+            runtime_conclusions = {
+                "Conditional release runtime fixture": fixture_conclusion or runtime_conclusion,
+                "Trusted dev immutable release runtime": trusted_conclusion or runtime_conclusion,
+            }
             result.extend(
-                {
-                    "name": name,
-                    "status": "completed",
-                    "conclusion": runtime_conclusion,
-                }
-                for name in (
-                    "Conditional release runtime fixture",
-                    "Trusted dev immutable release runtime",
-                )
+                {"name": name, "status": "completed", "conclusion": conclusion}
+                for name, conclusion in runtime_conclusions.items()
             )
             return result
 
         validate(rows("success"))
         validate(rows("skipped"))
-        mixed = rows("success")
-        next(item for item in mixed if item["name"] == "Trusted dev immutable release runtime")["conclusion"] = "skipped"
+        validate(rows("success", trusted_conclusion="skipped"))
+        for fixture_conclusion, trusted_conclusion in (
+            ("skipped", "success"),
+            ("success", "failure"),
+            ("success", "cancelled"),
+            ("failure", "skipped"),
+        ):
+            with self.subTest(
+                fixture_conclusion=fixture_conclusion,
+                trusted_conclusion=trusted_conclusion,
+            ), self.assertRaises(SystemExit):
+                validate(rows(
+                    "success",
+                    fixture_conclusion=fixture_conclusion,
+                    trusted_conclusion=trusted_conclusion,
+                ))
+        missing_runtime = rows("success")
+        missing_runtime = [
+            item for item in missing_runtime
+            if item["name"] != "Trusted dev immutable release runtime"
+        ]
         with self.assertRaises(SystemExit):
-            validate(mixed)
-        failed = rows("success")
-        next(item for item in failed if item["name"] == "Trusted dev immutable release runtime")["conclusion"] = "failure"
-        with self.assertRaises(SystemExit):
-            validate(failed)
+            validate(missing_runtime)
         collapsed_source_matrix = rows("success")
         collapsed_source_matrix = [
             item for item in collapsed_source_matrix

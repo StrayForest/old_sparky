@@ -199,6 +199,7 @@ assert.match(reporter, /AUTH_E2E_FAILURE test=auth-lifecycle stage=\$\{stage\} c
 assert.match(reporter, /const EXPECTED_STEPS = new Set\(\[/u);
 assert.match(reporter, /const SAFE_SUBSTEPS = new Map\(\[/u);
 assert.match(reporter, /const LOGIN_FAILURE_MARKER = \/\^AUTH_E2E_LOGIN_FAILURE/u);
+assert.match(reporter, /const LOGOUT_DIAGNOSTIC_MARKER = \/\^AUTH_E2E_LOGOUT_DIAGNOSTIC/u);
 assert.match(reporter, /onStdOut\(chunk, test\)/u);
 assert.ok(spec.includes("AUTH_E2E_SUBSTEP event=start stage=${stage} step=${substep} outcome=started elapsed_ms=0"));
 assert.ok(spec.includes("AUTH_E2E_SUBSTEP event=end stage=${stage} step=${substep} outcome=${outcome} elapsed_ms=${elapsedMs}"));
@@ -207,6 +208,9 @@ assert.match(spec, /page\.off\("response", onResponse\)/u);
 assert.match(spec, /throw error;\s*\}\s*\}\s*finally \{/u);
 assert.match(spec, /AUTH_E2E_LOGIN_FAILURE stage=\$\{stage\} login_status=\$\{loginStatus\} path=\$\{path\}/u);
 assert.match(spec, /event: "start" \| "end"/u);
+assert.match(spec, /"profile-navigation"[\s\S]*"logout-click"[\s\S]*"logout-session-check"/u);
+assert.match(spec, /request\.method\(\) === "POST"[\s\S]*url\.pathname === "\/api\/v1\/auth\/logout"/u);
+assert.match(spec, /present=\$\{state\.present\}[\s\S]*visible=\$\{state\.visible\}[\s\S]*enabled=\$\{state\.enabled\}[\s\S]*status=\$\{safeStatus\}/u);
 assert.match(spec, /"session-invalidation"/u);
 assert.match(spec, /"extra-context-close"/u);
 assert.ok(spec.includes("    throw error;\n  }\n}"));
@@ -300,6 +304,14 @@ const authSubstepPass = exerciseReporter({ attempts: [expectedAttempt], authSubs
 assert.equal(authSubstepPass.end, undefined);
 assert.match(authSubstepPass.output, /AUTH_E2E_SUBSTEP event=start stage=03-password-reset-and-session-invalidation step=session-invalidation outcome=started elapsed_ms=0/u);
 assert.match(authSubstepPass.output, /AUTH_E2E_SUBSTEP event=end stage=03-password-reset-and-session-invalidation step=session-invalidation outcome=passed elapsed_ms=42/u);
+const logoutDiagnosticMarker = "AUTH_E2E_LOGOUT_DIAGNOSTIC stage=02-login-and-second-session present=yes visible=yes enabled=yes status=204\n";
+const logoutDiagnosticPass = exerciseReporter({ attempts: [expectedAttempt], authSubstepOutput: [logoutDiagnosticMarker] });
+assert.match(logoutDiagnosticPass.output, /AUTH_E2E_LOGOUT_DIAGNOSTIC stage=02-login-and-second-session present=yes visible=yes enabled=yes status=204/u);
+const unsafeLogoutDiagnostic = exerciseReporter({
+  attempts: [expectedAttempt],
+  authSubstepOutput: [logoutDiagnosticMarker.trimEnd() + " url=http:\/\/127.0.0.1:3199\/logout?token=do-not-project\n"]
+});
+assert.doesNotMatch(unsafeLogoutDiagnostic.output, /AUTH_E2E_LOGOUT_DIAGNOSTIC/u);
 const splitMarker = "AUTH_E2E_SUBSTEP event=start stage=03-password-reset-and-session-invalidation step=session-invalidation outcome=started elapsed_ms=0\n";
 const splitMarkerPass = exerciseReporter({
   attempts: [expectedAttempt],

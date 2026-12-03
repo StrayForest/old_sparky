@@ -66,6 +66,23 @@ change assertions, error propagation, the 45-second test timeout, or zero
 retries. Marker-write failures are ignored so diagnostics cannot replace the
 test result.
 
+Stage `02-login-and-second-session` emits the closed substep IDs
+`profile-navigation`, `logout-click`, `logout-redirect`,
+`logout-session-check`, `first-context-login`, `second-context-create`,
+`second-context-login` and `second-context-session-check`. Its passive logout
+record has the fixed form
+`AUTH_E2E_LOGOUT_DIAGNOSTIC stage=02-login-and-second-session present=<yes|no|unknown> visible=<yes|no|unknown> enabled=<yes|no|unknown> status=<none|100..599>`.
+The three state values are a passive snapshot of the logout button: presence
+and visibility are immediate, and the enabled lookup is bounded to 100 ms.
+`status` is observed only from a same-origin `POST /api/v1/auth/logout`. The closed
+reporter accepts only this marker for the expected auth test/project and drops
+malformed or extra fields. It records no URL, headers or request/response body
+and preserves the original Playwright failure. The record is emitted from
+`finally` on success and failure; unread state is `unknown` and an unobserved
+logout response is `none`. The diagnostic lookup adds at most 100 ms, no retries
+or acceptance conditions; the original click, navigation, assertions and
+45-second test timeout are unchanged.
+
 During stage `04-change-password-and-relogin`, the browser passively observes
 only a `POST` response whose origin exactly matches the configured API origin
 and whose fixed pathname is `/api/v1/auth/login`. If the existing profile URL

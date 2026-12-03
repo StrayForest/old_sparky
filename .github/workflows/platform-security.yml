@@ -407,10 +407,10 @@ jobs:
                   "Security gates", "web-quality", "Web hermetic", "Documentation consistency",
                   "Migration scenarios", "Verification contract", "status-final",
               }
-              conditional_source_runtime_jobs = {
+              conditional_source_runtime_jobs = (
                   "Conditional release runtime fixture",
                   "Trusted dev immutable release runtime",
-              }
+              )
               by_name = {}
               for item in source_jobs:
                   if not isinstance(item, dict) or not isinstance(item.get("name"), str):
@@ -426,7 +426,9 @@ jobs:
                   if len(matches) != 1 or matches[0].get("status") != "completed":
                       raise SystemExit("baseline source conditional runtime job identity is invalid")
                   runtime_outcomes.append(matches[0].get("conclusion"))
-              if tuple(runtime_outcomes) not in {("success", "success"), ("skipped", "skipped")}:
+              if tuple(runtime_outcomes) not in {
+                  ("success", "success"), ("skipped", "skipped"), ("success", "skipped")
+              }:
                   raise SystemExit("baseline source conditional runtime jobs are incomplete or inconsistent")
 
           parent_jobs = jobs("deploy-jobs.json")

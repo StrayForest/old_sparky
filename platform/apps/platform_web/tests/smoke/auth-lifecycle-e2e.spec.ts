@@ -37,8 +37,16 @@ declare global {
 let controlToken: string | null = null;
 let cleanupComplete = false;
 
-type AuthDiagnosticStage = "03-password-reset-and-session-invalidation" | "cleanup";
+type AuthDiagnosticStage = "02-login-and-second-session" | "03-password-reset-and-session-invalidation" | "cleanup";
 type AuthDiagnosticSubstep =
+  | "profile-navigation"
+  | "logout-click"
+  | "logout-redirect"
+  | "logout-session-check"
+  | "first-context-login"
+  | "second-context-create"
+  | "second-context-login"
+  | "second-context-session-check"
   | "reset-context-create"
   | "reset-page-setup"
   | "reset-request-challenge"
@@ -82,6 +90,43 @@ function emitAuthLoginFailure(stage: AuthLoginDiagnosticStage, status: number | 
         : "other";
   try {
     process.stdout.write(`AUTH_E2E_LOGIN_FAILURE stage=${stage} login_status=${loginStatus} path=${path}\n`);
+  } catch {
+    // Diagnostics must never alter the auth test result.
+  }
+}
+
+type LogoutButtonState = {
+  present: "yes" | "no" | "unknown";
+  visible: "yes" | "no" | "unknown";
+  enabled: "yes" | "no" | "unknown";
+};
+
+async function readLogoutButtonState(page: Page): Promise<LogoutButtonState> {
+  try {
+    const button = page.getByTestId("profile-logout-button");
+    const count = await button.count();
+    if (count === 0) return { present: "no", visible: "unknown", enabled: "unknown" };
+    if (count !== 1) return { present: "yes", visible: "unknown", enabled: "unknown" };
+    const [visible, enabled] = await Promise.all([button.isVisible(), button.isEnabled({ timeout: 100 })]);
+    return {
+      present: "yes",
+      visible: visible ? "yes" : "no",
+      enabled: enabled ? "yes" : "no"
+    };
+  } catch {
+    return { present: "unknown", visible: "unknown", enabled: "unknown" };
+  }
+}
+
+function emitAuthLogoutDiagnostic(state: LogoutButtonState, status: number | null): void {
+  const safeStatus = Number.isInteger(status) && status !== null && status >= 100 && status <= 599
+    ? String(status)
+    : "none";
+  try {
+    process.stdout.write(
+      `AUTH_E2E_LOGOUT_DIAGNOSTIC stage=02-login-and-second-session present=${state.present}`
+      + ` visible=${state.visible} enabled=${state.enabled} status=${safeStatus}\n`
+    );
   } catch {
     // Diagnostics must never alter the auth test result.
   }
@@ -314,15 +359,69 @@ test("auth lifecycle uses the real API, local mail capture, and strict verificat
     });
 
     await test.step("02-login-and-second-session", async () => {
-      await profileLogout(page, page.context());
-      await page.context().clearCookies();
-      await loginThroughUi(page, REGISTRATION_PASSWORD);
+      let logoutButtonState: LogoutButtonState = {
+        present: "unknown",
+        visible: "unknown",
+        enabled: "unknown"
+      };
+      let logoutStatus: number | null = null;
+      const onLogoutResponse = (response: import("@playwright/test").Response): void => {
+        try {
+          const request = response.request();
+          const url = new URL(response.url());
+          const status = response.status();
+          if (request.method() === "POST"
+              && url.origin === API_ORIGIN
+              && url.pathname === "/api/v1/auth/logout"
+              && Number.isInteger(status) && status >= 100 && status <= 599) {
+            logoutStatus = status;
+          }
+        } catch {
+          // Ignore uninspectable responses; never include response details.
+        }
+      };
+      page.on("response", onLogoutResponse);
+      try {
+        await diagnosticSubstep("02-login-and-second-session", "profile-navigation", () =>
+          page.goto("/profile/me?tab=account")
+        );
+        await diagnosticSubstep("02-login-and-second-session", "logout-click", async () => {
+          logoutButtonState = await readLogoutButtonState(page);
+          await page.getByTestId("profile-logout-button").click();
+        });
+        await diagnosticSubstep("02-login-and-second-session", "logout-redirect", () =>
+          expect(page).toHaveURL(`${WEB_ORIGIN}/`)
+        );
+        await diagnosticSubstep("02-login-and-second-session", "logout-session-check", () =>
+          expectSessionStatus(page.context(), 401)
+        );
+      } finally {
+        try {
+          page.off("response", onLogoutResponse);
+        } catch {
+          // Preserve the original test failure if the page is already unavailable.
+        }
+        emitAuthLogoutDiagnostic(logoutButtonState, logoutStatus);
+      }
 
-      contexts.extra = await browser.newContext({ baseURL: WEB_ORIGIN });
-      const secondPage = await contexts.extra.newPage();
-      await installWidgetStub(secondPage);
-      await loginThroughUi(secondPage, REGISTRATION_PASSWORD);
-      await expectSessionStatus(contexts.extra, 200);
+      await diagnosticSubstep("02-login-and-second-session", "first-context-login", async () => {
+        await page.context().clearCookies();
+        await loginThroughUi(page, REGISTRATION_PASSWORD);
+      });
+
+      const secondPageRef: { page?: Page } = {};
+      await diagnosticSubstep("02-login-and-second-session", "second-context-create", async () => {
+        contexts.extra = await browser.newContext({ baseURL: WEB_ORIGIN });
+        const secondPage = await contexts.extra.newPage();
+        secondPageRef.page = secondPage;
+        await installWidgetStub(secondPage);
+      });
+      await diagnosticSubstep("02-login-and-second-session", "second-context-login", () =>
+        loginThroughUi(secondPageRef.page!, REGISTRATION_PASSWORD)
+      );
+      await diagnosticSubstep("02-login-and-second-session", "second-context-session-check", () =>
+        expectSessionStatus(contexts.extra!, 200)
+      );
     });
 
     await test.step("03-password-reset-and-session-invalidation", async () => {

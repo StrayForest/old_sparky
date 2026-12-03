@@ -16,6 +16,16 @@ const EXPECTED_STEPS = new Set([
   "05-exact-fixture-cleanup"
 ]);
 const SAFE_SUBSTEPS = new Map([
+  ["02-login-and-second-session", new Set([
+    "profile-navigation",
+    "logout-click",
+    "logout-redirect",
+    "logout-session-check",
+    "first-context-login",
+    "second-context-create",
+    "second-context-login",
+    "second-context-session-check"
+  ])],
   ["03-password-reset-and-session-invalidation", new Set([
     "reset-context-create",
     "reset-page-setup",
@@ -36,6 +46,7 @@ const SAFE_SUBSTEPS = new Map([
 ]);
 const SUBSTEP_MARKER = /^AUTH_E2E_SUBSTEP event=(start|end) stage=([a-z0-9-]+) step=([a-z0-9-]+) outcome=(started|passed|failed) elapsed_ms=([0-9]{1,6})$/u;
 const LOGIN_FAILURE_MARKER = /^AUTH_E2E_LOGIN_FAILURE stage=(04-change-password-and-relogin) login_status=(none|[1-5][0-9]{2}) path=(login|profile|home|other)$/u;
+const LOGOUT_DIAGNOSTIC_MARKER = /^AUTH_E2E_LOGOUT_DIAGNOSTIC stage=(02-login-and-second-session) present=(yes|no|unknown) visible=(yes|no|unknown) enabled=(yes|no|unknown) status=(none|[1-5][0-9]{2})$/u;
 const SAFE_ERROR_CODES = new Set([
   "MODULE_NOT_FOUND",
   "ERR_MODULE_NOT_FOUND",
@@ -355,7 +366,9 @@ class AuthE2ESafeReporter {
     } else if (!("AUTH_E2E_SUBSTEP ".startsWith(this.substepStdoutBuffer)
         || this.substepStdoutBuffer.startsWith("AUTH_E2E_SUBSTEP ")
         || "AUTH_E2E_LOGIN_FAILURE ".startsWith(this.substepStdoutBuffer)
-        || this.substepStdoutBuffer.startsWith("AUTH_E2E_LOGIN_FAILURE "))) {
+        || this.substepStdoutBuffer.startsWith("AUTH_E2E_LOGIN_FAILURE ")
+        || "AUTH_E2E_LOGOUT_DIAGNOSTIC ".startsWith(this.substepStdoutBuffer)
+        || this.substepStdoutBuffer.startsWith("AUTH_E2E_LOGOUT_DIAGNOSTIC "))) {
       this.substepStdoutBuffer = "";
     }
     for (const rawLine of lines) {
@@ -364,6 +377,15 @@ class AuthE2ESafeReporter {
       if (expectedTest && loginFailure) {
         process.stdout.write(
           `AUTH_E2E_LOGIN_FAILURE stage=${loginFailure[1]} login_status=${loginFailure[2]} path=${loginFailure[3]}\n`
+        );
+        continue;
+      }
+      const logoutDiagnostic = LOGOUT_DIAGNOSTIC_MARKER.exec(line);
+      if (expectedTest && logoutDiagnostic) {
+        process.stdout.write(
+          `AUTH_E2E_LOGOUT_DIAGNOSTIC stage=${logoutDiagnostic[1]}`
+          + ` present=${logoutDiagnostic[2]} visible=${logoutDiagnostic[3]}`
+          + ` enabled=${logoutDiagnostic[4]} status=${logoutDiagnostic[5]}\n`
         );
         continue;
       }
