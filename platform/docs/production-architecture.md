@@ -271,8 +271,8 @@ source/provenance. A fixed, installed C host-tools generation owns dispatch,
 receipt validation, routing, install and rollback; it does not execute
 controller scripts from the target archive. Before any production mutation,
 the exact target archive and the original immutable E baseline archive pass
-separate acceptance runs in CI against isolated `platformdb_candidate` and
-Redis. Each produces an independently archive-origin-bound receipt; trusted C
+separate acceptance runs in CI against isolated `platformdb_test` and Redis.
+Each produces an independently archive-origin-bound receipt; trusted C
 verifies both and persists root-owned mode-0600 copies under
 `shared/candidate-acceptance/<slug>/<receipt_sha256>.json`.
 

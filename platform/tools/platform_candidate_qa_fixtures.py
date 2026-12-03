@@ -57,10 +57,27 @@ MAX_PUBLIC_FIXTURE_BYTES = 8 * 1024 * 1024
 MAX_PROBE_IMAGE_BYTES = 2 * 1024 * 1024
 PUBLIC_MANIFEST_SCHEMA = 1
 PATCH_ID_RE = re.compile(r"^[0-9]{1,32}$")
+CANDIDATE_DATABASE_NAME = "platformdb_test"
+FIXTURE_COMMANDS = frozenset({"fetch-public", "prepare", "cleanup", "finalize-report"})
+FIXTURE_ERROR_REASONS = frozenset({
+    "fixture_error",
+    "database_url_contract",
+    "database_service_identity",
+})
 
 
 class FixtureError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, reason_code: str = "fixture_error") -> None:
+        super().__init__(message)
+        self.reason_code = reason_code if reason_code in FIXTURE_ERROR_REASONS else "fixture_error"
+
+
+def _safe_failure_line(command: str, error: Exception) -> str:
+    phase = command if command in FIXTURE_COMMANDS else "unknown"
+    reason = error.reason_code if isinstance(error, FixtureError) else "unexpected_error"
+    if reason not in FIXTURE_ERROR_REASONS and reason != "unexpected_error":
+        reason = "fixture_error"
+    return f"candidate-fixture: phase={phase} reason={reason}"
 
 
 def _required_env(name: str) -> str:
@@ -505,12 +522,15 @@ def _candidate_database_url() -> str:
     if (
         parsed.scheme != "postgresql+asyncpg"
         or parsed.hostname not in {"127.0.0.1", "localhost", "::1"}
-        or parsed.path != "/platformdb_candidate"
+        or parsed.path != f"/{CANDIDATE_DATABASE_NAME}"
         or parsed.username != "platform_candidate"
         or parsed.query
         or parsed.fragment
     ):
-        raise FixtureError("database URL is outside the isolated candidate service")
+        raise FixtureError(
+            "database URL is outside the isolated candidate service",
+            reason_code="database_url_contract",
+        )
     return raw
 
 
@@ -528,6 +548,14 @@ def _candidate_redis_url() -> str:
     ):
         raise FixtureError("Redis URL is outside the isolated candidate service")
     return raw
+
+
+def _validate_postgres_identity(database: object, user: object, schema: object) -> None:
+    if (database, user, schema) != (CANDIDATE_DATABASE_NAME, "platform_candidate", "platform"):
+        raise FixtureError(
+            "connected PostgreSQL identity does not match candidate fixture service",
+            reason_code="database_service_identity",
+        )
 
 
 async def _verify_services(*, require_empty_redis: bool) -> tuple[dict[str, object], dict[str, object]]:
@@ -553,8 +581,7 @@ async def _verify_services(*, require_empty_redis: bool) -> tuple[dict[str, obje
             "server_port": row[4],
             "server_version_num": row[5],
         }
-        if (pg["database"], pg["user"], pg["schema"]) != ("platformdb_candidate", "platform_candidate", "platform"):
-            raise FixtureError("connected PostgreSQL identity does not match candidate fixture service")
+        _validate_postgres_identity(pg["database"], pg["user"], pg["schema"])
         if not _is_loopback_address(pg["server_addr"]) or type(pg["server_port"]) is not int:
             raise FixtureError("PostgreSQL server is not bound to loopback")
         info = await redis_client.info(section="server")
@@ -920,7 +947,7 @@ def main() -> int:
                 asyncio.run(cleanup(args.marker, args.receipt))
         return 0
     except Exception as exc:
-        print(f"candidate-fixture: {type(exc).__name__}", file=sys.stderr)
+        print(_safe_failure_line(args.command, exc), file=sys.stderr)
         return 1
 
 

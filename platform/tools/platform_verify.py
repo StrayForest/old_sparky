@@ -570,7 +570,7 @@ GATES: tuple[Gate, ...] = (
         ci_required=False,
         environment_requirements=(
             "exact immutable target and original baseline E archives",
-            "isolated PostgreSQL platformdb_candidate and Redis",
+            "isolated PostgreSQL platformdb_test and Redis",
             "pinned Chromium and WebKit",
             "all exact browser IDs pass with no skips or flakes",
             "fixture cleanup proves absence",

@@ -32,7 +32,7 @@ Fork, mixed, unknown, sensitive, `merge_group` and `dev` push routes retain full
 | `web-hermetic` | web owners | local/mocked API, pinned Chromium and WebKit; hosted WebKit uses the locked Playwright CLI to install browser system dependencies on an ephemeral Ubuntu 24.04 runner; auth lifecycle E2E requires the GitHub Actions identity plus isolated PostgreSQL/Redis services | hosted CI; full local run stops at the hosted-only auth E2E preflight |
 | `verification-contract` | platform tooling owners | repository checkout; attested actionlint 1.7.12 | local feedback + CI |
 | `release-runtime` | release owners | root test user; disposable staged checkout and local ZIP fixtures | conditional runtime-sensitive/fallback fixture route |
-| `candidate-acceptance` | release and web owners | immutable target and baseline E archives; isolated `platformdb_candidate` PostgreSQL and Redis; pinned Chromium/WebKit; complete exact browser IDs and fixture absence proof | required before deploy, recovery-deploy, and every non-no-op baseline reconciliation |
+| `candidate-acceptance` | release and web owners | immutable target and baseline E archives; isolated `platformdb_test` PostgreSQL and Redis; pinned Chromium/WebKit; complete exact browser IDs and fixture absence proof | required before deploy, recovery-deploy, and every non-no-op baseline reconciliation |
 | `server-smoke` | release owners | exact deployed SHA | deployment workflow |
 | `live-public` | production operators | canonical public origin and dedicated QA identity | explicit/release workflow |
 | `live-user-destructive` | production operators | marked production fixtures and mandatory cleanup | explicit operator workflow |

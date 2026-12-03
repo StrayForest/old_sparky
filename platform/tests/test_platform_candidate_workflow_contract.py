@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import ast
+import importlib.util
 import json
+import os
 import re
 import stat
 import subprocess
@@ -243,6 +245,82 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         self.assertEqual(candidate_url.username, "platform_candidate")
         self.assertEqual(candidate_url.hostname, "127.0.0.1")
         self.assertEqual(candidate_url.port, 5432)
+        fixture_path = REPOSITORY_ROOT / "platform/tools/platform_candidate_qa_fixtures.py"
+        fixture_source = fixture_path.read_text(encoding="utf-8")
+        fixture_tree = ast.parse(fixture_source)
+        prior_env_file = os.environ.get("PLATFORM_ENV_FILE")
+        prior_sys_path = list(sys.path)
+        fixture_spec = importlib.util.spec_from_file_location("candidate_fixture_contract", fixture_path)
+        self.assertIsNotNone(fixture_spec)
+        self.assertIsNotNone(fixture_spec.loader)
+        fixture_module = importlib.util.module_from_spec(fixture_spec)
+        try:
+            fixture_spec.loader.exec_module(fixture_module)
+        finally:
+            sys.path[:] = prior_sys_path
+            if prior_env_file is None:
+                os.environ.pop("PLATFORM_ENV_FILE", None)
+            else:
+                os.environ["PLATFORM_ENV_FILE"] = prior_env_file
+        self.assertEqual(fixture_module.CANDIDATE_DATABASE_NAME, candidate_url.path.removeprefix("/"))
+        with mock.patch.dict(os.environ, {"PLATFORM_DATABASE_URL": candidate_url.geturl()}):
+            self.assertEqual(fixture_module._candidate_database_url(), candidate_url.geturl())
+        database_guard = next(
+            node
+            for node in fixture_tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "_candidate_database_url"
+        )
+        self.assertIn(
+            "CANDIDATE_DATABASE_NAME",
+            {node.id for node in ast.walk(database_guard) if isinstance(node, ast.Name)},
+        )
+        for rejected_url in (
+            "postgresql+asyncpg://platform_candidate:x@127.0.0.1:5432/platformdb_candidate",
+            "postgresql+asyncpg://platform_candidate:x@db.example:5432/platformdb_test",
+            "postgresql+asyncpg://other_role:x@127.0.0.1:5432/platformdb_test",
+            "postgresql+asyncpg://platform_candidate:x@127.0.0.1:5432/platformdb_test?ssl=true",
+        ):
+            with mock.patch.dict(os.environ, {"PLATFORM_DATABASE_URL": rejected_url}):
+                with self.subTest(database_url=rejected_url), self.assertRaises(
+                    fixture_module.FixtureError
+                ) as caught:
+                    fixture_module._candidate_database_url()
+            self.assertEqual(caught.exception.reason_code, "database_url_contract")
+        fixture_module._validate_postgres_identity("platformdb_test", "platform_candidate", "platform")
+        for identity in (
+            ("platformdb_candidate", "platform_candidate", "platform"),
+            ("platformdb_test", "other_role", "platform"),
+            ("platformdb_test", "platform_candidate", "public"),
+        ):
+            with self.subTest(postgres_identity=identity), self.assertRaises(
+                fixture_module.FixtureError
+            ) as caught:
+                fixture_module._validate_postgres_identity(*identity)
+            self.assertEqual(caught.exception.reason_code, "database_service_identity")
+        private_detail = "postgresql+asyncpg://platform_candidate:private-secret@127.0.0.1/private"
+        safe_line = fixture_module._safe_failure_line(
+            "prepare",
+            fixture_module.FixtureError(private_detail, reason_code="database_url_contract"),
+        )
+        self.assertEqual(safe_line, "candidate-fixture: phase=prepare reason=database_url_contract")
+        self.assertNotIn(private_detail, safe_line)
+        self.assertNotIn("private-secret", safe_line)
+        verifier = next(
+            node
+            for node in fixture_tree.body
+            if isinstance(node, ast.AsyncFunctionDef) and node.name == "_verify_services"
+        )
+        identity_calls = [
+            ast.unparse(node)
+            for node in ast.walk(verifier)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "_validate_postgres_identity"
+        ]
+        self.assertEqual(
+            identity_calls,
+            ['_validate_postgres_identity(pg["database"], pg["user"], pg["schema"])'],
+        )
         self.assertIn("platformdb_test", target)
         self.assertNotIn("platformdb_candidate", target + baseline)
         self.assertIn("--role baseline", baseline)
