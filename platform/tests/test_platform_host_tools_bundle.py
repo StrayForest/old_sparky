@@ -2971,7 +2971,8 @@ class HostToolsBundleTests(unittest.TestCase):
                 (app / "current").unlink()
                 (app / "current").symlink_to(app / "releases/active-release")
                 pin_path = app / "releases/active-release/contracts/host_tools_pin.json"
-                active_pin = json.loads(pin_path.read_text(encoding="ascii"))
+                active_pin_bytes = pin_path.read_bytes()
+                active_pin = json.loads(active_pin_bytes.decode("ascii"))
                 active_pin["host_tools_sha"] = target_host_sha
                 pin_path.write_text(json.dumps(active_pin, sort_keys=True, separators=(",", ":")) + "\n", encoding="ascii")
                 with self.assertRaisesRegex(operator_provisioner.ProvisionError, "active_pin_target_mismatch"):
@@ -2979,7 +2980,7 @@ class HostToolsBundleTests(unittest.TestCase):
                         source_root, target_sha=target_sha, target_host_tools_sha=target_host_sha, expected=snapshot,
                         app_root=app, generation_root=generation_root,
                     )
-                pin_path.write_text(json.dumps(pin._read_pin(REPO_ROOT), sort_keys=True, separators=(",", ":")) + "\n", encoding="ascii")
+                pin_path.write_bytes(active_pin_bytes)
                 lock_helper = generation_root / active_host_sha / "platform_release_lock.sh"
                 os.chmod(lock_helper, 0o644)
                 lock_helper.write_bytes(lock_helper.read_bytes() + b"\n# drift\n")
