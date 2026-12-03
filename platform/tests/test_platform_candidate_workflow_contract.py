@@ -323,6 +323,7 @@ class CandidateWorkflowContractTests(unittest.TestCase):
             return response
 
         public_body = b'{"patches":[]}'
+        self.assertEqual(fixture_module.PUBLIC_REQUEST_TIMEOUT_SECONDS, 15)
         response = fake_response(public_body, "application/json")
         response.read1.side_effect = [public_body, b""]
         public_opener = mock.Mock()
@@ -341,7 +342,7 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         self.assertEqual((fetched_body, fetched_type), (public_body, "application/json"))
         public_opener.open.assert_called_once_with(
             mock.ANY,
-            timeout=fixture_module.PUBLIC_SOCKET_TIMEOUT_SECONDS,
+            timeout=fixture_module.PUBLIC_REQUEST_TIMEOUT_SECONDS,
         )
         public_request = public_opener.open.call_args.args[0]
         self.assertEqual(public_request.get_method(), "GET")
@@ -538,8 +539,12 @@ class CandidateWorkflowContractTests(unittest.TestCase):
                     expected_content_type="image/png",
                 )
         self.assertEqual(deadline_fetch.exception.stage_code, "image")
-        self.assertEqual(deadline_fetch.exception.reason_code, "transport_timeout")
+        self.assertEqual(deadline_fetch.exception.reason_code, "request_deadline")
         deadline_response.read1.assert_not_called()
+        self.assertEqual(
+            fixture_module._safe_failure_line("fetch-public", deadline_fetch.exception),
+            "candidate-fixture: phase=fetch-public stage=image reason=request_deadline",
+        )
 
         alarm_handlers: list[object] = []
         previous_handler = object()
@@ -557,12 +562,16 @@ class CandidateWorkflowContractTests(unittest.TestCase):
                 with fixture_module._public_request_deadline("image"):
                     alarm_handlers[0](fixture_module.signal.SIGALRM, None)
         self.assertEqual(absolute_deadline.exception.stage_code, "image")
-        self.assertEqual(absolute_deadline.exception.reason_code, "transport_timeout")
+        self.assertEqual(absolute_deadline.exception.reason_code, "request_deadline")
+        self.assertEqual(
+            fixture_module._safe_failure_line("fetch-public", absolute_deadline.exception),
+            "candidate-fixture: phase=fetch-public stage=image reason=request_deadline",
+        )
         self.assertEqual(len(alarm_handlers), 2)
         self.assertIs(alarm_handlers[1], previous_handler)
         setitimer.assert_has_calls(
             [
-                mock.call(fixture_module.signal.ITIMER_REAL, fixture_module.PUBLIC_TOTAL_TIMEOUT_SECONDS),
+                mock.call(fixture_module.signal.ITIMER_REAL, fixture_module.PUBLIC_REQUEST_TIMEOUT_SECONDS),
                 mock.call(fixture_module.signal.ITIMER_REAL, 0),
             ]
         )

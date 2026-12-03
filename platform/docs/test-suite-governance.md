@@ -67,9 +67,11 @@ Run `./node_modules/.bin/playwright test --config tests/candidate-release/playwr
 authenticated P checkout's `platform/apps/platform_web` directory; the candidate services still serve the
 selected immutable archive. Keep the default reporter. Suite contracts belong to `web-quality`/`web-hermetic`, fixtures to
 `backend-tool-contract`, and receipt/public-gate host tests to `backend-privileged`.
-Public fixture downloads use fixed HTTPS sources with a 5-second socket inactivity timeout and a 15-second
-absolute per-request deadline across connection, headers and body, with the existing byte caps. Failures emit only the
-closed `phase=fetch-public stage=... reason=...` fields; keep raw exception text and response data out of logs.
+Public fixture downloads use fixed HTTPS sources with a 15-second socket timeout and a 15-second
+absolute per-request deadline across connection, headers and body, with the existing byte caps. A `transport_timeout`
+reason identifies socket or transport timeout; `request_deadline` identifies the absolute wall-clock bound. Failures
+emit only the closed `phase=fetch-public stage=... reason=...` fields; keep raw exception text and response data out
+of logs.
 Public/UserQA remain explicit diagnostics; see the separate [auth E2E](auth-lifecycle-e2e.md).
 
 ## Backend catalog and contours

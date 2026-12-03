@@ -60,8 +60,7 @@ MAX_PATCH_INDEX_BYTES = 1 * 1024 * 1024
 MAX_PATCH_DETAIL_BYTES = 2 * 1024 * 1024
 MAX_PUBLIC_FIXTURE_BYTES = 8 * 1024 * 1024
 MAX_PROBE_IMAGE_BYTES = 2 * 1024 * 1024
-PUBLIC_SOCKET_TIMEOUT_SECONDS = 5
-PUBLIC_TOTAL_TIMEOUT_SECONDS = 15
+PUBLIC_REQUEST_TIMEOUT_SECONDS = 15
 PUBLIC_MANIFEST_SCHEMA = 1
 PATCH_ID_RE = re.compile(r"^[0-9]{1,32}$")
 CANDIDATE_DATABASE_NAME = "platformdb_test"
@@ -75,6 +74,7 @@ PUBLIC_FETCH_REASONS = frozenset({
     "http_other",
     "redirect",
     "transport_timeout",
+    "request_deadline",
     "transport_tls",
     "transport_other",
     "content_type",
@@ -295,6 +295,10 @@ def _transport_failure_reason(error: Exception) -> str:
     return "transport_other"
 
 
+class _PublicRequestDeadlineExceeded(Exception):
+    """Marks the absolute request deadline separately from socket timeouts."""
+
+
 @contextmanager
 def _public_request_deadline(stage_code: str) -> Iterator[None]:
     if stage_code not in {"index", "detail", "image"}:
@@ -310,14 +314,14 @@ def _public_request_deadline(stage_code: str) -> Iterator[None]:
         raise FixtureError("another real-time deadline is active", reason_code="other", stage_code=stage_code)
 
     def expire_public_request(_signum: int, _frame: object) -> None:
-        raise TimeoutError("public request deadline exceeded")
+        raise _PublicRequestDeadlineExceeded
 
     handler_installed = False
     timer_started = False
     try:
         signal.signal(signal.SIGALRM, expire_public_request)
         handler_installed = True
-        replaced_timer = signal.setitimer(signal.ITIMER_REAL, PUBLIC_TOTAL_TIMEOUT_SECONDS)
+        replaced_timer = signal.setitimer(signal.ITIMER_REAL, PUBLIC_REQUEST_TIMEOUT_SECONDS)
         timer_started = True
         if replaced_timer[0] > 0 or replaced_timer[1] > 0:
             signal.setitimer(signal.ITIMER_REAL, 0)
@@ -328,10 +332,10 @@ def _public_request_deadline(stage_code: str) -> Iterator[None]:
             raise FixtureError("another real-time deadline is active", reason_code="other", stage_code=stage_code)
         try:
             yield
-        except TimeoutError as exc:
+        except _PublicRequestDeadlineExceeded as exc:
             raise FixtureError(
                 "public source request exceeded its wall-clock bound",
-                reason_code="transport_timeout",
+                reason_code="request_deadline",
                 stage_code=stage_code,
             ) from exc
     finally:
@@ -372,10 +376,10 @@ def _fetch_public_bytes(
         RejectRedirects(),
         urllib.request.HTTPSHandler(context=ssl.create_default_context()),
     )
-    deadline = time.monotonic() + PUBLIC_TOTAL_TIMEOUT_SECONDS
+    deadline = time.monotonic() + PUBLIC_REQUEST_TIMEOUT_SECONDS
     try:
         with _public_request_deadline(stage_code):
-            response = opener.open(request, timeout=PUBLIC_SOCKET_TIMEOUT_SECONDS)
+            response = opener.open(request, timeout=PUBLIC_REQUEST_TIMEOUT_SECONDS)
             with response:
                 if response.status != 200 or response.geturl() != url:
                     raise FixtureError(
@@ -413,7 +417,7 @@ def _fetch_public_bytes(
                     if time.monotonic() > deadline:
                         raise FixtureError(
                             "public source request exceeded its wall-clock bound",
-                            reason_code="transport_timeout",
+                            reason_code="request_deadline",
                             stage_code=stage_code,
                         )
                     chunk = response.read1(min(64 * 1024, max_bytes + 1 - len(body)))
