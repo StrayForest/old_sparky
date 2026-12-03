@@ -305,6 +305,287 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         self.assertEqual(safe_line, "candidate-fixture: phase=prepare reason=database_url_contract")
         self.assertNotIn(private_detail, safe_line)
         self.assertNotIn("private-secret", safe_line)
+        fetch_url = fixture_module.PATCH_INDEX_URL
+
+        def fake_response(
+            body: bytes,
+            content_type: str,
+            *,
+            include_length: bool = True,
+        ) -> mock.MagicMock:
+            response = mock.MagicMock()
+            response.status = 200
+            response.geturl.return_value = fetch_url
+            response.headers.get_content_type.return_value = content_type
+            response.headers.get.return_value = str(len(body)) if include_length else None
+            response.__enter__.return_value = response
+            response.__exit__.return_value = False
+            return response
+
+        public_body = b'{"patches":[]}'
+        response = fake_response(public_body, "application/json")
+        response.read1.side_effect = [public_body, b""]
+        public_opener = mock.Mock()
+        public_opener.open.return_value = response
+        with (
+            mock.patch.object(fixture_module.urllib.request, "build_opener", return_value=public_opener),
+            mock.patch.object(fixture_module, "_public_request_deadline"),
+            mock.patch.object(fixture_module.time, "monotonic", side_effect=[100.0, 100.0]),
+        ):
+            fetched_body, fetched_type = fixture_module._fetch_public_bytes(
+                fetch_url,
+                stage_code="index",
+                max_bytes=1024,
+                expected_content_type="application/json",
+            )
+        self.assertEqual((fetched_body, fetched_type), (public_body, "application/json"))
+        public_opener.open.assert_called_once_with(
+            mock.ANY,
+            timeout=fixture_module.PUBLIC_SOCKET_TIMEOUT_SECONDS,
+        )
+        public_request = public_opener.open.call_args.args[0]
+        self.assertEqual(public_request.get_method(), "GET")
+        self.assertEqual(public_request.get_header("Accept"), "application/json")
+        self.assertEqual(public_request.get_header("User-agent"), "OldSparky-Candidate-QA/1")
+
+        private_http_text = "private-server-error-detail"
+        failed_opener = mock.Mock()
+        failed_opener.open.side_effect = fixture_module.urllib.error.HTTPError(
+            fetch_url,
+            404,
+            private_http_text,
+            {},
+            None,
+        )
+        with (
+            mock.patch.object(fixture_module.urllib.request, "build_opener", return_value=failed_opener),
+            mock.patch.object(fixture_module, "_public_request_deadline"),
+        ):
+            with self.assertRaises(fixture_module.FixtureError) as failed_fetch:
+                fixture_module._fetch_public_bytes(
+                    fetch_url,
+                    stage_code="index",
+                    max_bytes=1024,
+                    expected_content_type="application/json",
+                )
+        self.assertEqual(failed_fetch.exception.stage_code, "index")
+        self.assertEqual(failed_fetch.exception.reason_code, "http_404")
+        safe_fetch_line = fixture_module._safe_failure_line("fetch-public", failed_fetch.exception)
+        self.assertEqual(safe_fetch_line, "candidate-fixture: phase=fetch-public stage=index reason=http_404")
+        self.assertNotIn(private_http_text, safe_fetch_line)
+
+        def capture_fetch_failure(
+            failed_response: mock.MagicMock,
+            *,
+            expected_content_type: str,
+            max_bytes: int = 1024,
+        ) -> fixture_module.FixtureError:
+            failed_response_opener = mock.Mock()
+            failed_response_opener.open.return_value = failed_response
+            with (
+                mock.patch.object(
+                    fixture_module.urllib.request,
+                    "build_opener",
+                    return_value=failed_response_opener,
+                ),
+                mock.patch.object(fixture_module, "_public_request_deadline"),
+            ):
+                with self.assertRaises(fixture_module.FixtureError) as caught:
+                    fixture_module._fetch_public_bytes(
+                        fetch_url,
+                        stage_code="index",
+                        max_bytes=max_bytes,
+                        expected_content_type=expected_content_type,
+                    )
+            return caught.exception
+
+        content_type_error = capture_fetch_failure(
+            fake_response(public_body, "text/html"),
+            expected_content_type="application/json",
+        )
+        self.assertEqual(content_type_error.reason_code, "content_type")
+        self.assertEqual(
+            fixture_module._safe_failure_line("fetch-public", content_type_error),
+            "candidate-fixture: phase=fetch-public stage=index reason=content_type",
+        )
+        redirect_handler_holder: list[object] = []
+        redirect_opener = mock.Mock()
+
+        def trigger_rejected_redirect(request: object, *, timeout: float) -> None:
+            del timeout
+            redirect_handler_holder[0].redirect_request(
+                request,
+                None,
+                302,
+                "private redirect text",
+                {},
+                "https://redirect.example/private-path",
+            )
+
+        redirect_opener.open.side_effect = trigger_rejected_redirect
+
+        def capture_redirect_handler(*handlers: object) -> mock.Mock:
+            redirect_handler_holder.extend(
+                handler
+                for handler in handlers
+                if isinstance(handler, fixture_module.urllib.request.HTTPRedirectHandler)
+            )
+            return redirect_opener
+
+        with (
+            mock.patch.object(
+                fixture_module.urllib.request,
+                "build_opener",
+                side_effect=capture_redirect_handler,
+            ),
+            mock.patch.object(fixture_module, "_public_request_deadline"),
+        ):
+            with self.assertRaises(fixture_module.FixtureError) as redirect_error:
+                fixture_module._fetch_public_bytes(
+                    fetch_url,
+                    stage_code="index",
+                    max_bytes=1024,
+                    expected_content_type="application/json",
+                )
+        safe_redirect_line = fixture_module._safe_failure_line("fetch-public", redirect_error.exception)
+        self.assertEqual(safe_redirect_line, "candidate-fixture: phase=fetch-public stage=index reason=redirect")
+        self.assertNotIn("redirect.example", safe_redirect_line)
+        self.assertNotIn("private redirect text", safe_redirect_line)
+
+        oversized_response = fake_response(b"x", "application/json")
+        oversized_response.headers.get.return_value = "1025"
+        size_error = capture_fetch_failure(
+            oversized_response,
+            expected_content_type="application/json",
+        )
+        self.assertEqual(size_error.reason_code, "size")
+        oversized_response.read1.assert_not_called()
+
+        truncated_response = fake_response(b"x", "application/json")
+        truncated_response.headers.get.return_value = "2"
+        truncated_response.read1.side_effect = [b"x", b""]
+        truncation_error = capture_fetch_failure(
+            truncated_response,
+            expected_content_type="application/json",
+        )
+        self.assertEqual(truncation_error.reason_code, "size")
+        self.assertEqual(truncation_error.stage_code, "index")
+
+        private_structure_text = "private malformed public payload"
+        with self.assertRaises(fixture_module.FixtureError) as structure_error:
+            with fixture_module._public_fetch_stage("index", "structure"):
+                raise fixture_module.FixtureError(private_structure_text)
+        safe_structure_line = fixture_module._safe_failure_line("fetch-public", structure_error.exception)
+        self.assertEqual(safe_structure_line, "candidate-fixture: phase=fetch-public stage=index reason=structure")
+        self.assertNotIn(private_structure_text, safe_structure_line)
+
+        private_write_text = "private filesystem detail"
+        with mock.patch.object(
+            fixture_module,
+            "_atomic_private_bytes",
+            side_effect=OSError(private_write_text),
+        ):
+            with self.assertRaises(fixture_module.FixtureError) as write_error:
+                fixture_module._write_public_fixture(Path("/unused/private-fixture.json"), b"private", stage_code="image")
+        safe_write_line = fixture_module._safe_failure_line("fetch-public", write_error.exception)
+        self.assertEqual(safe_write_line, "candidate-fixture: phase=fetch-public stage=image reason=write")
+        self.assertNotIn(private_write_text, safe_write_line)
+
+        private_manifest_text = "private manifest parser detail"
+        with self.assertRaises(fixture_module.FixtureError) as manifest_error:
+            with fixture_module._public_fetch_stage("manifest", "manifest"):
+                raise fixture_module.FixtureError(private_manifest_text)
+        safe_manifest_line = fixture_module._safe_failure_line("fetch-public", manifest_error.exception)
+        self.assertEqual(safe_manifest_line, "candidate-fixture: phase=fetch-public stage=manifest reason=manifest")
+        self.assertNotIn(private_manifest_text, safe_manifest_line)
+
+        timeout_response = fake_response(b"", "application/json", include_length=False)
+        timeout_response.read1.side_effect = TimeoutError("private timeout detail")
+        timeout_opener = mock.Mock()
+        timeout_opener.open.return_value = timeout_response
+        with (
+            mock.patch.object(fixture_module.urllib.request, "build_opener", return_value=timeout_opener),
+            mock.patch.object(fixture_module, "_public_request_deadline"),
+            mock.patch.object(fixture_module.time, "monotonic", side_effect=[200.0, 200.0]),
+        ):
+            with self.assertRaises(fixture_module.FixtureError) as timeout_fetch:
+                fixture_module._fetch_public_bytes(
+                    fetch_url,
+                    stage_code="detail",
+                    max_bytes=1024,
+                    expected_content_type="application/json",
+                )
+        self.assertEqual(timeout_fetch.exception.stage_code, "detail")
+        self.assertEqual(timeout_fetch.exception.reason_code, "transport_timeout")
+        safe_timeout_line = fixture_module._safe_failure_line("fetch-public", timeout_fetch.exception)
+        self.assertEqual(safe_timeout_line, "candidate-fixture: phase=fetch-public stage=detail reason=transport_timeout")
+        self.assertNotIn("private timeout detail", safe_timeout_line)
+
+        deadline_response = fake_response(b"", "image/png", include_length=False)
+        deadline_response.read1 = mock.Mock()
+        deadline_opener = mock.Mock()
+        deadline_opener.open.return_value = deadline_response
+        with (
+            mock.patch.object(fixture_module.urllib.request, "build_opener", return_value=deadline_opener),
+            mock.patch.object(fixture_module, "_public_request_deadline"),
+            mock.patch.object(fixture_module.time, "monotonic", side_effect=[300.0, 316.0]),
+        ):
+            with self.assertRaises(fixture_module.FixtureError) as deadline_fetch:
+                fixture_module._fetch_public_bytes(
+                    fetch_url,
+                    stage_code="image",
+                    max_bytes=1024,
+                    expected_content_type="image/png",
+                )
+        self.assertEqual(deadline_fetch.exception.stage_code, "image")
+        self.assertEqual(deadline_fetch.exception.reason_code, "transport_timeout")
+        deadline_response.read1.assert_not_called()
+
+        alarm_handlers: list[object] = []
+        previous_handler = object()
+
+        def capture_alarm_handler(_signum: int, handler: object) -> None:
+            alarm_handlers.append(handler)
+
+        with (
+            mock.patch.object(fixture_module.signal, "getitimer", return_value=(0.0, 0.0)),
+            mock.patch.object(fixture_module.signal, "getsignal", return_value=previous_handler),
+            mock.patch.object(fixture_module.signal, "signal", side_effect=capture_alarm_handler),
+            mock.patch.object(fixture_module.signal, "setitimer", return_value=(0.0, 0.0)) as setitimer,
+        ):
+            with self.assertRaises(fixture_module.FixtureError) as absolute_deadline:
+                with fixture_module._public_request_deadline("image"):
+                    alarm_handlers[0](fixture_module.signal.SIGALRM, None)
+        self.assertEqual(absolute_deadline.exception.stage_code, "image")
+        self.assertEqual(absolute_deadline.exception.reason_code, "transport_timeout")
+        self.assertEqual(len(alarm_handlers), 2)
+        self.assertIs(alarm_handlers[1], previous_handler)
+        setitimer.assert_has_calls(
+            [
+                mock.call(fixture_module.signal.ITIMER_REAL, fixture_module.PUBLIC_TOTAL_TIMEOUT_SECONDS),
+                mock.call(fixture_module.signal.ITIMER_REAL, 0),
+            ]
+        )
+        for status, expected_reason in (
+            (403, "http_403"),
+            (404, "http_404"),
+            (429, "http_429"),
+            (503, "http_5xx"),
+            (302, "http_other"),
+        ):
+            with self.subTest(http_status=status):
+                self.assertEqual(fixture_module._http_failure_reason(status), expected_reason)
+        self.assertEqual(
+            fixture_module._transport_failure_reason(fixture_module.ssl.SSLError("private TLS text")),
+            "transport_tls",
+        )
+        self.assertEqual(
+            fixture_module._transport_failure_reason(
+                fixture_module.urllib.error.URLError(TimeoutError("private timeout text"))
+            ),
+            "transport_timeout",
+        )
+        self.assertEqual(fixture_module._transport_failure_reason(OSError("private transport text")), "transport_other")
         verifier = next(
             node
             for node in fixture_tree.body
