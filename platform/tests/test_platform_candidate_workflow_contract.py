@@ -12,6 +12,7 @@ import zipfile
 import unittest
 from pathlib import Path
 from unittest import mock
+from urllib.parse import urlsplit
 
 from tools import platform_candidate_acceptance as candidate_acceptance
 from tools import platform_host_tools_bundle as host_tools
@@ -226,11 +227,24 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         target = _job_block(self.source, "target-candidate-acceptance")
         baseline = _job_block(self.source, "baseline-candidate-acceptance")
         for block in (target, baseline):
-            self.assertIn("POSTGRES_DB: platformdb_candidate", block)
+            self.assertIn("POSTGRES_DB: platformdb_test", block)
             self.assertIn("POSTGRES_USER: platform_candidate", block)
+            self.assertIn(
+                '--health-cmd="pg_isready -U platform_candidate -d platformdb_test"',
+                block,
+            )
             self.assertIn("image: redis:7", block)
             self.assertIn("playwright install --with-deps chromium webkit", block)
             self.assertIn("total\": 10, \"passed\": 10, \"failed\": 0, \"skipped\": 0, \"flaky\": 0", self.source)
+        candidate_url = urlsplit(
+            candidate_acceptance._candidate_test_database_url("fixture-password")
+        )
+        self.assertEqual(candidate_url.path, "/platformdb_test")
+        self.assertEqual(candidate_url.username, "platform_candidate")
+        self.assertEqual(candidate_url.hostname, "127.0.0.1")
+        self.assertEqual(candidate_url.port, 5432)
+        self.assertIn("platformdb_test", target)
+        self.assertNotIn("platformdb_candidate", target + baseline)
         self.assertIn("--role baseline", baseline)
         self.assertIn("--role baseline", self.source)
         self.assertIn("needs.target-candidate-acceptance.result == 'success'", baseline)

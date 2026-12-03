@@ -272,6 +272,13 @@ def _acceptance_staging_paths(root: Path, release_slug: str) -> tuple[Path, Path
     return archive_copy, checksum
 
 
+def _candidate_test_database_url(test_password: str) -> str:
+    return (
+        "postgresql+asyncpg://platform_candidate:"
+        f"{test_password}@127.0.0.1:5432/platformdb_test"
+    )
+
+
 def _validate_staged_release_artifact(
     *,
     root: Path,
@@ -387,7 +394,7 @@ def run_acceptance(args: argparse.Namespace) -> None:
          env=os.environ.copy(), timeout=600)
 
     test_password = "candidate-ci-only-password"
-    db_url = f"postgresql+asyncpg://platform_candidate:{test_password}@127.0.0.1:5432/platformdb_candidate"
+    db_url = _candidate_test_database_url(test_password)
     redis_url = "redis://127.0.0.1:6379/15"
     run_id = f"{args.github_run_id}-{args.github_run_attempt}"
     fixture_dir = root / "public-fixture"

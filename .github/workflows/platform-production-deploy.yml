@@ -3381,13 +3381,13 @@ jobs:
       postgres:
         image: postgres:16
         env:
-          POSTGRES_DB: platformdb_candidate
+          POSTGRES_DB: platformdb_test
           POSTGRES_USER: platform_candidate
           POSTGRES_PASSWORD: candidate-ci-only-password
         ports:
           - 5432:5432
         options: >-
-          --health-cmd="pg_isready -U platform_candidate -d platformdb_candidate"
+          --health-cmd="pg_isready -U platform_candidate -d platformdb_test"
           --health-interval=5s
           --health-timeout=5s
           --health-retries=10
@@ -3423,7 +3423,7 @@ jobs:
       BASELINE_RUNTIME_PROOF_DIGEST: ${{ needs.validate-baseline-runtime-proof.outputs.proof_receipt_digest }}
       BASELINE_RUNTIME_REQUIRED: ${{ needs.validate-active-baseline.outputs.runtime_required }}
       BASELINE_IDENTITY_JSON: ${{ needs.host-capability-preflight.outputs.baseline_identity }}
-      CANDIDATE_DATABASE_URL: postgresql+asyncpg://platform_candidate:candidate-ci-only-password@127.0.0.1:5432/platformdb_candidate
+      CANDIDATE_DATABASE_URL: postgresql+asyncpg://platform_candidate:candidate-ci-only-password@127.0.0.1:5432/platformdb_test
       CANDIDATE_REDIS_URL: redis://127.0.0.1:6379/15
     steps:
       - name: Check out exact candidate source
@@ -3891,13 +3891,13 @@ jobs:
       postgres:
         image: postgres:16
         env:
-          POSTGRES_DB: platformdb_candidate
+          POSTGRES_DB: platformdb_test
           POSTGRES_USER: platform_candidate
           POSTGRES_PASSWORD: candidate-ci-only-password
         ports:
           - 5432:5432
         options: >-
-          --health-cmd="pg_isready -U platform_candidate -d platformdb_candidate"
+          --health-cmd="pg_isready -U platform_candidate -d platformdb_test"
           --health-interval=5s
           --health-timeout=5s
           --health-retries=10

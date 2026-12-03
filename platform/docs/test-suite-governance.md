@@ -52,17 +52,20 @@ cumulative range has `cumulative_no_op=false`, independent of `runtime_required`
 Only a `baseline-reconcile` with an authenticated cumulative no-op skips candidate receipts and
 performs no deployment writes. For `baseline-reconcile`, `runtime_required` controls only the separate
 baseline-runtime proof; candidate receipts leave its digest empty when that proof is not required.
-In isolated `platformdb_candidate`, Redis and private TLS, the target and authenticated original E archives
-receive separate receipts. `candidate_gate` binds target SHA/slug; `baseline_candidate_gate` binds
+Each target and baseline acceptance run uses an isolated `platformdb_test` database with schema `platform`,
+Redis database 15 and a private TLS origin. The authenticated P checkout supplies the acceptance harness,
+fixtures and Playwright config; the target lane serves the exact target archive, while the baseline lane
+serves the authenticated original E archive. They receive separate receipts. `candidate_gate` binds target SHA/slug; `baseline_candidate_gate` binds
 `baseline_identity`; each binds receipt digest, outer artifact ID/digest, producer run/attempt and archive origin.
 Baseline retrieval authenticates the exact original release artifact and fails closed if absent or expired.
-The target suite, config and fixtures run against E's app bytes in its baseline lane; origin and producer differ.
+The baseline journey suite runs against E's app bytes, while its test harness remains from the authenticated P checkout.
 Before DB writes, exactly one E Alembic head must equal one target head; missing, multiple or divergent heads fail closed.
 Future schema changes require evidence that E runs on P's migrated schema; a fresh baseline DB is not rollback proof.
 All ten journeys must pass without skips, flakes or fixture leftovers: artifact identity, anonymous routes and
 public rendering across desktop Chromium, Pixel 5 Chromium and iPhone 13 WebKit, plus desktop Chromium user workflow.
-Run from the immutable archive web root with `./node_modules/.bin/playwright test --config tests/candidate-release/playwright.config.ts`;
-keep the default reporter. Suite contracts belong to `web-quality`/`web-hermetic`, fixtures to
+Run `./node_modules/.bin/playwright test --config tests/candidate-release/playwright.config.ts` from the
+authenticated P checkout's `platform/apps/platform_web` directory; the candidate services still serve the
+selected immutable archive. Keep the default reporter. Suite contracts belong to `web-quality`/`web-hermetic`, fixtures to
 `backend-tool-contract`, and receipt/public-gate host tests to `backend-privileged`.
 Public/UserQA remain explicit diagnostics; see the separate [auth E2E](auth-lifecycle-e2e.md).
 
