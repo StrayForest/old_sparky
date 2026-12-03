@@ -216,8 +216,10 @@ jobs:
           }
           # The candidate parser is used only on this secret-free runner.  All
           # secret-bearing consumers independently validate the JSON schema.
-          handoff_mode="$DEPLOY_MODE"
-          [[ "$handoff_mode" != "baseline-reconcile" && "$handoff_mode" != "recovery-deploy" ]] || handoff_mode=deploy
+          # This schema-1 artifact is the non-executable dispatch bootstrap.
+          # Production promotes it to mode=deploy only after the required
+          # authenticated candidate-gate receipts have been verified.
+          handoff_mode=preflight
           /usr/bin/python3 platform/tools/platform_workflow_input_guard.py deployment \
             --output "$RUNNER_TEMP/platform-production-deploy-input.json" \
             --mode "$handoff_mode" \
@@ -4601,7 +4603,7 @@ jobs:
           expected = {"schema", "mode", "runtime_profile", "release_slug", "target_sha", "artifact_remote_dir", "classifier_run_id", "classifier_run_attempt", "web_compression"}
           if set(payload) != expected or payload.get("schema") not in (1, "1"):
               raise SystemExit("deployment handoff schema is not closed")
-          if payload.get("mode") != "deploy" or payload.get("runtime_profile") != runtime_profile or payload.get("web_compression") != web_compression:
+          if payload.get("mode") != "preflight" or payload.get("runtime_profile") != runtime_profile or payload.get("web_compression") != web_compression:
               raise SystemExit("deployment handoff values do not match dispatch")
           if payload.get("target_sha") != target_sha or re.fullmatch(r"[0-9a-f]{40}", target_sha) is None:
               raise SystemExit("deployment handoff exact target SHA mismatch")
@@ -5589,7 +5591,7 @@ jobs:
               "schema", "mode", "runtime_profile", "release_slug", "target_sha",
               "artifact_remote_dir", "classifier_run_id", "classifier_run_attempt", "web_compression",
           }
-          if set(base) != legacy_keys or base.get("schema") not in (1, "1") or base.get("mode") != "deploy" or base.get("target_sha") != target_sha:
+          if set(base) != legacy_keys or base.get("schema") not in (1, "1") or base.get("mode") != "preflight" or base.get("target_sha") != target_sha:
               raise SystemExit("deployment handoff cannot be upgraded safely")
           def _unique_pairs(pairs):
               result = {}
@@ -5737,6 +5739,7 @@ jobs:
               base["baseline_compatibility_receipt_sha256"] = os.environ["BASELINE_COMPATIBILITY_RECEIPT_SHA256"]
               base["security_provenance_digest"] = os.environ.get("SECURITY_PROVENANCE_DIGEST") or "none"
               base["baseline_runtime_proof_digest"] = os.environ.get("AUTHENTICATED_BASELINE_RUNTIME_PROOF_DIGEST") or "none"
+              base["mode"] = "deploy"
           temporary = Path(input_path).with_name(Path(input_path).name + ".host-tools-verified")
           fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
           try:

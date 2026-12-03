@@ -8024,6 +8024,39 @@ cleanup
             workflow, "Validate and create closed deployment handoff"
         )
         self.assertIn("platform_workflow_input_guard.py deployment", validation_step)
+        self.assertIn("handoff_mode=preflight", validation_step)
+        self.assertIn('--mode "$handoff_mode"', validation_step)
+        production_input_validation = self._workflow_step_run(
+            workflow, "Validate production deployment inputs"
+        )
+        self.assertIn('payload.get("mode") != "preflight"', production_input_validation)
+        handoff_upgrade = self._workflow_step_run(
+            workflow, "Revalidate host-tools contract before production side effects"
+        )
+        self.assertIn('base.get("mode") != "preflight"', handoff_upgrade)
+        final_deploy_mode = handoff_upgrade.index('base["mode"] = "deploy"')
+        candidate_gate_branch = handoff_upgrade.rindex(
+            'if os.environ.get("CANDIDATE_GATE_REQUIRED") == "true":'
+        )
+        self.assertLess(candidate_gate_branch, final_deploy_mode)
+        candidate_guard_start = handoff_upgrade.rfind("\n", 0, candidate_gate_branch) + 1
+        candidate_guard_end = handoff_upgrade.index("\n", candidate_gate_branch)
+        candidate_guard_line = handoff_upgrade[candidate_guard_start:candidate_guard_end]
+        deploy_mode_start = handoff_upgrade.rfind("\n", 0, final_deploy_mode) + 1
+        deploy_mode_end = handoff_upgrade.index("\n", final_deploy_mode)
+        deploy_mode_line = handoff_upgrade[deploy_mode_start:deploy_mode_end]
+        self.assertEqual(
+            len(deploy_mode_line) - len(deploy_mode_line.lstrip()),
+            len(candidate_guard_line) - len(candidate_guard_line.lstrip()) + 4,
+        )
+        for authenticated_field in (
+            'base["candidate_gate"] = {',
+            'base["baseline_candidate_gate"] = {',
+            'base["baseline_compatibility_receipt_sha256"] =',
+            'base["security_provenance_digest"] =',
+            'base["baseline_runtime_proof_digest"] =',
+        ):
+            self.assertLess(handoff_upgrade.index(authenticated_field), final_deploy_mode)
         self.assertLess(
             workflow.index("Validate and create closed deployment handoff"),
             workflow.index("curl --fail-with-body --silent --show-error"),
@@ -10248,6 +10281,24 @@ cleanup
         extra = {**baseline, "caller_claim": "ignored"}
         with self.assertRaises(WorkflowInputError):
             validate_release_baseline_payload(extra)
+
+        dispatch_bootstrap = {
+            "schema": 1,
+            "mode": "preflight",
+            "runtime_profile": "baseline",
+            "release_slug": "gha-37120000000-1-aaaaaaaaaaaa",
+            "target_sha": target_sha,
+            "artifact_remote_dir": "/tmp/old-sparky-platform-artifact-37120000000-1",
+            "classifier_run_id": "37120000000",
+            "classifier_run_attempt": "1",
+            "web_compression": "enabled",
+        }
+        validated_bootstrap = validate_deployment_payload(dispatch_bootstrap)
+        self.assertEqual(validated_bootstrap["mode"], "preflight")
+        self.assertEqual(validated_bootstrap["schema"], "1")
+        with self.assertRaises(WorkflowInputError):
+            validate_deployment_payload({**dispatch_bootstrap, "mode": "deploy"})
+
         # The former schema-3 host-tools-plus-baseline tuple is not a runtime
         # deployment authorization. Deploys now require the exact accepted
         # candidate, active-baseline and compatibility evidence envelope.

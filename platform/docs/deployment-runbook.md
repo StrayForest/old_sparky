@@ -61,18 +61,15 @@ to `dev`. The chain is:
    successful deploy attempt has its exact bot-authored marker.
    Before child dispatch, the guard revalidates the exact Security run/attempt/source and requires complete, terminal, source-bound pages from that attempt's [workflow-jobs endpoint](https://docs.github.com/en/rest/actions/workflow-jobs), with valid start/completion times. The backup run must have the exact Security ID/attempt/SHA title, start after that Security run began, and preserve its own creation→workflow→job timestamp order. The backup workflow independently waits for Security success and rechecks current `dev` before staging or SSH; it then proves the successful restore-verified receipt. Missing, malformed or incomplete Security or backup jobs abort. `updated_at` remains only a consistency upper bound; event `workflow_run.completed_at` is never a fallback.
    After exact-source routing and host-tools artifact checks, AUTO runs the source-bound backup proof and installed host-tools readiness in parallel. The existing approved probe-gated `operation=create` backup may complete during that wait, before new host-tools provisioning, only through the [backup and restore runbook](backup-restore-runbook.md) source, lock, health and restore checks; it uses the installed generation and grants no provisioning authority. Dispatch still requires both proofs, then revalidates current `dev`, exact Security run/attempt/SHA and backup. Only the authenticated closed docs-only no-op route skips backup proof; AUTO and the child validate that route, and a required failed or skipped proof aborts.
-4. The automatic chain dispatches `mode=deploy` for deployable full routes and
-   `mode=baseline-reconcile` for validated candidate-packaging, recovery-bootstrap-only,
-   or docs-only incremental routes; never dispatch either mode manually. Auto
-   may skip backup only for a closed, non-fallback docs-only route and marks
-   the child `no_backup_noop_only`. Every full baseline-reconcile route,
-   including recovery-bootstrap and candidate-packaging, keeps the
+4. The automatic chain dispatches `mode=deploy` for deployable full routes and `mode=baseline-reconcile`
+   for validated candidate-packaging, recovery-bootstrap-only, or docs-only incremental routes; never
+   dispatch either mode manually. Auto may skip backup only for a closed, non-fallback docs-only route
+   and marks the child `no_backup_noop_only`. Every full baseline-reconcile route, including recovery-bootstrap and candidate-packaging, keeps the
    source-bound backup gate. The child authenticates the cumulative route
    before deciding whether it is a no-op or an app release.
-   The production workflow
-   authenticates source/caller, validates the cumulative range and active
-   baseline's latest bot-authored deploy marker, attempt URL and successful exact
-   `Deploy production` job. Legacy slugs require root validation, GitHub attempt 1
+   The production workflow authenticates source/caller, validates the cumulative range and active
+   baseline's latest bot-authored deploy marker, attempt URL and successful exact `Deploy production`
+   job. Legacy slugs require root validation, GitHub attempt 1
    and passing exact checks; unknown formats, reruns and ambiguity fail closed.
    A no-backup child requires a strict docs-only incremental route and a canonical cumulative manifest for the full active-app-baseline-to-target range:
    `class=docs-only`, `fallback=false`, exact `docs` and
@@ -82,6 +79,9 @@ to `dev`. The chain is:
    recovery-bootstrap no-op does not advance/reset the active baseline or remove
    range paths. Any other class invalidates this route; use a separate valid route with required gates, backup and proofs. Other routes keep source-bound backup; the recovery-bootstrap skip receipt is separate from the authenticated no-op receipt for the unchanged app.
    `platform/docs/deployment-runbook.md` is itself an exact recovery-bootstrap member, so policy edits use full-gate baseline reconciliation with a source-bound backup; the strict docs-only no-backup route does not apply. The family also includes `platform/tools/platform_cpu_diagnostic_pair.py` as a runner-side diagnostic entry point; it is not imported by application packages. `.agents/skills/platform-storage-retention/SKILL.md` is an approved companion only when a recovery-bootstrap trigger is also present; by itself it stays in the storage-operations route. The exact project-guidance/runtime plus recovery-tooling union has priority over the overlapping recovery-only and storage-recovery family predicates, and requires the same source-bound backup plus baseline-runtime proof. The authenticated no-op applies only when every cumulative changed path remains in a closed family or its named companions/documentation. A cumulative range may also combine only the exact project-guidance/runtime, recovery-bootstrap and candidate-packaging sets plus documentation in the [route table](test-suite-governance.md#ci-route-and-release-authority); this no-op keeps `runtime_sensitive=true` and requires the exact baseline-runtime proof, source-bound backup and baseline-runtime proof receipt. Unknown paths still fail closed, and app/runtime changes use the deployable release route.
+   The initial schema-1 `mode=preflight` handoff is a non-executable bootstrap binding target/runtime/compression and classifier; it cannot authorize deploy.
+   Production promotes it to `mode=deploy` only after exact source-Security validation, any route-required baseline runtime proof, and required target/baseline candidate and compatibility receipts pass.
+   The strict pinned input guard rejects deploy payloads missing the complete candidate-gate envelope.
 5. After dispatch and classifier validation, `build-host-tools` resolves
    exact-source `host_tools_pin.json`, validates
    ancestry/closure and creates the pinned handoff using full history without
