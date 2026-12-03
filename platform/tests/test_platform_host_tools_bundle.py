@@ -833,50 +833,104 @@ class HostToolsBundleTests(unittest.TestCase):
         with self.assertRaisesRegex(operator_provisioner.ProvisionError, "preflight_unexpected_skipped_job"):
             operator_provisioner.verify_preflight_job_set(jobs, mode="preflight")
 
-    def test_operator_attestation_source_mismatch_stops_before_publication(self) -> None:
-        invocation = "https://github.com/StrayForest/old_sparky/actions/runs/12345/attempts/1"
-        rows = [{"verificationResult": {
-            "verifiedTimestamps": ["2026-11-27T00:00:00Z"],
-            "statement": {
-                "subject": [{"name": "platform-host-tools-bundle.zip", "digest": {"sha256": "c" * 64}}],
-                "predicateType": "https://slsa.dev/provenance/v1",
-                "predicate": {
-                    "buildDefinition": {
-                        "externalParameters": {"workflow": {
-                            "repository": "https://github.com/StrayForest/old_sparky",
-                            "path": ".github/workflows/platform-production-deploy.yml",
-                            "ref": "refs/heads/dev",
-                        }},
-                        "resolvedDependencies": [{
-                            "uri": "git+https://github.com/StrayForest/old_sparky@refs/heads/dev",
-                            "digest": {"gitCommit": "a" * 40},
-                        }],
+    def test_operator_attestation_accepts_only_unique_fully_bound_match(self) -> None:
+        repository = operator_provisioner.REPOSITORY
+        target_sha = "a" * 40
+        bundle_sha = "c" * 64
+        run_id = "12345"
+        attempt = "1"
+        invocation = f"https://github.com/{repository}/actions/runs/{run_id}/attempts/{attempt}"
+        repository_uri = f"https://github.com/{repository}"
+        workflow_path = ".github/workflows/platform-production-deploy.yml"
+
+        def exact_row() -> dict[str, object]:
+            return {"verificationResult": {
+                "verifiedTimestamps": ["2026-11-27T00:00:00Z"],
+                "statement": {
+                    "subject": [{"name": "platform-host-tools-bundle.zip", "digest": {"sha256": bundle_sha}}],
+                    "predicateType": "https://slsa.dev/provenance/v1",
+                    "predicate": {
+                        "buildDefinition": {
+                            "externalParameters": {"workflow": {
+                                "repository": repository_uri,
+                                "path": workflow_path,
+                                "ref": "refs/heads/dev",
+                            }},
+                            "resolvedDependencies": [{
+                                "uri": f"git+{repository_uri}@refs/heads/dev",
+                                "digest": {"gitCommit": target_sha},
+                            }],
+                        },
+                        "runDetails": {"metadata": {"invocationId": invocation}},
                     },
-                    "runDetails": {"metadata": {"invocationId": invocation}},
                 },
-            },
-            "signature": {"certificate": {
-                "sourceRepositoryURI": "https://github.com/StrayForest/old_sparky",
-                "sourceRepositoryRef": "refs/heads/dev",
-                "sourceRepositoryDigest": "d" * 40,
-                "githubWorkflowRepository": "StrayForest/old_sparky",
-                "githubWorkflowName": "Platform production deploy",
-                "githubWorkflowRef": "refs/heads/dev",
-                "githubWorkflowSHA": "a" * 40,
-                "githubWorkflowTrigger": "workflow_dispatch",
-                "runInvocationURI": invocation,
-            }},
-        }}]
-        completed = subprocess.CompletedProcess([], 0, json.dumps(rows).encode(), b"")
+                "signature": {"certificate": {
+                    "sourceRepositoryURI": repository_uri,
+                    "sourceRepositoryRef": "refs/heads/dev",
+                    "sourceRepositoryDigest": target_sha,
+                    "githubWorkflowRepository": repository,
+                    "githubWorkflowName": "Platform production deploy",
+                    "githubWorkflowRef": "refs/heads/dev",
+                    "githubWorkflowSHA": target_sha,
+                    "githubWorkflowTrigger": "workflow_dispatch",
+                    "runInvocationURI": invocation,
+                }},
+            }}
+
+        def changed_row(path: tuple[object, ...], value: object) -> dict[str, object]:
+            row = json.loads(json.dumps(exact_row()))
+            current: object = row
+            for part in path[:-1]:
+                current = current[part]  # type: ignore[index]
+            current[path[-1]] = value  # type: ignore[index]
+            return row
+
         with tempfile.TemporaryDirectory(prefix="host-tools-attestation-source-") as temporary:
-            with patch.object(operator_provisioner, "safe_run", return_value=completed):
-                with self.assertRaisesRegex(operator_provisioner.ProvisionError, "attestation_certificate_binding"):
-                    operator_provisioner.verify_attestation(
-                        Path("/root/.private-gh/bin/gh"), Path(temporary) / "bundle.zip",
-                        target_sha="a" * 40, preflight_run_id="12345", preflight_attempt="1",
-                        bundle_sha256="c" * 64, scratch=Path(temporary),
+            scratch = Path(temporary)
+            bundle_path = scratch / "bundle.zip"
+
+            def verify(rows: list[object]) -> tuple[str, str]:
+                completed = subprocess.CompletedProcess([], 0, json.dumps(rows).encode(), b"")
+                with patch.object(operator_provisioner, "safe_run", return_value=completed):
+                    return operator_provisioner.verify_attestation(
+                        Path("/root/.private-gh/bin/gh"), bundle_path,
+                        target_sha=target_sha, preflight_run_id=run_id, preflight_attempt=attempt,
+                        bundle_sha256=bundle_sha, scratch=scratch,
                     )
-            self.assertEqual(list(Path(temporary).iterdir()), [])
+
+            current = exact_row()
+            historical = changed_row(
+                ("verificationResult", "signature", "certificate", "sourceRepositoryDigest"),
+                "b" * 40,
+            )
+            result = verify([historical, current])
+            self.assertEqual(result, (hashlib.sha256(json.dumps([historical, current]).encode()).hexdigest(), invocation))
+
+            for path, value in (
+                (("verificationResult", "signature", "certificate", "sourceRepositoryDigest"), "b" * 40),
+                (("verificationResult", "signature", "certificate", "runInvocationURI"),
+                 f"https://github.com/{repository}/actions/runs/9/attempts/1"),
+                (("verificationResult", "signature", "certificate", "sourceRepositoryURI"),
+                 "https://github.com/Other/repository"),
+            ):
+                with self.subTest(path=path), self.assertRaisesRegex(
+                    operator_provisioner.ProvisionError, "attestation_certificate_binding",
+                ):
+                    verify([changed_row(path, value)])
+
+            with self.assertRaisesRegex(operator_provisioner.ProvisionError, "attestation_row_count"):
+                verify([current, current])
+            with self.assertRaisesRegex(operator_provisioner.ProvisionError, "attestation_row_count"):
+                verify([])
+            with self.assertRaisesRegex(operator_provisioner.ProvisionError, "attestation_statement_missing"):
+                verify([{"verificationResult": {"verifiedTimestamps": ["2026-11-27T00:00:00Z"]}}])
+            with self.assertRaisesRegex(operator_provisioner.ProvisionError, "attestation_statement_missing"):
+                verify([changed_row(("verificationResult", "signature"), {})])
+            with self.assertRaisesRegex(operator_provisioner.ProvisionError, "attestation_timestamp_missing"):
+                verify([changed_row(("verificationResult", "verifiedTimestamps"), [])])
+            with self.assertRaisesRegex(operator_provisioner.ProvisionError, "attestation_certificate_binding"):
+                verify([changed_row(("verificationResult", "statement", "subject", 0, "name"), "other.zip")])
+            self.assertEqual(list(scratch.iterdir()), [])
 
     def test_installed_checker_reports_closed_stage_for_remote_nonzero(self) -> None:
         cases = (

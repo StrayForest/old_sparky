@@ -1047,47 +1047,72 @@ def verify_attestation(
     if result.returncode != 0 or result.stderr:
         stop("signed_attestation_verification_failed")
     rows = bounded_json(result.stdout, limit=2 * 1024 * 1024, stage="attestation_json_invalid")
-    if not isinstance(rows, list) or len(rows) != 1:
+    if not isinstance(rows, list) or not rows:
         stop("attestation_row_count")
-    row = rows[0]
-    vr = row.get("verificationResult") if isinstance(row, dict) else None
-    if not isinstance(vr, dict) or not isinstance(vr.get("verifiedTimestamps"), list) or not vr["verifiedTimestamps"]:
-        stop("attestation_timestamp_missing")
-    statement = vr.get("statement")
-    signature = vr.get("signature")
-    certificate = signature.get("certificate") if isinstance(signature, dict) else None
-    if not isinstance(statement, dict) or not isinstance(certificate, dict):
-        stop("attestation_statement_missing")
-    subjects = statement.get("subject")
     invocation = f"https://github.com/{REPOSITORY}/actions/runs/{preflight_run_id}/attempts/{preflight_attempt}"
-    if (
-        not isinstance(subjects, list) or len(subjects) != 1
-        or subjects[0].get("name") != "platform-host-tools-bundle.zip"
-        or subjects[0].get("digest") != {"sha256": bundle_sha256}
-        or statement.get("predicateType") != "https://slsa.dev/provenance/v1"
-        or certificate.get("sourceRepositoryURI") != f"https://github.com/{REPOSITORY}"
-        or certificate.get("sourceRepositoryRef") != "refs/heads/dev"
-        or certificate.get("sourceRepositoryDigest") != target_sha
-        or certificate.get("githubWorkflowRepository") != REPOSITORY
-        or certificate.get("githubWorkflowName") != "Platform production deploy"
-        or certificate.get("githubWorkflowRef") != "refs/heads/dev"
-        or certificate.get("githubWorkflowSHA") != target_sha
-        or certificate.get("githubWorkflowTrigger") != "workflow_dispatch"
-        or certificate.get("runInvocationURI") != invocation
-    ):
-        stop("attestation_certificate_binding")
-    predicate = statement.get("predicate", {})
-    build = predicate.get("buildDefinition", {}) if isinstance(predicate, dict) else {}
-    workflow = build.get("externalParameters", {}).get("workflow", {}) if isinstance(build, dict) else {}
-    dependencies = build.get("resolvedDependencies", []) if isinstance(build, dict) else []
-    if (
-        workflow != {"repository": f"https://github.com/{REPOSITORY}", "path": ".github/workflows/platform-production-deploy.yml", "ref": "refs/heads/dev"}
-        or not isinstance(dependencies, list) or len(dependencies) != 1
-        or dependencies[0].get("uri") != f"git+https://github.com/{REPOSITORY}@refs/heads/dev"
-        or dependencies[0].get("digest", {}).get("gitCommit") != target_sha
-        or predicate.get("runDetails", {}).get("metadata", {}).get("invocationId") != invocation
-    ):
-        stop("attestation_workflow_binding")
+
+    def row_failure(row: object) -> str | None:
+        if not isinstance(row, dict):
+            return "attestation_statement_missing"
+        verification = row.get("verificationResult")
+        if (
+            not isinstance(verification, dict)
+            or not isinstance(verification.get("verifiedTimestamps"), list)
+            or not verification["verifiedTimestamps"]
+        ):
+            return "attestation_timestamp_missing"
+        statement = verification.get("statement")
+        signature = verification.get("signature")
+        certificate = signature.get("certificate") if isinstance(signature, dict) else None
+        if not isinstance(statement, dict) or not isinstance(certificate, dict):
+            return "attestation_statement_missing"
+        subjects = statement.get("subject")
+        if (
+            not isinstance(subjects, list) or len(subjects) != 1
+            or not isinstance(subjects[0], dict)
+            or subjects[0].get("name") != "platform-host-tools-bundle.zip"
+            or subjects[0].get("digest") != {"sha256": bundle_sha256}
+            or statement.get("predicateType") != "https://slsa.dev/provenance/v1"
+            or certificate.get("sourceRepositoryURI") != f"https://github.com/{REPOSITORY}"
+            or certificate.get("sourceRepositoryRef") != "refs/heads/dev"
+            or certificate.get("sourceRepositoryDigest") != target_sha
+            or certificate.get("githubWorkflowRepository") != REPOSITORY
+            or certificate.get("githubWorkflowName") != "Platform production deploy"
+            or certificate.get("githubWorkflowRef") != "refs/heads/dev"
+            or certificate.get("githubWorkflowSHA") != target_sha
+            or certificate.get("githubWorkflowTrigger") != "workflow_dispatch"
+            or certificate.get("runInvocationURI") != invocation
+        ):
+            return "attestation_certificate_binding"
+        predicate = statement.get("predicate")
+        build = predicate.get("buildDefinition") if isinstance(predicate, dict) else None
+        external = build.get("externalParameters") if isinstance(build, dict) else None
+        workflow = external.get("workflow") if isinstance(external, dict) else None
+        dependencies = build.get("resolvedDependencies") if isinstance(build, dict) else None
+        run_details = predicate.get("runDetails") if isinstance(predicate, dict) else None
+        metadata = run_details.get("metadata") if isinstance(run_details, dict) else None
+        if (
+            workflow != {
+                "repository": f"https://github.com/{REPOSITORY}",
+                "path": ".github/workflows/platform-production-deploy.yml",
+                "ref": "refs/heads/dev",
+            }
+            or not isinstance(dependencies, list) or len(dependencies) != 1
+            or not isinstance(dependencies[0], dict)
+            or dependencies[0].get("uri") != f"git+https://github.com/{REPOSITORY}@refs/heads/dev"
+            or not isinstance(dependencies[0].get("digest"), dict)
+            or dependencies[0]["digest"].get("gitCommit") != target_sha
+            or not isinstance(metadata, dict) or metadata.get("invocationId") != invocation
+        ):
+            return "attestation_workflow_binding"
+        return None
+
+    failures = [row_failure(row) for row in rows]
+    matching = [index for index, failure in enumerate(failures) if failure is None]
+    if len(matching) != 1:
+        if len(rows) == 1:
+            stop(failures[0] or "attestation_row_count")
+        stop("attestation_row_count")
     # Keep the parsed verifier output only in memory and bind its digest in the receipt.
     return sha256(result.stdout), invocation
 

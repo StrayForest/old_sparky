@@ -67,32 +67,34 @@ ID/name/digest must bind to its exact run/attempt, independent of Security.
 Download through the approved channel and verify the outer SHA-256 before
 opening the bundle. Do not use a pull-request candidate artifact.
 
-Create a fresh JSON file inside `GH_TMP` and require `gh` exit 0, exactly one
-verification row, and a nonempty `verifiedTimestamps` list. Reject absent,
-duplicate, ambiguous or mismatched fields. The expected paths and values are:
+Create a fresh JSON file inside `GH_TMP` and require `gh` exit 0. The verifier
+may return historical rows for the artifact; filter output to rows that satisfy
+every binding below and have a nonempty `verifiedTimestamps` list. Accept
+exactly one such row; reject zero or duplicate matches. The selected row must
+contain each required field in the documented shape. The expected paths and
+values are:
 
-- `rows[0].verificationResult.statement.subject` is exactly one object naming
+- The matching row's `verificationResult.statement.subject` is exactly one object naming
   `platform-host-tools-bundle.zip` with the downloaded bundle SHA-256. This
   digest is neither **C** nor **Q**.
-- `rows[0].verificationResult.statement.predicateType` is
+- The matching row's `verificationResult.statement.predicateType` is
   `https://slsa.dev/provenance/v1`.
-- `rows[0].verificationResult.signature.certificate.sourceRepositoryURI`,
+- Its `verificationResult.signature.certificate.sourceRepositoryURI`,
   `.sourceRepositoryRef` and `.sourceRepositoryDigest`, plus
-  `rows[0].verificationResult.statement.predicate.buildDefinition.resolvedDependencies[0].digest.gitCommit`,
+  `verificationResult.statement.predicate.buildDefinition.resolvedDependencies[0].digest.gitCommit`,
   match the admitted repository, ref and **Q**. Current-`dev` routes require
   exactly one dependency URI
   `git+https://github.com/StrayForest/old_sparky@refs/heads/dev` with commit
   **Q**.
 - Certificate fields
-  `rows[0].verificationResult.signature.certificate.githubWorkflowRepository`,
+  `verificationResult.signature.certificate.githubWorkflowRepository`,
   `.githubWorkflowName`, `.githubWorkflowRef`, `.githubWorkflowSHA` and
   `.githubWorkflowTrigger`, and statement fields
-  `rows[0].verificationResult.statement.predicate.buildDefinition.externalParameters.workflow.repository`,
+  `verificationResult.statement.predicate.buildDefinition.externalParameters.workflow.repository`,
   `.path` and `.ref`, match the exact admitted workflow.
-- Certificate field
-  `rows[0].verificationResult.signature.certificate.runInvocationURI` and
-  statement field
-  `rows[0].verificationResult.statement.predicate.runDetails.metadata.invocationId`
+- Certificate field `verificationResult.signature.certificate.runInvocationURI`
+  and statement field
+  `verificationResult.statement.predicate.runDetails.metadata.invocationId`
   both equal
   `https://github.com/StrayForest/old_sparky/actions/runs/<run_id>/attempts/<run_attempt>`.
   Bind the attempt as part of this URI. Route (c) binds its child failure
