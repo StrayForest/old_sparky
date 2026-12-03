@@ -115,19 +115,25 @@ its exact host-capability gate reports pinned **C** absent before build,
 transaction, transfer or protected write. The exact attempt must still have a
 successful builder job, and the attestation above must verify every route
 binding. The dispatch-input artifact must prove `mode=preflight` before jobs
-are interpreted. The exact workflow's permitted skipped jobs are
+are interpreted. The exact workflow has a closed 17-job graph for this route.
+Its only successful jobs are `Validate deployment dispatch` and
+`Build deterministic host-tools bundle in CI`; the only failed job is
+`Verify immutable production host capabilities`. The exact skipped jobs are
 `Validate exact classifier artifact before build` (not applicable in
-preflight mode), plus `Authenticate active production baseline and cumulative
+preflight mode), `Authenticate active production baseline and cumulative
 route`, `Publish exact non-runtime no-op source receipt`,
 `Authenticate exact report-only failed release and active baseline`,
 `Dispatch exact-target baseline runtime proof`,
 `Validate exact-target baseline runtime proof`,
-`Build immutable release artifact in CI`, `Validate exact security
-provenance`, `Production preflight`, `Deploy production`, and
-`Dispatch automatic post-deploy live QA` (mode/dependency gated in this
-preflight route). The maintained operator accepts only this closed skip-name
-set; any other skipped job, any other failed step, ambiguous binding or
-incomplete required check makes the artifact ineligible.
+`Build immutable release artifact in CI`,
+`Build deploy-only immutable release artifact in CI`,
+`Validate exact security provenance`, `Production preflight`,
+`Deploy production`, `Exact target artifact acceptance`,
+`Exact baseline journeys and migration compatibility`, and
+`Candidate acceptance required gate`. The maintained operator requires the
+exact workflow job-name set and this status partition; missing, additional,
+renamed or unexpectedly executed downstream jobs, any other failed step,
+ambiguous binding or incomplete required check makes the artifact ineligible.
 After provisioning **C**, a separate fresh exact-target
 `mode=preflight` must pass in full, including installed host capability.
 

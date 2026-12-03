@@ -25,6 +25,8 @@ import warnings
 import zipfile
 from unittest.mock import patch
 
+import yaml
+
 from tools import platform_host_tools_bundle as bundle
 from tools import platform_host_tools_installed_check as installed_check
 from tools import platform_host_tools_candidate as candidate
@@ -94,7 +96,22 @@ def _release_receipt(
 class HostToolsBundleTests(unittest.TestCase):
     @staticmethod
     def _preflight_jobs_fixture() -> list[dict[str, object]]:
-        skipped = sorted(operator_provisioner.PREFLIGHT_ALLOWED_SKIPPED_JOBS)
+        skipped = [
+            "Validate exact classifier artifact before build",
+            "Authenticate active production baseline and cumulative route",
+            "Publish exact non-runtime no-op source receipt",
+            "Authenticate exact report-only failed release and active baseline",
+            "Dispatch exact-target baseline runtime proof",
+            "Validate exact-target baseline runtime proof",
+            "Build immutable release artifact in CI",
+            "Build deploy-only immutable release artifact in CI",
+            "Validate exact security provenance",
+            "Production preflight",
+            "Deploy production",
+            "Exact target artifact acceptance",
+            "Exact baseline journeys and migration compatibility",
+            "Candidate acceptance required gate",
+        ]
         return [
             {"id": 1, "name": "Validate deployment dispatch", "status": "completed", "conclusion": "success"},
             {
@@ -707,6 +724,20 @@ class HostToolsBundleTests(unittest.TestCase):
 
     def test_operator_preflight_accepts_only_closed_mode_specific_skips(self) -> None:
         jobs = self._preflight_jobs_fixture()
+        workflow = yaml.safe_load(
+            (REPO_ROOT / ".github/workflows/platform-production-deploy.yml").read_text(encoding="utf-8"),
+        )
+        workflow_jobs = workflow["jobs"]
+        workflow_display_names = {
+            job.get("name", job_id) for job_id, job in workflow_jobs.items()
+        }
+        self.assertEqual(len(workflow_jobs), 17)
+        self.assertEqual(workflow_display_names, operator_provisioner.PREFLIGHT_EXPECTED_JOB_NAMES)
+        self.assertEqual({row["name"] for row in jobs}, workflow_display_names)
+        self.assertEqual(
+            {row["name"] for row in jobs if row["conclusion"] == "skipped"},
+            operator_provisioner.PREFLIGHT_ALLOWED_SKIPPED_JOBS,
+        )
         result = operator_provisioner.verify_preflight_job_set(jobs, mode="preflight")
         self.assertEqual(result["failed_job_id"], 3)
 
@@ -830,8 +861,14 @@ class HostToolsBundleTests(unittest.TestCase):
         with self.assertRaisesRegex(operator_provisioner.ProvisionError, "preflight_mode_not_proven"):
             operator_provisioner.verify_preflight_job_set(jobs, mode="deploy")
         jobs.append({"id": 99, "name": "Unrelated skipped gate", "status": "completed", "conclusion": "skipped"})
-        with self.assertRaisesRegex(operator_provisioner.ProvisionError, "preflight_unexpected_skipped_job"):
+        with self.assertRaisesRegex(operator_provisioner.ProvisionError, "preflight_job_graph_mismatch"):
             operator_provisioner.verify_preflight_job_set(jobs, mode="preflight")
+
+        unexpected_success = self._preflight_jobs_fixture()
+        downstream = next(row for row in unexpected_success if row["name"] == "Candidate acceptance required gate")
+        downstream["conclusion"] = "success"
+        with self.assertRaisesRegex(operator_provisioner.ProvisionError, "preflight_skipped_job_set_mismatch"):
+            operator_provisioner.verify_preflight_job_set(unexpected_success, mode="preflight")
 
     def test_operator_attestation_accepts_only_unique_fully_bound_match(self) -> None:
         repository = operator_provisioner.REPOSITORY

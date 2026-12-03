@@ -504,7 +504,29 @@ PREFLIGHT_ALLOWED_SKIPPED_JOBS = frozenset({
     "Validate exact security provenance",
     "Production preflight",
     "Deploy production",
-    "Dispatch automatic post-deploy live QA",
+    "Exact target artifact acceptance",
+    "Exact baseline journeys and migration compatibility",
+    "Candidate acceptance required gate",
+})
+
+PREFLIGHT_EXPECTED_JOB_NAMES = frozenset({
+    "Validate deployment dispatch",
+    "Validate exact classifier artifact before build",
+    "Build deterministic host-tools bundle in CI",
+    "Verify immutable production host capabilities",
+    "Authenticate active production baseline and cumulative route",
+    "Publish exact non-runtime no-op source receipt",
+    "Authenticate exact report-only failed release and active baseline",
+    "Dispatch exact-target baseline runtime proof",
+    "Validate exact-target baseline runtime proof",
+    "Build immutable release artifact in CI",
+    "Build deploy-only immutable release artifact in CI",
+    "Validate exact security provenance",
+    "Production preflight",
+    "Exact target artifact acceptance",
+    "Exact baseline journeys and migration compatibility",
+    "Candidate acceptance required gate",
+    "Deploy production",
 })
 
 
@@ -514,6 +536,8 @@ def verify_preflight_job_set(jobs: list[dict[str, Any]], *, mode: str) -> dict[s
     names = [row.get("name") for row in jobs]
     if any(not isinstance(name, str) or not name for name in names) or len(set(names)) != len(names):
         stop("preflight_job_names_invalid")
+    if set(names) != PREFLIGHT_EXPECTED_JOB_NAMES:
+        stop("preflight_job_graph_mismatch")
     validate = require_success_job(jobs, "Validate deployment dispatch")
     build = require_success_job(jobs, "Build deterministic host-tools bundle in CI")
     build_steps = build.get("steps")
@@ -540,8 +564,8 @@ def verify_preflight_job_set(jobs: list[dict[str, Any]], *, mode: str) -> dict[s
     if host_gate[0].get("status") != "completed" or host_gate[0].get("conclusion") != "failure":
         stop("preflight_failure_set")
     skipped = [row for row in jobs if row.get("conclusion") == "skipped"]
-    if any(row.get("name") not in PREFLIGHT_ALLOWED_SKIPPED_JOBS for row in skipped):
-        stop("preflight_unexpected_skipped_job")
+    if {row.get("name") for row in skipped} != PREFLIGHT_ALLOWED_SKIPPED_JOBS:
+        stop("preflight_skipped_job_set_mismatch")
     # This job is intentionally not applicable to a read-only preflight. The
     # dispatch-input artifact proves the mode before this function is called.
     not_applicable = [row for row in skipped if row.get("name") == "Validate exact classifier artifact before build"]
