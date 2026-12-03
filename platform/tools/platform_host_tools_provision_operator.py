@@ -40,6 +40,10 @@ REPOSITORY = "StrayForest/old_sparky"
 TARGET_RE = re.compile(r"^[0-9a-f]{40}$")
 ID_RE = re.compile(r"^[1-9][0-9]{0,31}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+# The currently supported active release baseline is the v4 generation. The
+# candidate bundle may be a newer toolset, so active verification must remain
+# bound to this owner-defined baseline rather than the candidate's version.
+ACTIVE_HOST_TOOLS_TOOLSET_VERSION = "production-host-tools-v4"
 SUDO_HOST_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 APP = Path("/opt/oldsparky/platform")
 SHARED = APP / "shared"
@@ -1522,7 +1526,7 @@ def active_lock_bootstrap(
     try:
         installed = bundle_module.verify_installed_generation(
             generation, expected_source_sha=active_sha,
-            expected_toolset_version=bundle_module.TOOLSET_VERSION,
+            expected_toolset_version=ACTIVE_HOST_TOOLS_TOOLSET_VERSION,
         )
     except Exception:
         stop("active_host_generation_validation")

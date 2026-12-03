@@ -2628,7 +2628,6 @@ class HostToolsBundleTests(unittest.TestCase):
             target.parent.mkdir(parents=True, exist_ok=True)
             if relative in {
                 "platform/tools/platform_host_tools_pin.py",
-                "platform/tools/platform_host_tools_bundle.py",
                 "platform/contracts/host_tools_pin.json",
             }:
                 target.write_bytes(self._pinned_source_bytes(relative))
@@ -2818,6 +2817,31 @@ class HostToolsBundleTests(unittest.TestCase):
                     source_root, target_sha=target_sha, target_host_tools_sha=target_host_sha, app_root=app,
                     generation_root=generation_root,
                 )
+            active_generation = generation_root / PIN_SHA
+            manifest_path = active_generation / "manifest.json"
+            active_manifest_bytes = manifest_path.read_bytes()
+            active_manifest = json.loads(active_manifest_bytes)
+            self.assertEqual(active_manifest["toolset_version"], "production-host-tools-v4")
+            self.assertEqual(bundle.TOOLSET_VERSION, "production-host-tools-v5")
+            manifest_path.chmod(0o644)
+            active_manifest["toolset_version"] = bundle.TOOLSET_VERSION
+            manifest_path.write_text(
+                json.dumps(active_manifest, sort_keys=True, separators=(",", ":")) + "\n", encoding="ascii",
+            )
+            manifest_path.chmod(0o444)
+            try:
+                with self._operator_root_owner_fixture(source_root, app):
+                    with self.assertRaisesRegex(
+                        operator_provisioner.ProvisionError, "active_host_generation_validation",
+                    ):
+                        operator_provisioner.active_lock_bootstrap(
+                            source_root, target_sha=target_sha, target_host_tools_sha=target_host_sha, app_root=app,
+                            generation_root=generation_root,
+                        )
+            finally:
+                manifest_path.chmod(0o644)
+                manifest_path.write_bytes(active_manifest_bytes)
+                manifest_path.chmod(0o444)
             self.assertEqual(snapshot["active_pin_sha"], PIN_SHA)
             self.assertEqual(
                 Path(snapshot["lock_helper_path"]), generation_root / PIN_SHA / "platform_release_lock.sh",
