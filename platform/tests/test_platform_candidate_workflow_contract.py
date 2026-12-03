@@ -11,6 +11,7 @@ import textwrap
 import zipfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tools import platform_candidate_acceptance as candidate_acceptance
 from tools import platform_host_tools_bundle as host_tools
@@ -245,6 +246,90 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         self.assertIn("payload.get(\"digest\") != f\"sha256:{digest}\"", target)
         self.assertIn("original baseline RELEASE.json differs from the live host identity", target)
         self.assertIn("candidate-acceptance-inputs-${{ github.run_id }}-${{ github.run_attempt }}", target)
+
+        producer_source = (
+            REPOSITORY_ROOT / "platform/tools/platform_candidate_acceptance.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn(
+            "archive_copy, checksum = _acceptance_staging_paths(root, args.release_slug)",
+            producer_source,
+        )
+        self.assertIn("_validate_staged_release_artifact(", producer_source)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir) / "candidate-acceptance-work"
+            root.mkdir(mode=0o700)
+            archive_copy, checksum = candidate_acceptance._acceptance_staging_paths(
+                root, "gha-47127117439-1-c6ed5725c40f"
+            )
+            app = root / "app"
+            app.mkdir(mode=0o700)
+            archive_copy.write_bytes(b"candidate release archive")
+            checksum.write_text(f"{'0' * 64}  {archive_copy.name}\n", encoding="ascii")
+            self.assertEqual(
+                checksum,
+                archive_copy.with_name(f"{archive_copy.name}.sha256"),
+            )
+            self.assertTrue(archive_copy.is_file())
+            self.assertTrue(checksum.is_file())
+            self.assertEqual(
+                checksum.read_text(encoding="ascii"),
+                f"{'0' * 64}  {archive_copy.name}\n",
+            )
+
+            for failed_phase in ("verify", "extract"):
+                with self.subTest(failed_phase=failed_phase):
+                    calls: list[list[str]] = []
+
+                    def run(command: list[str], **_kwargs: object) -> None:
+                        calls.append(command)
+                        is_validator = command[:3] == ["sudo", "/usr/bin/python3", "-I"]
+                        is_extract = "--extract-to" in command
+                        if is_validator and (
+                            (failed_phase == "verify" and not is_extract)
+                            or (failed_phase == "extract" and is_extract)
+                        ):
+                            raise candidate_acceptance.subprocess.CalledProcessError(
+                                1, command
+                            )
+
+                    with mock.patch.object(
+                        candidate_acceptance.subprocess, "run", side_effect=run
+                    ):
+                        with self.assertRaises(
+                            candidate_acceptance.subprocess.CalledProcessError
+                        ):
+                            candidate_acceptance._validate_staged_release_artifact(
+                                root=root,
+                                archive_copy=archive_copy,
+                                checksum=checksum,
+                                app=app,
+                                validator=Path(
+                                    "/tools/platform_validate_release_artifact.py"
+                                ),
+                                release_slug="gha-47127117439-1-c6ed5725c40f",
+                                expected_source_sha=(
+                                    "c6ed5725c40f997b8aadf3af9303dddb6f2813b2"
+                                ),
+                                owner=1234,
+                                group=1234,
+                            )
+
+                    self.assertEqual(calls[0][:3], ["sudo", "chown", "root:root"])
+                    self.assertEqual(
+                        calls[0][3:],
+                        [str(root), str(archive_copy), str(checksum), str(app)],
+                    )
+                    validator_calls = [
+                        command
+                        for command in calls
+                        if command[:3] == ["sudo", "/usr/bin/python3", "-I"]
+                    ]
+                    self.assertEqual(len(validator_calls), 1 if failed_phase == "verify" else 2)
+                    for command in validator_calls:
+                        self.assertEqual(command[command.index("--artifact") + 1], str(archive_copy))
+                        self.assertEqual(command[command.index("--checksum") + 1], str(checksum))
+                    self.assertEqual(calls[-2], ["sudo", "chown", "1234:1234", str(root)])
+                    self.assertEqual(calls[-1], ["sudo", "chown", "-R", "1234:1234", str(app)])
 
     def test_baseline_compatibility_and_acceptance_share_one_verified_artifact(self) -> None:
         baseline = _job_block(self.source, "baseline-candidate-acceptance")

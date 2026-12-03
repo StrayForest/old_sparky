@@ -266,6 +266,79 @@ def _validate_report(path: Path, *, source_sha: str, release_slug: str, run_id: 
     return report, _sha(path)
 
 
+def _acceptance_staging_paths(root: Path, release_slug: str) -> tuple[Path, Path]:
+    archive_copy = root / f"{release_slug}.tar.gz"
+    checksum = archive_copy.with_name(f"{archive_copy.name}.sha256")
+    return archive_copy, checksum
+
+
+def _validate_staged_release_artifact(
+    *,
+    root: Path,
+    archive_copy: Path,
+    checksum: Path,
+    app: Path,
+    validator: Path,
+    release_slug: str,
+    expected_source_sha: str,
+    owner: int,
+    group: int,
+) -> None:
+    try:
+        subprocess.run(
+            [
+                "sudo", "chown", "root:root", str(root), str(archive_copy),
+                str(checksum), str(app),
+            ],
+            check=True,
+            timeout=30,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        subprocess.run(
+            [
+                "sudo",
+                "/usr/bin/python3",
+                "-I",
+                str(validator),
+                "--artifact", str(archive_copy), "--checksum", str(checksum),
+                "--release-slug", release_slug, "--expected-source-commit", expected_source_sha,
+            ],
+            check=True,
+            timeout=120,
+        )
+        subprocess.run(
+            [
+                "sudo",
+                "/usr/bin/python3",
+                "-I",
+                str(validator),
+                "--artifact", str(archive_copy), "--checksum", str(checksum),
+                "--release-slug", release_slug, "--expected-source-commit", expected_source_sha,
+                "--extract-to", str(app),
+            ],
+            check=True,
+            timeout=180,
+        )
+    finally:
+        try:
+            subprocess.run(
+                ["sudo", "chown", f"{owner}:{group}", str(root)],
+                check=True,
+                timeout=30,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        finally:
+            subprocess.run(
+                ["sudo", "chown", "-R", f"{owner}:{group}", str(app)],
+                check=True,
+                timeout=120,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
+
 def run_acceptance(args: argparse.Namespace) -> None:
     archive = args.release_archive.resolve(strict=True)
     if archive.stat().st_size > MAX_ARCHIVE_BYTES or _sha(archive) != args.archive_sha256:
@@ -277,25 +350,28 @@ def run_acceptance(args: argparse.Namespace) -> None:
     os.chmod(root, 0o700)
     owner = os.geteuid()
     validator = Path(__file__).resolve().with_name("platform_validate_release_artifact.py")
-    checksum = root / "artifact.tar.gz.sha256"
-    checksum.write_text(f"{args.archive_sha256}  {args.release_slug}.tar.gz\n", encoding="ascii")
-    archive_copy = root / f"{args.release_slug}.tar.gz"
+    archive_copy, checksum = _acceptance_staging_paths(root, args.release_slug)
+    checksum.write_text(f"{args.archive_sha256}  {archive_copy.name}\n", encoding="ascii")
     shutil.copyfile(archive, archive_copy)
     app = root / "app"
     app.mkdir(mode=0o700)
-    subprocess.run(["sudo", "chown", "root:root", str(archive_copy), str(checksum), str(app)],
-                   check=True, timeout=30, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    subprocess.run(["sudo", "/usr/bin/python3", "-I", str(validator), "--artifact", str(archive_copy),
-                    "--checksum", str(checksum), "--release-slug", args.release_slug,
-                    "--expected-source-commit", args.expected_source_sha], check=True, timeout=120)
-    subprocess.run(["sudo", "/usr/bin/python3", "-I", str(validator), "--artifact", str(archive_copy),
-                    "--checksum", str(checksum), "--release-slug", args.release_slug,
-                    "--expected-source-commit", args.expected_source_sha, "--extract-to", str(app)],
-                   check=True, timeout=180)
+    try:
+        _validate_staged_release_artifact(
+            root=root,
+            archive_copy=archive_copy,
+            checksum=checksum,
+            app=app,
+            validator=validator,
+            release_slug=args.release_slug,
+            expected_source_sha=args.expected_source_sha,
+            owner=owner,
+            group=os.getegid(),
+        )
+    except Exception:
+        shutil.rmtree(root)
+        raise
     for path in (archive_copy, checksum):
         path.unlink()
-    os.chown(app, owner, -1)
-    subprocess.run(["sudo", "chown", "-R", f"{owner}:{os.getegid()}", str(app)], check=True, timeout=120)
     candidate = app / args.release_slug
     release_file = candidate / "RELEASE.json"
     metadata = json.loads(release_file.read_text(encoding="ascii"))
