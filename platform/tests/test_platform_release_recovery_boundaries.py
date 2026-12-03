@@ -5716,26 +5716,26 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         recovery_step = self.root / "retained-recovery-step"
         self.instrument_gated_rollback_failure_steps(recovery, recovery_step)
         recovery_text = recovery.read_text(encoding="utf-8")
-        recover_pending_branch = (
-            '  elif [[ "$PENDING_OPERATION" == "rollback" \\\n'
-            '    && "$PENDING_PHASE" == "rollback-cache-purged" ]]; then\n'
-        )
+        gated_finish_start = "finish_gated_rollback() {"
+        gated_finish_end = "\nresume_gated_rollback_before_runtime() {"
         retained_cleanup = (
-            '    /usr/bin/python3 -I "$TRANSACTION_TOOL" complete \\\n'
-            '      --retain-receipt --state "$TRANSACTION_STATE"\n'
+            '  /usr/bin/python3 -I "$TRANSACTION_TOOL" complete \\\n'
+            '    --retain-receipt --state "$TRANSACTION_STATE" >/dev/null 2>/dev/null || '
+            '{ test_record_gated_recovery_failure complete_retained; return 1; }\n'
         )
-        self.assertEqual(recovery_text.count(recover_pending_branch), 1)
-        recover_pending_body = recovery_text.split(recover_pending_branch, 1)[1].split(
-            "\n  elif ", 1
+        self.assertEqual(recovery_text.count(gated_finish_start), 1)
+        self.assertEqual(recovery_text.count(gated_finish_end), 1)
+        gated_finish_body = recovery_text.split(gated_finish_start, 1)[1].split(
+            gated_finish_end, 1
         )[0]
-        self.assertEqual(recover_pending_body.count(retained_cleanup), 1)
+        self.assertEqual(gated_finish_body.count(retained_cleanup), 1)
         self.assertEqual(recovery_text.count(retained_cleanup), 1)
         recovery.write_text(
             recovery_text.replace(
                 retained_cleanup,
                 retained_cleanup
-                + f"    printf '%s\\n' gated_complete_retained > {shlex.quote(str(fault_reached))}\n"
-                + '    /bin/kill -KILL "$$"\n',
+                + f"  printf '%s\\n' gated_complete_retained > {shlex.quote(str(fault_reached))}\n"
+                + '  /bin/kill -KILL "$$"\n',
                 1,
             ),
             encoding="utf-8",
