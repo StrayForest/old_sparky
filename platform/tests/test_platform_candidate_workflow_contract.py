@@ -500,6 +500,87 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         self.assertEqual(safe_manifest_line, "candidate-fixture: phase=fetch-public stage=manifest reason=manifest")
         self.assertNotIn(private_manifest_text, safe_manifest_line)
 
+        patch_ids = tuple(
+            str(value)
+            for value in (
+                1848664643342973,
+                1848664643342974,
+                1848664643342975,
+                1848664643342976,
+            )
+        )
+        index_payload = {"patches": [{"id": patch_id} for patch_id in patch_ids]}
+        synthetic_public_responses = {
+            fixture_module.PATCH_INDEX_URL: (
+                json.dumps(index_payload, separators=(",", ":")).encode(),
+                "application/json",
+            )
+        }
+        for patch_id in patch_ids:
+            synthetic_public_responses[
+                fixture_module.PATCH_DETAIL_URL.format(patch_id=patch_id)
+            ] = (
+                json.dumps(
+                    {"id": patch_id, "sections": [{"title": "synthetic"}]},
+                    separators=(",", ":"),
+                ).encode(),
+                "application/json",
+            )
+        synthetic_png = b"\x89PNG\r\n\x1a\nsynthetic-image"
+        synthetic_public_responses.update(
+            {url: (synthetic_png, "image/png") for url in fixture_module.IMAGE_PROBE_URLS}
+        )
+        fetched_urls: list[str] = []
+
+        def fake_public_fetch(url: str, **_kwargs: object) -> tuple[bytes, str]:
+            fetched_urls.append(url)
+            return synthetic_public_responses[url]
+
+        with tempfile.TemporaryDirectory(prefix="candidate-public-manifest-") as temporary:
+            public_root = Path(temporary)
+            public_fixture_dir = public_root / "fixture"
+            public_manifest_path = public_fixture_dir / "manifest.json"
+            with mock.patch.object(
+                fixture_module,
+                "_fetch_public_bytes",
+                side_effect=fake_public_fetch,
+            ) as public_fetch_mock, mock.patch.object(
+                fixture_module.urllib.request,
+                "build_opener",
+                side_effect=AssertionError("synthetic fetch must not open a network connection"),
+            ):
+                fixture_module.fetch_public(
+                    public_fixture_dir,
+                    public_manifest_path,
+                    "1ae24d0865d7a4209966ab1550d8fb95a383781b",
+                    "47174699608-1",
+                )
+            self.assertEqual(len(fetched_urls), 7)
+            self.assertEqual(fetched_urls[0], fixture_module.PATCH_INDEX_URL)
+            self.assertEqual(fetched_urls[1:5], [
+                fixture_module.PATCH_DETAIL_URL.format(patch_id=patch_id)
+                for patch_id in patch_ids
+            ])
+            self.assertEqual(fetched_urls[5:], list(fixture_module.IMAGE_PROBE_URLS))
+            self.assertEqual(public_fetch_mock.call_count, 7)
+            manifest, manifest_sha256 = fixture_module.validate_public_manifest(
+                public_manifest_path,
+                public_fixture_dir,
+            )
+            self.assertEqual(
+                manifest["expected_source_sha"],
+                "1ae24d0865d7a4209966ab1550d8fb95a383781b",
+            )
+            self.assertEqual(manifest["run_id"], "47174699608-1")
+            self.assertEqual(len(manifest["patch_details"]), 4)
+            self.assertEqual(len(manifest["image_probes"]), 2)
+            self.assertRegex(manifest_sha256, r"^[a-f0-9]{64}$")
+            index_path = public_fixture_dir / "patch-index.json"
+            index_path.write_bytes(index_path.read_bytes() + b" ")
+            with self.assertRaises(fixture_module.FixtureError) as tampered_payload:
+                fixture_module.validate_public_manifest(public_manifest_path, public_fixture_dir)
+            self.assertEqual(tampered_payload.exception.reason_code, "fixture_error")
+
         timeout_response = fake_response(b"", "application/json", include_length=False)
         timeout_response.read1.side_effect = TimeoutError("private timeout detail")
         timeout_opener = mock.Mock()

@@ -710,7 +710,7 @@ def fetch_public(output_dir: Path, manifest_path: Path, expected_source_sha: str
     with _public_fetch_stage("image", "structure"):
         image_dir = output_dir / "images"
         image_dir.mkdir(mode=0o700)
-    for index, url in enumerate(IMAGE_PROBE_URLS):
+    for probe_index, url in enumerate(IMAGE_PROBE_URLS):
         with _public_fetch_stage("image", "structure"):
             body, content_type = _fetch_public_bytes(
                 url,
@@ -723,7 +723,7 @@ def fetch_public(output_dir: Path, manifest_path: Path, expected_source_sha: str
                 raise FixtureError("public image fixture exceeds aggregate bound", reason_code="size")
             if body[:8] != b"\x89PNG\r\n\x1a\n":
                 raise FixtureError("public image probe bytes are invalid", reason_code="structure")
-            relative = f"images/probe-{index + 1}.png"
+            relative = f"images/probe-{probe_index + 1}.png"
             _write_public_fixture(output_dir / relative, body, stage_code="image")
             image_probes.append({
                 "url": url,
