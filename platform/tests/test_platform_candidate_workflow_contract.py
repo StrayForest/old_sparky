@@ -311,15 +311,20 @@ class CandidateWorkflowContractTests(unittest.TestCase):
             if isinstance(node, ast.AsyncFunctionDef) and node.name == "_verify_services"
         )
         identity_calls = [
-            ast.unparse(node)
+            node
             for node in ast.walk(verifier)
             if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
             and node.func.id == "_validate_postgres_identity"
         ]
+        self.assertEqual(len(identity_calls), 1)
+        expected_identity_call = ast.parse(
+            "_validate_postgres_identity(pg['database'], pg['user'], pg['schema'])",
+            mode="eval",
+        ).body
         self.assertEqual(
-            identity_calls,
-            ['_validate_postgres_identity(pg["database"], pg["user"], pg["schema"])'],
+            ast.dump(identity_calls[0], include_attributes=False),
+            ast.dump(expected_identity_call, include_attributes=False),
         )
         self.assertIn("platformdb_test", target)
         self.assertNotIn("platformdb_candidate", target + baseline)
