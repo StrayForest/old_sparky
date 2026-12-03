@@ -2549,8 +2549,14 @@ class HostToolsBundleTests(unittest.TestCase):
         self.assertNotIn("25c67089fdfca99f58d801cc529bb0e987f5ecf8", adr)
 
     def _installed_generation_fixture(
-        self, root: Path, *, toolset_version: str | None = None, source_from_pin: bool = False
+        self,
+        root: Path,
+        *,
+        toolset_version: str | None = None,
+        source_from_pin: bool = False,
+        source_sha: str | None = None,
     ) -> Path:
+        generation_source_sha = source_sha or PIN_SHA
         active_pin = pin._read_pin(REPO_ROOT)
         active_pin_paths = {
             str(record["path"]).removeprefix("platform/tools/")
@@ -2583,13 +2589,13 @@ class HostToolsBundleTests(unittest.TestCase):
             {
                 "path": "capabilities.txt",
                 "sha256": hashlib.sha256(
-                    bundle._capabilities_text(PIN_SHA, layout)
+                    bundle._capabilities_text(generation_source_sha, layout)
                 ).hexdigest(),
                 "mode": bundle.DATA_MODE,
             }
         )
         records.sort(key=lambda record: str(record["path"]))
-        manifest = bundle._manifest(PIN_SHA, records, layout)
+        manifest = bundle._manifest(generation_source_sha, records, layout)
         verified = {
             "manifest": manifest,
             "members": {
@@ -2601,7 +2607,7 @@ class HostToolsBundleTests(unittest.TestCase):
                     )
                     for name in names
                 },
-                "capabilities.txt": bundle._capabilities_text(PIN_SHA, layout),
+                "capabilities.txt": bundle._capabilities_text(generation_source_sha, layout),
                 "manifest.json": bundle._canonical_json(manifest),
             },
         }
@@ -2620,7 +2626,7 @@ class HostToolsBundleTests(unittest.TestCase):
         generation.chmod(0o555)
         return generation
 
-    def _operator_lock_bootstrap_fixture(self, root: Path) -> tuple[Path, Path, Path, str, str]:
+    def _operator_lock_bootstrap_fixture(self, root: Path) -> tuple[Path, Path, Path, str, str, str]:
         source_root = root / "source-checkout"
         for relative in operator_provisioner.TRUSTED_SOURCE_PATHS:
             source = REPO_ROOT / relative
@@ -2663,7 +2669,8 @@ class HostToolsBundleTests(unittest.TestCase):
         releases = app / "releases"
         release = releases / "active-release"
         release.mkdir(parents=True)
-        flattened = self._flattened_release_pin_fixture(root / "flattened")
+        active_host_sha = "b" * 40
+        flattened = self._flattened_active_v4_release_pin_fixture(root / "flattened", active_host_sha)
         shutil.copytree(flattened / "tools", release / "tools")
         shutil.copytree(flattened / "contracts", release / "contracts")
         (release / "contracts/host_tools_pin.json").chmod(0o644)
@@ -2679,11 +2686,13 @@ class HostToolsBundleTests(unittest.TestCase):
         staged_root.mkdir()
         staged = self._installed_generation_fixture(
             staged_root,
+            toolset_version="production-host-tools-v4",
             source_from_pin=True,
+            source_sha=active_host_sha,
         )
-        shutil.copytree(staged, generation_root / PIN_SHA, copy_function=shutil.copy2)
-        (generation_root / PIN_SHA).chmod(0o555)
-        return source_root, app, generation_root, target_sha, "a" * 40
+        shutil.copytree(staged, generation_root / active_host_sha, copy_function=shutil.copy2)
+        (generation_root / active_host_sha).chmod(0o555)
+        return source_root, app, generation_root, target_sha, "a" * 40, active_host_sha
 
     @contextmanager
     def _operator_root_owner_fixture(
@@ -2770,6 +2779,41 @@ class HostToolsBundleTests(unittest.TestCase):
             target.chmod(stat.S_IMODE(source.stat().st_mode))
         return release
 
+    def _flattened_active_v4_release_pin_fixture(
+        self, root: Path, active_host_sha: str,
+    ) -> Path:
+        release = root / "active-v4-release"
+        tools_dir = release / "tools"
+        contracts_dir = release / "contracts"
+        tools_dir.mkdir(parents=True)
+        contracts_dir.mkdir()
+        closure = []
+        names = pin.CPU_DIAGNOSTIC_HOST_TOOL_NAMES
+        for name in names:
+            source = TOOLS_ROOT / name
+            data = self._pinned_source_bytes(f"platform/tools/{name}")
+            mode = stat.S_IMODE(source.stat().st_mode)
+            closure.append({
+                "mode": mode, "path": f"platform/tools/{name}",
+                "sha256": hashlib.sha256(data).hexdigest(),
+            })
+            target = tools_dir / name
+            target.write_bytes(data)
+            target.chmod(mode)
+        for name in ("platform_host_tools_bundle.py", "platform_host_tools_pin.py"):
+            source = TOOLS_ROOT / name
+            target = tools_dir / name
+            target.write_bytes(self._pinned_source_bytes(f"platform/tools/{name}"))
+            target.chmod(stat.S_IMODE(source.stat().st_mode))
+        contract = {
+            "schema": pin.SCHEMA, "repository": pin.EXPECTED_REPOSITORY,
+            "host_tools_sha": active_host_sha, "closure": closure,
+        }
+        (contracts_dir / "host_tools_pin.json").write_text(
+            json.dumps(contract, sort_keys=True, separators=(",", ":")) + "\n", encoding="ascii",
+        )
+        return release
+
     @staticmethod
     def _pinned_source_bytes(relative: str) -> bytes:
         completed = subprocess.run(
@@ -2780,7 +2824,9 @@ class HostToolsBundleTests(unittest.TestCase):
 
     def test_operator_lock_bootstrap_binds_active_pin_and_immutable_generation(self) -> None:
         with tempfile.TemporaryDirectory(prefix="host-tools-lock-bootstrap-") as temporary:
-            source_root, app, generation_root, target_sha, target_host_sha = self._operator_lock_bootstrap_fixture(Path(temporary))
+            (
+                source_root, app, generation_root, target_sha, target_host_sha, active_host_sha,
+            ) = self._operator_lock_bootstrap_fixture(Path(temporary))
             if (os.geteuid(), os.getegid()) != (0, 0):
                 with self.assertRaisesRegex(
                     operator_provisioner.ProvisionError, "active_lock_bootstrap_directory_metadata",
@@ -2817,7 +2863,7 @@ class HostToolsBundleTests(unittest.TestCase):
                     source_root, target_sha=target_sha, target_host_tools_sha=target_host_sha, app_root=app,
                     generation_root=generation_root,
                 )
-            active_generation = generation_root / PIN_SHA
+            active_generation = generation_root / active_host_sha
             manifest_path = active_generation / "manifest.json"
             active_manifest_bytes = manifest_path.read_bytes()
             active_manifest = json.loads(active_manifest_bytes)
@@ -2842,9 +2888,9 @@ class HostToolsBundleTests(unittest.TestCase):
                 manifest_path.chmod(0o644)
                 manifest_path.write_bytes(active_manifest_bytes)
                 manifest_path.chmod(0o444)
-            self.assertEqual(snapshot["active_pin_sha"], PIN_SHA)
+            self.assertEqual(snapshot["active_pin_sha"], active_host_sha)
             self.assertEqual(
-                Path(snapshot["lock_helper_path"]), generation_root / PIN_SHA / "platform_release_lock.sh",
+                Path(snapshot["lock_helper_path"]), generation_root / active_host_sha / "platform_release_lock.sh",
             )
             self.assertEqual(
                 snapshot["lock_helper_sha256"],
@@ -2857,7 +2903,9 @@ class HostToolsBundleTests(unittest.TestCase):
 
     def test_operator_lock_bootstrap_rejects_active_source_and_helper_drift(self) -> None:
         with tempfile.TemporaryDirectory(prefix="host-tools-lock-bootstrap-drift-") as temporary:
-            source_root, app, generation_root, target_sha, target_host_sha = self._operator_lock_bootstrap_fixture(Path(temporary))
+            (
+                source_root, app, generation_root, target_sha, target_host_sha, active_host_sha,
+            ) = self._operator_lock_bootstrap_fixture(Path(temporary))
             with self._operator_root_owner_fixture(source_root, app):
                 snapshot = operator_provisioner.active_lock_bootstrap(
                     source_root, target_sha=target_sha, target_host_tools_sha=target_host_sha, app_root=app,
@@ -2932,7 +2980,7 @@ class HostToolsBundleTests(unittest.TestCase):
                         app_root=app, generation_root=generation_root,
                     )
                 pin_path.write_text(json.dumps(pin._read_pin(REPO_ROOT), sort_keys=True, separators=(",", ":")) + "\n", encoding="ascii")
-                lock_helper = generation_root / PIN_SHA / "platform_release_lock.sh"
+                lock_helper = generation_root / active_host_sha / "platform_release_lock.sh"
                 os.chmod(lock_helper, 0o644)
                 lock_helper.write_bytes(lock_helper.read_bytes() + b"\n# drift\n")
                 os.chmod(lock_helper, 0o555)
