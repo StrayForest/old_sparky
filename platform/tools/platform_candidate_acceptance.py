@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -44,10 +45,19 @@ REQUIRED_JOURNEYS = [
     for journey in _PUBLIC_JOURNEYS
     ] + ["candidate:user-workflow@desktop-chromium"]
 MAX_ARCHIVE_BYTES = 2_000_000_000
+CANDIDATE_ERROR_REASONS = frozenset({
+    "candidate_error",
+    "postgres_service_id",
+    "postgres_service_inspect",
+    "postgres_service_state",
+    "postgres_service_endpoint",
+})
 
 
 class CandidateError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, reason_code: str = "candidate_error") -> None:
+        super().__init__(message)
+        self.reason_code = reason_code if reason_code in CANDIDATE_ERROR_REASONS else "candidate_error"
 
 
 def _validate_baseline_runtime_proof_policy(
@@ -279,6 +289,68 @@ def _candidate_test_database_url(test_password: str) -> str:
     )
 
 
+def _candidate_postgres_server_address(service_id: str) -> str:
+    if re.fullmatch(r"[a-f0-9]{64}", service_id) is None:
+        raise CandidateError("candidate PostgreSQL service identity is malformed", reason_code="postgres_service_id")
+    inspect_format = (
+        '{{.Id}}{{"\\n"}}'
+        '{{.State.Running}}{{range .NetworkSettings.Networks}}{{"\\n"}}'
+        "{{.IPAddress}}{{end}}"
+    )
+    try:
+        result = subprocess.run(
+            ["docker", "inspect", "--format", inspect_format, service_id],
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise CandidateError(
+            "candidate PostgreSQL service identity is unavailable",
+            reason_code="postgres_service_inspect",
+        ) from exc
+    if result.returncode != 0:
+        raise CandidateError(
+            "candidate PostgreSQL service identity is unavailable",
+            reason_code="postgres_service_inspect",
+        )
+    rows = result.stdout.splitlines()
+    if len(rows) < 2 or rows[0] != service_id or rows[1] != "true":
+        raise CandidateError("candidate PostgreSQL service identity is invalid", reason_code="postgres_service_state")
+    addresses = {row.strip() for row in rows[2:] if row.strip()}
+    if len(addresses) != 1:
+        raise CandidateError(
+            "candidate PostgreSQL service endpoint is ambiguous",
+            reason_code="postgres_service_endpoint",
+        )
+    try:
+        address = ipaddress.ip_address(next(iter(addresses)))
+    except ValueError as exc:
+        raise CandidateError(
+            "candidate PostgreSQL service endpoint is invalid",
+            reason_code="postgres_service_endpoint",
+        ) from exc
+    rfc1918 = (
+        ipaddress.ip_network("10.0.0.0/8"),
+        ipaddress.ip_network("172.16.0.0/12"),
+        ipaddress.ip_network("192.168.0.0/16"),
+    )
+    if not isinstance(address, ipaddress.IPv4Address) or not any(address in network for network in rfc1918):
+        raise CandidateError(
+            "candidate PostgreSQL service endpoint is outside its private network",
+            reason_code="postgres_service_endpoint",
+        )
+    return address.compressed
+
+
+def _safe_candidate_error_line(error: Exception) -> str:
+    if isinstance(error, CandidateError) and error.reason_code != "candidate_error":
+        return f"candidate-acceptance: failed reason={error.reason_code}"
+    return f"candidate-acceptance: failed ({type(error).__name__})"
+
+
 def _validate_staged_release_artifact(
     *,
     root: Path,
@@ -352,6 +424,8 @@ def run_acceptance(args: argparse.Namespace) -> None:
         raise CandidateError("candidate archive digest or size is invalid")
     if not SHA_RE.fullmatch(args.expected_source_sha) or not SLUG_RE.fullmatch(args.release_slug):
         raise CandidateError("candidate release identity is malformed")
+    postgres_service_id = os.environ.get("PLATFORM_CANDIDATE_POSTGRES_SERVICE_ID", "")
+    postgres_server_address = _candidate_postgres_server_address(postgres_service_id)
     runner_temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
     root = Path(tempfile.mkdtemp(prefix=".candidate-acceptance-work-", dir=runner_temp))
     os.chmod(root, 0o700)
@@ -434,6 +508,8 @@ def run_acceptance(args: argparse.Namespace) -> None:
         "PLATFORM_CANDIDATE_PUBLIC_FIXTURE_MANIFEST": str(manifest_path),
         "PLATFORM_CANDIDATE_ARCHIVE_SHA256": args.archive_sha256,
     }
+    fixture_env = dict(child_env)
+    fixture_env["PLATFORM_CANDIDATE_POSTGRES_SERVER_ADDR"] = postgres_server_address
     processes: list[subprocess.Popen[bytes]] = []
     gateway: CandidateGateway | None = None
     fixture_setup_started = False
@@ -474,22 +550,22 @@ def run_acceptance(args: argparse.Namespace) -> None:
 
         _run([sys.executable, str(fixture), "fetch-public", "--output-dir", str(fixture_dir),
               "--manifest", str(manifest_path), "--expected-source-sha", args.expected_source_sha,
-              "--run-id", run_id], cwd=candidate, env=child_env, timeout=120)
+              "--run-id", run_id], cwd=candidate, env=fixture_env, timeout=120)
         fixture_setup_started = True
         _run([str(venv / "bin" / "python"), str(fixture), "prepare", "--marker", run_id,
-              "--receipt", str(receipt_path)], cwd=candidate, env=child_env, timeout=120)
+              "--receipt", str(receipt_path)], cwd=candidate, env=fixture_env, timeout=120)
         browser_env = dict(child_env)
         browser_env["PLATFORM_CANDIDATE_REPORT"] = str(report_path)
         web_dir = Path(__file__).resolve().parents[1] / "apps" / "platform_web"
         _run([str(web_dir / "node_modules" / ".bin" / "playwright"), "test", "--config",
               "tests/candidate-release/playwright.config.ts"], cwd=web_dir, env=browser_env, timeout=2400)
         _run([str(venv / "bin" / "python"), str(fixture), "cleanup", "--marker", run_id,
-              "--receipt", str(receipt_path)], cwd=candidate, env=child_env, timeout=180)
+              "--receipt", str(receipt_path)], cwd=candidate, env=fixture_env, timeout=180)
         fixture_cleanup_complete = True
         _run([str(venv / "bin" / "python"), str(fixture), "finalize-report", "--receipt", str(receipt_path),
               "--report", str(report_path), "--expected-source-sha", args.expected_source_sha,
               "--expected-marker", run_id, "--session-file", str(session_path)], cwd=candidate,
-             env=child_env, timeout=60)
+             env=fixture_env, timeout=60)
         report, report_digest = _validate_report(report_path, source_sha=args.expected_source_sha,
                                                  release_slug=args.release_slug, run_id=run_id,
                                                  fixture_receipt=receipt_path, session_file=session_path)
@@ -529,7 +605,7 @@ def run_acceptance(args: argparse.Namespace) -> None:
         if fixture_setup_started and not fixture_cleanup_complete and receipt_path.exists():
             try:
                 _run([str(venv / "bin" / "python"), str(fixture), "cleanup", "--marker", run_id,
-                      "--receipt", str(receipt_path)], cwd=candidate, env=child_env, timeout=180)
+                      "--receipt", str(receipt_path)], cwd=candidate, env=fixture_env, timeout=180)
             except Exception:
                 cleanup_errors.append("fixture cleanup could not prove absence")
         if gateway:
@@ -622,7 +698,7 @@ def main() -> int:
         run_acceptance(args)
         return 0
     except (CandidateError, OSError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
-        print(f"candidate-acceptance: failed ({type(exc).__name__})", file=sys.stderr)
+        print(_safe_candidate_error_line(exc), file=sys.stderr)
         return 1
 
 

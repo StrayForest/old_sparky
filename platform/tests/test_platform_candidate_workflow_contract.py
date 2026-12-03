@@ -232,6 +232,10 @@ class CandidateWorkflowContractTests(unittest.TestCase):
             self.assertIn("POSTGRES_DB: platformdb_test", block)
             self.assertIn("POSTGRES_USER: platform_candidate", block)
             self.assertIn(
+                "PLATFORM_CANDIDATE_POSTGRES_SERVICE_ID: ${{ job.services.postgres.id }}",
+                block,
+            )
+            self.assertIn(
                 '--health-cmd="pg_isready -U platform_candidate -d platformdb_test"',
                 block,
             )
@@ -297,6 +301,79 @@ class CandidateWorkflowContractTests(unittest.TestCase):
             ) as caught:
                 fixture_module._validate_postgres_identity(*identity)
             self.assertEqual(caught.exception.reason_code, "database_service_identity")
+        bridge_address = "172.18.0.2"
+        with mock.patch.dict(os.environ, {"PLATFORM_CANDIDATE_POSTGRES_SERVER_ADDR": bridge_address}):
+            fixture_module._validate_postgres_server_endpoint(bridge_address, 5432)
+            for server_addr, server_port in (
+                ("172.18.0.3", 5432),
+                (bridge_address, 5433),
+                ("127.0.0.1", 5432),
+            ):
+                with self.subTest(postgres_server_endpoint=(server_addr, server_port)), self.assertRaises(
+                    fixture_module.FixtureError
+                ) as caught:
+                    fixture_module._validate_postgres_server_endpoint(server_addr, server_port)
+                self.assertEqual(caught.exception.reason_code, "postgres_service_endpoint")
+        with mock.patch.dict(os.environ, {"PLATFORM_CANDIDATE_POSTGRES_SERVER_ADDR": "8.8.8.8"}):
+            with self.assertRaises(fixture_module.FixtureError) as caught:
+                fixture_module._validate_postgres_server_endpoint("8.8.8.8", 5432)
+        self.assertEqual(caught.exception.reason_code, "postgres_service_endpoint")
+
+        service_id = "a" * 64
+        inspect_success = subprocess.CompletedProcess(
+            ["docker", "inspect"], 0, stdout=f"{service_id}\ntrue\n{bridge_address}\n"
+        )
+        with mock.patch.object(candidate_acceptance.subprocess, "run", return_value=inspect_success) as inspect:
+            self.assertEqual(candidate_acceptance._candidate_postgres_server_address(service_id), bridge_address)
+        inspect_argv = inspect.call_args.args[0]
+        inspect_template = inspect_argv[3]
+        self.assertEqual(inspect_argv[:3], ["docker", "inspect", "--format"])
+        self.assertEqual(inspect_argv[-1], service_id)
+        self.assertIn(".Id", inspect_template)
+        self.assertIn(".State.Running", inspect_template)
+        self.assertIn(".NetworkSettings.Networks", inspect_template)
+        self.assertIn(".IPAddress", inspect_template)
+        self.assertNotIn(".Config", inspect_template)
+        self.assertNotIn(".Ports", inspect_template)
+        self.assertEqual(inspect.call_args.kwargs["timeout"], 10)
+        self.assertEqual(inspect.call_args.kwargs["stderr"], subprocess.DEVNULL)
+        for inspect_stdout, reason in (
+            (f"{'b' * 64}\ntrue\n{bridge_address}\n", "postgres_service_state"),
+            (f"{service_id}\nfalse\n{bridge_address}\n", "postgres_service_state"),
+            (f"{service_id}\ntrue\n{bridge_address}\n172.18.0.3\n", "postgres_service_endpoint"),
+            (f"{service_id}\ntrue\n8.8.8.8\n", "postgres_service_endpoint"),
+        ):
+            with mock.patch.object(
+                candidate_acceptance.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess(["docker", "inspect"], 0, stdout=inspect_stdout),
+            ):
+                with self.subTest(inspect_stdout=inspect_stdout), self.assertRaises(
+                    candidate_acceptance.CandidateError
+                ) as caught:
+                    candidate_acceptance._candidate_postgres_server_address(service_id)
+            self.assertEqual(caught.exception.reason_code, reason)
+        with mock.patch.object(
+            candidate_acceptance.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess(["docker", "inspect"], 1, stdout=""),
+        ):
+            with self.assertRaises(candidate_acceptance.CandidateError) as caught:
+                candidate_acceptance._candidate_postgres_server_address(service_id)
+        self.assertEqual(caught.exception.reason_code, "postgres_service_inspect")
+        with self.assertRaises(candidate_acceptance.CandidateError) as caught:
+            candidate_acceptance._candidate_postgres_server_address("bad-service-id")
+        self.assertEqual(caught.exception.reason_code, "postgres_service_id")
+        safe_runner_line = candidate_acceptance._safe_candidate_error_line(
+            candidate_acceptance.CandidateError("private inspect detail", reason_code="postgres_service_endpoint")
+        )
+        self.assertEqual(safe_runner_line, "candidate-acceptance: failed reason=postgres_service_endpoint")
+        self.assertNotIn("private inspect detail", safe_runner_line)
+        for reason in fixture_module.PREPARE_FAILURE_REASONS:
+            safe_prepare_line = fixture_module._safe_failure_line(
+                "prepare", fixture_module.FixtureError("private detail", reason_code=reason)
+            )
+            self.assertEqual(safe_prepare_line, f"candidate-fixture: phase=prepare reason={reason}")
         private_detail = "postgresql+asyncpg://platform_candidate:private-secret@127.0.0.1/private"
         safe_line = fixture_module._safe_failure_line(
             "prepare",
@@ -696,6 +773,33 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         self.assertEqual(
             ast.dump(identity_calls[0], include_attributes=False),
             ast.dump(expected_identity_call, include_attributes=False),
+        )
+        endpoint_calls = [
+            node
+            for node in ast.walk(verifier)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "_validate_postgres_server_endpoint"
+        ]
+        self.assertEqual(len(endpoint_calls), 1)
+        expected_endpoint_call = ast.parse(
+            "_validate_postgres_server_endpoint(pg['server_addr'], pg['server_port'])",
+            mode="eval",
+        ).body
+        self.assertEqual(
+            ast.dump(endpoint_calls[0], include_attributes=False),
+            ast.dump(expected_endpoint_call, include_attributes=False),
+        )
+        runner_source = (
+            REPOSITORY_ROOT / "platform/tools/platform_candidate_acceptance.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn(
+            'fixture_env["PLATFORM_CANDIDATE_POSTGRES_SERVER_ADDR"] = postgres_server_address',
+            runner_source,
+        )
+        self.assertNotIn(
+            '"PLATFORM_CANDIDATE_POSTGRES_SERVER_ADDR": postgres_server_address',
+            runner_source,
         )
         self.assertIn("platformdb_test", target)
         self.assertNotIn("platformdb_candidate", target + baseline)

@@ -3719,6 +3719,7 @@ jobs:
           PLATFORM_CANDIDATE_ARCHIVE_SHA256: ${{ steps.candidate_artifact.outputs.archive_sha256 }}
           PLATFORM_CANDIDATE_DATABASE_URL: ${{ env.CANDIDATE_DATABASE_URL }}
           PLATFORM_CANDIDATE_REDIS_URL: ${{ env.CANDIDATE_REDIS_URL }}
+          PLATFORM_CANDIDATE_POSTGRES_SERVICE_ID: ${{ job.services.postgres.id }}
           PLATFORM_CANDIDATE_FIXTURE_RECEIPT: ${{ runner.temp }}/platform-candidate-acceptance/fixture-cleanup.json
           PLATFORM_CANDIDATE_SESSION_FILE: ${{ runner.temp }}/platform-candidate-acceptance/session-state.json
           PLATFORM_CANDIDATE_REPORT: ${{ runner.temp }}/platform-candidate-acceptance/journeys.json
@@ -4068,6 +4069,7 @@ jobs:
         env:
           ARCHIVE_ORIGINS: ${{ steps.handoff.outputs.origins_json }}
           BASELINE_ARCHIVE: ${{ steps.handoff.outputs.baseline_archive }}
+          PLATFORM_CANDIDATE_POSTGRES_SERVICE_ID: ${{ job.services.postgres.id }}
           PLATFORM_CANDIDATE_FIXTURE_RECEIPT: ${{ runner.temp }}/platform-baseline-candidate-acceptance/fixture-cleanup.json
           PLATFORM_CANDIDATE_SESSION_FILE: ${{ runner.temp }}/platform-baseline-candidate-acceptance/session-state.json
           PLATFORM_CANDIDATE_REPORT: ${{ runner.temp }}/platform-baseline-candidate-acceptance/journeys.json

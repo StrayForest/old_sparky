@@ -53,7 +53,9 @@ Only a `baseline-reconcile` with an authenticated cumulative no-op skips candida
 performs no deployment writes. For `baseline-reconcile`, `runtime_required` controls only the separate
 baseline-runtime proof; candidate receipts leave its digest empty when that proof is not required.
 Each target and baseline acceptance run uses an isolated `platformdb_test` database with schema `platform`,
-Redis database 15 and a private TLS origin. The authenticated P checkout supplies the acceptance harness,
+Redis database 15 and a private TLS origin. Each runner receives its job-owned PostgreSQL service ID, verifies
+that the running container exposes one RFC1918 IPv4 address, and requires the connected server address and
+port to match it; the client DSN remains loopback-bound. The authenticated P checkout supplies the acceptance harness,
 fixtures and Playwright config; the target lane serves the exact target archive, while the baseline lane
 serves the authenticated original E archive. They receive separate receipts. `candidate_gate` binds target SHA/slug; `baseline_candidate_gate` binds
 `baseline_identity`; each binds receipt digest, outer artifact ID/digest, producer run/attempt and archive origin.

@@ -64,6 +64,12 @@ PUBLIC_REQUEST_TIMEOUT_SECONDS = 15
 PUBLIC_MANIFEST_SCHEMA = 1
 PATCH_ID_RE = re.compile(r"^[0-9]{1,32}$")
 CANDIDATE_DATABASE_NAME = "platformdb_test"
+CANDIDATE_POSTGRES_PORT = 5432
+RFC1918_NETWORKS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+)
 FIXTURE_COMMANDS = frozenset({"fetch-public", "prepare", "cleanup", "finalize-report"})
 PUBLIC_FETCH_STAGES = frozenset({"setup", "index", "detail", "image", "manifest", "unknown"})
 PUBLIC_FETCH_REASONS = frozenset({
@@ -84,10 +90,26 @@ PUBLIC_FETCH_REASONS = frozenset({
     "write",
     "other",
 })
+PREPARE_FAILURE_REASONS = frozenset({
+    "postgres_service_endpoint",
+    "postgres_service_unavailable",
+    "redis_url_contract",
+    "redis_service_unavailable",
+    "redis_server_identity",
+    "redis_namespace",
+    "candidate_marker",
+    "candidate_source_identity",
+    "receipt_path",
+    "session_path",
+    "public_fixture_paths",
+    "public_manifest_validation",
+    "public_manifest_binding",
+})
 FIXTURE_ERROR_REASONS = frozenset({
     "fixture_error",
     "database_url_contract",
     "database_service_identity",
+    *PREPARE_FAILURE_REASONS,
     *PUBLIC_FETCH_REASONS,
 })
 
@@ -202,15 +224,6 @@ def _marker_id(marker: str, role: str) -> str:
 
 def _identity_digest(value: dict[str, object]) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-
-
-def _is_loopback_address(value: object) -> bool:
-    if not isinstance(value, str):
-        return False
-    try:
-        return ipaddress.ip_address(value).is_loopback
-    except ValueError:
-        return False
 
 
 def _session_file_matches_receipt(receipt: dict[str, object], session_path: Path, marker: str, source_sha: str, initially_present: bool) -> bool:
@@ -789,7 +802,7 @@ def _candidate_redis_url() -> str:
         or parsed.query
         or parsed.fragment
     ):
-        raise FixtureError("Redis URL is outside the isolated candidate service")
+        raise FixtureError("Redis URL is outside the isolated candidate service", reason_code="redis_url_contract")
     return raw
 
 
@@ -798,6 +811,37 @@ def _validate_postgres_identity(database: object, user: object, schema: object) 
         raise FixtureError(
             "connected PostgreSQL identity does not match candidate fixture service",
             reason_code="database_service_identity",
+        )
+
+
+def _validate_postgres_server_endpoint(server_addr: object, server_port: object) -> None:
+    expected_raw = os.environ.get("PLATFORM_CANDIDATE_POSTGRES_SERVER_ADDR", "")
+    try:
+        expected = ipaddress.ip_address(expected_raw)
+    except ValueError as exc:
+        raise FixtureError(
+            "candidate PostgreSQL service endpoint binding is invalid",
+            reason_code="postgres_service_endpoint",
+        ) from exc
+    if (
+        not isinstance(expected, ipaddress.IPv4Address)
+        or not any(expected in network for network in RFC1918_NETWORKS)
+    ):
+        raise FixtureError(
+            "candidate PostgreSQL service endpoint binding is outside its private network",
+            reason_code="postgres_service_endpoint",
+        )
+    try:
+        actual = ipaddress.ip_address(server_addr) if isinstance(server_addr, str) else None
+    except ValueError as exc:
+        raise FixtureError(
+            "connected PostgreSQL server endpoint is invalid",
+            reason_code="postgres_service_endpoint",
+        ) from exc
+    if actual != expected or type(server_port) is not int or server_port != CANDIDATE_POSTGRES_PORT:
+        raise FixtureError(
+            "connected PostgreSQL server endpoint does not match the job-owned service",
+            reason_code="postgres_service_endpoint",
         )
 
 
@@ -811,11 +855,19 @@ async def _verify_services(*, require_empty_redis: bool) -> tuple[dict[str, obje
     engine = create_async_engine(database_url, connect_args={"server_settings": {"search_path": "platform"}})
     redis_client = Redis.from_url(redis_url, decode_responses=True)
     try:
-        async with engine.connect() as connection:
-            row = (await connection.execute(text(
-                "SELECT current_database(), current_user, current_schema(), "
-                "inet_server_addr()::text, inet_server_port(), current_setting('server_version_num')"
-            ))).one()
+        try:
+            async with engine.connect() as connection:
+                row = (await connection.execute(text(
+                    "SELECT current_database(), current_user, current_schema(), "
+                    "inet_server_addr()::text, inet_server_port(), current_setting('server_version_num')"
+                ))).one()
+        except FixtureError:
+            raise
+        except Exception as exc:
+            raise FixtureError(
+                "candidate PostgreSQL service query failed",
+                reason_code="postgres_service_unavailable",
+            ) from exc
         pg = {
             "database": row[0],
             "user": row[1],
@@ -825,10 +877,18 @@ async def _verify_services(*, require_empty_redis: bool) -> tuple[dict[str, obje
             "server_version_num": row[5],
         }
         _validate_postgres_identity(pg["database"], pg["user"], pg["schema"])
-        if not _is_loopback_address(pg["server_addr"]) or type(pg["server_port"]) is not int:
-            raise FixtureError("PostgreSQL server is not bound to loopback")
-        info = await redis_client.info(section="server")
-        client_info = await redis_client.client_info()
+        _validate_postgres_server_endpoint(pg["server_addr"], pg["server_port"])
+        try:
+            info = await redis_client.info(section="server")
+            client_info = await redis_client.client_info()
+            key_count = await redis_client.dbsize()
+        except FixtureError:
+            raise
+        except Exception as exc:
+            raise FixtureError(
+                "candidate Redis service query failed",
+                reason_code="redis_service_unavailable",
+            ) from exc
         try:
             redis_db = int(client_info.get("db", -1))
         except (TypeError, ValueError):
@@ -837,12 +897,12 @@ async def _verify_services(*, require_empty_redis: bool) -> tuple[dict[str, obje
             "run_id": info.get("run_id"),
             "version": info.get("redis_version"),
             "db": redis_db,
-        "key_count": await redis_client.dbsize(),
+            "key_count": key_count,
         }
         if not isinstance(redis["run_id"], str) or not re.fullmatch(r"[a-f0-9]{40}", redis["run_id"]):
-            raise FixtureError("Redis server run identity is unavailable")
+            raise FixtureError("Redis server run identity is unavailable", reason_code="redis_server_identity")
         if redis["db"] != 15 or (require_empty_redis and redis["key_count"] != 0):
-            raise FixtureError("Redis database identity or initial emptiness is invalid")
+            raise FixtureError("Redis database identity or initial emptiness is invalid", reason_code="redis_namespace")
         return pg, redis
     finally:
         await redis_client.aclose()
@@ -855,22 +915,51 @@ async def prepare(marker: str, receipt_path: Path) -> None:
     from python_packages.platform_infra.models import DeadlockProfile, PlayerProfile, User, UserSession
     from python_packages.platform_infra.security import new_session_token, session_token_digest
 
-    source_sha = _required_env("PLATFORM_CANDIDATE_SOURCE_SHA")
+    try:
+        source_sha = _required_env("PLATFORM_CANDIDATE_SOURCE_SHA")
+    except FixtureError as exc:
+        raise FixtureError(
+            "candidate source identity is unavailable",
+            reason_code="candidate_source_identity",
+        ) from exc
     if not SHA_RE.fullmatch(source_sha):
-        raise FixtureError("candidate source identity is invalid")
+        raise FixtureError("candidate source identity is invalid", reason_code="candidate_source_identity")
     if not receipt_path.is_absolute() or receipt_path.exists() or receipt_path.is_symlink():
-        raise FixtureError("candidate setup intent receipt path must be absolute and fresh")
-    session_path = _absolute_private_path("PLATFORM_CANDIDATE_SESSION_FILE")
+        raise FixtureError(
+            "candidate setup intent receipt path must be absolute and fresh",
+            reason_code="receipt_path",
+        )
+    try:
+        session_path = _absolute_private_path("PLATFORM_CANDIDATE_SESSION_FILE")
+    except FixtureError as exc:
+        raise FixtureError("session bootstrap path is invalid", reason_code="session_path") from exc
     if session_path.exists() or session_path.is_symlink():
-        raise FixtureError("session bootstrap path already exists")
+        raise FixtureError("session bootstrap path already exists", reason_code="session_path")
     pg_identity, redis_identity = await _verify_services(require_empty_redis=True)
-    public_fixture_dir = Path(_required_env("PLATFORM_CANDIDATE_PUBLIC_FIXTURE_DIR"))
-    public_manifest_path = Path(_required_env("PLATFORM_CANDIDATE_PUBLIC_FIXTURE_MANIFEST"))
+    try:
+        public_fixture_dir = Path(_required_env("PLATFORM_CANDIDATE_PUBLIC_FIXTURE_DIR"))
+        public_manifest_path = Path(_required_env("PLATFORM_CANDIDATE_PUBLIC_FIXTURE_MANIFEST"))
+    except FixtureError as exc:
+        raise FixtureError(
+            "public source fixture path binding is unavailable",
+            reason_code="public_fixture_paths",
+        ) from exc
     if not public_fixture_dir.is_absolute() or not public_manifest_path.is_absolute():
-        raise FixtureError("public source fixture paths must be absolute")
-    public_manifest, public_manifest_sha = validate_public_manifest(public_manifest_path, public_fixture_dir)
+        raise FixtureError("public source fixture paths must be absolute", reason_code="public_fixture_paths")
+    try:
+        public_manifest, public_manifest_sha = validate_public_manifest(
+            public_manifest_path, public_fixture_dir
+        )
+    except Exception as exc:
+        raise FixtureError(
+            "public source fixture manifest validation failed",
+            reason_code="public_manifest_validation",
+        ) from exc
     if public_manifest.get("expected_source_sha") != source_sha or public_manifest.get("run_id") != marker:
-        raise FixtureError("public source fixture does not match candidate source and run")
+        raise FixtureError(
+            "public source fixture does not match candidate source and run",
+            reason_code="public_manifest_binding",
+        )
     user_ids = [_marker_id(marker, role) for role in ROLES]
     email_prefix = f"candidate-{marker}-"
     receipt = {
@@ -1181,9 +1270,9 @@ def main() -> int:
             finalize_report(args.receipt, args.report, args.session_file, args.expected_source_sha, args.expected_marker)
         else:
             if not MARKER_RE.fullmatch(args.marker):
-                raise FixtureError("candidate fixture marker is invalid")
+                raise FixtureError("candidate fixture marker is invalid", reason_code="candidate_marker")
             if not args.receipt.is_absolute() or args.receipt.is_symlink():
-                raise FixtureError("receipt path must be an absolute non-symlink path")
+                raise FixtureError("receipt path must be an absolute non-symlink path", reason_code="receipt_path")
             if args.command == "prepare":
                 asyncio.run(prepare(args.marker, args.receipt))
             else:
