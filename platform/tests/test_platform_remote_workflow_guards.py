@@ -1062,17 +1062,19 @@ class AutomaticLiveQASequenceContractTests(unittest.TestCase):
         self.assertEqual(successor.count("queue:"), 1)
         self.assertIn("platform-postdeploy-live-qa-child-public-", successor)
         self.assertIn("platform-postdeploy-live-qa-child-user-qa-", successor)
-        handoff_job = _job_block(production, "postdeploy-handoff")
-        self.assertIn("!cancelled()", handoff_job)
-        self.assertIn("needs.production.result == 'success'", handoff_job)
-        self.assertIn("inputs.mode == 'deploy'", handoff_job)
-        self.assertIn("continue-on-error: true", handoff_job)
-        self.assertIn("Record bounded QA handoff outcome", handoff_job)
-        self.assertIn("actions: write", handoff_job)
-        self.assertIn("contents: read", handoff_job)
-        self.assertNotIn("environment: production", handoff_job)
-        self.assertIn("dispatch-handoff", handoff_job)
-        self.assertIn("platform-postdeploy-live-qa-authorization-", handoff_job)
+        production_job = _job_block(production, "production")
+        self.assertIn("      - candidate-acceptance", production_job)
+        self.assertIn("needs.candidate-acceptance.result == 'success'", production_job)
+        target_receipt = production_job.index(
+            "- name: Download and verify exact prepublication candidate receipt"
+        )
+        baseline_receipt = production_job.index(
+            "- name: Download and verify baseline journey plus compatibility artifact"
+        )
+        release_transfer = production_job.index("- name: Upload verified CI artifact")
+        self.assertLess(target_receipt, release_transfer)
+        self.assertLess(baseline_receipt, release_transfer)
+        self.assertNotIn("postdeploy-handoff", production)
 
     def test_public_failure_or_dev_advance_never_dispatches_userqa(self) -> None:
         from unittest.mock import patch

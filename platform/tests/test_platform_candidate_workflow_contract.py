@@ -39,7 +39,7 @@ def _job_block(source: str, job_id: str) -> str:
 
 def _job_if_expression(job_block: str) -> str:
     match = re.search(
-        r"(?ms)^    if: >-\n(?P<expression>(?:^      .*\n)+)",
+        r"(?m)^    if: >-\n(?P<expression>(?:^      .*\n)+)",
         job_block,
     )
     if match is None:

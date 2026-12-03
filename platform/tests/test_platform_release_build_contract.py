@@ -1794,7 +1794,7 @@ class PlatformReleaseBuildContractTests(unittest.TestCase):
         self.assertIn('expected_toolset_version == "production-host-tools-v4"', workflow)
         self.assertIn('"platform_cpu_diagnostic_plan.py"', workflow)
 
-        # Execute the actual embedded pre-SSH bundle validator against both
+        # Execute the actual embedded pre-SSH bundle validator against all
         # trusted source layouts and closed negative variants. This keeps the
         # pre-build capability-gate envelope check aligned with the builder.
         validator_command = '/usr/bin/python3 - "$inner_root/manifest.json"'
@@ -1874,8 +1874,13 @@ class PlatformReleaseBuildContractTests(unittest.TestCase):
             v4_valid = run_embedded_validator(v4_paths)
             self.assertEqual(v3_valid.returncode, 0, v3_valid.stderr)
             self.assertEqual(v4_valid.returncode, 0, v4_valid.stderr)
-            v5_rejected = run_embedded_validator(v5_paths)
-            self.assertNotEqual(v5_rejected.returncode, 0)
+            v5_valid = run_embedded_validator(v5_paths)
+            self.assertEqual(v5_valid.returncode, 0, v5_valid.stderr)
+            self.assertIn(
+                "platform-host-tools/platform_candidate_acceptance_receipt.py",
+                v5_paths[-1].read_text(encoding="ascii"),
+            )
+            self.assertIn("capability=candidate_public_gate\n", v5_paths[1].read_text(encoding="ascii"))
             self.assertNotIn("platform_cpu_diagnostic_plan.py", v3_paths[-1].read_text(encoding="ascii"))
             self.assertIn("platform_cpu_diagnostic_plan.py", v4_paths[-1].read_text(encoding="ascii"))
 
