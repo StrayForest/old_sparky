@@ -383,6 +383,86 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         self.assertEqual(safe_line, "candidate-fixture: phase=prepare reason=database_url_contract")
         self.assertNotIn(private_detail, safe_line)
         self.assertNotIn("private-secret", safe_line)
+        class FakeIntegrityError(Exception):
+            pass
+
+        FakeIntegrityError.__module__ = "sqlalchemy.exc"
+        class PrivateDiagnosticError(Exception):
+            pass
+
+        prepare_diagnostic_cases = (
+            ("prepare_imports", ImportError("private dependency detail"), "dependency"),
+            ("prepare_database_query_commit", FakeIntegrityError("private SQL and row detail"), "database_integrity"),
+            ("prepare_redis_seed", TimeoutError("private Redis address"), "timeout"),
+            ("prepare_session_receipt", AttributeError("private token field"), "attribute"),
+            ("prepare_engine_cleanup", OSError("private filesystem path"), "filesystem"),
+            ("prepare_rollback", PrivateDiagnosticError("private credential text"), "other"),
+        )
+        for stage, failure, family in prepare_diagnostic_cases:
+            with self.subTest(prepare_diagnostic=(stage, family)), self.assertRaises(
+                fixture_module.FixtureError
+            ) as caught:
+                with fixture_module._prepare_failure_stage(stage):
+                    raise failure
+            self.assertEqual(caught.exception.reason_code, fixture_module.PREPARE_UNEXPECTED_REASON)
+            self.assertEqual(caught.exception.prepare_stage_code, stage)
+            self.assertEqual(caught.exception.exception_family, family)
+            diagnostic_line = fixture_module._safe_failure_line("prepare", caught.exception)
+            self.assertEqual(
+                diagnostic_line,
+                f"candidate-fixture: phase=prepare stage={stage} reason=unexpected_error family={family}",
+            )
+            self.assertNotIn(str(failure), diagnostic_line)
+            self.assertNotIn(type(failure).__name__, diagnostic_line)
+        with self.assertRaises(fixture_module.FixtureError) as rollback_failure:
+            with fixture_module._prepare_failure_stage("prepare_rollback", wrap_fixture_error=True):
+                raise fixture_module.FixtureError("private rollback detail", reason_code="receipt_path")
+        rollback_line = fixture_module._safe_failure_line("prepare", rollback_failure.exception)
+        self.assertEqual(
+            rollback_line,
+            "candidate-fixture: phase=prepare stage=prepare_rollback reason=unexpected_error family=fixture",
+        )
+        self.assertNotIn("private rollback detail", rollback_line)
+        with self.assertRaises(fixture_module.FixtureError) as preserved_refusal:
+            with fixture_module._prepare_failure_stage("prepare_request_validation"):
+                raise fixture_module.FixtureError("private path detail", reason_code="session_path")
+        self.assertEqual(preserved_refusal.exception.reason_code, "session_path")
+        self.assertIsNone(preserved_refusal.exception.prepare_stage_code)
+        self.assertEqual(
+            fixture_module._safe_failure_line("prepare", preserved_refusal.exception),
+            "candidate-fixture: phase=prepare reason=session_path",
+        )
+        prepare_function = next(
+            node
+            for node in fixture_tree.body
+            if isinstance(node, ast.AsyncFunctionDef) and node.name == "prepare"
+        )
+        prepare_stages = {
+            node.args[0].value
+            for node in ast.walk(prepare_function)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "_prepare_failure_stage"
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+        }
+        self.assertEqual(
+            prepare_stages,
+            {
+                "prepare_imports",
+                "prepare_request_validation",
+                "prepare_service_probe",
+                "prepare_public_manifest",
+                "prepare_receipt_write",
+                "prepare_database_setup",
+                "prepare_database_query_commit",
+                "prepare_redis_seed",
+                "prepare_session_receipt",
+                "prepare_rollback",
+                "prepare_engine_cleanup",
+            },
+        )
         fetch_url = fixture_module.PATCH_INDEX_URL
 
         def fake_response(

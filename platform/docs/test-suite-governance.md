@@ -73,7 +73,9 @@ Public fixture downloads use fixed HTTPS sources with a 15-second socket timeout
 absolute per-request deadline across connection, headers and body, with the existing byte caps. A `transport_timeout`
 reason identifies socket or transport timeout; `request_deadline` identifies the absolute wall-clock bound. Failures
 emit only the closed `phase=fetch-public stage=... reason=...` fields; keep raw exception text and response data out
-of logs.
+of logs. Candidate preparation preserves its explicit refusal reasons. An unexpected exception emits only its fixed
+prepare stage and allowlisted exception family; rollback failures use the rollback stage, while successful rollback
+keeps the original failing stage. Class names, exception text, SQL, service addresses and fixture contents stay out of logs.
 Public/UserQA remain explicit diagnostics; see the separate [auth E2E](auth-lifecycle-e2e.md).
 
 ## Backend catalog and contours

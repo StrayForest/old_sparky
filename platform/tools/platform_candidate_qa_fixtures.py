@@ -105,8 +105,40 @@ PREPARE_FAILURE_REASONS = frozenset({
     "public_manifest_validation",
     "public_manifest_binding",
 })
+PREPARE_UNEXPECTED_REASON = "prepare_unexpected"
+PREPARE_FAILURE_STAGES = frozenset({
+    "prepare_imports",
+    "prepare_request_validation",
+    "prepare_service_probe",
+    "prepare_public_manifest",
+    "prepare_receipt_write",
+    "prepare_database_setup",
+    "prepare_database_query_commit",
+    "prepare_redis_seed",
+    "prepare_session_receipt",
+    "prepare_rollback",
+    "prepare_engine_cleanup",
+})
+PREPARE_EXCEPTION_FAMILIES = frozenset({
+    "dependency",
+    "database_integrity",
+    "database_operational",
+    "database_programming",
+    "database_other",
+    "redis",
+    "filesystem",
+    "type",
+    "attribute",
+    "key",
+    "value",
+    "timeout",
+    "assertion",
+    "fixture",
+    "other",
+})
 FIXTURE_ERROR_REASONS = frozenset({
     "fixture_error",
+    PREPARE_UNEXPECTED_REASON,
     "database_url_contract",
     "database_service_identity",
     *PREPARE_FAILURE_REASONS,
@@ -121,10 +153,76 @@ class FixtureError(RuntimeError):
         *,
         reason_code: str = "fixture_error",
         stage_code: str | None = None,
+        prepare_stage_code: str | None = None,
+        exception_family: str | None = None,
     ) -> None:
         super().__init__(message)
         self.reason_code = reason_code if reason_code in FIXTURE_ERROR_REASONS else "fixture_error"
         self.stage_code = stage_code if stage_code in PUBLIC_FETCH_STAGES else None
+        self.prepare_stage_code = (
+            prepare_stage_code if prepare_stage_code in PREPARE_FAILURE_STAGES else None
+        )
+        self.exception_family = (
+            exception_family if exception_family in PREPARE_EXCEPTION_FAMILIES else None
+        )
+
+
+def _prepare_exception_family(error: Exception) -> str:
+    if isinstance(error, FixtureError):
+        return "fixture"
+    error_module = type(error).__module__
+    error_name = type(error).__name__
+    if error_module.startswith("sqlalchemy."):
+        return {
+            "IntegrityError": "database_integrity",
+            "OperationalError": "database_operational",
+            "ProgrammingError": "database_programming",
+        }.get(error_name, "database_other")
+    if error_module.startswith(("asyncpg.", "psycopg.")):
+        return "database_other"
+    if error_module.startswith("redis."):
+        return "redis"
+    if isinstance(error, ImportError):
+        return "dependency"
+    if isinstance(error, TimeoutError):
+        return "timeout"
+    if isinstance(error, OSError):
+        return "filesystem"
+    if isinstance(error, AttributeError):
+        return "attribute"
+    if isinstance(error, KeyError):
+        return "key"
+    if isinstance(error, TypeError):
+        return "type"
+    if isinstance(error, ValueError):
+        return "value"
+    if isinstance(error, AssertionError):
+        return "assertion"
+    return "other"
+
+
+@contextmanager
+def _prepare_failure_stage(stage_code: str, *, wrap_fixture_error: bool = False) -> Iterator[None]:
+    if stage_code not in PREPARE_FAILURE_STAGES:
+        raise FixtureError("candidate prepare diagnostic stage is invalid")
+    try:
+        yield
+    except FixtureError as exc:
+        if not wrap_fixture_error:
+            raise
+        raise FixtureError(
+            "candidate setup rollback failed",
+            reason_code=PREPARE_UNEXPECTED_REASON,
+            prepare_stage_code=stage_code,
+            exception_family=_prepare_exception_family(exc),
+        ) from exc
+    except Exception as exc:
+        raise FixtureError(
+            "candidate setup stage failed",
+            reason_code=PREPARE_UNEXPECTED_REASON,
+            prepare_stage_code=stage_code,
+            exception_family=_prepare_exception_family(exc),
+        ) from exc
 
 
 def _safe_failure_line(command: str, error: Exception) -> str:
@@ -137,6 +235,10 @@ def _safe_failure_line(command: str, error: Exception) -> str:
         if reason not in PUBLIC_FETCH_REASONS:
             reason = "other"
         return f"candidate-fixture: phase=fetch-public stage={stage} reason={reason}"
+    if phase == "prepare" and isinstance(error, FixtureError) and error.reason_code == PREPARE_UNEXPECTED_REASON:
+        stage = error.prepare_stage_code or "unknown"
+        family = error.exception_family or "other"
+        return f"candidate-fixture: phase=prepare stage={stage} reason=unexpected_error family={family}"
     reason = error.reason_code if isinstance(error, FixtureError) else "unexpected_error"
     if reason not in FIXTURE_ERROR_REASONS and reason != "unexpected_error":
         reason = "fixture_error"
@@ -910,145 +1012,160 @@ async def _verify_services(*, require_empty_redis: bool) -> tuple[dict[str, obje
 
 
 async def prepare(marker: str, receipt_path: Path) -> None:
-    from sqlalchemy import select
-    from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
-    from python_packages.platform_infra.models import DeadlockProfile, PlayerProfile, User, UserSession
-    from python_packages.platform_infra.security import new_session_token, session_token_digest
+    with _prepare_failure_stage("prepare_imports"):
+        from sqlalchemy import select
+        from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
+        from python_packages.platform_infra.models import DeadlockProfile, PlayerProfile, User, UserSession
+        from python_packages.platform_infra.security import new_session_token, session_token_digest
 
-    try:
-        source_sha = _required_env("PLATFORM_CANDIDATE_SOURCE_SHA")
-    except FixtureError as exc:
-        raise FixtureError(
-            "candidate source identity is unavailable",
-            reason_code="candidate_source_identity",
-        ) from exc
-    if not SHA_RE.fullmatch(source_sha):
-        raise FixtureError("candidate source identity is invalid", reason_code="candidate_source_identity")
-    if not receipt_path.is_absolute() or receipt_path.exists() or receipt_path.is_symlink():
-        raise FixtureError(
-            "candidate setup intent receipt path must be absolute and fresh",
-            reason_code="receipt_path",
+    with _prepare_failure_stage("prepare_request_validation"):
+        try:
+            source_sha = _required_env("PLATFORM_CANDIDATE_SOURCE_SHA")
+        except FixtureError as exc:
+            raise FixtureError(
+                "candidate source identity is unavailable",
+                reason_code="candidate_source_identity",
+            ) from exc
+        if not SHA_RE.fullmatch(source_sha):
+            raise FixtureError("candidate source identity is invalid", reason_code="candidate_source_identity")
+        if not receipt_path.is_absolute() or receipt_path.exists() or receipt_path.is_symlink():
+            raise FixtureError(
+                "candidate setup intent receipt path must be absolute and fresh",
+                reason_code="receipt_path",
+            )
+        try:
+            session_path = _absolute_private_path("PLATFORM_CANDIDATE_SESSION_FILE")
+        except FixtureError as exc:
+            raise FixtureError("session bootstrap path is invalid", reason_code="session_path") from exc
+        if session_path.exists() or session_path.is_symlink():
+            raise FixtureError("session bootstrap path already exists", reason_code="session_path")
+    with _prepare_failure_stage("prepare_service_probe"):
+        pg_identity, redis_identity = await _verify_services(require_empty_redis=True)
+    with _prepare_failure_stage("prepare_public_manifest"):
+        try:
+            public_fixture_dir = Path(_required_env("PLATFORM_CANDIDATE_PUBLIC_FIXTURE_DIR"))
+            public_manifest_path = Path(_required_env("PLATFORM_CANDIDATE_PUBLIC_FIXTURE_MANIFEST"))
+        except FixtureError as exc:
+            raise FixtureError(
+                "public source fixture path binding is unavailable",
+                reason_code="public_fixture_paths",
+            ) from exc
+        if not public_fixture_dir.is_absolute() or not public_manifest_path.is_absolute():
+            raise FixtureError("public source fixture paths must be absolute", reason_code="public_fixture_paths")
+        try:
+            public_manifest, public_manifest_sha = validate_public_manifest(
+                public_manifest_path, public_fixture_dir
+            )
+        except Exception as exc:
+            raise FixtureError(
+                "public source fixture manifest validation failed",
+                reason_code="public_manifest_validation",
+            ) from exc
+        if public_manifest.get("expected_source_sha") != source_sha or public_manifest.get("run_id") != marker:
+            raise FixtureError(
+                "public source fixture does not match candidate source and run",
+                reason_code="public_manifest_binding",
+            )
+    with _prepare_failure_stage("prepare_request_validation"):
+        user_ids = [_marker_id(marker, role) for role in ROLES]
+        email_prefix = f"candidate-{marker}-"
+        receipt = {
+            "schema_version": RECEIPT_SCHEMA,
+            "setup_phase": "preparing",
+            "marker": marker,
+            "source_sha": source_sha,
+            "public_fixture_manifest_sha256": public_manifest_sha,
+            "public_source_id": public_manifest["source_id"],
+            "postgres_identity_digest": _identity_digest(pg_identity),
+            "redis_identity_digest": _identity_digest({key: redis_identity[key] for key in ("run_id", "version", "db")}),
+            "session_file_sha256": hashlib.sha256(b"").hexdigest(),
+            "created_counts": {
+                "users": len(ROLES), "sessions": len(ROLES), "player_profiles": len(ROLES),
+                "deadlock_profiles": len(ROLES), "tournaments": 0, "redis_keys": 8,
+            },
+            "cleanup": None,
+        }
+    with _prepare_failure_stage("prepare_receipt_write"):
+        _write_private_json(receipt_path, receipt)
+    with _prepare_failure_stage("prepare_database_setup"):
+        engine = create_async_engine(
+            _candidate_database_url(),
+            connect_args={"server_settings": {"search_path": "platform"}},
         )
-    try:
-        session_path = _absolute_private_path("PLATFORM_CANDIDATE_SESSION_FILE")
-    except FixtureError as exc:
-        raise FixtureError("session bootstrap path is invalid", reason_code="session_path") from exc
-    if session_path.exists() or session_path.is_symlink():
-        raise FixtureError("session bootstrap path already exists", reason_code="session_path")
-    pg_identity, redis_identity = await _verify_services(require_empty_redis=True)
-    try:
-        public_fixture_dir = Path(_required_env("PLATFORM_CANDIDATE_PUBLIC_FIXTURE_DIR"))
-        public_manifest_path = Path(_required_env("PLATFORM_CANDIDATE_PUBLIC_FIXTURE_MANIFEST"))
-    except FixtureError as exc:
-        raise FixtureError(
-            "public source fixture path binding is unavailable",
-            reason_code="public_fixture_paths",
-        ) from exc
-    if not public_fixture_dir.is_absolute() or not public_manifest_path.is_absolute():
-        raise FixtureError("public source fixture paths must be absolute", reason_code="public_fixture_paths")
-    try:
-        public_manifest, public_manifest_sha = validate_public_manifest(
-            public_manifest_path, public_fixture_dir
-        )
-    except Exception as exc:
-        raise FixtureError(
-            "public source fixture manifest validation failed",
-            reason_code="public_manifest_validation",
-        ) from exc
-    if public_manifest.get("expected_source_sha") != source_sha or public_manifest.get("run_id") != marker:
-        raise FixtureError(
-            "public source fixture does not match candidate source and run",
-            reason_code="public_manifest_binding",
-        )
-    user_ids = [_marker_id(marker, role) for role in ROLES]
-    email_prefix = f"candidate-{marker}-"
-    receipt = {
-        "schema_version": RECEIPT_SCHEMA,
-        "setup_phase": "preparing",
-        "marker": marker,
-        "source_sha": source_sha,
-        "public_fixture_manifest_sha256": public_manifest_sha,
-        "public_source_id": public_manifest["source_id"],
-        "postgres_identity_digest": _identity_digest(pg_identity),
-        "redis_identity_digest": _identity_digest({key: redis_identity[key] for key in ("run_id", "version", "db")}),
-        "session_file_sha256": hashlib.sha256(b"").hexdigest(),
-        "created_counts": {
-            "users": len(ROLES), "sessions": len(ROLES), "player_profiles": len(ROLES),
-            "deadlock_profiles": len(ROLES), "tournaments": 0, "redis_keys": 8,
-        },
-        "cleanup": None,
-    }
-    _write_private_json(receipt_path, receipt)
-    engine = create_async_engine(_candidate_database_url(), connect_args={"server_settings": {"search_path": "platform"}})
-    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+        session_factory = async_sessionmaker(engine, expire_on_commit=False)
     tokens: dict[str, str] = {}
     expires = datetime.now(UTC) + timedelta(minutes=45)
     try:
-        async with session_factory() as session:
-            existing_ids = (await session.execute(select(User.id).where(User.id.in_(user_ids)))).scalars().all()
-            existing_emails = (await session.execute(select(User.id).where(User.email.like(f"{email_prefix}%@example.invalid")))).scalars().all()
-            if existing_ids or existing_emails:
-                raise FixtureError("candidate fixture marker is already present")
-            for index, role in enumerate(ROLES):
-                user_id = user_ids[index]
-                display_name = f"Candidate-{marker}-{role}"[:40]
-                user = User(
-                    id=user_id,
-                    email=f"{email_prefix}{role}@example.invalid",
-                    display_name=display_name,
-                    status="active",
-                    email_verified_at=datetime.now(UTC),
-                    public_tournament_credits=3,
-                    private_tournament_credits=3,
-                )
-                session.add(user)
-                session.add(PlayerProfile(user_id=user_id, display_name=display_name))
-                session.add(DeadlockProfile(
-                    user_id=user_id,
-                    rank="Phantom",
-                    subrank=1,
-                    playtime="1501-2000",
-                    roles=["carry"],
-                    pool=["Abrams", "Apollo", "Bebop"],
-                ))
-                token = new_session_token()
-                tokens[role] = token
-                session.add(UserSession(
-                    id=str(uuid5(NAMESPACE_URL, f"oldsparky:candidate-session:{marker}:{role}")),
-                    user_id=user_id,
-                    token_digest=session_token_digest(token),
-                    ip_address="127.0.0.1",
-                    user_agent="candidate-qa-fixture",
-                    expires_at=expires,
-                ))
-            await session.commit()
+        with _prepare_failure_stage("prepare_database_query_commit"):
+            async with session_factory() as session:
+                existing_ids = (await session.execute(select(User.id).where(User.id.in_(user_ids)))).scalars().all()
+                existing_emails = (await session.execute(select(User.id).where(User.email.like(f"{email_prefix}%@example.invalid")))).scalars().all()
+                if existing_ids or existing_emails:
+                    raise FixtureError("candidate fixture marker is already present")
+                for index, role in enumerate(ROLES):
+                    user_id = user_ids[index]
+                    display_name = f"Candidate-{marker}-{role}"[:40]
+                    user = User(
+                        id=user_id,
+                        email=f"{email_prefix}{role}@example.invalid",
+                        display_name=display_name,
+                        status="active",
+                        email_verified_at=datetime.now(UTC),
+                        public_tournament_credits=3,
+                        private_tournament_credits=3,
+                    )
+                    session.add(user)
+                    session.add(PlayerProfile(user_id=user_id, display_name=display_name))
+                    session.add(DeadlockProfile(
+                        user_id=user_id,
+                        rank="Phantom",
+                        subrank=1,
+                        playtime="1501-2000",
+                        roles=["carry"],
+                        pool=["Abrams", "Apollo", "Bebop"],
+                    ))
+                    token = new_session_token()
+                    tokens[role] = token
+                    session.add(UserSession(
+                        id=str(uuid5(NAMESPACE_URL, f"oldsparky:candidate-session:{marker}:{role}")),
+                        user_id=user_id,
+                        token_digest=session_token_digest(token),
+                        ip_address="127.0.0.1",
+                        user_agent="candidate-qa-fixture",
+                        expires_at=expires,
+                    ))
+                await session.commit()
 
-        redis_key_count = await _seed_candidate_redis(public_manifest, public_fixture_dir)
-        payload = {
-            "schema_version": 1,
-            "marker": marker,
-            "source_sha": source_sha,
-            "cookie_name": SESSION_COOKIE_NAME,
-            "created_at": datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
-            "expires_at": expires.replace(microsecond=0).isoformat().replace("+00:00", "Z"),
-            "sessions": {
-                "organizer": tokens["organizer"],
-                "player": tokens["player"],
-                "roster": [tokens[f"roster-{index:02d}"] for index in range(1, 13)],
-            },
-        }
-        receipt["session_file_sha256"] = hashlib.sha256(_encode_private_json(payload)).hexdigest()
-        receipt["setup_phase"] = "session-committing"
-        _replace_private_json(receipt_path, receipt)
-        _write_private_json(session_path, payload)
-        receipt["created_counts"]["redis_keys"] = redis_key_count  # type: ignore[index]
-        receipt.pop("setup_phase", None)
-        _replace_private_json(receipt_path, receipt)
+        with _prepare_failure_stage("prepare_redis_seed"):
+            redis_key_count = await _seed_candidate_redis(public_manifest, public_fixture_dir)
+        with _prepare_failure_stage("prepare_session_receipt"):
+            payload = {
+                "schema_version": 1,
+                "marker": marker,
+                "source_sha": source_sha,
+                "cookie_name": SESSION_COOKIE_NAME,
+                "created_at": datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+                "expires_at": expires.replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+                "sessions": {
+                    "organizer": tokens["organizer"],
+                    "player": tokens["player"],
+                    "roster": [tokens[f"roster-{index:02d}"] for index in range(1, 13)],
+                },
+            }
+            receipt["session_file_sha256"] = hashlib.sha256(_encode_private_json(payload)).hexdigest()
+            receipt["setup_phase"] = "session-committing"
+            _replace_private_json(receipt_path, receipt)
+            _write_private_json(session_path, payload)
+            receipt["created_counts"]["redis_keys"] = redis_key_count  # type: ignore[index]
+            receipt.pop("setup_phase", None)
+            _replace_private_json(receipt_path, receipt)
     except BaseException as setup_error:
-        await _rollback_failed_setup(marker, receipt_path, session_path, engine)
+        with _prepare_failure_stage("prepare_rollback", wrap_fixture_error=True):
+            await _rollback_failed_setup(marker, receipt_path, session_path, engine)
         raise setup_error
     finally:
-        await engine.dispose()
+        with _prepare_failure_stage("prepare_engine_cleanup"):
+            await engine.dispose()
 
 
 async def cleanup(marker: str, receipt_path: Path) -> None:
