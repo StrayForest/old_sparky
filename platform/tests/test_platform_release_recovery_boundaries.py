@@ -5473,10 +5473,10 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         # completion path's systemd-clear seam, not the non-gated fallback.
         clear_block = (
             "  /usr/bin/python3 -I \"$TRANSACTION_TOOL\" complete \\\n"
-            "    --retain-receipt --state \"$TRANSACTION_STATE\" >/dev/null 2>/dev/null || return 1\n"
-            "  clear_rollback_systemd_state || return 1\n"
+            "    --retain-receipt --state \"$TRANSACTION_STATE\" >/dev/null 2>/dev/null || { test_record_gated_recovery_failure complete_retained; return 1; }\n"
+            "  clear_rollback_systemd_state || { test_record_gated_recovery_failure clear_systemd; return 1; }\n"
             "  /usr/bin/python3 -I \"$TRANSACTION_TOOL\" complete \\\n"
-            "    --state \"$TRANSACTION_STATE\" >/dev/null 2>/dev/null || return 1\n"
+            "    --state \"$TRANSACTION_STATE\" >/dev/null 2>/dev/null || { test_record_gated_recovery_failure complete_final; return 1; }\n"
         )
         rollback_text = rollback.read_text(encoding="utf-8")
         self.assertEqual(rollback_text.count(clear_block), 1)
@@ -5485,12 +5485,12 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             rollback_text.replace(
                 clear_block,
                 "  /usr/bin/python3 -I \"$TRANSACTION_TOOL\" complete \\\n"
-                "    --retain-receipt --state \"$TRANSACTION_STATE\" >/dev/null 2>/dev/null || return 1\n"
-                "  clear_rollback_systemd_state || return 1\n"
+                "    --retain-receipt --state \"$TRANSACTION_STATE\" >/dev/null 2>/dev/null || { test_record_gated_recovery_failure complete_retained; return 1; }\n"
+                "  clear_rollback_systemd_state || { test_record_gated_recovery_failure clear_systemd; return 1; }\n"
                 f"  printf '%s\\n' after_systemd_clear > {shlex.quote(str(fault_reached))}\n"
                 "  /bin/kill -KILL \"$$\"\n"
                 "  /usr/bin/python3 -I \"$TRANSACTION_TOOL\" complete \\\n"
-                "    --state \"$TRANSACTION_STATE\" >/dev/null 2>/dev/null || return 1\n",
+                "    --state \"$TRANSACTION_STATE\" >/dev/null 2>/dev/null || { test_record_gated_recovery_failure complete_final; return 1; }\n",
                 1,
             ),
             encoding="utf-8",
@@ -9214,6 +9214,12 @@ def _platform_test_cache_purge_trace(
                     relative.endswith(".sh")
                     or relative == "platform_validate_release_artifact.py"
                 ),
+            )
+        for relative in live_qa_runtime.SOURCE_TREES:
+            live_qa_runtime._copy_tree(
+                staged_source_trees[relative],
+                payload / "platform" / relative,
+                exclude_source_tree_caches=True,
             )
         apparmor_target = payload / "platform" / live_qa_runtime.SOURCE_FILES[0]
         live_qa_runtime._copy_regular(
