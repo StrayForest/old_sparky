@@ -561,6 +561,26 @@ GATES: tuple[Gate, ...] = (
         conditional=True,
     ),
     Gate(
+        id="candidate-acceptance",
+        description=(
+            "Exact immutable-artifact browser acceptance for the target and original baseline release."
+        ),
+        deterministic=False,
+        local_safe=False,
+        ci_required=False,
+        environment_requirements=(
+            "exact immutable target and original baseline E archives",
+            "isolated PostgreSQL platformdb_candidate and Redis",
+            "pinned Chromium and WebKit",
+            "all exact browser IDs pass with no skips or flakes",
+            "fixture cleanup proves absence",
+        ),
+        canonical_runner="platform-production-deploy.yml: candidate-acceptance",
+        timeout_class="extended",
+        owner="release/web",
+        conditional=True,
+    ),
+    Gate(
         id="server-smoke",
         description="Small critical-interface smoke after an immutable deployment.",
         deterministic=False,
@@ -710,6 +730,13 @@ def impact_plan(changed_paths: Sequence[str]) -> dict[str, object]:
     for case in cases:
         module_to_contours.setdefault(case.module, set()).add(case.contour)
     for path in normalized:
+        if path in {
+            ".github/workflows/platform-production-deploy.yml",
+            ".github/workflows/platform-production-autodeploy.yml",
+        }:
+            selected_gates.update(CI_GATE_IDS)
+            selected_contours.update(catalog.BACKEND_CONTOURS)
+            continue
         if path == "platform/docs/deployment-runbook.md":
             # Release-authority policy changes follow the same full verification
             # contract as their exact CI recovery-bootstrap classifier route.

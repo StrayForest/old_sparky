@@ -15,16 +15,6 @@ install. The low-level installer is a filesystem primitive; direct server
 execution is limited to explicitly authorized recovery or rollback under the
 deployment runbook.
 
-The candidate-gated flow below is the required target architecture, not an
-active job in the C-only source tree. C is a non-runtime host-tools closure:
-its CI/pin does not install it, and production remains controlled by installed
-C2 until the documented exceptional provisioning flow completes. A later P
-must pin the exact committed C SHA and add target plus original immutable E
-acceptance before this flow can run. The current no-domain host capability
-preflight proves only the installed host-tools generation and its local
-capabilities; it does not prove application-domain HTTPS, SNI or public-edge
-availability.
-
 The normal deploy-only builder depends on exact dispatch/classifier validation
 and may run while host readiness is in progress. Baseline/recovery builders
 keep their baseline/runtime proof dependencies; authenticated no-op routes do
@@ -416,9 +406,8 @@ the original transaction and evidence and follow the documented recovery path.
   `filesystem-restored-runtime-pending` before invoking any runtime or systemd
   helper. A retry at that marker replays the bound runtime/systemd restore and
   only then advances to `recovery-restored` and the two-phase receipt cleanup.
-  After P activates candidate-gated deployment, its rollback instead resumes
-  forward to the authenticated E target from each typed phase, including
-  `prepared`, pointer transitions,
+  A candidate-gated rollback instead resumes forward to its authenticated E
+  target from each typed phase, including `prepared`, pointer transitions,
   `rollback-cache-purged`, and host proof/open replay. It retains the closed
   public gate and both receipts until E passes private host checks and the
   bound open succeeds; it never restores P and clears the journal under 503.

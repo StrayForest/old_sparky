@@ -2,7 +2,7 @@
 
 - Status: Active source of current production state
 - Owner: Platform maintainers
-- Last reviewed: 2026-12-02
+- Last reviewed: 2026-12-03
 
 Read this page for live pins, pending release work, open QA gates and hard
 operational limits. Product contracts, procedures and detailed run evidence
@@ -21,50 +21,29 @@ belong in the linked owner documents below.
   host-tools generation remains
   `72fe25d48bb306daf8d7f3edca631d0bb1a336ea`; the host-tools pin and app
   release are separate identities.
-- Production remains app source `e587696c3e320ae32484d5b3ba826b94745af5ec`
-  with installed host-tools generation
-  `72fe25d48bb306daf8d7f3edca631d0bb1a336ea`. The unchanged production pin
-  file SHA-256 is
+- The unchanged production pin file SHA-256 is
   `bc2948d00b0cd40442a2d54abf80de089d69ce0f0ae4fb4efd2ee80fe45c5587`; it
-  selects installed C2 and lists 15 source entries. The installed manifest has
-  16 entries including metadata. The candidate C bundle has 43 entries; that
-  count does not describe the installed C2 pin. Held P source
-  `fe3bd8bef16adf8cec6d4582c6721cc3d9239cd5` has pin-file SHA-256
-  `aabea94ecedb08a93294008fb6447e6ecc0d761569f4f6038198b73d9a52c0fc`, which
-  selects C16 `62bad1fb17e9d49e20ecf94b86c126c278f2dc6e` and its 43-entry
-  closure. P remains unpublished; no provisioning or app activation occurred.
-- The last verified live E/C2 probe was `2026-12-02T10:26:44Z`; production and
-  its installed C2 pin remain unchanged. Candidate C21
-  `ca262bf06cce6a2e93c87e61b0c54969cf0d7a65` failed exact-SHA Security run
-  `46921829324` (16:02:31–16:15:37 UTC; 13m06s): 24 jobs, 15 passed,
-  4 skipped, 5 failed. Recovery boundaries reported 93 tests with 10 failures;
-  Web core failed in `04-change-password-and-relogin`. AUTO and both recovery
-  routes were skipped without receipts. C21 is not qualified. The exact-content
-  lock companion `21a28e76f4d9b1916532853568613393769f8ee65c0ae1a9f5e392e596a54f1f`
-  remains unchanged and inherits the successful C19 preflight.
-- C22 `21e19bdeb9c0922b488becfbc0034c09a2709e7a` is published to `dev` but
-  unqualified. It corrects typed rollback recovery and its isolated fixtures,
-  and binds the pre-open deploy-smoke receipt plus rendered readiness policy
-  before public-gate opening. The C renderer accepts one exact
-  18-directive readiness source block and changes only `satisfy any` to
-  `satisfy all` in candidate bytes; the gate binds the rendered policy digest
-  and rejects extra readiness directives or alternate server-level auth.
-  The original non-C application Nginx config is unchanged. The post-open edge
-  monitor is GET-only and informational. Exact-SHA Security run `46946175272/1`
-  ran 19:00:13–19:11:28 UTC on 2026-12-02 and failed: 24 jobs (15 passed,
-  4 skipped, 5 failed), 36 check runs and 7 suites. The DB-free contours ran
-  736 tests with 1 failure and 1 error; remaining privileged contours ran 758
-  tests with 2 failures and 1 error; recovery boundaries ran 93 tests with 25
-  failures. AUTO, host-tools candidate, Draft Cloudflare, and recovery-bootstrap
-  build/publish runs were skipped; no production deploy child or C22 recovery
-  receipt was produced. Python-quality, verification-contract (85 tests), and
-  docs passed locally before publication; Web-quality inputs are unchanged
-  from the successful C19 run. Independent review approved the source package.
-  C23 must pass a new exact-SHA Security run before P/pin/provisioning or
-  production action. The candidate bundle has 43 entries; this is separate
-  from the installed C2 pin's 15 entries. See the [release state machine](release-state-machine.md),
-  [deployment runbook](deployment-runbook.md), and
-  [host-tools provisioning ADR](adr/production-host-tools-provisioning.md).
+  selects installed C2 and lists 15 source entries. Its installed manifest
+  has 16 entries including metadata. The candidate host-tools closure has 43
+  entries; that count does not describe the installed C2 pin.
+- C29 `70a21e46f40cecc75afe9cbeefa62e3446862237` passed exact-SHA Security run
+  `47004713871/1` (20 successful jobs, 4 skipped). Recovery-bootstrap producer
+  `47006259115/1` and publisher `47006301268/1` authenticated a schema-2
+  candidate-packaging skip receipt; no recovery bundle was published. AUTO
+  `47006259129` stopped at host-tools pin resolution before readiness,
+  backup verification or child dispatch because C29's host-tools closure does
+  not match the still-active C2 pin. No production child, host-tools
+  provisioning or application activation occurred.
+- The prepared P candidate is a descendant of C29; its pin records the exact
+  43-member C29 host-tools paths, modes and digests. P carries separately
+  scoped activation and acceptance companions without changing those pinned
+  tool bytes. Exact-P Security and the documented preflight/provisioning
+  sequence remain required before any host mutation. The last verified live
+  E/C2 probe was
+  `2026-12-02T10:26:44Z`; production and its installed C2 pin remain unchanged.
+  See the [host-tools provisioning ADR](adr/production-host-tools-provisioning.md),
+  [release state machine](release-state-machine.md), and
+  [deployment runbook](deployment-runbook.md).
 - For e587, push-to-production-workflow completion was 17:37 from the push
   command end and 17:52 from its start; the push command ended at 00:57:40Z and
   the child completed at 01:15:17Z. Security took 8:20, the Web DAG 5:41 and

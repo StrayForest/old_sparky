@@ -438,9 +438,6 @@ non-lint direct-root closure records; all 61 runtime records and root metadata r
 unchanged. Full `npm audit`, including dev dependencies, reports zero findings.
 The lock is outside the installed 43-tool closure. Only these digests qualify;
 lock-only, `package.json`, app and P changes keep ordinary classification.
-The current C22 candidate retains these exact blobs and inherits C19's
-successful preflight; this does not qualify C22 Security or prove installation.
-
 AUTO refusal before dispatch must leave app/host state unchanged; do not force
 a no-op. Follow exact-P full Security,
 signed preflight, eligible terminal missing-C refusal, C2 provisioning, fresh
@@ -462,11 +459,13 @@ evidence. Apply each future closure change with the C → P procedure below.
 1. Commit **C** changes the host-control closure. Push **C** to `dev`;
    its exact-SHA full `Platform security and build` push run must pass before
    creating **P**. PR/`workflow_dispatch` runs do not qualify; the installed pin cannot authorize **C**, so deployment remains blocked.
-2. Commit **P**, descended from **C** in the same reviewed change, updates the
-   host pin: `host_tools_sha` selects **C** and the exact closure baseline
-   records its paths, modes and digests. The pin/resolver is the C source of
-   truth; record the actual C/P pair in the signed receipt and verified
-   `CURRENT.md`, not in this generic procedure. Run
+2. After **C**'s exact-SHA full `Platform security and build` push run on
+   `dev` succeeds, create pin-only **P** as its descendant. P updates
+   `host_tools_sha` to **C** and records exact closure paths, modes and
+   digests. P may carry scoped activation, acceptance, test and documentation
+   companions but cannot change pinned host-tool source bytes. The pin is the
+   C source of truth; record the C/P pair in the signed receipt and
+   `CURRENT.md`. Run
    `tests.test_platform_host_tools_bundle.HostToolsBundleTests.test_host_tools_provisioning_adr_matches_enforced_generation_pin`
    against P; the host-control closure must match **C** byte for byte.
 3. Require full CI success for exact merged **P**, then use the documented

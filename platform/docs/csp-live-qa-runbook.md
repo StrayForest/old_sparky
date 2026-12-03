@@ -52,23 +52,14 @@ repeats this check and refuses malformed archives before extraction:
 ## Stage and activate
 
 Normal release activation is automatic and follows the
-[`deployment runbook`](deployment-runbook.md). The C-only host-tools update does
-not activate application deployment. The follow-on P source must add exact
-target and original-baseline E acceptance before deployment can pass; Public QA
-and authenticated UserQA do not substitute for that evidence. Once P activates
-the flow and the verified C generation is provisioned, its controller closes
-public Nginx and drains old workers before it changes runtimes or release
-pointers. It starts API,
+[`deployment runbook`](deployment-runbook.md). The target archive and original
+baseline E archive must pass the workflow-only `candidate-acceptance` job
+before production starts; neither Public QA nor authenticated UserQA substitutes
+for that evidence. The installed C controller closes public Nginx and drains
+old workers before it changes runtimes or release pointers. It starts API,
 web, worker and required timers with final production configuration behind the
 closed gate, validates the exact installed Nginx configuration, and opens the
 fixed public gate only after bound host readiness evidence passes.
-
-The current no-domain host capability preflight is separate from this future
-application release flow. It verifies the installed host-tools generation and
-does not prove HTTPS, domain/SNI or public CDN routing. C CI/pin does not
-install the candidate closure; installed C2 remains in control until the
-documented exceptional provisioning flow, and a later P must pin exact C and
-provide both acceptance lanes.
 
 Do not print the shared environment, invoke low-level deploy/preflight tools on
 the normal route, or operate the public gate outside the controller. Recovery

@@ -1,0 +1,866 @@
+import { expect, test } from "@playwright/test";
+import type { Browser, BrowserContext, BrowserContextOptions, Page, Request, TestInfo } from "@playwright/test";
+import type { PlatformPatchDetail, PlatformPatchSection } from "../../lib/platform-types";
+import { formatPatchDate, formatPatchTitle } from "../../lib/patch-format";
+import { expectRenderedPatchChangeList, patchAcceptanceIssues } from "../support/patch-acceptance";
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+
+const origin = requiredEnv("PLATFORM_CANDIDATE_ORIGIN");
+const sourceSha = requiredEnv("PLATFORM_CANDIDATE_SOURCE_SHA");
+const archiveSha256 = requiredEnv("PLATFORM_CANDIDATE_ARCHIVE_SHA256");
+const marker = requiredEnv("PLATFORM_CANDIDATE_RUN_ID");
+const sessionPath = requiredEnv("PLATFORM_CANDIDATE_SESSION_FILE");
+const releaseRoot = requiredEnv("PLATFORM_CANDIDATE_ROOT");
+const publicFixtureDir = requiredEnv("PLATFORM_CANDIDATE_PUBLIC_FIXTURE_DIR");
+const publicManifestFile = requiredEnv("PLATFORM_CANDIDATE_PUBLIC_FIXTURE_MANIFEST");
+const identityFile = path.join(releaseRoot, "RELEASE.json");
+
+function tournamentIdentity(testInfo: TestInfo, kind: "public" | "user"): { name: string; description: string } {
+  return {
+    name: `Candidate QA ${marker} ${kind} ${testInfo.project.name}`,
+    description: `Candidate acceptance marker ${marker} ${kind} ${testInfo.project.name}`,
+  };
+}
+
+type SessionFixture = {
+  schema_version: 1;
+  marker: string;
+  source_sha: string;
+  cookie_name: string;
+  created_at: string;
+  expires_at: string;
+  sessions: { organizer: string; player: string; roster: string[] };
+};
+
+type RequestEvidence = {
+  externalOrigins: Set<string>;
+  failedLocalRequests: Set<string>;
+  pageErrors: number;
+  consoleErrors: number;
+  cspViolations: number;
+};
+
+type CspEvidence = { effectiveDirective: string; disposition: string; blockedURI: string };
+
+type PublicFixtureManifest = {
+  schema_version: 1;
+  kind: "platform-candidate-public-patch-fixture";
+  expected_source_sha: string;
+  run_id: string;
+  source_id: string;
+  patch_index_sha256: string;
+  patch_details: Array<{ id: string; path: string; sha256: string }>;
+  image_probes: Array<{ url: string; path: string; sha256: string; content_type: "image/png"; byte_length: number }>;
+  payload_tree_sha256: string;
+};
+
+type PublicPatch = PlatformPatchDetail & { title: string; published_at: string; url: string; content: string };
+
+const evidenceByContext = new WeakMap<BrowserContext, RequestEvidence>();
+const csrfByContext = new WeakMap<BrowserContext, string>();
+
+function requiredEnv(name: string): string {
+  const value = process.env[name];
+  if (!value) throw new Error(`${name} is required`);
+  return value;
+}
+
+function exactKeys(value: Record<string, unknown>, keys: string[]): boolean {
+  return Object.keys(value).sort().join("\0") === [...keys].sort().join("\0");
+}
+
+function sectionHeading(section: PlatformPatchSection): string {
+  if (section.objective_key === "urn") return "Урна";
+  if (section.objective_key === "unstable_rift") return "Нестабильный разлом";
+  if (section.objective_key === "mid_boss") return "Mid Boss";
+  return section.title;
+}
+
+async function expectDecodedCandidateImage(image: ReturnType<Page["locator"]>): Promise<void> {
+  await image.scrollIntoViewIfNeeded();
+  await expect.poll(() => image.evaluate((element) => {
+    const current = element as HTMLImageElement;
+    return current.complete && current.naturalWidth > 0 && current.naturalHeight > 0;
+  })).toBe(true);
+}
+
+async function expectRenderedPublicPatch(page: Page, patch: PublicPatch): Promise<void> {
+  await page.goto(`/patches/${patch.id}`);
+  await expect(page.locator(".patch-article")).toBeVisible();
+  await expect(page.locator(".hero-title")).toHaveText(`${formatPatchTitle(patch.title)} - ${formatPatchDate(patch.published_at)}`);
+  const sections = page.locator(".patch-section");
+  await expect(sections).toHaveCount(patch.sections.length);
+  for (const [sectionIndex, section] of patch.sections.entries()) {
+    const rendered = sections.nth(sectionIndex);
+    await expect(rendered.getByRole("heading", { level: 2 })).toHaveText(sectionHeading(section));
+    if (section.mode_name) await expect(rendered.locator(".patch-mode-context")).toHaveText(section.mode_name);
+    else await expect(rendered.locator(".patch-mode-context")).toHaveCount(0);
+    await expect(rendered.locator(".patch-hero-canonical-name")).toHaveCount(0);
+    if (section.kind === "hero" && section.hero_image_url) {
+      const image = rendered.locator(".patch-hero-image");
+      await expect(image).toHaveCount(1);
+      const source = await image.getAttribute("src");
+      const bundled = `/assets/heroes/${encodeURIComponent((section.hero_name ?? section.title).replaceAll(" ", "_"))}.png`;
+      expect([...(section.hero_image_candidates ?? []), section.hero_image_url, bundled]).toContain(source);
+      await expectDecodedCandidateImage(image);
+    }
+    if (section.item_icon_url) {
+      const image = rendered.locator(".patch-item-image");
+      await expect(image).toHaveAttribute("src", section.item_icon_url);
+      await expectDecodedCandidateImage(image);
+    }
+    if (section.kind === "objective" && section.objective_icon_url) {
+      const image = rendered.locator(".patch-objective-image");
+      await expect(image).toHaveAttribute("src", section.objective_icon_url);
+      await expectDecodedCandidateImage(image);
+    }
+    await expectRenderedPatchChangeList(
+      rendered.locator(":scope > .patch-change-content"),
+      section.changes,
+      section.change_groups ?? [],
+      section.change_headings ?? [],
+      section.change_lists ?? [],
+    );
+    const abilities = rendered.locator(".patch-ability");
+    await expect(abilities).toHaveCount(section.abilities.length);
+    for (const [abilityIndex, ability] of section.abilities.entries()) {
+      const card = abilities.nth(abilityIndex);
+      await expect(card.getByRole("heading", { level: 3 })).toHaveText(ability.display_name || ability.name);
+      if (ability.icon_url) {
+        const image = card.locator(".patch-ability-icon");
+        await expect(image).toHaveAttribute("src", ability.icon_url);
+        await expectDecodedCandidateImage(image);
+      } else {
+        await expect(card.locator(".patch-ability-icon, .patch-ability-icon-fallback")).toHaveCount(1);
+      }
+      if (section.kind === "hero" && section.hero_presentation_kind === "introduction" && ability.description?.trim()) {
+        await expect(card.locator(".patch-ability-description")).toHaveText(ability.description);
+      } else {
+        await expect(card.locator(".patch-ability-description")).toHaveCount(0);
+      }
+      if (ability.presentation_kind !== "introduction" && ability.presentation_kind !== "replacement") {
+        await expect(card.locator(".patch-ability-description, .patch-ability-stats")).toHaveCount(0);
+      } else {
+        const stats = ability.stats ?? [];
+        await expect(card.locator(".patch-ability-stat")).toHaveCount(stats.length);
+        for (const [statIndex, stat] of stats.entries()) {
+          const row = card.locator(".patch-ability-stat").nth(statIndex);
+          await expect(row.locator("dt")).toContainText(stat.label);
+          await expect(row.locator("dd")).toHaveText(stat.value);
+        }
+        if (ability.stats_pending) await expect(card.locator(".patch-ability-stats-pending")).toBeVisible();
+        else await expect(card.locator(".patch-ability-stats-pending")).toHaveCount(0);
+      }
+      await expectRenderedPatchChangeList(
+        card.locator(":scope > .patch-change-content"),
+        ability.changes,
+        ability.change_groups ?? [],
+        ability.change_headings ?? [],
+        ability.change_lists ?? [],
+        4,
+      );
+    }
+  }
+  await assertNoOverflow(page);
+}
+
+function projectContextOptions(testInfo: TestInfo): BrowserContextOptions {
+  const use = testInfo.project.use as Record<string, unknown>;
+  const keys = ["viewport", "screen", "userAgent", "deviceScaleFactor", "isMobile", "hasTouch", "locale", "colorScheme", "timezoneId"] as const;
+  const deviceOptions: Record<string, unknown> = {};
+  for (const key of keys) {
+    if (key in use) deviceOptions[key] = use[key];
+  }
+  return { ...deviceOptions, ignoreHTTPSErrors: false, baseURL: origin } as BrowserContextOptions;
+}
+
+function loadSessions(): SessionFixture {
+  const info = fs.lstatSync(sessionPath);
+  if (info.isSymbolicLink() || !info.isFile() || info.uid !== process.getuid?.() || (info.mode & 0o777) !== 0o600 || info.size > 64 * 1024) {
+    throw new Error("Candidate session fixture identity is invalid.");
+  }
+  const data = JSON.parse(fs.readFileSync(sessionPath, "utf8")) as Record<string, unknown>;
+  if (
+    !exactKeys(data, ["schema_version", "marker", "source_sha", "cookie_name", "created_at", "expires_at", "sessions"])
+    || data.schema_version !== 1
+    || data.marker !== marker
+    || data.source_sha !== sourceSha
+    || data.cookie_name !== "__Host-platform_candidate_session"
+    || typeof data.created_at !== "string"
+    || typeof data.expires_at !== "string"
+    || !data.sessions || typeof data.sessions !== "object" || Array.isArray(data.sessions)
+  ) throw new Error("Candidate session fixture schema is invalid.");
+  const sessions = data.sessions as Record<string, unknown>;
+  if (!exactKeys(sessions, ["organizer", "player", "roster"]) || !Array.isArray(sessions.roster) || sessions.roster.length !== 12) {
+    throw new Error("Candidate session roles are incomplete.");
+  }
+  const tokens = [sessions.organizer, sessions.player, ...sessions.roster];
+  if (tokens.some((token) => typeof token !== "string" || !/^[A-Za-z0-9_-]{64,128}$/u.test(token))) {
+    throw new Error("Candidate session role token is malformed.");
+  }
+  const created = Date.parse(data.created_at);
+  const expires = Date.parse(data.expires_at);
+  if (!Number.isFinite(created) || !Number.isFinite(expires) || created > Date.now() + 60_000 || created < Date.now() - 5 * 60_000 || expires < Date.now() + 5 * 60_000 || expires - created > 60 * 60_000) {
+    throw new Error("Candidate session lifetime is invalid.");
+  }
+  return data as unknown as SessionFixture;
+}
+
+function readPublicFixtures(): { manifest: PublicFixtureManifest; index: { patches: Array<{ id: string; published_at?: string }> }; details: PublicPatch[]; images: Map<string, Buffer>; manifestSha256: string } {
+  const manifestInfo = fs.lstatSync(publicManifestFile);
+  const fixtureInfo = fs.lstatSync(publicFixtureDir);
+  if (
+    manifestInfo.isSymbolicLink()
+    || !manifestInfo.isFile()
+    || manifestInfo.uid !== process.getuid?.()
+    || (manifestInfo.mode & 0o777) !== 0o600
+    || fixtureInfo.isSymbolicLink()
+    || !fixtureInfo.isDirectory()
+    || fixtureInfo.uid !== process.getuid?.()
+    || (fixtureInfo.mode & 0o777) !== 0o700
+  ) throw new Error("Candidate public fixture identity is invalid.");
+  const manifestBytes = fs.readFileSync(publicManifestFile);
+  const manifestValue = JSON.parse(manifestBytes.toString("utf8")) as Record<string, unknown>;
+  if (
+    !exactKeys(manifestValue, ["schema_version", "kind", "expected_source_sha", "run_id", "source_id", "patch_index_sha256", "patch_details", "image_probes", "payload_tree_sha256"])
+    || manifestValue.schema_version !== 1
+    || manifestValue.kind !== "platform-candidate-public-patch-fixture"
+    || manifestValue.expected_source_sha !== sourceSha
+    || manifestValue.run_id !== marker
+    || manifestValue.source_id !== "https://old-sparky.com/api/v1/content/patch-index"
+    || !/^[a-f0-9]{64}$/u.test(String(manifestValue.patch_index_sha256))
+    || !/^[a-f0-9]{64}$/u.test(String(manifestValue.payload_tree_sha256))
+    || !Array.isArray(manifestValue.patch_details)
+    || manifestValue.patch_details.length !== 4
+    || !Array.isArray(manifestValue.image_probes)
+    || manifestValue.image_probes.length !== 2
+  ) throw new Error("Candidate public fixture manifest schema is invalid.");
+  const manifest = manifestValue as unknown as PublicFixtureManifest;
+  const fixturePath = (relative: string, digest: string, maximum: number): Buffer => {
+    if (path.isAbsolute(relative) || relative.split(/[\\/]/u).some((part) => part === ".." || !part)) throw new Error("Candidate public fixture member path is invalid.");
+    const root = fs.realpathSync(publicFixtureDir);
+    const target = path.join(root, relative);
+    const info = fs.lstatSync(target);
+    if (info.isSymbolicLink() || !info.isFile() || info.uid !== process.getuid?.() || (info.mode & 0o777) !== 0o600 || info.size > maximum) throw new Error("Candidate public fixture member identity is invalid.");
+    const resolved = fs.realpathSync(target);
+    if (!resolved.startsWith(`${root}${path.sep}`)) throw new Error("Candidate public fixture member escaped its root.");
+    const bytes = fs.readFileSync(resolved);
+    if (createHash("sha256").update(bytes).digest("hex") !== digest) throw new Error("Candidate public fixture member digest mismatch.");
+    return bytes;
+  };
+  const indexBytes = fixturePath("patch-index.json", manifest.patch_index_sha256, 1024 * 1024);
+  const index = JSON.parse(indexBytes.toString("utf8")) as { patches: Array<{ id: string; published_at?: string }> };
+  if (!index || !Array.isArray(index.patches) || index.patches.length < 4) throw new Error("Candidate public patch index is invalid.");
+  const details: PublicPatch[] = manifest.patch_details.map((entry) => {
+    if (!/^\d{1,32}$/u.test(entry.id) || entry.path !== `patch-details/${entry.id}.json`) throw new Error("Candidate public patch ID binding is invalid.");
+    const value = JSON.parse(fixturePath(entry.path, entry.sha256, 2 * 1024 * 1024).toString("utf8")) as PublicPatch;
+    if (value.id !== entry.id || !Array.isArray(value.sections) || typeof value.content !== "string") throw new Error("Candidate public patch detail identity is invalid.");
+    return value;
+  });
+  if (index.patches.slice(0, 4).map((entry) => entry.id).join("\0") !== manifest.patch_details.map((entry) => entry.id).join("\0")) throw new Error("Candidate patch detail list does not match index order.");
+  const images = new Map<string, Buffer>();
+  manifest.image_probes.forEach((entry, indexValue) => {
+    const expectedUrls = [
+      "https://assets-bucket.deadlock-api.com/assets-api-res/icons/minimap/soul_jar_marker_psd.png",
+      "https://assets-bucket.deadlock-api.com/assets-api-res/icons/minimap/minimap_icon_koth.png",
+    ];
+    if (entry.url !== expectedUrls[indexValue] || entry.path !== `images/probe-${indexValue + 1}.png` || entry.content_type !== "image/png") throw new Error("Candidate icon probe source binding is invalid.");
+    const bytes = fixturePath(entry.path, entry.sha256, 2 * 1024 * 1024);
+    if (bytes.byteLength !== entry.byte_length || !bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) throw new Error("Candidate icon probe bytes are invalid.");
+    images.set(entry.url, bytes);
+  });
+  const treeFiles = [
+    { path: "patch-index.json", sha256: manifest.patch_index_sha256 },
+    ...manifest.patch_details.map(({ path: filePath, sha256 }) => ({ path: filePath, sha256 })),
+    ...manifest.image_probes.map(({ path: filePath, sha256 }) => ({ path: filePath, sha256 })),
+  ].sort((left, right) => left.path.localeCompare(right.path));
+  if (createHash("sha256").update(JSON.stringify({ files: treeFiles })).digest("hex") !== manifest.payload_tree_sha256) throw new Error("Candidate public fixture tree digest mismatch.");
+  return {
+    manifest,
+    index,
+    details,
+    images,
+    manifestSha256: createHash("sha256").update(manifestBytes).digest("hex"),
+  };
+}
+
+async function attachPolicy(context: BrowserContext): Promise<RequestEvidence> {
+  const evidence: RequestEvidence = {
+    externalOrigins: new Set(),
+    failedLocalRequests: new Set(),
+    pageErrors: 0,
+    consoleErrors: 0,
+    cspViolations: 0,
+  };
+  evidenceByContext.set(context, evidence);
+  await context.addInitScript(() => {
+    (window as unknown as { __candidateCspViolations: CspEvidence[] }).__candidateCspViolations = [];
+    window.addEventListener("securitypolicyviolation", (event) => {
+      const target = window as unknown as { __candidateCspViolations: CspEvidence[] };
+      target.__candidateCspViolations.push({
+        effectiveDirective: event.effectiveDirective,
+        disposition: event.disposition,
+        blockedURI: event.blockedURI,
+      });
+    });
+  });
+  context.route("**/*", async (route) => {
+    let requestOrigin = "invalid";
+    try { requestOrigin = new URL(route.request().url()).origin; } catch { /* fail closed below */ }
+    if (requestOrigin !== origin) {
+      evidence.externalOrigins.add(requestOrigin);
+      await route.abort("blockedbyclient");
+      return;
+    }
+    await route.continue();
+  });
+  context.on("requestfailed", (request) => {
+    try {
+      if (new URL(request.url()).origin === origin) evidence.failedLocalRequests.add(new URL(request.url()).pathname);
+    } catch {
+      evidence.failedLocalRequests.add("invalid");
+    }
+  });
+  context.on("page", (page) => {
+    page.on("pageerror", () => { evidence.pageErrors += 1; });
+    page.on("console", (message) => { if (message.type() === "error") evidence.consoleErrors += 1; });
+  });
+  return evidence;
+}
+
+async function assertPolicy(context: BrowserContext): Promise<void> {
+  const evidence = evidenceByContext.get(context);
+  if (!evidence) throw new Error("Candidate browser policy was not installed.");
+  for (const page of context.pages()) {
+    if (!page.isClosed()) {
+      evidence.cspViolations += await page.evaluate(() => (
+        (window as unknown as { __candidateCspViolations?: CspEvidence[] }).__candidateCspViolations?.length ?? 0
+      ));
+    }
+  }
+  expect([...evidence.externalOrigins]).toEqual([]);
+  expect([...evidence.failedLocalRequests]).toEqual([]);
+  expect(evidence.pageErrors).toBe(0);
+  expect(evidence.consoleErrors).toBe(0);
+  expect(evidence.cspViolations).toBe(0);
+}
+
+async function contextWithSession(browser: Browser, token: string, cookieName: string, testInfo: TestInfo): Promise<BrowserContext> {
+  const context = await browser.newContext(projectContextOptions(testInfo));
+  await attachPolicy(context);
+  await context.addCookies([{
+    name: cookieName,
+    value: token,
+    url: origin,
+    httpOnly: true,
+    secure: true,
+    sameSite: "Lax",
+    expires: Math.floor(Date.parse(loadSessions().expires_at) / 1000),
+  }]);
+  const response = await context.request.get(`${origin}/api/v1/auth/session`);
+  expect(response.status()).toBe(200);
+  return context;
+}
+
+async function csrf(context: BrowserContext): Promise<string> {
+  const cached = csrfByContext.get(context);
+  if (cached) return cached;
+  const response = await context.request.get(`${origin}/api/v1/auth/csrf`);
+  expect(response.status()).toBe(200);
+  const payload = await response.json() as { csrf_token?: unknown };
+  expect(typeof payload.csrf_token).toBe("string");
+  csrfByContext.set(context, payload.csrf_token as string);
+  return payload.csrf_token as string;
+}
+
+async function apiJson<T>(context: BrowserContext, method: "GET" | "POST" | "PATCH", route: string, data?: unknown, expectedStatus = 200): Promise<T> {
+  const headers: Record<string, string> = {};
+  if (method !== "GET") {
+    headers.Origin = origin;
+    headers["X-CSRF-Token"] = await csrf(context);
+  }
+  const response = await context.request.fetch(`${origin}/api/v1${route}`, { method, data, headers });
+  expect(response.status()).toBe(expectedStatus);
+  return await response.json() as T;
+}
+
+async function assertNoOverflow(page: Page): Promise<void> {
+  expect(await page.evaluate(() => Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth))).toBeLessThanOrEqual(2);
+}
+
+async function logout(context: BrowserContext): Promise<void> {
+  const token = await csrf(context);
+  const response = await context.request.post(`${origin}/api/v1/auth/logout`, {
+    headers: { Origin: origin, "X-CSRF-Token": token },
+  });
+  expect(response.status()).toBe(204);
+  expect((await context.request.get(`${origin}/api/v1/auth/session`)).status()).toBe(401);
+}
+
+test("candidate:artifact-identity", async ({ browser }, testInfo) => {
+  const context = await browser.newContext(projectContextOptions(testInfo));
+  await attachPolicy(context);
+  const release = JSON.parse(fs.readFileSync(identityFile, "utf8")) as Record<string, unknown>;
+  const identityResponse = await context.request.get(`${origin}/_candidate/identity`);
+  expect(identityResponse.status()).toBe(200);
+  const identity = await identityResponse.json() as Record<string, unknown>;
+  expect(exactKeys(identity, ["schema_version", "source_sha", "release_slug", "release_json_sha256", "artifact_digest"])).toBe(true);
+  expect(identity.schema_version).toBe(1);
+  expect(identity.source_sha).toBe(sourceSha);
+  expect(identity.release_slug).toBe(release.release_slug);
+  expect(identity.release_json_sha256).toBe(createHash("sha256").update(fs.readFileSync(identityFile)).digest("hex"));
+  expect(identity.artifact_digest).toBe(archiveSha256);
+  for (const route of ["/api/v1/health/live", "/api/v1/health/ready"]) {
+    const response = await context.request.get(`${origin}${route}`);
+    expect(response.status()).toBe(200);
+  }
+  const rootResponse = await context.request.get(`${origin}/`);
+  expect(rootResponse.status()).toBe(200);
+  expect(rootResponse.headers()["content-type"]).toMatch(/^text\/html/u);
+  expect(rootResponse.headers()["content-security-policy"]).toContain("nonce-");
+  const html = await rootResponse.text();
+  const staticScript = html.match(/src="([^"]*\/_next\/static\/[^"]+\.js)"/u)?.[1];
+  expect(staticScript).toBeTruthy();
+  const staticBundle = await context.request.get(new URL(staticScript!, origin).toString());
+  expect(staticBundle.status()).toBe(200);
+  expect(staticBundle.headers()["content-type"]).toMatch(/javascript/u);
+  await assertPolicy(context);
+  await context.close();
+});
+
+test("candidate:anonymous-public-routes", async ({ browser }, testInfo) => {
+  const sessions = loadSessions();
+  const tournament = tournamentIdentity(testInfo, "public");
+  const organizer = await contextWithSession(browser, sessions.sessions.organizer, sessions.cookie_name, testInfo);
+  const publicTournament = await apiJson<{ slug: string }>(organizer, "POST", "/tournaments", {
+    name: tournament.name,
+    description: tournament.description,
+    visibility: "public",
+    format_slug: "solo",
+    allowed_ranks: ["Eternus", "Ascendant", "Phantom", "Oracle", "Emissary", "Ritualist"],
+    max_participants: 14,
+    match_format: "bo1",
+    final_format: "bo1",
+    teams_count: 2,
+  }, 201);
+  await apiJson(organizer, "PATCH", `/tournaments/${publicTournament.slug}/status`, { status: "registration_open" });
+  const anonymous = await browser.newContext(projectContextOptions(testInfo));
+  const evidence = await attachPolicy(anonymous);
+  const page = await anonymous.newPage();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/");
+  await expect(page.locator(".home-flow-card")).toHaveCount(3);
+  await expect(page.locator(".home-flow-card h3")).toHaveText([
+    "Выбери турнир",
+    "Подтверди готовность",
+    "Попади в команду",
+  ]);
+  await expect(page.locator(".home-flow-card img")).toHaveCount(0);
+  const mobileCardHeight = await page.locator(".home-flow-card").first().evaluate((card) => Math.round(card.getBoundingClientRect().height));
+  expect(mobileCardHeight).toBe(94);
+  const mobileNumberStyle = await page.locator(".home-flow-number").first().evaluate((element) => {
+    const style = getComputedStyle(element);
+    return { background: style.backgroundImage, border: style.borderTopWidth, shadow: style.boxShadow };
+  });
+  expect(mobileNumberStyle).toEqual({ background: "none", border: "0px", shadow: "none" });
+  await assertNoOverflow(page);
+  await page.setViewportSize({ width: 1920, height: 1080 });
+  await page.goto("/");
+  const desktopCardHeight = await page.locator(".home-flow-card").first().evaluate((card) => Math.round(card.getBoundingClientRect().height));
+  expect(desktopCardHeight).toBe(104);
+  const desktopHeroGaps = await page.evaluate(() => {
+    const hero = document.querySelector<HTMLElement>(".hero-wrap-home")!.getBoundingClientRect();
+    const title = document.querySelector<HTMLElement>(".hero-wrap-home .hero-title")!.getBoundingClientRect();
+    const subtitle = document.querySelector<HTMLElement>(".hero-wrap-home .hero-subtitle")!.getBoundingClientRect();
+    const actions = document.querySelector<HTMLElement>(".hero-actions")!.getBoundingClientRect();
+    return [title.top - hero.top, actions.top - subtitle.bottom, hero.bottom - actions.bottom];
+  });
+  expect(Math.max(...desktopHeroGaps) - Math.min(...desktopHeroGaps)).toBeLessThanOrEqual(1);
+  await assertNoOverflow(page);
+  await page.goto("/tournaments");
+  const card = page.getByTestId("tournament-card").filter({ hasText: `Candidate QA ${marker}` });
+  await expect(card).toBeVisible();
+  await expect.poll(async () => card.evaluate((node) => {
+    const pictures = [...node.querySelectorAll("img")];
+    return pictures.every((item) => item.complete && item.naturalWidth > 0);
+  })).toBe(true);
+  await assertNoOverflow(page);
+  const href = await card.getAttribute("href");
+  expect(href).toBe(`/tournaments/${publicTournament.slug}`);
+  await page.goto(href!);
+  await expect(page.getByText("Описание", { exact: true })).toBeVisible();
+  const bracketHref = await page.getByRole("link", { name: "Перейти к сетке" }).getAttribute("href");
+  expect(bracketHref).toBe(`/tournaments/${publicTournament.slug}/bracket`);
+  await page.goto(bracketHref!);
+  await expect(page.getByTestId("bracket-shell").or(page.getByTestId("bracket-empty"))).toBeVisible();
+  await page.goto("/");
+  const initialNonce = await page.locator("script[nonce]").first().getAttribute("nonce");
+  expect(initialNonce).toBeTruthy();
+  await page.getByRole("link", { name: /Турниры/u }).first().click();
+  await expect(page).toHaveURL(/\/tournaments$/u);
+  expect(await page.locator("script[nonce]").first().getAttribute("nonce")).toBe(initialNonce);
+  const hardReload = await page.reload();
+  const reloadedPolicy = hardReload?.headers()["content-security-policy"] ?? "";
+  const nonceMatch = reloadedPolicy.match(/'nonce-([^']+)'/u);
+  expect(nonceMatch?.[1]).toBeTruthy();
+  expect(nonceMatch?.[1]).not.toBe(initialNonce);
+  const admin = await anonymous.request.get(`${origin}/admin`, { maxRedirects: 0 });
+  expect(admin.status()).toBe(404);
+  const adminPage = await anonymous.newPage();
+  await adminPage.goto("/admin");
+  await expect(adminPage.getByRole("heading", { name: "404", exact: true })).toBeVisible();
+  await expect(adminPage.getByTestId("admin-console")).toHaveCount(0);
+  const contactBodies = new Map<string, string>();
+  for (const route of ["/.well-known/security.txt", "/privacy", "/terms"]) {
+    const response = await anonymous.request.get(`${origin}${route}`);
+    expect(response.status()).toBe(200);
+    const body = await response.text();
+    contactBodies.set(route, body);
+    expect(body).not.toContain("support@old-sparky.com");
+    expect(body).not.toContain("mailto:");
+  }
+  expect(contactBodies.get("/.well-known/security.txt")).toContain("Contact: https://old-sparky.com/info#support");
+  await assertPolicy(anonymous);
+  expect(evidence.externalOrigins.size).toBe(0);
+  await assertPolicy(organizer);
+  await organizer.close();
+  await anonymous.close();
+});
+
+test("candidate:public-content-rendering", async ({ page }) => {
+  await attachPolicy(page.context());
+  const external = new Set<string>();
+  const sourceFulfilled = new Set<string>();
+  const failedLocal = new Set<string>();
+  const pageErrors: string[] = [];
+  const consoleErrors: string[] = [];
+  const publicFixtures = readPublicFixtures();
+  const allowlistedImageHosts = new Set([
+    "assets-bucket.deadlock-api.com",
+    "cdn.old-sparky.com",
+    "clan.fastly.steamstatic.com",
+    "deadlock.io",
+    "i2.ytimg.com",
+    "i3.ytimg.com",
+    "steamstore-a.akamaihd.net",
+  ]);
+  const allowlistedPatchSourceSuffixes = ["steampowered.com", "steamcommunity.com", "steamstatic.com", "akamaihd.net"];
+  const sourceRoot = await page.request.get(`${origin}/`);
+  const csp = sourceRoot.headers()["content-security-policy"] ?? "";
+  expect(csp).toContain("script-src");
+  expect(csp).toContain("nonce-");
+  expect(csp).not.toContain("'unsafe-inline'");
+  expect(sourceRoot.headers()["content-security-policy-report-only"]).toBeUndefined();
+  const imgDirective = csp.split(";").map((value) => value.trim()).find((value) => value.startsWith("img-src ")) ?? "";
+  const cspImageHosts = new Set(imgDirective.split(/\s+/u).slice(1).flatMap((value) => {
+    if (!value.startsWith("https://")) return [];
+    try { return [new URL(value).hostname]; } catch { return []; }
+  }));
+  expect(imgDirective).not.toBe("");
+  const sourceImageUrls = publicFixtures.details.flatMap((detail) => detail.sections.flatMap((section) => [
+    section.hero_image_url,
+    ...(section.hero_image_candidates ?? []),
+    section.item_icon_url,
+    section.objective_icon_url,
+    ...section.abilities.map((ability) => ability.icon_url),
+    ...(section.change_references ?? []).flatMap((reference) => reference.entities.map((entity) => entity.icon_url)),
+    ...section.changes.filter((change) => /^https:\/\/clan\.fastly\.steamstatic\.com\/images\//u.test(change)),
+    ...section.abilities.flatMap((ability) => ability.changes.filter((change) => /^https:\/\/clan\.fastly\.steamstatic\.com\/images\//u.test(change))),
+  ].filter((value): value is string => Boolean(value))));
+  for (const detail of publicFixtures.details) {
+    const sourceUrl = new URL(detail.url);
+    expect(sourceUrl.protocol).toBe("https:");
+    expect(allowlistedPatchSourceSuffixes.some((suffix) => sourceUrl.hostname === suffix || sourceUrl.hostname.endsWith(`.${suffix}`))).toBe(true);
+  }
+  for (const value of sourceImageUrls) {
+    const url = new URL(value, origin);
+    expect(url.protocol).toBe("https:");
+    if (url.origin !== origin) {
+      expect(allowlistedImageHosts.has(url.hostname)).toBe(true);
+      expect(cspImageHosts.has(url.hostname)).toBe(true);
+    }
+  }
+  const indexResponse = await page.request.get(`${origin}/api/v1/content/patch-index`);
+  expect(indexResponse.status()).toBe(200);
+  const servedIndex = await indexResponse.json() as { patches?: Array<{ id?: unknown; published_at?: unknown }> };
+  const expectedIndexHead = publicFixtures.index.patches.slice(0, 4);
+  expect(servedIndex.patches?.slice(0, 4).map((entry) => entry.id)).toEqual(expectedIndexHead.map((entry) => entry.id));
+  expect(servedIndex.patches?.slice(0, 4).map((entry) => Date.parse(String(entry.published_at))))
+    .toEqual(expectedIndexHead.map((entry) => Date.parse(String(entry.published_at))));
+  for (const expected of publicFixtures.details) {
+    const apiResponse = await page.request.get(`${origin}/api/v1/content/patches/${expected.id}`);
+    expect(apiResponse.status()).toBe(200);
+    const actual = await apiResponse.json() as PlatformPatchDetail & { title?: string; published_at?: string; url?: string; content?: string };
+    expect(actual.id).toBe(expected.id);
+    expect(actual.title).toBe(expected.title);
+    expect(actual.published_at).toBe(expected.published_at);
+    expect(actual.url).toBe(expected.url);
+    expect(actual.content).toBe(expected.content);
+    expect(actual.sections).toEqual(expected.sections);
+    expect(actual.canonical_entity_names).toEqual(expected.canonical_entity_names);
+    expect(actual.hero_metadata_pending).toBe(expected.hero_metadata_pending);
+    expect(patchAcceptanceIssues(actual)).toEqual([]);
+  }
+  const renderableSourceImages = new Map<string, Buffer>();
+  const fallbackProbeBytes = publicFixtures.images.get(publicFixtures.manifest.image_probes[0]!.url)!;
+  for (const value of sourceImageUrls) {
+    const url = new URL(value, origin);
+    if (url.origin !== origin) renderableSourceImages.set(url.toString(), publicFixtures.images.get(url.toString()) ?? fallbackProbeBytes);
+  }
+  page.on("request", (request: Request) => {
+    try {
+      const url = new URL(request.url());
+      if (url.origin === origin) return;
+      if (renderableSourceImages.has(url.toString())) sourceFulfilled.add(url.toString());
+      else external.add(url.origin);
+    } catch { external.add("invalid"); }
+  });
+  page.on("requestfailed", (request) => {
+    try { if (new URL(request.url()).origin === origin) failedLocal.add(new URL(request.url()).pathname); } catch { failedLocal.add("invalid"); }
+  });
+  page.on("pageerror", () => pageErrors.push("page-error"));
+  page.on("console", (message) => { if (message.type() === "error") consoleErrors.push("console-error"); });
+  const { index, details, images } = publicFixtures;
+  for (const detail of details) expect(patchAcceptanceIssues(detail)).toEqual([]);
+  await page.route(`${origin}/api/v1/content/patch-index`, async (route) => {
+    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(index) });
+  });
+  for (const detail of details) {
+    await page.route(`${origin}/api/v1/content/patches/${detail.id}`, async (route) => {
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(detail) });
+    });
+  }
+  for (const [url, bytes] of images) {
+    await page.route(url, async (route) => {
+      await route.fulfill({ status: 200, contentType: "image/png", body: bytes });
+    });
+  }
+  for (const [url, bytes] of renderableSourceImages) {
+    if (images.has(url)) continue;
+    await page.route(url, async (route) => {
+      await route.fulfill({ status: 200, contentType: "image/png", body: bytes });
+    });
+  }
+  for (const detail of details) await expectRenderedPublicPatch(page, detail);
+  const currentPatch = details[0]!;
+  const localPatch = {
+    ...currentPatch,
+    sections: [...currentPatch.sections, {
+      kind: "objective",
+      title: "Urn",
+      hero_name: null,
+      objective_key: "urn",
+      objective_icon_url: publicFixtures.manifest.image_probes[0].url,
+      changes: ["Candidate release fixture render"],
+      abilities: [],
+    }, {
+      kind: "objective",
+      title: "Unstable Rift",
+      hero_name: null,
+      objective_key: "unstable_rift",
+      objective_icon_url: publicFixtures.manifest.image_probes[1].url,
+      changes: ["Candidate release fixture render"],
+      abilities: [],
+    }],
+  };
+  await page.route(`${origin}/api/v1/content/patches/${currentPatch.id}`, async (route) => {
+    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(localPatch) });
+  });
+  await page.goto(`/patches/${currentPatch.id}`);
+  await expect(page.locator(".patch-article")).toBeVisible();
+  await expect(page.locator(".patch-section")).toHaveCount(currentPatch.sections.length + 2);
+  const objectiveIcons = page.locator(".patch-objective-image");
+  await expect(objectiveIcons).toHaveCount(2);
+  await expect.poll(() => objectiveIcons.evaluateAll((items) => items.every((element) => {
+    const image = element as HTMLImageElement;
+    return image.complete && image.naturalWidth > 0;
+  }))).toBe(true);
+  const currentSources = await objectiveIcons.evaluateAll((items) => items.map((element) => (element as HTMLImageElement).currentSrc));
+  expect(currentSources).toEqual(publicFixtures.manifest.image_probes.map((entry) => entry.url));
+  await page.setViewportSize({ width: 390, height: 844 });
+  await assertNoOverflow(page);
+  await page.setViewportSize({ width: 1920, height: 1080 });
+  await assertNoOverflow(page);
+  await assertPolicy(page.context());
+  expect([...external]).toEqual([]);
+  expect([...failedLocal]).toEqual([]);
+  expect(pageErrors).toEqual([]);
+  expect(consoleErrors).toEqual([]);
+  const directivesBefore = await page.evaluate(() => (
+    (window as unknown as { __candidateCspViolations: CspEvidence[] }).__candidateCspViolations.length
+  ));
+  await page.evaluate(() => {
+    (window as unknown as { __candidateInlineProbe?: boolean }).__candidateInlineProbe = false;
+    const script = document.createElement("script");
+    script.textContent = "window.__candidateInlineProbe = true";
+    document.head.append(script);
+    const image = new Image();
+    image.src = "https://candidate-csp-probe.invalid/pixel.png";
+    document.body.append(image);
+    void fetch("https://candidate-csp-probe.invalid/connect").catch(() => undefined);
+  });
+  await expect.poll(() => page.evaluate(() => (
+    (window as unknown as { __candidateCspViolations: CspEvidence[] }).__candidateCspViolations.length
+  ))).toBeGreaterThanOrEqual(directivesBefore + 3);
+  const cspProbes = await page.evaluate(() => (
+    (window as unknown as { __candidateCspViolations: CspEvidence[] }).__candidateCspViolations.slice(directivesBefore)
+  ));
+  expect(cspProbes.every((event) => event.disposition === "enforce")).toBe(true);
+  expect(cspProbes.map((event) => event.effectiveDirective)).toContain("img-src");
+  expect(cspProbes.map((event) => event.effectiveDirective)).toContain("connect-src");
+  expect(cspProbes.some((event) => event.effectiveDirective === "script-src" || event.effectiveDirective === "script-src-elem")).toBe(true);
+  expect(cspProbes.some((event) => event.blockedURI === "inline")).toBe(true);
+  expect(cspProbes.some((event) => event.blockedURI.includes("candidate-csp-probe.invalid"))).toBe(true);
+  expect(await page.evaluate(() => (window as unknown as { __candidateInlineProbe?: boolean }).__candidateInlineProbe)).toBe(false);
+  expect([...external]).toEqual([]);
+  expect([...failedLocal]).toEqual([]);
+  expect(pageErrors).toEqual([]);
+  expect(consoleErrors.length).toBeGreaterThanOrEqual(3);
+  expect([...sourceFulfilled]).toEqual(expect.arrayContaining(publicFixtures.manifest.image_probes.map((entry) => entry.url)));
+});
+
+test("candidate:user-workflow", async ({ browser }, testInfo) => {
+  const sessions = loadSessions();
+  const tournamentIdentityForRun = tournamentIdentity(testInfo, "user");
+  const contexts: BrowserContext[] = [];
+  const organizer = await contextWithSession(browser, sessions.sessions.organizer, sessions.cookie_name, testInfo);
+  contexts.push(organizer);
+  const player = await contextWithSession(browser, sessions.sessions.player, sessions.cookie_name, testInfo);
+  contexts.push(player);
+  const helpers: BrowserContext[] = [];
+  for (const token of sessions.sessions.roster) {
+    const context = await contextWithSession(browser, token, sessions.cookie_name, testInfo);
+    helpers.push(context);
+    contexts.push(context);
+  }
+  expect(contexts).toHaveLength(14);
+  try {
+    const coverPage = await organizer.newPage();
+    await coverPage.goto("/tournaments/new");
+    await coverPage.getByLabel("Загрузить обложку турнира").setInputFiles({
+      name: `${marker}-cover.png`,
+      mimeType: "image/png",
+      buffer: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/lq2ZAAAAAElFTkSuQmCC", "base64"),
+    });
+    await expect(coverPage.locator(".cover-box .cover-preview-image")).toHaveAttribute("src", /^blob:/u);
+    await coverPage.close();
+
+    const playerPage = await player.newPage();
+    await playerPage.goto("/profile/me");
+    await playerPage.getByTestId("profile-pill-phantom").click();
+    await playerPage.getByTestId("profile-pill-vi").click();
+    await playerPage.getByTestId("profile-pill-1501-2000").click();
+    await playerPage.getByTestId("profile-pill-carry").click();
+    await playerPage.getByRole("button", { name: "Abrams", exact: true }).click();
+    await playerPage.getByRole("button", { name: "Apollo", exact: true }).click();
+    await playerPage.getByRole("button", { name: "Bebop", exact: true }).click();
+    const profileSave = playerPage.waitForResponse((response) => response.request().method() === "PUT" && new URL(response.url()).pathname === "/api/v1/profiles/me/deadlock");
+    await playerPage.getByTestId("profile-save-settings-button").click();
+    expect((await profileSave).status()).toBe(200);
+    await expect(playerPage.getByTestId("profile-save-settings-button")).toHaveText(/Сохранено/u);
+
+    const tournament = await apiJson<{ slug: string }>(organizer, "POST", "/tournaments", {
+      name: tournamentIdentityForRun.name,
+      description: tournamentIdentityForRun.description,
+      visibility: "invite_only",
+      format_slug: "solo",
+      allowed_ranks: ["Eternus", "Ascendant", "Phantom", "Oracle", "Emissary", "Ritualist"],
+      max_participants: 14,
+      match_format: "bo1",
+      final_format: "bo1",
+      teams_count: 2,
+    }, 201);
+    const slug = tournament.slug;
+    await apiJson(organizer, "PATCH", `/tournaments/${slug}/status`, { status: "registration_open" });
+    const invite = await apiJson<{ code: string }>(organizer, "POST", `/tournaments/${slug}/invites`, { note: marker, max_uses: 20, expires_at: null }, 201);
+    await apiJson(organizer, "POST", `/tournaments/${slug}/join`, { entry_type: "solo" }, 201);
+    for (const context of helpers) {
+      await apiJson(context, "POST", "/tournaments/invites/claim", { code: invite.code, entry_type: "solo", team_name: null }, 201);
+      await apiJson(context, "POST", `/tournaments/${slug}/join`, { entry_type: "solo", invite_code: invite.code }, 201);
+    }
+    await playerPage.goto("/tournaments");
+    await playerPage.getByLabel("Код приглашения").fill(invite.code);
+    await expect(playerPage).toHaveURL(`${origin}/tournaments/${encodeURIComponent(slug)}?invite_code=${encodeURIComponent(invite.code.trim().toUpperCase())}`);
+    await playerPage.getByRole("button", { name: "Зарегистрироваться" }).click();
+    await expect(playerPage.getByRole("button", { name: "Отменить регистрацию" })).toBeVisible();
+    await expect(playerPage.getByText("Регистрация завершена", { exact: true })).toBeVisible();
+
+    await apiJson(organizer, "PATCH", `/tournaments/${slug}/status`, { status: "registration_closed" });
+    await apiJson(organizer, "POST", `/tournaments/${slug}/deadlock/ready-check/start`, undefined, 201);
+    await playerPage.reload();
+    await playerPage.getByRole("button", { name: "Подтвердить участие" }).click();
+    await expect(playerPage.getByRole("button", { name: "Отменить подтверждение" })).toBeVisible();
+    await apiJson(organizer, "POST", `/tournaments/${slug}/deadlock/ready-check/vote`, { choice: "yes" });
+    for (const context of helpers) await apiJson(context, "POST", `/tournaments/${slug}/deadlock/ready-check/vote`, { choice: "yes" });
+    await apiJson(organizer, "POST", `/tournaments/${slug}/deadlock/ready-check/close`);
+    await apiJson(organizer, "POST", `/tournaments/${slug}/deadlock/captain-round/start`, { teams_count: 2 });
+    await apiJson(organizer, "POST", `/tournaments/${slug}/deadlock/auto-assignment/run-async`, undefined, 202);
+    const deadline = Date.now() + 60_000;
+    let run: { id: string; status: string; teams: unknown[] } | null = null;
+    while (Date.now() < deadline) {
+      const state: { latest_run: { id: string; status: string; teams: unknown[] } | null } = await apiJson(organizer, "GET", `/tournaments/${slug}/deadlock/auto-assignment`);
+      run = state.latest_run;
+      if (run && ["generated", "draft"].includes(run.status) && run.teams.length === 2) break;
+      if (run && ["failed", "cancelled"].includes(run.status)) throw new Error("Candidate assignment did not complete.");
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+    expect(run && run.teams.length === 2).toBeTruthy();
+    await apiJson(organizer, "POST", `/tournaments/${slug}/deadlock/auto-assignment/${run!.id}/publish`);
+    await apiJson(organizer, "POST", `/tournaments/${slug}/deadlock/auto-assignment/${run!.id}/lock`);
+    const playerBracket = await player.newPage();
+    await playerBracket.clock.install();
+    await playerBracket.goto(`/tournaments/${slug}/bracket`);
+    await expect(playerBracket.getByTestId("bracket-shell")).toBeVisible();
+    const organizerPage = await organizer.newPage();
+    await organizerPage.goto(`/tournaments/${slug}/bracket`);
+    await expect(organizerPage.getByTestId("bracket-shell")).toBeVisible();
+    const bracket = await apiJson<{ revision: number; matches: Array<{ id: string; round_number: number }> }>(organizer, "GET", `/tournaments/${slug}/bracket?teams_view=summary`);
+    const match = bracket.matches.find((item) => item.round_number === 1);
+    expect(match).toBeTruthy();
+    const scheduled = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+    let backgroundBracketRequests = 0;
+    const recordBackgroundBracketRequest = (request: Request) => {
+      const requestUrl = new URL(request.url());
+      if (request.method() === "GET" && requestUrl.pathname.startsWith(`/api/v1/tournaments/${slug}/bracket`)) {
+        backgroundBracketRequests += 1;
+      }
+    };
+    playerBracket.on("request", recordBackgroundBracketRequest);
+    await apiJson(organizer, "POST", `/tournaments/${slug}/matches/${match!.id}/schedule`, { scheduled_at: scheduled, expected_revision: bracket.revision });
+    await playerBracket.clock.runFor(2_000);
+    expect(backgroundBracketRequests).toBe(0);
+    playerBracket.off("request", recordBackgroundBracketRequest);
+    await playerBracket.reload();
+    const expectedTime = Date.parse(scheduled);
+    await expect.poll(async () => playerBracket.locator("time[datetime]").evaluateAll((items) => items.some((item) => {
+      const value = item.getAttribute("datetime");
+      const parsed = value ? Date.parse(value) : Number.NaN;
+      return Number.isFinite(parsed) && Math.abs(parsed - expectedTime) <= 5_000;
+    }))).toBe(true);
+    const matchCard = organizerPage.getByTestId("bracket-match").filter({ has: organizerPage.getByRole("button", { name: "ОК" }) }).first();
+    await matchCard.getByLabel("Счет хозяев").fill("1");
+    await matchCard.getByLabel("Счет гостей").fill("0");
+    const score = organizerPage.waitForResponse((response) => response.request().method() === "POST" && new URL(response.url()).pathname.endsWith("/report"));
+    await matchCard.getByRole("button", { name: "ОК" }).click();
+    expect((await score).status()).toBe(200);
+    await expect(matchCard.locator(".match-frame .score-value")).toHaveText(["1", "0"]);
+    await expect(matchCard.locator(".match-controls")).toHaveCount(0);
+    await expect(matchCard.locator(".match-schedule-controls")).toHaveCount(0);
+    const finalTournament = await apiJson<{ status: string }>(organizer, "GET", `/tournaments/${slug}`);
+    const finalBracket = await apiJson<{ matches: Array<{ id: string; status?: string; score_a?: number | null; score_b?: number | null; home_score?: number | null; away_score?: number | null }> }>(organizer, "GET", `/tournaments/${slug}/bracket?teams_view=summary`);
+    const finalMatch = finalBracket.matches.find((item) => item.id === match!.id);
+    expect(finalTournament.status).toBe("completed");
+    expect(finalMatch?.status).toBe("completed");
+    expect(finalMatch?.score_a ?? finalMatch?.home_score).toBe(1);
+    expect(finalMatch?.score_b ?? finalMatch?.away_score).toBe(0);
+    await assertNoOverflow(playerBracket);
+    await assertNoOverflow(organizerPage);
+  } finally {
+    const results = await Promise.allSettled(contexts.map((context) => logout(context)));
+    await Promise.all(contexts.map((context) => assertPolicy(context)));
+    await Promise.allSettled(contexts.map((context) => context.close()));
+    if (results.some((result) => result.status === "rejected")) throw new Error("Candidate logout or session invalidation failed.");
+  }
+});

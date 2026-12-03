@@ -82,30 +82,19 @@ to `dev`. The chain is:
    recovery-bootstrap no-op does not advance/reset the active baseline or remove
    range paths. Any other class invalidates this route; use a separate valid route with required gates, backup and proofs. Other routes keep source-bound backup; the recovery-bootstrap skip receipt is separate from the authenticated no-op receipt for the unchanged app.
    `platform/docs/deployment-runbook.md` is itself an exact recovery-bootstrap member, so policy edits use full-gate baseline reconciliation with a source-bound backup; the strict docs-only no-backup route does not apply. The family also includes `platform/tools/platform_cpu_diagnostic_pair.py` as a runner-side diagnostic entry point; it is not imported by application packages. `.agents/skills/platform-storage-retention/SKILL.md` is an approved companion only when a recovery-bootstrap trigger is also present; by itself it stays in the storage-operations route. The exact project-guidance/runtime plus recovery-tooling union has priority over the overlapping recovery-only and storage-recovery family predicates, and requires the same source-bound backup plus baseline-runtime proof. The authenticated no-op applies only when every cumulative changed path remains in a closed family or its named companions/documentation. A cumulative range may also combine only the exact project-guidance/runtime, recovery-bootstrap and candidate-packaging sets plus documentation in the [route table](test-suite-governance.md#ci-route-and-release-authority); this no-op keeps `runtime_sensitive=true` and requires the exact baseline-runtime proof, source-bound backup and baseline-runtime proof receipt. Unknown paths still fail closed, and app/runtime changes use the deployable release route.
-5. This C-only commit does not activate app deployment. The follow-on P source
-   must add exact-artifact target and authenticated E-baseline acceptance, then
-   pin this committed C generation. Until P is reviewed and pinned, the current
-   deployment input lacks the required target/baseline receipts and trusted C
-   rejects it before host mutation. Do not dispatch or install manually.
-   The candidate runner must use isolated PostgreSQL/Redis, carry authenticated
-   archive-origin and producer identities separately, pass every required
-   browser journey without skip/flake, and prove fixture absence. Trusted C
-   stores verified receipts under
-   `shared/candidate-acceptance/<slug>/<receipt_sha256>.json` as root-owned
-   mode `0600`. A moved `dev` aborts before transfer/install.
-6. `build-host-tools` resolves exact-source `host_tools_pin.json`, validates
+5. After dispatch and classifier validation, `build-host-tools` resolves
+   exact-source `host_tools_pin.json`, validates
    ancestry/closure and creates the pinned handoff using full history without
-   persisted credentials. Environment-approved `host-capability-preflight`
-   verifies the exact provisioned host-tools generation and its metadata,
-   capabilities and member digests; a mismatch blocks production writes. This
-   is a no-domain host preflight, not application HTTPS/SNI or public-edge
-   acceptance. The C-only source and its CI/pin do not install C; installed C2
-   remains authoritative until the documented exceptional provisioning flow.
-   A later P must pin the exact committed C SHA and add the target and original
-   immutable E acceptance job before candidate-gated deployment can pass.
-   The 15-member bundle's `cpu_diagnostic_plan_control=1` is in the [host-tools
-   ADR](adr/production-host-tools-provisioning.md); dispatchers use
-   `/usr/bin/python3.12 -I -B`.
+   persisted credentials. The environment-approved `host-capability-preflight`
+   connects by SSH to verify the exact installed host-tools generation,
+   metadata, capabilities and member digests; it is read-only and does not
+   transfer the app artifact or write app state. This no-domain host check is
+   not application HTTPS/SNI or public-edge acceptance, and a mismatch blocks
+   production writes. Source C and its CI do not install C; installed C2
+   remains authoritative until the documented C→P provisioning flow completes.
+   P pins exact C and builds the signed v5 bundle (43 tool files, 45 installed
+   members; see the host-tools ADR). Exact-P preflight verifies artifact and
+   generation; dispatchers use `/usr/bin/python3.12 -I -B`.
    Host bundle/source bind to `HOST_TOOLS_SHA`; app artifact, provenance,
    migration and receipt bind to `TARGET_SHA`. API artifact ID/name/run/source/digest and downloaded size are cross-checked by bounded canonical verification. An artifact-list `workflow_run.run_attempt` may be absent or null; exact name, run ID and head SHA remain required, any non-null attempt must match, and the source attempt is independently resolved from GitHub's authoritative attempt endpoint.
    If the shared installed-generation verifier reports a nonzero SSH check,
@@ -121,16 +110,22 @@ to `dev`. The chain is:
    the stage to identify the failed check in the existing approved bounded
    host-tools verification evidence. Do not manually rerun a remote command,
    run the runner-side verifier on the host, weaken the contract, change retry
-   behavior, or treat the diagnostic as authorization to provision or deploy.
-   The automatic release chain remains the only normal deployment path.
-   For installer/evidence/validator changes, C is the committed host-control
-   closure, including the fixed public-gate controller; only a later pin-only P
-   may name that exact committed C. Do not pin an uncommitted closure. Require
-   exact-P CI, signed bundle verification, approved provisioning, installed
-   self-test and fresh exact-P preflight before the pin is usable. A pin or
-   bundle is not installation proof. If the cumulative app range cannot deploy
-   with strict reuse, withhold P's backup and follow the host-tools ADR recovery
-   path. The ADR owns provisioning and rollback.
+   behavior, or treat the diagnostic as authorization to provision or deploy; the automatic release chain remains the only normal deployment path.
+   For installer/evidence/validator changes, **C** is the committed closure;
+   P pins that exact C. Before provisioning, require exact-P Security, signed
+   preflight and terminal AUTO missing-C refusal. Provision only from that P
+   artifact/run/attempt; pass fresh same-P preflight before AUTO retry. If
+   strict reuse cannot deploy, withhold backup and follow the host-tools ADR;
+   a pin/bundle is not installation proof.
+6. After host preflight, the builder emits target archive/provenance.
+   `candidate-acceptance` binds target and authenticated E; it gates deploy,
+   recovery-deploy and non-no-op baseline-reconcile. Cumulative no-ops skip
+   receipts/writes; `runtime_required` controls only baseline-runtime proof.
+   Before transfer or DB/host writes, require both target/E receipts, all ten
+   journeys, fixture absence and matching E/target Alembic heads; the runner has no
+   production credentials. C stores root-owned mode-0600 receipts at
+   `shared/candidate-acceptance/<slug>/<receipt_sha256>.json`; moved `dev`
+   aborts. See [test-suite governance](test-suite-governance.md) for bindings.
 
 ### Recovery-bootstrap baseline reconciliation
 
@@ -363,9 +358,9 @@ Use that bounded marker with the retained transaction receipt and systemd journa
 ## Release state, activation and recovery
 
 The installed C host-tools generation owns dispatch, routing, install and
-rollback; the app archive supplies no controller scripts. The follow-on P
-workflow must provide separate target and E receipts; C rejects deployment
-before host mutation until they are present and validated. C stores them under
+rollback; the app archive supplies no controller scripts. P supplies separate
+target and E receipts; C rejects deployment before host mutation until they are
+present and validated. C stores them under
 `shared/candidate-acceptance/<slug>/<receipt_sha256>.json` as root-owned
 mode-0600 files. The trusted workflow binds the original baseline through
 `PLATFORM_BASELINE_SOURCE_SHA`, `PLATFORM_BASELINE_ARTIFACT_SHA256`,
@@ -374,11 +369,12 @@ mode-0600 files. The trusted workflow binds the original baseline through
 
 After P activates the acceptance path and the verified C generation is
 provisioned, C records the transaction and closes Nginx under
-`/run/lock/oldsparky-platform-release.lock` before quiescing or changing runtime state.
-Only a closed receipt plus live 503 probes proves maintenance closure; a failed
-close may leave an unused snippet while E still serves. Retain state and use
-the recovery workflow; do not edit Nginx files manually. This candidate has no app migrations:
-before DB writes exactly one authenticated E head must equal exactly one P
+`/run/lock/oldsparky-platform-release.lock`. It proves the gate is closed and
+old workers drained before quiescing or changing venvs, pointers or static
+assets. A failed close may leave an unused snippet while E still serves;
+retain state and use the recovery workflow. Do not edit Nginx files manually.
+This candidate has no app migrations:
+before DB writes exactly one authenticated E head must equal exactly one target
 head. Missing, multiple or divergent heads fail closed. Future schema changes
 remain blocked until E is proven on the P-migrated schema; a fresh DB is not
 rollback evidence.
@@ -553,19 +549,23 @@ Draft publication and public convergence are separate checks: a successful Worke
 
 ## Smoke
 
-Require bound schema-2 host proof and schema-1 pre-open receipt with 33 ordered
-true checks for identity, services/settings, DB `SELECT 1`, private-TLS API/web,
-security headers and CSP. It binds `https://old-sparky.com:8443` to
-`127.0.0.1`, its certificate and readiness digest. C accepts an exact
-18-directive source block and changes only `satisfy any` to `satisfy all` in
-candidate bytes. The gate requires that
-tuple, rejects extras and server-level `auth_request`, and leaves the source
-vhost unchanged. After open, edge-monitor GETs are informational. Worker drain
-is cleanup; replay cannot claim completion. See the [production rollback runbook](production-rollback-runbook.md#preflight-and-smoke).
-Require final `RELEASE_DEPLOY schema=1 status=passed
+Require a schema-2 host proof and schema-1 pre-open receipt with 33 ordered true
+checks for identity/services/settings, DB `SELECT 1`, private-TLS API/web,
+headers and CSP. Bind `https://old-sparky.com:8443` to `127.0.0.1`, its
+certificate and readiness digest. The renderer accepts one exact 18-directive
+source block and changes only `satisfy any` to `satisfy all` in candidate bytes;
+the gate rejects extras/server-level `auth_request` and leaves the source vhost
+unchanged. The receipt binds API live/ready/fixed-root, bounded web/static,
+worker readiness, final config/timers and closed-gate state before opening.
+
+After open, public-edge GETs and worker drains are monitors; they do not replace
+pre-open proof or prove completion. Cloudflare may serve old bytes during cache
+convergence; drain is cleanup and replay cannot claim completion. Rollback
+checks belong to [production rollback](production-rollback-runbook.md#preflight-and-smoke).
+Require the exact final marker only after host proof, gate opening and commit:
+`RELEASE_DEPLOY schema=1 status=passed
 class=candidate-gated-deployment release_slug=<exact-slug>
-source_sha=<exact-full-SHA>`; SSH success alone is not success. Emit it only
-after host proof, gate opening and transaction commit.
+source_sha=<exact-full-SHA>`.
 
 ## Nginx-only changes
 

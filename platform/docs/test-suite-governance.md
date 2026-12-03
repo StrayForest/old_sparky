@@ -4,12 +4,8 @@
 - Owner: Platform maintainers
 - Last reviewed: 2026-11-29
 
-The executable registry at `platform/tools/platform_verify.py` is the single source of truth for verification ownership, commands, environment
-requirements and CI membership. Use `list --json` when tooling needs the
-machine-readable registry. This document explains the architecture and
-placement rules; it does not repeat tool arguments. This checkout shares production storage: inventory exact task-temp paths, sizes and open users; preserve small sanitized evidence.
-Coordinate exact-path cleanup with the release lead; never use broad globs. Avoid duplicate local environments/heavy suites; hosted CI is authoritative, and selectors require disk/resource checks.
-For a local `web-hermetic` run on the shared production filesystem, budget its isolated browser/build copy alongside the worktree's `node_modules`, `.next` and npm download cache before starting. After the gate exits, prove its task-owned paths have no process references and remove those reproducible artifacts before calculating backup and deploy capacity. Do not treat space used by a local web gate as available for a concurrent release.
+The executable registry at `platform/tools/platform_verify.py` is the single source of truth for verification ownership, commands, environment requirements and CI membership. Use `list --json` when tooling needs the machine-readable registry. This document owns architecture and placement rules, not tool arguments.
+For shared-filesystem inventory, resource checks and task-artifact cleanup, follow the [agent work protocol](agent-token-efficiency.md) and [storage-retention runbook](operator-storage-retention-runbook.md). Hosted CI is authoritative; never use broad cleanup globs.
 
 For a local change-impact plan, run from `platform/`:
 
@@ -36,6 +32,7 @@ Fork, mixed, unknown, sensitive, `merge_group` and `dev` push routes retain full
 | `web-hermetic` | web owners | local/mocked API, pinned Chromium and WebKit; hosted WebKit uses the locked Playwright CLI to install browser system dependencies on an ephemeral Ubuntu 24.04 runner; auth lifecycle E2E requires the GitHub Actions identity plus isolated PostgreSQL/Redis services | hosted CI; full local run stops at the hosted-only auth E2E preflight |
 | `verification-contract` | platform tooling owners | repository checkout; attested actionlint 1.7.12 | local feedback + CI |
 | `release-runtime` | release owners | root test user; disposable staged checkout and local ZIP fixtures | conditional runtime-sensitive/fallback fixture route |
+| `candidate-acceptance` | release and web owners | immutable target and baseline E archives; isolated `platformdb_candidate` PostgreSQL and Redis; pinned Chromium/WebKit; complete exact browser IDs and fixture absence proof | required before deploy, recovery-deploy, and every non-no-op baseline reconciliation |
 | `server-smoke` | release owners | exact deployed SHA | deployment workflow |
 | `live-public` | production operators | canonical public origin and dedicated QA identity | explicit/release workflow |
 | `live-user-destructive` | production operators | marked production fixtures and mandatory cleanup | explicit operator workflow |
@@ -43,35 +40,31 @@ Fork, mixed, unknown, sensitive, `merge_group` and `dev` push routes retain full
 
 Operator storage-retention behavior is owned by `test_platform_operator_storage_retention.py` in `TOOL_MODULES`/`backend-tool-contract`; unit rendering and installation/timer wiring belong to `test_platform_verification_contract` under `verification-contract`.
 
-The `web-quality` gate runs shutdown, SSR stream/heap and Next root-directory
-contracts from `shutdown-guard-contract.cjs`, `ssr-stream-diagnostics-contract.cjs`,
-`ssr-heap-metrics-contract.mjs` and `next-rootdir-glob-contract.mjs` through the locked
-`platform_node.sh` helper after CI provisions Node 26.3.1. The shutdown
-contract self-signals only after the guard preload, has a bounded in-child
-watchdog, and cleans up its detached process group on failure. The SSR
-contract bounds both enabled and disabled fixtures and cleans up their
-detached process groups on failure. It also owns pure-Node V8 source-map allowlist/bounds/fallback and process-CPU snapshot ordering without a browser. The backend tool contour keeps
-source/ownership assertions for these contracts but does not execute their
-Node processes; this prevents an unpinned backend runner from duplicating the
-web runtime checks. The heap contract injects a fake clock, process memory and
-GC entries, verifying numeric-only output, 5,760-sample/eight-hour limits and
-timer disposal without a server or browser. The Next contract configures a patterned `next.rootDir`
-with a Pages route and verifies `@next/next/no-html-link-for-pages` still
-reports an internal navigation link. This guards the scoped glob compatibility
-override for `@next/eslint-plugin-next`; remove that override after upstream
-releases a patched `braces` dependency. Run `tools/platform_verify.py
-web-quality` from `platform/`; the helper requires Node 26.3.1.
+`web-quality` owns the Node shutdown, SSR stream/heap, V8 source-map/process-CPU and Next root-directory contracts. It runs their fixtures through locked `platform_node.sh` with Node 26.3.1; shutdown and SSR fixtures bound watchdogs and clean detached process groups on failure. `backend-tool-contract` checks source ownership without executing those Node processes. The Next test protects the scoped `@next/next/no-html-link-for-pages` glob override; remove it after upstream patches `braces`. Run `tools/platform_verify.py web-quality` from `platform/`.
 
 The first eight deterministic gates form local `ci`; runtime-sensitive/deploy
 routes also require conditional `release-runtime`. Local `ci` never touches
 production/browser; pin resolution uses full history and fails closed.
 
-The C host-tools source includes a closed candidate proof validator and
-privileged origin-gate tests. It does not activate the production candidate
-acceptance workflow. The follow-on P source must add exact-artifact target and
-baseline acceptance before the deployment route can pass; provisioned C alone
-rejects the older deployment input before host mutation. Public/UserQA remain
-explicit diagnostics; see the separate [auth E2E](auth-lifecycle-e2e.md).
+The workflow-only `candidate-acceptance` gate follows exact-SHA Security and immutable artifacts;
+it is required before `deploy`, `recovery-deploy` and every `baseline-reconcile` whose authenticated
+cumulative range has `cumulative_no_op=false`, independent of `runtime_required`, outside local `ci`.
+Only a `baseline-reconcile` with an authenticated cumulative no-op skips candidate receipts and
+performs no deployment writes. For `baseline-reconcile`, `runtime_required` controls only the separate
+baseline-runtime proof; candidate receipts leave its digest empty when that proof is not required.
+In isolated `platformdb_candidate`, Redis and private TLS, the target and authenticated original E archives
+receive separate receipts. `candidate_gate` binds target SHA/slug; `baseline_candidate_gate` binds
+`baseline_identity`; each binds receipt digest, outer artifact ID/digest, producer run/attempt and archive origin.
+Baseline retrieval authenticates the exact original release artifact and fails closed if absent or expired.
+The target suite, config and fixtures run against E's app bytes in its baseline lane; origin and producer differ.
+Before DB writes, exactly one E Alembic head must equal one target head; missing, multiple or divergent heads fail closed.
+Future schema changes require evidence that E runs on P's migrated schema; a fresh baseline DB is not rollback proof.
+All ten journeys must pass without skips, flakes or fixture leftovers: artifact identity, anonymous routes and
+public rendering across desktop Chromium, Pixel 5 Chromium and iPhone 13 WebKit, plus desktop Chromium user workflow.
+Run from the immutable archive web root with `./node_modules/.bin/playwright test --config tests/candidate-release/playwright.config.ts`;
+keep the default reporter. Suite contracts belong to `web-quality`/`web-hermetic`, fixtures to
+`backend-tool-contract`, and receipt/public-gate host tests to `backend-privileged`.
+Public/UserQA remain explicit diagnostics; see the separate [auth E2E](auth-lifecycle-e2e.md).
 
 ## Backend catalog and contours
 
@@ -249,7 +242,18 @@ backup for full baseline reconciliation; only strict docs-only may skip it.
 The cumulative classifier decides whether an app release is allowed.
 `platform/contracts/host_tools_pin.json` is the single bounded pin contract: application-only changes keep the reviewed
 `HOST_TOOLS_SHA`, while a host-control closure edit must update the pin and its
-closure baseline. Create closure commit **C**, then pin-only **P** descended from C; P records C's exact paths, modes and digests. Publish both in one reviewed ref update, run exact-P full CI and signed-bundle preflight, provision and self-test C only after success, then require a fresh exact-P preflight. The only eligible pre-install refusal is the exact missing-C host capability before transaction, transfer or protected write; C is never self-pinned and its source SHA is not installation evidence. The pin resolver checks the exact lowercase commit,
+closure baseline. Create closure commit **C** and push it to `dev`. Require its
+successful exact-SHA full `Platform security and build` push run before
+creating **P**; PR and `workflow_dispatch` runs do not qualify. Then create
+pin-only **P** as a descendant of **C**. P updates the pin to C's exact paths,
+modes and digests and may include separately scoped activation workflow,
+acceptance, test and documentation companions, but it does not change pinned
+host-tool source bytes. Push P only after C's gate passes; run exact-P full CI
+and signed-bundle preflight, provision and self-test C only after success, then
+require a fresh exact-P preflight. The only eligible pre-install refusal is
+the exact missing-C host capability before transaction, transfer or protected
+write; C is never self-pinned and its source SHA is not installation evidence.
+The pin resolver checks the exact lowercase commit,
 repository, reachability, ancestry, path set, modes and digests; the
 host-tools contract tests therefore fail before a closure edit can merge
 without an intentional pin bump. `HostToolsBundleTests.test_readiness_source_binding_uses_the_active_release_pin`, `test_readiness_release_pointer_requires_exact_source_and_manifest_digest`, `test_readiness_final_consistency_rejects_changed_pointer_or_service`, `test_installed_generation_verifies_manifest_normalized_modes` and `test_installed_generation_rejects_mode_digest_and_inventory_mismatch` own read-only readiness source, pin, mode and end-of-collection consistency checks: exact release-manifest digests, manifest-normalized `0555`/`0444` modes, member hashes, exact inventory, stable release pointers and service identities. `TARGET_SHA` remains the classifier,
@@ -547,37 +551,17 @@ reviewed guard before exposing an SSH secret; host-side revalidation fails
 closed when the installed helper is absent or returns an error. The canonical
 load-profile registry remains the owner of profile IDs and dispatchability.
 
-The canonical load-profile registry is `platform/performance/`. Profiles record fixture shape, logical actions, HTTP attempts,
-concurrency, spread/ramp, retry semantics, expected statuses, correctness, latency budgets, resource evidence and cleanup. The
-external HTTP generator runs on the GitHub-hosted runner. The production host performs only bounded fixture, observer and
-exact-cleanup work; it never generates the measured client load. Production SSH secrets are scoped only to trusted fixture,
-finalization and cleanup steps: checkout persists no credentials, and each checked-out client or evaluator runs with an explicit
-allowlist while private keys, SSH auth sockets and control paths are absent from the runner. The external-load workflow contract
-executes cleanup-evidence handoff from finalizer copy through origin artifact and evaluator sanitization; missing transcripts fail
-projection and final acceptance. `test_platform_external_load_workflow_contract` (backend-tool-contract) also exercises the actual observer shutdown helper against a dedicated process group. It checks that a stop callback occurs before the terminal receipt and that the group is gone afterward; it does not require exactly one signal callback. `test_platform_source_binding_dispatch`, `test_platform_cleanup_retained_orphan` and `test_platform_retained_load_export_executor` own no-start proof validation, zero-credit receipts, and lock/process/path fail-closed checks. The same contract applies to every production workflow: SSH secret expressions are step-local
-only, and checkout, artifact upload/download and checked-out client steps must not inherit them. Read-only web-runtime diagnostics
-upload only fixed-schema aggregate summaries; producer/helper failures fail closed and successful empty input is the only
-permitted empty result. Candidate checkout/build/load jobs and environment-approved SSH jobs are separate fresh jobs. A
-secret-bearing job never checks out the candidate or executes a candidate-produced program; it consumes only a fixed-path,
-closed-schema handoff or immutable release archive after inline validation of the exact target SHA, artifact digest and
-provenance. Long-running origin supervisors detach at the trusted remote dispatcher boundary, so a local background child cannot
-cross into a later candidate job or retain runner credentials. The production deploy DAG keeps its dispatch validator always
-scheduled, builds and publishes the candidate artifact only in the separate non-secret build-release job, and requires both
-validator and build success before the production job can consume that exact artifact. The environment-approved production job has
-no checkout or candidate build executable; verification-contract owns this DAG assertion. The standardized production SSH
-workflows that materialize credentials use a literal, per-workflow `$RUNNER_TEMP/...-ssh` directory; setup and cleanup reject a
-directory symlink. An `always()` cleanup removes only the named key, `known_hosts`, config and control-socket paths, verifies each
-path and the directory are absent, clears `SSH_DIR` through `GITHUB_ENV`, and gates any later artifact action on cleanup success.
-Cleanup is never `continue-on-error`, so a cleanup failure keeps the job failed without replacing the primary operation result.
-Their host-key setup uses two fresh mode-600 scans, each bounded by `timeout --foreground 4s ssh-keyscan -T 3`, with a 0.5-second backoff; it ignores blank/comment lines and requires exactly one exact-host Ed25519 record.
-The record must match the pinned fingerprint; SSH checking stays strict and failure diagnostics expose only status, counts and validation booleans. Dynamic contract tests cover all workflow sites, OpenSSH banners, retries, malformed/multiple/mismatched keys and cleanup.
-Before workflow edits, run from `platform/`: `python3 -m unittest tests.test_platform_release_audit_hardening.ReleaseHardeningContractTests.test_all_workflow_ssh_secrets_are_scoped_to_trusted_run_steps`; this source-only check covers all workflow secret scope, cleanup gates and bounded artifacts, while hosted `backend-privileged` CI retains the full module. `FixtureCredentialTransportTests` and `FixtureCredentialWorkflowBoundaryTests` in `test_platform_secret_artifact_boundary` cover the pinned age ciphertext, closed descriptor, decrypted-manifest matching, workflow secret/artifact scope, the real profile-export-to-serializer 1-by-14 diagnostic cohort, and the actual pinned-age tar extraction → input and manifest encryption → load-client decryption → descriptor validation → cleanup path. The latter must preserve the archive member’s nested `age/age` location; do not replace it with a flattened fake executable fixture. Preserve the distinction between credential-bearing encrypted input/manifest and its nonsecret descriptor, and never publish plaintext fixture credentials or accept caller-provided binding values.
+The canonical load-profile registry is `platform/performance/`; it owns profile IDs and dispatchability. Profiles bind fixture shape, logical actions, HTTP attempts, concurrency, retry semantics, expected status, correctness, resource evidence and cleanup. The generator runs on GitHub-hosted runners; production hosts perform only bounded fixture, observer and exact-cleanup work.
 
-Every retained result identifies its source SHA, profile ID/version/digest,
-runner, fixture shape, offered logical actions, HTTP attempts and acceptance
-outcome. A performance result is incomplete unless correctness and exact
-cleanup pass. Canceled runs use the matching abort/cleanup workflow keyed by
-the exact run ID.
+External-load evidence binds exact source SHA, profile ID/version/digest, run ID, fixture shape, actions, HTTP attempts and outcome. Correctness and exact cleanup are required for acceptance; canceled runs use the run-keyed abort/cleanup workflow. `test_platform_external_load_workflow_contract` owns cleanup-evidence handoff through origin artifact and evaluator sanitization, plus observer shutdown ordering. `test_platform_source_binding_dispatch`, `test_platform_cleanup_retained_orphan` and `test_platform_retained_load_export_executor` own no-start proof, zero-credit receipts and lock/process/path refusal. `test_platform_secret_job_isolation` owns secret-job separation.
+
+Production workflow secrets remain step-local; candidate checkout/build/load and environment-approved SSH run in separate fresh jobs. Secret-bearing jobs never check out or execute candidate code and consume only fixed-schema handoffs or immutable artifacts after exact target SHA, artifact digest and provenance validation. Cleanup failures fail closed. Detailed external-load transport, abort and cleanup procedure is in the [external-load safety guide](performance-external-load-safety.md); production SSH procedure is in the [deployment runbook](deployment-runbook.md).
+
+The production-deploy DAG always schedules its dispatch validator; validator and non-secret build must both pass before the exact artifact reaches a production job without checkout or candidate build tools. `verification-contract` owns this assertion. Credential setup uses a literal per-workflow `$RUNNER_TEMP/...-ssh` directory and rejects symlinks. `always()` cleanup removes only named credential/config/socket paths, verifies absence, clears `SSH_DIR`, and gates later artifacts; cleanup failure fails the job. Host-key checks use two fresh bounded mode-600 scans, require one pinned exact-host Ed25519 record, and expose only bounded diagnostics. `test_platform_release_audit_hardening` owns workflow-wide secret scope, retries and cleanup; read-only runtime diagnostics publish fixed-schema summaries and fail closed on producer/helper errors.
+
+Before workflow edits, run from `platform/`: `python3 -m unittest tests.test_platform_release_audit_hardening.ReleaseHardeningContractTests.test_all_workflow_ssh_secrets_are_scoped_to_trusted_run_steps`. For source-binding changes, run `/usr/bin/python3.12 -m unittest tests.test_platform_secret_job_isolation tests.test_platform_external_load_workflow_contract`; hosted `backend-privileged` retains the full modules. Credential transport tests preserve the nested `age/age` archive location, encrypted inputs/manifests, descriptor binding and cleanup; never publish plaintext fixture credentials or accept caller-provided bindings.
+
+Every accepted performance result binds the exact run, and cleanup must pass before acceptance. The matching abort/cleanup workflow is keyed by that run ID.
 
 CPU-pair contracts belong to `test_platform_cpu_profile` and `test_platform_external_load_workflow_contract`: bind runner `SOURCE_GIT_SHA` independently from application `APP_TARGET_SHA`, validate CSRF as the issuer's 43 URL-safe characters, period, and 64 lowercase hexadecimal HMAC, and exercise the fixed two-key `/proc` environment projection without copying unrelated values. The CPU profile owner also covers the root-plan refusal token across helper, dispatcher and runner, verifies that cleanup errors retain a distinct code without replacing the first run failure, and checks the fixed stage/exception projection for handled failures after plan preparation. CPU-only abort evidence remains separate from canonical measurement results and cannot set namespace closure or award diagnostic credit. Keep session-token validation separate and preserve authentication, profiling, pairing and threshold guards. The web-quality gate checks the Node emitter against `tests/fixtures/cpu-diagnostic-memory-complete-v1.protocol`; the Python CPU-profile owner test consumes that same golden event and evaluates the complete cgroup projection, while rejecting legacy field names. This keeps the Python contour independent of an unpinned Node executable. Missing canonical interpreter means `LOCAL GATE BLOCKED`; supplemental tests are reported separately. `test_platform_external_load_workflow_contract.test_pair_job_source_binding_reaches_parent_worker_and_sanitizer` owns the workflow handoff boundary: it executes the exact exporter in the no-secret resolver job against synthetic verified-no-op input and manifest, then exercises the actual output mapping and parent, isolated-worker and sanitizer readers. `test_platform_secret_job_isolation` ensures this exporter stays outside SSH-bearing jobs. For workflow/source-binding changes, run both full modules from `platform/`: `/usr/bin/python3.12 -m unittest tests.test_platform_secret_job_isolation tests.test_platform_external_load_workflow_contract`. These tests reject missing or mismatched bindings and preserve the same-source empty-binding path; do not add caller-provided overrides or weaken the manifest loader.
 

@@ -1,0 +1,928 @@
+#!/usr/bin/env python3
+"""Create and clean up the exact synthetic fixture for candidate browser QA."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+from datetime import UTC, datetime, timedelta
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import ssl
+import stat
+import sys
+import time
+import urllib.error
+import urllib.request
+from urllib.parse import urlsplit
+from uuid import NAMESPACE_URL, uuid5
+
+
+PLATFORM_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PLATFORM_ROOT))
+os.environ["PLATFORM_ENV_FILE"] = "/dev/null"
+
+MARKER_RE = re.compile(r"^[0-9]{1,20}-[1-9][0-9]{0,8}$")
+SHA_RE = re.compile(r"^[a-f0-9]{40}$")
+ROLES = ("organizer", *(f"roster-{index:02d}" for index in range(1, 13)), "player")
+SESSION_COOKIE_NAME = "__Host-platform_candidate_session"
+TOURNAMENT_NAME_PREFIX = "Candidate QA "
+TOURNAMENT_DESCRIPTION_PREFIX = "Candidate acceptance marker "
+RECEIPT_SCHEMA = 1
+MAX_PRIVATE_FILE_BYTES = 64 * 1024
+PATCH_INDEX_URL = "https://old-sparky.com/api/v1/content/patch-index"
+PATCH_DETAIL_URL = "https://old-sparky.com/api/v1/content/patches/{patch_id}"
+IMAGE_PROBE_URLS = (
+    "https://assets-bucket.deadlock-api.com/assets-api-res/icons/minimap/soul_jar_marker_psd.png",
+    "https://assets-bucket.deadlock-api.com/assets-api-res/icons/minimap/minimap_icon_koth.png",
+)
+PUBLIC_REPORT_JOURNEYS = (
+    "candidate:artifact-identity",
+    "candidate:anonymous-public-routes",
+    "candidate:public-content-rendering",
+)
+REPORT_PROJECTS = ("desktop-chromium", "pixel-5-chromium", "iphone-13-webkit")
+REPORT_JOURNEYS = tuple(
+    f"{journey}@{project}"
+    for project in REPORT_PROJECTS
+    for journey in PUBLIC_REPORT_JOURNEYS
+) + ("candidate:user-workflow@desktop-chromium",)
+MAX_PATCH_INDEX_BYTES = 1 * 1024 * 1024
+MAX_PATCH_DETAIL_BYTES = 2 * 1024 * 1024
+MAX_PUBLIC_FIXTURE_BYTES = 8 * 1024 * 1024
+MAX_PROBE_IMAGE_BYTES = 2 * 1024 * 1024
+PUBLIC_MANIFEST_SCHEMA = 1
+PATCH_ID_RE = re.compile(r"^[0-9]{1,32}$")
+
+
+class FixtureError(RuntimeError):
+    pass
+
+
+def _required_env(name: str) -> str:
+    value = os.environ.get(name, "")
+    if not value:
+        raise FixtureError(f"{name} is required")
+    return value
+
+
+def _absolute_private_path(name: str, *, must_exist: bool = False) -> Path:
+    raw = _required_env(name)
+    path = Path(raw)
+    if not path.is_absolute() or path.is_symlink():
+        raise FixtureError(f"{name} must be an absolute non-symlink path")
+    if must_exist:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600:
+            raise FixtureError(f"{name} must be runner-owned mode 0600")
+    return path
+
+
+def _write_private_json(path: Path, payload: dict[str, object]) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if path.exists() or path.is_symlink():
+        raise FixtureError("private receipt path already exists")
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(_encode_private_json(payload).decode("utf-8"))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        os.chmod(path, 0o600)
+    except BaseException:
+        try:
+            temporary.unlink()
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def _replace_private_json(path: Path, payload: dict[str, object]) -> None:
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600:
+        raise FixtureError("private receipt identity changed")
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(_encode_private_json(payload).decode("utf-8"))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        os.chmod(path, 0o600)
+    except BaseException:
+        try:
+            temporary.unlink()
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def _read_private_json(path: Path) -> dict[str, object]:
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size > MAX_PRIVATE_FILE_BYTES:
+        raise FixtureError("private fixture file identity or size is invalid")
+    value = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(value, dict):
+        raise FixtureError("private fixture file schema is invalid")
+    return value
+
+
+def _encode_private_json(payload: dict[str, object]) -> bytes:
+    return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8") + b"\n"
+
+
+def _marker_id(marker: str, role: str) -> str:
+    return str(uuid5(NAMESPACE_URL, f"oldsparky:candidate-qa:{marker}:{role}"))
+
+
+def _identity_digest(value: dict[str, object]) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _is_loopback_address(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        return ipaddress.ip_address(value).is_loopback
+    except ValueError:
+        return False
+
+
+def _session_file_matches_receipt(receipt: dict[str, object], session_path: Path, marker: str, source_sha: str, initially_present: bool) -> bool:
+    if not initially_present:
+        return receipt.get("setup_phase") in {"preparing", "session-committing", "setup-failed"}
+    try:
+        session_payload = _read_private_json(session_path)
+        return (
+            session_payload.get("marker") == marker
+            and session_payload.get("source_sha") == source_sha
+            and hashlib.sha256(session_path.read_bytes()).hexdigest() == receipt.get("session_file_sha256")
+        )
+    except Exception:
+        return False
+
+
+def _strict_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise FixtureError("public source JSON contains duplicate fields")
+        result[key] = value
+    return result
+
+
+def _fetch_public_bytes(url: str, *, max_bytes: int, expected_content_type: str) -> tuple[bytes, str]:
+    parsed = urlsplit(url)
+    if parsed.scheme != "https" or parsed.query or parsed.fragment or parsed.username or parsed.password:
+        raise FixtureError("public source URL is not a fixed HTTPS endpoint")
+    request = urllib.request.Request(
+        url,
+        headers={"Accept": expected_content_type, "User-Agent": "OldSparky-Candidate-QA/1"},
+        method="GET",
+    )
+
+    class RejectRedirects(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+            raise FixtureError("public source redirect is forbidden")
+
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        RejectRedirects(),
+        urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+    )
+    deadline = time.monotonic() + 15
+    try:
+        response = opener.open(request, timeout=1)
+    except urllib.error.HTTPError as exc:
+        raise FixtureError("public source returned a non-success HTTP status") from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise FixtureError("public source request failed") from exc
+    with response:
+        if response.status != 200 or response.geturl() != url:
+            raise FixtureError("public source response identity is invalid")
+        content_type = response.headers.get_content_type().lower()
+        expected_type = expected_content_type.split(";", 1)[0].strip().lower()
+        if content_type != expected_type:
+            raise FixtureError("public source content type is invalid")
+        declared = response.headers.get("Content-Length")
+        if declared is not None:
+            try:
+                if int(declared) < 0 or int(declared) > max_bytes:
+                    raise FixtureError("public source response exceeds its byte bound")
+            except ValueError as exc:
+                raise FixtureError("public source length is invalid") from exc
+        body = bytearray()
+        while True:
+            if time.monotonic() > deadline:
+                raise FixtureError("public source request exceeded its wall-clock bound")
+            chunk = response.read1(min(64 * 1024, max_bytes + 1 - len(body)))
+            if not chunk:
+                break
+            body.extend(chunk)
+            if len(body) > max_bytes:
+                raise FixtureError("public source response exceeds its byte bound")
+        return bytes(body), content_type
+
+
+def _atomic_private_bytes(path: Path, body: bytes) -> None:
+    if not path.is_absolute() or path.exists() or path.is_symlink():
+        raise FixtureError("public fixture output path is not fresh")
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(body)
+            stream.flush()
+            os.fsync(stream.fileno())
+    except BaseException:
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def validate_public_manifest(manifest_path: Path, fixture_dir: Path) -> tuple[dict[str, object], str]:
+    manifest = _read_private_json(manifest_path)
+    expected_keys = {
+        "schema_version", "kind", "expected_source_sha", "run_id", "source_id",
+        "patch_index_sha256", "patch_details", "image_probes", "payload_tree_sha256",
+    }
+    if (
+        set(manifest) != expected_keys
+        or manifest.get("schema_version") != PUBLIC_MANIFEST_SCHEMA
+        or manifest.get("kind") != "platform-candidate-public-patch-fixture"
+        or manifest.get("source_id") != PATCH_INDEX_URL
+    ):
+        raise FixtureError("public source manifest schema is invalid")
+    root = fixture_dir.resolve(strict=True)
+    files: list[dict[str, str]] = []
+    aggregate_bytes = 0
+    items = [("patch-index.json", manifest.get("patch_index_sha256"))]
+    details = manifest.get("patch_details")
+    images = manifest.get("image_probes")
+    if not isinstance(details, list) or len(details) != 4 or not isinstance(images, list) or len(images) != 2:
+        raise FixtureError("public source manifest coverage is incomplete")
+    for detail in details:
+        if not isinstance(detail, dict) or set(detail) != {"id", "path", "sha256"} or not PATCH_ID_RE.fullmatch(str(detail.get("id"))):
+            raise FixtureError("public patch detail binding is invalid")
+        if detail["path"] != f"patch-details/{detail['id']}.json":
+            raise FixtureError("public patch detail path is invalid")
+        items.append((str(detail["path"]), detail.get("sha256")))
+    for index, image in enumerate(images):
+        if not isinstance(image, dict) or set(image) != {"url", "path", "sha256", "content_type", "byte_length"}:
+            raise FixtureError("public image probe binding is invalid")
+        if image.get("url") != IMAGE_PROBE_URLS[index] or image.get("path") != f"images/probe-{index + 1}.png" or image.get("content_type") != "image/png":
+            raise FixtureError("public image probe source is invalid")
+        items.append((str(image["path"]), image.get("sha256")))
+    for relative, expected_digest in items:
+        if not isinstance(expected_digest, str) or not re.fullmatch(r"[a-f0-9]{64}", expected_digest):
+            raise FixtureError("public fixture file digest is invalid")
+        raw_candidate = root / relative
+        if raw_candidate.is_symlink():
+            raise FixtureError("public fixture file path is a symlink")
+        candidate = raw_candidate.resolve(strict=True)
+        if root not in candidate.parents or not candidate.is_file():
+            raise FixtureError("public fixture file escaped its private root")
+        body = candidate.read_bytes()
+        bound = MAX_PATCH_INDEX_BYTES if relative == "patch-index.json" else MAX_PROBE_IMAGE_BYTES if relative.startswith("images/") else MAX_PATCH_DETAIL_BYTES
+        if len(body) > bound:
+            raise FixtureError("public fixture file exceeds its size bound")
+        aggregate_bytes += len(body)
+        if hashlib.sha256(body).hexdigest() != expected_digest:
+            raise FixtureError("public fixture file digest does not match its manifest")
+        if relative.startswith("images/"):
+            entry = next(item for item in images if item.get("path") == relative)
+            if entry.get("byte_length") != len(body) or body[:8] != b"\x89PNG\r\n\x1a\n":
+                raise FixtureError("public image probe bytes do not match their manifest")
+        files.append({"path": relative, "sha256": expected_digest})
+    if aggregate_bytes > MAX_PUBLIC_FIXTURE_BYTES:
+        raise FixtureError("public fixture total exceeds its size bound")
+    tree_digest = _identity_digest({"files": sorted(files, key=lambda item: item["path"])})
+    if tree_digest != manifest.get("payload_tree_sha256"):
+        raise FixtureError("public fixture tree digest does not match its manifest")
+    return manifest, hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+
+
+def _read_public_fixture_payloads(manifest: dict[str, object], fixture_dir: Path) -> tuple[dict[str, object], list[dict[str, object]]]:
+    index = json.loads((fixture_dir / "patch-index.json").read_text(encoding="utf-8"))
+    details = [
+        json.loads((fixture_dir / str(entry["path"])).read_text(encoding="utf-8"))
+        for entry in manifest["patch_details"]
+    ]
+    if not isinstance(index, dict) or not isinstance(index.get("patches"), list):
+        raise FixtureError("public fixture patch index is invalid")
+    return index, details
+
+
+async def _seed_candidate_redis(manifest: dict[str, object], fixture_dir: Path) -> int:
+    from redis.asyncio import Redis
+
+    index, details = _read_public_fixture_payloads(manifest, fixture_dir)
+    url = _candidate_redis_url()
+    client = Redis.from_url(url, decode_responses=True)
+    image_probes = manifest["image_probes"]
+    objective_icons = {
+        "urn": str(image_probes[0]["url"]),
+        "unstable_rift": str(image_probes[1]["url"]),
+        "mid_boss": None,
+    }
+    catalog = {
+        "heroes": {},
+        "items": {},
+        "ranks": {},
+        "objectives": {
+            key: {"name": key, "icon_url": url}
+            for key, url in objective_icons.items()
+        },
+    }
+    home = {
+        "patches": [
+            {
+                "id": str(detail["id"]),
+                "title": str(detail.get("title") or ""),
+                "excerpt": str(detail.get("content") or "")[:300],
+                "published_at": str(detail.get("published_at") or ""),
+                "url": str(detail.get("url") or ""),
+            }
+            for detail in details
+        ],
+        "videos": [],
+        "generated_at": datetime.now(UTC).isoformat(),
+        "patches_available": True,
+        "videos_available": False,
+    }
+    writes: dict[str, str] = {
+        "platform:seo:patch-index:v1": json.dumps(index["patches"], ensure_ascii=False, separators=(",", ":")),
+        "platform:home-content:patch-assets:v9": json.dumps(catalog, ensure_ascii=False, separators=(",", ":")),
+        "platform:home-content:v4": json.dumps(home, ensure_ascii=False, separators=(",", ":")),
+        "platform:home-content:stale:v4": json.dumps(home, ensure_ascii=False, separators=(",", ":")),
+    }
+    for detail in details:
+        writes[f"platform:home-content:patch:v20:{detail['id']}"] = json.dumps(detail, ensure_ascii=False, separators=(",", ":"))
+    try:
+        if await client.dbsize() != 0:
+            raise FixtureError("candidate Redis acquired keys before fixture seeding")
+        async with client.pipeline(transaction=True) as pipeline:
+            for key, value in writes.items():
+                pipeline.set(key, value, ex=3600)
+            await pipeline.execute()
+        return len(writes)
+    finally:
+        await client.aclose()
+
+
+async def _cleanup_candidate_redis(manifest: dict[str, object], fixture_dir: Path) -> int:
+    from redis.asyncio import Redis
+
+    index, details = _read_public_fixture_payloads(manifest, fixture_dir)
+    del index
+    keys = [
+        "platform:seo:patch-index:v1",
+        "platform:home-content:patch-assets:v9",
+        "platform:home-content:v4",
+        "platform:home-content:stale:v4",
+        *(f"platform:home-content:patch:v20:{detail['id']}" for detail in details),
+    ]
+    client = Redis.from_url(_candidate_redis_url(), decode_responses=True)
+    try:
+        if not await client.info(section="server"):
+            raise FixtureError("candidate Redis identity is unavailable during cleanup")
+        if keys:
+            await client.delete(*keys)
+        remaining = 0
+        for key in keys:
+            remaining += int(bool(await client.exists(key)))
+        return remaining
+    finally:
+        await client.aclose()
+
+
+def fetch_public(output_dir: Path, manifest_path: Path, expected_source_sha: str, run_id: str) -> None:
+    if not SHA_RE.fullmatch(expected_source_sha) or not MARKER_RE.fullmatch(run_id):
+        raise FixtureError("public fixture source or run binding is invalid")
+    if not output_dir.is_absolute() or output_dir.is_symlink() or not manifest_path.is_absolute() or manifest_path.is_symlink():
+        raise FixtureError("public fixture output paths must be absolute and nonsymlink")
+    if output_dir.exists() and any(output_dir.iterdir()):
+        raise FixtureError("public fixture directory must be empty")
+    output_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(output_dir, 0o700)
+    if output_dir.stat().st_uid != os.geteuid() or stat.S_IMODE(output_dir.stat().st_mode) != 0o700:
+        raise FixtureError("public fixture directory identity is invalid")
+    if manifest_path.parent.resolve() != output_dir.resolve():
+        raise FixtureError("public manifest must be inside the private fixture directory")
+
+    total_bytes = 0
+    index_bytes, _ = _fetch_public_bytes(PATCH_INDEX_URL, max_bytes=MAX_PATCH_INDEX_BYTES, expected_content_type="application/json")
+    total_bytes += len(index_bytes)
+    try:
+        index = json.loads(index_bytes.decode("utf-8"), object_pairs_hook=_strict_json_object)
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise FixtureError("public patch index JSON is invalid") from exc
+    if not isinstance(index, dict) or not isinstance(index.get("patches"), list) or len(index["patches"]) < 4:
+        raise FixtureError("public patch index must contain four current entries")
+    patch_ids: list[str] = []
+    for entry in index["patches"][:4]:
+        if not isinstance(entry, dict) or not isinstance(entry.get("id"), str) or not PATCH_ID_RE.fullmatch(entry["id"]):
+            raise FixtureError("public patch index entry is invalid")
+        patch_ids.append(entry["id"])
+    if len(set(patch_ids)) != 4:
+        raise FixtureError("public patch index contains duplicate current IDs")
+
+    index_path = output_dir / "patch-index.json"
+    _atomic_private_bytes(index_path, index_bytes)
+    patch_details: list[dict[str, str]] = []
+    detail_dir = output_dir / "patch-details"
+    detail_dir.mkdir(mode=0o700)
+    for patch_id in patch_ids:
+        detail_bytes, _ = _fetch_public_bytes(
+            PATCH_DETAIL_URL.format(patch_id=patch_id),
+            max_bytes=MAX_PATCH_DETAIL_BYTES,
+            expected_content_type="application/json",
+        )
+        total_bytes += len(detail_bytes)
+        if total_bytes > MAX_PUBLIC_FIXTURE_BYTES:
+            raise FixtureError("public content fixture exceeds aggregate bound")
+        try:
+            detail = json.loads(detail_bytes.decode("utf-8"), object_pairs_hook=_strict_json_object)
+        except (UnicodeError, json.JSONDecodeError) as exc:
+            raise FixtureError("public patch detail JSON is invalid") from exc
+        if not isinstance(detail, dict) or detail.get("id") != patch_id or not isinstance(detail.get("sections"), list):
+            raise FixtureError("public patch detail identity or shape is invalid")
+        relative = f"patch-details/{patch_id}.json"
+        _atomic_private_bytes(output_dir / relative, detail_bytes)
+        patch_details.append({"id": patch_id, "path": relative, "sha256": hashlib.sha256(detail_bytes).hexdigest()})
+
+    image_dir = output_dir / "images"
+    image_dir.mkdir(mode=0o700)
+    image_probes: list[dict[str, object]] = []
+    for index, url in enumerate(IMAGE_PROBE_URLS):
+        body, content_type = _fetch_public_bytes(url, max_bytes=MAX_PROBE_IMAGE_BYTES, expected_content_type="image/png")
+        total_bytes += len(body)
+        if total_bytes > MAX_PUBLIC_FIXTURE_BYTES or body[:8] != b"\x89PNG\r\n\x1a\n":
+            raise FixtureError("public image probe bytes are invalid or over aggregate limit")
+        relative = f"images/probe-{index + 1}.png"
+        _atomic_private_bytes(output_dir / relative, body)
+        image_probes.append({
+            "url": url,
+            "path": relative,
+            "sha256": hashlib.sha256(body).hexdigest(),
+            "content_type": content_type,
+            "byte_length": len(body),
+        })
+    indexed_ids = [record["id"] for record in patch_details]
+    index_records = index["patches"][:4]
+    if [entry["id"] for entry in index_records] != indexed_ids:
+        raise FixtureError("patch details do not preserve index ordering")
+    files = [{"path": "patch-index.json", "sha256": hashlib.sha256(index_bytes).hexdigest()}]
+    files.extend({"path": item["path"], "sha256": item["sha256"]} for item in patch_details)
+    files.extend({"path": str(item["path"]), "sha256": str(item["sha256"])} for item in image_probes)
+    payload = {
+        "schema_version": PUBLIC_MANIFEST_SCHEMA,
+        "kind": "platform-candidate-public-patch-fixture",
+        "expected_source_sha": expected_source_sha,
+        "run_id": run_id,
+        "source_id": PATCH_INDEX_URL,
+        "patch_index_sha256": hashlib.sha256(index_bytes).hexdigest(),
+        "patch_details": patch_details,
+        "image_probes": image_probes,
+        "payload_tree_sha256": _identity_digest({"files": sorted(files, key=lambda item: item["path"])}),
+    }
+    _write_private_json(manifest_path, payload)
+    validate_public_manifest(manifest_path, output_dir)
+
+
+def _candidate_database_url() -> str:
+    raw = _required_env("PLATFORM_DATABASE_URL")
+    parsed = urlsplit(raw)
+    if (
+        parsed.scheme != "postgresql+asyncpg"
+        or parsed.hostname not in {"127.0.0.1", "localhost", "::1"}
+        or parsed.path != "/platformdb_candidate"
+        or parsed.username != "platform_candidate"
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise FixtureError("database URL is outside the isolated candidate service")
+    return raw
+
+
+def _candidate_redis_url() -> str:
+    raw = _required_env("PLATFORM_REDIS_URL")
+    parsed = urlsplit(raw)
+    if (
+        parsed.scheme != "redis"
+        or parsed.hostname not in {"127.0.0.1", "localhost", "::1"}
+        or parsed.path != "/15"
+        or parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise FixtureError("Redis URL is outside the isolated candidate service")
+    return raw
+
+
+async def _verify_services(*, require_empty_redis: bool) -> tuple[dict[str, object], dict[str, object]]:
+    from redis.asyncio import Redis
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    database_url = _candidate_database_url()
+    redis_url = _candidate_redis_url()
+    engine = create_async_engine(database_url, connect_args={"server_settings": {"search_path": "platform"}})
+    redis_client = Redis.from_url(redis_url, decode_responses=True)
+    try:
+        async with engine.connect() as connection:
+            row = (await connection.execute(text(
+                "SELECT current_database(), current_user, current_schema(), "
+                "inet_server_addr()::text, inet_server_port(), current_setting('server_version_num')"
+            ))).one()
+        pg = {
+            "database": row[0],
+            "user": row[1],
+            "schema": row[2],
+            "server_addr": row[3],
+            "server_port": row[4],
+            "server_version_num": row[5],
+        }
+        if (pg["database"], pg["user"], pg["schema"]) != ("platformdb_candidate", "platform_candidate", "platform"):
+            raise FixtureError("connected PostgreSQL identity does not match candidate fixture service")
+        if not _is_loopback_address(pg["server_addr"]) or type(pg["server_port"]) is not int:
+            raise FixtureError("PostgreSQL server is not bound to loopback")
+        info = await redis_client.info(section="server")
+        client_info = await redis_client.client_info()
+        try:
+            redis_db = int(client_info.get("db", -1))
+        except (TypeError, ValueError):
+            redis_db = -1
+        redis = {
+            "run_id": info.get("run_id"),
+            "version": info.get("redis_version"),
+            "db": redis_db,
+        "key_count": await redis_client.dbsize(),
+        }
+        if not isinstance(redis["run_id"], str) or not re.fullmatch(r"[a-f0-9]{40}", redis["run_id"]):
+            raise FixtureError("Redis server run identity is unavailable")
+        if redis["db"] != 15 or (require_empty_redis and redis["key_count"] != 0):
+            raise FixtureError("Redis database identity or initial emptiness is invalid")
+        return pg, redis
+    finally:
+        await redis_client.aclose()
+        await engine.dispose()
+
+
+async def prepare(marker: str, receipt_path: Path) -> None:
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
+    from python_packages.platform_infra.models import DeadlockProfile, PlayerProfile, User, UserSession
+    from python_packages.platform_infra.security import new_session_token, session_token_digest
+
+    source_sha = _required_env("PLATFORM_CANDIDATE_SOURCE_SHA")
+    if not SHA_RE.fullmatch(source_sha):
+        raise FixtureError("candidate source identity is invalid")
+    if not receipt_path.is_absolute() or receipt_path.exists() or receipt_path.is_symlink():
+        raise FixtureError("candidate setup intent receipt path must be absolute and fresh")
+    session_path = _absolute_private_path("PLATFORM_CANDIDATE_SESSION_FILE")
+    if session_path.exists() or session_path.is_symlink():
+        raise FixtureError("session bootstrap path already exists")
+    pg_identity, redis_identity = await _verify_services(require_empty_redis=True)
+    public_fixture_dir = Path(_required_env("PLATFORM_CANDIDATE_PUBLIC_FIXTURE_DIR"))
+    public_manifest_path = Path(_required_env("PLATFORM_CANDIDATE_PUBLIC_FIXTURE_MANIFEST"))
+    if not public_fixture_dir.is_absolute() or not public_manifest_path.is_absolute():
+        raise FixtureError("public source fixture paths must be absolute")
+    public_manifest, public_manifest_sha = validate_public_manifest(public_manifest_path, public_fixture_dir)
+    if public_manifest.get("expected_source_sha") != source_sha or public_manifest.get("run_id") != marker:
+        raise FixtureError("public source fixture does not match candidate source and run")
+    user_ids = [_marker_id(marker, role) for role in ROLES]
+    email_prefix = f"candidate-{marker}-"
+    receipt = {
+        "schema_version": RECEIPT_SCHEMA,
+        "setup_phase": "preparing",
+        "marker": marker,
+        "source_sha": source_sha,
+        "public_fixture_manifest_sha256": public_manifest_sha,
+        "public_source_id": public_manifest["source_id"],
+        "postgres_identity_digest": _identity_digest(pg_identity),
+        "redis_identity_digest": _identity_digest({key: redis_identity[key] for key in ("run_id", "version", "db")}),
+        "session_file_sha256": hashlib.sha256(b"").hexdigest(),
+        "created_counts": {
+            "users": len(ROLES), "sessions": len(ROLES), "player_profiles": len(ROLES),
+            "deadlock_profiles": len(ROLES), "tournaments": 0, "redis_keys": 8,
+        },
+        "cleanup": None,
+    }
+    _write_private_json(receipt_path, receipt)
+    engine = create_async_engine(_candidate_database_url(), connect_args={"server_settings": {"search_path": "platform"}})
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    tokens: dict[str, str] = {}
+    expires = datetime.now(UTC) + timedelta(minutes=45)
+    try:
+        async with session_factory() as session:
+            existing_ids = (await session.execute(select(User.id).where(User.id.in_(user_ids)))).scalars().all()
+            existing_emails = (await session.execute(select(User.id).where(User.email.like(f"{email_prefix}%@example.invalid")))).scalars().all()
+            if existing_ids or existing_emails:
+                raise FixtureError("candidate fixture marker is already present")
+            for index, role in enumerate(ROLES):
+                user_id = user_ids[index]
+                display_name = f"Candidate-{marker}-{role}"[:40]
+                user = User(
+                    id=user_id,
+                    email=f"{email_prefix}{role}@example.invalid",
+                    display_name=display_name,
+                    status="active",
+                    email_verified_at=datetime.now(UTC),
+                    public_tournament_credits=3,
+                    private_tournament_credits=3,
+                )
+                session.add(user)
+                session.add(PlayerProfile(user_id=user_id, display_name=display_name))
+                session.add(DeadlockProfile(
+                    user_id=user_id,
+                    rank="Phantom",
+                    subrank=1,
+                    playtime="1501-2000",
+                    roles=["carry"],
+                    pool=["Abrams", "Apollo", "Bebop"],
+                ))
+                token = new_session_token()
+                tokens[role] = token
+                session.add(UserSession(
+                    id=str(uuid5(NAMESPACE_URL, f"oldsparky:candidate-session:{marker}:{role}")),
+                    user_id=user_id,
+                    token_digest=session_token_digest(token),
+                    ip_address="127.0.0.1",
+                    user_agent="candidate-qa-fixture",
+                    expires_at=expires,
+                ))
+            await session.commit()
+
+        redis_key_count = await _seed_candidate_redis(public_manifest, public_fixture_dir)
+        payload = {
+            "schema_version": 1,
+            "marker": marker,
+            "source_sha": source_sha,
+            "cookie_name": SESSION_COOKIE_NAME,
+            "created_at": datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+            "expires_at": expires.replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+            "sessions": {
+                "organizer": tokens["organizer"],
+                "player": tokens["player"],
+                "roster": [tokens[f"roster-{index:02d}"] for index in range(1, 13)],
+            },
+        }
+        receipt["session_file_sha256"] = hashlib.sha256(_encode_private_json(payload)).hexdigest()
+        receipt["setup_phase"] = "session-committing"
+        _replace_private_json(receipt_path, receipt)
+        _write_private_json(session_path, payload)
+        receipt["created_counts"]["redis_keys"] = redis_key_count  # type: ignore[index]
+        receipt.pop("setup_phase", None)
+        _replace_private_json(receipt_path, receipt)
+    except BaseException as setup_error:
+        await _rollback_failed_setup(marker, receipt_path, session_path, engine)
+        raise setup_error
+    finally:
+        await engine.dispose()
+
+
+async def cleanup(marker: str, receipt_path: Path) -> None:
+    from sqlalchemy import delete, func, select
+    from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
+    from python_packages.platform_infra.models import AuditLog, DeadlockProfile, PlayerProfile, Tournament, User, UserSession
+
+    receipt = _read_private_json(receipt_path)
+    if receipt.get("schema_version") != RECEIPT_SCHEMA or receipt.get("marker") != marker or receipt.get("source_sha") != _required_env("PLATFORM_CANDIDATE_SOURCE_SHA"):
+        raise FixtureError("fixture receipt identity does not match cleanup request")
+    user_ids = [_marker_id(marker, role) for role in ROLES]
+    engine = create_async_engine(_candidate_database_url(), connect_args={"server_settings": {"search_path": "platform"}})
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    session_path = Path(_required_env("PLATFORM_CANDIDATE_SESSION_FILE"))
+    if not session_path.is_absolute():
+        raise FixtureError("session bootstrap path must be absolute")
+    session_file_initially_present = session_path.exists() and not session_path.is_symlink()
+    public_fixture_dir = Path(_required_env("PLATFORM_CANDIDATE_PUBLIC_FIXTURE_DIR"))
+    public_manifest_path = Path(_required_env("PLATFORM_CANDIDATE_PUBLIC_FIXTURE_MANIFEST"))
+    absence: dict[str, int] = {}
+    status = "failed"
+    try:
+        pg_identity, redis_identity = await _verify_services(require_empty_redis=False)
+        if (
+            receipt.get("postgres_identity_digest") != _identity_digest(pg_identity)
+            or receipt.get("redis_identity_digest") != _identity_digest({key: redis_identity[key] for key in ("run_id", "version", "db")})
+        ):
+            raise FixtureError("candidate services changed since fixture preparation")
+        public_manifest, public_manifest_sha = validate_public_manifest(public_manifest_path, public_fixture_dir)
+        if (
+            public_manifest.get("expected_source_sha") != receipt.get("source_sha")
+            or public_manifest.get("run_id") != marker
+            or public_manifest_sha != receipt.get("public_fixture_manifest_sha256")
+            or public_manifest.get("source_id") != receipt.get("public_source_id")
+        ):
+            raise FixtureError("public source fixture changed after preparation")
+        session_binding_valid = _session_file_matches_receipt(receipt, session_path, marker, str(receipt.get("source_sha", "")), session_file_initially_present)
+        async with session_factory() as session:
+            tournament_name_prefix = f"{TOURNAMENT_NAME_PREFIX}{marker} "
+            tournament_description_prefix = f"{TOURNAMENT_DESCRIPTION_PREFIX}{marker} "
+            tournaments = (await session.execute(select(Tournament.id).where(
+                Tournament.organizer_user_id == _marker_id(marker, "organizer"),
+                Tournament.name.startswith(tournament_name_prefix),
+                Tournament.description.startswith(tournament_description_prefix),
+            ))).scalars().all()
+            tournament_ids = list(tournaments)
+            await session.execute(delete(AuditLog).where(
+                (AuditLog.actor_user_id.in_(user_ids))
+                | (AuditLog.subject_id.in_([*user_ids, *tournament_ids]))
+            ))
+            if tournament_ids:
+                await session.execute(delete(Tournament).where(Tournament.id.in_(tournament_ids)))
+            await session.execute(delete(User).where(User.id.in_(user_ids)))
+            await session.commit()
+
+        async with session_factory() as session:
+            absence = {
+                "users": int((await session.execute(select(func.count()).select_from(User).where(User.id.in_(user_ids)))).scalar_one()),
+                "sessions": int((await session.execute(select(func.count()).select_from(UserSession).where(UserSession.user_id.in_(user_ids)))).scalar_one()),
+                "player_profiles": int((await session.execute(select(func.count()).select_from(PlayerProfile).where(PlayerProfile.user_id.in_(user_ids)))).scalar_one()),
+                "deadlock_profiles": int((await session.execute(select(func.count()).select_from(DeadlockProfile).where(DeadlockProfile.user_id.in_(user_ids)))).scalar_one()),
+                "tournaments": int((await session.execute(select(func.count()).select_from(Tournament).where(
+                    Tournament.organizer_user_id == _marker_id(marker, "organizer"),
+                    Tournament.name.startswith(tournament_name_prefix),
+                    Tournament.description.startswith(tournament_description_prefix),
+                ))).scalar_one()),
+                "audit_logs": int((await session.execute(select(func.count()).select_from(AuditLog).where(
+                    (AuditLog.actor_user_id.in_(user_ids))
+                    | (AuditLog.subject_id.in_([*user_ids, *tournament_ids]))
+                ))).scalar_one()),
+            }
+        absence["redis_keys"] = await _cleanup_candidate_redis(public_manifest, public_fixture_dir)
+        if any(absence.values()):
+            raise FixtureError("candidate fixture absence proof is nonzero")
+        status = "passed" if session_binding_valid else "failed"
+        created_counts = receipt.get("created_counts")
+        if isinstance(created_counts, dict):
+            created_counts["tournaments"] = len(tournament_ids)
+    finally:
+        try:
+            session_info = session_path.lstat()
+            if session_info.st_uid == os.geteuid() and (stat.S_ISREG(session_info.st_mode) or stat.S_ISLNK(session_info.st_mode)):
+                session_path.unlink()
+            else:
+                status = "failed"
+        except FileNotFoundError:
+            pass
+        if session_path.exists() or session_path.is_symlink():
+            status = "failed"
+        await engine.dispose()
+        receipt["cleanup"] = {
+            "status": status,
+            "exact_created_rows_absent": status == "passed" and not any(absence.values()),
+            "absence_counts": absence,
+            "session_file_absent": not session_path.exists() and not session_path.is_symlink(),
+        }
+        _replace_private_json(receipt_path, receipt)
+
+
+async def _rollback_failed_setup(marker: str, receipt_path: Path, session_path: Path, engine: object) -> None:
+    disk_receipt = _read_private_json(receipt_path)
+    disk_receipt["setup_phase"] = "setup-failed"
+    _replace_private_json(receipt_path, disk_receipt)
+    try:
+        await engine.dispose()  # type: ignore[attr-defined]
+        await cleanup(marker, receipt_path)
+    except BaseException as cleanup_error:
+        try:
+            disk_receipt = _read_private_json(receipt_path)
+            if disk_receipt.get("cleanup") is None:
+                disk_receipt["cleanup"] = {
+                    "status": "failed",
+                    "exact_created_rows_absent": False,
+                    "absence_counts": {},
+                    "session_file_absent": not session_path.exists() and not session_path.is_symlink(),
+                }
+                _replace_private_json(receipt_path, disk_receipt)
+        except BaseException as evidence_error:
+            raise FixtureError("candidate setup rollback failure evidence could not be recorded") from evidence_error
+        raise FixtureError("candidate setup failed and rollback could not prove cleanup") from cleanup_error
+
+
+def finalize_report(receipt_path: Path, report_path: Path, session_path: Path, source_sha: str, marker: str) -> None:
+    if not session_path.is_absolute() or source_sha != _required_env("PLATFORM_CANDIDATE_SOURCE_SHA") or marker != _required_env("PLATFORM_CANDIDATE_RUN_ID"):
+        raise FixtureError("final report inputs do not match candidate run")
+    receipt = _read_private_json(receipt_path)
+    report = _read_private_json(report_path)
+    session_absent = not session_path.exists() and not session_path.is_symlink()
+    cleanup = receipt.get("cleanup")
+    counts = report.get("test_counts")
+    expected_journeys = list(REPORT_JOURNEYS)
+    report_valid = (
+        set(report) == {"schema_version", "status", "source_sha", "release_slug", "run_id", "test_counts", "test_identity_sha256", "journeys", "public_fixture_manifest_sha256", "public_source_id", "cleanup_receipt_sha256"}
+        and report.get("schema_version") == 1
+        and report.get("source_sha") == source_sha
+        and report.get("run_id") == marker
+        and report.get("public_fixture_manifest_sha256") == receipt.get("public_fixture_manifest_sha256")
+        and re.fullmatch(r"[a-f0-9]{64}", str(report.get("public_fixture_manifest_sha256"))) is not None
+        and report.get("public_source_id") == PATCH_INDEX_URL
+        and report.get("public_source_id") == receipt.get("public_source_id")
+        and isinstance(report.get("release_slug"), str)
+        and report.get("release_slug")
+        and report.get("journeys") == expected_journeys
+        and isinstance(counts, dict)
+        and set(counts) == {"total", "passed", "failed", "skipped", "flaky"}
+        and counts.get("total") == len(expected_journeys)
+        and counts.get("passed") == len(expected_journeys)
+        and counts.get("failed") == 0
+        and counts.get("skipped") == 0
+        and counts.get("flaky") == 0
+        and re.fullmatch(r"[a-f0-9]{64}", str(report.get("test_identity_sha256"))) is not None
+        and report.get("status") == "passed"
+    )
+    absence = cleanup.get("absence_counts") if isinstance(cleanup, dict) else None
+    created_counts = receipt.get("created_counts")
+    cleanup_valid = (
+        set(receipt) == {"schema_version", "marker", "source_sha", "public_fixture_manifest_sha256", "public_source_id", "postgres_identity_digest", "redis_identity_digest", "session_file_sha256", "created_counts", "cleanup"}
+        and receipt.get("schema_version") == RECEIPT_SCHEMA
+        and receipt.get("marker") == marker
+        and receipt.get("source_sha") == source_sha
+        and re.fullmatch(r"[a-f0-9]{64}", str(receipt.get("public_fixture_manifest_sha256"))) is not None
+        and receipt.get("public_source_id") == PATCH_INDEX_URL
+        and re.fullmatch(r"[a-f0-9]{64}", str(receipt.get("postgres_identity_digest"))) is not None
+        and re.fullmatch(r"[a-f0-9]{64}", str(receipt.get("redis_identity_digest"))) is not None
+        and re.fullmatch(r"[a-f0-9]{64}", str(receipt.get("session_file_sha256"))) is not None
+        and isinstance(cleanup, dict)
+        and set(cleanup) == {"status", "exact_created_rows_absent", "absence_counts", "session_file_absent"}
+        and cleanup.get("status") == "passed"
+        and cleanup.get("exact_created_rows_absent") is True
+        and cleanup.get("session_file_absent") is True
+        and isinstance(absence, dict)
+        and isinstance(created_counts, dict)
+        and set(created_counts) == {"users", "sessions", "player_profiles", "deadlock_profiles", "tournaments", "redis_keys"}
+        and all(type(value) is int and value >= 0 for value in created_counts.values())
+        and created_counts.get("users") == len(ROLES)
+        and created_counts.get("sessions") == len(ROLES)
+        and created_counts.get("player_profiles") == len(ROLES)
+        and created_counts.get("deadlock_profiles") == len(ROLES)
+        and created_counts.get("redis_keys") == 8
+        and created_counts.get("tournaments") == 4
+        and set(absence) == {"users", "sessions", "player_profiles", "deadlock_profiles", "tournaments", "audit_logs", "redis_keys"}
+        and all(type(value) is int and value == 0 for value in absence.values())
+    )
+    if (
+        not report_valid
+        or not cleanup_valid
+        or not session_absent
+    ):
+        report["status"] = "failed"
+    report["cleanup_receipt_sha256"] = hashlib.sha256(receipt_path.read_bytes()).hexdigest()
+    _replace_private_json(report_path, report)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name in ("prepare", "cleanup"):
+        item = sub.add_parser(name)
+        item.add_argument("--marker", required=True)
+        item.add_argument("--receipt", required=True, type=Path)
+    finalize = sub.add_parser("finalize-report")
+    finalize.add_argument("--receipt", required=True, type=Path)
+    finalize.add_argument("--report", required=True, type=Path)
+    finalize.add_argument("--expected-source-sha", required=True)
+    finalize.add_argument("--expected-marker", required=True)
+    finalize.add_argument("--session-file", required=True, type=Path)
+    fetch = sub.add_parser("fetch-public")
+    fetch.add_argument("--output-dir", required=True, type=Path)
+    fetch.add_argument("--manifest", required=True, type=Path)
+    fetch.add_argument("--expected-source-sha", required=True)
+    fetch.add_argument("--run-id", required=True)
+    args = parser.parse_args()
+    try:
+        if args.command == "fetch-public":
+            fetch_public(args.output_dir, args.manifest, args.expected_source_sha, args.run_id)
+        elif args.command == "finalize-report":
+            if not SHA_RE.fullmatch(args.expected_source_sha) or not MARKER_RE.fullmatch(args.expected_marker):
+                raise FixtureError("final report binding is invalid")
+            finalize_report(args.receipt, args.report, args.session_file, args.expected_source_sha, args.expected_marker)
+        else:
+            if not MARKER_RE.fullmatch(args.marker):
+                raise FixtureError("candidate fixture marker is invalid")
+            if not args.receipt.is_absolute() or args.receipt.is_symlink():
+                raise FixtureError("receipt path must be an absolute non-symlink path")
+            if args.command == "prepare":
+                asyncio.run(prepare(args.marker, args.receipt))
+            else:
+                asyncio.run(cleanup(args.marker, args.receipt))
+        return 0
+    except Exception as exc:
+        print(f"candidate-fixture: {type(exc).__name__}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

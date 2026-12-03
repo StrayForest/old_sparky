@@ -1,0 +1,430 @@
+from __future__ import annotations
+
+import ast
+import json
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import textwrap
+import zipfile
+import unittest
+from pathlib import Path
+
+from tools import platform_candidate_acceptance as candidate_acceptance
+from tools import platform_host_tools_bundle as host_tools
+
+REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
+WORKFLOW = REPOSITORY_ROOT / ".github/workflows/platform-production-deploy.yml"
+AUTODEPLOY_WORKFLOW = REPOSITORY_ROOT / ".github/workflows/platform-production-autodeploy.yml"
+HOST_TOOLS_SOURCE_SHA = str(
+    json.loads(
+        (REPOSITORY_ROOT / "platform/contracts/host_tools_pin.json").read_text(
+            encoding="ascii"
+        )
+    )["host_tools_sha"]
+)
+
+
+def _job_block(source: str, job_id: str) -> str:
+    match = re.search(
+        rf"(?ms)^  {re.escape(job_id)}:\n(?P<body>.*?)(?=^  [a-z0-9-]+:\n|\Z)",
+        source,
+    )
+    if match is None:
+        raise AssertionError(f"workflow job {job_id!r} is missing")
+    return match.group("body")
+
+
+def _job_if_expression(job_block: str) -> str:
+    match = re.search(
+        r"(?ms)^    if: >-\n(?P<expression>(?:^      .*\n)+)",
+        job_block,
+    )
+    if match is None:
+        raise AssertionError("workflow job is missing its folded if expression")
+    return " ".join(line.strip() for line in match.group("expression").splitlines())
+
+
+def _evaluate_workflow_if(expression: str, values: dict[str, object]) -> bool:
+    translated = expression
+    variables: dict[str, object] = {}
+    for index, (reference, value) in enumerate(
+        sorted(values.items(), key=lambda item: len(item[0]), reverse=True)
+    ):
+        if reference in translated:
+            name = f"context_{index}"
+            translated = translated.replace(reference, name)
+            variables[name] = value
+    translated = (
+        translated.replace("always()", "True")
+        .replace("cancelled()", "False")
+        .replace("&&", " and ")
+        .replace("||", " or ")
+    )
+    translated = re.sub(r"(?<![=!<>])!(?!=)", " not ", translated)
+    translated = re.sub(r"(?<!['\"])\btrue\b(?!['\"])", "True", translated)
+    tree = ast.parse(translated, mode="eval")
+
+    def evaluate(node: ast.AST) -> object:
+        if isinstance(node, ast.Expression):
+            return evaluate(node.body)
+        if isinstance(node, ast.Constant):
+            return node.value
+        if isinstance(node, ast.Name) and node.id in variables:
+            return variables[node.id]
+        if isinstance(node, ast.BoolOp):
+            if isinstance(node.op, ast.And):
+                return all(bool(evaluate(value)) for value in node.values)
+            if isinstance(node.op, ast.Or):
+                return any(bool(evaluate(value)) for value in node.values)
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            return not bool(evaluate(node.operand))
+        if isinstance(node, ast.Compare) and len(node.ops) == 1:
+            left = evaluate(node.left)
+            right = evaluate(node.comparators[0])
+            if isinstance(node.ops[0], ast.Eq):
+                return left == right
+            if isinstance(node.ops[0], ast.NotEq):
+                return left != right
+        raise AssertionError(f"unsupported workflow if expression node: {type(node).__name__}")
+
+    return bool(evaluate(tree))
+
+
+class CandidateWorkflowContractTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.source = WORKFLOW.read_text(encoding="utf-8")
+        cls.autodeploy_source = AUTODEPLOY_WORKFLOW.read_text(encoding="utf-8")
+
+    @classmethod
+    def _preflight_bundle_validator(cls) -> str:
+        start = cls.source.index('expected_members_file="$RUNNER_TEMP/platform-host-tools-expected-members"')
+        heredoc = cls.source.index("<<'PY'\n", start) + len("<<'PY'\n")
+        end = cls.source.index("\n          PY\n          mapfile -t actual_members", heredoc)
+        return textwrap.dedent(cls.source[heredoc:end])
+
+    def _write_candidate_bundle_fixture(self, root: Path) -> tuple[Path, Path]:
+        archive_path = root / "host-tools.zip"
+        summary = host_tools.build_bundle(REPOSITORY_ROOT, HOST_TOOLS_SOURCE_SHA, archive_path)
+        verified = host_tools.verify_bundle(archive_path, expected_source_sha=HOST_TOOLS_SOURCE_SHA)
+        inner_root = root / "platform-host-tools"
+        inner_root.mkdir()
+        for name, data in verified["members"].items():
+            (inner_root / name).write_bytes(data)
+        contract_dir = root / "contract"
+        host_tools.write_contract_files(summary, contract_dir)
+        return inner_root, contract_dir
+
+    def _run_preflight_bundle_validator(self, root: Path, *, mutation: str | None = None) -> subprocess.CompletedProcess[str]:
+        inner_root, contract_dir = self._write_candidate_bundle_fixture(root)
+        manifest_path = inner_root / "manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="ascii"))
+        if mutation == "missing_file":
+            manifest["files"] = [row for row in manifest["files"] if row["path"] != "platform_release_deploy.sh"]
+            manifest_path.write_text(json.dumps(manifest), encoding="ascii")
+        elif mutation == "extra_file":
+            manifest["files"].append({"path": "platform_extra.py", "sha256": "0" * 64, "mode": 0o555})
+            manifest_path.write_text(json.dumps(manifest), encoding="ascii")
+        elif mutation == "wrong_component":
+            manifest["components"]["candidate_release_control"].remove("platform_release_deploy.sh")
+            manifest_path.write_text(json.dumps(manifest), encoding="ascii")
+        elif mutation == "manifest_contract_mismatch":
+            manifest["files"][0]["sha256"] = "0" * 64
+            manifest_path.write_text(json.dumps(manifest), encoding="ascii")
+        elif mutation == "capabilities_mismatch":
+            capabilities = inner_root / "capabilities.txt"
+            capabilities.write_text(capabilities.read_text(encoding="ascii") + "capability=unexpected\n", encoding="ascii")
+
+        output = root / "expected-members.txt"
+        result = subprocess.run(
+            [
+                sys.executable, "-I", "-B", "-c", self._preflight_bundle_validator(),
+                str(manifest_path), str(inner_root / "capabilities.txt"),
+                str(contract_dir / "files.sha256"), str(contract_dir / "files.modes"),
+                str(contract_dir / "toolset_version"), str(contract_dir / "source_sha"),
+                str(output), HOST_TOOLS_SOURCE_SHA, "production-host-tools-v5",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return result
+
+    def test_signed_preflight_bundle_validator_accepts_v5_and_rejects_drift(self) -> None:
+        preflight = _job_block(self.source, "host-capability-preflight")
+        self.assertLess(preflight.index("gh attestation verify"), preflight.index("Validate host-tools artifact envelope and bundle"))
+        self.assertIn('--signer-workflow StrayForest/old_sparky/.github/workflows/platform-production-deploy.yml', preflight)
+        self.assertIn('--source-digest "$TARGET_SHA"', preflight)
+        self.assertIn('"candidate_release_control"', preflight)
+        self.assertIn('"max_file_count": 43 if version == "production-host-tools-v5" else 32', preflight)
+        self.assertIn('"max_file_count": 43 if expected_toolset_version == "production-host-tools-v5" else 32', self.source)
+        with tempfile.TemporaryDirectory(prefix="candidate-preflight-v5-") as temporary:
+            root = Path(temporary)
+            result = self._run_preflight_bundle_validator(root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(len((root / "expected-members.txt").read_text(encoding="ascii").splitlines()), 45)
+        for mutation in ("missing_file", "extra_file", "wrong_component", "manifest_contract_mismatch", "capabilities_mismatch"):
+            with self.subTest(mutation=mutation), tempfile.TemporaryDirectory(prefix="candidate-preflight-v5-invalid-") as temporary:
+                result = self._run_preflight_bundle_validator(Path(temporary), mutation=mutation)
+                self.assertNotEqual(result.returncode, 0, mutation)
+
+    def test_autodeploy_verifies_v5_bundle_and_installed_generation(self) -> None:
+        source = self.autodeploy_source
+        self.assertIn("production-host-tools-v3|production-host-tools-v4|production-host-tools-v5", source)
+        self.assertIn("^production-host-tools-v[345]$", source)
+        self.assertIn('platform_host_tools_bundle.py" verify', source)
+        self.assertIn('platform_host_tools_installed_check.py', source)
+        self.assertIn('--toolset-version "$HOST_TOOLS_TOOLSET_VERSION"', source)
+        with tempfile.TemporaryDirectory(prefix="candidate-autodeploy-v5-") as temporary:
+            root = Path(temporary)
+            archive = root / "bundle.zip"
+            host_tools.build_bundle(REPOSITORY_ROOT, HOST_TOOLS_SOURCE_SHA, archive)
+            verified = host_tools.verify_bundle(archive, expected_source_sha=HOST_TOOLS_SOURCE_SHA)
+            self.assertEqual(verified["manifest"]["toolset_version"], "production-host-tools-v5")
+            self.assertEqual(len(verified["members"]), 45)
+            self._assert_v5_bundle_variants_rejected(root, archive, verified)
+
+    def test_workflow_impact_manifest_covers_both_production_workflows(self) -> None:
+        impact = (REPOSITORY_ROOT / "platform/tools/platform_verify.py").read_text(encoding="utf-8")
+        self.assertIn('".github/workflows/platform-production-deploy.yml"', impact)
+        self.assertIn('".github/workflows/platform-production-autodeploy.yml"', impact)
+
+    def _assert_v5_bundle_variants_rejected(self, root: Path, archive: Path, verified: dict[str, object]) -> None:
+        members = verified["members"]
+        variants = {}
+        for name, data in members.items():
+            if name not in {"manifest.json", "capabilities.txt"}:
+                variants["missing_file"] = {key: value for key, value in members.items() if key != name}
+                break
+        variants["extra_file"] = {**members, "platform-host-tools/platform_extra.py": b"extra"}
+        wrong_component = dict(members)
+        manifest = json.loads(wrong_component["manifest.json"])
+        manifest["components"]["candidate_release_control"].remove("platform_release_deploy.sh")
+        wrong_component["manifest.json"] = host_tools._canonical_json(manifest)
+        variants["wrong_component"] = wrong_component
+        mismatch = dict(members)
+        mismatch["platform_release_deploy.sh"] = mismatch["platform_release_deploy.sh"] + b"\n# drift\n"
+        variants["member_mismatch"] = mismatch
+        for label, variant in variants.items():
+            with self.subTest(auto_variant=label):
+                variant_archive = root / f"{label}.zip"
+                with zipfile.ZipFile(variant_archive, "w") as output:
+                    for name, data in variant.items():
+                        info = zipfile.ZipInfo(f"platform-host-tools/{name}")
+                        info.create_system = 3
+                        mode = host_tools.DATA_MODE if name in {"manifest.json", "capabilities.txt"} else host_tools.EXECUTABLE_MODE
+                        info.external_attr = (stat.S_IFREG | mode) << 16
+                        output.writestr(info, data)
+                with self.assertRaises(host_tools.HostToolsBundleError):
+                    host_tools.verify_bundle(variant_archive, expected_source_sha=HOST_TOOLS_SOURCE_SHA)
+
+    def test_target_and_baseline_acceptance_use_isolated_runner_services(self) -> None:
+        target = _job_block(self.source, "target-candidate-acceptance")
+        baseline = _job_block(self.source, "baseline-candidate-acceptance")
+        for block in (target, baseline):
+            self.assertIn("POSTGRES_DB: platformdb_candidate", block)
+            self.assertIn("POSTGRES_USER: platform_candidate", block)
+            self.assertIn("image: redis:7", block)
+            self.assertIn("playwright install --with-deps chromium webkit", block)
+            self.assertIn("total\": 10, \"passed\": 10, \"failed\": 0, \"skipped\": 0, \"flaky\": 0", self.source)
+        self.assertIn("--role baseline", baseline)
+        self.assertIn("--role baseline", self.source)
+        self.assertIn("needs.target-candidate-acceptance.result == 'success'", baseline)
+
+    def test_original_baseline_artifact_is_authenticated_before_candidate_execution(self) -> None:
+        target = _job_block(self.source, "target-candidate-acceptance")
+        self.assertIn("ACTIVE_BASELINE_JSON", target)
+        self.assertIn("/actions/runs/${baseline_run_id}/attempts/${baseline_attempt}", target)
+        self.assertIn("run.get(\"conclusion\") != \"success\"", target)
+        self.assertIn("/actions/runs/${baseline_run_id}/artifacts?per_page=100", target)
+        self.assertIn("original active baseline release artifact is missing or ambiguous", target)
+        self.assertIn("value.get(\"expired\") is not False", target)
+        self.assertIn("payload.get(\"digest\") != f\"sha256:{digest}\"", target)
+        self.assertIn("original baseline RELEASE.json differs from the live host identity", target)
+        self.assertIn("candidate-acceptance-inputs-${{ github.run_id }}-${{ github.run_attempt }}", target)
+
+    def test_baseline_compatibility_and_acceptance_share_one_verified_artifact(self) -> None:
+        baseline = _job_block(self.source, "baseline-candidate-acceptance")
+        self.assertIn("platform_candidate_baseline.py", baseline)
+        self.assertIn("single-head Alembic inventory compatibility", baseline)
+        self.assertIn("compatibility-receipt.json", baseline)
+        self.assertIn("gate-receipt.json", baseline)
+        self.assertIn("platform-baseline-candidate-acceptance-${{ github.run_id }}-${{ github.run_attempt }}", baseline)
+        self.assertIn("target and baseline job archive origins disagree", self.source)
+        self.assertIn("--baseline-runtime-proof-digest", baseline)
+
+    def test_aggregate_is_mandatory_before_host_deployment_and_schemas_are_closed(self) -> None:
+        target = _job_block(self.source, "target-candidate-acceptance")
+        baseline = _job_block(self.source, "baseline-candidate-acceptance")
+        aggregate = _job_block(self.source, "candidate-acceptance")
+        production = _job_block(self.source, "production")
+        handoff = self.source[self.source.index("base = json.loads(Path(input_path)") :]
+        target_if = _job_if_expression(target)
+        baseline_if = _job_if_expression(baseline)
+        aggregate_if = _job_if_expression(aggregate)
+        production_if = _job_if_expression(production)
+        common_values: dict[str, object] = {
+            "inputs.mode": "baseline-reconcile",
+            "inputs.no_backup_noop_only": False,
+            "github.event_name": "workflow_dispatch",
+            "needs.validate-dispatch.result": "success",
+            "needs.validate-classifier.result": "success",
+            "needs.build-deploy-release.result": "skipped",
+            "needs.build-release.result": "success",
+            "needs.validate-security-provenance.result": "success",
+            "needs.validate-recovery-baseline.result": "success",
+            "needs.validate-recovery-baseline.outputs.cumulative_no_op": "true",
+            "needs.validate-recovery-baseline.outputs.runtime_required": "true",
+            "needs.validate-active-baseline.result": "success",
+            "needs.host-capability-preflight.result": "success",
+        }
+        cases = (
+            (False, False, "skipped", True),
+            (False, True, "success", True),
+            (False, True, "failure", False),
+            (True, False, "skipped", False),
+            (True, True, "success", False),
+        )
+        for cumulative_no_op, runtime_required, proof_result, expected in cases:
+            with self.subTest(
+                cumulative_no_op=cumulative_no_op,
+                runtime_required=runtime_required,
+                proof_result=proof_result,
+            ):
+                values = {
+                    **common_values,
+                    "needs.validate-active-baseline.outputs.cumulative_no_op": (
+                        "true" if cumulative_no_op else "false"
+                    ),
+                    "needs.validate-active-baseline.outputs.runtime_required": (
+                        "true" if runtime_required else "false"
+                    ),
+                    "needs.validate-baseline-runtime-proof.result": proof_result,
+                    "needs.target-candidate-acceptance.result": "skipped",
+                    "needs.baseline-candidate-acceptance.result": "skipped",
+                    "needs.candidate-acceptance.result": "skipped",
+                }
+                target_runs = _evaluate_workflow_if(target_if, values)
+                values["needs.target-candidate-acceptance.result"] = (
+                    "success" if target_runs else "skipped"
+                )
+                baseline_runs = _evaluate_workflow_if(baseline_if, values)
+                values["needs.baseline-candidate-acceptance.result"] = (
+                    "success" if baseline_runs else "skipped"
+                )
+                aggregate_runs = _evaluate_workflow_if(aggregate_if, values)
+                values["needs.candidate-acceptance.result"] = (
+                    "success" if aggregate_runs else "skipped"
+                )
+                production_runs = _evaluate_workflow_if(production_if, values)
+                self.assertEqual(expected, target_runs)
+                self.assertEqual(expected, baseline_runs)
+                self.assertEqual(expected, aggregate_runs)
+                self.assertEqual(expected, production_runs)
+
+        proof_policy_cases = (
+            ("baseline-reconcile", "", None, False),
+            ("baseline-reconcile", "", "true", False),
+            ("baseline-reconcile", "", "false", True),
+            ("baseline-reconcile", "d" * 64, None, True),
+            ("baseline-reconcile", "d" * 64, "true", True),
+            ("baseline-reconcile", "d" * 64, "maybe", False),
+            ("baseline-reconcile", "sha256:invalid", "false", False),
+            ("deploy", "", None, True),
+            ("recovery-deploy", "", None, True),
+            ("deploy", "invalid", None, False),
+            ("recovery-deploy", "invalid", None, False),
+        )
+        for mode, proof_digest, proof_required, accepted in proof_policy_cases:
+            with self.subTest(
+                workflow_mode=mode,
+                proof_digest=proof_digest,
+                proof_required=proof_required,
+            ):
+                if accepted:
+                    candidate_acceptance._validate_baseline_runtime_proof_policy(
+                        mode,
+                        proof_digest,
+                        proof_required,
+                    )
+                else:
+                    with self.assertRaises(candidate_acceptance.CandidateError):
+                        candidate_acceptance._validate_baseline_runtime_proof_policy(
+                            mode,
+                            proof_digest,
+                            proof_required,
+                        )
+
+        for block in (target, baseline):
+            self.assertIn(
+                "BASELINE_RUNTIME_REQUIRED: ${{ needs.validate-active-baseline.outputs.runtime_required }}",
+                block,
+            )
+            self.assertIn('if [[ "$WORKFLOW_MODE" == "baseline-reconcile" ]]; then', block)
+            self.assertIn('case "${BASELINE_RUNTIME_REQUIRED:-}" in', block)
+            self.assertIn(
+                'true|false) baseline_runtime_proof_args=(--baseline-runtime-proof-required "$BASELINE_RUNTIME_REQUIRED")',
+                block,
+            )
+            self.assertIn(
+                '*) echo "Validated baseline runtime proof requirement is missing or invalid" >&2; exit 1 ;;',
+                block,
+            )
+            self.assertIn('"${baseline_runtime_proof_args[@]}"', block)
+        workflow_dispatch = self.source.split("\njobs:\n", 1)[0]
+        self.assertNotIn("baseline_runtime_proof_required", workflow_dispatch)
+        producer_source = (
+            REPOSITORY_ROOT / "platform/tools/platform_candidate_acceptance.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn(
+            'parser.add_argument("--baseline-runtime-proof-required", choices=("true", "false"), default=None)',
+            producer_source,
+        )
+        self.assertIn("_validate_baseline_runtime_proof_policy(", producer_source)
+
+        for block in (target, baseline, aggregate, production):
+            self.assertIn("needs.validate-active-baseline.outputs.cumulative_no_op == 'false'", block)
+        self.assertIn("CANDIDATE_GATE_REQUIRED: ${{", production)
+        self.assertIn(
+            "inputs.mode == 'baseline-reconcile' && inputs.no_backup_noop_only != true && needs.validate-active-baseline.outputs.cumulative_no_op == 'false'",
+            production,
+        )
+        self.assertEqual(
+            production.count("if: ${{ env.CANDIDATE_GATE_REQUIRED == 'true' }}"),
+            2,
+        )
+        self.assertIn("Download and verify exact prepublication candidate receipt", production)
+        self.assertIn("Download and verify baseline journey plus compatibility artifact", production)
+        self.assertIn('if candidate_required == "true":', production)
+        self.assertIn('os.environ.get("CANDIDATE_GATE_REQUIRED") == "true"', handoff)
+        self.assertIn("target and baseline jobs disagree on archive origins", handoff)
+        self.assertIn("always() && !cancelled()", aggregate)
+        self.assertIn("needs.target-candidate-acceptance.result == 'success'", aggregate)
+        self.assertIn("needs.baseline-candidate-acceptance.result == 'success'", aggregate)
+        self.assertIn("- candidate-acceptance", production)
+        self.assertIn("needs.candidate-acceptance.result == 'success'", production)
+        self.assertIn('base["schema"] = "7" if os.environ.get("BASELINE_RECONCILE_MODE") == "true" else "6"', handoff)
+        self.assertIn('base["schema"] = "3"', handoff)
+        self.assertIn('base["schema"] = "2"', handoff)
+        self.assertIn('base["baseline_candidate_gate"]', handoff)
+        self.assertIn('base["baseline_compatibility_receipt"]', handoff)
+        self.assertIn('base["security_provenance_digest"]', handoff)
+        self.assertIn('base["baseline_runtime_proof_digest"]', handoff)
+        self.assertIn(
+            'value.get("baseline_runtime_proof_digest") != (baseline_digest or None)',
+            production,
+        )
+        self.assertIn(
+            'if not baseline_digest and value.get("baseline_runtime_proof_digest") is not None:',
+            production,
+        )
+
+    def test_automatic_postpublish_public_userqa_dispatch_is_removed(self) -> None:
+        self.assertNotIn("postdeploy-handoff:", self.source)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -66,6 +66,20 @@ change assertions, error propagation, the 45-second test timeout, or zero
 retries. Marker-write failures are ignored so diagnostics cannot replace the
 test result.
 
+During stage `04-change-password-and-relogin`, the browser passively observes
+only a `POST` response whose origin exactly matches the configured API origin
+and whose fixed pathname is `/api/v1/auth/login`. If the existing profile URL
+expectation then fails, it emits one closed marker with the fixed stage,
+`login_status=none` or an HTTP status from 100 through 599, and `path=login`,
+`profile`, `home` or `other`. The path value comes from the current URL pathname
+only; the URL, query, hash, headers, request or response body, and credentials
+are never emitted. The reporter accepts this marker only from the expected
+auth lifecycle test in the `chromium` project and drops malformed, unknown,
+extra-field or unassociated markers. It preserves and rethrows the original
+URL assertion error. Listener cleanup occurs in `finally`. This diagnostic does
+not add probes, retries, waits or acceptance conditions, and does not resolve
+the cause of a failed login by itself.
+
 Production release QA remains source-bound. The successful production job's
 separate secret-free handoff checks the exact deployment receipt and completed
 production job, dispatches the sequencer with `workflow_dispatch`, and records

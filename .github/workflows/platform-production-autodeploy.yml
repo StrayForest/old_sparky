@@ -876,7 +876,7 @@ jobs:
             --contract-dir "$RUNNER_TEMP/platform-host-tools-artifact/contract"
           IFS= read -r toolset_version < "$RUNNER_TEMP/platform-host-tools-artifact/contract/toolset_version"
           case "$toolset_version" in
-            production-host-tools-v3|production-host-tools-v4) ;;
+            production-host-tools-v3|production-host-tools-v4|production-host-tools-v5) ;;
             *) echo "host-tools source produced unsupported generation metadata" >&2; exit 1 ;;
           esac
           printf 'toolset_version=%s\n' "$toolset_version" >> "$GITHUB_OUTPUT"
@@ -1060,7 +1060,7 @@ jobs:
           test "$GITHUB_REPOSITORY" = "StrayForest/old_sparky"
           test "$GITHUB_SERVER_URL" = "https://github.com"
           [[ "$TARGET_SHA" =~ ^[0-9a-f]{40}$ && "$HOST_TOOLS_SHA" =~ ^[0-9a-f]{40}$ ]]
-          [[ "$HOST_TOOLS_TOOLSET_VERSION" =~ ^production-host-tools-v[34]$ ]]
+          [[ "$HOST_TOOLS_TOOLSET_VERSION" =~ ^production-host-tools-v[345]$ ]]
           IFS= read -r bundle_source < "$RUNNER_TEMP/host-tools-bootstrap/contract/source_sha"
           IFS= read -r bundle_version < "$RUNNER_TEMP/host-tools-bootstrap/contract/toolset_version"
           test "$bundle_source" = "$HOST_TOOLS_SHA"

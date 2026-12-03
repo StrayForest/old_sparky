@@ -267,26 +267,17 @@ FastAPI exposes no `/api/v1/uploads/*` media-serving route and has no uploads `S
 ## Release and recovery
 
 GitHub builds an immutable archive containing app bytes and verifies its
-source/provenance. When the candidate-gated flow is activated, a fixed installed
-C host-tools generation owns dispatch, receipt validation, routing, install
-and rollback; it does not execute controller scripts from the target archive.
-The C-only update does not activate application deployment. The follow-on P
-workflow must produce separate acceptance receipts for the exact target and
-original immutable E baseline in
-isolated `platformdb_candidate` and Redis; until P pins this C generation, C
-rejects deployment before host mutation. Each receipt must bind archive origin
-separately from its producer run, and trusted C persists validated copies under
+source/provenance. A fixed, installed C host-tools generation owns dispatch,
+receipt validation, routing, install and rollback; it does not execute
+controller scripts from the target archive. Before any production mutation,
+the exact target archive and the original immutable E baseline archive pass
+separate acceptance runs in CI against isolated `platformdb_candidate` and
+Redis. Each produces an independently archive-origin-bound receipt; trusted C
+verifies both and persists root-owned mode-0600 copies under
 `shared/candidate-acceptance/<slug>/<receipt_sha256>.json`.
 
-C is a non-runtime host-tools source: its CI and source pin do not install it.
-Installed C2 remains authoritative until the documented exceptional
-provisioning flow installs a verified generation. The current no-domain host
-capability preflight checks that generation and local capabilities only; it
-does not establish application HTTPS/domain/SNI or public-edge behavior.
-
-After the exact C generation is provisioned and P supplies both acceptance
-lanes, C writes durable transaction state under the canonical release lock,
-closes the public Nginx gate and confirms that old workers have drained before
+Under the canonical release lock, C writes durable transaction state, closes
+the public Nginx gate and confirms that old workers have drained before
 quiescing or changing venvs, pointers or static files. This candidate has no
 app migrations; before any DB mutation, exactly one authenticated E head must
 equal exactly one P head. Missing, multiple or divergent heads fail closed. A
@@ -310,10 +301,9 @@ authenticated UserQA workflows remain explicit diagnostics and do not
 automatically follow passing candidate acceptance. See the
 [`CSP/live-QA runbook`](csp-live-qa-runbook.md).
 
-After P adds the acceptance workflow, the candidate suite has ten exact browser
-IDs: artifact identity, anonymous public routes and public content rendering on
-desktop Chromium, Pixel 5 Chromium and iPhone 13 WebKit, plus a desktop
-Chromium user workflow. All IDs
+Candidate acceptance has ten exact browser IDs: artifact identity, anonymous
+public routes and public content rendering on desktop Chromium, Pixel 5
+Chromium and iPhone 13 WebKit, plus a desktop Chromium user workflow. All IDs
 must pass with no skip or flake and QA fixtures must be absent after cleanup.
 Archive origin and QA producer identity remain separate receipt fields. The
 [`host-tools provisioning ADR`](adr/production-host-tools-provisioning.md)
