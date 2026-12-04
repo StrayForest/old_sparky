@@ -241,6 +241,41 @@ def _tls_certificate(directory: Path) -> Path:
     return certificate
 
 
+def _install_candidate_ca_in_chromium_nss(certificate: Path, *, home: Path) -> Path:
+    database = home / ".local" / "share" / "pki" / "nssdb"
+    try:
+        database.mkdir(parents=True, mode=0o700)
+        os.chmod(database, 0o700)
+        database_arg = f"sql:{database}"
+        command_options = {
+            "cwd": home,
+            "env": {"PATH": "/usr/bin:/bin", "HOME": str(home), "LANG": "C", "LC_ALL": "C"},
+            "timeout": 30,
+            "check": True,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+        }
+        subprocess.run(
+            ["certutil", "-N", "-d", database_arg, "--empty-password"],
+            **command_options,
+        )
+        subprocess.run(
+            ["certutil", "-A", "-d", database_arg, "-n", "OldSparky candidate local",
+             "-t", "P,,", "-i", str(certificate)],
+            **command_options,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise CandidateError("candidate browser certificate trust setup failed") from exc
+    return database
+
+
+def _candidate_browser_env(child_env: dict[str, str], report_path: Path) -> dict[str, str]:
+    browser_env = dict(child_env)
+    browser_env["NODE_USE_SYSTEM_CA"] = "1"
+    browser_env["PLATFORM_CANDIDATE_REPORT"] = str(report_path)
+    return browser_env
+
+
 def _validate_report(path: Path, *, source_sha: str, release_slug: str, run_id: str,
                      fixture_receipt: Path, session_file: Path) -> tuple[dict[str, Any], str]:
     try:
@@ -521,7 +556,13 @@ def run_acceptance(args: argparse.Namespace) -> None:
     # checkout that launched this job. The served API/web runtime remains the
     # exact archive selected above (E for --role baseline).
     fixture = Path(__file__).resolve().with_name("platform_candidate_qa_fixtures.py")
+    browser_env = _candidate_browser_env(child_env, report_path)
     try:
+        # Establish browser trust before migrations or candidate services start.
+        # The certificate trust DB is scoped to this run's private HOME.
+        hosts_original = _host_alias()
+        cert = _tls_certificate(root)
+        _install_candidate_ca_in_chromium_nss(cert, home=root)
         _run([str(venv / "bin" / "python"), "-m", "alembic", "upgrade", "head"], cwd=candidate,
              env=child_env, timeout=600)
         api = subprocess.Popen([str(candidate / "tools" / "platform_run_api.sh")], cwd=candidate,
@@ -534,8 +575,6 @@ def run_acceptance(args: argparse.Namespace) -> None:
         processes.append(web)
         _wait_http("http://127.0.0.1:8010/api/v1/health/ready", timeout=90, env=child_env)
         _wait_http("http://127.0.0.1:3000/", timeout=90, env=child_env)
-        hosts_original = _host_alias()
-        cert = _tls_certificate(root)
         gateway = CandidateGateway(("127.0.0.1", 8443), candidate, 8010, 3000)
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         tls.load_cert_chain(cert, root / "candidate.key")
@@ -554,8 +593,6 @@ def run_acceptance(args: argparse.Namespace) -> None:
         fixture_setup_started = True
         _run([str(venv / "bin" / "python"), str(fixture), "prepare", "--marker", run_id,
               "--receipt", str(receipt_path)], cwd=candidate, env=fixture_env, timeout=120)
-        browser_env = dict(child_env)
-        browser_env["PLATFORM_CANDIDATE_REPORT"] = str(report_path)
         web_dir = Path(__file__).resolve().parents[1] / "apps" / "platform_web"
         _run([str(web_dir / "node_modules" / ".bin" / "playwright"), "test", "--config",
               "tests/candidate-release/playwright.config.ts"], cwd=web_dir, env=browser_env, timeout=2400)

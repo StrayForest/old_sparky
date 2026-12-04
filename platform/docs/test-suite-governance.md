@@ -32,7 +32,7 @@ Fork, mixed, unknown, sensitive, `merge_group` and `dev` push routes retain full
 | `web-hermetic` | web owners | local/mocked API, pinned Chromium and WebKit; hosted WebKit uses the locked Playwright CLI to install browser system dependencies on an ephemeral Ubuntu 24.04 runner; auth lifecycle E2E requires the GitHub Actions identity plus isolated PostgreSQL/Redis services | hosted CI; full local run stops at the hosted-only auth E2E preflight |
 | `verification-contract` | platform tooling owners | repository checkout; attested actionlint 1.7.12 | local feedback + CI |
 | `release-runtime` | release owners | root test user; disposable staged checkout and local ZIP fixtures | conditional runtime-sensitive/fallback fixture route |
-| `candidate-acceptance` | release and web owners | immutable target and baseline E archives; isolated `platformdb_test` PostgreSQL and Redis; pinned Chromium/WebKit; complete exact browser IDs and fixture absence proof | required before deploy, recovery-deploy, and every non-no-op baseline reconciliation |
+| `candidate-acceptance` | release and web owners | immutable target and baseline E archives; isolated `platformdb_test` PostgreSQL and Redis; pinned Chromium/WebKit with per-run Node/system and Chromium NSS trust for the generated candidate CA, while TLS stays strict; complete exact browser IDs and fixture absence proof | required before deploy, recovery-deploy, and every non-no-op baseline reconciliation |
 | `server-smoke` | release owners | exact deployed SHA | deployment workflow |
 | `live-public` | production operators | canonical public origin and dedicated QA identity | explicit/release workflow |
 | `live-user-destructive` | production operators | marked production fixtures and mandatory cleanup | explicit operator workflow |
@@ -52,10 +52,9 @@ cumulative range has `cumulative_no_op=false`, independent of `runtime_required`
 Only a `baseline-reconcile` with an authenticated cumulative no-op skips candidate receipts and
 performs no deployment writes. For `baseline-reconcile`, `runtime_required` controls only the separate
 baseline-runtime proof; candidate receipts leave its digest empty when that proof is not required.
-Each target and baseline acceptance run uses an isolated `platformdb_test` database with schema `platform`,
-Redis database 15 and a private TLS origin. Each runner receives its job-owned PostgreSQL service ID, verifies
-that the running container exposes one RFC1918 IPv4 address, and requires the connected server address and
-port to match it; the client DSN remains loopback-bound. The authenticated P checkout supplies the acceptance harness,
+Each target and baseline acceptance run uses an isolated `platformdb_test` database with schema `platform`, Redis database 15 and a private TLS origin.
+The generated CA is trusted by OS trust, Playwright Node's system CA and a per-run Chromium NSS database under temporary `HOME`; TLS stays strict and cleanup removes that database.
+Each runner receives its job-owned PostgreSQL service ID, verifies one RFC1918 IPv4 container address and requires the connected server address and port to match; the client DSN remains loopback-bound. The authenticated P checkout supplies the acceptance harness,
 fixtures and Playwright config; the target lane serves the exact target archive, while the baseline lane
 serves the authenticated original E archive. They receive separate receipts. `candidate_gate` binds target SHA/slug; `baseline_candidate_gate` binds
 `baseline_identity`; each binds receipt digest, outer artifact ID/digest, producer run/attempt and archive origin.

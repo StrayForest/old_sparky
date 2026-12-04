@@ -3452,6 +3452,7 @@ jobs:
           set -euo pipefail
           npm ci
           ./node_modules/.bin/playwright install --with-deps chromium webkit
+          sudo apt-get install -y --no-install-recommends libnss3-tools
 
       - name: Verify and safely materialize the exact release artifact
         id: candidate_artifact
@@ -3954,6 +3955,7 @@ jobs:
           set -euo pipefail
           npm ci
           ./node_modules/.bin/playwright install --with-deps chromium webkit
+          sudo apt-get install -y --no-install-recommends libnss3-tools
 
       - name: Authenticate and extract exact archive handoff
         id: handoff

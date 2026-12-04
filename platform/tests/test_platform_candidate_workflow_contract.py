@@ -242,7 +242,94 @@ class CandidateWorkflowContractTests(unittest.TestCase):
             )
             self.assertIn("image: redis:7", block)
             self.assertIn("playwright install --with-deps chromium webkit", block)
+            self.assertIn(
+                "sudo apt-get install -y --no-install-recommends libnss3-tools",
+                block,
+            )
             self.assertIn("total\": 10, \"passed\": 10, \"failed\": 0, \"skipped\": 0, \"flaky\": 0", self.source)
+        runner_source = (REPOSITORY_ROOT / "platform/tools/platform_candidate_acceptance.py").read_text(
+            encoding="utf-8"
+        )
+        runner_tree = ast.parse(runner_source)
+        run_acceptance = next(
+            node
+            for node in runner_tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "run_acceptance"
+        )
+        trust_setup = next(
+            node
+            for node in ast.walk(run_acceptance)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "_install_candidate_ca_in_chromium_nss"
+        )
+        alembic_start = next(
+            node
+            for node in ast.walk(run_acceptance)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "_run"
+            and any(
+                isinstance(child, ast.Constant) and child.value == "alembic"
+                for child in ast.walk(node)
+            )
+        )
+        self.assertLess(trust_setup.lineno, alembic_start.lineno)
+
+        with tempfile.TemporaryDirectory(prefix="candidate-nss-contract-") as temporary:
+            home = Path(temporary) / "runner-home"
+            home.mkdir(mode=0o700)
+            certificate = home / "candidate.crt"
+            certificate.write_text("synthetic certificate input", encoding="ascii")
+            expected_database = home / ".local" / "share" / "pki" / "nssdb"
+            success = subprocess.CompletedProcess(["certutil"], 0)
+            with mock.patch.object(
+                candidate_acceptance.subprocess,
+                "run",
+                side_effect=(success, success),
+            ) as certutil:
+                database = candidate_acceptance._install_candidate_ca_in_chromium_nss(
+                    certificate, home=home
+                )
+            self.assertEqual(database, expected_database)
+            self.assertTrue(database.is_dir())
+            self.assertEqual(stat.S_IMODE(database.stat().st_mode), 0o700)
+            self.assertEqual(
+                [call.args[0] for call in certutil.call_args_list],
+                [
+                    ["certutil", "-N", "-d", f"sql:{database}", "--empty-password"],
+                    [
+                        "certutil", "-A", "-d", f"sql:{database}", "-n",
+                        "OldSparky candidate local", "-t", "P,,", "-i", str(certificate),
+                    ],
+                ],
+            )
+            for call in certutil.call_args_list:
+                self.assertEqual(call.kwargs["cwd"], home)
+                self.assertEqual(
+                    call.kwargs["env"],
+                    {"PATH": "/usr/bin:/bin", "HOME": str(home), "LANG": "C", "LC_ALL": "C"},
+                )
+                self.assertEqual(call.kwargs["timeout"], 30)
+                self.assertTrue(call.kwargs["check"])
+                self.assertIs(call.kwargs["stdout"], subprocess.DEVNULL)
+                self.assertIs(call.kwargs["stderr"], subprocess.DEVNULL)
+
+            child_env = {"HOME": str(home), "PATH": "/usr/bin:/bin"}
+            browser_env = candidate_acceptance._candidate_browser_env(
+                child_env, home / "journeys.json"
+            )
+            self.assertEqual(browser_env["NODE_USE_SYSTEM_CA"], "1")
+            self.assertEqual(browser_env["PLATFORM_CANDIDATE_REPORT"], str(home / "journeys.json"))
+            self.assertNotIn("NODE_USE_SYSTEM_CA", child_env)
+        playwright_config = (
+            REPOSITORY_ROOT / "platform/apps/platform_web/tests/candidate-release/playwright.config.ts"
+        ).read_text(encoding="utf-8")
+        self.assertIn("ignoreHTTPSErrors: false", playwright_config)
+        candidate_spec = (
+            REPOSITORY_ROOT / "platform/apps/platform_web/tests/candidate-release/candidate-acceptance.spec.ts"
+        ).read_text(encoding="utf-8")
+        self.assertIn("ignoreHTTPSErrors: false", candidate_spec)
         candidate_url = urlsplit(
             candidate_acceptance._candidate_test_database_url("fixture-password")
         )
