@@ -1,5 +1,5 @@
-import { expect, test } from "@playwright/test";
-import type { Browser, BrowserContext, BrowserContextOptions, Page, Request, TestInfo } from "@playwright/test";
+import { expect, request, test } from "@playwright/test";
+import type { APIRequestContext, Browser, BrowserContext, BrowserContextOptions, Page, Request, TestInfo } from "@playwright/test";
 import type { PlatformPatchDetail, PlatformPatchSection } from "../../lib/platform-types";
 import { formatPatchDate, formatPatchTitle } from "../../lib/patch-format";
 import { expectRenderedPatchChangeList, patchAcceptanceIssues } from "../support/patch-acceptance";
@@ -60,6 +60,16 @@ type PublicPatch = PlatformPatchDetail & { title: string; published_at: string; 
 
 const evidenceByContext = new WeakMap<BrowserContext, RequestEvidence>();
 const csrfByContext = new WeakMap<BrowserContext, string>();
+const candidateProjectNames = new Set(["desktop-chromium", "pixel-5-chromium", "iphone-13-webkit"]);
+
+function safeHttpStatusBucket(status: number): "1xx" | "2xx" | "3xx" | "4xx" | "5xx" | "other" {
+  if (!Number.isSafeInteger(status) || status < 100 || status > 599) return "other";
+  return `${Math.floor(status / 100)}xx` as "1xx" | "2xx" | "3xx" | "4xx" | "5xx";
+}
+
+function safeHttpStatus(status: number): number | "invalid" {
+  return Number.isSafeInteger(status) && status >= 100 && status <= 599 ? status : "invalid";
+}
 
 function requiredEnv(name: string): string {
   const value = process.env[name];
@@ -359,8 +369,41 @@ async function contextWithSession(browser: Browser, token: string, cookieName: s
     sameSite: "Lax",
     expires: Math.floor(Date.parse(loadSessions().expires_at) / 1000),
   }]);
+  const sessionCookiePresentBeforeGet = (await context.cookies(origin)).some((cookie) => cookie.name === cookieName);
   const response = await context.request.get(`${origin}/api/v1/auth/session`);
-  expect(response.status()).toBe(200);
+  const sessionStatus = response.status();
+  if (sessionStatus !== 200) {
+    let explicitCookieControlStatus: number | "unavailable" = "unavailable";
+    let controlContext: APIRequestContext | undefined;
+    try {
+      controlContext = await request.newContext({
+        extraHTTPHeaders: { Cookie: `${cookieName}=${token}` },
+        ignoreHTTPSErrors: false,
+        timeout: 5_000,
+      });
+      const controlResponse = await controlContext.get(`${origin}/api/v1/auth/session`, {
+        maxRedirects: 0,
+        timeout: 5_000,
+      });
+      const safeControlStatus = safeHttpStatus(controlResponse.status());
+      explicitCookieControlStatus = typeof safeControlStatus === "number" ? safeControlStatus : "unavailable";
+    } catch {
+      explicitCookieControlStatus = "unavailable";
+    } finally {
+      await controlContext?.dispose().catch(() => undefined);
+    }
+    console.info("[candidate-auth-diagnostic]", JSON.stringify({
+      project: candidateProjectNames.has(testInfo.project.name) ? testInfo.project.name : "other",
+      session_cookie_present_before_get: sessionCookiePresentBeforeGet,
+      session_status: safeHttpStatus(sessionStatus),
+      session_status_bucket: safeHttpStatusBucket(sessionStatus),
+      explicit_cookie_control_status: explicitCookieControlStatus,
+      explicit_cookie_control_status_bucket: typeof explicitCookieControlStatus === "number"
+        ? safeHttpStatusBucket(explicitCookieControlStatus)
+        : "unavailable",
+    }));
+  }
+  expect(sessionStatus).toBe(200);
   return context;
 }
 
@@ -549,9 +592,50 @@ test("candidate:public-content-rendering", async ({ page }) => {
   const allowlistedPatchSourceSuffixes = ["steampowered.com", "steamcommunity.com", "steamstatic.com", "akamaihd.net"];
   const sourceRoot = await page.request.get(`${origin}/`);
   const csp = sourceRoot.headers()["content-security-policy"] ?? "";
-  expect(csp).toContain("script-src");
-  expect(csp).toContain("nonce-");
-  expect(csp).not.toContain("'unsafe-inline'");
+  const cspDirectives = new Map(csp.split(";").map((value) => {
+    const [name, ...sources] = value.trim().split(/\s+/u);
+    return [name, sources.join(" ")];
+  }));
+  const cspEntries = csp.split(";");
+  expect(cspDirectives.size).toBe(cspEntries.length);
+  const scriptSources = cspDirectives.get("script-src")?.split(/\s+/u) ?? [];
+  const nonceSource = scriptSources.find((source) => /^'nonce-[A-Za-z0-9+/_=-]+'$/u.test(source));
+  expect(nonceSource).toMatch(/^'nonce-[A-Za-z0-9+/_=-]+'$/u);
+  const scriptSourcesWithoutUnsafeEval = [
+    nonceSource ?? "", "'unsafe-inline'", "'strict-dynamic'", "https:", "http:",
+  ].join(" ");
+  const scriptSourcesWithUnsafeEval = [
+    nonceSource ?? "", "'unsafe-inline'", "'unsafe-eval'", "'strict-dynamic'", "https:", "http:",
+  ].join(" ");
+  const expectedCspDirectives = new Map<string, string>([
+    ["default-src", "'none'"],
+    ["base-uri", "'none'"],
+    ["form-action", "'self'"],
+    ["frame-ancestors", "'none'"],
+    ["object-src", "'none'"],
+    ["script-src", scriptSourcesWithoutUnsafeEval],
+    ["script-src-attr", "'none'"],
+    ["style-src", `'self' ${nonceSource ?? ""}`],
+    ["style-src-attr", "'unsafe-inline'"],
+    ["img-src", "'self' blob: https://cdn.old-sparky.com https://steamstore-a.akamaihd.net https://clan.fastly.steamstatic.com https://deadlock.io https://assets-bucket.deadlock-api.com https://i2.ytimg.com https://i3.ytimg.com https://pagead2.googlesyndication.com https://googleads.g.doubleclick.net https://csi.gstatic.com"],
+    ["connect-src", "'self' https://pagead2.googlesyndication.com https://googleads.g.doubleclick.net https://fundingchoicesmessages.google.com https://csi.gstatic.com"],
+    ["frame-src", "https://challenges.cloudflare.com https://googleads.g.doubleclick.net https://tpc.googlesyndication.com"],
+    ["font-src", "'self'"],
+    ["manifest-src", "'self'"],
+    ["media-src", "'none'"],
+    ["worker-src", "'self'"],
+    ["report-uri", "/api/v1/security/csp-report"],
+    ["report-to", "csp-endpoint"],
+  ]);
+  expect([...cspDirectives.keys()].sort()).toEqual([...expectedCspDirectives.keys()].sort());
+  for (const [directive, sources] of expectedCspDirectives) {
+    const actualSources = cspDirectives.get(directive);
+    if (directive === "script-src") {
+      expect([scriptSourcesWithoutUnsafeEval, scriptSourcesWithUnsafeEval]).toContain(actualSources);
+    } else {
+      expect(actualSources).toBe(sources);
+    }
+  }
   expect(sourceRoot.headers()["content-security-policy-report-only"]).toBeUndefined();
   const imgDirective = csp.split(";").map((value) => value.trim()).find((value) => value.startsWith("img-src ")) ?? "";
   const cspImageHosts = new Set(imgDirective.split(/\s+/u).slice(1).flatMap((value) => {

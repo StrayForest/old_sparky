@@ -18,6 +18,7 @@ import secrets
 import shutil
 import signal
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
@@ -27,6 +28,17 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import urlsplit
 import http.client
+
+if __package__ == "tools":
+    from tools.platform_validate_release_artifact import (
+        LIVE_QA_SANDBOX_SHA256,
+        LIVE_QA_SANDBOX_SIZE,
+    )
+else:
+    from platform_validate_release_artifact import (
+        LIVE_QA_SANDBOX_SHA256,
+        LIVE_QA_SANDBOX_SIZE,
+    )
 
 
 SHA_RE = re.compile(r"^[a-f0-9]{40}$")
@@ -45,6 +57,313 @@ REQUIRED_JOURNEYS = [
     for journey in _PUBLIC_JOURNEYS
     ] + ["candidate:user-workflow@desktop-chromium"]
 MAX_ARCHIVE_BYTES = 2_000_000_000
+CHROMIUM_SANDBOX_INSTALL_ROOT = Path("/usr/local/lib")
+CHROMIUM_SANDBOX_DIRECTORY_MODE = 0o711
+CHROMIUM_SANDBOX_FILE_MODE = 0o4755
+CHROMIUM_SANDBOX_PRIVILEGED_SCRIPT = r'''
+import hashlib, json, os, re, stat, sys
+from pathlib import Path
+
+BASE = Path("/usr/local/lib")
+RELATIVE = Path("liveqa-runtime/browsers/chromium-1228/chrome-linux64/chrome_sandbox")
+EXPECTED_SIZE = 15232
+EXPECTED_SHA256 = "4f21eddabe22d24f83b907f9404cb331135acf2d5064292aed106c7794578cb3"
+RUN_ID = re.compile(r"^[1-9][0-9]{0,31}-[1-9][0-9]{0,8}$")
+RUNTIME_TOKEN = re.compile(r"^[a-f0-9]{32}$")
+if not hasattr(os, "O_DIRECTORY") or not hasattr(os, "O_NOFOLLOW"):
+    raise SystemExit(1)
+O_DIRECTORY = os.O_DIRECTORY
+O_NOFOLLOW = os.O_NOFOLLOW
+
+def fail():
+    raise SystemExit(1)
+
+def open_directory(path, require_root=False):
+    raw = str(path)
+    normalized = os.path.normpath(raw)
+    if not os.path.isabs(raw) or raw != normalized:
+        fail()
+    descriptor = os.open("/", os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+    try:
+        for component in Path(raw).parts[1:]:
+            if component in {"", ".", ".."}:
+                fail()
+            child = os.open(component, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW, dir_fd=descriptor)
+            item = os.fstat(child)
+            if not stat.S_ISDIR(item.st_mode) or (require_root and (item.st_uid != 0 or stat.S_IMODE(item.st_mode) & 0o022)):
+                os.close(child)
+                fail()
+            os.close(descriptor)
+            descriptor = child
+        return descriptor
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+def check_root_parent(path):
+    descriptor = open_directory(path, require_root=True)
+    try:
+        item = os.fstat(descriptor)
+        if not stat.S_ISDIR(item.st_mode) or item.st_uid != 0 or stat.S_IMODE(item.st_mode) & 0o022:
+            fail()
+    finally:
+        os.close(descriptor)
+
+def role_ok(value):
+    return isinstance(value, str) and value in {"target", "baseline"}
+
+def runtime_name(run_id, role, token):
+    return "oldsparky-candidate-chromium-sandbox-" + run_id + "-" + role + "-" + token
+
+def ownership_marker(run_id, role, token):
+    return ("platform-candidate-chromium-sandbox-v1\n" + run_id + "\n" + role + "\n" + token + "\n").encode("ascii")
+
+def same_identity(first, second):
+    return (first.st_dev, first.st_ino) == (second.st_dev, second.st_ino)
+
+def rollback_install(base_fd, directory_name, directory_identity, marker_identity, helper_identity):
+    if directory_identity is None:
+        return
+    try:
+        current = os.stat(directory_name, dir_fd=base_fd, follow_symlinks=False)
+        if not stat.S_ISDIR(current.st_mode) or not same_identity(current, directory_identity):
+            return
+        directory_fd = os.open(directory_name, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW, dir_fd=base_fd)
+        try:
+            opened = os.fstat(directory_fd)
+            if not same_identity(opened, directory_identity):
+                return
+            for name, identity in (("chrome_sandbox", helper_identity), (".owner", marker_identity)):
+                if identity is None:
+                    continue
+                try:
+                    item = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if not stat.S_ISREG(item.st_mode) or item.st_uid != 0 or item.st_nlink != 1 or not same_identity(item, identity):
+                    return
+                os.unlink(name, dir_fd=directory_fd)
+            if os.listdir(directory_fd):
+                return
+        finally:
+            os.close(directory_fd)
+        os.rmdir(directory_name, dir_fd=base_fd)
+        os.fsync(base_fd)
+    except OSError:
+        return
+
+def source_bytes(candidate_root, runner_uid):
+    if not isinstance(candidate_root, str) or not os.path.isabs(candidate_root):
+        fail()
+    if os.path.normpath(candidate_root) != candidate_root:
+        fail()
+    directory_fd = open_directory(candidate_root)
+    root_info = os.fstat(directory_fd)
+    if not stat.S_ISDIR(root_info.st_mode) or root_info.st_uid != runner_uid:
+        os.close(directory_fd)
+        fail()
+    try:
+        for component in RELATIVE.parts[:-1]:
+            child = os.open(component, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW, dir_fd=directory_fd)
+            os.close(directory_fd)
+            directory_fd = child
+        fd = os.open(RELATIVE.parts[-1], os.O_RDONLY | O_NOFOLLOW, dir_fd=directory_fd)
+    finally:
+        os.close(directory_fd)
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode) or before.st_uid != runner_uid or before.st_nlink != 1 or before.st_size != EXPECTED_SIZE:
+            fail()
+        chunks = []
+        remaining = EXPECTED_SIZE + 1
+        while remaining:
+            chunk = os.read(fd, min(4096, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        after = os.fstat(fd)
+        data = b"".join(chunks)
+        if (before.st_dev, before.st_ino, before.st_size) != (after.st_dev, after.st_ino, after.st_size):
+            fail()
+        if len(data) != EXPECTED_SIZE or hashlib.sha256(data).hexdigest() != EXPECTED_SHA256:
+            fail()
+        return data
+    finally:
+        os.close(fd)
+
+def install(value):
+    if (
+        set(value) != {"action", "candidate_root", "run_id", "role", "runner_uid", "runtime_token"}
+        or not isinstance(value["run_id"], str) or RUN_ID.fullmatch(value["run_id"]) is None
+        or not role_ok(value["role"]) or not isinstance(value["runtime_token"], str)
+        or RUNTIME_TOKEN.fullmatch(value["runtime_token"]) is None
+    ):
+        fail()
+    if type(value["runner_uid"]) is not int or value["runner_uid"] <= 0:
+        fail()
+    check_root_parent(BASE)
+    data = source_bytes(value["candidate_root"], value["runner_uid"])
+    base_fd = open_directory(BASE, require_root=True)
+    directory_name = runtime_name(value["run_id"], value["role"], value["runtime_token"])
+    directory_fd = None
+    marker_fd = None
+    helper_fd = None
+    directory_identity = None
+    marker_identity = None
+    helper_identity = None
+    try:
+        os.mkdir(directory_name, 0o700, dir_fd=base_fd)
+        directory_identity = os.stat(directory_name, dir_fd=base_fd, follow_symlinks=False)
+        directory_fd = os.open(directory_name, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW, dir_fd=base_fd)
+        if not same_identity(os.fstat(directory_fd), directory_identity):
+            fail()
+        os.fchown(directory_fd, 0, 0)
+        marker_fd = os.open(".owner", os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600, dir_fd=directory_fd)
+        marker_identity = os.fstat(marker_fd)
+        marker = ownership_marker(value["run_id"], value["role"], value["runtime_token"])
+        marker_view = memoryview(marker)
+        while marker_view:
+            written = os.write(marker_fd, marker_view)
+            if written <= 0:
+                fail()
+            marker_view = marker_view[written:]
+        os.fsync(marker_fd)
+        os.close(marker_fd)
+        marker_fd = None
+        helper_fd = os.open("chrome_sandbox", os.O_RDWR | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o700, dir_fd=directory_fd)
+        helper_identity = os.fstat(helper_fd)
+        os.fchown(helper_fd, 0, 0)
+        view = memoryview(data)
+        while view:
+            written = os.write(helper_fd, view)
+            if written <= 0:
+                fail()
+            view = view[written:]
+        os.fsync(helper_fd)
+        before_mode = os.fstat(helper_fd)
+        os.lseek(helper_fd, 0, os.SEEK_SET)
+        copied = bytearray()
+        while True:
+            chunk = os.read(helper_fd, 4096)
+            if not chunk:
+                break
+            copied.extend(chunk)
+        if (
+            not stat.S_ISREG(before_mode.st_mode) or before_mode.st_uid != 0 or before_mode.st_gid != 0
+            or before_mode.st_nlink != 1 or stat.S_IMODE(before_mode.st_mode) != 0o700
+            or before_mode.st_size != EXPECTED_SIZE or hashlib.sha256(copied).hexdigest() != EXPECTED_SHA256
+        ):
+            fail()
+        os.fchmod(helper_fd, 0o4755)
+        os.fsync(helper_fd)
+        after_mode = os.fstat(helper_fd)
+        if (
+            not stat.S_ISREG(after_mode.st_mode) or after_mode.st_uid != 0 or after_mode.st_gid != 0
+            or after_mode.st_nlink != 1 or stat.S_IMODE(after_mode.st_mode) != 0o4755
+            or after_mode.st_size != EXPECTED_SIZE
+        ):
+            fail()
+        os.fchmod(directory_fd, 0o711)
+        os.fsync(directory_fd)
+        os.fsync(base_fd)
+    except BaseException:
+        rollback_install(base_fd, directory_name, directory_identity, marker_identity, helper_identity)
+        raise
+    finally:
+        if helper_fd is not None:
+            os.close(helper_fd)
+        if marker_fd is not None:
+            os.close(marker_fd)
+        if directory_fd is not None:
+            os.close(directory_fd)
+        os.close(base_fd)
+
+def cleanup(value):
+    if (
+        set(value) != {"action", "run_id", "role", "runtime_token"}
+        or not isinstance(value["run_id"], str) or RUN_ID.fullmatch(value["run_id"]) is None
+        or not role_ok(value["role"]) or not isinstance(value["runtime_token"], str)
+        or RUNTIME_TOKEN.fullmatch(value["runtime_token"]) is None
+    ):
+        fail()
+    check_root_parent(BASE)
+    base_fd = open_directory(BASE, require_root=True)
+    directory_name = runtime_name(value["run_id"], value["role"], value["runtime_token"])
+    try:
+        directory_info = os.stat(directory_name, dir_fd=base_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        os.close(base_fd)
+        return
+    try:
+        if (
+            not stat.S_ISDIR(directory_info.st_mode) or directory_info.st_uid != 0 or directory_info.st_gid != 0
+            or stat.S_IMODE(directory_info.st_mode) not in {0o700, 0o711}
+        ):
+            fail()
+        directory_fd = os.open(directory_name, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW, dir_fd=base_fd)
+        try:
+            entries = os.listdir(directory_fd)
+            if ".owner" not in entries or len(entries) not in {1, 2} or set(entries) - {"chrome_sandbox", ".owner"}:
+                fail()
+            marker_info = os.stat(".owner", dir_fd=directory_fd, follow_symlinks=False)
+            if (
+                not stat.S_ISREG(marker_info.st_mode) or marker_info.st_uid != 0 or marker_info.st_gid != 0
+                or marker_info.st_nlink != 1 or stat.S_IMODE(marker_info.st_mode) != 0o600
+            ):
+                fail()
+            marker_fd = os.open(".owner", os.O_RDONLY | O_NOFOLLOW, dir_fd=directory_fd)
+            try:
+                marker_opened = os.fstat(marker_fd)
+                marker_bytes = os.read(marker_fd, 256)
+                if not same_identity(marker_info, marker_opened) or marker_bytes != ownership_marker(
+                    value["run_id"], value["role"], value["runtime_token"]
+                ):
+                    fail()
+            finally:
+                os.close(marker_fd)
+            if "chrome_sandbox" in entries:
+                item = os.stat("chrome_sandbox", dir_fd=directory_fd, follow_symlinks=False)
+                mode = stat.S_IMODE(item.st_mode)
+                if (
+                    not stat.S_ISREG(item.st_mode) or item.st_uid != 0 or item.st_gid != 0
+                    or item.st_nlink != 1 or mode not in {0o700, 0o4755}
+                    or item.st_size > EXPECTED_SIZE or (mode == 0o4755 and item.st_size != EXPECTED_SIZE)
+                ):
+                    fail()
+                helper_fd = os.open("chrome_sandbox", os.O_RDONLY | O_NOFOLLOW, dir_fd=directory_fd)
+                try:
+                    helper_opened = os.fstat(helper_fd)
+                    if not same_identity(item, helper_opened):
+                        fail()
+                    if mode == 0o4755:
+                        digest = hashlib.sha256()
+                        for chunk in iter(lambda: os.read(helper_fd, 4096), b""):
+                            digest.update(chunk)
+                        if digest.hexdigest() != EXPECTED_SHA256:
+                            fail()
+                finally:
+                    os.close(helper_fd)
+                os.unlink("chrome_sandbox", dir_fd=directory_fd)
+            os.unlink(".owner", dir_fd=directory_fd)
+        finally:
+            os.close(directory_fd)
+        os.rmdir(directory_name, dir_fd=base_fd)
+        os.fsync(base_fd)
+    finally:
+        os.close(base_fd)
+
+value = json.load(sys.stdin)
+if not isinstance(value, dict):
+    fail()
+action = value.get("action")
+if action == "install":
+    install(value)
+elif action == "cleanup":
+    cleanup(value)
+else:
+    fail()
+'''
 CANDIDATE_ERROR_REASONS = frozenset({
     "candidate_error",
     "postgres_service_id",
@@ -73,6 +392,24 @@ def _validate_baseline_runtime_proof_policy(
         raise CandidateError("candidate release lacks required baseline runtime proof")
 
 
+def _validate_candidate_acceptance_ci_identity(args: argparse.Namespace) -> None:
+    expected_job = {
+        "target": "target-candidate-acceptance",
+        "baseline": "baseline-candidate-acceptance",
+    }.get(args.role)
+    if (
+        os.environ.get("GITHUB_ACTIONS") != "true"
+        or os.environ.get("GITHUB_REPOSITORY") != "StrayForest/old_sparky"
+        or os.environ.get("GITHUB_WORKFLOW") != "Platform production deploy"
+        or os.environ.get("GITHUB_JOB") != expected_job
+        or not re.fullmatch(r"[1-9][0-9]{0,31}", args.github_run_id)
+        or not re.fullmatch(r"[1-9][0-9]{0,8}", args.github_run_attempt)
+        or os.environ.get("GITHUB_RUN_ID") != args.github_run_id
+        or os.environ.get("GITHUB_RUN_ATTEMPT") != args.github_run_attempt
+    ):
+        raise CandidateError("candidate acceptance requires its exact GitHub Actions job identity")
+
+
 def _sha(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -89,7 +426,7 @@ def _run(argv: list[str], *, cwd: Path, env: dict[str, str], timeout: int) -> No
 
 def _sudo_python(script: str, data: bytes = b"") -> None:
     result = subprocess.run(
-        ["sudo", "/usr/bin/python3", "-I", "-c", script],
+        ["sudo", "-n", "/usr/bin/python3", "-I", "-c", script],
         input=data,
         env={"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C", "LC_ALL": "C"},
         timeout=30,
@@ -99,6 +436,212 @@ def _sudo_python(script: str, data: bytes = b"") -> None:
     )
     if result.returncode:
         raise CandidateError("candidate runner host setup failed")
+
+
+def _candidate_chromium_sandbox_directory(run_id: str, role: str, runtime_token: str) -> Path:
+    if (not re.fullmatch(r"[1-9][0-9]{0,31}-[1-9][0-9]{0,8}", run_id)
+            or role not in {"target", "baseline"}
+            or not re.fullmatch(r"[a-f0-9]{32}", runtime_token)):
+        raise CandidateError("candidate Chromium sandbox identity is invalid")
+    return CHROMIUM_SANDBOX_INSTALL_ROOT / (
+        f"oldsparky-candidate-chromium-sandbox-{run_id}-{role}-{runtime_token}"
+    )
+
+
+def _candidate_chromium_sandbox_mount_options(path: Path) -> set[str]:
+    try:
+        lines = Path("/proc/self/mountinfo").read_text(encoding="ascii").splitlines()
+    except (OSError, UnicodeError) as exc:
+        raise CandidateError("candidate Chromium sandbox mount state is unavailable") from exc
+    target = path.absolute()
+    matches: list[tuple[int, set[str]]] = []
+    for line in lines:
+        fields = line.split()
+        try:
+            separator = fields.index("-")
+            mountpoint = (fields[4].replace("\\040", " ").replace("\\011", "\t")
+                          .replace("\\012", "\n").replace("\\134", "\\"))
+            mount_path = Path(mountpoint)
+            if target == mount_path or mount_path in target.parents:
+                options = set(fields[5].split(",")) | set(fields[separator + 3].split(","))
+                matches.append((len(mount_path.parts), options))
+        except (IndexError, ValueError):
+            continue
+    if not matches:
+        raise CandidateError("candidate Chromium sandbox mount is unavailable")
+    return max(matches, key=lambda match: match[0])[1]
+
+
+def _validate_candidate_chromium_sandbox(
+    path: Path, *, runner_temp: Path, run_id: str, role: str, runtime_token: str
+) -> None:
+    if os.geteuid() == 0:
+        raise CandidateError("candidate Chromium browser must run as a non-root user")
+    expected_directory = _candidate_chromium_sandbox_directory(run_id, role, runtime_token)
+    if path != expected_directory / "chrome_sandbox":
+        raise CandidateError("candidate Chromium sandbox identity differs")
+    resolved = path.resolve(strict=True)
+    if resolved != path or runner_temp == path or runner_temp in path.parents:
+        raise CandidateError("candidate Chromium sandbox helper is not in an immutable system path")
+    current = Path("/")
+    for part in path.parts[1:-1]:
+        current = current / part
+        try:
+            item = os.lstat(current)
+        except OSError as exc:
+            raise CandidateError("candidate Chromium sandbox path is unavailable") from exc
+        if (not stat.S_ISDIR(item.st_mode) or stat.S_ISLNK(item.st_mode)
+                or item.st_uid != 0 or stat.S_IMODE(item.st_mode) & 0o022
+                or not os.access(current, os.X_OK)):
+            raise CandidateError("candidate Chromium sandbox path contains a symlink")
+    try:
+        item = os.stat(path, follow_symlinks=False)
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(descriptor, "rb") as stream:
+            before = os.fstat(stream.fileno())
+            data = stream.read(LIVE_QA_SANDBOX_SIZE + 1)
+            after = os.fstat(stream.fileno())
+        status = Path("/proc/self/status").read_text(encoding="ascii")
+    except (OSError, UnicodeError) as exc:
+        raise CandidateError("candidate Chromium sandbox helper cannot be verified") from exc
+    no_new_privs = [line.split(":", 1)[1].strip() for line in status.splitlines() if line.startswith("NoNewPrivs:")]
+    if (
+        not stat.S_ISREG(item.st_mode)
+        or item.st_uid != 0
+        or item.st_gid != 0
+        or item.st_nlink != 1
+        or stat.S_IMODE(item.st_mode) != CHROMIUM_SANDBOX_FILE_MODE
+        or item.st_size != LIVE_QA_SANDBOX_SIZE
+        or (item.st_dev, item.st_ino) != (before.st_dev, before.st_ino)
+        or (before.st_dev, before.st_ino, before.st_size) != (after.st_dev, after.st_ino, after.st_size)
+        or len(data) != LIVE_QA_SANDBOX_SIZE
+        or hashlib.sha256(data).hexdigest() != LIVE_QA_SANDBOX_SHA256
+        or no_new_privs != ["0"]
+    ):
+        raise CandidateError("candidate Chromium sandbox helper or privilege state is invalid")
+    directory_info = os.stat(expected_directory, follow_symlinks=False)
+    if (not stat.S_ISDIR(directory_info.st_mode) or directory_info.st_uid != 0 or directory_info.st_gid != 0
+            or stat.S_IMODE(directory_info.st_mode) != CHROMIUM_SANDBOX_DIRECTORY_MODE
+            or not os.access(expected_directory, os.X_OK)):
+        raise CandidateError("candidate Chromium sandbox runtime directory is invalid")
+    if not os.access(path, os.X_OK):
+        raise CandidateError("candidate Chromium sandbox helper is not executable")
+    mount_options = _candidate_chromium_sandbox_mount_options(path)
+    if "nosuid" in mount_options or "noexec" in mount_options:
+        raise CandidateError("candidate Chromium sandbox helper mount forbids set-id execution")
+
+
+def _install_candidate_chromium_sandbox(
+    candidate: Path, *, run_id: str, role: str, runtime_token: str, runner_temp: Path
+) -> Path:
+    destination = _candidate_chromium_sandbox_directory(run_id, role, runtime_token)
+    if runner_temp == destination or runner_temp in destination.parents:
+        raise CandidateError("candidate Chromium sandbox destination is inside runner temporary storage")
+    payload = {
+        "action": "install",
+        "candidate_root": str(candidate.resolve(strict=True)),
+        "run_id": run_id,
+        "role": role,
+        "runner_uid": os.geteuid(),
+        "runtime_token": runtime_token,
+    }
+    try:
+        _sudo_python(CHROMIUM_SANDBOX_PRIVILEGED_SCRIPT, json.dumps(payload, sort_keys=True).encode("ascii"))
+    except Exception:
+        try:
+            _cleanup_candidate_chromium_sandbox(run_id=run_id, role=role, runtime_token=runtime_token)
+        except Exception:
+            # Cleanup refuses paths without the exact root-owned marker. This
+            # covers an interrupted install only when that marker was sealed.
+            pass
+        raise
+    try:
+        _validate_candidate_chromium_sandbox(
+            destination / "chrome_sandbox", runner_temp=runner_temp,
+            run_id=run_id, role=role, runtime_token=runtime_token,
+        )
+    except Exception:
+        try:
+            _cleanup_candidate_chromium_sandbox(run_id=run_id, role=role, runtime_token=runtime_token)
+        except Exception as cleanup_error:
+            raise CandidateError("candidate Chromium sandbox validation and cleanup failed") from cleanup_error
+        raise
+    return destination / "chrome_sandbox"
+
+
+def _cleanup_candidate_chromium_sandbox(*, run_id: str, role: str, runtime_token: str) -> None:
+    destination = _candidate_chromium_sandbox_directory(run_id, role, runtime_token)
+    payload = {"action": "cleanup", "run_id": run_id, "role": role, "runtime_token": runtime_token}
+    _sudo_python(CHROMIUM_SANDBOX_PRIVILEGED_SCRIPT, json.dumps(payload, sort_keys=True).encode("ascii"))
+    try:
+        os.lstat(destination)
+    except FileNotFoundError:
+        return
+    raise CandidateError("candidate Chromium sandbox cleanup left its runtime directory")
+
+
+def _process_group_exists(process_group_id: int) -> bool:
+    try:
+        os.killpg(process_group_id, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _terminate_browser_process_group(process: subprocess.Popen[bytes]) -> bool:
+    process_group_id = process.pid
+    if _process_group_exists(process_group_id):
+        try:
+            os.killpg(process_group_id, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(process_group_id, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                return False
+        deadline = time.monotonic() + 5
+        while _process_group_exists(process_group_id) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        if _process_group_exists(process_group_id):
+            try:
+                os.killpg(process_group_id, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            deadline = time.monotonic() + 5
+            while _process_group_exists(process_group_id) and time.monotonic() < deadline:
+                time.sleep(0.05)
+    return not _process_group_exists(process_group_id)
+
+
+def _run_browser_tests(
+    argv: list[str], *, cwd: Path, env: dict[str, str], timeout: int, state: dict[str, bool]
+) -> None:
+    state["process_group_empty"] = True
+    process = subprocess.Popen(argv, cwd=cwd, env=env, start_new_session=True, stdin=subprocess.DEVNULL)
+    state["process_group_empty"] = False
+    timed_out = False
+    return_code: int | None = None
+    try:
+        return_code = process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+    finally:
+        state["process_group_empty"] = _terminate_browser_process_group(process)
+    if not state["process_group_empty"]:
+        raise CandidateError("candidate browser processes did not exit")
+    if timed_out:
+        raise CandidateError("candidate command timed out: playwright")
+    if return_code:
+        raise CandidateError(f"candidate command failed: {Path(argv[0]).name} ({return_code})")
 
 
 def _write_private_json(path: Path, payload: dict[str, Any]) -> None:
@@ -234,9 +777,9 @@ def _tls_certificate(directory: Path) -> Path:
     ], cwd=directory, env=os.environ.copy(), timeout=30)
     os.chmod(key, 0o600)
     trusted = Path("/usr/local/share/ca-certificates/oldsparky-candidate-local.crt")
-    subprocess.run(["sudo", "install", "-o", "root", "-g", "root", "-m", "0644", str(certificate), str(trusted)],
+    subprocess.run(["sudo", "-n", "install", "-o", "root", "-g", "root", "-m", "0644", str(certificate), str(trusted)],
                    check=True, timeout=30, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    subprocess.run(["sudo", "update-ca-certificates"], check=True, timeout=30,
+    subprocess.run(["sudo", "-n", "update-ca-certificates"], check=True, timeout=30,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return certificate
 
@@ -286,10 +829,14 @@ def _candidate_playwright_browsers_path(runner_temp: Path) -> str:
 
 
 def _candidate_browser_env(
-    child_env: dict[str, str], report_path: Path, *, runner_temp: Path
+    child_env: dict[str, str], report_path: Path, *, runner_temp: Path,
+    chromium_sandbox_path: Path,
 ) -> dict[str, str]:
+    if not chromium_sandbox_path.is_absolute() or chromium_sandbox_path.name != "chrome_sandbox":
+        raise CandidateError("candidate Chromium sandbox helper path is invalid")
     browser_env = dict(child_env)
     browser_env["PLAYWRIGHT_BROWSERS_PATH"] = _candidate_playwright_browsers_path(runner_temp)
+    browser_env["CHROME_DEVEL_SANDBOX"] = str(chromium_sandbox_path)
     browser_env["NODE_USE_SYSTEM_CA"] = "1"
     browser_env["PLATFORM_CANDIDATE_REPORT"] = str(report_path)
     return browser_env
@@ -420,7 +967,7 @@ def _validate_staged_release_artifact(
     try:
         subprocess.run(
             [
-                "sudo", "chown", "root:root", str(root), str(archive_copy),
+                "sudo", "-n", "chown", "root:root", str(root), str(archive_copy),
                 str(checksum), str(app),
             ],
             check=True,
@@ -430,7 +977,7 @@ def _validate_staged_release_artifact(
         )
         subprocess.run(
             [
-                "sudo",
+                "sudo", "-n",
                 "/usr/bin/python3",
                 "-I",
                 str(validator),
@@ -442,7 +989,7 @@ def _validate_staged_release_artifact(
         )
         subprocess.run(
             [
-                "sudo",
+                "sudo", "-n",
                 "/usr/bin/python3",
                 "-I",
                 str(validator),
@@ -456,7 +1003,7 @@ def _validate_staged_release_artifact(
     finally:
         try:
             subprocess.run(
-                ["sudo", "chown", f"{owner}:{group}", str(root)],
+                ["sudo", "-n", "chown", f"{owner}:{group}", str(root)],
                 check=True,
                 timeout=30,
                 stdout=subprocess.DEVNULL,
@@ -464,7 +1011,7 @@ def _validate_staged_release_artifact(
             )
         finally:
             subprocess.run(
-                ["sudo", "chown", "-R", f"{owner}:{group}", str(app)],
+                ["sudo", "-n", "chown", "-R", f"{owner}:{group}", str(app)],
                 check=True,
                 timeout=120,
                 stdout=subprocess.DEVNULL,
@@ -473,6 +1020,7 @@ def _validate_staged_release_artifact(
 
 
 def run_acceptance(args: argparse.Namespace) -> None:
+    _validate_candidate_acceptance_ci_identity(args)
     archive = args.release_archive.resolve(strict=True)
     if archive.stat().st_size > MAX_ARCHIVE_BYTES or _sha(archive) != args.archive_sha256:
         raise CandidateError("candidate archive digest or size is invalid")
@@ -525,6 +1073,7 @@ def run_acceptance(args: argparse.Namespace) -> None:
     db_url = _candidate_test_database_url(test_password)
     redis_url = "redis://127.0.0.1:6379/15"
     run_id = f"{args.github_run_id}-{args.github_run_attempt}"
+    chromium_sandbox_runtime_token = secrets.token_hex(16)
     fixture_dir = root / "public-fixture"
     manifest_path = fixture_dir / "manifest.json"
     report_path = root / "journeys.json"
@@ -575,8 +1124,22 @@ def run_acceptance(args: argparse.Namespace) -> None:
     # checkout that launched this job. The served API/web runtime remains the
     # exact archive selected above (E for --role baseline).
     fixture = Path(__file__).resolve().with_name("platform_candidate_qa_fixtures.py")
-    browser_env = _candidate_browser_env(child_env, report_path, runner_temp=runner_temp)
+    chromium_sandbox_installed = False
+    chromium_sandbox_path: Path | None = None
+    browser_process_state = {"process_group_empty": True}
     try:
+        # Chromium keeps its normal namespace sandbox. Its pinned set-id helper
+        # lives outside runner-writable storage and is removed after the browser
+        # process group exits.
+        chromium_sandbox_path = _install_candidate_chromium_sandbox(
+            candidate, run_id=run_id, role=args.role,
+            runtime_token=chromium_sandbox_runtime_token, runner_temp=runner_temp,
+        )
+        chromium_sandbox_installed = True
+        browser_env = _candidate_browser_env(
+            child_env, report_path, runner_temp=runner_temp,
+            chromium_sandbox_path=chromium_sandbox_path,
+        )
         # Establish browser trust before migrations or candidate services start.
         # The certificate trust DB is scoped to this run's private HOME.
         hosts_original = _host_alias()
@@ -613,8 +1176,11 @@ def run_acceptance(args: argparse.Namespace) -> None:
         _run([str(venv / "bin" / "python"), str(fixture), "prepare", "--marker", run_id,
               "--receipt", str(receipt_path)], cwd=candidate, env=fixture_env, timeout=120)
         web_dir = Path(__file__).resolve().parents[1] / "apps" / "platform_web"
-        _run([str(web_dir / "node_modules" / ".bin" / "playwright"), "test", "--config",
-              "tests/candidate-release/playwright.config.ts"], cwd=web_dir, env=browser_env, timeout=2400)
+        _run_browser_tests(
+            [str(web_dir / "node_modules" / ".bin" / "playwright"), "test", "--config",
+             "tests/candidate-release/playwright.config.ts"],
+            cwd=web_dir, env=browser_env, timeout=2400, state=browser_process_state,
+        )
         _run([str(venv / "bin" / "python"), str(fixture), "cleanup", "--marker", run_id,
               "--receipt", str(receipt_path)], cwd=candidate, env=fixture_env, timeout=180)
         fixture_cleanup_complete = True
@@ -706,13 +1272,25 @@ def run_acceptance(args: argparse.Namespace) -> None:
             except Exception:
                 cleanup_errors.append("candidate hosts alias restoration failed")
         try:
-            subprocess.run(["sudo", "rm", "-f", "--", str(trusted_ca)], check=True, timeout=30,
+            subprocess.run(["sudo", "-n", "rm", "-f", "--", str(trusted_ca)], check=True, timeout=30,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            subprocess.run(["sudo", "update-ca-certificates"], check=True, timeout=30,
+            subprocess.run(["sudo", "-n", "update-ca-certificates"], check=True, timeout=30,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except (FileNotFoundError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
             cleanup_errors.append("candidate CA cleanup failed")
-        shutil.rmtree(root, ignore_errors=True)
+        if not browser_process_state["process_group_empty"]:
+            cleanup_errors.append("candidate browser processes did not exit; sandbox helper retained")
+        elif chromium_sandbox_installed:
+            try:
+                _cleanup_candidate_chromium_sandbox(
+                    run_id=run_id, role=args.role, runtime_token=chromium_sandbox_runtime_token
+                )
+            except Exception:
+                cleanup_errors.append("candidate Chromium sandbox helper cleanup failed")
+        if browser_process_state["process_group_empty"]:
+            shutil.rmtree(root, ignore_errors=True)
+        else:
+            cleanup_errors.append("candidate acceptance workspace retained for live browser processes")
         if cleanup_errors:
             raise CandidateError("candidate acceptance cleanup failed: " + "; ".join(cleanup_errors))
 

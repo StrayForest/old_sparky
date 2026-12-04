@@ -168,6 +168,82 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         )
         return result
 
+    def test_candidate_browser_process_group_is_owned_and_reaped(self) -> None:
+        state = {"process_group_empty": True}
+        process = mock.Mock()
+        process.pid = 78123
+        process.wait.return_value = 0
+        with (
+            mock.patch.object(candidate_acceptance.subprocess, "Popen", return_value=process) as popen,
+            mock.patch.object(candidate_acceptance.os, "killpg", side_effect=ProcessLookupError),
+        ):
+            candidate_acceptance._run_browser_tests(
+                ["playwright", "test"], cwd=Path("/candidate/web"),
+                env={"CHROME_DEVEL_SANDBOX": "/fixed/helper"}, timeout=9, state=state,
+            )
+        self.assertTrue(state["process_group_empty"])
+        popen.assert_called_once_with(
+            ["playwright", "test"], cwd=Path("/candidate/web"),
+            env={"CHROME_DEVEL_SANDBOX": "/fixed/helper"},
+            start_new_session=True, stdin=subprocess.DEVNULL,
+        )
+
+        state = {"process_group_empty": True}
+        process = mock.Mock()
+        process.pid = 78124
+        process.wait.return_value = 17
+        with (
+            mock.patch.object(candidate_acceptance.subprocess, "Popen", return_value=process),
+            mock.patch.object(candidate_acceptance.os, "killpg", side_effect=ProcessLookupError),
+        ):
+            with self.assertRaises(candidate_acceptance.CandidateError):
+                candidate_acceptance._run_browser_tests(
+                    ["playwright", "test"], cwd=Path("/candidate/web"), env={}, timeout=9, state=state,
+                )
+        self.assertTrue(state["process_group_empty"])
+
+    def test_candidate_acceptance_sudo_requires_exact_hosted_job_identity(self) -> None:
+        github_identity = {
+            "GITHUB_ACTIONS": "true",
+            "GITHUB_REPOSITORY": "StrayForest/old_sparky",
+            "GITHUB_WORKFLOW": "Platform production deploy",
+            "GITHUB_RUN_ID": "123456789",
+            "GITHUB_RUN_ATTEMPT": "2",
+        }
+        for role, job in (
+            ("target", "target-candidate-acceptance"),
+            ("baseline", "baseline-candidate-acceptance"),
+        ):
+            with self.subTest(role=role), mock.patch.dict(
+                os.environ, {**github_identity, "GITHUB_JOB": job}
+            ):
+                args = candidate_acceptance.argparse.Namespace(
+                    role=role, github_run_id="123456789", github_run_attempt="2"
+                )
+                candidate_acceptance._validate_candidate_acceptance_ci_identity(args)
+        for mutation in (
+            {"GITHUB_ACTIONS": "false"},
+            {"GITHUB_REPOSITORY": "other/repository"},
+            {"GITHUB_WORKFLOW": "other workflow"},
+            {"GITHUB_JOB": "other-job"},
+            {"GITHUB_RUN_ID": "different"},
+            {"GITHUB_RUN_ATTEMPT": "different"},
+        ):
+            with self.subTest(mutation=mutation), mock.patch.dict(
+                os.environ,
+                {**github_identity, "GITHUB_JOB": "target-candidate-acceptance", **mutation},
+            ):
+                args = candidate_acceptance.argparse.Namespace(
+                    role="target", github_run_id="123456789", github_run_attempt="2"
+                )
+                with self.assertRaises(candidate_acceptance.CandidateError):
+                    candidate_acceptance._validate_candidate_acceptance_ci_identity(args)
+
+        success = subprocess.CompletedProcess(["sudo"], 0)
+        with mock.patch.object(candidate_acceptance.subprocess, "run", return_value=success) as sudo:
+            candidate_acceptance._sudo_python("pass")
+        self.assertEqual(sudo.call_args.args[0][:3], ["sudo", "-n", "/usr/bin/python3"])
+
     def test_signed_preflight_bundle_validator_accepts_v5_and_rejects_drift(self) -> None:
         preflight = _job_block(self.source, "host-capability-preflight")
         self.assertLess(preflight.index("gh attestation verify"), preflight.index("Validate host-tools artifact envelope and bundle"))
@@ -292,6 +368,23 @@ class CandidateWorkflowContractTests(unittest.TestCase):
             for node in runner_tree.body
             if isinstance(node, ast.FunctionDef) and node.name == "run_acceptance"
         )
+        self.assertEqual(
+            ast.dump(run_acceptance.body[0].value, include_attributes=False),
+            ast.dump(ast.parse("_validate_candidate_acceptance_ci_identity(args)", mode="eval").body,
+                     include_attributes=False),
+        )
+        cleanup_guard = runner_source.split(
+            'if not browser_process_state["process_group_empty"]:', 1
+        )[1].split('if browser_process_state["process_group_empty"]:', 1)[0]
+        self.assertLess(
+            cleanup_guard.index("elif chromium_sandbox_installed"),
+            cleanup_guard.index("_cleanup_candidate_chromium_sandbox"),
+        )
+        self.assertIn("_cleanup_candidate_chromium_sandbox(run_id=run_id, role=role, runtime_token=runtime_token)",
+                      runner_source)
+        self.assertIn("if identity is None", runner_source)
+        self.assertIn("not same_identity(item, identity)", runner_source)
+        self.assertIn('RUNTIME_TOKEN = re.compile(r"^[a-f0-9]{32}$")', runner_source)
         trust_setup = next(
             node
             for node in ast.walk(run_acceptance)
@@ -356,11 +449,18 @@ class CandidateWorkflowContractTests(unittest.TestCase):
             runner_temp.mkdir(mode=0o700)
             browser_root = runner_temp / "platform-candidate-playwright-browsers"
             browser_root.mkdir(mode=0o700)
+            runtime_token = "a" * 32
+            sandbox_path = Path(
+                "/usr/local/lib/oldsparky-candidate-chromium-sandbox-123456-1-target-"
+                f"{runtime_token}/chrome_sandbox"
+            )
             with mock.patch.dict(os.environ, {"PLAYWRIGHT_BROWSERS_PATH": str(browser_root)}):
                 browser_env = candidate_acceptance._candidate_browser_env(
-                    child_env, home / "journeys.json", runner_temp=runner_temp.resolve(strict=True)
+                    child_env, home / "journeys.json", runner_temp=runner_temp.resolve(strict=True),
+                    chromium_sandbox_path=sandbox_path,
                 )
             self.assertEqual(browser_env["NODE_USE_SYSTEM_CA"], "1")
+            self.assertEqual(browser_env["CHROME_DEVEL_SANDBOX"], str(sandbox_path))
             self.assertEqual(browser_env["PLATFORM_CANDIDATE_REPORT"], str(home / "journeys.json"))
             self.assertEqual(
                 browser_env["PLAYWRIGHT_BROWSERS_PATH"], str(browser_root.resolve(strict=True))
@@ -384,8 +484,79 @@ class CandidateWorkflowContractTests(unittest.TestCase):
                     with mock.patch.dict(os.environ, {"PLAYWRIGHT_BROWSERS_PATH": cache_path}):
                         with self.assertRaises(candidate_acceptance.CandidateError):
                             candidate_acceptance._candidate_browser_env(
-                                child_env, home / "journeys.json", runner_temp=runner_temp.resolve(strict=True)
+                                child_env, home / "journeys.json", runner_temp=runner_temp.resolve(strict=True),
+                                chromium_sandbox_path=sandbox_path,
                             )
+            with self.assertRaises(candidate_acceptance.CandidateError):
+                candidate_acceptance._candidate_browser_env(
+                    child_env, home / "journeys.json", runner_temp=runner_temp.resolve(strict=True),
+                    chromium_sandbox_path=Path("chrome_sandbox"),
+                )
+
+            immutable_candidate = home / "immutable-candidate"
+            immutable_candidate.mkdir(mode=0o700)
+            with (
+                mock.patch.object(candidate_acceptance, "_sudo_python") as stage,
+                mock.patch.object(candidate_acceptance, "_validate_candidate_chromium_sandbox") as validate,
+            ):
+                installed_helper = candidate_acceptance._install_candidate_chromium_sandbox(
+                    immutable_candidate, run_id="123456-1", role="target",
+                    runtime_token=runtime_token, runner_temp=runner_temp.resolve(strict=True),
+                )
+            self.assertEqual(installed_helper, sandbox_path)
+            self.assertEqual(stage.call_count, 1)
+            stager_script, stager_input = stage.call_args.args
+            stager_payload = json.loads(stager_input)
+            self.assertEqual(
+                stager_payload,
+                {
+                    "action": "install",
+                    "candidate_root": str(immutable_candidate.resolve(strict=True)),
+                    "run_id": "123456-1",
+                    "role": "target",
+                    "runner_uid": os.geteuid(),
+                    "runtime_token": runtime_token,
+                },
+            )
+            self.assertIn(candidate_acceptance.LIVE_QA_SANDBOX_SHA256, stager_script)
+            self.assertIn(str(candidate_acceptance.LIVE_QA_SANDBOX_SIZE), stager_script)
+            self.assertLess(
+                stager_script.index("hashlib.sha256(copied)"),
+                stager_script.index("os.fchmod(helper_fd, 0o4755)"),
+            )
+            self.assertIn("O_NOFOLLOW", stager_script)
+            self.assertIn("os.listdir(directory_fd)", stager_script)
+            self.assertIn("ownership_marker", stager_script)
+            self.assertIn("rollback_install", stager_script)
+            self.assertNotIn('getattr(os, "O_NOFOLLOW", 0)', stager_script)
+            validate.assert_called_once_with(
+                installed_helper, runner_temp=runner_temp.resolve(strict=True),
+                run_id="123456-1", role="target", runtime_token=runtime_token,
+            )
+            with (
+                mock.patch.object(candidate_acceptance, "_sudo_python") as cleanup,
+                mock.patch.object(candidate_acceptance.os, "lstat", side_effect=FileNotFoundError),
+            ):
+                candidate_acceptance._cleanup_candidate_chromium_sandbox(
+                    run_id="123456-1", role="target", runtime_token=runtime_token
+                )
+            cleanup_payload = json.loads(cleanup.call_args.args[1])
+            self.assertEqual(
+                cleanup_payload,
+                {
+                    "action": "cleanup", "run_id": "123456-1",
+                    "role": "target", "runtime_token": runtime_token,
+                },
+            )
+            for run_id, role, token in (
+                ("0-1", "target", runtime_token),
+                ("123456-0", "target", runtime_token),
+                ("123456-1", "other", runtime_token),
+                ("123456-1", "target", "not-a-token"),
+            ):
+                with self.subTest(run_id=run_id, role=role, token=token):
+                    with self.assertRaises(candidate_acceptance.CandidateError):
+                        candidate_acceptance._candidate_chromium_sandbox_directory(run_id, role, token)
         playwright_config = (
             REPOSITORY_ROOT / "platform/apps/platform_web/tests/candidate-release/playwright.config.ts"
         ).read_text(encoding="utf-8")
@@ -394,6 +565,32 @@ class CandidateWorkflowContractTests(unittest.TestCase):
             REPOSITORY_ROOT / "platform/apps/platform_web/tests/candidate-release/candidate-acceptance.spec.ts"
         ).read_text(encoding="utf-8")
         self.assertIn("ignoreHTTPSErrors: false", candidate_spec)
+        session_diagnostic = candidate_spec.split("async function contextWithSession", 1)[1].split(
+            "async function csrf", 1
+        )[0]
+        self.assertLess(
+            session_diagnostic.index("await context.addCookies"),
+            session_diagnostic.index("sessionCookiePresentBeforeGet"),
+        )
+        self.assertLess(
+            session_diagnostic.index("sessionCookiePresentBeforeGet"),
+            session_diagnostic.index("context.request.get"),
+        )
+        self.assertIn("request.newContext", session_diagnostic)
+        self.assertIn("ignoreHTTPSErrors: false", session_diagnostic)
+        self.assertIn("maxRedirects: 0", session_diagnostic)
+        self.assertIn("timeout: 5_000", session_diagnostic)
+        diagnostic_projection = session_diagnostic.split("console.info(\"[candidate-auth-diagnostic]", 1)[1].split(
+            "expect(sessionStatus)", 1
+        )[0]
+        for forbidden in ("token", "headers", "body", "response.text", "response.json"):
+            self.assertNotIn(forbidden, diagnostic_projection)
+        self.assertIn("expect(sessionStatus).toBe(200)", session_diagnostic)
+        self.assertIn("style-src-attr", candidate_spec)
+        self.assertIn("candidateInlineProbe", candidate_spec)
+        self.assertIn("expectedCspDirectives", candidate_spec)
+        self.assertIn("scriptSourcesWithoutUnsafeEval", candidate_spec)
+        self.assertIn("scriptSourcesWithUnsafeEval", candidate_spec)
         candidate_url = urlsplit(
             candidate_acceptance._candidate_test_database_url("fixture-password")
         )
@@ -1144,7 +1341,7 @@ class CandidateWorkflowContractTests(unittest.TestCase):
 
                     def run(command: list[str], **_kwargs: object) -> None:
                         calls.append(command)
-                        is_validator = command[:3] == ["sudo", "/usr/bin/python3", "-I"]
+                        is_validator = command[:4] == ["sudo", "-n", "/usr/bin/python3", "-I"]
                         is_extract = "--extract-to" in command
                         if is_validator and (
                             (failed_phase == "verify" and not is_extract)
@@ -1176,22 +1373,22 @@ class CandidateWorkflowContractTests(unittest.TestCase):
                                 group=1234,
                             )
 
-                    self.assertEqual(calls[0][:3], ["sudo", "chown", "root:root"])
+                    self.assertEqual(calls[0][:4], ["sudo", "-n", "chown", "root:root"])
                     self.assertEqual(
-                        calls[0][3:],
+                        calls[0][4:],
                         [str(root), str(archive_copy), str(checksum), str(app)],
                     )
                     validator_calls = [
                         command
                         for command in calls
-                        if command[:3] == ["sudo", "/usr/bin/python3", "-I"]
+                        if command[:4] == ["sudo", "-n", "/usr/bin/python3", "-I"]
                     ]
                     self.assertEqual(len(validator_calls), 1 if failed_phase == "verify" else 2)
                     for command in validator_calls:
                         self.assertEqual(command[command.index("--artifact") + 1], str(archive_copy))
                         self.assertEqual(command[command.index("--checksum") + 1], str(checksum))
-                    self.assertEqual(calls[-2], ["sudo", "chown", "1234:1234", str(root)])
-                    self.assertEqual(calls[-1], ["sudo", "chown", "-R", "1234:1234", str(app)])
+                    self.assertEqual(calls[-2], ["sudo", "-n", "chown", "1234:1234", str(root)])
+                    self.assertEqual(calls[-1], ["sudo", "-n", "chown", "-R", "1234:1234", str(app)])
 
     def test_baseline_compatibility_and_acceptance_share_one_verified_artifact(self) -> None:
         baseline = _job_block(self.source, "baseline-candidate-acceptance")
