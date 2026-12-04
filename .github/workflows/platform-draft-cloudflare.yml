@@ -136,6 +136,7 @@ jobs:
     outputs:
       draft_bundle_artifact_id: ${{ steps.upload-draft-bundle.outputs.artifact-id }}
       wrangler_runtime_artifact_id: ${{ steps.upload-wrangler-runtime.outputs.artifact-id }}
+      hero_asset_version: ${{ steps.hero-assets.outputs.version }}
       build_run_id: ${{ github.run_id }}
       build_attempt: ${{ github.run_attempt }}
     steps:
@@ -150,16 +151,46 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.12"
-      - name: Build and test Draft candidate
+      - name: Check and test Draft source
         working-directory: platform/apps/platform_draft
         run: |
           set -euo pipefail
           npm run check
           npm test
+
+      - name: Generate content-addressed Draft hero assets
+        id: hero-assets
+        shell: bash
+        env:
+          TARGET_SHA: ${{ needs.detect-release.outputs.target_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]
+          python -m venv platform/.venv_draft_assets
+          platform/.venv_draft_assets/bin/python -m pip install \
+            --require-hashes \
+            -r platform/apps/platform_draft/requirements-assets.lock.txt
+          mkdir -m 700 "$RUNNER_TEMP/draft-release-heroes"
+          (
+            cd platform
+            .venv_draft_assets/bin/python tools/sync_draft_hero_assets.py \
+              --output-dir "$RUNNER_TEMP/draft-release-heroes"
+          )
+          hero_asset_version="$(/usr/bin/python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="ascii"))["version"])' "$RUNNER_TEMP/draft-release-heroes/manifest.json")"
+          [[ "$hero_asset_version" =~ ^[0-9a-f]{64}$ ]]
+          echo "version=${hero_asset_version}" >> "$GITHUB_OUTPUT"
+
+      - name: Build routed assets with the verified hero asset digest
+        working-directory: platform/apps/platform_draft
+        env:
+          DRAFT_HERO_ASSET_VERSION: ${{ steps.hero-assets.outputs.version }}
+        run: |
+          set -euo pipefail
           npm run build
           test -f dist/draft/index.html
           test -f dist/draft/app.js
           test -f dist/draft/styles.css
+          grep -Fq "https://cdn.old-sparky.com/draft/heroes/${DRAFT_HERO_ASSET_VERSION}" dist/draft/heroes.js
       - name: Install hash-locked Wrangler without Cloudflare credentials
         working-directory: platform/apps/platform_draft
         env:
@@ -183,17 +214,9 @@ jobs:
           cp -- platform/apps/platform_draft/worker.js "$bundle/worker.js"
           mkdir -m 700 "$bundle/public" "$bundle/dist" "$bundle/heroes"
           cp -- platform/apps/platform_draft/public/draft-core.js "$bundle/public/draft-core.js"
-          cp -- platform/apps/platform_draft/public/heroes.js "$bundle/public/heroes.js"
+          cp -- platform/apps/platform_draft/dist/draft/heroes.js "$bundle/public/heroes.js"
           cp -a -- platform/apps/platform_draft/dist/draft "$bundle/dist/draft"
-          python -m venv platform/.venv_draft_assets
-          platform/.venv_draft_assets/bin/python -m pip install \
-            --require-hashes \
-            -r platform/apps/platform_draft/requirements-assets.lock.txt
-          (
-            cd platform
-            .venv_draft_assets/bin/python tools/sync_draft_hero_assets.py \
-              --output-dir "$bundle/heroes"
-          )
+          cp -a -- "$RUNNER_TEMP/draft-release-heroes/." "$bundle/heroes/"
           /usr/bin/python3 - "$bundle" "$TARGET_SHA" "$BUILD_RUN_ID" "$BUILD_ATTEMPT" <<'PY'
           import hashlib
           import json
@@ -297,6 +320,12 @@ jobs:
           if digest != "c27608e7efe705b963aee2f3b2d5ef15ac7d7e51816f086836aac071ea59ad6a":
               raise SystemExit("Wrangler runtime manifest digest is not the reviewed value")
           PY
+      - name: Accept exact Draft candidate with local Worker, Assets and Durable Objects
+        run: >-
+          node platform/apps/platform_draft/accept-candidate.mjs
+          "$RUNNER_TEMP/draft-release-bundle"
+          "$RUNNER_TEMP/draft-wrangler-runtime/node_modules/wrangler/wrangler-dist/cli.js"
+          "$RUNNER_TEMP"
       - name: Upload digest-bound Draft bundle
         id: upload-draft-bundle
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
@@ -351,20 +380,23 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: "26.3.1"
-      - name: Validate data-only Draft handoff
+      - name: Validate data-only Draft and hero asset handoff
+        id: validate-draft-handoff
         shell: bash
         env:
           TARGET_SHA: ${{ needs.detect-release.outputs.target_sha }}
           BUILD_RUN_ID: ${{ needs.build-release.outputs.build_run_id }}
           BUILD_ATTEMPT: ${{ needs.build-release.outputs.build_attempt }}
+          EXPECTED_HERO_ASSET_VERSION: ${{ needs.build-release.outputs.hero_asset_version }}
         run: |
           set -euo pipefail
           bundle="$RUNNER_TEMP/draft-release-bundle"
           test -d "$bundle" && test ! -L "$bundle"
           ! find -L "$bundle" -type l -print -quit | grep -q .
-          /usr/bin/python3 - "$bundle/bundle-manifest.json" "$bundle" "$TARGET_SHA" "$BUILD_RUN_ID" "$BUILD_ATTEMPT" <<'PY'
+          /usr/bin/python3 - "$bundle/bundle-manifest.json" "$bundle" "$TARGET_SHA" "$BUILD_RUN_ID" "$BUILD_ATTEMPT" "$EXPECTED_HERO_ASSET_VERSION" <<'PY'
           import hashlib
           import json
+          import os
           from pathlib import Path
           import re
           import stat
@@ -374,6 +406,7 @@ jobs:
           root = Path(sys.argv[2])
           target_sha = sys.argv[3]
           build_run_id, build_attempt = sys.argv[4:6]
+          expected_hero_version = sys.argv[6]
           if re.fullmatch(r"[0-9a-f]{40}", target_sha) is None:
               raise SystemExit("Draft target SHA is invalid")
           if re.fullmatch(r"[1-9][0-9]*", build_run_id) is None or re.fullmatch(r"[1-9][0-9]*", build_attempt) is None:
@@ -434,6 +467,74 @@ jobs:
           expected_manifest_digest = hashlib.sha256(canonical).hexdigest()
           if manifest.get("digest") != expected_manifest_digest:
               raise SystemExit("Draft handoff manifest digest mismatch")
+
+          hero_root = root / "heroes"
+          hero_manifest_path = hero_root / "manifest.json"
+          hero_manifest = json.loads(hero_manifest_path.read_text(encoding="ascii"))
+          if (
+              not isinstance(hero_manifest, dict)
+              or set(hero_manifest) != {"schema", "version", "files"}
+              or hero_manifest.get("schema") != 1
+          ):
+              raise SystemExit("Draft hero manifest schema is invalid")
+          hero_version = hero_manifest.get("version")
+          hero_entries = hero_manifest.get("files")
+          if (
+              not isinstance(hero_version, str)
+              or re.fullmatch(r"[0-9a-f]{64}", hero_version) is None
+              or hero_version != expected_hero_version
+              or not isinstance(hero_entries, list)
+              or len(hero_entries) < 30
+              or len(hero_entries) > 200
+          ):
+              raise SystemExit("Draft hero manifest identity or inventory is invalid")
+          canonical_hero_entries = []
+          hero_names = set()
+          for entry in hero_entries:
+              if (
+                  not isinstance(entry, dict)
+                  or set(entry) != {"name", "size", "sha256"}
+                  or not isinstance(entry.get("name"), str)
+                  or re.fullmatch(r"[a-z0-9-]+\.webp", entry["name"]) is None
+                  or isinstance(entry.get("size"), bool)
+                  or not isinstance(entry.get("size"), int)
+                  or entry["size"] <= 0
+                  or not isinstance(entry.get("sha256"), str)
+                  or re.fullmatch(r"[0-9a-f]{64}", entry["sha256"]) is None
+                  or entry["name"] in hero_names
+              ):
+                  raise SystemExit("Draft hero manifest entry is invalid")
+              hero_names.add(entry["name"])
+              canonical_hero_entries.append({
+                  "name": entry["name"],
+                  "sha256": entry["sha256"],
+                  "size": entry["size"],
+              })
+              payload = (hero_root / entry["name"]).read_bytes()
+              if (
+                  len(payload) != entry["size"]
+                  or hashlib.sha256(payload).hexdigest() != entry["sha256"]
+                  or payload[:4] != b"RIFF"
+                  or payload[8:12] != b"WEBP"
+              ):
+                  raise SystemExit("Draft hero asset bytes do not match their manifest")
+          if [entry["name"] for entry in canonical_hero_entries] != sorted(hero_names):
+              raise SystemExit("Draft hero manifest entries are not sorted")
+          computed_hero_version = hashlib.sha256(
+              json.dumps(canonical_hero_entries, sort_keys=True, separators=(",", ":")).encode("ascii")
+          ).hexdigest()
+          if computed_hero_version != hero_version:
+              raise SystemExit("Draft hero manifest content digest mismatch")
+          actual_hero_names = {path.name for path in hero_root.iterdir()}
+          if actual_hero_names != hero_names | {"manifest.json"}:
+              raise SystemExit("Draft hero directory contains a missing or unexpected file")
+          static_roster = (root / "dist/draft/heroes.js").read_bytes()
+          worker_roster = (root / "public/heroes.js").read_bytes()
+          expected_hero_base = f"https://cdn.old-sparky.com/draft/heroes/{hero_version}".encode("ascii")
+          if static_roster != worker_roster or static_roster.count(expected_hero_base) != 1:
+              raise SystemExit("Draft browser and Worker hero rosters are not bound to the asset digest")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="ascii") as output:
+              output.write(f"version={hero_version}\n")
           PY
 
       - name: Validate immutable Wrangler runtime
@@ -533,33 +634,69 @@ jobs:
           test -n "${CLOUDFLARE_API_TOKEN:-}"
           test -n "${CLOUDFLARE_ACCOUNT_ID:-}"
 
-      - name: Generate production hero thumbnails
-        run: |
-          set -euo pipefail
-          test -d "$RUNNER_TEMP/draft-release-bundle/heroes"
-
       - name: Upload immutable hero thumbnails to existing R2 bucket
         shell: bash
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           DRAFT_R2_BUCKET: oldsparky
+          HERO_ASSET_VERSION: ${{ steps.validate-draft-handoff.outputs.version }}
           WRANGLER_CLI: ${{ runner.temp }}/draft-wrangler-runtime/node_modules/wrangler/wrangler-dist/cli.js
         run: |
           set -euo pipefail
           shopt -s nullglob
           files=("$RUNNER_TEMP"/draft-release-bundle/heroes/*.webp)
           test "${#files[@]}" -ge 30
+          [[ "$HERO_ASSET_VERSION" =~ ^[0-9a-f]{64}$ ]]
           test -f "$WRANGLER_CLI" && test ! -L "$WRANGLER_CLI"
           for file in "${files[@]}"; do
             name="$(basename "$file")"
             node "$WRANGLER_CLI" r2 object put \
-              "${DRAFT_R2_BUCKET}/draft/heroes/v1/${name}" \
+              "${DRAFT_R2_BUCKET}/draft/heroes/${HERO_ASSET_VERSION}/${name}" \
               --file "$file" \
               --content-type image/webp \
               --cache-control 'public, max-age=31536000, immutable' \
               --remote \
               --force
+          done
+
+      - name: Verify every candidate hero object through the CDN before Worker activation
+        shell: bash
+        env:
+          HERO_ASSET_VERSION: ${{ steps.validate-draft-handoff.outputs.version }}
+        run: |
+          set -euo pipefail
+          [[ "$HERO_ASSET_VERSION" =~ ^[0-9a-f]{64}$ ]]
+          shopt -s nullglob
+          files=("$RUNNER_TEMP"/draft-release-bundle/heroes/*.webp)
+          test "${#files[@]}" -ge 30
+          mkdir -m 700 "$RUNNER_TEMP/draft-hero-cdn-check"
+          for file in "${files[@]}"; do
+            name="$(basename "$file")"
+            expected_hash="$(sha256sum "$file" | awk '{print $1}')"
+            output="$RUNNER_TEMP/draft-hero-cdn-check/$name"
+            headers="${output}.headers"
+            status=""
+            for attempt in 1 2 3 4; do
+              status="$(curl --silent --show-error --connect-timeout 5 --max-time 10 \
+                --output "$output" --dump-header "$headers" --write-out '%{http_code}' \
+                "https://cdn.old-sparky.com/draft/heroes/${HERO_ASSET_VERSION}/${name}" || true)"
+              if [[ "$status" == "200" ]] && cmp --silent "$output" "$file"; then
+                echo "${name}: candidate CDN bytes verified (sha256=${expected_hash})"
+                break
+              fi
+              received_hash="unavailable"
+              if [[ -f "$output" ]]; then
+                received_hash="$(sha256sum "$output" | awk '{print $1}')"
+              fi
+              echo "${name}: CDN attempt ${attempt}/4 returned HTTP ${status}; expected sha256=${expected_hash}, received sha256=${received_hash}" >&2
+              if [[ "$attempt" == 4 ]]; then
+                cat "$headers" >&2 || true
+                echo "${name}: candidate CDN object did not match the verified release bytes" >&2
+                exit 1
+              fi
+              sleep 2
+            done
           done
 
       - name: Deploy Worker, Static Assets and Durable Object
@@ -576,8 +713,10 @@ jobs:
           test -f "$WRANGLER_CLI" && test ! -L "$WRANGLER_CLI"
           node "$WRANGLER_CLI" deploy --config "$RUNNER_TEMP/draft-release-bundle/wrangler.jsonc"
 
-      - name: Smoke-check Draft page, assets, CDN and room creation
+      - name: Read-only smoke-check Draft page, assets and CDN
         shell: bash
+        env:
+          HERO_ASSET_VERSION: ${{ steps.validate-draft-handoff.outputs.version }}
         run: |
           set -euo pipefail
 
@@ -586,25 +725,6 @@ jobs:
             local output="$2"
             local headers="${output}.headers"
             curl --silent --show-error --connect-timeout 5 --max-time 10 --output "$output" --dump-header "$headers" --write-out '%{http_code}' "$url" || true
-          }
-
-          get_200() {
-            local name="$1"
-            local url="$2"
-            local output="$3"
-            local headers="${output}.headers"
-            local status=""
-            for attempt in $(seq 1 10); do
-              status="$(fetch_response "$url" "$output")"
-              echo "${name}: HTTP ${status} (attempt ${attempt})"
-              if [[ "$status" == "200" ]]; then
-                return 0
-              fi
-              sleep 2
-            done
-            echo "${name} failed with HTTP ${status}" >&2
-            cat "$headers" >&2 || true
-            return 1
           }
 
           report_asset_headers() {
@@ -678,26 +798,8 @@ jobs:
             /tmp/draft-heroes.js \
             "$RUNNER_TEMP/draft-release-bundle/dist/draft/heroes.js"
 
-          get_200 "Hero CDN" "https://cdn.old-sparky.com/draft/heroes/v1/abrams.webp" /tmp/abrams.webp
-          test -s /tmp/abrams.webp
-
-          room_status="$(curl --silent --show-error \
-            --output /tmp/draft-room.json \
-            --write-out '%{http_code}' \
-            --request POST \
-            --header 'Origin: https://old-sparky.com' \
-            --header 'Content-Type: application/json' \
-            --data '{"presetId":"6v6-no-bans","timerSeconds":30}' \
-            https://old-sparky.com/draft/api/rooms || true)"
-          echo "Draft room create: HTTP ${room_status}"
-          test "$room_status" = "201"
-          python - <<'PY'
-          import json
-          from pathlib import Path
-
-          payload = json.loads(Path('/tmp/draft-room.json').read_text())
-          assert isinstance(payload.get('roomCode'), str) and 6 <= len(payload['roomCode']) <= 32
-          assert isinstance(payload.get('hostToken'), str) and len(payload['hostToken']) >= 20
-          assert isinstance(payload.get('guestToken'), str) and len(payload['guestToken']) >= 20
-          print("Draft room API OK")
-          PY
+          assert_live_asset \
+            "Draft hero CDN" \
+            "https://cdn.old-sparky.com/draft/heroes/${HERO_ASSET_VERSION}/abrams.webp" \
+            /tmp/draft-abrams.webp \
+            "$RUNNER_TEMP/draft-release-bundle/heroes/abrams.webp"

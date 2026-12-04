@@ -785,7 +785,7 @@ function safeHeroImageCandidate(value) {
         && url.pathname.startsWith("/api/v1/content/game-assets/heroes/")
         && !url.search && !url.hash;
       const allowedCdn = url.origin === "https://cdn.old-sparky.com"
-        && url.pathname.startsWith("/draft/heroes/v1/")
+        && /^\/draft\/heroes\/(?:v1|[0-9a-f]{64})\/[a-z0-9-]+\.webp$/u.test(url.pathname)
         && !url.search && !url.hash;
       if (allowedLocal || allowedCdn) return url.href === `https://old-sparky.com${url.pathname}`
         ? url.pathname

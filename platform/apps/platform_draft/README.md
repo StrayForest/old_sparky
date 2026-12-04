@@ -27,9 +27,15 @@ Standalone public Deadlock picks/bans tool for `https://old-sparky.com/draft`.
 
 The browser reads immutable optimized hero thumbnails from:
 
-`https://cdn.old-sparky.com/draft/heroes/v1/<hero>.webp`
+`https://cdn.old-sparky.com/draft/heroes/<asset-set-sha256>/<hero>.webp`
 
-Generate/upload those objects with `platform/tools/sync_draft_hero_assets.py` before first production publication.
+The production workflow hashes the sorted generated WebP filenames and byte
+digests, writes that asset-set digest into the compiled roster, uploads the
+candidate's thumbnails to its matching R2 prefix, and verifies every CDN
+response byte before activating the Worker. Keep prior prefixes so open rooms
+and cached clients can continue reading their pinned hero images. The asset
+generator defaults to `v1` for local output; production builds pass its content
+digest to the static asset builder.
 
 The Worker refreshes the selectable roster from the public
 `/api/v1/content/game-assets` endpoint and caches it for five minutes. It only
@@ -52,12 +58,19 @@ The repository workflow expects GitHub Actions secrets:
 The token needs the minimum permissions required to deploy the Worker/Durable Object and manage the route for `old-sparky.com`.
 Mutable Draft UI assets are sent with `no-store` cache headers so a previous CDN copy cannot keep an old interface live. The Worker labels the cache status returned by its internal Static Assets fetch as `X-Old-Sparky-Draft-Asset-Cache-Status` instead of exposing it as the outer response's `CF-Cache-Status`; the release smoke-check compares each live mutable asset byte-for-byte with the just-built artifact. Hero objects remain immutable under their versioned R2 namespace.
 
-Local development/deploy uses Wrangler, for example:
+Before any Cloudflare write, the release workflow runs the packaged candidate
+through the pinned Wrangler local runtime with local Durable Objects and Static
+Assets. It creates a disposable room in that local runtime and checks the
+room-creation status, room code and bounded captain-token fields. After the
+Worker is activated, the workflow uses read-only GET checks only.
+
+Local development uses Wrangler, for example:
 
 ```bash
 cd platform/apps/platform_draft
-npx wrangler dev
-npx wrangler deploy
+npm ci
+npx wrangler dev --local
 ```
 
-Normal production publication should use the repository workflow rather than an operator workstation.
+Production publication runs through the repository workflow; do not deploy the
+Worker or write R2 assets from an operator workstation.

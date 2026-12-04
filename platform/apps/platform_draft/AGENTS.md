@@ -11,7 +11,7 @@
 - Static HTML/CSS/JavaScript is served by Cloudflare Static Assets.
 - Online rooms use one Durable Object per room and WebSocket Hibernation. Room state is ephemeral and deleted after completion/expiry.
 - Solo mode is browser-only.
-- Hero thumbnails are immutable public media under the existing `cdn.old-sparky.com` R2/CDN contour.
+- Hero thumbnails are immutable public media under the existing `cdn.old-sparky.com` R2/CDN contour. Production uses a prefix derived from the sorted generated WebP names and byte digests, and keeps older prefixes; local generation may use `v1`.
 - Do not add a framework or package dependency unless the plain platform APIs are insufficient.
 
 ## Product and UX
@@ -27,3 +27,6 @@
 - Public room codes are not credentials. Captain authority uses high-entropy secrets.
 - Validate all messages and room rules server-side and bound message size, team names, sequence length and spectator count.
 - Never log captain/join secrets.
+- Run required room acceptance against the exact candidate in Wrangler's local
+  runtime before any Cloudflare write. After Worker activation, release checks
+  are read-only.

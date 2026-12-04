@@ -6,6 +6,7 @@ const appSource = await readFile(new URL("../public/app.js", import.meta.url), "
 const stylesSource = await readFile(new URL("../public/styles.css", import.meta.url), "utf8");
 const coreSource = await readFile(new URL("../public/draft-core.js", import.meta.url), "utf8");
 const workerSource = await readFile(new URL("../worker.js", import.meta.url), "utf8");
+const buildSource = await readFile(new URL("../build-assets.mjs", import.meta.url), "utf8");
 const createSource = appSource.slice(appSource.indexOf("function renderCreate()"), appSource.indexOf("function resetCreateSequence()"));
 const sequenceSource = appSource.slice(appSource.indexOf("function renderSequenceEditor()"), appSource.indexOf("function renderCreate()"));
 const liveSequenceSource = appSource.slice(appSource.indexOf("function renderLiveSequence()"), appSource.indexOf("function renderActionBar("));
@@ -110,6 +111,15 @@ test("solo and online screens use the refreshed or room-pinned hero roster", () 
   assert.match(appSource, /roomHeroes\.map\(\(hero\) => renderHeroCard/u);
   assert.match(appSource, /applyLocalTimeout\(room, currentRoomHeroes\(\)\.map/u);
   assert.match(workerSource, /heroes: normalizeHeroRoster\(room\.heroRoster\) \|\| fallbackHeroRoster\(\)/u);
+});
+
+test("release builds bind hero CDN URLs to the generated content digest", () => {
+  assert.match(buildSource, /DRAFT_HERO_ASSET_VERSION/u);
+  assert.match(buildSource, /\[0-9a-f\]\{64\}/u);
+  assert.match(buildSource, /source\.replace\(heroBase, heroBase\.replace/u);
+  assert.ok(workerSource.includes("/draft\\/heroes\\/(?:v1|[0-9a-f]{64})"));
+  assert.ok(appSource.includes("/draft\\/heroes\\/(?:v1|[0-9a-f]{64})"));
+  assert.match(workerSource, /GAME_ASSETS_URL/u);
 });
 
 test("hero images preserve ordered alternatives and stop after the placeholder", () => {

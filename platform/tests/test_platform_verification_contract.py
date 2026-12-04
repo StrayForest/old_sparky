@@ -3391,6 +3391,10 @@ except lock.VerificationLockError as exc:
         self.assertFalse(GATES_BY_ID["external-load"].local_safe)
         self.assertEqual(registry_payload()["ci_gate_ids"], list(CI_GATE_IDS))
         self.assertFalse(registry_payload()["impact_planning"]["skip_authority"])
+        self.assertTrue(GATES_BY_ID["draft-edge"].deterministic)
+        self.assertTrue(GATES_BY_ID["draft-edge"].local_safe)
+        self.assertTrue(GATES_BY_ID["draft-edge"].conditional)
+        self.assertFalse(GATES_BY_ID["draft-edge"].ci_required)
 
     def test_impact_planner_routes_liveqa_producers_consumers_and_unknown_paths_broadly(self) -> None:
         live_qa = impact_plan(["platform/tools/platform_live_qa_runtime_install.py"])
@@ -3446,6 +3450,17 @@ except lock.VerificationLockError as exc:
         docs_plan = impact_plan(["platform/docs/test-suite-governance.md"])
         self.assertIn("docs", docs_plan["required_gates"])
         self.assertIn("test_platform_verification_contract", docs_plan["owner_modules"])
+
+        draft = impact_plan(["platform/apps/platform_draft/worker.js"])
+        self.assertEqual(draft["status"], "routed")
+        self.assertEqual(draft["required_gates"], ["draft-edge"])
+        self.assertFalse(draft["skip_authority"])
+        draft_docs = impact_plan(["platform/apps/platform_draft/README.md"])
+        self.assertEqual(draft_docs["required_gates"], ["docs", "draft-edge"])
+        hero_assets = impact_plan(["platform/tools/sync_draft_hero_assets.py"])
+        self.assertEqual(hero_assets["required_gates"], ["draft-edge", "python-quality"])
+        draft_workflow = impact_plan([".github/workflows/platform-draft-cloudflare.yml"])
+        self.assertEqual(draft_workflow["required_gates"], ["draft-edge", "verification-contract"])
 
         docs_checker_plan = impact_plan(["platform/tools/platform_docs_check.py"])
         self.assertEqual(docs_checker_plan["status"], "routed")

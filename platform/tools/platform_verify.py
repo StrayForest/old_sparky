@@ -501,6 +501,18 @@ GATES: tuple[Gate, ...] = (
         owner="platform-maintainers",
     ),
     Gate(
+        id="draft-edge",
+        description="Standalone Draft syntax checks, pure tests and an explicit v1 local static build.",
+        deterministic=True,
+        local_safe=True,
+        ci_required=False,
+        environment_requirements=("Node 26.3.1", "zero-dependency Draft package"),
+        canonical_runner="tools/platform_verify.py draft-edge",
+        timeout_class="short",
+        owner="draft-edge",
+        conditional=True,
+    ),
+    Gate(
         id="web-quality",
         description="Frontend dependency audit, typecheck, lint and production build.",
         deterministic=True,
@@ -747,6 +759,20 @@ def impact_plan(changed_paths: Sequence[str]) -> dict[str, object]:
             selected_gates.add("docs")
             selected_contours.add("backend-tool-contract")
             selected_modules.add("test_platform_docs")
+            continue
+        if path.startswith("platform/apps/platform_draft/"):
+            selected_gates.add("draft-edge")
+            if path in {
+                "platform/apps/platform_draft/AGENTS.md",
+                "platform/apps/platform_draft/README.md",
+            }:
+                selected_gates.add("docs")
+            continue
+        if path == "platform/tools/sync_draft_hero_assets.py":
+            selected_gates.update({"draft-edge", "python-quality"})
+            continue
+        if path == ".github/workflows/platform-draft-cloudflare.yml":
+            selected_gates.update({"draft-edge", "verification-contract"})
             continue
         if path.startswith("platform/docs/"):
             selected_gates.add("docs")
@@ -1446,6 +1472,22 @@ def _dispatch_deterministic(gate_id: str, arguments: Sequence[str]) -> int:
         return status
     if gate_id == "docs":
         return _run(gate_id, [_python(), "tools/platform_docs_check.py"])
+    if gate_id == "draft-edge":
+        prefix = [_tool("platform_node.sh"), "--npm", "--prefix", "apps/platform_draft"]
+        for label, command in (
+            ("check", [*prefix, "run", "check"]),
+            ("tests", [*prefix, "test"]),
+        ):
+            status = _run(f"draft-edge/{label}", command)
+            if status:
+                return status
+        build_env = os.environ.copy()
+        build_env["DRAFT_HERO_ASSET_VERSION"] = "v1"
+        return _run(
+            "draft-edge/static-build-v1",
+            [*prefix, "run", "build"],
+            env=build_env,
+        )
     if gate_id == "web-quality":
         commands = (
             (

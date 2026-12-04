@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 from io import BytesIO
+import json
 from pathlib import Path
 import re
 
@@ -11,7 +13,8 @@ from PIL import Image
 
 PLATFORM_ROOT = Path(__file__).resolve().parents[1]
 SOURCE_DIR = PLATFORM_ROOT / "apps" / "platform_web" / "public" / "assets" / "heroes"
-KEY_PREFIX = "draft/heroes/v1"
+KEY_PREFIX_ROOT = "draft/heroes"
+MANIFEST_NAME = "manifest.json"
 
 
 def hero_slug(path: Path) -> str:
@@ -80,25 +83,54 @@ def main() -> int:
     total_source = 0
     total_output = 0
     seen: set[str] = set()
+    assets: list[tuple[str, bytes, Path]] = []
     for source in sources:
         slug = hero_slug(source)
         if not slug or slug in seen:
             raise SystemExit(f"Duplicate/invalid hero slug for {source.name}: {slug!r}")
         seen.add(slug)
         payload = encode_webp(source, args.max_width, args.max_height, args.quality)
-        key = f"{KEY_PREFIX}/{slug}.webp"
         source_bytes = source.stat().st_size
         total_source += source_bytes
         total_output += len(payload)
         reduction = 100.0 * (1.0 - len(payload) / source_bytes) if source_bytes else 0.0
+        assets.append((f"{slug}.webp", payload, source))
+
+    entries = [
+        {
+            "name": name,
+            "size": len(payload),
+            "sha256": hashlib.sha256(payload).hexdigest(),
+        }
+        for name, payload, _source in sorted(assets)
+    ]
+    manifest_digest = hashlib.sha256(
+        json.dumps(entries, sort_keys=True, separators=(",", ":")).encode("ascii")
+    ).hexdigest()
+    manifest = {
+        "schema": 1,
+        "version": manifest_digest,
+        "files": entries,
+    }
+
+    for name, payload, source in sorted(assets):
+        source_bytes = source.stat().st_size
+        reduction = 100.0 * (1.0 - len(payload) / source_bytes) if source_bytes else 0.0
+        key = f"{KEY_PREFIX_ROOT}/{manifest_digest}/{name}"
         print(
             f"{source.name:24} -> {key:42} {source_bytes:7d} -> {len(payload):7d} bytes "
             f"({reduction:5.1f}% smaller)"
         )
         if output_dir:
-            (output_dir / f"{slug}.webp").write_bytes(payload)
+            (output_dir / name).write_bytes(payload)
         if storage is not None:
             storage.put(key, payload, "image/webp")
+
+    if output_dir:
+        (output_dir / MANIFEST_NAME).write_text(
+            json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n",
+            encoding="ascii",
+        )
 
     print(
         f"heroes={len(sources)} source={total_source} output={total_output} "
@@ -107,7 +139,7 @@ def main() -> int:
     if output_dir:
         print(f"output dir: {output_dir}")
     if public_base_url:
-        print(f"public base: {public_base_url.rstrip('/')}/{KEY_PREFIX}/")
+        print(f"public base: {public_base_url.rstrip('/')}/{KEY_PREFIX_ROOT}/{manifest_digest}/")
     return 0
 
 

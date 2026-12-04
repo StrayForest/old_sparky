@@ -29,6 +29,7 @@ Fork, mixed, unknown, sensitive, `merge_group` and `dev` push routes retain full
 | `migration` | persistence owners | disposable PostgreSQL only | CI |
 | `docs` | platform maintainers | repository checkout; Markdown docs, project skill metadata and non-executing command-snippet validation | local feedback + CI |
 | `web-quality` | web owners | Node 26.3.1 and locked dependencies | local feedback + CI |
+| `draft-edge` | Draft/edge owners | Node 26.3.1; zero-dependency Draft package | path-selected syntax, pure tests and explicit `v1` static build; hosted Draft workflow still requires exact-bundle pinned Wrangler local Worker/Static Assets/DO room acceptance before credentials, complete manifest/CDN byte checks before Worker activation, and GET-only smoke afterward |
 | `web-hermetic` | web owners | local/mocked API, pinned Chromium and WebKit; hosted WebKit uses the locked Playwright CLI to install browser system dependencies on an ephemeral Ubuntu 24.04 runner; auth lifecycle E2E requires the GitHub Actions identity plus isolated PostgreSQL/Redis services | hosted CI; full local run stops at the hosted-only auth E2E preflight |
 | `verification-contract` | platform tooling owners | repository checkout; attested actionlint 1.7.12 | local feedback + CI |
 | `release-runtime` | release owners | root test user; disposable staged checkout and local ZIP fixtures | conditional runtime-sensitive/fallback fixture route |
@@ -443,7 +444,7 @@ The `platform-routes.spec.ts` suite owns raw SSR (`page.goto()`), SPA URL/DOM an
 
 Use the canonical registry for focused local feedback, then run each affected owner gate; impact planning is advisory.
 
-Replace example paths/selectors with current changes. Backend needs `backend`; web needs `web-quality` and `web-hermetic`.
+Replace example paths/selectors with current changes. Draft owners run `draft-edge`; its local `v1` build does not replace hosted room acceptance. Backend needs `backend`; web needs `web-quality` and `web-hermetic`.
 `backend-unit --focused` is DB-free; `backend` needs DB, Redis and privileged resources. Run `ci` for a full local pass; Actions remain the release authority. `test_platform_cpu_profile` owns API cProfile safe-ID projection/category conservation and parent parser cases in `performance-contract`; `frontend-audit-regressions.spec.ts` owns the V8 sample interval/cap and safe function-ID projection under web gates. Keep the `platform_cpu_diagnostic_plan.py`, `platform_cpu_diagnostic_pair.py` and `platform_workflow_remote_dispatch.py` projections synchronized; tests verify raw frame names and paths do not escape.
 
 Changes to the CPU profile row schema must also run the downstream remote-dispatch contract before the full privileged contour. Its positive fixture is `tests.test_platform_live_qa_wrappers.LiveQaWrapperContractTests.test_cpu_diagnostic_dispatch_uses_closed_canonical_stdin`; keep its web `sample_class_counts` conserved with `sample_count` and preserve the API row's explicit `null`. Run that focused case from `platform/` with the canonical quiet wrapper; the full `backend-privileged` gate remains required in CI.
