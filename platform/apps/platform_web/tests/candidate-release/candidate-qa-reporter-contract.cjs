@@ -1,6 +1,7 @@
 /* eslint @typescript-eslint/no-require-imports: "off" -- This contract runs as CommonJS. */
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
+const path = require("node:path");
 const Reporter = require("./candidate-qa-reporter.cjs");
 
 const publicRequired = [
@@ -13,6 +14,7 @@ const required = [
   ...publicProjects.flatMap((project) => publicRequired.map((journey) => `${journey}@${project}`)),
   "candidate:user-workflow@desktop-chromium",
 ];
+const candidateSourceFile = path.resolve(__dirname, "candidate-acceptance.spec.ts");
 const saved = {
   mkdirSync: fs.mkdirSync,
   writeFileSync: fs.writeFileSync,
@@ -41,6 +43,7 @@ function captureReport(results, runStatus = "passed") {
       releaseSlug: "release-a123456789abc",
       publicFixtureManifestSha256: "b".repeat(64),
       publicSourceId: "https://old-sparky.com/api/v1/content/patch-index",
+      candidateSourceFile,
     });
     for (const result of results) {
       const [title, projectName] = result.title.split("@");
@@ -117,16 +120,65 @@ const failures = [
 const diagnosed = captureReport(allPassed.map((result, index) => ({
   ...result,
   status: "failed",
-  errors: [{ message: failures[index].message, stack: `Error\n at private path: ${failures[index].message}` }],
+  errors: [{
+    message: failures[index].message,
+    stack: `Error\n at private path: ${failures[index].message}`,
+    ...(index === 2 ? {
+      cause: {
+        message: "Chromium sandboxing failed! private-sandbox-marker",
+        stack: "Error\n at /private/sandbox/source",
+      },
+    } : {}),
+    ...(index === 3 ? {
+      location: {
+        file: path.resolve(__dirname, "other", "candidate-acceptance.spec.ts"),
+        line: 123,
+        column: 9,
+      },
+    } : {}),
+    ...(index === 7 ? {
+      location: { file: candidateSourceFile, line: 123, column: 9 },
+    } : {}),
+  }],
 })));
 assert.equal(diagnosed.status, "failed");
 assert.deepEqual(diagnosed.test_counts, { total: 10, passed: 0, failed: 10, skipped: 0, flaky: 0 });
 for (const [index, failure] of failures.entries()) {
   assert.ok(reporterOutput.includes(`journey=${required[index]} stage=${failure.stage} family=${failure.family}`));
 }
+assert.ok(reporterOutput.includes("launch_reason=sandbox_denied"));
+assert.ok(reporterOutput.includes("launch_reason=executable_missing"));
+assert.ok(reporterOutput.includes("launch_reason=host_dependencies_missing"));
+assert.ok(reporterOutput.includes("source=candidate-acceptance.spec.ts:123:9"));
 assert.equal((reporterOutput.match(/candidate-qa-failure:/gu) ?? []).length, 10);
 assert.doesNotMatch(reporterOutput, /secret-token|secret-cookie-value|private content|https:\/\/|<div/u);
+assert.doesNotMatch(reporterOutput, /private-sandbox-marker/u);
+assert.doesNotMatch(reporterOutput, /\/private\//u);
 assert.doesNotMatch(JSON.stringify(diagnosed), /secret-token|secret-cookie-value|private content|candidate\.local\.test|<div/u);
+assert.doesNotMatch(JSON.stringify(diagnosed), /private-sandbox-marker/u);
+
+const outOfRangeLocation = captureReport(allPassed.map((result, index) => index === 7 ? {
+  ...result,
+  status: "failed",
+  errors: [{
+    message: "Error: expect(locator).toBeVisible() failed: private content",
+    location: { file: candidateSourceFile, line: 10001, column: 9 },
+  }],
+} : result));
+assert.equal(outOfRangeLocation.status, "failed");
+assert.doesNotMatch(reporterOutput, /source=|candidate-acceptance\.spec\.ts/u);
+assert.doesNotMatch(reporterOutput, /\/private\/|private content/u);
+
+let deepCause = { message: "No usable sandbox! private-deep-cause" };
+for (let depth = 0; depth < 4; depth += 1) deepCause = { message: `bounded cause ${depth}`, cause: deepCause };
+const boundedCause = captureReport(allPassed.map((result, index) => index === 0 ? {
+  ...result,
+  status: "failed",
+  errors: [{ message: "browserType.launch failed", cause: deepCause }],
+} : result));
+assert.equal(boundedCause.status, "failed");
+assert.ok(reporterOutput.includes("launch_reason=unclassified"));
+assert.doesNotMatch(reporterOutput, /No usable sandbox|private-deep-cause|bounded cause/u);
 
 const unexpectedTest = captureReport([
   ...allPassed.map((result) => ({ ...result, status: "failed" })),

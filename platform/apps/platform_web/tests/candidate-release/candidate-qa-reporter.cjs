@@ -15,17 +15,53 @@ const REQUIRED = [
 ];
 const TEST_OUTCOMES = new Set(["expected", "unexpected", "flaky", "skipped"]);
 
-function errorText(result) {
+function errorChains(result) {
   const errors = Array.isArray(result?.errors) ? result.errors.slice(0, 4) : [];
   if (!errors.length && result?.error && typeof result.error === "object") errors.push(result.error);
-  return errors.flatMap((error) => [error?.message, error?.stack])
-    .filter((value) => typeof value === "string")
-    .join("\n")
-    .slice(0, 8192);
+  return errors.map((root) => {
+    const chain = [];
+    const seen = new Set();
+    let current = root;
+    for (let depth = 0; depth < 4 && current && typeof current === "object" && !seen.has(current); depth += 1) {
+      chain.push(current);
+      seen.add(current);
+      current = current.cause;
+    }
+    return chain;
+  }).filter((chain) => chain.length > 0);
 }
 
-function failureDetails(result) {
-  const detail = errorText(result);
+function errorText(chain) {
+  const parts = [];
+  let size = 0;
+  for (const error of chain) {
+    for (const value of [error?.message, error?.stack]) {
+      if (typeof value !== "string" || size >= 8192) continue;
+      const bounded = value.slice(0, 8192 - size);
+      parts.push(bounded);
+      size += bounded.length;
+    }
+  }
+  return parts.join("\n");
+}
+
+function candidateSourceLocation(chain, expectedSourceFile) {
+  if (typeof expectedSourceFile !== "string" || !path.isAbsolute(expectedSourceFile)) return null;
+  const expected = path.normalize(expectedSourceFile);
+  for (const error of chain) {
+    const location = error?.location;
+    if (!location || typeof location.file !== "string" || !path.isAbsolute(location.file)
+      || path.normalize(location.file) !== expected
+      || !Number.isSafeInteger(location.line) || location.line < 1 || location.line > 10000
+      || !Number.isSafeInteger(location.column) || location.column < 1 || location.column > 2000) {
+      continue;
+    }
+    return `candidate-acceptance.spec.ts:${location.line}:${location.column}`;
+  }
+  return null;
+}
+
+function classifyFailure(detail) {
   const families = [
     ["browsermissing", /executable.{0,100}(?:does not exist|doesn['’]t exist|not found|missing)|(?:does not exist|doesn['’]t exist|not found).{0,100}executable/iu],
     ["dependency", /missing dependencies to run browsers|shared libraries?.{0,100}not found|lib[\w+.-]+\.so(?:\.\d+)?|cannot open shared object file/iu],
@@ -47,6 +83,37 @@ function failureDetails(result) {
   else if (family === "config") stage = "configuration";
   else if (family === "timeout" && /page\.goto|navigation/iu.test(detail)) stage = "page_navigation";
   return { stage, family };
+}
+
+function launchReason(detail) {
+  const reasons = [
+    ["sandbox_denied", /Chromium sandboxing failed|No usable sandbox!?|crbug\.com\/(?:357670|638180)/iu],
+    ["namespace_denied", /(?:user )?namespaces?.{0,80}(?:disabled|blocked|not permitted|denied|failed)|namespace.{0,80}(?:not permitted|denied|failed)/iu],
+    ["permission_denied", /operation not permitted|permission denied|access denied|\bEACCES\b|\bEPERM\b/iu],
+    ["host_dependencies_missing", /Host system is missing dependencies to run browsers/iu],
+    ["shared_library_missing", /shared libraries?.{0,100}(?:not found|cannot open)|lib[\w+.-]+\.so(?:\.\d+)?|cannot open shared object file/iu],
+    ["executable_missing", /executable.{0,100}(?:does not exist|doesn['’]t exist|not found|missing)/iu],
+    ["process_exit", /browser process.{0,80}(?:exit|closed)|process exited(?: with code)?|failed to launch browser process/iu],
+  ];
+  return reasons.find(([, pattern]) => pattern.test(detail))?.[0] ?? "unclassified";
+}
+
+function failureDetails(result, expectedSourceFile) {
+  const candidates = errorChains(result).map((chain) => {
+    const detail = errorText(chain);
+    return {
+      ...classifyFailure(detail),
+      source: candidateSourceLocation(chain, expectedSourceFile),
+      detail,
+    };
+  });
+  const selected = candidates.find((candidate) => candidate.family !== "other" || candidate.source)
+    ?? candidates[0];
+  if (!selected) return { stage: "test_execution", family: "other" };
+  const diagnostic = { stage: selected.stage, family: selected.family };
+  if (selected.source) diagnostic.source = selected.source;
+  if (selected.stage === "browser_startup") diagnostic.launchReason = launchReason(selected.detail);
+  return diagnostic;
 }
 
 function caseOutcome(test) {
@@ -73,6 +140,7 @@ class CandidateQaReporter {
     this.releaseSlug = options.releaseSlug;
     this.publicFixtureManifestSha256 = options.publicFixtureManifestSha256;
     this.publicSourceId = options.publicSourceId;
+    this.candidateSourceFile = options.candidateSourceFile;
     this.tests = new Map();
   }
 
@@ -83,7 +151,7 @@ class CandidateQaReporter {
     const previous = this.tests.get(title);
     const diagnostic = outcome === "passed" && result.retry > 0 && previous
       ? previous.diagnostic
-      : failureDetails(result);
+      : failureDetails(result, this.candidateSourceFile);
     this.tests.set(title, {
       outcome,
       expected: test.expectedStatus ?? result.expectedStatus ?? "unknown",
@@ -116,7 +184,9 @@ class CandidateQaReporter {
         process.stdout.write(`candidate-qa-failure: journey=${id} stage=test_discovery family=config\n`);
       } else if (!isPassed(value)) {
         const detail = value.outcome === "skipped" ? { stage: "test_discovery", family: "config" } : value.diagnostic;
-        process.stdout.write(`candidate-qa-failure: journey=${id} stage=${detail.stage} family=${detail.family}\n`);
+        const source = detail.source ? ` source=${detail.source}` : "";
+        const launchReason = detail.launchReason ? ` launch_reason=${detail.launchReason}` : "";
+        process.stdout.write(`candidate-qa-failure: journey=${id} stage=${detail.stage} family=${detail.family}${source}${launchReason}\n`);
       }
     }
     const complete = REQUIRED.length === this.tests.size

@@ -89,6 +89,7 @@ export default defineConfig({
       releaseSlug: releaseMetadata.release_slug,
       publicFixtureManifestSha256: createHash("sha256").update(publicManifestBytes).digest("hex"),
       publicSourceId: publicManifest.source_id,
+      candidateSourceFile: path.resolve(__dirname, "candidate-acceptance.spec.ts"),
     }],
   ],
   use: {
