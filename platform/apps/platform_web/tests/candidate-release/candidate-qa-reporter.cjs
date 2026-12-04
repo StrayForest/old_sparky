@@ -17,6 +17,43 @@ const TEST_OUTCOMES = new Set(["expected", "unexpected", "flaky", "skipped"]);
 const AUTH_DIAGNOSTIC_PREFIX = "[candidate-auth-diagnostic] ";
 const AUTH_DIAGNOSTIC_MAX_BYTES = 768;
 const HTTP_STATUS_BUCKETS = new Set(["1xx", "2xx", "3xx", "4xx", "5xx", "other"]);
+const IMAGE_DIAGNOSTIC_PREFIX = "[candidate-image-diagnostic] ";
+const IMAGE_DIAGNOSTIC_MAX_BYTES = 1024;
+const IMAGE_DIAGNOSTIC_FAILURES = new Set([
+  "none",
+  "not_requested",
+  "blocked_csp",
+  "blocked_cross_origin_policy",
+  "blocked_client",
+  "network",
+  "decode",
+  "other",
+  "unknown",
+  "unavailable",
+]);
+const IMAGE_DIAGNOSTIC_MIMES = new Set(["image_png", "other_image", "other", "missing", "unavailable"]);
+const IMAGE_DIAGNOSTIC_TOP_KEYS = new Set(["project", "checkpoint", "probes", "dom", "csp"]);
+const IMAGE_DIAGNOSTIC_PROBE_KEYS = new Set([
+  "index",
+  "request_count",
+  "route_hit_count",
+  "fulfilled",
+  "status",
+  "mime",
+  "failure",
+  "csp_allowed",
+  "source_match",
+]);
+const IMAGE_DIAGNOSTIC_DOM_KEYS = new Set([
+  "availability",
+  "image_count",
+  "fallback_count",
+  "loaded_count",
+  "dimensions_count",
+  "global_image_count",
+  "global_fallback_count",
+]);
+const IMAGE_DIAGNOSTIC_CSP_KEYS = new Set(["img_src_matches_expected", "img_src_violation_count"]);
 const AUTH_DIAGNOSTIC_KEYS = new Set([
   "project",
   "session_cookie_present_before_get",
@@ -44,6 +81,106 @@ function statusBucket(status) {
 function validStatus(value, unavailable) {
   return (Number.isSafeInteger(value) && value >= 100 && value <= 599)
     || value === unavailable;
+}
+
+function exactKeys(value, expected) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const keys = Object.keys(value);
+  return keys.length === expected.size && keys.every((key) => expected.has(key));
+}
+
+function boundedCount(value, max = 255) {
+  return Number.isSafeInteger(value) && value >= 0 && value <= max;
+}
+
+function safeDiagnosticValue(value) {
+  return String(value);
+}
+
+function writeImageDiagnostic(line, identity) {
+  if (identity.id !== `candidate:public-content-rendering@${identity.projectName}`
+    || !line.startsWith(IMAGE_DIAGNOSTIC_PREFIX)
+    || line.includes("\r")
+    || Buffer.byteLength(`${line}\n`, "utf8") > IMAGE_DIAGNOSTIC_MAX_BYTES) return false;
+  let payload;
+  try {
+    payload = JSON.parse(line.slice(IMAGE_DIAGNOSTIC_PREFIX.length));
+  } catch {
+    return false;
+  }
+  if (!exactKeys(payload, IMAGE_DIAGNOSTIC_TOP_KEYS)
+    || payload.project !== identity.projectName
+    || !PUBLIC_PROJECTS.includes(payload.project)
+    || payload.checkpoint !== "objective_icons"
+    || !Array.isArray(payload.probes)
+    || payload.probes.length !== 2
+    || !exactKeys(payload.dom, IMAGE_DIAGNOSTIC_DOM_KEYS)
+    || !exactKeys(payload.csp, IMAGE_DIAGNOSTIC_CSP_KEYS)) return false;
+  for (const [index, probe] of payload.probes.entries()) {
+    if (!exactKeys(probe, IMAGE_DIAGNOSTIC_PROBE_KEYS)
+      || probe.index !== index
+      || !(probe.request_count === "unavailable" || boundedCount(probe.request_count))
+      || !(probe.route_hit_count === "unavailable" || boundedCount(probe.route_hit_count))
+      || typeof probe.fulfilled !== "boolean"
+      || (probe.fulfilled && (probe.route_hit_count === "unavailable" || probe.route_hit_count === 0))
+      || !(probe.status === "unavailable" || probe.status === "invalid"
+        || (Number.isSafeInteger(probe.status) && probe.status >= 100 && probe.status <= 599))
+      || !IMAGE_DIAGNOSTIC_MIMES.has(probe.mime)
+      || !IMAGE_DIAGNOSTIC_FAILURES.has(probe.failure)
+      || !(typeof probe.csp_allowed === "boolean" || probe.csp_allowed === "unavailable")
+      || !(typeof probe.source_match === "boolean" || probe.source_match === "unavailable")) return false;
+    if (probe.request_count === "unavailable") {
+      if (probe.route_hit_count !== "unavailable" || probe.fulfilled
+        || probe.status !== "unavailable" || probe.mime !== "unavailable"
+        || probe.failure !== "unavailable" || probe.csp_allowed !== "unavailable"
+        || probe.source_match !== "unavailable") return false;
+    } else if (probe.route_hit_count === "unavailable" || probe.route_hit_count > probe.request_count
+      || (probe.request_count === 0 && probe.failure !== "not_requested")
+      || (probe.request_count > 0 && probe.failure === "not_requested")) return false;
+  }
+  const availability = payload.dom.availability;
+  if (!["available", "page_closed", "unavailable"].includes(availability)) return false;
+  const domCounts = [
+    payload.dom.image_count,
+    payload.dom.fallback_count,
+    payload.dom.loaded_count,
+    payload.dom.dimensions_count,
+    payload.dom.global_image_count,
+    payload.dom.global_fallback_count,
+  ];
+  if (availability === "available") {
+    if (!domCounts.every((value) => boundedCount(value))
+      || payload.dom.loaded_count > payload.dom.image_count
+      || payload.dom.dimensions_count > payload.dom.image_count) return false;
+  } else if (!domCounts.every((value) => value === "unavailable")) return false;
+  if (!(typeof payload.csp.img_src_matches_expected === "boolean"
+    || payload.csp.img_src_matches_expected === "unavailable")
+    || !(payload.csp.img_src_violation_count === "unavailable"
+      || boundedCount(payload.csp.img_src_violation_count, 255))) return false;
+
+  const probes = payload.probes.map((probe, index) => (
+    `probe${index}_requests=${probe.request_count}`
+    + ` probe${index}_route_hits=${probe.route_hit_count}`
+    + ` probe${index}_fulfilled=${probe.fulfilled}`
+    + ` probe${index}_status=${safeDiagnosticValue(probe.status)}`
+    + ` probe${index}_mime=${probe.mime}`
+    + ` probe${index}_failure=${probe.failure}`
+    + ` probe${index}_csp_allowed=${safeDiagnosticValue(probe.csp_allowed)}`
+    + ` probe${index}_source_match=${safeDiagnosticValue(probe.source_match)}`
+  )).join(" ");
+  const dom = availability === "available"
+    ? `probe_image_count=${payload.dom.image_count} probe_fallback_count=${payload.dom.fallback_count}`
+      + ` probe_loaded_count=${payload.dom.loaded_count} probe_dimensions_count=${payload.dom.dimensions_count}`
+      + ` global_image_count=${payload.dom.global_image_count} global_fallback_count=${payload.dom.global_fallback_count}`
+    : `probe_image_count=unavailable probe_fallback_count=unavailable probe_loaded_count=unavailable`
+      + ` probe_dimensions_count=unavailable global_image_count=unavailable global_fallback_count=unavailable`;
+  process.stdout.write(
+    `[candidate-image-diagnostic-safe] journey=${identity.id}`
+    + ` project=${identity.projectName} checkpoint=objective_icons ${probes} ${dom}`
+    + ` img_src_matches_expected=${safeDiagnosticValue(payload.csp.img_src_matches_expected)}`
+    + ` img_src_violation_count=${safeDiagnosticValue(payload.csp.img_src_violation_count)}\n`,
+  );
+  return true;
 }
 
 function writeAuthDiagnostic(line, identity) {
@@ -99,6 +236,36 @@ function consumeAuthDiagnosticLines(state, text, identity) {
         state.bytes += size;
         if (newline !== -1) {
           if (writeAuthDiagnostic(state.line, identity)) return true;
+          state.line = "";
+          state.bytes = 0;
+        }
+      }
+    } else if (newline !== -1) {
+      state.dropping = false;
+    }
+    if (newline === -1) break;
+    offset = newline + 1;
+  }
+  return false;
+}
+
+function consumeImageDiagnosticLines(state, text, identity) {
+  let offset = 0;
+  while (offset < text.length) {
+    const newline = text.indexOf("\n", offset);
+    const end = newline === -1 ? text.length : newline;
+    const segment = text.slice(offset, end);
+    if (!state.dropping) {
+      const size = Buffer.byteLength(segment, "utf8");
+      if (state.bytes + size + (newline === -1 ? 0 : 1) > IMAGE_DIAGNOSTIC_MAX_BYTES) {
+        state.line = "";
+        state.bytes = 0;
+        state.dropping = newline === -1;
+      } else {
+        state.line += segment;
+        state.bytes += size;
+        if (newline !== -1) {
+          if (writeImageDiagnostic(state.line, identity)) return true;
           state.line = "";
           state.bytes = 0;
         }
@@ -241,21 +408,37 @@ class CandidateQaReporter {
     this.tests = new Map();
     this.authDiagnosticBuffers = new Map();
     this.authDiagnosticsSeen = new Set();
+    this.imageDiagnosticBuffers = new Map();
+    this.imageDiagnosticsSeen = new Set();
   }
 
   onStdOut(chunk, test) {
     const identity = testIdentity(test);
-    if (!identity || this.authDiagnosticsSeen.has(identity.id)) return;
+    if (!identity) return;
     const text = Buffer.isBuffer(chunk) ? chunk.toString("utf8") : typeof chunk === "string" ? chunk : "";
     if (!text) return;
-    const state = this.authDiagnosticBuffers.get(identity.id) ?? { line: "", bytes: 0, dropping: false };
-    if (consumeAuthDiagnosticLines(state, text, identity)) {
-      this.authDiagnosticBuffers.delete(identity.id);
-      this.authDiagnosticsSeen.add(identity.id);
-    } else if (state.line || state.dropping) {
-      this.authDiagnosticBuffers.set(identity.id, state);
-    } else {
-      this.authDiagnosticBuffers.delete(identity.id);
+    if (!this.authDiagnosticsSeen.has(identity.id)) {
+      const authState = this.authDiagnosticBuffers.get(identity.id) ?? { line: "", bytes: 0, dropping: false };
+      if (consumeAuthDiagnosticLines(authState, text, identity)) {
+        this.authDiagnosticBuffers.delete(identity.id);
+        this.authDiagnosticsSeen.add(identity.id);
+      } else if (authState.line || authState.dropping) {
+        this.authDiagnosticBuffers.set(identity.id, authState);
+      } else {
+        this.authDiagnosticBuffers.delete(identity.id);
+      }
+    }
+    if (identity.id === `candidate:public-content-rendering@${identity.projectName}`
+      && !this.imageDiagnosticsSeen.has(identity.id)) {
+      const imageState = this.imageDiagnosticBuffers.get(identity.id) ?? { line: "", bytes: 0, dropping: false };
+      if (consumeImageDiagnosticLines(imageState, text, identity)) {
+        this.imageDiagnosticBuffers.delete(identity.id);
+        this.imageDiagnosticsSeen.add(identity.id);
+      } else if (imageState.line || imageState.dropping) {
+        this.imageDiagnosticBuffers.set(identity.id, imageState);
+      } else {
+        this.imageDiagnosticBuffers.delete(identity.id);
+      }
     }
   }
 
@@ -263,6 +446,7 @@ class CandidateQaReporter {
     const projectName = test.parent?.project?.()?.name ?? "unknown";
     const title = `${test.title}@${projectName}`;
     this.authDiagnosticBuffers.delete(title);
+    this.imageDiagnosticBuffers.delete(title);
     const outcome = result.status;
     const previous = this.tests.get(title);
     const diagnostic = outcome === "passed" && result.retry > 0 && previous

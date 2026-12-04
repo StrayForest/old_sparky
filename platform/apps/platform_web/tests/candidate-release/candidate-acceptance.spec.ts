@@ -62,6 +62,32 @@ type PublicFixtureManifest = {
 
 type PublicPatch = PlatformPatchDetail & { title: string; published_at: string; url: string; content: string };
 
+type CandidateImageFailure =
+  | "none"
+  | "not_requested"
+  | "blocked_csp"
+  | "blocked_cross_origin_policy"
+  | "blocked_client"
+  | "network"
+  | "decode"
+  | "other"
+  | "unknown"
+  | "unavailable";
+
+type CandidateImageMime = "image_png" | "other_image" | "other" | "missing" | "unavailable";
+
+type CandidateImageProbeDiagnostic = {
+  index: number;
+  request_count: number;
+  route_hit_count: number;
+  fulfilled: boolean;
+  status: number | "invalid" | "unavailable";
+  mime: CandidateImageMime;
+  failure: CandidateImageFailure;
+  csp_allowed: boolean;
+  source_match: boolean | "unavailable";
+};
+
 const evidenceByContext = new WeakMap<BrowserContext, RequestEvidence>();
 const csrfByContext = new WeakMap<BrowserContext, string>();
 const candidateProjectNames = new Set(["desktop-chromium", "pixel-5-chromium", "iphone-13-webkit"]);
@@ -73,6 +99,30 @@ function safeHttpStatusBucket(status: number): "1xx" | "2xx" | "3xx" | "4xx" | "
 
 function safeHttpStatus(status: number): number | "invalid" {
   return Number.isSafeInteger(status) && status >= 100 && status <= 599 ? status : "invalid";
+}
+
+function candidateImageFailureCode(errorText: string | null | undefined): CandidateImageFailure {
+  if (!errorText) return "unknown";
+  const error = errorText.toUpperCase();
+  if (error.includes("ERR_BLOCKED_BY_CSP") || error.includes("BLOCKED_BY_CSP")) return "blocked_csp";
+  if (error.includes("ERR_BLOCKED_BY_RESPONSE") || error.includes("ERR_CORS")
+    || error.includes("CROSS_ORIGIN") || error.includes("CORP") || error.includes("COEP")) {
+    return "blocked_cross_origin_policy";
+  }
+  if (error.includes("ERR_BLOCKED_BY_CLIENT") || error.includes("ERR_BLOCKED_BY_ADMINISTRATOR")) return "blocked_client";
+  if (error.includes("ERR_CONTENT_DECODING_FAILED") || error.includes("ERR_IMAGE_DECODING_FAILED")) return "decode";
+  if (/ERR_(?:NAME_NOT_RESOLVED|CONNECTION|TIMED_OUT|INTERNET_DISCONNECTED|NETWORK|ADDRESS_UNREACHABLE|TUNNEL_CONNECTION_FAILED)/u.test(error)) {
+    return "network";
+  }
+  return "other";
+}
+
+function candidateImageMimeCategory(contentType: string | undefined): CandidateImageMime {
+  if (!contentType) return "missing";
+  const mime = contentType.split(";", 1)[0]!.trim().toLowerCase();
+  if (mime === "image/png") return "image_png";
+  if (mime.startsWith("image/")) return "other_image";
+  return "other";
 }
 
 function requiredEnv(name: string): string {
@@ -537,7 +587,7 @@ test("candidate:anonymous-public-routes", async ({ browser }, testInfo) => {
   expect(Math.max(...desktopHeroGaps) - Math.min(...desktopHeroGaps)).toBeLessThanOrEqual(1);
   await assertNoOverflow(page);
   await page.goto("/tournaments");
-  const card = page.getByTestId("tournament-card").filter({ hasText: `Candidate QA ${marker}` });
+  const card = page.getByTestId("tournament-card").filter({ hasText: tournament.name });
   await expect(card).toBeVisible();
   await expect.poll(async () => card.evaluate((node) => {
     const pictures = [...node.querySelectorAll("img")];
@@ -586,7 +636,7 @@ test("candidate:anonymous-public-routes", async ({ browser }, testInfo) => {
   await anonymous.close();
 });
 
-test("candidate:public-content-rendering", async ({ page }) => {
+test("candidate:public-content-rendering", async ({ page }, testInfo) => {
   await attachPolicy(page.context());
   const external = new Set<string>();
   const sourceFulfilled = new Set<string>();
@@ -707,7 +757,34 @@ test("candidate:public-content-rendering", async ({ page }) => {
     const url = new URL(value, origin);
     if (url.origin !== origin) renderableSourceImages.set(url.toString(), publicFixtures.images.get(url.toString()) ?? fallbackProbeBytes);
   }
+  const imageProbeUrls = publicFixtures.manifest.image_probes.map((probe) => probe.url);
+  const imageProbeIndexByUrl = new Map(imageProbeUrls.map((url, index) => [url, index] as const));
+  const imgSrcSources = imgDirective.split(/\s+/u).slice(1);
+  const imageProbeStates: CandidateImageProbeDiagnostic[] = imageProbeUrls.map((url, index) => {
+    const probeUrl = new URL(url, origin);
+    const cspAllowed = probeUrl.origin === new URL(origin).origin
+      ? imgSrcSources.includes("'self'")
+      : probeUrl.protocol === "https:" && cspImageHosts.has(probeUrl.hostname);
+    return {
+      index,
+      request_count: 0,
+      route_hit_count: 0,
+      fulfilled: false,
+      status: "unavailable",
+      mime: "unavailable",
+      failure: "not_requested",
+      csp_allowed: cspAllowed,
+      source_match: "unavailable",
+    };
+  });
+  for (const [url, bytes] of publicFixtures.images) renderableSourceImages.set(url, bytes);
   page.on("request", (request: Request) => {
+    const probeIndex = imageProbeIndexByUrl.get(request.url());
+    if (probeIndex !== undefined) {
+      const state = imageProbeStates[probeIndex]!;
+      state.request_count = Math.min(255, state.request_count + 1);
+      if (state.failure === "not_requested") state.failure = "none";
+    }
     try {
       const url = new URL(request.url());
       if (url.origin === origin) return;
@@ -715,7 +792,16 @@ test("candidate:public-content-rendering", async ({ page }) => {
       else external.add(url.origin);
     } catch { external.add("invalid"); }
   });
+  page.on("response", (response) => {
+    const probeIndex = imageProbeIndexByUrl.get(response.url());
+    if (probeIndex === undefined) return;
+    const state = imageProbeStates[probeIndex]!;
+    state.status = safeHttpStatus(response.status());
+    state.mime = candidateImageMimeCategory(response.headers()["content-type"]);
+  });
   page.on("requestfailed", (request) => {
+    const probeIndex = imageProbeIndexByUrl.get(request.url());
+    if (probeIndex !== undefined) imageProbeStates[probeIndex]!.failure = candidateImageFailureCode(request.failure()?.errorText);
     try { if (new URL(request.url()).origin === origin) failedLocal.add(new URL(request.url()).pathname); } catch { failedLocal.add("invalid"); }
   });
   page.on("pageerror", () => pageErrors.push("page-error"));
@@ -731,8 +817,14 @@ test("candidate:public-content-rendering", async ({ page }) => {
     });
   }
   for (const [url, bytes] of images) {
+    const probeIndex = imageProbeIndexByUrl.get(url);
     await page.route(url, async (route) => {
+      if (probeIndex !== undefined) {
+        const state = imageProbeStates[probeIndex]!;
+        state.route_hit_count = Math.min(255, state.route_hit_count + 1);
+      }
       await route.fulfill({ status: 200, contentType: "image/png", body: bytes });
+      if (probeIndex !== undefined) imageProbeStates[probeIndex]!.fulfilled = true;
     });
   }
   for (const [url, bytes] of renderableSourceImages) {
@@ -766,15 +858,132 @@ test("candidate:public-content-rendering", async ({ page }) => {
   await page.route(`${origin}/api/v1/content/patches/${currentPatch.id}`, async (route) => {
     await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(localPatch) });
   });
+  for (const state of imageProbeStates) {
+    state.request_count = 0;
+    state.route_hit_count = 0;
+    state.fulfilled = false;
+    state.status = "unavailable";
+    state.mime = "unavailable";
+    state.failure = "not_requested";
+    state.source_match = "unavailable";
+  }
   await page.goto(`/patches/${currentPatch.id}`);
   await expect(page.locator(".patch-article")).toBeVisible();
   await expect(page.locator(".patch-section")).toHaveCount(currentPatch.sections.length + 2);
-  const objectiveIcons = page.locator(".patch-objective-image");
-  await expect(objectiveIcons).toHaveCount(2);
-  await expectDecodedCandidateImage(objectiveIcons.nth(0));
-  await expectDecodedCandidateImage(objectiveIcons.nth(1));
-  const currentSources = await objectiveIcons.evaluateAll((items) => items.map((element) => (element as HTMLImageElement).currentSrc));
-  expect(currentSources).toEqual(publicFixtures.manifest.image_probes.map((entry) => entry.url));
+  const allObjectiveImages = page.locator(".patch-objective-image");
+  const allObjectiveFallbacks = page.locator(".patch-objective-fallback");
+  const probeSections = [0, 1].map((probeIndex) =>
+    page.locator(".patch-section").nth(currentPatch.sections.length + probeIndex),
+  );
+  const probeImages = probeSections.map((section) => section.locator(".patch-objective-image"));
+  const emitImageDiagnostic = async (): Promise<void> => {
+    let dom: {
+      availability: "available" | "page_closed" | "unavailable";
+      image_count: number | "unavailable";
+      fallback_count: number | "unavailable";
+      loaded_count: number | "unavailable";
+      dimensions_count: number | "unavailable";
+      global_image_count: number | "unavailable";
+      global_fallback_count: number | "unavailable";
+    } = {
+      availability: page.isClosed() ? "page_closed" : "unavailable",
+      image_count: "unavailable",
+      fallback_count: "unavailable",
+      loaded_count: "unavailable",
+      dimensions_count: "unavailable",
+      global_image_count: "unavailable",
+      global_fallback_count: "unavailable",
+    };
+    const probes: CandidateImageProbeDiagnostic[] = imageProbeStates.map((state) => ({
+      ...state,
+      source_match: "unavailable",
+    }));
+    let imgSrcViolationCount: number | "unavailable" = "unavailable";
+    if (!page.isClosed()) {
+      try {
+        const probeDom = await Promise.all(probeImages.map(async (image, probeIndex) => {
+          const imageState = await image.evaluateAll((elements) => elements.map((element) => {
+            const current = element as HTMLImageElement;
+            return {
+              complete: current.complete,
+              hasDimensions: current.naturalWidth > 0 && current.naturalHeight > 0,
+              currentSrc: current.currentSrc,
+            };
+          }));
+          const fallbackCount = await probeSections[probeIndex]!.locator(".patch-objective-fallback").count();
+          const state = imageProbeStates[probeIndex]!;
+          if (state.failure === "none" && fallbackCount > 0) {
+            const successfulPngResponse = typeof state.status === "number"
+              && state.status >= 200 && state.status < 300 && state.mime === "image_png" && state.fulfilled;
+            state.failure = !state.csp_allowed
+              ? "blocked_csp"
+              : successfulPngResponse ? "decode" : "unknown";
+          }
+          probes[probeIndex] = {
+            ...state,
+            source_match: imageState.length === 1 && imageState[0]!.currentSrc === imageProbeUrls[probeIndex],
+          };
+          return {
+            imageCount: imageState.length,
+            fallbackCount,
+            loadedCount: imageState.filter((item) => item.complete).length,
+            dimensionsCount: imageState.filter((item) => item.hasDimensions).length,
+          };
+        }));
+        const [globalImageCount, globalFallbackCount] = await Promise.all([
+          allObjectiveImages.count(),
+          allObjectiveFallbacks.count(),
+        ]);
+        imgSrcViolationCount = Math.min(255, await page.evaluate(() => {
+          const violations = (window as unknown as { __candidateCspViolations?: CspEvidence[] }).__candidateCspViolations;
+          return Array.isArray(violations)
+            ? violations.filter((item) => item.effectiveDirective === "img-src" && item.disposition === "enforce").length
+            : 0;
+        }));
+        dom = {
+          availability: "available",
+          image_count: Math.min(255, probeDom.reduce((count, item) => count + item.imageCount, 0)),
+          fallback_count: Math.min(255, probeDom.reduce((count, item) => count + item.fallbackCount, 0)),
+          loaded_count: Math.min(255, probeDom.reduce((count, item) => count + item.loadedCount, 0)),
+          dimensions_count: Math.min(255, probeDom.reduce((count, item) => count + item.dimensionsCount, 0)),
+          global_image_count: Math.min(255, globalImageCount),
+          global_fallback_count: Math.min(255, globalFallbackCount),
+        };
+      } catch {
+        dom = {
+          availability: page.isClosed() ? "page_closed" : "unavailable",
+          image_count: "unavailable",
+          fallback_count: "unavailable",
+          loaded_count: "unavailable",
+          dimensions_count: "unavailable",
+          global_image_count: "unavailable",
+          global_fallback_count: "unavailable",
+        };
+        imgSrcViolationCount = "unavailable";
+      }
+    }
+    console.info("[candidate-image-diagnostic]", JSON.stringify({
+      project: testInfo.project.name,
+      checkpoint: "objective_icons",
+      probes,
+      dom,
+      csp: {
+        img_src_matches_expected: cspDirectives.get("img-src") === expectedCspDirectives.get("img-src"),
+        img_src_violation_count: imgSrcViolationCount,
+      },
+    }));
+  };
+  try {
+    for (const image of probeImages) await expect(image).toHaveCount(1);
+    for (const image of probeImages) await expectDecodedCandidateImage(image);
+    const currentSources = await Promise.all(probeImages.map((image) =>
+      image.evaluate((element) => (element as HTMLImageElement).currentSrc),
+    ));
+    expect(currentSources).toEqual(imageProbeUrls);
+  } catch (error) {
+    try { await emitImageDiagnostic(); } catch { /* preserve the original image assertion failure */ }
+    throw error;
+  }
   await page.setViewportSize({ width: 390, height: 844 });
   await assertNoOverflow(page);
   await page.setViewportSize({ width: 1920, height: 1080 });

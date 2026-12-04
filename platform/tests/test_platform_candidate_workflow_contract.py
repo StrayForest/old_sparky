@@ -1172,8 +1172,33 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         self.assertIn("fixtureLifetime <= 0", session_lifetime)
         self.assertIn("fixtureLifetime > 45 * 60_000", session_lifetime)
         self.assertNotIn("created < now - 5 * 60_000", session_lifetime)
-        self.assertIn("await expectDecodedCandidateImage(objectiveIcons.nth(0))", candidate_spec)
-        self.assertIn("await expectDecodedCandidateImage(objectiveIcons.nth(1))", candidate_spec)
+        self.assertIn(
+            'page.locator(".patch-section").nth(currentPatch.sections.length + probeIndex)',
+            candidate_spec,
+        )
+        self.assertIn(
+            'section.locator(".patch-objective-image")',
+            candidate_spec,
+        )
+        self.assertIn("for (const image of probeImages) await expect(image).toHaveCount(1);", candidate_spec)
+        self.assertIn("for (const image of probeImages) await expectDecodedCandidateImage(image);", candidate_spec)
+        self.assertIn("expect(currentSources).toEqual(imageProbeUrls);", candidate_spec)
+        self.assertNotIn("await expect(objectiveIcons).toHaveCount(2)", candidate_spec)
+        self.assertIn(
+            "for (const [url, bytes] of publicFixtures.images) renderableSourceImages.set(url, bytes);",
+            candidate_spec,
+        )
+        self.assertIn("for (const state of imageProbeStates)", candidate_spec)
+        self.assertLess(
+            candidate_spec.index("for (const detail of details) await expectRenderedPublicPatch(page, detail);"),
+            candidate_spec.index("for (const state of imageProbeStates)"),
+        )
+        self.assertLess(
+            candidate_spec.index("for (const state of imageProbeStates)"),
+            candidate_spec.index("await page.goto(`/patches/${currentPatch.id}`);"),
+        )
+        self.assertIn('console.info("[candidate-image-diagnostic]", JSON.stringify({', candidate_spec)
+        self.assertIn('console.info("[candidate-auth-diagnostic]", JSON.stringify({', candidate_spec)
         self.assertIn('`/tournaments/${slug}/deadlock/captain-round/start`, { teams_count: 2 }, 201)', candidate_spec)
         session_diagnostic = candidate_spec.split("async function contextWithSession", 1)[1].split(
             "async function csrf", 1

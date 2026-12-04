@@ -181,6 +181,267 @@ assert.ok(reporterOutput.includes(
 assert.doesNotMatch(reporterOutput, /candidate-auth-diagnostic\]|private-auth-token-marker|private-worker-token-marker|access_token|cookie=/u);
 assert.doesNotMatch(JSON.stringify(authDiagnosticReport), /private-auth-token-marker|private-worker-token-marker|access_token/u);
 
+const imageDiagnosticPrefix = "[candidate-image-diagnostic] ";
+const imageDiagnosticTitle = "candidate:public-content-rendering@desktop-chromium";
+const imageDiagnosticPayload = {
+  project: "desktop-chromium",
+  checkpoint: "objective_icons",
+  probes: [
+    {
+      index: 0,
+      request_count: 1,
+      route_hit_count: 1,
+      fulfilled: true,
+      status: 200,
+      mime: "image_png",
+      failure: "none",
+      csp_allowed: true,
+      source_match: true,
+    },
+    {
+      index: 1,
+      request_count: 0,
+      route_hit_count: 0,
+      fulfilled: false,
+      status: "invalid",
+      mime: "missing",
+      failure: "not_requested",
+      csp_allowed: "unavailable",
+      source_match: "unavailable",
+    },
+  ],
+  dom: {
+    availability: "available",
+    image_count: 2,
+    fallback_count: 1,
+    loaded_count: 1,
+    dimensions_count: 2,
+    global_image_count: 12,
+    global_fallback_count: 1,
+  },
+  csp: {
+    img_src_matches_expected: true,
+    img_src_violation_count: 0,
+  },
+};
+const cloneImagePayload = () => JSON.parse(JSON.stringify(imageDiagnosticPayload));
+const imageDiagnosticLine = (payload) => `${imageDiagnosticPrefix}${JSON.stringify(payload)}\n`;
+const imageDiagnosticEvent = (title, payload) => ({ title, chunk: imageDiagnosticLine(payload) });
+const imageProjectTitle = (project) => `candidate:public-content-rendering@${project}`;
+
+const desktopImageLine = imageDiagnosticLine(imageDiagnosticPayload);
+const desktopImageLineBytes = Buffer.byteLength(desktopImageLine, "utf8");
+assert.ok(desktopImageLineBytes <= 1024);
+const exactLimitImageLine = `${desktopImageLine.slice(0, -1)}${" ".repeat(1024 - desktopImageLineBytes)}\n`;
+assert.equal(Buffer.byteLength(exactLimitImageLine, "utf8"), 1024);
+const desktopImageBytes = Buffer.from(exactLimitImageLine, "utf8");
+const firstImageSplit = 13;
+const secondImageSplit = Math.floor(desktopImageBytes.length / 2);
+const imageDiagnosticEvents = [
+  { title: imageDiagnosticTitle, chunk: desktopImageBytes.subarray(0, firstImageSplit) },
+  { title: imageDiagnosticTitle, chunk: desktopImageBytes.subarray(firstImageSplit, secondImageSplit) },
+  { title: imageDiagnosticTitle, chunk: desktopImageBytes.subarray(secondImageSplit) },
+  imageDiagnosticEvent(imageProjectTitle("pixel-5-chromium"), {
+    ...cloneImagePayload(),
+    project: "pixel-5-chromium",
+    probes: [0, 1].map((index) => ({
+      index,
+      request_count: "unavailable",
+      route_hit_count: "unavailable",
+      fulfilled: false,
+      status: "unavailable",
+      mime: "unavailable",
+      failure: "unavailable",
+      csp_allowed: "unavailable",
+      source_match: "unavailable",
+    })),
+    dom: {
+      availability: "page_closed",
+      image_count: "unavailable",
+      fallback_count: "unavailable",
+      loaded_count: "unavailable",
+      dimensions_count: "unavailable",
+      global_image_count: "unavailable",
+      global_fallback_count: "unavailable",
+    },
+    csp: {
+      img_src_matches_expected: "unavailable",
+      img_src_violation_count: "unavailable",
+    },
+  }),
+  imageDiagnosticEvent(imageProjectTitle("iphone-13-webkit"), {
+    ...cloneImagePayload(),
+    project: "iphone-13-webkit",
+    probes: [0, 1].map((index) => ({
+      index,
+      request_count: "unavailable",
+      route_hit_count: "unavailable",
+      fulfilled: false,
+      status: "unavailable",
+      mime: "unavailable",
+      failure: "unavailable",
+      csp_allowed: "unavailable",
+      source_match: "unavailable",
+    })),
+    dom: {
+      availability: "unavailable",
+      image_count: "unavailable",
+      fallback_count: "unavailable",
+      loaded_count: "unavailable",
+      dimensions_count: "unavailable",
+      global_image_count: "unavailable",
+      global_fallback_count: "unavailable",
+    },
+    csp: {
+      img_src_matches_expected: "unavailable",
+      img_src_violation_count: "unavailable",
+    },
+  }),
+];
+assert.ok(firstImageSplit < secondImageSplit);
+assert.ok(secondImageSplit < desktopImageBytes.length);
+const imageDiagnosticReport = captureReport(allPassed, "passed", imageDiagnosticEvents);
+assert.equal(imageDiagnosticReport.status, "passed");
+const safeImageLines = reporterOutput.split("\n").filter((line) => line.startsWith("[candidate-image-diagnostic-safe]"));
+assert.equal(safeImageLines.length, 3);
+assert.equal(safeImageLines[0],
+  "[candidate-image-diagnostic-safe] journey=candidate:public-content-rendering@desktop-chromium project=desktop-chromium checkpoint=objective_icons"
+  + " probe0_requests=1 probe0_route_hits=1 probe0_fulfilled=true probe0_status=200 probe0_mime=image_png probe0_failure=none probe0_csp_allowed=true probe0_source_match=true"
+  + " probe1_requests=0 probe1_route_hits=0 probe1_fulfilled=false probe1_status=invalid probe1_mime=missing probe1_failure=not_requested probe1_csp_allowed=unavailable probe1_source_match=unavailable"
+  + " probe_image_count=2 probe_fallback_count=1 probe_loaded_count=1 probe_dimensions_count=2 global_image_count=12 global_fallback_count=1"
+  + " img_src_matches_expected=true img_src_violation_count=0");
+assert.ok(safeImageLines[1].includes("journey=candidate:public-content-rendering@pixel-5-chromium project=pixel-5-chromium"));
+assert.ok(safeImageLines[1].includes("probe_image_count=unavailable probe_fallback_count=unavailable"));
+assert.ok(safeImageLines[2].includes("journey=candidate:public-content-rendering@iphone-13-webkit project=iphone-13-webkit"));
+assert.doesNotMatch(reporterOutput, /\[candidate-image-diagnostic\] /u);
+assert.doesNotMatch(JSON.stringify(imageDiagnosticReport), /\[candidate-image-diagnostic\]/u);
+
+const maximumImagePayload = cloneImagePayload();
+maximumImagePayload.probes[0] = {
+  index: 0,
+  request_count: 255,
+  route_hit_count: 255,
+  fulfilled: true,
+  status: 599,
+  mime: "other",
+  failure: "unknown",
+  csp_allowed: "unavailable",
+  source_match: "unavailable",
+};
+maximumImagePayload.probes[1] = {
+  index: 1,
+  request_count: 1,
+  route_hit_count: 1,
+  fulfilled: false,
+  status: 403,
+  mime: "other_image",
+  failure: "blocked_csp",
+  csp_allowed: false,
+  source_match: false,
+};
+maximumImagePayload.dom = {
+  availability: "available",
+  image_count: 255,
+  fallback_count: 255,
+  loaded_count: 255,
+  dimensions_count: 255,
+  global_image_count: 255,
+  global_fallback_count: 255,
+};
+maximumImagePayload.csp.img_src_matches_expected = "unavailable";
+maximumImagePayload.csp.img_src_violation_count = 255;
+const maximumImageReport = captureReport(allPassed, "passed", [
+  imageDiagnosticEvent(imageDiagnosticTitle, maximumImagePayload),
+]);
+assert.equal(maximumImageReport.status, "passed");
+assert.equal((reporterOutput.match(/\[candidate-image-diagnostic-safe\]/gu) ?? []).length, 1);
+assert.ok(reporterOutput.includes("probe0_requests=255 probe0_route_hits=255 probe0_fulfilled=true probe0_status=599"));
+assert.ok(reporterOutput.includes("probe1_status=403 probe1_mime=other_image probe1_failure=blocked_csp probe1_csp_allowed=false probe1_source_match=false"));
+assert.ok(reporterOutput.includes("probe_image_count=255 probe_fallback_count=255 probe_loaded_count=255 probe_dimensions_count=255"));
+assert.ok(reporterOutput.includes("img_src_matches_expected=unavailable img_src_violation_count=255"));
+
+const acceptedImageFailures = ["blocked_cross_origin_policy", "blocked_client", "network", "decode", "other"];
+for (const failure of acceptedImageFailures) {
+  const payload = cloneImagePayload();
+  payload.probes[0] = {
+    ...payload.probes[0],
+    request_count: 1,
+    route_hit_count: 1,
+    fulfilled: false,
+    status: 403,
+    mime: "other_image",
+    failure,
+    csp_allowed: false,
+    source_match: false,
+  };
+  const failureReport = captureReport(allPassed, "passed", [
+    imageDiagnosticEvent(imageDiagnosticTitle, payload),
+  ]);
+  assert.equal(failureReport.status, "passed");
+  assert.ok(reporterOutput.includes(`probe0_failure=${failure}`));
+}
+
+const invalidImageEvent = (mutate, title = imageDiagnosticTitle) => {
+  const payload = cloneImagePayload();
+  mutate(payload);
+  return imageDiagnosticEvent(title, payload);
+};
+const oversizedImageLine = `${imageDiagnosticLine(imageDiagnosticPayload).slice(0, -1)}${" ".repeat(1024)}\n`;
+assert.ok(Buffer.byteLength(oversizedImageLine, "utf8") > 1024);
+const invalidImageEvents = [
+  { title: imageDiagnosticTitle, chunk: `${imageDiagnosticPrefix}{malformed-json}\n` },
+  { title: imageDiagnosticTitle, chunk: `${imageDiagnosticLine(imageDiagnosticPayload).trimEnd()}\r\n` },
+  { title: imageDiagnosticTitle, chunk: oversizedImageLine },
+  invalidImageEvent((payload) => {
+    payload.source = "https://private-image.local/assets/private-token";
+    payload.body = "PRIVATE_IMAGE_BODY_MARKER";
+    payload.raw_error = "PRIVATE_IMAGE_ERROR_MARKER";
+  }),
+  invalidImageEvent((payload) => { payload.project = "pixel-5-chromium"; }),
+  invalidImageEvent((payload) => { payload.project = "private-project"; }),
+  invalidImageEvent((payload) => { payload.checkpoint = "private-checkpoint"; }),
+  invalidImageEvent((payload) => { payload.probes.reverse(); }),
+  invalidImageEvent((payload) => { payload.probes.pop(); }),
+  invalidImageEvent((payload) => { payload.probes.push({ ...payload.probes[1], index: 2 }); }),
+  invalidImageEvent((payload) => { payload.probes[0].request_url = "https://private-image.local/"; }),
+  invalidImageEvent((payload) => { payload.dom.private_detail = "PRIVATE_IMAGE_BODY_MARKER"; }),
+  invalidImageEvent((payload) => { payload.csp.private_detail = "PRIVATE_IMAGE_ERROR_MARKER"; }),
+  invalidImageEvent((payload) => { payload.probes[0].request_count = 256; }),
+  invalidImageEvent((payload) => { payload.probes[0].request_count = -1; }),
+  invalidImageEvent((payload) => { payload.probes[0].request_count = 1.5; }),
+  invalidImageEvent((payload) => { payload.probes[0].route_hit_count = 2; }),
+  invalidImageEvent((payload) => { payload.probes[0].fulfilled = true; payload.probes[0].route_hit_count = 0; }),
+  invalidImageEvent((payload) => { payload.probes[0].status = 600; }),
+  invalidImageEvent((payload) => { payload.probes[0].status = 99; }),
+  invalidImageEvent((payload) => { payload.probes[0].mime = "image/png https://private-image.local/"; }),
+  invalidImageEvent((payload) => { payload.probes[0].failure = "PRIVATE_IMAGE_ERROR_MARKER"; }),
+  invalidImageEvent((payload) => { payload.probes[0].fulfilled = "true"; }),
+  invalidImageEvent((payload) => { payload.probes[0].csp_allowed = "true"; }),
+  invalidImageEvent((payload) => { payload.probes[0].source_match = "https://private-image.local/source"; }),
+  invalidImageEvent((payload) => { payload.probes[0].request_count = 0; payload.probes[0].failure = "none"; }),
+  invalidImageEvent((payload) => {
+    payload.probes[0].request_count = "unavailable";
+    payload.probes[0].route_hit_count = 0;
+  }),
+  invalidImageEvent((payload) => { payload.dom.image_count = 1; payload.dom.loaded_count = 2; }),
+  invalidImageEvent((payload) => { payload.dom.dimensions_count = 3; }),
+  invalidImageEvent((payload) => { payload.dom.availability = "unavailable"; }),
+  invalidImageEvent((payload) => { payload.dom.global_image_count = 256; }),
+  invalidImageEvent((payload) => { payload.csp.img_src_matches_expected = "true"; }),
+  invalidImageEvent((payload) => { payload.csp.img_src_violation_count = 256; }),
+  imageDiagnosticEvent("candidate:artifact-identity@desktop-chromium", cloneImagePayload()),
+  imageDiagnosticEvent("candidate:public-content-rendering@private-project", {
+    ...cloneImagePayload(),
+    project: "private-project",
+  }),
+];
+const rejectedImageReport = captureReport(allPassed, "passed", invalidImageEvents);
+assert.equal(rejectedImageReport.status, "passed");
+assert.equal((reporterOutput.match(/\[candidate-image-diagnostic-safe\]/gu) ?? []).length, 0);
+assert.doesNotMatch(reporterOutput, /\[candidate-image-diagnostic\] /u);
+assert.doesNotMatch(reporterOutput, /private-image\.local|private-token|PRIVATE_IMAGE_BODY_MARKER|PRIVATE_IMAGE_ERROR_MARKER/u);
+assert.doesNotMatch(JSON.stringify(rejectedImageReport), /private-image\.local|private-token|PRIVATE_IMAGE_BODY_MARKER|PRIVATE_IMAGE_ERROR_MARKER/u);
+
 const failures = [
   { message: "browserType.launch: Executable doesn't exist at /private/browser/path", family: "browsermissing", stage: "browser_startup" },
   { message: "Host system is missing dependencies to run browsers: libprivate.so.1", family: "dependency", stage: "browser_startup" },
