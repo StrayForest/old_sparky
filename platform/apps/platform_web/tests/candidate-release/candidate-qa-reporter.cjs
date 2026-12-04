@@ -21,7 +21,7 @@ const LIFECYCLE_DIAGNOSTIC_MAX_BYTES = 512;
 const LIFECYCLE_DIAGNOSTIC_LIMIT = 15;
 const LIFECYCLE_PHASES = new Set(["session_context_init", "user_workflow_cleanup"]);
 const REQUEST_FAILURE_DIAGNOSTIC_PREFIX = "[candidate-request-failure-diagnostic] ";
-const REQUEST_FAILURE_DIAGNOSTIC_MAX_BYTES = 1024;
+const REQUEST_FAILURE_DIAGNOSTIC_MAX_BYTES = 1536;
 const REQUEST_FAILURE_DIAGNOSTIC_LIMIT = 4;
 const REQUEST_FAILURE_FAMILIES = new Set([
   "home_page",
@@ -60,6 +60,15 @@ const REQUEST_FAILURE_KINDS = new Set([
   "other",
   "unknown",
 ]);
+const REQUEST_FAILURE_OWNERSHIPS = new Set([
+  "captured_active",
+  "captured_closed",
+  "started_during_navigation",
+  "started_during_page_close",
+  "outside_action",
+  "navigation",
+  "untracked",
+]);
 const REQUEST_FAILURE_DIAGNOSTIC_KEYS = new Set([
   "project",
   "journey",
@@ -68,7 +77,7 @@ const REQUEST_FAILURE_DIAGNOSTIC_KEYS = new Set([
   "failures",
   "truncated",
 ]);
-const REQUEST_FAILURE_ENTRY_KEYS = new Set(["family", "resource_type", "is_navigation", "failure", "count"]);
+const REQUEST_FAILURE_ENTRY_KEYS = new Set(["family", "resource_type", "is_navigation", "failure", "count", "ownership"]);
 const PROFILE_SELECTION_DIAGNOSTIC_PREFIX = "[candidate-profile-selection-diagnostic] ";
 const PROFILE_SELECTION_DIAGNOSTIC_MAX_BYTES = 512;
 const PROFILE_SELECTION_DIAGNOSTIC_LIMIT = 1;
@@ -81,6 +90,37 @@ const PROFILE_SELECTION_DIAGNOSTIC_KEYS = new Set([
   "locator_counts",
   "selected_flags",
   "selected_badge_count",
+]);
+const API_STATUS_DIAGNOSTIC_PREFIX = "[candidate-api-status-diagnostic] ";
+const API_STATUS_DIAGNOSTIC_MAX_BYTES = 512;
+const API_STATUS_DIAGNOSTIC_LIMIT = 1;
+const API_STATUS_DIAGNOSTIC_KEYS = new Set([
+  "project",
+  "journey",
+  "operation",
+  "expected_status",
+  "actual_status",
+]);
+const API_STATUS_OPERATIONS = new Set([
+  "tournament_create",
+  "registration_open",
+  "invite_create",
+  "organizer_join",
+  "invite_claim",
+  "helper_join",
+  "registration_close",
+  "ready_check_start",
+  "ready_check_vote",
+  "ready_check_close",
+  "captain_round_start",
+  "auto_assignment_enqueue",
+  "auto_assignment_poll",
+  "auto_assignment_publish",
+  "auto_assignment_lock",
+  "bracket_summary",
+  "match_schedule",
+  "final_tournament_read",
+  "final_bracket_read",
 ]);
 const LIFECYCLE_DIAGNOSTIC_KEYS = new Set([
   "project",
@@ -360,17 +400,18 @@ function writeRequestFailureDiagnostic(line, identity) {
       || !REQUEST_FAILURE_RESOURCE_TYPES.has(failure.resource_type)
       || typeof failure.is_navigation !== "boolean"
       || !REQUEST_FAILURE_KINDS.has(failure.failure)
+      || !REQUEST_FAILURE_OWNERSHIPS.has(failure.ownership)
       || !boundedCount(failure.count, 255)
       || failure.count < 1) return false;
     reportedFailureCount += failure.count;
   }
   if (payload.truncated
-    ? reportedFailureCount >= payload.failure_count
+    ? reportedFailureCount > payload.failure_count
     : reportedFailureCount !== payload.failure_count) return false;
 
   const failures = payload.failures.map((failure) => (
     `${failure.family}:${failure.resource_type}:${failure.is_navigation ? "navigation" : "subresource"}`
-    + `:${failure.failure}:${failure.count}`
+    + `:${failure.failure}:${failure.count}:${failure.ownership}`
   )).join(",");
   process.stdout.write(
     `[candidate-request-failure-safe] journey=${identity.id}`
@@ -432,6 +473,35 @@ function writeProfileSelectionDiagnostic(line, identity) {
     + ` locator_counts=${safeVector(payload.locator_counts)}`
     + ` selected_flags=${safeVector(payload.selected_flags)}`
     + ` selected_badge_count=${payload.selected_badge_count}\n`,
+  );
+  return true;
+}
+
+function writeApiStatusDiagnostic(line, identity) {
+  if (identity.id !== "candidate:user-workflow@desktop-chromium"
+    || !line.startsWith(API_STATUS_DIAGNOSTIC_PREFIX)
+    || line.includes("\r")
+    || Buffer.byteLength(`${line}\n`, "utf8") > API_STATUS_DIAGNOSTIC_MAX_BYTES) return false;
+  let payload;
+  try {
+    payload = JSON.parse(line.slice(API_STATUS_DIAGNOSTIC_PREFIX.length));
+  } catch {
+    return false;
+  }
+  if (!exactKeys(payload, API_STATUS_DIAGNOSTIC_KEYS)
+    || payload.project !== "desktop-chromium"
+    || payload.journey !== "candidate:user-workflow"
+    || !API_STATUS_OPERATIONS.has(payload.operation)
+    || !Number.isSafeInteger(payload.expected_status)
+    || payload.expected_status < 100
+    || payload.expected_status > 599
+    || !Number.isSafeInteger(payload.actual_status)
+    || payload.actual_status < 100
+    || payload.actual_status > 599) return false;
+  process.stdout.write(
+    `[candidate-api-status-safe] journey=${identity.id} project=desktop-chromium`
+    + ` operation=${payload.operation} expected_status=${payload.expected_status}`
+    + ` actual_status=${payload.actual_status}\n`,
   );
   return true;
 }
@@ -583,6 +653,7 @@ function createCandidateRequestCancellationTracker(origin) {
   const inFlightRequests = new Map();
   const activeScopesByPage = new Map();
   const scopeRecords = new WeakMap();
+  let contextCleared = false;
   const isObjectIdentity = (value) => value !== null
     && (typeof value === "object" || typeof value === "function");
 
@@ -594,35 +665,62 @@ function createCandidateRequestCancellationTracker(origin) {
   }
 
   function requestStarted(pageKey, requestKey, details) {
-    if (!isObjectIdentity(pageKey) || !isObjectIdentity(requestKey)
+    if (contextCleared || !isObjectIdentity(pageKey) || !isObjectIdentity(requestKey)
       || !allowedOrigin || inFlightRequests.has(requestKey)
-      || !details || typeof details.url !== "string" || details.isNavigation !== false) return false;
+      || !details || typeof details.url !== "string"
+      || typeof details.isNavigation !== "boolean") return false;
     let requestOrigin = null;
     try { requestOrigin = new URL(details.url).origin; } catch { /* fail closed for malformed URLs */ }
+    if (!requestOrigin) return false;
+    if (details.isNavigation) {
+      inFlightRequests.set(requestKey, {
+        pageKey,
+        isNavigation: true,
+        ownership: "navigation",
+        ownerScope: null,
+        cancellationConsumed: false,
+      });
+      return true;
+    }
     if (requestOrigin !== allowedOrigin) return false;
-    inFlightRequests.set(requestKey, { pageKey });
+    const activeScope = activeScopesByPage.get(pageKey);
+    inFlightRequests.set(requestKey, {
+      pageKey,
+      isNavigation: false,
+      ownership: activeScope ? `started_during_${activeScope.action}` : "outside_action",
+      ownerScope: null,
+      cancellationConsumed: false,
+    });
     return true;
   }
 
   function requestFinished(requestKey) {
+    if (contextCleared) return false;
     const request = inFlightRequests.get(requestKey);
     if (!request) return false;
     inFlightRequests.delete(requestKey);
-    activeScopesByPage.get(request.pageKey)?.requestKeys.delete(requestKey);
+    request.ownerScope?.requestKeys.delete(requestKey);
     return true;
   }
 
   function beginOwnedAction(pageKey, action) {
-    if (!isObjectIdentity(pageKey) || !["navigation", "page_close"].includes(action)) return null;
+    if (contextCleared || !isObjectIdentity(pageKey) || !["navigation", "page_close"].includes(action)) return null;
     if (activeScopesByPage.has(pageKey)) {
       throw new Error("Candidate request cancellation scope is already active.");
     }
     const requestKeys = new Set();
+    const scope = { pageKey, action, requestKeys, active: true };
     for (const [requestKey, request] of inFlightRequests) {
-      if (request.pageKey === pageKey) requestKeys.add(requestKey);
+      if (request.pageKey === pageKey
+        && !request.isNavigation
+        && request.ownership === "outside_action"
+        && request.ownerScope === null) {
+        request.ownership = "captured_active";
+        request.ownerScope = scope;
+        requestKeys.add(requestKey);
+      }
     }
     const token = Object.freeze({});
-    const scope = { pageKey, action, requestKeys, active: true };
     scopeRecords.set(token, scope);
     activeScopesByPage.set(pageKey, scope);
     return token;
@@ -633,7 +731,12 @@ function createCandidateRequestCancellationTracker(origin) {
     const scope = scopeRecords.get(token);
     if (!scope?.active || activeScopesByPage.get(scope.pageKey) !== scope) return false;
     scope.active = false;
-    scope.requestKeys.clear();
+    for (const requestKey of scope.requestKeys) {
+      const request = inFlightRequests.get(requestKey);
+      if (request?.ownerScope === scope && request.ownership === "captured_active") {
+        request.ownership = "captured_closed";
+      }
+    }
     activeScopesByPage.delete(scope.pageKey);
     return true;
   }
@@ -641,10 +744,28 @@ function createCandidateRequestCancellationTracker(origin) {
   function isExpectedCancellation(requestKey, engine, errorText) {
     const request = inFlightRequests.get(requestKey);
     if (!request || !isRecognizedCancellation(engine, errorText)) return false;
-    const scope = activeScopesByPage.get(request.pageKey);
-    if (!scope?.active || !scope.requestKeys.has(requestKey)) return false;
-    scope.requestKeys.delete(requestKey);
+    if (request.cancellationConsumed
+      || !["captured_active", "captured_closed"].includes(request.ownership)
+      || !request.ownerScope) return false;
+    request.cancellationConsumed = true;
     return true;
+  }
+
+  function failureOwnership(requestKey) {
+    return inFlightRequests.get(requestKey)?.ownership ?? "untracked";
+  }
+
+  function clearContext() {
+    contextCleared = true;
+    for (const scope of activeScopesByPage.values()) {
+      scope.active = false;
+      scope.requestKeys.clear();
+    }
+    activeScopesByPage.clear();
+    for (const [requestKey, request] of inFlightRequests) {
+      request.ownerScope?.requestKeys.delete(requestKey);
+    }
+    inFlightRequests.clear();
   }
 
   return Object.freeze({
@@ -652,6 +773,8 @@ function createCandidateRequestCancellationTracker(origin) {
     requestFinished,
     beginOwnedAction,
     endOwnedAction,
+    failureOwnership,
+    clearContext,
     isRecognizedCancellation,
     isExpectedCancellation,
   });
@@ -794,6 +917,8 @@ class CandidateQaReporter {
     this.requestFailureDiagnosticCounts = new Map();
     this.profileSelectionDiagnosticBuffers = new Map();
     this.profileSelectionDiagnosticCounts = new Map();
+    this.apiStatusDiagnosticBuffers = new Map();
+    this.apiStatusDiagnosticCounts = new Map();
   }
 
   onStdOut(chunk, test) {
@@ -882,6 +1007,25 @@ class CandidateQaReporter {
         this.profileSelectionDiagnosticBuffers.delete(identity.id);
       }
     }
+    const apiStatusCount = this.apiStatusDiagnosticCounts.get(identity.id) ?? 0;
+    if (apiStatusCount < API_STATUS_DIAGNOSTIC_LIMIT) {
+      const apiStatusState = this.apiStatusDiagnosticBuffers.get(identity.id)
+        ?? { line: "", bytes: 0, dropping: false };
+      const accepted = consumeBoundedDiagnosticLines(
+        apiStatusState,
+        text,
+        identity,
+        API_STATUS_DIAGNOSTIC_LIMIT - apiStatusCount,
+        API_STATUS_DIAGNOSTIC_MAX_BYTES,
+        writeApiStatusDiagnostic,
+      );
+      if (accepted > 0) this.apiStatusDiagnosticCounts.set(identity.id, apiStatusCount + accepted);
+      if (apiStatusState.line || apiStatusState.dropping) {
+        this.apiStatusDiagnosticBuffers.set(identity.id, apiStatusState);
+      } else {
+        this.apiStatusDiagnosticBuffers.delete(identity.id);
+      }
+    }
   }
 
   onTestEnd(test, result) {
@@ -892,6 +1036,7 @@ class CandidateQaReporter {
     this.lifecycleDiagnosticBuffers.delete(title);
     this.requestFailureDiagnosticBuffers.delete(title);
     this.profileSelectionDiagnosticBuffers.delete(title);
+    this.apiStatusDiagnosticBuffers.delete(title);
     const outcome = result.status;
     const previous = this.tests.get(title);
     const diagnostic = outcome === "passed" && result.retry > 0 && previous

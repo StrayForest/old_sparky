@@ -732,8 +732,8 @@ const requestDiagnosticPayload = (overrides = {}) => ({
   checkpoint: "policy_requests",
   failure_count: 3,
   failures: [
-    { family: "content_api", resource_type: "xhr", is_navigation: false, failure: "connection", count: 2 },
-    { family: "document", resource_type: "document", is_navigation: true, failure: "blocked_response_policy", count: 1 },
+    { family: "content_api", resource_type: "xhr", is_navigation: false, failure: "connection", count: 2, ownership: "outside_action" },
+    { family: "document", resource_type: "document", is_navigation: true, failure: "blocked_response_policy", count: 1, ownership: "navigation" },
   ],
   truncated: false,
   ...overrides,
@@ -748,7 +748,7 @@ const requestDiagnosticLineAtBytes = (payload, byteLength) => {
 };
 const requestSafeLine = "[candidate-request-failure-safe] journey=candidate:public-content-rendering@desktop-chromium"
   + " checkpoint=policy_requests failure_count=3 truncated=false"
-  + " failures=content_api:xhr:subresource:connection:2,document:document:navigation:blocked_response_policy:1\n";
+  + " failures=content_api:xhr:subresource:connection:2:outside_action,document:document:navigation:blocked_response_policy:1:navigation\n";
 const validRequestLine = requestDiagnosticLine(requestDiagnosticPayload());
 const requestSplitBytes = Buffer.from(validRequestLine, "utf8");
 const requestSplitAt = Math.floor(requestSplitBytes.length / 2);
@@ -764,27 +764,27 @@ assert.doesNotMatch(JSON.stringify(requestSplitReport), /\[candidate-request-fai
 
 const minimumRequestPayload = requestDiagnosticPayload({
   failure_count: 1,
-  failures: [{ family: "local_other", resource_type: "other", is_navigation: false, failure: "other", count: 1 }],
+  failures: [{ family: "local_other", resource_type: "other", is_navigation: false, failure: "other", count: 1, ownership: "outside_action" }],
 });
 const minimumRequestReport = captureReport(allPassed, "passed", [
   requestDiagnosticEvent(requestDiagnosticTitle, minimumRequestPayload),
 ]);
 assert.equal(minimumRequestReport.status, "passed");
-assert.ok(reporterOutput.includes("failure_count=1 truncated=false failures=local_other:other:subresource:other:1\n"));
+assert.ok(reporterOutput.includes("failure_count=1 truncated=false failures=local_other:other:subresource:other:1:outside_action\n"));
 
 const externalOriginRequestReport = captureReport(allPassed, "passed", [
   requestDiagnosticEvent(requestDiagnosticTitle, requestDiagnosticPayload({
     failure_count: 1,
-    failures: [{ family: "external_origin", resource_type: "image", is_navigation: false, failure: "blocked_client", count: 1 }],
+    failures: [{ family: "external_origin", resource_type: "image", is_navigation: false, failure: "blocked_client", count: 1, ownership: "untracked" }],
   })),
 ]);
 assert.equal(externalOriginRequestReport.status, "passed");
 assert.ok(reporterOutput.includes(
-  "checkpoint=policy_requests failure_count=1 truncated=false failures=external_origin:image:subresource:blocked_client:1\n",
+  "checkpoint=policy_requests failure_count=1 truncated=false failures=external_origin:image:subresource:blocked_client:1:untracked\n",
 ));
 
-const requestExactLimitLine = requestDiagnosticLineAtBytes(requestDiagnosticPayload(), 1024);
-assert.equal(Buffer.byteLength(requestExactLimitLine, "utf8"), 1024);
+const requestExactLimitLine = requestDiagnosticLineAtBytes(requestDiagnosticPayload(), 1536);
+assert.equal(Buffer.byteLength(requestExactLimitLine, "utf8"), 1536);
 const exactLimitRequestReport = captureReport(allPassed, "passed", [
   { title: requestDiagnosticTitle, chunk: requestExactLimitLine },
 ]);
@@ -794,14 +794,14 @@ assert.ok(reporterOutput.includes(requestSafeLine));
 
 const requestMaximumCountPayload = requestDiagnosticPayload({
   failure_count: 255,
-  failures: [{ family: "other_api", resource_type: "other", is_navigation: false, failure: "unknown", count: 255 }],
+  failures: [{ family: "other_api", resource_type: "other", is_navigation: false, failure: "unknown", count: 255, ownership: "outside_action" }],
 });
 const maximumRequestReport = captureReport(allPassed, "passed", [
   requestDiagnosticEvent(requestDiagnosticTitle, requestMaximumCountPayload),
 ]);
 assert.equal(maximumRequestReport.status, "passed");
 assert.ok(reporterOutput.includes(
-  "checkpoint=policy_requests failure_count=255 truncated=false failures=other_api:other:subresource:unknown:255\n",
+  "checkpoint=policy_requests failure_count=255 truncated=false failures=other_api:other:subresource:unknown:255:outside_action\n",
 ));
 
 const truncatedRequestPayload = requestDiagnosticPayload({
@@ -812,7 +812,13 @@ const truncatedRequestReport = captureReport(allPassed, "passed", [
   requestDiagnosticEvent(requestDiagnosticTitle, truncatedRequestPayload),
 ]);
 assert.equal(truncatedRequestReport.status, "passed");
-assert.ok(reporterOutput.includes("checkpoint=policy_requests failure_count=4 truncated=true failures=content_api:xhr:subresource:connection:2,document:document:navigation:blocked_response_policy:1\n"));
+assert.ok(reporterOutput.includes("checkpoint=policy_requests failure_count=4 truncated=true failures=content_api:xhr:subresource:connection:2:outside_action,document:document:navigation:blocked_response_policy:1:navigation\n"));
+
+const equalTruncatedRequestReport = captureReport(allPassed, "passed", [
+  requestDiagnosticEvent(requestDiagnosticTitle, requestDiagnosticPayload({ truncated: true })),
+]);
+assert.equal(equalTruncatedRequestReport.status, "passed");
+assert.ok(reporterOutput.includes("failure_count=3 truncated=true failures=content_api:xhr:subresource:connection:2:outside_action,document:document:navigation:blocked_response_policy:1:navigation\n"));
 
 const requestEightFailuresPayload = requestDiagnosticPayload({
   failure_count: 8,
@@ -822,6 +828,7 @@ const requestEightFailuresPayload = requestDiagnosticPayload({
     is_navigation: index === 0,
     failure: "other",
     count: 1,
+    ownership: ["captured_active", "captured_closed", "started_during_navigation", "started_during_page_close", "outside_action", "navigation", "untracked", "captured_active"][index],
   })),
 });
 const eightFailureReport = captureReport(allPassed, "passed", [
@@ -830,8 +837,29 @@ const eightFailureReport = captureReport(allPassed, "passed", [
 assert.equal(eightFailureReport.status, "passed");
 assert.equal((reporterOutput.match(/\[candidate-request-failure-safe\]/gu) ?? []).length, 1);
 assert.ok(reporterOutput.includes("failure_count=8 truncated=false"));
-assert.ok(reporterOutput.includes("home_page:xhr:navigation:other:1"));
-assert.ok(reporterOutput.includes("next_runtime:xhr:subresource:other:1"));
+assert.ok(reporterOutput.includes("home_page:xhr:navigation:other:1:captured_active"));
+assert.ok(reporterOutput.includes("next_runtime:xhr:subresource:other:1:captured_active"));
+
+const worstCaseRequestPayload = requestDiagnosticPayload({
+  failure_count: 255,
+  failures: Array.from({ length: 8 }, (_, index) => ({
+    family: ["external_origin", "tournament_api", "profile_api", "content_api", "auth_api", "other_api", "next_static", "document"][index],
+    resource_type: index % 2 === 0 ? "stylesheet" : "document",
+    is_navigation: index === 5,
+    failure: "blocked_response_policy",
+    count: index === 0 ? 248 : 1,
+    ownership: ["started_during_navigation", "started_during_page_close", "captured_active", "captured_closed", "outside_action", "navigation", "untracked", "started_during_navigation"][index],
+  })),
+});
+const worstCaseRequestLine = requestDiagnosticLine(worstCaseRequestPayload);
+assert.ok(Buffer.byteLength(worstCaseRequestLine, "utf8") <= 1536);
+const worstCaseRequestReport = captureReport(allPassed, "passed", [
+  { title: requestDiagnosticTitle, chunk: worstCaseRequestLine },
+]);
+assert.equal(worstCaseRequestReport.status, "passed");
+assert.equal((reporterOutput.match(/\[candidate-request-failure-safe\]/gu) ?? []).length, 1);
+assert.ok(reporterOutput.includes("failure_count=255 truncated=false"));
+assert.ok(reporterOutput.includes("external_origin:stylesheet:subresource:blocked_response_policy:248:started_during_navigation"));
 
 const requestCapReport = captureReport(allPassed, "passed", [
   { title: requestDiagnosticTitle, chunk: validRequestLine.repeat(4) },
@@ -843,8 +871,8 @@ const cappedRequestLines = reporterOutput.split("\n")
 assert.equal(cappedRequestLines.length, 4);
 assert.ok(cappedRequestLines.every((line) => `${line}\n` === requestSafeLine));
 
-const oversizedRequestLine = requestDiagnosticLineAtBytes(requestDiagnosticPayload(), 1025);
-assert.equal(Buffer.byteLength(oversizedRequestLine, "utf8"), 1025);
+const oversizedRequestLine = requestDiagnosticLineAtBytes(requestDiagnosticPayload(), 1537);
+assert.equal(Buffer.byteLength(oversizedRequestLine, "utf8"), 1537);
 const invalidRequestPayload = (mutate) => {
   const payload = JSON.parse(JSON.stringify(requestDiagnosticPayload()));
   mutate(payload);
@@ -875,12 +903,13 @@ const invalidRequestEvents = [
     payload.failure_count = 9;
   }),
   invalidRequestPayload((payload) => { payload.failure_count = 4; }),
-  invalidRequestPayload((payload) => { payload.truncated = true; }),
   invalidRequestPayload((payload) => { payload.truncated = true; payload.failure_count = 2; }),
   invalidRequestPayload((payload) => { payload.failures[0].family = "private_family"; }),
   invalidRequestPayload((payload) => { payload.failures[0].resource_type = "private_resource"; }),
   invalidRequestPayload((payload) => { payload.failures[0].is_navigation = "true"; }),
   invalidRequestPayload((payload) => { payload.failures[0].failure = "private_error"; }),
+  invalidRequestPayload((payload) => { payload.failures[0].ownership = "private_ownership"; }),
+  invalidRequestPayload((payload) => { delete payload.failures[0].ownership; }),
   invalidRequestPayload((payload) => { payload.failures[0].count = 0; }),
   invalidRequestPayload((payload) => { payload.failures[0].count = 256; }),
   invalidRequestPayload((payload) => { payload.failures[0].count = -1; }),
@@ -1047,6 +1076,130 @@ assert.equal((reporterOutput.match(/\[candidate-profile-selection-safe\]/gu) ?? 
 assert.doesNotMatch(reporterOutput, /\[candidate-profile-selection-diagnostic\] |PRIVATE_HERO_NAME|PRIVATE_DOM_TEXT|PRIVATE_PROFILE_BODY|PRIVATE_PROFILE_TOKEN|private-checkpoint/u);
 assert.doesNotMatch(JSON.stringify(rejectedProfileSelectionReport), /\[candidate-profile-selection-diagnostic\]|PRIVATE_HERO_NAME|PRIVATE_DOM_TEXT|PRIVATE_PROFILE_BODY|PRIVATE_PROFILE_TOKEN/u);
 
+const apiStatusDiagnosticPrefix = "[candidate-api-status-diagnostic] ";
+const apiStatusTitle = "candidate:user-workflow@desktop-chromium";
+const apiStatusOperations = [
+  "tournament_create",
+  "registration_open",
+  "invite_create",
+  "organizer_join",
+  "invite_claim",
+  "helper_join",
+  "registration_close",
+  "ready_check_start",
+  "ready_check_vote",
+  "ready_check_close",
+  "captain_round_start",
+  "auto_assignment_enqueue",
+  "auto_assignment_poll",
+  "auto_assignment_publish",
+  "auto_assignment_lock",
+  "bracket_summary",
+  "match_schedule",
+  "final_tournament_read",
+  "final_bracket_read",
+];
+const apiStatusPayload = (overrides = {}) => ({
+  project: "desktop-chromium",
+  journey: "candidate:user-workflow",
+  operation: "tournament_create",
+  expected_status: 201,
+  actual_status: 409,
+  ...overrides,
+});
+const apiStatusLine = (payload) => `${apiStatusDiagnosticPrefix}${JSON.stringify(payload)}\n`;
+const apiStatusEvent = (payload, title = apiStatusTitle) => ({ title, chunk: apiStatusLine(payload) });
+const apiStatusLineAtBytes = (payload, byteLength) => {
+  const line = apiStatusLine(payload);
+  const padding = byteLength - Buffer.byteLength(line, "utf8");
+  assert.ok(padding >= 0);
+  return `${line.slice(0, -1)}${" ".repeat(padding)}\n`;
+};
+const apiStatusSafeLine = "[candidate-api-status-safe] journey=candidate:user-workflow@desktop-chromium"
+  + " project=desktop-chromium operation=tournament_create expected_status=201 actual_status=409\n";
+const validApiStatusLine = apiStatusLine(apiStatusPayload());
+const apiStatusSplitBytes = Buffer.from(validApiStatusLine, "utf8");
+const apiStatusSplitAt = Math.floor(apiStatusSplitBytes.length / 2);
+const apiStatusSplitReport = captureReport(allPassed, "passed", [
+  { title: apiStatusTitle, chunk: apiStatusSplitBytes.subarray(0, apiStatusSplitAt) },
+  { title: apiStatusTitle, chunk: apiStatusSplitBytes.subarray(apiStatusSplitAt) },
+]);
+assert.equal(apiStatusSplitReport.status, "passed");
+assert.equal((reporterOutput.match(/\[candidate-api-status-safe\]/gu) ?? []).length, 1);
+assert.ok(reporterOutput.includes(apiStatusSafeLine));
+assert.doesNotMatch(reporterOutput, /\[candidate-api-status-diagnostic\] /u);
+assert.doesNotMatch(JSON.stringify(apiStatusSplitReport), /\[candidate-api-status-diagnostic\]/u);
+
+for (const operation of apiStatusOperations) {
+  const operationReport = captureReport(allPassed, "passed", [apiStatusEvent(apiStatusPayload({ operation }))]);
+  assert.equal(operationReport.status, "passed");
+  assert.equal((reporterOutput.match(/\[candidate-api-status-safe\]/gu) ?? []).length, 1);
+  assert.ok(reporterOutput.includes(`operation=${operation} expected_status=201 actual_status=409`));
+}
+
+const statusBoundariesReport = captureReport(allPassed, "passed", [apiStatusEvent(apiStatusPayload({
+  expected_status: 100,
+  actual_status: 599,
+}))]);
+assert.equal(statusBoundariesReport.status, "passed");
+assert.ok(reporterOutput.includes("expected_status=100 actual_status=599\n"));
+
+const exactLimitApiStatusLine = apiStatusLineAtBytes(apiStatusPayload(), 512);
+assert.equal(Buffer.byteLength(exactLimitApiStatusLine, "utf8"), 512);
+const exactLimitApiStatusReport = captureReport(allPassed, "passed", [{
+  title: apiStatusTitle,
+  chunk: exactLimitApiStatusLine,
+}]);
+assert.equal(exactLimitApiStatusReport.status, "passed");
+assert.ok(reporterOutput.includes(apiStatusSafeLine));
+
+const apiStatusCapReport = captureReport(allPassed, "passed", [
+  { title: apiStatusTitle, chunk: `${validApiStatusLine}${apiStatusLine(apiStatusPayload({ operation: "bracket_summary" }))}` },
+  apiStatusEvent(apiStatusPayload({ operation: "final_bracket_read" })),
+]);
+assert.equal(apiStatusCapReport.status, "passed");
+assert.equal((reporterOutput.match(/\[candidate-api-status-safe\]/gu) ?? []).length, 1);
+assert.ok(reporterOutput.includes(apiStatusSafeLine));
+
+const oversizedApiStatusLine = apiStatusLineAtBytes(apiStatusPayload(), 513);
+assert.equal(Buffer.byteLength(oversizedApiStatusLine, "utf8"), 513);
+const invalidApiStatusPayload = (mutate) => {
+  const payload = JSON.parse(JSON.stringify(apiStatusPayload()));
+  mutate(payload);
+  return apiStatusEvent(payload);
+};
+const invalidApiStatusEvents = [
+  { title: apiStatusTitle, chunk: `${apiStatusDiagnosticPrefix}{malformed-json}\n` },
+  { title: apiStatusTitle, chunk: `${validApiStatusLine.trimEnd()}\r\n` },
+  { title: apiStatusTitle, chunk: oversizedApiStatusLine },
+  invalidApiStatusPayload((payload) => {
+    payload.private_path = "/private/api-route";
+    payload.request_url = "https://private.invalid/private-token";
+    payload.error = "PRIVATE_API_ERROR";
+    payload.body = "PRIVATE_API_BODY";
+  }),
+  invalidApiStatusPayload((payload) => { payload.project = "pixel-5-chromium"; }),
+  invalidApiStatusPayload((payload) => { payload.journey = "candidate:artifact-identity"; }),
+  invalidApiStatusPayload((payload) => { payload.operation = "private_operation"; }),
+  invalidApiStatusPayload((payload) => { payload.expected_status = 99; }),
+  invalidApiStatusPayload((payload) => { payload.expected_status = 600; }),
+  invalidApiStatusPayload((payload) => { payload.expected_status = true; }),
+  invalidApiStatusPayload((payload) => { payload.expected_status = 201.5; }),
+  invalidApiStatusPayload((payload) => { payload.expected_status = "201"; }),
+  invalidApiStatusPayload((payload) => { payload.actual_status = 99; }),
+  invalidApiStatusPayload((payload) => { payload.actual_status = 600; }),
+  invalidApiStatusPayload((payload) => { payload.actual_status = false; }),
+  invalidApiStatusPayload((payload) => { delete payload.expected_status; }),
+  invalidApiStatusPayload((payload) => { payload.checkpoint = "private-checkpoint"; }),
+  apiStatusEvent(apiStatusPayload(), "candidate:artifact-identity@desktop-chromium"),
+  apiStatusEvent({ ...apiStatusPayload(), project: "pixel-5-chromium" }),
+];
+const rejectedApiStatusReport = captureReport(allPassed, "passed", invalidApiStatusEvents);
+assert.equal(rejectedApiStatusReport.status, "passed");
+assert.equal((reporterOutput.match(/\[candidate-api-status-safe\]/gu) ?? []).length, 0);
+assert.doesNotMatch(reporterOutput, /\[candidate-api-status-diagnostic\] |private\.invalid|private-token|PRIVATE_API_ERROR|PRIVATE_API_BODY|private-checkpoint/u);
+assert.doesNotMatch(JSON.stringify(rejectedApiStatusReport), /\[candidate-api-status-diagnostic\]|private\.invalid|private-token|PRIVATE_API_ERROR|PRIVATE_API_BODY/u);
+
 const settleCandidateLifecycle = Reporter.settleCandidateLifecycle;
 assert.equal(typeof settleCandidateLifecycle, "function");
 const createCandidateRequestCancellationTracker = Reporter.createCandidateRequestCancellationTracker;
@@ -1073,6 +1226,7 @@ assert.equal(cancellationTracker.requestStarted(pageInContextOne, inflightForNav
   url: `${candidateOrigin}/api/v1/content/patch-index?private-token=not-printed`,
   isNavigation: false,
 }), true);
+assert.equal(cancellationTracker.failureOwnership(inflightForNavigation), "outside_action");
 assert.equal(cancellationTracker.requestStarted(pageInContextTwo, inflightForClose, {
   url: `${candidateOrigin}/_next/static/private-bundle.js`,
   isNavigation: false,
@@ -1095,7 +1249,8 @@ const mainFrameRequest = Object.freeze({ request: "main-frame" });
 assert.equal(cancellationTracker.requestStarted(pageInContextOne, mainFrameRequest, {
   url: `${candidateOrigin}/profile/me`,
   isNavigation: true,
-}), false);
+}), true);
+assert.equal(cancellationTracker.failureOwnership(mainFrameRequest), "navigation");
 const unknownNavigationKind = Object.freeze({ request: "unknown-navigation-kind" });
 assert.equal(cancellationTracker.requestStarted(pageInContextOne, unknownNavigationKind, {
   url: `${candidateOrigin}/api/v1/content/patch-index`,
@@ -1105,6 +1260,7 @@ assert.equal(cancellationTracker.requestStarted(pageInContextOne, crossOriginReq
   url: "https://external.invalid/private-image.png",
   isNavigation: false,
 }), false);
+assert.equal(cancellationTracker.failureOwnership(crossOriginRequest), "untracked");
 const malformedUrlRequest = Object.freeze({ request: "malformed-url" });
 assert.equal(cancellationTracker.requestStarted(pageInContextOne, malformedUrlRequest, {
   url: "not a URL",
@@ -1114,6 +1270,8 @@ assert.equal(cancellationTracker.requestStarted(pageInContextOne, malformedUrlRe
 const navigationScope = cancellationTracker.beginOwnedAction(pageInContextOne, "navigation");
 assert.ok(navigationScope && Object.isFrozen(navigationScope));
 assert.deepEqual(Object.keys(navigationScope), []);
+assert.equal(cancellationTracker.failureOwnership(inflightForNavigation), "captured_active");
+assert.equal(cancellationTracker.failureOwnership(mainFrameRequest), "navigation");
 assert.equal(cancellationTracker.isExpectedCancellation(inflightForNavigation, "webkit", "net::ERR_ABORTED"), false);
 assert.equal(cancellationTracker.isExpectedCancellation(inflightForNavigation, "chromium", "canceled"), false);
 assert.equal(cancellationTracker.isExpectedCancellation(inflightForNavigation, "chromium", "some unknown failure"), false);
@@ -1124,13 +1282,22 @@ assert.equal(cancellationTracker.requestStarted(pageInContextOne, newDuringNavig
   url: `${candidateOrigin}/api/v1/content/patches/new`,
   isNavigation: false,
 }), true);
+assert.equal(cancellationTracker.failureOwnership(newDuringNavigation), "started_during_navigation");
 assert.equal(cancellationTracker.isExpectedCancellation(newDuringNavigation, "chromium", "net::ERR_ABORTED"), false);
 assert.equal(cancellationTracker.isExpectedCancellation(inflightForClose, "webkit", "Request cancelled"), false);
 
 const closeScope = cancellationTracker.beginOwnedAction(pageInContextTwo, "page_close");
 assert.ok(closeScope && Object.isFrozen(closeScope));
+assert.equal(cancellationTracker.failureOwnership(inflightForClose), "captured_active");
 assert.equal(cancellationTracker.isExpectedCancellation(inflightForClose, "webkit", "net::ERR_ABORTED"), false);
 assert.equal(cancellationTracker.isExpectedCancellation(inflightForClose, "webkit", "Request canceled"), false);
+const newDuringClose = Object.freeze({ request: "started-during-page-close" });
+assert.equal(cancellationTracker.requestStarted(pageInContextTwo, newDuringClose, {
+  url: `${candidateOrigin}/api/v1/content/patches/new`,
+  isNavigation: false,
+}), true);
+assert.equal(cancellationTracker.failureOwnership(newDuringClose), "started_during_page_close");
+assert.equal(cancellationTracker.isExpectedCancellation(newDuringClose, "webkit", "Request cancelled"), false);
 assert.equal(cancellationTracker.isExpectedCancellation(inflightForClose, "webkit", "Request cancelled"), true);
 assert.equal(cancellationTracker.isExpectedCancellation(inflightForClose, "webkit", "Request cancelled"), false);
 assert.equal(cancellationTracker.requestFinished(inflightForNavigation), true);
@@ -1138,6 +1305,8 @@ assert.equal(cancellationTracker.requestFinished(inflightForClose), true);
 assert.equal(cancellationTracker.endOwnedAction(navigationScope), true);
 assert.equal(cancellationTracker.endOwnedAction(closeScope), true);
 assert.equal(cancellationTracker.endOwnedAction(navigationScope), false);
+assert.equal(cancellationTracker.requestFinished(mainFrameRequest), true);
+assert.equal(cancellationTracker.requestFinished(newDuringClose), true);
 assert.equal(cancellationTracker.isExpectedCancellation(newDuringNavigation, "chromium", "net::ERR_ABORTED"), false);
 assert.equal(cancellationTracker.requestFinished(newDuringNavigation), true);
 
@@ -1148,18 +1317,24 @@ assert.equal(cancellationTracker.requestStarted(pageInContextOne, expiredRequest
 }), true);
 const expiredScope = cancellationTracker.beginOwnedAction(pageInContextOne, "page_close");
 assert.equal(cancellationTracker.endOwnedAction(expiredScope), true);
-assert.equal(cancellationTracker.isExpectedCancellation(expiredRequest, "chromium", "net::ERR_ABORTED"), false);
-assert.equal(cancellationTracker.requestFinished(expiredRequest), true);
+assert.equal(cancellationTracker.failureOwnership(expiredRequest), "captured_closed");
 const freshRequest = Object.freeze({ request: "fresh-scope" });
 assert.equal(cancellationTracker.requestStarted(pageInContextOne, freshRequest, {
   url: `${candidateOrigin}/api/v1/profile/me`,
   isNavigation: false,
 }), true);
+assert.equal(cancellationTracker.failureOwnership(freshRequest), "outside_action");
 const freshScope = cancellationTracker.beginOwnedAction(pageInContextOne, "navigation");
 assert.equal(cancellationTracker.endOwnedAction(expiredScope), false);
+assert.equal(cancellationTracker.failureOwnership(expiredRequest), "captured_closed");
+assert.equal(cancellationTracker.failureOwnership(freshRequest), "captured_active");
+assert.equal(cancellationTracker.isExpectedCancellation(expiredRequest, "chromium", "net::ERR_ABORTED"), true);
+assert.equal(cancellationTracker.isExpectedCancellation(expiredRequest, "chromium", "net::ERR_ABORTED"), false);
+assert.equal(cancellationTracker.requestFinished(expiredRequest), true);
 assert.equal(cancellationTracker.isExpectedCancellation(freshRequest, "chromium", "net::ERR_ABORTED"), true);
 assert.equal(cancellationTracker.endOwnedAction(freshScope), true);
 assert.equal(cancellationTracker.requestFinished(freshRequest), true);
+assert.equal(cancellationTracker.failureOwnership(freshRequest), "untracked");
 
 const overlapRequest = Object.freeze({ request: "overlap-boundary" });
 assert.equal(cancellationTracker.requestStarted(pageInContextOne, overlapRequest, {
@@ -1177,6 +1352,26 @@ assert.equal(cancellationTracker.endOwnedAction(activeOverlapScope), true);
 assert.equal(cancellationTracker.beginOwnedAction(pageInContextOne, "preview_close"), null);
 assert.equal(cancellationTracker.endOwnedAction(Object.freeze({})), false);
 assert.equal(cancellationTracker.requestFinished(overlapRequest), true);
+
+const teardownTracker = createCandidateRequestCancellationTracker(candidateOrigin);
+const teardownPage = Object.freeze({ context: "teardown", page: 1 });
+const pendingAtTeardown = Object.freeze({ request: "pending-at-teardown" });
+assert.equal(teardownTracker.requestStarted(teardownPage, pendingAtTeardown, {
+  url: `${candidateOrigin}/api/v1/content/patch-index`,
+  isNavigation: false,
+}), true);
+const teardownScope = teardownTracker.beginOwnedAction(teardownPage, "page_close");
+assert.equal(teardownTracker.failureOwnership(pendingAtTeardown), "captured_active");
+teardownTracker.clearContext();
+assert.equal(teardownTracker.failureOwnership(pendingAtTeardown), "untracked");
+assert.equal(teardownTracker.isExpectedCancellation(pendingAtTeardown, "webkit", "Request cancelled"), false);
+assert.equal(teardownTracker.endOwnedAction(teardownScope), false);
+assert.equal(teardownTracker.requestFinished(pendingAtTeardown), false);
+assert.equal(teardownTracker.requestStarted(teardownPage, Object.freeze({ request: "post-teardown" }), {
+  url: `${candidateOrigin}/api/v1/content/patch-index`,
+  isNavigation: false,
+}), false);
+assert.equal(teardownTracker.beginOwnedAction(teardownPage, "navigation"), null);
 
 async function lifecycleCleanupHelperContract() {
   const phaseCalls = [];

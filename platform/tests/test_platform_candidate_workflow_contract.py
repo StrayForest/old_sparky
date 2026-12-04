@@ -1297,6 +1297,16 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         self.assertIn('context.on("requestfinished"', candidate_policy_listener)
         self.assertIn("isExpectedCancellation(\n      request,", candidate_policy_listener)
         self.assertIn("requestFinished(request)", candidate_policy_listener)
+        self.assertIn("failureOwnership(request)", candidate_policy_listener)
+        self.assertIn(
+            'context.on("close", () => evidence.requestCancellationTracker.clearContext())',
+            candidate_policy_listener,
+        )
+        cancellation_tracker_type = candidate_spec.split("type CandidateRequestCancellationTracker = {", 1)[1].split(
+            "\n};", 1
+        )[0]
+        self.assertIn("failureOwnership: (requestKey: object) => CandidateRequestOwnership", cancellation_tracker_type)
+        self.assertIn("clearContext: () => void", cancellation_tracker_type)
         candidate_failure_classifier = candidate_spec.split("function candidateRequestFailureCode(", 1)[1].split(
             "\n}", 1
         )[0]
@@ -1379,13 +1389,44 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         self.assertIn('console.info("[candidate-image-diagnostic]", JSON.stringify({', candidate_spec)
         self.assertIn('console.info("[candidate-auth-diagnostic]", JSON.stringify({', candidate_spec)
         self.assertIn('console.info("[candidate-request-failure-diagnostic]", JSON.stringify(payload));', candidate_spec)
+        self.assertIn('console.info("[candidate-api-status-diagnostic]", JSON.stringify(payload));', candidate_spec)
         self.assertIn('checkpoint: "policy_requests"', candidate_spec)
         self.assertIn('"external_origin"', candidate_spec)
         self.assertIn('expect(evidence.externalOrigins.size).toBe(0)', candidate_spec)
         self.assertIn('expect(evidence.failedLocalRequests.size).toBe(0)', candidate_spec)
+        api_json_helper = candidate_spec.split("async function apiJson<T>(", 1)[1].split("\n}", 1)[0]
+        self.assertIn("operation?: CandidateApiOperation", api_json_helper)
+        self.assertIn("actualStatus !== expectedStatus && operation", api_json_helper)
+        self.assertIn("expect(actualStatus).toBe(expectedStatus)", api_json_helper)
+        user_workflow = candidate_spec.split('test("candidate:user-workflow"', 1)[1].split("\n});", 1)[0]
+        for operation in (
+            "tournament_create",
+            "registration_open",
+            "invite_create",
+            "organizer_join",
+            "invite_claim",
+            "helper_join",
+            "registration_close",
+            "ready_check_start",
+            "ready_check_vote",
+            "ready_check_close",
+            "captain_round_start",
+            "auto_assignment_enqueue",
+            "auto_assignment_poll",
+            "auto_assignment_publish",
+            "auto_assignment_lock",
+            "bracket_summary",
+            "match_schedule",
+            "final_tournament_read",
+            "final_bracket_read",
+        ):
+            self.assertIn(f'"{operation}"', user_workflow)
         self.assertIn('console.info("[candidate-profile-selection-diagnostic]", JSON.stringify(diagnostic));', candidate_spec)
         self.assertIn('await emitCandidateProfileSelectionDiagnostic(player, playerPage, testInfo, seededHeroes);', candidate_spec)
-        self.assertIn('`/tournaments/${slug}/deadlock/captain-round/start`, { teams_count: 2 }, 201)', candidate_spec)
+        self.assertIn(
+            '`/tournaments/${slug}/deadlock/captain-round/start`, { teams_count: 2 }, 201, "captain_round_start")',
+            candidate_spec,
+        )
         session_diagnostic = candidate_spec.split("async function contextWithSession", 1)[1].split(
             "async function csrf", 1
         )[0]

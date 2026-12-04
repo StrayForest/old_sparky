@@ -45,10 +45,12 @@ type CandidateRequestCancellationTracker = {
     pageKey: object,
     requestKey: object,
     request: { url: string; isNavigation: boolean },
-  ) => void;
-  requestFinished: (requestKey: object) => void;
+  ) => boolean;
+  requestFinished: (requestKey: object) => boolean;
+  failureOwnership: (requestKey: object) => CandidateRequestOwnership;
   beginOwnedAction: (pageKey: object, action: "navigation" | "page_close") => object;
   endOwnedAction: (scope: object) => boolean;
+  clearContext: () => void;
   isRecognizedCancellation: (engine: CandidateRequestEngine, errorText: string | null | undefined) => boolean;
   isExpectedCancellation: (
     requestKey: object,
@@ -183,13 +185,44 @@ type CandidateRequestFailureCode =
   | "other"
   | "unknown";
 
+type CandidateRequestOwnership =
+  | "captured_active"
+  | "captured_closed"
+  | "started_during_navigation"
+  | "started_during_page_close"
+  | "outside_action"
+  | "navigation"
+  | "untracked";
+
 type CandidateRequestFailureEntry = {
   family: CandidateRequestFailureFamily;
   resource_type: CandidateRequestFailureResourceType;
   is_navigation: boolean;
   failure: CandidateRequestFailureCode;
   count: number;
+  ownership: CandidateRequestOwnership;
 };
+
+type CandidateApiOperation =
+  | "tournament_create"
+  | "registration_open"
+  | "invite_create"
+  | "organizer_join"
+  | "invite_claim"
+  | "helper_join"
+  | "registration_close"
+  | "ready_check_start"
+  | "ready_check_vote"
+  | "ready_check_close"
+  | "captain_round_start"
+  | "auto_assignment_enqueue"
+  | "auto_assignment_poll"
+  | "auto_assignment_publish"
+  | "auto_assignment_lock"
+  | "bracket_summary"
+  | "match_schedule"
+  | "final_tournament_read"
+  | "final_bracket_read";
 
 type CandidateProfileDiagnosticValue = number | "unavailable";
 type CandidateProfileMembership = [boolean, boolean, boolean] | "unavailable";
@@ -203,6 +236,14 @@ type CandidateRequestFailureDiagnostic = {
   failure_count: number;
   failures: CandidateRequestFailureEntry[];
   truncated: boolean;
+};
+
+type CandidateApiStatusDiagnostic = {
+  project: "desktop-chromium";
+  journey: "candidate:user-workflow";
+  operation: CandidateApiOperation;
+  expected_status: number;
+  actual_status: number;
 };
 
 type CandidateProfileSelectionDiagnostic = {
@@ -302,6 +343,7 @@ function recordCandidateRequestFailure(
   pathname: string,
   familyOverride?: CandidateRequestFailureFamily,
   failureOverride?: CandidateRequestFailureCode,
+  ownershipOverride?: CandidateRequestOwnership,
 ): void {
   if (!familyOverride) evidence.failedLocalRequests.add(pathname);
   if (evidence.policyRequestFailureCount >= 254) {
@@ -320,8 +362,9 @@ function recordCandidateRequestFailure(
       evidence.requestCancellationTracker,
     ),
     count: 1,
+    ownership: ownershipOverride ?? evidence.requestCancellationTracker.failureOwnership(request),
   };
-  const key = `${entry.family}\0${entry.resource_type}\0${entry.is_navigation}\0${entry.failure}`;
+  const key = `${entry.family}\0${entry.resource_type}\0${entry.is_navigation}\0${entry.failure}\0${entry.ownership}`;
   const existing = evidence.policyRequestFailures.get(key);
   if (existing) {
     existing.count = Math.min(255, existing.count + 1);
@@ -337,8 +380,8 @@ function emitCandidateRequestFailureDiagnostic(evidence: RequestEvidence): void 
   evidence.requestFailureDiagnosticEmitted = true;
   try {
     const failures = [...evidence.policyRequestFailures.values()].sort((left, right) => (
-      `${left.family}\0${left.resource_type}\0${left.is_navigation}\0${left.failure}`
-        .localeCompare(`${right.family}\0${right.resource_type}\0${right.is_navigation}\0${right.failure}`)
+      `${left.family}\0${left.resource_type}\0${left.is_navigation}\0${left.failure}\0${left.ownership}`
+        .localeCompare(`${right.family}\0${right.resource_type}\0${right.is_navigation}\0${right.failure}\0${right.ownership}`)
     ));
     const payload: CandidateRequestFailureDiagnostic = {
       project: evidence.project,
@@ -351,6 +394,31 @@ function emitCandidateRequestFailureDiagnostic(evidence: RequestEvidence): void 
     console.info("[candidate-request-failure-diagnostic]", JSON.stringify(payload));
   } catch {
     // Diagnostics must not replace the strict request-policy assertion.
+  }
+}
+
+function emitCandidateApiStatusDiagnostic(
+  context: BrowserContext,
+  operation: CandidateApiOperation,
+  expectedStatus: number,
+  actualStatus: number,
+): void {
+  const evidence = evidenceByContext.get(context);
+  if (!evidence || evidence.project !== "desktop-chromium" || evidence.journey !== "candidate:user-workflow"
+    || ![expectedStatus, actualStatus].every((status) => Number.isSafeInteger(status) && status >= 100 && status <= 599)) {
+    return;
+  }
+  const payload: CandidateApiStatusDiagnostic = {
+    project: "desktop-chromium",
+    journey: "candidate:user-workflow",
+    operation,
+    expected_status: expectedStatus,
+    actual_status: actualStatus,
+  };
+  try {
+    console.info("[candidate-api-status-diagnostic]", JSON.stringify(payload));
+  } catch {
+    // Diagnostics must not replace the original status assertion.
   }
 }
 
@@ -753,6 +821,7 @@ async function attachPolicy(context: BrowserContext, testInfo: TestInfo): Promis
   });
   context.on("requestfailed", (request) => {
     const errorText = request.failure()?.errorText;
+    const ownership = evidence.requestCancellationTracker.failureOwnership(request);
     const expectedCancellation = evidence.requestCancellationTracker.isExpectedCancellation(
       request,
       evidence.engine,
@@ -769,16 +838,18 @@ async function attachPolicy(context: BrowserContext, testInfo: TestInfo): Promis
           requestUrl.pathname,
           undefined,
           candidateRequestFailureCode(errorText, evidence.engine, evidence.requestCancellationTracker),
+          ownership,
         );
       }
       else {
         evidence.externalOrigins.add(requestUrl.origin);
-        recordCandidateRequestFailure(evidence, request, requestUrl.pathname, "external_origin");
+        recordCandidateRequestFailure(evidence, request, requestUrl.pathname, "external_origin", undefined, ownership);
       }
     } catch {
-      recordCandidateRequestFailure(evidence, request, "invalid");
+      recordCandidateRequestFailure(evidence, request, "invalid", undefined, undefined, ownership);
     }
   });
+  context.on("close", () => evidence.requestCancellationTracker.clearContext());
   context.on("page", (page) => {
     page.on("pageerror", () => { evidence.pageErrors += 1; });
     page.on("console", (message) => { if (message.type() === "error") evidence.consoleErrors += 1; });
@@ -935,14 +1006,25 @@ async function csrf(context: BrowserContext): Promise<string> {
   return payload.csrf_token as string;
 }
 
-async function apiJson<T>(context: BrowserContext, method: "GET" | "POST" | "PATCH", route: string, data?: unknown, expectedStatus = 200): Promise<T> {
+async function apiJson<T>(
+  context: BrowserContext,
+  method: "GET" | "POST" | "PATCH",
+  route: string,
+  data?: unknown,
+  expectedStatus = 200,
+  operation?: CandidateApiOperation,
+): Promise<T> {
   const headers: Record<string, string> = {};
   if (method !== "GET") {
     headers.Origin = origin;
     headers["X-CSRF-Token"] = await csrf(context);
   }
   const response = await context.request.fetch(`${origin}/api/v1${route}`, { method, data, headers });
-  expect(response.status()).toBe(expectedStatus);
+  const actualStatus = response.status();
+  if (actualStatus !== expectedStatus && operation) {
+    emitCandidateApiStatusDiagnostic(context, operation, expectedStatus, actualStatus);
+  }
+  expect(actualStatus).toBe(expectedStatus);
   return await response.json() as T;
 }
 
@@ -1623,14 +1705,14 @@ test("candidate:user-workflow", async ({ browser }, testInfo) => {
       match_format: "bo1",
       final_format: "bo1",
       teams_count: 2,
-    }, 201);
+    }, 201, "tournament_create");
     const slug = tournament.slug;
-    await apiJson(organizer, "PATCH", `/tournaments/${slug}/status`, { status: "registration_open" });
-    const invite = await apiJson<{ code: string }>(organizer, "POST", `/tournaments/${slug}/invites`, { note: marker, max_uses: 20, expires_at: null }, 201);
-    await apiJson(organizer, "POST", `/tournaments/${slug}/join`, { entry_type: "solo" }, 201);
+    await apiJson(organizer, "PATCH", `/tournaments/${slug}/status`, { status: "registration_open" }, 200, "registration_open");
+    const invite = await apiJson<{ code: string }>(organizer, "POST", `/tournaments/${slug}/invites`, { note: marker, max_uses: 20, expires_at: null }, 201, "invite_create");
+    await apiJson(organizer, "POST", `/tournaments/${slug}/join`, { entry_type: "solo" }, 201, "organizer_join");
     for (const context of helpers) {
-      await apiJson(context, "POST", "/tournaments/invites/claim", { code: invite.code, entry_type: "solo", team_name: null }, 201);
-      await apiJson(context, "POST", `/tournaments/${slug}/join`, { entry_type: "solo", invite_code: invite.code }, 201);
+      await apiJson(context, "POST", "/tournaments/invites/claim", { code: invite.code, entry_type: "solo", team_name: null }, 201, "invite_claim");
+      await apiJson(context, "POST", `/tournaments/${slug}/join`, { entry_type: "solo", invite_code: invite.code }, 201, "helper_join");
     }
     await withCandidatePageDeparture(playerPage, "navigation", () => playerPage.goto("/tournaments"));
     await withCandidatePageDeparture(playerPage, "navigation", async () => {
@@ -1641,28 +1723,28 @@ test("candidate:user-workflow", async ({ browser }, testInfo) => {
     await expect(playerPage.getByRole("button", { name: "Отменить регистрацию" })).toBeVisible();
     await expect(playerPage.getByText("Регистрация завершена", { exact: true })).toBeVisible();
 
-    await apiJson(organizer, "PATCH", `/tournaments/${slug}/status`, { status: "registration_closed" });
-    await apiJson(organizer, "POST", `/tournaments/${slug}/deadlock/ready-check/start`, undefined, 201);
+    await apiJson(organizer, "PATCH", `/tournaments/${slug}/status`, { status: "registration_closed" }, 200, "registration_close");
+    await apiJson(organizer, "POST", `/tournaments/${slug}/deadlock/ready-check/start`, undefined, 201, "ready_check_start");
     await withCandidatePageDeparture(playerPage, "navigation", () => playerPage.reload());
     await playerPage.getByRole("button", { name: "Подтвердить участие" }).click();
     await expect(playerPage.getByRole("button", { name: "Отменить подтверждение" })).toBeVisible();
-    await apiJson(organizer, "POST", `/tournaments/${slug}/deadlock/ready-check/vote`, { choice: "yes" });
-    for (const context of helpers) await apiJson(context, "POST", `/tournaments/${slug}/deadlock/ready-check/vote`, { choice: "yes" });
-    await apiJson(organizer, "POST", `/tournaments/${slug}/deadlock/ready-check/close`);
-    await apiJson(organizer, "POST", `/tournaments/${slug}/deadlock/captain-round/start`, { teams_count: 2 }, 201);
-    await apiJson(organizer, "POST", `/tournaments/${slug}/deadlock/auto-assignment/run-async`, undefined, 202);
+    await apiJson(organizer, "POST", `/tournaments/${slug}/deadlock/ready-check/vote`, { choice: "yes" }, 200, "ready_check_vote");
+    for (const context of helpers) await apiJson(context, "POST", `/tournaments/${slug}/deadlock/ready-check/vote`, { choice: "yes" }, 200, "ready_check_vote");
+    await apiJson(organizer, "POST", `/tournaments/${slug}/deadlock/ready-check/close`, undefined, 200, "ready_check_close");
+    await apiJson(organizer, "POST", `/tournaments/${slug}/deadlock/captain-round/start`, { teams_count: 2 }, 201, "captain_round_start");
+    await apiJson(organizer, "POST", `/tournaments/${slug}/deadlock/auto-assignment/run-async`, undefined, 202, "auto_assignment_enqueue");
     const deadline = Date.now() + 60_000;
     let run: { id: string; status: string; teams: unknown[] } | null = null;
     while (Date.now() < deadline) {
-      const state: { latest_run: { id: string; status: string; teams: unknown[] } | null } = await apiJson(organizer, "GET", `/tournaments/${slug}/deadlock/auto-assignment`);
+      const state: { latest_run: { id: string; status: string; teams: unknown[] } | null } = await apiJson(organizer, "GET", `/tournaments/${slug}/deadlock/auto-assignment`, undefined, 200, "auto_assignment_poll");
       run = state.latest_run;
       if (run && ["generated", "draft"].includes(run.status) && run.teams.length === 2) break;
       if (run && ["failed", "cancelled"].includes(run.status)) throw new Error("Candidate assignment did not complete.");
       await new Promise((resolve) => setTimeout(resolve, 500));
     }
     expect(run && run.teams.length === 2).toBeTruthy();
-    await apiJson(organizer, "POST", `/tournaments/${slug}/deadlock/auto-assignment/${run!.id}/publish`);
-    await apiJson(organizer, "POST", `/tournaments/${slug}/deadlock/auto-assignment/${run!.id}/lock`);
+    await apiJson(organizer, "POST", `/tournaments/${slug}/deadlock/auto-assignment/${run!.id}/publish`, undefined, 200, "auto_assignment_publish");
+    await apiJson(organizer, "POST", `/tournaments/${slug}/deadlock/auto-assignment/${run!.id}/lock`, undefined, 200, "auto_assignment_lock");
     const playerBracket = await player.newPage();
     await playerBracket.clock.install();
     await withCandidatePageDeparture(playerBracket, "navigation", () => playerBracket.goto(`/tournaments/${slug}/bracket`));
@@ -1670,7 +1752,7 @@ test("candidate:user-workflow", async ({ browser }, testInfo) => {
     const organizerPage = await organizer.newPage();
     await withCandidatePageDeparture(organizerPage, "navigation", () => organizerPage.goto(`/tournaments/${slug}/bracket`));
     await expect(organizerPage.getByTestId("bracket-shell")).toBeVisible();
-    const bracket = await apiJson<{ revision: number; matches: Array<{ id: string; round_number: number }> }>(organizer, "GET", `/tournaments/${slug}/bracket?teams_view=summary`);
+    const bracket = await apiJson<{ revision: number; matches: Array<{ id: string; round_number: number }> }>(organizer, "GET", `/tournaments/${slug}/bracket?teams_view=summary`, undefined, 200, "bracket_summary");
     const match = bracket.matches.find((item) => item.round_number === 1);
     expect(match).toBeTruthy();
     const scheduled = new Date(Date.now() + 60 * 60 * 1000).toISOString();
@@ -1682,7 +1764,7 @@ test("candidate:user-workflow", async ({ browser }, testInfo) => {
       }
     };
     playerBracket.on("request", recordBackgroundBracketRequest);
-    await apiJson(organizer, "POST", `/tournaments/${slug}/matches/${match!.id}/schedule`, { scheduled_at: scheduled, expected_revision: bracket.revision });
+    await apiJson(organizer, "POST", `/tournaments/${slug}/matches/${match!.id}/schedule`, { scheduled_at: scheduled, expected_revision: bracket.revision }, 200, "match_schedule");
     await playerBracket.clock.runFor(2_000);
     expect(backgroundBracketRequests).toBe(0);
     playerBracket.off("request", recordBackgroundBracketRequest);
@@ -1702,8 +1784,8 @@ test("candidate:user-workflow", async ({ browser }, testInfo) => {
     await expect(matchCard.locator(".match-frame .score-value")).toHaveText(["1", "0"]);
     await expect(matchCard.locator(".match-controls")).toHaveCount(0);
     await expect(matchCard.locator(".match-schedule-controls")).toHaveCount(0);
-    const finalTournament = await apiJson<{ status: string }>(organizer, "GET", `/tournaments/${slug}`);
-    const finalBracket = await apiJson<{ matches: Array<{ id: string; status?: string; score_a?: number | null; score_b?: number | null; home_score?: number | null; away_score?: number | null }> }>(organizer, "GET", `/tournaments/${slug}/bracket?teams_view=summary`);
+    const finalTournament = await apiJson<{ status: string }>(organizer, "GET", `/tournaments/${slug}`, undefined, 200, "final_tournament_read");
+    const finalBracket = await apiJson<{ matches: Array<{ id: string; status?: string; score_a?: number | null; score_b?: number | null; home_score?: number | null; away_score?: number | null }> }>(organizer, "GET", `/tournaments/${slug}/bracket?teams_view=summary`, undefined, 200, "final_bracket_read");
     const finalMatch = finalBracket.matches.find((item) => item.id === match!.id);
     expect(finalTournament.status).toBe("completed");
     expect(finalMatch?.status).toBe("completed");
