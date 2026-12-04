@@ -851,9 +851,22 @@ test("candidate:user-workflow", async ({ browser }, testInfo) => {
     const carryRole = playerPage.getByTestId("profile-pill-carry");
     await expect(carryRole).toHaveClass(/(?:^|\s)active(?:\s|$)/u);
     await playerPage.getByTestId("profile-pill-support").click();
-    await playerPage.getByRole("button", { name: "Abrams", exact: true }).click();
-    await playerPage.getByRole("button", { name: "Apollo", exact: true }).click();
-    await playerPage.getByRole("button", { name: "Bebop", exact: true }).click();
+    const seededHeroes = ["Abrams", "Apollo", "Bebop"].map((name) =>
+      playerPage.getByRole("button", { name, exact: true }),
+    );
+    const heroSelection = playerPage.locator(".tournament-profile-heroes .selected-badge");
+    await expect(heroSelection).toHaveText("Выбрано: 3/3");
+    for (const hero of seededHeroes) {
+      await expect(hero).toHaveClass(/(?:^|\s)selected(?:\s|$)/u);
+    }
+    await seededHeroes[0]!.click();
+    await expect(heroSelection).toHaveText("Выбрано: 2/3");
+    await expect(seededHeroes[0]!).not.toHaveClass(/(?:^|\s)selected(?:\s|$)/u);
+    await seededHeroes[0]!.click();
+    await expect(heroSelection).toHaveText("Выбрано: 3/3");
+    for (const hero of seededHeroes) {
+      await expect(hero).toHaveClass(/(?:^|\s)selected(?:\s|$)/u);
+    }
     const profileSave = playerPage.waitForResponse((response) => response.request().method() === "PUT" && new URL(response.url()).pathname === "/api/v1/profiles/me/deadlock");
     await playerPage.getByTestId("profile-save-settings-button").click();
     expect((await profileSave).status()).toBe(200);
