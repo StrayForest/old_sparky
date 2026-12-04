@@ -427,6 +427,149 @@ const primaryLifecycleReport = captureReport(allPassed, "passed", [{
 assert.equal(primaryLifecycleReport.status, "passed");
 assert.match(reporterOutput, /phase=user_workflow_cleanup primary_failure_present=true logout_failures=1 policy_failures=0 close_failures=0/u);
 
+const workflowCleanupDiagnosticPrefix = "[candidate-workflow-cleanup-diagnostic] ";
+const workflowCleanupTitle = "candidate:user-workflow@desktop-chromium";
+const workflowCleanupPayload = (overrides = {}) => ({
+  project: "desktop-chromium",
+  journey: "candidate:user-workflow",
+  checkpoint: "user_workflow_cleanup",
+  primary_failure_present: true,
+  logout_failure_count: 2,
+  cleanup_truncated: false,
+  logout_failures: [
+    {
+      role: "organizer",
+      stage: "logout_status",
+      expected_status: 204,
+      actual_status: 401,
+      error_class: "other",
+    },
+    {
+      role: "roster",
+      stage: "csrf",
+      expected_status: 200,
+      actual_status: "unavailable",
+      error_class: "timeout",
+    },
+  ],
+  ...overrides,
+});
+const workflowCleanupLine = (payload = workflowCleanupPayload()) => (
+  `${workflowCleanupDiagnosticPrefix}${JSON.stringify(payload)}\n`
+);
+const workflowCleanupLineAtBytes = (payload, byteLength) => {
+  const line = workflowCleanupLine(payload);
+  const padding = byteLength - Buffer.byteLength(line, "utf8");
+  assert.ok(padding >= 0);
+  return `${line.slice(0, -1)}${" ".repeat(padding)}\n`;
+};
+const workflowCleanupEvent = (payload, title = workflowCleanupTitle) => ({
+  title,
+  chunk: workflowCleanupLine(payload),
+});
+const workflowCleanupReport = (status, events = [workflowCleanupEvent(workflowCleanupPayload())], runStatus = "passed") => captureReport(
+  allPassed.map((entry) => entry.title === workflowCleanupTitle ? { ...entry, status } : entry),
+  runStatus,
+  events,
+);
+
+const workflowCleanupFailure = workflowCleanupReport("failed", [
+  { title: workflowCleanupTitle, chunk: Buffer.from(workflowCleanupLine().slice(0, 97)) },
+  { title: workflowCleanupTitle, chunk: Buffer.from(workflowCleanupLine().slice(97)) },
+  workflowCleanupEvent(workflowCleanupPayload()),
+  workflowCleanupEvent(workflowCleanupPayload()),
+]);
+assert.equal(workflowCleanupFailure.status, "failed");
+assert.equal((reporterOutput.match(/\[candidate-workflow-cleanup-diagnostic-safe\]/gu) ?? []).length, 1);
+assert.match(reporterOutput,
+  /project=desktop-chromium checkpoint=user_workflow_cleanup primary_failure_present=true logout_failure_count=2 cleanup_truncated=false logout_failures=organizer:logout_status:204:401:other,roster:csrf:200:unavailable:timeout/u);
+assert.doesNotMatch(reporterOutput, /candidate-workflow-cleanup-diagnostic\] /u);
+
+for (const status of ["failed", "timedOut", "interrupted"]) {
+  const report = workflowCleanupReport(status);
+  assert.equal(report.status, "failed");
+  assert.equal((reporterOutput.match(/\[candidate-workflow-cleanup-diagnostic-safe\]/gu) ?? []).length, 1);
+}
+
+const workflowCleanupPassedResult = workflowCleanupReport("passed", [workflowCleanupEvent(workflowCleanupPayload())]);
+assert.equal(workflowCleanupPassedResult.status, "passed");
+assert.doesNotMatch(reporterOutput, /candidate-workflow-cleanup-diagnostic-safe/u);
+const workflowCleanupRunFailureOnly = workflowCleanupReport(
+  "passed",
+  [workflowCleanupEvent(workflowCleanupPayload())],
+  "failed",
+);
+assert.equal(workflowCleanupRunFailureOnly.status, "failed");
+assert.doesNotMatch(reporterOutput, /candidate-workflow-cleanup-diagnostic-safe/u);
+
+const workflowCleanupMaxFailures = Array.from({ length: 14 }, (_, index) => ({
+  role: index === 0 ? "organizer" : index === 1 ? "player" : "roster",
+  stage: ["csrf", "logout_request", "logout_status", "session_check_request", "session_check_status"][index % 5],
+  expected_status: [200, 204, 204, 401, 401][index % 5],
+  actual_status: index % 2 === 0 ? 500 : "unavailable",
+  error_class: index % 2 === 0 ? "error" : "timeout",
+}));
+const workflowCleanupMaxPayload = workflowCleanupPayload({
+  logout_failure_count: 14,
+  cleanup_truncated: false,
+  logout_failures: workflowCleanupMaxFailures,
+});
+const workflowCleanupMaxLine = workflowCleanupLineAtBytes(workflowCleanupMaxPayload, 4096);
+assert.equal(Buffer.byteLength(workflowCleanupMaxLine, "utf8"), 4096);
+const workflowCleanupMaxReport = workflowCleanupReport("failed", [{ title: workflowCleanupTitle, chunk: workflowCleanupMaxLine }]);
+assert.equal(workflowCleanupMaxReport.status, "failed");
+assert.equal((reporterOutput.match(/\[candidate-workflow-cleanup-diagnostic-safe\]/gu) ?? []).length, 1);
+assert.match(reporterOutput, /logout_failure_count=14 cleanup_truncated=false/u);
+
+const workflowCleanupTruncatedReport = workflowCleanupReport("failed", [workflowCleanupEvent(workflowCleanupPayload({
+  logout_failure_count: 14,
+  cleanup_truncated: true,
+  logout_failures: [workflowCleanupPayload().logout_failures[0]],
+}))]);
+assert.equal(workflowCleanupTruncatedReport.status, "failed");
+assert.match(reporterOutput, /logout_failure_count=14 cleanup_truncated=true logout_failures=organizer:logout_status:204:401:other/u);
+
+const invalidWorkflowCleanup = (mutate) => {
+  const payload = structuredClone(workflowCleanupPayload());
+  mutate(payload);
+  return payload;
+};
+const invalidWorkflowCleanupEvents = [
+  workflowCleanupEvent(invalidWorkflowCleanup((payload) => { payload.private_message = "PRIVATE_CLEANUP_MARKER"; })),
+  workflowCleanupEvent(invalidWorkflowCleanup((payload) => { payload.project = "private-project"; })),
+  workflowCleanupEvent(invalidWorkflowCleanup((payload) => { payload.journey = "candidate:public-content-rendering"; })),
+  workflowCleanupEvent(invalidWorkflowCleanup((payload) => { payload.checkpoint = "private-checkpoint"; })),
+  workflowCleanupEvent(invalidWorkflowCleanup((payload) => { payload.primary_failure_present = "true"; })),
+  workflowCleanupEvent(invalidWorkflowCleanup((payload) => { payload.logout_failure_count = 0; })),
+  workflowCleanupEvent(invalidWorkflowCleanup((payload) => { payload.logout_failure_count = 15; })),
+  workflowCleanupEvent(invalidWorkflowCleanup((payload) => { payload.cleanup_truncated = "false"; })),
+  workflowCleanupEvent(invalidWorkflowCleanup((payload) => { payload.logout_failures[0].private_id = "PRIVATE_CLEANUP_MARKER"; })),
+  workflowCleanupEvent(invalidWorkflowCleanup((payload) => { payload.logout_failures[0].role = "PRIVATE_CLEANUP_MARKER"; })),
+  workflowCleanupEvent(invalidWorkflowCleanup((payload) => { payload.logout_failures[0].stage = "PRIVATE_CLEANUP_MARKER"; })),
+  workflowCleanupEvent(invalidWorkflowCleanup((payload) => { payload.logout_failures[0].expected_status = 99; })),
+  workflowCleanupEvent(invalidWorkflowCleanup((payload) => { payload.logout_failures[0].actual_status = "401"; })),
+  workflowCleanupEvent(invalidWorkflowCleanup((payload) => { payload.logout_failures[0].error_class = "PRIVATE_CLEANUP_MARKER"; })),
+  workflowCleanupEvent(invalidWorkflowCleanup((payload) => { payload.logout_failure_count = 3; })),
+  workflowCleanupEvent(invalidWorkflowCleanup((payload) => { payload.cleanup_truncated = true; })),
+  workflowCleanupEvent(invalidWorkflowCleanup((payload) => {
+    payload.logout_failure_count = 14;
+    payload.cleanup_truncated = true;
+    payload.logout_failures = Array(15).fill(payload.logout_failures[0]);
+  })),
+  workflowCleanupEvent(workflowCleanupPayload(), "private-extra-title@private-project"),
+  { title: workflowCleanupTitle, chunk: workflowCleanupLineAtBytes(workflowCleanupPayload(), 4097) },
+  { title: workflowCleanupTitle, chunk: `${workflowCleanupLine().trimEnd()}\r\n` },
+];
+for (const invalidEvent of invalidWorkflowCleanupEvents) {
+  const rejectedCleanup = workflowCleanupReport("failed", [invalidEvent]);
+  assert.equal(rejectedCleanup.status, "failed");
+  assert.equal((reporterOutput.match(/\[candidate-workflow-cleanup-diagnostic-safe\]/gu) ?? []).length, 0);
+  assert.doesNotMatch(reporterOutput,
+    /candidate-workflow-cleanup-diagnostic\] |PRIVATE_CLEANUP_MARKER|private-project|private-extra-title/u);
+  assert.doesNotMatch(JSON.stringify(rejectedCleanup),
+    /candidate-workflow-cleanup-diagnostic|PRIVATE_CLEANUP_MARKER|private-project/u);
+}
+
 const imageDiagnosticPrefix = "[candidate-image-diagnostic] ";
 const imageDiagnosticTitle = "candidate:public-content-rendering@desktop-chromium";
 const imageDiagnosticPayload = {
@@ -687,6 +830,285 @@ assert.equal((reporterOutput.match(/\[candidate-image-diagnostic-safe\]/gu) ?? [
 assert.doesNotMatch(reporterOutput, /\[candidate-image-diagnostic\] /u);
 assert.doesNotMatch(reporterOutput, /private-image\.local|private-token|PRIVATE_IMAGE_BODY_MARKER|PRIVATE_IMAGE_ERROR_MARKER/u);
 assert.doesNotMatch(JSON.stringify(rejectedImageReport), /private-image\.local|private-token|PRIVATE_IMAGE_BODY_MARKER|PRIVATE_IMAGE_ERROR_MARKER/u);
+
+const pageImageStatePrefix = "[candidate-page-image-state-diagnostic] ";
+const pageImageStateJourney = "candidate:anonymous-public-routes";
+const pageImageStateProjectTitle = (project) => `${pageImageStateJourney}@${project}`;
+const pageImageStatePayload = (project = "desktop-chromium", overrides = {}) => ({
+  project,
+  journey: pageImageStateJourney,
+  checkpoint: "home_mobile_navigation",
+  failure_count: 7,
+  truncated: false,
+  image_states: [
+    {
+      source_class: "hero_asset",
+      document_relation: "old_document",
+      current_selection: "not_current_src",
+      decode_state: "incomplete",
+      ownership: "captured_active",
+      count: 1,
+    },
+    {
+      source_class: "rank_asset",
+      document_relation: "destination_document",
+      current_selection: "current_src",
+      decode_state: "decoded",
+      ownership: "captured_closed",
+      count: 1,
+    },
+    {
+      source_class: "other_public_asset",
+      document_relation: "same_url_ambiguous",
+      current_selection: "unavailable",
+      decode_state: "zero_dimensions",
+      ownership: "started_during_navigation",
+      count: 1,
+    },
+    {
+      source_class: "other_local",
+      document_relation: "unknown",
+      current_selection: "not_current_src",
+      decode_state: "not_selected",
+      ownership: "started_during_page_close",
+      count: 1,
+    },
+    {
+      source_class: "external",
+      document_relation: "old_document",
+      current_selection: "current_src",
+      decode_state: "unavailable",
+      ownership: "outside_action",
+      count: 1,
+    },
+    {
+      source_class: "invalid",
+      document_relation: "destination_document",
+      current_selection: "unavailable",
+      decode_state: "incomplete",
+      ownership: "navigation",
+      count: 1,
+    },
+    {
+      source_class: "other_public_asset",
+      document_relation: "unknown",
+      current_selection: "not_current_src",
+      decode_state: "decoded",
+      ownership: "untracked",
+      count: 1,
+    },
+  ],
+  ...overrides,
+});
+const pageImageStateLine = (payload) => `${pageImageStatePrefix}${JSON.stringify(payload)}\n`;
+const pageImageStateLineAtBytes = (payload, byteLength) => {
+  const line = pageImageStateLine(payload);
+  const padding = byteLength - Buffer.byteLength(line, "utf8");
+  assert.ok(padding >= 0);
+  return `${line.slice(0, -1)}${" ".repeat(padding)}\n`;
+};
+const pageImageStateEvent = (project, payload = pageImageStatePayload(project)) => ({
+  title: pageImageStateProjectTitle(project),
+  chunk: pageImageStateLine(payload),
+});
+const pageImageStateReport = (project, status, events, runStatus = "passed") => {
+  const title = pageImageStateProjectTitle(project);
+  return captureReport(
+    allPassed.map((entry) => entry.title === title ? { ...entry, status } : entry),
+    runStatus,
+    events,
+  );
+};
+
+const pageImageStateProjects = [
+  ["desktop-chromium", "failed"],
+  ["pixel-5-chromium", "timedOut"],
+  ["iphone-13-webkit", "interrupted"],
+];
+for (const [project, status] of pageImageStateProjects) {
+  const payload = pageImageStatePayload(project);
+  const line = pageImageStateLine(payload);
+  const split = Math.floor(Buffer.byteLength(line, "utf8") / 2);
+  const bytes = Buffer.from(line, "utf8");
+  const report = pageImageStateReport(project, status, [
+    { title: pageImageStateProjectTitle(project), chunk: bytes.subarray(0, split) },
+    { title: pageImageStateProjectTitle(project), chunk: bytes.subarray(split) },
+  ]);
+  assert.equal(report.status, "failed");
+  assert.equal((reporterOutput.match(/\[candidate-page-image-state-diagnostic-safe\]/gu) ?? []).length, 1);
+  assert.ok(reporterOutput.includes(`journey=${pageImageStateProjectTitle(project)} project=${project}`));
+  assert.ok(reporterOutput.includes("failure_count=7 truncated=false"));
+  assert.ok(reporterOutput.includes("hero_asset:old_document:not_current_src:incomplete:captured_active:1"));
+  assert.ok(reporterOutput.includes("other_public_asset:same_url_ambiguous:unavailable:zero_dimensions:started_during_navigation:1"));
+  assert.ok(reporterOutput.includes("invalid:destination_document:unavailable:incomplete:navigation:1"));
+  assert.doesNotMatch(reporterOutput, /\[candidate-page-image-state-diagnostic\] /u);
+  assert.doesNotMatch(JSON.stringify(report), /candidate-page-image-state-diagnostic/u);
+}
+
+const pageImageStateCheckpoints = [
+  "home_mobile_navigation",
+  "home_desktop_navigation",
+  "tournament_list_navigation",
+  "tournament_detail_navigation",
+  "bracket_navigation",
+  "home_reset_navigation",
+  "tournament_link_click",
+  "tournament_hard_reload",
+  "admin_navigation",
+];
+const pageImageCheckpointEvents = pageImageStateCheckpoints.map((checkpoint) => {
+  const payload = pageImageStatePayload("desktop-chromium", { checkpoint });
+  if (checkpoint === "admin_navigation") {
+    payload.failure_count = 1;
+    payload.image_states = [{
+      source_class: "rank_asset",
+      document_relation: "old_document",
+      current_selection: "not_current_src",
+      decode_state: "incomplete",
+      ownership: "started_during_navigation",
+      count: 1,
+    }];
+  }
+  return pageImageStateEvent("desktop-chromium", payload);
+});
+const pageImageNineLineReport = pageImageStateReport("desktop-chromium", "failed", [
+  ...pageImageCheckpointEvents,
+  pageImageCheckpointEvents.at(-1),
+]);
+assert.equal(pageImageNineLineReport.status, "failed");
+assert.equal((reporterOutput.match(/\[candidate-page-image-state-diagnostic-safe\]/gu) ?? []).length, 9);
+assert.match(reporterOutput,
+  /checkpoint=admin_navigation failure_count=1 truncated=false image_states=rank_asset:old_document:not_current_src:incomplete:started_during_navigation:1/u);
+assert.doesNotMatch(reporterOutput, /\[candidate-page-image-state-diagnostic\] /u);
+assert.doesNotMatch(JSON.stringify(pageImageNineLineReport), /candidate-page-image-state-diagnostic/u);
+
+const pageImageStatePassedResult = pageImageStateReport(
+  "desktop-chromium",
+  "passed",
+  [pageImageStateEvent("desktop-chromium")],
+);
+assert.equal(pageImageStatePassedResult.status, "passed");
+assert.doesNotMatch(reporterOutput, /candidate-page-image-state-diagnostic-safe/u);
+const pageImageStateRunFailureOnly = pageImageStateReport(
+  "desktop-chromium",
+  "passed",
+  [pageImageStateEvent("desktop-chromium")],
+  "failed",
+);
+assert.equal(pageImageStateRunFailureOnly.status, "failed");
+assert.doesNotMatch(reporterOutput, /candidate-page-image-state-diagnostic-safe/u);
+
+const maximumPageImageStates = pageImageStatePayload("desktop-chromium", {
+  checkpoint: "admin_navigation",
+  failure_count: 255,
+  truncated: true,
+  image_states: [
+    {
+      source_class: "other_public_asset",
+      document_relation: "same_url_ambiguous",
+      current_selection: "not_current_src",
+      decode_state: "zero_dimensions",
+      ownership: "started_during_page_close",
+      count: 248,
+    },
+    ...["captured_active", "captured_closed", "started_during_navigation", "outside_action", "navigation", "untracked"].map((ownership) => ({
+      source_class: "other_public_asset",
+      document_relation: "same_url_ambiguous",
+      current_selection: "not_current_src",
+      decode_state: "zero_dimensions",
+      ownership,
+      count: 1,
+    })),
+    {
+      source_class: "external",
+      document_relation: "same_url_ambiguous",
+      current_selection: "not_current_src",
+      decode_state: "zero_dimensions",
+      ownership: "started_during_page_close",
+      count: 1,
+    },
+  ],
+});
+assert.equal(maximumPageImageStates.image_states.length, 8);
+const exactLimitPageImageLine = pageImageStateLineAtBytes(maximumPageImageStates, 2048);
+assert.equal(Buffer.byteLength(exactLimitPageImageLine, "utf8"), 2048);
+const exactLimitPageImageReport = pageImageStateReport("desktop-chromium", "failed", [
+  { title: pageImageStateProjectTitle("desktop-chromium"), chunk: exactLimitPageImageLine },
+]);
+assert.equal(exactLimitPageImageReport.status, "failed");
+assert.equal((reporterOutput.match(/\[candidate-page-image-state-diagnostic-safe\]/gu) ?? []).length, 1);
+assert.match(reporterOutput, /checkpoint=admin_navigation failure_count=255 truncated=true/u);
+assert.match(reporterOutput, /image_states=.*:248,.*:1/u);
+
+const invalidPageImageState = (mutate) => {
+  const payload = structuredClone(pageImageStatePayload());
+  mutate(payload);
+  return payload;
+};
+const invalidPageImageStateEvents = [
+  { title: pageImageStateProjectTitle("desktop-chromium"), chunk: `${pageImageStatePrefix}{malformed-json}\n` },
+  { title: pageImageStateProjectTitle("desktop-chromium"), chunk: `${pageImageStateLine(pageImageStatePayload()).trimEnd()}\r\n` },
+  { title: pageImageStateProjectTitle("desktop-chromium"), chunk: pageImageStateLineAtBytes(pageImageStatePayload(), 2049) },
+  pageImageStateEvent("desktop-chromium", invalidPageImageState((payload) => {
+    payload.private_url = "https://private-image.local/private-token";
+    payload.raw_error = "PRIVATE_IMAGE_STATE_MARKER";
+  })),
+  pageImageStateEvent("desktop-chromium", invalidPageImageState((payload) => { payload.project = "private-project"; })),
+  pageImageStateEvent("desktop-chromium", invalidPageImageState((payload) => { payload.journey = "candidate:user-workflow"; })),
+  pageImageStateEvent("desktop-chromium", invalidPageImageState((payload) => { payload.checkpoint = "private-checkpoint"; })),
+  pageImageStateEvent("desktop-chromium", invalidPageImageState((payload) => { payload.failure_count = 0; })),
+  pageImageStateEvent("desktop-chromium", invalidPageImageState((payload) => { payload.failure_count = 256; })),
+  pageImageStateEvent("desktop-chromium", invalidPageImageState((payload) => { payload.truncated = "false"; })),
+  pageImageStateEvent("desktop-chromium", invalidPageImageState((payload) => { payload.image_states[0].private_id = "PRIVATE_IMAGE_STATE_MARKER"; })),
+  pageImageStateEvent("desktop-chromium", invalidPageImageState((payload) => { payload.image_states[0].source_class = "PRIVATE_IMAGE_STATE_MARKER"; })),
+  pageImageStateEvent("desktop-chromium", invalidPageImageState((payload) => { payload.image_states[0].document_relation = "PRIVATE_IMAGE_STATE_MARKER"; })),
+  pageImageStateEvent("desktop-chromium", invalidPageImageState((payload) => { payload.image_states[0].current_selection = "PRIVATE_IMAGE_STATE_MARKER"; })),
+  pageImageStateEvent("desktop-chromium", invalidPageImageState((payload) => { payload.image_states[0].decode_state = "PRIVATE_IMAGE_STATE_MARKER"; })),
+  pageImageStateEvent("desktop-chromium", invalidPageImageState((payload) => { payload.image_states[0].ownership = "PRIVATE_IMAGE_STATE_MARKER"; })),
+  pageImageStateEvent("desktop-chromium", invalidPageImageState((payload) => { payload.image_states[0].count = 0; })),
+  pageImageStateEvent("desktop-chromium", invalidPageImageState((payload) => { payload.image_states[0].count = 256; })),
+  pageImageStateEvent("desktop-chromium", invalidPageImageState((payload) => { payload.image_states[0].count = 1.5; })),
+  pageImageStateEvent("desktop-chromium", invalidPageImageState((payload) => { payload.image_states.pop(); })),
+  pageImageStateEvent("desktop-chromium", invalidPageImageState((payload) => { payload.image_states.push({ ...payload.image_states.at(-1), count: 1 }); payload.failure_count += 1; })),
+  pageImageStateEvent("desktop-chromium", invalidPageImageState((payload) => { payload.failure_count = 6; })),
+  pageImageStateEvent("desktop-chromium", invalidPageImageState((payload) => {
+    payload.truncated = true;
+    payload.failure_count = 6;
+  })),
+  pageImageStateEvent("desktop-chromium", invalidPageImageState((payload) => {
+    payload.truncated = true;
+    payload.failure_count = 1;
+  })),
+  pageImageStateEvent("desktop-chromium", invalidPageImageState((payload) => {
+    payload.image_states = Array(9).fill(payload.image_states[0]);
+    payload.failure_count = 9;
+    payload.truncated = false;
+  })),
+  pageImageStateEvent("desktop-chromium", invalidPageImageState((payload) => {
+    payload.image_states[1] = { ...payload.image_states[0] };
+  })),
+  {
+    title: "candidate:public-content-rendering@desktop-chromium",
+    chunk: pageImageStateLine(pageImageStatePayload()),
+  },
+  {
+    title: pageImageStateProjectTitle("desktop-chromium"),
+    chunk: pageImageStateLine(pageImageStatePayload("pixel-5-chromium")),
+  },
+  {
+    title: "candidate:anonymous-public-routes@private-project",
+    chunk: pageImageStateLine(pageImageStatePayload("private-project")),
+  },
+];
+for (const invalidEvent of invalidPageImageStateEvents) {
+  const rejectedPageImage = pageImageStateReport("desktop-chromium", "failed", [invalidEvent]);
+  assert.equal(rejectedPageImage.status, "failed");
+  assert.equal((reporterOutput.match(/\[candidate-page-image-state-diagnostic-safe\]/gu) ?? []).length, 0);
+  assert.doesNotMatch(reporterOutput,
+    /candidate-page-image-state-diagnostic\] |private-image\.local|private-token|PRIVATE_IMAGE_STATE_MARKER/u);
+  assert.doesNotMatch(JSON.stringify(rejectedPageImage),
+    /candidate-page-image-state-diagnostic|private-image\.local|private-token|PRIVATE_IMAGE_STATE_MARKER/u);
+}
 
 const failures = [
   { message: "browserType.launch: Executable doesn't exist at /private/browser/path", family: "browsermissing", stage: "browser_startup" },

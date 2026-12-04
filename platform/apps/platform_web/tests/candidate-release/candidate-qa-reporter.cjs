@@ -136,6 +136,58 @@ const LIFECYCLE_DIAGNOSTIC_KEYS = new Set([
 const HTTP_STATUS_BUCKETS = new Set(["1xx", "2xx", "3xx", "4xx", "5xx", "other"]);
 const IMAGE_DIAGNOSTIC_PREFIX = "[candidate-image-diagnostic] ";
 const IMAGE_DIAGNOSTIC_MAX_BYTES = 1024;
+const PAGE_IMAGE_STATE_DIAGNOSTIC_PREFIX = "[candidate-page-image-state-diagnostic] ";
+const PAGE_IMAGE_STATE_DIAGNOSTIC_MAX_BYTES = 2048;
+const PAGE_IMAGE_STATE_DIAGNOSTIC_LIMIT = 9;
+const PAGE_IMAGE_STATE_DIAGNOSTIC_KEYS = new Set([
+  "project",
+  "journey",
+  "checkpoint",
+  "failure_count",
+  "truncated",
+  "image_states",
+]);
+const PAGE_IMAGE_STATE_ENTRY_KEYS = new Set([
+  "source_class",
+  "document_relation",
+  "current_selection",
+  "decode_state",
+  "ownership",
+  "count",
+]);
+const PAGE_IMAGE_STATE_CHECKPOINTS = new Set([
+  "home_mobile_navigation",
+  "home_desktop_navigation",
+  "tournament_list_navigation",
+  "tournament_detail_navigation",
+  "bracket_navigation",
+  "home_reset_navigation",
+  "tournament_link_click",
+  "tournament_hard_reload",
+  "admin_navigation",
+]);
+const PAGE_IMAGE_SOURCE_CLASSES = new Set([
+  "hero_asset",
+  "rank_asset",
+  "other_public_asset",
+  "other_local",
+  "external",
+  "invalid",
+]);
+const PAGE_IMAGE_DOCUMENT_RELATIONS = new Set([
+  "old_document",
+  "destination_document",
+  "same_url_ambiguous",
+  "unknown",
+]);
+const PAGE_IMAGE_CURRENT_SELECTIONS = new Set(["current_src", "not_current_src", "unavailable"]);
+const PAGE_IMAGE_DECODE_STATES = new Set([
+  "decoded",
+  "zero_dimensions",
+  "incomplete",
+  "not_selected",
+  "unavailable",
+]);
 const IMAGE_DIAGNOSTIC_FAILURES = new Set([
   "none",
   "not_requested",
@@ -294,6 +346,42 @@ const WORKFLOW_API_STAGES = new Set(["none", "csrf", "request", "status", "json"
 const WORKFLOW_ERROR_CLASSES = new Set([
   "timeout",
   "assertion",
+  "type_error",
+  "reference_error",
+  "range_error",
+  "error",
+  "other",
+  "unavailable",
+]);
+const WORKFLOW_CLEANUP_DIAGNOSTIC_PREFIX = "[candidate-workflow-cleanup-diagnostic] ";
+const WORKFLOW_CLEANUP_DIAGNOSTIC_MAX_BYTES = 4096;
+const WORKFLOW_CLEANUP_DIAGNOSTIC_LIMIT = 1;
+const WORKFLOW_CLEANUP_DIAGNOSTIC_KEYS = new Set([
+  "project",
+  "journey",
+  "checkpoint",
+  "primary_failure_present",
+  "logout_failure_count",
+  "cleanup_truncated",
+  "logout_failures",
+]);
+const WORKFLOW_CLEANUP_FAILURE_KEYS = new Set([
+  "role",
+  "stage",
+  "expected_status",
+  "actual_status",
+  "error_class",
+]);
+const WORKFLOW_CLEANUP_ROLES = new Set(["organizer", "player", "roster"]);
+const WORKFLOW_CLEANUP_STAGES = new Set([
+  "csrf",
+  "logout_request",
+  "logout_status",
+  "session_check_request",
+  "session_check_status",
+]);
+const WORKFLOW_CLEANUP_ERROR_CLASSES = new Set([
+  "timeout",
   "type_error",
   "reference_error",
   "range_error",
@@ -580,6 +668,65 @@ function writeImageDiagnostic(line, identity) {
   return true;
 }
 
+function safePageImageStateDiagnostic(line, identity) {
+  if (identity.id !== `candidate:anonymous-public-routes@${identity.projectName}`
+    || !PUBLIC_PROJECTS.includes(identity.projectName)
+    || !line.startsWith(PAGE_IMAGE_STATE_DIAGNOSTIC_PREFIX)
+    || line.includes("\r")
+    || Buffer.byteLength(`${line}\n`, "utf8") > PAGE_IMAGE_STATE_DIAGNOSTIC_MAX_BYTES) return null;
+  let payload;
+  try {
+    payload = JSON.parse(line.slice(PAGE_IMAGE_STATE_DIAGNOSTIC_PREFIX.length));
+  } catch {
+    return null;
+  }
+  if (!exactKeys(payload, PAGE_IMAGE_STATE_DIAGNOSTIC_KEYS)
+    || payload.project !== identity.projectName
+    || payload.journey !== "candidate:anonymous-public-routes"
+    || identity.id !== `${payload.journey}@${payload.project}`
+    || !PAGE_IMAGE_STATE_CHECKPOINTS.has(payload.checkpoint)
+    || !boundedCount(payload.failure_count, 255)
+    || payload.failure_count < 1
+    || typeof payload.truncated !== "boolean"
+    || !Array.isArray(payload.image_states)
+    || payload.image_states.length > 8) return null;
+
+  let groupedFailureCount = 0;
+  const seenGroups = new Set();
+  for (const state of payload.image_states) {
+    if (!exactKeys(state, PAGE_IMAGE_STATE_ENTRY_KEYS)
+      || !PAGE_IMAGE_SOURCE_CLASSES.has(state.source_class)
+      || !PAGE_IMAGE_DOCUMENT_RELATIONS.has(state.document_relation)
+      || !PAGE_IMAGE_CURRENT_SELECTIONS.has(state.current_selection)
+      || !PAGE_IMAGE_DECODE_STATES.has(state.decode_state)
+      || !REQUEST_FAILURE_OWNERSHIPS.has(state.ownership)
+      || !boundedCount(state.count, 255)
+      || state.count < 1) return null;
+    const group = [
+      state.source_class,
+      state.document_relation,
+      state.current_selection,
+      state.decode_state,
+      state.ownership,
+    ].join(":");
+    if (seenGroups.has(group)) return null;
+    seenGroups.add(group);
+    groupedFailureCount += state.count;
+  }
+  if (payload.truncated
+    ? groupedFailureCount > payload.failure_count
+    : groupedFailureCount !== payload.failure_count) return null;
+
+  const imageStates = payload.image_states.map((state) => (
+    `${state.source_class}:${state.document_relation}:${state.current_selection}`
+    + `:${state.decode_state}:${state.ownership}:${state.count}`
+  )).join(",") || "none";
+  return `[candidate-page-image-state-diagnostic-safe] journey=${identity.id}`
+    + ` project=${identity.projectName} checkpoint=${payload.checkpoint}`
+    + ` failure_count=${payload.failure_count} truncated=${payload.truncated}`
+    + ` image_states=${imageStates}\n`;
+}
+
 function safeCspProbeDiagnostic(line, identity) {
   if (identity.id !== `candidate:public-content-rendering@${identity.projectName}`
     || !line.startsWith(CSP_PROBE_DIAGNOSTIC_PREFIX)
@@ -765,6 +912,53 @@ function safeWorkflowCheckpointDiagnostic(line, identity) {
     + ` api_operation=${payload.api_operation} api_stage=${payload.api_stage}`
     + ` expected_status=${payload.expected_status} actual_status=${payload.actual_status}`
     + ` error_class=${payload.error_class}\n`;
+}
+
+function safeWorkflowCleanupDiagnostic(line, identity) {
+  if (identity.id !== "candidate:user-workflow@desktop-chromium"
+    || !line.startsWith(WORKFLOW_CLEANUP_DIAGNOSTIC_PREFIX)
+    || line.includes("\r")
+    || Buffer.byteLength(`${line}\n`, "utf8") > WORKFLOW_CLEANUP_DIAGNOSTIC_MAX_BYTES) return null;
+  let payload;
+  try {
+    payload = JSON.parse(line.slice(WORKFLOW_CLEANUP_DIAGNOSTIC_PREFIX.length));
+  } catch {
+    return null;
+  }
+  if (!exactKeys(payload, WORKFLOW_CLEANUP_DIAGNOSTIC_KEYS)
+    || payload.project !== "desktop-chromium"
+    || payload.journey !== "candidate:user-workflow"
+    || payload.checkpoint !== "user_workflow_cleanup"
+    || typeof payload.primary_failure_present !== "boolean"
+    || !boundedCount(payload.logout_failure_count, 14)
+    || payload.logout_failure_count < 1
+    || typeof payload.cleanup_truncated !== "boolean"
+    || !Array.isArray(payload.logout_failures)
+    || payload.logout_failures.length < 1
+    || payload.logout_failures.length > 14) return null;
+
+  for (const failure of payload.logout_failures) {
+    if (!exactKeys(failure, WORKFLOW_CLEANUP_FAILURE_KEYS)
+      || !WORKFLOW_CLEANUP_ROLES.has(failure.role)
+      || !WORKFLOW_CLEANUP_STAGES.has(failure.stage)
+      || ![failure.expected_status, failure.actual_status].every((status) => (
+        status === "unavailable"
+        || (Number.isSafeInteger(status) && status >= 100 && status <= 599)
+      ))
+      || !WORKFLOW_CLEANUP_ERROR_CLASSES.has(failure.error_class)) return null;
+  }
+  if (payload.cleanup_truncated
+    ? payload.logout_failures.length >= payload.logout_failure_count
+    : payload.logout_failures.length !== payload.logout_failure_count) return null;
+
+  const failures = payload.logout_failures.map((failure) => (
+    `${failure.role}:${failure.stage}:${failure.expected_status}:${failure.actual_status}:${failure.error_class}`
+  )).join(",");
+  return `[candidate-workflow-cleanup-diagnostic-safe] journey=${identity.id}`
+    + ` project=desktop-chromium checkpoint=user_workflow_cleanup`
+    + ` primary_failure_present=${payload.primary_failure_present}`
+    + ` logout_failure_count=${payload.logout_failure_count}`
+    + ` cleanup_truncated=${payload.cleanup_truncated} logout_failures=${failures}\n`;
 }
 
 function safeAdminDenialDiagnostic(line, identity) {
@@ -1570,9 +1764,14 @@ class CandidateQaReporter {
     this.workflowCheckpointDiagnosticBuffers = new Map();
     this.workflowCheckpointPendingDiagnostics = new Map();
     this.workflowCheckpointDiagnosticsSeen = new Set();
+    this.workflowCleanupDiagnosticBuffers = new Map();
+    this.workflowCleanupPendingDiagnostics = new Map();
+    this.workflowCleanupDiagnosticsSeen = new Set();
     this.adminDenialDiagnosticBuffers = new Map();
     this.adminDenialPendingDiagnostics = new Map();
     this.adminDenialDiagnosticsSeen = new Set();
+    this.pageImageStateDiagnosticBuffers = new Map();
+    this.pageImageStatePendingDiagnostics = new Map();
     this.lifecycleDiagnosticBuffers = new Map();
     this.lifecycleDiagnosticCounts = new Map();
     this.requestFailureDiagnosticBuffers = new Map();
@@ -1609,6 +1808,37 @@ class CandidateQaReporter {
         this.imageDiagnosticBuffers.set(identity.id, imageState);
       } else {
         this.imageDiagnosticBuffers.delete(identity.id);
+      }
+    }
+    const pageImageStatePending = this.pageImageStatePendingDiagnostics.get(identity.id) ?? [];
+    if (identity.id === `candidate:anonymous-public-routes@${identity.projectName}`
+      && PUBLIC_PROJECTS.includes(identity.projectName)
+      && pageImageStatePending.length < PAGE_IMAGE_STATE_DIAGNOSTIC_LIMIT) {
+      const pageImageState = this.pageImageStateDiagnosticBuffers.get(identity.id)
+        ?? { line: "", bytes: 0, dropping: false };
+      const accepted = consumeBoundedDiagnosticLines(
+        pageImageState,
+        text,
+        identity,
+        PAGE_IMAGE_STATE_DIAGNOSTIC_LIMIT - pageImageStatePending.length,
+        PAGE_IMAGE_STATE_DIAGNOSTIC_MAX_BYTES,
+        (line, eventIdentity) => {
+          const safeDiagnostic = safePageImageStateDiagnostic(line, eventIdentity);
+          if (!safeDiagnostic) return false;
+          pageImageStatePending.push(safeDiagnostic);
+          return true;
+        },
+      );
+      if (accepted > 0) {
+        this.pageImageStatePendingDiagnostics.set(identity.id, pageImageStatePending);
+      }
+      if (pageImageStatePending.length >= PAGE_IMAGE_STATE_DIAGNOSTIC_LIMIT) {
+        this.pageImageStateDiagnosticBuffers.delete(identity.id);
+      }
+      else if (pageImageState.line || pageImageState.dropping) {
+        this.pageImageStateDiagnosticBuffers.set(identity.id, pageImageState);
+      } else {
+        this.pageImageStateDiagnosticBuffers.delete(identity.id);
       }
     }
     if (identity.id === `candidate:public-content-rendering@${identity.projectName}`
@@ -1690,6 +1920,31 @@ class CandidateQaReporter {
         this.workflowCheckpointDiagnosticBuffers.set(identity.id, workflowCheckpoint);
       } else {
         this.workflowCheckpointDiagnosticBuffers.delete(identity.id);
+      }
+    }
+    if (identity.id === "candidate:user-workflow@desktop-chromium"
+      && !this.workflowCleanupDiagnosticsSeen.has(identity.id)) {
+      const workflowCleanup = this.workflowCleanupDiagnosticBuffers.get(identity.id)
+        ?? { line: "", bytes: 0, dropping: false };
+      const accepted = consumeBoundedDiagnosticLines(
+        workflowCleanup,
+        text,
+        identity,
+        WORKFLOW_CLEANUP_DIAGNOSTIC_LIMIT,
+        WORKFLOW_CLEANUP_DIAGNOSTIC_MAX_BYTES,
+        (line, eventIdentity) => {
+          const safeLine = safeWorkflowCleanupDiagnostic(line, eventIdentity);
+          if (!safeLine) return false;
+          this.workflowCleanupPendingDiagnostics.set(eventIdentity.id, safeLine);
+          this.workflowCleanupDiagnosticsSeen.add(eventIdentity.id);
+          return true;
+        },
+      );
+      if (accepted > 0) this.workflowCleanupDiagnosticBuffers.delete(identity.id);
+      else if (workflowCleanup.line || workflowCleanup.dropping) {
+        this.workflowCleanupDiagnosticBuffers.set(identity.id, workflowCleanup);
+      } else {
+        this.workflowCleanupDiagnosticBuffers.delete(identity.id);
       }
     }
     if (identity.id.startsWith("candidate:anonymous-public-routes@")
@@ -1812,10 +2067,20 @@ class CandidateQaReporter {
     }
     this.workflowCheckpointDiagnosticBuffers.delete(title);
     this.workflowCheckpointPendingDiagnostics.delete(title);
+    const workflowCleanupDiagnostic = this.workflowCleanupPendingDiagnostics.get(title);
+    if (FAILURE_STATUSES.has(outcome) && workflowCleanupDiagnostic) process.stdout.write(workflowCleanupDiagnostic);
+    this.workflowCleanupDiagnosticBuffers.delete(title);
+    this.workflowCleanupPendingDiagnostics.delete(title);
     const adminDenialDiagnostic = this.adminDenialPendingDiagnostics.get(title);
     if (FAILURE_STATUSES.has(outcome) && adminDenialDiagnostic) process.stdout.write(adminDenialDiagnostic);
     this.adminDenialDiagnosticBuffers.delete(title);
     this.adminDenialPendingDiagnostics.delete(title);
+    const pageImageStateDiagnostic = this.pageImageStatePendingDiagnostics.get(title);
+    if (FAILURE_STATUSES.has(outcome) && pageImageStateDiagnostic) {
+      process.stdout.write(pageImageStateDiagnostic.join(""));
+    }
+    this.pageImageStateDiagnosticBuffers.delete(title);
+    this.pageImageStatePendingDiagnostics.delete(title);
     const policyStateDiagnostic = this.policyStatePendingDiagnostics.get(title);
     if (FAILURE_STATUSES.has(outcome) && policyStateDiagnostic) {
       process.stdout.write(policyStateDiagnostic.join(""));
@@ -1912,8 +2177,12 @@ class CandidateQaReporter {
     this.policyStateDiagnosticCounts.clear();
     this.workflowCheckpointDiagnosticBuffers.clear();
     this.workflowCheckpointPendingDiagnostics.clear();
+    this.workflowCleanupDiagnosticBuffers.clear();
+    this.workflowCleanupPendingDiagnostics.clear();
     this.adminDenialDiagnosticBuffers.clear();
     this.adminDenialPendingDiagnostics.clear();
+    this.pageImageStateDiagnosticBuffers.clear();
+    this.pageImageStatePendingDiagnostics.clear();
   }
 }
 

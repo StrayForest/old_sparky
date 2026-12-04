@@ -1340,7 +1340,7 @@ class CandidateWorkflowContractTests(unittest.TestCase):
             anonymous_journey,
         )
         link_departure = anonymous_journey.split(
-            'await withCandidatePublicPageNavigation(page, async () => {', 1
+            'await withCandidatePublicPageNavigation(page, "tournament_link_click", async () => {', 1
         )[1].split("});", 1)[0]
         self.assertIn("await expect.poll(async () => card.evaluate((node) => {", link_departure)
         self.assertIn("return pictures.every((item) => item.complete && item.naturalWidth > 0);", link_departure)
@@ -1357,12 +1357,68 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         self.assertIn("image.currentSrc === selectedSource", public_image_settler)
         self.assertIn("image.naturalWidth > 0", public_image_settler)
         self.assertIn("image.naturalHeight > 0", public_image_settler)
+        self.assertIn("await emitCandidatePageImageStateDiagnostic(page, evidence);", public_image_settler)
         self.assertIn("expect(evidence.policyRequestFailureCount).toBe(0)", public_image_settler)
+        self.assertLess(
+            public_image_settler.index("await emitCandidatePageImageStateDiagnostic(page, evidence);"),
+            public_image_settler.index("expect(evidence.policyRequestFailureCount).toBe(0)"),
+        )
+        safe_image_state_emitter = candidate_spec.split(
+            "async function emitCandidatePageImageStateDiagnostic(", 1
+        )[1].split("\n}\n", 1)[0]
+        self.assertIn("await collectCandidatePageImageStateDiagnostic(page, evidence)", safe_image_state_emitter)
+        self.assertIn("catch {", safe_image_state_emitter)
+        image_state_emitter = candidate_spec.split(
+            "async function collectCandidatePageImageStateDiagnostic(", 1
+        )[1].split("\n}\n", 1)[0]
+        self.assertIn('console.info("[candidate-page-image-state-diagnostic] ", JSON.stringify(payload));', image_state_emitter)
+        self.assertIn("Promise.race([completedEvaluation, deadline])", image_state_emitter)
+        self.assertIn("setTimeout(() => resolve({ kind: \"deadline\" }), 1_500)", image_state_emitter)
+        self.assertIn("clearTimeout(timeout)", image_state_emitter)
+        self.assertIn('journey: "candidate:anonymous-public-routes"', image_state_emitter)
+        self.assertIn("source_class: candidatePageImageSourceClass(failure.requestUrl)", image_state_emitter)
+        self.assertIn("document_relation: candidatePageImageDocumentRelation(failure)", image_state_emitter)
+        self.assertIn("current_selection: state.current_selection", image_state_emitter)
+        self.assertIn("decode_state: state.decode_state", image_state_emitter)
+        image_state_payload = image_state_emitter.split("const payload: CandidatePageImageStateDiagnostic = {", 1)[1].split(
+            "};", 1
+        )[0]
+        for private_key in ("requestUrl", "frameUrl", "sourceUrl", "destinationUrl"):
+            self.assertNotIn(private_key, image_state_payload)
+        image_failure_recorder = candidate_spec.split(
+            "function recordCandidatePageImageFailure(", 1
+        )[1].split("\n}\n", 1)[0]
+        self.assertIn('evidence.journey !== "candidate:anonymous-public-routes"', image_failure_recorder)
+        self.assertIn("failures.length >= 64", image_failure_recorder)
+        image_types = candidate_spec.split("type CandidatePublicNavigationCheckpoint =", 1)[1].split(";", 1)[0]
+        image_checkpoints = set(re.findall(r'"([a-z][a-z0-9_]*)"', image_types))
+        reporter_image_checkpoints = candidate_reporter.split(
+            "const PAGE_IMAGE_STATE_CHECKPOINTS = new Set([", 1
+        )[1].split("]);", 1)[0]
+        self.assertEqual(image_checkpoints, set(re.findall(r'"([a-z][a-z0-9_]*)"', reporter_image_checkpoints)))
+        image_wrapper = candidate_spec.split(
+            "async function withCandidatePublicPageNavigation<T>(", 1
+        )[1].split("\n}\n", 1)[0]
         public_navigation = candidate_spec.split(
             "async function withCandidatePublicPageNavigation<T>(", 1
         )[1].split("\n}\n", 1)[0]
         self.assertEqual(public_navigation.count("settleCandidatePageImages(page)"), 2)
         self.assertIn('withCandidatePageDeparture(page, "navigation", perform)', public_navigation)
+        self.assertIn("activePageImageNavigation.set(page, navigation)", image_wrapper)
+        self.assertIn("sourceUrl: safeCandidatePageUrl(page)", image_wrapper)
+        self.assertIn("navigation.destinationUrl = safeCandidatePageUrl(page)", image_wrapper)
+        for checkpoint in (
+            "home_mobile_navigation",
+            "home_desktop_navigation",
+            "tournament_list_navigation",
+            "tournament_detail_navigation",
+            "bracket_navigation",
+            "home_reset_navigation",
+            "tournament_link_click",
+            "tournament_hard_reload",
+        ):
+            self.assertIn(f'withCandidatePublicPageNavigation(page, "{checkpoint}"', anonymous_journey)
+        self.assertIn('withCandidatePublicPageNavigation(\n      createdAdminPage,\n      "admin_navigation",', anonymous_journey)
         public_content = candidate_spec.split(
             'test("candidate:public-content-rendering"', 1
         )[1].split('test("candidate:user-workflow"', 1)[0]
@@ -1601,6 +1657,9 @@ class CandidateWorkflowContractTests(unittest.TestCase):
             'await expect.poll(async () => playerBracket.locator("time[datetime]")',
             'workflowCheckpoint = "bracket_organizer_reload";',
             'await withCandidatePageDeparture(organizerPage, "navigation", () => organizerPage.reload());',
+            'await expect(organizerMatchCards).toHaveCount(1);',
+            "const organizerMatchCard = organizerMatchCards.first();",
+            'await expect(organizerMatchCard.getByRole("button", { name: "ОК" })).toBeVisible();',
             "await expect.poll(async () => [await organizerDateInput.inputValue(), await organizerTimeInput.inputValue()])",
             ".toEqual([expectedOrganizerDate, expectedOrganizerTime]);",
             'workflowCheckpoint = "bracket_match_card_lookup";',
@@ -1611,7 +1670,8 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         schedule_refresh_positions = [schedule_refresh.index(step) for step in schedule_refresh_steps]
         self.assertEqual(schedule_refresh_positions, sorted(schedule_refresh_positions))
         self.assertIn('playerBracket.off("request", recordBackgroundBracketRequest);', schedule_refresh)
-        self.assertIn('const organizerMatchCard = organizerPage.getByTestId("bracket-match").filter(', schedule_refresh)
+        self.assertIn('const organizerMatchCards = organizerPage.getByTestId("bracket-match");', schedule_refresh)
+        self.assertNotIn('organizerPage.getByTestId("bracket-match").filter(', schedule_refresh)
         self.assertIn("timeZone: \"Europe/Moscow\"", schedule_refresh)
         self.assertIn('organizerMatchCard.locator(\'input[type="date"]\')', schedule_refresh)
         self.assertIn('organizerMatchCard.locator(\'input[type="time"]\')', schedule_refresh)
@@ -1627,6 +1687,8 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         )
         self.assertIn("await expect(organizerDateInput).toBeVisible();", schedule_refresh)
         self.assertIn("await expect(organizerTimeInput).toBeVisible();", schedule_refresh)
+        self.assertIn('const matchCard = organizerMatchCard;', schedule_refresh)
+        self.assertIn('await matchCard.getByRole("button", { name: "ОК" }).click();', schedule_refresh)
         self.assertNotIn('organizerMatchCard.locator("time[datetime]")', schedule_refresh)
         self.assertIn('workflowApiTrace.operation = "match_report";', user_workflow)
         self.assertIn('workflowApiTrace.stage = "status";', user_workflow)

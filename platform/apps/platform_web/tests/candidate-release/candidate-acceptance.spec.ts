@@ -80,6 +80,11 @@ type RequestEvidence = {
   pendingPageImageRequests: Map<Page, Set<Request>>;
   requestedPageImageUrls: Map<Page, Set<string>>;
   pageByImageRequest: WeakMap<Request, Page>;
+  pageImageRequestMetadata: WeakMap<Request, CandidatePageImageRequestMetadata>;
+  activePageImageNavigation: WeakMap<Page, CandidatePageImageNavigation>;
+  pageImageFailures: Map<Page, Map<CandidatePublicNavigationCheckpoint, CandidatePageImageFailure[]>>;
+  pageImageFailureCounts: Map<Page, Map<CandidatePublicNavigationCheckpoint, number>>;
+  pageImageFailuresTruncated: Map<Page, Set<CandidatePublicNavigationCheckpoint>>;
   cspProbeRoutes: Record<CandidateCspProbeKind, CandidateCspProbeRouteCounts>;
   policyRequestFailureCount: number;
   policyRequestFailures: Map<string, CandidateRequestFailureEntry>;
@@ -234,6 +239,50 @@ type CandidateRequestOwnership =
   | "navigation"
   | "untracked";
 
+type CandidatePublicNavigationCheckpoint =
+  | "home_mobile_navigation"
+  | "home_desktop_navigation"
+  | "tournament_list_navigation"
+  | "tournament_detail_navigation"
+  | "bracket_navigation"
+  | "home_reset_navigation"
+  | "tournament_link_click"
+  | "tournament_hard_reload"
+  | "admin_navigation";
+type CandidatePageImageSourceClass = "hero_asset" | "rank_asset" | "other_public_asset" | "other_local" | "external" | "invalid";
+type CandidatePageImageDocumentRelation = "old_document" | "destination_document" | "same_url_ambiguous" | "unknown";
+type CandidatePageImageSelection = "current_src" | "not_current_src" | "unavailable";
+type CandidatePageImageDecodeState = "decoded" | "zero_dimensions" | "incomplete" | "not_selected" | "unavailable";
+type CandidatePageImageNavigation = {
+  checkpoint: CandidatePublicNavigationCheckpoint;
+  sourceUrl: string | null;
+  destinationUrl: string | null;
+};
+type CandidatePageImageRequestMetadata = {
+  page: Page;
+  requestUrl: string;
+  frameUrl: string | null;
+  mainFrame: boolean;
+  navigation: CandidatePageImageNavigation | null;
+};
+type CandidatePageImageFailure = CandidatePageImageRequestMetadata & { ownership: CandidateRequestOwnership };
+type CandidatePageImageStateEntry = {
+  source_class: CandidatePageImageSourceClass;
+  document_relation: CandidatePageImageDocumentRelation;
+  current_selection: CandidatePageImageSelection;
+  decode_state: CandidatePageImageDecodeState;
+  ownership: CandidateRequestOwnership;
+  count: number;
+};
+type CandidatePageImageStateDiagnostic = {
+  project: string;
+  journey: "candidate:anonymous-public-routes";
+  checkpoint: CandidatePublicNavigationCheckpoint;
+  failure_count: number;
+  truncated: boolean;
+  image_states: CandidatePageImageStateEntry[];
+};
+
 type CandidateRequestFailureEntry = {
   family: CandidateRequestFailureFamily;
   resource_type: CandidateRequestFailureResourceType;
@@ -350,6 +399,21 @@ type CandidateWorkflowCheckpoint =
   | "final_state";
 type CandidateWorkflowApiStage = "none" | "csrf" | "request" | "status" | "json";
 type CandidateWorkflowErrorClass = "timeout" | "assertion" | "type_error" | "reference_error" | "range_error" | "error" | "other" | "unavailable";
+type CandidateWorkflowCleanupRole = "organizer" | "player" | "roster";
+type CandidateWorkflowCleanupStage = "csrf" | "logout_request" | "logout_status" | "session_check_request" | "session_check_status";
+type CandidateWorkflowCleanupErrorClass = "timeout" | "type_error" | "reference_error" | "range_error" | "error" | "other" | "unavailable";
+type CandidateWorkflowCleanupFailure = {
+  role: CandidateWorkflowCleanupRole;
+  stage: CandidateWorkflowCleanupStage;
+  expected_status: number;
+  actual_status: number | "unavailable";
+  error_class: CandidateWorkflowCleanupErrorClass;
+};
+type CandidateWorkflowCleanupTrace = {
+  stage: CandidateWorkflowCleanupStage;
+  expected_status: number;
+  actual_status: number | "unavailable";
+};
 type CandidateWorkflowApiTrace = {
   operation: CandidateApiOperation | "none";
   stage: CandidateWorkflowApiStage;
@@ -450,6 +514,7 @@ type CandidateProfileSelectionDiagnostic = {
 
 const evidenceByContext = new WeakMap<BrowserContext, RequestEvidence>();
 const workflowApiTraceByContext = new WeakMap<BrowserContext, CandidateWorkflowApiTrace>();
+const workflowCleanupRoleByContext = new WeakMap<BrowserContext, CandidateWorkflowCleanupRole>();
 const csrfByContext = new WeakMap<BrowserContext, string>();
 const sessionUserIdByContext = new WeakMap<BrowserContext, string>();
 const candidateProjectNames = new Set(["desktop-chromium", "pixel-5-chromium", "iphone-13-webkit"]);
@@ -814,9 +879,37 @@ function candidatePageForRequest(request: Request): Page | null {
   }
 }
 
+function safeCandidatePageUrl(page: Page): string | null {
+  try {
+    const currentUrl = page.url();
+    return currentUrl ? new URL(currentUrl).href : null;
+  } catch {
+    return null;
+  }
+}
+
 function trackCandidatePageImageRequest(evidence: RequestEvidence, page: Page, request: Request): void {
   if (request.resourceType() !== "image" || request.isNavigationRequest()) return;
-  const requestUrl = new URL(request.url());
+  let requestUrl: URL;
+  try {
+    requestUrl = new URL(request.url());
+  } catch {
+    return;
+  }
+  let frameUrl: string | null = null;
+  let mainFrame = false;
+  try {
+    const frame = request.frame();
+    frameUrl = frame.url() ? new URL(frame.url()).href : null;
+    mainFrame = frame === page.mainFrame();
+  } catch { /* frame identity remains unavailable and the failure stays strict */ }
+  evidence.pageImageRequestMetadata.set(request, {
+    page,
+    requestUrl: requestUrl.href,
+    frameUrl,
+    mainFrame,
+    navigation: evidence.activePageImageNavigation.get(page) ?? null,
+  });
   if (requestUrl.origin !== origin) return;
   let pending = evidence.pendingPageImageRequests.get(page);
   if (!pending) {
@@ -835,11 +928,195 @@ function trackCandidatePageImageRequest(evidence: RequestEvidence, page: Page, r
 
 function finishCandidatePageImageRequest(evidence: RequestEvidence, request: Request): void {
   const page = evidence.pageByImageRequest.get(request);
-  if (!page) return;
-  const pending = evidence.pendingPageImageRequests.get(page);
-  pending?.delete(request);
-  if (pending?.size === 0) evidence.pendingPageImageRequests.delete(page);
+  if (page) {
+    const pending = evidence.pendingPageImageRequests.get(page);
+    pending?.delete(request);
+    if (pending?.size === 0) evidence.pendingPageImageRequests.delete(page);
+  }
   evidence.pageByImageRequest.delete(request);
+  evidence.pageImageRequestMetadata.delete(request);
+}
+
+function candidatePageImageSourceClass(requestUrl: string): CandidatePageImageSourceClass {
+  try {
+    const url = new URL(requestUrl);
+    if (url.origin !== origin) return "external";
+    if (/^\/api\/v1\/content\/game-assets\/heroes\/[^/]+\.png$/u.test(url.pathname)) return "hero_asset";
+    if (/^\/api\/v1\/content\/game-assets\/ranks\/[^/]+\.webp$/u.test(url.pathname)) return "rank_asset";
+    if (url.pathname.startsWith("/assets/")) return "other_public_asset";
+    if (url.pathname.startsWith("/api/v1/content/")) return "other_public_asset";
+    return "other_local";
+  } catch {
+    return "invalid";
+  }
+}
+
+function recordCandidatePageImageFailure(
+  evidence: RequestEvidence,
+  request: Request,
+  ownership: CandidateRequestOwnership,
+): void {
+  const metadata = evidence.pageImageRequestMetadata.get(request);
+  const checkpoint = metadata?.navigation?.checkpoint;
+  if (!metadata || !checkpoint || evidence.journey !== "candidate:anonymous-public-routes") return;
+  let byCheckpoint = evidence.pageImageFailures.get(metadata.page);
+  if (!byCheckpoint) {
+    byCheckpoint = new Map();
+    evidence.pageImageFailures.set(metadata.page, byCheckpoint);
+  }
+  let countByCheckpoint = evidence.pageImageFailureCounts.get(metadata.page);
+  if (!countByCheckpoint) {
+    countByCheckpoint = new Map();
+    evidence.pageImageFailureCounts.set(metadata.page, countByCheckpoint);
+  }
+  const previousCount = countByCheckpoint.get(checkpoint) ?? 0;
+  countByCheckpoint.set(checkpoint, Math.min(255, previousCount + 1));
+  if (previousCount >= 255) {
+    let truncated = evidence.pageImageFailuresTruncated.get(metadata.page);
+    if (!truncated) {
+      truncated = new Set();
+      evidence.pageImageFailuresTruncated.set(metadata.page, truncated);
+    }
+    truncated.add(checkpoint);
+  }
+  let failures = byCheckpoint.get(checkpoint);
+  if (!failures) {
+    failures = [];
+    byCheckpoint.set(checkpoint, failures);
+  }
+  if (failures.length >= 64) {
+    let truncated = evidence.pageImageFailuresTruncated.get(metadata.page);
+    if (!truncated) {
+      truncated = new Set();
+      evidence.pageImageFailuresTruncated.set(metadata.page, truncated);
+    }
+    truncated.add(checkpoint);
+    return;
+  }
+  failures.push({ ...metadata, ownership });
+}
+
+function candidatePageImageDocumentRelation(failure: CandidatePageImageFailure): CandidatePageImageDocumentRelation {
+  const navigation = failure.navigation;
+  if (!failure.mainFrame || !failure.frameUrl || !navigation?.sourceUrl || !navigation.destinationUrl) return "unknown";
+  try {
+    const sourceUrl = new URL(navigation.sourceUrl).href;
+    const destinationUrl = new URL(navigation.destinationUrl).href;
+    const requestFrameUrl = new URL(failure.frameUrl).href;
+    if (sourceUrl === destinationUrl) return "same_url_ambiguous";
+    if (requestFrameUrl === sourceUrl) return "old_document";
+    if (requestFrameUrl === destinationUrl) return "destination_document";
+    return "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
+async function emitCandidatePageImageStateDiagnostic(page: Page, evidence: RequestEvidence): Promise<void> {
+  try {
+    await collectCandidatePageImageStateDiagnostic(page, evidence);
+  } catch {
+    // Diagnostic collection must never replace a strict request-policy failure.
+  }
+}
+
+async function collectCandidatePageImageStateDiagnostic(page: Page, evidence: RequestEvidence): Promise<void> {
+  const failuresByCheckpoint = evidence.pageImageFailures.get(page);
+  if (!failuresByCheckpoint?.size) return;
+  for (const [checkpoint, failures] of failuresByCheckpoint) {
+    if (failures.length === 0) continue;
+    let stateByUrl = new Map<string, { current_selection: CandidatePageImageSelection; decode_state: CandidatePageImageDecodeState }>();
+    let pageStatesUnavailable = page.isClosed();
+    if (!pageStatesUnavailable) {
+      let timeout: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const pageEvaluation = page.evaluate(async (requestUrls) => Promise.all(requestUrls.map(async (requestUrl) => {
+          const matching = [...document.images].filter((image) => image.currentSrc === requestUrl);
+          if (matching.length === 0) {
+            return { request_url: requestUrl, current_selection: "not_current_src" as const, decode_state: "not_selected" as const };
+          }
+          const image = matching[0]!;
+          if (!image.complete) {
+            return { request_url: requestUrl, current_selection: "current_src" as const, decode_state: "incomplete" as const };
+          }
+          if (image.naturalWidth <= 0 || image.naturalHeight <= 0) {
+            return { request_url: requestUrl, current_selection: "current_src" as const, decode_state: "zero_dimensions" as const };
+          }
+          const decoded = await Promise.race([
+            image.decode().then(() => true, () => false),
+            new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 1_000)),
+          ]);
+          return {
+            request_url: requestUrl,
+            current_selection: "current_src" as const,
+            decode_state: decoded ? "decoded" as const : "incomplete" as const,
+          };
+        })), [...new Set(failures.map((failure) => failure.requestUrl))]);
+        const completedEvaluation = pageEvaluation.then(
+          (states) => ({ kind: "complete" as const, states }),
+          () => ({ kind: "unavailable" as const }),
+        );
+        const deadline = new Promise<{ kind: "deadline" }>((resolve) => {
+          timeout = setTimeout(() => resolve({ kind: "deadline" }), 1_500);
+        });
+        const result = await Promise.race([completedEvaluation, deadline]);
+        if (result.kind === "complete") {
+          pageStatesUnavailable = false;
+          stateByUrl = new Map(result.states.map((state) => [state.request_url, {
+            current_selection: state.current_selection,
+            decode_state: state.decode_state,
+          }]));
+        } else {
+          pageStatesUnavailable = true;
+        }
+      } catch {
+        pageStatesUnavailable = true;
+      } finally {
+        if (timeout) clearTimeout(timeout);
+      }
+    }
+    const groups = new Map<string, CandidatePageImageStateEntry>();
+    const observedGroupKeys = new Set<string>();
+    const wasTruncated = evidence.pageImageFailuresTruncated.get(page)?.has(checkpoint) ?? false;
+    for (const failure of failures) {
+      const state = stateByUrl.get(failure.requestUrl) ?? {
+        current_selection: pageStatesUnavailable ? "unavailable" as const : "not_current_src" as const,
+        decode_state: pageStatesUnavailable ? "unavailable" as const : "not_selected" as const,
+      };
+      const entry: CandidatePageImageStateEntry = {
+        source_class: candidatePageImageSourceClass(failure.requestUrl),
+        document_relation: candidatePageImageDocumentRelation(failure),
+        current_selection: state.current_selection,
+        decode_state: state.decode_state,
+        ownership: failure.ownership,
+        count: 1,
+      };
+      const key = `${entry.source_class}\0${entry.document_relation}\0${entry.current_selection}\0${entry.decode_state}\0${entry.ownership}`;
+      observedGroupKeys.add(key);
+      const existing = groups.get(key);
+      if (existing) existing.count = Math.min(255, existing.count + 1);
+      else if (groups.size < 8) groups.set(key, entry);
+    }
+    const totalFailureCount = evidence.pageImageFailureCounts.get(page)?.get(checkpoint) ?? failures.length;
+    const payload: CandidatePageImageStateDiagnostic = {
+      project: evidence.project,
+      journey: "candidate:anonymous-public-routes",
+      checkpoint,
+      failure_count: totalFailureCount,
+      truncated: wasTruncated || observedGroupKeys.size > groups.size,
+      image_states: [...groups.values()].sort((left, right) => (
+        `${left.source_class}\0${left.document_relation}\0${left.current_selection}\0${left.decode_state}\0${left.ownership}`
+          .localeCompare(`${right.source_class}\0${right.document_relation}\0${right.current_selection}\0${right.decode_state}\0${right.ownership}`)
+      )),
+    };
+    try {
+      console.info("[candidate-page-image-state-diagnostic] ", JSON.stringify(payload));
+    } catch { /* diagnostics must not replace the strict request assertion */ }
+  }
+  failuresByCheckpoint.clear();
+  evidence.pageImageFailureCounts.delete(page);
+  evidence.pageImageFailuresTruncated.delete(page);
+  evidence.pageImageFailures.delete(page);
 }
 
 function candidateRequestFailureCode(
@@ -1095,6 +1372,57 @@ function candidateWorkflowErrorClass(error: unknown): CandidateWorkflowErrorClas
     case "RangeError": return "range_error";
     case "Error": return "error";
     default: return "other";
+  }
+}
+
+function candidateWorkflowCleanupErrorClass(error: unknown): CandidateWorkflowCleanupErrorClass {
+  try {
+    if (!(error instanceof Error)) return "unavailable";
+    switch (error.name) {
+      case "TimeoutError": return "timeout";
+      case "TypeError": return "type_error";
+      case "ReferenceError": return "reference_error";
+      case "RangeError": return "range_error";
+      case "Error": return "error";
+      default: return "other";
+    }
+  } catch {
+    return "other";
+  }
+}
+
+function emitCandidateWorkflowCleanupDiagnostic(
+  testInfo: TestInfo,
+  primaryFailurePresent: boolean,
+  logoutFailureCount: number,
+  logoutFailures: CandidateWorkflowCleanupFailure[],
+): void {
+  if (testInfo.project.name !== "desktop-chromium"
+    || testInfo.title !== "candidate:user-workflow"
+    || !Number.isSafeInteger(logoutFailureCount)
+    || logoutFailureCount < 1
+    || logoutFailureCount > 14) return;
+  try {
+    const failures = [...logoutFailures]
+      .sort((left, right) => (
+        `${left.role}:${left.stage}:${left.expected_status}:${left.actual_status}:${left.error_class}`
+      ).localeCompare(
+        `${right.role}:${right.stage}:${right.expected_status}:${right.actual_status}:${right.error_class}`,
+      ))
+      .slice(0, 14);
+    if (failures.length < 1) return;
+    const payload = {
+      project: "desktop-chromium",
+      journey: "candidate:user-workflow",
+      checkpoint: "user_workflow_cleanup",
+      primary_failure_present: primaryFailurePresent,
+      logout_failure_count: logoutFailureCount,
+      cleanup_truncated: failures.length < logoutFailureCount,
+      logout_failures: failures,
+    };
+    console.info("[candidate-workflow-cleanup-diagnostic]", JSON.stringify(payload));
+  } catch {
+    // Keep diagnostics from replacing the primary journey or cleanup failure.
   }
 }
 
@@ -1472,6 +1800,11 @@ async function attachPolicy(context: BrowserContext, testInfo: TestInfo): Promis
     pendingPageImageRequests: new Map(),
     requestedPageImageUrls: new Map(),
     pageByImageRequest: new WeakMap(),
+    pageImageRequestMetadata: new WeakMap(),
+    activePageImageNavigation: new WeakMap(),
+    pageImageFailures: new Map(),
+    pageImageFailureCounts: new Map(),
+    pageImageFailuresTruncated: new Map(),
     cspProbeRoutes: {
       image: { hit_count: 0, abort_count: 0 },
       fetch: { hit_count: 0, abort_count: 0 },
@@ -1611,9 +1944,16 @@ async function attachPolicy(context: BrowserContext, testInfo: TestInfo): Promis
       evidence.engine,
       errorText,
     );
+    if (evidence.blockedExternalRequests.has(request)) {
+      recordCandidatePageImageFailure(evidence, request, ownership);
+      finishCandidatePageImageRequest(evidence, request);
+      evidence.requestCancellationTracker.requestFinished(request);
+      return;
+    }
+    if (!expectedCancellation) recordCandidatePageImageFailure(evidence, request, ownership);
     finishCandidatePageImageRequest(evidence, request);
     evidence.requestCancellationTracker.requestFinished(request);
-    if (evidence.blockedExternalRequests.has(request) || expectedCancellation) return;
+    if (expectedCancellation) return;
     try {
       const requestUrl = new URL(request.url());
       if (requestUrl.origin === origin) {
@@ -1637,6 +1977,9 @@ async function attachPolicy(context: BrowserContext, testInfo: TestInfo): Promis
   context.on("close", () => {
     evidence.pendingPageImageRequests.clear();
     evidence.requestedPageImageUrls.clear();
+    evidence.pageImageFailures.clear();
+    evidence.pageImageFailureCounts.clear();
+    evidence.pageImageFailuresTruncated.clear();
     evidence.requestCancellationTracker.clearContext();
   });
   context.on("page", (page) => {
@@ -1673,11 +2016,20 @@ async function withCandidatePageDeparture<T>(
 async function settleCandidatePageImages(page: Page): Promise<void> {
   const evidence = evidenceByContext.get(page.context());
   if (!evidence) throw new Error("Candidate browser policy was not installed.");
-  await expect.poll(
-    () => evidence.pendingPageImageRequests.get(page)?.size ?? 0,
-    { timeout: 15_000 },
-  ).toBe(0);
+  try {
+    await expect.poll(
+      () => evidence.pendingPageImageRequests.get(page)?.size ?? 0,
+      { timeout: 15_000 },
+    ).toBe(0);
+  } catch (error) {
+    if (evidence.policyRequestFailureCount > 0) {
+      await emitCandidatePageImageStateDiagnostic(page, evidence);
+      emitCandidateRequestFailureDiagnostic(evidence);
+    }
+    throw error;
+  }
   if (evidence.policyRequestFailureCount > 0) {
+    await emitCandidatePageImageStateDiagnostic(page, evidence);
     emitCandidateRequestFailureDiagnostic(evidence);
     expect(evidence.policyRequestFailureCount).toBe(0);
   }
@@ -1715,22 +2067,50 @@ async function settleCandidatePageImages(page: Page): Promise<void> {
         return decoded.every(Boolean);
       }, requestedUrls), { timeout: 15_000 }).toBe(true);
     } catch (error) {
-      if (evidence.policyRequestFailureCount > 0) emitCandidateRequestFailureDiagnostic(evidence);
+      if (evidence.policyRequestFailureCount > 0) {
+        await emitCandidatePageImageStateDiagnostic(page, evidence);
+        emitCandidateRequestFailureDiagnostic(evidence);
+      }
       throw error;
     }
   }
   evidence.requestedPageImageUrls.delete(page);
   if (evidence.policyRequestFailureCount > 0) {
+    await emitCandidatePageImageStateDiagnostic(page, evidence);
     emitCandidateRequestFailureDiagnostic(evidence);
     expect(evidence.policyRequestFailureCount).toBe(0);
   }
 }
 
-async function withCandidatePublicPageNavigation<T>(page: Page, perform: () => Promise<T>): Promise<T> {
+async function withCandidatePublicPageNavigation<T>(
+  page: Page,
+  checkpoint: CandidatePublicNavigationCheckpoint,
+  perform: () => Promise<T>,
+): Promise<T> {
   await settleCandidatePageImages(page);
-  const result = await withCandidatePageDeparture(page, "navigation", perform);
-  await settleCandidatePageImages(page);
-  return result;
+  const evidence = evidenceByContext.get(page.context());
+  if (!evidence) throw new Error("Candidate browser policy was not installed.");
+  const navigation: CandidatePageImageNavigation = {
+    checkpoint,
+    sourceUrl: safeCandidatePageUrl(page),
+    destinationUrl: null,
+  };
+  evidence.activePageImageNavigation.set(page, navigation);
+  try {
+    const result = await withCandidatePageDeparture(page, "navigation", perform);
+    navigation.destinationUrl = safeCandidatePageUrl(page);
+    await settleCandidatePageImages(page);
+    return result;
+  } catch (error) {
+    navigation.destinationUrl = safeCandidatePageUrl(page);
+    if (evidence.policyRequestFailureCount > 0) {
+      await emitCandidatePageImageStateDiagnostic(page, evidence);
+      emitCandidateRequestFailureDiagnostic(evidence);
+    }
+    throw error;
+  } finally {
+    evidence.activePageImageNavigation.delete(page);
+  }
 }
 
 async function assertPolicy(context: BrowserContext): Promise<void> {
@@ -1858,11 +2238,18 @@ function sessionUserId(context: BrowserContext): string {
   return userId;
 }
 
-async function csrf(context: BrowserContext): Promise<string> {
+function candidateWorkflowCleanupStatus(status: number): number | "unavailable" {
+  const safeStatus = safeHttpStatus(status);
+  return typeof safeStatus === "number" ? safeStatus : "unavailable";
+}
+
+async function csrf(context: BrowserContext, cleanupTrace?: CandidateWorkflowCleanupTrace): Promise<string> {
   const cached = csrfByContext.get(context);
   if (cached) return cached;
   const response = await context.request.get(`${origin}/api/v1/auth/csrf`);
-  expect(response.status()).toBe(200);
+  const actualStatus = response.status();
+  if (cleanupTrace) cleanupTrace.actual_status = candidateWorkflowCleanupStatus(actualStatus);
+  expect(actualStatus).toBe(200);
   const payload = await response.json() as { csrf_token?: unknown };
   expect(typeof payload.csrf_token).toBe("string");
   csrfByContext.set(context, payload.csrf_token as string);
@@ -1983,13 +2370,49 @@ async function assertNoOverflow(page: Page): Promise<void> {
   expect(await page.evaluate(() => Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth))).toBeLessThanOrEqual(2);
 }
 
-async function logout(context: BrowserContext): Promise<void> {
-  const token = await csrf(context);
-  const response = await context.request.post(`${origin}/api/v1/auth/logout`, {
-    headers: { Origin: origin, "X-CSRF-Token": token },
-  });
-  expect(response.status()).toBe(204);
-  expect((await context.request.get(`${origin}/api/v1/auth/session`)).status()).toBe(401);
+async function logout(
+  context: BrowserContext,
+  cleanupFailures?: CandidateWorkflowCleanupFailure[],
+): Promise<void> {
+  const trace: CandidateWorkflowCleanupTrace = {
+    stage: "csrf",
+    expected_status: 200,
+    actual_status: "unavailable",
+  };
+  try {
+    const token = await csrf(context, trace);
+    trace.stage = "logout_request";
+    trace.expected_status = 204;
+    trace.actual_status = "unavailable";
+    const response = await context.request.post(`${origin}/api/v1/auth/logout`, {
+      headers: { Origin: origin, "X-CSRF-Token": token },
+    });
+    trace.stage = "logout_status";
+    const logoutStatus = response.status();
+    trace.actual_status = candidateWorkflowCleanupStatus(logoutStatus);
+    expect(logoutStatus).toBe(204);
+
+    trace.stage = "session_check_request";
+    trace.expected_status = 401;
+    trace.actual_status = "unavailable";
+    const sessionResponse = await context.request.get(`${origin}/api/v1/auth/session`);
+    trace.stage = "session_check_status";
+    const sessionStatus = sessionResponse.status();
+    trace.actual_status = candidateWorkflowCleanupStatus(sessionStatus);
+    expect(sessionStatus).toBe(401);
+  } catch (error) {
+    try {
+      const role = workflowCleanupRoleByContext.get(context);
+      if (cleanupFailures && role) {
+        cleanupFailures.push({
+          role,
+          ...trace,
+          error_class: candidateWorkflowCleanupErrorClass(error),
+        });
+      }
+    } catch { /* diagnostics must not replace the original logout failure */ }
+    throw error;
+  }
 }
 
 test("candidate:artifact-identity", async ({ browser }, testInfo) => {
@@ -2037,7 +2460,7 @@ test("candidate:anonymous-public-routes", async ({ browser }, testInfo) => {
   const evidence = await attachPolicy(anonymous, testInfo);
   const page = await anonymous.newPage();
   await page.setViewportSize({ width: 390, height: 844 });
-  await withCandidatePublicPageNavigation(page, () => page.goto("/"));
+  await withCandidatePublicPageNavigation(page, "home_mobile_navigation", () => page.goto("/"));
   await expect(page.locator(".home-flow-card")).toHaveCount(3);
   await expect(page.locator(".home-flow-card h3")).toHaveText([
     "Выбери турнир",
@@ -2054,7 +2477,7 @@ test("candidate:anonymous-public-routes", async ({ browser }, testInfo) => {
   expect(mobileNumberStyle).toEqual({ background: "none", border: "0px", shadow: "none" });
   await assertNoOverflow(page);
   await page.setViewportSize({ width: 1920, height: 1080 });
-  await withCandidatePublicPageNavigation(page, () => page.goto("/"));
+  await withCandidatePublicPageNavigation(page, "home_desktop_navigation", () => page.goto("/"));
   const desktopCardHeight = await page.locator(".home-flow-card").first().evaluate((card) => Math.round(card.getBoundingClientRect().height));
   expect(desktopCardHeight).toBe(104);
   const desktopHeroGaps = await page.evaluate(() => {
@@ -2066,7 +2489,7 @@ test("candidate:anonymous-public-routes", async ({ browser }, testInfo) => {
   });
   expect(Math.max(...desktopHeroGaps) - Math.min(...desktopHeroGaps)).toBeLessThanOrEqual(1);
   await assertNoOverflow(page);
-  await withCandidatePublicPageNavigation(page, () => page.goto("/tournaments"));
+  await withCandidatePublicPageNavigation(page, "tournament_list_navigation", () => page.goto("/tournaments"));
   const card = page.getByTestId("tournament-card").filter({ hasText: tournament.name });
   await expect(card).toBeVisible();
   await expect.poll(async () => card.evaluate((node) => {
@@ -2076,16 +2499,16 @@ test("candidate:anonymous-public-routes", async ({ browser }, testInfo) => {
   await assertNoOverflow(page);
   const href = await card.getAttribute("href");
   expect(href).toBe(`/tournaments/${publicTournamentSlug}`);
-  await withCandidatePublicPageNavigation(page, () => page.goto(href!));
+  await withCandidatePublicPageNavigation(page, "tournament_detail_navigation", () => page.goto(href!));
   await expect(page.getByText("Описание", { exact: true })).toBeVisible();
   const bracketHref = await page.getByRole("link", { name: "Перейти к сетке" }).getAttribute("href");
   expect(bracketHref).toBe(`/tournaments/${publicTournamentSlug}/bracket`);
-  await withCandidatePublicPageNavigation(page, () => page.goto(bracketHref!));
+  await withCandidatePublicPageNavigation(page, "bracket_navigation", () => page.goto(bracketHref!));
   await expect(page.getByTestId("bracket-shell").or(page.getByTestId("bracket-empty"))).toBeVisible();
-  await withCandidatePublicPageNavigation(page, () => page.goto("/"));
+  await withCandidatePublicPageNavigation(page, "home_reset_navigation", () => page.goto("/"));
   const initialNonce = await page.locator("script[nonce]").first().evaluate((element) => (element as HTMLScriptElement).nonce);
   expect(initialNonce).toBeTruthy();
-  await withCandidatePublicPageNavigation(page, async () => {
+  await withCandidatePublicPageNavigation(page, "tournament_link_click", async () => {
     await page.getByRole("link", { name: /Турниры/u }).first().click();
     await expect(page).toHaveURL(/\/tournaments$/u);
     await expect(card).toBeVisible();
@@ -2095,7 +2518,7 @@ test("candidate:anonymous-public-routes", async ({ browser }, testInfo) => {
     })).toBe(true);
   });
   expect(await page.locator("script[nonce]").first().evaluate((element) => (element as HTMLScriptElement).nonce)).toBe(initialNonce);
-  const hardReload = await withCandidatePublicPageNavigation(page, () => page.reload());
+  const hardReload = await withCandidatePublicPageNavigation(page, "tournament_hard_reload", () => page.reload());
   const reloadedPolicy = hardReload?.headers()["content-security-policy"] ?? "";
   const nonceMatch = reloadedPolicy.match(/'nonce-([^']+)'/u);
   expect(nonceMatch?.[1]).toBeTruthy();
@@ -2130,7 +2553,11 @@ test("candidate:anonymous-public-routes", async ({ browser }, testInfo) => {
   try {
     const createdAdminPage = await anonymous.newPage();
     adminPage = createdAdminPage;
-    adminBrowserResponse = await withCandidatePublicPageNavigation(createdAdminPage, () => createdAdminPage.goto("/admin"));
+    adminBrowserResponse = await withCandidatePublicPageNavigation(
+      createdAdminPage,
+      "admin_navigation",
+      () => createdAdminPage.goto("/admin"),
+    );
     await expect(createdAdminPage.getByRole("heading", { name: "404", exact: true })).toBeVisible();
     await expect(createdAdminPage.getByTestId("admin-console")).toHaveCount(0);
   } catch (error) {
@@ -2647,6 +3074,7 @@ test("candidate:public-content-rendering", async ({ page }, testInfo) => {
 
 test("candidate:user-workflow", async ({ browser }, testInfo) => {
   const contexts: BrowserContext[] = [];
+  const cleanupFailures: CandidateWorkflowCleanupFailure[] = [];
   const workflowApiTrace: CandidateWorkflowApiTrace = {
     operation: "none",
     stage: "none",
@@ -2665,14 +3093,17 @@ test("candidate:user-workflow", async ({ browser }, testInfo) => {
     workflowCheckpoint = "setup_contexts";
     organizer = await contextWithSession(browser, projectSessions.organizer, sessions.cookie_name, testInfo);
     contexts.push(organizer);
+    workflowCleanupRoleByContext.set(organizer, "organizer");
     workflowApiTraceByContext.set(organizer, workflowApiTrace);
     player = await contextWithSession(browser, projectSessions.player, sessions.cookie_name, testInfo);
     contexts.push(player);
+    workflowCleanupRoleByContext.set(player, "player");
     workflowApiTraceByContext.set(player, workflowApiTrace);
     for (const token of projectSessions.roster) {
       const context = await contextWithSession(browser, token, sessions.cookie_name, testInfo);
       helpers.push(context);
       contexts.push(context);
+      workflowCleanupRoleByContext.set(context, "roster");
       workflowApiTraceByContext.set(context, workflowApiTrace);
     }
     expect(contexts).toHaveLength(14);
@@ -2828,7 +3259,10 @@ test("candidate:user-workflow", async ({ browser }, testInfo) => {
     }), expectedTime)).toBe(true);
     workflowCheckpoint = "bracket_organizer_reload";
     await withCandidatePageDeparture(organizerPage, "navigation", () => organizerPage.reload());
-    const organizerMatchCard = organizerPage.getByTestId("bracket-match").filter({ has: organizerPage.getByRole("button", { name: "ОК" }) }).first();
+    const organizerMatchCards = organizerPage.getByTestId("bracket-match");
+    await expect(organizerMatchCards).toHaveCount(1);
+    const organizerMatchCard = organizerMatchCards.first();
+    await expect(organizerMatchCard.getByRole("button", { name: "ОК" })).toBeVisible();
     const moscowParts = new Intl.DateTimeFormat("en-CA", {
       day: "2-digit",
       hour: "2-digit",
@@ -2889,17 +3323,25 @@ test("candidate:user-workflow", async ({ browser }, testInfo) => {
   } finally {
     await candidateLifecycle.settleCandidateLifecycle(
       contexts,
-      logout,
+      (context) => logout(context, cleanupFailures),
       assertPolicy,
       primaryFailurePresent,
-      (failures) => emitCandidateLifecycleDiagnostic(
-        testInfo,
-        "user_workflow_cleanup",
-        primaryFailurePresent,
-        failures.logout_failure_count,
-        failures.policy_failure_count,
-        failures.close_failure_count,
-      ),
+      (failures) => {
+        emitCandidateWorkflowCleanupDiagnostic(
+          testInfo,
+          primaryFailurePresent,
+          failures.logout_failure_count,
+          cleanupFailures,
+        );
+        emitCandidateLifecycleDiagnostic(
+          testInfo,
+          "user_workflow_cleanup",
+          primaryFailurePresent,
+          failures.logout_failure_count,
+          failures.policy_failure_count,
+          failures.close_failure_count,
+        );
+      },
     );
   }
 });
