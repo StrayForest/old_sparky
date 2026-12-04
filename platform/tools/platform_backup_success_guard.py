@@ -8,7 +8,7 @@ step.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime
 import hashlib
 import json
 import os
@@ -403,7 +403,6 @@ def _validate_attempt_jobs(
                 field in row and row[field] is None
                 for field in ("runner_id", "runner_name", "runner_group_id", "runner_group_name")
             )
-            and started == completed + timedelta(seconds=1)
         )
         if (
             not run_started <= started <= run_updated

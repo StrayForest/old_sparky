@@ -775,8 +775,10 @@ class BackupSuccessGuardTests(unittest.TestCase):
 
         # The exact push route can also skip the conditional release-runtime
         # jobs without starting a runner. GitHub emits these rows with an
-        # empty steps list, null runner fields, and a one-second inverted
-        # timestamp pair; keep that exception limited to the two known names.
+        # empty steps list, null runner fields, and inverted timestamps that
+        # can differ by more than one second. Keep the exception limited to
+        # the two known names and the exact no-runner shape, with both times
+        # still inside the exact run window.
         runtime_run_started = backup_guard._parse_time("2026-10-14T08:07:20Z", "start")
         runtime_run_updated = backup_guard._parse_time("2026-10-14T08:19:10Z", "update")
         runtime_job_base = {
@@ -801,8 +803,17 @@ class BackupSuccessGuardTests(unittest.TestCase):
         self.assertEqual(
             frozenset(runtime_job_names), backup_guard.SECURITY_CONDITIONAL_RUNTIME_JOB_NAMES
         )
-        for index, name in enumerate(runtime_job_names):
-            runtime_job = dict(runtime_job_base, id=115_748_756_510 + index, name=name)
+        runtime_job_specs = (
+            (runtime_job_names[0], "2026-10-14T08:07:26Z"),  # completed_at + 6 seconds
+            (runtime_job_names[1], "2026-10-14T08:07:35Z"),  # completed_at + 15 seconds
+        )
+        for index, (name, started_at) in enumerate(runtime_job_specs):
+            runtime_job = dict(
+                runtime_job_base,
+                id=115_748_756_510 + index,
+                name=name,
+                started_at=started_at,
+            )
             self.assertEqual(
                 backup_guard._validate_attempt_jobs(
                     [
@@ -847,7 +858,7 @@ class BackupSuccessGuardTests(unittest.TestCase):
                 runtime_job_base,
                 id=115_748_756_523,
                 name="Conditional release runtime fixture",
-                started_at="2026-10-14T08:07:22Z",
+                started_at="2026-10-14T08:07:19Z",
             ),
             dict(
                 runtime_job_base,
@@ -860,6 +871,12 @@ class BackupSuccessGuardTests(unittest.TestCase):
                 id=115_748_756_531,
                 name="Conditional release runtime fixture",
                 completed_at="2026-10-14T08:19:11Z",
+            ),
+            dict(
+                runtime_job_base,
+                id=115_748_756_532,
+                name="Conditional release runtime fixture",
+                completed_at="2026-10-14T08:07:19Z",
             ),
             dict(
                 runtime_job_base,
