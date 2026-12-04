@@ -19,12 +19,14 @@ const identityFile = path.join(releaseRoot, "RELEASE.json");
 
 function tournamentIdentity(testInfo: TestInfo, kind: "public" | "user"): { name: string; description: string } {
   const compactIdentity = createHash("sha256")
-    .update(`${marker}\0${kind}\0${testInfo.project.name}`)
+    .update(`${marker}\0${kind}${kind === "public" ? "" : `\0${testInfo.project.name}`}`)
     .digest("hex")
     .slice(0, 21);
   return {
     name: `CQA-${compactIdentity}`,
-    description: `Candidate acceptance marker ${marker} ${kind} ${testInfo.project.name}`,
+    description: kind === "public"
+      ? `Candidate acceptance marker ${marker} public`
+      : `Candidate acceptance marker ${marker} ${kind} ${testInfo.project.name}`,
   };
 }
 
@@ -40,7 +42,14 @@ type SessionFixture = {
 
 type RequestEvidence = {
   externalOrigins: Set<string>;
+  blockedExternalRequests: WeakSet<Request>;
   failedLocalRequests: Set<string>;
+  policyRequestFailureCount: number;
+  policyRequestFailures: Map<string, CandidateRequestFailureEntry>;
+  policyRequestFailuresTruncated: boolean;
+  requestFailureDiagnosticEmitted: boolean;
+  project: string;
+  journey: string;
   pageErrors: number;
   consoleErrors: number;
   cspViolations: number;
@@ -79,6 +88,16 @@ type PublicFixtureManifest = {
 
 type PublicPatch = PlatformPatchDetail & { title: string; published_at: string; url: string; content: string };
 
+type CandidatePublicTournamentRecord = {
+  slug: string;
+  name: string;
+  description?: string | null;
+  visibility: string;
+  status: string;
+  format_slug: string;
+  organizer_user_id: string;
+};
+
 type CandidateImageFailure =
   | "none"
   | "not_requested"
@@ -105,9 +124,81 @@ type CandidateImageProbeDiagnostic = {
   source_match: boolean | "unavailable";
 };
 
+type CandidateRequestFailureFamily =
+  | "external_origin"
+  | "home_page"
+  | "auth_api"
+  | "content_api"
+  | "tournament_api"
+  | "profile_api"
+  | "other_api"
+  | "next_static"
+  | "next_runtime"
+  | "public_asset"
+  | "document"
+  | "local_other";
+
+type CandidateRequestFailureResourceType =
+  | "document"
+  | "stylesheet"
+  | "image"
+  | "font"
+  | "script"
+  | "fetch"
+  | "xhr"
+  | "media"
+  | "other";
+
+type CandidateRequestFailureCode =
+  | "aborted"
+  | "blocked_csp"
+  | "blocked_response_policy"
+  | "blocked_client"
+  | "dns"
+  | "timeout"
+  | "connection"
+  | "network"
+  | "other"
+  | "unknown";
+
+type CandidateRequestFailureEntry = {
+  family: CandidateRequestFailureFamily;
+  resource_type: CandidateRequestFailureResourceType;
+  is_navigation: boolean;
+  failure: CandidateRequestFailureCode;
+  count: number;
+};
+
+type CandidateProfileDiagnosticValue = number | "unavailable";
+type CandidateProfileMembership = [boolean, boolean, boolean] | "unavailable";
+type CandidateProfileLocatorCounts = [number, number, number] | "unavailable";
+type CandidateProfileSelectedFlags = [boolean | "unavailable", boolean | "unavailable", boolean | "unavailable"];
+
+type CandidateRequestFailureDiagnostic = {
+  project: string;
+  journey: string;
+  checkpoint: "policy_requests";
+  failure_count: number;
+  failures: CandidateRequestFailureEntry[];
+  truncated: boolean;
+};
+
+type CandidateProfileSelectionDiagnostic = {
+  project: string;
+  journey: "candidate:user-workflow";
+  checkpoint: "hero_selection";
+  pool_count: CandidateProfileDiagnosticValue;
+  pool_membership: CandidateProfileMembership;
+  locator_counts: CandidateProfileLocatorCounts;
+  selected_flags: CandidateProfileSelectedFlags;
+  selected_badge_count: CandidateProfileDiagnosticValue;
+};
+
 const evidenceByContext = new WeakMap<BrowserContext, RequestEvidence>();
 const csrfByContext = new WeakMap<BrowserContext, string>();
+const sessionUserIdByContext = new WeakMap<BrowserContext, string>();
 const candidateProjectNames = new Set(["desktop-chromium", "pixel-5-chromium", "iphone-13-webkit"]);
+const candidateProfileHeroOrder = ["Abrams", "Apollo", "Bebop"] as const;
 
 function safeHttpStatusBucket(status: number): "1xx" | "2xx" | "3xx" | "4xx" | "5xx" | "other" {
   if (!Number.isSafeInteger(status) || status < 100 || status > 599) return "other";
@@ -116,6 +207,180 @@ function safeHttpStatusBucket(status: number): "1xx" | "2xx" | "3xx" | "4xx" | "
 
 function safeHttpStatus(status: number): number | "invalid" {
   return Number.isSafeInteger(status) && status >= 100 && status <= 599 ? status : "invalid";
+}
+
+function candidateRequestFailureFamily(request: Request, pathname: string): CandidateRequestFailureFamily {
+  if (pathname === "/") return "home_page";
+  if (pathname.startsWith("/api/v1/auth/")) return "auth_api";
+  if (pathname.startsWith("/api/v1/content/")) return "content_api";
+  if (pathname.startsWith("/api/v1/tournaments")) return "tournament_api";
+  if (pathname.startsWith("/api/v1/profiles/")) return "profile_api";
+  if (pathname.startsWith("/api/v1/")) return "other_api";
+  if (pathname.startsWith("/_next/static/")) return "next_static";
+  if (pathname.startsWith("/_next/")) return "next_runtime";
+  if (pathname.startsWith("/assets/")) return "public_asset";
+  if (request.isNavigationRequest()) return "document";
+  return "local_other";
+}
+
+function candidateRequestResourceType(request: Request): CandidateRequestFailureResourceType {
+  const resourceType = request.resourceType();
+  switch (resourceType) {
+    case "document":
+    case "stylesheet":
+    case "image":
+    case "font":
+    case "script":
+    case "fetch":
+    case "xhr":
+    case "media":
+      return resourceType;
+    default:
+      return "other";
+  }
+}
+
+function candidateRequestFailureCode(errorText: string | null | undefined): CandidateRequestFailureCode {
+  if (!errorText) return "unknown";
+  const error = errorText.toUpperCase();
+  if (error.includes("ERR_ABORTED") || error === "ABORTED") return "aborted";
+  if (error.includes("ERR_BLOCKED_BY_CSP") || error.includes("BLOCKED_BY_CSP")) return "blocked_csp";
+  if (error.includes("ERR_BLOCKED_BY_RESPONSE") || error.includes("ERR_CORS")
+    || error.includes("CROSS_ORIGIN") || error.includes("CORP") || error.includes("COEP")) {
+    return "blocked_response_policy";
+  }
+  if (error.includes("ERR_BLOCKED_BY_CLIENT") || error.includes("ERR_BLOCKED_BY_ADMINISTRATOR")) {
+    return "blocked_client";
+  }
+  if (error.includes("ERR_NAME_NOT_RESOLVED") || error.includes("DNS")) return "dns";
+  if (error.includes("TIMED_OUT") || error.includes("TIMEOUT")) return "timeout";
+  if (error.includes("ERR_CONNECTION")) return "connection";
+  if (error.includes("ERR_NETWORK") || error.includes("INTERNET_DISCONNECTED")
+    || error.includes("ADDRESS_UNREACHABLE") || error.includes("TUNNEL_CONNECTION_FAILED")) {
+    return "network";
+  }
+  return "other";
+}
+
+function recordCandidateRequestFailure(
+  evidence: RequestEvidence,
+  request: Request,
+  pathname: string,
+  familyOverride?: CandidateRequestFailureFamily,
+  failureOverride?: CandidateRequestFailureCode,
+): void {
+  if (!familyOverride) evidence.failedLocalRequests.add(pathname);
+  if (evidence.policyRequestFailureCount >= 254) {
+    evidence.policyRequestFailureCount = 255;
+    evidence.policyRequestFailuresTruncated = true;
+    return;
+  }
+  evidence.policyRequestFailureCount += 1;
+  const entry: CandidateRequestFailureEntry = {
+    family: familyOverride ?? candidateRequestFailureFamily(request, pathname),
+    resource_type: candidateRequestResourceType(request),
+    is_navigation: request.isNavigationRequest(),
+    failure: failureOverride ?? candidateRequestFailureCode(request.failure()?.errorText),
+    count: 1,
+  };
+  const key = `${entry.family}\0${entry.resource_type}\0${entry.is_navigation}\0${entry.failure}`;
+  const existing = evidence.policyRequestFailures.get(key);
+  if (existing) {
+    existing.count = Math.min(255, existing.count + 1);
+  } else if (evidence.policyRequestFailures.size < 8) {
+    evidence.policyRequestFailures.set(key, entry);
+  } else {
+    evidence.policyRequestFailuresTruncated = true;
+  }
+}
+
+function emitCandidateRequestFailureDiagnostic(evidence: RequestEvidence): void {
+  if (evidence.requestFailureDiagnosticEmitted || evidence.policyRequestFailureCount === 0) return;
+  evidence.requestFailureDiagnosticEmitted = true;
+  try {
+    const failures = [...evidence.policyRequestFailures.values()].sort((left, right) => (
+      `${left.family}\0${left.resource_type}\0${left.is_navigation}\0${left.failure}`
+        .localeCompare(`${right.family}\0${right.resource_type}\0${right.is_navigation}\0${right.failure}`)
+    ));
+    const payload: CandidateRequestFailureDiagnostic = {
+      project: evidence.project,
+      journey: evidence.journey,
+      checkpoint: "policy_requests",
+      failure_count: evidence.policyRequestFailureCount,
+      failures,
+      truncated: evidence.policyRequestFailuresTruncated,
+    };
+    console.info("[candidate-request-failure-diagnostic]", JSON.stringify(payload));
+  } catch {
+    // Diagnostics must not replace the strict request-policy assertion.
+  }
+}
+
+async function emitCandidateProfileSelectionDiagnostic(
+  context: BrowserContext,
+  page: Page,
+  testInfo: TestInfo,
+  heroLocators: Array<ReturnType<Page["getByRole"]>>,
+): Promise<void> {
+  let poolCount: CandidateProfileDiagnosticValue = "unavailable";
+  let poolMembership: CandidateProfileMembership = "unavailable";
+  try {
+    const response = await context.request.get(`${origin}/api/v1/profiles/me/deadlock`, {
+      maxRedirects: 0,
+      timeout: 5_000,
+    });
+    if (response.status() === 200) {
+      const payload = await response.json() as { pool?: unknown };
+      const pool = payload.pool;
+      if (Array.isArray(pool) && pool.every((hero) => typeof hero === "string") && pool.length <= 12) {
+        poolCount = pool.length;
+        poolMembership = candidateProfileHeroOrder.map((hero) => pool.includes(hero)) as [boolean, boolean, boolean];
+      }
+    }
+  } catch {
+    poolCount = "unavailable";
+    poolMembership = "unavailable";
+  }
+
+  let locatorCounts: CandidateProfileLocatorCounts = "unavailable";
+  let selectedFlags: CandidateProfileSelectedFlags = ["unavailable", "unavailable", "unavailable"];
+  let selectedBadgeCount: CandidateProfileDiagnosticValue = "unavailable";
+  try {
+    if (!page.isClosed()) {
+      const counts = await Promise.all(heroLocators.map((locator) => locator.count()));
+      locatorCounts = counts.map((count) => Math.min(8, count)) as [number, number, number];
+      selectedFlags = await Promise.all(heroLocators.map(async (locator, index) => {
+        if (counts[index] !== 1) return "unavailable" as const;
+        return locator.evaluate((node) => node.classList.contains("selected"));
+      })) as CandidateProfileSelectedFlags;
+      const badge = page.locator(".tournament-profile-heroes .selected-badge");
+      if (await badge.count() === 1) {
+        const text = await badge.innerText();
+        const match = /^Выбрано: ([0-3])\/3$/u.exec(text);
+        if (match) selectedBadgeCount = Number(match[1]);
+      }
+    }
+  } catch {
+    locatorCounts = "unavailable";
+    selectedFlags = ["unavailable", "unavailable", "unavailable"];
+    selectedBadgeCount = "unavailable";
+  }
+
+  try {
+    const diagnostic: CandidateProfileSelectionDiagnostic = {
+      project: candidateProjectNames.has(testInfo.project.name) ? testInfo.project.name : "other",
+      journey: "candidate:user-workflow",
+      checkpoint: "hero_selection",
+      pool_count: poolCount,
+      pool_membership: poolMembership,
+      locator_counts: locatorCounts,
+      selected_flags: selectedFlags,
+      selected_badge_count: selectedBadgeCount,
+    };
+    console.info("[candidate-profile-selection-diagnostic]", JSON.stringify(diagnostic));
+  } catch {
+    // Diagnostics must not replace the primary profile interaction failure.
+  }
 }
 
 function candidateImageFailureCode(errorText: string | null | undefined): CandidateImageFailure {
@@ -385,10 +650,17 @@ function readPublicFixtures(): { manifest: PublicFixtureManifest; index: { patch
   };
 }
 
-async function attachPolicy(context: BrowserContext): Promise<RequestEvidence> {
+async function attachPolicy(context: BrowserContext, testInfo: TestInfo): Promise<RequestEvidence> {
   const evidence: RequestEvidence = {
     externalOrigins: new Set(),
+    blockedExternalRequests: new WeakSet(),
     failedLocalRequests: new Set(),
+    policyRequestFailureCount: 0,
+    policyRequestFailures: new Map(),
+    policyRequestFailuresTruncated: false,
+    requestFailureDiagnosticEmitted: false,
+    project: candidateProjectNames.has(testInfo.project.name) ? testInfo.project.name : "other",
+    journey: testInfo.title,
     pageErrors: 0,
     consoleErrors: 0,
     cspViolations: 0,
@@ -406,20 +678,34 @@ async function attachPolicy(context: BrowserContext): Promise<RequestEvidence> {
     });
   });
   context.route("**/*", async (route) => {
+    const request = route.request();
     let requestOrigin = "invalid";
-    try { requestOrigin = new URL(route.request().url()).origin; } catch { /* fail closed below */ }
+    let requestPath = "invalid";
+    try {
+      const requestUrl = new URL(request.url());
+      requestOrigin = requestUrl.origin;
+      requestPath = requestUrl.pathname;
+    } catch { /* fail closed below */ }
     if (requestOrigin !== origin) {
       evidence.externalOrigins.add(requestOrigin);
+      evidence.blockedExternalRequests.add(request);
+      recordCandidateRequestFailure(evidence, request, requestPath, "external_origin", "blocked_client");
       await route.abort("blockedbyclient");
       return;
     }
     await route.continue();
   });
   context.on("requestfailed", (request) => {
+    if (evidence.blockedExternalRequests.has(request)) return;
     try {
-      if (new URL(request.url()).origin === origin) evidence.failedLocalRequests.add(new URL(request.url()).pathname);
+      const requestUrl = new URL(request.url());
+      if (requestUrl.origin === origin) recordCandidateRequestFailure(evidence, request, requestUrl.pathname);
+      else {
+        evidence.externalOrigins.add(requestUrl.origin);
+        recordCandidateRequestFailure(evidence, request, requestUrl.pathname, "external_origin");
+      }
     } catch {
-      evidence.failedLocalRequests.add("invalid");
+      recordCandidateRequestFailure(evidence, request, "invalid");
     }
   });
   context.on("page", (page) => {
@@ -439,8 +725,11 @@ async function assertPolicy(context: BrowserContext): Promise<void> {
       ));
     }
   }
-  expect([...evidence.externalOrigins]).toEqual([]);
-  expect([...evidence.failedLocalRequests]).toEqual([]);
+  if (evidence.externalOrigins.size > 0 || evidence.failedLocalRequests.size > 0) {
+    emitCandidateRequestFailureDiagnostic(evidence);
+  }
+  expect(evidence.externalOrigins.size).toBe(0);
+  expect(evidence.failedLocalRequests.size).toBe(0);
   expect(evidence.pageErrors).toBe(0);
   expect(evidence.consoleErrors).toBe(0);
   expect(evidence.cspViolations).toBe(0);
@@ -473,7 +762,7 @@ function emitCandidateLifecycleDiagnostic(
 async function contextWithSession(browser: Browser, token: string, cookieName: string, testInfo: TestInfo): Promise<BrowserContext> {
   const context = await browser.newContext(projectContextOptions(testInfo));
   try {
-    await attachPolicy(context);
+    await attachPolicy(context, testInfo);
     await context.addCookies([{
       name: cookieName,
       value: token,
@@ -518,6 +807,9 @@ async function contextWithSession(browser: Browser, token: string, cookieName: s
       }));
     }
     expect(sessionStatus).toBe(200);
+    const sessionUser = await response.json() as { id?: unknown };
+    expect(typeof sessionUser.id).toBe("string");
+    sessionUserIdByContext.set(context, sessionUser.id as string);
     return context;
   } catch (error) {
     const closeResults = await Promise.allSettled([Promise.resolve().then(() => context.close())]);
@@ -531,6 +823,12 @@ async function contextWithSession(browser: Browser, token: string, cookieName: s
     );
     throw error;
   }
+}
+
+function sessionUserId(context: BrowserContext): string {
+  const userId = sessionUserIdByContext.get(context);
+  if (!userId) throw new Error("Candidate authenticated user identity was unavailable.");
+  return userId;
 }
 
 async function csrf(context: BrowserContext): Promise<string> {
@@ -555,6 +853,77 @@ async function apiJson<T>(context: BrowserContext, method: "GET" | "POST" | "PAT
   return await response.json() as T;
 }
 
+async function ensureCandidatePublicTournament(
+  context: BrowserContext,
+  identity: { name: string; description: string },
+  organizerUserId: string,
+): Promise<string> {
+  const query = new URLSearchParams({ search: identity.name, limit: "100" });
+  const catalogResponse = await context.request.get(`${origin}/api/v1/tournaments?${query.toString()}`);
+  expect(catalogResponse.status()).toBe(200);
+  const headers = catalogResponse.headers();
+  expect(headers["x-has-more"]).toBe("false");
+  expect(headers["x-next-cursor"]).toBeUndefined();
+  const catalogPayload = await catalogResponse.json() as unknown;
+  expect(Array.isArray(catalogPayload)).toBe(true);
+  const catalog = catalogPayload as CandidatePublicTournamentRecord[];
+  const exactMatches = catalog.filter((item) => item.name === identity.name);
+  expect(exactMatches.length).toBeLessThanOrEqual(1);
+
+  if (exactMatches.length === 1) {
+    const summary = exactMatches[0]!;
+    expect(summary.slug).toMatch(/^[a-z0-9][a-z0-9-]*$/u);
+    expect(summary.organizer_user_id).toBe(organizerUserId);
+    expect(summary.visibility).toBe("public");
+    expect(summary.format_slug).toBe("solo");
+    expect(["registration_closed", "registration_open"]).toContain(summary.status);
+
+    const tournament = await apiJson<CandidatePublicTournamentRecord>(
+      context,
+      "GET",
+      `/tournaments/${encodeURIComponent(summary.slug)}`,
+    );
+    expect(tournament.slug).toBe(summary.slug);
+    expect(tournament.name).toBe(identity.name);
+    expect(tournament.description).toBe(identity.description);
+    expect(tournament.organizer_user_id).toBe(organizerUserId);
+    expect(tournament.visibility).toBe("public");
+    expect(tournament.format_slug).toBe("solo");
+    expect(["registration_closed", "registration_open"]).toContain(tournament.status);
+    if (tournament.status === "registration_closed") {
+      await apiJson(context, "PATCH", `/tournaments/${encodeURIComponent(tournament.slug)}/status`, {
+        status: "registration_open",
+      });
+    }
+    return tournament.slug;
+  }
+
+  const created = await apiJson<CandidatePublicTournamentRecord>(context, "POST", "/tournaments", {
+    name: identity.name,
+    description: identity.description,
+    visibility: "public",
+    format_slug: "solo",
+    allowed_ranks: ["Eternus", "Ascendant", "Phantom", "Oracle", "Emissary", "Ritualist"],
+    max_participants: 14,
+    match_format: "bo1",
+    final_format: "bo1",
+    teams_count: 2,
+  }, 201);
+  expect(created.slug).toMatch(/^[a-z0-9][a-z0-9-]*$/u);
+  expect(created.name).toBe(identity.name);
+  expect(created.description).toBe(identity.description);
+  expect(created.organizer_user_id).toBe(organizerUserId);
+  expect(created.visibility).toBe("public");
+  expect(created.format_slug).toBe("solo");
+  expect(["registration_closed", "registration_open"]).toContain(created.status);
+  if (created.status === "registration_closed") {
+    await apiJson(context, "PATCH", `/tournaments/${encodeURIComponent(created.slug)}/status`, {
+      status: "registration_open",
+    });
+  }
+  return created.slug;
+}
+
 async function assertNoOverflow(page: Page): Promise<void> {
   expect(await page.evaluate(() => Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth))).toBeLessThanOrEqual(2);
 }
@@ -570,7 +939,7 @@ async function logout(context: BrowserContext): Promise<void> {
 
 test("candidate:artifact-identity", async ({ browser }, testInfo) => {
   const context = await browser.newContext(projectContextOptions(testInfo));
-  await attachPolicy(context);
+  await attachPolicy(context, testInfo);
   const release = JSON.parse(fs.readFileSync(identityFile, "utf8")) as Record<string, unknown>;
   const identityResponse = await context.request.get(`${origin}/_candidate/identity`);
   expect(identityResponse.status()).toBe(200);
@@ -604,20 +973,13 @@ test("candidate:anonymous-public-routes", async ({ browser }, testInfo) => {
   const projectSessions = sessions.sessions_by_project[testInfo.project.name]!;
   const tournament = tournamentIdentity(testInfo, "public");
   const organizer = await contextWithSession(browser, projectSessions.organizer, sessions.cookie_name, testInfo);
-  const publicTournament = await apiJson<{ slug: string }>(organizer, "POST", "/tournaments", {
-    name: tournament.name,
-    description: tournament.description,
-    visibility: "public",
-    format_slug: "solo",
-    allowed_ranks: ["Eternus", "Ascendant", "Phantom", "Oracle", "Emissary", "Ritualist"],
-    max_participants: 14,
-    match_format: "bo1",
-    final_format: "bo1",
-    teams_count: 2,
-  }, 201);
-  await apiJson(organizer, "PATCH", `/tournaments/${publicTournament.slug}/status`, { status: "registration_open" });
+  const publicTournamentSlug = await ensureCandidatePublicTournament(
+    organizer,
+    tournament,
+    sessionUserId(organizer),
+  );
   const anonymous = await browser.newContext(projectContextOptions(testInfo));
-  const evidence = await attachPolicy(anonymous);
+  const evidence = await attachPolicy(anonymous, testInfo);
   const page = await anonymous.newPage();
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/");
@@ -658,11 +1020,11 @@ test("candidate:anonymous-public-routes", async ({ browser }, testInfo) => {
   })).toBe(true);
   await assertNoOverflow(page);
   const href = await card.getAttribute("href");
-  expect(href).toBe(`/tournaments/${publicTournament.slug}`);
+  expect(href).toBe(`/tournaments/${publicTournamentSlug}`);
   await page.goto(href!);
   await expect(page.getByText("Описание", { exact: true })).toBeVisible();
   const bracketHref = await page.getByRole("link", { name: "Перейти к сетке" }).getAttribute("href");
-  expect(bracketHref).toBe(`/tournaments/${publicTournament.slug}/bracket`);
+  expect(bracketHref).toBe(`/tournaments/${publicTournamentSlug}/bracket`);
   await page.goto(bracketHref!);
   await expect(page.getByTestId("bracket-shell").or(page.getByTestId("bracket-empty"))).toBeVisible();
   await page.goto("/");
@@ -700,7 +1062,7 @@ test("candidate:anonymous-public-routes", async ({ browser }, testInfo) => {
 });
 
 test("candidate:public-content-rendering", async ({ page }, testInfo) => {
-  await attachPolicy(page.context());
+  await attachPolicy(page.context(), testInfo);
   const external = new Set<string>();
   const sourceFulfilled = new Set<string>();
   const failedLocal = new Set<string>();
@@ -1052,8 +1414,8 @@ test("candidate:public-content-rendering", async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 1920, height: 1080 });
   await assertNoOverflow(page);
   await assertPolicy(page.context());
-  expect([...external]).toEqual([]);
-  expect([...failedLocal]).toEqual([]);
+  expect(external.size).toBe(0);
+  expect(failedLocal.size).toBe(0);
   expect(pageErrors).toEqual([]);
   expect(consoleErrors).toEqual([]);
   const directivesBefore = await page.evaluate(() => (
@@ -1128,21 +1490,26 @@ test("candidate:user-workflow", async ({ browser }, testInfo) => {
     const carryRole = playerPage.getByTestId("profile-pill-carry");
     await expect(carryRole).toHaveClass(/(?:^|\s)active(?:\s|$)/u);
     await playerPage.getByTestId("profile-pill-support").click();
-    const seededHeroes = ["Abrams", "Apollo", "Bebop"].map((name) =>
+    const seededHeroes = candidateProfileHeroOrder.map((name) =>
       playerPage.getByRole("button", { name, exact: true }),
     );
     const heroSelection = playerPage.locator(".tournament-profile-heroes .selected-badge");
-    await expect(heroSelection).toHaveText("Выбрано: 3/3");
-    for (const hero of seededHeroes) {
-      await expect(hero).toHaveClass(/(?:^|\s)selected(?:\s|$)/u);
-    }
-    await seededHeroes[0]!.click();
-    await expect(heroSelection).toHaveText("Выбрано: 2/3");
-    await expect(seededHeroes[0]!).not.toHaveClass(/(?:^|\s)selected(?:\s|$)/u);
-    await seededHeroes[0]!.click();
-    await expect(heroSelection).toHaveText("Выбрано: 3/3");
-    for (const hero of seededHeroes) {
-      await expect(hero).toHaveClass(/(?:^|\s)selected(?:\s|$)/u);
+    try {
+      await expect(heroSelection).toHaveText("Выбрано: 3/3");
+      for (const hero of seededHeroes) {
+        await expect(hero).toHaveClass(/(?:^|\s)selected(?:\s|$)/u);
+      }
+      await seededHeroes[0]!.click();
+      await expect(heroSelection).toHaveText("Выбрано: 2/3");
+      await expect(seededHeroes[0]!).not.toHaveClass(/(?:^|\s)selected(?:\s|$)/u);
+      await seededHeroes[0]!.click();
+      await expect(heroSelection).toHaveText("Выбрано: 3/3");
+      for (const hero of seededHeroes) {
+        await expect(hero).toHaveClass(/(?:^|\s)selected(?:\s|$)/u);
+      }
+    } catch (error) {
+      await emitCandidateProfileSelectionDiagnostic(player, playerPage, testInfo, seededHeroes);
+      throw error;
     }
     const profileSave = playerPage.waitForResponse((response) => response.request().method() === "PUT" && new URL(response.url()).pathname === "/api/v1/profiles/me/deadlock");
     await playerPage.getByTestId("profile-save-settings-button").click();

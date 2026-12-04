@@ -724,6 +724,329 @@ assert.equal((reporterOutput.match(/candidate-qa-failure:/gu) ?? []).length, 10)
 assert.match(reporterOutput, /unexpected_test_ids=true/u);
 assert.doesNotMatch(reporterOutput, /private-extra-title|private-project/u);
 
+const requestDiagnosticPrefix = "[candidate-request-failure-diagnostic] ";
+const requestDiagnosticTitle = "candidate:public-content-rendering@desktop-chromium";
+const requestDiagnosticPayload = (overrides = {}) => ({
+  project: "desktop-chromium",
+  journey: "candidate:public-content-rendering",
+  checkpoint: "policy_requests",
+  failure_count: 3,
+  failures: [
+    { family: "content_api", resource_type: "xhr", is_navigation: false, failure: "connection", count: 2 },
+    { family: "document", resource_type: "document", is_navigation: true, failure: "blocked_response_policy", count: 1 },
+  ],
+  truncated: false,
+  ...overrides,
+});
+const requestDiagnosticLine = (payload) => `${requestDiagnosticPrefix}${JSON.stringify(payload)}\n`;
+const requestDiagnosticEvent = (title, payload) => ({ title, chunk: requestDiagnosticLine(payload) });
+const requestDiagnosticLineAtBytes = (payload, byteLength) => {
+  const line = requestDiagnosticLine(payload);
+  const padding = byteLength - Buffer.byteLength(line, "utf8");
+  assert.ok(padding >= 0);
+  return `${line.slice(0, -1)}${" ".repeat(padding)}\n`;
+};
+const requestSafeLine = "[candidate-request-failure-safe] journey=candidate:public-content-rendering@desktop-chromium"
+  + " checkpoint=policy_requests failure_count=3 truncated=false"
+  + " failures=content_api:xhr:subresource:connection:2,document:document:navigation:blocked_response_policy:1\n";
+const validRequestLine = requestDiagnosticLine(requestDiagnosticPayload());
+const requestSplitBytes = Buffer.from(validRequestLine, "utf8");
+const requestSplitAt = Math.floor(requestSplitBytes.length / 2);
+const requestSplitReport = captureReport(allPassed, "passed", [
+  { title: requestDiagnosticTitle, chunk: requestSplitBytes.subarray(0, requestSplitAt) },
+  { title: requestDiagnosticTitle, chunk: requestSplitBytes.subarray(requestSplitAt) },
+]);
+assert.equal(requestSplitReport.status, "passed");
+assert.equal((reporterOutput.match(/\[candidate-request-failure-safe\]/gu) ?? []).length, 1);
+assert.ok(reporterOutput.includes(requestSafeLine));
+assert.doesNotMatch(reporterOutput, /\[candidate-request-failure-diagnostic\] /u);
+assert.doesNotMatch(JSON.stringify(requestSplitReport), /\[candidate-request-failure-diagnostic\]/u);
+
+const minimumRequestPayload = requestDiagnosticPayload({
+  failure_count: 1,
+  failures: [{ family: "local_other", resource_type: "other", is_navigation: false, failure: "other", count: 1 }],
+});
+const minimumRequestReport = captureReport(allPassed, "passed", [
+  requestDiagnosticEvent(requestDiagnosticTitle, minimumRequestPayload),
+]);
+assert.equal(minimumRequestReport.status, "passed");
+assert.ok(reporterOutput.includes("failure_count=1 truncated=false failures=local_other:other:subresource:other:1\n"));
+
+const externalOriginRequestReport = captureReport(allPassed, "passed", [
+  requestDiagnosticEvent(requestDiagnosticTitle, requestDiagnosticPayload({
+    failure_count: 1,
+    failures: [{ family: "external_origin", resource_type: "image", is_navigation: false, failure: "blocked_client", count: 1 }],
+  })),
+]);
+assert.equal(externalOriginRequestReport.status, "passed");
+assert.ok(reporterOutput.includes(
+  "checkpoint=policy_requests failure_count=1 truncated=false failures=external_origin:image:subresource:blocked_client:1\n",
+));
+
+const requestExactLimitLine = requestDiagnosticLineAtBytes(requestDiagnosticPayload(), 1024);
+assert.equal(Buffer.byteLength(requestExactLimitLine, "utf8"), 1024);
+const exactLimitRequestReport = captureReport(allPassed, "passed", [
+  { title: requestDiagnosticTitle, chunk: requestExactLimitLine },
+]);
+assert.equal(exactLimitRequestReport.status, "passed");
+assert.equal((reporterOutput.match(/\[candidate-request-failure-safe\]/gu) ?? []).length, 1);
+assert.ok(reporterOutput.includes(requestSafeLine));
+
+const requestMaximumCountPayload = requestDiagnosticPayload({
+  failure_count: 255,
+  failures: [{ family: "other_api", resource_type: "other", is_navigation: false, failure: "unknown", count: 255 }],
+});
+const maximumRequestReport = captureReport(allPassed, "passed", [
+  requestDiagnosticEvent(requestDiagnosticTitle, requestMaximumCountPayload),
+]);
+assert.equal(maximumRequestReport.status, "passed");
+assert.ok(reporterOutput.includes(
+  "checkpoint=policy_requests failure_count=255 truncated=false failures=other_api:other:subresource:unknown:255\n",
+));
+
+const truncatedRequestPayload = requestDiagnosticPayload({
+  failure_count: 4,
+  truncated: true,
+});
+const truncatedRequestReport = captureReport(allPassed, "passed", [
+  requestDiagnosticEvent(requestDiagnosticTitle, truncatedRequestPayload),
+]);
+assert.equal(truncatedRequestReport.status, "passed");
+assert.ok(reporterOutput.includes("checkpoint=policy_requests failure_count=4 truncated=true failures=content_api:xhr:subresource:connection:2,document:document:navigation:blocked_response_policy:1\n"));
+
+const requestEightFailuresPayload = requestDiagnosticPayload({
+  failure_count: 8,
+  failures: Array.from({ length: 8 }, (_, index) => ({
+    family: ["home_page", "auth_api", "content_api", "tournament_api", "profile_api", "other_api", "next_static", "next_runtime"][index],
+    resource_type: "xhr",
+    is_navigation: index === 0,
+    failure: "other",
+    count: 1,
+  })),
+});
+const eightFailureReport = captureReport(allPassed, "passed", [
+  requestDiagnosticEvent(requestDiagnosticTitle, requestEightFailuresPayload),
+]);
+assert.equal(eightFailureReport.status, "passed");
+assert.equal((reporterOutput.match(/\[candidate-request-failure-safe\]/gu) ?? []).length, 1);
+assert.ok(reporterOutput.includes("failure_count=8 truncated=false"));
+assert.ok(reporterOutput.includes("home_page:xhr:navigation:other:1"));
+assert.ok(reporterOutput.includes("next_runtime:xhr:subresource:other:1"));
+
+const requestCapReport = captureReport(allPassed, "passed", [
+  { title: requestDiagnosticTitle, chunk: validRequestLine.repeat(4) },
+  { title: requestDiagnosticTitle, chunk: validRequestLine },
+]);
+assert.equal(requestCapReport.status, "passed");
+const cappedRequestLines = reporterOutput.split("\n")
+  .filter((line) => line.startsWith("[candidate-request-failure-safe]"));
+assert.equal(cappedRequestLines.length, 4);
+assert.ok(cappedRequestLines.every((line) => `${line}\n` === requestSafeLine));
+
+const oversizedRequestLine = requestDiagnosticLineAtBytes(requestDiagnosticPayload(), 1025);
+assert.equal(Buffer.byteLength(oversizedRequestLine, "utf8"), 1025);
+const invalidRequestPayload = (mutate) => {
+  const payload = JSON.parse(JSON.stringify(requestDiagnosticPayload()));
+  mutate(payload);
+  return requestDiagnosticEvent(requestDiagnosticTitle, payload);
+};
+const invalidRequestEvents = [
+  { title: requestDiagnosticTitle, chunk: `${requestDiagnosticPrefix}{malformed-json}\n` },
+  { title: requestDiagnosticTitle, chunk: `${validRequestLine.trimEnd()}\r\n` },
+  { title: requestDiagnosticTitle, chunk: oversizedRequestLine },
+  invalidRequestPayload((payload) => {
+    payload.private_path = "/private/request-token";
+    payload.request_url = "https://private.invalid/private-token";
+    payload.body = "PRIVATE_REQUEST_BODY";
+    payload.error = "PRIVATE_REQUEST_ERROR";
+  }),
+  invalidRequestPayload((payload) => { payload.project = "pixel-5-chromium"; }),
+  invalidRequestPayload((payload) => { payload.journey = "candidate:artifact-identity"; }),
+  invalidRequestPayload((payload) => { payload.checkpoint = "private-checkpoint"; }),
+  invalidRequestPayload((payload) => { payload.failure_count = 0; }),
+  invalidRequestPayload((payload) => { payload.failure_count = 256; }),
+  invalidRequestPayload((payload) => { payload.failure_count = -1; }),
+  invalidRequestPayload((payload) => { payload.failure_count = true; }),
+  invalidRequestPayload((payload) => { payload.failure_count = 1.5; }),
+  invalidRequestPayload((payload) => { payload.truncated = "false"; }),
+  invalidRequestPayload((payload) => { payload.failures = []; payload.failure_count = 1; }),
+  invalidRequestPayload((payload) => {
+    payload.failures = Array.from({ length: 9 }, () => ({ ...payload.failures[0], count: 1 }));
+    payload.failure_count = 9;
+  }),
+  invalidRequestPayload((payload) => { payload.failure_count = 4; }),
+  invalidRequestPayload((payload) => { payload.truncated = true; }),
+  invalidRequestPayload((payload) => { payload.truncated = true; payload.failure_count = 2; }),
+  invalidRequestPayload((payload) => { payload.failures[0].family = "private_family"; }),
+  invalidRequestPayload((payload) => { payload.failures[0].resource_type = "private_resource"; }),
+  invalidRequestPayload((payload) => { payload.failures[0].is_navigation = "true"; }),
+  invalidRequestPayload((payload) => { payload.failures[0].failure = "private_error"; }),
+  invalidRequestPayload((payload) => { payload.failures[0].count = 0; }),
+  invalidRequestPayload((payload) => { payload.failures[0].count = 256; }),
+  invalidRequestPayload((payload) => { payload.failures[0].count = -1; }),
+  invalidRequestPayload((payload) => { payload.failures[0].count = true; }),
+  invalidRequestPayload((payload) => { payload.failures[0].private_url = "https://private.invalid/path"; }),
+  requestDiagnosticEvent("candidate:user-workflow@desktop-chromium", requestDiagnosticPayload()),
+  requestDiagnosticEvent("candidate:public-content-rendering@pixel-5-chromium", {
+    ...requestDiagnosticPayload(), project: "pixel-5-chromium", journey: "candidate:artifact-identity",
+  }),
+];
+const rejectedRequestReport = captureReport(allPassed, "passed", invalidRequestEvents);
+assert.equal(rejectedRequestReport.status, "passed");
+assert.equal((reporterOutput.match(/\[candidate-request-failure-safe\]/gu) ?? []).length, 0);
+assert.doesNotMatch(reporterOutput, /\[candidate-request-failure-diagnostic\] |private\.invalid|private-token|PRIVATE_REQUEST_BODY|PRIVATE_REQUEST_ERROR|private_checkpoint|private_family|private_resource/u);
+assert.doesNotMatch(JSON.stringify(rejectedRequestReport), /\[candidate-request-failure-diagnostic\]|private\.invalid|private-token|PRIVATE_REQUEST_BODY|PRIVATE_REQUEST_ERROR/u);
+
+const profileSelectionDiagnosticPrefix = "[candidate-profile-selection-diagnostic] ";
+const profileSelectionTitle = "candidate:user-workflow@desktop-chromium";
+const profileSelectionPayload = (overrides = {}) => ({
+  project: "desktop-chromium",
+  journey: "candidate:user-workflow",
+  checkpoint: "hero_selection",
+  pool_count: 7,
+  pool_membership: [true, false, true],
+  locator_counts: [1, 1, 1],
+  selected_flags: [false, true, false],
+  selected_badge_count: 1,
+  ...overrides,
+});
+const profileSelectionLine = (payload) => `${profileSelectionDiagnosticPrefix}${JSON.stringify(payload)}\n`;
+const profileSelectionEvent = (payload, title = profileSelectionTitle) => ({
+  title,
+  chunk: profileSelectionLine(payload),
+});
+const profileSelectionLineAtBytes = (payload, byteLength) => {
+  const line = profileSelectionLine(payload);
+  const padding = byteLength - Buffer.byteLength(line, "utf8");
+  assert.ok(padding >= 0);
+  return `${line.slice(0, -1)}${" ".repeat(padding)}\n`;
+};
+const profileSelectionSafeLine = "[candidate-profile-selection-safe] journey=candidate:user-workflow@desktop-chromium"
+  + " checkpoint=hero_selection pool_count=7 pool_membership=true,false,true"
+  + " locator_counts=1,1,1 selected_flags=false,true,false selected_badge_count=1\n";
+const validProfileSelectionLine = profileSelectionLine(profileSelectionPayload());
+const profileSplitBytes = Buffer.from(validProfileSelectionLine, "utf8");
+const profileSplitAt = Math.floor(profileSplitBytes.length / 2);
+const profileSplitReport = captureReport(allPassed, "passed", [
+  { title: profileSelectionTitle, chunk: profileSplitBytes.subarray(0, profileSplitAt) },
+  { title: profileSelectionTitle, chunk: profileSplitBytes.subarray(profileSplitAt) },
+]);
+assert.equal(profileSplitReport.status, "passed");
+assert.equal((reporterOutput.match(/\[candidate-profile-selection-safe\]/gu) ?? []).length, 1);
+assert.ok(reporterOutput.includes(profileSelectionSafeLine));
+assert.doesNotMatch(reporterOutput, /\[candidate-profile-selection-diagnostic\] /u);
+assert.doesNotMatch(JSON.stringify(profileSplitReport), /\[candidate-profile-selection-diagnostic\]/u);
+
+const unavailableProfileReport = captureReport(allPassed, "passed", [profileSelectionEvent(profileSelectionPayload({
+  pool_count: "unavailable",
+  pool_membership: "unavailable",
+  locator_counts: "unavailable",
+  selected_flags: ["unavailable", "unavailable", "unavailable"],
+  selected_badge_count: "unavailable",
+}))]);
+assert.equal(unavailableProfileReport.status, "passed");
+assert.ok(reporterOutput.includes(
+  "checkpoint=hero_selection pool_count=unavailable pool_membership=unavailable locator_counts=unavailable selected_flags=unavailable,unavailable,unavailable selected_badge_count=unavailable\n",
+));
+
+const partialProfileReport = captureReport(allPassed, "passed", [profileSelectionEvent(profileSelectionPayload({
+  pool_count: 0,
+  pool_membership: [false, false, false],
+  locator_counts: [1, 0, 2],
+  selected_flags: [true, "unavailable", "unavailable"],
+  selected_badge_count: "unavailable",
+}))]);
+assert.equal(partialProfileReport.status, "passed");
+assert.ok(reporterOutput.includes(
+  "pool_count=0 pool_membership=false,false,false locator_counts=1,0,2 selected_flags=true,unavailable,unavailable selected_badge_count=unavailable\n",
+));
+
+const maximumProfileReport = captureReport(allPassed, "passed", [profileSelectionEvent(profileSelectionPayload({
+  pool_count: 12,
+  pool_membership: "unavailable",
+  locator_counts: [8, 1, 1],
+  selected_flags: ["unavailable", false, true],
+  selected_badge_count: 3,
+}))]);
+assert.equal(maximumProfileReport.status, "passed");
+assert.ok(reporterOutput.includes(
+  "pool_count=12 pool_membership=unavailable locator_counts=8,1,1 selected_flags=unavailable,false,true selected_badge_count=3\n",
+));
+
+const exactLimitProfileLine = profileSelectionLineAtBytes(profileSelectionPayload(), 512);
+assert.equal(Buffer.byteLength(exactLimitProfileLine, "utf8"), 512);
+const exactLimitProfileReport = captureReport(allPassed, "passed", [{
+  title: profileSelectionTitle,
+  chunk: exactLimitProfileLine,
+}]);
+assert.equal(exactLimitProfileReport.status, "passed");
+assert.ok(reporterOutput.includes(profileSelectionSafeLine));
+
+const profileSelectionCapReport = captureReport(allPassed, "passed", [{
+  title: profileSelectionTitle,
+  chunk: validProfileSelectionLine.repeat(2),
+}, profileSelectionEvent(profileSelectionPayload({ selected_flags: [true, false, false] }))]);
+assert.equal(profileSelectionCapReport.status, "passed");
+assert.equal((reporterOutput.match(/\[candidate-profile-selection-safe\]/gu) ?? []).length, 1);
+assert.ok(reporterOutput.includes(profileSelectionSafeLine));
+
+const oversizedProfileSelectionLine = profileSelectionLineAtBytes(profileSelectionPayload(), 513);
+assert.equal(Buffer.byteLength(oversizedProfileSelectionLine, "utf8"), 513);
+const invalidProfileSelectionPayload = (mutate) => {
+  const payload = JSON.parse(JSON.stringify(profileSelectionPayload()));
+  mutate(payload);
+  return profileSelectionEvent(payload);
+};
+const invalidProfileSelectionEvents = [
+  { title: profileSelectionTitle, chunk: `${profileSelectionDiagnosticPrefix}{malformed-json}\n` },
+  { title: profileSelectionTitle, chunk: `${validProfileSelectionLine.trimEnd()}\r\n` },
+  { title: profileSelectionTitle, chunk: oversizedProfileSelectionLine },
+  invalidProfileSelectionPayload((payload) => {
+    payload.hero_name = "PRIVATE_HERO_NAME";
+    payload.raw_dom = "PRIVATE_DOM_TEXT";
+    payload.response_body = "PRIVATE_PROFILE_BODY";
+    payload.session_token = "PRIVATE_PROFILE_TOKEN";
+  }),
+  invalidProfileSelectionPayload((payload) => { payload.project = "pixel-5-chromium"; }),
+  invalidProfileSelectionPayload((payload) => { payload.journey = "candidate:artifact-identity"; }),
+  invalidProfileSelectionPayload((payload) => { payload.checkpoint = "private-checkpoint"; }),
+  invalidProfileSelectionPayload((payload) => { payload.pool_count = 13; }),
+  invalidProfileSelectionPayload((payload) => { payload.pool_count = -1; }),
+  invalidProfileSelectionPayload((payload) => { payload.pool_count = true; }),
+  invalidProfileSelectionPayload((payload) => { payload.pool_count = 1.5; }),
+  invalidProfileSelectionPayload((payload) => { payload.pool_membership = [true, false]; }),
+  invalidProfileSelectionPayload((payload) => { payload.pool_membership = [true, false, true, false]; }),
+  invalidProfileSelectionPayload((payload) => { payload.pool_membership = [true, "false", false]; }),
+  invalidProfileSelectionPayload((payload) => { payload.pool_count = 1; payload.pool_membership = [true, true, false]; }),
+  invalidProfileSelectionPayload((payload) => { payload.pool_count = "unavailable"; }),
+  invalidProfileSelectionPayload((payload) => { payload.locator_counts = [1, 1]; }),
+  invalidProfileSelectionPayload((payload) => { payload.locator_counts = [1, 1, 1, 1]; }),
+  invalidProfileSelectionPayload((payload) => { payload.locator_counts = [1, -1, 1]; }),
+  invalidProfileSelectionPayload((payload) => { payload.locator_counts = [1, 9, 1]; }),
+  invalidProfileSelectionPayload((payload) => { payload.locator_counts = [1, 1.5, 1]; }),
+  invalidProfileSelectionPayload((payload) => { payload.locator_counts = [1, true, 1]; }),
+  invalidProfileSelectionPayload((payload) => { payload.selected_flags = [true, false]; }),
+  invalidProfileSelectionPayload((payload) => { payload.selected_flags = [true, false, false, true]; }),
+  invalidProfileSelectionPayload((payload) => { payload.selected_flags = "unavailable"; }),
+  invalidProfileSelectionPayload((payload) => { payload.selected_flags = [true, "selected", false]; }),
+  invalidProfileSelectionPayload((payload) => { payload.locator_counts = [1, 0, 1]; payload.selected_flags = [true, false, true]; }),
+  invalidProfileSelectionPayload((payload) => { payload.locator_counts = "unavailable"; }),
+  invalidProfileSelectionPayload((payload) => {
+    payload.locator_counts = "unavailable";
+    payload.selected_flags = ["unavailable", "unavailable", "unavailable"];
+  }),
+  invalidProfileSelectionPayload((payload) => { payload.selected_badge_count = -1; }),
+  invalidProfileSelectionPayload((payload) => { payload.selected_badge_count = 4; }),
+  invalidProfileSelectionPayload((payload) => { payload.selected_badge_count = true; }),
+  profileSelectionEvent(profileSelectionPayload(), "candidate:artifact-identity@desktop-chromium"),
+  profileSelectionEvent({ ...profileSelectionPayload(), project: "pixel-5-chromium" }),
+];
+const rejectedProfileSelectionReport = captureReport(allPassed, "passed", invalidProfileSelectionEvents);
+assert.equal(rejectedProfileSelectionReport.status, "passed");
+assert.equal((reporterOutput.match(/\[candidate-profile-selection-safe\]/gu) ?? []).length, 0);
+assert.doesNotMatch(reporterOutput, /\[candidate-profile-selection-diagnostic\] |PRIVATE_HERO_NAME|PRIVATE_DOM_TEXT|PRIVATE_PROFILE_BODY|PRIVATE_PROFILE_TOKEN|private-checkpoint/u);
+assert.doesNotMatch(JSON.stringify(rejectedProfileSelectionReport), /\[candidate-profile-selection-diagnostic\]|PRIVATE_HERO_NAME|PRIVATE_DOM_TEXT|PRIVATE_PROFILE_BODY|PRIVATE_PROFILE_TOKEN/u);
+
 const settleCandidateLifecycle = Reporter.settleCandidateLifecycle;
 assert.equal(typeof settleCandidateLifecycle, "function");
 

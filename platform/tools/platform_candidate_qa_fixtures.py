@@ -1412,7 +1412,7 @@ def finalize_report(receipt_path: Path, report_path: Path, session_path: Path, s
         and created_counts.get("player_profiles") == len(ROLES)
         and created_counts.get("deadlock_profiles") == len(ROLES)
         and created_counts.get("redis_keys") == 8
-        and created_counts.get("tournaments") == 4
+        and created_counts.get("tournaments") == 2
         and set(absence) == {"users", "sessions", "player_profiles", "deadlock_profiles", "tournaments", "audit_logs", "redis_keys"}
         and all(type(value) is int and value == 0 for value in absence.values())
     )

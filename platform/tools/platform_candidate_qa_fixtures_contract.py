@@ -343,7 +343,7 @@ class CandidateQaFixtureInputContractTests(unittest.TestCase):
                 "sessions": fixtures.CANDIDATE_SESSION_COUNT,
                 "player_profiles": 14,
                 "deadlock_profiles": 14,
-                "tournaments": 4,
+                "tournaments": 2,
                 "redis_keys": 8,
             },
             "cleanup": {

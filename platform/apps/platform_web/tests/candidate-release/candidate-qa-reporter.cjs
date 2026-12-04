@@ -20,6 +20,68 @@ const LIFECYCLE_DIAGNOSTIC_PREFIX = "[candidate-lifecycle-diagnostic] ";
 const LIFECYCLE_DIAGNOSTIC_MAX_BYTES = 512;
 const LIFECYCLE_DIAGNOSTIC_LIMIT = 15;
 const LIFECYCLE_PHASES = new Set(["session_context_init", "user_workflow_cleanup"]);
+const REQUEST_FAILURE_DIAGNOSTIC_PREFIX = "[candidate-request-failure-diagnostic] ";
+const REQUEST_FAILURE_DIAGNOSTIC_MAX_BYTES = 1024;
+const REQUEST_FAILURE_DIAGNOSTIC_LIMIT = 4;
+const REQUEST_FAILURE_FAMILIES = new Set([
+  "home_page",
+  "auth_api",
+  "content_api",
+  "tournament_api",
+  "profile_api",
+  "other_api",
+  "external_origin",
+  "next_static",
+  "next_runtime",
+  "public_asset",
+  "document",
+  "local_other",
+]);
+const REQUEST_FAILURE_RESOURCE_TYPES = new Set([
+  "document",
+  "stylesheet",
+  "image",
+  "font",
+  "script",
+  "fetch",
+  "xhr",
+  "media",
+  "other",
+]);
+const REQUEST_FAILURE_KINDS = new Set([
+  "aborted",
+  "blocked_csp",
+  "blocked_response_policy",
+  "blocked_client",
+  "dns",
+  "timeout",
+  "connection",
+  "network",
+  "other",
+  "unknown",
+]);
+const REQUEST_FAILURE_DIAGNOSTIC_KEYS = new Set([
+  "project",
+  "journey",
+  "checkpoint",
+  "failure_count",
+  "failures",
+  "truncated",
+]);
+const REQUEST_FAILURE_ENTRY_KEYS = new Set(["family", "resource_type", "is_navigation", "failure", "count"]);
+const PROFILE_SELECTION_DIAGNOSTIC_PREFIX = "[candidate-profile-selection-diagnostic] ";
+const PROFILE_SELECTION_DIAGNOSTIC_MAX_BYTES = 512;
+const PROFILE_SELECTION_DIAGNOSTIC_LIMIT = 1;
+const PROFILE_SELECTION_DIAGNOSTIC_KEYS = new Set([
+  "project",
+  "journey",
+  "checkpoint",
+  "pool_count",
+  "pool_membership",
+  "locator_counts",
+  "selected_flags",
+  "selected_badge_count",
+]);
 const LIFECYCLE_DIAGNOSTIC_KEYS = new Set([
   "project",
   "journey",
@@ -268,6 +330,112 @@ function writeLifecycleDiagnostic(line, identity) {
   return true;
 }
 
+function writeRequestFailureDiagnostic(line, identity) {
+  if (!line.startsWith(REQUEST_FAILURE_DIAGNOSTIC_PREFIX)
+    || line.includes("\r")
+    || Buffer.byteLength(`${line}\n`, "utf8") > REQUEST_FAILURE_DIAGNOSTIC_MAX_BYTES) return false;
+  let payload;
+  try {
+    payload = JSON.parse(line.slice(REQUEST_FAILURE_DIAGNOSTIC_PREFIX.length));
+  } catch {
+    return false;
+  }
+  if (!exactKeys(payload, REQUEST_FAILURE_DIAGNOSTIC_KEYS)
+    || payload.project !== identity.projectName
+    || typeof payload.journey !== "string"
+    || identity.id !== `${payload.journey}@${payload.project}`
+    || payload.checkpoint !== "policy_requests"
+    || !Number.isSafeInteger(payload.failure_count)
+    || payload.failure_count < 1
+    || payload.failure_count > 255
+    || typeof payload.truncated !== "boolean"
+    || !Array.isArray(payload.failures)
+    || payload.failures.length < 1
+    || payload.failures.length > 8) return false;
+
+  let reportedFailureCount = 0;
+  for (const failure of payload.failures) {
+    if (!exactKeys(failure, REQUEST_FAILURE_ENTRY_KEYS)
+      || !REQUEST_FAILURE_FAMILIES.has(failure.family)
+      || !REQUEST_FAILURE_RESOURCE_TYPES.has(failure.resource_type)
+      || typeof failure.is_navigation !== "boolean"
+      || !REQUEST_FAILURE_KINDS.has(failure.failure)
+      || !boundedCount(failure.count, 255)
+      || failure.count < 1) return false;
+    reportedFailureCount += failure.count;
+  }
+  if (payload.truncated
+    ? reportedFailureCount >= payload.failure_count
+    : reportedFailureCount !== payload.failure_count) return false;
+
+  const failures = payload.failures.map((failure) => (
+    `${failure.family}:${failure.resource_type}:${failure.is_navigation ? "navigation" : "subresource"}`
+    + `:${failure.failure}:${failure.count}`
+  )).join(",");
+  process.stdout.write(
+    `[candidate-request-failure-safe] journey=${identity.id}`
+    + ` checkpoint=policy_requests failure_count=${payload.failure_count}`
+    + ` truncated=${payload.truncated} failures=${failures}\n`,
+  );
+  return true;
+}
+
+function writeProfileSelectionDiagnostic(line, identity) {
+  const expectedIdentity = "candidate:user-workflow@desktop-chromium";
+  if (identity.id !== expectedIdentity
+    || !line.startsWith(PROFILE_SELECTION_DIAGNOSTIC_PREFIX)
+    || line.includes("\r")
+    || Buffer.byteLength(`${line}\n`, "utf8") > PROFILE_SELECTION_DIAGNOSTIC_MAX_BYTES) return false;
+  let payload;
+  try {
+    payload = JSON.parse(line.slice(PROFILE_SELECTION_DIAGNOSTIC_PREFIX.length));
+  } catch {
+    return false;
+  }
+  if (!exactKeys(payload, PROFILE_SELECTION_DIAGNOSTIC_KEYS)
+    || payload.project !== "desktop-chromium"
+    || payload.journey !== "candidate:user-workflow"
+    || payload.checkpoint !== "hero_selection") return false;
+
+  const validBooleanVector = (value) => Array.isArray(value)
+    && value.length === 3
+    && value.every((entry) => typeof entry === "boolean");
+  const validLocatorVector = (value) => Array.isArray(value)
+    && value.length === 3
+    && value.every((entry) => boundedCount(entry, 8));
+  const validSelectedVector = (value) => Array.isArray(value)
+    && value.length === 3
+    && value.every((entry) => typeof entry === "boolean" || entry === "unavailable");
+  if (!(payload.pool_count === "unavailable" || boundedCount(payload.pool_count, 12))
+    || !(payload.pool_membership === "unavailable" || validBooleanVector(payload.pool_membership))
+    || !(payload.locator_counts === "unavailable" || validLocatorVector(payload.locator_counts))
+    || !validSelectedVector(payload.selected_flags)
+    || !(payload.selected_badge_count === "unavailable" || boundedCount(payload.selected_badge_count, 3))) return false;
+  if (payload.pool_count === "unavailable" && payload.pool_membership !== "unavailable") return false;
+  if (Number.isSafeInteger(payload.pool_count)
+    && Array.isArray(payload.pool_membership)
+    && payload.pool_membership.filter(Boolean).length > payload.pool_count) return false;
+  if (payload.locator_counts === "unavailable") {
+    if (!payload.selected_flags.every((flag) => flag === "unavailable")
+      || payload.selected_badge_count !== "unavailable") return false;
+  } else {
+    for (const [index, count] of payload.locator_counts.entries()) {
+      if (count !== 1 && payload.selected_flags[index] !== "unavailable") return false;
+    }
+  }
+
+  const safeVector = (value) => Array.isArray(value) ? value.join(",") : value;
+  process.stdout.write(
+    `[candidate-profile-selection-safe] journey=${identity.id} checkpoint=hero_selection`
+    + ` pool_count=${payload.pool_count}`
+    + ` pool_membership=${safeVector(payload.pool_membership)}`
+    + ` locator_counts=${safeVector(payload.locator_counts)}`
+    + ` selected_flags=${safeVector(payload.selected_flags)}`
+    + ` selected_badge_count=${payload.selected_badge_count}\n`,
+  );
+  return true;
+}
+
 function consumeAuthDiagnosticLines(state, text, identity) {
   let offset = 0;
   while (offset < text.length) {
@@ -346,6 +514,37 @@ function consumeLifecycleDiagnosticLines(state, text, identity, remaining) {
         state.bytes += size;
         if (newline !== -1) {
           if (accepted < remaining && writeLifecycleDiagnostic(state.line, identity)) accepted += 1;
+          state.line = "";
+          state.bytes = 0;
+        }
+      }
+    } else if (newline !== -1) {
+      state.dropping = false;
+    }
+    if (newline === -1) break;
+    offset = newline + 1;
+  }
+  return accepted;
+}
+
+function consumeBoundedDiagnosticLines(state, text, identity, remaining, maxBytes, writer) {
+  let offset = 0;
+  let accepted = 0;
+  while (offset < text.length) {
+    const newline = text.indexOf("\n", offset);
+    const end = newline === -1 ? text.length : newline;
+    const segment = text.slice(offset, end);
+    if (!state.dropping) {
+      const size = Buffer.byteLength(segment, "utf8");
+      if (state.bytes + size + (newline === -1 ? 0 : 1) > maxBytes) {
+        state.line = "";
+        state.bytes = 0;
+        state.dropping = newline === -1;
+      } else {
+        state.line += segment;
+        state.bytes += size;
+        if (newline !== -1) {
+          if (accepted < remaining && writer(state.line, identity)) accepted += 1;
           state.line = "";
           state.bytes = 0;
         }
@@ -511,6 +710,10 @@ class CandidateQaReporter {
     this.imageDiagnosticsSeen = new Set();
     this.lifecycleDiagnosticBuffers = new Map();
     this.lifecycleDiagnosticCounts = new Map();
+    this.requestFailureDiagnosticBuffers = new Map();
+    this.requestFailureDiagnosticCounts = new Map();
+    this.profileSelectionDiagnosticBuffers = new Map();
+    this.profileSelectionDiagnosticCounts = new Map();
   }
 
   onStdOut(chunk, test) {
@@ -557,6 +760,48 @@ class CandidateQaReporter {
         this.lifecycleDiagnosticBuffers.delete(identity.id);
       }
     }
+    const requestFailureCount = this.requestFailureDiagnosticCounts.get(identity.id) ?? 0;
+    if (requestFailureCount < REQUEST_FAILURE_DIAGNOSTIC_LIMIT) {
+      const requestFailureState = this.requestFailureDiagnosticBuffers.get(identity.id)
+        ?? { line: "", bytes: 0, dropping: false };
+      const accepted = consumeBoundedDiagnosticLines(
+        requestFailureState,
+        text,
+        identity,
+        REQUEST_FAILURE_DIAGNOSTIC_LIMIT - requestFailureCount,
+        REQUEST_FAILURE_DIAGNOSTIC_MAX_BYTES,
+        writeRequestFailureDiagnostic,
+      );
+      if (accepted > 0) {
+        this.requestFailureDiagnosticCounts.set(identity.id, requestFailureCount + accepted);
+      }
+      if (requestFailureState.line || requestFailureState.dropping) {
+        this.requestFailureDiagnosticBuffers.set(identity.id, requestFailureState);
+      } else {
+        this.requestFailureDiagnosticBuffers.delete(identity.id);
+      }
+    }
+    const profileSelectionCount = this.profileSelectionDiagnosticCounts.get(identity.id) ?? 0;
+    if (profileSelectionCount < PROFILE_SELECTION_DIAGNOSTIC_LIMIT) {
+      const profileSelectionState = this.profileSelectionDiagnosticBuffers.get(identity.id)
+        ?? { line: "", bytes: 0, dropping: false };
+      const accepted = consumeBoundedDiagnosticLines(
+        profileSelectionState,
+        text,
+        identity,
+        PROFILE_SELECTION_DIAGNOSTIC_LIMIT - profileSelectionCount,
+        PROFILE_SELECTION_DIAGNOSTIC_MAX_BYTES,
+        writeProfileSelectionDiagnostic,
+      );
+      if (accepted > 0) {
+        this.profileSelectionDiagnosticCounts.set(identity.id, profileSelectionCount + accepted);
+      }
+      if (profileSelectionState.line || profileSelectionState.dropping) {
+        this.profileSelectionDiagnosticBuffers.set(identity.id, profileSelectionState);
+      } else {
+        this.profileSelectionDiagnosticBuffers.delete(identity.id);
+      }
+    }
   }
 
   onTestEnd(test, result) {
@@ -565,6 +810,8 @@ class CandidateQaReporter {
     this.authDiagnosticBuffers.delete(title);
     this.imageDiagnosticBuffers.delete(title);
     this.lifecycleDiagnosticBuffers.delete(title);
+    this.requestFailureDiagnosticBuffers.delete(title);
+    this.profileSelectionDiagnosticBuffers.delete(title);
     const outcome = result.status;
     const previous = this.tests.get(title);
     const diagnostic = outcome === "passed" && result.retry > 0 && previous

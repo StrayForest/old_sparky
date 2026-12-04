@@ -485,7 +485,7 @@ class CandidateWorkflowContractTests(unittest.TestCase):
             "sessions": 42,
             "player_profiles": 14,
             "deadlock_profiles": 14,
-            "tournaments": 4,
+            "tournaments": 2,
             "redis_keys": 8,
         })
         self.assertEqual(set(fixture_absence), {
@@ -1293,11 +1293,30 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         ).read_text(encoding="utf-8")
         self.assertIn("ignoreHTTPSErrors: false", candidate_spec)
         tournament_identity = candidate_spec.split("function tournamentIdentity", 1)[1].split("\n}", 1)[0]
-        self.assertIn("marker}\\0${kind}\\0${testInfo.project.name}", tournament_identity)
+        self.assertIn('kind === "public" ? "" : `\\0${testInfo.project.name}`', tournament_identity)
+        self.assertIn("marker}\\0${kind}${kind === \"public\" ? \"\" : `\\0${testInfo.project.name}`}", tournament_identity)
         self.assertIn('.slice(0, 21)', tournament_identity)
         self.assertIn('name: `CQA-${compactIdentity}`', tournament_identity)
         self.assertEqual(len("CQA-") + 21, 25)
-        self.assertIn('description: `Candidate acceptance marker ${marker} ${kind} ${testInfo.project.name}`', tournament_identity)
+        self.assertIn('Candidate acceptance marker ${marker} public', tournament_identity)
+        self.assertIn('Candidate acceptance marker ${marker} ${kind} ${testInfo.project.name}', tournament_identity)
+        public_tournament_helper = candidate_spec.split(
+            "async function ensureCandidatePublicTournament(", 1
+        )[1].split("\n}\n", 1)[0]
+        self.assertIn('new URLSearchParams({ search: identity.name, limit: "100" })', public_tournament_helper)
+        self.assertIn('headers["x-has-more"]).toBe("false")', public_tournament_helper)
+        self.assertIn('headers["x-next-cursor"]).toBeUndefined()', public_tournament_helper)
+        self.assertIn('catalog.filter((item) => item.name === identity.name)', public_tournament_helper)
+        self.assertIn("expect(exactMatches.length).toBeLessThanOrEqual(1)", public_tournament_helper)
+        self.assertIn("expect(summary.organizer_user_id).toBe(organizerUserId)", public_tournament_helper)
+        self.assertIn("expect(tournament.description).toBe(identity.description)", public_tournament_helper)
+        self.assertIn('expect(["registration_closed", "registration_open"]).toContain(tournament.status)', public_tournament_helper)
+        self.assertIn('if (tournament.status === "registration_closed")', public_tournament_helper)
+        anonymous_journey = candidate_spec.split('test("candidate:anonymous-public-routes"', 1)[1].split(
+            '\ntest("candidate:public-content-rendering"', 1
+        )[0]
+        self.assertIn("ensureCandidatePublicTournament(", anonymous_journey)
+        self.assertNotIn('apiJson<{ slug: string }>(organizer, "POST", "/tournaments"', anonymous_journey)
         session_lifetime = candidate_spec.split("function loadSessions()", 1)[1].split(
             "function readPublicFixtures()", 1
         )[0]
@@ -1333,6 +1352,13 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         )
         self.assertIn('console.info("[candidate-image-diagnostic]", JSON.stringify({', candidate_spec)
         self.assertIn('console.info("[candidate-auth-diagnostic]", JSON.stringify({', candidate_spec)
+        self.assertIn('console.info("[candidate-request-failure-diagnostic]", JSON.stringify(payload));', candidate_spec)
+        self.assertIn('checkpoint: "policy_requests"', candidate_spec)
+        self.assertIn('"external_origin"', candidate_spec)
+        self.assertIn('expect(evidence.externalOrigins.size).toBe(0)', candidate_spec)
+        self.assertIn('expect(evidence.failedLocalRequests.size).toBe(0)', candidate_spec)
+        self.assertIn('console.info("[candidate-profile-selection-diagnostic]", JSON.stringify(diagnostic));', candidate_spec)
+        self.assertIn('await emitCandidateProfileSelectionDiagnostic(player, playerPage, testInfo, seededHeroes);', candidate_spec)
         self.assertIn('`/tournaments/${slug}/deadlock/captain-round/start`, { teams_count: 2 }, 201)', candidate_spec)
         session_diagnostic = candidate_spec.split("async function contextWithSession", 1)[1].split(
             "async function csrf", 1
