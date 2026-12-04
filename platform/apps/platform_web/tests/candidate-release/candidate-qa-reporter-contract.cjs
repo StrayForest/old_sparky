@@ -832,6 +832,7 @@ const cspProbePayload = (overrides = {}) => ({
     { directive: "connect", disposition: "enforce", blocked_uri: "probe_fetch" },
   ],
   inline_executed: false,
+  nonce_control_executed: true,
   image_route_hit_count: 1,
   image_route_abort_count: 1,
   fetch_route_hit_count: 1,
@@ -858,9 +859,46 @@ assert.ok(reporterOutput.includes(
   + " document_csp_policy=expected before_count=2 after_count=5"
   + " delta_count=3 event_count=3 events_truncated=false"
   + " events=script:enforce:inline,image:enforce:probe_image,connect:enforce:probe_fetch"
-  + " inline_executed=false image_route_hits=1 image_route_aborts=1 fetch_route_hits=1 fetch_route_aborts=1\n",
+  + " inline_executed=false nonce_control_executed=true"
+  + " image_route_hits=1 image_route_aborts=1 fetch_route_hits=1 fetch_route_aborts=1\n",
 ));
 assert.doesNotMatch(reporterOutput, /candidate-csp-probe-diagnostic\] /u);
+
+const cspInlineFailure = cspFailureReport("failed", [cspProbeEvent(cspProbePayload({
+  before_count: 2,
+  after_count: 4,
+  delta_count: 2,
+  event_count: 2,
+  events: [
+    { directive: "script", disposition: "enforce", blocked_uri: "inline" },
+    { directive: "image", disposition: "enforce", blocked_uri: "other" },
+  ],
+  inline_executed: true,
+  nonce_control_executed: false,
+  image_route_hit_count: 2,
+  image_route_abort_count: 1,
+  fetch_route_hit_count: 0,
+  fetch_route_abort_count: 0,
+}))]);
+assert.equal(cspInlineFailure.status, "failed");
+assert.match(reporterOutput,
+  /delta_count=2 event_count=2 events_truncated=false events=script:enforce:inline,image:enforce:other inline_executed=true nonce_control_executed=false image_route_hits=2 image_route_aborts=1 fetch_route_hits=0 fetch_route_aborts=0/u);
+
+const cspNonceControlFailure = cspFailureReport("failed", [cspProbeEvent(cspProbePayload({
+  before_count: 5,
+  after_count: 5,
+  delta_count: 0,
+  event_count: 0,
+  events: [],
+  inline_executed: false,
+  nonce_control_executed: false,
+  image_route_hit_count: 0,
+  image_route_abort_count: 0,
+  fetch_route_hit_count: 0,
+  fetch_route_abort_count: 0,
+}))]);
+assert.equal(cspNonceControlFailure.status, "failed");
+assert.match(reporterOutput, /event_count=0 events_truncated=false events=none inline_executed=false nonce_control_executed=false/u);
 
 const cspPass = cspFailureReport("passed");
 assert.equal(cspPass.status, "passed");
@@ -877,6 +915,7 @@ const cspDocumentHeaderPayload = cspProbePayload({
   events_truncated: false,
   events: [],
   inline_executed: "unavailable",
+  nonce_control_executed: "unavailable",
   image_route_hit_count: 0,
   image_route_abort_count: 0,
   fetch_route_hit_count: 0,
@@ -885,7 +924,23 @@ const cspDocumentHeaderPayload = cspProbePayload({
 const cspDocumentHeader = cspFailureReport("failed", [cspProbeEvent(cspDocumentHeaderPayload)]);
 assert.equal(cspDocumentHeader.status, "failed");
 assert.match(reporterOutput,
-  /checkpoint=document_header document_csp_present=false document_csp_policy=missing before_count=7 after_count=7 delta_count=0 event_count=0 events_truncated=false events=none inline_executed=unavailable/u);
+  /checkpoint=document_header document_csp_present=false document_csp_policy=missing before_count=7 after_count=7 delta_count=0 event_count=0 events_truncated=false events=none inline_executed=unavailable nonce_control_executed=unavailable/u);
+
+const cspDocumentHeaderMismatch = cspFailureReport("failed", [cspProbeEvent(cspProbePayload({
+  checkpoint: "document_header",
+  document_csp_present: true,
+  document_csp_policy: "mismatch",
+  before_count: 3,
+  after_count: 3,
+  delta_count: 0,
+  event_count: 0,
+  events_truncated: false,
+  events: [],
+  inline_executed: "unavailable",
+  nonce_control_executed: "unavailable",
+}))]);
+assert.equal(cspDocumentHeaderMismatch.status, "failed");
+assert.match(reporterOutput, /document_csp_present=true document_csp_policy=mismatch/u);
 
 const cspManyEvents = Array.from({ length: 8 }, (_, index) => ({
   directive: index % 2 === 0 ? "script" : "connect",
@@ -900,6 +955,7 @@ const cspTruncatedPayload = cspProbePayload({
   events_truncated: true,
   events: cspManyEvents,
   inline_executed: "unavailable",
+  nonce_control_executed: "unavailable",
   image_route_hit_count: 255,
   image_route_abort_count: 255,
   fetch_route_hit_count: 255,
@@ -910,7 +966,8 @@ assert.equal(cspTruncated.status, "failed");
 assert.ok(reporterOutput.includes(
   `delta_count=9 event_count=9 events_truncated=true events=${cspManyEvents
     .map((event) => `${event.directive}:${event.disposition}:${event.blocked_uri}`).join(",")}`
-  + " inline_executed=unavailable image_route_hits=255 image_route_aborts=255 fetch_route_hits=255 fetch_route_aborts=255",
+  + " inline_executed=unavailable nonce_control_executed=unavailable"
+  + " image_route_hits=255 image_route_aborts=255 fetch_route_hits=255 fetch_route_aborts=255",
 ));
 
 const invalidCspProbe = (mutate) => {
@@ -934,6 +991,7 @@ const invalidCspEvents = [
   cspProbeEvent(invalidCspProbe((payload) => { payload.events[0].blocked_uri = "https://private.invalid/PRIVATE_CSP_MARKER"; })),
   cspProbeEvent(invalidCspProbe((payload) => { payload.events[0].private_header = "PRIVATE_CSP_MARKER"; })),
   cspProbeEvent(invalidCspProbe((payload) => { payload.inline_executed = "PRIVATE_CSP_MARKER"; })),
+  cspProbeEvent(invalidCspProbe((payload) => { payload.nonce_control_executed = "PRIVATE_CSP_MARKER"; })),
   cspProbeEvent(invalidCspProbe((payload) => { payload.image_route_abort_count = 2; })),
   cspProbeEvent(invalidCspProbe((payload) => { payload.fetch_route_hit_count = 256; })),
   cspProbeEvent(cspProbePayload(), "private-extra-title@private-project"),
@@ -943,11 +1001,13 @@ const invalidCspEvents = [
   },
   { title: cspProbeTitle, chunk: `${cspProbeLine().trimEnd()}\r\n` },
 ];
-const rejectedCspProbe = captureReport(allPassed, "passed", invalidCspEvents);
-assert.equal(rejectedCspProbe.status, "passed");
-assert.equal((reporterOutput.match(/\[candidate-csp-probe-diagnostic-safe\]/gu) ?? []).length, 0);
-assert.doesNotMatch(reporterOutput, /candidate-csp-probe-diagnostic\] |PRIVATE_CSP_MARKER|private\.invalid|private-project|private-extra-title/u);
-assert.doesNotMatch(JSON.stringify(rejectedCspProbe), /candidate-csp-probe-diagnostic|PRIVATE_CSP_MARKER|private\.invalid/u);
+for (const invalidEvent of invalidCspEvents) {
+  const rejectedCspProbe = cspFailureReport("failed", [invalidEvent]);
+  assert.equal(rejectedCspProbe.status, "failed");
+  assert.equal((reporterOutput.match(/\[candidate-csp-probe-diagnostic-safe\]/gu) ?? []).length, 0);
+  assert.doesNotMatch(reporterOutput, /candidate-csp-probe-diagnostic\] |PRIVATE_CSP_MARKER|private\.invalid|private-project|private-extra-title/u);
+  assert.doesNotMatch(JSON.stringify(rejectedCspProbe), /candidate-csp-probe-diagnostic|PRIVATE_CSP_MARKER|private\.invalid/u);
+}
 
 const policyStateDiagnosticPrefix = "[candidate-policy-state-diagnostic] ";
 const policyStateTitle = "candidate:anonymous-public-routes@desktop-chromium";
@@ -1236,6 +1296,41 @@ const workflowAfterRequestFailure = workflowCheckpointReport("timedOut", [workfl
 assert.equal(workflowAfterRequestFailure.status, "failed");
 assert.match(reporterOutput, /checkpoint=registration api_operation=registration_open api_stage=request expected_status=200 actual_status=unavailable error_class=timeout/u);
 
+const workflowLaterUiFailure = workflowCheckpointReport("failed", [workflowCheckpointEvent(workflowCheckpointPayload({
+  checkpoint: "bracket_player_reload",
+  api_operation: "none",
+  api_stage: "none",
+  expected_status: "unavailable",
+  actual_status: "unavailable",
+  error_class: "assertion",
+}))]);
+assert.equal(workflowLaterUiFailure.status, "failed");
+assert.match(reporterOutput,
+  /checkpoint=bracket_player_reload api_operation=none api_stage=none expected_status=unavailable actual_status=unavailable error_class=assertion/u);
+
+const workflowPlayerClockInstallFailure = workflowCheckpointReport("failed", [workflowCheckpointEvent(workflowCheckpointPayload({
+  checkpoint: "player_clock_install",
+  api_operation: "none",
+  api_stage: "none",
+  expected_status: "unavailable",
+  actual_status: "unavailable",
+  error_class: "error",
+}))]);
+assert.equal(workflowPlayerClockInstallFailure.status, "failed");
+assert.match(reporterOutput, /checkpoint=player_clock_install api_operation=none api_stage=none/u);
+
+const workflowMatchReportJsonFailure = workflowCheckpointReport("failed", [workflowCheckpointEvent(workflowCheckpointPayload({
+  checkpoint: "match_report",
+  api_operation: "match_report",
+  api_stage: "json",
+  expected_status: 200,
+  actual_status: 200,
+  error_class: "other",
+}))]);
+assert.equal(workflowMatchReportJsonFailure.status, "failed");
+assert.match(reporterOutput,
+  /checkpoint=match_report api_operation=match_report api_stage=json expected_status=200 actual_status=200 error_class=other/u);
+
 const workflowPass = workflowCheckpointReport("passed");
 assert.equal(workflowPass.status, "passed");
 assert.doesNotMatch(reporterOutput, /candidate-workflow-checkpoint-safe/u);
@@ -1250,6 +1345,8 @@ const invalidWorkflowEvents = [
   workflowCheckpointEvent(invalidWorkflowCheckpoint((payload) => { payload.project = "pixel-5-chromium"; })),
   workflowCheckpointEvent(invalidWorkflowCheckpoint((payload) => { payload.journey = "candidate:public-content-rendering"; })),
   workflowCheckpointEvent(invalidWorkflowCheckpoint((payload) => { payload.checkpoint = "PRIVATE_WORKFLOW_MARKER"; })),
+  workflowCheckpointEvent(invalidWorkflowCheckpoint((payload) => { payload.checkpoint = "bracket_view"; })),
+  workflowCheckpointEvent(invalidWorkflowCheckpoint((payload) => { payload.checkpoint = "bracket_player_clock_install"; })),
   workflowCheckpointEvent(invalidWorkflowCheckpoint((payload) => { payload.api_operation = "private_operation"; })),
   workflowCheckpointEvent(invalidWorkflowCheckpoint((payload) => { payload.api_stage = "private_stage"; })),
   workflowCheckpointEvent(invalidWorkflowCheckpoint((payload) => { payload.expected_status = 99; })),
@@ -1289,6 +1386,176 @@ assert.equal(rejectedWorkflowTitle.status, "failed");
 assert.equal(rejectedWorkflowTitle.test_counts.failed, 1);
 assert.match(reporterOutput, /unexpected_test_ids=true/u);
 assert.doesNotMatch(reporterOutput, /candidate-workflow-checkpoint-safe|PRIVATE_WORKFLOW_MARKER|private-extra-title|private-project/u);
+
+const adminDenialDiagnosticPrefix = "[candidate-admin-denial-diagnostic] ";
+const adminDenialTitle = "candidate:anonymous-public-routes@desktop-chromium";
+const adminDenialPayload = (overrides = {}) => ({
+  project: "desktop-chromium",
+  journey: "candidate:anonymous-public-routes",
+  checkpoint: "admin_denial_probe",
+  api_status: 200,
+  browser_status: 404,
+  browser_route_key: "admin_page",
+  browser_resource_type: "document",
+  browser_is_main_frame_get: true,
+  browser_no_redirect: true,
+  non_2xx_count: 1,
+  non_2xx_truncated: false,
+  non_2xx_responses: [
+    { route_key: "admin_page", status: 404, resource_type: "document", is_navigation: true, count: 1 },
+  ],
+  admin_404_count: 1,
+  console_404_count: 1,
+  console_other_count: 0,
+  console_truncated: false,
+  failed_local_count: 0,
+  external_origin_count: 0,
+  page_error_count: 0,
+  csp_violation_count: 0,
+  ...overrides,
+});
+const adminDenialLine = (payload = adminDenialPayload()) => (
+  `${adminDenialDiagnosticPrefix}${JSON.stringify(payload)}\n`
+);
+const adminDenialEvent = (payload, title = adminDenialTitle) => ({ title, chunk: adminDenialLine(payload) });
+const adminDenialFailureReport = (status, events = [adminDenialEvent(adminDenialPayload())], title = adminDenialTitle) => captureReport(
+  allPassed.map((entry) => entry.title === title ? { ...entry, status } : entry),
+  "passed",
+  events,
+);
+
+const adminDenialFailure = adminDenialFailureReport("failed", [
+  { title: adminDenialTitle, chunk: Buffer.from(adminDenialLine().slice(0, 113)) },
+  { title: adminDenialTitle, chunk: Buffer.from(adminDenialLine().slice(113)) },
+  adminDenialEvent(adminDenialPayload()),
+]);
+assert.equal(adminDenialFailure.status, "failed");
+assert.equal((reporterOutput.match(/\[candidate-admin-denial-diagnostic-safe\]/gu) ?? []).length, 1);
+assert.match(reporterOutput,
+  /journey=candidate:anonymous-public-routes@desktop-chromium project=desktop-chromium checkpoint=admin_denial_probe api_status=200 browser_status=404 browser_route_key=admin_page browser_resource_type=document browser_is_main_frame_get=true browser_no_redirect=true non_2xx_count=1 non_2xx_truncated=false non_2xx_responses=admin_page:404:document:navigation:1 admin_404_count=1 console_404_count=1 console_other_count=0 console_truncated=false failed_local_count=0 external_origin_count=0 page_error_count=0 csp_violation_count=0/u);
+assert.doesNotMatch(reporterOutput, /candidate-admin-denial-diagnostic\] /u);
+
+const adminApiFailure = adminDenialFailureReport("failed", [adminDenialEvent(adminDenialPayload({
+  api_status: 503,
+  browser_status: "unavailable",
+  browser_route_key: "unavailable",
+  browser_resource_type: "unavailable",
+  browser_is_main_frame_get: false,
+  browser_no_redirect: false,
+  non_2xx_count: 0,
+  non_2xx_truncated: false,
+  non_2xx_responses: [],
+  admin_404_count: 0,
+  console_404_count: 0,
+  console_other_count: 0,
+  console_truncated: false,
+  failed_local_count: 0,
+  external_origin_count: 0,
+  page_error_count: 0,
+  csp_violation_count: 0,
+}))]);
+assert.equal(adminApiFailure.status, "failed");
+assert.match(reporterOutput,
+  /checkpoint=admin_denial_probe api_status=503 browser_status=unavailable browser_route_key=unavailable browser_resource_type=unavailable browser_is_main_frame_get=false browser_no_redirect=false non_2xx_count=0 non_2xx_truncated=false non_2xx_responses=none/u);
+
+const adminDenialRejectedProof = adminDenialFailureReport("failed", [adminDenialEvent(adminDenialPayload({
+  api_status: 503,
+  browser_status: 500,
+  browser_route_key: "invalid",
+  browser_resource_type: "unavailable",
+  browser_is_main_frame_get: false,
+  browser_no_redirect: false,
+  non_2xx_count: 255,
+  non_2xx_truncated: true,
+  non_2xx_responses: [
+    { route_key: "external", status: 500, resource_type: "fetch", is_navigation: false, count: 1 },
+  ],
+  admin_404_count: 0,
+  console_404_count: 3,
+  console_other_count: 4,
+  console_truncated: true,
+  failed_local_count: 5,
+  external_origin_count: 6,
+  page_error_count: 7,
+  csp_violation_count: 8,
+}))]);
+assert.equal(adminDenialRejectedProof.status, "failed");
+assert.match(reporterOutput,
+  /browser_status=500 browser_route_key=invalid browser_resource_type=unavailable browser_is_main_frame_get=false browser_no_redirect=false non_2xx_count=255 non_2xx_truncated=true/u);
+assert.match(reporterOutput, /console_404_count=3 console_other_count=4 console_truncated=true failed_local_count=5 external_origin_count=6 page_error_count=7 csp_violation_count=8/u);
+
+const adminDenialSaturatedCounters = adminDenialFailureReport("failed", [adminDenialEvent(adminDenialPayload({
+  non_2xx_count: 255,
+  non_2xx_truncated: true,
+  non_2xx_responses: [
+    { route_key: "admin_page", status: 404, resource_type: "document", is_navigation: true, count: 255 },
+    { route_key: "external", status: 503, resource_type: "fetch", is_navigation: false, count: 255 },
+  ],
+  admin_404_count: 255,
+  console_404_count: 255,
+  csp_violation_count: "unavailable",
+}))]);
+assert.equal(adminDenialSaturatedCounters.status, "failed");
+assert.match(reporterOutput,
+  /non_2xx_count=255 non_2xx_truncated=true non_2xx_responses=admin_page:404:document:navigation:255,external:503:fetch:subresource:255 admin_404_count=255 console_404_count=255/u);
+assert.match(reporterOutput, /csp_violation_count=unavailable/u);
+
+const adminDenialPass = adminDenialFailureReport("passed");
+assert.equal(adminDenialPass.status, "passed");
+assert.doesNotMatch(reporterOutput, /candidate-admin-denial-diagnostic-safe/u);
+
+for (const project of publicProjects) {
+  const title = `candidate:anonymous-public-routes@${project}`;
+  const report = adminDenialFailureReport("failed", [adminDenialEvent(adminDenialPayload({ project }), title)], title);
+  assert.equal(report.status, "failed");
+  assert.match(reporterOutput, new RegExp(`journey=candidate:anonymous-public-routes@${project} project=${project}`, "u"));
+}
+
+const invalidAdminDenial = (mutate) => {
+  const payload = structuredClone(adminDenialPayload());
+  mutate(payload);
+  return payload;
+};
+const invalidAdminDenialEvents = [
+  adminDenialEvent(invalidAdminDenial((payload) => { payload.private_url = "https://private.invalid/path"; })),
+  adminDenialEvent(invalidAdminDenial((payload) => { payload.project = "private-project"; })),
+  adminDenialEvent(invalidAdminDenial((payload) => { payload.journey = "candidate:user-workflow"; })),
+  adminDenialEvent(invalidAdminDenial((payload) => { payload.checkpoint = "private-checkpoint"; })),
+  adminDenialEvent(invalidAdminDenial((payload) => { payload.api_status = 99; })),
+  adminDenialEvent(invalidAdminDenial((payload) => { payload.browser_status = "404"; })),
+  adminDenialEvent(invalidAdminDenial((payload) => { payload.browser_route_key = "private-route"; })),
+  adminDenialEvent(invalidAdminDenial((payload) => { payload.browser_resource_type = "private-type"; })),
+  adminDenialEvent(invalidAdminDenial((payload) => { payload.browser_is_main_frame_get = "true"; })),
+  adminDenialEvent(invalidAdminDenial((payload) => { payload.browser_no_redirect = 1; })),
+  adminDenialEvent(invalidAdminDenial((payload) => { payload.non_2xx_count = 256; })),
+  adminDenialEvent(invalidAdminDenial((payload) => { payload.non_2xx_truncated = "false"; })),
+  adminDenialEvent(invalidAdminDenial((payload) => { payload.non_2xx_responses[0].route_key = "private-route"; })),
+  adminDenialEvent(invalidAdminDenial((payload) => { payload.non_2xx_responses[0].route_key = "unavailable"; })),
+  adminDenialEvent(invalidAdminDenial((payload) => { payload.non_2xx_responses[0].status = "404"; })),
+  adminDenialEvent(invalidAdminDenial((payload) => { payload.non_2xx_responses[0].status = "unavailable"; })),
+  adminDenialEvent(invalidAdminDenial((payload) => { payload.non_2xx_responses[0].resource_type = "private-type"; })),
+  adminDenialEvent(invalidAdminDenial((payload) => { payload.non_2xx_responses[0].is_navigation = "true"; })),
+  adminDenialEvent(invalidAdminDenial((payload) => { payload.non_2xx_responses[0].count = 0; })),
+  adminDenialEvent(invalidAdminDenial((payload) => { payload.non_2xx_responses.push(...Array(8).fill(payload.non_2xx_responses[0])); })),
+  adminDenialEvent(invalidAdminDenial((payload) => { payload.non_2xx_count = 2; })),
+  adminDenialEvent(invalidAdminDenial((payload) => { payload.admin_404_count = 0; })),
+  adminDenialEvent(invalidAdminDenial((payload) => { payload.console_404_count = 256; })),
+  adminDenialEvent(invalidAdminDenial((payload) => { payload.console_truncated = "false"; })),
+  adminDenialEvent(invalidAdminDenial((payload) => { payload.csp_violation_count = "0"; })),
+  adminDenialEvent(adminDenialPayload(), "private-extra-title@private-project"),
+  {
+    title: adminDenialTitle,
+    chunk: `${adminDenialLine().trimEnd()}${" ".repeat(1600)}\n`,
+  },
+  { title: adminDenialTitle, chunk: `${adminDenialLine().trimEnd()}\r\n` },
+];
+for (const invalidEvent of invalidAdminDenialEvents) {
+  const rejectedAdminDenial = adminDenialFailureReport("failed", [invalidEvent]);
+  assert.equal(rejectedAdminDenial.status, "failed");
+  assert.equal((reporterOutput.match(/\[candidate-admin-denial-diagnostic-safe\]/gu) ?? []).length, 0);
+  assert.doesNotMatch(reporterOutput, /candidate-admin-denial-diagnostic\] |private\.invalid|private-project|private-route|private-type/u);
+  assert.doesNotMatch(JSON.stringify(rejectedAdminDenial), /candidate-admin-denial-diagnostic|private\.invalid|private-project/u);
+}
 
 const requestDiagnosticPrefix = "[candidate-request-failure-diagnostic] ";
 const requestDiagnosticTitle = "candidate:public-content-rendering@desktop-chromium";

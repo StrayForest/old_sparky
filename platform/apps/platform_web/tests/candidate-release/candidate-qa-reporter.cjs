@@ -119,6 +119,7 @@ const API_STATUS_OPERATIONS = new Set([
   "auto_assignment_publish",
   "auto_assignment_lock",
   "bracket_summary",
+  "match_report",
   "match_schedule",
   "final_tournament_read",
   "final_bracket_read",
@@ -186,6 +187,7 @@ const CSP_PROBE_DIAGNOSTIC_TOP_KEYS = new Set([
   "events_truncated",
   "events",
   "inline_executed",
+  "nonce_control_executed",
   "image_route_hit_count",
   "image_route_abort_count",
   "fetch_route_hit_count",
@@ -266,10 +268,26 @@ const WORKFLOW_CHECKPOINTS = new Set([
   "registration_ui",
   "ready_check",
   "assignment",
-  "bracket_view",
+  "bracket_summary",
   "match_schedule",
   "match_report",
   "final_state",
+  "bracket_player_page_create",
+  "player_clock_install",
+  "bracket_player_navigation",
+  "bracket_player_shell",
+  "bracket_organizer_page_create",
+  "bracket_organizer_navigation",
+  "bracket_organizer_shell",
+  "bracket_match_lookup",
+  "match_schedule_clock",
+  "match_schedule_no_refetch_check",
+  "bracket_player_reload",
+  "bracket_schedule_display",
+  "bracket_match_card_lookup",
+  "bracket_home_score_fill",
+  "bracket_away_score_fill",
+  "match_report_ui",
 ]);
 const WORKFLOW_API_STAGES = new Set(["none", "csrf", "request", "status", "json"]);
 const WORKFLOW_ERROR_CLASSES = new Set([
@@ -282,6 +300,57 @@ const WORKFLOW_ERROR_CLASSES = new Set([
   "other",
   "unavailable",
 ]);
+const ADMIN_DENIAL_DIAGNOSTIC_PREFIX = "[candidate-admin-denial-diagnostic] ";
+const ADMIN_DENIAL_DIAGNOSTIC_MAX_BYTES = 1536;
+const ADMIN_DENIAL_DIAGNOSTIC_LIMIT = 1;
+const ADMIN_DENIAL_DIAGNOSTIC_KEYS = new Set([
+  "project",
+  "journey",
+  "checkpoint",
+  "api_status",
+  "browser_status",
+  "browser_route_key",
+  "browser_resource_type",
+  "browser_is_main_frame_get",
+  "browser_no_redirect",
+  "non_2xx_count",
+  "non_2xx_truncated",
+  "non_2xx_responses",
+  "admin_404_count",
+  "console_404_count",
+  "console_other_count",
+  "console_truncated",
+  "failed_local_count",
+  "external_origin_count",
+  "page_error_count",
+  "csp_violation_count",
+]);
+const ADMIN_DENIAL_RESPONSE_KEYS = new Set(["route_key", "status", "resource_type", "is_navigation", "count"]);
+const ADMIN_DENIAL_ROUTE_KEYS = new Set([
+  "admin_page",
+  "public_page",
+  "api",
+  "asset",
+  "next_static",
+  "next_runtime",
+  "local_other",
+  "external",
+  "invalid",
+  "unavailable",
+]);
+const ADMIN_DENIAL_RESPONSE_ROUTE_KEYS = new Set([
+  "admin_page",
+  "public_page",
+  "api",
+  "asset",
+  "next_static",
+  "next_runtime",
+  "local_other",
+  "external",
+  "invalid",
+]);
+const ADMIN_DENIAL_STATUSES = new Set(["unavailable", "invalid"]);
+const ADMIN_DENIAL_RESPONSE_STATUSES = new Set(["invalid"]);
 const RESULT_STATUSES = new Set(["passed", "failed", "timedOut", "interrupted", "skipped"]);
 const FAILURE_STATUSES = new Set(["failed", "timedOut", "interrupted"]);
 const FAILURE_ERROR_CLASSES = new Set([
@@ -474,6 +543,7 @@ function safeCspProbeDiagnostic(line, identity) {
     || !Array.isArray(payload.events)
     || payload.events.length !== Math.min(payload.event_count, 8)
     || !(typeof payload.inline_executed === "boolean" || payload.inline_executed === "unavailable")
+    || !(typeof payload.nonce_control_executed === "boolean" || payload.nonce_control_executed === "unavailable")
     || !boundedCount(payload.image_route_hit_count, 255)
     || !boundedCount(payload.image_route_abort_count, 255)
     || payload.image_route_abort_count > payload.image_route_hit_count
@@ -486,7 +556,8 @@ function safeCspProbeDiagnostic(line, identity) {
       || payload.event_count !== 0
       || payload.events_truncated
       || payload.events.length !== 0
-      || payload.inline_executed !== "unavailable")) return null;
+      || payload.inline_executed !== "unavailable"
+      || payload.nonce_control_executed !== "unavailable")) return null;
   for (const event of payload.events) {
     if (!exactKeys(event, CSP_PROBE_DIAGNOSTIC_EVENT_KEYS)
       || !CSP_PROBE_DIRECTIVES.has(event.directive)
@@ -503,6 +574,7 @@ function safeCspProbeDiagnostic(line, identity) {
     + ` delta_count=${payload.delta_count} event_count=${payload.event_count}`
     + ` events_truncated=${payload.events_truncated} events=${events}`
     + ` inline_executed=${payload.inline_executed}`
+    + ` nonce_control_executed=${payload.nonce_control_executed}`
     + ` image_route_hits=${payload.image_route_hit_count}`
     + ` image_route_aborts=${payload.image_route_abort_count}`
     + ` fetch_route_hits=${payload.fetch_route_hit_count}`
@@ -623,6 +695,97 @@ function safeWorkflowCheckpointDiagnostic(line, identity) {
     + ` api_operation=${payload.api_operation} api_stage=${payload.api_stage}`
     + ` expected_status=${payload.expected_status} actual_status=${payload.actual_status}`
     + ` error_class=${payload.error_class}\n`;
+}
+
+function safeAdminDenialDiagnostic(line, identity) {
+  if (!line.startsWith(ADMIN_DENIAL_DIAGNOSTIC_PREFIX)
+    || line.includes("\r")
+    || Buffer.byteLength(`${line}\n`, "utf8") > ADMIN_DENIAL_DIAGNOSTIC_MAX_BYTES) return null;
+  let payload;
+  try {
+    payload = JSON.parse(line.slice(ADMIN_DENIAL_DIAGNOSTIC_PREFIX.length));
+  } catch {
+    return null;
+  }
+  const project = identity.projectName;
+  if (!PUBLIC_PROJECTS.includes(project)
+    || identity.id !== `candidate:anonymous-public-routes@${project}`
+    || !exactKeys(payload, ADMIN_DENIAL_DIAGNOSTIC_KEYS)
+    || payload.project !== project
+    || payload.journey !== "candidate:anonymous-public-routes"
+    || payload.checkpoint !== "admin_denial_probe"
+    || ![payload.api_status, payload.browser_status].every((status) => (
+      ADMIN_DENIAL_STATUSES.has(status)
+      || (Number.isSafeInteger(status) && status >= 100 && status <= 599)
+    ))
+    || !ADMIN_DENIAL_ROUTE_KEYS.has(payload.browser_route_key)
+    || !(payload.browser_resource_type === "unavailable"
+      || REQUEST_FAILURE_RESOURCE_TYPES.has(payload.browser_resource_type))
+    || typeof payload.browser_is_main_frame_get !== "boolean"
+    || typeof payload.browser_no_redirect !== "boolean"
+    || !boundedCount(payload.non_2xx_count, 255)
+    || typeof payload.non_2xx_truncated !== "boolean"
+    || !Array.isArray(payload.non_2xx_responses)
+    || payload.non_2xx_responses.length > 8
+    || !boundedCount(payload.admin_404_count, 255)
+    || !boundedCount(payload.console_404_count, 255)
+    || !boundedCount(payload.console_other_count, 255)
+    || typeof payload.console_truncated !== "boolean"
+    || !boundedCount(payload.failed_local_count, 255)
+    || !boundedCount(payload.external_origin_count, 255)
+    || !boundedCount(payload.page_error_count, 255)
+    || !(payload.csp_violation_count === "unavailable" || boundedCount(payload.csp_violation_count, 255))) return null;
+
+  let responseCount = 0;
+  let admin404Count = 0;
+  const seenResponses = new Set();
+  for (const response of payload.non_2xx_responses) {
+    if (!exactKeys(response, ADMIN_DENIAL_RESPONSE_KEYS)
+      || !ADMIN_DENIAL_RESPONSE_ROUTE_KEYS.has(response.route_key)
+      || !(ADMIN_DENIAL_RESPONSE_STATUSES.has(response.status)
+        || (Number.isSafeInteger(response.status) && response.status >= 100 && response.status <= 599))
+      || !REQUEST_FAILURE_RESOURCE_TYPES.has(response.resource_type)
+      || typeof response.is_navigation !== "boolean"
+      || !boundedCount(response.count, 255)
+      || response.count < 1) return null;
+    const key = `${response.route_key}:${response.status}:${response.resource_type}:${response.is_navigation}`;
+    if (seenResponses.has(key)) return null;
+    seenResponses.add(key);
+    responseCount += response.count;
+    if (response.route_key === "admin_page" && response.status === 404) admin404Count += response.count;
+  }
+  if ((responseCount > payload.non_2xx_count && payload.non_2xx_count !== 255)
+    || (admin404Count > payload.admin_404_count && payload.admin_404_count !== 255)
+    || (responseCount < payload.non_2xx_count && !payload.non_2xx_truncated)
+    || (admin404Count < payload.admin_404_count && !payload.non_2xx_truncated
+      && payload.admin_404_count !== 255)
+    || payload.admin_404_count > payload.non_2xx_count
+    || (!payload.non_2xx_truncated && payload.non_2xx_count < 255
+      && responseCount !== payload.non_2xx_count)
+    || (!payload.non_2xx_truncated && payload.admin_404_count < 255
+      && admin404Count !== payload.admin_404_count)) return null;
+
+  const responses = payload.non_2xx_responses.map((response) => (
+    `${response.route_key}:${response.status}:${response.resource_type}`
+    + `:${response.is_navigation ? "navigation" : "subresource"}:${response.count}`
+  )).join(",") || "none";
+  return `[candidate-admin-denial-diagnostic-safe] journey=${identity.id}`
+    + ` project=${project} checkpoint=admin_denial_probe`
+    + ` api_status=${payload.api_status} browser_status=${payload.browser_status}`
+    + ` browser_route_key=${payload.browser_route_key}`
+    + ` browser_resource_type=${payload.browser_resource_type}`
+    + ` browser_is_main_frame_get=${payload.browser_is_main_frame_get}`
+    + ` browser_no_redirect=${payload.browser_no_redirect}`
+    + ` non_2xx_count=${payload.non_2xx_count}`
+    + ` non_2xx_truncated=${payload.non_2xx_truncated} non_2xx_responses=${responses}`
+    + ` admin_404_count=${payload.admin_404_count}`
+    + ` console_404_count=${payload.console_404_count}`
+    + ` console_other_count=${payload.console_other_count}`
+    + ` console_truncated=${payload.console_truncated}`
+    + ` failed_local_count=${payload.failed_local_count}`
+    + ` external_origin_count=${payload.external_origin_count}`
+    + ` page_error_count=${payload.page_error_count}`
+    + ` csp_violation_count=${payload.csp_violation_count}\n`;
 }
 
 function writeAuthDiagnostic(line, identity) {
@@ -1330,6 +1493,9 @@ class CandidateQaReporter {
     this.workflowCheckpointDiagnosticBuffers = new Map();
     this.workflowCheckpointPendingDiagnostics = new Map();
     this.workflowCheckpointDiagnosticsSeen = new Set();
+    this.adminDenialDiagnosticBuffers = new Map();
+    this.adminDenialPendingDiagnostics = new Map();
+    this.adminDenialDiagnosticsSeen = new Set();
     this.lifecycleDiagnosticBuffers = new Map();
     this.lifecycleDiagnosticCounts = new Map();
     this.requestFailureDiagnosticBuffers = new Map();
@@ -1449,6 +1615,31 @@ class CandidateQaReporter {
         this.workflowCheckpointDiagnosticBuffers.delete(identity.id);
       }
     }
+    if (identity.id.startsWith("candidate:anonymous-public-routes@")
+      && !this.adminDenialDiagnosticsSeen.has(identity.id)) {
+      const adminDenial = this.adminDenialDiagnosticBuffers.get(identity.id)
+        ?? { line: "", bytes: 0, dropping: false };
+      const accepted = consumeBoundedDiagnosticLines(
+        adminDenial,
+        text,
+        identity,
+        ADMIN_DENIAL_DIAGNOSTIC_LIMIT,
+        ADMIN_DENIAL_DIAGNOSTIC_MAX_BYTES,
+        (line, eventIdentity) => {
+          const safeLine = safeAdminDenialDiagnostic(line, eventIdentity);
+          if (!safeLine) return false;
+          this.adminDenialPendingDiagnostics.set(eventIdentity.id, safeLine);
+          this.adminDenialDiagnosticsSeen.add(eventIdentity.id);
+          return true;
+        },
+      );
+      if (accepted > 0) this.adminDenialDiagnosticBuffers.delete(identity.id);
+      else if (adminDenial.line || adminDenial.dropping) {
+        this.adminDenialDiagnosticBuffers.set(identity.id, adminDenial);
+      } else {
+        this.adminDenialDiagnosticBuffers.delete(identity.id);
+      }
+    }
     const lifecycleCount = this.lifecycleDiagnosticCounts.get(identity.id) ?? 0;
     if (lifecycleCount < LIFECYCLE_DIAGNOSTIC_LIMIT) {
       const lifecycleState = this.lifecycleDiagnosticBuffers.get(identity.id) ?? { line: "", bytes: 0, dropping: false };
@@ -1544,6 +1735,10 @@ class CandidateQaReporter {
     }
     this.workflowCheckpointDiagnosticBuffers.delete(title);
     this.workflowCheckpointPendingDiagnostics.delete(title);
+    const adminDenialDiagnostic = this.adminDenialPendingDiagnostics.get(title);
+    if (FAILURE_STATUSES.has(outcome) && adminDenialDiagnostic) process.stdout.write(adminDenialDiagnostic);
+    this.adminDenialDiagnosticBuffers.delete(title);
+    this.adminDenialPendingDiagnostics.delete(title);
     const policyStateDiagnostic = this.policyStatePendingDiagnostics.get(title);
     if (FAILURE_STATUSES.has(outcome) && policyStateDiagnostic) {
       process.stdout.write(policyStateDiagnostic.join(""));
@@ -1640,6 +1835,8 @@ class CandidateQaReporter {
     this.policyStateDiagnosticCounts.clear();
     this.workflowCheckpointDiagnosticBuffers.clear();
     this.workflowCheckpointPendingDiagnostics.clear();
+    this.adminDenialDiagnosticBuffers.clear();
+    this.adminDenialPendingDiagnostics.clear();
   }
 }
 

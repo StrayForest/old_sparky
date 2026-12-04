@@ -586,6 +586,10 @@ class CandidateWorkflowContractTests(unittest.TestCase):
             REPOSITORY_ROOT
             / "platform/apps/platform_web/tests/candidate-release/candidate-acceptance.spec.ts"
         ).read_text(encoding="utf-8")
+        candidate_reporter = (
+            REPOSITORY_ROOT
+            / "platform/apps/platform_web/tests/candidate-release/candidate-qa-reporter.cjs"
+        ).read_text(encoding="utf-8")
         user_workflow = candidate_spec.split('test("candidate:user-workflow"', 1)[1].split("\n});", 1)[0]
         self.assertLess(user_workflow.index("try {"), user_workflow.index(
             "contextWithSession(browser, projectSessions.organizer"
@@ -1522,6 +1526,49 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         self.assertIn("workflowCheckpoint = \"setup_contexts\"", user_workflow)
         self.assertIn("workflowCheckpoint = \"match_schedule\"", user_workflow)
         self.assertIn("emitCandidateWorkflowCheckpointDiagnostic(testInfo, workflowCheckpoint, workflowApiTrace, error);", user_workflow)
+        checkpoint_type = candidate_spec.split("type CandidateWorkflowCheckpoint =", 1)[1].split(";", 1)[0]
+        spec_checkpoints = set(re.findall(r'"([a-z][a-z0-9_]*)"', checkpoint_type))
+        reporter_checkpoint_block = candidate_reporter.split(
+            "const WORKFLOW_CHECKPOINTS = new Set([", 1
+        )[1].split("]);", 1)[0]
+        reporter_checkpoints = set(re.findall(r'"([a-z][a-z0-9_]*)"', reporter_checkpoint_block))
+        checkpoint_assignments = set(re.findall(r'workflowCheckpoint = "([a-z][a-z0-9_]*)"', user_workflow))
+        self.assertEqual(spec_checkpoints, reporter_checkpoints)
+        self.assertTrue(checkpoint_assignments.issubset(reporter_checkpoints))
+        self.assertNotIn("bracket_view", spec_checkpoints)
+        self.assertNotIn("bracket_player_clock_install", spec_checkpoints)
+        self.assertIn('workflowCheckpoint = "player_clock_install"', user_workflow)
+        self.assertEqual(user_workflow.count("await player.clock.install()"), 1)
+        self.assertLess(user_workflow.index("await player.clock.install()"), user_workflow.index("coverPage.goto("))
+        self.assertLess(user_workflow.index("await player.clock.install()"), user_workflow.index("playerPage.goto("))
+        for checkpoint in (
+            "bracket_player_page_create",
+            "bracket_player_navigation",
+            "bracket_player_shell",
+            "bracket_organizer_page_create",
+            "bracket_organizer_navigation",
+            "bracket_organizer_shell",
+            "bracket_summary",
+            "bracket_match_lookup",
+            "match_schedule_clock",
+            "match_schedule_no_refetch_check",
+            "bracket_player_reload",
+            "bracket_schedule_display",
+            "bracket_match_card_lookup",
+            "bracket_home_score_fill",
+            "bracket_away_score_fill",
+            "match_report",
+            "match_report_ui",
+        ):
+            self.assertIn(f'workflowCheckpoint = "{checkpoint}"', user_workflow)
+        schedule_display = user_workflow.split(
+            'workflowCheckpoint = "bracket_schedule_display";', 1
+        )[1].split('workflowCheckpoint = "bracket_match_card_lookup";', 1)[0]
+        self.assertIn("evaluateAll((items, targetTime) =>", schedule_display)
+        self.assertIn("}), expectedTime))", schedule_display)
+        self.assertIn('workflowApiTrace.operation = "match_report";', user_workflow)
+        self.assertIn('workflowApiTrace.stage = "status";', user_workflow)
+        self.assertIn("clearCandidateWorkflowApiTrace(workflowApiTrace);", user_workflow)
         for operation in (
             "tournament_create",
             "registration_open",
@@ -1540,6 +1587,7 @@ class CandidateWorkflowContractTests(unittest.TestCase):
             "auto_assignment_lock",
             "bracket_summary",
             "match_schedule",
+            "match_report",
             "final_tournament_read",
             "final_bracket_read",
         ):
@@ -1589,6 +1637,43 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         self.assertIn('"document_header"', candidate_spec)
         self.assertIn('"negative_probes"', candidate_spec)
         self.assertIn('console.info("[candidate-csp-probe-diagnostic]", JSON.stringify(payload));', candidate_spec)
+        csp_probe_builder = candidate_spec.split("function buildCandidateCspProbeDocument(", 1)[1].split(
+            "\n}", 1
+        )[0]
+        self.assertLess(
+            csp_probe_builder.index("window.__candidateNonceControlExecuted=true"),
+            csp_probe_builder.index("<script>window.__candidateInlineProbe=true;</script>"),
+        )
+        self.assertNotIn('addEventListener("securitypolicyviolation"', csp_probe_builder)
+        self.assertEqual(candidate_spec.count('window.addEventListener("securitypolicyviolation"'), 1)
+        self.assertIn('nonce_control_executed:', candidate_spec)
+        self.assertIn('expect(await cspProbePage.evaluate(() => (window as unknown as { __candidateNonceControlExecuted?: boolean }).__candidateNonceControlExecuted)).toBe(true);', candidate_spec)
+        self.assertIn('expect(await cspProbePage.evaluate(() => (window as unknown as { __candidateInlineProbe?: boolean }).__candidateInlineProbe)).toBe(false);', candidate_spec)
+        self.assertIn('headers: { "Content-Security-Policy": documentCspHeader }', candidate_spec)
+        self.assertIn('expect(probeResponse?.headers()["content-security-policy"]).toBe(documentCspHeader);', candidate_spec)
+        csp_probe_route = public_content.split("const cspProbeDocumentUrl =", 1)[1].split(
+            "const directivesBefore =", 1
+        )[0]
+        self.assertIn("await cspProbePage.route(cspProbeDocumentUrl", csp_probe_route)
+        self.assertIn("}, { times: 1 });", csp_probe_route)
+        self.assertIn("cspProbePage.evaluate((startCount) => (", candidate_spec)
+        self.assertIn(".slice(startCount)\n    ), directivesBefore);", candidate_spec)
+        self.assertNotIn("consoleErrors.length).toBeGreaterThanOrEqual(3)", candidate_spec)
+        self.assertIn("expect(pageErrors).toEqual([]);", public_content)
+        self.assertIn('expect(cspProbes.map((event) => event.effectiveDirective)).toContain("img-src");', candidate_spec)
+        self.assertIn('expect(cspProbes.map((event) => event.effectiveDirective)).toContain("connect-src");', candidate_spec)
+        self.assertIn('expect(cspProbes.some((event) => event.effectiveDirective === "script-src" || event.effectiveDirective === "script-src-elem")).toBe(true);', candidate_spec)
+        self.assertIn('await assertPolicy(page.context());', public_content)
+        self.assertIn("expect(consoleErrors).toEqual([]);", public_content)
+        self.assertIn("expect(pageErrors).toEqual([]);", public_content)
+        self.assertLess(
+            public_content.index("await assertPolicy(page.context());"),
+            public_content.index("const cspProbeNonce"),
+        )
+        self.assertLess(
+            public_content.index("expect(consoleErrors).toEqual([]);"),
+            public_content.index("const cspProbeNonce"),
+        )
         for field in (
             "document_csp_present",
             "document_csp_policy",
@@ -1597,12 +1682,60 @@ class CandidateWorkflowContractTests(unittest.TestCase):
             "delta_count",
             "events_truncated",
             "inline_executed",
+            "nonce_control_executed",
             "image_route_hit_count",
             "image_route_abort_count",
             "fetch_route_hit_count",
             "fetch_route_abort_count",
         ):
             self.assertIn(f"{field}:", candidate_spec)
+        admin_response_listener = candidate_spec.split("async function attachPolicy(", 1)[1].split("\n}\n", 1)[0]
+        self.assertEqual(admin_response_listener.count('context.on("response"'), 1)
+        self.assertNotIn('page.on("response"', admin_response_listener)
+        self.assertIn("browserNon2xxResponses.length >= 64", admin_response_listener)
+        self.assertIn("browserNon2xxResponsesTruncated = true", admin_response_listener)
+        admin_probe_helper = candidate_spec.split(
+            "function allowOwnedAdminNotFoundConsoleError(", 1
+        )[1].split("\n}", 1)[0]
+        for invariant in (
+            "apiStatus === 404",
+            "shape.status === 404",
+            'shape.routeKey === "admin_page"',
+            'shape.resourceType === "document"',
+            "shape.isMainFrameGet",
+            "shape.noRedirect",
+            "soleLedgerEntry",
+            "!evidence.browserNon2xxResponsesTruncated",
+            "evidence.browserNon2xxResponses.length === 1",
+            "noConsoleError || oneExpectedConsoleError",
+            "evidence.pageErrors === 0",
+            "evidence.failedLocalRequests.size === 0",
+            "evidence.externalOrigins.size === 0",
+            "cspViolationCount === 0",
+        ):
+            self.assertIn(invariant, admin_probe_helper)
+        self.assertIn('checkpoint: "admin_denial_probe"', candidate_spec)
+        self.assertIn('console.info("[candidate-admin-denial-diagnostic] ", JSON.stringify({', candidate_spec)
+        admin_api_guard = anonymous_journey.split(
+            'try {\n    const admin = await anonymous.request.get(`${origin}/admin`', 1
+        )[1].split("} catch (error)", 1)[0]
+        self.assertIn("expect(admin.status()).toBe(404)", admin_api_guard)
+        self.assertLess(
+            admin_api_guard.index("adminApiStatus = safeHttpStatus(admin.status())"),
+            admin_api_guard.index("expect(admin.status()).toBe(404)"),
+        )
+        self.assertLess(
+            anonymous_journey.index("expect(admin.status()).toBe(404)"),
+            anonymous_journey.index("const createdAdminPage = await anonymous.newPage()"),
+        )
+        admin_api_failure = anonymous_journey.split(
+            'expect(admin.status()).toBe(404);\n  } catch (error) {', 1
+        )[1].split("\n  }\n  try {", 1)[0]
+        self.assertIn("await emitAdminDiagnostic();\n    throw error;", admin_api_failure)
+        self.assertNotIn("const createdAdminPage = await anonymous.newPage()", admin_api_failure)
+        self.assertIn('getByRole("heading", { name: "404", exact: true })', anonymous_journey)
+        self.assertIn('getByTestId("admin-console")).toHaveCount(0)', anonymous_journey)
+        self.assertIn('expect(admin.status()).toBe(404)', anonymous_journey)
         candidate_url = urlsplit(
             candidate_acceptance._candidate_test_database_url("fixture-password")
         )

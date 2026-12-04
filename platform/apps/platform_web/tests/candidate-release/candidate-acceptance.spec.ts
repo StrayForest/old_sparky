@@ -1,5 +1,5 @@
 import { expect, request, test } from "@playwright/test";
-import type { APIRequestContext, Browser, BrowserContext, BrowserContextOptions, Page, Request, TestInfo } from "@playwright/test";
+import type { APIRequestContext, Browser, BrowserContext, BrowserContextOptions, Page, Request, Response, TestInfo } from "@playwright/test";
 import type { PlatformPatchDetail, PlatformPatchSection } from "../../lib/platform-types";
 import { formatPatchDate, formatPatchTitle } from "../../lib/patch-format";
 import { expectRenderedPatchChangeList, patchAcceptanceIssues } from "../support/patch-acceptance";
@@ -18,6 +18,7 @@ const publicManifestFile = requiredEnv("PLATFORM_CANDIDATE_PUBLIC_FIXTURE_MANIFE
 const identityFile = path.join(releaseRoot, "RELEASE.json");
 const candidateCspProbeImageUrl = "https://candidate-csp-probe.invalid/pixel.png";
 const candidateCspProbeFetchUrl = "https://candidate-csp-probe.invalid/connect";
+const candidateCspProbeDocumentPath = "/__candidate-csp-probe";
 
 function tournamentIdentity(testInfo: TestInfo, kind: "public" | "user"): { name: string; description: string } {
   const compactIdentity = createHash("sha256")
@@ -93,6 +94,8 @@ type RequestEvidence = {
   consoleErrorGroups: Map<string, CandidatePolicyConsoleEntry>;
   pageErrorsTruncated: boolean;
   consoleErrorsTruncated: boolean;
+  browserNon2xxResponses: CandidateBrowserNon2xxResponse[];
+  browserNon2xxResponsesTruncated: boolean;
   policyStateDiagnosticEmitted: boolean;
 };
 type CandidateLifecyclePhase = "session_context_init" | "user_workflow_cleanup";
@@ -234,6 +237,17 @@ type CandidateCspProbeDiagnosticEvent = {
   blocked_uri: "inline" | "probe_image" | "probe_fetch" | "other";
 };
 
+function buildCandidateCspProbeDocument(nonce: string): string {
+  if (!/^[A-Za-z0-9+/_=-]{16,128}$/u.test(nonce)) {
+    throw new Error("Candidate CSP probe nonce is invalid.");
+  }
+  return `<!doctype html><html><head><meta charset="utf-8"></head><body>`
+    + `<script nonce="${nonce}">window.__candidateInlineProbe=false;window.__candidateNonceControlExecuted=true;</script>`
+    + "<script>window.__candidateInlineProbe=true;</script>"
+    + `<script nonce="${nonce}">(function(){const image=new Image();image.src=${JSON.stringify(candidateCspProbeImageUrl)};document.body.appendChild(image);void fetch(${JSON.stringify(candidateCspProbeFetchUrl)}).catch(()=>undefined);})();</script>`
+    + "</body></html>";
+}
+
 type CandidateApiOperation =
   | "tournament_create"
   | "registration_open"
@@ -252,6 +266,7 @@ type CandidateApiOperation =
   | "auto_assignment_lock"
   | "bracket_summary"
   | "match_schedule"
+  | "match_report"
   | "final_tournament_read"
   | "final_bracket_read";
 
@@ -262,6 +277,24 @@ type CandidatePolicyConsoleEntry = {
   family: CandidateRequestFailureFamily | "unavailable";
   http_status: number | "unavailable";
   count: number;
+};
+type CandidateBrowserResponseRoute =
+  | "admin_page"
+  | "public_page"
+  | "api"
+  | "asset"
+  | "next_static"
+  | "next_runtime"
+  | "local_other"
+  | "external"
+  | "invalid";
+type CandidateBrowserNon2xxResponse = {
+  page: Page | null;
+  response: Response;
+  route_key: CandidateBrowserResponseRoute;
+  status: number | "invalid";
+  resource_type: CandidateRequestFailureResourceType;
+  is_navigation: boolean;
 };
 type CandidateWorkflowCheckpoint =
   | "setup_sessions"
@@ -274,9 +307,25 @@ type CandidateWorkflowCheckpoint =
   | "registration_ui"
   | "ready_check"
   | "assignment"
-  | "bracket_view"
+  | "player_clock_install"
+  | "bracket_player_page_create"
+  | "bracket_player_navigation"
+  | "bracket_player_shell"
+  | "bracket_organizer_page_create"
+  | "bracket_organizer_navigation"
+  | "bracket_organizer_shell"
+  | "bracket_summary"
+  | "bracket_match_lookup"
   | "match_schedule"
+  | "match_schedule_clock"
+  | "match_schedule_no_refetch_check"
+  | "bracket_player_reload"
+  | "bracket_schedule_display"
+  | "bracket_match_card_lookup"
+  | "bracket_home_score_fill"
+  | "bracket_away_score_fill"
   | "match_report"
+  | "match_report_ui"
   | "final_state";
 type CandidateWorkflowApiStage = "none" | "csrf" | "request" | "status" | "json";
 type CandidateWorkflowErrorClass = "timeout" | "assertion" | "type_error" | "reference_error" | "range_error" | "error" | "other" | "unavailable";
@@ -333,6 +382,37 @@ type CandidateWorkflowCheckpointDiagnostic = {
   expected_status: number | "unavailable";
   actual_status: number | "unavailable";
   error_class: CandidateWorkflowErrorClass;
+};
+
+type CandidateAdminDenialResponseEntry = {
+  route_key: CandidateBrowserResponseRoute;
+  status: number | "invalid";
+  resource_type: CandidateRequestFailureResourceType;
+  is_navigation: boolean;
+  count: number;
+};
+
+type CandidateAdminDenialDiagnostic = {
+  project: string;
+  journey: "candidate:anonymous-public-routes";
+  checkpoint: "admin_denial_probe";
+  api_status: number | "unavailable" | "invalid";
+  browser_status: number | "unavailable" | "invalid";
+  browser_route_key: CandidateBrowserResponseRoute | "unavailable";
+  browser_resource_type: CandidateRequestFailureResourceType | "unavailable";
+  browser_is_main_frame_get: boolean;
+  browser_no_redirect: boolean;
+  non_2xx_count: number;
+  non_2xx_truncated: boolean;
+  non_2xx_responses: CandidateAdminDenialResponseEntry[];
+  admin_404_count: number;
+  console_truncated: boolean;
+  console_404_count: number;
+  console_other_count: number;
+  failed_local_count: number;
+  external_origin_count: number;
+  page_error_count: number;
+  csp_violation_count: number | "unavailable";
 };
 
 type CandidateProfileSelectionDiagnostic = {
@@ -455,6 +535,225 @@ function candidateRequestFailureFamily(request: Request, pathname: string): Cand
   if (pathname === "/") return "home_page";
   if (request.isNavigationRequest()) return "document";
   return "local_other";
+}
+
+function candidateBrowserResponseRoute(request: Request): CandidateBrowserResponseRoute {
+  try {
+    const url = new URL(request.url());
+    if (url.origin !== origin) return "external";
+    const pathname = url.pathname;
+    if (pathname === "/admin") return "admin_page";
+    if (pathname.startsWith("/api/v1/")) return "api";
+    if (pathname.startsWith("/_next/static/")) return "next_static";
+    if (pathname.startsWith("/_next/")) return "next_runtime";
+    if (
+      pathname.startsWith("/assets/")
+      || pathname === "/favicon.ico"
+      || pathname === "/icon.png"
+      || pathname === "/apple-icon.png"
+      || pathname === "/manifest"
+      || pathname === "/manifest.webmanifest"
+    ) return "asset";
+    if (
+      pathname === "/"
+      || pathname === "/tournaments"
+      || pathname.startsWith("/tournaments/")
+      || pathname.startsWith("/patches/")
+      || pathname === "/profile/me"
+    ) return "public_page";
+    return "local_other";
+  } catch {
+    return "invalid";
+  }
+}
+
+function candidateBrowserNon2xxResponseSummary(
+  evidence: RequestEvidence,
+): { count: number; truncated: boolean; responses: CandidateAdminDenialResponseEntry[] } {
+  const grouped = new Map<string, CandidateAdminDenialResponseEntry>();
+  let truncated = evidence.browserNon2xxResponsesTruncated;
+  for (const record of evidence.browserNon2xxResponses) {
+    const key = `${record.route_key}\0${record.status}\0${record.resource_type}\0${record.is_navigation}`;
+    const existing = grouped.get(key);
+    if (existing) {
+      existing.count = Math.min(255, existing.count + 1);
+    } else if (grouped.size < 8) {
+      grouped.set(key, {
+        route_key: record.route_key,
+        status: record.status,
+        resource_type: record.resource_type,
+        is_navigation: record.is_navigation,
+        count: 1,
+      });
+    } else {
+      truncated = true;
+    }
+  }
+  const responses = [...grouped.values()].sort((left, right) => (
+    `${left.route_key}\0${left.status}\0${left.resource_type}\0${left.is_navigation}`
+      .localeCompare(`${right.route_key}\0${right.status}\0${right.resource_type}\0${right.is_navigation}`)
+  ));
+  return {
+    count: Math.min(255, evidence.browserNon2xxResponses.length),
+    truncated,
+    responses,
+  };
+}
+
+function candidateAdminResponseShape(
+  page: Page | null,
+  response: Response | null,
+): {
+  status: number | "unavailable" | "invalid";
+  routeKey: CandidateBrowserResponseRoute | "unavailable";
+  resourceType: CandidateRequestFailureResourceType | "unavailable";
+  isMainFrameGet: boolean;
+  noRedirect: boolean;
+} {
+  if (!response) {
+    return {
+      status: "unavailable",
+      routeKey: "unavailable",
+      resourceType: "unavailable",
+      isMainFrameGet: false,
+      noRedirect: false,
+    };
+  }
+  const request = response.request();
+  let isMainFrame = false;
+  try { isMainFrame = page !== null && request.frame() === page.mainFrame(); } catch { /* fail closed */ }
+  let url: URL | null = null;
+  try { url = new URL(response.url()); } catch { /* fail closed */ }
+  const noRedirect = !request.redirectedFrom() && !request.redirectedTo();
+  return {
+    status: safeHttpStatus(response.status()),
+    routeKey: candidateBrowserResponseRoute(request),
+    resourceType: candidateRequestResourceType(request),
+    isMainFrameGet: isMainFrame
+      && request.method() === "GET"
+      && request.resourceType() === "document"
+      && request.isNavigationRequest()
+      && url !== null
+      && url.origin === origin
+      && url.pathname === "/admin"
+      && url.search === ""
+      && url.hash === "",
+    noRedirect,
+  };
+}
+
+async function currentCandidateContextCspCount(context: BrowserContext): Promise<number | "unavailable"> {
+  let total = 0;
+  for (const page of context.pages()) {
+    if (page.isClosed()) continue;
+    try {
+      total = Math.min(255, total + await page.evaluate(() => (
+        (window as unknown as { __candidateCspViolations?: CspEvidence[] }).__candidateCspViolations?.length ?? 0
+      )));
+    } catch {
+      return "unavailable";
+    }
+  }
+  return total;
+}
+
+function candidateAdmin404ConsoleCount(evidence: RequestEvidence): number {
+  return Math.min(255, [...evidence.consoleErrorGroups.values()]
+    .filter((entry) => entry.category === "resource_http" && entry.family === "unavailable" && entry.http_status === 404)
+    .reduce((count, entry) => count + entry.count, 0));
+}
+
+function allowOwnedAdminNotFoundConsoleError(
+  evidence: RequestEvidence,
+  page: Page,
+  apiStatus: number | "unavailable" | "invalid",
+  response: Response | null,
+  cspViolationCount: number | "unavailable",
+): boolean {
+  const shape = candidateAdminResponseShape(page, response);
+  const ledger = evidence.browserNon2xxResponses;
+  const soleLedgerEntry = !evidence.browserNon2xxResponsesTruncated
+    && ledger.length === 1
+    && ledger[0]!.response === response
+    && ledger[0]!.page === page
+    && ledger[0]!.route_key === "admin_page"
+    && ledger[0]!.status === 404
+    && ledger[0]!.resource_type === "document"
+    && ledger[0]!.is_navigation;
+  const console404Count = candidateAdmin404ConsoleCount(evidence);
+  const consoleOtherCount = evidence.consoleErrors - console404Count;
+  const noConsoleError = evidence.consoleErrors === 0 && evidence.consoleErrorGroups.size === 0;
+  const oneExpectedConsoleError = evidence.consoleErrors === 1
+    && !evidence.consoleErrorsTruncated
+    && console404Count === 1
+    && consoleOtherCount === 0
+    && evidence.consoleErrorGroups.size === 1
+    && [...evidence.consoleErrorGroups.values()].every((entry) => (
+      entry.category === "resource_http"
+      && entry.family === "unavailable"
+      && entry.http_status === 404
+      && entry.count === 1
+    ));
+  const validOwnedProbe = apiStatus === 404
+    && shape.status === 404
+    && shape.routeKey === "admin_page"
+    && shape.resourceType === "document"
+    && shape.isMainFrameGet
+    && shape.noRedirect
+    && soleLedgerEntry
+    && evidence.browserNon2xxResponses.length === 1
+    && (noConsoleError || oneExpectedConsoleError)
+    && !evidence.consoleErrorsTruncated
+    && evidence.pageErrors === 0
+    && evidence.failedLocalRequests.size === 0
+    && evidence.policyRequestFailureCount === 0
+    && evidence.externalOrigins.size === 0
+    && cspViolationCount === 0;
+  if (!validOwnedProbe) return false;
+  if (oneExpectedConsoleError) {
+    const key = ["resource_http", "unavailable", "404"].join("\0");
+    evidence.consoleErrorGroups.delete(key);
+    evidence.consoleErrors = Math.max(0, evidence.consoleErrors - 1);
+  }
+  return true;
+}
+
+function emitCandidateAdminDenialDiagnostic(
+  testInfo: TestInfo,
+  evidence: RequestEvidence,
+  apiStatus: number | "unavailable" | "invalid",
+  response: Response | null,
+  browserPage: Page | null,
+  cspViolationCount: number | "unavailable",
+): void {
+  const shape = candidateAdminResponseShape(browserPage, response);
+  const summary = candidateBrowserNon2xxResponseSummary(evidence);
+  const admin404Count = summary.responses
+    .filter((entry) => entry.route_key === "admin_page" && entry.status === 404)
+    .reduce((count, entry) => count + entry.count, 0);
+  const console404Count = candidateAdmin404ConsoleCount(evidence);
+  console.info("[candidate-admin-denial-diagnostic] ", JSON.stringify({
+    project: testInfo.project.name,
+    journey: "candidate:anonymous-public-routes",
+    checkpoint: "admin_denial_probe",
+    api_status: apiStatus,
+    browser_status: shape.status,
+    browser_route_key: shape.routeKey,
+    browser_resource_type: shape.resourceType,
+    browser_is_main_frame_get: shape.isMainFrameGet,
+    browser_no_redirect: shape.noRedirect,
+    non_2xx_count: summary.count,
+    non_2xx_truncated: summary.truncated,
+    non_2xx_responses: summary.responses,
+    admin_404_count: admin404Count,
+    console_truncated: evidence.consoleErrorsTruncated,
+    console_404_count: console404Count,
+    console_other_count: Math.max(0, evidence.consoleErrors - console404Count),
+    failed_local_count: Math.min(255, evidence.failedLocalRequests.size),
+    external_origin_count: Math.min(255, evidence.externalOrigins.size),
+    page_error_count: Math.min(255, evidence.pageErrors),
+    csp_violation_count: cspViolationCount === "unavailable" ? "unavailable" : Math.min(255, cspViolationCount),
+  } satisfies CandidateAdminDenialDiagnostic));
 }
 
 function candidateRequestResourceType(request: Request): CandidateRequestFailureResourceType {
@@ -622,12 +921,14 @@ async function emitCandidateCspProbeDiagnostic(
   let observedAfterCount = beforeCount;
   let observedEvents: CspEvidence[] = [];
   let inlineExecuted: boolean | "unavailable" = "unavailable";
+  let nonceControlExecuted: boolean | "unavailable" = "unavailable";
   if (!page.isClosed()) {
     try {
       const observed = await page.evaluate((startCount) => {
         const state = window as unknown as {
           __candidateCspViolations?: CspEvidence[];
           __candidateInlineProbe?: boolean;
+          __candidateNonceControlExecuted?: boolean;
         };
         const violations = Array.isArray(state.__candidateCspViolations)
           ? state.__candidateCspViolations
@@ -638,11 +939,15 @@ async function emitCandidateCspProbeDiagnostic(
           inlineExecuted: typeof state.__candidateInlineProbe === "boolean"
             ? state.__candidateInlineProbe
             : "unavailable" as const,
+          nonceControlExecuted: typeof state.__candidateNonceControlExecuted === "boolean"
+            ? state.__candidateNonceControlExecuted
+            : "unavailable" as const,
         };
       }, beforeCount);
       observedAfterCount = observed.afterCount;
       observedEvents = observed.events;
       inlineExecuted = observed.inlineExecuted;
+      nonceControlExecuted = observed.nonceControlExecuted;
     } catch {
       // A closed or unavailable page is represented with bounded fallback values.
     }
@@ -671,6 +976,7 @@ async function emitCandidateCspProbeDiagnostic(
     events_truncated: deltaCount > events.length,
     events,
     inline_executed: inlineExecuted,
+    nonce_control_executed: nonceControlExecuted,
     document_csp_present: documentCspPresent,
     document_csp_policy: documentCspPolicy,
     image_route_hit_count: routeCount("image", "hit_count"),
@@ -1152,9 +1458,30 @@ async function attachPolicy(context: BrowserContext, testInfo: TestInfo): Promis
     consoleErrorGroups: new Map(),
     pageErrorsTruncated: false,
     consoleErrorsTruncated: false,
+    browserNon2xxResponses: [],
+    browserNon2xxResponsesTruncated: false,
     policyStateDiagnosticEmitted: false,
   };
   evidenceByContext.set(context, evidence);
+  context.on("response", (response) => {
+    const status = safeHttpStatus(response.status());
+    if (typeof status === "number" && status >= 200 && status < 300) return;
+    if (evidence.browserNon2xxResponses.length >= 64) {
+      evidence.browserNon2xxResponsesTruncated = true;
+      return;
+    }
+    const request = response.request();
+    let responsePage: Page | null = null;
+    try { responsePage = request.frame().page(); } catch { /* non-document response */ }
+    evidence.browserNon2xxResponses.push({
+      page: responsePage,
+      response,
+      route_key: candidateBrowserResponseRoute(request),
+      status,
+      resource_type: candidateRequestResourceType(request),
+      is_navigation: request.isNavigationRequest(),
+    });
+  });
   await context.addInitScript(() => {
     (window as unknown as { __candidateCspViolations: CspEvidence[] }).__candidateCspViolations = [];
     window.addEventListener("securitypolicyviolation", (event) => {
@@ -1722,12 +2049,43 @@ test("candidate:anonymous-public-routes", async ({ browser }, testInfo) => {
   const nonceMatch = reloadedPolicy.match(/'nonce-([^']+)'/u);
   expect(nonceMatch?.[1]).toBeTruthy();
   expect(nonceMatch?.[1]).not.toBe(initialNonce);
-  const admin = await anonymous.request.get(`${origin}/admin`, { maxRedirects: 0 });
-  expect(admin.status()).toBe(404);
-  const adminPage = await anonymous.newPage();
-  await withCandidatePublicPageNavigation(adminPage, () => adminPage.goto("/admin"));
-  await expect(adminPage.getByRole("heading", { name: "404", exact: true })).toBeVisible();
-  await expect(adminPage.getByTestId("admin-console")).toHaveCount(0);
+  await assertPolicy(anonymous);
+  let adminApiStatus: number | "unavailable" | "invalid" = "unavailable";
+  let adminPage: Page | null = null;
+  let adminBrowserResponse: Response | null = null;
+  let adminDiagnosticEmitted = false;
+  const emitAdminDiagnostic = async (): Promise<void> => {
+    if (adminDiagnosticEmitted) return;
+    adminDiagnosticEmitted = true;
+    try {
+      emitCandidateAdminDenialDiagnostic(
+        testInfo,
+        evidence,
+        adminApiStatus,
+        adminBrowserResponse,
+        adminPage,
+        await currentCandidateContextCspCount(anonymous),
+      );
+    } catch { /* preserve the original access-denial assertion */ }
+  };
+  try {
+    const admin = await anonymous.request.get(`${origin}/admin`, { maxRedirects: 0 });
+    adminApiStatus = safeHttpStatus(admin.status());
+    expect(admin.status()).toBe(404);
+  } catch (error) {
+    await emitAdminDiagnostic();
+    throw error;
+  }
+  try {
+    const createdAdminPage = await anonymous.newPage();
+    adminPage = createdAdminPage;
+    adminBrowserResponse = await withCandidatePublicPageNavigation(createdAdminPage, () => createdAdminPage.goto("/admin"));
+    await expect(createdAdminPage.getByRole("heading", { name: "404", exact: true })).toBeVisible();
+    await expect(createdAdminPage.getByTestId("admin-console")).toHaveCount(0);
+  } catch (error) {
+    await emitAdminDiagnostic();
+    throw error;
+  }
   const contactBodies = new Map<string, string>();
   for (const route of ["/.well-known/security.txt", "/privacy", "/terms"]) {
     const response = await anonymous.request.get(`${origin}${route}`);
@@ -1738,6 +2096,17 @@ test("candidate:anonymous-public-routes", async ({ browser }, testInfo) => {
     expect(body).not.toContain("mailto:");
   }
   expect(contactBodies.get("/.well-known/security.txt")).toContain("Contact: https://old-sparky.com/info#support");
+  const cspViolationCount = await currentCandidateContextCspCount(anonymous);
+  expect(adminPage).not.toBeNull();
+  const ownedAdminDenial = allowOwnedAdminNotFoundConsoleError(
+    evidence,
+    adminPage!,
+    adminApiStatus,
+    adminBrowserResponse,
+    cspViolationCount,
+  );
+  if (!ownedAdminDenial) await emitAdminDiagnostic();
+  expect(ownedAdminDenial).toBe(true);
   await assertPolicy(anonymous);
   expect(evidence.externalOrigins.size).toBe(0);
   await assertPolicy(organizer);
@@ -2165,38 +2534,54 @@ test("candidate:public-content-rendering", async ({ page }, testInfo) => {
   expect(external.size).toBe(0);
   expect(pageErrors).toEqual([]);
   expect(consoleErrors).toEqual([]);
-  const directivesBefore = await page.evaluate(() => (
-    (window as unknown as { __candidateCspViolations: CspEvidence[] }).__candidateCspViolations.length
-  ));
-  await page.evaluate(({ imageProbeUrl, fetchProbeUrl }) => {
-    (window as unknown as { __candidateInlineProbe?: boolean }).__candidateInlineProbe = false;
-    const script = document.createElement("script");
-    script.textContent = "window.__candidateInlineProbe = true";
-    document.head.append(script);
-    const image = new Image();
-    image.src = imageProbeUrl;
-    document.body.append(image);
-    void fetch(fetchProbeUrl).catch(() => undefined);
-  }, { imageProbeUrl: candidateCspProbeImageUrl, fetchProbeUrl: candidateCspProbeFetchUrl });
+  const cspProbeNonce = /(?:^|;)\s*script-src\s+[^;]*'nonce-([^']+)'/u.exec(documentCspHeader ?? "")?.[1];
+  expect(cspProbeNonce).toMatch(/^[A-Za-z0-9+/_=-]{16,128}$/u);
+  if (!documentCspHeader || !cspProbeNonce) throw new Error("Validated document CSP nonce is unavailable.");
+  const cspProbePage = await page.context().newPage();
+  cspProbePage.on("pageerror", () => pageErrors.push("page-error"));
+  const cspProbeDocumentUrl = new URL(candidateCspProbeDocumentPath, origin).toString();
+  await cspProbePage.route(cspProbeDocumentUrl, async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "text/html; charset=utf-8",
+      headers: { "Content-Security-Policy": documentCspHeader },
+      body: buildCandidateCspProbeDocument(cspProbeNonce),
+    });
+  }, { times: 1 });
+  const directivesBefore = 0;
   try {
-    await expect.poll(() => page.evaluate(() => (
+    const probeResponse = await withCandidatePageDeparture(
+      cspProbePage,
+      "navigation",
+      () => cspProbePage.goto(cspProbeDocumentUrl),
+    );
+    expect(probeResponse?.status()).toBe(200);
+    expect(probeResponse?.headers()["content-security-policy"]).toBe(documentCspHeader);
+    expect(probeResponse?.headers()["content-security-policy-report-only"]).toBeUndefined();
+    await expect.poll(() => cspProbePage.evaluate(() => (
       (window as unknown as { __candidateCspViolations: CspEvidence[] }).__candidateCspViolations.length
     ))).toBeGreaterThanOrEqual(directivesBefore + 3);
-    const cspProbes = await page.evaluate(() => (
-      (window as unknown as { __candidateCspViolations: CspEvidence[] }).__candidateCspViolations.slice(directivesBefore)
-    ));
+    const cspProbes = await cspProbePage.evaluate((startCount) => (
+      (window as unknown as { __candidateCspViolations: CspEvidence[] }).__candidateCspViolations.slice(startCount)
+    ), directivesBefore);
     expect(cspProbes.every((event) => event.disposition === "enforce")).toBe(true);
     expect(cspProbes.map((event) => event.effectiveDirective)).toContain("img-src");
     expect(cspProbes.map((event) => event.effectiveDirective)).toContain("connect-src");
     expect(cspProbes.some((event) => event.effectiveDirective === "script-src" || event.effectiveDirective === "script-src-elem")).toBe(true);
     expect(cspProbes.some((event) => event.blockedURI === "inline")).toBe(true);
     expect(cspProbes.some((event) => event.blockedURI.includes("candidate-csp-probe.invalid"))).toBe(true);
-    expect(await page.evaluate(() => (window as unknown as { __candidateInlineProbe?: boolean }).__candidateInlineProbe)).toBe(false);
+    expect(await cspProbePage.evaluate(() => (window as unknown as { __candidateInlineProbe?: boolean }).__candidateInlineProbe)).toBe(false);
+    expect(await cspProbePage.evaluate(() => (window as unknown as { __candidateNonceControlExecuted?: boolean }).__candidateNonceControlExecuted)).toBe(true);
+    expect(evidence.cspProbeRoutes.image.hit_count).toBe(0);
+    expect(evidence.cspProbeRoutes.image.abort_count).toBe(0);
+    expect(evidence.cspProbeRoutes.fetch.hit_count).toBe(0);
+    expect(evidence.cspProbeRoutes.fetch.abort_count).toBe(0);
+    expect(evidence.externalOrigins.size).toBe(0);
     expect([...external]).toEqual([]);
   } catch (error) {
     try {
       await emitCandidateCspProbeDiagnostic(
-        page,
+        cspProbePage,
         testInfo,
         evidence,
         directivesBefore,
@@ -2208,7 +2593,6 @@ test("candidate:public-content-rendering", async ({ page }, testInfo) => {
     throw error;
   }
   expect(pageErrors).toEqual([]);
-  expect(consoleErrors.length).toBeGreaterThanOrEqual(3);
   expect([...sourceFulfilled]).toEqual(expect.arrayContaining(publicFixtures.manifest.image_probes.map((entry) => entry.url)));
 });
 
@@ -2243,6 +2627,9 @@ test("candidate:user-workflow", async ({ browser }, testInfo) => {
       workflowApiTraceByContext.set(context, workflowApiTrace);
     }
     expect(contexts).toHaveLength(14);
+
+    workflowCheckpoint = "player_clock_install";
+    await player.clock.install();
 
     workflowCheckpoint = "cover_upload";
     const coverPage = await organizer.newPage();
@@ -2348,15 +2735,21 @@ test("candidate:user-workflow", async ({ browser }, testInfo) => {
     expect(run && run.teams.length === 2).toBeTruthy();
     await apiJson(organizer, "POST", `/tournaments/${slug}/deadlock/auto-assignment/${run!.id}/publish`, undefined, 200, "auto_assignment_publish");
     await apiJson(organizer, "POST", `/tournaments/${slug}/deadlock/auto-assignment/${run!.id}/lock`, undefined, 200, "auto_assignment_lock");
-    workflowCheckpoint = "bracket_view";
+    workflowCheckpoint = "bracket_player_page_create";
     const playerBracket = await player.newPage();
-    await playerBracket.clock.install();
+    workflowCheckpoint = "bracket_player_navigation";
     await withCandidatePageDeparture(playerBracket, "navigation", () => playerBracket.goto(`/tournaments/${slug}/bracket`));
+    workflowCheckpoint = "bracket_player_shell";
     await expect(playerBracket.getByTestId("bracket-shell")).toBeVisible();
+    workflowCheckpoint = "bracket_organizer_page_create";
     const organizerPage = await organizer.newPage();
+    workflowCheckpoint = "bracket_organizer_navigation";
     await withCandidatePageDeparture(organizerPage, "navigation", () => organizerPage.goto(`/tournaments/${slug}/bracket`));
+    workflowCheckpoint = "bracket_organizer_shell";
     await expect(organizerPage.getByTestId("bracket-shell")).toBeVisible();
+    workflowCheckpoint = "bracket_summary";
     const bracket = await apiJson<{ revision: number; matches: Array<{ id: string; round_number: number }> }>(organizer, "GET", `/tournaments/${slug}/bracket?teams_view=summary`, undefined, 200, "bracket_summary");
+    workflowCheckpoint = "bracket_match_lookup";
     const match = bracket.matches.find((item) => item.round_number === 1);
     expect(match).toBeTruthy();
     const scheduled = new Date(Date.now() + 60 * 60 * 1000).toISOString();
@@ -2370,24 +2763,42 @@ test("candidate:user-workflow", async ({ browser }, testInfo) => {
     playerBracket.on("request", recordBackgroundBracketRequest);
     workflowCheckpoint = "match_schedule";
     await apiJson(organizer, "PATCH", `/tournaments/${slug}/matches/${match!.id}/schedule`, { scheduled_at: scheduled, expected_revision: bracket.revision }, 200, "match_schedule");
+    workflowCheckpoint = "match_schedule_clock";
     await playerBracket.clock.runFor(2_000);
+    workflowCheckpoint = "match_schedule_no_refetch_check";
     expect(backgroundBracketRequests).toBe(0);
     playerBracket.off("request", recordBackgroundBracketRequest);
-    workflowCheckpoint = "bracket_view";
+    workflowCheckpoint = "bracket_player_reload";
     await withCandidatePageDeparture(playerBracket, "navigation", () => playerBracket.reload());
     const expectedTime = Date.parse(scheduled);
-    await expect.poll(async () => playerBracket.locator("time[datetime]").evaluateAll((items) => items.some((item) => {
+    workflowCheckpoint = "bracket_schedule_display";
+    await expect.poll(async () => playerBracket.locator("time[datetime]").evaluateAll((items, targetTime) => items.some((item) => {
       const value = item.getAttribute("datetime");
       const parsed = value ? Date.parse(value) : Number.NaN;
-      return Number.isFinite(parsed) && Math.abs(parsed - expectedTime) <= 5_000;
-    }))).toBe(true);
+      return Number.isFinite(parsed) && Math.abs(parsed - targetTime) <= 5_000;
+    }), expectedTime)).toBe(true);
+    workflowCheckpoint = "bracket_match_card_lookup";
     const matchCard = organizerPage.getByTestId("bracket-match").filter({ has: organizerPage.getByRole("button", { name: "ОК" }) }).first();
+    workflowCheckpoint = "bracket_home_score_fill";
     await matchCard.getByLabel("Счет хозяев").fill("1");
+    workflowCheckpoint = "bracket_away_score_fill";
     await matchCard.getByLabel("Счет гостей").fill("0");
     workflowCheckpoint = "match_report";
     const score = organizerPage.waitForResponse((response) => response.request().method() === "POST" && new URL(response.url()).pathname.endsWith("/report"));
+    workflowApiTrace.operation = "match_report";
+    workflowApiTrace.stage = "request";
+    workflowApiTrace.expectedStatus = 200;
+    workflowApiTrace.actualStatus = "unavailable";
     await matchCard.getByRole("button", { name: "ОК" }).click();
-    expect((await score).status()).toBe(200);
+    const scoreResponse = await score;
+    workflowApiTrace.stage = "status";
+    workflowApiTrace.actualStatus = safeHttpStatus(scoreResponse.status()) === "invalid"
+      ? "unavailable"
+      : scoreResponse.status();
+    if (scoreResponse.status() !== 200) emitCandidateApiStatusDiagnostic(organizer, "match_report", 200, scoreResponse.status());
+    expect(scoreResponse.status()).toBe(200);
+    clearCandidateWorkflowApiTrace(workflowApiTrace);
+    workflowCheckpoint = "match_report_ui";
     await expect(matchCard.locator(".match-frame .score-value")).toHaveText(["1", "0"]);
     await expect(matchCard.locator(".match-controls")).toHaveCount(0);
     await expect(matchCard.locator(".match-schedule-controls")).toHaveCount(0);
