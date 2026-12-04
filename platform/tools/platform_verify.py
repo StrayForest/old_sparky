@@ -1264,7 +1264,11 @@ def _verification_contract_commands(
             "verification-contract",
             *arguments,
         ],
-        [_python(), "tools/platform_candidate_qa_fixtures_contract.py"],
+        [
+            _python(),
+            "-m",
+            "tools.platform_candidate_qa_fixtures_contract",
+        ],
     )
 
 

@@ -2683,7 +2683,8 @@ def collect_issues() -> list[str]:
     ]
     expected_candidate_fixture_contract = [
         sys.executable,
-        "tools/platform_candidate_qa_fixtures_contract.py",
+        "-m",
+        "tools.platform_candidate_qa_fixtures_contract",
     ]
     if contract_command != expected_contract_command:
         issues.append(
