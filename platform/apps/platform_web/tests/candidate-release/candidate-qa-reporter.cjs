@@ -577,6 +577,86 @@ async function settleCandidateLifecycle(contexts, logout, assertPolicy, primaryF
   return failures;
 }
 
+function createCandidateRequestCancellationTracker(origin) {
+  let allowedOrigin = null;
+  try { allowedOrigin = new URL(origin).origin; } catch { /* fail closed for invalid origins */ }
+  const inFlightRequests = new Map();
+  const activeScopesByPage = new Map();
+  const scopeRecords = new WeakMap();
+  const isObjectIdentity = (value) => value !== null
+    && (typeof value === "object" || typeof value === "function");
+
+  function isRecognizedCancellation(engine, errorText) {
+    if (typeof errorText !== "string") return false;
+    if (engine === "chromium") return errorText === "net::ERR_ABORTED";
+    if (engine === "webkit") return errorText.includes("cancelled");
+    return false;
+  }
+
+  function requestStarted(pageKey, requestKey, details) {
+    if (!isObjectIdentity(pageKey) || !isObjectIdentity(requestKey)
+      || !allowedOrigin || inFlightRequests.has(requestKey)
+      || !details || typeof details.url !== "string" || details.isNavigation !== false) return false;
+    let requestOrigin = null;
+    try { requestOrigin = new URL(details.url).origin; } catch { /* fail closed for malformed URLs */ }
+    if (requestOrigin !== allowedOrigin) return false;
+    inFlightRequests.set(requestKey, { pageKey });
+    return true;
+  }
+
+  function requestFinished(requestKey) {
+    const request = inFlightRequests.get(requestKey);
+    if (!request) return false;
+    inFlightRequests.delete(requestKey);
+    activeScopesByPage.get(request.pageKey)?.requestKeys.delete(requestKey);
+    return true;
+  }
+
+  function beginOwnedAction(pageKey, action) {
+    if (!isObjectIdentity(pageKey) || !["navigation", "page_close"].includes(action)) return null;
+    if (activeScopesByPage.has(pageKey)) {
+      throw new Error("Candidate request cancellation scope is already active.");
+    }
+    const requestKeys = new Set();
+    for (const [requestKey, request] of inFlightRequests) {
+      if (request.pageKey === pageKey) requestKeys.add(requestKey);
+    }
+    const token = Object.freeze({});
+    const scope = { pageKey, action, requestKeys, active: true };
+    scopeRecords.set(token, scope);
+    activeScopesByPage.set(pageKey, scope);
+    return token;
+  }
+
+  function endOwnedAction(token) {
+    if (!isObjectIdentity(token)) return false;
+    const scope = scopeRecords.get(token);
+    if (!scope?.active || activeScopesByPage.get(scope.pageKey) !== scope) return false;
+    scope.active = false;
+    scope.requestKeys.clear();
+    activeScopesByPage.delete(scope.pageKey);
+    return true;
+  }
+
+  function isExpectedCancellation(requestKey, engine, errorText) {
+    const request = inFlightRequests.get(requestKey);
+    if (!request || !isRecognizedCancellation(engine, errorText)) return false;
+    const scope = activeScopesByPage.get(request.pageKey);
+    if (!scope?.active || !scope.requestKeys.has(requestKey)) return false;
+    scope.requestKeys.delete(requestKey);
+    return true;
+  }
+
+  return Object.freeze({
+    requestStarted,
+    requestFinished,
+    beginOwnedAction,
+    endOwnedAction,
+    isRecognizedCancellation,
+    isExpectedCancellation,
+  });
+}
+
 function errorChains(result) {
   const errors = Array.isArray(result?.errors) ? result.errors.slice(0, 4) : [];
   if (!errors.length && result?.error && typeof result.error === "object") errors.push(result.error);
@@ -885,4 +965,5 @@ class CandidateQaReporter {
 }
 
 CandidateQaReporter.settleCandidateLifecycle = settleCandidateLifecycle;
+CandidateQaReporter.createCandidateRequestCancellationTracker = createCandidateRequestCancellationTracker;
 module.exports = CandidateQaReporter;

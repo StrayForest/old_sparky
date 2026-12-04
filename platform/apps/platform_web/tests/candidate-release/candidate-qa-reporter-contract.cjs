@@ -1049,6 +1049,134 @@ assert.doesNotMatch(JSON.stringify(rejectedProfileSelectionReport), /\[candidate
 
 const settleCandidateLifecycle = Reporter.settleCandidateLifecycle;
 assert.equal(typeof settleCandidateLifecycle, "function");
+const createCandidateRequestCancellationTracker = Reporter.createCandidateRequestCancellationTracker;
+assert.equal(typeof createCandidateRequestCancellationTracker, "function");
+
+const candidateOrigin = "https://candidate.local.test:8443";
+const cancellationTracker = createCandidateRequestCancellationTracker(candidateOrigin);
+assert.equal(cancellationTracker.isRecognizedCancellation("chromium", "net::ERR_ABORTED"), true);
+assert.equal(cancellationTracker.isRecognizedCancellation("chromium", "ERR_ABORTED"), false);
+assert.equal(cancellationTracker.isRecognizedCancellation("chromium", "net::ERR_ABORTED extra"), false);
+assert.equal(cancellationTracker.isRecognizedCancellation("webkit", "Request cancelled by navigation"), true);
+assert.equal(cancellationTracker.isRecognizedCancellation("webkit", "Request canceled by navigation"), false);
+assert.equal(cancellationTracker.isRecognizedCancellation("webkit", "Request Cancelled by navigation"), false);
+assert.equal(cancellationTracker.isRecognizedCancellation("webkit", "net::ERR_ABORTED"), false);
+assert.equal(cancellationTracker.isRecognizedCancellation("unknown", "net::ERR_ABORTED"), false);
+assert.equal(cancellationTracker.isRecognizedCancellation("webkit", null), false);
+
+const pageInContextOne = Object.freeze({ context: 1, page: 1 });
+const pageInContextTwo = Object.freeze({ context: 2, page: 1 });
+const inflightForNavigation = Object.freeze({ request: "pre-navigation" });
+const inflightForClose = Object.freeze({ request: "pre-close" });
+const completedBeforeAction = Object.freeze({ request: "already-completed" });
+assert.equal(cancellationTracker.requestStarted(pageInContextOne, inflightForNavigation, {
+  url: `${candidateOrigin}/api/v1/content/patch-index?private-token=not-printed`,
+  isNavigation: false,
+}), true);
+assert.equal(cancellationTracker.requestStarted(pageInContextTwo, inflightForClose, {
+  url: `${candidateOrigin}/_next/static/private-bundle.js`,
+  isNavigation: false,
+}), true);
+assert.equal(cancellationTracker.requestStarted(pageInContextOne, completedBeforeAction, {
+  url: `${candidateOrigin}/api/v1/profile/me`,
+  isNavigation: false,
+}), true);
+assert.equal(cancellationTracker.requestFinished(completedBeforeAction), true);
+assert.equal(cancellationTracker.requestFinished(completedBeforeAction), false);
+assert.equal(cancellationTracker.requestStarted("untagged-page", Object.freeze({}), {
+  url: `${candidateOrigin}/api/v1/content/patch-index`,
+  isNavigation: false,
+}), false);
+assert.equal(cancellationTracker.requestStarted(pageInContextOne, "untagged-request", {
+  url: `${candidateOrigin}/api/v1/content/patch-index`,
+  isNavigation: false,
+}), false);
+const mainFrameRequest = Object.freeze({ request: "main-frame" });
+assert.equal(cancellationTracker.requestStarted(pageInContextOne, mainFrameRequest, {
+  url: `${candidateOrigin}/profile/me`,
+  isNavigation: true,
+}), false);
+const unknownNavigationKind = Object.freeze({ request: "unknown-navigation-kind" });
+assert.equal(cancellationTracker.requestStarted(pageInContextOne, unknownNavigationKind, {
+  url: `${candidateOrigin}/api/v1/content/patch-index`,
+}), false);
+const crossOriginRequest = Object.freeze({ request: "external" });
+assert.equal(cancellationTracker.requestStarted(pageInContextOne, crossOriginRequest, {
+  url: "https://external.invalid/private-image.png",
+  isNavigation: false,
+}), false);
+const malformedUrlRequest = Object.freeze({ request: "malformed-url" });
+assert.equal(cancellationTracker.requestStarted(pageInContextOne, malformedUrlRequest, {
+  url: "not a URL",
+  isNavigation: false,
+}), false);
+
+const navigationScope = cancellationTracker.beginOwnedAction(pageInContextOne, "navigation");
+assert.ok(navigationScope && Object.isFrozen(navigationScope));
+assert.deepEqual(Object.keys(navigationScope), []);
+assert.equal(cancellationTracker.isExpectedCancellation(inflightForNavigation, "webkit", "net::ERR_ABORTED"), false);
+assert.equal(cancellationTracker.isExpectedCancellation(inflightForNavigation, "chromium", "canceled"), false);
+assert.equal(cancellationTracker.isExpectedCancellation(inflightForNavigation, "chromium", "some unknown failure"), false);
+assert.equal(cancellationTracker.isExpectedCancellation(inflightForNavigation, "chromium", "net::ERR_ABORTED"), true);
+assert.equal(cancellationTracker.isExpectedCancellation(inflightForNavigation, "chromium", "net::ERR_ABORTED"), false);
+const newDuringNavigation = Object.freeze({ request: "started-after-navigation" });
+assert.equal(cancellationTracker.requestStarted(pageInContextOne, newDuringNavigation, {
+  url: `${candidateOrigin}/api/v1/content/patches/new`,
+  isNavigation: false,
+}), true);
+assert.equal(cancellationTracker.isExpectedCancellation(newDuringNavigation, "chromium", "net::ERR_ABORTED"), false);
+assert.equal(cancellationTracker.isExpectedCancellation(inflightForClose, "webkit", "Request cancelled"), false);
+
+const closeScope = cancellationTracker.beginOwnedAction(pageInContextTwo, "page_close");
+assert.ok(closeScope && Object.isFrozen(closeScope));
+assert.equal(cancellationTracker.isExpectedCancellation(inflightForClose, "webkit", "net::ERR_ABORTED"), false);
+assert.equal(cancellationTracker.isExpectedCancellation(inflightForClose, "webkit", "Request canceled"), false);
+assert.equal(cancellationTracker.isExpectedCancellation(inflightForClose, "webkit", "Request cancelled"), true);
+assert.equal(cancellationTracker.isExpectedCancellation(inflightForClose, "webkit", "Request cancelled"), false);
+assert.equal(cancellationTracker.requestFinished(inflightForNavigation), true);
+assert.equal(cancellationTracker.requestFinished(inflightForClose), true);
+assert.equal(cancellationTracker.endOwnedAction(navigationScope), true);
+assert.equal(cancellationTracker.endOwnedAction(closeScope), true);
+assert.equal(cancellationTracker.endOwnedAction(navigationScope), false);
+assert.equal(cancellationTracker.isExpectedCancellation(newDuringNavigation, "chromium", "net::ERR_ABORTED"), false);
+assert.equal(cancellationTracker.requestFinished(newDuringNavigation), true);
+
+const expiredRequest = Object.freeze({ request: "scope-expiry" });
+assert.equal(cancellationTracker.requestStarted(pageInContextOne, expiredRequest, {
+  url: `${candidateOrigin}/api/v1/content/patch-index`,
+  isNavigation: false,
+}), true);
+const expiredScope = cancellationTracker.beginOwnedAction(pageInContextOne, "page_close");
+assert.equal(cancellationTracker.endOwnedAction(expiredScope), true);
+assert.equal(cancellationTracker.isExpectedCancellation(expiredRequest, "chromium", "net::ERR_ABORTED"), false);
+assert.equal(cancellationTracker.requestFinished(expiredRequest), true);
+const freshRequest = Object.freeze({ request: "fresh-scope" });
+assert.equal(cancellationTracker.requestStarted(pageInContextOne, freshRequest, {
+  url: `${candidateOrigin}/api/v1/profile/me`,
+  isNavigation: false,
+}), true);
+const freshScope = cancellationTracker.beginOwnedAction(pageInContextOne, "navigation");
+assert.equal(cancellationTracker.endOwnedAction(expiredScope), false);
+assert.equal(cancellationTracker.isExpectedCancellation(freshRequest, "chromium", "net::ERR_ABORTED"), true);
+assert.equal(cancellationTracker.endOwnedAction(freshScope), true);
+assert.equal(cancellationTracker.requestFinished(freshRequest), true);
+
+const overlapRequest = Object.freeze({ request: "overlap-boundary" });
+assert.equal(cancellationTracker.requestStarted(pageInContextOne, overlapRequest, {
+  url: `${candidateOrigin}/api/v1/content/patch-index`,
+  isNavigation: false,
+}), true);
+const activeOverlapScope = cancellationTracker.beginOwnedAction(pageInContextOne, "navigation");
+assert.throws(
+  () => cancellationTracker.beginOwnedAction(pageInContextOne, "page_close"),
+  (error) => error instanceof Error
+    && error.message === "Candidate request cancellation scope is already active.",
+);
+assert.equal(cancellationTracker.isExpectedCancellation(overlapRequest, "chromium", "net::ERR_ABORTED"), true);
+assert.equal(cancellationTracker.endOwnedAction(activeOverlapScope), true);
+assert.equal(cancellationTracker.beginOwnedAction(pageInContextOne, "preview_close"), null);
+assert.equal(cancellationTracker.endOwnedAction(Object.freeze({})), false);
+assert.equal(cancellationTracker.requestFinished(overlapRequest), true);
 
 async function lifecycleCleanupHelperContract() {
   const phaseCalls = [];

@@ -39,6 +39,23 @@ type SessionFixture = {
   expires_at: string;
   sessions_by_project: Record<string, { organizer: string; player: string; roster: string[] }>;
 };
+type CandidateRequestEngine = "chromium" | "webkit";
+type CandidateRequestCancellationTracker = {
+  requestStarted: (
+    pageKey: object,
+    requestKey: object,
+    request: { url: string; isNavigation: boolean },
+  ) => void;
+  requestFinished: (requestKey: object) => void;
+  beginOwnedAction: (pageKey: object, action: "navigation" | "page_close") => object;
+  endOwnedAction: (scope: object) => boolean;
+  isRecognizedCancellation: (engine: CandidateRequestEngine, errorText: string | null | undefined) => boolean;
+  isExpectedCancellation: (
+    requestKey: object,
+    engine: CandidateRequestEngine,
+    errorText: string | null | undefined,
+  ) => boolean;
+};
 
 type RequestEvidence = {
   externalOrigins: Set<string>;
@@ -48,6 +65,8 @@ type RequestEvidence = {
   policyRequestFailures: Map<string, CandidateRequestFailureEntry>;
   policyRequestFailuresTruncated: boolean;
   requestFailureDiagnosticEmitted: boolean;
+  requestCancellationTracker: CandidateRequestCancellationTracker;
+  engine: CandidateRequestEngine;
   project: string;
   journey: string;
   pageErrors: number;
@@ -70,6 +89,9 @@ const candidateLifecycle = require("./candidate-qa-reporter.cjs") as {
     primaryFailurePresent: boolean,
     onFailure: (failures: CandidateLifecycleFailures) => void,
   ) => Promise<CandidateLifecycleFailures>;
+};
+const candidateRequestCancellation = require("./candidate-qa-reporter.cjs") as {
+  createCandidateRequestCancellationTracker: (requestOrigin: string) => CandidateRequestCancellationTracker;
 };
 
 type CspEvidence = { effectiveDirective: string; disposition: string; blockedURI: string };
@@ -240,10 +262,22 @@ function candidateRequestResourceType(request: Request): CandidateRequestFailure
   }
 }
 
-function candidateRequestFailureCode(errorText: string | null | undefined): CandidateRequestFailureCode {
+function candidatePageForRequest(request: Request): Page | null {
+  try {
+    return request.frame().page();
+  } catch {
+    return null;
+  }
+}
+
+function candidateRequestFailureCode(
+  errorText: string | null | undefined,
+  engine: CandidateRequestEngine,
+  cancellationTracker: CandidateRequestCancellationTracker,
+): CandidateRequestFailureCode {
+  if (cancellationTracker.isRecognizedCancellation(engine, errorText)) return "aborted";
   if (!errorText) return "unknown";
   const error = errorText.toUpperCase();
-  if (error.includes("ERR_ABORTED") || error === "ABORTED") return "aborted";
   if (error.includes("ERR_BLOCKED_BY_CSP") || error.includes("BLOCKED_BY_CSP")) return "blocked_csp";
   if (error.includes("ERR_BLOCKED_BY_RESPONSE") || error.includes("ERR_CORS")
     || error.includes("CROSS_ORIGIN") || error.includes("CORP") || error.includes("COEP")) {
@@ -280,7 +314,11 @@ function recordCandidateRequestFailure(
     family: familyOverride ?? candidateRequestFailureFamily(request, pathname),
     resource_type: candidateRequestResourceType(request),
     is_navigation: request.isNavigationRequest(),
-    failure: failureOverride ?? candidateRequestFailureCode(request.failure()?.errorText),
+    failure: failureOverride ?? candidateRequestFailureCode(
+      request.failure()?.errorText,
+      evidence.engine,
+      evidence.requestCancellationTracker,
+    ),
     count: 1,
   };
   const key = `${entry.family}\0${entry.resource_type}\0${entry.is_navigation}\0${entry.failure}`;
@@ -433,7 +471,7 @@ async function expectDecodedCandidateImage(image: ReturnType<Page["locator"]>): 
 }
 
 async function expectRenderedPublicPatch(page: Page, patch: PublicPatch): Promise<void> {
-  await page.goto(`/patches/${patch.id}`);
+  await withCandidatePageDeparture(page, "navigation", () => page.goto(`/patches/${patch.id}`));
   await expect(page.locator(".patch-article")).toBeVisible();
   await expect(page.locator(".hero-title")).toHaveText(`${formatPatchTitle(patch.title)} - ${formatPatchDate(patch.published_at)}`);
   const sections = page.locator(".patch-section");
@@ -651,6 +689,7 @@ function readPublicFixtures(): { manifest: PublicFixtureManifest; index: { patch
 }
 
 async function attachPolicy(context: BrowserContext, testInfo: TestInfo): Promise<RequestEvidence> {
+  const engine: CandidateRequestEngine = testInfo.project.name === "iphone-13-webkit" ? "webkit" : "chromium";
   const evidence: RequestEvidence = {
     externalOrigins: new Set(),
     blockedExternalRequests: new WeakSet(),
@@ -659,6 +698,8 @@ async function attachPolicy(context: BrowserContext, testInfo: TestInfo): Promis
     policyRequestFailures: new Map(),
     policyRequestFailuresTruncated: false,
     requestFailureDiagnosticEmitted: false,
+    requestCancellationTracker: candidateRequestCancellation.createCandidateRequestCancellationTracker(origin),
+    engine,
     project: candidateProjectNames.has(testInfo.project.name) ? testInfo.project.name : "other",
     journey: testInfo.title,
     pageErrors: 0,
@@ -695,11 +736,41 @@ async function attachPolicy(context: BrowserContext, testInfo: TestInfo): Promis
     }
     await route.continue();
   });
+  context.on("request", (request) => {
+    const page = candidatePageForRequest(request);
+    if (!page) return;
+    try {
+      evidence.requestCancellationTracker.requestStarted(page, request, {
+        url: request.url(),
+        isNavigation: request.isNavigationRequest(),
+      });
+    } catch {
+      // Requests that cannot be bound to the exact page remain subject to the strict failure policy.
+    }
+  });
+  context.on("requestfinished", (request) => {
+    evidence.requestCancellationTracker.requestFinished(request);
+  });
   context.on("requestfailed", (request) => {
-    if (evidence.blockedExternalRequests.has(request)) return;
+    const errorText = request.failure()?.errorText;
+    const expectedCancellation = evidence.requestCancellationTracker.isExpectedCancellation(
+      request,
+      evidence.engine,
+      errorText,
+    );
+    evidence.requestCancellationTracker.requestFinished(request);
+    if (evidence.blockedExternalRequests.has(request) || expectedCancellation) return;
     try {
       const requestUrl = new URL(request.url());
-      if (requestUrl.origin === origin) recordCandidateRequestFailure(evidence, request, requestUrl.pathname);
+      if (requestUrl.origin === origin) {
+        recordCandidateRequestFailure(
+          evidence,
+          request,
+          requestUrl.pathname,
+          undefined,
+          candidateRequestFailureCode(errorText, evidence.engine, evidence.requestCancellationTracker),
+        );
+      }
       else {
         evidence.externalOrigins.add(requestUrl.origin);
         recordCandidateRequestFailure(evidence, request, requestUrl.pathname, "external_origin");
@@ -713,6 +784,28 @@ async function attachPolicy(context: BrowserContext, testInfo: TestInfo): Promis
     page.on("console", (message) => { if (message.type() === "error") evidence.consoleErrors += 1; });
   });
   return evidence;
+}
+
+async function withCandidatePageDeparture<T>(
+  page: Page,
+  action: "navigation" | "page_close",
+  perform: () => Promise<T>,
+): Promise<T> {
+  const evidence = evidenceByContext.get(page.context());
+  if (!evidence) return perform();
+  const scope = evidence.requestCancellationTracker.beginOwnedAction(page, action);
+  let primaryFailure: unknown;
+  try {
+    return await perform();
+  } catch (error) {
+    primaryFailure = error;
+    throw error;
+  } finally {
+    const ended = evidence.requestCancellationTracker.endOwnedAction(scope);
+    if (!ended && primaryFailure === undefined) {
+      throw new Error("Candidate request cancellation scope cleanup failed.");
+    }
+  }
 }
 
 async function assertPolicy(context: BrowserContext): Promise<void> {
@@ -982,7 +1075,7 @@ test("candidate:anonymous-public-routes", async ({ browser }, testInfo) => {
   const evidence = await attachPolicy(anonymous, testInfo);
   const page = await anonymous.newPage();
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.goto("/");
+  await withCandidatePageDeparture(page, "navigation", () => page.goto("/"));
   await expect(page.locator(".home-flow-card")).toHaveCount(3);
   await expect(page.locator(".home-flow-card h3")).toHaveText([
     "Выбери турнир",
@@ -999,7 +1092,7 @@ test("candidate:anonymous-public-routes", async ({ browser }, testInfo) => {
   expect(mobileNumberStyle).toEqual({ background: "none", border: "0px", shadow: "none" });
   await assertNoOverflow(page);
   await page.setViewportSize({ width: 1920, height: 1080 });
-  await page.goto("/");
+  await withCandidatePageDeparture(page, "navigation", () => page.goto("/"));
   const desktopCardHeight = await page.locator(".home-flow-card").first().evaluate((card) => Math.round(card.getBoundingClientRect().height));
   expect(desktopCardHeight).toBe(104);
   const desktopHeroGaps = await page.evaluate(() => {
@@ -1011,7 +1104,7 @@ test("candidate:anonymous-public-routes", async ({ browser }, testInfo) => {
   });
   expect(Math.max(...desktopHeroGaps) - Math.min(...desktopHeroGaps)).toBeLessThanOrEqual(1);
   await assertNoOverflow(page);
-  await page.goto("/tournaments");
+  await withCandidatePageDeparture(page, "navigation", () => page.goto("/tournaments"));
   const card = page.getByTestId("tournament-card").filter({ hasText: tournament.name });
   await expect(card).toBeVisible();
   await expect.poll(async () => card.evaluate((node) => {
@@ -1021,19 +1114,21 @@ test("candidate:anonymous-public-routes", async ({ browser }, testInfo) => {
   await assertNoOverflow(page);
   const href = await card.getAttribute("href");
   expect(href).toBe(`/tournaments/${publicTournamentSlug}`);
-  await page.goto(href!);
+  await withCandidatePageDeparture(page, "navigation", () => page.goto(href!));
   await expect(page.getByText("Описание", { exact: true })).toBeVisible();
   const bracketHref = await page.getByRole("link", { name: "Перейти к сетке" }).getAttribute("href");
   expect(bracketHref).toBe(`/tournaments/${publicTournamentSlug}/bracket`);
-  await page.goto(bracketHref!);
+  await withCandidatePageDeparture(page, "navigation", () => page.goto(bracketHref!));
   await expect(page.getByTestId("bracket-shell").or(page.getByTestId("bracket-empty"))).toBeVisible();
-  await page.goto("/");
+  await withCandidatePageDeparture(page, "navigation", () => page.goto("/"));
   const initialNonce = await page.locator("script[nonce]").first().evaluate((element) => (element as HTMLScriptElement).nonce);
   expect(initialNonce).toBeTruthy();
-  await page.getByRole("link", { name: /Турниры/u }).first().click();
-  await expect(page).toHaveURL(/\/tournaments$/u);
+  await withCandidatePageDeparture(page, "navigation", async () => {
+    await page.getByRole("link", { name: /Турниры/u }).first().click();
+    await expect(page).toHaveURL(/\/tournaments$/u);
+  });
   expect(await page.locator("script[nonce]").first().evaluate((element) => (element as HTMLScriptElement).nonce)).toBe(initialNonce);
-  const hardReload = await page.reload();
+  const hardReload = await withCandidatePageDeparture(page, "navigation", () => page.reload());
   const reloadedPolicy = hardReload?.headers()["content-security-policy"] ?? "";
   const nonceMatch = reloadedPolicy.match(/'nonce-([^']+)'/u);
   expect(nonceMatch?.[1]).toBeTruthy();
@@ -1041,7 +1136,7 @@ test("candidate:anonymous-public-routes", async ({ browser }, testInfo) => {
   const admin = await anonymous.request.get(`${origin}/admin`, { maxRedirects: 0 });
   expect(admin.status()).toBe(404);
   const adminPage = await anonymous.newPage();
-  await adminPage.goto("/admin");
+  await withCandidatePageDeparture(adminPage, "navigation", () => adminPage.goto("/admin"));
   await expect(adminPage.getByRole("heading", { name: "404", exact: true })).toBeVisible();
   await expect(adminPage.getByTestId("admin-console")).toHaveCount(0);
   const contactBodies = new Map<string, string>();
@@ -1292,7 +1387,7 @@ test("candidate:public-content-rendering", async ({ page }, testInfo) => {
     state.failure = "not_requested";
     state.source_match = "unavailable";
   }
-  await page.goto(`/patches/${currentPatch.id}`);
+  await withCandidatePageDeparture(page, "navigation", () => page.goto(`/patches/${currentPatch.id}`));
   await expect(page.locator(".patch-article")).toBeVisible();
   await expect(page.locator(".patch-section")).toHaveCount(currentPatch.sections.length + 2);
   const allObjectiveImages = page.locator(".patch-objective-image");
@@ -1473,26 +1568,28 @@ test("candidate:user-workflow", async ({ browser }, testInfo) => {
     expect(contexts).toHaveLength(14);
 
     const coverPage = await organizer.newPage();
-    await coverPage.goto("/tournaments/new");
+    await withCandidatePageDeparture(coverPage, "navigation", () => coverPage.goto("/tournaments/new"));
     await coverPage.getByLabel("Загрузить обложку турнира").setInputFiles({
       name: `${marker}-cover.png`,
       mimeType: "image/png",
       buffer: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/lq2ZAAAAAElFTkSuQmCC", "base64"),
     });
     await expect(coverPage.locator(".cover-box .cover-preview-image")).toHaveAttribute("src", /^blob:/u);
-    await coverPage.close();
+    await withCandidatePageDeparture(coverPage, "page_close", () => coverPage.close());
 
     const playerPage = await player.newPage();
-    await playerPage.goto("/profile/me");
+    await withCandidatePageDeparture(playerPage, "navigation", () => playerPage.goto("/profile/me"));
     await playerPage.getByTestId("profile-pill-phantom").click();
     await playerPage.getByTestId("profile-pill-vi").click();
     await playerPage.getByTestId("profile-pill-1501-2000").click();
     const carryRole = playerPage.getByTestId("profile-pill-carry");
     await expect(carryRole).toHaveClass(/(?:^|\s)active(?:\s|$)/u);
     await playerPage.getByTestId("profile-pill-support").click();
-    const seededHeroes = candidateProfileHeroOrder.map((name) =>
-      playerPage.getByRole("button", { name, exact: true }),
-    );
+    const seededHeroes = candidateProfileHeroOrder.map((name) => (
+      playerPage.locator(
+        `.tournament-profile-heroes .heroes-grid > button.hero-card:has(> span:text-is("${name}"))`,
+      )
+    ));
     const heroSelection = playerPage.locator(".tournament-profile-heroes .selected-badge");
     try {
       await expect(heroSelection).toHaveText("Выбрано: 3/3");
@@ -1535,16 +1632,18 @@ test("candidate:user-workflow", async ({ browser }, testInfo) => {
       await apiJson(context, "POST", "/tournaments/invites/claim", { code: invite.code, entry_type: "solo", team_name: null }, 201);
       await apiJson(context, "POST", `/tournaments/${slug}/join`, { entry_type: "solo", invite_code: invite.code }, 201);
     }
-    await playerPage.goto("/tournaments");
-    await playerPage.getByLabel("Код приглашения").fill(invite.code);
-    await expect(playerPage).toHaveURL(`${origin}/tournaments/${encodeURIComponent(slug)}?invite_code=${encodeURIComponent(invite.code.trim().toUpperCase())}`);
+    await withCandidatePageDeparture(playerPage, "navigation", () => playerPage.goto("/tournaments"));
+    await withCandidatePageDeparture(playerPage, "navigation", async () => {
+      await playerPage.getByLabel("Код приглашения").fill(invite.code);
+      await expect(playerPage).toHaveURL(`${origin}/tournaments/${encodeURIComponent(slug)}?invite_code=${encodeURIComponent(invite.code.trim().toUpperCase())}`);
+    });
     await playerPage.getByRole("button", { name: "Зарегистрироваться" }).click();
     await expect(playerPage.getByRole("button", { name: "Отменить регистрацию" })).toBeVisible();
     await expect(playerPage.getByText("Регистрация завершена", { exact: true })).toBeVisible();
 
     await apiJson(organizer, "PATCH", `/tournaments/${slug}/status`, { status: "registration_closed" });
     await apiJson(organizer, "POST", `/tournaments/${slug}/deadlock/ready-check/start`, undefined, 201);
-    await playerPage.reload();
+    await withCandidatePageDeparture(playerPage, "navigation", () => playerPage.reload());
     await playerPage.getByRole("button", { name: "Подтвердить участие" }).click();
     await expect(playerPage.getByRole("button", { name: "Отменить подтверждение" })).toBeVisible();
     await apiJson(organizer, "POST", `/tournaments/${slug}/deadlock/ready-check/vote`, { choice: "yes" });
@@ -1566,10 +1665,10 @@ test("candidate:user-workflow", async ({ browser }, testInfo) => {
     await apiJson(organizer, "POST", `/tournaments/${slug}/deadlock/auto-assignment/${run!.id}/lock`);
     const playerBracket = await player.newPage();
     await playerBracket.clock.install();
-    await playerBracket.goto(`/tournaments/${slug}/bracket`);
+    await withCandidatePageDeparture(playerBracket, "navigation", () => playerBracket.goto(`/tournaments/${slug}/bracket`));
     await expect(playerBracket.getByTestId("bracket-shell")).toBeVisible();
     const organizerPage = await organizer.newPage();
-    await organizerPage.goto(`/tournaments/${slug}/bracket`);
+    await withCandidatePageDeparture(organizerPage, "navigation", () => organizerPage.goto(`/tournaments/${slug}/bracket`));
     await expect(organizerPage.getByTestId("bracket-shell")).toBeVisible();
     const bracket = await apiJson<{ revision: number; matches: Array<{ id: string; round_number: number }> }>(organizer, "GET", `/tournaments/${slug}/bracket?teams_view=summary`);
     const match = bracket.matches.find((item) => item.round_number === 1);
@@ -1587,7 +1686,7 @@ test("candidate:user-workflow", async ({ browser }, testInfo) => {
     await playerBracket.clock.runFor(2_000);
     expect(backgroundBracketRequests).toBe(0);
     playerBracket.off("request", recordBackgroundBracketRequest);
-    await playerBracket.reload();
+    await withCandidatePageDeparture(playerBracket, "navigation", () => playerBracket.reload());
     const expectedTime = Date.parse(scheduled);
     await expect.poll(async () => playerBracket.locator("time[datetime]").evaluateAll((items) => items.some((item) => {
       const value = item.getAttribute("datetime");

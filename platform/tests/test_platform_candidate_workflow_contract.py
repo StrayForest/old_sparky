@@ -1292,6 +1292,30 @@ class CandidateWorkflowContractTests(unittest.TestCase):
             REPOSITORY_ROOT / "platform/apps/platform_web/tests/candidate-release/candidate-acceptance.spec.ts"
         ).read_text(encoding="utf-8")
         self.assertIn("ignoreHTTPSErrors: false", candidate_spec)
+        candidate_policy_listener = candidate_spec.split("async function attachPolicy(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("requestStarted(page, request, {", candidate_policy_listener)
+        self.assertIn('context.on("requestfinished"', candidate_policy_listener)
+        self.assertIn("isExpectedCancellation(\n      request,", candidate_policy_listener)
+        self.assertIn("requestFinished(request)", candidate_policy_listener)
+        candidate_failure_classifier = candidate_spec.split("function candidateRequestFailureCode(", 1)[1].split(
+            "\n}", 1
+        )[0]
+        self.assertIn("isRecognizedCancellation(engine, errorText)", candidate_failure_classifier)
+        self.assertNotIn('error.includes("ERR_ABORTED")', candidate_failure_classifier)
+        page_departure_helper = candidate_spec.split("async function withCandidatePageDeparture<T>(", 1)[1].split(
+            "\n}", 1
+        )[0]
+        self.assertIn("beginOwnedAction(page, action)", page_departure_helper)
+        self.assertIn("endOwnedAction(scope)", page_departure_helper)
+        self.assertIn("primaryFailure === undefined", page_departure_helper)
+        self.assertIn('withCandidatePageDeparture(coverPage, "page_close"', candidate_spec)
+        self.assertNotIn("await page.goto(", candidate_spec)
+        self.assertNotIn("await adminPage.goto(", candidate_spec)
+        self.assertIn(
+            'button.hero-card:has(> span:text-is("${name}"))',
+            candidate_spec,
+        )
+        self.assertNotIn('playerPage.getByRole("button", { name, exact: true })', candidate_spec)
         tournament_identity = candidate_spec.split("function tournamentIdentity", 1)[1].split("\n}", 1)[0]
         self.assertIn('kind === "public" ? "" : `\\0${testInfo.project.name}`', tournament_identity)
         self.assertIn("marker}\\0${kind}${kind === \"public\" ? \"\" : `\\0${testInfo.project.name}`}", tournament_identity)
@@ -1348,7 +1372,9 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         )
         self.assertLess(
             candidate_spec.index("for (const state of imageProbeStates)"),
-            candidate_spec.index("await page.goto(`/patches/${currentPatch.id}`);"),
+            candidate_spec.index(
+                'withCandidatePageDeparture(page, "navigation", () => page.goto(`/patches/${currentPatch.id}`))'
+            ),
         )
         self.assertIn('console.info("[candidate-image-diagnostic]", JSON.stringify({', candidate_spec)
         self.assertIn('console.info("[candidate-auth-diagnostic]", JSON.stringify({', candidate_spec)
