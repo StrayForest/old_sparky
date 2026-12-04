@@ -590,6 +590,10 @@ class CandidateWorkflowContractTests(unittest.TestCase):
             REPOSITORY_ROOT
             / "platform/apps/platform_web/tests/candidate-release/candidate-qa-reporter.cjs"
         ).read_text(encoding="utf-8")
+        candidate_reporter_contract = (
+            REPOSITORY_ROOT
+            / "platform/apps/platform_web/tests/candidate-release/candidate-qa-reporter-contract.cjs"
+        ).read_text(encoding="utf-8")
         user_workflow = candidate_spec.split('test("candidate:user-workflow"', 1)[1].split("\n});", 1)[0]
         self.assertLess(user_workflow.index("try {"), user_workflow.index(
             "contextWithSession(browser, projectSessions.organizer"
@@ -1315,6 +1319,19 @@ class CandidateWorkflowContractTests(unittest.TestCase):
             'apiJson(organizer, "PATCH", `/tournaments/${slug}/matches/${match!.id}/schedule`',
             candidate_spec,
         )
+        schedule_route = tournament_routes.split(
+            '@router.patch("/{slug}/matches/{match_id}/schedule"', 1
+        )[1].split("\n\n@router.", 1)[0]
+        report_route = tournament_routes.split(
+            '@router.post("/{slug}/matches/{match_id}/report"', 1
+        )[1].split("\n\n@router.", 1)[0]
+        revision_conflict_guard = (
+            "ensure_expected_revision(tournament, payload.expected_revision)\n"
+            "    except TournamentWorkflowError as exc:\n"
+            "        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc"
+        )
+        for route in (schedule_route, report_route):
+            self.assertIn(revision_conflict_guard, route)
         anonymous_journey = candidate_spec.split(
             'test("candidate:anonymous-public-routes"', 1
         )[1].split('test("candidate:public-content-rendering"', 1)[0]
@@ -1553,6 +1570,7 @@ class CandidateWorkflowContractTests(unittest.TestCase):
             "match_schedule_clock",
             "match_schedule_no_refetch_check",
             "bracket_player_reload",
+            "bracket_organizer_reload",
             "bracket_schedule_display",
             "bracket_match_card_lookup",
             "bracket_home_score_fill",
@@ -1566,6 +1584,50 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         )[1].split('workflowCheckpoint = "bracket_match_card_lookup";', 1)[0]
         self.assertIn("evaluateAll((items, targetTime) =>", schedule_display)
         self.assertIn("}), expectedTime))", schedule_display)
+        self.assertIn('const scheduled = new Date(Date.now() + 60 * 60 * 1000).toISOString();', user_workflow)
+        self.assertIn("expected_revision: bracket.revision", user_workflow)
+        background_request_tracker = user_workflow.split(
+            "const recordBackgroundBracketRequest = (request: Request) => {", 1
+        )[1].split("\n    };", 1)[0]
+        self.assertIn("backgroundBracketRequests += 1", background_request_tracker)
+        schedule_refresh = user_workflow.split(
+            'workflowCheckpoint = "match_schedule";', 1
+        )[1].split('workflowCheckpoint = "match_report_ui";', 1)[0]
+        schedule_refresh_steps = (
+            'await apiJson(organizer, "PATCH", `/tournaments/${slug}/matches/${match!.id}/schedule`',
+            "expect(backgroundBracketRequests).toBe(0);",
+            'await withCandidatePageDeparture(playerBracket, "navigation", () => playerBracket.reload());',
+            'workflowCheckpoint = "bracket_schedule_display";',
+            'await expect.poll(async () => playerBracket.locator("time[datetime]")',
+            'workflowCheckpoint = "bracket_organizer_reload";',
+            'await withCandidatePageDeparture(organizerPage, "navigation", () => organizerPage.reload());',
+            "await expect.poll(async () => [await organizerDateInput.inputValue(), await organizerTimeInput.inputValue()])",
+            ".toEqual([expectedOrganizerDate, expectedOrganizerTime]);",
+            'workflowCheckpoint = "bracket_match_card_lookup";',
+            'workflowCheckpoint = "bracket_home_score_fill";',
+            'workflowCheckpoint = "bracket_away_score_fill";',
+            'workflowCheckpoint = "match_report";',
+        )
+        schedule_refresh_positions = [schedule_refresh.index(step) for step in schedule_refresh_steps]
+        self.assertEqual(schedule_refresh_positions, sorted(schedule_refresh_positions))
+        self.assertIn('playerBracket.off("request", recordBackgroundBracketRequest);', schedule_refresh)
+        self.assertIn('const organizerMatchCard = organizerPage.getByTestId("bracket-match").filter(', schedule_refresh)
+        self.assertIn("timeZone: \"Europe/Moscow\"", schedule_refresh)
+        self.assertIn('organizerMatchCard.locator(\'input[type="date"]\')', schedule_refresh)
+        self.assertIn('organizerMatchCard.locator(\'input[type="time"]\')', schedule_refresh)
+        self.assertIn("new Date(scheduled)", schedule_refresh)
+        self.assertIn("hour12: false", schedule_refresh)
+        self.assertIn(
+            'const expectedOrganizerDate = `${moscowPart("year")}-${moscowPart("month")}-${moscowPart("day")}`;',
+            schedule_refresh,
+        )
+        self.assertIn(
+            'const expectedOrganizerTime = `${moscowPart("hour")}:${moscowPart("minute")}`;',
+            schedule_refresh,
+        )
+        self.assertIn("await expect(organizerDateInput).toBeVisible();", schedule_refresh)
+        self.assertIn("await expect(organizerTimeInput).toBeVisible();", schedule_refresh)
+        self.assertNotIn('organizerMatchCard.locator("time[datetime]")', schedule_refresh)
         self.assertIn('workflowApiTrace.operation = "match_report";', user_workflow)
         self.assertIn('workflowApiTrace.stage = "status";', user_workflow)
         self.assertIn("clearCandidateWorkflowApiTrace(workflowApiTrace);", user_workflow)
@@ -1694,6 +1756,73 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         self.assertNotIn('page.on("response"', admin_response_listener)
         self.assertIn("browserNon2xxResponses.length >= 64", admin_response_listener)
         self.assertIn("browserNon2xxResponsesTruncated = true", admin_response_listener)
+        browser_route_classifier = candidate_spec.split("function candidateBrowserResponseRoute(", 1)[1].split(
+            "\n}", 1
+        )[0]
+        hero_api_route = (
+            r'if (/^\/api\/v1\/content\/game-assets\/heroes\/[^/]+\.png$/u.test(pathname)) '
+            'return "hero_image_api";'
+        )
+        rank_api_route = (
+            r'if (/^\/api\/v1\/content\/game-assets\/ranks\/[^/]+\.webp$/u.test(pathname)) '
+            'return "rank_image_api";'
+        )
+        generic_api_route = 'if (pathname.startsWith("/api/v1/")) return "api";'
+        self.assertIn(hero_api_route, browser_route_classifier)
+        self.assertIn(rank_api_route, browser_route_classifier)
+        self.assertLess(
+            browser_route_classifier.index(hero_api_route), browser_route_classifier.index(generic_api_route)
+        )
+        self.assertLess(
+            browser_route_classifier.index(rank_api_route), browser_route_classifier.index(generic_api_route)
+        )
+        self.assertNotIn('pathname.startsWith("/api/v1/content/game-assets/")', browser_route_classifier)
+        self.assertIn('if (url.origin !== origin) return "external";', browser_route_classifier)
+        self.assertIn('if (typeof status === "number" && status >= 200 && status < 300) return;', admin_response_listener)
+        self.assertIn(
+            "same_origin_bundle_target: candidateAdminDenial.isApprovedSameOriginBundledGameAssetRedirect({",
+            admin_response_listener,
+        )
+        browser_response_route_type = candidate_spec.split("type CandidateBrowserResponseRoute =", 1)[1].split(
+            ";", 1
+        )[0]
+        for route_key in ('"hero_image_api"', '"rank_image_api"', '"api"', '"external"'):
+            self.assertIn(route_key, browser_response_route_type)
+        admin_redirect_approval = candidate_reporter.split(
+            "function isApprovedSameOriginBundledGameAssetRedirect(", 1
+        )[1].split("\n}", 1)[0]
+        self.assertIn('import { DEADLOCK_RANK_ASSET_VERSION } from "../../lib/deadlock";', candidate_spec)
+        self.assertIn("rankAssetVersion: DEADLOCK_RANK_ASSET_VERSION,", candidate_spec)
+        for redirect_guard in (
+            'routeKey === "hero_image_api" || routeKey === "rank_image_api"',
+            "typeof rankAssetVersion !== \"string\"",
+            "const expectedSourceSearch = routeKey === \"rank_image_api\" ? `?v=${rankAssetVersion}` : \"\";",
+            "source.search !== expectedSourceSearch",
+            'method !== "GET"',
+            'resourceType !== "image"',
+            "isNavigation !== false",
+            "status !== 307",
+            "redirectedFrom !== false",
+            "source.origin !== base.origin",
+            "target.origin !== base.origin",
+            r'^\/assets\/heroes\/(?:[A-Za-z0-9_-]+\.png|placeholder\.svg)$',
+            r'^\/assets\/ranks\/[A-Za-z0-9_-]+\.webp$',
+        ):
+            self.assertIn(redirect_guard, admin_redirect_approval)
+        self.assertIn('bundledImageRedirect({ routeKey: "api" })', candidate_reporter_contract)
+        self.assertIn(
+            'bundledImageRedirect({ location: "https://assets.example.invalid/Lady_Geist.png" })',
+            candidate_reporter_contract,
+        )
+        self.assertIn(
+            'sourceUrl: "https://other.invalid/api/v1/content/game-assets/heroes/Lady%20Geist.png"',
+            candidate_reporter_contract,
+        )
+        self.assertIn(
+            'sourceUrl: "https://old-sparky.com/api/v1/content/game-assets/ranks/Initiate.webp?v=20260731-1"',
+            candidate_reporter_contract,
+        )
+        self.assertIn('rankAssetVersion: "20260731-1"', candidate_reporter_contract)
         admin_probe_helper = candidate_spec.split(
             "function allowOwnedAdminNotFoundConsoleError(", 1
         )[1].split("\n}", 1)[0]
@@ -1704,9 +1833,16 @@ class CandidateWorkflowContractTests(unittest.TestCase):
             'shape.resourceType === "document"',
             "shape.isMainFrameGet",
             "shape.noRedirect",
-            "soleLedgerEntry",
+            "const hasOnlyOwnedNon2xxResponses",
             "!evidence.browserNon2xxResponsesTruncated",
-            "evidence.browserNon2xxResponses.length === 1",
+            "adminEntries.length === 1",
+            "ledger.every((record) => record === exactAdminEntry || (",
+            "record.status === 307",
+            'record.route_key === "hero_image_api" || record.route_key === "rank_image_api"',
+            'record.resource_type === "image"',
+            "!record.is_navigation",
+            "record.same_origin_bundle_target",
+            'record.method === "GET"',
             "noConsoleError || oneExpectedConsoleError",
             "evidence.pageErrors === 0",
             "evidence.failedLocalRequests.size === 0",
@@ -1714,6 +1850,7 @@ class CandidateWorkflowContractTests(unittest.TestCase):
             "cspViolationCount === 0",
         ):
             self.assertIn(invariant, admin_probe_helper)
+        self.assertNotIn('record.route_key === "api"', admin_probe_helper)
         self.assertIn('checkpoint: "admin_denial_probe"', candidate_spec)
         self.assertIn('console.info("[candidate-admin-denial-diagnostic] ", JSON.stringify({', candidate_spec)
         admin_api_guard = anonymous_journey.split(

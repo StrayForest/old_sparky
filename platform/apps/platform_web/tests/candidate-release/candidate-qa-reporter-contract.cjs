@@ -4,6 +4,51 @@ const fs = require("node:fs");
 const path = require("node:path");
 const Reporter = require("./candidate-qa-reporter.cjs");
 
+const bundledImageRedirect = (overrides = {}) => ({
+  routeKey: "hero_image_api",
+  sourceUrl: "https://old-sparky.com/api/v1/content/game-assets/heroes/Lady%20Geist.png",
+  location: "/assets/heroes/Lady_Geist.png",
+  rankAssetVersion: "20260731-1",
+  requestOrigin: "https://old-sparky.com",
+  method: "GET",
+  resourceType: "image",
+  isNavigation: false,
+  status: 307,
+  redirectedFrom: false,
+  ...overrides,
+});
+assert.equal(Reporter.isApprovedSameOriginBundledGameAssetRedirect(bundledImageRedirect()), true);
+assert.equal(Reporter.isApprovedSameOriginBundledGameAssetRedirect(bundledImageRedirect({
+  routeKey: "rank_image_api",
+  sourceUrl: "https://old-sparky.com/api/v1/content/game-assets/ranks/Initiate.webp?v=20260731-1",
+  location: "/assets/ranks/Initiate.webp",
+})), true);
+for (const invalidRedirect of [
+  bundledImageRedirect({ routeKey: "api" }),
+  bundledImageRedirect({ location: "https://assets.example.invalid/Lady_Geist.png" }),
+  bundledImageRedirect({ location: "/assets/heroes/../private.png" }),
+  bundledImageRedirect({ location: "/assets/heroes/Lady_Geist.png?private=1" }),
+  bundledImageRedirect({ location: "https://user:pass@old-sparky.com/assets/heroes/Lady_Geist.png" }),
+  bundledImageRedirect({ method: "POST" }),
+  bundledImageRedirect({ resourceType: "fetch" }),
+  bundledImageRedirect({ isNavigation: true }),
+  bundledImageRedirect({ status: 308 }),
+  bundledImageRedirect({ redirectedFrom: true }),
+  bundledImageRedirect({ sourceUrl: "https://other.invalid/api/v1/content/game-assets/heroes/Lady%20Geist.png" }),
+  bundledImageRedirect({ sourceUrl: "https://old-sparky.com/api/v1/content/game-assets/ranks/Initiate.webp" }),
+  bundledImageRedirect({ sourceUrl: "https://old-sparky.com/api/v1/content/game-assets/heroes/Lady%20Geist.png?v=20260731-1" }),
+  bundledImageRedirect({ sourceUrl: "https://old-sparky.com/api/v1/content/game-assets/heroes/Lady%20Geist.png#asset" }),
+  bundledImageRedirect({ routeKey: "rank_image_api", sourceUrl: "https://old-sparky.com/api/v1/content/game-assets/ranks/Initiate.webp?v=20260731-2", location: "/assets/ranks/Initiate.webp" }),
+  bundledImageRedirect({ routeKey: "rank_image_api", sourceUrl: "https://old-sparky.com/api/v1/content/game-assets/ranks/Initiate.webp?v=20260731-1&v=20260731-1", location: "/assets/ranks/Initiate.webp" }),
+  bundledImageRedirect({ routeKey: "rank_image_api", sourceUrl: "https://old-sparky.com/api/v1/content/game-assets/ranks/Initiate.webp?v=20260731-1#asset", location: "/assets/ranks/Initiate.webp" }),
+  bundledImageRedirect({ routeKey: "rank_image_api", sourceUrl: "https://old-sparky.com/api/v1/content/game-assets/ranks/Initiate.webp?v=20260731-1", location: "/assets/ranks/Initiate.webp#asset" }),
+  bundledImageRedirect({ routeKey: "rank_image_api", sourceUrl: "https://old-sparky.com/api/v1/content/game-assets/ranks/Initiate.webp?v=20260731-1", location: "/assets/ranks/Initiate.webp?asset=1" }),
+  bundledImageRedirect({ routeKey: "rank_image_api", rankAssetVersion: "20260731-2", sourceUrl: "https://old-sparky.com/api/v1/content/game-assets/ranks/Initiate.webp?v=20260731-1", location: "/assets/ranks/Initiate.webp" }),
+  bundledImageRedirect({ routeKey: "rank_image_api", sourceUrl: "https://old-sparky.com/api/v1/content/game-assets/ranks/Initiate.webp?v=20260731-1", location: "/assets/heroes/Lady_Geist.png" }),
+]) {
+  assert.equal(Reporter.isApprovedSameOriginBundledGameAssetRedirect(invalidRedirect), false);
+}
+
 const publicRequired = [
   "candidate:artifact-identity",
   "candidate:anonymous-public-routes",
@@ -1308,6 +1353,18 @@ assert.equal(workflowLaterUiFailure.status, "failed");
 assert.match(reporterOutput,
   /checkpoint=bracket_player_reload api_operation=none api_stage=none expected_status=unavailable actual_status=unavailable error_class=assertion/u);
 
+const workflowOrganizerReloadFailure = workflowCheckpointReport("failed", [workflowCheckpointEvent(workflowCheckpointPayload({
+  checkpoint: "bracket_organizer_reload",
+  api_operation: "none",
+  api_stage: "none",
+  expected_status: "unavailable",
+  actual_status: "unavailable",
+  error_class: "assertion",
+}))]);
+assert.equal(workflowOrganizerReloadFailure.status, "failed");
+assert.match(reporterOutput,
+  /checkpoint=bracket_organizer_reload api_operation=none api_stage=none expected_status=unavailable actual_status=unavailable error_class=assertion/u);
+
 const workflowPlayerClockInstallFailure = workflowCheckpointReport("failed", [workflowCheckpointEvent(workflowCheckpointPayload({
   checkpoint: "player_clock_install",
   api_operation: "none",
@@ -1402,7 +1459,7 @@ const adminDenialPayload = (overrides = {}) => ({
   non_2xx_count: 1,
   non_2xx_truncated: false,
   non_2xx_responses: [
-    { route_key: "admin_page", status: 404, resource_type: "document", is_navigation: true, count: 1 },
+    { route_key: "admin_page", status: 404, resource_type: "document", is_navigation: true, same_origin_bundle_target: false, count: 1 },
   ],
   admin_404_count: 1,
   console_404_count: 1,
@@ -1432,8 +1489,30 @@ const adminDenialFailure = adminDenialFailureReport("failed", [
 assert.equal(adminDenialFailure.status, "failed");
 assert.equal((reporterOutput.match(/\[candidate-admin-denial-diagnostic-safe\]/gu) ?? []).length, 1);
 assert.match(reporterOutput,
-  /journey=candidate:anonymous-public-routes@desktop-chromium project=desktop-chromium checkpoint=admin_denial_probe api_status=200 browser_status=404 browser_route_key=admin_page browser_resource_type=document browser_is_main_frame_get=true browser_no_redirect=true non_2xx_count=1 non_2xx_truncated=false non_2xx_responses=admin_page:404:document:navigation:1 admin_404_count=1 console_404_count=1 console_other_count=0 console_truncated=false failed_local_count=0 external_origin_count=0 page_error_count=0 csp_violation_count=0/u);
+  /journey=candidate:anonymous-public-routes@desktop-chromium project=desktop-chromium checkpoint=admin_denial_probe api_status=200 browser_status=404 browser_route_key=admin_page browser_resource_type=document browser_is_main_frame_get=true browser_no_redirect=true non_2xx_count=1 non_2xx_truncated=false non_2xx_responses=admin_page:404:document:navigation:false:1 admin_404_count=1 console_404_count=1 console_other_count=0 console_truncated=false failed_local_count=0 external_origin_count=0 page_error_count=0 csp_violation_count=0/u);
 assert.doesNotMatch(reporterOutput, /candidate-admin-denial-diagnostic\] /u);
+
+const adminDenialBundledImageRedirects = adminDenialFailureReport("failed", [adminDenialEvent(adminDenialPayload({
+  non_2xx_count: 3,
+  non_2xx_responses: [
+    { route_key: "admin_page", status: 404, resource_type: "document", is_navigation: true, same_origin_bundle_target: false, count: 1 },
+    { route_key: "hero_image_api", status: 307, resource_type: "image", is_navigation: false, same_origin_bundle_target: true, count: 1 },
+    { route_key: "rank_image_api", status: 307, resource_type: "image", is_navigation: false, same_origin_bundle_target: true, count: 1 },
+  ],
+}))]);
+assert.equal(adminDenialBundledImageRedirects.status, "failed");
+assert.match(reporterOutput,
+  /non_2xx_count=3 non_2xx_truncated=false non_2xx_responses=admin_page:404:document:navigation:false:1,hero_image_api:307:image:subresource:true:1,rank_image_api:307:image:subresource:true:1/u);
+
+const adminDenialUnknownApiRedirect = adminDenialFailureReport("failed", [adminDenialEvent(adminDenialPayload({
+  non_2xx_count: 2,
+  non_2xx_responses: [
+    { route_key: "admin_page", status: 404, resource_type: "document", is_navigation: true, same_origin_bundle_target: false, count: 1 },
+    { route_key: "api", status: 307, resource_type: "image", is_navigation: false, same_origin_bundle_target: false, count: 1 },
+  ],
+}))]);
+assert.equal(adminDenialUnknownApiRedirect.status, "failed");
+assert.match(reporterOutput, /api:307:image:subresource:false:1/u);
 
 const adminApiFailure = adminDenialFailureReport("failed", [adminDenialEvent(adminDenialPayload({
   api_status: 503,
@@ -1468,7 +1547,7 @@ const adminDenialRejectedProof = adminDenialFailureReport("failed", [adminDenial
   non_2xx_count: 255,
   non_2xx_truncated: true,
   non_2xx_responses: [
-    { route_key: "external", status: 500, resource_type: "fetch", is_navigation: false, count: 1 },
+    { route_key: "external", status: 500, resource_type: "fetch", is_navigation: false, same_origin_bundle_target: false, count: 1 },
   ],
   admin_404_count: 0,
   console_404_count: 3,
@@ -1488,8 +1567,8 @@ const adminDenialSaturatedCounters = adminDenialFailureReport("failed", [adminDe
   non_2xx_count: 255,
   non_2xx_truncated: true,
   non_2xx_responses: [
-    { route_key: "admin_page", status: 404, resource_type: "document", is_navigation: true, count: 255 },
-    { route_key: "external", status: 503, resource_type: "fetch", is_navigation: false, count: 255 },
+    { route_key: "admin_page", status: 404, resource_type: "document", is_navigation: true, same_origin_bundle_target: false, count: 255 },
+    { route_key: "external", status: 503, resource_type: "fetch", is_navigation: false, same_origin_bundle_target: false, count: 255 },
   ],
   admin_404_count: 255,
   console_404_count: 255,
@@ -1497,7 +1576,7 @@ const adminDenialSaturatedCounters = adminDenialFailureReport("failed", [adminDe
 }))]);
 assert.equal(adminDenialSaturatedCounters.status, "failed");
 assert.match(reporterOutput,
-  /non_2xx_count=255 non_2xx_truncated=true non_2xx_responses=admin_page:404:document:navigation:255,external:503:fetch:subresource:255 admin_404_count=255 console_404_count=255/u);
+  /non_2xx_count=255 non_2xx_truncated=true non_2xx_responses=admin_page:404:document:navigation:false:255,external:503:fetch:subresource:false:255 admin_404_count=255 console_404_count=255/u);
 assert.match(reporterOutput, /csp_violation_count=unavailable/u);
 
 const adminDenialPass = adminDenialFailureReport("passed");
@@ -1535,6 +1614,14 @@ const invalidAdminDenialEvents = [
   adminDenialEvent(invalidAdminDenial((payload) => { payload.non_2xx_responses[0].status = "unavailable"; })),
   adminDenialEvent(invalidAdminDenial((payload) => { payload.non_2xx_responses[0].resource_type = "private-type"; })),
   adminDenialEvent(invalidAdminDenial((payload) => { payload.non_2xx_responses[0].is_navigation = "true"; })),
+  adminDenialEvent(invalidAdminDenial((payload) => { payload.non_2xx_responses[0].same_origin_bundle_target = "true"; })),
+  adminDenialEvent(invalidAdminDenial((payload) => {
+    payload.non_2xx_responses[0].route_key = "api";
+    payload.non_2xx_responses[0].status = 307;
+    payload.non_2xx_responses[0].resource_type = "image";
+    payload.non_2xx_responses[0].is_navigation = false;
+    payload.non_2xx_responses[0].same_origin_bundle_target = true;
+  })),
   adminDenialEvent(invalidAdminDenial((payload) => { payload.non_2xx_responses[0].count = 0; })),
   adminDenialEvent(invalidAdminDenial((payload) => { payload.non_2xx_responses.push(...Array(8).fill(payload.non_2xx_responses[0])); })),
   adminDenialEvent(invalidAdminDenial((payload) => { payload.non_2xx_count = 2; })),

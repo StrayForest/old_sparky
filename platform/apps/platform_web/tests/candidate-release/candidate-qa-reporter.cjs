@@ -284,6 +284,7 @@ const WORKFLOW_CHECKPOINTS = new Set([
   "match_schedule_no_refetch_check",
   "bracket_player_reload",
   "bracket_schedule_display",
+  "bracket_organizer_reload",
   "bracket_match_card_lookup",
   "bracket_home_score_fill",
   "bracket_away_score_fill",
@@ -325,11 +326,20 @@ const ADMIN_DENIAL_DIAGNOSTIC_KEYS = new Set([
   "page_error_count",
   "csp_violation_count",
 ]);
-const ADMIN_DENIAL_RESPONSE_KEYS = new Set(["route_key", "status", "resource_type", "is_navigation", "count"]);
+const ADMIN_DENIAL_RESPONSE_KEYS = new Set([
+  "route_key",
+  "status",
+  "resource_type",
+  "is_navigation",
+  "same_origin_bundle_target",
+  "count",
+]);
 const ADMIN_DENIAL_ROUTE_KEYS = new Set([
   "admin_page",
   "public_page",
   "api",
+  "hero_image_api",
+  "rank_image_api",
   "asset",
   "next_static",
   "next_runtime",
@@ -342,6 +352,8 @@ const ADMIN_DENIAL_RESPONSE_ROUTE_KEYS = new Set([
   "admin_page",
   "public_page",
   "api",
+  "hero_image_api",
+  "rank_image_api",
   "asset",
   "next_static",
   "next_runtime",
@@ -349,8 +361,66 @@ const ADMIN_DENIAL_RESPONSE_ROUTE_KEYS = new Set([
   "external",
   "invalid",
 ]);
+const ADMIN_DENIAL_IMAGE_REDIRECT_ROUTE_KEYS = new Set(["hero_image_api", "rank_image_api"]);
 const ADMIN_DENIAL_STATUSES = new Set(["unavailable", "invalid"]);
 const ADMIN_DENIAL_RESPONSE_STATUSES = new Set(["invalid"]);
+
+function isApprovedSameOriginBundledGameAssetRedirect(input) {
+  if (!input || typeof input !== "object") return false;
+  const {
+    routeKey,
+    sourceUrl,
+    location,
+    rankAssetVersion,
+    requestOrigin,
+    method,
+    resourceType,
+    isNavigation,
+    status,
+    redirectedFrom,
+  } = input;
+  if (!(routeKey === "hero_image_api" || routeKey === "rank_image_api")
+    || typeof sourceUrl !== "string"
+    || typeof location !== "string"
+    || location.length < 1
+    || location.length > 2048
+    || /[\u0000-\u0020\\]/u.test(location)
+    || typeof requestOrigin !== "string"
+    || method !== "GET"
+    || resourceType !== "image"
+    || isNavigation !== false
+    || status !== 307
+    || redirectedFrom !== false) return false;
+  try {
+    if (typeof rankAssetVersion !== "string" || !/^[A-Za-z0-9_-]{1,32}$/u.test(rankAssetVersion)) return false;
+    const base = new URL(requestOrigin);
+    if (base.origin !== requestOrigin
+      || base.username
+      || base.password
+      || base.pathname !== "/"
+      || base.search
+      || base.hash) return false;
+    const source = new URL(sourceUrl);
+    const expectedSourceSearch = routeKey === "rank_image_api" ? `?v=${rankAssetVersion}` : "";
+    if (source.origin !== base.origin || source.username || source.password
+      || source.search !== expectedSourceSearch || source.hash) return false;
+    const expectedSourcePath = routeKey === "hero_image_api"
+      ? /^\/api\/v1\/content\/game-assets\/heroes\/[^/]+\.png$/u
+      : /^\/api\/v1\/content\/game-assets\/ranks\/[^/]+\.webp$/u;
+    if (!expectedSourcePath.test(source.pathname)) return false;
+    const target = new URL(location, base);
+    if (target.origin !== base.origin
+      || target.username
+      || target.password
+      || target.search
+      || target.hash) return false;
+    return routeKey === "hero_image_api"
+      ? /^\/assets\/heroes\/(?:[A-Za-z0-9_-]+\.png|placeholder\.svg)$/u.test(target.pathname)
+      : /^\/assets\/ranks\/[A-Za-z0-9_-]+\.webp$/u.test(target.pathname);
+  } catch {
+    return false;
+  }
+}
 const RESULT_STATUSES = new Set(["passed", "failed", "timedOut", "interrupted", "skipped"]);
 const FAILURE_STATUSES = new Set(["failed", "timedOut", "interrupted"]);
 const FAILURE_ERROR_CLASSES = new Set([
@@ -746,9 +816,15 @@ function safeAdminDenialDiagnostic(line, identity) {
         || (Number.isSafeInteger(response.status) && response.status >= 100 && response.status <= 599))
       || !REQUEST_FAILURE_RESOURCE_TYPES.has(response.resource_type)
       || typeof response.is_navigation !== "boolean"
+      || typeof response.same_origin_bundle_target !== "boolean"
+      || (response.same_origin_bundle_target
+        && (!ADMIN_DENIAL_IMAGE_REDIRECT_ROUTE_KEYS.has(response.route_key)
+          || response.status !== 307
+          || response.resource_type !== "image"
+          || response.is_navigation))
       || !boundedCount(response.count, 255)
       || response.count < 1) return null;
-    const key = `${response.route_key}:${response.status}:${response.resource_type}:${response.is_navigation}`;
+    const key = `${response.route_key}:${response.status}:${response.resource_type}:${response.is_navigation}:${response.same_origin_bundle_target}`;
     if (seenResponses.has(key)) return null;
     seenResponses.add(key);
     responseCount += response.count;
@@ -767,7 +843,8 @@ function safeAdminDenialDiagnostic(line, identity) {
 
   const responses = payload.non_2xx_responses.map((response) => (
     `${response.route_key}:${response.status}:${response.resource_type}`
-    + `:${response.is_navigation ? "navigation" : "subresource"}:${response.count}`
+    + `:${response.is_navigation ? "navigation" : "subresource"}`
+    + `:${response.same_origin_bundle_target}:${response.count}`
   )).join(",") || "none";
   return `[candidate-admin-denial-diagnostic-safe] journey=${identity.id}`
     + ` project=${project} checkpoint=admin_denial_probe`
@@ -1842,4 +1919,5 @@ class CandidateQaReporter {
 
 CandidateQaReporter.settleCandidateLifecycle = settleCandidateLifecycle;
 CandidateQaReporter.createCandidateRequestCancellationTracker = createCandidateRequestCancellationTracker;
+CandidateQaReporter.isApprovedSameOriginBundledGameAssetRedirect = isApprovedSameOriginBundledGameAssetRedirect;
 module.exports = CandidateQaReporter;
