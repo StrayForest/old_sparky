@@ -18,8 +18,12 @@ const publicManifestFile = requiredEnv("PLATFORM_CANDIDATE_PUBLIC_FIXTURE_MANIFE
 const identityFile = path.join(releaseRoot, "RELEASE.json");
 
 function tournamentIdentity(testInfo: TestInfo, kind: "public" | "user"): { name: string; description: string } {
+  const compactIdentity = createHash("sha256")
+    .update(`${marker}\0${kind}\0${testInfo.project.name}`)
+    .digest("hex")
+    .slice(0, 21);
   return {
-    name: `Candidate QA ${marker} ${kind} ${testInfo.project.name}`,
+    name: `CQA-${compactIdentity}`,
     description: `Candidate acceptance marker ${marker} ${kind} ${testInfo.project.name}`,
   };
 }
@@ -212,7 +216,17 @@ function loadSessions(): SessionFixture {
   }
   const created = Date.parse(data.created_at);
   const expires = Date.parse(data.expires_at);
-  if (!Number.isFinite(created) || !Number.isFinite(expires) || created > Date.now() + 60_000 || created < Date.now() - 5 * 60_000 || expires < Date.now() + 5 * 60_000 || expires - created > 60 * 60_000) {
+  const now = Date.now();
+  const fixtureLifetime = expires - created;
+  if (
+    !Number.isFinite(created)
+    || !Number.isFinite(expires)
+    || created > now + 60_000
+    || created < now - 45 * 60_000
+    || expires < now + 5 * 60_000
+    || fixtureLifetime <= 0
+    || fixtureLifetime > 45 * 60_000
+  ) {
     throw new Error("Candidate session lifetime is invalid.");
   }
   return data as unknown as SessionFixture;
@@ -757,10 +771,8 @@ test("candidate:public-content-rendering", async ({ page }) => {
   await expect(page.locator(".patch-section")).toHaveCount(currentPatch.sections.length + 2);
   const objectiveIcons = page.locator(".patch-objective-image");
   await expect(objectiveIcons).toHaveCount(2);
-  await expect.poll(() => objectiveIcons.evaluateAll((items) => items.every((element) => {
-    const image = element as HTMLImageElement;
-    return image.complete && image.naturalWidth > 0;
-  }))).toBe(true);
+  await expectDecodedCandidateImage(objectiveIcons.nth(0));
+  await expectDecodedCandidateImage(objectiveIcons.nth(1));
   const currentSources = await objectiveIcons.evaluateAll((items) => items.map((element) => (element as HTMLImageElement).currentSrc));
   expect(currentSources).toEqual(publicFixtures.manifest.image_probes.map((entry) => entry.url));
   await page.setViewportSize({ width: 390, height: 844 });
@@ -836,7 +848,9 @@ test("candidate:user-workflow", async ({ browser }, testInfo) => {
     await playerPage.getByTestId("profile-pill-phantom").click();
     await playerPage.getByTestId("profile-pill-vi").click();
     await playerPage.getByTestId("profile-pill-1501-2000").click();
-    await playerPage.getByTestId("profile-pill-carry").click();
+    const carryRole = playerPage.getByTestId("profile-pill-carry");
+    await expect(carryRole).toHaveClass(/(?:^|\s)active(?:\s|$)/u);
+    await playerPage.getByTestId("profile-pill-support").click();
     await playerPage.getByRole("button", { name: "Abrams", exact: true }).click();
     await playerPage.getByRole("button", { name: "Apollo", exact: true }).click();
     await playerPage.getByRole("button", { name: "Bebop", exact: true }).click();
@@ -879,7 +893,7 @@ test("candidate:user-workflow", async ({ browser }, testInfo) => {
     await apiJson(organizer, "POST", `/tournaments/${slug}/deadlock/ready-check/vote`, { choice: "yes" });
     for (const context of helpers) await apiJson(context, "POST", `/tournaments/${slug}/deadlock/ready-check/vote`, { choice: "yes" });
     await apiJson(organizer, "POST", `/tournaments/${slug}/deadlock/ready-check/close`);
-    await apiJson(organizer, "POST", `/tournaments/${slug}/deadlock/captain-round/start`, { teams_count: 2 });
+    await apiJson(organizer, "POST", `/tournaments/${slug}/deadlock/captain-round/start`, { teams_count: 2 }, 201);
     await apiJson(organizer, "POST", `/tournaments/${slug}/deadlock/auto-assignment/run-async`, undefined, 202);
     const deadline = Date.now() + 60_000;
     let run: { id: string; status: string; teams: unknown[] } | null = null;

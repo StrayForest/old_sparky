@@ -185,6 +185,119 @@ class CandidateWorkflowContractTests(unittest.TestCase):
                 env={"CHROME_DEVEL_SANDBOX": "/fixed/helper"}, timeout=9, state=state,
             )
         self.assertTrue(state["process_group_empty"])
+
+        worker_node = candidate_acceptance._candidate_task_worker_node("123456789-2", "target")
+        self.assertEqual(worker_node, "candidate-qa-123456789-2-target@localhost")
+        worker_python = Path("/candidate/venv/bin/python")
+        worker_argv = candidate_acceptance._candidate_task_worker_argv(worker_python, worker_node)
+        self.assertEqual(
+            worker_argv,
+            [
+                str(worker_python), "-m", "celery", "-A", "apps.platform_worker.worker:celery_app",
+                "worker", "--queues", "deadlock-platform-default", "--concurrency", "1",
+                "--hostname", worker_node, "--loglevel", "WARNING",
+            ],
+        )
+        self.assertNotIn("--beat", worker_argv)
+
+        worker_process = mock.Mock()
+        worker_source_env = {
+            key: f"test-value-{key.lower()}"
+            for key in candidate_acceptance._CANDIDATE_TASK_WORKER_ENV_KEYS
+        }
+        worker_source_env.update({
+            "PLATFORM_ENVIRONMENT": "test",
+            "PLATFORM_DATABASE_URL": "postgresql+asyncpg://platform_candidate:unreachable@127.0.0.1:5432/platformdb_test",
+            "PLATFORM_DB_SCHEMA": "platform",
+            "PLATFORM_REDIS_URL": "redis://127.0.0.1:6379/15",
+            "PLATFORM_CELERY_BROKER_URL": "redis://127.0.0.1:6379/14",
+            "PLATFORM_CELERY_RESULT_BACKEND": "redis://127.0.0.1:6379/13",
+            "PLATFORM_SECRET_KEY": "private-session-signing-marker",
+            "PLATFORM_SESSION_COOKIE_NAME": "private-cookie-name-marker",
+            "PLATFORM_CANDIDATE_SESSION_FILE": "/private/session-state.json",
+            "PLATFORM_CANDIDATE_REPORT": "/private/journeys.json",
+            "PLATFORM_WEB_ORIGIN": "https://private-origin.invalid",
+            "PLATFORM_API_HOST": "127.0.0.1",
+            "PLATFORM_WEB_BIND_HOST": "127.0.0.1",
+        })
+        worker_env = candidate_acceptance._candidate_task_worker_env(worker_source_env)
+        self.assertEqual(
+            set(worker_env),
+            set(candidate_acceptance._CANDIDATE_TASK_WORKER_ENV_KEYS)
+            | {"PLATFORM_RUNTIME_SERVICE", "PLATFORM_WORKER_CONCURRENCY"},
+        )
+        self.assertEqual(worker_env["PLATFORM_RUNTIME_SERVICE"], "worker")
+        self.assertEqual(worker_env["PLATFORM_WORKER_CONCURRENCY"], "1")
+        self.assertEqual(worker_env["PLATFORM_CELERY_BROKER_URL"], "redis://127.0.0.1:6379/14")
+        self.assertEqual(worker_env["PLATFORM_CELERY_RESULT_BACKEND"], "redis://127.0.0.1:6379/13")
+        for private_key in (
+            "PLATFORM_SECRET_KEY", "PLATFORM_SESSION_COOKIE_NAME", "PLATFORM_CANDIDATE_SESSION_FILE",
+            "PLATFORM_CANDIDATE_REPORT", "PLATFORM_WEB_ORIGIN", "PLATFORM_API_HOST", "PLATFORM_WEB_BIND_HOST",
+        ):
+            self.assertNotIn(private_key, worker_env)
+        worker_source = (
+            REPOSITORY_ROOT / "platform/apps/platform_worker/worker.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn("validate_platform_settings(settings, require_api_secret=False)", worker_source)
+        with mock.patch.object(candidate_acceptance.subprocess, "Popen", return_value=worker_process) as worker_popen:
+            started_worker, started_node = candidate_acceptance._start_candidate_task_worker(
+                worker_python, cwd=Path("/candidate"), env=worker_env,
+                run_id="123456789-2", role="target",
+            )
+        self.assertIs(started_worker, worker_process)
+        self.assertEqual(started_node, worker_node)
+        worker_popen.assert_called_once_with(
+            worker_argv, cwd=Path("/candidate"), env=worker_env,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+
+        worker_process.poll.return_value = None
+        with mock.patch.object(
+            candidate_acceptance.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess([], 0),
+        ) as worker_probe:
+            candidate_acceptance._wait_candidate_task_worker(
+                worker_process, python=worker_python, cwd=Path("/candidate"),
+                env=worker_env, node=worker_node, timeout=1,
+            )
+        probe_args, probe_kwargs = worker_probe.call_args
+        self.assertEqual(
+            probe_args[0],
+            [str(worker_python), "-c", candidate_acceptance._CANDIDATE_WORKER_READINESS_SCRIPT, worker_node],
+        )
+        self.assertEqual(probe_kwargs["cwd"], Path("/candidate"))
+        self.assertEqual(probe_kwargs["env"], worker_env)
+        self.assertLessEqual(probe_kwargs["timeout"], 1)
+        self.assertIs(probe_kwargs["stdout"], subprocess.DEVNULL)
+        self.assertIs(probe_kwargs["stderr"], subprocess.DEVNULL)
+        self.assertIn("inspect.ping()", candidate_acceptance._CANDIDATE_WORKER_READINESS_SCRIPT)
+        self.assertIn("inspect.active_queues()", candidate_acceptance._CANDIDATE_WORKER_READINESS_SCRIPT)
+        self.assertIn("deadlock-platform-default", candidate_acceptance._CANDIDATE_WORKER_READINESS_SCRIPT)
+        worker_probe.assert_called_once()
+
+        exited_worker = mock.Mock()
+        exited_worker.poll.return_value = 17
+        with self.assertRaises(candidate_acceptance.CandidateError) as not_ready:
+            candidate_acceptance._wait_candidate_task_worker(
+                exited_worker, python=worker_python, cwd=Path("/candidate"),
+                env=worker_env, node=worker_node, timeout=1,
+            )
+        self.assertEqual(not_ready.exception.stage_code, "candidate_services")
+        self.assertEqual(not_ready.exception.reason_code, "worker_start_failed")
+
+        runner_source = Path(candidate_acceptance.__file__).read_text(encoding="utf-8")
+        run_source = runner_source.split("def run_acceptance", 1)[1].split("\ndef main", 1)[0]
+        self.assertLess(
+            run_source.index("_terminate_candidate_process_group(task_worker"),
+            run_source.index('"cleanup", "--marker", run_id'),
+        )
+        self.assertLess(
+            run_source.index("for process in reversed(processes)"),
+            run_source.index("if fixture_setup_started and not fixture_cleanup_complete"),
+        )
+        self.assertIn("all_candidate_processes_empty", run_source)
         popen.assert_called_once_with(
             ["playwright", "test"], cwd=Path("/candidate/web"),
             env={"CHROME_DEVEL_SANDBOX": "/fixed/helper"},
@@ -1045,6 +1158,23 @@ class CandidateWorkflowContractTests(unittest.TestCase):
             REPOSITORY_ROOT / "platform/apps/platform_web/tests/candidate-release/candidate-acceptance.spec.ts"
         ).read_text(encoding="utf-8")
         self.assertIn("ignoreHTTPSErrors: false", candidate_spec)
+        tournament_identity = candidate_spec.split("function tournamentIdentity", 1)[1].split("\n}", 1)[0]
+        self.assertIn("marker}\\0${kind}\\0${testInfo.project.name}", tournament_identity)
+        self.assertIn('.slice(0, 21)', tournament_identity)
+        self.assertIn('name: `CQA-${compactIdentity}`', tournament_identity)
+        self.assertEqual(len("CQA-") + 21, 25)
+        self.assertIn('description: `Candidate acceptance marker ${marker} ${kind} ${testInfo.project.name}`', tournament_identity)
+        session_lifetime = candidate_spec.split("function loadSessions()", 1)[1].split(
+            "function readPublicFixtures()", 1
+        )[0]
+        self.assertIn("created < now - 45 * 60_000", session_lifetime)
+        self.assertIn("expires < now + 5 * 60_000", session_lifetime)
+        self.assertIn("fixtureLifetime <= 0", session_lifetime)
+        self.assertIn("fixtureLifetime > 45 * 60_000", session_lifetime)
+        self.assertNotIn("created < now - 5 * 60_000", session_lifetime)
+        self.assertIn("await expectDecodedCandidateImage(objectiveIcons.nth(0))", candidate_spec)
+        self.assertIn("await expectDecodedCandidateImage(objectiveIcons.nth(1))", candidate_spec)
+        self.assertIn('`/deadlock/captain-round/start`, { teams_count: 2 }, 201)', candidate_spec)
         session_diagnostic = candidate_spec.split("async function contextWithSession", 1)[1].split(
             "async function csrf", 1
         )[0]

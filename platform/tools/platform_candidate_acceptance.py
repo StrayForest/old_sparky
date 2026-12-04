@@ -57,6 +57,26 @@ REQUIRED_JOURNEYS = [
     for journey in _PUBLIC_JOURNEYS
     ] + ["candidate:user-workflow@desktop-chromium"]
 MAX_ARCHIVE_BYTES = 2_000_000_000
+_CANDIDATE_WORKER_QUEUE = "deadlock-platform-default"
+_CANDIDATE_TASK_WORKER_ENV_KEYS = (
+    "PATH", "HOME", "LANG", "LC_ALL", "PYTHONPATH", "PLATFORM_ROOT_DIR",
+    "PLATFORM_APP_DIR", "PLATFORM_SHARED_DIR", "PLATFORM_PYTHON_BIN",
+    "PLATFORM_ENVIRONMENT", "PLATFORM_LOG_LEVEL", "PLATFORM_DATABASE_URL",
+    "PLATFORM_DB_SCHEMA", "PLATFORM_REDIS_URL", "PLATFORM_CELERY_BROKER_URL",
+    "PLATFORM_CELERY_RESULT_BACKEND",
+)
+_CANDIDATE_WORKER_READINESS_SCRIPT = (
+    "import sys; "
+    "from apps.platform_worker.worker import celery_app; "
+    "node = sys.argv[1]; "
+    "inspect = celery_app.control.inspect(timeout=5, destination=[node]); "
+    "pings = inspect.ping() or {}; queues = inspect.active_queues() or {}; "
+    "active = queues.get(node); "
+    "ready = (pings == {node: {'ok': 'pong'}} and isinstance(active, list) "
+    "and len(active) == 1 and isinstance(active[0], dict) "
+    "and active[0].get('name') == 'deadlock-platform-default'); "
+    "raise SystemExit(0 if ready else 1)"
+)
 CHROMIUM_SANDBOX_INSTALL_ROOT = Path("/usr/local/lib")
 CHROMIUM_SANDBOX_DIRECTORY_MODE = 0o711
 CHROMIUM_SANDBOX_FILE_MODE = 0o4755
@@ -509,6 +529,9 @@ CANDIDATE_ERROR_REASONS = frozenset({
     "migration_failed",
     "api_start_failed",
     "web_start_failed",
+    "worker_start_failed",
+    "worker_readiness_failed",
+    "worker_unavailable",
     "service_readiness_failed",
     "gateway_setup_failed",
     "fixture_setup_failed",
@@ -616,6 +639,114 @@ def _run(
             stage_code=stage_code,
             reason_code=reason_code,
         )
+
+
+def _candidate_task_worker_node(run_id: str, role: str) -> str:
+    if re.fullmatch(r"[1-9][0-9]{0,31}-[1-9][0-9]{0,8}", run_id) is None or role not in {"target", "baseline"}:
+        raise CandidateError(
+            "candidate worker identity is malformed",
+            stage_code="candidate_services",
+            reason_code="worker_start_failed",
+        )
+    return f"candidate-qa-{run_id}-{role}@localhost"
+
+
+def _candidate_task_worker_env(source: dict[str, str]) -> dict[str, str]:
+    if any(key not in source for key in _CANDIDATE_TASK_WORKER_ENV_KEYS):
+        raise CandidateError(
+            "candidate task worker environment is incomplete",
+            stage_code="candidate_services",
+            reason_code="worker_start_failed",
+        )
+    worker_env = {key: source[key] for key in _CANDIDATE_TASK_WORKER_ENV_KEYS}
+    worker_env["PLATFORM_RUNTIME_SERVICE"] = "worker"
+    worker_env["PLATFORM_WORKER_CONCURRENCY"] = "1"
+    if (
+        worker_env["PLATFORM_ENVIRONMENT"] != "test"
+        or worker_env["PLATFORM_DB_SCHEMA"] != "platform"
+        or worker_env["PLATFORM_REDIS_URL"] != "redis://127.0.0.1:6379/15"
+        or worker_env["PLATFORM_CELERY_BROKER_URL"] != "redis://127.0.0.1:6379/14"
+        or worker_env["PLATFORM_CELERY_RESULT_BACKEND"] != "redis://127.0.0.1:6379/13"
+    ):
+        raise CandidateError(
+            "candidate task worker environment is not isolated",
+            stage_code="candidate_services",
+            reason_code="worker_start_failed",
+        )
+    return worker_env
+
+
+def _candidate_task_worker_argv(python: Path, node: str) -> list[str]:
+    return [
+        str(python), "-m", "celery", "-A", "apps.platform_worker.worker:celery_app",
+        "worker", "--queues", _CANDIDATE_WORKER_QUEUE, "--concurrency", "1",
+        "--hostname", node, "--loglevel", "WARNING",
+    ]
+
+
+def _start_candidate_task_worker(
+    python: Path, *, cwd: Path, env: dict[str, str], run_id: str, role: str,
+) -> tuple[subprocess.Popen[bytes], str]:
+    node = _candidate_task_worker_node(run_id, role)
+    try:
+        process = subprocess.Popen(
+            _candidate_task_worker_argv(python, node), cwd=cwd, env=env,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise CandidateError(
+            "candidate task worker could not start",
+            stage_code="candidate_services",
+            reason_code="worker_start_failed",
+        ) from exc
+    return process, node
+
+
+def _wait_candidate_task_worker(
+    process: subprocess.Popen[bytes], *, python: Path, cwd: Path, env: dict[str, str], node: str,
+    timeout: float = 30,
+) -> None:
+    probe = [str(python), "-c", _CANDIDATE_WORKER_READINESS_SCRIPT, node]
+    deadline = time.monotonic() + timeout
+    while True:
+        if process.poll() is not None:
+            raise CandidateError(
+                "candidate task worker exited before readiness",
+                stage_code="candidate_services",
+                reason_code="worker_start_failed",
+            )
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise CandidateError(
+                "candidate task worker did not become ready",
+                stage_code="candidate_services",
+                reason_code="worker_readiness_failed",
+            )
+        try:
+            result = subprocess.run(
+                probe, cwd=cwd, env=env, timeout=min(12, remaining), check=False,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+        except subprocess.TimeoutExpired:
+            result = None
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise CandidateError(
+                "candidate task worker readiness is unavailable",
+                stage_code="candidate_services",
+                reason_code="worker_unavailable",
+            ) from exc
+        if result is not None and result.returncode == 0:
+            return
+        if process.poll() is not None:
+            raise CandidateError(
+                "candidate task worker exited before readiness",
+                stage_code="candidate_services",
+                reason_code="worker_start_failed",
+            )
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(0.5, remaining))
 
 
 def _sudo_python(script: str, data: bytes = b"") -> None:
@@ -1018,7 +1149,9 @@ def _process_group_exists(process_group_id: int) -> bool:
     return True
 
 
-def _terminate_browser_process_group(process: subprocess.Popen[bytes]) -> bool:
+def _terminate_candidate_process_group(
+    process: subprocess.Popen[bytes], *, wait_timeout: float = 5,
+) -> bool:
     process_group_id = process.pid
     if _process_group_exists(process_group_id):
         try:
@@ -1026,14 +1159,14 @@ def _terminate_browser_process_group(process: subprocess.Popen[bytes]) -> bool:
         except ProcessLookupError:
             pass
         try:
-            process.wait(timeout=5)
+            process.wait(timeout=wait_timeout)
         except subprocess.TimeoutExpired:
             try:
                 os.killpg(process_group_id, signal.SIGKILL)
             except ProcessLookupError:
                 pass
             try:
-                process.wait(timeout=5)
+                process.wait(timeout=wait_timeout)
             except subprocess.TimeoutExpired:
                 return False
         deadline = time.monotonic() + 5
@@ -1048,6 +1181,10 @@ def _terminate_browser_process_group(process: subprocess.Popen[bytes]) -> bool:
             while _process_group_exists(process_group_id) and time.monotonic() < deadline:
                 time.sleep(0.05)
     return not _process_group_exists(process_group_id)
+
+
+def _terminate_browser_process_group(process: subprocess.Popen[bytes]) -> bool:
+    return _terminate_candidate_process_group(process)
 
 
 def _run_browser_tests(
@@ -1732,6 +1869,7 @@ def run_acceptance(args: argparse.Namespace) -> None:
     fixture_env = dict(child_env)
     fixture_env["PLATFORM_CANDIDATE_POSTGRES_SERVER_ADDR"] = postgres_server_address
     processes: list[subprocess.Popen[bytes]] = []
+    task_worker: subprocess.Popen[bytes] | None = None
     gateway: CandidateGateway | None = None
     fixture_setup_started = False
     fixture_cleanup_complete = False
@@ -1777,6 +1915,7 @@ def run_acceptance(args: argparse.Namespace) -> None:
             env=child_env, timeout=600, stage_code="database_migration", reason_code="migration_failed",
         )
         current_stage = "candidate_services"
+        worker_env = _candidate_task_worker_env(child_env)
         api = subprocess.Popen([str(candidate / "tools" / "platform_run_api.sh")], cwd=candidate,
                                env=child_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                start_new_session=True)
@@ -1787,6 +1926,13 @@ def run_acceptance(args: argparse.Namespace) -> None:
         processes.append(web)
         _wait_http("http://127.0.0.1:8010/api/v1/health/ready", timeout=90, env=child_env)
         _wait_http("http://127.0.0.1:3000/", timeout=90, env=child_env)
+        task_worker, worker_node = _start_candidate_task_worker(
+            venv / "bin" / "python", cwd=candidate, env=worker_env, run_id=run_id, role=args.role,
+        )
+        processes.append(task_worker)
+        _wait_candidate_task_worker(
+            task_worker, python=venv / "bin" / "python", cwd=candidate, env=worker_env, node=worker_node,
+        )
         current_stage = "candidate_gateway"
         gateway = CandidateGateway(("127.0.0.1", 8443), candidate, 8010, 3000)
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -1816,6 +1962,21 @@ def run_acceptance(args: argparse.Namespace) -> None:
              "tests/candidate-release/playwright.config.ts"],
             cwd=web_dir, env=browser_env, timeout=2400, state=browser_process_state,
         )
+        if task_worker is not None:
+            try:
+                task_worker_stopped = _terminate_candidate_process_group(task_worker, wait_timeout=10)
+            except Exception as exc:
+                raise CandidateError(
+                    "candidate task worker process group could not be reaped",
+                    stage_code="candidate_services",
+                    reason_code="cleanup_failed",
+                ) from exc
+            if not task_worker_stopped:
+                raise CandidateError(
+                    "candidate task worker process group did not exit",
+                    stage_code="candidate_services",
+                    reason_code="cleanup_failed",
+                )
         current_stage = "public_fixture"
         _run([str(venv / "bin" / "python"), str(fixture), "cleanup", "--marker", run_id,
               "--receipt", str(receipt_path)], cwd=candidate, env=fixture_env, timeout=180,
@@ -1876,12 +2037,7 @@ def run_acceptance(args: argparse.Namespace) -> None:
         raise primary_error from exc
     finally:
         cleanup_errors: list[str] = []
-        if fixture_setup_started and not fixture_cleanup_complete and receipt_path.exists():
-            try:
-                _run([str(venv / "bin" / "python"), str(fixture), "cleanup", "--marker", run_id,
-                      "--receipt", str(receipt_path)], cwd=candidate, env=fixture_env, timeout=180)
-            except Exception:
-                cleanup_errors.append("fixture cleanup could not prove absence")
+        candidate_process_groups_empty = True
         if gateway:
             try:
                 gateway.shutdown()
@@ -1891,30 +2047,43 @@ def run_acceptance(args: argparse.Namespace) -> None:
                 gateway.server_close()
             except Exception:
                 cleanup_errors.append("candidate gateway socket close failed")
-        for process in reversed(processes):
-            if process.poll() is None:
-                try:
-                    os.killpg(process.pid, signal.SIGTERM)
-                    process.wait(timeout=10)
-                except (ProcessLookupError, subprocess.TimeoutExpired):
-                    try:
-                        os.killpg(process.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    try:
-                        process.wait(timeout=10)
-                    except subprocess.TimeoutExpired:
-                        cleanup_errors.append("candidate service process did not exit")
-                except Exception:
-                    cleanup_errors.append("candidate service process cleanup failed")
-        for secret in (session_path,):
+        if gateway_thread is not None:
             try:
-                secret.unlink()
+                gateway_thread.join(timeout=5)
+            except Exception:
+                candidate_process_groups_empty = False
+                cleanup_errors.append("candidate gateway thread cleanup failed")
+            if gateway_thread.is_alive():
+                candidate_process_groups_empty = False
+                cleanup_errors.append("candidate gateway thread did not exit")
+        for process in reversed(processes):
+            try:
+                process_group_empty = _terminate_candidate_process_group(process, wait_timeout=10)
+            except Exception:
+                process_group_empty = False
+            if not process_group_empty:
+                candidate_process_groups_empty = False
+                cleanup_errors.append("candidate service process group did not exit")
+        all_candidate_processes_empty = candidate_process_groups_empty and browser_process_state["process_group_empty"]
+        if fixture_setup_started and not fixture_cleanup_complete:
+            if all_candidate_processes_empty and receipt_path.exists():
+                try:
+                    _run([str(venv / "bin" / "python"), str(fixture), "cleanup", "--marker", run_id,
+                          "--receipt", str(receipt_path)], cwd=candidate, env=fixture_env, timeout=180,
+                         stage_code="public_fixture", reason_code="fixture_setup_failed")
+                    fixture_cleanup_complete = True
+                except Exception:
+                    cleanup_errors.append("fixture cleanup could not prove absence")
+            else:
+                cleanup_errors.append("fixture cleanup deferred until candidate process groups exit")
+        if all_candidate_processes_empty:
+            try:
+                session_path.unlink()
             except FileNotFoundError:
                 pass
             except OSError:
                 cleanup_errors.append("candidate session secret cleanup failed")
-        if hosts_original is not None:
+        if hosts_original is not None and all_candidate_processes_empty:
             try:
                 _sudo_python(
                     "import os, pathlib; p=pathlib.Path('/etc/hosts'); incoming=__import__('sys').stdin.buffer.read(); "
@@ -1923,13 +2092,14 @@ def run_acceptance(args: argparse.Namespace) -> None:
                 )
             except Exception:
                 cleanup_errors.append("candidate hosts alias restoration failed")
-        try:
-            subprocess.run(["sudo", "-n", "rm", "-f", "--", str(trusted_ca)], check=True, timeout=30,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            subprocess.run(["sudo", "-n", "update-ca-certificates"], check=True, timeout=30,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except (FileNotFoundError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
-            cleanup_errors.append("candidate CA cleanup failed")
+        if all_candidate_processes_empty:
+            try:
+                subprocess.run(["sudo", "-n", "rm", "-f", "--", str(trusted_ca)], check=True, timeout=30,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.run(["sudo", "-n", "update-ca-certificates"], check=True, timeout=30,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except (FileNotFoundError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                cleanup_errors.append("candidate CA cleanup failed")
         if not browser_process_state["process_group_empty"]:
             cleanup_errors.append("candidate browser processes did not exit; sandbox helper retained")
         elif chromium_sandbox_installed:
@@ -1939,10 +2109,11 @@ def run_acceptance(args: argparse.Namespace) -> None:
                 )
             except Exception:
                 cleanup_errors.append("candidate Chromium sandbox helper cleanup failed")
-        if browser_process_state["process_group_empty"]:
+        fixture_state_closed = not fixture_setup_started or fixture_cleanup_complete
+        if all_candidate_processes_empty and fixture_state_closed:
             shutil.rmtree(root, ignore_errors=True)
         else:
-            cleanup_errors.append("candidate acceptance workspace retained for live browser processes")
+            cleanup_errors.append("candidate acceptance workspace retained until process and fixture cleanup are proven")
         if cleanup_errors:
             if primary_error is not None:
                 primary_error.cleanup_failed = True

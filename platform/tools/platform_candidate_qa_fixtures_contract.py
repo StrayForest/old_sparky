@@ -8,9 +8,9 @@ import tempfile
 import unittest
 import hashlib
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
-from pydantic import EmailStr, TypeAdapter
+from pydantic import EmailStr, TypeAdapter, ValidationError
 
 from tools import platform_candidate_qa_fixtures as fixtures
 
@@ -62,6 +62,69 @@ class CandidateQaFixtureInputContractTests(unittest.TestCase):
             fixtures._identity_digest({"database": "platformdb_candidate", "schema": "platform"}),
             fixtures._identity_digest({"schema": "platform", "database": "platformdb_candidate"}),
         )
+
+    def test_candidate_profile_roles_match_backend_allowlist_and_update_bounds(self) -> None:
+        from apps.platform_api.app.api.schemas import DeadlockProfileUpdateRequest
+        from python_packages.platform_domain.deadlock.constants import ROLE_OPTIONS
+        from python_packages.platform_domain.deadlock.registration import normalize_roles
+
+        fixture_roles = list(fixtures.CANDIDATE_PROFILE_DEFAULT_ROLES)
+        self.assertTrue(fixture_roles)
+        self.assertLessEqual(len(fixture_roles), 4)
+        self.assertTrue(all(role in ROLE_OPTIONS for role in fixture_roles))
+        self.assertEqual(normalize_roles(fixture_roles), fixture_roles)
+        self.assertEqual(normalize_roles(["carry"]), [])
+
+        final_roles = [*fixture_roles, "Support"]
+        self.assertEqual(normalize_roles(final_roles), final_roles)
+        for role_count in range(1, len(ROLE_OPTIONS) + 1):
+            with self.subTest(role_count=role_count):
+                roles = list(ROLE_OPTIONS[:role_count])
+                request = DeadlockProfileUpdateRequest(
+                    rank="Phantom",
+                    subrank=1,
+                    playtime="1501-2000",
+                    roles=roles,
+                )
+                self.assertEqual(normalize_roles(request.roles), roles)
+
+        final_request = DeadlockProfileUpdateRequest(
+            rank="Phantom",
+            subrank=1,
+            playtime="1501-2000",
+            roles=final_roles,
+        )
+        self.assertEqual(final_request.roles, final_roles)
+        for roles in ([], [*ROLE_OPTIONS, ROLE_OPTIONS[0]]):
+            with self.subTest(invalid_role_count=len(roles)):
+                with self.assertRaises(ValidationError):
+                    DeadlockProfileUpdateRequest(
+                        rank="Phantom",
+                        subrank=1,
+                        playtime="1501-2000",
+                        roles=roles,
+                    )
+
+    def test_tournament_cleanup_query_is_bound_to_run_and_organizer(self) -> None:
+        from sqlalchemy import select
+
+        from python_packages.platform_infra.models import Tournament
+
+        marker = "123456789-1"
+        other_marker = "123456790-1"
+        query = select(Tournament.id).where(
+            *fixtures._candidate_tournament_cleanup_conditions(marker),
+        )
+        bound_values = set(query.compile().params.values())
+        self.assertEqual(len(bound_values), 3)
+        self.assertIn(fixtures._marker_id(marker, "organizer"), bound_values)
+        self.assertIn(fixtures.TOURNAMENT_NAME_PREFIX, bound_values)
+        self.assertIn(f"{fixtures.TOURNAMENT_DESCRIPTION_PREFIX}{marker} ", bound_values)
+        self.assertNotIn(fixtures._marker_id(other_marker, "organizer"), bound_values)
+        self.assertNotIn(f"{fixtures.TOURNAMENT_DESCRIPTION_PREFIX}{other_marker} ", bound_values)
+        self.assertEqual(fixtures.TOURNAMENT_NAME_PREFIX, "CQA-")
+        with self.assertRaises(fixtures.FixtureError):
+            fixtures._candidate_tournament_cleanup_conditions("invalid marker")
 
     def test_postgres_server_endpoint_must_match_private_job_binding(self) -> None:
         expected_address = "10.0.0.2"
@@ -133,7 +196,7 @@ class CandidateQaFixtureInputContractTests(unittest.TestCase):
                 "player_profiles": 14,
                 "deadlock_profiles": 14,
                 "tournaments": 4,
-                "redis_keys": 7,
+                "redis_keys": 8,
             },
             "cleanup": {
                 "status": "passed",
@@ -200,7 +263,9 @@ class CandidateQaFixtureInputContractTests(unittest.TestCase):
 
 
 class CandidateQaPublicContentContractTests(unittest.IsolatedAsyncioTestCase):
-    async def test_public_details_seed_without_assets_catalog_and_preserve_sections(self) -> None:
+    async def test_public_details_block_game_assets_refresh_and_preserve_sections(self) -> None:
+        from apps.platform_api.app.services import home_content, home_content_security
+
         patch_ids = ("101", "102", "103", "104")
         index_bytes = json.dumps({
             "patches": [{"id": patch_id, "title": f"Patch {patch_id}"} for patch_id in patch_ids],
@@ -247,8 +312,9 @@ class CandidateQaPublicContentContractTests(unittest.IsolatedAsyncioTestCase):
             raise AssertionError(f"unexpected public fixture URL: {url}")
 
         class FakePipeline:
-            def __init__(self, writes: dict[str, str]) -> None:
+            def __init__(self, writes: dict[str, str], expirations: dict[str, int]) -> None:
                 self.writes = writes
+                self.expirations = expirations
 
             async def __aenter__(self) -> "FakePipeline":
                 return self
@@ -257,9 +323,10 @@ class CandidateQaPublicContentContractTests(unittest.IsolatedAsyncioTestCase):
                 return None
 
             def set(self, key: str, value: str, *, ex: int) -> None:
-                if ex != 3600:
+                if ex != fixtures.CANDIDATE_REDIS_KEY_TTL_SECONDS:
                     raise AssertionError("candidate fixture Redis TTL changed")
                 self.writes[key] = value
+                self.expirations[key] = ex
 
             async def execute(self) -> list[bool]:
                 return [True] * len(self.writes)
@@ -267,15 +334,38 @@ class CandidateQaPublicContentContractTests(unittest.IsolatedAsyncioTestCase):
         class FakeRedis:
             def __init__(self) -> None:
                 self.writes: dict[str, str] = {}
+                self.expirations: dict[str, int] = {}
                 self.closed = False
                 self.transaction: bool | None = None
+                self.deleted_keys: tuple[str, ...] = ()
 
             async def dbsize(self) -> int:
                 return 0
 
             def pipeline(self, *, transaction: bool) -> FakePipeline:
                 self.transaction = transaction
-                return FakePipeline(self.writes)
+                return FakePipeline(self.writes, self.expirations)
+
+            async def get(self, key: str) -> str | None:
+                return self.writes.get(key)
+
+            async def info(self, *, section: str) -> dict[str, str]:
+                if section != "server":
+                    raise AssertionError("candidate cleanup requested unexpected Redis info")
+                return {"run_id": "candidate-test-run"}
+
+            async def delete(self, *keys: str) -> int:
+                self.deleted_keys = keys
+                removed = 0
+                for key in keys:
+                    if key in self.writes:
+                        self.writes.pop(key)
+                        self.expirations.pop(key, None)
+                        removed += 1
+                return removed
+
+            async def exists(self, key: str) -> int:
+                return int(key in self.writes)
 
             async def aclose(self) -> None:
                 self.closed = True
@@ -293,28 +383,70 @@ class CandidateQaPublicContentContractTests(unittest.IsolatedAsyncioTestCase):
                 fixtures.fetch_public(fixture_dir, manifest_path, "a" * 40, "123456789-1")
                 manifest = fixtures._read_private_json(manifest_path)
                 seeded_count = await fixtures._seed_candidate_redis(manifest, fixture_dir)
+                seeded_snapshot = dict(fake_redis.writes)
+                seeded_expirations = dict(fake_redis.expirations)
+                with (
+                    patch.object(home_content, "redis_client", return_value=fake_redis),
+                    patch.object(home_content_security, "redis_client", return_value=fake_redis),
+                    patch.object(
+                        home_content_security,
+                        "refresh_home_content",
+                        new_callable=AsyncMock,
+                    ) as refresh_home_content,
+                ):
+                    asset_catalog = await home_content_security.get_deadlock_asset_catalog()
+                post_read_snapshot = dict(fake_redis.writes)
+                cleanup_count = await fixtures._cleanup_candidate_redis(manifest, fixture_dir)
 
+            expected_seed_keys = {
+                "platform:seo:patch-index:v1",
+                "platform:home-content:v4",
+                "platform:home-content:stale:v4",
+                fixtures.PATCH_ASSET_PENDING_RETRY_KEY,
+                *(f"platform:home-content:patch:v20:{patch_id}" for patch_id in patch_ids),
+            }
             self.assertEqual(len(fetch_calls), 7)
             self.assertEqual([url for url, _ in fetch_calls], [
                 fixtures.PATCH_INDEX_URL,
                 *(fixtures.PATCH_DETAIL_URL.format(patch_id=patch_id) for patch_id in patch_ids),
                 *fixtures.IMAGE_PROBE_URLS,
             ])
-            self.assertEqual(redis_from_url.call_args.args, ("redis://127.0.0.1:6379/15",))
-            self.assertEqual(redis_from_url.call_args.kwargs, {"decode_responses": True})
+            self.assertEqual(len(redis_from_url.call_args_list), 2)
+            for redis_call in redis_from_url.call_args_list:
+                self.assertEqual(redis_call.args, ("redis://127.0.0.1:6379/15",))
+                self.assertEqual(redis_call.kwargs, {"decode_responses": True})
             self.assertTrue(fake_redis.closed)
             self.assertIs(fake_redis.transaction, True)
-            self.assertEqual(seeded_count, 7)
-            self.assertEqual(len(fake_redis.writes), 7)
-            self.assertNotIn("platform:home-content:patch-assets:v9", fake_redis.writes)
-            self.assertEqual(set(fake_redis.writes), {
+            self.assertEqual(seeded_count, 8)
+            self.assertEqual(len(seeded_snapshot), 8)
+            self.assertEqual(set(seeded_expirations), expected_seed_keys)
+            self.assertTrue(all(
+                ttl == fixtures.CANDIDATE_REDIS_KEY_TTL_SECONDS
+                for ttl in seeded_expirations.values()
+            ))
+            self.assertEqual(seeded_snapshot[fixtures.PATCH_ASSET_PENDING_RETRY_KEY], "pending")
+            self.assertEqual(post_read_snapshot, seeded_snapshot)
+            refresh_home_content.assert_not_awaited()
+            self.assertEqual(
+                asset_catalog,
+                {"heroes": {}, "items": {}, "ranks": {}, "objectives": {}},
+            )
+            self.assertEqual(fake_redis.expirations, {})
+            self.assertEqual(cleanup_count, 0)
+            self.assertEqual(fake_redis.writes, {})
+            self.assertEqual(fake_redis.deleted_keys, (
                 "platform:seo:patch-index:v1",
+                "platform:home-content:patch-assets:v9",
+                fixtures.PATCH_ASSET_PENDING_RETRY_KEY,
                 "platform:home-content:v4",
                 "platform:home-content:stale:v4",
                 *(f"platform:home-content:patch:v20:{patch_id}" for patch_id in patch_ids),
-            })
+            ))
+            self.assertEqual(fixtures.PATCH_ASSET_PENDING_RETRY_KEY, home_content.PATCH_ASSET_PENDING_RETRY_KEY)
+            self.assertEqual(fixtures.CANDIDATE_REDIS_KEY_TTL_SECONDS, 60 * 60)
+            self.assertEqual(set(seeded_snapshot), expected_seed_keys)
             for patch_id, expected in captured_details.items():
-                stored = json.loads(fake_redis.writes[f"platform:home-content:patch:v20:{patch_id}"])
+                stored = json.loads(seeded_snapshot[f"platform:home-content:patch:v20:{patch_id}"])
                 self.assertEqual(stored, expected)
                 self.assertEqual(stored["sections"], expected["sections"])
                 self.assertEqual([section["type"] for section in stored["sections"]], ["hero", "items"])

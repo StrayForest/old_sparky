@@ -34,9 +34,10 @@ os.environ["PLATFORM_ENV_FILE"] = "/dev/null"
 MARKER_RE = re.compile(r"^[0-9]{1,20}-[1-9][0-9]{0,8}$")
 SHA_RE = re.compile(r"^[a-f0-9]{40}$")
 ROLES = ("organizer", *(f"roster-{index:02d}" for index in range(1, 13)), "player")
+CANDIDATE_PROFILE_DEFAULT_ROLES = ("Carry",)
 SESSION_COOKIE_NAME = "__Host-platform_candidate_session"
 CANDIDATE_EMAIL_DOMAIN = "example.com"
-TOURNAMENT_NAME_PREFIX = "Candidate QA "
+TOURNAMENT_NAME_PREFIX = "CQA-"
 TOURNAMENT_DESCRIPTION_PREFIX = "Candidate acceptance marker "
 RECEIPT_SCHEMA = 1
 MAX_PRIVATE_FILE_BYTES = 64 * 1024
@@ -62,6 +63,8 @@ MAX_PATCH_DETAIL_BYTES = 2 * 1024 * 1024
 MAX_PUBLIC_FIXTURE_BYTES = 8 * 1024 * 1024
 MAX_PROBE_IMAGE_BYTES = 2 * 1024 * 1024
 PUBLIC_REQUEST_TIMEOUT_SECONDS = 15
+PATCH_ASSET_PENDING_RETRY_KEY = "platform:home-content:patch-assets-pending-retry:v1"
+CANDIDATE_REDIS_KEY_TTL_SECONDS = 60 * 60
 PUBLIC_MANIFEST_SCHEMA = 1
 PATCH_ID_RE = re.compile(r"^[0-9]{1,32}$")
 CANDIDATE_DATABASE_NAME = "platformdb_test"
@@ -323,6 +326,18 @@ def _encode_private_json(payload: dict[str, object]) -> bytes:
 
 def _marker_id(marker: str, role: str) -> str:
     return str(uuid5(NAMESPACE_URL, f"oldsparky:candidate-qa:{marker}:{role}"))
+
+
+def _candidate_tournament_cleanup_conditions(marker: str):
+    from python_packages.platform_infra.models import Tournament
+
+    if not MARKER_RE.fullmatch(marker):
+        raise FixtureError("candidate tournament cleanup marker is invalid")
+    return (
+        Tournament.organizer_user_id == _marker_id(marker, "organizer"),
+        Tournament.name.startswith(TOURNAMENT_NAME_PREFIX),
+        Tournament.description.startswith(f"{TOURNAMENT_DESCRIPTION_PREFIX}{marker} "),
+    )
 
 
 def _identity_digest(value: dict[str, object]) -> str:
@@ -700,6 +715,7 @@ async def _seed_candidate_redis(manifest: dict[str, object], fixture_dir: Path) 
         "platform:seo:patch-index:v1": json.dumps(index["patches"], ensure_ascii=False, separators=(",", ":")),
         "platform:home-content:v4": json.dumps(home, ensure_ascii=False, separators=(",", ":")),
         "platform:home-content:stale:v4": json.dumps(home, ensure_ascii=False, separators=(",", ":")),
+        PATCH_ASSET_PENDING_RETRY_KEY: "pending",
     }
     for detail in details:
         writes[f"platform:home-content:patch:v20:{detail['id']}"] = json.dumps(detail, ensure_ascii=False, separators=(",", ":"))
@@ -708,7 +724,7 @@ async def _seed_candidate_redis(manifest: dict[str, object], fixture_dir: Path) 
             raise FixtureError("candidate Redis acquired keys before fixture seeding")
         async with client.pipeline(transaction=True) as pipeline:
             for key, value in writes.items():
-                pipeline.set(key, value, ex=3600)
+                pipeline.set(key, value, ex=CANDIDATE_REDIS_KEY_TTL_SECONDS)
             await pipeline.execute()
         return len(writes)
     finally:
@@ -723,6 +739,7 @@ async def _cleanup_candidate_redis(manifest: dict[str, object], fixture_dir: Pat
     keys = [
         "platform:seo:patch-index:v1",
         "platform:home-content:patch-assets:v9",
+        PATCH_ASSET_PENDING_RETRY_KEY,
         "platform:home-content:v4",
         "platform:home-content:stale:v4",
         *(f"platform:home-content:patch:v20:{detail['id']}" for detail in details),
@@ -1066,7 +1083,7 @@ async def prepare(marker: str, receipt_path: Path) -> None:
             "session_file_sha256": hashlib.sha256(b"").hexdigest(),
             "created_counts": {
                 "users": len(ROLES), "sessions": len(ROLES), "player_profiles": len(ROLES),
-                "deadlock_profiles": len(ROLES), "tournaments": 0, "redis_keys": 7,
+                "deadlock_profiles": len(ROLES), "tournaments": 0, "redis_keys": 8,
             },
             "cleanup": None,
         }
@@ -1110,7 +1127,7 @@ async def prepare(marker: str, receipt_path: Path) -> None:
                         rank="Phantom",
                         subrank=1,
                         playtime="1501-2000",
-                        roles=["carry"],
+                        roles=list(CANDIDATE_PROFILE_DEFAULT_ROLES),
                         pool=["Abrams", "Apollo", "Bebop"],
                     ))
                     token = new_session_token()
@@ -1192,13 +1209,10 @@ async def cleanup(marker: str, receipt_path: Path) -> None:
         ):
             raise FixtureError("public source fixture changed after preparation")
         session_binding_valid = _session_file_matches_receipt(receipt, session_path, marker, str(receipt.get("source_sha", "")), session_file_initially_present)
+        tournament_cleanup_conditions = _candidate_tournament_cleanup_conditions(marker)
         async with session_factory() as session:
-            tournament_name_prefix = f"{TOURNAMENT_NAME_PREFIX}{marker} "
-            tournament_description_prefix = f"{TOURNAMENT_DESCRIPTION_PREFIX}{marker} "
             tournaments = (await session.execute(select(Tournament.id).where(
-                Tournament.organizer_user_id == _marker_id(marker, "organizer"),
-                Tournament.name.startswith(tournament_name_prefix),
-                Tournament.description.startswith(tournament_description_prefix),
+                *tournament_cleanup_conditions,
             ))).scalars().all()
             tournament_ids = list(tournaments)
             await session.execute(delete(AuditLog).where(
@@ -1217,9 +1231,7 @@ async def cleanup(marker: str, receipt_path: Path) -> None:
                 "player_profiles": int((await session.execute(select(func.count()).select_from(PlayerProfile).where(PlayerProfile.user_id.in_(user_ids)))).scalar_one()),
                 "deadlock_profiles": int((await session.execute(select(func.count()).select_from(DeadlockProfile).where(DeadlockProfile.user_id.in_(user_ids)))).scalar_one()),
                 "tournaments": int((await session.execute(select(func.count()).select_from(Tournament).where(
-                    Tournament.organizer_user_id == _marker_id(marker, "organizer"),
-                    Tournament.name.startswith(tournament_name_prefix),
-                    Tournament.description.startswith(tournament_description_prefix),
+                    *tournament_cleanup_conditions,
                 ))).scalar_one()),
                 "audit_logs": int((await session.execute(select(func.count()).select_from(AuditLog).where(
                     (AuditLog.actor_user_id.in_(user_ids))
@@ -1333,7 +1345,7 @@ def finalize_report(receipt_path: Path, report_path: Path, session_path: Path, s
         and created_counts.get("sessions") == len(ROLES)
         and created_counts.get("player_profiles") == len(ROLES)
         and created_counts.get("deadlock_profiles") == len(ROLES)
-        and created_counts.get("redis_keys") == 7
+        and created_counts.get("redis_keys") == 8
         and created_counts.get("tournaments") == 4
         and set(absence) == {"users", "sessions", "player_profiles", "deadlock_profiles", "tournaments", "audit_logs", "redis_keys"}
         and all(type(value) is int and value == 0 for value in absence.values())
