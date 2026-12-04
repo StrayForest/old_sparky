@@ -752,8 +752,33 @@ class GitHubBackupProofApi:
                 raw = self._read_bounded(response, max_bytes)
         except BackupProofError:
             raise
-        except (HTTPError, URLError, TimeoutError, OSError) as exc:
-            raise BackupProofError("GitHub backup proof API request failed") from exc
+        except HTTPError as exc:
+            status = getattr(exc, "code", None)
+            safe_status = (
+                str(status)
+                if type(status) is int and 100 <= status <= 599
+                else "unavailable"
+            )
+            raise BackupProofError(
+                f"GitHub backup proof API request failed [api_http_status={safe_status}]"
+            ) from exc
+        except URLError as exc:
+            transport = (
+                "timeout"
+                if isinstance(getattr(exc, "reason", None), TimeoutError)
+                else "url_error"
+            )
+            raise BackupProofError(
+                f"GitHub backup proof API request failed [api_transport={transport}]"
+            ) from exc
+        except TimeoutError as exc:
+            raise BackupProofError(
+                "GitHub backup proof API request failed [api_transport=timeout]"
+            ) from exc
+        except OSError as exc:
+            raise BackupProofError(
+                "GitHub backup proof API request failed [api_transport=os_error]"
+            ) from exc
         return raw
 
     def _json(self, path: str, *, max_bytes: int = 1_048_576) -> Any:

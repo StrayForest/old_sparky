@@ -11,6 +11,7 @@ import unittest
 import warnings
 import zipfile
 from typing import Any
+from urllib.error import HTTPError, URLError
 from unittest import mock
 
 from tools import platform_backup_success_guard as backup_guard
@@ -1592,6 +1593,54 @@ class BackupSuccessGuardTests(unittest.TestCase):
         self.assertEqual(opener.redirected_requests, [])
         self.assertNotIn(token, str(caught.exception))
         self.assertNotIn(signed_location, str(caught.exception))
+
+        invalid_status = HTTPError(
+            "https://api.github.com/private-path?private-query-sentinel",
+            503,
+            "private-response-sentinel",
+            None,
+            io.BytesIO(b"private-body-sentinel"),
+        )
+        invalid_status.code = "503"
+        request_failures = (
+            (
+                HTTPError(
+                    "https://api.github.com/private-path?private-query-sentinel",
+                    403,
+                    "private-response-sentinel",
+                    None,
+                    io.BytesIO(b"private-body-sentinel"),
+                ),
+                "[api_http_status=403]",
+            ),
+            (invalid_status, "[api_http_status=unavailable]"),
+            (URLError(TimeoutError("private-timeout-sentinel")), "[api_transport=timeout]"),
+            (URLError("private-url-error-sentinel"), "[api_transport=url_error]"),
+            (TimeoutError("private-timeout-sentinel"), "[api_transport=timeout]"),
+            (OSError("private-os-error-sentinel"), "[api_transport=os_error]"),
+        )
+        private_markers = (
+            token,
+            "private-path",
+            "private-query-sentinel",
+            "private-response-sentinel",
+            "private-body-sentinel",
+            "private-timeout-sentinel",
+            "private-url-error-sentinel",
+            "private-os-error-sentinel",
+        )
+        for failure, expected_code in request_failures:
+            request_api = backup_guard.GitHubBackupProofApi(
+                "StrayForest/old_sparky", "https://api.github.com", token
+            )
+            with self.subTest(expected_code=expected_code, failure=type(failure).__name__):
+                with mock.patch.object(backup_guard, "build_opener", side_effect=failure):
+                    with self.assertRaises(backup_guard.BackupProofError) as request_error:
+                        request_api._request("/actions/runs/741002")
+                self.assertEqual(str(request_error.exception),
+                                 f"GitHub backup proof API request failed {expected_code}")
+                for marker in private_markers:
+                    self.assertNotIn(marker, str(request_error.exception))
 
     def test_artifact_download_uses_documented_endpoint_and_drops_auth_on_redirect(self) -> None:
         token = "gh-token-sentinel"
