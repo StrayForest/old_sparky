@@ -1246,8 +1246,8 @@ def _backend_contour_command(
 
 def _verification_contract_commands(
     arguments: Sequence[str] = (),
-) -> tuple[list[str], list[str]]:
-    """Return the self-test and catalog-owned unittest invocations."""
+) -> tuple[list[str], list[str], list[str]]:
+    """Return verification self-test, catalog runner and fixture contract commands."""
 
     if arguments and arguments[0] == "--":
         arguments = arguments[1:]
@@ -1264,6 +1264,7 @@ def _verification_contract_commands(
             "verification-contract",
             *arguments,
         ],
+        [_python(), "tools/platform_candidate_qa_fixtures_contract.py"],
     )
 
 
@@ -1573,7 +1574,7 @@ def _dispatch_deterministic(gate_id: str, arguments: Sequence[str]) -> int:
         timeout_seconds = _backend_catalog_module().CONTOUR_TIMEOUT_SECONDS[
             "verification-contract"
         ]
-        contract_command, test_command = _verification_contract_commands(arguments)
+        contract_command, test_command, candidate_fixture_contract = _verification_contract_commands(arguments)
         status = _run(
             gate_id,
             contract_command,
@@ -1588,9 +1589,16 @@ def _dispatch_deterministic(gate_id: str, arguments: Sequence[str]) -> int:
         )
         if status:
             return status
-        return _run(
+        status = _run(
             f"{gate_id}/tests",
             test_command,
+            timeout_seconds=timeout_seconds,
+        )
+        if status:
+            return status
+        return _run(
+            f"{gate_id}/candidate-fixtures",
+            candidate_fixture_contract,
             timeout_seconds=timeout_seconds,
         )
     raise VerificationError(f"Unknown deterministic gate: {gate_id}")

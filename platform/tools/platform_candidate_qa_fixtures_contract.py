@@ -10,6 +10,8 @@ import hashlib
 from pathlib import Path
 from unittest.mock import patch
 
+from pydantic import EmailStr, TypeAdapter
+
 from tools import platform_candidate_qa_fixtures as fixtures
 
 
@@ -42,10 +44,18 @@ class CandidateQaFixtureInputContractTests(unittest.TestCase):
         first = [fixtures._marker_id("123456789-1", role) for role in fixtures.ROLES]
         second = [fixtures._marker_id("123456789-1", role) for role in fixtures.ROLES]
         other_run = [fixtures._marker_id("123456790-1", role) for role in fixtures.ROLES]
+        email_validator = TypeAdapter(EmailStr)
+        candidate_emails = [
+            f"candidate-123456789-1-{role}@{fixtures.CANDIDATE_EMAIL_DOMAIN}"
+            for role in fixtures.ROLES
+        ]
         self.assertEqual(len(first), 14)
         self.assertEqual(first, second)
         self.assertEqual(len(set(first)), 14)
         self.assertTrue(set(first).isdisjoint(other_run))
+        self.assertEqual(len(set(candidate_emails)), len(fixtures.ROLES))
+        for email in candidate_emails:
+            self.assertEqual(email_validator.validate_python(email), email)
 
     def test_identity_digest_uses_canonical_object_order(self) -> None:
         self.assertEqual(
@@ -53,13 +63,31 @@ class CandidateQaFixtureInputContractTests(unittest.TestCase):
             fixtures._identity_digest({"schema": "platform", "database": "platformdb_candidate"}),
         )
 
-    def test_postgres_server_address_must_be_loopback(self) -> None:
-        for address in ("127.0.0.1", "::1"):
-            with self.subTest(address=address):
-                self.assertTrue(fixtures._is_loopback_address(address))
-        for address in ("10.0.0.2", "example.invalid", None):
-            with self.subTest(address=address):
-                self.assertFalse(fixtures._is_loopback_address(address))
+    def test_postgres_server_endpoint_must_match_private_job_binding(self) -> None:
+        expected_address = "10.0.0.2"
+        with patch.dict(os.environ, {"PLATFORM_CANDIDATE_POSTGRES_SERVER_ADDR": expected_address}):
+            self.assertIsNone(fixtures._validate_postgres_server_endpoint(expected_address, 5432))
+            mismatched_endpoints = (
+                ("10.0.0.3", 5432),
+                ("127.0.0.1", 5432),
+                ("::1", 5432),
+                (expected_address, 5433),
+                (expected_address, "5432"),
+                (None, 5432),
+                ("example.invalid", 5432),
+            )
+            for address, port in mismatched_endpoints:
+                with self.subTest(address=address, port=port):
+                    with self.assertRaises(fixtures.FixtureError):
+                        fixtures._validate_postgres_server_endpoint(address, port)
+
+        invalid_job_bindings = ("", "127.0.0.1", "::1", "203.0.113.10", "example.invalid")
+        for address in invalid_job_bindings:
+            with self.subTest(job_address=address), patch.dict(
+                os.environ, {"PLATFORM_CANDIDATE_POSTGRES_SERVER_ADDR": address}
+            ):
+                with self.assertRaises(fixtures.FixtureError):
+                    fixtures._validate_postgres_server_endpoint("10.0.0.2", 5432)
 
     def test_session_receipt_accepts_missing_file_only_during_setup_rollback(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -105,7 +133,7 @@ class CandidateQaFixtureInputContractTests(unittest.TestCase):
                 "player_profiles": 14,
                 "deadlock_profiles": 14,
                 "tournaments": 4,
-                "redis_keys": 8,
+                "redis_keys": 7,
             },
             "cleanup": {
                 "status": "passed",
@@ -169,6 +197,127 @@ class CandidateQaFixtureInputContractTests(unittest.TestCase):
                 }):
                     fixtures.finalize_report(receipt_path, report_path, session, source_sha, marker)
                 self.assertEqual(json.loads(report_path.read_text(encoding="utf-8"))["status"], "failed")
+
+
+class CandidateQaPublicContentContractTests(unittest.IsolatedAsyncioTestCase):
+    async def test_public_details_seed_without_assets_catalog_and_preserve_sections(self) -> None:
+        patch_ids = ("101", "102", "103", "104")
+        index_bytes = json.dumps({
+            "patches": [{"id": patch_id, "title": f"Patch {patch_id}"} for patch_id in patch_ids],
+        }, separators=(",", ":")).encode("utf-8")
+        captured_details = {
+            patch_id: {
+                "id": patch_id,
+                "title": f"Patch {patch_id}",
+                "content": f"Patch body {patch_id}",
+                "published_at": "2026-01-02T03:04:05Z",
+                "url": f"/patches/{patch_id}",
+                "sections": [
+                    {
+                        "type": "hero",
+                        "title": f"Hero {patch_id}",
+                        "image": {"src": f"/heroes/{patch_id}.webp", "alt": f"Hero art {patch_id}"},
+                    },
+                    {
+                        "type": "items",
+                        "title": f"Items {patch_id}",
+                        "items": [{"id": f"item-{patch_id}", "name": f"Item {patch_id}", "rarity": "rare"}],
+                    },
+                ],
+            }
+            for patch_id in patch_ids
+        }
+        detail_bytes = {
+            fixtures.PATCH_DETAIL_URL.format(patch_id=patch_id): json.dumps(
+                detail, ensure_ascii=False, separators=(",", ":")
+            ).encode("utf-8")
+            for patch_id, detail in captured_details.items()
+        }
+        png_bytes = b"\x89PNG\r\n\x1a\nfixture-probe"
+        fetch_calls: list[tuple[str, dict[str, object]]] = []
+
+        def fake_fetch(url: str, **kwargs: object) -> tuple[bytes, str]:
+            fetch_calls.append((url, kwargs))
+            if url == fixtures.PATCH_INDEX_URL:
+                return index_bytes, "application/json"
+            if url in detail_bytes:
+                return detail_bytes[url], "application/json"
+            if url in fixtures.IMAGE_PROBE_URLS:
+                return png_bytes, "image/png"
+            raise AssertionError(f"unexpected public fixture URL: {url}")
+
+        class FakePipeline:
+            def __init__(self, writes: dict[str, str]) -> None:
+                self.writes = writes
+
+            async def __aenter__(self) -> "FakePipeline":
+                return self
+
+            async def __aexit__(self, *_args: object) -> None:
+                return None
+
+            def set(self, key: str, value: str, *, ex: int) -> None:
+                if ex != 3600:
+                    raise AssertionError("candidate fixture Redis TTL changed")
+                self.writes[key] = value
+
+            async def execute(self) -> list[bool]:
+                return [True] * len(self.writes)
+
+        class FakeRedis:
+            def __init__(self) -> None:
+                self.writes: dict[str, str] = {}
+                self.closed = False
+                self.transaction: bool | None = None
+
+            async def dbsize(self) -> int:
+                return 0
+
+            def pipeline(self, *, transaction: bool) -> FakePipeline:
+                self.transaction = transaction
+                return FakePipeline(self.writes)
+
+            async def aclose(self) -> None:
+                self.closed = True
+
+        fake_redis = FakeRedis()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture_dir = root / "public"
+            manifest_path = fixture_dir / "manifest.json"
+            with (
+                patch.dict(os.environ, {"PLATFORM_REDIS_URL": "redis://127.0.0.1:6379/15"}),
+                patch.object(fixtures, "_fetch_public_bytes", side_effect=fake_fetch),
+                patch("redis.asyncio.Redis.from_url", return_value=fake_redis) as redis_from_url,
+            ):
+                fixtures.fetch_public(fixture_dir, manifest_path, "a" * 40, "123456789-1")
+                manifest = fixtures._read_private_json(manifest_path)
+                seeded_count = await fixtures._seed_candidate_redis(manifest, fixture_dir)
+
+            self.assertEqual(len(fetch_calls), 7)
+            self.assertEqual([url for url, _ in fetch_calls], [
+                fixtures.PATCH_INDEX_URL,
+                *(fixtures.PATCH_DETAIL_URL.format(patch_id=patch_id) for patch_id in patch_ids),
+                *fixtures.IMAGE_PROBE_URLS,
+            ])
+            self.assertEqual(redis_from_url.call_args.args, ("redis://127.0.0.1:6379/15",))
+            self.assertEqual(redis_from_url.call_args.kwargs, {"decode_responses": True})
+            self.assertTrue(fake_redis.closed)
+            self.assertIs(fake_redis.transaction, True)
+            self.assertEqual(seeded_count, 7)
+            self.assertEqual(len(fake_redis.writes), 7)
+            self.assertNotIn("platform:home-content:patch-assets:v9", fake_redis.writes)
+            self.assertEqual(set(fake_redis.writes), {
+                "platform:seo:patch-index:v1",
+                "platform:home-content:v4",
+                "platform:home-content:stale:v4",
+                *(f"platform:home-content:patch:v20:{patch_id}" for patch_id in patch_ids),
+            })
+            for patch_id, expected in captured_details.items():
+                stored = json.loads(fake_redis.writes[f"platform:home-content:patch:v20:{patch_id}"])
+                self.assertEqual(stored, expected)
+                self.assertEqual(stored["sections"], expected["sections"])
+                self.assertEqual([section["type"] for section in stored["sections"]], ["hero", "items"])
 
 
 class CandidateQaSetupRollbackContractTests(unittest.IsolatedAsyncioTestCase):

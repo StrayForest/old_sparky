@@ -2673,7 +2673,7 @@ def collect_issues() -> list[str]:
         issues.append(
             "verification-contract catalog must own test_platform_ci_classifier IDs"
         )
-    contract_command, verification_runner = _verification_contract_commands()
+    contract_command, verification_runner, candidate_fixture_contract = _verification_contract_commands()
     expected_contract_command = [sys.executable, "tools/platform_verify_contract.py"]
     expected_verification_runner = [
         sys.executable,
@@ -2681,9 +2681,17 @@ def collect_issues() -> list[str]:
         "--contour",
         VERIFICATION_CONTOUR,
     ]
+    expected_candidate_fixture_contract = [
+        sys.executable,
+        "tools/platform_candidate_qa_fixtures_contract.py",
+    ]
     if contract_command != expected_contract_command:
         issues.append(
             "verification-contract must invoke its executable self-test command"
+        )
+    if candidate_fixture_contract != expected_candidate_fixture_contract:
+        issues.append(
+            "verification-contract must invoke the candidate QA fixture contract"
         )
     expected_classifier_count = int(EXPECTED_SNAPSHOT["verification_classifier_test_count"])
     expected_classifier_digest = str(

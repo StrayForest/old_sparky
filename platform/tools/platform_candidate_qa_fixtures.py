@@ -35,6 +35,7 @@ MARKER_RE = re.compile(r"^[0-9]{1,20}-[1-9][0-9]{0,8}$")
 SHA_RE = re.compile(r"^[a-f0-9]{40}$")
 ROLES = ("organizer", *(f"roster-{index:02d}" for index in range(1, 13)), "player")
 SESSION_COOKIE_NAME = "__Host-platform_candidate_session"
+CANDIDATE_EMAIL_DOMAIN = "example.com"
 TOURNAMENT_NAME_PREFIX = "Candidate QA "
 TOURNAMENT_DESCRIPTION_PREFIX = "Candidate acceptance marker "
 RECEIPT_SCHEMA = 1
@@ -679,21 +680,6 @@ async def _seed_candidate_redis(manifest: dict[str, object], fixture_dir: Path) 
     index, details = _read_public_fixture_payloads(manifest, fixture_dir)
     url = _candidate_redis_url()
     client = Redis.from_url(url, decode_responses=True)
-    image_probes = manifest["image_probes"]
-    objective_icons = {
-        "urn": str(image_probes[0]["url"]),
-        "unstable_rift": str(image_probes[1]["url"]),
-        "mid_boss": None,
-    }
-    catalog = {
-        "heroes": {},
-        "items": {},
-        "ranks": {},
-        "objectives": {
-            key: {"name": key, "icon_url": url}
-            for key, url in objective_icons.items()
-        },
-    }
     home = {
         "patches": [
             {
@@ -712,7 +698,6 @@ async def _seed_candidate_redis(manifest: dict[str, object], fixture_dir: Path) 
     }
     writes: dict[str, str] = {
         "platform:seo:patch-index:v1": json.dumps(index["patches"], ensure_ascii=False, separators=(",", ":")),
-        "platform:home-content:patch-assets:v9": json.dumps(catalog, ensure_ascii=False, separators=(",", ":")),
         "platform:home-content:v4": json.dumps(home, ensure_ascii=False, separators=(",", ":")),
         "platform:home-content:stale:v4": json.dumps(home, ensure_ascii=False, separators=(",", ":")),
     }
@@ -1081,7 +1066,7 @@ async def prepare(marker: str, receipt_path: Path) -> None:
             "session_file_sha256": hashlib.sha256(b"").hexdigest(),
             "created_counts": {
                 "users": len(ROLES), "sessions": len(ROLES), "player_profiles": len(ROLES),
-                "deadlock_profiles": len(ROLES), "tournaments": 0, "redis_keys": 8,
+                "deadlock_profiles": len(ROLES), "tournaments": 0, "redis_keys": 7,
             },
             "cleanup": None,
         }
@@ -1099,7 +1084,7 @@ async def prepare(marker: str, receipt_path: Path) -> None:
         with _prepare_failure_stage("prepare_database_query_commit"):
             async with session_factory() as session:
                 existing_ids = (await session.execute(select(User.id).where(User.id.in_(user_ids)))).scalars().all()
-                existing_emails = (await session.execute(select(User.id).where(User.email.like(f"{email_prefix}%@example.invalid")))).scalars().all()
+                existing_emails = (await session.execute(select(User.id).where(User.email.like(f"{email_prefix}%@{CANDIDATE_EMAIL_DOMAIN}")))).scalars().all()
                 if existing_ids or existing_emails:
                     raise FixtureError("candidate fixture marker is already present")
                 for index, role in enumerate(ROLES):
@@ -1107,7 +1092,7 @@ async def prepare(marker: str, receipt_path: Path) -> None:
                     display_name = f"Candidate-{marker}-{role}"[:40]
                     user = User(
                         id=user_id,
-                        email=f"{email_prefix}{role}@example.invalid",
+                        email=f"{email_prefix}{role}@{CANDIDATE_EMAIL_DOMAIN}",
                         display_name=display_name,
                         status="active",
                         email_verified_at=datetime.now(UTC),
@@ -1348,7 +1333,7 @@ def finalize_report(receipt_path: Path, report_path: Path, session_path: Path, s
         and created_counts.get("sessions") == len(ROLES)
         and created_counts.get("player_profiles") == len(ROLES)
         and created_counts.get("deadlock_profiles") == len(ROLES)
-        and created_counts.get("redis_keys") == 8
+        and created_counts.get("redis_keys") == 7
         and created_counts.get("tournaments") == 4
         and set(absence) == {"users", "sessions", "player_profiles", "deadlock_profiles", "tournaments", "audit_logs", "redis_keys"}
         and all(type(value) is int and value == 0 for value in absence.values())

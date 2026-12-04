@@ -3646,14 +3646,14 @@ except lock.VerificationLockError as exc:
         self.assertIn("run the migration gate", str(missing_seed))
         self.assertIn("`alembic upgrade head`", str(missing_seed))
         self.assertIn("disposable platformdb_test", str(missing_seed))
-        contract_command, test_command = _verification_contract_commands()
+        contract_command, test_command, candidate_fixture_contract = _verification_contract_commands()
         actionlint_command = [
             sys.executable,
             str(Path(__file__).resolve().parents[1] / "tools/platform_actionlint.py"),
         ]
         self.assertEqual(
             [call.args[1] for call in run.call_args_list],
-            [contract_command, actionlint_command, test_command],
+            [contract_command, actionlint_command, test_command, candidate_fixture_contract],
         )
 
     def test_production_contours_are_not_dispatchable_as_local_gates(self) -> None:
