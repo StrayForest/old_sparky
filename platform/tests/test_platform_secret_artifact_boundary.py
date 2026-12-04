@@ -154,7 +154,7 @@ class DraftReleaseSelectorTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(output, "")
 
-    def test_manual_force_uses_current_dev_only(self) -> None:
+    def test_manual_publication_is_disallowed(self) -> None:
         manual = {
             "GITHUB_EVENT_NAME": "workflow_dispatch",
             "WORKFLOW_TARGET_SHA": "",
@@ -167,10 +167,34 @@ class DraftReleaseSelectorTests(unittest.TestCase):
             "SOURCE_RUN_NAME": "",
             "SOURCE_RUN_WORKFLOW": "",
         }
+        source = (WORKFLOW_ROOT / "platform-draft-cloudflare.yml").read_text(
+            encoding="utf-8"
+        )
+        workflow = yaml.safe_load(source)
+        self.assertEqual(
+            workflow[True]["workflow_run"]["workflows"],
+            ["Platform security and build"],
+        )
+        self.assertEqual(workflow[True]["workflow_run"]["types"], ["completed"])
+        detect_release = _job_blocks(source)["detect-release"]
+        self.assertIn("workflow_run:", source)
+        self.assertNotIn("workflow_dispatch", source)
+        self.assertIn("github.event.workflow_run.conclusion == 'success'", detect_release)
+        self.assertIn("github.event.workflow_run.event == 'push'", detect_release)
+        self.assertIn("github.event.workflow_run.head_branch == 'dev'", detect_release)
+        self.assertIn('[[ "$GITHUB_EVENT_NAME" == "workflow_run" ]]', detect_release)
+        self.assertIn('[[ "$SOURCE_RUN_STATUS" == "completed" && "$SOURCE_RUN_CONCLUSION" == "success" ]]', detect_release)
+        self.assertIn('[[ "$SOURCE_RUN_EVENT" == "push" && "$SOURCE_RUN_BRANCH" == "dev" ]]', detect_release)
+        self.assertIn('[[ "$SOURCE_RUN_REPOSITORY" == "$GITHUB_REPOSITORY" ]]', detect_release)
+        self.assertIn('[[ "$SOURCE_RUN_EVENT_REPOSITORY" == "$GITHUB_REPOSITORY" ]]', detect_release)
+        self.assertIn('[[ "$SOURCE_RUN_NAME" == "Platform security and build" ]]', detect_release)
+        self.assertIn('[[ "$SOURCE_RUN_WORKFLOW" == ".github/workflows/platform-security.yml" ]]', detect_release)
+        self.assertIn('target_sha="$WORKFLOW_TARGET_SHA"', detect_release)
+        self.assertIn("git ls-remote --exit-code origin refs/heads/dev", detect_release)
+        self.assertIn('[[ "$target_sha" != "$current_sha" ]]', detect_release)
+        self.assertNotIn("GITHUB_REF", detect_release)
+
         result, output = self._select(**manual)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(output, f"target_sha={self.repaired_sha}\nchanged=true\n")
-        result, output = self._select(**manual, GITHUB_REF="refs/heads/feature")
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(output, "")
 
@@ -179,7 +203,11 @@ class DraftReleaseSelectorTests(unittest.TestCase):
         bundle = str(_named_step(steps, "Generate immutable Draft bundle")["run"])
         lines = bundle.splitlines()
         copy_start = next(i for i, line in enumerate(lines) if line.startswith('bundle="$RUNNER_TEMP/'))
-        copy_end = next(i for i in range(copy_start, len(lines)) if lines[i].startswith("python -m venv"))
+        copy_end = next(
+            i
+            for i in range(copy_start, len(lines))
+            if lines[i].startswith('/usr/bin/python3 - "$bundle"')
+        )
         isolated = Path(self.scratch.name) / "bundle-closure-fixture"
         draft = isolated / "platform/apps/platform_draft"
         (draft / "public").mkdir(parents=True)
@@ -187,13 +215,52 @@ class DraftReleaseSelectorTests(unittest.TestCase):
         (draft / "dist/draft/index.html").write_text("<!doctype html>\n", encoding="utf-8")
         for name in ("worker.js", "wrangler.jsonc"):
             shutil.copy2(REPO_ROOT / "platform/apps/platform_draft" / name, draft / name)
-        for name in ("draft-core.js", "heroes.js"):
-            shutil.copy2(REPO_ROOT / "platform/apps/platform_draft/public" / name, draft / "public" / name)
+        shutil.copy2(
+            REPO_ROOT / "platform/apps/platform_draft/public/draft-core.js",
+            draft / "public/draft-core.js",
+        )
         runner_temp = isolated / "runner-temp"
-        runner_temp.mkdir()
+        hero_output = runner_temp / "draft-release-heroes"
+        hero_output.mkdir(parents=True)
+        hero_payload = b"RIFF0000WEBP"
+        hero_entries = []
+        for number in range(30):
+            name = f"hero-{number:02d}.webp"
+            hero_payload_path = hero_output / name
+            hero_payload_path.write_bytes(hero_payload)
+            hero_entries.append(
+                {
+                    "name": name,
+                    "size": len(hero_payload),
+                    "sha256": hashlib.sha256(hero_payload).hexdigest(),
+                }
+            )
+        hero_version = hashlib.sha256(
+            json.dumps(
+                hero_entries, sort_keys=True, separators=(",", ":")
+            ).encode("ascii")
+        ).hexdigest()
+        (hero_output / "manifest.json").write_text(
+            json.dumps(
+                {"schema": 1, "version": hero_version, "files": hero_entries},
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            + "\n",
+            encoding="ascii",
+        )
+        hero_roster = (
+            f'export const HERO_CDN_BASE = "https://cdn.old-sparky.com/draft/heroes/{hero_version}";\n'
+            "export const HEROES = [];\n"
+            "export const HERO_BY_ID = new Map();\n"
+        ).encode("ascii")
+        (draft / "public/heroes.js").write_bytes(hero_roster)
+        (draft / "dist/draft/heroes.js").write_bytes(hero_roster)
+
         copied = subprocess.run(
             ["bash", "-e", "-o", "pipefail", "-c", "set -euo pipefail\n" + "\n".join(lines[copy_start:copy_end])],
-            cwd=isolated, env={**os.environ, "RUNNER_TEMP": str(runner_temp)},
+            cwd=isolated,
+            env={**os.environ, "RUNNER_TEMP": str(runner_temp)},
             capture_output=True, text=True, check=False,
         )
         self.assertEqual(copied.returncode, 0, copied.stderr)
@@ -206,22 +273,49 @@ class DraftReleaseSelectorTests(unittest.TestCase):
         self.assertNotEqual(rejected.returncode, 0)
         self.assertIn("draft-core.js", rejected.stderr)
 
-        cd_line = next(i for i, line in enumerate(lines) if line.strip() == "cd platform")
-        start = cd_line - (lines[cd_line - 1].strip() == "(")
-        end = next(i for i in range(cd_line + 1, len(lines)) if lines[i].startswith('/usr/bin/python3 - "$bundle"'))
-        snippet = "\n".join(lines[start:end])
-        fixture = Path(self.scratch.name) / "bundle-fixture"
-        interpreter = fixture / "platform/.venv_draft_assets/bin/python"
+        asset_sync = str(
+            _named_step(steps, "Generate content-addressed Draft hero assets")["run"]
+        )
+        asset_sync_lines = asset_sync.splitlines()
+        cd_line = next(
+            i for i, line in enumerate(asset_sync_lines) if line.strip() == "cd platform"
+        )
+        start = cd_line - (asset_sync_lines[cd_line - 1].strip() == "(")
+        end = next(
+            i
+            for i in range(cd_line + 1, len(asset_sync_lines))
+            if asset_sync_lines[i].strip() == ")"
+        )
+        snippet = "\n".join(asset_sync_lines[start : end + 1])
+        fixture = Path(self.scratch.name) / "asset-sync-fixture"
+        platform = fixture / "platform"
+        platform.mkdir(parents=True)
+        interpreter = platform / ".venv_draft_assets/bin/python"
         interpreter.parent.mkdir(parents=True)
         interpreter.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         interpreter.chmod(0o755)
-        lockfile = fixture / "platform/apps/platform_draft/package-lock.json"
-        lockfile.parent.mkdir(parents=True)
-        lockfile.write_text("{}\n", encoding="utf-8")
-        (lockfile.parent / "node_modules").mkdir()
+        asset_sync_temp = fixture / "runner-temp"
+        asset_sync_temp.mkdir()
         result = subprocess.run(
-            ["bash", "-e", "-o", "pipefail", "-c", "set -euo pipefail\nbundle=/tmp\n" + snippet + "\ntest -f platform/apps/platform_draft/package-lock.json\ntest -d platform/apps/platform_draft/node_modules\n"],
-            cwd=fixture, capture_output=True, text=True, check=False,
+            [
+                "bash",
+                "-e",
+                "-o",
+                "pipefail",
+                "-c",
+                "set -euo pipefail\n"
+                + snippet
+                + '\ntest "$PWD" == "$EXPECTED_ROOT"\n',
+            ],
+            cwd=fixture,
+            env={
+                **os.environ,
+                "RUNNER_TEMP": str(asset_sync_temp),
+                "EXPECTED_ROOT": str(fixture),
+            },
+            capture_output=True,
+            text=True,
+            check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -475,15 +569,51 @@ class SecretArtifactBoundaryTests(unittest.TestCase):
 
         bundle_step = _named_step(build_job["steps"], "Generate immutable Draft bundle")
         bundle_builder = re.search(r"<<'PY'\n(.*?)\nPY", str(bundle_step["run"]), re.DOTALL)
-        validator_step = _named_step(release_steps, "Validate data-only Draft handoff")
+        validator_step = _named_step(
+            release_steps, "Validate data-only Draft and hero asset handoff"
+        )
         bundle_validator = re.search(r"<<'PY'\n(.*?)\nPY", str(validator_step["run"]), re.DOTALL)
         self.assertIsNotNone(bundle_builder)
         self.assertIsNotNone(bundle_validator)
         with tempfile.TemporaryDirectory(prefix="draft-artifact-identity-") as temporary:
             root = Path(temporary)
             bundle = root / "bundle"
-            bundle.mkdir()
-            (bundle / "app.js").write_text("source-bound app\n", encoding="ascii")
+            hero_root = bundle / "heroes"
+            hero_root.mkdir(parents=True)
+            hero_payload = b"RIFF0000WEBP"
+            hero_entries = []
+            for number in range(30):
+                name = f"hero-{number:02d}.webp"
+                (hero_root / name).write_bytes(hero_payload)
+                hero_entries.append(
+                    {
+                        "name": name,
+                        "size": len(hero_payload),
+                        "sha256": hashlib.sha256(hero_payload).hexdigest(),
+                    }
+                )
+            hero_version = hashlib.sha256(
+                json.dumps(
+                    hero_entries, sort_keys=True, separators=(",", ":")
+                ).encode("ascii")
+            ).hexdigest()
+            (hero_root / "manifest.json").write_text(
+                json.dumps(
+                    {"schema": 1, "version": hero_version, "files": hero_entries},
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+                + "\n",
+                encoding="ascii",
+            )
+            (bundle / "worker.js").write_text("// source-bound Worker\n", encoding="ascii")
+            roster = (
+                f'export const HERO_CDN_BASE = "https://cdn.old-sparky.com/draft/heroes/{hero_version}";\n'
+            ).encode("ascii")
+            for name in ("dist/draft/heroes.js", "public/heroes.js"):
+                roster_path = bundle / name
+                roster_path.parent.mkdir(parents=True, exist_ok=True)
+                roster_path.write_bytes(roster)
             target_sha = "a" * 40
             build_run_id = "39979966537"
             build_attempt = "1"
@@ -502,46 +632,67 @@ class SecretArtifactBoundaryTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(generated.returncode, 0, generated.stderr)
-            valid = subprocess.run(
-                [
-                    sys.executable,
-                    "-c",
-                    bundle_validator.group(1),
-                    str(bundle / "bundle-manifest.json"),
-                    str(bundle),
-                    target_sha,
-                    build_run_id,
-                    build_attempt,
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
+
+            github_output = root / "github-output"
+
+            def validate(attempt: str, expected_hero_version: str) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    [
+                        sys.executable,
+                        "-c",
+                        bundle_validator.group(1),
+                        str(bundle / "bundle-manifest.json"),
+                        str(bundle),
+                        target_sha,
+                        build_run_id,
+                        attempt,
+                        expected_hero_version,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    env={**os.environ, "GITHUB_OUTPUT": str(github_output)},
+                )
+
+            valid = validate(build_attempt, hero_version)
             self.assertEqual(valid.returncode, 0, valid.stderr)
-            wrong_attempt = subprocess.run(
-                [
-                    sys.executable,
-                    "-c",
-                    bundle_validator.group(1),
-                    str(bundle / "bundle-manifest.json"),
-                    str(bundle),
-                    target_sha,
-                    build_run_id,
-                    "2",
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
+            bundle_digest = json.loads(
+                (bundle / "bundle-manifest.json").read_text(encoding="ascii")
+            )["digest"]
+            self.assertEqual(
+                github_output.read_text(encoding="ascii"),
+                f"version={hero_version}\nbundle_digest={bundle_digest}\n",
             )
+            wrong_attempt = validate("2", hero_version)
             self.assertNotEqual(wrong_attempt.returncode, 0)
             self.assertIn("Draft handoff schema or SHA is invalid", wrong_attempt.stderr)
+            wrong_hero_version = "0" * 64 if hero_version != "0" * 64 else "1" * 64
+            wrong_version = validate(build_attempt, wrong_hero_version)
+            self.assertNotEqual(wrong_version.returncode, 0)
+            self.assertIn("Draft hero manifest identity or inventory is invalid", wrong_version.stderr)
 
-        smoke_run = str(
-            _named_step(
-                _draft_job_steps("release"),
-                "Smoke-check Draft page, assets, CDN and room creation",
-            )["run"]
+            (hero_root / "hero-00.webp").write_bytes(b"RIFF0000WEBX")
+            github_output.unlink()
+            tampered = validate(build_attempt, hero_version)
+            self.assertNotEqual(tampered.returncode, 0)
+            self.assertIn("Draft handoff digest mismatch", tampered.stderr)
+            self.assertFalse(github_output.exists())
+
+        smoke_step = _named_step(
+            release_steps, "Read-only smoke-check Draft page, assets and CDN"
         )
+        smoke_run = str(smoke_step["run"])
+        self.assertEqual(
+            smoke_step["env"],
+            {"HERO_ASSET_VERSION": "${{ steps.validate-draft-handoff.outputs.version }}"},
+        )
+        self.assertIn("--proto '=https'", smoke_run)
+        self.assertIn('--max-filesize "$max_download_size"', smoke_run)
+        self.assertIn('max_download_size=$((expected_size + 1))', smoke_run)
+        self.assertIn('stat --format=\'%s\' "$expected"', smoke_run)
+        self.assertNotIn("--location", smoke_run)
+        self.assertNotIn("-X POST", smoke_run)
+        self.assertNotIn("/draft/api/rooms", smoke_run)
         lines = smoke_run.splitlines()
         helper_start = next(
             index for index, line in enumerate(lines) if line.strip() == "fetch_response() {"
@@ -631,7 +782,10 @@ printf 'RESULT=%s\n' "$result"
             self.assertIn("RESULT=0", converged.stdout)
             self.assertEqual(calls, 2)
             self.assertEqual(sleeps, 1)
-            self.assertIn(f"expected sha256={expected_hash}", converged.stderr)
+            self.assertIn(
+                f"expected {len(current_asset)} bytes sha256={expected_hash}",
+                converged.stderr,
+            )
             self.assertIn("Age: 3", converged.stderr)
             self.assertIn(f"live body matches {expected_hash} (attempt 2/16)", converged.stdout)
 
@@ -640,7 +794,11 @@ printf 'RESULT=%s\n' "$result"
             self.assertIn("RESULT=0", status_recovered.stdout)
             self.assertEqual(calls, 2)
             self.assertEqual(sleeps, 1)
-            self.assertIn(f"returned HTTP 503; expected sha256={expected_hash}, received sha256={expected_hash}", status_recovered.stderr)
+            self.assertIn(
+                f"returned HTTP 503; expected {len(current_asset)} bytes sha256={expected_hash}, "
+                f"received {len(current_asset)} bytes sha256={expected_hash}",
+                status_recovered.stderr,
+            )
             self.assertIn(f"live body matches {expected_hash} (attempt 2/16)", status_recovered.stdout)
 
             rejected, calls, sleeps = run_readiness_case("never-converges")
@@ -648,7 +806,10 @@ printf 'RESULT=%s\n' "$result"
             self.assertIn("RESULT=1", rejected.stdout)
             self.assertEqual(calls, 16)
             self.assertEqual(sleeps, 15)
-            self.assertIn(f"expected sha256={expected_hash}", rejected.stderr)
+            self.assertIn(
+                f"expected {len(current_asset)} bytes sha256={expected_hash}",
+                rejected.stderr,
+            )
             self.assertIn("did not converge to the just-built response after 16 bounded attempts", rejected.stderr)
             self.assertIn("Age: 3", rejected.stderr)
 
