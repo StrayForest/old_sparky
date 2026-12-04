@@ -42,6 +42,16 @@ def _job_block(source: str, job_id: str) -> str:
     return match.group("body")
 
 
+def _named_step_block(job_block: str, step_name: str) -> str:
+    match = re.search(
+        rf"(?ms)^      - name: {re.escape(step_name)}\n(?P<body>.*?)(?=^      - name:|\Z)",
+        job_block,
+    )
+    if match is None:
+        raise AssertionError(f"workflow step {step_name!r} is missing")
+    return match.group("body")
+
+
 def _job_if_expression(job_block: str) -> str:
     match = re.search(
         r"(?m)^    if: >-\n(?P<expression>(?:^      .*\n)+)",
@@ -229,7 +239,23 @@ class CandidateWorkflowContractTests(unittest.TestCase):
     def test_target_and_baseline_acceptance_use_isolated_runner_services(self) -> None:
         target = _job_block(self.source, "target-candidate-acceptance")
         baseline = _job_block(self.source, "baseline-candidate-acceptance")
-        for block in (target, baseline):
+        browser_cache_cases = (
+            (
+                target,
+                "Install candidate browser test dependencies",
+                "Run full journeys against the immutable candidate artifact",
+                "platform-candidate-playwright-browsers",
+                "Verify and safely materialize the exact release artifact",
+            ),
+            (
+                baseline,
+                "Install browser test dependencies",
+                "Run the full journey suite against the exact active baseline E artifact",
+                "platform-baseline-playwright-browsers",
+                "Authenticate and extract exact archive handoff",
+            ),
+        )
+        for block, install_name, acceptance_name, cache_name, materialize_name in browser_cache_cases:
             self.assertIn("POSTGRES_DB: platformdb_test", block)
             self.assertIn("POSTGRES_USER: platform_candidate", block)
             self.assertIn(
@@ -246,6 +272,16 @@ class CandidateWorkflowContractTests(unittest.TestCase):
                 "sudo apt-get install -y --no-install-recommends libnss3-tools",
                 block,
             )
+            cache_binding = f"PLAYWRIGHT_BROWSERS_PATH: ${{{{ runner.temp }}}}/{cache_name}"
+            install_step = _named_step_block(block, install_name)
+            acceptance_step = _named_step_block(block, acceptance_name)
+            materialize_step = _named_step_block(block, materialize_name)
+            self.assertIn(cache_binding, install_step)
+            self.assertIn(cache_binding, acceptance_step)
+            self.assertIn("platform_candidate_acceptance.py", acceptance_step)
+            self.assertLess(block.index(install_name), block.index(materialize_name))
+            self.assertLess(block.index(materialize_name), block.index(acceptance_name))
+            self.assertNotIn(cache_name, materialize_step)
             self.assertIn("total\": 10, \"passed\": 10, \"failed\": 0, \"skipped\": 0, \"flaky\": 0", self.source)
         runner_source = (REPOSITORY_ROOT / "platform/tools/platform_candidate_acceptance.py").read_text(
             encoding="utf-8"
@@ -316,12 +352,40 @@ class CandidateWorkflowContractTests(unittest.TestCase):
                 self.assertIs(call.kwargs["stderr"], subprocess.DEVNULL)
 
             child_env = {"HOME": str(home), "PATH": "/usr/bin:/bin"}
-            browser_env = candidate_acceptance._candidate_browser_env(
-                child_env, home / "journeys.json"
-            )
+            runner_temp = home / "runner-temp"
+            runner_temp.mkdir(mode=0o700)
+            browser_root = runner_temp / "platform-candidate-playwright-browsers"
+            browser_root.mkdir(mode=0o700)
+            with mock.patch.dict(os.environ, {"PLAYWRIGHT_BROWSERS_PATH": str(browser_root)}):
+                browser_env = candidate_acceptance._candidate_browser_env(
+                    child_env, home / "journeys.json", runner_temp=runner_temp.resolve(strict=True)
+                )
             self.assertEqual(browser_env["NODE_USE_SYSTEM_CA"], "1")
             self.assertEqual(browser_env["PLATFORM_CANDIDATE_REPORT"], str(home / "journeys.json"))
+            self.assertEqual(
+                browser_env["PLAYWRIGHT_BROWSERS_PATH"], str(browser_root.resolve(strict=True))
+            )
             self.assertNotIn("NODE_USE_SYSTEM_CA", child_env)
+            outside_root = home / "outside-browser-cache"
+            outside_root.mkdir(mode=0o700)
+            symlink_root = runner_temp / "symlink-browser-cache"
+            symlink_root.symlink_to(browser_root, target_is_directory=True)
+            non_directory = runner_temp / "not-a-browser-cache-directory"
+            non_directory.write_text("not a directory\n", encoding="ascii")
+            invalid_cache_paths = (
+                ("outside", str(outside_root)),
+                ("missing-directory", str(runner_temp / "missing-browser-cache")),
+                ("symlink", str(symlink_root)),
+                ("non-directory", str(non_directory)),
+                ("missing-setting", ""),
+            )
+            for cache_path_kind, cache_path in invalid_cache_paths:
+                with self.subTest(cache_path_kind=cache_path_kind):
+                    with mock.patch.dict(os.environ, {"PLAYWRIGHT_BROWSERS_PATH": cache_path}):
+                        with self.assertRaises(candidate_acceptance.CandidateError):
+                            candidate_acceptance._candidate_browser_env(
+                                child_env, home / "journeys.json", runner_temp=runner_temp.resolve(strict=True)
+                            )
         playwright_config = (
             REPOSITORY_ROOT / "platform/apps/platform_web/tests/candidate-release/playwright.config.ts"
         ).read_text(encoding="utf-8")

@@ -3448,6 +3448,8 @@ jobs:
 
       - name: Install candidate browser test dependencies
         working-directory: target-source/platform/apps/platform_web
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/platform-candidate-playwright-browsers
         run: |
           set -euo pipefail
           npm ci
@@ -3721,6 +3723,7 @@ jobs:
           PLATFORM_CANDIDATE_DATABASE_URL: ${{ env.CANDIDATE_DATABASE_URL }}
           PLATFORM_CANDIDATE_REDIS_URL: ${{ env.CANDIDATE_REDIS_URL }}
           PLATFORM_CANDIDATE_POSTGRES_SERVICE_ID: ${{ job.services.postgres.id }}
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/platform-candidate-playwright-browsers
           PLATFORM_CANDIDATE_FIXTURE_RECEIPT: ${{ runner.temp }}/platform-candidate-acceptance/fixture-cleanup.json
           PLATFORM_CANDIDATE_SESSION_FILE: ${{ runner.temp }}/platform-candidate-acceptance/session-state.json
           PLATFORM_CANDIDATE_REPORT: ${{ runner.temp }}/platform-candidate-acceptance/journeys.json
@@ -3951,6 +3954,8 @@ jobs:
 
       - name: Install browser test dependencies
         working-directory: target-source/platform/apps/platform_web
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/platform-baseline-playwright-browsers
         run: |
           set -euo pipefail
           npm ci
@@ -4072,6 +4077,7 @@ jobs:
           ARCHIVE_ORIGINS: ${{ steps.handoff.outputs.origins_json }}
           BASELINE_ARCHIVE: ${{ steps.handoff.outputs.baseline_archive }}
           PLATFORM_CANDIDATE_POSTGRES_SERVICE_ID: ${{ job.services.postgres.id }}
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/platform-baseline-playwright-browsers
           PLATFORM_CANDIDATE_FIXTURE_RECEIPT: ${{ runner.temp }}/platform-baseline-candidate-acceptance/fixture-cleanup.json
           PLATFORM_CANDIDATE_SESSION_FILE: ${{ runner.temp }}/platform-baseline-candidate-acceptance/session-state.json
           PLATFORM_CANDIDATE_REPORT: ${{ runner.temp }}/platform-baseline-candidate-acceptance/journeys.json

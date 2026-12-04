@@ -269,8 +269,27 @@ def _install_candidate_ca_in_chromium_nss(certificate: Path, *, home: Path) -> P
     return database
 
 
-def _candidate_browser_env(child_env: dict[str, str], report_path: Path) -> dict[str, str]:
+def _candidate_playwright_browsers_path(runner_temp: Path) -> str:
+    configured = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "")
+    if not configured:
+        raise CandidateError("candidate browser cache path is unavailable")
+    path = Path(configured)
+    if not path.is_absolute():
+        raise CandidateError("candidate browser cache path is invalid")
+    try:
+        resolved = path.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise CandidateError("candidate browser cache directory is unavailable") from exc
+    if (path != resolved or not resolved.is_dir() or runner_temp not in resolved.parents):
+        raise CandidateError("candidate browser cache directory is outside runner temporary storage")
+    return str(resolved)
+
+
+def _candidate_browser_env(
+    child_env: dict[str, str], report_path: Path, *, runner_temp: Path
+) -> dict[str, str]:
     browser_env = dict(child_env)
+    browser_env["PLAYWRIGHT_BROWSERS_PATH"] = _candidate_playwright_browsers_path(runner_temp)
     browser_env["NODE_USE_SYSTEM_CA"] = "1"
     browser_env["PLATFORM_CANDIDATE_REPORT"] = str(report_path)
     return browser_env
@@ -556,7 +575,7 @@ def run_acceptance(args: argparse.Namespace) -> None:
     # checkout that launched this job. The served API/web runtime remains the
     # exact archive selected above (E for --role baseline).
     fixture = Path(__file__).resolve().with_name("platform_candidate_qa_fixtures.py")
-    browser_env = _candidate_browser_env(child_env, report_path)
+    browser_env = _candidate_browser_env(child_env, report_path, runner_temp=runner_temp)
     try:
         # Establish browser trust before migrations or candidate services start.
         # The certificate trust DB is scoped to this run's private HOME.
