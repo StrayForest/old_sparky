@@ -74,3 +74,32 @@ npx wrangler dev --local
 
 Production publication runs through the repository workflow; do not deploy the
 Worker or write R2 assets from an operator workstation.
+
+### Failed post-activation smoke
+
+A failed read-only smoke happens after Worker activation. The workflow fails,
+but the candidate remains active; it does not roll back automatically. Triage
+the failed GitHub Actions run and attempt. In the
+`Record validated Draft candidate identity` step, record `target_sha`,
+`build_run`, `attempt`, `bundle_digest` and `hero_asset_version`, then confirm
+whether the Worker deploy step completed and inspect the failing GET status/body
+comparison. If a repeat check is needed,
+GET only `/draft`, `/draft/app.js`, `/draft/styles.css`, `/draft/draft-core.js`,
+`/draft/heroes.js` and
+`https://cdn.old-sparky.com/draft/heroes/<hero_asset_version>/abrams.webp`,
+comparing each response with that candidate bundle. Never POST to
+`/draft/api/rooms` or change Cloudflare state during triage.
+
+Recover with a reviewed forward fix committed to `dev`. A fresh exact-SHA
+`Platform security and build` success triggers the Draft workflow, which repeats
+local candidate room acceptance, artifact validation, content-addressed asset
+publication and CDN byte checks before activating the fixed Worker. There is no
+manual Draft dispatch, direct Wrangler rollback or CLI deployment recovery for
+this failure. Do not change Durable Object migrations to address a GET-smoke
+discrepancy; keep all prior hero prefixes for cached clients and open rooms.
+
+The candidate's local room exists only in the build runner's private temporary
+Durable Object state. Candidate acceptance stops Wrangler and removes that exact
+temporary tree before the build can pass; cleanup failure fails the build before
+Cloudflare credentials are available. Release-runner temporary files expire
+with the hosted job. Do not delete versioned R2 objects as smoke cleanup.

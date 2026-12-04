@@ -30,3 +30,11 @@
 - Run required room acceptance against the exact candidate in Wrangler's local
   runtime before any Cloudflare write. After Worker activation, release checks
   are read-only.
+- Production publication runs only after a successful exact-source
+  `Platform security and build` push to `dev`; the workflow has no manual
+  dispatch.
+- A failed post-activation GET smoke leaves that candidate active and fails the
+  workflow. Triage the run's source/bundle/asset identity read-only; recover by
+  reviewed forward fix on `dev` through fresh exact-SHA Security and prepublish
+  gates. Do not manually deploy/rollback, change Durable Object migrations for
+  a GET-smoke discrepancy, or delete prior immutable hero prefixes.
