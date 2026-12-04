@@ -1174,7 +1174,7 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         self.assertNotIn("created < now - 5 * 60_000", session_lifetime)
         self.assertIn("await expectDecodedCandidateImage(objectiveIcons.nth(0))", candidate_spec)
         self.assertIn("await expectDecodedCandidateImage(objectiveIcons.nth(1))", candidate_spec)
-        self.assertIn('`/deadlock/captain-round/start`, { teams_count: 2 }, 201)', candidate_spec)
+        self.assertIn('`/tournaments/${slug}/deadlock/captain-round/start`, { teams_count: 2 }, 201)', candidate_spec)
         session_diagnostic = candidate_spec.split("async function contextWithSession", 1)[1].split(
             "async function csrf", 1
         )[0]
