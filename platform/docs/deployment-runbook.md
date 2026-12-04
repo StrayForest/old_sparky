@@ -2,7 +2,7 @@
 
 - Status: Active how-to
 - Owner: Production operator
-- Last reviewed: 2026-11-23
+- Last reviewed: 2026-12-04
 
 Use this document for the normal immutable release path. CSP mode changes and production browser/live-user evidence are intentionally isolated in [`csp-live-qa-runbook.md`](csp-live-qa-runbook.md); do not load that document for routine releases.
 
@@ -17,7 +17,7 @@ Use this document for the normal immutable release path. CSP mode changes and pr
    Narrow exception: if the original AUTO is already waiting on exact missing-**C** readiness, one source-bound create may run during that bounded wait only with the backup runtime already installed and all Security/current-`dev`/slot/helper checks passing. Let AUTO reach the authenticated terminal refusal before provisioning; follow the [host-tools ADR retry](adr/production-host-tools-provisioning.md#pre-child-fallback). This does not authorize provisioning from a live waiter or its artifact.
 5. Confirm disk and protected pointers; the child proves E-to-P compatibility before mutation. Local tests do not replace that exact-source proof; never manually deploy.
 
-If Auto's proof wait ends, a matching run failed/cancelled, multiple matches exist, or `dev` moved, stop and follow the [backup recovery procedure](backup-restore-runbook.md#local-verified-backup); never duplicate or manually deploy.
+For an operator-cancelled child before production deployment, retain the exact terminal attempt inventory proving no `Deploy production` job started or succeeded and host-verifier cleanup passed. Revalidate that the same target SHA is still `dev` and the active baseline is unchanged, then rerun the entire Security run with `gh run rerun <RUN_ID>` (never `--failed`). After the new attempt passes, create one fresh restore-verified backup bound to that Security run/attempt/SHA; let the automatic `workflow_run` AUTO verify it and dispatch its normal child. Never rerun AUTO or the child, partially rerun Security, or manually deploy. If cancellation, cleanup, source, baseline or absence of production writes is uncertain, stop and follow the [backup recovery procedure](backup-restore-runbook.md#local-verified-backup).
 
 GitHub's active `Protect dev` ruleset requires no PR approval, but prevents branch deletion/force-push; exact-SHA
 security/build and the automatic production chain remain mandatory release gates.
@@ -50,7 +50,7 @@ to `dev`. The chain is:
    for sensitive/fallback routes and authenticated baseline-runtime proof.
    A storage no-op requires authenticated recovery input and a range wholly in the closed recovery,
    storage and docs sets; it changes no classifier field and authorizes no app
-   work. Other ranges need normal release checks. Recovery-bootstrap no-ops may keep `runtime_sensitive=true` in the canonical full-CI manifest; `runtime_required=false` means no app release is needed, and all Security gates still apply. Changes to `platform_production_deploy_supervisor.sh` require a deployable full route and exact-target release, not the recovery-bootstrap no-op. The gate re-reads current `dev` HEAD and refuses a stale successful CI result.
+   work. Other ranges need normal release checks. Recovery-bootstrap no-ops may keep `runtime_sensitive=true` in the canonical full-CI manifest; `runtime_required=false` means no app release is needed, and all Security gates still apply. Changes to `platform_production_deploy_supervisor.sh` require a deployable full route and exact-target release, not the recovery-bootstrap no-op. The gate re-reads current `dev` HEAD and refuses a stale successful CI result. Its read-only `branches/dev` request uses curl's native `--retry 3 --retry-delay 1 --retry-max-time 15 --connect-timeout 5 --max-time 10` policy: at most three retries for timeouts and HTTP 408, 429, 500, 502, 503, 504, 522 or 524, with a 10-second cap per transfer and no new retry after the 15-second retry window; an already-started transfer can run to its 10-second cap. It does not retry all errors, follow redirects or accept a fallback SHA. A response that remains unavailable fails the AUTO gate; a returned SHA must still exactly match the tested target.
    The source run and both status snapshots are checked by the shared dependency-free [`platform_workflow_provenance.py`](../tools/platform_workflow_provenance.py)
    validator, including the exact repository/workflow/run attempt, SHA, event,
    branch, conclusion, trusted actor, description and attempt URL. The gate

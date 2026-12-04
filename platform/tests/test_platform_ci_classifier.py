@@ -5106,7 +5106,9 @@ class PlatformCiClassifierTests(unittest.TestCase):
                 "#!/bin/sh\n"
                 "printf '%s\\n' \"$*\" >> \"$FAKE_CURL_CALLS\"\n"
                 "case \"$*\" in\n"
-                "  *'/branches/dev'*) printf '{\"commit\":{\"sha\":\"%s\"}}\\n' \"$TARGET_SHA\" ;;\n"
+                "  *'/branches/dev'*) printf "
+                "'{\"commit\":{\"sha\":\"%s\"}}\\n' "
+                "\"${FAKE_BRANCH_SHA:-$TARGET_SHA}\" ;;\n"
                 "  *) exit 91 ;;\n"
                 "esac\n",
                 encoding="utf-8",
@@ -5124,6 +5126,7 @@ class PlatformCiClassifierTests(unittest.TestCase):
                 "GITHUB_API_URL": "https://api.github.com",
                 "GITHUB_REPOSITORY": "StrayForest/old_sparky",
                 "TARGET_SHA": self.TARGET_SHA,
+                "FAKE_BRANCH_SHA": self.TARGET_SHA,
                 "GH_TOKEN": "fixture-token",
                 "RUNNER_TEMP": str(runner_temp),
                 "FAKE_CURL_CALLS": str(curl_calls),
@@ -5153,13 +5156,52 @@ class PlatformCiClassifierTests(unittest.TestCase):
             calls = curl_calls.read_text(encoding="utf-8").splitlines()
             self.assertEqual(len(calls), 1)
             self.assertIn("/branches/dev", calls[0])
+            self.assertIn("--retry 3", calls[0])
+            self.assertIn("--retry-delay 1", calls[0])
+            self.assertIn("--retry-max-time 15", calls[0])
+            self.assertIn("--connect-timeout 5", calls[0])
+            self.assertIn("--max-time 10", calls[0])
+            self.assertNotIn("--retry-all-errors", calls[0])
+            self.assertNotIn("--location", calls[0])
             self.assertNotIn("/workflows/platform-production-deploy.yml/dispatches", calls[0])
 
             output.write_text("", encoding="utf-8")
             curl_calls.write_text("", encoding="utf-8")
             environment.update(
                 {
+                    "FAKE_BRANCH_SHA": "0" * 40,
+                    "ROUTE_CLASS": "full",
+                    "ROUTE_DEPLOYABLE": "true",
+                    "ROUTE_STORAGE_OPERATIONS_ONLY": "false",
+                    "ROUTE_PROJECT_GUIDANCE_ONLY": "false",
+                    "ROUTE_PROJECT_GUIDANCE_RUNTIME_ONLY": "false",
+                    "ROUTE_OUT_OF_SCOPE_ONLY": "false",
+                }
+            )
+            stale_head_gate = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", gate_script],
+                env=environment,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(stale_head_gate.returncode, 0, stale_head_gate.stderr)
+            self.assertIn(
+                "Skipping stale successful CI result", stale_head_gate.stdout
+            )
+            self.assertEqual(output.read_text(encoding="utf-8").strip(), "deploy=false")
+            calls = curl_calls.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(calls), 1)
+            self.assertIn("/branches/dev", calls[0])
+            self.assertNotIn("/workflows/platform-production-deploy.yml/dispatches", calls[0])
+
+            output.write_text("", encoding="utf-8")
+            curl_calls.write_text("", encoding="utf-8")
+            environment.update(
+                {
+                    "FAKE_BRANCH_SHA": self.TARGET_SHA,
                     "ROUTE_CLASS": "out-of-scope",
+                    "ROUTE_DEPLOYABLE": "false",
                     "ROUTE_STORAGE_OPERATIONS_ONLY": "false",
                     "ROUTE_OUT_OF_SCOPE_ONLY": "true",
                 }
