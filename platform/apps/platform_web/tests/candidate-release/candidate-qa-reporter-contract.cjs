@@ -783,6 +783,17 @@ assert.ok(reporterOutput.includes(
   "checkpoint=policy_requests failure_count=1 truncated=false failures=external_origin:image:subresource:blocked_client:1:untracked\n",
 ));
 
+const nextRscRequestReport = captureReport(allPassed, "passed", [
+  requestDiagnosticEvent(requestDiagnosticTitle, requestDiagnosticPayload({
+    failure_count: 1,
+    failures: [{ family: "next_rsc", resource_type: "fetch", is_navigation: false, failure: "aborted", count: 1, ownership: "outside_action" }],
+  })),
+]);
+assert.equal(nextRscRequestReport.status, "passed");
+assert.ok(reporterOutput.includes(
+  "checkpoint=policy_requests failure_count=1 truncated=false failures=next_rsc:fetch:subresource:aborted:1:outside_action\n",
+));
+
 const requestExactLimitLine = requestDiagnosticLineAtBytes(requestDiagnosticPayload(), 1536);
 assert.equal(Buffer.byteLength(requestExactLimitLine, "utf8"), 1536);
 const exactLimitRequestReport = captureReport(allPassed, "passed", [
@@ -1372,6 +1383,115 @@ assert.equal(teardownTracker.requestStarted(teardownPage, Object.freeze({ reques
   isNavigation: false,
 }), false);
 assert.equal(teardownTracker.beginOwnedAction(teardownPage, "navigation"), null);
+
+const nextPrefetchDetails = (overrides = {}) => ({
+  url: `${candidateOrigin}/game/example?token=PRIVATE_NEXT_PREFETCH_TOKEN`,
+  isNavigation: false,
+  method: "GET",
+  resourceType: "fetch",
+  rscHeader: "1",
+  prefetchTier: "1",
+  hasSegmentPrefetch: true,
+  hasStateTree: false,
+  ...overrides,
+});
+let nextPrefetchTrackerOutput = "";
+const savedNextPrefetchStdoutWrite = process.stdout.write;
+process.stdout.write = (chunk) => {
+  nextPrefetchTrackerOutput += Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk);
+  return true;
+};
+try {
+  const eligiblePrefetches = [
+    { prefetchTier: "1", hasSegmentPrefetch: true, hasStateTree: false, engine: "chromium", errorText: "net::ERR_ABORTED" },
+    { prefetchTier: "1", hasSegmentPrefetch: false, hasStateTree: true, engine: "webkit", errorText: "Request cancelled by Next navigation" },
+    { prefetchTier: "2", hasSegmentPrefetch: false, hasStateTree: true, engine: "chromium", errorText: "net::ERR_ABORTED" },
+    { prefetchTier: "3", hasSegmentPrefetch: false, hasStateTree: true, engine: "webkit", errorText: "Request cancelled" },
+    { url: `${candidateOrigin}/api/v10/prefetch`, prefetchTier: "1", hasSegmentPrefetch: true, hasStateTree: false, engine: "chromium", errorText: "net::ERR_ABORTED" },
+    { url: `${candidateOrigin}/_nextish/prefetch`, prefetchTier: "1", hasSegmentPrefetch: true, hasStateTree: false, engine: "webkit", errorText: "Request cancelled" },
+    { url: `${candidateOrigin}/assetsx/prefetch`, prefetchTier: "1", hasSegmentPrefetch: true, hasStateTree: false, engine: "chromium", errorText: "net::ERR_ABORTED" },
+  ];
+  for (const [index, overrides] of eligiblePrefetches.entries()) {
+    const tracker = createCandidateRequestCancellationTracker(candidateOrigin);
+    const page = Object.freeze({ kind: "eligible-next-prefetch", index });
+    const request = Object.freeze({ kind: "eligible-next-prefetch", index });
+    assert.equal(tracker.requestStarted(page, request, nextPrefetchDetails(overrides)), true);
+    assert.equal(tracker.failureOwnership(request), "outside_action");
+    assert.equal(tracker.isExpectedCancellation(request, overrides.engine, overrides.errorText), true);
+    assert.equal(tracker.isExpectedCancellation(request, overrides.engine, overrides.errorText), false);
+    assert.equal(tracker.requestFinished(request), true);
+    assert.equal(tracker.failureOwnership(request), "untracked");
+  }
+
+  const nearMisses = [
+    { url: `${candidateOrigin}/api/v1`, reason: "api root" },
+    { url: `${candidateOrigin}/api/v1/content/patch-index`, reason: "api child" },
+    { url: `${candidateOrigin}/_next`, reason: "next root" },
+    { url: `${candidateOrigin}/_next/static/chunk.js`, reason: "next child" },
+    { url: `${candidateOrigin}/assets`, reason: "assets root" },
+    { url: `${candidateOrigin}/assets/hero.png`, reason: "assets child" },
+    { url: "https://external.invalid/game/example", reason: "cross origin" },
+    { url: "not a URL", reason: "malformed URL" },
+    { method: "POST", reason: "method" },
+    { resourceType: "xhr", reason: "resource type" },
+    { isNavigation: true, reason: "navigation" },
+    { rscHeader: "true", reason: "RSC header" },
+    { rscHeader: "1 ", reason: "RSC whitespace" },
+    {
+      rscHeader: "1",
+      prefetchTier: null,
+      hasStateTree: true,
+      hasSegmentPrefetch: false,
+      reason: "unmarked ordinary Next RSC",
+    },
+    { prefetchTier: "0", reason: "unsupported tier" },
+    { prefetchTier: "4", reason: "unsupported tier" },
+    { prefetchTier: 1, reason: "non-string tier" },
+    { prefetchTier: "1", hasSegmentPrefetch: false, hasStateTree: false, reason: "empty tier one shape" },
+    { prefetchTier: "2", hasSegmentPrefetch: true, hasStateTree: false, reason: "tier two requires state tree" },
+    { prefetchTier: "3", hasSegmentPrefetch: true, hasStateTree: false, reason: "tier three requires state tree" },
+    { hasSegmentPrefetch: "present", reason: "non-boolean segment shape" },
+    { hasStateTree: "present", reason: "non-boolean state shape" },
+  ];
+  for (const [index, { reason, ...overrides }] of nearMisses.entries()) {
+    const tracker = createCandidateRequestCancellationTracker(candidateOrigin);
+    const page = Object.freeze({ kind: "near-miss-next-prefetch", index });
+    const request = Object.freeze({ kind: "near-miss-next-prefetch", index });
+    const started = tracker.requestStarted(page, request, nextPrefetchDetails(overrides));
+    assert.equal(tracker.isExpectedCancellation(request, "chromium", "net::ERR_ABORTED"), false, reason);
+    if (started) {
+      assert.equal(tracker.failureOwnership(request), overrides.isNavigation ? "navigation" : "outside_action", reason);
+      assert.equal(tracker.requestFinished(request), true, reason);
+    } else {
+      assert.equal(tracker.failureOwnership(request), "untracked", reason);
+      assert.equal(tracker.requestFinished(request), false, reason);
+    }
+  }
+
+  for (const errorText of ["net::ERR_CERT_AUTHORITY_INVALID", "some unknown failure", "ERR_ABORTED", "Request canceled"]) {
+    const tracker = createCandidateRequestCancellationTracker(candidateOrigin);
+    const page = Object.freeze({ errorText });
+    const request = Object.freeze({ errorText });
+    assert.equal(tracker.requestStarted(page, request, nextPrefetchDetails()), true);
+    assert.equal(tracker.isExpectedCancellation(request, "chromium", errorText), false);
+    assert.equal(tracker.failureOwnership(request), "outside_action");
+    assert.equal(tracker.requestFinished(request), true);
+    assert.equal(tracker.isExpectedCancellation(request, "chromium", "net::ERR_ABORTED"), false);
+  }
+
+  const clearPrefetchTracker = createCandidateRequestCancellationTracker(candidateOrigin);
+  const clearPage = Object.freeze({ kind: "next-prefetch-clear" });
+  const clearRequest = Object.freeze({ kind: "next-prefetch-clear" });
+  assert.equal(clearPrefetchTracker.requestStarted(clearPage, clearRequest, nextPrefetchDetails()), true);
+  clearPrefetchTracker.clearContext();
+  assert.equal(clearPrefetchTracker.failureOwnership(clearRequest), "untracked");
+  assert.equal(clearPrefetchTracker.isExpectedCancellation(clearRequest, "webkit", "Request cancelled"), false);
+  assert.equal(clearPrefetchTracker.requestFinished(clearRequest), false);
+} finally {
+  process.stdout.write = savedNextPrefetchStdoutWrite;
+}
+assert.equal(nextPrefetchTrackerOutput, "");
+assert.doesNotMatch(nextPrefetchTrackerOutput, /PRIVATE_NEXT_PREFETCH_TOKEN|candidate\.local\.test|next-router|state-tree/u);
 
 async function lifecycleCleanupHelperContract() {
   const phaseCalls = [];

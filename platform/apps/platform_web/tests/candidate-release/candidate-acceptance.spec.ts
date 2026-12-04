@@ -44,7 +44,16 @@ type CandidateRequestCancellationTracker = {
   requestStarted: (
     pageKey: object,
     requestKey: object,
-    request: { url: string; isNavigation: boolean },
+    request: {
+      url: string;
+      isNavigation: boolean;
+      method: string;
+      resourceType: string;
+      rscHeader: string | null;
+      prefetchTier: string | null;
+      hasSegmentPrefetch: boolean;
+      hasStateTree: boolean;
+    },
   ) => boolean;
   requestFinished: (requestKey: object) => boolean;
   failureOwnership: (requestKey: object) => CandidateRequestOwnership;
@@ -158,6 +167,7 @@ type CandidateRequestFailureFamily =
   | "other_api"
   | "next_static"
   | "next_runtime"
+  | "next_rsc"
   | "public_asset"
   | "document"
   | "local_other";
@@ -273,7 +283,6 @@ function safeHttpStatus(status: number): number | "invalid" {
 }
 
 function candidateRequestFailureFamily(request: Request, pathname: string): CandidateRequestFailureFamily {
-  if (pathname === "/") return "home_page";
   if (pathname.startsWith("/api/v1/auth/")) return "auth_api";
   if (pathname.startsWith("/api/v1/content/")) return "content_api";
   if (pathname.startsWith("/api/v1/tournaments")) return "tournament_api";
@@ -282,6 +291,8 @@ function candidateRequestFailureFamily(request: Request, pathname: string): Cand
   if (pathname.startsWith("/_next/static/")) return "next_static";
   if (pathname.startsWith("/_next/")) return "next_runtime";
   if (pathname.startsWith("/assets/")) return "public_asset";
+  if (request.headers().rsc === "1") return "next_rsc";
+  if (pathname === "/") return "home_page";
   if (request.isNavigationRequest()) return "document";
   return "local_other";
 }
@@ -808,9 +819,18 @@ async function attachPolicy(context: BrowserContext, testInfo: TestInfo): Promis
     const page = candidatePageForRequest(request);
     if (!page) return;
     try {
+      const requestHeaders = request.headers();
+      const segmentPrefetch = requestHeaders["next-router-segment-prefetch"];
+      const stateTree = requestHeaders["next-router-state-tree"];
       evidence.requestCancellationTracker.requestStarted(page, request, {
         url: request.url(),
         isNavigation: request.isNavigationRequest(),
+        method: request.method(),
+        resourceType: request.resourceType(),
+        rscHeader: requestHeaders.rsc ?? null,
+        prefetchTier: requestHeaders["next-router-prefetch"] ?? null,
+        hasSegmentPrefetch: typeof segmentPrefetch === "string" && segmentPrefetch.length > 0,
+        hasStateTree: typeof stateTree === "string" && stateTree.length > 0,
       });
     } catch {
       // Requests that cannot be bound to the exact page remain subject to the strict failure policy.
@@ -1208,6 +1228,11 @@ test("candidate:anonymous-public-routes", async ({ browser }, testInfo) => {
   await withCandidatePageDeparture(page, "navigation", async () => {
     await page.getByRole("link", { name: /Турниры/u }).first().click();
     await expect(page).toHaveURL(/\/tournaments$/u);
+    await expect(card).toBeVisible();
+    await expect.poll(async () => card.evaluate((node) => {
+      const pictures = [...node.querySelectorAll("img")];
+      return pictures.every((item) => item.complete && item.naturalWidth > 0);
+    })).toBe(true);
   });
   expect(await page.locator("script[nonce]").first().evaluate((element) => (element as HTMLScriptElement).nonce)).toBe(initialNonce);
   const hardReload = await withCandidatePageDeparture(page, "navigation", () => page.reload());
@@ -1242,7 +1267,6 @@ test("candidate:public-content-rendering", async ({ page }, testInfo) => {
   await attachPolicy(page.context(), testInfo);
   const external = new Set<string>();
   const sourceFulfilled = new Set<string>();
-  const failedLocal = new Set<string>();
   const pageErrors: string[] = [];
   const consoleErrors: string[] = [];
   const publicFixtures = readPublicFixtures();
@@ -1404,7 +1428,6 @@ test("candidate:public-content-rendering", async ({ page }, testInfo) => {
   page.on("requestfailed", (request) => {
     const probeIndex = imageProbeIndexByUrl.get(request.url());
     if (probeIndex !== undefined) imageProbeStates[probeIndex]!.failure = candidateImageFailureCode(request.failure()?.errorText);
-    try { if (new URL(request.url()).origin === origin) failedLocal.add(new URL(request.url()).pathname); } catch { failedLocal.add("invalid"); }
   });
   page.on("pageerror", () => pageErrors.push("page-error"));
   page.on("console", (message) => { if (message.type() === "error") consoleErrors.push("console-error"); });
@@ -1592,7 +1615,6 @@ test("candidate:public-content-rendering", async ({ page }, testInfo) => {
   await assertNoOverflow(page);
   await assertPolicy(page.context());
   expect(external.size).toBe(0);
-  expect(failedLocal.size).toBe(0);
   expect(pageErrors).toEqual([]);
   expect(consoleErrors).toEqual([]);
   const directivesBefore = await page.evaluate(() => (
@@ -1622,7 +1644,6 @@ test("candidate:public-content-rendering", async ({ page }, testInfo) => {
   expect(cspProbes.some((event) => event.blockedURI.includes("candidate-csp-probe.invalid"))).toBe(true);
   expect(await page.evaluate(() => (window as unknown as { __candidateInlineProbe?: boolean }).__candidateInlineProbe)).toBe(false);
   expect([...external]).toEqual([]);
-  expect([...failedLocal]).toEqual([]);
   expect(pageErrors).toEqual([]);
   expect(consoleErrors.length).toBeGreaterThanOrEqual(3);
   expect([...sourceFulfilled]).toEqual(expect.arrayContaining(publicFixtures.manifest.image_probes.map((entry) => entry.url)));
@@ -1764,7 +1785,7 @@ test("candidate:user-workflow", async ({ browser }, testInfo) => {
       }
     };
     playerBracket.on("request", recordBackgroundBracketRequest);
-    await apiJson(organizer, "POST", `/tournaments/${slug}/matches/${match!.id}/schedule`, { scheduled_at: scheduled, expected_revision: bracket.revision }, 200, "match_schedule");
+    await apiJson(organizer, "PATCH", `/tournaments/${slug}/matches/${match!.id}/schedule`, { scheduled_at: scheduled, expected_revision: bracket.revision }, 200, "match_schedule");
     await playerBracket.clock.runFor(2_000);
     expect(backgroundBracketRequests).toBe(0);
     playerBracket.off("request", recordBackgroundBracketRequest);

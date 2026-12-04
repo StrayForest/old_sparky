@@ -1291,9 +1291,44 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         candidate_spec = (
             REPOSITORY_ROOT / "platform/apps/platform_web/tests/candidate-release/candidate-acceptance.spec.ts"
         ).read_text(encoding="utf-8")
+        tournament_routes = (
+            REPOSITORY_ROOT / "platform/apps/platform_api/app/api/routes/tournaments.py"
+        ).read_text(encoding="utf-8")
         self.assertIn("ignoreHTTPSErrors: false", candidate_spec)
+        self.assertIn(
+            '@router.patch("/{slug}/matches/{match_id}/schedule"',
+            tournament_routes,
+        )
+        self.assertIn(
+            'apiJson(organizer, "PATCH", `/tournaments/${slug}/matches/${match!.id}/schedule`',
+            candidate_spec,
+        )
+        anonymous_journey = candidate_spec.split(
+            'test("candidate:anonymous-public-routes"', 1
+        )[1].split('test("candidate:public-content-rendering"', 1)[0]
+        self.assertIn(
+            'await expect(page).toHaveURL(/\\/tournaments$/u);\n    await expect(card).toBeVisible();',
+            anonymous_journey,
+        )
+        link_departure = anonymous_journey.split(
+            'await withCandidatePageDeparture(page, "navigation", async () => {', 1
+        )[1].split("});", 1)[0]
+        self.assertIn("await expect.poll(async () => card.evaluate((node) => {", link_departure)
+        self.assertIn("return pictures.every((item) => item.complete && item.naturalWidth > 0);", link_departure)
+        public_content = candidate_spec.split(
+            'test("candidate:public-content-rendering"', 1
+        )[1].split('test("candidate:user-workflow"', 1)[0]
+        self.assertIn("await assertPolicy(page.context());", public_content)
+        self.assertNotIn("const failedLocal = new Set<string>()", public_content)
+        self.assertNotIn("failedLocal.add(", public_content)
         candidate_policy_listener = candidate_spec.split("async function attachPolicy(", 1)[1].split("\n}\n", 1)[0]
         self.assertIn("requestStarted(page, request, {", candidate_policy_listener)
+        self.assertIn("method: request.method()", candidate_policy_listener)
+        self.assertIn("resourceType: request.resourceType()", candidate_policy_listener)
+        self.assertIn("rscHeader: requestHeaders.rsc ?? null", candidate_policy_listener)
+        self.assertIn('prefetchTier: requestHeaders["next-router-prefetch"] ?? null', candidate_policy_listener)
+        self.assertIn("hasSegmentPrefetch: typeof segmentPrefetch === \"string\" && segmentPrefetch.length > 0", candidate_policy_listener)
+        self.assertIn("hasStateTree: typeof stateTree === \"string\" && stateTree.length > 0", candidate_policy_listener)
         self.assertIn('context.on("requestfinished"', candidate_policy_listener)
         self.assertIn("isExpectedCancellation(\n      request,", candidate_policy_listener)
         self.assertIn("requestFinished(request)", candidate_policy_listener)
@@ -1312,6 +1347,10 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         )[0]
         self.assertIn("isRecognizedCancellation(engine, errorText)", candidate_failure_classifier)
         self.assertNotIn('error.includes("ERR_ABORTED")', candidate_failure_classifier)
+        candidate_failure_family = candidate_spec.split(
+            "function candidateRequestFailureFamily(", 1
+        )[1].split("\n}", 1)[0]
+        self.assertIn('if (request.headers().rsc === "1") return "next_rsc";', candidate_failure_family)
         page_departure_helper = candidate_spec.split("async function withCandidatePageDeparture<T>(", 1)[1].split(
             "\n}", 1
         )[0]
@@ -1425,6 +1464,10 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         self.assertIn('await emitCandidateProfileSelectionDiagnostic(player, playerPage, testInfo, seededHeroes);', candidate_spec)
         self.assertIn(
             '`/tournaments/${slug}/deadlock/captain-round/start`, { teams_count: 2 }, 201, "captain_round_start")',
+            candidate_spec,
+        )
+        self.assertIn(
+            'apiJson(organizer, "PATCH", `/tournaments/${slug}/matches/${match!.id}/schedule`',
             candidate_spec,
         )
         session_diagnostic = candidate_spec.split("async function contextWithSession", 1)[1].split(

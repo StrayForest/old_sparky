@@ -33,6 +33,7 @@ const REQUEST_FAILURE_FAMILIES = new Set([
   "external_origin",
   "next_static",
   "next_runtime",
+  "next_rsc",
   "public_asset",
   "document",
   "local_other",
@@ -669,29 +670,48 @@ function createCandidateRequestCancellationTracker(origin) {
       || !allowedOrigin || inFlightRequests.has(requestKey)
       || !details || typeof details.url !== "string"
       || typeof details.isNavigation !== "boolean") return false;
-    let requestOrigin = null;
-    try { requestOrigin = new URL(details.url).origin; } catch { /* fail closed for malformed URLs */ }
-    if (!requestOrigin) return false;
+    let requestUrl = null;
+    try { requestUrl = new URL(details.url); } catch { /* fail closed for malformed URLs */ }
+    if (!requestUrl) return false;
     if (details.isNavigation) {
       inFlightRequests.set(requestKey, {
         pageKey,
         isNavigation: true,
         ownership: "navigation",
         ownerScope: null,
+        optionalNextPrefetch: false,
         cancellationConsumed: false,
       });
       return true;
     }
-    if (requestOrigin !== allowedOrigin) return false;
+    if (requestUrl.origin !== allowedOrigin) return false;
     const activeScope = activeScopesByPage.get(pageKey);
     inFlightRequests.set(requestKey, {
       pageKey,
       isNavigation: false,
       ownership: activeScope ? `started_during_${activeScope.action}` : "outside_action",
       ownerScope: null,
+      optionalNextPrefetch: isOptionalNextPrefetch(requestUrl, details),
       cancellationConsumed: false,
     });
     return true;
+  }
+
+  function isOptionalNextPrefetch(requestUrl, details) {
+    const excludedPrefixes = ["/api/v1", "/_next", "/assets"];
+    if (excludedPrefixes.some((prefix) => (
+      requestUrl.pathname === prefix || requestUrl.pathname.startsWith(`${prefix}/`)
+    ))) return false;
+    if (details.method !== "GET"
+      || details.resourceType !== "fetch"
+      || details.rscHeader !== "1"
+      || !["1", "2", "3"].includes(details.prefetchTier)
+      || typeof details.hasSegmentPrefetch !== "boolean"
+      || typeof details.hasStateTree !== "boolean") return false;
+    if (details.prefetchTier === "1") {
+      return details.hasSegmentPrefetch || details.hasStateTree;
+    }
+    return details.hasStateTree;
   }
 
   function requestFinished(requestKey) {
@@ -744,9 +764,9 @@ function createCandidateRequestCancellationTracker(origin) {
   function isExpectedCancellation(requestKey, engine, errorText) {
     const request = inFlightRequests.get(requestKey);
     if (!request || !isRecognizedCancellation(engine, errorText)) return false;
-    if (request.cancellationConsumed
-      || !["captured_active", "captured_closed"].includes(request.ownership)
-      || !request.ownerScope) return false;
+    const capturedByOwnedAction = request.ownerScope
+      && ["captured_active", "captured_closed"].includes(request.ownership);
+    if (request.cancellationConsumed || (!capturedByOwnedAction && !request.optionalNextPrefetch)) return false;
     request.cancellationConsumed = true;
     return true;
   }
