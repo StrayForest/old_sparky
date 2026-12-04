@@ -29,13 +29,13 @@ function tournamentIdentity(testInfo: TestInfo, kind: "public" | "user"): { name
 }
 
 type SessionFixture = {
-  schema_version: 1;
+  schema_version: 2;
   marker: string;
   source_sha: string;
   cookie_name: string;
   created_at: string;
   expires_at: string;
-  sessions: { organizer: string; player: string; roster: string[] };
+  sessions_by_project: Record<string, { organizer: string; player: string; roster: string[] }>;
 };
 
 type RequestEvidence = {
@@ -44,6 +44,23 @@ type RequestEvidence = {
   pageErrors: number;
   consoleErrors: number;
   cspViolations: number;
+};
+type CandidateLifecyclePhase = "session_context_init" | "user_workflow_cleanup";
+type CandidateLifecycleFailures = {
+  logout_failure_count: number;
+  policy_failure_count: number;
+  close_failure_count: number;
+};
+
+/* eslint @typescript-eslint/no-require-imports: "off" -- shared with the CommonJS reporter contract. */
+const candidateLifecycle = require("./candidate-qa-reporter.cjs") as {
+  settleCandidateLifecycle: (
+    contexts: BrowserContext[],
+    logout: (context: BrowserContext) => Promise<void>,
+    assertPolicy: (context: BrowserContext) => Promise<void>,
+    primaryFailurePresent: boolean,
+    onFailure: (failures: CandidateLifecycleFailures) => void,
+  ) => Promise<CandidateLifecycleFailures>;
 };
 
 type CspEvidence = { effectiveDirective: string; disposition: string; blockedURI: string };
@@ -247,23 +264,31 @@ function loadSessions(): SessionFixture {
   }
   const data = JSON.parse(fs.readFileSync(sessionPath, "utf8")) as Record<string, unknown>;
   if (
-    !exactKeys(data, ["schema_version", "marker", "source_sha", "cookie_name", "created_at", "expires_at", "sessions"])
-    || data.schema_version !== 1
+    !exactKeys(data, ["schema_version", "marker", "source_sha", "cookie_name", "created_at", "expires_at", "sessions_by_project"])
+    || data.schema_version !== 2
     || data.marker !== marker
     || data.source_sha !== sourceSha
     || data.cookie_name !== "__Host-platform_candidate_session"
     || typeof data.created_at !== "string"
     || typeof data.expires_at !== "string"
-    || !data.sessions || typeof data.sessions !== "object" || Array.isArray(data.sessions)
+    || !data.sessions_by_project || typeof data.sessions_by_project !== "object" || Array.isArray(data.sessions_by_project)
   ) throw new Error("Candidate session fixture schema is invalid.");
-  const sessions = data.sessions as Record<string, unknown>;
-  if (!exactKeys(sessions, ["organizer", "player", "roster"]) || !Array.isArray(sessions.roster) || sessions.roster.length !== 12) {
-    throw new Error("Candidate session roles are incomplete.");
+  const sessionsByProject = data.sessions_by_project as Record<string, unknown>;
+  if (!exactKeys(sessionsByProject, [...candidateProjectNames])) throw new Error("Candidate session project set is incomplete.");
+  const allTokens: unknown[] = [];
+  for (const project of candidateProjectNames) {
+    const sessions = sessionsByProject[project];
+    if (!sessions || typeof sessions !== "object" || Array.isArray(sessions)) throw new Error("Candidate session roles are incomplete.");
+    const projectSessions = sessions as Record<string, unknown>;
+    if (!exactKeys(projectSessions, ["organizer", "player", "roster"]) || !Array.isArray(projectSessions.roster) || projectSessions.roster.length !== 12) {
+      throw new Error("Candidate session roles are incomplete.");
+    }
+    allTokens.push(projectSessions.organizer, projectSessions.player, ...projectSessions.roster);
   }
-  const tokens = [sessions.organizer, sessions.player, ...sessions.roster];
-  if (tokens.some((token) => typeof token !== "string" || !/^[A-Za-z0-9_-]{64,128}$/u.test(token))) {
+  if (allTokens.some((token) => typeof token !== "string" || !/^[A-Za-z0-9_-]{64,128}$/u.test(token))) {
     throw new Error("Candidate session role token is malformed.");
   }
+  if (new Set(allTokens).size !== allTokens.length) throw new Error("Candidate project sessions must be isolated.");
   const created = Date.parse(data.created_at);
   const expires = Date.parse(data.expires_at);
   const now = Date.now();
@@ -421,54 +446,91 @@ async function assertPolicy(context: BrowserContext): Promise<void> {
   expect(evidence.cspViolations).toBe(0);
 }
 
+function emitCandidateLifecycleDiagnostic(
+  testInfo: TestInfo,
+  phase: CandidateLifecyclePhase,
+  primaryFailurePresent: boolean,
+  logoutFailureCount: number,
+  policyFailureCount: number,
+  closeFailureCount: number,
+): void {
+  if (!logoutFailureCount && !policyFailureCount && !closeFailureCount) return;
+  try {
+    console.info("[candidate-lifecycle-diagnostic]", JSON.stringify({
+      project: testInfo.project.name,
+      journey: testInfo.title,
+      phase,
+      primary_failure_present: primaryFailurePresent,
+      logout_failure_count: Math.min(255, logoutFailureCount),
+      policy_failure_count: Math.min(255, policyFailureCount),
+      close_failure_count: Math.min(255, closeFailureCount),
+    }));
+  } catch {
+    // Diagnostics must not replace the primary journey or cleanup failure.
+  }
+}
+
 async function contextWithSession(browser: Browser, token: string, cookieName: string, testInfo: TestInfo): Promise<BrowserContext> {
   const context = await browser.newContext(projectContextOptions(testInfo));
-  await attachPolicy(context);
-  await context.addCookies([{
-    name: cookieName,
-    value: token,
-    url: origin,
-    httpOnly: true,
-    secure: true,
-    sameSite: "Lax",
-    expires: Math.floor(Date.parse(loadSessions().expires_at) / 1000),
-  }]);
-  const sessionCookiePresentBeforeGet = (await context.cookies(origin)).some((cookie) => cookie.name === cookieName);
-  const response = await context.request.get(`${origin}/api/v1/auth/session`);
-  const sessionStatus = response.status();
-  if (sessionStatus !== 200) {
-    let explicitCookieControlStatus: number | "unavailable" = "unavailable";
-    let controlContext: APIRequestContext | undefined;
-    try {
-      controlContext = await request.newContext({
-        extraHTTPHeaders: { Cookie: `${cookieName}=${token}` },
-        ignoreHTTPSErrors: false,
-        timeout: 5_000,
-      });
-      const controlResponse = await controlContext.get(`${origin}/api/v1/auth/session`, {
-        maxRedirects: 0,
-        timeout: 5_000,
-      });
-      const safeControlStatus = safeHttpStatus(controlResponse.status());
-      explicitCookieControlStatus = typeof safeControlStatus === "number" ? safeControlStatus : "unavailable";
-    } catch {
-      explicitCookieControlStatus = "unavailable";
-    } finally {
-      await controlContext?.dispose().catch(() => undefined);
+  try {
+    await attachPolicy(context);
+    await context.addCookies([{
+      name: cookieName,
+      value: token,
+      url: origin,
+      httpOnly: true,
+      secure: true,
+      sameSite: "Lax",
+      expires: Math.floor(Date.parse(loadSessions().expires_at) / 1000),
+    }]);
+    const sessionCookiePresentBeforeGet = (await context.cookies(origin)).some((cookie) => cookie.name === cookieName);
+    const response = await context.request.get(`${origin}/api/v1/auth/session`);
+    const sessionStatus = response.status();
+    if (sessionStatus !== 200) {
+      let explicitCookieControlStatus: number | "unavailable" = "unavailable";
+      let controlContext: APIRequestContext | undefined;
+      try {
+        controlContext = await request.newContext({
+          extraHTTPHeaders: { Cookie: `${cookieName}=${token}` },
+          ignoreHTTPSErrors: false,
+          timeout: 5_000,
+        });
+        const controlResponse = await controlContext.get(`${origin}/api/v1/auth/session`, {
+          maxRedirects: 0,
+          timeout: 5_000,
+        });
+        const safeControlStatus = safeHttpStatus(controlResponse.status());
+        explicitCookieControlStatus = typeof safeControlStatus === "number" ? safeControlStatus : "unavailable";
+      } catch {
+        explicitCookieControlStatus = "unavailable";
+      } finally {
+        await controlContext?.dispose().catch(() => undefined);
+      }
+      console.info("[candidate-auth-diagnostic]", JSON.stringify({
+        project: candidateProjectNames.has(testInfo.project.name) ? testInfo.project.name : "other",
+        session_cookie_present_before_get: sessionCookiePresentBeforeGet,
+        session_status: safeHttpStatus(sessionStatus),
+        session_status_bucket: safeHttpStatusBucket(sessionStatus),
+        explicit_cookie_control_status: explicitCookieControlStatus,
+        explicit_cookie_control_status_bucket: typeof explicitCookieControlStatus === "number"
+          ? safeHttpStatusBucket(explicitCookieControlStatus)
+          : "unavailable",
+      }));
     }
-    console.info("[candidate-auth-diagnostic]", JSON.stringify({
-      project: candidateProjectNames.has(testInfo.project.name) ? testInfo.project.name : "other",
-      session_cookie_present_before_get: sessionCookiePresentBeforeGet,
-      session_status: safeHttpStatus(sessionStatus),
-      session_status_bucket: safeHttpStatusBucket(sessionStatus),
-      explicit_cookie_control_status: explicitCookieControlStatus,
-      explicit_cookie_control_status_bucket: typeof explicitCookieControlStatus === "number"
-        ? safeHttpStatusBucket(explicitCookieControlStatus)
-        : "unavailable",
-    }));
+    expect(sessionStatus).toBe(200);
+    return context;
+  } catch (error) {
+    const closeResults = await Promise.allSettled([Promise.resolve().then(() => context.close())]);
+    emitCandidateLifecycleDiagnostic(
+      testInfo,
+      "session_context_init",
+      true,
+      0,
+      0,
+      closeResults.filter((result) => result.status === "rejected").length,
+    );
+    throw error;
   }
-  expect(sessionStatus).toBe(200);
-  return context;
 }
 
 async function csrf(context: BrowserContext): Promise<string> {
@@ -539,8 +601,9 @@ test("candidate:artifact-identity", async ({ browser }, testInfo) => {
 
 test("candidate:anonymous-public-routes", async ({ browser }, testInfo) => {
   const sessions = loadSessions();
+  const projectSessions = sessions.sessions_by_project[testInfo.project.name]!;
   const tournament = tournamentIdentity(testInfo, "public");
-  const organizer = await contextWithSession(browser, sessions.sessions.organizer, sessions.cookie_name, testInfo);
+  const organizer = await contextWithSession(browser, projectSessions.organizer, sessions.cookie_name, testInfo);
   const publicTournament = await apiJson<{ slug: string }>(organizer, "POST", "/tournaments", {
     name: tournament.name,
     description: tournament.description,
@@ -603,11 +666,11 @@ test("candidate:anonymous-public-routes", async ({ browser }, testInfo) => {
   await page.goto(bracketHref!);
   await expect(page.getByTestId("bracket-shell").or(page.getByTestId("bracket-empty"))).toBeVisible();
   await page.goto("/");
-  const initialNonce = await page.locator("script[nonce]").first().getAttribute("nonce");
+  const initialNonce = await page.locator("script[nonce]").first().evaluate((element) => (element as HTMLScriptElement).nonce);
   expect(initialNonce).toBeTruthy();
   await page.getByRole("link", { name: /Турниры/u }).first().click();
   await expect(page).toHaveURL(/\/tournaments$/u);
-  expect(await page.locator("script[nonce]").first().getAttribute("nonce")).toBe(initialNonce);
+  expect(await page.locator("script[nonce]").first().evaluate((element) => (element as HTMLScriptElement).nonce)).toBe(initialNonce);
   const hardReload = await page.reload();
   const reloadedPolicy = hardReload?.headers()["content-security-policy"] ?? "";
   const nonceMatch = reloadedPolicy.match(/'nonce-([^']+)'/u);
@@ -1028,20 +1091,25 @@ test("candidate:public-content-rendering", async ({ page }, testInfo) => {
 
 test("candidate:user-workflow", async ({ browser }, testInfo) => {
   const sessions = loadSessions();
+  const projectSessions = sessions.sessions_by_project[testInfo.project.name]!;
   const tournamentIdentityForRun = tournamentIdentity(testInfo, "user");
   const contexts: BrowserContext[] = [];
-  const organizer = await contextWithSession(browser, sessions.sessions.organizer, sessions.cookie_name, testInfo);
-  contexts.push(organizer);
-  const player = await contextWithSession(browser, sessions.sessions.player, sessions.cookie_name, testInfo);
-  contexts.push(player);
+  let organizer!: BrowserContext;
+  let player!: BrowserContext;
   const helpers: BrowserContext[] = [];
-  for (const token of sessions.sessions.roster) {
-    const context = await contextWithSession(browser, token, sessions.cookie_name, testInfo);
-    helpers.push(context);
-    contexts.push(context);
-  }
-  expect(contexts).toHaveLength(14);
+  let primaryFailurePresent = false;
   try {
+    organizer = await contextWithSession(browser, projectSessions.organizer, sessions.cookie_name, testInfo);
+    contexts.push(organizer);
+    player = await contextWithSession(browser, projectSessions.player, sessions.cookie_name, testInfo);
+    contexts.push(player);
+    for (const token of projectSessions.roster) {
+      const context = await contextWithSession(browser, token, sessions.cookie_name, testInfo);
+      helpers.push(context);
+      contexts.push(context);
+    }
+    expect(contexts).toHaveLength(14);
+
     const coverPage = await organizer.newPage();
     await coverPage.goto("/tournaments/new");
     await coverPage.getByLabel("Загрузить обложку турнира").setInputFiles({
@@ -1177,10 +1245,23 @@ test("candidate:user-workflow", async ({ browser }, testInfo) => {
     expect(finalMatch?.score_b ?? finalMatch?.away_score).toBe(0);
     await assertNoOverflow(playerBracket);
     await assertNoOverflow(organizerPage);
+  } catch (error) {
+    primaryFailurePresent = true;
+    throw error;
   } finally {
-    const results = await Promise.allSettled(contexts.map((context) => logout(context)));
-    await Promise.all(contexts.map((context) => assertPolicy(context)));
-    await Promise.allSettled(contexts.map((context) => context.close()));
-    if (results.some((result) => result.status === "rejected")) throw new Error("Candidate logout or session invalidation failed.");
+    await candidateLifecycle.settleCandidateLifecycle(
+      contexts,
+      logout,
+      assertPolicy,
+      primaryFailurePresent,
+      (failures) => emitCandidateLifecycleDiagnostic(
+        testInfo,
+        "user_workflow_cleanup",
+        primaryFailurePresent,
+        failures.logout_failure_count,
+        failures.policy_failure_count,
+        failures.close_failure_count,
+      ),
+    );
   }
 });

@@ -51,11 +51,140 @@ class CandidateQaFixtureInputContractTests(unittest.TestCase):
         ]
         self.assertEqual(len(first), 14)
         self.assertEqual(first, second)
+        self.assertEqual(fixtures._candidate_user_ids("123456789-1"), first)
         self.assertEqual(len(set(first)), 14)
         self.assertTrue(set(first).isdisjoint(other_run))
+        with self.assertRaises(fixtures.FixtureError):
+            fixtures._candidate_user_ids("invalid marker")
         self.assertEqual(len(set(candidate_emails)), len(fixtures.ROLES))
         for email in candidate_emails:
             self.assertEqual(email_validator.validate_python(email), email)
+
+    def test_project_session_file_has_unique_scoped_tokens_and_exact_schema(self) -> None:
+        marker = "123456789-1"
+        other_marker = "123456790-1"
+        self.assertEqual(fixtures.CANDIDATE_QA_PROJECTS, (
+            "desktop-chromium",
+            "pixel-5-chromium",
+            "iphone-13-webkit",
+        ))
+        self.assertEqual(fixtures.CANDIDATE_SESSION_COUNT, 42)
+        tokens_by_project = {
+            project: {
+                role: hashlib.sha256(f"{project}:{role}".encode("utf-8")).hexdigest()
+                for role in fixtures.ROLES
+            }
+            for project in fixtures.CANDIDATE_QA_PROJECTS
+        }
+        created_at = "2026-01-02T03:04:05Z"
+        expires_at = "2026-01-02T03:49:05Z"
+        payload = fixtures._candidate_session_file_payload(
+            marker,
+            "a" * 40,
+            created_at,
+            expires_at,
+            tokens_by_project,
+        )
+        self.assertEqual(set(payload), {
+            "schema_version", "marker", "source_sha", "cookie_name", "created_at", "expires_at", "sessions_by_project",
+        })
+        self.assertEqual(payload["schema_version"], 2)
+        self.assertEqual(payload["marker"], marker)
+        self.assertEqual(payload["source_sha"], "a" * 40)
+        self.assertEqual(payload["cookie_name"], fixtures.SESSION_COOKIE_NAME)
+        self.assertEqual(payload["created_at"], created_at)
+        self.assertEqual(payload["expires_at"], expires_at)
+        with tempfile.TemporaryDirectory() as temporary:
+            session_path = Path(temporary) / "session.json"
+            fixtures._write_private_json(session_path, payload)
+            session_info = session_path.stat()
+            self.assertEqual(session_info.st_uid, os.geteuid())
+            self.assertEqual(session_info.st_mode & 0o777, 0o600)
+            self.assertEqual(fixtures._read_private_json(session_path), payload)
+            session_digest = hashlib.sha256(session_path.read_bytes()).hexdigest()
+            self.assertTrue(fixtures._session_file_matches_receipt(
+                {"session_file_sha256": session_digest},
+                session_path,
+                marker,
+                "a" * 40,
+                True,
+            ))
+            self.assertFalse(fixtures._session_file_matches_receipt(
+                {"session_file_sha256": session_digest},
+                session_path,
+                other_marker,
+                "a" * 40,
+                True,
+            ))
+
+        sessions_by_project = payload["sessions_by_project"]
+        self.assertEqual(set(sessions_by_project), set(fixtures.CANDIDATE_QA_PROJECTS))
+        all_tokens: list[str] = []
+        for project in fixtures.CANDIDATE_QA_PROJECTS:
+            with self.subTest(project=project):
+                role_sessions = sessions_by_project[project]
+                self.assertEqual(set(role_sessions), {"organizer", "player", "roster"})
+                self.assertEqual(role_sessions["organizer"], tokens_by_project[project]["organizer"])
+                self.assertEqual(role_sessions["player"], tokens_by_project[project]["player"])
+                self.assertEqual(
+                    role_sessions["roster"],
+                    [tokens_by_project[project][f"roster-{index:02d}"] for index in range(1, 13)],
+                )
+                project_tokens = [role_sessions["organizer"], role_sessions["player"], *role_sessions["roster"]]
+                self.assertEqual(len(project_tokens), 14)
+                self.assertTrue(all(fixtures.SESSION_TOKEN_RE.fullmatch(token) for token in project_tokens))
+                all_tokens.extend(project_tokens)
+        self.assertEqual(len(all_tokens), fixtures.CANDIDATE_SESSION_COUNT)
+        self.assertEqual(len(set(all_tokens)), fixtures.CANDIDATE_SESSION_COUNT)
+
+        session_ids = [
+            fixtures._candidate_session_id(marker, project, role)
+            for project in fixtures.CANDIDATE_QA_PROJECTS
+            for role in fixtures.ROLES
+        ]
+        other_run_session_ids = [
+            fixtures._candidate_session_id(other_marker, project, role)
+            for project in fixtures.CANDIDATE_QA_PROJECTS
+            for role in fixtures.ROLES
+        ]
+        self.assertEqual(len(session_ids), fixtures.CANDIDATE_SESSION_COUNT)
+        self.assertEqual(len(set(session_ids)), fixtures.CANDIDATE_SESSION_COUNT)
+        self.assertEqual(session_ids, [
+            fixtures._candidate_session_id(marker, project, role)
+            for project in fixtures.CANDIDATE_QA_PROJECTS
+            for role in fixtures.ROLES
+        ])
+        self.assertTrue(set(session_ids).isdisjoint(other_run_session_ids))
+        self.assertNotEqual(
+            fixtures._candidate_session_id(marker, "desktop-chromium", "organizer"),
+            fixtures._candidate_session_id(marker, "pixel-5-chromium", "organizer"),
+        )
+
+        with self.assertRaises(fixtures.FixtureError):
+            fixtures._candidate_session_file_payload(marker, "a" * 40, created_at, expires_at, {
+                project: tokens_by_project[project]
+                for project in fixtures.CANDIDATE_QA_PROJECTS[:-1]
+            })
+        extra_project_tokens = dict(tokens_by_project)
+        extra_project_tokens["unexpected-project"] = dict(tokens_by_project["desktop-chromium"])
+        with self.assertRaises(fixtures.FixtureError):
+            fixtures._candidate_sessions_by_project(extra_project_tokens)
+        shared_tokens = {
+            project: dict(tokens_by_project["desktop-chromium"])
+            for project in fixtures.CANDIDATE_QA_PROJECTS
+        }
+        with self.assertRaises(fixtures.FixtureError):
+            fixtures._candidate_sessions_by_project(shared_tokens)
+        duplicate_tokens = {project: dict(values) for project, values in tokens_by_project.items()}
+        duplicate_tokens["pixel-5-chromium"]["organizer"] = duplicate_tokens["desktop-chromium"]["organizer"]
+        with self.assertRaises(fixtures.FixtureError):
+            fixtures._candidate_sessions_by_project(duplicate_tokens)
+        malformed_tokens = {project: dict(values) for project, values in tokens_by_project.items()}
+        malformed_tokens["iphone-13-webkit"]["player"] = "short"
+        with self.assertRaises(fixtures.FixtureError):
+            fixtures._candidate_sessions_by_project(malformed_tokens)
+        with self.assertRaises(fixtures.FixtureError):
+            fixtures._candidate_session_id(marker, "unexpected-project", "organizer")
 
     def test_identity_digest_uses_canonical_object_order(self) -> None:
         self.assertEqual(
@@ -126,6 +255,25 @@ class CandidateQaFixtureInputContractTests(unittest.TestCase):
         with self.assertRaises(fixtures.FixtureError):
             fixtures._candidate_tournament_cleanup_conditions("invalid marker")
 
+    def test_session_cleanup_filter_targets_only_deterministic_run_users(self) -> None:
+        from sqlalchemy import select
+
+        from python_packages.platform_infra.models import UserSession
+
+        marker = "123456789-1"
+        other_marker = "123456790-1"
+        user_ids = fixtures._candidate_user_ids(marker)
+        query = select(UserSession.id).where(fixtures._candidate_session_cleanup_condition(marker))
+        bound_values = [
+            item
+            for value in query.compile().params.values()
+            for item in (value if isinstance(value, (tuple, list)) else (value,))
+        ]
+        self.assertEqual(len(user_ids), 14)
+        self.assertEqual(len(bound_values), 14)
+        self.assertEqual(set(bound_values), set(user_ids))
+        self.assertTrue(set(bound_values).isdisjoint(fixtures._candidate_user_ids(other_marker)))
+
     def test_postgres_server_endpoint_must_match_private_job_binding(self) -> None:
         expected_address = "10.0.0.2"
         with patch.dict(os.environ, {"PLATFORM_CANDIDATE_POSTGRES_SERVER_ADDR": expected_address}):
@@ -192,7 +340,7 @@ class CandidateQaFixtureInputContractTests(unittest.TestCase):
             "session_file_sha256": "e" * 64,
             "created_counts": {
                 "users": 14,
-                "sessions": 14,
+                "sessions": fixtures.CANDIDATE_SESSION_COUNT,
                 "player_profiles": 14,
                 "deadlock_profiles": 14,
                 "tournaments": 4,
@@ -244,13 +392,17 @@ class CandidateQaFixtureInputContractTests(unittest.TestCase):
             self.assertEqual(report["cleanup_receipt_sha256"], fixtures.hashlib.sha256(receipt.read_bytes()).hexdigest())
 
     def test_final_report_fails_closed_for_nonzero_absence_or_present_session(self) -> None:
-        for failure in ("absence", "session"):
+        for failure in ("absence", "session", "session_count"):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 receipt_path, report_path, session, source_sha, marker = self._valid_finalization_inputs(root)
                 if failure == "absence":
                     receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
                     receipt["cleanup"]["absence_counts"]["users"] = 1
+                    self._write_private(receipt_path, receipt)
+                elif failure == "session_count":
+                    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+                    receipt["created_counts"]["sessions"] = 14
                     self._write_private(receipt_path, receipt)
                 else:
                     self._write_private(session, {"ephemeral": True})

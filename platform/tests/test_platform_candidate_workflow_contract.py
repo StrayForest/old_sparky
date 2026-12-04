@@ -478,12 +478,146 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         runner_source = (REPOSITORY_ROOT / "platform/tools/platform_candidate_acceptance.py").read_text(
             encoding="utf-8"
         )
+        fixture_counts = dict(candidate_acceptance._CANDIDATE_FIXTURE_CREATED_COUNTS)
+        fixture_absence = dict(candidate_acceptance._CANDIDATE_FIXTURE_ABSENCE_COUNTS)
+        self.assertEqual(fixture_counts, {
+            "users": 14,
+            "sessions": 42,
+            "player_profiles": 14,
+            "deadlock_profiles": 14,
+            "tournaments": 4,
+            "redis_keys": 8,
+        })
+        self.assertEqual(set(fixture_absence), {
+            "users", "sessions", "player_profiles", "deadlock_profiles",
+            "tournaments", "audit_logs", "redis_keys",
+        })
+        with tempfile.TemporaryDirectory(prefix="candidate-receipt-counts-") as temporary:
+            temp_root = Path(temporary)
+            fixture_receipt = temp_root / "fixture-cleanup.json"
+            report_path = temp_root / "journeys.json"
+            session_file = temp_root / "session-state.json"
+            source_sha = "a" * 40
+            run_id = "123456-1"
+            fixture_value = {
+                "schema_version": 1,
+                "marker": run_id,
+                "source_sha": source_sha,
+                "public_fixture_manifest_sha256": "b" * 64,
+                "public_source_id": "https://old-sparky.com/api/v1/content/patch-index",
+                "postgres_identity_digest": "c" * 64,
+                "redis_identity_digest": "d" * 64,
+                "session_file_sha256": "e" * 64,
+                "created_counts": fixture_counts,
+                "cleanup": {
+                    "status": "passed",
+                    "exact_created_rows_absent": True,
+                    "absence_counts": fixture_absence,
+                    "session_file_absent": True,
+                },
+            }
+            report_value = {
+                "schema_version": 1,
+                "status": "passed",
+                "source_sha": source_sha,
+                "release_slug": "gha-1-1-aaaaaaaaaaaa",
+                "run_id": run_id,
+                "test_counts": {"total": 10, "passed": 10, "failed": 0, "skipped": 0, "flaky": 0},
+                "test_identity_sha256": "f" * 64,
+                "journeys": candidate_acceptance.REQUIRED_JOURNEYS,
+                "public_fixture_manifest_sha256": "b" * 64,
+                "public_source_id": "https://old-sparky.com/api/v1/content/patch-index",
+            }
+
+            def validate_fixture_receipt() -> None:
+                fixture_receipt.write_text(json.dumps(fixture_value), encoding="utf-8")
+                report_value["cleanup_receipt_sha256"] = candidate_acceptance._sha(fixture_receipt)
+                report_path.write_text(json.dumps(report_value), encoding="utf-8")
+                candidate_acceptance._validate_report(
+                    report_path,
+                    source_sha=source_sha,
+                    release_slug="gha-1-1-aaaaaaaaaaaa",
+                    run_id=run_id,
+                    fixture_receipt=fixture_receipt,
+                    session_file=session_file,
+                )
+
+            validate_fixture_receipt()
+            for bad_session_count in (14, True):
+                with self.subTest(bad_session_count=bad_session_count):
+                    fixture_value["created_counts"] = {**fixture_counts, "sessions": bad_session_count}
+                    with self.assertRaises(candidate_acceptance.CandidateError):
+                        validate_fixture_receipt()
+            fixture_value["created_counts"] = {**fixture_counts, "sessions": 42}
+            fixture_value["cleanup"] = {
+                **fixture_value["cleanup"],
+                "absence_counts": {**fixture_absence, "sessions": 1},
+            }
+            with self.assertRaises(candidate_acceptance.CandidateError):
+                validate_fixture_receipt()
+            fixture_value["cleanup"] = {
+                **fixture_value["cleanup"],
+                "absence_counts": {**fixture_absence, "sessions": True},
+            }
+            with self.assertRaises(candidate_acceptance.CandidateError):
+                validate_fixture_receipt()
         runner_tree = ast.parse(runner_source)
         run_acceptance = next(
             node
             for node in runner_tree.body
             if isinstance(node, ast.FunctionDef) and node.name == "run_acceptance"
         )
+        candidate_env_assignment = next(
+            node
+            for node in ast.walk(run_acceptance)
+            if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "child_env" for target in node.targets)
+        )
+        candidate_env = {
+            key.value: value.value
+            for key, value in zip(candidate_env_assignment.value.keys, candidate_env_assignment.value.values)
+            if isinstance(key, ast.Constant)
+            and isinstance(value, ast.Constant)
+            and isinstance(key.value, str)
+        }
+        self.assertEqual(candidate_env.get("PLATFORM_ADSENSE_ENABLED"), "false")
+        self.assertNotIn("PLATFORM_ADSENSE_ENABLED", candidate_acceptance._CANDIDATE_TASK_WORKER_ENV_KEYS)
+        candidate_spec = (
+            REPOSITORY_ROOT
+            / "platform/apps/platform_web/tests/candidate-release/candidate-acceptance.spec.ts"
+        ).read_text(encoding="utf-8")
+        user_workflow = candidate_spec.split('test("candidate:user-workflow"', 1)[1].split("\n});", 1)[0]
+        self.assertLess(user_workflow.index("try {"), user_workflow.index(
+            "contextWithSession(browser, projectSessions.organizer"
+        ))
+        self.assertLess(user_workflow.index("contextWithSession(browser, projectSessions.organizer"),
+                        user_workflow.index("contextWithSession(browser, projectSessions.player"))
+        self.assertIn("primaryFailurePresent = true;\n    throw error;", user_workflow)
+        self.assertLess(user_workflow.index("} catch (error)"), user_workflow.index("} finally {"))
+        self.assertIn("candidateLifecycle.settleCandidateLifecycle(", user_workflow)
+        self.assertIn("emitCandidateLifecycleDiagnostic", user_workflow)
+        session_context = candidate_spec.split("async function contextWithSession", 1)[1].split(
+            "async function csrf", 1
+        )[0]
+        self.assertIn(
+            "await Promise.allSettled([Promise.resolve().then(() => context.close())])",
+            session_context,
+        )
+        self.assertIn("throw error;", session_context)
+        reporter_source = (
+            REPOSITORY_ROOT
+            / "platform/apps/platform_web/tests/candidate-release/candidate-qa-reporter.cjs"
+        ).read_text(encoding="utf-8")
+        lifecycle_helper = reporter_source.split("async function settleCandidateLifecycle", 1)[1].split(
+            "\n}\n", 1
+        )[0]
+        self.assertLess(lifecycle_helper.index("const logoutResults = await Promise.allSettled"),
+                        lifecycle_helper.index("const policyResults = await Promise.allSettled"))
+        self.assertLess(lifecycle_helper.index("const policyResults = await Promise.allSettled"),
+                        lifecycle_helper.index("const closeResults = await Promise.allSettled"))
+        self.assertIn("onFailure(failures)", lifecycle_helper)
+        self.assertIn("if (!primaryFailurePresent)", lifecycle_helper)
+        self.assertIn('throw new Error("Candidate user workflow cleanup failed.")', lifecycle_helper)
         self.assertEqual(
             ast.dump(run_acceptance.body[0].value, include_attributes=False),
             ast.dump(ast.parse("_validate_candidate_acceptance_ci_identity(args)", mode="eval").body,

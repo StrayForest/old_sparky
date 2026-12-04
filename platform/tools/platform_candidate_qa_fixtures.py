@@ -34,8 +34,11 @@ os.environ["PLATFORM_ENV_FILE"] = "/dev/null"
 MARKER_RE = re.compile(r"^[0-9]{1,20}-[1-9][0-9]{0,8}$")
 SHA_RE = re.compile(r"^[a-f0-9]{40}$")
 ROLES = ("organizer", *(f"roster-{index:02d}" for index in range(1, 13)), "player")
+CANDIDATE_QA_PROJECTS = ("desktop-chromium", "pixel-5-chromium", "iphone-13-webkit")
+CANDIDATE_SESSION_COUNT = len(ROLES) * len(CANDIDATE_QA_PROJECTS)
 CANDIDATE_PROFILE_DEFAULT_ROLES = ("Carry",)
 SESSION_COOKIE_NAME = "__Host-platform_candidate_session"
+SESSION_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{64,128}$")
 CANDIDATE_EMAIL_DOMAIN = "example.com"
 TOURNAMENT_NAME_PREFIX = "CQA-"
 TOURNAMENT_DESCRIPTION_PREFIX = "Candidate acceptance marker "
@@ -326,6 +329,70 @@ def _encode_private_json(payload: dict[str, object]) -> bytes:
 
 def _marker_id(marker: str, role: str) -> str:
     return str(uuid5(NAMESPACE_URL, f"oldsparky:candidate-qa:{marker}:{role}"))
+
+
+def _candidate_user_ids(marker: str) -> list[str]:
+    if not MARKER_RE.fullmatch(marker):
+        raise FixtureError("candidate user identity marker is invalid")
+    return [_marker_id(marker, role) for role in ROLES]
+
+
+def _candidate_session_id(marker: str, project: str, role: str) -> str:
+    if not MARKER_RE.fullmatch(marker) or project not in CANDIDATE_QA_PROJECTS or role not in ROLES:
+        raise FixtureError("candidate session identity is invalid")
+    return str(uuid5(NAMESPACE_URL, f"oldsparky:candidate-session:{marker}:{project}:{role}"))
+
+
+def _candidate_session_cleanup_condition(marker: str):
+    from python_packages.platform_infra.models import UserSession
+
+    return UserSession.user_id.in_(_candidate_user_ids(marker))
+
+
+def _candidate_sessions_by_project(
+    tokens_by_project: dict[str, dict[str, str]],
+) -> dict[str, dict[str, object]]:
+    if not isinstance(tokens_by_project, dict) or set(tokens_by_project) != set(CANDIDATE_QA_PROJECTS):
+        raise FixtureError("candidate project session inventory is invalid")
+    sessions_by_project: dict[str, dict[str, object]] = {}
+    all_tokens: list[str] = []
+    for project in CANDIDATE_QA_PROJECTS:
+        role_tokens = tokens_by_project[project]
+        if not isinstance(role_tokens, dict) or set(role_tokens) != set(ROLES):
+            raise FixtureError("candidate session role inventory is invalid")
+        for role in ROLES:
+            token = role_tokens[role]
+            if not isinstance(token, str) or not SESSION_TOKEN_RE.fullmatch(token):
+                raise FixtureError("candidate session token is invalid")
+            all_tokens.append(token)
+        sessions_by_project[project] = {
+            "organizer": role_tokens["organizer"],
+            "player": role_tokens["player"],
+            "roster": [role_tokens[f"roster-{index:02d}"] for index in range(1, 13)],
+        }
+    if len(set(all_tokens)) != CANDIDATE_SESSION_COUNT:
+        raise FixtureError("candidate session tokens are not unique")
+    return sessions_by_project
+
+
+def _candidate_session_file_payload(
+    marker: str,
+    source_sha: str,
+    created_at: str,
+    expires_at: str,
+    tokens_by_project: dict[str, dict[str, str]],
+) -> dict[str, object]:
+    if not MARKER_RE.fullmatch(marker) or not SHA_RE.fullmatch(source_sha):
+        raise FixtureError("candidate session file identity is invalid")
+    return {
+        "schema_version": 2,
+        "marker": marker,
+        "source_sha": source_sha,
+        "cookie_name": SESSION_COOKIE_NAME,
+        "created_at": created_at,
+        "expires_at": expires_at,
+        "sessions_by_project": _candidate_sessions_by_project(tokens_by_project),
+    }
 
 
 def _candidate_tournament_cleanup_conditions(marker: str):
@@ -1069,7 +1136,7 @@ async def prepare(marker: str, receipt_path: Path) -> None:
                 reason_code="public_manifest_binding",
             )
     with _prepare_failure_stage("prepare_request_validation"):
-        user_ids = [_marker_id(marker, role) for role in ROLES]
+        user_ids = _candidate_user_ids(marker)
         email_prefix = f"candidate-{marker}-"
         receipt = {
             "schema_version": RECEIPT_SCHEMA,
@@ -1082,7 +1149,7 @@ async def prepare(marker: str, receipt_path: Path) -> None:
             "redis_identity_digest": _identity_digest({key: redis_identity[key] for key in ("run_id", "version", "db")}),
             "session_file_sha256": hashlib.sha256(b"").hexdigest(),
             "created_counts": {
-                "users": len(ROLES), "sessions": len(ROLES), "player_profiles": len(ROLES),
+                "users": len(ROLES), "sessions": CANDIDATE_SESSION_COUNT, "player_profiles": len(ROLES),
                 "deadlock_profiles": len(ROLES), "tournaments": 0, "redis_keys": 8,
             },
             "cleanup": None,
@@ -1095,7 +1162,9 @@ async def prepare(marker: str, receipt_path: Path) -> None:
             connect_args={"server_settings": {"search_path": "platform"}},
         )
         session_factory = async_sessionmaker(engine, expire_on_commit=False)
-    tokens: dict[str, str] = {}
+    tokens_by_project: dict[str, dict[str, str]] = {
+        project: {} for project in CANDIDATE_QA_PROJECTS
+    }
     expires = datetime.now(UTC) + timedelta(minutes=45)
     try:
         with _prepare_failure_stage("prepare_database_query_commit"):
@@ -1130,34 +1199,29 @@ async def prepare(marker: str, receipt_path: Path) -> None:
                         roles=list(CANDIDATE_PROFILE_DEFAULT_ROLES),
                         pool=["Abrams", "Apollo", "Bebop"],
                     ))
-                    token = new_session_token()
-                    tokens[role] = token
-                    session.add(UserSession(
-                        id=str(uuid5(NAMESPACE_URL, f"oldsparky:candidate-session:{marker}:{role}")),
-                        user_id=user_id,
-                        token_digest=session_token_digest(token),
-                        ip_address="127.0.0.1",
-                        user_agent="candidate-qa-fixture",
-                        expires_at=expires,
-                    ))
+                    for project in CANDIDATE_QA_PROJECTS:
+                        token = new_session_token()
+                        tokens_by_project[project][role] = token
+                        session.add(UserSession(
+                            id=_candidate_session_id(marker, project, role),
+                            user_id=user_id,
+                            token_digest=session_token_digest(token),
+                            ip_address="127.0.0.1",
+                            user_agent="candidate-qa-fixture",
+                            expires_at=expires,
+                        ))
                 await session.commit()
 
         with _prepare_failure_stage("prepare_redis_seed"):
             redis_key_count = await _seed_candidate_redis(public_manifest, public_fixture_dir)
         with _prepare_failure_stage("prepare_session_receipt"):
-            payload = {
-                "schema_version": 1,
-                "marker": marker,
-                "source_sha": source_sha,
-                "cookie_name": SESSION_COOKIE_NAME,
-                "created_at": datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
-                "expires_at": expires.replace(microsecond=0).isoformat().replace("+00:00", "Z"),
-                "sessions": {
-                    "organizer": tokens["organizer"],
-                    "player": tokens["player"],
-                    "roster": [tokens[f"roster-{index:02d}"] for index in range(1, 13)],
-                },
-            }
+            payload = _candidate_session_file_payload(
+                marker=marker,
+                source_sha=source_sha,
+                created_at=datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+                expires_at=expires.replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+                tokens_by_project=tokens_by_project,
+            )
             receipt["session_file_sha256"] = hashlib.sha256(_encode_private_json(payload)).hexdigest()
             receipt["setup_phase"] = "session-committing"
             _replace_private_json(receipt_path, receipt)
@@ -1182,7 +1246,8 @@ async def cleanup(marker: str, receipt_path: Path) -> None:
     receipt = _read_private_json(receipt_path)
     if receipt.get("schema_version") != RECEIPT_SCHEMA or receipt.get("marker") != marker or receipt.get("source_sha") != _required_env("PLATFORM_CANDIDATE_SOURCE_SHA"):
         raise FixtureError("fixture receipt identity does not match cleanup request")
-    user_ids = [_marker_id(marker, role) for role in ROLES]
+    user_ids = _candidate_user_ids(marker)
+    session_cleanup_condition = _candidate_session_cleanup_condition(marker)
     engine = create_async_engine(_candidate_database_url(), connect_args={"server_settings": {"search_path": "platform"}})
     session_factory = async_sessionmaker(engine, expire_on_commit=False)
     session_path = Path(_required_env("PLATFORM_CANDIDATE_SESSION_FILE"))
@@ -1221,13 +1286,14 @@ async def cleanup(marker: str, receipt_path: Path) -> None:
             ))
             if tournament_ids:
                 await session.execute(delete(Tournament).where(Tournament.id.in_(tournament_ids)))
+            await session.execute(delete(UserSession).where(session_cleanup_condition))
             await session.execute(delete(User).where(User.id.in_(user_ids)))
             await session.commit()
 
         async with session_factory() as session:
             absence = {
                 "users": int((await session.execute(select(func.count()).select_from(User).where(User.id.in_(user_ids)))).scalar_one()),
-                "sessions": int((await session.execute(select(func.count()).select_from(UserSession).where(UserSession.user_id.in_(user_ids)))).scalar_one()),
+                "sessions": int((await session.execute(select(func.count()).select_from(UserSession).where(session_cleanup_condition))).scalar_one()),
                 "player_profiles": int((await session.execute(select(func.count()).select_from(PlayerProfile).where(PlayerProfile.user_id.in_(user_ids)))).scalar_one()),
                 "deadlock_profiles": int((await session.execute(select(func.count()).select_from(DeadlockProfile).where(DeadlockProfile.user_id.in_(user_ids)))).scalar_one()),
                 "tournaments": int((await session.execute(select(func.count()).select_from(Tournament).where(
@@ -1342,7 +1408,7 @@ def finalize_report(receipt_path: Path, report_path: Path, session_path: Path, s
         and set(created_counts) == {"users", "sessions", "player_profiles", "deadlock_profiles", "tournaments", "redis_keys"}
         and all(type(value) is int and value >= 0 for value in created_counts.values())
         and created_counts.get("users") == len(ROLES)
-        and created_counts.get("sessions") == len(ROLES)
+        and created_counts.get("sessions") == CANDIDATE_SESSION_COUNT
         and created_counts.get("player_profiles") == len(ROLES)
         and created_counts.get("deadlock_profiles") == len(ROLES)
         and created_counts.get("redis_keys") == 8

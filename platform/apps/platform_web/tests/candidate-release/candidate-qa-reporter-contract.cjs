@@ -181,6 +181,203 @@ assert.ok(reporterOutput.includes(
 assert.doesNotMatch(reporterOutput, /candidate-auth-diagnostic\]|private-auth-token-marker|private-worker-token-marker|access_token|cookie=/u);
 assert.doesNotMatch(JSON.stringify(authDiagnosticReport), /private-auth-token-marker|private-worker-token-marker|access_token/u);
 
+const lifecycleDiagnosticPrefix = "[candidate-lifecycle-diagnostic] ";
+const lifecycleDiagnosticPayload = (overrides = {}) => ({
+  project: "desktop-chromium",
+  journey: "candidate:user-workflow",
+  phase: "user_workflow_cleanup",
+  primary_failure_present: false,
+  logout_failure_count: 1,
+  policy_failure_count: 0,
+  close_failure_count: 0,
+  ...overrides,
+});
+const lifecycleDiagnosticLine = (payload = lifecycleDiagnosticPayload()) => (
+  `${lifecycleDiagnosticPrefix}${JSON.stringify(payload)}\n`
+);
+const lifecycleDiagnosticLineAtBytes = (payload, byteLength) => {
+  const line = lifecycleDiagnosticLine(payload);
+  const padding = byteLength - Buffer.byteLength(line, "utf8");
+  assert.ok(padding >= 0);
+  return `${line.slice(0, -1)}${" ".repeat(padding)}\n`;
+};
+const lifecycleTestTitle = "candidate:user-workflow@desktop-chromium";
+const validLifecycleLine = lifecycleDiagnosticLine();
+const lifecycleMaxCountTitle = "candidate:artifact-identity@desktop-chromium";
+const lifecycleMaxCountLine = lifecycleDiagnosticLineAtBytes(lifecycleDiagnosticPayload({
+  journey: "candidate:artifact-identity",
+  primary_failure_present: true,
+  logout_failure_count: 14,
+}), 512);
+const lifecycleSplitTitle = "candidate:public-content-rendering@desktop-chromium";
+const lifecycleSplitLine = lifecycleDiagnosticLine(lifecycleDiagnosticPayload({
+  journey: "candidate:public-content-rendering",
+  primary_failure_present: true,
+  logout_failure_count: 1,
+}));
+const lifecycleOversizedLine = lifecycleDiagnosticLineAtBytes(lifecycleDiagnosticPayload(), 513);
+const pixelInitTitle = "candidate:anonymous-public-routes@pixel-5-chromium";
+const pixelInitLine = lifecycleDiagnosticLine(lifecycleDiagnosticPayload({
+  project: "pixel-5-chromium",
+  journey: "candidate:anonymous-public-routes",
+  phase: "session_context_init",
+  primary_failure_present: true,
+  logout_failure_count: 0,
+  close_failure_count: 1,
+}));
+const lifecycleEvents = [
+  { title: lifecycleTestTitle, chunk: "unrelated worker output PRIVATE_LIFECYCLE_MARKER\n" },
+  {
+    title: lifecycleTestTitle,
+    chunk: `${lifecycleDiagnosticPrefix}{malformed-json}\n`,
+  },
+  {
+    title: lifecycleTestTitle,
+    chunk: `${validLifecycleLine.trimEnd()}\r\n`,
+  },
+  {
+    title: lifecycleTestTitle,
+    chunk: lifecycleOversizedLine,
+  },
+  {
+    title: lifecycleTestTitle,
+    chunk: lifecycleDiagnosticLine(lifecycleDiagnosticPayload({
+      private_path: "/private/session-cookie",
+      raw_error: "PRIVATE_LIFECYCLE_MARKER",
+    })),
+  },
+  {
+    title: lifecycleTestTitle,
+    chunk: lifecycleDiagnosticLine(lifecycleDiagnosticPayload({ project: "iphone-13-webkit" })),
+  },
+  {
+    title: lifecycleTestTitle,
+    chunk: lifecycleDiagnosticLine(lifecycleDiagnosticPayload({ journey: "candidate:artifact-identity" })),
+  },
+  {
+    title: lifecycleTestTitle,
+    chunk: lifecycleDiagnosticLine(lifecycleDiagnosticPayload({ checkpoint: "private-checkpoint-marker" })),
+  },
+  {
+    title: lifecycleTestTitle,
+    chunk: lifecycleDiagnosticLine(lifecycleDiagnosticPayload({ phase: "user_workflow" })),
+  },
+  {
+    title: lifecycleTestTitle,
+    chunk: lifecycleDiagnosticLine(lifecycleDiagnosticPayload({ logout_failure_count: 0 })),
+  },
+  {
+    title: lifecycleTestTitle,
+    chunk: lifecycleDiagnosticLine(lifecycleDiagnosticPayload({ logout_failure_count: true })),
+  },
+  {
+    title: lifecycleTestTitle,
+    chunk: lifecycleDiagnosticLine(lifecycleDiagnosticPayload({ policy_failure_count: 15 })),
+  },
+  {
+    title: lifecycleTestTitle,
+    chunk: lifecycleDiagnosticLine(lifecycleDiagnosticPayload({ close_failure_count: -1 })),
+  },
+  {
+    title: lifecycleTestTitle,
+    chunk: lifecycleDiagnosticLine(lifecycleDiagnosticPayload({ policy_failure_count: 1.5 })),
+  },
+  {
+    title: lifecycleTestTitle,
+    chunk: lifecycleDiagnosticLine(lifecycleDiagnosticPayload({
+      phase: "session_context_init",
+      logout_failure_count: 1,
+      close_failure_count: 0,
+    })),
+  },
+  {
+    title: lifecycleTestTitle,
+    chunk: lifecycleDiagnosticLine(lifecycleDiagnosticPayload({
+      phase: "session_context_init",
+      close_failure_count: 2,
+    })),
+  },
+  {
+    title: lifecycleTestTitle,
+    chunk: lifecycleDiagnosticLine(lifecycleDiagnosticPayload({
+      phase: "session_context_init",
+      policy_failure_count: 1,
+      close_failure_count: 0,
+    })),
+  },
+  {
+    title: "candidate:anonymous-public-routes@pixel-5-chromium",
+    chunk: lifecycleDiagnosticLine(lifecycleDiagnosticPayload({
+      project: "pixel-5-chromium",
+      journey: "candidate:anonymous-public-routes",
+      phase: "session_context_init",
+      logout_failure_count: 1,
+      close_failure_count: 1,
+    })),
+  },
+  {
+    title: "private-extra-title@private-project",
+    chunk: validLifecycleLine,
+  },
+  {
+    title: lifecycleTestTitle,
+    chunk: Buffer.from(validLifecycleLine.slice(0, 38)),
+  },
+  {
+    title: lifecycleTestTitle,
+    chunk: Buffer.from(validLifecycleLine.slice(38)),
+  },
+  { title: lifecycleTestTitle, chunk: validLifecycleLine },
+  { title: lifecycleMaxCountTitle, chunk: lifecycleMaxCountLine },
+  { title: lifecycleSplitTitle, chunk: Buffer.from(lifecycleSplitLine.slice(0, 27)) },
+  { title: lifecycleSplitTitle, chunk: Buffer.from(lifecycleSplitLine.slice(27)) },
+  { title: pixelInitTitle, chunk: pixelInitLine },
+];
+assert.equal(Buffer.byteLength(lifecycleMaxCountLine, "utf8"), 512);
+assert.equal(Buffer.byteLength(lifecycleOversizedLine, "utf8"), 513);
+const lifecycleDiagnosticReport = captureReport(allPassed, "passed", lifecycleEvents);
+assert.equal(lifecycleDiagnosticReport.status, "passed");
+const safeLifecycleLines = reporterOutput.split("\n")
+  .filter((line) => line.startsWith("[candidate-lifecycle-diagnostic-safe]"))
+  .sort();
+assert.deepEqual(safeLifecycleLines, [
+  "[candidate-lifecycle-diagnostic-safe] journey=candidate:user-workflow@desktop-chromium project=desktop-chromium phase=user_workflow_cleanup primary_failure_present=false logout_failures=1 policy_failures=0 close_failures=0",
+  "[candidate-lifecycle-diagnostic-safe] journey=candidate:artifact-identity@desktop-chromium project=desktop-chromium phase=user_workflow_cleanup primary_failure_present=true logout_failures=14 policy_failures=0 close_failures=0",
+  "[candidate-lifecycle-diagnostic-safe] journey=candidate:public-content-rendering@desktop-chromium project=desktop-chromium phase=user_workflow_cleanup primary_failure_present=true logout_failures=1 policy_failures=0 close_failures=0",
+  "[candidate-lifecycle-diagnostic-safe] journey=candidate:anonymous-public-routes@pixel-5-chromium project=pixel-5-chromium phase=session_context_init primary_failure_present=true logout_failures=0 policy_failures=0 close_failures=1",
+  "[candidate-lifecycle-diagnostic-safe] journey=candidate:user-workflow@desktop-chromium project=desktop-chromium phase=user_workflow_cleanup primary_failure_present=false logout_failures=1 policy_failures=0 close_failures=0",
+].sort());
+assert.doesNotMatch(reporterOutput, /\[candidate-lifecycle-diagnostic\] |PRIVATE_LIFECYCLE_MARKER|private\/session-cookie|private-checkpoint-marker|raw_error/u);
+assert.doesNotMatch(JSON.stringify(lifecycleDiagnosticReport), /\[candidate-lifecycle-diagnostic\]|PRIVATE_LIFECYCLE_MARKER|private\/session-cookie|private-checkpoint-marker|raw_error/u);
+
+const lifecycleCapReport = captureReport(allPassed, "passed", [{
+  title: lifecycleTestTitle,
+  chunk: validLifecycleLine.repeat(16),
+}, {
+  title: lifecycleTestTitle,
+  chunk: validLifecycleLine,
+}]);
+assert.equal(lifecycleCapReport.status, "passed");
+const cappedLifecycleLines = reporterOutput.split("\n")
+  .filter((line) => line.startsWith("[candidate-lifecycle-diagnostic-safe]"));
+assert.equal(cappedLifecycleLines.length, 15);
+assert.ok(cappedLifecycleLines.every((line) => line === (
+  "[candidate-lifecycle-diagnostic-safe] journey=candidate:user-workflow@desktop-chromium project=desktop-chromium phase=user_workflow_cleanup primary_failure_present=false logout_failures=1 policy_failures=0 close_failures=0"
+)));
+assert.doesNotMatch(reporterOutput, /\[candidate-lifecycle-diagnostic\] /u);
+assert.doesNotMatch(JSON.stringify(lifecycleCapReport), /\[candidate-lifecycle-diagnostic\]/u);
+
+const primaryLifecycleReport = captureReport(allPassed, "passed", [{
+  title: lifecycleTestTitle,
+  chunk: lifecycleDiagnosticLine(lifecycleDiagnosticPayload({
+    primary_failure_present: true,
+    logout_failure_count: 1,
+    close_failure_count: 0,
+  })),
+}]);
+assert.equal(primaryLifecycleReport.status, "passed");
+assert.match(reporterOutput, /phase=user_workflow_cleanup primary_failure_present=true logout_failures=1 policy_failures=0 close_failures=0/u);
+
 const imageDiagnosticPrefix = "[candidate-image-diagnostic] ";
 const imageDiagnosticTitle = "candidate:public-content-rendering@desktop-chromium";
 const imageDiagnosticPayload = {
@@ -527,4 +724,100 @@ assert.equal((reporterOutput.match(/candidate-qa-failure:/gu) ?? []).length, 10)
 assert.match(reporterOutput, /unexpected_test_ids=true/u);
 assert.doesNotMatch(reporterOutput, /private-extra-title|private-project/u);
 
-process.stdout.write("candidate-qa-reporter-contract: PASS\n");
+const settleCandidateLifecycle = Reporter.settleCandidateLifecycle;
+assert.equal(typeof settleCandidateLifecycle, "function");
+
+async function lifecycleCleanupHelperContract() {
+  const phaseCalls = [];
+  const allPhaseContexts = Array.from({ length: 14 }, (_, index) => ({
+    id: `all-phases-${index}`,
+    close: async () => {
+      phaseCalls.push(`close:all-phases-${index}`);
+      throw new Error("private close detail");
+    },
+  }));
+  let allPhaseCallbackCounts = null;
+  const allPhaseCounts = await settleCandidateLifecycle(
+    allPhaseContexts,
+    async (context) => {
+      phaseCalls.push(`logout:${context.id}`);
+      throw new Error("private logout detail");
+    },
+    async (context) => {
+      phaseCalls.push(`policy:${context.id}`);
+      throw new Error("private policy detail");
+    },
+    true,
+    (counts) => { allPhaseCallbackCounts = counts; },
+  );
+  assert.deepEqual(allPhaseCounts, {
+    logout_failure_count: 14,
+    policy_failure_count: 14,
+    close_failure_count: 14,
+  });
+  assert.deepEqual(allPhaseCallbackCounts, allPhaseCounts);
+  assert.equal(phaseCalls.length, 42);
+  for (const context of allPhaseContexts) {
+    assert.ok(phaseCalls.includes(`logout:${context.id}`));
+    assert.ok(phaseCalls.includes(`policy:${context.id}`));
+    assert.ok(phaseCalls.includes(`close:${context.id}`));
+  }
+
+  const cleanupOnlyCalls = [];
+  let cleanupOnlyCallbackCounts = null;
+  let cleanupOnlyError = null;
+  try {
+    await settleCandidateLifecycle(
+      [{ close: async () => { cleanupOnlyCalls.push("close"); } }],
+      async () => { cleanupOnlyCalls.push("logout"); throw new Error("private logout detail"); },
+      async () => { cleanupOnlyCalls.push("policy"); },
+      false,
+      (counts) => {
+        cleanupOnlyCalls.push("callback");
+        cleanupOnlyCallbackCounts = counts;
+      },
+    );
+  } catch (error) {
+    cleanupOnlyError = error;
+  }
+  assert.deepEqual(cleanupOnlyCalls, ["logout", "policy", "close", "callback"]);
+  assert.deepEqual(cleanupOnlyCallbackCounts, {
+    logout_failure_count: 1,
+    policy_failure_count: 0,
+    close_failure_count: 0,
+  });
+  assert.ok(cleanupOnlyError instanceof Error);
+  assert.equal(cleanupOnlyError.message, "Candidate user workflow cleanup failed.");
+
+  const originalError = new Error("primary workflow failure marker");
+  let secondaryCounts = null;
+  let caughtError = null;
+  try {
+    try {
+      throw originalError;
+    } finally {
+      await settleCandidateLifecycle(
+        [{ close: async () => { throw new Error("private close detail"); } }],
+        async () => { throw new Error("private logout detail"); },
+        async () => {},
+        true,
+        (counts) => { secondaryCounts = counts; },
+      );
+    }
+  } catch (error) {
+    caughtError = error;
+  }
+  assert.strictEqual(caughtError, originalError);
+  assert.deepEqual(secondaryCounts, {
+    logout_failure_count: 1,
+    policy_failure_count: 0,
+    close_failure_count: 1,
+  });
+}
+
+lifecycleCleanupHelperContract().then(() => {
+  process.stdout.write("candidate-qa-reporter-contract: PASS\n");
+}).catch((error) => {
+  process.stderr.write(`${error?.stack ?? error}\n`);
+  process.exitCode = 1;
+});

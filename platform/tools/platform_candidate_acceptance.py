@@ -51,6 +51,23 @@ _PUBLIC_JOURNEYS = (
     "candidate:public-content-rendering",
 )
 _PROJECTS = ("desktop-chromium", "pixel-5-chromium", "iphone-13-webkit")
+_CANDIDATE_FIXTURE_CREATED_COUNTS = {
+    "users": 14,
+    "sessions": 42,
+    "player_profiles": 14,
+    "deadlock_profiles": 14,
+    "tournaments": 4,
+    "redis_keys": 8,
+}
+_CANDIDATE_FIXTURE_ABSENCE_COUNTS = {
+    "users": 0,
+    "sessions": 0,
+    "player_profiles": 0,
+    "deadlock_profiles": 0,
+    "tournaments": 0,
+    "audit_logs": 0,
+    "redis_keys": 0,
+}
 REQUIRED_JOURNEYS = [
     f"{journey}@{project}"
     for project in _PROJECTS
@@ -1524,10 +1541,27 @@ def _validate_report(path: Path, *, source_sha: str, release_slug: str, run_id: 
         raise CandidateError("candidate cleanup receipt digest differs")
     if session_file.exists() or session_file.is_symlink():
         raise CandidateError("candidate fixture session material remains after cleanup")
-    if (not isinstance(fixture, dict) or fixture.get("schema_version") != 1
-            or fixture.get("source_sha") != source_sha or fixture.get("cleanup", {}).get("status") != "passed"
-            or fixture.get("cleanup", {}).get("exact_created_rows_absent") is not True
-            or fixture.get("cleanup", {}).get("session_file_absent") is not True):
+    cleanup = fixture.get("cleanup") if isinstance(fixture, dict) else None
+    created_counts = fixture.get("created_counts") if isinstance(fixture, dict) else None
+    absence_counts = cleanup.get("absence_counts") if isinstance(cleanup, dict) else None
+    if (
+        not isinstance(fixture, dict)
+        or fixture.get("schema_version") != 1
+        or fixture.get("source_sha") != source_sha
+        or fixture.get("marker") != run_id
+        or not isinstance(created_counts, dict)
+        or set(created_counts) != set(_CANDIDATE_FIXTURE_CREATED_COUNTS)
+        or any(type(value) is not int for value in created_counts.values())
+        or created_counts != _CANDIDATE_FIXTURE_CREATED_COUNTS
+        or not isinstance(cleanup, dict)
+        or cleanup.get("status") != "passed"
+        or cleanup.get("exact_created_rows_absent") is not True
+        or cleanup.get("session_file_absent") is not True
+        or not isinstance(absence_counts, dict)
+        or set(absence_counts) != set(_CANDIDATE_FIXTURE_ABSENCE_COUNTS)
+        or any(type(value) is not int for value in absence_counts.values())
+        or absence_counts != _CANDIDATE_FIXTURE_ABSENCE_COUNTS
+    ):
         raise CandidateError("candidate fixture cleanup proof failed")
     return report, _sha(path)
 
@@ -1851,6 +1885,7 @@ def run_acceptance(args: argparse.Namespace) -> None:
         "PLATFORM_SESSION_COOKIE_NAME": "__Host-platform_candidate_session",
         "PLATFORM_TURNSTILE_MODE": "off", "PLATFORM_CSRF_ENABLED": "true",
         "PLATFORM_AUTH_RATE_LIMIT_ENABLED": "false", "PLATFORM_PUBLIC_REGISTRATION_ENABLED": "false",
+        "PLATFORM_ADSENSE_ENABLED": "false",
         "PLATFORM_API_HOST": "127.0.0.1", "PLATFORM_API_PORT": "8010",
         "PLATFORM_API_WORKERS": "1", "PLATFORM_API_FORWARDED_ALLOW_IPS": "127.0.0.1",
         "PLATFORM_WEB_BIND_HOST": "127.0.0.1", "PLATFORM_WEB_PORT": "3000",

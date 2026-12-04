@@ -16,6 +16,19 @@ const REQUIRED = [
 const TEST_OUTCOMES = new Set(["expected", "unexpected", "flaky", "skipped"]);
 const AUTH_DIAGNOSTIC_PREFIX = "[candidate-auth-diagnostic] ";
 const AUTH_DIAGNOSTIC_MAX_BYTES = 768;
+const LIFECYCLE_DIAGNOSTIC_PREFIX = "[candidate-lifecycle-diagnostic] ";
+const LIFECYCLE_DIAGNOSTIC_MAX_BYTES = 512;
+const LIFECYCLE_DIAGNOSTIC_LIMIT = 15;
+const LIFECYCLE_PHASES = new Set(["session_context_init", "user_workflow_cleanup"]);
+const LIFECYCLE_DIAGNOSTIC_KEYS = new Set([
+  "project",
+  "journey",
+  "phase",
+  "primary_failure_present",
+  "logout_failure_count",
+  "policy_failure_count",
+  "close_failure_count",
+]);
 const HTTP_STATUS_BUCKETS = new Set(["1xx", "2xx", "3xx", "4xx", "5xx", "other"]);
 const IMAGE_DIAGNOSTIC_PREFIX = "[candidate-image-diagnostic] ";
 const IMAGE_DIAGNOSTIC_MAX_BYTES = 1024;
@@ -219,6 +232,42 @@ function writeAuthDiagnostic(line, identity) {
   return true;
 }
 
+function writeLifecycleDiagnostic(line, identity) {
+  if (!line.startsWith(LIFECYCLE_DIAGNOSTIC_PREFIX)
+    || line.includes("\r")
+    || Buffer.byteLength(`${line}\n`, "utf8") > LIFECYCLE_DIAGNOSTIC_MAX_BYTES) return false;
+  let payload;
+  try {
+    payload = JSON.parse(line.slice(LIFECYCLE_DIAGNOSTIC_PREFIX.length));
+  } catch {
+    return false;
+  }
+  if (!exactKeys(payload, LIFECYCLE_DIAGNOSTIC_KEYS)
+    || payload.project !== identity.projectName
+    || !PUBLIC_PROJECTS.includes(payload.project)
+    || typeof payload.journey !== "string"
+    || identity.id !== `${payload.journey}@${identity.projectName}`
+    || !LIFECYCLE_PHASES.has(payload.phase)
+    || typeof payload.primary_failure_present !== "boolean"
+    || !boundedCount(payload.logout_failure_count, 14)
+    || !boundedCount(payload.policy_failure_count, 14)
+    || !boundedCount(payload.close_failure_count, 14)) return false;
+  const failureCount = payload.logout_failure_count + payload.policy_failure_count + payload.close_failure_count;
+  if (failureCount === 0
+    || (payload.phase === "session_context_init"
+      && (payload.logout_failure_count !== 0 || payload.policy_failure_count !== 0
+        || payload.close_failure_count > 1))) return false;
+  process.stdout.write(
+    `[candidate-lifecycle-diagnostic-safe] journey=${identity.id}`
+    + ` project=${identity.projectName} phase=${payload.phase}`
+    + ` primary_failure_present=${payload.primary_failure_present}`
+    + ` logout_failures=${payload.logout_failure_count}`
+    + ` policy_failures=${payload.policy_failure_count}`
+    + ` close_failures=${payload.close_failure_count}\n`,
+  );
+  return true;
+}
+
 function consumeAuthDiagnosticLines(state, text, identity) {
   let offset = 0;
   while (offset < text.length) {
@@ -277,6 +326,56 @@ function consumeImageDiagnosticLines(state, text, identity) {
     offset = newline + 1;
   }
   return false;
+}
+
+function consumeLifecycleDiagnosticLines(state, text, identity, remaining) {
+  let offset = 0;
+  let accepted = 0;
+  while (offset < text.length) {
+    const newline = text.indexOf("\n", offset);
+    const end = newline === -1 ? text.length : newline;
+    const segment = text.slice(offset, end);
+    if (!state.dropping) {
+      const size = Buffer.byteLength(segment, "utf8");
+      if (state.bytes + size + (newline === -1 ? 0 : 1) > LIFECYCLE_DIAGNOSTIC_MAX_BYTES) {
+        state.line = "";
+        state.bytes = 0;
+        state.dropping = newline === -1;
+      } else {
+        state.line += segment;
+        state.bytes += size;
+        if (newline !== -1) {
+          if (accepted < remaining && writeLifecycleDiagnostic(state.line, identity)) accepted += 1;
+          state.line = "";
+          state.bytes = 0;
+        }
+      }
+    } else if (newline !== -1) {
+      state.dropping = false;
+    }
+    if (newline === -1) break;
+    offset = newline + 1;
+  }
+  return accepted;
+}
+
+async function settleCandidateLifecycle(contexts, logout, assertPolicy, primaryFailurePresent, onFailure) {
+  const logoutResults = await Promise.allSettled(contexts.map(async (context) => logout(context)));
+  const policyResults = await Promise.allSettled(contexts.map(async (context) => assertPolicy(context)));
+  const closeResults = await Promise.allSettled(contexts.map(async (context) => context.close()));
+  const failures = {
+    logout_failure_count: logoutResults.filter((result) => result.status === "rejected").length,
+    policy_failure_count: policyResults.filter((result) => result.status === "rejected").length,
+    close_failure_count: closeResults.filter((result) => result.status === "rejected").length,
+  };
+  const failureCount = failures.logout_failure_count
+    + failures.policy_failure_count
+    + failures.close_failure_count;
+  if (failureCount > 0) {
+    try { onFailure(failures); } catch { /* diagnostics cannot replace the primary result */ }
+    if (!primaryFailurePresent) throw new Error("Candidate user workflow cleanup failed.");
+  }
+  return failures;
 }
 
 function errorChains(result) {
@@ -410,6 +509,8 @@ class CandidateQaReporter {
     this.authDiagnosticsSeen = new Set();
     this.imageDiagnosticBuffers = new Map();
     this.imageDiagnosticsSeen = new Set();
+    this.lifecycleDiagnosticBuffers = new Map();
+    this.lifecycleDiagnosticCounts = new Map();
   }
 
   onStdOut(chunk, test) {
@@ -440,6 +541,22 @@ class CandidateQaReporter {
         this.imageDiagnosticBuffers.delete(identity.id);
       }
     }
+    const lifecycleCount = this.lifecycleDiagnosticCounts.get(identity.id) ?? 0;
+    if (lifecycleCount < LIFECYCLE_DIAGNOSTIC_LIMIT) {
+      const lifecycleState = this.lifecycleDiagnosticBuffers.get(identity.id) ?? { line: "", bytes: 0, dropping: false };
+      const accepted = consumeLifecycleDiagnosticLines(
+        lifecycleState,
+        text,
+        identity,
+        LIFECYCLE_DIAGNOSTIC_LIMIT - lifecycleCount,
+      );
+      if (accepted > 0) this.lifecycleDiagnosticCounts.set(identity.id, lifecycleCount + accepted);
+      if (lifecycleState.line || lifecycleState.dropping) {
+        this.lifecycleDiagnosticBuffers.set(identity.id, lifecycleState);
+      } else {
+        this.lifecycleDiagnosticBuffers.delete(identity.id);
+      }
+    }
   }
 
   onTestEnd(test, result) {
@@ -447,6 +564,7 @@ class CandidateQaReporter {
     const title = `${test.title}@${projectName}`;
     this.authDiagnosticBuffers.delete(title);
     this.imageDiagnosticBuffers.delete(title);
+    this.lifecycleDiagnosticBuffers.delete(title);
     const outcome = result.status;
     const previous = this.tests.get(title);
     const diagnostic = outcome === "passed" && result.retry > 0 && previous
@@ -519,4 +637,5 @@ class CandidateQaReporter {
   }
 }
 
+CandidateQaReporter.settleCandidateLifecycle = settleCandidateLifecycle;
 module.exports = CandidateQaReporter;
