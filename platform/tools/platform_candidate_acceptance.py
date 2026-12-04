@@ -65,34 +65,47 @@ import hashlib, json, os, re, stat, sys
 from pathlib import Path
 
 BASE = Path("/usr/local/lib")
-RELATIVE = Path("liveqa-runtime/browsers/chromium-1228/chrome-linux64/chrome_sandbox")
+RELATIVE = Path("chromium-1228/chrome-linux64/chrome_sandbox")
 EXPECTED_SIZE = 15232
 EXPECTED_SHA256 = "4f21eddabe22d24f83b907f9404cb331135acf2d5064292aed106c7794578cb3"
 RUN_ID = re.compile(r"^[1-9][0-9]{0,31}-[1-9][0-9]{0,8}$")
 RUNTIME_TOKEN = re.compile(r"^[a-f0-9]{32}$")
+PROTOCOL_PREFIX = "OSCS1:"
+DIAGNOSTIC_REASONS = {
+    "request_invalid", "root_parent_unsafe", "source_unavailable", "source_identity",
+    "source_hash_mismatch", "destination_collision", "privileged_permission", "copy_failed",
+    "copy_identity", "copy_hash_mismatch", "helper_mode_failed", "runtime_directory_failed",
+    "cleanup_identity", "cleanup_failed", "internal_error",
+}
+CURRENT_STAGE = "request"
 if not hasattr(os, "O_DIRECTORY") or not hasattr(os, "O_NOFOLLOW"):
+    sys.stdout.write(PROTOCOL_PREFIX + "request_invalid\n")
     raise SystemExit(1)
 O_DIRECTORY = os.O_DIRECTORY
 O_NOFOLLOW = os.O_NOFOLLOW
 
-def fail():
+def fail(reason="internal_error"):
+    if reason not in DIAGNOSTIC_REASONS:
+        reason = "internal_error"
+    sys.stdout.write(PROTOCOL_PREFIX + reason + "\n")
+    sys.stdout.flush()
     raise SystemExit(1)
 
-def open_directory(path, require_root=False):
+def open_directory(path, require_root=False, invalid_reason="internal_error"):
     raw = str(path)
     normalized = os.path.normpath(raw)
     if not os.path.isabs(raw) or raw != normalized:
-        fail()
+        fail(invalid_reason)
     descriptor = os.open("/", os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
     try:
         for component in Path(raw).parts[1:]:
             if component in {"", ".", ".."}:
-                fail()
+                fail(invalid_reason)
             child = os.open(component, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW, dir_fd=descriptor)
             item = os.fstat(child)
             if not stat.S_ISDIR(item.st_mode) or (require_root and (item.st_uid != 0 or stat.S_IMODE(item.st_mode) & 0o022)):
                 os.close(child)
-                fail()
+                fail(invalid_reason)
             os.close(descriptor)
             descriptor = child
         return descriptor
@@ -101,11 +114,13 @@ def open_directory(path, require_root=False):
         raise
 
 def check_root_parent(path):
-    descriptor = open_directory(path, require_root=True)
+    global CURRENT_STAGE
+    CURRENT_STAGE = "root_parent"
+    descriptor = open_directory(path, require_root=True, invalid_reason="root_parent_unsafe")
     try:
         item = os.fstat(descriptor)
         if not stat.S_ISDIR(item.st_mode) or item.st_uid != 0 or stat.S_IMODE(item.st_mode) & 0o022:
-            fail()
+            fail("root_parent_unsafe")
     finally:
         os.close(descriptor)
 
@@ -152,16 +167,35 @@ def rollback_install(base_fd, directory_name, directory_identity, marker_identit
     except OSError:
         return
 
-def source_bytes(candidate_root, runner_uid):
-    if not isinstance(candidate_root, str) or not os.path.isabs(candidate_root):
-        fail()
-    if os.path.normpath(candidate_root) != candidate_root:
-        fail()
-    directory_fd = open_directory(candidate_root)
+def source_bytes(browser_cache_root, runner_temp, runner_uid, role):
+    global CURRENT_STAGE
+    CURRENT_STAGE = "source"
+    if (not isinstance(browser_cache_root, str) or not os.path.isabs(browser_cache_root)
+            or not isinstance(runner_temp, str) or not os.path.isabs(runner_temp)):
+        fail("source_identity")
+    if (os.path.normpath(browser_cache_root) != browser_cache_root
+            or os.path.normpath(runner_temp) != runner_temp):
+        fail("source_identity")
+    cache_path = Path(browser_cache_root)
+    temp_path = Path(runner_temp)
+    expected_cache = {
+        "target": "platform-candidate-playwright-browsers",
+        "baseline": "platform-baseline-playwright-browsers",
+    }.get(role)
+    if expected_cache is None or cache_path.parent != temp_path or cache_path.name != expected_cache:
+        fail("source_identity")
+    temp_fd = open_directory(runner_temp, invalid_reason="source_identity")
+    try:
+        temp_info = os.fstat(temp_fd)
+        if not stat.S_ISDIR(temp_info.st_mode) or temp_info.st_uid != runner_uid:
+            fail("source_identity")
+    finally:
+        os.close(temp_fd)
+    directory_fd = open_directory(browser_cache_root, invalid_reason="source_identity")
     root_info = os.fstat(directory_fd)
     if not stat.S_ISDIR(root_info.st_mode) or root_info.st_uid != runner_uid:
         os.close(directory_fd)
-        fail()
+        fail("source_identity")
     try:
         for component in RELATIVE.parts[:-1]:
             child = os.open(component, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW, dir_fd=directory_fd)
@@ -173,7 +207,7 @@ def source_bytes(candidate_root, runner_uid):
     try:
         before = os.fstat(fd)
         if not stat.S_ISREG(before.st_mode) or before.st_uid != runner_uid or before.st_nlink != 1 or before.st_size != EXPECTED_SIZE:
-            fail()
+            fail("source_identity")
         chunks = []
         remaining = EXPECTED_SIZE + 1
         while remaining:
@@ -185,26 +219,33 @@ def source_bytes(candidate_root, runner_uid):
         after = os.fstat(fd)
         data = b"".join(chunks)
         if (before.st_dev, before.st_ino, before.st_size) != (after.st_dev, after.st_ino, after.st_size):
-            fail()
+            fail("source_identity")
         if len(data) != EXPECTED_SIZE or hashlib.sha256(data).hexdigest() != EXPECTED_SHA256:
-            fail()
+            fail("source_hash_mismatch")
         return data
     finally:
         os.close(fd)
 
 def install(value):
+    global CURRENT_STAGE
+    CURRENT_STAGE = "request"
     if (
-        set(value) != {"action", "candidate_root", "run_id", "role", "runner_uid", "runtime_token"}
+        set(value) != {
+            "action", "browser_cache_root", "runner_temp", "run_id", "role", "runner_uid", "runtime_token"
+        }
         or not isinstance(value["run_id"], str) or RUN_ID.fullmatch(value["run_id"]) is None
         or not role_ok(value["role"]) or not isinstance(value["runtime_token"], str)
         or RUNTIME_TOKEN.fullmatch(value["runtime_token"]) is None
     ):
-        fail()
+        fail("request_invalid")
     if type(value["runner_uid"]) is not int or value["runner_uid"] <= 0:
-        fail()
+        fail("request_invalid")
     check_root_parent(BASE)
-    data = source_bytes(value["candidate_root"], value["runner_uid"])
-    base_fd = open_directory(BASE, require_root=True)
+    data = source_bytes(
+        value["browser_cache_root"], value["runner_temp"], value["runner_uid"], value["role"]
+    )
+    CURRENT_STAGE = "root_parent"
+    base_fd = open_directory(BASE, require_root=True, invalid_reason="root_parent_unsafe")
     directory_name = runtime_name(value["run_id"], value["role"], value["runtime_token"])
     directory_fd = None
     marker_fd = None
@@ -213,12 +254,14 @@ def install(value):
     marker_identity = None
     helper_identity = None
     try:
+        CURRENT_STAGE = "destination"
         os.mkdir(directory_name, 0o700, dir_fd=base_fd)
         directory_identity = os.stat(directory_name, dir_fd=base_fd, follow_symlinks=False)
         directory_fd = os.open(directory_name, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW, dir_fd=base_fd)
         if not same_identity(os.fstat(directory_fd), directory_identity):
-            fail()
+            fail("copy_identity")
         os.fchown(directory_fd, 0, 0)
+        CURRENT_STAGE = "staging"
         marker_fd = os.open(".owner", os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600, dir_fd=directory_fd)
         marker_identity = os.fstat(marker_fd)
         marker = ownership_marker(value["run_id"], value["role"], value["runtime_token"])
@@ -226,7 +269,7 @@ def install(value):
         while marker_view:
             written = os.write(marker_fd, marker_view)
             if written <= 0:
-                fail()
+                fail("copy_failed")
             marker_view = marker_view[written:]
         os.fsync(marker_fd)
         os.close(marker_fd)
@@ -238,7 +281,7 @@ def install(value):
         while view:
             written = os.write(helper_fd, view)
             if written <= 0:
-                fail()
+                fail("copy_failed")
             view = view[written:]
         os.fsync(helper_fd)
         before_mode = os.fstat(helper_fd)
@@ -252,9 +295,12 @@ def install(value):
         if (
             not stat.S_ISREG(before_mode.st_mode) or before_mode.st_uid != 0 or before_mode.st_gid != 0
             or before_mode.st_nlink != 1 or stat.S_IMODE(before_mode.st_mode) != 0o700
-            or before_mode.st_size != EXPECTED_SIZE or hashlib.sha256(copied).hexdigest() != EXPECTED_SHA256
+            or before_mode.st_size != EXPECTED_SIZE
         ):
-            fail()
+            fail("copy_identity")
+        if hashlib.sha256(copied).hexdigest() != EXPECTED_SHA256:
+            fail("copy_hash_mismatch")
+        CURRENT_STAGE = "helper_mode"
         os.fchmod(helper_fd, 0o4755)
         os.fsync(helper_fd)
         after_mode = os.fstat(helper_fd)
@@ -263,7 +309,8 @@ def install(value):
             or after_mode.st_nlink != 1 or stat.S_IMODE(after_mode.st_mode) != 0o4755
             or after_mode.st_size != EXPECTED_SIZE
         ):
-            fail()
+            fail("helper_mode_failed")
+        CURRENT_STAGE = "runtime_directory"
         os.fchmod(directory_fd, 0o711)
         os.fsync(directory_fd)
         os.fsync(base_fd)
@@ -280,15 +327,18 @@ def install(value):
         os.close(base_fd)
 
 def cleanup(value):
+    global CURRENT_STAGE
+    CURRENT_STAGE = "request"
     if (
         set(value) != {"action", "run_id", "role", "runtime_token"}
         or not isinstance(value["run_id"], str) or RUN_ID.fullmatch(value["run_id"]) is None
         or not role_ok(value["role"]) or not isinstance(value["runtime_token"], str)
         or RUNTIME_TOKEN.fullmatch(value["runtime_token"]) is None
     ):
-        fail()
+        fail("request_invalid")
     check_root_parent(BASE)
-    base_fd = open_directory(BASE, require_root=True)
+    CURRENT_STAGE = "cleanup"
+    base_fd = open_directory(BASE, require_root=True, invalid_reason="root_parent_unsafe")
     directory_name = runtime_name(value["run_id"], value["role"], value["runtime_token"])
     try:
         directory_info = os.stat(directory_name, dir_fd=base_fd, follow_symlinks=False)
@@ -300,18 +350,18 @@ def cleanup(value):
             not stat.S_ISDIR(directory_info.st_mode) or directory_info.st_uid != 0 or directory_info.st_gid != 0
             or stat.S_IMODE(directory_info.st_mode) not in {0o700, 0o711}
         ):
-            fail()
+            fail("cleanup_identity")
         directory_fd = os.open(directory_name, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW, dir_fd=base_fd)
         try:
             entries = os.listdir(directory_fd)
             if ".owner" not in entries or len(entries) not in {1, 2} or set(entries) - {"chrome_sandbox", ".owner"}:
-                fail()
+                fail("cleanup_identity")
             marker_info = os.stat(".owner", dir_fd=directory_fd, follow_symlinks=False)
             if (
                 not stat.S_ISREG(marker_info.st_mode) or marker_info.st_uid != 0 or marker_info.st_gid != 0
                 or marker_info.st_nlink != 1 or stat.S_IMODE(marker_info.st_mode) != 0o600
             ):
-                fail()
+                fail("cleanup_identity")
             marker_fd = os.open(".owner", os.O_RDONLY | O_NOFOLLOW, dir_fd=directory_fd)
             try:
                 marker_opened = os.fstat(marker_fd)
@@ -319,7 +369,7 @@ def cleanup(value):
                 if not same_identity(marker_info, marker_opened) or marker_bytes != ownership_marker(
                     value["run_id"], value["role"], value["runtime_token"]
                 ):
-                    fail()
+                    fail("cleanup_identity")
             finally:
                 os.close(marker_fd)
             if "chrome_sandbox" in entries:
@@ -330,18 +380,18 @@ def cleanup(value):
                     or item.st_nlink != 1 or mode not in {0o700, 0o4755}
                     or item.st_size > EXPECTED_SIZE or (mode == 0o4755 and item.st_size != EXPECTED_SIZE)
                 ):
-                    fail()
+                    fail("cleanup_identity")
                 helper_fd = os.open("chrome_sandbox", os.O_RDONLY | O_NOFOLLOW, dir_fd=directory_fd)
                 try:
                     helper_opened = os.fstat(helper_fd)
                     if not same_identity(item, helper_opened):
-                        fail()
+                        fail("cleanup_identity")
                     if mode == 0o4755:
                         digest = hashlib.sha256()
                         for chunk in iter(lambda: os.read(helper_fd, 4096), b""):
                             digest.update(chunk)
                         if digest.hexdigest() != EXPECTED_SHA256:
-                            fail()
+                            fail("cleanup_identity")
                 finally:
                     os.close(helper_fd)
                 os.unlink("chrome_sandbox", dir_fd=directory_fd)
@@ -353,30 +403,138 @@ def cleanup(value):
     finally:
         os.close(base_fd)
 
-value = json.load(sys.stdin)
-if not isinstance(value, dict):
-    fail()
-action = value.get("action")
-if action == "install":
-    install(value)
-elif action == "cleanup":
-    cleanup(value)
-else:
-    fail()
+try:
+    value = json.load(sys.stdin)
+    if not isinstance(value, dict):
+        fail("request_invalid")
+    action = value.get("action")
+    if action == "install":
+        install(value)
+    elif action == "cleanup":
+        cleanup(value)
+    else:
+        fail("request_invalid")
+except SystemExit:
+    raise
+except (json.JSONDecodeError, UnicodeDecodeError):
+    fail("request_invalid")
+except FileExistsError:
+    fail("destination_collision" if CURRENT_STAGE == "destination" else "cleanup_failed")
+except PermissionError:
+    fail("privileged_permission")
+except OSError:
+    failure = {
+        "root_parent": "root_parent_unsafe", "source": "source_unavailable",
+        "destination": "privileged_permission", "staging": "copy_failed",
+        "helper_mode": "helper_mode_failed", "runtime_directory": "runtime_directory_failed",
+        "cleanup": "cleanup_failed",
+    }.get(CURRENT_STAGE, "internal_error")
+    fail(failure)
+except Exception:
+    fail("internal_error")
 '''
+CANDIDATE_SANDBOX_HELPER_REASONS = frozenset({
+    "request_invalid",
+    "root_parent_unsafe",
+    "source_unavailable",
+    "source_identity",
+    "source_hash_mismatch",
+    "destination_collision",
+    "privileged_permission",
+    "copy_failed",
+    "copy_identity",
+    "copy_hash_mismatch",
+    "helper_mode_failed",
+    "runtime_directory_failed",
+    "cleanup_identity",
+    "cleanup_failed",
+    "internal_error",
+})
+CANDIDATE_ERROR_STAGES = frozenset({
+    "candidate_acceptance",
+    "runner_identity",
+    "candidate_artifact",
+    "chromium_sandbox_request",
+    "chromium_sandbox_source",
+    "chromium_sandbox_precondition",
+    "chromium_sandbox_install",
+    "chromium_sandbox_staging",
+    "chromium_sandbox_validation",
+    "chromium_sandbox_cleanup",
+    "browser_environment",
+    "browser_trust",
+    "database_migration",
+    "candidate_services",
+    "candidate_gateway",
+    "public_fixture",
+    "browser_journeys",
+    "candidate_report",
+    "candidate_cleanup",
+})
 CANDIDATE_ERROR_REASONS = frozenset({
     "candidate_error",
+    "unexpected_error",
+    "command_failed",
+    "command_timeout",
+    "command_unavailable",
+    "identity_mismatch",
+    "artifact_unavailable",
+    "artifact_size_invalid",
+    "artifact_digest_mismatch",
+    "artifact_staging_failed",
+    "artifact_validation_failed",
+    "venv_create_failed",
+    "offline_wheel_install_failed",
+    "release_identity_invalid",
+    "baseline_runtime_proof_invalid",
+    "privileged_exit",
+    "privileged_protocol",
+    "privileged_unavailable",
+    "privileged_timeout",
+    "helper_unavailable",
+    "helper_identity",
+    "helper_metadata",
+    "no_new_privileges",
+    "runtime_directory_invalid",
+    "mount_unavailable",
+    "mount_nosuid",
+    "mount_noexec",
+    "browser_cache_unavailable",
+    "browser_cache_invalid",
+    "browser_cache_outside_temp",
+    "browser_sandbox_path_invalid",
+    "host_alias_failed",
+    "certificate_failed",
+    "nss_database_failed",
+    "migration_failed",
+    "api_start_failed",
+    "web_start_failed",
+    "service_readiness_failed",
+    "gateway_setup_failed",
+    "fixture_setup_failed",
+    "browser_journeys_failed",
+    "report_invalid",
+    "cleanup_failed",
     "postgres_service_id",
     "postgres_service_inspect",
     "postgres_service_state",
     "postgres_service_endpoint",
+    *CANDIDATE_SANDBOX_HELPER_REASONS,
 })
 
 
 class CandidateError(RuntimeError):
-    def __init__(self, message: str, *, reason_code: str = "candidate_error") -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        stage_code: str = "candidate_acceptance",
+        reason_code: str = "candidate_error",
+    ) -> None:
         super().__init__(message)
+        self.stage_code = stage_code if stage_code in CANDIDATE_ERROR_STAGES else "candidate_acceptance"
         self.reason_code = reason_code if reason_code in CANDIDATE_ERROR_REASONS else "candidate_error"
+        self.cleanup_failed = False
 
 
 def _validate_baseline_runtime_proof_policy(
@@ -385,11 +543,23 @@ def _validate_baseline_runtime_proof_policy(
     proof_required: str | None,
 ) -> None:
     if proof_required not in (None, "true", "false"):
-        raise CandidateError("baseline runtime proof requirement is malformed")
+        raise CandidateError(
+            "baseline runtime proof requirement is malformed",
+            stage_code="candidate_artifact",
+            reason_code="baseline_runtime_proof_invalid",
+        )
     if proof_digest and not HEX_RE.fullmatch(proof_digest.removeprefix("sha256:")):
-        raise CandidateError("baseline_runtime_proof_digest is malformed")
+        raise CandidateError(
+            "baseline runtime proof digest is malformed",
+            stage_code="candidate_artifact",
+            reason_code="baseline_runtime_proof_invalid",
+        )
     if workflow_mode == "baseline-reconcile" and proof_required != "false" and not proof_digest:
-        raise CandidateError("candidate release lacks required baseline runtime proof")
+        raise CandidateError(
+            "candidate release lacks required baseline runtime proof",
+            stage_code="candidate_artifact",
+            reason_code="baseline_runtime_proof_invalid",
+        )
 
 
 def _validate_candidate_acceptance_ci_identity(args: argparse.Namespace) -> None:
@@ -407,7 +577,11 @@ def _validate_candidate_acceptance_ci_identity(args: argparse.Namespace) -> None
         or os.environ.get("GITHUB_RUN_ID") != args.github_run_id
         or os.environ.get("GITHUB_RUN_ATTEMPT") != args.github_run_attempt
     ):
-        raise CandidateError("candidate acceptance requires its exact GitHub Actions job identity")
+        raise CandidateError(
+            "candidate acceptance requires its exact GitHub Actions job identity",
+            stage_code="runner_identity",
+            reason_code="identity_mismatch",
+        )
 
 
 def _sha(path: Path) -> str:
@@ -418,10 +592,30 @@ def _sha(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _run(argv: list[str], *, cwd: Path, env: dict[str, str], timeout: int) -> None:
-    result = subprocess.run(argv, cwd=cwd, env=env, timeout=timeout, check=False)
+def _run(
+    argv: list[str], *, cwd: Path, env: dict[str, str], timeout: int,
+    stage_code: str = "candidate_acceptance", reason_code: str = "command_failed",
+) -> None:
+    try:
+        result = subprocess.run(argv, cwd=cwd, env=env, timeout=timeout, check=False)
+    except subprocess.TimeoutExpired as exc:
+        raise CandidateError(
+            "candidate command timed out",
+            stage_code=stage_code,
+            reason_code="command_timeout",
+        ) from exc
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise CandidateError(
+            "candidate command is unavailable",
+            stage_code=stage_code,
+            reason_code="command_unavailable",
+        ) from exc
     if result.returncode:
-        raise CandidateError(f"candidate command failed: {Path(argv[0]).name} ({result.returncode})")
+        raise CandidateError(
+            "candidate command failed",
+            stage_code=stage_code,
+            reason_code=reason_code,
+        )
 
 
 def _sudo_python(script: str, data: bytes = b"") -> None:
@@ -438,6 +632,101 @@ def _sudo_python(script: str, data: bytes = b"") -> None:
         raise CandidateError("candidate runner host setup failed")
 
 
+def _candidate_sandbox_failure_stage(reason: str, action: str) -> str:
+    if reason == "request_invalid":
+        return "chromium_sandbox_request"
+    if reason in {"source_unavailable", "source_identity", "source_hash_mismatch"}:
+        return "chromium_sandbox_source"
+    if reason in {"root_parent_unsafe", "destination_collision"}:
+        return "chromium_sandbox_precondition"
+    if reason in {"copy_identity", "copy_hash_mismatch"}:
+        return "chromium_sandbox_staging"
+    if reason in {"cleanup_identity", "cleanup_failed"} or action == "cleanup":
+        return "chromium_sandbox_cleanup"
+    return "chromium_sandbox_install"
+
+
+def _sudo_candidate_chromium_sandbox(script: str, data: bytes, *, action: str) -> None:
+    if action not in {"install", "cleanup"}:
+        raise CandidateError(
+            "candidate Chromium sandbox action is invalid",
+            stage_code="chromium_sandbox_request",
+            reason_code="request_invalid",
+        )
+    default_stage = "chromium_sandbox_cleanup" if action == "cleanup" else "chromium_sandbox_install"
+    try:
+        result = subprocess.run(
+            ["sudo", "-n", "/usr/bin/python3", "-I", "-c", script],
+            input=data,
+            env={"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C", "LC_ALL": "C"},
+            timeout=30,
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise CandidateError(
+            "candidate Chromium sandbox helper timed out",
+            stage_code=default_stage,
+            reason_code="privileged_timeout",
+        ) from exc
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise CandidateError(
+            "candidate Chromium sandbox helper is unavailable",
+            stage_code=default_stage,
+            reason_code="privileged_unavailable",
+        ) from exc
+
+    output = result.stdout
+    if not isinstance(output, bytes) or len(output) > 128:
+        raise CandidateError(
+            "candidate Chromium sandbox helper protocol is invalid",
+            stage_code=default_stage,
+            reason_code="privileged_protocol",
+        )
+    if result.returncode == 0:
+        if output:
+            raise CandidateError(
+                "candidate Chromium sandbox helper protocol is invalid",
+                stage_code=default_stage,
+                reason_code="privileged_protocol",
+            )
+        return
+    if not output:
+        raise CandidateError(
+            "candidate Chromium sandbox helper failed",
+            stage_code=default_stage,
+            reason_code="privileged_exit",
+        )
+    try:
+        line = output.decode("ascii")
+    except UnicodeDecodeError as exc:
+        raise CandidateError(
+            "candidate Chromium sandbox helper protocol is invalid",
+            stage_code=default_stage,
+            reason_code="privileged_protocol",
+        ) from exc
+    prefix = "OSCS1:"
+    if not line.endswith("\n") or line.count("\n") != 1 or not line.startswith(prefix):
+        raise CandidateError(
+            "candidate Chromium sandbox helper protocol is invalid",
+            stage_code=default_stage,
+            reason_code="privileged_protocol",
+        )
+    reason = line[len(prefix):-1]
+    if reason not in CANDIDATE_SANDBOX_HELPER_REASONS:
+        raise CandidateError(
+            "candidate Chromium sandbox helper protocol is invalid",
+            stage_code=default_stage,
+            reason_code="privileged_protocol",
+        )
+    raise CandidateError(
+        "candidate Chromium sandbox helper refused its operation",
+        stage_code=_candidate_sandbox_failure_stage(reason, action),
+        reason_code=reason,
+    )
+
+
 def _candidate_chromium_sandbox_directory(run_id: str, role: str, runtime_token: str) -> Path:
     if (not re.fullmatch(r"[1-9][0-9]{0,31}-[1-9][0-9]{0,8}", run_id)
             or role not in {"target", "baseline"}
@@ -452,7 +741,11 @@ def _candidate_chromium_sandbox_mount_options(path: Path) -> set[str]:
     try:
         lines = Path("/proc/self/mountinfo").read_text(encoding="ascii").splitlines()
     except (OSError, UnicodeError) as exc:
-        raise CandidateError("candidate Chromium sandbox mount state is unavailable") from exc
+        raise CandidateError(
+            "candidate Chromium sandbox mount state is unavailable",
+            stage_code="chromium_sandbox_validation",
+            reason_code="mount_unavailable",
+        ) from exc
     target = path.absolute()
     matches: list[tuple[int, set[str]]] = []
     for line in lines:
@@ -468,7 +761,11 @@ def _candidate_chromium_sandbox_mount_options(path: Path) -> set[str]:
         except (IndexError, ValueError):
             continue
     if not matches:
-        raise CandidateError("candidate Chromium sandbox mount is unavailable")
+        raise CandidateError(
+            "candidate Chromium sandbox mount is unavailable",
+            stage_code="chromium_sandbox_validation",
+            reason_code="mount_unavailable",
+        )
     return max(matches, key=lambda match: match[0])[1]
 
 
@@ -476,24 +773,51 @@ def _validate_candidate_chromium_sandbox(
     path: Path, *, runner_temp: Path, run_id: str, role: str, runtime_token: str
 ) -> None:
     if os.geteuid() == 0:
-        raise CandidateError("candidate Chromium browser must run as a non-root user")
+        raise CandidateError(
+            "candidate Chromium browser must run as a non-root user",
+            stage_code="chromium_sandbox_validation",
+            reason_code="helper_metadata",
+        )
     expected_directory = _candidate_chromium_sandbox_directory(run_id, role, runtime_token)
     if path != expected_directory / "chrome_sandbox":
-        raise CandidateError("candidate Chromium sandbox identity differs")
-    resolved = path.resolve(strict=True)
+        raise CandidateError(
+            "candidate Chromium sandbox identity differs",
+            stage_code="chromium_sandbox_validation",
+            reason_code="helper_identity",
+        )
+    try:
+        resolved = path.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise CandidateError(
+            "candidate Chromium sandbox helper is unavailable",
+            stage_code="chromium_sandbox_validation",
+            reason_code="helper_unavailable",
+        ) from exc
     if resolved != path or runner_temp == path or runner_temp in path.parents:
-        raise CandidateError("candidate Chromium sandbox helper is not in an immutable system path")
+        raise CandidateError(
+            "candidate Chromium sandbox helper is not in an immutable system path",
+            stage_code="chromium_sandbox_validation",
+            reason_code="helper_identity",
+        )
     current = Path("/")
     for part in path.parts[1:-1]:
         current = current / part
         try:
             item = os.lstat(current)
         except OSError as exc:
-            raise CandidateError("candidate Chromium sandbox path is unavailable") from exc
+            raise CandidateError(
+                "candidate Chromium sandbox path is unavailable",
+                stage_code="chromium_sandbox_validation",
+                reason_code="helper_unavailable",
+            ) from exc
         if (not stat.S_ISDIR(item.st_mode) or stat.S_ISLNK(item.st_mode)
                 or item.st_uid != 0 or stat.S_IMODE(item.st_mode) & 0o022
                 or not os.access(current, os.X_OK)):
-            raise CandidateError("candidate Chromium sandbox path contains a symlink")
+            raise CandidateError(
+                "candidate Chromium sandbox path or ancestry is invalid",
+                stage_code="chromium_sandbox_validation",
+                reason_code="helper_identity",
+            )
     try:
         item = os.stat(path, follow_symlinks=False)
         descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
@@ -503,7 +827,11 @@ def _validate_candidate_chromium_sandbox(
             after = os.fstat(stream.fileno())
         status = Path("/proc/self/status").read_text(encoding="ascii")
     except (OSError, UnicodeError) as exc:
-        raise CandidateError("candidate Chromium sandbox helper cannot be verified") from exc
+        raise CandidateError(
+            "candidate Chromium sandbox helper cannot be verified",
+            stage_code="chromium_sandbox_validation",
+            reason_code="helper_unavailable",
+        ) from exc
     no_new_privs = [line.split(":", 1)[1].strip() for line in status.splitlines() if line.startswith("NoNewPrivs:")]
     if (
         not stat.S_ISREG(item.st_mode)
@@ -518,66 +846,166 @@ def _validate_candidate_chromium_sandbox(
         or hashlib.sha256(data).hexdigest() != LIVE_QA_SANDBOX_SHA256
         or no_new_privs != ["0"]
     ):
-        raise CandidateError("candidate Chromium sandbox helper or privilege state is invalid")
-    directory_info = os.stat(expected_directory, follow_symlinks=False)
+        reason = "no_new_privileges" if no_new_privs != ["0"] else "helper_metadata"
+        raise CandidateError(
+            "candidate Chromium sandbox helper or privilege state is invalid",
+            stage_code="chromium_sandbox_validation",
+            reason_code=reason,
+        )
+    try:
+        directory_info = os.stat(expected_directory, follow_symlinks=False)
+    except OSError as exc:
+        raise CandidateError(
+            "candidate Chromium sandbox runtime directory is unavailable",
+            stage_code="chromium_sandbox_validation",
+            reason_code="runtime_directory_invalid",
+        ) from exc
     if (not stat.S_ISDIR(directory_info.st_mode) or directory_info.st_uid != 0 or directory_info.st_gid != 0
             or stat.S_IMODE(directory_info.st_mode) != CHROMIUM_SANDBOX_DIRECTORY_MODE
             or not os.access(expected_directory, os.X_OK)):
-        raise CandidateError("candidate Chromium sandbox runtime directory is invalid")
+        raise CandidateError(
+            "candidate Chromium sandbox runtime directory is invalid",
+            stage_code="chromium_sandbox_validation",
+            reason_code="runtime_directory_invalid",
+        )
     if not os.access(path, os.X_OK):
-        raise CandidateError("candidate Chromium sandbox helper is not executable")
+        raise CandidateError(
+            "candidate Chromium sandbox helper is not executable",
+            stage_code="chromium_sandbox_validation",
+            reason_code="helper_metadata",
+        )
     mount_options = _candidate_chromium_sandbox_mount_options(path)
-    if "nosuid" in mount_options or "noexec" in mount_options:
-        raise CandidateError("candidate Chromium sandbox helper mount forbids set-id execution")
+    if "nosuid" in mount_options:
+        raise CandidateError(
+            "candidate Chromium sandbox helper mount forbids set-id execution",
+            stage_code="chromium_sandbox_validation",
+            reason_code="mount_nosuid",
+        )
+    if "noexec" in mount_options:
+        raise CandidateError(
+            "candidate Chromium sandbox helper mount forbids execution",
+            stage_code="chromium_sandbox_validation",
+            reason_code="mount_noexec",
+        )
 
 
 def _install_candidate_chromium_sandbox(
-    candidate: Path, *, run_id: str, role: str, runtime_token: str, runner_temp: Path
+    browser_cache_root: Path, *, run_id: str, role: str, runtime_token: str, runner_temp: Path
 ) -> Path:
-    destination = _candidate_chromium_sandbox_directory(run_id, role, runtime_token)
+    try:
+        destination = _candidate_chromium_sandbox_directory(run_id, role, runtime_token)
+    except CandidateError as exc:
+        raise CandidateError(
+            "candidate Chromium sandbox request is invalid",
+            stage_code="chromium_sandbox_request",
+            reason_code="request_invalid",
+        ) from exc
     if runner_temp == destination or runner_temp in destination.parents:
-        raise CandidateError("candidate Chromium sandbox destination is inside runner temporary storage")
+        raise CandidateError(
+            "candidate Chromium sandbox destination is inside runner temporary storage",
+            stage_code="chromium_sandbox_precondition",
+            reason_code="root_parent_unsafe",
+        )
+    try:
+        canonical_cache_root = browser_cache_root.resolve(strict=True)
+        canonical_runner_temp = runner_temp.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise CandidateError(
+            "candidate Chromium sandbox browser cache is unavailable",
+            stage_code="chromium_sandbox_source",
+            reason_code="source_unavailable",
+        ) from exc
+    expected_cache_name = {
+        "target": "platform-candidate-playwright-browsers",
+        "baseline": "platform-baseline-playwright-browsers",
+    }.get(role)
+    if (
+        expected_cache_name is None
+        or canonical_cache_root != browser_cache_root
+        or canonical_runner_temp != runner_temp
+        or canonical_cache_root.parent != canonical_runner_temp
+        or canonical_cache_root.name != expected_cache_name
+        or not canonical_cache_root.is_dir()
+    ):
+        raise CandidateError(
+            "candidate Chromium sandbox browser cache identity is invalid",
+            stage_code="chromium_sandbox_source",
+            reason_code="source_identity",
+        )
     payload = {
         "action": "install",
-        "candidate_root": str(candidate.resolve(strict=True)),
+        "browser_cache_root": str(canonical_cache_root),
+        "runner_temp": str(canonical_runner_temp),
         "run_id": run_id,
         "role": role,
         "runner_uid": os.geteuid(),
         "runtime_token": runtime_token,
     }
     try:
-        _sudo_python(CHROMIUM_SANDBOX_PRIVILEGED_SCRIPT, json.dumps(payload, sort_keys=True).encode("ascii"))
-    except Exception:
-        try:
-            _cleanup_candidate_chromium_sandbox(run_id=run_id, role=role, runtime_token=runtime_token)
-        except Exception:
-            # Cleanup refuses paths without the exact root-owned marker. This
-            # covers an interrupted install only when that marker was sealed.
-            pass
+        _sudo_candidate_chromium_sandbox(
+            CHROMIUM_SANDBOX_PRIVILEGED_SCRIPT,
+            json.dumps(payload, sort_keys=True).encode("ascii"),
+            action="install",
+        )
+    except CandidateError as exc:
+        if exc.reason_code != "destination_collision":
+            try:
+                _cleanup_candidate_chromium_sandbox(run_id=run_id, role=role, runtime_token=runtime_token)
+            except Exception:
+                # Cleanup refuses paths without the exact root-owned marker.
+                exc.cleanup_failed = True
         raise
     try:
         _validate_candidate_chromium_sandbox(
             destination / "chrome_sandbox", runner_temp=runner_temp,
             run_id=run_id, role=role, runtime_token=runtime_token,
         )
-    except Exception:
+    except Exception as exc:
         try:
             _cleanup_candidate_chromium_sandbox(run_id=run_id, role=role, runtime_token=runtime_token)
-        except Exception as cleanup_error:
-            raise CandidateError("candidate Chromium sandbox validation and cleanup failed") from cleanup_error
+        except Exception:
+            if isinstance(exc, CandidateError):
+                exc.cleanup_failed = True
+                raise
+            raise CandidateError(
+                "candidate Chromium sandbox validation and cleanup failed",
+                stage_code="chromium_sandbox_validation",
+                reason_code="helper_metadata",
+            ) from exc
         raise
     return destination / "chrome_sandbox"
 
 
 def _cleanup_candidate_chromium_sandbox(*, run_id: str, role: str, runtime_token: str) -> None:
-    destination = _candidate_chromium_sandbox_directory(run_id, role, runtime_token)
+    try:
+        destination = _candidate_chromium_sandbox_directory(run_id, role, runtime_token)
+    except CandidateError as exc:
+        raise CandidateError(
+            "candidate Chromium sandbox cleanup request is invalid",
+            stage_code="chromium_sandbox_request",
+            reason_code="request_invalid",
+        ) from exc
     payload = {"action": "cleanup", "run_id": run_id, "role": role, "runtime_token": runtime_token}
-    _sudo_python(CHROMIUM_SANDBOX_PRIVILEGED_SCRIPT, json.dumps(payload, sort_keys=True).encode("ascii"))
+    _sudo_candidate_chromium_sandbox(
+        CHROMIUM_SANDBOX_PRIVILEGED_SCRIPT,
+        json.dumps(payload, sort_keys=True).encode("ascii"),
+        action="cleanup",
+    )
     try:
         os.lstat(destination)
     except FileNotFoundError:
         return
-    raise CandidateError("candidate Chromium sandbox cleanup left its runtime directory")
+    except OSError as exc:
+        raise CandidateError(
+            "candidate Chromium sandbox cleanup state is unavailable",
+            stage_code="chromium_sandbox_cleanup",
+            reason_code="cleanup_failed",
+        ) from exc
+    raise CandidateError(
+        "candidate Chromium sandbox cleanup left its runtime directory",
+        stage_code="chromium_sandbox_cleanup",
+        reason_code="cleanup_failed",
+    )
 
 
 def _process_group_exists(process_group_id: int) -> bool:
@@ -637,11 +1065,23 @@ def _run_browser_tests(
     finally:
         state["process_group_empty"] = _terminate_browser_process_group(process)
     if not state["process_group_empty"]:
-        raise CandidateError("candidate browser processes did not exit")
+        raise CandidateError(
+            "candidate browser processes did not exit",
+            stage_code="browser_journeys",
+            reason_code="cleanup_failed",
+        )
     if timed_out:
-        raise CandidateError("candidate command timed out: playwright")
+        raise CandidateError(
+            "candidate browser journeys timed out",
+            stage_code="browser_journeys",
+            reason_code="command_timeout",
+        )
     if return_code:
-        raise CandidateError(f"candidate command failed: {Path(argv[0]).name} ({return_code})")
+        raise CandidateError(
+            "candidate browser journeys failed",
+            stage_code="browser_journeys",
+            reason_code="browser_journeys_failed",
+        )
 
 
 def _write_private_json(path: Path, payload: dict[str, Any]) -> None:
@@ -747,40 +1187,70 @@ def _wait_http(url: str, *, timeout: float, env: dict[str, str]) -> None:
                     return
         except (OSError, urllib.error.URLError):
             time.sleep(1)
-    raise CandidateError(f"candidate readiness timed out: {urlsplit(url).path}")
+    raise CandidateError(
+        "candidate readiness timed out",
+        reason_code="service_readiness_failed",
+    )
 
 
 def _host_alias() -> bytes:
     hosts = Path("/etc/hosts")
-    original = hosts.read_bytes()
-    text = original.decode("ascii")
+    try:
+        original = hosts.read_bytes()
+        text = original.decode("ascii")
+    except (OSError, UnicodeError) as exc:
+        raise CandidateError(
+            "candidate hostname file cannot be verified",
+            stage_code="browser_trust",
+            reason_code="host_alias_failed",
+        ) from exc
     if any("candidate.local.test" in line.split("#", 1)[0] for line in text.splitlines()):
-        raise CandidateError("candidate hostname already exists in /etc/hosts")
-    _sudo_python(
-        "import os, pathlib, tempfile; p=pathlib.Path('/etc/hosts'); old=p.read_bytes(); "
-        "incoming=__import__('sys').stdin.buffer.read(); "
-        "assert incoming == old; t=p.with_name('.hosts-candidate-'+str(os.getpid())); "
-        "t.write_bytes(old + b'\\n127.0.0.1 candidate.local.test\\n'); os.chmod(t, 0o644); "
-        "os.chown(t, 0, 0); os.replace(t, p)", original
-    )
+        raise CandidateError(
+            "candidate hostname already exists",
+            stage_code="browser_trust",
+            reason_code="host_alias_failed",
+        )
+    try:
+        _sudo_python(
+            "import os, pathlib, tempfile; p=pathlib.Path('/etc/hosts'); old=p.read_bytes(); "
+            "incoming=__import__('sys').stdin.buffer.read(); "
+            "assert incoming == old; t=p.with_name('.hosts-candidate-'+str(os.getpid())); "
+            "t.write_bytes(old + b'\\n127.0.0.1 candidate.local.test\\n'); os.chmod(t, 0o644); "
+            "os.chown(t, 0, 0); os.replace(t, p)", original
+        )
+    except (OSError, subprocess.SubprocessError, CandidateError) as exc:
+        raise CandidateError(
+            "candidate hostname setup failed",
+            stage_code="browser_trust",
+            reason_code="host_alias_failed",
+        ) from exc
     return original
 
 
 def _tls_certificate(directory: Path) -> Path:
     key = directory / "candidate.key"
     certificate = directory / "candidate.crt"
-    _run([
-        "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-        "-keyout", str(key), "-out", str(certificate), "-subj", "/CN=candidate.local.test",
-        "-addext", "subjectAltName=DNS:candidate.local.test",
-        "-addext", "basicConstraints=critical,CA:TRUE",
-    ], cwd=directory, env=os.environ.copy(), timeout=30)
-    os.chmod(key, 0o600)
-    trusted = Path("/usr/local/share/ca-certificates/oldsparky-candidate-local.crt")
-    subprocess.run(["sudo", "-n", "install", "-o", "root", "-g", "root", "-m", "0644", str(certificate), str(trusted)],
-                   check=True, timeout=30, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    subprocess.run(["sudo", "-n", "update-ca-certificates"], check=True, timeout=30,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        _run([
+            "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+            "-keyout", str(key), "-out", str(certificate), "-subj", "/CN=candidate.local.test",
+            "-addext", "subjectAltName=DNS:candidate.local.test",
+            "-addext", "basicConstraints=critical,CA:TRUE",
+        ], cwd=directory, env=os.environ.copy(), timeout=30)
+        os.chmod(key, 0o600)
+        trusted = Path("/usr/local/share/ca-certificates/oldsparky-candidate-local.crt")
+        subprocess.run(
+            ["sudo", "-n", "install", "-o", "root", "-g", "root", "-m", "0644", str(certificate), str(trusted)],
+            check=True, timeout=30, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        subprocess.run(["sudo", "-n", "update-ca-certificates"], check=True, timeout=30,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError, CandidateError) as exc:
+        raise CandidateError(
+            "candidate certificate setup failed",
+            stage_code="browser_trust",
+            reason_code="certificate_failed",
+        ) from exc
     return certificate
 
 
@@ -808,34 +1278,82 @@ def _install_candidate_ca_in_chromium_nss(certificate: Path, *, home: Path) -> P
             **command_options,
         )
     except (OSError, subprocess.SubprocessError) as exc:
-        raise CandidateError("candidate browser certificate trust setup failed") from exc
+        raise CandidateError(
+            "candidate browser certificate trust setup failed",
+            stage_code="browser_trust",
+            reason_code="nss_database_failed",
+        ) from exc
     return database
 
 
-def _candidate_playwright_browsers_path(runner_temp: Path) -> str:
+def _candidate_playwright_browsers_path(runner_temp: Path, *, role: str) -> str:
     configured = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "")
     if not configured:
-        raise CandidateError("candidate browser cache path is unavailable")
+        raise CandidateError(
+            "candidate browser cache path is unavailable",
+            stage_code="browser_environment",
+            reason_code="browser_cache_unavailable",
+        )
     path = Path(configured)
     if not path.is_absolute():
-        raise CandidateError("candidate browser cache path is invalid")
+        raise CandidateError(
+            "candidate browser cache path is invalid",
+            stage_code="browser_environment",
+            reason_code="browser_cache_invalid",
+        )
     try:
         resolved = path.resolve(strict=True)
     except (OSError, RuntimeError) as exc:
-        raise CandidateError("candidate browser cache directory is unavailable") from exc
+        raise CandidateError(
+            "candidate browser cache directory is unavailable",
+            stage_code="browser_environment",
+            reason_code="browser_cache_unavailable",
+        ) from exc
     if (path != resolved or not resolved.is_dir() or runner_temp not in resolved.parents):
-        raise CandidateError("candidate browser cache directory is outside runner temporary storage")
+        reason = "browser_cache_invalid" if path != resolved or not resolved.is_dir() else "browser_cache_outside_temp"
+        raise CandidateError(
+            "candidate browser cache directory is outside runner temporary storage",
+            stage_code="browser_environment",
+            reason_code=reason,
+        )
+    expected_name = {
+        "target": "platform-candidate-playwright-browsers",
+        "baseline": "platform-baseline-playwright-browsers",
+    }.get(role)
+    if expected_name is None or resolved.parent != runner_temp or resolved.name != expected_name:
+        raise CandidateError(
+            "candidate browser cache identity is invalid",
+            stage_code="browser_environment",
+            reason_code="browser_cache_invalid",
+        )
     return str(resolved)
 
 
 def _candidate_browser_env(
     child_env: dict[str, str], report_path: Path, *, runner_temp: Path,
-    chromium_sandbox_path: Path,
+    chromium_sandbox_path: Path, browser_cache_root: str,
 ) -> dict[str, str]:
     if not chromium_sandbox_path.is_absolute() or chromium_sandbox_path.name != "chrome_sandbox":
-        raise CandidateError("candidate Chromium sandbox helper path is invalid")
+        raise CandidateError(
+            "candidate Chromium sandbox helper path is invalid",
+            stage_code="browser_environment",
+            reason_code="browser_sandbox_path_invalid",
+        )
+    cache_path = Path(browser_cache_root)
+    if not cache_path.is_absolute() or cache_path == runner_temp or runner_temp not in cache_path.parents:
+        raise CandidateError(
+            "candidate browser cache path is outside runner temporary storage",
+            stage_code="browser_environment",
+            reason_code="browser_cache_outside_temp",
+        )
+    if not cache_path.is_dir():
+        raise CandidateError(
+            "candidate browser cache directory is unavailable",
+            stage_code="browser_environment",
+            reason_code="browser_cache_unavailable",
+        )
     browser_env = dict(child_env)
-    browser_env["PLAYWRIGHT_BROWSERS_PATH"] = _candidate_playwright_browsers_path(runner_temp)
+    browser_env["PLAYWRIGHT_BROWSERS_PATH"] = browser_cache_root
     browser_env["CHROME_DEVEL_SANDBOX"] = str(chromium_sandbox_path)
     browser_env["NODE_USE_SYSTEM_CA"] = "1"
     browser_env["PLATFORM_CANDIDATE_REPORT"] = str(report_path)
@@ -892,7 +1410,11 @@ def _candidate_test_database_url(test_password: str) -> str:
 
 def _candidate_postgres_server_address(service_id: str) -> str:
     if re.fullmatch(r"[a-f0-9]{64}", service_id) is None:
-        raise CandidateError("candidate PostgreSQL service identity is malformed", reason_code="postgres_service_id")
+        raise CandidateError(
+            "candidate PostgreSQL service identity is malformed",
+            stage_code="candidate_services",
+            reason_code="postgres_service_id",
+        )
     inspect_format = (
         '{{.Id}}{{"\\n"}}'
         '{{.State.Running}}{{range .NetworkSettings.Networks}}{{"\\n"}}'
@@ -910,20 +1432,27 @@ def _candidate_postgres_server_address(service_id: str) -> str:
     except (OSError, subprocess.SubprocessError) as exc:
         raise CandidateError(
             "candidate PostgreSQL service identity is unavailable",
+            stage_code="candidate_services",
             reason_code="postgres_service_inspect",
         ) from exc
     if result.returncode != 0:
         raise CandidateError(
             "candidate PostgreSQL service identity is unavailable",
+            stage_code="candidate_services",
             reason_code="postgres_service_inspect",
         )
     rows = result.stdout.splitlines()
     if len(rows) < 2 or rows[0] != service_id or rows[1] != "true":
-        raise CandidateError("candidate PostgreSQL service identity is invalid", reason_code="postgres_service_state")
+        raise CandidateError(
+            "candidate PostgreSQL service identity is invalid",
+            stage_code="candidate_services",
+            reason_code="postgres_service_state",
+        )
     addresses = {row.strip() for row in rows[2:] if row.strip()}
     if len(addresses) != 1:
         raise CandidateError(
             "candidate PostgreSQL service endpoint is ambiguous",
+            stage_code="candidate_services",
             reason_code="postgres_service_endpoint",
         )
     try:
@@ -931,6 +1460,7 @@ def _candidate_postgres_server_address(service_id: str) -> str:
     except ValueError as exc:
         raise CandidateError(
             "candidate PostgreSQL service endpoint is invalid",
+            stage_code="candidate_services",
             reason_code="postgres_service_endpoint",
         ) from exc
     rfc1918 = (
@@ -941,15 +1471,36 @@ def _candidate_postgres_server_address(service_id: str) -> str:
     if not isinstance(address, ipaddress.IPv4Address) or not any(address in network for network in rfc1918):
         raise CandidateError(
             "candidate PostgreSQL service endpoint is outside its private network",
+            stage_code="candidate_services",
             reason_code="postgres_service_endpoint",
         )
     return address.compressed
 
 
 def _safe_candidate_error_line(error: Exception) -> str:
-    if isinstance(error, CandidateError) and error.reason_code != "candidate_error":
-        return f"candidate-acceptance: failed reason={error.reason_code}"
-    return f"candidate-acceptance: failed ({type(error).__name__})"
+    if not isinstance(error, CandidateError):
+        return "candidate-acceptance: failed stage=candidate_acceptance reason=unexpected_error"
+    line = f"candidate-acceptance: failed stage={error.stage_code} reason={error.reason_code}"
+    if getattr(error, "cleanup_failed", False):
+        line += " cleanup=cleanup_failed"
+    return line
+
+
+def _stage_default_failure_reason(stage: str) -> str:
+    return {
+        "candidate_artifact": "artifact_validation_failed",
+        "chromium_sandbox_install": "privileged_exit",
+        "chromium_sandbox_validation": "helper_metadata",
+        "browser_environment": "browser_cache_invalid",
+        "browser_trust": "certificate_failed",
+        "database_migration": "migration_failed",
+        "candidate_services": "service_readiness_failed",
+        "candidate_gateway": "gateway_setup_failed",
+        "public_fixture": "fixture_setup_failed",
+        "browser_journeys": "browser_journeys_failed",
+        "candidate_report": "report_invalid",
+        "candidate_cleanup": "cleanup_failed",
+    }.get(stage, "unexpected_error")
 
 
 def _validate_staged_release_artifact(
@@ -1021,23 +1572,61 @@ def _validate_staged_release_artifact(
 
 def run_acceptance(args: argparse.Namespace) -> None:
     _validate_candidate_acceptance_ci_identity(args)
-    archive = args.release_archive.resolve(strict=True)
-    if archive.stat().st_size > MAX_ARCHIVE_BYTES or _sha(archive) != args.archive_sha256:
-        raise CandidateError("candidate archive digest or size is invalid")
+    try:
+        archive = args.release_archive.resolve(strict=True)
+        archive_size = archive.stat().st_size
+        archive_digest = _sha(archive)
+    except OSError as exc:
+        raise CandidateError(
+            "candidate archive is unavailable",
+            stage_code="candidate_artifact",
+            reason_code="artifact_unavailable",
+        ) from exc
+    if archive_size > MAX_ARCHIVE_BYTES:
+        raise CandidateError(
+            "candidate archive is oversized",
+            stage_code="candidate_artifact",
+            reason_code="artifact_size_invalid",
+        )
+    if archive_digest != args.archive_sha256:
+        raise CandidateError(
+            "candidate archive digest differs",
+            stage_code="candidate_artifact",
+            reason_code="artifact_digest_mismatch",
+        )
     if not SHA_RE.fullmatch(args.expected_source_sha) or not SLUG_RE.fullmatch(args.release_slug):
-        raise CandidateError("candidate release identity is malformed")
+        raise CandidateError(
+            "candidate release identity is malformed",
+            stage_code="candidate_artifact",
+            reason_code="release_identity_invalid",
+        )
     postgres_service_id = os.environ.get("PLATFORM_CANDIDATE_POSTGRES_SERVICE_ID", "")
     postgres_server_address = _candidate_postgres_server_address(postgres_service_id)
-    runner_temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
-    root = Path(tempfile.mkdtemp(prefix=".candidate-acceptance-work-", dir=runner_temp))
-    os.chmod(root, 0o700)
+    try:
+        runner_temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
+        root = Path(tempfile.mkdtemp(prefix=".candidate-acceptance-work-", dir=runner_temp))
+        os.chmod(root, 0o700)
+    except (KeyError, OSError, RuntimeError) as exc:
+        raise CandidateError(
+            "candidate runner temporary storage is unavailable",
+            stage_code="candidate_artifact",
+            reason_code="artifact_staging_failed",
+        ) from exc
     owner = os.geteuid()
     validator = Path(__file__).resolve().with_name("platform_validate_release_artifact.py")
     archive_copy, checksum = _acceptance_staging_paths(root, args.release_slug)
-    checksum.write_text(f"{args.archive_sha256}  {archive_copy.name}\n", encoding="ascii")
-    shutil.copyfile(archive, archive_copy)
-    app = root / "app"
-    app.mkdir(mode=0o700)
+    try:
+        checksum.write_text(f"{args.archive_sha256}  {archive_copy.name}\n", encoding="ascii")
+        shutil.copyfile(archive, archive_copy)
+        app = root / "app"
+        app.mkdir(mode=0o700)
+    except OSError as exc:
+        shutil.rmtree(root, ignore_errors=True)
+        raise CandidateError(
+            "candidate artifact staging failed",
+            stage_code="candidate_artifact",
+            reason_code="artifact_staging_failed",
+        ) from exc
     try:
         _validate_staged_release_artifact(
             root=root,
@@ -1050,24 +1639,53 @@ def run_acceptance(args: argparse.Namespace) -> None:
             owner=owner,
             group=os.getegid(),
         )
-    except Exception:
-        shutil.rmtree(root)
-        raise
+    except Exception as exc:
+        try:
+            shutil.rmtree(root)
+        except OSError:
+            raise CandidateError(
+                "candidate artifact validation cleanup failed",
+                stage_code="candidate_artifact",
+                reason_code="cleanup_failed",
+            ) from exc
+        raise CandidateError(
+            "candidate artifact validation failed",
+            stage_code="candidate_artifact",
+            reason_code="artifact_validation_failed",
+        ) from exc
     for path in (archive_copy, checksum):
         path.unlink()
     candidate = app / args.release_slug
     release_file = candidate / "RELEASE.json"
-    metadata = json.loads(release_file.read_text(encoding="ascii"))
+    try:
+        metadata = json.loads(release_file.read_text(encoding="ascii"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise CandidateError(
+            "candidate release manifest is unavailable",
+            stage_code="candidate_artifact",
+            reason_code="artifact_validation_failed",
+        ) from exc
     if metadata.get("source_git_commit") != args.expected_source_sha or metadata.get("release_slug") != args.release_slug:
-        raise CandidateError("candidate extracted manifest identity differs")
+        raise CandidateError(
+            "candidate extracted manifest identity differs",
+            stage_code="candidate_artifact",
+            reason_code="identity_mismatch",
+        )
     if archive.stat().st_size > MAX_ARCHIVE_BYTES:
-        raise CandidateError("candidate archive is oversized")
+        raise CandidateError(
+            "candidate archive is oversized",
+            stage_code="candidate_artifact",
+            reason_code="artifact_size_invalid",
+        )
 
     venv = root / "venv"
-    _run([sys.executable, "-m", "venv", str(venv)], cwd=candidate, env=os.environ.copy(), timeout=60)
+    _run(
+        [sys.executable, "-m", "venv", str(venv)], cwd=candidate,
+        env=os.environ.copy(), timeout=60, stage_code="candidate_artifact", reason_code="venv_create_failed",
+    )
     _run([str(venv / "bin" / "pip"), "install", "--no-index", "--find-links", str(candidate / "wheelhouse"),
           "--requirement", str(candidate / "requirements-platform.freeze.txt")], cwd=candidate,
-         env=os.environ.copy(), timeout=600)
+         env=os.environ.copy(), timeout=600, stage_code="candidate_artifact", reason_code="offline_wheel_install_failed")
 
     test_password = "candidate-ci-only-password"
     db_url = _candidate_test_database_url(test_password)
@@ -1127,26 +1745,38 @@ def run_acceptance(args: argparse.Namespace) -> None:
     chromium_sandbox_installed = False
     chromium_sandbox_path: Path | None = None
     browser_process_state = {"process_group_empty": True}
+    current_stage = "chromium_sandbox_install"
+    primary_error: CandidateError | None = None
     try:
         # Chromium keeps its normal namespace sandbox. Its pinned set-id helper
         # lives outside runner-writable storage and is removed after the browser
         # process group exits.
+        current_stage = "browser_environment"
+        browser_cache_root = Path(_candidate_playwright_browsers_path(runner_temp, role=args.role))
+        current_stage = "chromium_sandbox_install"
         chromium_sandbox_path = _install_candidate_chromium_sandbox(
-            candidate, run_id=run_id, role=args.role,
+            browser_cache_root, run_id=run_id, role=args.role,
             runtime_token=chromium_sandbox_runtime_token, runner_temp=runner_temp,
         )
         chromium_sandbox_installed = True
+        current_stage = "browser_environment"
         browser_env = _candidate_browser_env(
             child_env, report_path, runner_temp=runner_temp,
             chromium_sandbox_path=chromium_sandbox_path,
+            browser_cache_root=str(browser_cache_root),
         )
         # Establish browser trust before migrations or candidate services start.
         # The certificate trust DB is scoped to this run's private HOME.
+        current_stage = "browser_trust"
         hosts_original = _host_alias()
         cert = _tls_certificate(root)
         _install_candidate_ca_in_chromium_nss(cert, home=root)
-        _run([str(venv / "bin" / "python"), "-m", "alembic", "upgrade", "head"], cwd=candidate,
-             env=child_env, timeout=600)
+        current_stage = "database_migration"
+        _run(
+            [str(venv / "bin" / "python"), "-m", "alembic", "upgrade", "head"], cwd=candidate,
+            env=child_env, timeout=600, stage_code="database_migration", reason_code="migration_failed",
+        )
+        current_stage = "candidate_services"
         api = subprocess.Popen([str(candidate / "tools" / "platform_run_api.sh")], cwd=candidate,
                                env=child_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                start_new_session=True)
@@ -1157,6 +1787,7 @@ def run_acceptance(args: argparse.Namespace) -> None:
         processes.append(web)
         _wait_http("http://127.0.0.1:8010/api/v1/health/ready", timeout=90, env=child_env)
         _wait_http("http://127.0.0.1:3000/", timeout=90, env=child_env)
+        current_stage = "candidate_gateway"
         gateway = CandidateGateway(("127.0.0.1", 8443), candidate, 8010, 3000)
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         tls.load_cert_chain(cert, root / "candidate.key")
@@ -1169,25 +1800,32 @@ def run_acceptance(args: argparse.Namespace) -> None:
         gateway_thread.start()
         _wait_http(f"{ORIGIN}/_candidate/identity", timeout=15, env=child_env)
 
+        current_stage = "public_fixture"
         _run([sys.executable, str(fixture), "fetch-public", "--output-dir", str(fixture_dir),
               "--manifest", str(manifest_path), "--expected-source-sha", args.expected_source_sha,
-              "--run-id", run_id], cwd=candidate, env=fixture_env, timeout=120)
+              "--run-id", run_id], cwd=candidate, env=fixture_env, timeout=120,
+             stage_code="public_fixture", reason_code="fixture_setup_failed")
         fixture_setup_started = True
         _run([str(venv / "bin" / "python"), str(fixture), "prepare", "--marker", run_id,
-              "--receipt", str(receipt_path)], cwd=candidate, env=fixture_env, timeout=120)
+              "--receipt", str(receipt_path)], cwd=candidate, env=fixture_env, timeout=120,
+             stage_code="public_fixture", reason_code="fixture_setup_failed")
         web_dir = Path(__file__).resolve().parents[1] / "apps" / "platform_web"
+        current_stage = "browser_journeys"
         _run_browser_tests(
             [str(web_dir / "node_modules" / ".bin" / "playwright"), "test", "--config",
              "tests/candidate-release/playwright.config.ts"],
             cwd=web_dir, env=browser_env, timeout=2400, state=browser_process_state,
         )
+        current_stage = "public_fixture"
         _run([str(venv / "bin" / "python"), str(fixture), "cleanup", "--marker", run_id,
-              "--receipt", str(receipt_path)], cwd=candidate, env=fixture_env, timeout=180)
+              "--receipt", str(receipt_path)], cwd=candidate, env=fixture_env, timeout=180,
+             stage_code="public_fixture", reason_code="fixture_setup_failed")
         fixture_cleanup_complete = True
+        current_stage = "candidate_report"
         _run([str(venv / "bin" / "python"), str(fixture), "finalize-report", "--receipt", str(receipt_path),
               "--report", str(report_path), "--expected-source-sha", args.expected_source_sha,
               "--expected-marker", run_id, "--session-file", str(session_path)], cwd=candidate,
-             env=fixture_env, timeout=60)
+             env=fixture_env, timeout=60, stage_code="candidate_report", reason_code="report_invalid")
         report, report_digest = _validate_report(report_path, source_sha=args.expected_source_sha,
                                                  release_slug=args.release_slug, run_id=run_id,
                                                  fixture_receipt=receipt_path, session_file=session_path)
@@ -1222,6 +1860,20 @@ def run_acceptance(args: argparse.Namespace) -> None:
             },
         }
         _write_private_json(args.receipt_output, receipt)
+    except CandidateError as exc:
+        if exc.stage_code == "candidate_acceptance":
+            exc.stage_code = current_stage
+        if exc.reason_code == "candidate_error":
+            exc.reason_code = _stage_default_failure_reason(exc.stage_code)
+        primary_error = exc
+        raise
+    except Exception as exc:
+        primary_error = CandidateError(
+            "candidate acceptance operation failed",
+            stage_code=current_stage,
+            reason_code=_stage_default_failure_reason(current_stage),
+        )
+        raise primary_error from exc
     finally:
         cleanup_errors: list[str] = []
         if fixture_setup_started and not fixture_cleanup_complete and receipt_path.exists():
@@ -1292,7 +1944,14 @@ def run_acceptance(args: argparse.Namespace) -> None:
         else:
             cleanup_errors.append("candidate acceptance workspace retained for live browser processes")
         if cleanup_errors:
-            raise CandidateError("candidate acceptance cleanup failed: " + "; ".join(cleanup_errors))
+            if primary_error is not None:
+                primary_error.cleanup_failed = True
+            else:
+                raise CandidateError(
+                    "candidate acceptance cleanup failed",
+                    stage_code="candidate_cleanup",
+                    reason_code="cleanup_failed",
+                )
 
 
 def main() -> int:
@@ -1317,18 +1976,34 @@ def main() -> int:
     try:
         for field in ("archive_sha256", "outer_artifact_digest"):
             if not HEX_RE.fullmatch(getattr(args, field).removeprefix("sha256:")):
-                raise CandidateError(f"{field} is malformed")
+                raise CandidateError(
+                    "candidate artifact digest is malformed",
+                    stage_code="candidate_artifact",
+                    reason_code="identity_mismatch",
+                )
         if args.security_provenance_digest and not HEX_RE.fullmatch(args.security_provenance_digest.removeprefix("sha256:")):
-            raise CandidateError("security_provenance_digest is malformed")
+            raise CandidateError(
+                "candidate security provenance is malformed",
+                stage_code="candidate_artifact",
+                reason_code="identity_mismatch",
+            )
         _validate_baseline_runtime_proof_policy(
             args.workflow_mode,
             args.baseline_runtime_proof_digest,
             args.baseline_runtime_proof_required,
         )
         if args.workflow_mode in {"deploy", "recovery-deploy"} and not args.security_provenance_digest:
-            raise CandidateError("candidate release lacks exact security provenance")
+            raise CandidateError(
+                "candidate release lacks exact security provenance",
+                stage_code="candidate_artifact",
+                reason_code="identity_mismatch",
+            )
         if not args.receipt_output.is_absolute() or args.receipt_output.exists() or args.receipt_output.is_symlink():
-            raise CandidateError("candidate receipt output must be absolute and fresh")
+            raise CandidateError(
+                "candidate receipt output must be absolute and fresh",
+                stage_code="candidate_report",
+                reason_code="report_invalid",
+            )
         run_acceptance(args)
         return 0
     except (CandidateError, OSError, subprocess.SubprocessError, json.JSONDecodeError) as exc:

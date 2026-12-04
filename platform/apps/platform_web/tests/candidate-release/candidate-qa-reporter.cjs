@@ -14,6 +14,103 @@ const REQUIRED = [
   "candidate:user-workflow@desktop-chromium",
 ];
 const TEST_OUTCOMES = new Set(["expected", "unexpected", "flaky", "skipped"]);
+const AUTH_DIAGNOSTIC_PREFIX = "[candidate-auth-diagnostic] ";
+const AUTH_DIAGNOSTIC_MAX_BYTES = 768;
+const HTTP_STATUS_BUCKETS = new Set(["1xx", "2xx", "3xx", "4xx", "5xx", "other"]);
+const AUTH_DIAGNOSTIC_KEYS = new Set([
+  "project",
+  "session_cookie_present_before_get",
+  "session_status",
+  "session_status_bucket",
+  "explicit_cookie_control_status",
+  "explicit_cookie_control_status_bucket",
+]);
+
+function testIdentity(test) {
+  try {
+    const projectName = test.parent?.project?.()?.name ?? "unknown";
+    const id = `${test.title}@${projectName}`;
+    return REQUIRED.includes(id) ? { id, projectName } : null;
+  } catch {
+    return null;
+  }
+}
+
+function statusBucket(status) {
+  if (!Number.isSafeInteger(status) || status < 100 || status > 599) return "other";
+  return `${Math.floor(status / 100)}xx`;
+}
+
+function validStatus(value, unavailable) {
+  return (Number.isSafeInteger(value) && value >= 100 && value <= 599)
+    || value === unavailable;
+}
+
+function writeAuthDiagnostic(line, identity) {
+  if (!line.startsWith(AUTH_DIAGNOSTIC_PREFIX) || Buffer.byteLength(`${line}\n`, "utf8") > AUTH_DIAGNOSTIC_MAX_BYTES) return false;
+  let payload;
+  try {
+    payload = JSON.parse(line.slice(AUTH_DIAGNOSTIC_PREFIX.length));
+  } catch {
+    return false;
+  }
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return false;
+  const keys = Object.keys(payload);
+  if (keys.length !== AUTH_DIAGNOSTIC_KEYS.size || keys.some((key) => !AUTH_DIAGNOSTIC_KEYS.has(key))) return false;
+  if (payload.project !== identity.projectName || !PUBLIC_PROJECTS.includes(payload.project)
+    || typeof payload.session_cookie_present_before_get !== "boolean"
+    || !validStatus(payload.session_status, "invalid")
+    || !validStatus(payload.explicit_cookie_control_status, "unavailable")) return false;
+  const sessionBucket = statusBucket(payload.session_status);
+  const controlBucket = payload.explicit_cookie_control_status === "unavailable"
+    ? "unavailable"
+    : statusBucket(payload.explicit_cookie_control_status);
+  if (!HTTP_STATUS_BUCKETS.has(payload.session_status_bucket)
+    || payload.session_status_bucket !== sessionBucket
+    || (payload.explicit_cookie_control_status_bucket !== "unavailable"
+      && !HTTP_STATUS_BUCKETS.has(payload.explicit_cookie_control_status_bucket))
+    || payload.explicit_cookie_control_status_bucket !== controlBucket) return false;
+  process.stdout.write(
+    `[candidate-auth-diagnostic-safe] journey=${identity.id}`
+    + ` project=${identity.projectName}`
+    + ` session_cookie_present_before_get=${payload.session_cookie_present_before_get}`
+    + ` session_status=${payload.session_status}`
+    + ` session_status_bucket=${sessionBucket}`
+    + ` explicit_cookie_control_status=${payload.explicit_cookie_control_status}`
+    + ` explicit_cookie_control_status_bucket=${controlBucket}\n`,
+  );
+  return true;
+}
+
+function consumeAuthDiagnosticLines(state, text, identity) {
+  let offset = 0;
+  while (offset < text.length) {
+    const newline = text.indexOf("\n", offset);
+    const end = newline === -1 ? text.length : newline;
+    const segment = text.slice(offset, end);
+    if (!state.dropping) {
+      const size = Buffer.byteLength(segment, "utf8");
+      if (state.bytes + size + (newline === -1 ? 0 : 1) > AUTH_DIAGNOSTIC_MAX_BYTES) {
+        state.line = "";
+        state.bytes = 0;
+        state.dropping = newline === -1;
+      } else {
+        state.line += segment;
+        state.bytes += size;
+        if (newline !== -1) {
+          if (writeAuthDiagnostic(state.line, identity)) return true;
+          state.line = "";
+          state.bytes = 0;
+        }
+      }
+    } else if (newline !== -1) {
+      state.dropping = false;
+    }
+    if (newline === -1) break;
+    offset = newline + 1;
+  }
+  return false;
+}
 
 function errorChains(result) {
   const errors = Array.isArray(result?.errors) ? result.errors.slice(0, 4) : [];
@@ -142,11 +239,30 @@ class CandidateQaReporter {
     this.publicSourceId = options.publicSourceId;
     this.candidateSourceFile = options.candidateSourceFile;
     this.tests = new Map();
+    this.authDiagnosticBuffers = new Map();
+    this.authDiagnosticsSeen = new Set();
+  }
+
+  onStdOut(chunk, test) {
+    const identity = testIdentity(test);
+    if (!identity || this.authDiagnosticsSeen.has(identity.id)) return;
+    const text = Buffer.isBuffer(chunk) ? chunk.toString("utf8") : typeof chunk === "string" ? chunk : "";
+    if (!text) return;
+    const state = this.authDiagnosticBuffers.get(identity.id) ?? { line: "", bytes: 0, dropping: false };
+    if (consumeAuthDiagnosticLines(state, text, identity)) {
+      this.authDiagnosticBuffers.delete(identity.id);
+      this.authDiagnosticsSeen.add(identity.id);
+    } else if (state.line || state.dropping) {
+      this.authDiagnosticBuffers.set(identity.id, state);
+    } else {
+      this.authDiagnosticBuffers.delete(identity.id);
+    }
   }
 
   onTestEnd(test, result) {
     const projectName = test.parent?.project?.()?.name ?? "unknown";
     const title = `${test.title}@${projectName}`;
+    this.authDiagnosticBuffers.delete(title);
     const outcome = result.status;
     const previous = this.tests.get(title);
     const diagnostic = outcome === "passed" && result.retry > 0 && previous

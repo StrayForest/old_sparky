@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import ast
+import builtins
 import importlib.util
+import io
 import json
 import os
 import re
@@ -10,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import types
 import zipfile
 import unittest
 from collections.abc import Callable
@@ -449,15 +452,36 @@ class CandidateWorkflowContractTests(unittest.TestCase):
             runner_temp.mkdir(mode=0o700)
             browser_root = runner_temp / "platform-candidate-playwright-browsers"
             browser_root.mkdir(mode=0o700)
+            baseline_browser_root = runner_temp / "platform-baseline-playwright-browsers"
+            baseline_browser_root.mkdir(mode=0o700)
+            cached_sandbox = (
+                browser_root / "chromium-1228/chrome-linux64/chrome_sandbox"
+            )
+            cached_sandbox.parent.mkdir(parents=True, mode=0o700)
+            cached_sandbox.write_bytes(b"synthetic sandbox cache input")
             runtime_token = "a" * 32
             sandbox_path = Path(
                 "/usr/local/lib/oldsparky-candidate-chromium-sandbox-123456-1-target-"
                 f"{runtime_token}/chrome_sandbox"
             )
             with mock.patch.dict(os.environ, {"PLAYWRIGHT_BROWSERS_PATH": str(browser_root)}):
+                validated_browser_root = candidate_acceptance._candidate_playwright_browsers_path(
+                    runner_temp.resolve(strict=True), role="target"
+                )
                 browser_env = candidate_acceptance._candidate_browser_env(
                     child_env, home / "journeys.json", runner_temp=runner_temp.resolve(strict=True),
                     chromium_sandbox_path=sandbox_path,
+                    browser_cache_root=validated_browser_root,
+                )
+            self.assertEqual(validated_browser_root, str(browser_root.resolve(strict=True)))
+            with mock.patch.dict(
+                os.environ, {"PLAYWRIGHT_BROWSERS_PATH": str(baseline_browser_root)}
+            ):
+                self.assertEqual(
+                    candidate_acceptance._candidate_playwright_browsers_path(
+                        runner_temp.resolve(strict=True), role="baseline"
+                    ),
+                    str(baseline_browser_root.resolve(strict=True)),
                 )
             self.assertEqual(browser_env["NODE_USE_SYSTEM_CA"], "1")
             self.assertEqual(browser_env["CHROME_DEVEL_SANDBOX"], str(sandbox_path))
@@ -472,35 +496,61 @@ class CandidateWorkflowContractTests(unittest.TestCase):
             symlink_root.symlink_to(browser_root, target_is_directory=True)
             non_directory = runner_temp / "not-a-browser-cache-directory"
             non_directory.write_text("not a directory\n", encoding="ascii")
+            nested_root = runner_temp / "nested" / "browser-cache"
+            nested_root.mkdir(parents=True, mode=0o700)
             invalid_cache_paths = (
-                ("outside", str(outside_root)),
-                ("missing-directory", str(runner_temp / "missing-browser-cache")),
-                ("symlink", str(symlink_root)),
-                ("non-directory", str(non_directory)),
-                ("missing-setting", ""),
+                ("outside", "target", str(outside_root), "browser_cache_outside_temp"),
+                (
+                    "missing-directory",
+                    "target",
+                    str(runner_temp / "missing-browser-cache"),
+                    "browser_cache_unavailable",
+                ),
+                ("symlink", "target", str(symlink_root), "browser_cache_invalid"),
+                ("non-directory", "target", str(non_directory), "browser_cache_invalid"),
+                ("wrong-target-role-name", "target", str(baseline_browser_root), "browser_cache_invalid"),
+                ("wrong-baseline-role-name", "baseline", str(browser_root), "browser_cache_invalid"),
+                ("nested-child", "target", str(nested_root), "browser_cache_invalid"),
+                ("missing-setting", "target", "", "browser_cache_unavailable"),
             )
-            for cache_path_kind, cache_path in invalid_cache_paths:
+            for cache_path_kind, role, cache_path, expected_reason in invalid_cache_paths:
                 with self.subTest(cache_path_kind=cache_path_kind):
                     with mock.patch.dict(os.environ, {"PLAYWRIGHT_BROWSERS_PATH": cache_path}):
-                        with self.assertRaises(candidate_acceptance.CandidateError):
-                            candidate_acceptance._candidate_browser_env(
-                                child_env, home / "journeys.json", runner_temp=runner_temp.resolve(strict=True),
-                                chromium_sandbox_path=sandbox_path,
+                        with self.assertRaises(candidate_acceptance.CandidateError) as rejected_cache:
+                            candidate_acceptance._candidate_playwright_browsers_path(
+                                runner_temp.resolve(strict=True), role=role
                             )
+                    self.assertEqual(rejected_cache.exception.stage_code, "browser_environment")
+                    self.assertEqual(rejected_cache.exception.reason_code, expected_reason)
             with self.assertRaises(candidate_acceptance.CandidateError):
                 candidate_acceptance._candidate_browser_env(
                     child_env, home / "journeys.json", runner_temp=runner_temp.resolve(strict=True),
                     chromium_sandbox_path=Path("chrome_sandbox"),
+                    browser_cache_root=str(browser_root.resolve(strict=True)),
                 )
 
             immutable_candidate = home / "immutable-candidate"
             immutable_candidate.mkdir(mode=0o700)
+            candidate_artifact_helper = (
+                immutable_candidate
+                / "liveqa-runtime/browsers/chromium-1228/chrome-linux64/chrome_sandbox"
+            )
+            self.assertFalse(candidate_artifact_helper.exists())
+            self.assertTrue(cached_sandbox.is_file())
             with (
-                mock.patch.object(candidate_acceptance, "_sudo_python") as stage,
+                mock.patch.dict(
+                    os.environ, {"PLAYWRIGHT_BROWSERS_PATH": str(browser_root)}
+                ),
+                mock.patch.object(
+                    candidate_acceptance, "_sudo_candidate_chromium_sandbox"
+                ) as stage,
                 mock.patch.object(candidate_acceptance, "_validate_candidate_chromium_sandbox") as validate,
             ):
                 installed_helper = candidate_acceptance._install_candidate_chromium_sandbox(
-                    immutable_candidate, run_id="123456-1", role="target",
+                    Path(candidate_acceptance._candidate_playwright_browsers_path(
+                        runner_temp.resolve(strict=True), role="target"
+                    )),
+                    run_id="123456-1", role="target",
                     runtime_token=runtime_token, runner_temp=runner_temp.resolve(strict=True),
                 )
             self.assertEqual(installed_helper, sandbox_path)
@@ -511,13 +561,16 @@ class CandidateWorkflowContractTests(unittest.TestCase):
                 stager_payload,
                 {
                     "action": "install",
-                    "candidate_root": str(immutable_candidate.resolve(strict=True)),
+                    "browser_cache_root": str(browser_root.resolve(strict=True)),
+                    "runner_temp": str(runner_temp.resolve(strict=True)),
                     "run_id": "123456-1",
                     "role": "target",
                     "runner_uid": os.geteuid(),
                     "runtime_token": runtime_token,
                 },
             )
+            self.assertEqual(stager_script, candidate_acceptance.CHROMIUM_SANDBOX_PRIVILEGED_SCRIPT)
+            self.assertEqual(stage.call_args.kwargs, {"action": "install"})
             self.assertIn(candidate_acceptance.LIVE_QA_SANDBOX_SHA256, stager_script)
             self.assertIn(str(candidate_acceptance.LIVE_QA_SANDBOX_SIZE), stager_script)
             self.assertLess(
@@ -529,12 +582,55 @@ class CandidateWorkflowContractTests(unittest.TestCase):
             self.assertIn("ownership_marker", stager_script)
             self.assertIn("rollback_install", stager_script)
             self.assertNotIn('getattr(os, "O_NOFOLLOW", 0)', stager_script)
+            self.assertIn(
+                "def source_bytes(browser_cache_root, runner_temp, runner_uid, role):",
+                stager_script,
+            )
+            self.assertIn("before.st_uid != runner_uid", stager_script)
+            self.assertIn("before.st_nlink != 1", stager_script)
+            self.assertIn("hashlib.sha256(data).hexdigest() != EXPECTED_SHA256", stager_script)
+            self.assertIn(
+                '"action", "browser_cache_root", "runner_temp", "run_id", "role", "runner_uid", "runtime_token"',
+                stager_script,
+            )
+            self.assertLess(
+                stager_script.index("data = source_bytes("),
+                stager_script.index("os.mkdir(directory_name"),
+            )
+            self.assertIn(
+                'value["browser_cache_root"], value["runner_temp"], value["runner_uid"], value["role"]',
+                stager_script,
+            )
+            self.assertIn('if not isinstance(value, dict):\n        fail("request_invalid")', stager_script)
+            self.assertIn('except (json.JSONDecodeError, UnicodeDecodeError):\n    fail("request_invalid")', stager_script)
+            self.assertIn('sys.stdout.write(PROTOCOL_PREFIX + reason + "\\n")', stager_script)
+            self.assertIn('PROTOCOL_PREFIX = "OSCS1:"', stager_script)
+            self.assertIn(
+                'RELATIVE = Path("chromium-1228/chrome-linux64/chrome_sandbox")',
+                stager_script,
+            )
+            self.assertIn("cache_path.parent != temp_path", stager_script)
+            self.assertIn("cache_path.parent != temp_path", stager_script)
+            self.assertIn('"target": "platform-candidate-playwright-browsers"', stager_script)
+            self.assertIn('"baseline": "platform-baseline-playwright-browsers"', stager_script)
+            self.assertNotIn("candidate_root", stager_script)
+            self.assertNotIn("traceback", stager_script)
+            embedded_reason_block = re.search(
+                r"DIAGNOSTIC_REASONS = \{(.*?)\n\}", stager_script, re.DOTALL
+            )
+            self.assertIsNotNone(embedded_reason_block)
+            self.assertEqual(
+                set(re.findall(r'"([a-z_]+)"', embedded_reason_block.group(1))),
+                candidate_acceptance.CANDIDATE_SANDBOX_HELPER_REASONS,
+            )
             validate.assert_called_once_with(
                 installed_helper, runner_temp=runner_temp.resolve(strict=True),
                 run_id="123456-1", role="target", runtime_token=runtime_token,
             )
             with (
-                mock.patch.object(candidate_acceptance, "_sudo_python") as cleanup,
+                mock.patch.object(
+                    candidate_acceptance, "_sudo_candidate_chromium_sandbox"
+                ) as cleanup,
                 mock.patch.object(candidate_acceptance.os, "lstat", side_effect=FileNotFoundError),
             ):
                 candidate_acceptance._cleanup_candidate_chromium_sandbox(
@@ -548,6 +644,390 @@ class CandidateWorkflowContractTests(unittest.TestCase):
                     "role": "target", "runtime_token": runtime_token,
                 },
             )
+            self.assertEqual(
+                cleanup.call_args.args[0], candidate_acceptance.CHROMIUM_SANDBOX_PRIVILEGED_SCRIPT
+            )
+            self.assertEqual(cleanup.call_args.kwargs, {"action": "cleanup"})
+
+            privileged_reasons = {
+                "request_invalid": ("install", "chromium_sandbox_request"),
+                "root_parent_unsafe": ("install", "chromium_sandbox_precondition"),
+                "source_unavailable": ("install", "chromium_sandbox_source"),
+                "source_identity": ("install", "chromium_sandbox_source"),
+                "source_hash_mismatch": ("install", "chromium_sandbox_source"),
+                "destination_collision": ("install", "chromium_sandbox_precondition"),
+                "privileged_permission": ("install", "chromium_sandbox_install"),
+                "copy_failed": ("install", "chromium_sandbox_install"),
+                "copy_identity": ("install", "chromium_sandbox_staging"),
+                "copy_hash_mismatch": ("install", "chromium_sandbox_staging"),
+                "helper_mode_failed": ("install", "chromium_sandbox_install"),
+                "runtime_directory_failed": ("install", "chromium_sandbox_install"),
+                "cleanup_identity": ("cleanup", "chromium_sandbox_cleanup"),
+                "cleanup_failed": ("cleanup", "chromium_sandbox_cleanup"),
+                "internal_error": ("install", "chromium_sandbox_install"),
+            }
+            self.assertEqual(
+                candidate_acceptance.CANDIDATE_SANDBOX_HELPER_REASONS,
+                frozenset(privileged_reasons),
+            )
+            self.assertEqual(
+                candidate_acceptance.CANDIDATE_ERROR_STAGES,
+                frozenset({
+                    "candidate_acceptance", "runner_identity", "candidate_artifact",
+                    "chromium_sandbox_request", "chromium_sandbox_source",
+                    "chromium_sandbox_precondition", "chromium_sandbox_install",
+                    "chromium_sandbox_staging", "chromium_sandbox_validation",
+                    "chromium_sandbox_cleanup", "browser_environment", "browser_trust",
+                    "database_migration", "candidate_services", "candidate_gateway",
+                    "public_fixture", "browser_journeys", "candidate_report",
+                    "candidate_cleanup",
+                }),
+            )
+            self.assertTrue(
+                {
+                    "privileged_exit", "privileged_protocol", "privileged_unavailable",
+                    "privileged_timeout", *privileged_reasons,
+                }.issubset(candidate_acceptance.CANDIDATE_ERROR_REASONS)
+            )
+
+            def execute_embedded_request(request_text: str) -> tuple[int, str]:
+                fake_stdout = io.StringIO()
+                fake_os = types.SimpleNamespace(O_DIRECTORY=0x10000, O_NOFOLLOW=0x20000)
+                fake_sys = types.SimpleNamespace(
+                    stdin=io.StringIO(request_text), stdout=fake_stdout
+                )
+                real_import = builtins.__import__
+
+                def guarded_import(
+                    name: str,
+                    globals: dict[str, object] | None = None,
+                    locals: dict[str, object] | None = None,
+                    fromlist: tuple[str, ...] = (),
+                    level: int = 0,
+                ) -> object:
+                    if name == "os":
+                        return fake_os
+                    if name == "sys":
+                        return fake_sys
+                    if name in {"hashlib", "json", "pathlib", "re", "stat"}:
+                        return real_import(name, globals, locals, fromlist, level)
+                    raise AssertionError(f"unexpected embedded import: {name}")
+
+                def forbidden_open(*_args: object, **_kwargs: object) -> None:
+                    raise AssertionError("embedded script attempted a filesystem open")
+
+                safe_builtins = dict(vars(builtins))
+                safe_builtins["__import__"] = guarded_import
+                safe_builtins["open"] = forbidden_open
+                namespace = {"__builtins__": safe_builtins}
+                try:
+                    exec(stager_script, namespace)
+                except SystemExit as exc:
+                    return int(exc.code or 0), fake_stdout.getvalue()
+                return 0, fake_stdout.getvalue()
+
+            malformed_requests = (
+                "",
+                "{",
+                "[]",
+                "{}",
+                json.dumps({
+                    "action": "install",
+                    "browser_cache_root": "/private/candidate/root",
+                    "runner_temp": "/private/runner/temp",
+                    "run_id": "123456-1",
+                    "role": "target",
+                    "runner_uid": 0,
+                    "runtime_token": runtime_token,
+                }),
+                json.dumps({
+                    "action": "install",
+                    "browser_cache_root": "/private/candidate/root",
+                    "runner_temp": "/private/runner/temp",
+                    "run_id": "123456-1",
+                    "role": "target",
+                    "runner_uid": True,
+                    "runtime_token": runtime_token,
+                }),
+            )
+            for request_text in malformed_requests:
+                with self.subTest(embedded_request=request_text[:24]):
+                    exit_code, diagnostic = execute_embedded_request(request_text)
+                    self.assertEqual(exit_code, 1)
+                    self.assertEqual(diagnostic, "OSCS1:request_invalid\n")
+                    self.assertNotIn("/private/candidate/root", diagnostic)
+                    self.assertNotIn("/private/runner/temp", diagnostic)
+                    self.assertNotIn(runtime_token, diagnostic)
+
+            install_input = stage.call_args.args[1]
+            cleanup_input = cleanup.call_args.args[1]
+            expected_env = {
+                "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                "LANG": "C",
+                "LC_ALL": "C",
+            }
+
+            def invoke_privileged(
+                action: str,
+                *,
+                result: subprocess.CompletedProcess[bytes] | None = None,
+                failure: BaseException | None = None,
+            ) -> candidate_acceptance.CandidateError | None:
+                data = install_input if action == "install" else cleanup_input
+                with mock.patch.object(candidate_acceptance.subprocess, "run") as runner:
+                    runner.return_value = result
+                    if failure is not None:
+                        runner.side_effect = failure
+                    try:
+                        candidate_acceptance._sudo_candidate_chromium_sandbox(
+                            stager_script, data, action=action
+                        )
+                    except candidate_acceptance.CandidateError as error:
+                        outcome: candidate_acceptance.CandidateError | None = error
+                    else:
+                        outcome = None
+                runner.assert_called_once()
+                call = runner.call_args
+                self.assertEqual(
+                    call.args[0],
+                    ["sudo", "-n", "/usr/bin/python3", "-I", "-c", stager_script],
+                )
+                self.assertEqual(
+                    call.kwargs,
+                    {
+                        "input": data,
+                        "env": expected_env,
+                        "timeout": 30,
+                        "check": False,
+                        "stdout": subprocess.PIPE,
+                        "stderr": subprocess.DEVNULL,
+                    },
+                )
+                return outcome
+
+            successful_helper = subprocess.CompletedProcess(
+                ["sudo"], 0, stdout=b"", stderr=b"private helper stderr"
+            )
+            self.assertIsNone(invoke_privileged("install", result=successful_helper))
+            for reason, (action, stage_code) in privileged_reasons.items():
+                with self.subTest(helper_reason=reason):
+                    output = f"OSCS1:{reason}\n".encode("ascii")
+                    failure_result = subprocess.CompletedProcess(
+                        ["sudo"], 1, stdout=output, stderr=b"private helper stderr"
+                    )
+                    error = invoke_privileged(action, result=failure_result)
+                    self.assertIsNotNone(error)
+                    self.assertEqual(error.reason_code, reason)
+                    self.assertEqual(error.stage_code, stage_code)
+                    diagnostic = candidate_acceptance._safe_candidate_error_line(error)
+                    self.assertEqual(
+                        diagnostic,
+                        f"candidate-acceptance: failed stage={stage_code} reason={reason}",
+                    )
+                    self.assertNotIn(str(immutable_candidate), diagnostic)
+                    self.assertNotIn(runtime_token, diagnostic)
+                    self.assertNotIn("private helper stderr", diagnostic)
+            cleanup_internal = invoke_privileged(
+                "cleanup",
+                result=subprocess.CompletedProcess(["sudo"], 1, stdout=b"OSCS1:internal_error\n"),
+            )
+            self.assertEqual(cleanup_internal.stage_code, "chromium_sandbox_cleanup")
+            self.assertEqual(cleanup_internal.reason_code, "internal_error")
+
+            primary_install_error = candidate_acceptance.CandidateError(
+                "private copy hash detail",
+                stage_code="chromium_sandbox_staging",
+                reason_code="copy_hash_mismatch",
+            )
+            cleanup_error = candidate_acceptance.CandidateError(
+                "private cleanup path detail",
+                stage_code="chromium_sandbox_cleanup",
+                reason_code="cleanup_failed",
+            )
+            with (
+                mock.patch.object(
+                    candidate_acceptance,
+                    "_candidate_chromium_sandbox_directory",
+                    return_value=sandbox_path.parent,
+                ),
+                mock.patch.object(
+                    candidate_acceptance,
+                    "_sudo_candidate_chromium_sandbox",
+                    side_effect=(primary_install_error, cleanup_error),
+            ) as install_and_cleanup,
+            ):
+                with self.assertRaises(candidate_acceptance.CandidateError) as preserved_install_error:
+                    candidate_acceptance._install_candidate_chromium_sandbox(
+                        browser_root, run_id="123456-1", role="target",
+                        runtime_token=runtime_token, runner_temp=runner_temp.resolve(strict=True),
+                    )
+            self.assertIs(preserved_install_error.exception, primary_install_error)
+            self.assertEqual(install_and_cleanup.call_count, 2)
+            self.assertEqual(
+                [call.kwargs["action"] for call in install_and_cleanup.call_args_list],
+                ["install", "cleanup"],
+            )
+            self.assertEqual(primary_install_error.stage_code, "chromium_sandbox_staging")
+            self.assertEqual(primary_install_error.reason_code, "copy_hash_mismatch")
+            self.assertTrue(primary_install_error.cleanup_failed)
+            preserved_line = candidate_acceptance._safe_candidate_error_line(primary_install_error)
+            self.assertEqual(
+                preserved_line,
+                "candidate-acceptance: failed stage=chromium_sandbox_staging "
+                "reason=copy_hash_mismatch cleanup=cleanup_failed",
+            )
+            self.assertNotIn("private copy hash detail", preserved_line)
+            self.assertNotIn("private cleanup path detail", preserved_line)
+            self.assertNotIn(str(browser_root), preserved_line)
+            self.assertNotIn(runtime_token, preserved_line)
+
+            cleanup_only_error = candidate_acceptance.CandidateError(
+                "private cleanup detail",
+                stage_code="chromium_sandbox_cleanup",
+                reason_code="cleanup_failed",
+            )
+            with mock.patch.object(
+                candidate_acceptance,
+                "_sudo_candidate_chromium_sandbox",
+                side_effect=cleanup_only_error,
+            ) as cleanup_only:
+                with self.assertRaises(candidate_acceptance.CandidateError) as cleanup_only_result:
+                    candidate_acceptance._cleanup_candidate_chromium_sandbox(
+                        run_id="123456-1", role="target", runtime_token=runtime_token
+                    )
+            cleanup_only.assert_called_once()
+            cleanup_only_line = candidate_acceptance._safe_candidate_error_line(
+                cleanup_only_result.exception
+            )
+            self.assertEqual(
+                cleanup_only_line,
+                "candidate-acceptance: failed stage=chromium_sandbox_cleanup reason=cleanup_failed",
+            )
+            self.assertNotIn("private cleanup detail", cleanup_only_line)
+            self.assertNotIn(runtime_token, cleanup_only_line)
+
+            protocol_failures = (
+                ("unknown-code", "install", 1, b"OSCS1:unknown_reason\n", "privileged_protocol"),
+                ("extra-line", "install", 1, b"OSCS1:copy_failed\n/private/path\n", "privileged_protocol"),
+                ("carriage-return", "install", 1, b"OSCS1:copy_failed\r\n", "privileged_protocol"),
+                ("oversized", "install", 1, b"x" * 129, "privileged_protocol"),
+                ("stdout-on-success", "install", 0, b"unexpected output", "privileged_protocol"),
+                ("empty-failure", "install", 1, b"", "privileged_exit"),
+                ("non-ascii", "cleanup", 1, b"\xff", "privileged_protocol"),
+            )
+            for case, action, returncode, output, expected_reason in protocol_failures:
+                with self.subTest(privileged_protocol=case):
+                    result = subprocess.CompletedProcess(
+                        ["sudo"], returncode, stdout=output, stderr=b"private stderr path"
+                    )
+                    error = invoke_privileged(action, result=result)
+                    self.assertIsNotNone(error)
+                    self.assertEqual(error.stage_code, (
+                        "chromium_sandbox_cleanup" if action == "cleanup" else "chromium_sandbox_install"
+                    ))
+                    self.assertEqual(error.reason_code, expected_reason)
+                    diagnostic = candidate_acceptance._safe_candidate_error_line(error)
+                    self.assertNotIn("/private/path", diagnostic)
+                    self.assertNotIn("private stderr path", diagnostic)
+                    self.assertNotIn("unexpected output", diagnostic)
+                    self.assertRegex(diagnostic, r"^candidate-acceptance: failed stage=[a-z_]+ reason=[a-z_]+$")
+
+            for action, failure, expected_reason in (
+                ("install", FileNotFoundError("/private/sudo-path"), "privileged_unavailable"),
+                ("cleanup", subprocess.TimeoutExpired(["sudo", "/private/path"], 30), "privileged_timeout"),
+            ):
+                with self.subTest(privileged_spawn_failure=expected_reason):
+                    error = invoke_privileged(action, failure=failure)
+                    expected_stage = (
+                        "chromium_sandbox_cleanup" if action == "cleanup" else "chromium_sandbox_install"
+                    )
+                    self.assertEqual(error.stage_code, expected_stage)
+                    self.assertEqual(error.reason_code, expected_reason)
+                    diagnostic = candidate_acceptance._safe_candidate_error_line(error)
+                    self.assertNotIn("/private/sudo-path", diagnostic)
+                    self.assertNotIn("/private/path", diagnostic)
+
+            with mock.patch.object(candidate_acceptance.subprocess, "run") as invalid_action_runner:
+                with self.assertRaises(candidate_acceptance.CandidateError) as invalid_action:
+                    candidate_acceptance._sudo_candidate_chromium_sandbox(
+                        stager_script, install_input, action="install; private command"
+                    )
+            invalid_action_runner.assert_not_called()
+            self.assertEqual(invalid_action.exception.stage_code, "chromium_sandbox_request")
+            self.assertEqual(invalid_action.exception.reason_code, "request_invalid")
+
+            with mock.patch.object(
+                candidate_acceptance, "_sudo_candidate_chromium_sandbox"
+            ) as refused_install:
+                with self.assertRaises(candidate_acceptance.CandidateError) as invalid_identity:
+                    candidate_acceptance._install_candidate_chromium_sandbox(
+                        immutable_candidate, run_id="invalid", role="target",
+                        runtime_token=runtime_token, runner_temp=runner_temp.resolve(strict=True),
+                    )
+            refused_install.assert_not_called()
+            self.assertEqual(invalid_identity.exception.stage_code, "chromium_sandbox_request")
+            self.assertEqual(invalid_identity.exception.reason_code, "request_invalid")
+
+            with mock.patch.object(
+                candidate_acceptance, "_sudo_candidate_chromium_sandbox"
+            ) as refused_source:
+                with self.assertRaises(candidate_acceptance.CandidateError) as unavailable_source:
+                    candidate_acceptance._install_candidate_chromium_sandbox(
+                        immutable_candidate / "missing", run_id="123456-1", role="target",
+                        runtime_token=runtime_token, runner_temp=runner_temp.resolve(strict=True),
+                    )
+            refused_source.assert_not_called()
+            self.assertEqual(unavailable_source.exception.stage_code, "chromium_sandbox_source")
+            self.assertEqual(unavailable_source.exception.reason_code, "source_unavailable")
+            self.assertNotIn(str(immutable_candidate), candidate_acceptance._safe_candidate_error_line(
+                unavailable_source.exception
+            ))
+
+            unsafe_runner_temp = home / "unsafe-runner-temp"
+            unsafe_runner_temp.mkdir(mode=0o700)
+            unsafe_browser_root = unsafe_runner_temp / "browser-cache"
+            unsafe_browser_root.mkdir(mode=0o700)
+            with (
+                mock.patch.object(
+                    candidate_acceptance,
+                    "_candidate_chromium_sandbox_directory",
+                    return_value=unsafe_runner_temp / "runtime",
+                ),
+                mock.patch.object(
+                    candidate_acceptance, "_sudo_candidate_chromium_sandbox"
+                ) as refused_precondition,
+            ):
+                with self.assertRaises(candidate_acceptance.CandidateError) as unsafe_destination:
+                    candidate_acceptance._install_candidate_chromium_sandbox(
+                        unsafe_browser_root, run_id="123456-1", role="target",
+                        runtime_token=runtime_token, runner_temp=unsafe_runner_temp,
+                    )
+            refused_precondition.assert_not_called()
+            self.assertEqual(unsafe_destination.exception.stage_code, "chromium_sandbox_precondition")
+            self.assertEqual(unsafe_destination.exception.reason_code, "root_parent_unsafe")
+
+            with mock.patch.object(candidate_acceptance.os, "geteuid", return_value=0):
+                with self.assertRaises(candidate_acceptance.CandidateError) as root_browser:
+                    candidate_acceptance._validate_candidate_chromium_sandbox(
+                        Path("/private/chrome_sandbox"), runner_temp=runner_temp,
+                        run_id="123456-1", role="target", runtime_token=runtime_token,
+                    )
+            self.assertEqual(root_browser.exception.stage_code, "chromium_sandbox_validation")
+            self.assertEqual(root_browser.exception.reason_code, "helper_metadata")
+
+            with mock.patch.object(candidate_acceptance.os, "geteuid", return_value=1234):
+                with self.assertRaises(candidate_acceptance.CandidateError) as wrong_helper_path:
+                    candidate_acceptance._validate_candidate_chromium_sandbox(
+                        Path("/private/wrong-helper"), runner_temp=runner_temp,
+                        run_id="123456-1", role="target", runtime_token=runtime_token,
+                    )
+            self.assertEqual(wrong_helper_path.exception.stage_code, "chromium_sandbox_validation")
+            self.assertEqual(wrong_helper_path.exception.reason_code, "helper_identity")
+            self.assertNotIn(
+                "/private/wrong-helper",
+                candidate_acceptance._safe_candidate_error_line(wrong_helper_path.exception),
+            )
+
             for run_id, role, token in (
                 ("0-1", "target", runtime_token),
                 ("123456-0", "target", runtime_token),
@@ -715,9 +1195,16 @@ class CandidateWorkflowContractTests(unittest.TestCase):
             candidate_acceptance._candidate_postgres_server_address("bad-service-id")
         self.assertEqual(caught.exception.reason_code, "postgres_service_id")
         safe_runner_line = candidate_acceptance._safe_candidate_error_line(
-            candidate_acceptance.CandidateError("private inspect detail", reason_code="postgres_service_endpoint")
+            candidate_acceptance.CandidateError(
+                "private inspect detail",
+                stage_code="candidate_services",
+                reason_code="postgres_service_endpoint",
+            )
         )
-        self.assertEqual(safe_runner_line, "candidate-acceptance: failed reason=postgres_service_endpoint")
+        self.assertEqual(
+            safe_runner_line,
+            "candidate-acceptance: failed stage=candidate_services reason=postgres_service_endpoint",
+        )
         self.assertNotIn("private inspect detail", safe_runner_line)
         for reason in fixture_module.PREPARE_FAILURE_REASONS:
             safe_prepare_line = fixture_module._safe_failure_line(

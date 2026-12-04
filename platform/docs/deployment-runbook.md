@@ -125,7 +125,7 @@ to `dev`. The chain is:
    journeys, fixture absence and matching E/target Alembic heads; the runner has no
    production credentials. C stores root-owned mode-0600 receipts at
    `shared/candidate-acceptance/<slug>/<receipt_sha256>.json`; moved `dev`
-   aborts. See [test-suite governance](test-suite-governance.md) for bindings.
+   aborts. Pre-journey failures emit only closed `stage`/`reason` codes; use them with the exact attempt-bound job to identify the precondition. See [test-suite governance](test-suite-governance.md) for bindings and privacy rules.
 
 ### Recovery-bootstrap baseline reconciliation
 

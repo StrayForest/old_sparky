@@ -24,7 +24,7 @@ const saved = {
 };
 let reporterOutput = "";
 
-function captureReport(results, runStatus = "passed") {
+function captureReport(results, runStatus = "passed", stdoutEvents = []) {
   let reportBytes = null;
   reporterOutput = "";
   fs.mkdirSync = () => undefined;
@@ -45,22 +45,38 @@ function captureReport(results, runStatus = "passed") {
       publicSourceId: "https://old-sparky.com/api/v1/content/patch-index",
       candidateSourceFile,
     });
+    const consumedStdoutEvents = new Set();
     for (const result of results) {
       const [title, projectName] = result.title.split("@");
       const expectedStatus = result.expectedStatus ?? "passed";
       const expectedOutcome = result.caseOutcome ?? (result.status === expectedStatus ? "expected" : "unexpected");
-      reporter.onTestEnd({
+      const test = {
         title,
         expectedStatus,
         outcome: () => expectedOutcome,
         parent: { project: () => ({ name: projectName }) },
-      }, {
+      };
+      stdoutEvents.forEach((event, index) => {
+        if (event.title === result.title) {
+          reporter.onStdOut(event.chunk, test);
+          consumedStdoutEvents.add(index);
+        }
+      });
+      reporter.onTestEnd(test, {
         status: result.status,
         expectedStatus,
         retry: result.retry ?? 0,
         errors: result.errors ?? [],
       });
     }
+    stdoutEvents.forEach((event, index) => {
+      if (consumedStdoutEvents.has(index)) return;
+      const [title, projectName = "unknown"] = event.title.split("@");
+      reporter.onStdOut(event.chunk, {
+        title,
+        parent: { project: () => ({ name: projectName }) },
+      });
+    });
     reporter.onEnd({ status: runStatus });
     assert.ok(reportBytes);
     return JSON.parse(reportBytes);
@@ -104,6 +120,66 @@ assert.equal(flaky.status, "failed");
 assert.equal(flaky.test_counts.flaky, 1);
 const incompleteRun = captureReport(allPassed, "failed");
 assert.equal(incompleteRun.status, "failed");
+
+const authDiagnosticPrefix = "[candidate-auth-diagnostic] ";
+const authDiagnosticPayload = (overrides = {}) => ({
+  project: "desktop-chromium",
+  session_cookie_present_before_get: false,
+  session_status: 200,
+  session_status_bucket: "2xx",
+  explicit_cookie_control_status: 403,
+  explicit_cookie_control_status_bucket: "4xx",
+  ...overrides,
+});
+const authDiagnosticLine = (payload = authDiagnosticPayload()) => `${authDiagnosticPrefix}${JSON.stringify(payload)}\n`;
+const authTestTitle = required[0];
+const validAuthLine = authDiagnosticLine();
+const authDiagnosticEvents = [
+  {
+    title: authTestTitle,
+    chunk: `${authDiagnosticPrefix}{"project":"desktop-chromium","access_token":"private-auth-token-marker"}\n`,
+  },
+  { title: authTestTitle, chunk: "unrelated worker output cookie=private-worker-token-marker\n" },
+  { title: authTestTitle, chunk: authDiagnosticLine(authDiagnosticPayload({ session_status_bucket: "5xx" })) },
+  { title: "private-extra-title@private-project", chunk: validAuthLine },
+  {
+    title: authTestTitle,
+    chunk: authDiagnosticLine(authDiagnosticPayload({ project: "iphone-13-webkit" })),
+  },
+  {
+    title: authTestTitle,
+    chunk: `${authDiagnosticPrefix}${JSON.stringify(authDiagnosticPayload())}${" ".repeat(800)}`,
+  },
+  { title: authTestTitle, chunk: `\n${validAuthLine.slice(0, 19)}` },
+  { title: authTestTitle, chunk: Buffer.from(validAuthLine.slice(19)) },
+  { title: authTestTitle, chunk: authDiagnosticLine(authDiagnosticPayload({
+    session_cookie_present_before_get: true,
+    session_status: 503,
+    session_status_bucket: "5xx",
+    explicit_cookie_control_status: "unavailable",
+    explicit_cookie_control_status_bucket: "unavailable",
+  })) },
+  {
+    title: required[1],
+    chunk: authDiagnosticLine(authDiagnosticPayload({
+      session_status: "invalid",
+      session_status_bucket: "other",
+      explicit_cookie_control_status: "unavailable",
+      explicit_cookie_control_status_bucket: "unavailable",
+    })),
+  },
+];
+const authDiagnosticReport = captureReport(allPassed, "passed", authDiagnosticEvents);
+assert.equal(authDiagnosticReport.status, "passed");
+assert.equal((reporterOutput.match(/\[candidate-auth-diagnostic-safe\]/gu) ?? []).length, 2);
+assert.ok(reporterOutput.includes(
+  "[candidate-auth-diagnostic-safe] journey=candidate:artifact-identity@desktop-chromium project=desktop-chromium session_cookie_present_before_get=false session_status=200 session_status_bucket=2xx explicit_cookie_control_status=403 explicit_cookie_control_status_bucket=4xx\n",
+));
+assert.ok(reporterOutput.includes(
+  "[candidate-auth-diagnostic-safe] journey=candidate:anonymous-public-routes@desktop-chromium project=desktop-chromium session_cookie_present_before_get=false session_status=invalid session_status_bucket=other explicit_cookie_control_status=unavailable explicit_cookie_control_status_bucket=unavailable\n",
+));
+assert.doesNotMatch(reporterOutput, /candidate-auth-diagnostic\]|private-auth-token-marker|private-worker-token-marker|access_token|cookie=/u);
+assert.doesNotMatch(JSON.stringify(authDiagnosticReport), /private-auth-token-marker|private-worker-token-marker|access_token/u);
 
 const failures = [
   { message: "browserType.launch: Executable doesn't exist at /private/browser/path", family: "browsermissing", stage: "browser_startup" },
