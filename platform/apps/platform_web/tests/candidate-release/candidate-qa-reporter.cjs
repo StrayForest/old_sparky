@@ -197,6 +197,91 @@ const DOCUMENT_CSP_POLICIES = new Set(["expected", "missing", "mismatch", "unava
 const CSP_PROBE_DIRECTIVES = new Set(["script", "image", "connect", "other"]);
 const CSP_PROBE_DISPOSITIONS = new Set(["enforce", "report", "other"]);
 const CSP_PROBE_BLOCKED_URIS = new Set(["inline", "probe_image", "probe_fetch", "other"]);
+const POLICY_STATE_DIAGNOSTIC_PREFIX = "[candidate-policy-state-diagnostic] ";
+const POLICY_STATE_DIAGNOSTIC_MAX_BYTES = 1536;
+const POLICY_STATE_DIAGNOSTIC_LIMITS = new Map([
+  ["candidate:artifact-identity", new Map(PUBLIC_PROJECTS.map((project) => [project, 1]))],
+  ["candidate:anonymous-public-routes", new Map(PUBLIC_PROJECTS.map((project) => [project, 2]))],
+  ["candidate:public-content-rendering", new Map(PUBLIC_PROJECTS.map((project) => [project, 1]))],
+  ["candidate:user-workflow", new Map([["desktop-chromium", 14]])],
+]);
+const POLICY_STATE_DIAGNOSTIC_TOP_KEYS = new Set([
+  "project",
+  "journey",
+  "checkpoint",
+  "external_origin_count",
+  "failed_local_count",
+  "page_error_count",
+  "console_error_count",
+  "csp_violation_count",
+  "console_truncated",
+  "console_errors",
+  "page_errors",
+  "page_truncated",
+]);
+const POLICY_STATE_CONSOLE_KEYS = new Set(["category", "family", "http_status", "count"]);
+const POLICY_STATE_CONSOLE_CATEGORIES = new Set([
+  "csp",
+  "resource_http",
+  "next_rsc_fallback",
+  "hydration",
+  "network",
+  "other",
+]);
+const POLICY_STATE_PAGE_KEYS = new Set(["error_class", "count"]);
+const POLICY_STATE_PAGE_CLASSES = new Set([
+  "syntax_error",
+  "type_error",
+  "reference_error",
+  "range_error",
+  "error",
+  "other",
+  "unavailable",
+]);
+
+function policyStateDiagnosticLimit(journey, project) {
+  return POLICY_STATE_DIAGNOSTIC_LIMITS.get(journey)?.get(project) ?? 0;
+}
+const WORKFLOW_CHECKPOINT_DIAGNOSTIC_PREFIX = "[candidate-workflow-checkpoint-diagnostic] ";
+const WORKFLOW_CHECKPOINT_DIAGNOSTIC_MAX_BYTES = 768;
+const WORKFLOW_CHECKPOINT_DIAGNOSTIC_LIMIT = 1;
+const WORKFLOW_CHECKPOINT_DIAGNOSTIC_KEYS = new Set([
+  "project",
+  "journey",
+  "checkpoint",
+  "api_operation",
+  "api_stage",
+  "expected_status",
+  "actual_status",
+  "error_class",
+]);
+const WORKFLOW_CHECKPOINTS = new Set([
+  "setup_sessions",
+  "setup_contexts",
+  "cover_upload",
+  "profile_edit",
+  "profile_save",
+  "tournament_create",
+  "registration",
+  "registration_ui",
+  "ready_check",
+  "assignment",
+  "bracket_view",
+  "match_schedule",
+  "match_report",
+  "final_state",
+]);
+const WORKFLOW_API_STAGES = new Set(["none", "csrf", "request", "status", "json"]);
+const WORKFLOW_ERROR_CLASSES = new Set([
+  "timeout",
+  "assertion",
+  "type_error",
+  "reference_error",
+  "range_error",
+  "error",
+  "other",
+  "unavailable",
+]);
 const RESULT_STATUSES = new Set(["passed", "failed", "timedOut", "interrupted", "skipped"]);
 const FAILURE_STATUSES = new Set(["failed", "timedOut", "interrupted"]);
 const FAILURE_ERROR_CLASSES = new Set([
@@ -422,6 +507,122 @@ function safeCspProbeDiagnostic(line, identity) {
     + ` image_route_aborts=${payload.image_route_abort_count}`
     + ` fetch_route_hits=${payload.fetch_route_hit_count}`
     + ` fetch_route_aborts=${payload.fetch_route_abort_count}\n`;
+}
+
+function safePolicyStateDiagnostic(line, identity) {
+  const identityJourney = identity.id.slice(0, identity.id.lastIndexOf("@"));
+  if (!policyStateDiagnosticLimit(identityJourney, identity.projectName)
+    || !line.startsWith(POLICY_STATE_DIAGNOSTIC_PREFIX)
+    || line.includes("\r")
+    || Buffer.byteLength(`${line}\n`, "utf8") > POLICY_STATE_DIAGNOSTIC_MAX_BYTES) return null;
+  let payload;
+  try {
+    payload = JSON.parse(line.slice(POLICY_STATE_DIAGNOSTIC_PREFIX.length));
+  } catch {
+    return null;
+  }
+  const project = identity.projectName;
+  if (!exactKeys(payload, POLICY_STATE_DIAGNOSTIC_TOP_KEYS)
+    || payload.project !== project
+    || !policyStateDiagnosticLimit(payload.journey, project)
+    || identity.id !== `${payload.journey}@${project}`
+    || payload.checkpoint !== "assert_policy"
+    || !boundedCount(payload.external_origin_count, 255)
+    || !boundedCount(payload.failed_local_count, 255)
+    || !boundedCount(payload.page_error_count, 255)
+    || !boundedCount(payload.console_error_count, 255)
+    || !boundedCount(payload.csp_violation_count, 255)
+    || typeof payload.console_truncated !== "boolean"
+    || typeof payload.page_truncated !== "boolean"
+    || !Array.isArray(payload.console_errors)
+    || payload.console_errors.length > 6
+    || !Array.isArray(payload.page_errors)
+    || payload.page_errors.length > 4) return null;
+
+  let consoleCount = 0;
+  const seenConsoleGroups = new Set();
+  for (const error of payload.console_errors) {
+    if (!exactKeys(error, POLICY_STATE_CONSOLE_KEYS)
+      || !POLICY_STATE_CONSOLE_CATEGORIES.has(error.category)
+      || !(REQUEST_FAILURE_FAMILIES.has(error.family) || error.family === "unavailable")
+      || !(error.http_status === "unavailable"
+        || (Number.isSafeInteger(error.http_status) && error.http_status >= 100 && error.http_status <= 599))
+      || !boundedCount(error.count, 255)
+      || error.count < 1) return null;
+    const group = `${error.category}:${error.family}:${error.http_status}`;
+    if (seenConsoleGroups.has(group)) return null;
+    seenConsoleGroups.add(group);
+    consoleCount += error.count;
+  }
+  if (payload.console_truncated ? consoleCount > payload.console_error_count : consoleCount !== payload.console_error_count) {
+    return null;
+  }
+
+  let pageCount = 0;
+  const seenPageClasses = new Set();
+  for (const error of payload.page_errors) {
+    if (!exactKeys(error, POLICY_STATE_PAGE_KEYS)
+      || !POLICY_STATE_PAGE_CLASSES.has(error.error_class)
+      || !boundedCount(error.count, 255)
+      || error.count < 1
+      || seenPageClasses.has(error.error_class)) return null;
+    seenPageClasses.add(error.error_class);
+    pageCount += error.count;
+  }
+  if (payload.page_truncated ? pageCount > payload.page_error_count : pageCount !== payload.page_error_count) {
+    return null;
+  }
+
+  const consoleErrors = payload.console_errors.map((error) => (
+    `${error.category}:${error.family}:${error.http_status}:${error.count}`
+  )).join(",") || "none";
+  const pageErrors = payload.page_errors.map((error) => `${error.error_class}:${error.count}`).join(",") || "none";
+  return `[candidate-policy-state-diagnostic-safe] journey=${identity.id}`
+    + ` project=${project} checkpoint=assert_policy`
+    + ` external_origin_count=${payload.external_origin_count}`
+    + ` failed_local_count=${payload.failed_local_count}`
+    + ` page_error_count=${payload.page_error_count}`
+    + ` console_error_count=${payload.console_error_count}`
+    + ` csp_violation_count=${payload.csp_violation_count}`
+    + ` console_truncated=${payload.console_truncated} console_errors=${consoleErrors}`
+    + ` page_truncated=${payload.page_truncated} page_errors=${pageErrors}\n`;
+}
+
+function safeWorkflowCheckpointDiagnostic(line, identity) {
+  if (identity.id !== "candidate:user-workflow@desktop-chromium"
+    || !line.startsWith(WORKFLOW_CHECKPOINT_DIAGNOSTIC_PREFIX)
+    || line.includes("\r")
+    || Buffer.byteLength(`${line}\n`, "utf8") > WORKFLOW_CHECKPOINT_DIAGNOSTIC_MAX_BYTES) return null;
+  let payload;
+  try {
+    payload = JSON.parse(line.slice(WORKFLOW_CHECKPOINT_DIAGNOSTIC_PREFIX.length));
+  } catch {
+    return null;
+  }
+  if (!exactKeys(payload, WORKFLOW_CHECKPOINT_DIAGNOSTIC_KEYS)
+    || payload.project !== "desktop-chromium"
+    || payload.journey !== "candidate:user-workflow"
+    || identity.id !== `${payload.journey}@${payload.project}`
+    || !WORKFLOW_CHECKPOINTS.has(payload.checkpoint)
+    || !(payload.api_operation === "none" || API_STATUS_OPERATIONS.has(payload.api_operation))
+    || !WORKFLOW_API_STAGES.has(payload.api_stage)
+    || !(payload.expected_status === "unavailable"
+      || (Number.isSafeInteger(payload.expected_status) && payload.expected_status >= 100 && payload.expected_status <= 599))
+    || !(payload.actual_status === "unavailable"
+      || (Number.isSafeInteger(payload.actual_status) && payload.actual_status >= 100 && payload.actual_status <= 599))
+    || !WORKFLOW_ERROR_CLASSES.has(payload.error_class)) return null;
+  if ((payload.api_operation === "none") !== (payload.api_stage === "none")
+    || (payload.api_operation === "none"
+      && (payload.expected_status !== "unavailable" || payload.actual_status !== "unavailable"))
+    || (payload.api_operation !== "none"
+      && (payload.expected_status === "unavailable"
+        || (["csrf", "request"].includes(payload.api_stage) && payload.actual_status !== "unavailable")
+        || (["status", "json"].includes(payload.api_stage) && payload.actual_status === "unavailable")))) return null;
+  return `[candidate-workflow-checkpoint-safe] journey=${identity.id}`
+    + ` project=desktop-chromium checkpoint=${payload.checkpoint}`
+    + ` api_operation=${payload.api_operation} api_stage=${payload.api_stage}`
+    + ` expected_status=${payload.expected_status} actual_status=${payload.actual_status}`
+    + ` error_class=${payload.error_class}\n`;
 }
 
 function writeAuthDiagnostic(line, identity) {
@@ -1123,6 +1324,12 @@ class CandidateQaReporter {
     this.cspProbeDiagnosticBuffers = new Map();
     this.cspPendingDiagnostics = new Map();
     this.cspProbeDiagnosticsSeen = new Set();
+    this.policyStateDiagnosticBuffers = new Map();
+    this.policyStatePendingDiagnostics = new Map();
+    this.policyStateDiagnosticCounts = new Map();
+    this.workflowCheckpointDiagnosticBuffers = new Map();
+    this.workflowCheckpointPendingDiagnostics = new Map();
+    this.workflowCheckpointDiagnosticsSeen = new Set();
     this.lifecycleDiagnosticBuffers = new Map();
     this.lifecycleDiagnosticCounts = new Map();
     this.requestFailureDiagnosticBuffers = new Map();
@@ -1184,6 +1391,62 @@ class CandidateQaReporter {
         this.cspProbeDiagnosticBuffers.set(identity.id, cspProbeState);
       } else {
         this.cspProbeDiagnosticBuffers.delete(identity.id);
+      }
+    }
+    const policyJourney = identity.id.slice(0, identity.id.lastIndexOf("@"));
+    const policyStateLimit = policyStateDiagnosticLimit(policyJourney, identity.projectName);
+    const policyStateCount = this.policyStateDiagnosticCounts.get(identity.id) ?? 0;
+    const policyStateRemaining = Math.max(0, policyStateLimit - policyStateCount);
+    if (policyStateRemaining > 0) {
+      const policyState = this.policyStateDiagnosticBuffers.get(identity.id)
+        ?? { line: "", bytes: 0, dropping: false };
+      const accepted = consumeBoundedDiagnosticLines(
+        policyState,
+        text,
+        identity,
+        policyStateRemaining,
+        POLICY_STATE_DIAGNOSTIC_MAX_BYTES,
+        (line, eventIdentity) => {
+          const safeLine = safePolicyStateDiagnostic(line, eventIdentity);
+          if (!safeLine) return false;
+          const pending = this.policyStatePendingDiagnostics.get(eventIdentity.id) ?? [];
+          pending.push(safeLine);
+          this.policyStatePendingDiagnostics.set(eventIdentity.id, pending);
+          return true;
+        },
+      );
+      if (accepted > 0) {
+        this.policyStateDiagnosticCounts.set(identity.id, policyStateCount + accepted);
+      }
+      if (policyStateCount + accepted < policyStateLimit && (policyState.line || policyState.dropping)) {
+        this.policyStateDiagnosticBuffers.set(identity.id, policyState);
+      } else {
+        this.policyStateDiagnosticBuffers.delete(identity.id);
+      }
+    }
+    if (identity.id === "candidate:user-workflow@desktop-chromium"
+      && !this.workflowCheckpointDiagnosticsSeen.has(identity.id)) {
+      const workflowCheckpoint = this.workflowCheckpointDiagnosticBuffers.get(identity.id)
+        ?? { line: "", bytes: 0, dropping: false };
+      const accepted = consumeBoundedDiagnosticLines(
+        workflowCheckpoint,
+        text,
+        identity,
+        WORKFLOW_CHECKPOINT_DIAGNOSTIC_LIMIT,
+        WORKFLOW_CHECKPOINT_DIAGNOSTIC_MAX_BYTES,
+        (line, eventIdentity) => {
+          const safeLine = safeWorkflowCheckpointDiagnostic(line, eventIdentity);
+          if (!safeLine) return false;
+          this.workflowCheckpointPendingDiagnostics.set(eventIdentity.id, safeLine);
+          this.workflowCheckpointDiagnosticsSeen.add(eventIdentity.id);
+          return true;
+        },
+      );
+      if (accepted > 0) this.workflowCheckpointDiagnosticBuffers.delete(identity.id);
+      else if (workflowCheckpoint.line || workflowCheckpoint.dropping) {
+        this.workflowCheckpointDiagnosticBuffers.set(identity.id, workflowCheckpoint);
+      } else {
+        this.workflowCheckpointDiagnosticBuffers.delete(identity.id);
       }
     }
     const lifecycleCount = this.lifecycleDiagnosticCounts.get(identity.id) ?? 0;
@@ -1275,6 +1538,19 @@ class CandidateQaReporter {
     this.profileSelectionDiagnosticBuffers.delete(title);
     this.apiStatusDiagnosticBuffers.delete(title);
     const outcome = result.status;
+    const workflowCheckpointDiagnostic = this.workflowCheckpointPendingDiagnostics.get(title);
+    if (FAILURE_STATUSES.has(outcome) && workflowCheckpointDiagnostic) {
+      process.stdout.write(workflowCheckpointDiagnostic);
+    }
+    this.workflowCheckpointDiagnosticBuffers.delete(title);
+    this.workflowCheckpointPendingDiagnostics.delete(title);
+    const policyStateDiagnostic = this.policyStatePendingDiagnostics.get(title);
+    if (FAILURE_STATUSES.has(outcome) && policyStateDiagnostic) {
+      process.stdout.write(policyStateDiagnostic.join(""));
+    }
+    this.policyStateDiagnosticBuffers.delete(title);
+    this.policyStatePendingDiagnostics.delete(title);
+    this.policyStateDiagnosticCounts.delete(title);
     const cspDiagnostic = this.cspPendingDiagnostics.get(title);
     if (FAILURE_STATUSES.has(outcome) && cspDiagnostic) process.stdout.write(cspDiagnostic);
     this.cspProbeDiagnosticBuffers.delete(title);
@@ -1359,6 +1635,11 @@ class CandidateQaReporter {
     process.stdout.write(`candidate-qa: ${report.status.toUpperCase()} total=${counts.total} passed=${counts.passed} failed=${counts.failed} skipped=${counts.skipped} flaky=${counts.flaky} unexpected_test_ids=${unexpectedTestIds}\n`);
     this.cspProbeDiagnosticBuffers.clear();
     this.cspPendingDiagnostics.clear();
+    this.policyStateDiagnosticBuffers.clear();
+    this.policyStatePendingDiagnostics.clear();
+    this.policyStateDiagnosticCounts.clear();
+    this.workflowCheckpointDiagnosticBuffers.clear();
+    this.workflowCheckpointPendingDiagnostics.clear();
   }
 }
 

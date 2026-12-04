@@ -89,6 +89,11 @@ type RequestEvidence = {
   pageErrors: number;
   consoleErrors: number;
   cspViolations: number;
+  pageErrorGroups: Map<CandidatePolicyPageErrorClass, number>;
+  consoleErrorGroups: Map<string, CandidatePolicyConsoleEntry>;
+  pageErrorsTruncated: boolean;
+  consoleErrorsTruncated: boolean;
+  policyStateDiagnosticEmitted: boolean;
 };
 type CandidateLifecyclePhase = "session_context_init" | "user_workflow_cleanup";
 type CandidateLifecycleFailures = {
@@ -250,6 +255,38 @@ type CandidateApiOperation =
   | "final_tournament_read"
   | "final_bracket_read";
 
+type CandidatePolicyConsoleCategory = "csp" | "resource_http" | "next_rsc_fallback" | "hydration" | "network" | "other";
+type CandidatePolicyPageErrorClass = "syntax_error" | "type_error" | "reference_error" | "range_error" | "error" | "other" | "unavailable";
+type CandidatePolicyConsoleEntry = {
+  category: CandidatePolicyConsoleCategory;
+  family: CandidateRequestFailureFamily | "unavailable";
+  http_status: number | "unavailable";
+  count: number;
+};
+type CandidateWorkflowCheckpoint =
+  | "setup_sessions"
+  | "setup_contexts"
+  | "cover_upload"
+  | "profile_edit"
+  | "profile_save"
+  | "tournament_create"
+  | "registration"
+  | "registration_ui"
+  | "ready_check"
+  | "assignment"
+  | "bracket_view"
+  | "match_schedule"
+  | "match_report"
+  | "final_state";
+type CandidateWorkflowApiStage = "none" | "csrf" | "request" | "status" | "json";
+type CandidateWorkflowErrorClass = "timeout" | "assertion" | "type_error" | "reference_error" | "range_error" | "error" | "other" | "unavailable";
+type CandidateWorkflowApiTrace = {
+  operation: CandidateApiOperation | "none";
+  stage: CandidateWorkflowApiStage;
+  expectedStatus: number | "unavailable";
+  actualStatus: number | "unavailable";
+};
+
 type CandidateProfileDiagnosticValue = number | "unavailable";
 type CandidateProfileMembership = [boolean, boolean, boolean] | "unavailable";
 type CandidateProfileLocatorCounts = [number, number, number] | "unavailable";
@@ -272,6 +309,32 @@ type CandidateApiStatusDiagnostic = {
   actual_status: number;
 };
 
+type CandidatePolicyStateDiagnostic = {
+  project: string;
+  journey: string;
+  checkpoint: "assert_policy";
+  external_origin_count: number;
+  failed_local_count: number;
+  page_error_count: number;
+  console_error_count: number;
+  csp_violation_count: number;
+  console_truncated: boolean;
+  console_errors: CandidatePolicyConsoleEntry[];
+  page_truncated: boolean;
+  page_errors: Array<{ error_class: CandidatePolicyPageErrorClass; count: number }>;
+};
+
+type CandidateWorkflowCheckpointDiagnostic = {
+  project: "desktop-chromium";
+  journey: "candidate:user-workflow";
+  checkpoint: CandidateWorkflowCheckpoint;
+  api_operation: CandidateApiOperation | "none";
+  api_stage: CandidateWorkflowApiStage;
+  expected_status: number | "unavailable";
+  actual_status: number | "unavailable";
+  error_class: CandidateWorkflowErrorClass;
+};
+
 type CandidateProfileSelectionDiagnostic = {
   project: string;
   journey: "candidate:user-workflow";
@@ -284,9 +347,15 @@ type CandidateProfileSelectionDiagnostic = {
 };
 
 const evidenceByContext = new WeakMap<BrowserContext, RequestEvidence>();
+const workflowApiTraceByContext = new WeakMap<BrowserContext, CandidateWorkflowApiTrace>();
 const csrfByContext = new WeakMap<BrowserContext, string>();
 const sessionUserIdByContext = new WeakMap<BrowserContext, string>();
 const candidateProjectNames = new Set(["desktop-chromium", "pixel-5-chromium", "iphone-13-webkit"]);
+const candidatePublicPolicyStateJourneys = new Set([
+  "candidate:artifact-identity",
+  "candidate:anonymous-public-routes",
+  "candidate:public-content-rendering",
+]);
 const candidateProfileHeroOrder = ["Abrams", "Apollo", "Bebop"] as const;
 
 function safeHttpStatusBucket(status: number): "1xx" | "2xx" | "3xx" | "4xx" | "5xx" | "other" {
@@ -296,6 +365,81 @@ function safeHttpStatusBucket(status: number): "1xx" | "2xx" | "3xx" | "4xx" | "
 
 function safeHttpStatus(status: number): number | "invalid" {
   return Number.isSafeInteger(status) && status >= 100 && status <= 599 ? status : "invalid";
+}
+
+function candidatePolicyPageErrorClass(error: unknown): CandidatePolicyPageErrorClass {
+  if (!(error instanceof Error)) return "unavailable";
+  switch (error.name) {
+    case "SyntaxError": return "syntax_error";
+    case "TypeError": return "type_error";
+    case "ReferenceError": return "reference_error";
+    case "RangeError": return "range_error";
+    case "Error": return "error";
+    default: return "other";
+  }
+}
+
+function candidatePolicyConsoleFailure(text: string): Omit<CandidatePolicyConsoleEntry, "count"> {
+  const boundedText = text.slice(0, 4096);
+  if (boundedText.includes("Content Security Policy") && boundedText.startsWith("Refused to")) {
+    return { category: "csp", family: "unavailable", http_status: "unavailable" };
+  }
+  const resourceStatus = /^Failed to load resource: the server responded with a status of ([1-5]\d\d)\b/u.exec(boundedText);
+  if (resourceStatus) {
+    return { category: "resource_http", family: "unavailable", http_status: Number(resourceStatus[1]) };
+  }
+  if (boundedText.startsWith("Failed to fetch RSC payload")
+    && boundedText.includes("Falling back to browser navigation.")) {
+    return { category: "next_rsc_fallback", family: "next_rsc", http_status: "unavailable" };
+  }
+  if (boundedText.startsWith("Hydration failed because the server rendered HTML didn't match the client.")) {
+    return { category: "hydration", family: "unavailable", http_status: "unavailable" };
+  }
+  if (/^Minified React error #(?:418|419|422|423);/u.test(boundedText)) {
+    return { category: "hydration", family: "unavailable", http_status: "unavailable" };
+  }
+  if (/^Failed to load resource: net::ERR_[A-Z0-9_]+(?:\s|$)/u.test(boundedText)) {
+    return { category: "network", family: "unavailable", http_status: "unavailable" };
+  }
+  return { category: "other", family: "unavailable", http_status: "unavailable" };
+}
+
+function recordCandidatePolicyPageError(evidence: RequestEvidence, error: unknown): void {
+  if (evidence.pageErrors >= 255) {
+    evidence.pageErrorsTruncated = true;
+    return;
+  }
+  evidence.pageErrors += 1;
+  const errorClass = candidatePolicyPageErrorClass(error);
+  const count = evidence.pageErrorGroups.get(errorClass) ?? 0;
+  if (count >= 255) {
+    evidence.pageErrorsTruncated = true;
+  } else if (evidence.pageErrorGroups.has(errorClass)) {
+    evidence.pageErrorGroups.set(errorClass, count + 1);
+  } else if (evidence.pageErrorGroups.size < 4) {
+    evidence.pageErrorGroups.set(errorClass, 1);
+  } else {
+    evidence.pageErrorsTruncated = true;
+  }
+}
+
+function recordCandidatePolicyConsoleError(evidence: RequestEvidence, text: string): void {
+  if (evidence.consoleErrors >= 255) {
+    evidence.consoleErrorsTruncated = true;
+    return;
+  }
+  evidence.consoleErrors += 1;
+  const failure = candidatePolicyConsoleFailure(text);
+  const key = `${failure.category}\0${failure.family}\0${failure.http_status}`;
+  const existing = evidence.consoleErrorGroups.get(key);
+  if (existing) {
+    if (existing.count >= 255) evidence.consoleErrorsTruncated = true;
+    else existing.count += 1;
+  } else if (evidence.consoleErrorGroups.size < 6) {
+    evidence.consoleErrorGroups.set(key, { ...failure, count: 1 });
+  } else {
+    evidence.consoleErrorsTruncated = true;
+  }
 }
 
 function candidateRequestFailureFamily(request: Request, pathname: string): CandidateRequestFailureFamily {
@@ -563,6 +707,86 @@ function emitCandidateApiStatusDiagnostic(
     console.info("[candidate-api-status-diagnostic]", JSON.stringify(payload));
   } catch {
     // Diagnostics must not replace the original status assertion.
+  }
+}
+
+function emitCandidatePolicyStateDiagnostic(evidence: RequestEvidence): void {
+  const allowedPublicIdentity = candidateProjectNames.has(evidence.project)
+    && candidatePublicPolicyStateJourneys.has(evidence.journey);
+  const allowedUserWorkflowIdentity = evidence.project === "desktop-chromium"
+    && evidence.journey === "candidate:user-workflow";
+  if (
+    evidence.policyStateDiagnosticEmitted
+    || (!allowedPublicIdentity && !allowedUserWorkflowIdentity)
+  ) return;
+  evidence.policyStateDiagnosticEmitted = true;
+  try {
+    const consoleErrors = [...evidence.consoleErrorGroups.values()]
+      .sort((left, right) => `${left.category}:${left.family}:${left.http_status}`.localeCompare(`${right.category}:${right.family}:${right.http_status}`));
+    const pageErrors = [...evidence.pageErrorGroups.entries()]
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([error_class, count]) => ({ error_class, count }));
+    const payload: CandidatePolicyStateDiagnostic = {
+      project: evidence.project,
+      journey: evidence.journey,
+      checkpoint: "assert_policy",
+      external_origin_count: Math.min(255, evidence.externalOrigins.size),
+      failed_local_count: Math.min(255, evidence.failedLocalRequests.size),
+      page_error_count: Math.min(255, evidence.pageErrors),
+      console_error_count: Math.min(255, evidence.consoleErrors),
+      csp_violation_count: Math.min(255, evidence.cspViolations),
+      console_truncated: evidence.consoleErrorsTruncated,
+      console_errors: consoleErrors,
+      page_truncated: evidence.pageErrorsTruncated,
+      page_errors: pageErrors,
+    };
+    console.info("[candidate-policy-state-diagnostic] ", JSON.stringify(payload));
+  } catch {
+    // Diagnostics must not replace the strict request, page-error or console-error assertions.
+  }
+}
+
+function candidateWorkflowErrorClass(error: unknown): CandidateWorkflowErrorClass {
+  if (!(error instanceof Error)) return "unavailable";
+  switch (error.name) {
+    case "TimeoutError": return "timeout";
+    case "AssertionError": return "assertion";
+    case "TypeError": return "type_error";
+    case "ReferenceError": return "reference_error";
+    case "RangeError": return "range_error";
+    case "Error": return "error";
+    default: return "other";
+  }
+}
+
+function clearCandidateWorkflowApiTrace(trace: CandidateWorkflowApiTrace): void {
+  trace.operation = "none";
+  trace.stage = "none";
+  trace.expectedStatus = "unavailable";
+  trace.actualStatus = "unavailable";
+}
+
+function emitCandidateWorkflowCheckpointDiagnostic(
+  testInfo: TestInfo,
+  checkpoint: CandidateWorkflowCheckpoint,
+  trace: CandidateWorkflowApiTrace,
+  error: unknown,
+): void {
+  if (testInfo.project.name !== "desktop-chromium" || testInfo.title !== "candidate:user-workflow") return;
+  try {
+    const payload: CandidateWorkflowCheckpointDiagnostic = {
+      project: "desktop-chromium",
+      journey: "candidate:user-workflow",
+      checkpoint,
+      api_operation: trace.operation,
+      api_stage: trace.stage,
+      expected_status: trace.expectedStatus,
+      actual_status: trace.actualStatus,
+      error_class: candidateWorkflowErrorClass(error),
+    };
+    console.info("[candidate-workflow-checkpoint-diagnostic] ", JSON.stringify(payload));
+  } catch {
+    // Preserve the original user-workflow error if diagnostic serialization fails.
   }
 }
 
@@ -924,6 +1148,11 @@ async function attachPolicy(context: BrowserContext, testInfo: TestInfo): Promis
     pageErrors: 0,
     consoleErrors: 0,
     cspViolations: 0,
+    pageErrorGroups: new Map(),
+    consoleErrorGroups: new Map(),
+    pageErrorsTruncated: false,
+    consoleErrorsTruncated: false,
+    policyStateDiagnosticEmitted: false,
   };
   evidenceByContext.set(context, evidence);
   await context.addInitScript(() => {
@@ -1033,8 +1262,10 @@ async function attachPolicy(context: BrowserContext, testInfo: TestInfo): Promis
     evidence.requestCancellationTracker.clearContext();
   });
   context.on("page", (page) => {
-    page.on("pageerror", () => { evidence.pageErrors += 1; });
-    page.on("console", (message) => { if (message.type() === "error") evidence.consoleErrors += 1; });
+    page.on("pageerror", (error) => { recordCandidatePolicyPageError(evidence, error); });
+    page.on("console", (message) => {
+      if (message.type() === "error") recordCandidatePolicyConsoleError(evidence, message.text());
+    });
   });
   return evidence;
 }
@@ -1136,6 +1367,15 @@ async function assertPolicy(context: BrowserContext): Promise<void> {
   }
   if (evidence.externalOrigins.size > 0 || evidence.failedLocalRequests.size > 0) {
     emitCandidateRequestFailureDiagnostic(evidence);
+  }
+  if (
+    evidence.externalOrigins.size > 0
+    || evidence.failedLocalRequests.size > 0
+    || evidence.pageErrors > 0
+    || evidence.consoleErrors > 0
+    || evidence.cspViolations > 0
+  ) {
+    emitCandidatePolicyStateDiagnostic(evidence);
   }
   expect(evidence.externalOrigins.size).toBe(0);
   expect(evidence.failedLocalRequests.size).toBe(0);
@@ -1259,18 +1499,35 @@ async function apiJson<T>(
   expectedStatus = 200,
   operation?: CandidateApiOperation,
 ): Promise<T> {
+  const workflowTrace = workflowApiTraceByContext.get(context);
+  if (workflowTrace && operation) {
+    workflowTrace.operation = operation;
+    workflowTrace.stage = method === "GET" ? "request" : "csrf";
+    workflowTrace.expectedStatus = safeHttpStatus(expectedStatus) === "invalid" ? "unavailable" : expectedStatus;
+    workflowTrace.actualStatus = "unavailable";
+  } else if (workflowTrace) {
+    clearCandidateWorkflowApiTrace(workflowTrace);
+  }
   const headers: Record<string, string> = {};
   if (method !== "GET") {
     headers.Origin = origin;
     headers["X-CSRF-Token"] = await csrf(context);
   }
+  if (workflowTrace && operation) workflowTrace.stage = "request";
   const response = await context.request.fetch(`${origin}/api/v1${route}`, { method, data, headers });
   const actualStatus = response.status();
+  if (workflowTrace && operation) {
+    workflowTrace.actualStatus = safeHttpStatus(actualStatus) === "invalid" ? "unavailable" : actualStatus;
+    workflowTrace.stage = "status";
+  }
   if (actualStatus !== expectedStatus && operation) {
     emitCandidateApiStatusDiagnostic(context, operation, expectedStatus, actualStatus);
   }
   expect(actualStatus).toBe(expectedStatus);
-  return await response.json() as T;
+  if (workflowTrace && operation) workflowTrace.stage = "json";
+  const payload = await response.json() as T;
+  if (workflowTrace) clearCandidateWorkflowApiTrace(workflowTrace);
+  return payload;
 }
 
 async function ensureCandidatePublicTournament(
@@ -1569,6 +1826,9 @@ test("candidate:public-content-rendering", async ({ page }, testInfo) => {
       if (directive === "script-src") {
         if (actualSources !== expectedScriptSourcesWithoutUnsafeEval
           && actualSources !== expectedScriptSourcesWithUnsafeEval) return "mismatch";
+      } else if (directive === "style-src") {
+        const expectedDocumentStyleSources = `'self' ${actualNonceSource}`;
+        if (actualSources !== expectedDocumentStyleSources) return "mismatch";
       } else if (actualSources !== sources) {
         return "mismatch";
       }
@@ -1953,26 +2213,38 @@ test("candidate:public-content-rendering", async ({ page }, testInfo) => {
 });
 
 test("candidate:user-workflow", async ({ browser }, testInfo) => {
-  const sessions = loadSessions();
-  const projectSessions = sessions.sessions_by_project[testInfo.project.name]!;
-  const tournamentIdentityForRun = tournamentIdentity(testInfo, "user");
   const contexts: BrowserContext[] = [];
+  const workflowApiTrace: CandidateWorkflowApiTrace = {
+    operation: "none",
+    stage: "none",
+    expectedStatus: "unavailable",
+    actualStatus: "unavailable",
+  };
   let organizer!: BrowserContext;
   let player!: BrowserContext;
   const helpers: BrowserContext[] = [];
   let primaryFailurePresent = false;
+  let workflowCheckpoint: CandidateWorkflowCheckpoint = "setup_sessions";
   try {
+    const sessions = loadSessions();
+    const projectSessions = sessions.sessions_by_project[testInfo.project.name]!;
+    const tournamentIdentityForRun = tournamentIdentity(testInfo, "user");
+    workflowCheckpoint = "setup_contexts";
     organizer = await contextWithSession(browser, projectSessions.organizer, sessions.cookie_name, testInfo);
     contexts.push(organizer);
+    workflowApiTraceByContext.set(organizer, workflowApiTrace);
     player = await contextWithSession(browser, projectSessions.player, sessions.cookie_name, testInfo);
     contexts.push(player);
+    workflowApiTraceByContext.set(player, workflowApiTrace);
     for (const token of projectSessions.roster) {
       const context = await contextWithSession(browser, token, sessions.cookie_name, testInfo);
       helpers.push(context);
       contexts.push(context);
+      workflowApiTraceByContext.set(context, workflowApiTrace);
     }
     expect(contexts).toHaveLength(14);
 
+    workflowCheckpoint = "cover_upload";
     const coverPage = await organizer.newPage();
     await withCandidatePageDeparture(coverPage, "navigation", () => coverPage.goto("/tournaments/new"));
     await coverPage.getByLabel("Загрузить обложку турнира").setInputFiles({
@@ -1983,6 +2255,7 @@ test("candidate:user-workflow", async ({ browser }, testInfo) => {
     await expect(coverPage.locator(".cover-box .cover-preview-image")).toHaveAttribute("src", /^blob:/u);
     await withCandidatePageDeparture(coverPage, "page_close", () => coverPage.close());
 
+    workflowCheckpoint = "profile_edit";
     const playerPage = await player.newPage();
     await withCandidatePageDeparture(playerPage, "navigation", () => playerPage.goto("/profile/me"));
     await playerPage.getByTestId("profile-pill-phantom").click();
@@ -2014,11 +2287,13 @@ test("candidate:user-workflow", async ({ browser }, testInfo) => {
       await emitCandidateProfileSelectionDiagnostic(player, playerPage, testInfo, seededHeroes);
       throw error;
     }
+    workflowCheckpoint = "profile_save";
     const profileSave = playerPage.waitForResponse((response) => response.request().method() === "PUT" && new URL(response.url()).pathname === "/api/v1/profiles/me/deadlock");
     await playerPage.getByTestId("profile-save-settings-button").click();
     expect((await profileSave).status()).toBe(200);
     await expect(playerPage.getByTestId("profile-save-settings-button")).toHaveText(/Сохранено/u);
 
+    workflowCheckpoint = "tournament_create";
     const tournament = await apiJson<{ slug: string }>(organizer, "POST", "/tournaments", {
       name: tournamentIdentityForRun.name,
       description: tournamentIdentityForRun.description,
@@ -2031,6 +2306,7 @@ test("candidate:user-workflow", async ({ browser }, testInfo) => {
       teams_count: 2,
     }, 201, "tournament_create");
     const slug = tournament.slug;
+    workflowCheckpoint = "registration";
     await apiJson(organizer, "PATCH", `/tournaments/${slug}/status`, { status: "registration_open" }, 200, "registration_open");
     const invite = await apiJson<{ code: string }>(organizer, "POST", `/tournaments/${slug}/invites`, { note: marker, max_uses: 20, expires_at: null }, 201, "invite_create");
     await apiJson(organizer, "POST", `/tournaments/${slug}/join`, { entry_type: "solo" }, 201, "organizer_join");
@@ -2038,6 +2314,7 @@ test("candidate:user-workflow", async ({ browser }, testInfo) => {
       await apiJson(context, "POST", "/tournaments/invites/claim", { code: invite.code, entry_type: "solo", team_name: null }, 201, "invite_claim");
       await apiJson(context, "POST", `/tournaments/${slug}/join`, { entry_type: "solo", invite_code: invite.code }, 201, "helper_join");
     }
+    workflowCheckpoint = "registration_ui";
     await withCandidatePageDeparture(playerPage, "navigation", () => playerPage.goto("/tournaments"));
     await withCandidatePageDeparture(playerPage, "navigation", async () => {
       await playerPage.getByLabel("Код приглашения").fill(invite.code);
@@ -2047,6 +2324,7 @@ test("candidate:user-workflow", async ({ browser }, testInfo) => {
     await expect(playerPage.getByRole("button", { name: "Отменить регистрацию" })).toBeVisible();
     await expect(playerPage.getByText("Регистрация завершена", { exact: true })).toBeVisible();
 
+    workflowCheckpoint = "ready_check";
     await apiJson(organizer, "PATCH", `/tournaments/${slug}/status`, { status: "registration_closed" }, 200, "registration_close");
     await apiJson(organizer, "POST", `/tournaments/${slug}/deadlock/ready-check/start`, undefined, 201, "ready_check_start");
     await withCandidatePageDeparture(playerPage, "navigation", () => playerPage.reload());
@@ -2055,6 +2333,7 @@ test("candidate:user-workflow", async ({ browser }, testInfo) => {
     await apiJson(organizer, "POST", `/tournaments/${slug}/deadlock/ready-check/vote`, { choice: "yes" }, 200, "ready_check_vote");
     for (const context of helpers) await apiJson(context, "POST", `/tournaments/${slug}/deadlock/ready-check/vote`, { choice: "yes" }, 200, "ready_check_vote");
     await apiJson(organizer, "POST", `/tournaments/${slug}/deadlock/ready-check/close`, undefined, 200, "ready_check_close");
+    workflowCheckpoint = "assignment";
     await apiJson(organizer, "POST", `/tournaments/${slug}/deadlock/captain-round/start`, { teams_count: 2 }, 201, "captain_round_start");
     await apiJson(organizer, "POST", `/tournaments/${slug}/deadlock/auto-assignment/run-async`, undefined, 202, "auto_assignment_enqueue");
     const deadline = Date.now() + 60_000;
@@ -2069,6 +2348,7 @@ test("candidate:user-workflow", async ({ browser }, testInfo) => {
     expect(run && run.teams.length === 2).toBeTruthy();
     await apiJson(organizer, "POST", `/tournaments/${slug}/deadlock/auto-assignment/${run!.id}/publish`, undefined, 200, "auto_assignment_publish");
     await apiJson(organizer, "POST", `/tournaments/${slug}/deadlock/auto-assignment/${run!.id}/lock`, undefined, 200, "auto_assignment_lock");
+    workflowCheckpoint = "bracket_view";
     const playerBracket = await player.newPage();
     await playerBracket.clock.install();
     await withCandidatePageDeparture(playerBracket, "navigation", () => playerBracket.goto(`/tournaments/${slug}/bracket`));
@@ -2088,10 +2368,12 @@ test("candidate:user-workflow", async ({ browser }, testInfo) => {
       }
     };
     playerBracket.on("request", recordBackgroundBracketRequest);
+    workflowCheckpoint = "match_schedule";
     await apiJson(organizer, "PATCH", `/tournaments/${slug}/matches/${match!.id}/schedule`, { scheduled_at: scheduled, expected_revision: bracket.revision }, 200, "match_schedule");
     await playerBracket.clock.runFor(2_000);
     expect(backgroundBracketRequests).toBe(0);
     playerBracket.off("request", recordBackgroundBracketRequest);
+    workflowCheckpoint = "bracket_view";
     await withCandidatePageDeparture(playerBracket, "navigation", () => playerBracket.reload());
     const expectedTime = Date.parse(scheduled);
     await expect.poll(async () => playerBracket.locator("time[datetime]").evaluateAll((items) => items.some((item) => {
@@ -2102,12 +2384,14 @@ test("candidate:user-workflow", async ({ browser }, testInfo) => {
     const matchCard = organizerPage.getByTestId("bracket-match").filter({ has: organizerPage.getByRole("button", { name: "ОК" }) }).first();
     await matchCard.getByLabel("Счет хозяев").fill("1");
     await matchCard.getByLabel("Счет гостей").fill("0");
+    workflowCheckpoint = "match_report";
     const score = organizerPage.waitForResponse((response) => response.request().method() === "POST" && new URL(response.url()).pathname.endsWith("/report"));
     await matchCard.getByRole("button", { name: "ОК" }).click();
     expect((await score).status()).toBe(200);
     await expect(matchCard.locator(".match-frame .score-value")).toHaveText(["1", "0"]);
     await expect(matchCard.locator(".match-controls")).toHaveCount(0);
     await expect(matchCard.locator(".match-schedule-controls")).toHaveCount(0);
+    workflowCheckpoint = "final_state";
     const finalTournament = await apiJson<{ status: string }>(organizer, "GET", `/tournaments/${slug}`, undefined, 200, "final_tournament_read");
     const finalBracket = await apiJson<{ matches: Array<{ id: string; status?: string; score_a?: number | null; score_b?: number | null; home_score?: number | null; away_score?: number | null }> }>(organizer, "GET", `/tournaments/${slug}/bracket?teams_view=summary`, undefined, 200, "final_bracket_read");
     const finalMatch = finalBracket.matches.find((item) => item.id === match!.id);
@@ -2119,6 +2403,7 @@ test("candidate:user-workflow", async ({ browser }, testInfo) => {
     await assertNoOverflow(organizerPage);
   } catch (error) {
     primaryFailurePresent = true;
+    emitCandidateWorkflowCheckpointDiagnostic(testInfo, workflowCheckpoint, workflowApiTrace, error);
     throw error;
   } finally {
     await candidateLifecycle.settleCandidateLifecycle(

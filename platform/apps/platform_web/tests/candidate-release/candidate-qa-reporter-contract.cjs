@@ -949,6 +949,347 @@ assert.equal((reporterOutput.match(/\[candidate-csp-probe-diagnostic-safe\]/gu) 
 assert.doesNotMatch(reporterOutput, /candidate-csp-probe-diagnostic\] |PRIVATE_CSP_MARKER|private\.invalid|private-project|private-extra-title/u);
 assert.doesNotMatch(JSON.stringify(rejectedCspProbe), /candidate-csp-probe-diagnostic|PRIVATE_CSP_MARKER|private\.invalid/u);
 
+const policyStateDiagnosticPrefix = "[candidate-policy-state-diagnostic] ";
+const policyStateTitle = "candidate:anonymous-public-routes@desktop-chromium";
+const policyStatePayload = (overrides = {}) => ({
+  project: "desktop-chromium",
+  journey: "candidate:anonymous-public-routes",
+  checkpoint: "assert_policy",
+  external_origin_count: 1,
+  failed_local_count: 2,
+  page_error_count: 2,
+  console_error_count: 3,
+  csp_violation_count: 4,
+  console_truncated: false,
+  console_errors: [
+    { category: "csp", family: "unavailable", http_status: "unavailable", count: 1 },
+    { category: "resource_http", family: "content_api", http_status: 503, count: 2 },
+  ],
+  page_errors: [
+    { error_class: "type_error", count: 1 },
+    { error_class: "reference_error", count: 1 },
+  ],
+  page_truncated: false,
+  ...overrides,
+});
+const policyStatePayloadFor = (journey, project, overrides = {}) => policyStatePayload({
+  project,
+  journey,
+  ...overrides,
+});
+const policyStateLine = (payload = policyStatePayload()) => (
+  `${policyStateDiagnosticPrefix}${JSON.stringify(payload)}\n`
+);
+const policyStateEvent = (payload, title = policyStateTitle) => ({ title, chunk: policyStateLine(payload) });
+const policyStateFailureReport = (title, status, events = [policyStateEvent(policyStatePayload(), title)]) => captureReport(
+  allPassed.map((entry) => entry.title === title ? { ...entry, status } : entry),
+  "passed",
+  events,
+);
+const policyStateFailure = policyStateFailureReport(policyStateTitle, "failed", [
+  { title: policyStateTitle, chunk: Buffer.from(policyStateLine().slice(0, 83)) },
+  { title: policyStateTitle, chunk: Buffer.from(policyStateLine().slice(83)) },
+  policyStateEvent(policyStatePayload(), policyStateTitle),
+  policyStateEvent(policyStatePayload(), policyStateTitle),
+]);
+assert.equal(policyStateFailure.status, "failed");
+assert.equal((reporterOutput.match(/\[candidate-policy-state-diagnostic-safe\]/gu) ?? []).length, 2);
+assert.ok(reporterOutput.includes(
+  "[candidate-policy-state-diagnostic-safe] journey=candidate:anonymous-public-routes@desktop-chromium"
+  + " project=desktop-chromium checkpoint=assert_policy external_origin_count=1 failed_local_count=2"
+  + " page_error_count=2 console_error_count=3 csp_violation_count=4"
+  + " console_truncated=false console_errors=csp:unavailable:unavailable:1,resource_http:content_api:503:2"
+  + " page_truncated=false page_errors=type_error:1,reference_error:1\n",
+));
+assert.doesNotMatch(reporterOutput, /candidate-policy-state-diagnostic\] /u);
+
+for (const project of ["desktop-chromium", "pixel-5-chromium", "iphone-13-webkit"]) {
+  const artifactTitle = `candidate:artifact-identity@${project}`;
+  const artifactPayload = policyStatePayloadFor("candidate:artifact-identity", project, {
+    console_errors: [],
+    console_error_count: 0,
+    page_errors: [],
+    page_error_count: 0,
+  });
+  const artifactPolicyReport = policyStateFailureReport(artifactTitle, "failed", [
+    policyStateEvent(artifactPayload, artifactTitle),
+    policyStateEvent(artifactPayload, artifactTitle),
+  ]);
+  assert.equal(artifactPolicyReport.status, "failed");
+  assert.equal((reporterOutput.match(/\[candidate-policy-state-diagnostic-safe\]/gu) ?? []).length, 1);
+  assert.ok(reporterOutput.includes(`journey=candidate:artifact-identity@${project} project=${project}`));
+}
+
+const anonymousPolicyTitle = "candidate:anonymous-public-routes@desktop-chromium";
+const anonymousPolicyPayload = policyStatePayload();
+const anonymousPolicyOverflow = policyStateFailureReport(anonymousPolicyTitle, "failed", [
+  policyStateEvent(anonymousPolicyPayload, anonymousPolicyTitle),
+  policyStateEvent(anonymousPolicyPayload, anonymousPolicyTitle),
+  policyStateEvent(anonymousPolicyPayload, anonymousPolicyTitle),
+]);
+assert.equal(anonymousPolicyOverflow.status, "failed");
+assert.equal((reporterOutput.match(/\[candidate-policy-state-diagnostic-safe\]/gu) ?? []).length, 2);
+assert.equal((reporterOutput.match(/\[candidate-policy-state-diagnostic-safe\] journey=candidate:anonymous-public-routes@desktop-chromium/gu) ?? []).length, 2);
+
+const userWorkflowPolicyTitle = "candidate:user-workflow@desktop-chromium";
+const userWorkflowPolicyPayload = policyStatePayloadFor("candidate:user-workflow", "desktop-chromium", {
+  console_errors: [],
+  console_error_count: 0,
+  page_errors: [],
+  page_error_count: 0,
+});
+const userWorkflowPolicyReport = policyStateFailureReport(userWorkflowPolicyTitle, "failed", Array.from(
+  { length: 15 },
+  () => policyStateEvent(userWorkflowPolicyPayload, userWorkflowPolicyTitle),
+));
+assert.equal(userWorkflowPolicyReport.status, "failed");
+assert.equal((reporterOutput.match(/\[candidate-policy-state-diagnostic-safe\]/gu) ?? []).length, 14);
+assert.equal((reporterOutput.match(/\[candidate-policy-state-diagnostic-safe\] journey=candidate:user-workflow@desktop-chromium/gu) ?? []).length, 14);
+
+for (const project of ["desktop-chromium", "pixel-5-chromium", "iphone-13-webkit"]) {
+  const contentTitle = `candidate:public-content-rendering@${project}`;
+  const contentPayload = policyStatePayloadFor("candidate:public-content-rendering", project, {
+    console_errors: [],
+    console_error_count: 0,
+    page_errors: [],
+    page_error_count: 0,
+  });
+  const contentOverflow = policyStateFailureReport(contentTitle, "failed", [
+    policyStateEvent(contentPayload, contentTitle),
+    policyStateEvent(contentPayload, contentTitle),
+  ]);
+  assert.equal(contentOverflow.status, "failed");
+  assert.equal((reporterOutput.match(/\[candidate-policy-state-diagnostic-safe\]/gu) ?? []).length, 1);
+  assert.ok(reporterOutput.includes(`journey=candidate:public-content-rendering@${project} project=${project}`));
+}
+
+const userWorkflowMobileTitle = "candidate:user-workflow@pixel-5-chromium";
+const userWorkflowMobileReport = captureReport([
+  ...allPassed.map((entry) => entry.title === userWorkflowPolicyTitle ? { ...entry, status: "failed" } : entry),
+  { title: userWorkflowMobileTitle, status: "failed", expectedStatus: "failed", caseOutcome: "expected" },
+], "failed", [
+  policyStateEvent(userWorkflowPolicyPayload, userWorkflowPolicyTitle),
+  policyStateEvent(policyStatePayloadFor("candidate:user-workflow", "pixel-5-chromium"), userWorkflowMobileTitle),
+]);
+assert.equal(userWorkflowMobileReport.status, "failed");
+assert.deepEqual(userWorkflowMobileReport.test_counts, { total: 11, passed: 9, failed: 2, skipped: 0, flaky: 0 });
+assert.match(reporterOutput, /unexpected_test_ids=true/u);
+assert.equal((reporterOutput.match(/\[candidate-policy-state-diagnostic-safe\]/gu) ?? []).length, 1);
+assert.match(reporterOutput, /\[candidate-policy-state-diagnostic-safe\] journey=candidate:user-workflow@desktop-chromium/u);
+assert.doesNotMatch(reporterOutput, /\[candidate-policy-state-diagnostic-safe\] journey=candidate:user-workflow@pixel-5-chromium/u);
+
+const policyStateOtherProjectTitle = "candidate:public-content-rendering@iphone-13-webkit";
+const policyStateOtherProject = policyStateFailureReport(policyStateOtherProjectTitle, "timedOut", [
+  policyStateEvent(policyStatePayload({
+    project: "iphone-13-webkit",
+    journey: "candidate:public-content-rendering",
+    console_errors: [],
+    console_error_count: 0,
+    page_errors: [],
+    page_error_count: 0,
+  }), policyStateOtherProjectTitle),
+]);
+assert.equal(policyStateOtherProject.status, "failed");
+assert.match(reporterOutput,
+  /journey=candidate:public-content-rendering@iphone-13-webkit project=iphone-13-webkit checkpoint=assert_policy/u);
+
+const policyStatePass = policyStateFailureReport(policyStateTitle, "passed");
+assert.equal(policyStatePass.status, "passed");
+assert.doesNotMatch(reporterOutput, /candidate-policy-state-diagnostic-safe/u);
+
+const maxConsoleGroups = [
+  ["csp", "external_origin"],
+  ["resource_http", "content_api"],
+  ["next_rsc_fallback", "next_rsc"],
+  ["hydration", "next_runtime"],
+  ["network", "other_api"],
+  ["other", "local_other"],
+].map(([category, family]) => ({ category, family, http_status: 599, count: 42 }));
+const maxPageGroups = [
+  "syntax_error",
+  "type_error",
+  "reference_error",
+  "range_error",
+].map((error_class) => ({ error_class, count: 63 }));
+const policyStateMaximum = policyStateFailureReport(policyStateTitle, "failed", [policyStateEvent(policyStatePayload({
+  external_origin_count: 255,
+  failed_local_count: 255,
+  page_error_count: 252,
+  console_error_count: 252,
+  csp_violation_count: 255,
+  console_errors: maxConsoleGroups,
+  page_errors: maxPageGroups,
+}))]);
+assert.equal(policyStateMaximum.status, "failed");
+assert.equal((reporterOutput.match(/\[candidate-policy-state-diagnostic-safe\]/gu) ?? []).length, 1);
+
+const invalidPolicyState = (mutate) => {
+  const payload = structuredClone(policyStatePayload());
+  mutate(payload);
+  return payload;
+};
+const invalidPolicyStateEvents = [
+  policyStateEvent(invalidPolicyState((payload) => { payload.private_error = "PRIVATE_POLICY_MARKER"; })),
+  policyStateEvent(invalidPolicyState((payload) => { payload.project = "private-project"; })),
+  policyStateEvent(invalidPolicyState((payload) => { payload.journey = "candidate:user-workflow"; })),
+  policyStateEvent(invalidPolicyState((payload) => { payload.checkpoint = "private-checkpoint"; })),
+  policyStateEvent(invalidPolicyState((payload) => { payload.external_origin_count = 256; })),
+  policyStateEvent(invalidPolicyState((payload) => { payload.console_error_count = "3"; })),
+  policyStateEvent(invalidPolicyState((payload) => { payload.console_truncated = "false"; })),
+  policyStateEvent(invalidPolicyState((payload) => { payload.console_errors[0].category = "PRIVATE_POLICY_MARKER"; })),
+  policyStateEvent(invalidPolicyState((payload) => { payload.console_errors[0].family = "private_family"; })),
+  policyStateEvent(invalidPolicyState((payload) => { payload.console_errors[0].http_status = "503"; })),
+  policyStateEvent(invalidPolicyState((payload) => { payload.console_errors[0].count = 0; })),
+  policyStateEvent(invalidPolicyState((payload) => { payload.console_errors.push(...Array(5).fill(payload.console_errors[0])); })),
+  policyStateEvent(invalidPolicyState((payload) => { payload.console_errors.push({ ...payload.console_errors[0] }); })),
+  policyStateEvent(invalidPolicyState((payload) => { payload.console_error_count = 2; })),
+  policyStateEvent(invalidPolicyState((payload) => { payload.console_truncated = true; payload.console_error_count = 2; })),
+  policyStateEvent(invalidPolicyState((payload) => { payload.page_errors[0].error_class = "PRIVATE_POLICY_MARKER"; })),
+  policyStateEvent(invalidPolicyState((payload) => { payload.page_errors[0].count = 0; })),
+  policyStateEvent(invalidPolicyState((payload) => { payload.page_error_count = 1; })),
+  policyStateEvent(invalidPolicyState((payload) => { payload.page_truncated = true; payload.page_error_count = 1; })),
+  {
+    title: policyStateTitle,
+    chunk: `${policyStateLine().trimEnd()}${" ".repeat(1600)}\n`,
+  },
+  { title: policyStateTitle, chunk: `${policyStateLine().trimEnd()}\r\n` },
+];
+const policyStateSanitizerControl = policyStateFailureReport(policyStateTitle, "failed", [
+  policyStateEvent(policyStatePayload(), policyStateTitle),
+]);
+assert.equal(policyStateSanitizerControl.status, "failed");
+assert.equal((reporterOutput.match(/\[candidate-policy-state-diagnostic-safe\]/gu) ?? []).length, 1);
+for (const invalidEvent of invalidPolicyStateEvents) {
+  const rejectedPolicyState = policyStateFailureReport(policyStateTitle, "failed", [invalidEvent]);
+  assert.equal(rejectedPolicyState.status, "failed");
+  assert.equal((reporterOutput.match(/\[candidate-policy-state-diagnostic-safe\]/gu) ?? []).length, 0);
+  assert.doesNotMatch(reporterOutput, /candidate-policy-state-diagnostic\] |PRIVATE_POLICY_MARKER|private_family|private-project/u);
+  assert.doesNotMatch(JSON.stringify(rejectedPolicyState), /candidate-policy-state-diagnostic|PRIVATE_POLICY_MARKER|private_family/u);
+}
+
+const policyStatePrivateTitle = "private-extra-title@private-project";
+const rejectedPolicyStateTitle = captureReport([
+  ...allPassed,
+  { title: policyStatePrivateTitle, status: "failed", expectedStatus: "failed", caseOutcome: "expected" },
+], "failed", [policyStateEvent(policyStatePayload(), policyStatePrivateTitle)]);
+assert.equal(rejectedPolicyStateTitle.status, "failed");
+assert.equal(rejectedPolicyStateTitle.test_counts.failed, 1);
+assert.match(reporterOutput, /unexpected_test_ids=true/u);
+assert.doesNotMatch(reporterOutput, /candidate-policy-state-diagnostic-safe|PRIVATE_POLICY_MARKER|private-extra-title|private-project/u);
+
+const workflowCheckpointPrefix = "[candidate-workflow-checkpoint-diagnostic] ";
+const workflowCheckpointTitle = "candidate:user-workflow@desktop-chromium";
+const workflowCheckpointPayload = (overrides = {}) => ({
+  project: "desktop-chromium",
+  journey: "candidate:user-workflow",
+  checkpoint: "tournament_create",
+  api_operation: "tournament_create",
+  api_stage: "status",
+  expected_status: 201,
+  actual_status: 409,
+  error_class: "error",
+  ...overrides,
+});
+const workflowCheckpointLine = (payload = workflowCheckpointPayload()) => (
+  `${workflowCheckpointPrefix}${JSON.stringify(payload)}\n`
+);
+const workflowCheckpointEvent = (payload, title = workflowCheckpointTitle) => ({ title, chunk: workflowCheckpointLine(payload) });
+const workflowCheckpointReport = (status, events = [workflowCheckpointEvent(workflowCheckpointPayload())]) => captureReport(
+  allPassed.map((entry) => entry.title === workflowCheckpointTitle ? { ...entry, status } : entry),
+  "passed",
+  events,
+);
+const workflowCheckpointFailure = workflowCheckpointReport("failed", [
+  { title: workflowCheckpointTitle, chunk: Buffer.from(workflowCheckpointLine().slice(0, 79)) },
+  { title: workflowCheckpointTitle, chunk: Buffer.from(workflowCheckpointLine().slice(79)) },
+  workflowCheckpointEvent(workflowCheckpointPayload()),
+]);
+assert.equal(workflowCheckpointFailure.status, "failed");
+assert.equal((reporterOutput.match(/\[candidate-workflow-checkpoint-safe\]/gu) ?? []).length, 1);
+assert.ok(reporterOutput.includes(
+  "[candidate-workflow-checkpoint-safe] journey=candidate:user-workflow@desktop-chromium"
+  + " project=desktop-chromium checkpoint=tournament_create api_operation=tournament_create"
+  + " api_stage=status expected_status=201 actual_status=409 error_class=error\n",
+));
+assert.doesNotMatch(reporterOutput, /candidate-workflow-checkpoint-diagnostic\] /u);
+
+const workflowUiFailure = workflowCheckpointReport("interrupted", [workflowCheckpointEvent(workflowCheckpointPayload({
+  checkpoint: "profile_edit",
+  api_operation: "none",
+  api_stage: "none",
+  expected_status: "unavailable",
+  actual_status: "unavailable",
+  error_class: "type_error",
+}))]);
+assert.equal(workflowUiFailure.status, "failed");
+assert.match(reporterOutput,
+  /checkpoint=profile_edit api_operation=none api_stage=none expected_status=unavailable actual_status=unavailable error_class=type_error/u);
+
+const workflowAfterRequestFailure = workflowCheckpointReport("timedOut", [workflowCheckpointEvent(workflowCheckpointPayload({
+  checkpoint: "registration",
+  api_operation: "registration_open",
+  api_stage: "request",
+  expected_status: 200,
+  actual_status: "unavailable",
+  error_class: "timeout",
+}))]);
+assert.equal(workflowAfterRequestFailure.status, "failed");
+assert.match(reporterOutput, /checkpoint=registration api_operation=registration_open api_stage=request expected_status=200 actual_status=unavailable error_class=timeout/u);
+
+const workflowPass = workflowCheckpointReport("passed");
+assert.equal(workflowPass.status, "passed");
+assert.doesNotMatch(reporterOutput, /candidate-workflow-checkpoint-safe/u);
+
+const invalidWorkflowCheckpoint = (mutate) => {
+  const payload = structuredClone(workflowCheckpointPayload());
+  mutate(payload);
+  return payload;
+};
+const invalidWorkflowEvents = [
+  workflowCheckpointEvent(invalidWorkflowCheckpoint((payload) => { payload.private_message = "PRIVATE_WORKFLOW_MARKER"; })),
+  workflowCheckpointEvent(invalidWorkflowCheckpoint((payload) => { payload.project = "pixel-5-chromium"; })),
+  workflowCheckpointEvent(invalidWorkflowCheckpoint((payload) => { payload.journey = "candidate:public-content-rendering"; })),
+  workflowCheckpointEvent(invalidWorkflowCheckpoint((payload) => { payload.checkpoint = "PRIVATE_WORKFLOW_MARKER"; })),
+  workflowCheckpointEvent(invalidWorkflowCheckpoint((payload) => { payload.api_operation = "private_operation"; })),
+  workflowCheckpointEvent(invalidWorkflowCheckpoint((payload) => { payload.api_stage = "private_stage"; })),
+  workflowCheckpointEvent(invalidWorkflowCheckpoint((payload) => { payload.expected_status = 99; })),
+  workflowCheckpointEvent(invalidWorkflowCheckpoint((payload) => { payload.actual_status = 600; })),
+  workflowCheckpointEvent(invalidWorkflowCheckpoint((payload) => { payload.error_class = "PRIVATE_WORKFLOW_MARKER"; })),
+  workflowCheckpointEvent(invalidWorkflowCheckpoint((payload) => { payload.api_operation = "none"; })),
+  workflowCheckpointEvent(invalidWorkflowCheckpoint((payload) => { payload.api_stage = "none"; })),
+  workflowCheckpointEvent(invalidWorkflowCheckpoint((payload) => { payload.expected_status = "unavailable"; })),
+  workflowCheckpointEvent(invalidWorkflowCheckpoint((payload) => { payload.actual_status = "unavailable"; })),
+  workflowCheckpointEvent(invalidWorkflowCheckpoint((payload) => { payload.api_stage = "request"; payload.actual_status = 409; })),
+  workflowCheckpointEvent(invalidWorkflowCheckpoint((payload) => { payload.api_stage = "json"; payload.actual_status = "unavailable"; })),
+  {
+    title: workflowCheckpointTitle,
+    chunk: `${workflowCheckpointLine().trimEnd()}${" ".repeat(800)}\n`,
+  },
+  { title: workflowCheckpointTitle, chunk: `${workflowCheckpointLine().trimEnd()}\r\n` },
+];
+const workflowCheckpointSanitizerControl = workflowCheckpointReport("failed", [
+  workflowCheckpointEvent(workflowCheckpointPayload(), workflowCheckpointTitle),
+]);
+assert.equal(workflowCheckpointSanitizerControl.status, "failed");
+assert.equal((reporterOutput.match(/\[candidate-workflow-checkpoint-safe\]/gu) ?? []).length, 1);
+for (const invalidEvent of invalidWorkflowEvents) {
+  const rejectedWorkflowCheckpoint = workflowCheckpointReport("failed", [invalidEvent]);
+  assert.equal(rejectedWorkflowCheckpoint.status, "failed");
+  assert.equal((reporterOutput.match(/\[candidate-workflow-checkpoint-safe\]/gu) ?? []).length, 0);
+  assert.doesNotMatch(reporterOutput, /candidate-workflow-checkpoint-diagnostic\] |PRIVATE_WORKFLOW_MARKER|private_operation|private_stage/u);
+  assert.doesNotMatch(JSON.stringify(rejectedWorkflowCheckpoint), /candidate-workflow-checkpoint-diagnostic|PRIVATE_WORKFLOW_MARKER|private_operation/u);
+}
+
+const workflowPrivateTitle = "private-extra-title@private-project";
+const rejectedWorkflowTitle = captureReport([
+  ...allPassed,
+  { title: workflowPrivateTitle, status: "failed", expectedStatus: "failed", caseOutcome: "expected" },
+], "failed", [workflowCheckpointEvent(workflowCheckpointPayload(), workflowPrivateTitle)]);
+assert.equal(rejectedWorkflowTitle.status, "failed");
+assert.equal(rejectedWorkflowTitle.test_counts.failed, 1);
+assert.match(reporterOutput, /unexpected_test_ids=true/u);
+assert.doesNotMatch(reporterOutput, /candidate-workflow-checkpoint-safe|PRIVATE_WORKFLOW_MARKER|private-extra-title|private-project/u);
+
 const requestDiagnosticPrefix = "[candidate-request-failure-diagnostic] ";
 const requestDiagnosticTitle = "candidate:public-content-rendering@desktop-chromium";
 const requestDiagnosticPayload = (overrides = {}) => ({

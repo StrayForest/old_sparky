@@ -592,8 +592,16 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         ))
         self.assertLess(user_workflow.index("contextWithSession(browser, projectSessions.organizer"),
                         user_workflow.index("contextWithSession(browser, projectSessions.player"))
-        self.assertIn("primaryFailurePresent = true;\n    throw error;", user_workflow)
-        self.assertLess(user_workflow.index("} catch (error)"), user_workflow.index("} finally {"))
+        self.assertIn("primaryFailurePresent = true;", user_workflow)
+        workflow_diagnostic_call = (
+            "emitCandidateWorkflowCheckpointDiagnostic(testInfo, workflowCheckpoint, workflowApiTrace, error);"
+        )
+        outer_failure = user_workflow.split("primaryFailurePresent = true;", 1)[1].split("  } finally {", 1)[0]
+        self.assertIn(workflow_diagnostic_call, outer_failure)
+        self.assertLess(
+            outer_failure.index(workflow_diagnostic_call),
+            outer_failure.index("throw error;"),
+        )
         self.assertIn("candidateLifecycle.settleCandidateLifecycle(", user_workflow)
         self.assertIn("emitCandidateLifecycleDiagnostic", user_workflow)
         session_context = candidate_spec.split("async function contextWithSession", 1)[1].split(
@@ -1450,11 +1458,70 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         self.assertIn('"external_origin"', candidate_spec)
         self.assertIn('expect(evidence.externalOrigins.size).toBe(0)', candidate_spec)
         self.assertIn('expect(evidence.failedLocalRequests.size).toBe(0)', candidate_spec)
+        policy_emitter = candidate_spec.split("function emitCandidatePolicyStateDiagnostic(", 1)[1].split(
+            "\n}\n", 1
+        )[0]
+        for field in (
+            'checkpoint: "assert_policy"',
+            "external_origin_count:",
+            "failed_local_count:",
+            "page_error_count:",
+            "console_error_count:",
+            "csp_violation_count:",
+            "console_errors:",
+            "page_errors:",
+        ):
+            self.assertIn(field, policy_emitter)
+        self.assertIn('console.info("[candidate-policy-state-diagnostic] ", JSON.stringify(payload));', policy_emitter)
+        policy_classifier = candidate_spec.split("function candidatePolicyConsoleFailure(", 1)[1].split(
+            "\n}\n", 1
+        )[0]
+        for signature in (
+            "Content Security Policy",
+            "the server responded with a status of",
+            "Failed to fetch RSC payload",
+            "Falling back to browser navigation.",
+            "Hydration failed because the server rendered HTML",
+            "Minified React error #(?:418|419|422|423);",
+            "net::ERR_",
+        ):
+            self.assertIn(signature, policy_classifier)
+        self.assertIn('return { category: "other"', policy_classifier)
+        policy_listener = candidate_spec.split("async function attachPolicy(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn('page.on("pageerror", (error) => { recordCandidatePolicyPageError(evidence, error); });', policy_listener)
+        self.assertIn("recordCandidatePolicyConsoleError(evidence, message.text())", policy_listener)
+        assert_policy = candidate_spec.split("async function assertPolicy(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("emitCandidatePolicyStateDiagnostic(evidence)", assert_policy)
+        self.assertLess(
+            assert_policy.index("emitCandidatePolicyStateDiagnostic(evidence)"),
+            assert_policy.index("expect(evidence.pageErrors).toBe(0)"),
+        )
+        self.assertIn("expect(evidence.consoleErrors).toBe(0)", assert_policy)
         api_json_helper = candidate_spec.split("async function apiJson<T>(", 1)[1].split("\n}", 1)[0]
         self.assertIn("operation?: CandidateApiOperation", api_json_helper)
         self.assertIn("actualStatus !== expectedStatus && operation", api_json_helper)
         self.assertIn("expect(actualStatus).toBe(expectedStatus)", api_json_helper)
+        self.assertIn('workflowTrace.stage = method === "GET" ? "request" : "csrf";', api_json_helper)
+        self.assertIn('workflowTrace.stage = "request"', api_json_helper)
+        self.assertIn('workflowTrace.stage = "status"', api_json_helper)
+        self.assertIn('workflowTrace.stage = "json"', api_json_helper)
+        successful_json = api_json_helper.index("const payload = await response.json()")
+        successful_clear = api_json_helper.index("clearCandidateWorkflowApiTrace(workflowTrace)", successful_json)
+        successful_return = api_json_helper.index("return payload;", successful_clear)
+        self.assertLess(successful_json, successful_clear)
+        self.assertLess(successful_clear, successful_return)
+        workflow_emitter = candidate_spec.split("function emitCandidateWorkflowCheckpointDiagnostic(", 1)[1].split(
+            "\n}\n", 1
+        )[0]
+        self.assertIn('console.info("[candidate-workflow-checkpoint-diagnostic] ", JSON.stringify(payload));', workflow_emitter)
+        self.assertIn("api_operation: trace.operation", workflow_emitter)
+        self.assertIn("api_stage: trace.stage", workflow_emitter)
         user_workflow = candidate_spec.split('test("candidate:user-workflow"', 1)[1].split("\n});", 1)[0]
+        self.assertLess(user_workflow.index("try {"), user_workflow.index("const sessions = loadSessions();"))
+        self.assertIn("workflowApiTraceByContext.set(context, workflowApiTrace);", user_workflow)
+        self.assertIn("workflowCheckpoint = \"setup_contexts\"", user_workflow)
+        self.assertIn("workflowCheckpoint = \"match_schedule\"", user_workflow)
+        self.assertIn("emitCandidateWorkflowCheckpointDiagnostic(testInfo, workflowCheckpoint, workflowApiTrace, error);", user_workflow)
         for operation in (
             "tournament_create",
             "registration_open",
@@ -1516,6 +1583,9 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         self.assertIn("const patchDocumentResponse = await withCandidatePageDeparture", candidate_spec)
         self.assertIn('patchDocumentHeaders?.["content-security-policy"]', candidate_spec)
         self.assertIn('expect(documentCspPolicy).toBe("expected")', candidate_spec)
+        self.assertIn('} else if (directive === "style-src") {', candidate_spec)
+        self.assertIn("const expectedDocumentStyleSources = `'self' ${actualNonceSource}`;", candidate_spec)
+        self.assertIn("actualSources !== expectedDocumentStyleSources", candidate_spec)
         self.assertIn('"document_header"', candidate_spec)
         self.assertIn('"negative_probes"', candidate_spec)
         self.assertIn('console.info("[candidate-csp-probe-diagnostic]", JSON.stringify(payload));', candidate_spec)
