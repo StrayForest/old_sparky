@@ -1311,10 +1311,29 @@ class CandidateWorkflowContractTests(unittest.TestCase):
             anonymous_journey,
         )
         link_departure = anonymous_journey.split(
-            'await withCandidatePageDeparture(page, "navigation", async () => {', 1
+            'await withCandidatePublicPageNavigation(page, async () => {', 1
         )[1].split("});", 1)[0]
         self.assertIn("await expect.poll(async () => card.evaluate((node) => {", link_departure)
         self.assertIn("return pictures.every((item) => item.complete && item.naturalWidth > 0);", link_departure)
+        self.assertEqual(anonymous_journey.count("withCandidatePublicPageNavigation("), 9)
+        public_image_settler = candidate_spec.split("async function settleCandidatePageImages(", 1)[1].split(
+            "\n}\n", 1
+        )[0]
+        self.assertIn("pendingPageImageRequests.get(page)?.size ?? 0", public_image_settler)
+        self.assertIn("requestedPageImageUrls.get(page)", public_image_settler)
+        self.assertIn("image.decode()", public_image_settler)
+        self.assertIn('requested.has(source) || image.loading !== "lazy"', public_image_settler)
+        self.assertIn("image.decode().then(() => true, () => false)", public_image_settler)
+        self.assertIn("setTimeout(() => resolve(false), 10_000)", public_image_settler)
+        self.assertIn("image.currentSrc === selectedSource", public_image_settler)
+        self.assertIn("image.naturalWidth > 0", public_image_settler)
+        self.assertIn("image.naturalHeight > 0", public_image_settler)
+        self.assertIn("expect(evidence.policyRequestFailureCount).toBe(0)", public_image_settler)
+        public_navigation = candidate_spec.split(
+            "async function withCandidatePublicPageNavigation<T>(", 1
+        )[1].split("\n}\n", 1)[0]
+        self.assertEqual(public_navigation.count("settleCandidatePageImages(page)"), 2)
+        self.assertIn('withCandidatePageDeparture(page, "navigation", perform)', public_navigation)
         public_content = candidate_spec.split(
             'test("candidate:public-content-rendering"', 1
         )[1].split('test("candidate:user-workflow"', 1)[0]
@@ -1333,10 +1352,10 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         self.assertIn("isExpectedCancellation(\n      request,", candidate_policy_listener)
         self.assertIn("requestFinished(request)", candidate_policy_listener)
         self.assertIn("failureOwnership(request)", candidate_policy_listener)
-        self.assertIn(
-            'context.on("close", () => evidence.requestCancellationTracker.clearContext())',
-            candidate_policy_listener,
-        )
+        self.assertIn('context.on("close", () => {', candidate_policy_listener)
+        self.assertIn("evidence.pendingPageImageRequests.clear()", candidate_policy_listener)
+        self.assertIn("evidence.requestedPageImageUrls.clear()", candidate_policy_listener)
+        self.assertIn("evidence.requestCancellationTracker.clearContext()", candidate_policy_listener)
         cancellation_tracker_type = candidate_spec.split("type CandidateRequestCancellationTracker = {", 1)[1].split(
             "\n};", 1
         )[0]
@@ -1421,9 +1440,7 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         )
         self.assertLess(
             candidate_spec.index("for (const state of imageProbeStates)"),
-            candidate_spec.index(
-                'withCandidatePageDeparture(page, "navigation", () => page.goto(`/patches/${currentPatch.id}`))'
-            ),
+            candidate_spec.index("const patchDocumentResponse = await withCandidatePageDeparture"),
         )
         self.assertIn('console.info("[candidate-image-diagnostic]", JSON.stringify({', candidate_spec)
         self.assertIn('console.info("[candidate-auth-diagnostic]", JSON.stringify({', candidate_spec)
@@ -1496,6 +1513,26 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         self.assertIn("expectedCspDirectives", candidate_spec)
         self.assertIn("scriptSourcesWithoutUnsafeEval", candidate_spec)
         self.assertIn("scriptSourcesWithUnsafeEval", candidate_spec)
+        self.assertIn("const patchDocumentResponse = await withCandidatePageDeparture", candidate_spec)
+        self.assertIn('patchDocumentHeaders?.["content-security-policy"]', candidate_spec)
+        self.assertIn('expect(documentCspPolicy).toBe("expected")', candidate_spec)
+        self.assertIn('"document_header"', candidate_spec)
+        self.assertIn('"negative_probes"', candidate_spec)
+        self.assertIn('console.info("[candidate-csp-probe-diagnostic]", JSON.stringify(payload));', candidate_spec)
+        for field in (
+            "document_csp_present",
+            "document_csp_policy",
+            "before_count",
+            "after_count",
+            "delta_count",
+            "events_truncated",
+            "inline_executed",
+            "image_route_hit_count",
+            "image_route_abort_count",
+            "fetch_route_hit_count",
+            "fetch_route_abort_count",
+        ):
+            self.assertIn(f"{field}:", candidate_spec)
         candidate_url = urlsplit(
             candidate_acceptance._candidate_test_database_url("fixture-password")
         )

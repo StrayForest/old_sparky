@@ -16,6 +16,8 @@ const releaseRoot = requiredEnv("PLATFORM_CANDIDATE_ROOT");
 const publicFixtureDir = requiredEnv("PLATFORM_CANDIDATE_PUBLIC_FIXTURE_DIR");
 const publicManifestFile = requiredEnv("PLATFORM_CANDIDATE_PUBLIC_FIXTURE_MANIFEST");
 const identityFile = path.join(releaseRoot, "RELEASE.json");
+const candidateCspProbeImageUrl = "https://candidate-csp-probe.invalid/pixel.png";
+const candidateCspProbeFetchUrl = "https://candidate-csp-probe.invalid/connect";
 
 function tournamentIdentity(testInfo: TestInfo, kind: "public" | "user"): { name: string; description: string } {
   const compactIdentity = createHash("sha256")
@@ -72,6 +74,10 @@ type RequestEvidence = {
   externalOrigins: Set<string>;
   blockedExternalRequests: WeakSet<Request>;
   failedLocalRequests: Set<string>;
+  pendingPageImageRequests: Map<Page, Set<Request>>;
+  requestedPageImageUrls: Map<Page, Set<string>>;
+  pageByImageRequest: WeakMap<Request, Page>;
+  cspProbeRoutes: Record<CandidateCspProbeKind, CandidateCspProbeRouteCounts>;
   policyRequestFailureCount: number;
   policyRequestFailures: Map<string, CandidateRequestFailureEntry>;
   policyRequestFailuresTruncated: boolean;
@@ -213,6 +219,16 @@ type CandidateRequestFailureEntry = {
   ownership: CandidateRequestOwnership;
 };
 
+type CandidateCspProbeKind = "image" | "fetch";
+type CandidateDocumentCspPolicy = "expected" | "missing" | "mismatch" | "unavailable";
+type CandidateCspProbeCheckpoint = "document_header" | "negative_probes";
+type CandidateCspProbeRouteCounts = { hit_count: number; abort_count: number };
+type CandidateCspProbeDiagnosticEvent = {
+  directive: "script" | "image" | "connect" | "other";
+  disposition: "enforce" | "report" | "other";
+  blocked_uri: "inline" | "probe_image" | "probe_fetch" | "other";
+};
+
 type CandidateApiOperation =
   | "tournament_create"
   | "registration_open"
@@ -322,6 +338,34 @@ function candidatePageForRequest(request: Request): Page | null {
   }
 }
 
+function trackCandidatePageImageRequest(evidence: RequestEvidence, page: Page, request: Request): void {
+  if (request.resourceType() !== "image" || request.isNavigationRequest()) return;
+  const requestUrl = new URL(request.url());
+  if (requestUrl.origin !== origin) return;
+  let pending = evidence.pendingPageImageRequests.get(page);
+  if (!pending) {
+    pending = new Set<Request>();
+    evidence.pendingPageImageRequests.set(page, pending);
+  }
+  pending.add(request);
+  let requestedUrls = evidence.requestedPageImageUrls.get(page);
+  if (!requestedUrls) {
+    requestedUrls = new Set<string>();
+    evidence.requestedPageImageUrls.set(page, requestedUrls);
+  }
+  requestedUrls.add(request.url());
+  evidence.pageByImageRequest.set(request, page);
+}
+
+function finishCandidatePageImageRequest(evidence: RequestEvidence, request: Request): void {
+  const page = evidence.pageByImageRequest.get(request);
+  if (!page) return;
+  const pending = evidence.pendingPageImageRequests.get(page);
+  pending?.delete(request);
+  if (pending?.size === 0) evidence.pendingPageImageRequests.delete(page);
+  evidence.pageByImageRequest.delete(request);
+}
+
 function candidateRequestFailureCode(
   errorText: string | null | undefined,
   engine: CandidateRequestEngine,
@@ -405,6 +449,95 @@ function emitCandidateRequestFailureDiagnostic(evidence: RequestEvidence): void 
     console.info("[candidate-request-failure-diagnostic]", JSON.stringify(payload));
   } catch {
     // Diagnostics must not replace the strict request-policy assertion.
+  }
+}
+
+function candidateCspDirectiveCategory(value: string): CandidateCspProbeDiagnosticEvent["directive"] {
+  if (value === "script-src" || value === "script-src-elem") return "script";
+  if (value === "img-src") return "image";
+  if (value === "connect-src") return "connect";
+  return "other";
+}
+
+function candidateCspBlockedUriCategory(value: string): CandidateCspProbeDiagnosticEvent["blocked_uri"] {
+  if (value === "inline") return "inline";
+  if (value === candidateCspProbeImageUrl) return "probe_image";
+  if (value === candidateCspProbeFetchUrl) return "probe_fetch";
+  return "other";
+}
+
+async function emitCandidateCspProbeDiagnostic(
+  page: Page,
+  testInfo: TestInfo,
+  evidence: RequestEvidence,
+  beforeCount: number,
+  checkpoint: CandidateCspProbeCheckpoint,
+  documentCspPresent: boolean,
+  documentCspPolicy: CandidateDocumentCspPolicy,
+): Promise<void> {
+  let observedAfterCount = beforeCount;
+  let observedEvents: CspEvidence[] = [];
+  let inlineExecuted: boolean | "unavailable" = "unavailable";
+  if (!page.isClosed()) {
+    try {
+      const observed = await page.evaluate((startCount) => {
+        const state = window as unknown as {
+          __candidateCspViolations?: CspEvidence[];
+          __candidateInlineProbe?: boolean;
+        };
+        const violations = Array.isArray(state.__candidateCspViolations)
+          ? state.__candidateCspViolations
+          : [];
+        return {
+          afterCount: violations.length,
+          events: violations.slice(startCount, startCount + 255),
+          inlineExecuted: typeof state.__candidateInlineProbe === "boolean"
+            ? state.__candidateInlineProbe
+            : "unavailable" as const,
+        };
+      }, beforeCount);
+      observedAfterCount = observed.afterCount;
+      observedEvents = observed.events;
+      inlineExecuted = observed.inlineExecuted;
+    } catch {
+      // A closed or unavailable page is represented with bounded fallback values.
+    }
+  }
+  const boundedBefore = Math.min(255, Math.max(0, beforeCount));
+  const boundedAfter = Math.max(boundedBefore, Math.min(255, observedAfterCount));
+  const deltaCount = Math.min(255, boundedAfter - boundedBefore);
+  const events = observedEvents.slice(0, Math.min(deltaCount, 8)).map((event) => ({
+    directive: candidateCspDirectiveCategory(event.effectiveDirective),
+    disposition: event.disposition === "enforce" || event.disposition === "report"
+      ? event.disposition
+      : "other" as const,
+    blocked_uri: candidateCspBlockedUriCategory(event.blockedURI),
+  }));
+  const routeCount = (kind: CandidateCspProbeKind, field: "hit_count" | "abort_count"): number => (
+    Math.min(255, Math.max(0, evidence.cspProbeRoutes[kind][field]))
+  );
+  const payload = {
+    project: testInfo.project.name,
+    journey: "candidate:public-content-rendering",
+    checkpoint,
+    before_count: boundedBefore,
+    after_count: boundedAfter,
+    delta_count: deltaCount,
+    event_count: deltaCount,
+    events_truncated: deltaCount > events.length,
+    events,
+    inline_executed: inlineExecuted,
+    document_csp_present: documentCspPresent,
+    document_csp_policy: documentCspPolicy,
+    image_route_hit_count: routeCount("image", "hit_count"),
+    image_route_abort_count: routeCount("image", "abort_count"),
+    fetch_route_hit_count: routeCount("fetch", "hit_count"),
+    fetch_route_abort_count: routeCount("fetch", "abort_count"),
+  };
+  try {
+    console.info("[candidate-csp-probe-diagnostic]", JSON.stringify(payload));
+  } catch {
+    // Diagnostics must not replace the strict CSP probe assertions.
   }
 }
 
@@ -773,6 +906,13 @@ async function attachPolicy(context: BrowserContext, testInfo: TestInfo): Promis
     externalOrigins: new Set(),
     blockedExternalRequests: new WeakSet(),
     failedLocalRequests: new Set(),
+    pendingPageImageRequests: new Map(),
+    requestedPageImageUrls: new Map(),
+    pageByImageRequest: new WeakMap(),
+    cspProbeRoutes: {
+      image: { hit_count: 0, abort_count: 0 },
+      fetch: { hit_count: 0, abort_count: 0 },
+    },
     policyRequestFailureCount: 0,
     policyRequestFailures: new Map(),
     policyRequestFailuresTruncated: false,
@@ -807,10 +947,25 @@ async function attachPolicy(context: BrowserContext, testInfo: TestInfo): Promis
       requestPath = requestUrl.pathname;
     } catch { /* fail closed below */ }
     if (requestOrigin !== origin) {
+      const probeKind: CandidateCspProbeKind | null = request.url() === candidateCspProbeImageUrl
+        ? "image"
+        : request.url() === candidateCspProbeFetchUrl ? "fetch" : null;
+      if (probeKind) {
+        evidence.cspProbeRoutes[probeKind].hit_count = Math.min(
+          255,
+          evidence.cspProbeRoutes[probeKind].hit_count + 1,
+        );
+      }
       evidence.externalOrigins.add(requestOrigin);
       evidence.blockedExternalRequests.add(request);
       recordCandidateRequestFailure(evidence, request, requestPath, "external_origin", "blocked_client");
       await route.abort("blockedbyclient");
+      if (probeKind) {
+        evidence.cspProbeRoutes[probeKind].abort_count = Math.min(
+          255,
+          evidence.cspProbeRoutes[probeKind].abort_count + 1,
+        );
+      }
       return;
     }
     await route.continue();
@@ -818,6 +973,7 @@ async function attachPolicy(context: BrowserContext, testInfo: TestInfo): Promis
   context.on("request", (request) => {
     const page = candidatePageForRequest(request);
     if (!page) return;
+    try { trackCandidatePageImageRequest(evidence, page, request); } catch { /* strict policy still owns failures */ }
     try {
       const requestHeaders = request.headers();
       const segmentPrefetch = requestHeaders["next-router-segment-prefetch"];
@@ -837,6 +993,7 @@ async function attachPolicy(context: BrowserContext, testInfo: TestInfo): Promis
     }
   });
   context.on("requestfinished", (request) => {
+    finishCandidatePageImageRequest(evidence, request);
     evidence.requestCancellationTracker.requestFinished(request);
   });
   context.on("requestfailed", (request) => {
@@ -847,6 +1004,7 @@ async function attachPolicy(context: BrowserContext, testInfo: TestInfo): Promis
       evidence.engine,
       errorText,
     );
+    finishCandidatePageImageRequest(evidence, request);
     evidence.requestCancellationTracker.requestFinished(request);
     if (evidence.blockedExternalRequests.has(request) || expectedCancellation) return;
     try {
@@ -869,7 +1027,11 @@ async function attachPolicy(context: BrowserContext, testInfo: TestInfo): Promis
       recordCandidateRequestFailure(evidence, request, "invalid", undefined, undefined, ownership);
     }
   });
-  context.on("close", () => evidence.requestCancellationTracker.clearContext());
+  context.on("close", () => {
+    evidence.pendingPageImageRequests.clear();
+    evidence.requestedPageImageUrls.clear();
+    evidence.requestCancellationTracker.clearContext();
+  });
   context.on("page", (page) => {
     page.on("pageerror", () => { evidence.pageErrors += 1; });
     page.on("console", (message) => { if (message.type() === "error") evidence.consoleErrors += 1; });
@@ -897,6 +1059,69 @@ async function withCandidatePageDeparture<T>(
       throw new Error("Candidate request cancellation scope cleanup failed.");
     }
   }
+}
+
+async function settleCandidatePageImages(page: Page): Promise<void> {
+  const evidence = evidenceByContext.get(page.context());
+  if (!evidence) throw new Error("Candidate browser policy was not installed.");
+  await expect.poll(
+    () => evidence.pendingPageImageRequests.get(page)?.size ?? 0,
+    { timeout: 15_000 },
+  ).toBe(0);
+  if (evidence.policyRequestFailureCount > 0) {
+    emitCandidateRequestFailureDiagnostic(evidence);
+    expect(evidence.policyRequestFailureCount).toBe(0);
+  }
+  const requestedUrls = [...(evidence.requestedPageImageUrls.get(page) ?? [])];
+  if (!page.isClosed()) {
+    try {
+      await expect.poll(async () => page.evaluate(async (capturedUrls) => {
+        const requested = new Set(capturedUrls);
+        const images = [...document.images].filter((image) => {
+          const source = image.currentSrc;
+          if (!source) return false;
+          try {
+            if (new URL(source, location.href).origin !== location.origin) return false;
+          } catch {
+            return false;
+          }
+          return requested.has(source) || image.loading !== "lazy";
+        });
+        const decoded = await Promise.all(images.map(async (image) => {
+          const selectedSource = image.currentSrc;
+          try {
+            const decodedWithinBound = await Promise.race([
+              image.decode().then(() => true, () => false),
+              new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 10_000)),
+            ]);
+            return decodedWithinBound
+              && image.currentSrc === selectedSource
+              && image.complete
+              && image.naturalWidth > 0
+              && image.naturalHeight > 0;
+          } catch {
+            return false;
+          }
+        }));
+        return decoded.every(Boolean);
+      }, requestedUrls), { timeout: 15_000 }).toBe(true);
+    } catch (error) {
+      if (evidence.policyRequestFailureCount > 0) emitCandidateRequestFailureDiagnostic(evidence);
+      throw error;
+    }
+  }
+  evidence.requestedPageImageUrls.delete(page);
+  if (evidence.policyRequestFailureCount > 0) {
+    emitCandidateRequestFailureDiagnostic(evidence);
+    expect(evidence.policyRequestFailureCount).toBe(0);
+  }
+}
+
+async function withCandidatePublicPageNavigation<T>(page: Page, perform: () => Promise<T>): Promise<T> {
+  await settleCandidatePageImages(page);
+  const result = await withCandidatePageDeparture(page, "navigation", perform);
+  await settleCandidatePageImages(page);
+  return result;
 }
 
 async function assertPolicy(context: BrowserContext): Promise<void> {
@@ -1177,7 +1402,7 @@ test("candidate:anonymous-public-routes", async ({ browser }, testInfo) => {
   const evidence = await attachPolicy(anonymous, testInfo);
   const page = await anonymous.newPage();
   await page.setViewportSize({ width: 390, height: 844 });
-  await withCandidatePageDeparture(page, "navigation", () => page.goto("/"));
+  await withCandidatePublicPageNavigation(page, () => page.goto("/"));
   await expect(page.locator(".home-flow-card")).toHaveCount(3);
   await expect(page.locator(".home-flow-card h3")).toHaveText([
     "Выбери турнир",
@@ -1194,7 +1419,7 @@ test("candidate:anonymous-public-routes", async ({ browser }, testInfo) => {
   expect(mobileNumberStyle).toEqual({ background: "none", border: "0px", shadow: "none" });
   await assertNoOverflow(page);
   await page.setViewportSize({ width: 1920, height: 1080 });
-  await withCandidatePageDeparture(page, "navigation", () => page.goto("/"));
+  await withCandidatePublicPageNavigation(page, () => page.goto("/"));
   const desktopCardHeight = await page.locator(".home-flow-card").first().evaluate((card) => Math.round(card.getBoundingClientRect().height));
   expect(desktopCardHeight).toBe(104);
   const desktopHeroGaps = await page.evaluate(() => {
@@ -1206,7 +1431,7 @@ test("candidate:anonymous-public-routes", async ({ browser }, testInfo) => {
   });
   expect(Math.max(...desktopHeroGaps) - Math.min(...desktopHeroGaps)).toBeLessThanOrEqual(1);
   await assertNoOverflow(page);
-  await withCandidatePageDeparture(page, "navigation", () => page.goto("/tournaments"));
+  await withCandidatePublicPageNavigation(page, () => page.goto("/tournaments"));
   const card = page.getByTestId("tournament-card").filter({ hasText: tournament.name });
   await expect(card).toBeVisible();
   await expect.poll(async () => card.evaluate((node) => {
@@ -1216,16 +1441,16 @@ test("candidate:anonymous-public-routes", async ({ browser }, testInfo) => {
   await assertNoOverflow(page);
   const href = await card.getAttribute("href");
   expect(href).toBe(`/tournaments/${publicTournamentSlug}`);
-  await withCandidatePageDeparture(page, "navigation", () => page.goto(href!));
+  await withCandidatePublicPageNavigation(page, () => page.goto(href!));
   await expect(page.getByText("Описание", { exact: true })).toBeVisible();
   const bracketHref = await page.getByRole("link", { name: "Перейти к сетке" }).getAttribute("href");
   expect(bracketHref).toBe(`/tournaments/${publicTournamentSlug}/bracket`);
-  await withCandidatePageDeparture(page, "navigation", () => page.goto(bracketHref!));
+  await withCandidatePublicPageNavigation(page, () => page.goto(bracketHref!));
   await expect(page.getByTestId("bracket-shell").or(page.getByTestId("bracket-empty"))).toBeVisible();
-  await withCandidatePageDeparture(page, "navigation", () => page.goto("/"));
+  await withCandidatePublicPageNavigation(page, () => page.goto("/"));
   const initialNonce = await page.locator("script[nonce]").first().evaluate((element) => (element as HTMLScriptElement).nonce);
   expect(initialNonce).toBeTruthy();
-  await withCandidatePageDeparture(page, "navigation", async () => {
+  await withCandidatePublicPageNavigation(page, async () => {
     await page.getByRole("link", { name: /Турниры/u }).first().click();
     await expect(page).toHaveURL(/\/tournaments$/u);
     await expect(card).toBeVisible();
@@ -1235,7 +1460,7 @@ test("candidate:anonymous-public-routes", async ({ browser }, testInfo) => {
     })).toBe(true);
   });
   expect(await page.locator("script[nonce]").first().evaluate((element) => (element as HTMLScriptElement).nonce)).toBe(initialNonce);
-  const hardReload = await withCandidatePageDeparture(page, "navigation", () => page.reload());
+  const hardReload = await withCandidatePublicPageNavigation(page, () => page.reload());
   const reloadedPolicy = hardReload?.headers()["content-security-policy"] ?? "";
   const nonceMatch = reloadedPolicy.match(/'nonce-([^']+)'/u);
   expect(nonceMatch?.[1]).toBeTruthy();
@@ -1243,7 +1468,7 @@ test("candidate:anonymous-public-routes", async ({ browser }, testInfo) => {
   const admin = await anonymous.request.get(`${origin}/admin`, { maxRedirects: 0 });
   expect(admin.status()).toBe(404);
   const adminPage = await anonymous.newPage();
-  await withCandidatePageDeparture(adminPage, "navigation", () => adminPage.goto("/admin"));
+  await withCandidatePublicPageNavigation(adminPage, () => adminPage.goto("/admin"));
   await expect(adminPage.getByRole("heading", { name: "404", exact: true })).toBeVisible();
   await expect(adminPage.getByTestId("admin-console")).toHaveCount(0);
   const contactBodies = new Map<string, string>();
@@ -1264,7 +1489,7 @@ test("candidate:anonymous-public-routes", async ({ browser }, testInfo) => {
 });
 
 test("candidate:public-content-rendering", async ({ page }, testInfo) => {
-  await attachPolicy(page.context(), testInfo);
+  const evidence = await attachPolicy(page.context(), testInfo);
   const external = new Set<string>();
   const sourceFulfilled = new Set<string>();
   const pageErrors: string[] = [];
@@ -1282,10 +1507,11 @@ test("candidate:public-content-rendering", async ({ page }, testInfo) => {
   const allowlistedPatchSourceSuffixes = ["steampowered.com", "steamcommunity.com", "steamstatic.com", "akamaihd.net"];
   const sourceRoot = await page.request.get(`${origin}/`);
   const csp = sourceRoot.headers()["content-security-policy"] ?? "";
-  const cspDirectives = new Map(csp.split(";").map((value) => {
-    const [name, ...sources] = value.trim().split(/\s+/u);
+  const parseCspDirectives = (value: string): Map<string, string> => new Map(value.split(";").map((entry) => {
+    const [name, ...sources] = entry.trim().split(/\s+/u);
     return [name, sources.join(" ")];
   }));
+  const cspDirectives = parseCspDirectives(csp);
   const cspEntries = csp.split(";");
   expect(cspDirectives.size).toBe(cspEntries.length);
   const scriptSources = cspDirectives.get("script-src")?.split(/\s+/u) ?? [];
@@ -1317,6 +1543,38 @@ test("candidate:public-content-rendering", async ({ page }, testInfo) => {
     ["report-uri", "/api/v1/security/csp-report"],
     ["report-to", "csp-endpoint"],
   ]);
+  const candidateDocumentCspPolicy = (
+    headerValue: string | undefined,
+    reportOnlyValue: string | undefined,
+  ): CandidateDocumentCspPolicy => {
+    if (!headerValue) return "missing";
+    if (reportOnlyValue !== undefined) return "mismatch";
+    const directives = parseCspDirectives(headerValue);
+    const entries = headerValue.split(";");
+    if (directives.size !== entries.length
+      || [...directives.keys()].sort().join("\0") !== [...expectedCspDirectives.keys()].sort().join("\0")) {
+      return "mismatch";
+    }
+    const actualScriptSources = directives.get("script-src")?.split(/\s+/u) ?? [];
+    const actualNonceSource = actualScriptSources.find((source) => /^'nonce-[A-Za-z0-9+/_=-]+'$/u.test(source));
+    if (!actualNonceSource) return "mismatch";
+    const expectedScriptSourcesWithoutUnsafeEval = [
+      actualNonceSource, "'unsafe-inline'", "'strict-dynamic'", "https:", "http:",
+    ].join(" ");
+    const expectedScriptSourcesWithUnsafeEval = [
+      actualNonceSource, "'unsafe-inline'", "'unsafe-eval'", "'strict-dynamic'", "https:", "http:",
+    ].join(" ");
+    for (const [directive, sources] of expectedCspDirectives) {
+      const actualSources = directives.get(directive);
+      if (directive === "script-src") {
+        if (actualSources !== expectedScriptSourcesWithoutUnsafeEval
+          && actualSources !== expectedScriptSourcesWithUnsafeEval) return "mismatch";
+      } else if (actualSources !== sources) {
+        return "mismatch";
+      }
+    }
+    return "expected";
+  };
   expect([...cspDirectives.keys()].sort()).toEqual([...expectedCspDirectives.keys()].sort());
   for (const [directive, sources] of expectedCspDirectives) {
     const actualSources = cspDirectives.get(directive);
@@ -1492,7 +1750,37 @@ test("candidate:public-content-rendering", async ({ page }, testInfo) => {
     state.failure = "not_requested";
     state.source_match = "unavailable";
   }
-  await withCandidatePageDeparture(page, "navigation", () => page.goto(`/patches/${currentPatch.id}`));
+  const patchDocumentResponse = await withCandidatePageDeparture(
+    page,
+    "navigation",
+    () => page.goto(`/patches/${currentPatch.id}`),
+  );
+  const patchDocumentHeaders = patchDocumentResponse?.headers();
+  const documentCspHeader = patchDocumentHeaders?.["content-security-policy"];
+  const documentCspPresent = Boolean(documentCspHeader);
+  const documentCspPolicy = patchDocumentResponse
+    ? candidateDocumentCspPolicy(documentCspHeader, patchDocumentHeaders?.["content-security-policy-report-only"])
+    : "unavailable";
+  if (documentCspPolicy !== "expected") {
+    let beforeCount = 0;
+    try {
+      beforeCount = await page.evaluate(() => (
+        (window as unknown as { __candidateCspViolations?: CspEvidence[] }).__candidateCspViolations?.length ?? 0
+      ));
+    } catch { /* diagnostic has closed-page fallbacks */ }
+    try {
+      await emitCandidateCspProbeDiagnostic(
+        page,
+        testInfo,
+        evidence,
+        beforeCount,
+        "document_header",
+        documentCspPresent,
+        documentCspPolicy,
+      );
+    } catch { /* preserve the strict document CSP assertion */ }
+  }
+  expect(documentCspPolicy).toBe("expected");
   await expect(page.locator(".patch-article")).toBeVisible();
   await expect(page.locator(".patch-section")).toHaveCount(currentPatch.sections.length + 2);
   const allObjectiveImages = page.locator(".patch-objective-image");
@@ -1620,30 +1908,45 @@ test("candidate:public-content-rendering", async ({ page }, testInfo) => {
   const directivesBefore = await page.evaluate(() => (
     (window as unknown as { __candidateCspViolations: CspEvidence[] }).__candidateCspViolations.length
   ));
-  await page.evaluate(() => {
+  await page.evaluate(({ imageProbeUrl, fetchProbeUrl }) => {
     (window as unknown as { __candidateInlineProbe?: boolean }).__candidateInlineProbe = false;
     const script = document.createElement("script");
     script.textContent = "window.__candidateInlineProbe = true";
     document.head.append(script);
     const image = new Image();
-    image.src = "https://candidate-csp-probe.invalid/pixel.png";
+    image.src = imageProbeUrl;
     document.body.append(image);
-    void fetch("https://candidate-csp-probe.invalid/connect").catch(() => undefined);
-  });
-  await expect.poll(() => page.evaluate(() => (
-    (window as unknown as { __candidateCspViolations: CspEvidence[] }).__candidateCspViolations.length
-  ))).toBeGreaterThanOrEqual(directivesBefore + 3);
-  const cspProbes = await page.evaluate(() => (
-    (window as unknown as { __candidateCspViolations: CspEvidence[] }).__candidateCspViolations.slice(directivesBefore)
-  ));
-  expect(cspProbes.every((event) => event.disposition === "enforce")).toBe(true);
-  expect(cspProbes.map((event) => event.effectiveDirective)).toContain("img-src");
-  expect(cspProbes.map((event) => event.effectiveDirective)).toContain("connect-src");
-  expect(cspProbes.some((event) => event.effectiveDirective === "script-src" || event.effectiveDirective === "script-src-elem")).toBe(true);
-  expect(cspProbes.some((event) => event.blockedURI === "inline")).toBe(true);
-  expect(cspProbes.some((event) => event.blockedURI.includes("candidate-csp-probe.invalid"))).toBe(true);
-  expect(await page.evaluate(() => (window as unknown as { __candidateInlineProbe?: boolean }).__candidateInlineProbe)).toBe(false);
-  expect([...external]).toEqual([]);
+    void fetch(fetchProbeUrl).catch(() => undefined);
+  }, { imageProbeUrl: candidateCspProbeImageUrl, fetchProbeUrl: candidateCspProbeFetchUrl });
+  try {
+    await expect.poll(() => page.evaluate(() => (
+      (window as unknown as { __candidateCspViolations: CspEvidence[] }).__candidateCspViolations.length
+    ))).toBeGreaterThanOrEqual(directivesBefore + 3);
+    const cspProbes = await page.evaluate(() => (
+      (window as unknown as { __candidateCspViolations: CspEvidence[] }).__candidateCspViolations.slice(directivesBefore)
+    ));
+    expect(cspProbes.every((event) => event.disposition === "enforce")).toBe(true);
+    expect(cspProbes.map((event) => event.effectiveDirective)).toContain("img-src");
+    expect(cspProbes.map((event) => event.effectiveDirective)).toContain("connect-src");
+    expect(cspProbes.some((event) => event.effectiveDirective === "script-src" || event.effectiveDirective === "script-src-elem")).toBe(true);
+    expect(cspProbes.some((event) => event.blockedURI === "inline")).toBe(true);
+    expect(cspProbes.some((event) => event.blockedURI.includes("candidate-csp-probe.invalid"))).toBe(true);
+    expect(await page.evaluate(() => (window as unknown as { __candidateInlineProbe?: boolean }).__candidateInlineProbe)).toBe(false);
+    expect([...external]).toEqual([]);
+  } catch (error) {
+    try {
+      await emitCandidateCspProbeDiagnostic(
+        page,
+        testInfo,
+        evidence,
+        directivesBefore,
+        "negative_probes",
+        documentCspPresent,
+        documentCspPolicy,
+      );
+    } catch { /* preserve the original CSP assertion failure */ }
+    throw error;
+  }
   expect(pageErrors).toEqual([]);
   expect(consoleErrors.length).toBeGreaterThanOrEqual(3);
   expect([...sourceFulfilled]).toEqual(expect.arrayContaining(publicFixtures.manifest.image_probes.map((entry) => entry.url)));

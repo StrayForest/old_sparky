@@ -107,12 +107,16 @@ assert.match(reporterOutput, /journey=candidate:artifact-identity@desktop-chromi
 const missing = captureReport(allPassed.slice(1));
 assert.equal(missing.status, "failed");
 assert.match(reporterOutput, /journey=candidate:artifact-identity@desktop-chromium stage=test_discovery family=config/u);
+assert.match(reporterOutput,
+  /journey=candidate:artifact-identity@desktop-chromium stage=test_discovery family=config status=missing error_count=0 error_count_truncated=false error_class=unavailable reason=no_error_detail/u);
 assert.match(reporterOutput, /unexpected_test_ids=false/u);
 const failed = captureReport(allPassed.map((result, index) => index === 2 ? { ...result, status: "failed" } : result));
 assert.equal(failed.status, "failed");
 const skipped = captureReport(allPassed.map((result, index) => index === 1 ? { ...result, status: "skipped" } : result));
 assert.equal(skipped.status, "failed");
 assert.equal(skipped.test_counts.skipped, 1);
+assert.match(reporterOutput,
+  /stage=test_discovery family=config status=skipped error_count=0 error_count_truncated=false error_class=unavailable reason=no_error_detail/u);
 const flaky = captureReport(allPassed.map((result, index) => index === 0
   ? { ...result, retry: 1, caseOutcome: "flaky" }
   : result));
@@ -714,6 +718,91 @@ assert.equal(boundedCause.status, "failed");
 assert.ok(reporterOutput.includes("launch_reason=unclassified"));
 assert.doesNotMatch(reporterOutput, /No usable sandbox|private-deep-cause|bounded cause/u);
 
+const failureReport = (result) => captureReport(allPassed.map((entry, index) => (
+  index === 0 ? { ...entry, ...result } : entry
+)));
+const cleanupFailure = failureReport({
+  status: "failed",
+  errors: [{ name: "Error", message: "Candidate user workflow cleanup failed." }],
+});
+assert.equal(cleanupFailure.status, "failed");
+assert.match(reporterOutput,
+  /journey=candidate:artifact-identity@desktop-chromium stage=test_execution family=other status=failed error_count=1 error_count_truncated=false error_class=error reason=cleanup_failure/u);
+
+const timedOutWithoutDetail = failureReport({ status: "timedOut", errors: [] });
+assert.equal(timedOutWithoutDetail.status, "failed");
+assert.match(reporterOutput,
+  /stage=test_execution family=other status=timedOut error_count=0 error_count_truncated=false error_class=unavailable reason=timeout/u);
+
+const interruptedWorker = failureReport({
+  status: "interrupted",
+  errors: [{ name: "WorkerError", message: "Worker process exited unexpectedly (code=1, signal=null)" }],
+});
+assert.equal(interruptedWorker.status, "failed");
+assert.match(reporterOutput,
+  /status=interrupted error_count=1 error_count_truncated=false error_class=other reason=worker_exit/u);
+
+const noErrorDetail = failureReport({ status: "failed", errors: [{}] });
+assert.match(reporterOutput,
+  /status=failed error_count=1 error_count_truncated=false error_class=unavailable reason=no_error_detail/u);
+
+const jsonParseFailure = failureReport({
+  status: "failed",
+  errors: [{ name: "SyntaxError", message: "Unexpected end of JSON input" }],
+});
+assert.equal(jsonParseFailure.status, "failed");
+assert.match(reporterOutput, /error_class=other reason=json_parse/u);
+
+const cappedErrorCount = failureReport({
+  status: "failed",
+  errors: Array.from({ length: 6 }, () => ({
+    name: "PRIVATE_ERROR_CLASS",
+    message: "https://private.invalid/path?token=PRIVATE_ERROR_TOKEN",
+  })),
+});
+assert.equal(cappedErrorCount.status, "failed");
+assert.match(reporterOutput,
+  /status=failed error_count=4 error_count_truncated=true error_class=other reason=other/u);
+assert.doesNotMatch(reporterOutput, /PRIVATE_ERROR_CLASS|PRIVATE_ERROR_TOKEN|private\.invalid|https:\/\//u);
+assert.doesNotMatch(JSON.stringify(cappedErrorCount), /PRIVATE_ERROR_CLASS|PRIVATE_ERROR_TOKEN|private\.invalid/u);
+
+const errorClassCases = [
+  ["TimeoutError", "timeout"],
+  ["AssertionError", "assertion"],
+  ["TestError", "test_error"],
+  ["PlaywrightError", "playwright_error"],
+  ["Error", "error"],
+];
+const errorClassesReport = captureReport(allPassed.map((entry, index) => {
+  const errorClassCase = errorClassCases[index];
+  return errorClassCase ? {
+    ...entry,
+    status: "failed",
+    errors: [{ name: errorClassCase[0], message: "private error class fixture" }],
+  } : entry;
+}));
+assert.equal(errorClassesReport.status, "failed");
+for (const [index, [, errorClassName]] of errorClassCases.entries()) {
+  assert.match(reporterOutput,
+    new RegExp(`journey=${required[index]} .*error_class=${errorClassName} reason=`, "u"));
+}
+assert.doesNotMatch(reporterOutput, /private error class fixture|TimeoutError|AssertionError|TestError|PlaywrightError/u);
+
+const closureCases = [
+  [{ name: "TargetClosedError", message: "Target page, context or browser has been closed" }, "target_closed"],
+  [{ name: "Error", message: "Page has been closed" }, "page_closed"],
+  [{ name: "Error", message: "Browser has been closed" }, "browser_closed"],
+];
+const closureReport = captureReport(allPassed.map((entry, index) => {
+  const closureCase = closureCases[index];
+  return closureCase ? { ...entry, status: "failed", errors: [closureCase[0]] } : entry;
+}));
+assert.equal(closureReport.status, "failed");
+for (const [index, [, reason]] of closureCases.entries()) {
+  assert.match(reporterOutput, new RegExp(`journey=${required[index]} .*reason=${reason}`, "u"));
+}
+assert.doesNotMatch(reporterOutput, /TargetClosedError|Target page, context or browser has been closed|Page has been closed|Browser has been closed/u);
+
 const unexpectedTest = captureReport([
   ...allPassed.map((result) => ({ ...result, status: "failed" })),
   { title: "private-extra-title@private-project", status: "failed" },
@@ -723,6 +812,142 @@ assert.deepEqual(unexpectedTest.test_counts, { total: 11, passed: 0, failed: 11,
 assert.equal((reporterOutput.match(/candidate-qa-failure:/gu) ?? []).length, 10);
 assert.match(reporterOutput, /unexpected_test_ids=true/u);
 assert.doesNotMatch(reporterOutput, /private-extra-title|private-project/u);
+
+const cspProbeDiagnosticPrefix = "[candidate-csp-probe-diagnostic] ";
+const cspProbeTitle = "candidate:public-content-rendering@desktop-chromium";
+const cspProbePayload = (overrides = {}) => ({
+  project: "desktop-chromium",
+  journey: "candidate:public-content-rendering",
+  checkpoint: "negative_probes",
+  document_csp_present: true,
+  document_csp_policy: "expected",
+  before_count: 2,
+  after_count: 5,
+  delta_count: 3,
+  event_count: 3,
+  events_truncated: false,
+  events: [
+    { directive: "script", disposition: "enforce", blocked_uri: "inline" },
+    { directive: "image", disposition: "enforce", blocked_uri: "probe_image" },
+    { directive: "connect", disposition: "enforce", blocked_uri: "probe_fetch" },
+  ],
+  inline_executed: false,
+  image_route_hit_count: 1,
+  image_route_abort_count: 1,
+  fetch_route_hit_count: 1,
+  fetch_route_abort_count: 1,
+  ...overrides,
+});
+const cspProbeLine = (payload = cspProbePayload()) => `${cspProbeDiagnosticPrefix}${JSON.stringify(payload)}\n`;
+const cspProbeEvent = (payload, title = cspProbeTitle) => ({ title, chunk: cspProbeLine(payload) });
+const cspFailureReport = (status, events = [cspProbeEvent(cspProbePayload())]) => captureReport(
+  allPassed.map((entry) => entry.title === cspProbeTitle ? { ...entry, status } : entry),
+  "passed",
+  events,
+);
+const cspFailure = cspFailureReport("timedOut", [
+  { title: cspProbeTitle, chunk: Buffer.from(cspProbeLine().slice(0, 100)) },
+  { title: cspProbeTitle, chunk: Buffer.from(cspProbeLine().slice(100)) },
+  cspProbeEvent(cspProbePayload()),
+]);
+assert.equal(cspFailure.status, "failed");
+assert.equal((reporterOutput.match(/\[candidate-csp-probe-diagnostic-safe\]/gu) ?? []).length, 1);
+assert.ok(reporterOutput.includes(
+  "[candidate-csp-probe-diagnostic-safe] journey=candidate:public-content-rendering@desktop-chromium"
+  + " project=desktop-chromium checkpoint=negative_probes document_csp_present=true"
+  + " document_csp_policy=expected before_count=2 after_count=5"
+  + " delta_count=3 event_count=3 events_truncated=false"
+  + " events=script:enforce:inline,image:enforce:probe_image,connect:enforce:probe_fetch"
+  + " inline_executed=false image_route_hits=1 image_route_aborts=1 fetch_route_hits=1 fetch_route_aborts=1\n",
+));
+assert.doesNotMatch(reporterOutput, /candidate-csp-probe-diagnostic\] /u);
+
+const cspPass = cspFailureReport("passed");
+assert.equal(cspPass.status, "passed");
+assert.doesNotMatch(reporterOutput, /candidate-csp-probe-diagnostic-safe/u);
+
+const cspDocumentHeaderPayload = cspProbePayload({
+  checkpoint: "document_header",
+  document_csp_present: false,
+  document_csp_policy: "missing",
+  before_count: 7,
+  after_count: 7,
+  delta_count: 0,
+  event_count: 0,
+  events_truncated: false,
+  events: [],
+  inline_executed: "unavailable",
+  image_route_hit_count: 0,
+  image_route_abort_count: 0,
+  fetch_route_hit_count: 0,
+  fetch_route_abort_count: 0,
+});
+const cspDocumentHeader = cspFailureReport("failed", [cspProbeEvent(cspDocumentHeaderPayload)]);
+assert.equal(cspDocumentHeader.status, "failed");
+assert.match(reporterOutput,
+  /checkpoint=document_header document_csp_present=false document_csp_policy=missing before_count=7 after_count=7 delta_count=0 event_count=0 events_truncated=false events=none inline_executed=unavailable/u);
+
+const cspManyEvents = Array.from({ length: 8 }, (_, index) => ({
+  directive: index % 2 === 0 ? "script" : "connect",
+  disposition: "report",
+  blocked_uri: index % 2 === 0 ? "inline" : "probe_fetch",
+}));
+const cspTruncatedPayload = cspProbePayload({
+  before_count: 0,
+  after_count: 9,
+  delta_count: 9,
+  event_count: 9,
+  events_truncated: true,
+  events: cspManyEvents,
+  inline_executed: "unavailable",
+  image_route_hit_count: 255,
+  image_route_abort_count: 255,
+  fetch_route_hit_count: 255,
+  fetch_route_abort_count: 255,
+});
+const cspTruncated = cspFailureReport("interrupted", [cspProbeEvent(cspTruncatedPayload)]);
+assert.equal(cspTruncated.status, "failed");
+assert.ok(reporterOutput.includes(
+  `delta_count=9 event_count=9 events_truncated=true events=${cspManyEvents
+    .map((event) => `${event.directive}:${event.disposition}:${event.blocked_uri}`).join(",")}`
+  + " inline_executed=unavailable image_route_hits=255 image_route_aborts=255 fetch_route_hits=255 fetch_route_aborts=255",
+));
+
+const invalidCspProbe = (mutate) => {
+  const payload = structuredClone(cspProbePayload());
+  mutate(payload);
+  return payload;
+};
+const invalidCspEvents = [
+  cspProbeEvent(invalidCspProbe((payload) => { payload.private_error = "PRIVATE_CSP_MARKER"; })),
+  cspProbeEvent(invalidCspProbe((payload) => { payload.project = "private-project"; })),
+  cspProbeEvent(invalidCspProbe((payload) => { payload.journey = "candidate:user-workflow"; })),
+  cspProbeEvent(invalidCspProbe((payload) => { payload.checkpoint = "private-checkpoint"; })),
+  cspProbeEvent(invalidCspProbe((payload) => { payload.document_csp_present = "yes"; })),
+  cspProbeEvent(invalidCspProbe((payload) => { payload.document_csp_policy = "PRIVATE_CSP_MARKER"; })),
+  cspProbeEvent(invalidCspProbe((payload) => { payload.document_csp_policy = "missing"; })),
+  cspProbeEvent(invalidCspProbe((payload) => { payload.after_count = 1; })),
+  cspProbeEvent(invalidCspProbe((payload) => { payload.delta_count = 2; })),
+  cspProbeEvent(invalidCspProbe((payload) => { payload.event_count = 2; })),
+  cspProbeEvent(invalidCspProbe((payload) => { payload.events_truncated = true; })),
+  cspProbeEvent(invalidCspProbe((payload) => { payload.events[0].directive = "PRIVATE_CSP_MARKER"; })),
+  cspProbeEvent(invalidCspProbe((payload) => { payload.events[0].blocked_uri = "https://private.invalid/PRIVATE_CSP_MARKER"; })),
+  cspProbeEvent(invalidCspProbe((payload) => { payload.events[0].private_header = "PRIVATE_CSP_MARKER"; })),
+  cspProbeEvent(invalidCspProbe((payload) => { payload.inline_executed = "PRIVATE_CSP_MARKER"; })),
+  cspProbeEvent(invalidCspProbe((payload) => { payload.image_route_abort_count = 2; })),
+  cspProbeEvent(invalidCspProbe((payload) => { payload.fetch_route_hit_count = 256; })),
+  cspProbeEvent(cspProbePayload(), "private-extra-title@private-project"),
+  {
+    title: cspProbeTitle,
+    chunk: `${cspProbeLine().trimEnd()}${" ".repeat(1600)}\n`,
+  },
+  { title: cspProbeTitle, chunk: `${cspProbeLine().trimEnd()}\r\n` },
+];
+const rejectedCspProbe = captureReport(allPassed, "passed", invalidCspEvents);
+assert.equal(rejectedCspProbe.status, "passed");
+assert.equal((reporterOutput.match(/\[candidate-csp-probe-diagnostic-safe\]/gu) ?? []).length, 0);
+assert.doesNotMatch(reporterOutput, /candidate-csp-probe-diagnostic\] |PRIVATE_CSP_MARKER|private\.invalid|private-project|private-extra-title/u);
+assert.doesNotMatch(JSON.stringify(rejectedCspProbe), /candidate-csp-probe-diagnostic|PRIVATE_CSP_MARKER|private\.invalid/u);
 
 const requestDiagnosticPrefix = "[candidate-request-failure-diagnostic] ";
 const requestDiagnosticTitle = "candidate:public-content-rendering@desktop-chromium";

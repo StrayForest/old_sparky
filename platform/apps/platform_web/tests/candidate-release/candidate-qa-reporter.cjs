@@ -170,6 +170,63 @@ const IMAGE_DIAGNOSTIC_DOM_KEYS = new Set([
   "global_fallback_count",
 ]);
 const IMAGE_DIAGNOSTIC_CSP_KEYS = new Set(["img_src_matches_expected", "img_src_violation_count"]);
+const CSP_PROBE_DIAGNOSTIC_PREFIX = "[candidate-csp-probe-diagnostic] ";
+const CSP_PROBE_DIAGNOSTIC_MAX_BYTES = 1536;
+const CSP_PROBE_DIAGNOSTIC_LIMIT = 1;
+const CSP_PROBE_DIAGNOSTIC_TOP_KEYS = new Set([
+  "project",
+  "journey",
+  "checkpoint",
+  "document_csp_present",
+  "document_csp_policy",
+  "before_count",
+  "after_count",
+  "delta_count",
+  "event_count",
+  "events_truncated",
+  "events",
+  "inline_executed",
+  "image_route_hit_count",
+  "image_route_abort_count",
+  "fetch_route_hit_count",
+  "fetch_route_abort_count",
+]);
+const CSP_PROBE_DIAGNOSTIC_EVENT_KEYS = new Set(["directive", "disposition", "blocked_uri"]);
+const CSP_PROBE_CHECKPOINTS = new Set(["document_header", "negative_probes"]);
+const DOCUMENT_CSP_POLICIES = new Set(["expected", "missing", "mismatch", "unavailable"]);
+const CSP_PROBE_DIRECTIVES = new Set(["script", "image", "connect", "other"]);
+const CSP_PROBE_DISPOSITIONS = new Set(["enforce", "report", "other"]);
+const CSP_PROBE_BLOCKED_URIS = new Set(["inline", "probe_image", "probe_fetch", "other"]);
+const RESULT_STATUSES = new Set(["passed", "failed", "timedOut", "interrupted", "skipped"]);
+const FAILURE_STATUSES = new Set(["failed", "timedOut", "interrupted"]);
+const FAILURE_ERROR_CLASSES = new Set([
+  "timeout",
+  "assertion",
+  "error",
+  "test_error",
+  "playwright_error",
+  "other",
+  "unavailable",
+]);
+const FAILURE_ERROR_CLASS_MAP = new Map([
+  ["TimeoutError", "timeout"],
+  ["AssertionError", "assertion"],
+  ["Error", "error"],
+  ["TestError", "test_error"],
+  ["PlaywrightError", "playwright_error"],
+]);
+const FAILURE_REASONS = new Set([
+  "cleanup_failure",
+  "target_closed",
+  "page_closed",
+  "browser_closed",
+  "worker_exit",
+  "json_parse",
+  "timeout",
+  "no_error_detail",
+  "other",
+]);
+const CANDIDATE_CLEANUP_FAILURE = "Candidate user workflow cleanup failed.";
 const AUTH_DIAGNOSTIC_KEYS = new Set([
   "project",
   "session_cookie_present_before_get",
@@ -297,6 +354,74 @@ function writeImageDiagnostic(line, identity) {
     + ` img_src_violation_count=${safeDiagnosticValue(payload.csp.img_src_violation_count)}\n`,
   );
   return true;
+}
+
+function safeCspProbeDiagnostic(line, identity) {
+  if (identity.id !== `candidate:public-content-rendering@${identity.projectName}`
+    || !line.startsWith(CSP_PROBE_DIAGNOSTIC_PREFIX)
+    || line.includes("\r")
+    || Buffer.byteLength(`${line}\n`, "utf8") > CSP_PROBE_DIAGNOSTIC_MAX_BYTES) return null;
+  let payload;
+  try {
+    payload = JSON.parse(line.slice(CSP_PROBE_DIAGNOSTIC_PREFIX.length));
+  } catch {
+    return null;
+  }
+  if (!exactKeys(payload, CSP_PROBE_DIAGNOSTIC_TOP_KEYS)
+    || payload.project !== identity.projectName
+    || !PUBLIC_PROJECTS.includes(payload.project)
+    || payload.journey !== "candidate:public-content-rendering"
+    || identity.id !== `${payload.journey}@${payload.project}`
+    || !CSP_PROBE_CHECKPOINTS.has(payload.checkpoint)
+    || typeof payload.document_csp_present !== "boolean"
+    || !DOCUMENT_CSP_POLICIES.has(payload.document_csp_policy)
+    || (["expected", "mismatch"].includes(payload.document_csp_policy) && !payload.document_csp_present)
+    || (payload.document_csp_policy === "missing" && payload.document_csp_present)
+    || !boundedCount(payload.before_count, 255)
+    || !boundedCount(payload.after_count, 255)
+    || payload.after_count < payload.before_count
+    || !boundedCount(payload.delta_count, 255)
+    || payload.delta_count !== payload.after_count - payload.before_count
+    || !boundedCount(payload.event_count, 255)
+    || payload.event_count !== payload.delta_count
+    || typeof payload.events_truncated !== "boolean"
+    || payload.events_truncated !== (payload.event_count > 8)
+    || !Array.isArray(payload.events)
+    || payload.events.length !== Math.min(payload.event_count, 8)
+    || !(typeof payload.inline_executed === "boolean" || payload.inline_executed === "unavailable")
+    || !boundedCount(payload.image_route_hit_count, 255)
+    || !boundedCount(payload.image_route_abort_count, 255)
+    || payload.image_route_abort_count > payload.image_route_hit_count
+    || !boundedCount(payload.fetch_route_hit_count, 255)
+    || !boundedCount(payload.fetch_route_abort_count, 255)
+    || payload.fetch_route_abort_count > payload.fetch_route_hit_count) return null;
+  if (payload.checkpoint === "document_header"
+    && (payload.after_count !== payload.before_count
+      || payload.delta_count !== 0
+      || payload.event_count !== 0
+      || payload.events_truncated
+      || payload.events.length !== 0
+      || payload.inline_executed !== "unavailable")) return null;
+  for (const event of payload.events) {
+    if (!exactKeys(event, CSP_PROBE_DIAGNOSTIC_EVENT_KEYS)
+      || !CSP_PROBE_DIRECTIVES.has(event.directive)
+      || !CSP_PROBE_DISPOSITIONS.has(event.disposition)
+      || !CSP_PROBE_BLOCKED_URIS.has(event.blocked_uri)) return null;
+  }
+  const events = payload.events.map((event) => `${event.directive}:${event.disposition}:${event.blocked_uri}`).join(",")
+    || "none";
+  return `[candidate-csp-probe-diagnostic-safe] journey=${identity.id}`
+    + ` project=${identity.projectName} checkpoint=${payload.checkpoint}`
+    + ` document_csp_present=${payload.document_csp_present}`
+    + ` document_csp_policy=${payload.document_csp_policy}`
+    + ` before_count=${payload.before_count} after_count=${payload.after_count}`
+    + ` delta_count=${payload.delta_count} event_count=${payload.event_count}`
+    + ` events_truncated=${payload.events_truncated} events=${events}`
+    + ` inline_executed=${payload.inline_executed}`
+    + ` image_route_hits=${payload.image_route_hit_count}`
+    + ` image_route_aborts=${payload.image_route_abort_count}`
+    + ` fetch_route_hits=${payload.fetch_route_hit_count}`
+    + ` fetch_route_aborts=${payload.fetch_route_abort_count}\n`;
 }
 
 function writeAuthDiagnostic(line, identity) {
@@ -830,6 +955,55 @@ function errorText(chain) {
   return parts.join("\n");
 }
 
+function errorMessages(chain) {
+  const parts = [];
+  let size = 0;
+  for (const error of chain) {
+    const value = error?.message;
+    if (typeof value !== "string" || size >= 8192) continue;
+    const bounded = value.slice(0, 8192 - size);
+    parts.push(bounded);
+    size += bounded.length;
+  }
+  return parts.join("\n");
+}
+
+function safeResultStatus(value) {
+  return RESULT_STATUSES.has(value) ? value : "other";
+}
+
+function errorCount(result) {
+  const errors = Array.isArray(result?.errors) ? result.errors : [];
+  const rawCount = errors.length || (result?.error && typeof result.error === "object"
+    && !Array.isArray(result.error) ? 1 : 0);
+  return {
+    count: Math.min(rawCount, 4),
+    truncated: rawCount > 4,
+  };
+}
+
+function errorClass(chain) {
+  const name = chain?.[0]?.name;
+  if (typeof name !== "string" || !name) return "unavailable";
+  return FAILURE_ERROR_CLASS_MAP.get(name) ?? "other";
+}
+
+function failureReason(result, chain, messages) {
+  const status = safeResultStatus(result?.status);
+  if (chain?.some((error) => error?.message === CANDIDATE_CLEANUP_FAILURE)) return "cleanup_failure";
+  if (chain?.some((error) => error?.name === "TargetClosedError")
+    || /Target page, context or browser has been closed|\bTarget closed\b/iu.test(messages)) return "target_closed";
+  if (/\bPage has been closed\b|\bPage closed\b/iu.test(messages)) return "page_closed";
+  if (/\bBrowser has been closed\b|\bBrowser closed\b/iu.test(messages)) return "browser_closed";
+  if (/Worker process exited unexpectedly/iu.test(messages)) return "worker_exit";
+  if (/JSON\.parse|Unexpected end of JSON input|JSON at position/iu.test(messages)) return "json_parse";
+  if (status === "timedOut" || chain?.some((error) => error?.name === "TimeoutError")
+    || /\btimeout\b|\btimed out\b|\bETIMEDOUT\b/iu.test(messages)) return "timeout";
+  const hasDetail = chain?.some((error) => [error?.message, error?.stack]
+    .some((value) => typeof value === "string" && value.length > 0));
+  return hasDetail ? "other" : "no_error_detail";
+}
+
 function candidateSourceLocation(chain, expectedSourceFile) {
   if (typeof expectedSourceFile !== "string" || !path.isAbsolute(expectedSourceFile)) return null;
   const expected = path.normalize(expectedSourceFile);
@@ -890,12 +1064,27 @@ function failureDetails(result, expectedSourceFile) {
       ...classifyFailure(detail),
       source: candidateSourceLocation(chain, expectedSourceFile),
       detail,
+      chain,
     };
   });
   const selected = candidates.find((candidate) => candidate.family !== "other" || candidate.source)
     ?? candidates[0];
-  if (!selected) return { stage: "test_execution", family: "other" };
-  const diagnostic = { stage: selected.stage, family: selected.family };
+  const chain = selected?.chain ?? [];
+  const detail = selected?.detail ?? "";
+  const messages = errorMessages(chain);
+  const counts = errorCount(result);
+  const diagnostic = {
+    stage: selected?.stage ?? "test_execution",
+    family: selected?.family ?? "other",
+    status: safeResultStatus(result?.status),
+    errorCount: counts.count,
+    errorCountTruncated: counts.truncated,
+    errorClass: errorClass(chain),
+    reason: failureReason(result, chain, messages),
+  };
+  if (!FAILURE_ERROR_CLASSES.has(diagnostic.errorClass)) diagnostic.errorClass = "other";
+  if (!FAILURE_REASONS.has(diagnostic.reason)) diagnostic.reason = "other";
+  if (!selected) return diagnostic;
   if (selected.source) diagnostic.source = selected.source;
   if (selected.stage === "browser_startup") diagnostic.launchReason = launchReason(selected.detail);
   return diagnostic;
@@ -931,6 +1120,9 @@ class CandidateQaReporter {
     this.authDiagnosticsSeen = new Set();
     this.imageDiagnosticBuffers = new Map();
     this.imageDiagnosticsSeen = new Set();
+    this.cspProbeDiagnosticBuffers = new Map();
+    this.cspPendingDiagnostics = new Map();
+    this.cspProbeDiagnosticsSeen = new Set();
     this.lifecycleDiagnosticBuffers = new Map();
     this.lifecycleDiagnosticCounts = new Map();
     this.requestFailureDiagnosticBuffers = new Map();
@@ -967,6 +1159,31 @@ class CandidateQaReporter {
         this.imageDiagnosticBuffers.set(identity.id, imageState);
       } else {
         this.imageDiagnosticBuffers.delete(identity.id);
+      }
+    }
+    if (identity.id === `candidate:public-content-rendering@${identity.projectName}`
+      && !this.cspProbeDiagnosticsSeen.has(identity.id)) {
+      const cspProbeState = this.cspProbeDiagnosticBuffers.get(identity.id)
+        ?? { line: "", bytes: 0, dropping: false };
+      const accepted = consumeBoundedDiagnosticLines(
+        cspProbeState,
+        text,
+        identity,
+        CSP_PROBE_DIAGNOSTIC_LIMIT,
+        CSP_PROBE_DIAGNOSTIC_MAX_BYTES,
+        (line, eventIdentity) => {
+          const safeLine = safeCspProbeDiagnostic(line, eventIdentity);
+          if (!safeLine) return false;
+          this.cspPendingDiagnostics.set(eventIdentity.id, safeLine);
+          this.cspProbeDiagnosticsSeen.add(eventIdentity.id);
+          return true;
+        },
+      );
+      if (accepted > 0) this.cspProbeDiagnosticBuffers.delete(identity.id);
+      else if (cspProbeState.line || cspProbeState.dropping) {
+        this.cspProbeDiagnosticBuffers.set(identity.id, cspProbeState);
+      } else {
+        this.cspProbeDiagnosticBuffers.delete(identity.id);
       }
     }
     const lifecycleCount = this.lifecycleDiagnosticCounts.get(identity.id) ?? 0;
@@ -1058,6 +1275,10 @@ class CandidateQaReporter {
     this.profileSelectionDiagnosticBuffers.delete(title);
     this.apiStatusDiagnosticBuffers.delete(title);
     const outcome = result.status;
+    const cspDiagnostic = this.cspPendingDiagnostics.get(title);
+    if (FAILURE_STATUSES.has(outcome) && cspDiagnostic) process.stdout.write(cspDiagnostic);
+    this.cspProbeDiagnosticBuffers.delete(title);
+    this.cspPendingDiagnostics.delete(title);
     const previous = this.tests.get(title);
     const diagnostic = outcome === "passed" && result.retry > 0 && previous
       ? previous.diagnostic
@@ -1091,12 +1312,22 @@ class CandidateQaReporter {
     for (const id of REQUIRED) {
       const value = this.tests.get(id);
       if (!value) {
-        process.stdout.write(`candidate-qa-failure: journey=${id} stage=test_discovery family=config\n`);
+        process.stdout.write(
+          `candidate-qa-failure: journey=${id} stage=test_discovery family=config`
+          + " status=missing error_count=0 error_count_truncated=false error_class=unavailable reason=no_error_detail\n",
+        );
       } else if (!isPassed(value)) {
-        const detail = value.outcome === "skipped" ? { stage: "test_discovery", family: "config" } : value.diagnostic;
+        const detail = value.outcome === "skipped"
+          ? { ...value.diagnostic, stage: "test_discovery", family: "config" }
+          : value.diagnostic;
         const source = detail.source ? ` source=${detail.source}` : "";
         const launchReason = detail.launchReason ? ` launch_reason=${detail.launchReason}` : "";
-        process.stdout.write(`candidate-qa-failure: journey=${id} stage=${detail.stage} family=${detail.family}${source}${launchReason}\n`);
+        process.stdout.write(
+          `candidate-qa-failure: journey=${id} stage=${detail.stage} family=${detail.family}${source}${launchReason}`
+          + ` status=${detail.status} error_count=${detail.errorCount}`
+          + ` error_count_truncated=${detail.errorCountTruncated}`
+          + ` error_class=${detail.errorClass} reason=${detail.reason}\n`,
+        );
       }
     }
     const complete = REQUIRED.length === this.tests.size
@@ -1126,6 +1357,8 @@ class CandidateQaReporter {
     fs.renameSync(temporary, this.outputFile);
     try { fs.chmodSync(this.outputFile, 0o600); } catch { /* create mode is already private */ }
     process.stdout.write(`candidate-qa: ${report.status.toUpperCase()} total=${counts.total} passed=${counts.passed} failed=${counts.failed} skipped=${counts.skipped} flaky=${counts.flaky} unexpected_test_ids=${unexpectedTestIds}\n`);
+    this.cspProbeDiagnosticBuffers.clear();
+    this.cspPendingDiagnostics.clear();
   }
 }
 
