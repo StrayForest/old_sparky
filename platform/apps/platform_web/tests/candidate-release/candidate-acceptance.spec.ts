@@ -3022,9 +3022,13 @@ test("candidate:anonymous-public-routes", async ({ browser }, testInfo) => {
   expect(href).toBe(`/tournaments/${publicTournamentSlug}`);
   await withCandidatePublicPageNavigation(page, "tournament_detail_navigation", () => page.goto(href!));
   await expect(page.getByText("Описание", { exact: true })).toBeVisible();
-  const bracketHref = await page.getByRole("link", { name: "Перейти к сетке" }).getAttribute("href");
+  const bracketLink = page.getByRole("link", { name: "Перейти к сетке" });
+  const bracketHref = await bracketLink.getAttribute("href");
   expect(bracketHref).toBe(`/tournaments/${publicTournamentSlug}/bracket`);
-  await withCandidatePublicPageNavigation(page, "bracket_navigation", () => page.goto(bracketHref!));
+  await withCandidatePublicPageNavigation(page, "bracket_navigation", async () => {
+    await bracketLink.click();
+    await expect(page).toHaveURL(new URL(bracketHref!, origin).href);
+  });
   await expect(page.getByTestId("bracket-shell").or(page.getByTestId("bracket-empty"))).toBeVisible();
   await withCandidatePublicPageNavigation(page, "home_reset_navigation", () => page.goto("/"));
   const initialNonce = await page.locator("script[nonce]").first().evaluate((element) => (element as HTMLScriptElement).nonce);
