@@ -21,7 +21,7 @@ const LIFECYCLE_DIAGNOSTIC_MAX_BYTES = 512;
 const LIFECYCLE_DIAGNOSTIC_LIMIT = 15;
 const LIFECYCLE_PHASES = new Set(["session_context_init", "user_workflow_cleanup"]);
 const REQUEST_FAILURE_DIAGNOSTIC_PREFIX = "[candidate-request-failure-diagnostic] ";
-const REQUEST_FAILURE_DIAGNOSTIC_MAX_BYTES = 1536;
+const REQUEST_FAILURE_DIAGNOSTIC_MAX_BYTES = 3584;
 const REQUEST_FAILURE_DIAGNOSTIC_LIMIT = 4;
 const REQUEST_FAILURE_FAMILIES = new Set([
   "home_page",
@@ -78,7 +78,34 @@ const REQUEST_FAILURE_DIAGNOSTIC_KEYS = new Set([
   "failures",
   "truncated",
 ]);
-const REQUEST_FAILURE_ENTRY_KEYS = new Set(["family", "resource_type", "is_navigation", "failure", "count", "ownership"]);
+const REQUEST_FAILURE_ENTRY_KEYS = new Set([
+  "family",
+  "resource_type",
+  "is_navigation",
+  "failure",
+  "count",
+  "ownership",
+  "method",
+  "departure_checkpoint",
+  "departure_action",
+  "departure_result",
+  "page_relation",
+  "frame_relation",
+  "target_relation",
+]);
+const REQUEST_FAILURE_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "other"]);
+const REQUEST_FAILURE_DEPARTURE_ACTIONS = new Set(["navigation", "page_close", "not_applicable", "unavailable"]);
+const REQUEST_FAILURE_DEPARTURE_RESULTS = new Set(["completed", "failed", "active", "not_applicable", "unavailable"]);
+const REQUEST_FAILURE_PAGE_RELATIONS = new Set(["same_page", "other_page", "unavailable"]);
+const REQUEST_FAILURE_FRAME_RELATIONS = new Set(["main_frame", "subframe", "unavailable"]);
+const REQUEST_FAILURE_TARGET_RELATIONS = new Set([
+  "source_family_match",
+  "target_family_match",
+  "source_and_target_family_match",
+  "other_family",
+  "unknown",
+  "not_applicable",
+]);
 const PROFILE_SELECTION_DIAGNOSTIC_PREFIX = "[candidate-profile-selection-diagnostic] ";
 const PROFILE_SELECTION_DIAGNOSTIC_MAX_BYTES = 512;
 const PROFILE_SELECTION_DIAGNOSTIC_LIMIT = 1;
@@ -301,6 +328,7 @@ const POLICY_STATE_PAGE_DETAIL_KEYS = new Set([
   "source_family",
   "source_line",
   "source_column",
+  "source_asset_sha256",
   "count",
 ]);
 const POLICY_STATE_PAGE_ERROR_NAMES = new Set([
@@ -313,6 +341,37 @@ const POLICY_STATE_PAGE_ERROR_NAMES = new Set([
   "eval_error",
   "aggregate_error",
   "dom_exception",
+  "abort_error",
+  "constraint_error",
+  "data_clone_error",
+  "data_error",
+  "encoding_error",
+  "hierarchy_request_error",
+  "index_size_error",
+  "in_use_attribute_error",
+  "invalid_access_error",
+  "invalid_character_error",
+  "invalid_modification_error",
+  "invalid_node_type_error",
+  "invalid_state_error",
+  "namespace_error",
+  "network_error",
+  "no_modification_allowed_error",
+  "not_allowed_error",
+  "not_found_error",
+  "not_readable_error",
+  "not_supported_error",
+  "operation_error",
+  "quota_exceeded_error",
+  "read_only_error",
+  "security_error",
+  "timeout_error",
+  "transaction_inactive_error",
+  "type_mismatch_error",
+  "unknown_error",
+  "url_mismatch_error",
+  "version_error",
+  "wrong_document_error",
   "unhandled_rejection",
   "other",
   "unavailable",
@@ -327,6 +386,45 @@ const POLICY_STATE_NAVIGATION_CHECKPOINTS = new Set([
   "tournament_link_click",
   "tournament_hard_reload",
   "admin_navigation",
+]);
+const POLICY_STATE_WORKFLOW_CHECKPOINTS = new Set([
+  "setup_sessions",
+  "setup_contexts",
+  "cover_upload",
+  "profile_edit",
+  "profile_save",
+  "tournament_create",
+  "registration",
+  "registration_ui",
+  "ready_check",
+  "assignment",
+  "player_clock_install",
+  "bracket_player_page_create",
+  "bracket_player_navigation",
+  "bracket_player_shell",
+  "bracket_organizer_page_create",
+  "bracket_organizer_navigation",
+  "bracket_organizer_shell",
+  "bracket_summary",
+  "bracket_match_lookup",
+  "match_schedule",
+  "match_schedule_clock",
+  "match_schedule_no_refetch_check",
+  "bracket_player_reload",
+  "bracket_schedule_display",
+  "bracket_organizer_reload",
+  "bracket_match_card_lookup",
+  "bracket_home_score_fill",
+  "bracket_away_score_fill",
+  "match_report",
+  "match_report_ui",
+  "final_state",
+]);
+const REQUEST_FAILURE_DEPARTURE_CHECKPOINTS = new Set([
+  "none",
+  "unavailable",
+  ...POLICY_STATE_NAVIGATION_CHECKPOINTS,
+  ...POLICY_STATE_WORKFLOW_CHECKPOINTS,
 ]);
 const POLICY_STATE_PAGE_ROUTE_FAMILIES = new Set([
   "home",
@@ -938,6 +1036,9 @@ function safePolicyStateDiagnostic(line, identity) {
         || (Number.isSafeInteger(detail.source_line) && detail.source_line >= 1 && detail.source_line <= 10_000_000))
       || !(detail.source_column === "unavailable"
         || (Number.isSafeInteger(detail.source_column) && detail.source_column >= 1 && detail.source_column <= 10_000_000))
+      || !(detail.source_asset_sha256 === "unavailable"
+        || (typeof detail.source_asset_sha256 === "string" && /^[0-9a-f]{64}$/u.test(detail.source_asset_sha256)))
+      || (detail.source_asset_sha256 !== "unavailable" && detail.source_family !== "next_static")
       || !boundedCount(detail.count, 255)
       || detail.count < 1) return null;
     const group = [
@@ -948,6 +1049,7 @@ function safePolicyStateDiagnostic(line, identity) {
       detail.source_family,
       detail.source_line,
       detail.source_column,
+      detail.source_asset_sha256,
     ].join(":");
     if (seenPageDetails.has(group)) return null;
     seenPageDetails.add(group);
@@ -963,7 +1065,7 @@ function safePolicyStateDiagnostic(line, identity) {
   const pageErrors = payload.page_errors.map((error) => `${error.error_class}:${error.count}`).join(",") || "none";
   const pageErrorDetails = payload.page_error_details.map((detail) => (
     `${detail.error_name}:${detail.react_error_code}:${detail.navigation_checkpoint}:${detail.route_family}`
-      + `:${detail.source_family}:${detail.source_line}:${detail.source_column}:${detail.count}`
+      + `:${detail.source_family}:${detail.source_line}:${detail.source_column}:${detail.source_asset_sha256}:${detail.count}`
   )).join(",") || "none";
   return `[candidate-policy-state-diagnostic-safe] journey=${identity.id}`
     + ` project=${project} checkpoint=assert_policy`
@@ -1231,7 +1333,7 @@ function writeLifecycleDiagnostic(line, identity) {
   return true;
 }
 
-function writeRequestFailureDiagnostic(line, identity) {
+function safeRequestFailureDiagnostic(line, identity) {
   if (!line.startsWith(REQUEST_FAILURE_DIAGNOSTIC_PREFIX)
     || line.includes("\r")
     || Buffer.byteLength(`${line}\n`, "utf8") > REQUEST_FAILURE_DIAGNOSTIC_MAX_BYTES) return false;
@@ -1262,6 +1364,20 @@ function writeRequestFailureDiagnostic(line, identity) {
       || typeof failure.is_navigation !== "boolean"
       || !REQUEST_FAILURE_KINDS.has(failure.failure)
       || !REQUEST_FAILURE_OWNERSHIPS.has(failure.ownership)
+      || !REQUEST_FAILURE_METHODS.has(failure.method)
+      || !REQUEST_FAILURE_DEPARTURE_CHECKPOINTS.has(failure.departure_checkpoint)
+      || !REQUEST_FAILURE_DEPARTURE_ACTIONS.has(failure.departure_action)
+      || !REQUEST_FAILURE_DEPARTURE_RESULTS.has(failure.departure_result)
+      || !REQUEST_FAILURE_PAGE_RELATIONS.has(failure.page_relation)
+      || !REQUEST_FAILURE_FRAME_RELATIONS.has(failure.frame_relation)
+      || !REQUEST_FAILURE_TARGET_RELATIONS.has(failure.target_relation)
+      || (failure.departure_checkpoint === "none"
+        ? failure.departure_action !== "not_applicable"
+          || failure.departure_result !== "not_applicable"
+          || failure.target_relation !== "not_applicable"
+        : failure.departure_action === "not_applicable"
+          || failure.departure_result === "not_applicable"
+          || failure.target_relation === "not_applicable")
       || !boundedCount(failure.count, 255)
       || failure.count < 1) return false;
     reportedFailureCount += failure.count;
@@ -1272,14 +1388,13 @@ function writeRequestFailureDiagnostic(line, identity) {
 
   const failures = payload.failures.map((failure) => (
     `${failure.family}:${failure.resource_type}:${failure.is_navigation ? "navigation" : "subresource"}`
-    + `:${failure.failure}:${failure.count}:${failure.ownership}`
+    + `:${failure.failure}:${failure.count}:${failure.ownership}:${failure.method}`
+    + `:${failure.departure_checkpoint}:${failure.departure_action}:${failure.departure_result}`
+    + `:${failure.page_relation}:${failure.frame_relation}:${failure.target_relation}`
   )).join(",");
-  process.stdout.write(
-    `[candidate-request-failure-safe] journey=${identity.id}`
+  return `[candidate-request-failure-safe] journey=${identity.id}`
     + ` checkpoint=policy_requests failure_count=${payload.failure_count}`
-    + ` truncated=${payload.truncated} failures=${failures}\n`,
-  );
-  return true;
+    + ` truncated=${payload.truncated} failures=${failures}\n`;
 }
 
 function writeProfileSelectionDiagnostic(line, identity) {
@@ -1876,6 +1991,7 @@ class CandidateQaReporter {
     this.lifecycleDiagnosticCounts = new Map();
     this.requestFailureDiagnosticBuffers = new Map();
     this.requestFailureDiagnosticCounts = new Map();
+    this.requestFailurePendingDiagnostics = new Map();
     this.profileSelectionDiagnosticBuffers = new Map();
     this.profileSelectionDiagnosticCounts = new Map();
     this.apiStatusDiagnosticBuffers = new Map();
@@ -2098,7 +2214,14 @@ class CandidateQaReporter {
         identity,
         REQUEST_FAILURE_DIAGNOSTIC_LIMIT - requestFailureCount,
         REQUEST_FAILURE_DIAGNOSTIC_MAX_BYTES,
-        writeRequestFailureDiagnostic,
+        (line, eventIdentity) => {
+          const safeLine = safeRequestFailureDiagnostic(line, eventIdentity);
+          if (!safeLine) return false;
+          const pending = this.requestFailurePendingDiagnostics.get(eventIdentity.id) ?? [];
+          pending.push(safeLine);
+          this.requestFailurePendingDiagnostics.set(eventIdentity.id, pending);
+          return true;
+        },
       );
       if (accepted > 0) {
         this.requestFailureDiagnosticCounts.set(identity.id, requestFailureCount + accepted);
@@ -2158,9 +2281,15 @@ class CandidateQaReporter {
     this.imageDiagnosticBuffers.delete(title);
     this.lifecycleDiagnosticBuffers.delete(title);
     this.requestFailureDiagnosticBuffers.delete(title);
+    this.requestFailureDiagnosticCounts.delete(title);
     this.profileSelectionDiagnosticBuffers.delete(title);
     this.apiStatusDiagnosticBuffers.delete(title);
     const outcome = result.status;
+    const requestFailureDiagnostic = this.requestFailurePendingDiagnostics.get(title);
+    if (FAILURE_STATUSES.has(outcome) && requestFailureDiagnostic) {
+      process.stdout.write(requestFailureDiagnostic.join(""));
+    }
+    this.requestFailurePendingDiagnostics.delete(title);
     const workflowCheckpointDiagnostic = this.workflowCheckpointPendingDiagnostics.get(title);
     if (FAILURE_STATUSES.has(outcome) && workflowCheckpointDiagnostic) {
       process.stdout.write(workflowCheckpointDiagnostic);
@@ -2279,6 +2408,7 @@ class CandidateQaReporter {
     this.workflowCheckpointPendingDiagnostics.clear();
     this.workflowCleanupDiagnosticBuffers.clear();
     this.workflowCleanupPendingDiagnostics.clear();
+    this.requestFailurePendingDiagnostics.clear();
     this.adminDenialDiagnosticBuffers.clear();
     this.adminDenialPendingDiagnostics.clear();
     this.pageImageStateDiagnosticBuffers.clear();

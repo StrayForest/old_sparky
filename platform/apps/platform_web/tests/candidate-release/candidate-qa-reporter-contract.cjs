@@ -1507,6 +1507,7 @@ const policyStatePayload = (overrides = {}) => ({
       source_family: "unknown",
       source_line: "unavailable",
       source_column: "unavailable",
+      source_asset_sha256: "unavailable",
       count: entry.count,
     }))
     : [
@@ -1518,6 +1519,7 @@ const policyStatePayload = (overrides = {}) => ({
         source_family: "next_static",
         source_line: 12345,
         source_column: 67,
+        source_asset_sha256: "a".repeat(64),
         count: 1,
       },
       {
@@ -1528,6 +1530,7 @@ const policyStatePayload = (overrides = {}) => ({
         source_family: "unknown",
         source_line: "unavailable",
         source_column: "unavailable",
+        source_asset_sha256: "unavailable",
         count: 1,
       },
     ]),
@@ -1540,6 +1543,12 @@ const policyStatePayloadFor = (journey, project, overrides = {}) => policyStateP
 const policyStateLine = (payload = policyStatePayload()) => (
   `${policyStateDiagnosticPrefix}${JSON.stringify(payload)}\n`
 );
+const policyStateLineAtBytes = (payload, byteLength) => {
+  const line = policyStateLine(payload);
+  const padding = byteLength - Buffer.byteLength(line, "utf8");
+  assert.ok(padding >= 0);
+  return `${line.slice(0, -1)}${" ".repeat(padding)}\n`;
+};
 const policyStateEvent = (payload, title = policyStateTitle) => ({ title, chunk: policyStateLine(payload) });
 const policyStateFailureReport = (title, status, events = [policyStateEvent(policyStatePayload(), title)]) => captureReport(
   allPassed.map((entry) => entry.title === title ? { ...entry, status } : entry),
@@ -1561,8 +1570,8 @@ assert.ok(reporterOutput.includes(
   + " page_error_count=2 console_error_count=3 csp_violation_count=4"
   + " console_truncated=false console_errors=csp:unavailable:unavailable:1,resource_http:content_api:503:2"
   + " page_truncated=false page_errors=type_error:1,reference_error:1"
-  + " page_error_details=type_error:418:none:home:next_static:12345:67:1"
-  + ",reference_error:none:none:home:unknown:unavailable:unavailable:1\n",
+  + " page_error_details=type_error:418:none:home:next_static:12345:67:" + "a".repeat(64) + ":1"
+  + ",reference_error:none:none:home:unknown:unavailable:unavailable:unavailable:1\n",
 ));
 assert.doesNotMatch(reporterOutput, /candidate-policy-state-diagnostic\] /u);
 
@@ -1641,6 +1650,57 @@ assert.equal((reporterOutput.match(/\[candidate-policy-state-diagnostic-safe\]/g
 assert.match(reporterOutput, /\[candidate-policy-state-diagnostic-safe\] journey=candidate:user-workflow@desktop-chromium/u);
 assert.doesNotMatch(reporterOutput, /\[candidate-policy-state-diagnostic-safe\] journey=candidate:user-workflow@pixel-5-chromium/u);
 
+const distinctAssetHashes = ["1".repeat(64), "2".repeat(64)];
+const distinctAssetPayload = policyStatePayload({
+  page_error_count: 2,
+  page_errors: [{ error_class: "type_error", count: 2 }],
+  page_error_details: distinctAssetHashes.map((source_asset_sha256) => ({
+    error_name: "type_error",
+    react_error_code: 418,
+    navigation_checkpoint: "none",
+    route_family: "home",
+    source_family: "next_static",
+    source_line: 12345,
+    source_column: 67,
+    source_asset_sha256,
+    count: 1,
+  })),
+});
+const distinctAssetReport = policyStateFailureReport(policyStateTitle, "failed", [
+  policyStateEvent(distinctAssetPayload),
+]);
+assert.equal(distinctAssetReport.status, "failed");
+assert.match(reporterOutput, new RegExp(`next_static:12345:67:${distinctAssetHashes[0]}:1,`));
+assert.match(reporterOutput, new RegExp(`next_static:12345:67:${distinctAssetHashes[1]}:1`));
+
+const standardDomExceptionNames = [
+  "abort_error", "constraint_error", "data_clone_error", "data_error", "encoding_error",
+  "hierarchy_request_error", "index_size_error", "in_use_attribute_error", "invalid_access_error",
+  "invalid_character_error", "invalid_modification_error", "invalid_node_type_error", "invalid_state_error",
+  "namespace_error", "network_error", "no_modification_allowed_error", "not_allowed_error", "not_found_error",
+  "not_readable_error", "not_supported_error", "operation_error", "quota_exceeded_error", "read_only_error",
+  "security_error", "timeout_error", "transaction_inactive_error", "type_mismatch_error", "unknown_error",
+  "url_mismatch_error", "version_error", "wrong_document_error",
+];
+for (const error_name of standardDomExceptionNames) {
+  const domExceptionReport = policyStateFailureReport(policyStateTitle, "failed", [policyStateEvent(policyStatePayload({
+    page_error_count: 1,
+    page_errors: [{ error_class: "error", count: 1 }],
+    page_error_details: [{
+      error_name,
+      react_error_code: "none",
+      navigation_checkpoint: "none",
+      route_family: "home",
+      source_family: "unknown",
+      source_line: "unavailable",
+      source_column: "unavailable",
+      source_asset_sha256: "unavailable",
+      count: 1,
+    }],
+  }))]);
+  assert.equal(domExceptionReport.status, "failed");
+  assert.ok(reporterOutput.includes(`page_error_details=${error_name}:none:none:home:unknown:unavailable:unavailable:unavailable:1`));
+}
 const policyStateOtherProjectTitle = "candidate:public-content-rendering@iphone-13-webkit";
 const policyStateOtherProject = policyStateFailureReport(policyStateOtherProjectTitle, "timedOut", [
   policyStateEvent(policyStatePayload({
@@ -1675,10 +1735,10 @@ const maxPageGroups = [
   "range_error",
 ].map((error_class) => ({ error_class, count: 63 }));
 const maxPageErrorDetails = [
-  ["aggregate_error", 9999, "admin_navigation", "not_applicable", "same_origin_other", 10_000_000, 10_000_000],
-  ["unhandled_rejection", "none", "home_mobile_navigation", "not_applicable", "next_runtime", 10_000_000, 10_000_000],
-  ["dom_exception", 9999, "tournament_hard_reload", "not_applicable", "external", "unavailable", "unavailable"],
-  ["uri_error", "none", "none", "external", "inline", "unavailable", "unavailable"],
+  ["aggregate_error", 9999, "admin_navigation", "not_applicable", "next_static", 10_000_000, 10_000_000],
+  ["unhandled_rejection", "none", "home_mobile_navigation", "not_applicable", "next_static", 10_000_000, 10_000_000],
+  ["dom_exception", 9999, "tournament_hard_reload", "not_applicable", "next_static", "unavailable", "unavailable"],
+  ["uri_error", "none", "none", "external", "next_static", "unavailable", "unavailable"],
 ].map(([error_name, react_error_code, navigation_checkpoint, route_family, source_family, source_line, source_column]) => ({
   error_name,
   react_error_code,
@@ -1687,6 +1747,7 @@ const maxPageErrorDetails = [
   source_family,
   source_line,
   source_column,
+  source_asset_sha256: "abcdef0123456789".repeat(4),
   count: 63,
 }));
 const policyStateMaximum = policyStateFailureReport(policyStateTitle, "failed", [policyStateEvent(policyStatePayload({
@@ -1700,6 +1761,25 @@ const policyStateMaximum = policyStateFailureReport(policyStateTitle, "failed", 
   page_error_details: maxPageErrorDetails,
 }))]);
 assert.equal(policyStateMaximum.status, "failed");
+assert.equal((reporterOutput.match(/\[candidate-policy-state-diagnostic-safe\]/gu) ?? []).length, 1);
+const policyStateMaximumLine = policyStateLine(policyStatePayload({
+  external_origin_count: 255,
+  failed_local_count: 255,
+  page_error_count: 252,
+  console_error_count: 252,
+  csp_violation_count: 255,
+  console_errors: maxConsoleGroups,
+  page_errors: maxPageGroups,
+  page_error_details: maxPageErrorDetails,
+}));
+assert.equal(Buffer.byteLength(policyStateMaximumLine, "utf8"), 2261);
+const exactLimitPolicyStateReport = policyStateFailureReport(policyStateTitle, "failed", [
+  {
+    title: policyStateTitle,
+    chunk: policyStateLineAtBytes(JSON.parse(policyStateMaximumLine.slice(policyStateDiagnosticPrefix.length)), 3072),
+  },
+]);
+assert.equal(exactLimitPolicyStateReport.status, "failed");
 assert.equal((reporterOutput.match(/\[candidate-policy-state-diagnostic-safe\]/gu) ?? []).length, 1);
 
 const policyStateDetailTruncation = policyStateFailureReport(policyStateTitle, "failed", [policyStateEvent(policyStatePayload({
@@ -1717,6 +1797,7 @@ const policyStateDetailTruncation = policyStateFailureReport(policyStateTitle, "
       source_family: "next_runtime",
       source_line: 24,
       source_column: 9,
+      source_asset_sha256: "unavailable",
       count: 2,
     },
   ],
@@ -1725,7 +1806,7 @@ const policyStateDetailTruncation = policyStateFailureReport(policyStateTitle, "
 assert.equal(policyStateDetailTruncation.status, "failed");
 assert.equal((reporterOutput.match(/\[candidate-policy-state-diagnostic-safe\]/gu) ?? []).length, 1);
 assert.match(reporterOutput,
-  /page_error_count=3 .* page_truncated=true page_errors=type_error:2,reference_error:1 page_error_details=type_error:418:tournament_detail_navigation:not_applicable:next_runtime:24:9:2/u);
+  /page_error_count=3 .* page_truncated=true page_errors=type_error:2,reference_error:1 page_error_details=type_error:418:tournament_detail_navigation:not_applicable:next_runtime:24:9:unavailable:2/u);
 assert.doesNotMatch(reporterOutput, /PRIVATE_POLICY_MARKER|private_family|private-project/u);
 
 const invalidPolicyState = (mutate) => {
@@ -1758,6 +1839,10 @@ const invalidPolicyStateEvents = [
   policyStateEvent(invalidPolicyState((payload) => { payload.page_error_details[0].source_family = "private-source"; })),
   policyStateEvent(invalidPolicyState((payload) => { payload.page_error_details[0].source_line = 0; })),
   policyStateEvent(invalidPolicyState((payload) => { payload.page_error_details[0].source_column = 10_000_001; })),
+  policyStateEvent(invalidPolicyState((payload) => { payload.page_error_details[0].source_asset_sha256 = "A".repeat(64); })),
+  policyStateEvent(invalidPolicyState((payload) => { payload.page_error_details[0].source_asset_sha256 = "a".repeat(63); })),
+  policyStateEvent(invalidPolicyState((payload) => { payload.page_error_details[0].source_asset_sha256 = 42; })),
+  policyStateEvent(invalidPolicyState((payload) => { payload.page_error_details[0].source_family = "unknown"; })),
   policyStateEvent(invalidPolicyState((payload) => { payload.page_error_details[0].count = 0; })),
   policyStateEvent(invalidPolicyState((payload) => { payload.page_error_details[0].private_stack = "PRIVATE_POLICY_MARKER"; })),
   policyStateEvent(invalidPolicyState((payload) => {
@@ -1779,7 +1864,7 @@ const invalidPolicyStateEvents = [
   policyStateEvent(invalidPolicyState((payload) => { payload.page_truncated = true; payload.page_error_count = 1; })),
   {
     title: policyStateTitle,
-    chunk: `${policyStateLine().trimEnd()}${" ".repeat(3100)}\n`,
+    chunk: `${policyStateLine().trimEnd()}${" ".repeat(3585)}\n`,
   },
   { title: policyStateTitle, chunk: `${policyStateLine().trimEnd()}\r\n` },
 ];
@@ -2170,20 +2255,41 @@ for (const invalidEvent of invalidAdminDenialEvents) {
 
 const requestDiagnosticPrefix = "[candidate-request-failure-diagnostic] ";
 const requestDiagnosticTitle = "candidate:public-content-rendering@desktop-chromium";
+const requestFailureEntry = (overrides = {}) => ({
+  family: "content_api",
+  resource_type: "xhr",
+  is_navigation: false,
+  failure: "connection",
+  count: 1,
+  ownership: "outside_action",
+  method: "GET",
+  departure_checkpoint: "none",
+  departure_action: "not_applicable",
+  departure_result: "not_applicable",
+  page_relation: "unavailable",
+  frame_relation: "unavailable",
+  target_relation: "not_applicable",
+  ...overrides,
+});
 const requestDiagnosticPayload = (overrides = {}) => ({
   project: "desktop-chromium",
   journey: "candidate:public-content-rendering",
   checkpoint: "policy_requests",
   failure_count: 3,
   failures: [
-    { family: "content_api", resource_type: "xhr", is_navigation: false, failure: "connection", count: 2, ownership: "outside_action" },
-    { family: "document", resource_type: "document", is_navigation: true, failure: "blocked_response_policy", count: 1, ownership: "navigation" },
+    requestFailureEntry({ count: 2 }),
+    requestFailureEntry({ family: "document", resource_type: "document", is_navigation: true, failure: "blocked_response_policy", ownership: "navigation", method: "GET" }),
   ],
   truncated: false,
   ...overrides,
 });
 const requestDiagnosticLine = (payload) => `${requestDiagnosticPrefix}${JSON.stringify(payload)}\n`;
 const requestDiagnosticEvent = (title, payload) => ({ title, chunk: requestDiagnosticLine(payload) });
+const requestDiagnosticFailureReport = (events) => captureReport(
+  allPassed.map((entry) => entry.title === requestDiagnosticTitle ? { ...entry, status: "failed" } : entry),
+  "passed",
+  events,
+);
 const requestDiagnosticLineAtBytes = (payload, byteLength) => {
   const line = requestDiagnosticLine(payload);
   const padding = byteLength - Buffer.byteLength(line, "utf8");
@@ -2192,142 +2298,256 @@ const requestDiagnosticLineAtBytes = (payload, byteLength) => {
 };
 const requestSafeLine = "[candidate-request-failure-safe] journey=candidate:public-content-rendering@desktop-chromium"
   + " checkpoint=policy_requests failure_count=3 truncated=false"
-  + " failures=content_api:xhr:subresource:connection:2:outside_action,document:document:navigation:blocked_response_policy:1:navigation\n";
+  + " failures=content_api:xhr:subresource:connection:2:outside_action:GET:none:not_applicable:not_applicable:unavailable:unavailable:not_applicable"
+  + ",document:document:navigation:blocked_response_policy:1:navigation:GET:none:not_applicable:not_applicable:unavailable:unavailable:not_applicable\n";
 const validRequestLine = requestDiagnosticLine(requestDiagnosticPayload());
 const requestSplitBytes = Buffer.from(validRequestLine, "utf8");
 const requestSplitAt = Math.floor(requestSplitBytes.length / 2);
-const requestSplitReport = captureReport(allPassed, "passed", [
+const requestSplitReport = requestDiagnosticFailureReport([
   { title: requestDiagnosticTitle, chunk: requestSplitBytes.subarray(0, requestSplitAt) },
   { title: requestDiagnosticTitle, chunk: requestSplitBytes.subarray(requestSplitAt) },
 ]);
-assert.equal(requestSplitReport.status, "passed");
+assert.equal(requestSplitReport.status, "failed");
 assert.equal((reporterOutput.match(/\[candidate-request-failure-safe\]/gu) ?? []).length, 1);
 assert.ok(reporterOutput.includes(requestSafeLine));
 assert.doesNotMatch(reporterOutput, /\[candidate-request-failure-diagnostic\] /u);
 assert.doesNotMatch(JSON.stringify(requestSplitReport), /\[candidate-request-failure-diagnostic\]/u);
+const requestDiagnosticPassReport = captureReport(allPassed, "passed", [
+  requestDiagnosticEvent(requestDiagnosticTitle, requestDiagnosticPayload()),
+]);
+assert.equal(requestDiagnosticPassReport.status, "passed");
+assert.equal((reporterOutput.match(/\[candidate-request-failure-safe\]/gu) ?? []).length, 0);
 
 const minimumRequestPayload = requestDiagnosticPayload({
   failure_count: 1,
-  failures: [{ family: "local_other", resource_type: "other", is_navigation: false, failure: "other", count: 1, ownership: "outside_action" }],
+  failures: [requestFailureEntry({ family: "local_other", resource_type: "other", failure: "other" })],
 });
-const minimumRequestReport = captureReport(allPassed, "passed", [
+const minimumRequestReport = requestDiagnosticFailureReport([
   requestDiagnosticEvent(requestDiagnosticTitle, minimumRequestPayload),
 ]);
-assert.equal(minimumRequestReport.status, "passed");
-assert.ok(reporterOutput.includes("failure_count=1 truncated=false failures=local_other:other:subresource:other:1:outside_action\n"));
+assert.equal(minimumRequestReport.status, "failed");
+assert.ok(reporterOutput.includes("failure_count=1 truncated=false failures=local_other:other:subresource:other:1:outside_action:GET:none:not_applicable:not_applicable:unavailable:unavailable:not_applicable\n"));
 
-const externalOriginRequestReport = captureReport(allPassed, "passed", [
+const externalOriginRequestReport = requestDiagnosticFailureReport([
   requestDiagnosticEvent(requestDiagnosticTitle, requestDiagnosticPayload({
     failure_count: 1,
-    failures: [{ family: "external_origin", resource_type: "image", is_navigation: false, failure: "blocked_client", count: 1, ownership: "untracked" }],
+    failures: [requestFailureEntry({ family: "external_origin", resource_type: "image", failure: "blocked_client", ownership: "untracked" })],
   })),
 ]);
-assert.equal(externalOriginRequestReport.status, "passed");
+assert.equal(externalOriginRequestReport.status, "failed");
 assert.ok(reporterOutput.includes(
-  "checkpoint=policy_requests failure_count=1 truncated=false failures=external_origin:image:subresource:blocked_client:1:untracked\n",
+  "checkpoint=policy_requests failure_count=1 truncated=false failures=external_origin:image:subresource:blocked_client:1:untracked:GET:none:not_applicable:not_applicable:unavailable:unavailable:not_applicable\n",
 ));
 
-const nextRscRequestReport = captureReport(allPassed, "passed", [
+const nextRscRequestReport = requestDiagnosticFailureReport([
   requestDiagnosticEvent(requestDiagnosticTitle, requestDiagnosticPayload({
     failure_count: 1,
-    failures: [{ family: "next_rsc", resource_type: "fetch", is_navigation: false, failure: "aborted", count: 1, ownership: "outside_action" }],
+    failures: [requestFailureEntry({ family: "next_rsc", resource_type: "fetch", failure: "aborted" })],
   })),
 ]);
-assert.equal(nextRscRequestReport.status, "passed");
+assert.equal(nextRscRequestReport.status, "failed");
 assert.ok(reporterOutput.includes(
-  "checkpoint=policy_requests failure_count=1 truncated=false failures=next_rsc:fetch:subresource:aborted:1:outside_action\n",
+  "checkpoint=policy_requests failure_count=1 truncated=false failures=next_rsc:fetch:subresource:aborted:1:outside_action:GET:none:not_applicable:not_applicable:unavailable:unavailable:not_applicable\n",
 ));
 
-const requestExactLimitLine = requestDiagnosticLineAtBytes(requestDiagnosticPayload(), 1536);
-assert.equal(Buffer.byteLength(requestExactLimitLine, "utf8"), 1536);
-const exactLimitRequestReport = captureReport(allPassed, "passed", [
+const requestCorrelationPayload = requestDiagnosticPayload({
+  failure_count: 8,
+  failures: [
+    requestFailureEntry({
+      departure_checkpoint: "tournament_hard_reload",
+      departure_action: "navigation",
+      departure_result: "completed",
+      page_relation: "same_page",
+      frame_relation: "main_frame",
+      target_relation: "target_family_match",
+    }),
+    requestFailureEntry({
+      departure_checkpoint: "tournament_link_click",
+      departure_action: "navigation",
+      departure_result: "completed",
+      page_relation: "same_page",
+      frame_relation: "main_frame",
+      target_relation: "unknown",
+    }),
+    requestFailureEntry({ ownership: "untracked", method: "POST" }),
+    requestFailureEntry({ ownership: "outside_action", method: "PUT" }),
+    requestFailureEntry({
+      departure_checkpoint: "home_desktop_navigation",
+      departure_action: "navigation",
+      departure_result: "completed",
+      page_relation: "other_page",
+      frame_relation: "main_frame",
+      target_relation: "target_family_match",
+      method: "PATCH",
+    }),
+    requestFailureEntry({
+      departure_checkpoint: "bracket_navigation",
+      departure_action: "navigation",
+      departure_result: "completed",
+      page_relation: "same_page",
+      frame_relation: "subframe",
+      target_relation: "source_family_match",
+      method: "DELETE",
+    }),
+    requestFailureEntry({
+      departure_checkpoint: "tournament_hard_reload",
+      departure_action: "navigation",
+      departure_result: "active",
+      page_relation: "same_page",
+      frame_relation: "main_frame",
+      target_relation: "target_family_match",
+      method: "HEAD",
+    }),
+    requestFailureEntry({
+      departure_checkpoint: "tournament_link_click",
+      departure_action: "page_close",
+      departure_result: "failed",
+      page_relation: "unavailable",
+      frame_relation: "unavailable",
+      target_relation: "source_family_match",
+      method: "OPTIONS",
+    }),
+  ],
+});
+const correlationReport = requestDiagnosticFailureReport([
+  requestDiagnosticEvent(requestDiagnosticTitle, requestCorrelationPayload),
+]);
+assert.equal(correlationReport.status, "failed");
+assert.equal((reporterOutput.match(/\[candidate-request-failure-safe\]/gu) ?? []).length, 1);
+assert.match(reporterOutput, /GET:tournament_hard_reload:navigation:completed:same_page:main_frame:target_family_match/u);
+assert.match(reporterOutput, /completed:same_page:main_frame:unknown/u);
+assert.match(reporterOutput, /outside_action:PUT:none:not_applicable:not_applicable/u);
+assert.match(reporterOutput, /other_page:main_frame:target_family_match/u);
+assert.match(reporterOutput, /same_page:subframe:source_family_match/u);
+assert.match(reporterOutput, /active:same_page:main_frame:target_family_match/u);
+assert.match(reporterOutput, /failed:unavailable:unavailable:source_family_match/u);
+
+const requestUnavailableMetadataReport = requestDiagnosticFailureReport([
+  requestDiagnosticEvent(requestDiagnosticTitle, requestDiagnosticPayload({
+    failure_count: 2,
+    failures: [
+      requestFailureEntry({
+        departure_checkpoint: "unavailable",
+        departure_action: "navigation",
+        departure_result: "completed",
+        page_relation: "same_page",
+        frame_relation: "main_frame",
+        target_relation: "target_family_match",
+      }),
+      requestFailureEntry({
+        departure_checkpoint: "unavailable",
+        departure_action: "unavailable",
+        departure_result: "unavailable",
+        page_relation: "unavailable",
+        frame_relation: "unavailable",
+        target_relation: "other_family",
+        method: "POST",
+      }),
+    ],
+  })),
+]);
+assert.equal(requestUnavailableMetadataReport.status, "failed");
+assert.match(reporterOutput, /unavailable:navigation:completed:same_page:main_frame:target_family_match/u);
+assert.match(reporterOutput, /unavailable:unavailable:unavailable:unavailable:unavailable:other_family/u);
+
+const requestExactLimitLine = requestDiagnosticLineAtBytes(requestDiagnosticPayload(), 3584);
+assert.equal(Buffer.byteLength(requestExactLimitLine, "utf8"), 3584);
+const exactLimitRequestReport = requestDiagnosticFailureReport([
   { title: requestDiagnosticTitle, chunk: requestExactLimitLine },
 ]);
-assert.equal(exactLimitRequestReport.status, "passed");
+assert.equal(exactLimitRequestReport.status, "failed");
 assert.equal((reporterOutput.match(/\[candidate-request-failure-safe\]/gu) ?? []).length, 1);
 assert.ok(reporterOutput.includes(requestSafeLine));
 
 const requestMaximumCountPayload = requestDiagnosticPayload({
   failure_count: 255,
-  failures: [{ family: "other_api", resource_type: "other", is_navigation: false, failure: "unknown", count: 255, ownership: "outside_action" }],
+  failures: [requestFailureEntry({ family: "other_api", resource_type: "other", failure: "unknown", count: 255 })],
 });
-const maximumRequestReport = captureReport(allPassed, "passed", [
+const maximumRequestReport = requestDiagnosticFailureReport([
   requestDiagnosticEvent(requestDiagnosticTitle, requestMaximumCountPayload),
 ]);
-assert.equal(maximumRequestReport.status, "passed");
+assert.equal(maximumRequestReport.status, "failed");
 assert.ok(reporterOutput.includes(
-  "checkpoint=policy_requests failure_count=255 truncated=false failures=other_api:other:subresource:unknown:255:outside_action\n",
+  "checkpoint=policy_requests failure_count=255 truncated=false failures=other_api:other:subresource:unknown:255:outside_action:GET:none:not_applicable:not_applicable:unavailable:unavailable:not_applicable\n",
 ));
 
 const truncatedRequestPayload = requestDiagnosticPayload({
   failure_count: 4,
   truncated: true,
 });
-const truncatedRequestReport = captureReport(allPassed, "passed", [
+const truncatedRequestReport = requestDiagnosticFailureReport([
   requestDiagnosticEvent(requestDiagnosticTitle, truncatedRequestPayload),
 ]);
-assert.equal(truncatedRequestReport.status, "passed");
-assert.ok(reporterOutput.includes("checkpoint=policy_requests failure_count=4 truncated=true failures=content_api:xhr:subresource:connection:2:outside_action,document:document:navigation:blocked_response_policy:1:navigation\n"));
+assert.equal(truncatedRequestReport.status, "failed");
+assert.ok(reporterOutput.includes("checkpoint=policy_requests failure_count=4 truncated=true failures=content_api:xhr:subresource:connection:2:outside_action:GET:none:not_applicable:not_applicable:unavailable:unavailable:not_applicable,document:document:navigation:blocked_response_policy:1:navigation:GET:none:not_applicable:not_applicable:unavailable:unavailable:not_applicable\n"));
 
-const equalTruncatedRequestReport = captureReport(allPassed, "passed", [
+const equalTruncatedRequestReport = requestDiagnosticFailureReport([
   requestDiagnosticEvent(requestDiagnosticTitle, requestDiagnosticPayload({ truncated: true })),
 ]);
-assert.equal(equalTruncatedRequestReport.status, "passed");
-assert.ok(reporterOutput.includes("failure_count=3 truncated=true failures=content_api:xhr:subresource:connection:2:outside_action,document:document:navigation:blocked_response_policy:1:navigation\n"));
+assert.equal(equalTruncatedRequestReport.status, "failed");
+assert.ok(reporterOutput.includes("failure_count=3 truncated=true failures=content_api:xhr:subresource:connection:2:outside_action:GET:none:not_applicable:not_applicable:unavailable:unavailable:not_applicable,document:document:navigation:blocked_response_policy:1:navigation:GET:none:not_applicable:not_applicable:unavailable:unavailable:not_applicable\n"));
 
 const requestEightFailuresPayload = requestDiagnosticPayload({
   failure_count: 8,
-  failures: Array.from({ length: 8 }, (_, index) => ({
+  failures: Array.from({ length: 8 }, (_, index) => requestFailureEntry({
     family: ["home_page", "auth_api", "content_api", "tournament_api", "profile_api", "other_api", "next_static", "next_runtime"][index],
     resource_type: "xhr",
     is_navigation: index === 0,
     failure: "other",
     count: 1,
     ownership: ["captured_active", "captured_closed", "started_during_navigation", "started_during_page_close", "outside_action", "navigation", "untracked", "captured_active"][index],
+    method: ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "other"][index],
   })),
 });
-const eightFailureReport = captureReport(allPassed, "passed", [
+const eightFailureReport = requestDiagnosticFailureReport([
   requestDiagnosticEvent(requestDiagnosticTitle, requestEightFailuresPayload),
 ]);
-assert.equal(eightFailureReport.status, "passed");
+assert.equal(eightFailureReport.status, "failed");
 assert.equal((reporterOutput.match(/\[candidate-request-failure-safe\]/gu) ?? []).length, 1);
 assert.ok(reporterOutput.includes("failure_count=8 truncated=false"));
-assert.ok(reporterOutput.includes("home_page:xhr:navigation:other:1:captured_active"));
-assert.ok(reporterOutput.includes("next_runtime:xhr:subresource:other:1:captured_active"));
+assert.ok(reporterOutput.includes("home_page:xhr:navigation:other:1:captured_active:GET:none:not_applicable:not_applicable:unavailable:unavailable:not_applicable"));
+assert.ok(reporterOutput.includes("next_runtime:xhr:subresource:other:1:captured_active:other:none:not_applicable:not_applicable:unavailable:unavailable:not_applicable"));
 
 const worstCaseRequestPayload = requestDiagnosticPayload({
   failure_count: 255,
-  failures: Array.from({ length: 8 }, (_, index) => ({
+  failures: Array.from({ length: 8 }, (_, index) => requestFailureEntry({
     family: ["external_origin", "tournament_api", "profile_api", "content_api", "auth_api", "other_api", "next_static", "document"][index],
     resource_type: index % 2 === 0 ? "stylesheet" : "document",
     is_navigation: index === 5,
     failure: "blocked_response_policy",
     count: index === 0 ? 248 : 1,
     ownership: ["started_during_navigation", "started_during_page_close", "captured_active", "captured_closed", "outside_action", "navigation", "untracked", "started_during_navigation"][index],
+    method: "OPTIONS",
+    departure_checkpoint: "match_schedule_no_refetch_check",
+    departure_action: "navigation",
+    departure_result: "unavailable",
+    page_relation: "other_page",
+    frame_relation: "main_frame",
+    target_relation: "source_and_target_family_match",
   })),
 });
 const worstCaseRequestLine = requestDiagnosticLine(worstCaseRequestPayload);
-assert.ok(Buffer.byteLength(worstCaseRequestLine, "utf8") <= 1536);
-const worstCaseRequestReport = captureReport(allPassed, "passed", [
+assert.equal(Buffer.byteLength(worstCaseRequestLine, "utf8"), 3433);
+const worstCaseRequestReport = requestDiagnosticFailureReport([
   { title: requestDiagnosticTitle, chunk: worstCaseRequestLine },
 ]);
-assert.equal(worstCaseRequestReport.status, "passed");
+assert.equal(worstCaseRequestReport.status, "failed");
 assert.equal((reporterOutput.match(/\[candidate-request-failure-safe\]/gu) ?? []).length, 1);
 assert.ok(reporterOutput.includes("failure_count=255 truncated=false"));
-assert.ok(reporterOutput.includes("external_origin:stylesheet:subresource:blocked_response_policy:248:started_during_navigation"));
+assert.ok(reporterOutput.includes("external_origin:stylesheet:subresource:blocked_response_policy:248:started_during_navigation:OPTIONS:match_schedule_no_refetch_check:navigation:unavailable:other_page:main_frame:source_and_target_family_match"));
 
-const requestCapReport = captureReport(allPassed, "passed", [
+const requestCapReport = requestDiagnosticFailureReport([
   { title: requestDiagnosticTitle, chunk: validRequestLine.repeat(4) },
   { title: requestDiagnosticTitle, chunk: validRequestLine },
 ]);
-assert.equal(requestCapReport.status, "passed");
+assert.equal(requestCapReport.status, "failed");
 const cappedRequestLines = reporterOutput.split("\n")
   .filter((line) => line.startsWith("[candidate-request-failure-safe]"));
 assert.equal(cappedRequestLines.length, 4);
 assert.ok(cappedRequestLines.every((line) => `${line}\n` === requestSafeLine));
 
-const oversizedRequestLine = requestDiagnosticLineAtBytes(requestDiagnosticPayload(), 1537);
-assert.equal(Buffer.byteLength(oversizedRequestLine, "utf8"), 1537);
+const oversizedRequestLine = requestDiagnosticLineAtBytes(requestDiagnosticPayload(), 3585);
+assert.equal(Buffer.byteLength(oversizedRequestLine, "utf8"), 3585);
 const invalidRequestPayload = (mutate) => {
   const payload = JSON.parse(JSON.stringify(requestDiagnosticPayload()));
   mutate(payload);
@@ -2364,7 +2584,30 @@ const invalidRequestEvents = [
   invalidRequestPayload((payload) => { payload.failures[0].is_navigation = "true"; }),
   invalidRequestPayload((payload) => { payload.failures[0].failure = "private_error"; }),
   invalidRequestPayload((payload) => { payload.failures[0].ownership = "private_ownership"; }),
+  invalidRequestPayload((payload) => { payload.failures[0].method = "get"; }),
+  invalidRequestPayload((payload) => { payload.failures[0].departure_checkpoint = "private_checkpoint"; }),
+  invalidRequestPayload((payload) => { payload.failures[0].departure_action = "private_action"; }),
+  invalidRequestPayload((payload) => { payload.failures[0].departure_result = "private_result"; }),
+  invalidRequestPayload((payload) => { payload.failures[0].page_relation = "private_page"; }),
+  invalidRequestPayload((payload) => { payload.failures[0].frame_relation = "private_frame"; }),
+  invalidRequestPayload((payload) => { payload.failures[0].target_relation = "private_target"; }),
+  invalidRequestPayload((payload) => { payload.failures[0].departure_action = "navigation"; }),
+  invalidRequestPayload((payload) => { payload.failures[0].departure_result = "active"; }),
+  invalidRequestPayload((payload) => { payload.failures[0].target_relation = "unknown"; }),
+  invalidRequestPayload((payload) => {
+    payload.failures[0].departure_checkpoint = "tournament_hard_reload";
+    payload.failures[0].departure_action = "not_applicable";
+    payload.failures[0].departure_result = "completed";
+    payload.failures[0].target_relation = "target_family_match";
+  }),
+  invalidRequestPayload((payload) => {
+    payload.failures[0].departure_checkpoint = "unavailable";
+    payload.failures[0].departure_action = "navigation";
+    payload.failures[0].departure_result = "failed";
+    payload.failures[0].target_relation = "not_applicable";
+  }),
   invalidRequestPayload((payload) => { delete payload.failures[0].ownership; }),
+  invalidRequestPayload((payload) => { delete payload.failures[0].departure_action; }),
   invalidRequestPayload((payload) => { payload.failures[0].count = 0; }),
   invalidRequestPayload((payload) => { payload.failures[0].count = 256; }),
   invalidRequestPayload((payload) => { payload.failures[0].count = -1; }),
@@ -2866,6 +3109,25 @@ try {
     assert.equal(tracker.requestFinished(request), true);
     assert.equal(tracker.failureOwnership(request), "untracked");
   }
+
+  const ordinaryRscTracker = createCandidateRequestCancellationTracker(candidateOrigin);
+  const ordinaryRscPage = Object.freeze({ kind: "ordinary-rsc-navigation-page" });
+  const ordinaryRscRequest = Object.freeze({ kind: "ordinary-rsc-started-during-navigation" });
+  const ordinaryRscNavigationScope = ordinaryRscTracker.beginOwnedAction(ordinaryRscPage, "navigation");
+  assert.ok(ordinaryRscNavigationScope);
+  // This same-origin request targets the successful click destination but lacks
+  // the strict Next prefetch headers/tier required for the existing exception.
+  assert.equal(ordinaryRscTracker.requestStarted(ordinaryRscPage, ordinaryRscRequest, nextPrefetchDetails({
+    url: `${candidateOrigin}/game/example`,
+    rscHeader: "1",
+    prefetchTier: null,
+    hasSegmentPrefetch: false,
+    hasStateTree: false,
+  })), true);
+  assert.equal(ordinaryRscTracker.failureOwnership(ordinaryRscRequest), "started_during_navigation");
+  assert.equal(ordinaryRscTracker.endOwnedAction(ordinaryRscNavigationScope), true);
+  assert.equal(ordinaryRscTracker.isExpectedCancellation(ordinaryRscRequest, "chromium", "net::ERR_ABORTED"), false);
+  assert.equal(ordinaryRscTracker.requestFinished(ordinaryRscRequest), true);
 
   const nearMisses = [
     { url: `${candidateOrigin}/api/v1`, reason: "api root" },

@@ -85,9 +85,14 @@ type RequestEvidence = {
   pageImageFailures: Map<Page, Map<CandidatePublicNavigationCheckpoint, CandidatePageImageFailure[]>>;
   pageImageFailureCounts: Map<Page, Map<CandidatePublicNavigationCheckpoint, number>>;
   pageImageFailuresTruncated: Map<Page, Set<CandidatePublicNavigationCheckpoint>>;
+  activeDeparturesByPage: WeakMap<Page, CandidatePageDepartureDiagnosticContext>;
+  activeDepartureScopes: Set<CandidatePageDepartureDiagnosticContext>;
+  requestDiagnosticMetadata: WeakMap<Request, CandidateRequestDiagnosticMetadata>;
+  inFlightRequestsByPage: Map<Page, Set<Request>>;
+  nextDepartureId: number;
   cspProbeRoutes: Record<CandidateCspProbeKind, CandidateCspProbeRouteCounts>;
   policyRequestFailureCount: number;
-  policyRequestFailures: Map<string, CandidateRequestFailureEntry>;
+  policyRequestFailures: Map<string, CandidateRequestFailureGroup>;
   policyRequestFailuresTruncated: boolean;
   requestFailureDiagnosticEmitted: boolean;
   requestCancellationTracker: CandidateRequestCancellationTracker;
@@ -292,6 +297,13 @@ type CandidateRequestFailureEntry = {
   failure: CandidateRequestFailureCode;
   count: number;
   ownership: CandidateRequestOwnership;
+  method: CandidateRequestMethod;
+  departure_checkpoint: CandidateDepartureCheckpoint;
+  departure_action: CandidateDepartureAction | "not_applicable" | "unavailable";
+  departure_result: CandidateDepartureResult | "not_applicable";
+  page_relation: CandidateRequestPageRelation;
+  frame_relation: CandidateRequestFrameRelation;
+  target_relation: CandidateRequestTargetRelation;
 };
 
 type CandidateCspProbeKind = "image" | "fetch";
@@ -349,6 +361,37 @@ type CandidatePolicyPageErrorName =
   | "eval_error"
   | "aggregate_error"
   | "dom_exception"
+  | "abort_error"
+  | "constraint_error"
+  | "data_clone_error"
+  | "data_error"
+  | "encoding_error"
+  | "hierarchy_request_error"
+  | "index_size_error"
+  | "in_use_attribute_error"
+  | "invalid_access_error"
+  | "invalid_character_error"
+  | "invalid_modification_error"
+  | "invalid_node_type_error"
+  | "invalid_state_error"
+  | "namespace_error"
+  | "network_error"
+  | "no_modification_allowed_error"
+  | "not_allowed_error"
+  | "not_found_error"
+  | "not_readable_error"
+  | "not_supported_error"
+  | "operation_error"
+  | "quota_exceeded_error"
+  | "read_only_error"
+  | "security_error"
+  | "timeout_error"
+  | "transaction_inactive_error"
+  | "type_mismatch_error"
+  | "unknown_error"
+  | "url_mismatch_error"
+  | "version_error"
+  | "wrong_document_error"
   | "unhandled_rejection"
   | "other"
   | "unavailable";
@@ -370,17 +413,53 @@ type CandidatePolicyPageErrorSourceFamily =
   | "external"
   | "inline"
   | "unknown";
+type CandidateRequestMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS" | "other";
+type CandidateDepartureCheckpoint = CandidateWorkflowCheckpoint | CandidatePublicNavigationCheckpoint | "none" | "unavailable";
+type CandidateDepartureAction = "navigation" | "page_close";
+type CandidateDepartureResult = "active" | "completed" | "failed" | "unavailable";
+type CandidateRequestPageRelation = "same_page" | "other_page" | "unavailable";
+type CandidateRequestFrameRelation = "main_frame" | "subframe" | "unavailable";
+type CandidateRequestRouteFamily = Exclude<CandidatePolicyPageErrorRouteFamily, "not_applicable">;
+type CandidateRequestTargetRelation =
+  | "source_family_match"
+  | "target_family_match"
+  | "source_and_target_family_match"
+  | "other_family"
+  | "unknown"
+  | "not_applicable";
 type CandidatePolicyPageErrorDetail = {
   error_name: CandidatePolicyPageErrorName;
   react_error_code: number | "none";
   navigation_checkpoint: CandidatePublicNavigationCheckpoint | "none";
   route_family: CandidatePolicyPageErrorRouteFamily;
   source_family: CandidatePolicyPageErrorSourceFamily;
+  source_asset_sha256: string | "unavailable";
   source_line: number | "unavailable";
   source_column: number | "unavailable";
   count: number;
 };
-type CandidatePolicyPageErrorLocation = Pick<CandidatePolicyPageErrorDetail, "source_family" | "source_line" | "source_column">;
+type CandidatePolicyPageErrorLocation = Pick<CandidatePolicyPageErrorDetail, "source_family" | "source_asset_sha256" | "source_line" | "source_column">;
+type CandidatePageDepartureDiagnosticContext = {
+  id: number;
+  page: Page;
+  action: CandidateDepartureAction;
+  checkpoint: CandidateDepartureCheckpoint;
+  sourceFamily: CandidateRequestRouteFamily;
+  destinationFamily: CandidateRequestRouteFamily;
+  result: CandidateDepartureResult;
+};
+type CandidateRequestDiagnosticMetadata = {
+  requestPage: Page | null;
+  method: CandidateRequestMethod;
+  pageRelation: CandidateRequestPageRelation;
+  frameRelation: CandidateRequestFrameRelation;
+  targetFamily: CandidateRequestRouteFamily;
+  departure: CandidatePageDepartureDiagnosticContext | null;
+};
+type CandidateRequestFailureGroup = {
+  entry: CandidateRequestFailureEntry;
+  diagnostic: CandidateRequestDiagnosticMetadata;
+};
 type CandidatePolicyConsoleEntry = {
   category: CandidatePolicyConsoleCategory;
   family: CandidateRequestFailureFamily | "unavailable";
@@ -605,12 +684,6 @@ function candidatePolicyPageErrorName(error: unknown): CandidatePolicyPageErrorN
   const name = candidatePolicyErrorProperty(error, "name");
   const normalizedName = name?.split(":", 1)[0]?.trim();
   if (!normalizedName) return "unavailable";
-  if (typeof error === "object" && error !== null) {
-    try {
-      const constructor = (error as { constructor?: { name?: unknown } }).constructor;
-      if (constructor?.name === "DOMException") return "dom_exception";
-    } catch { /* fall through to the closed name mapping */ }
-  }
   switch (normalizedName) {
     case "Error": return "error";
     case "TypeError": return "type_error";
@@ -620,17 +693,50 @@ function candidatePolicyPageErrorName(error: unknown): CandidatePolicyPageErrorN
     case "URIError": return "uri_error";
     case "EvalError": return "eval_error";
     case "AggregateError": return "aggregate_error";
-    case "DOMException":
-    case "AbortError":
-    case "NotAllowedError":
-    case "NotFoundError":
-    case "QuotaExceededError":
-    case "SecurityError": return "dom_exception";
+    case "DOMException": return "dom_exception";
+    case "AbortError": return "abort_error";
+    case "ConstraintError": return "constraint_error";
+    case "DataCloneError": return "data_clone_error";
+    case "DataError": return "data_error";
+    case "EncodingError": return "encoding_error";
+    case "HierarchyRequestError": return "hierarchy_request_error";
+    case "IndexSizeError": return "index_size_error";
+    case "InUseAttributeError": return "in_use_attribute_error";
+    case "InvalidAccessError": return "invalid_access_error";
+    case "InvalidCharacterError": return "invalid_character_error";
+    case "InvalidModificationError": return "invalid_modification_error";
+    case "InvalidNodeTypeError": return "invalid_node_type_error";
+    case "InvalidStateError": return "invalid_state_error";
+    case "NamespaceError": return "namespace_error";
+    case "NetworkError": return "network_error";
+    case "NoModificationAllowedError": return "no_modification_allowed_error";
+    case "NotAllowedError": return "not_allowed_error";
+    case "NotFoundError": return "not_found_error";
+    case "NotReadableError": return "not_readable_error";
+    case "NotSupportedError": return "not_supported_error";
+    case "OperationError": return "operation_error";
+    case "QuotaExceededError": return "quota_exceeded_error";
+    case "ReadOnlyError": return "read_only_error";
+    case "SecurityError": return "security_error";
+    case "TimeoutError": return "timeout_error";
+    case "TransactionInactiveError": return "transaction_inactive_error";
+    case "TypeMismatchError": return "type_mismatch_error";
+    case "UnknownError": return "unknown_error";
+    case "URLMismatchError": return "url_mismatch_error";
+    case "VersionError": return "version_error";
+    case "WrongDocumentError": return "wrong_document_error";
     case "Unhandled Promise Rejection":
     case "UnhandledRejection":
     case "UnhandledPromiseRejection":
     case "UnhandledPromiseRejectionError": return "unhandled_rejection";
-    default: return "other";
+    default:
+      if (typeof error === "object" && error !== null) {
+        try {
+          const constructor = (error as { constructor?: { name?: unknown } }).constructor;
+          if (constructor?.name === "DOMException") return "dom_exception";
+        } catch { /* fall through to the closed name mapping */ }
+      }
+      return "other";
   }
 }
 
@@ -646,12 +752,19 @@ function candidatePolicyReactErrorCode(error: unknown): number | "none" {
 
 function candidatePolicyPageErrorRouteFamily(page: Page): CandidatePolicyPageErrorRouteFamily {
   try {
-    const rawPageUrl = page.url();
-    if (rawPageUrl.length > 4096) return "unknown";
-    const pageUrl = new URL(rawPageUrl);
-    if (pageUrl.protocol !== "http:" && pageUrl.protocol !== "https:") return "unknown";
-    if (pageUrl.origin !== new URL(origin).origin) return "external";
-    const route = pageUrl.pathname;
+    return candidatePolicyRouteFamilyFromUrl(page.url());
+  } catch {
+    return "unknown";
+  }
+}
+
+function candidatePolicyRouteFamilyFromUrl(rawUrl: string): CandidateRequestRouteFamily {
+  if (!rawUrl || rawUrl.length > 4096) return "unknown";
+  try {
+    const parsedUrl = new URL(rawUrl);
+    if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") return "unknown";
+    if (parsedUrl.origin !== new URL(origin).origin) return "external";
+    const route = parsedUrl.pathname;
     if (route === "/") return "home";
     if (/^\/tournaments\/?$/u.test(route)) return "tournament_list";
     if (/^\/tournaments\/[^/]+\/bracket\/?$/u.test(route)) return "bracket";
@@ -659,6 +772,14 @@ function candidatePolicyPageErrorRouteFamily(page: Page): CandidatePolicyPageErr
     if (/^\/admin\/?$/u.test(route)) return "admin";
     if (/^\/patches\/[^/]+\/?$/u.test(route)) return "patch_detail";
     return "other_local";
+  } catch {
+    return "unknown";
+  }
+}
+
+function candidatePolicyRouteFamilyFromPage(page: Page): CandidateRequestRouteFamily {
+  try {
+    return candidatePolicyRouteFamilyFromUrl(page.url());
   } catch {
     return "unknown";
   }
@@ -680,12 +801,27 @@ function candidatePolicyPageErrorSourceFamily(sourceUrl: string): CandidatePolic
   }
 }
 
+function candidatePolicyPageErrorSourceAssetSha256(sourceUrl: string): string | "unavailable" {
+  if (!sourceUrl || sourceUrl.length > 4096) return "unavailable";
+  try {
+    const parsedUrl = new URL(sourceUrl);
+    const safePath = /^\/_next\/static\/(?:[A-Za-z0-9._-]+\/)*[A-Za-z0-9._-]+\.m?js$/u.test(parsedUrl.pathname);
+    if (parsedUrl.origin !== new URL(origin).origin || parsedUrl.username || parsedUrl.password || !safePath) {
+      return "unavailable";
+    }
+    return createHash("sha256").update(parsedUrl.pathname, "utf8").digest("hex");
+  } catch {
+    return "unavailable";
+  }
+}
+
 function candidatePolicyPageErrorLocation(location: { url: string; line: number; column: number }): CandidatePolicyPageErrorLocation {
   const boundedCoordinate = (value: number): number | "unavailable" => (
     Number.isSafeInteger(value) && value >= 0 && value < 10_000_000 ? value + 1 : "unavailable"
   );
   return {
     source_family: candidatePolicyPageErrorSourceFamily(location.url),
+    source_asset_sha256: candidatePolicyPageErrorSourceAssetSha256(location.url),
     source_line: boundedCoordinate(location.line),
     source_column: boundedCoordinate(location.column),
   };
@@ -698,6 +834,7 @@ function candidatePolicyPageErrorDetailKey(detail: CandidatePolicyPageErrorDetai
     detail.navigation_checkpoint,
     detail.route_family,
     detail.source_family,
+    detail.source_asset_sha256,
     detail.source_line,
     detail.source_column,
   ].join(":");
@@ -717,6 +854,7 @@ function candidatePolicyPageErrorDetail(
     route_family: navigation ? "not_applicable" : candidatePolicyPageErrorRouteFamily(page),
     ...(errorLocation ?? {
       source_family: "unknown" as const,
+      source_asset_sha256: "unavailable" as const,
       source_line: "unavailable" as const,
       source_column: "unavailable" as const,
     }),
@@ -1337,6 +1475,85 @@ function candidateRequestFailureCode(
   return "other";
 }
 
+function candidateRequestMethod(method: string): CandidateRequestMethod {
+  switch (method.toUpperCase()) {
+    case "GET":
+    case "POST":
+    case "PUT":
+    case "PATCH":
+    case "DELETE":
+    case "HEAD":
+    case "OPTIONS": return method.toUpperCase() as CandidateRequestMethod;
+    default: return "other";
+  }
+}
+
+function candidateRequestDepartureForPage(
+  evidence: RequestEvidence,
+  page: Page,
+): { departure: CandidatePageDepartureDiagnosticContext | null; pageRelation: CandidateRequestPageRelation } {
+  const samePage = evidence.activeDeparturesByPage.get(page);
+  if (samePage) return { departure: samePage, pageRelation: "same_page" };
+  if (evidence.activeDepartureScopes.size === 1) {
+    const [departure] = evidence.activeDepartureScopes;
+    if (departure) return { departure, pageRelation: "other_page" };
+  }
+  return { departure: null, pageRelation: "unavailable" };
+}
+
+function candidateRequestDiagnosticMetadata(
+  evidence: RequestEvidence,
+  page: Page,
+  request: Request,
+): CandidateRequestDiagnosticMetadata {
+  let frameRelation: CandidateRequestFrameRelation = "unavailable";
+  try {
+    frameRelation = request.frame() === page.mainFrame() ? "main_frame" : "subframe";
+  } catch { /* frame ownership remains unavailable */ }
+  const departure = candidateRequestDepartureForPage(evidence, page);
+  return {
+    requestPage: page,
+    method: candidateRequestMethod(request.method()),
+    pageRelation: departure.pageRelation,
+    frameRelation,
+    targetFamily: candidatePolicyRouteFamilyFromUrl(request.url()),
+    departure: departure.departure,
+  };
+}
+
+function trackCandidateRequestDiagnosticStart(evidence: RequestEvidence, page: Page, request: Request): void {
+  evidence.requestDiagnosticMetadata.set(request, candidateRequestDiagnosticMetadata(evidence, page, request));
+  let inFlight = evidence.inFlightRequestsByPage.get(page);
+  if (!inFlight) {
+    inFlight = new Set<Request>();
+    evidence.inFlightRequestsByPage.set(page, inFlight);
+  }
+  if (inFlight.size < 512) inFlight.add(request);
+}
+
+function finishCandidateRequestDiagnostic(evidence: RequestEvidence, request: Request): void {
+  const metadata = evidence.requestDiagnosticMetadata.get(request);
+  if (!metadata?.requestPage) return;
+  const inFlight = evidence.inFlightRequestsByPage.get(metadata.requestPage);
+  inFlight?.delete(request);
+  if (inFlight?.size === 0) evidence.inFlightRequestsByPage.delete(metadata.requestPage);
+}
+
+function candidateRequestTargetRelation(
+  metadata: CandidateRequestDiagnosticMetadata,
+): CandidateRequestTargetRelation {
+  const departure = metadata.departure;
+  if (!departure) return "not_applicable";
+  if (metadata.targetFamily === "unknown") return "unknown";
+  const matchesSource = departure.sourceFamily !== "unknown" && metadata.targetFamily === departure.sourceFamily;
+  const matchesDestination = departure.destinationFamily !== "unknown" && metadata.targetFamily === departure.destinationFamily;
+  if (matchesSource && matchesDestination) return "source_and_target_family_match";
+  if (matchesSource) return "source_family_match";
+  if (matchesDestination) return "target_family_match";
+  if (departure.sourceFamily !== "unknown" || departure.destinationFamily !== "unknown") return "other_family";
+  return "unknown";
+}
+
 function recordCandidateRequestFailure(
   evidence: RequestEvidence,
   request: Request,
@@ -1352,6 +1569,22 @@ function recordCandidateRequestFailure(
     return;
   }
   evidence.policyRequestFailureCount += 1;
+  const diagnostic = evidence.requestDiagnosticMetadata.get(request)
+    ?? (() => {
+      const page = candidatePageForRequest(request);
+      return page ? candidateRequestDiagnosticMetadata(evidence, page, request) : {
+        requestPage: null,
+        method: candidateRequestMethod(request.method()),
+        pageRelation: "unavailable" as const,
+        frameRelation: "unavailable" as const,
+        targetFamily: "unknown" as const,
+        departure: null,
+      };
+    })();
+  if (!evidence.requestDiagnosticMetadata.has(request) && diagnostic.requestPage) {
+    evidence.requestDiagnosticMetadata.set(request, diagnostic);
+  }
+  const departure = diagnostic.departure;
   const entry: CandidateRequestFailureEntry = {
     family: familyOverride ?? candidateRequestFailureFamily(request, pathname),
     resource_type: candidateRequestResourceType(request),
@@ -1363,13 +1596,31 @@ function recordCandidateRequestFailure(
     ),
     count: 1,
     ownership: ownershipOverride ?? evidence.requestCancellationTracker.failureOwnership(request),
+    method: diagnostic.method,
+    departure_checkpoint: departure?.checkpoint ?? "none",
+    departure_action: departure?.action ?? "not_applicable",
+    departure_result: departure?.result ?? "not_applicable",
+    page_relation: diagnostic.pageRelation,
+    frame_relation: diagnostic.frameRelation,
+    target_relation: candidateRequestTargetRelation(diagnostic),
   };
-  const key = `${entry.family}\0${entry.resource_type}\0${entry.is_navigation}\0${entry.failure}\0${entry.ownership}`;
+  const key = [
+    entry.family,
+    entry.resource_type,
+    entry.is_navigation,
+    entry.failure,
+    entry.ownership,
+    entry.method,
+    diagnostic.departure?.id ?? "none",
+    diagnostic.targetFamily,
+    entry.page_relation,
+    entry.frame_relation,
+  ].join("\0");
   const existing = evidence.policyRequestFailures.get(key);
   if (existing) {
-    existing.count = Math.min(255, existing.count + 1);
+    existing.entry.count = Math.min(255, existing.entry.count + 1);
   } else if (evidence.policyRequestFailures.size < 8) {
-    evidence.policyRequestFailures.set(key, entry);
+    evidence.policyRequestFailures.set(key, { entry, diagnostic });
   } else {
     evidence.policyRequestFailuresTruncated = true;
   }
@@ -1379,9 +1630,21 @@ function emitCandidateRequestFailureDiagnostic(evidence: RequestEvidence): void 
   if (evidence.requestFailureDiagnosticEmitted || evidence.policyRequestFailureCount === 0) return;
   evidence.requestFailureDiagnosticEmitted = true;
   try {
-    const failures = [...evidence.policyRequestFailures.values()].sort((left, right) => (
-      `${left.family}\0${left.resource_type}\0${left.is_navigation}\0${left.failure}\0${left.ownership}`
-        .localeCompare(`${right.family}\0${right.resource_type}\0${right.is_navigation}\0${right.failure}\0${right.ownership}`)
+    const failures = [...evidence.policyRequestFailures.values()].map(({ entry, diagnostic }): CandidateRequestFailureEntry => ({
+      ...entry,
+      departure_checkpoint: diagnostic.departure?.checkpoint ?? "none",
+      departure_action: diagnostic.departure?.action ?? "not_applicable",
+      departure_result: diagnostic.departure?.result ?? "not_applicable",
+      page_relation: diagnostic.pageRelation,
+      frame_relation: diagnostic.frameRelation,
+      target_relation: candidateRequestTargetRelation(diagnostic),
+    })).sort((left, right) => (
+      [left.family, left.resource_type, left.is_navigation, left.failure, left.ownership, left.method,
+        left.departure_checkpoint, left.departure_action, left.departure_result, left.page_relation,
+        left.frame_relation, left.target_relation].join("\0")
+        .localeCompare([right.family, right.resource_type, right.is_navigation, right.failure, right.ownership, right.method,
+          right.departure_checkpoint, right.departure_action, right.departure_result, right.page_relation,
+          right.frame_relation, right.target_relation].join("\0"))
     ));
     const payload: CandidateRequestFailureDiagnostic = {
       project: evidence.project,
@@ -2000,6 +2263,11 @@ async function attachPolicy(context: BrowserContext, testInfo: TestInfo): Promis
     pageImageFailures: new Map(),
     pageImageFailureCounts: new Map(),
     pageImageFailuresTruncated: new Map(),
+    activeDeparturesByPage: new WeakMap(),
+    activeDepartureScopes: new Set(),
+    requestDiagnosticMetadata: new WeakMap(),
+    inFlightRequestsByPage: new Map(),
+    nextDepartureId: 0,
     cspProbeRoutes: {
       image: { hit_count: 0, abort_count: 0 },
       fetch: { hit_count: 0, abort_count: 0 },
@@ -2110,6 +2378,7 @@ async function attachPolicy(context: BrowserContext, testInfo: TestInfo): Promis
   context.on("request", (request) => {
     const page = candidatePageForRequest(request);
     if (!page) return;
+    try { trackCandidateRequestDiagnosticStart(evidence, page, request); } catch { /* diagnostic metadata is optional */ }
     try { trackCandidatePageImageRequest(evidence, page, request); } catch { /* strict policy still owns failures */ }
     try {
       const requestHeaders = request.headers();
@@ -2130,6 +2399,7 @@ async function attachPolicy(context: BrowserContext, testInfo: TestInfo): Promis
     }
   });
   context.on("requestfinished", (request) => {
+    finishCandidateRequestDiagnostic(evidence, request);
     finishCandidatePageImageRequest(evidence, request);
     evidence.requestCancellationTracker.requestFinished(request);
   });
@@ -2143,6 +2413,7 @@ async function attachPolicy(context: BrowserContext, testInfo: TestInfo): Promis
     );
     if (evidence.blockedExternalRequests.has(request)) {
       recordCandidatePageImageFailure(evidence, request, ownership);
+      finishCandidateRequestDiagnostic(evidence, request);
       finishCandidatePageImageRequest(evidence, request);
       evidence.requestCancellationTracker.requestFinished(request);
       return;
@@ -2150,7 +2421,10 @@ async function attachPolicy(context: BrowserContext, testInfo: TestInfo): Promis
     if (!expectedCancellation) recordCandidatePageImageFailure(evidence, request, ownership);
     finishCandidatePageImageRequest(evidence, request);
     evidence.requestCancellationTracker.requestFinished(request);
-    if (expectedCancellation) return;
+    if (expectedCancellation) {
+      finishCandidateRequestDiagnostic(evidence, request);
+      return;
+    }
     try {
       const requestUrl = new URL(request.url());
       if (requestUrl.origin === origin) {
@@ -2170,6 +2444,7 @@ async function attachPolicy(context: BrowserContext, testInfo: TestInfo): Promis
     } catch {
       recordCandidateRequestFailure(evidence, request, "invalid", undefined, undefined, ownership);
     }
+    finishCandidateRequestDiagnostic(evidence, request);
   });
   context.on("close", () => {
     evidence.pendingPageImageRequests.clear();
@@ -2177,6 +2452,8 @@ async function attachPolicy(context: BrowserContext, testInfo: TestInfo): Promis
     evidence.pageImageFailures.clear();
     evidence.pageImageFailureCounts.clear();
     evidence.pageImageFailuresTruncated.clear();
+    evidence.inFlightRequestsByPage.clear();
+    evidence.activeDepartureScopes.clear();
     evidence.requestCancellationTracker.clearContext();
   });
   context.on("weberror", (webError) => {
@@ -2198,17 +2475,44 @@ async function withCandidatePageDeparture<T>(
   page: Page,
   action: "navigation" | "page_close",
   perform: () => Promise<T>,
+  checkpoint: CandidateDepartureCheckpoint = "unavailable",
 ): Promise<T> {
   const evidence = evidenceByContext.get(page.context());
   if (!evidence) return perform();
   const scope = evidence.requestCancellationTracker.beginOwnedAction(page, action);
+  const departure: CandidatePageDepartureDiagnosticContext = {
+    id: ++evidence.nextDepartureId,
+    page,
+    action,
+    checkpoint,
+    sourceFamily: candidatePolicyRouteFamilyFromPage(page),
+    destinationFamily: "unknown",
+    result: "active",
+  };
+  evidence.activeDeparturesByPage.set(page, departure);
+  if (evidence.activeDepartureScopes.size < 32) evidence.activeDepartureScopes.add(departure);
+  for (const request of evidence.inFlightRequestsByPage.get(page) ?? []) {
+    if (evidence.requestCancellationTracker.failureOwnership(request) !== "captured_active") continue;
+    const metadata = evidence.requestDiagnosticMetadata.get(request);
+    if (metadata) {
+      metadata.departure = departure;
+      metadata.pageRelation = "same_page";
+    }
+  }
   let primaryFailure: unknown;
   try {
-    return await perform();
+    const result = await perform();
+    departure.result = "completed";
+    return result;
   } catch (error) {
+    departure.result = "failed";
     primaryFailure = error;
     throw error;
   } finally {
+    departure.destinationFamily = candidatePolicyRouteFamilyFromPage(page);
+    if (departure.result === "active") departure.result = "unavailable";
+    if (evidence.activeDeparturesByPage.get(page) === departure) evidence.activeDeparturesByPage.delete(page);
+    evidence.activeDepartureScopes.delete(departure);
     const ended = evidence.requestCancellationTracker.endOwnedAction(scope);
     if (!ended && primaryFailure === undefined) {
       throw new Error("Candidate request cancellation scope cleanup failed.");
@@ -2300,7 +2604,7 @@ async function withCandidatePublicPageNavigation<T>(
   };
   evidence.activePageImageNavigation.set(page, navigation);
   try {
-    const result = await withCandidatePageDeparture(page, "navigation", perform);
+    const result = await withCandidatePageDeparture(page, "navigation", perform, checkpoint);
     navigation.destinationUrl = safeCandidatePageUrl(page);
     await settleCandidatePageImages(page);
     return result;
@@ -3320,18 +3624,18 @@ test("candidate:user-workflow", async ({ browser }, testInfo) => {
 
     workflowCheckpoint = "cover_upload";
     const coverPage = await organizer.newPage();
-    await withCandidatePageDeparture(coverPage, "navigation", () => coverPage.goto("/tournaments/new"));
+    await withCandidatePageDeparture(coverPage, "navigation", () => coverPage.goto("/tournaments/new"), "cover_upload");
     await coverPage.getByLabel("Загрузить обложку турнира").setInputFiles({
       name: `${marker}-cover.png`,
       mimeType: "image/png",
       buffer: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/lq2ZAAAAAElFTkSuQmCC", "base64"),
     });
     await expect(coverPage.locator(".cover-box .cover-preview-image")).toHaveAttribute("src", /^blob:/u);
-    await withCandidatePageDeparture(coverPage, "page_close", () => coverPage.close());
+    await withCandidatePageDeparture(coverPage, "page_close", () => coverPage.close(), "cover_upload");
 
     workflowCheckpoint = "profile_edit";
     const playerPage = await player.newPage();
-    await withCandidatePageDeparture(playerPage, "navigation", () => playerPage.goto("/profile/me"));
+    await withCandidatePageDeparture(playerPage, "navigation", () => playerPage.goto("/profile/me"), "profile_edit");
     await playerPage.getByTestId("profile-pill-phantom").click();
     await playerPage.getByTestId("profile-pill-vi").click();
     await playerPage.getByTestId("profile-pill-1501-2000").click();
@@ -3389,11 +3693,11 @@ test("candidate:user-workflow", async ({ browser }, testInfo) => {
       await apiJson(context, "POST", `/tournaments/${slug}/join`, { entry_type: "solo", invite_code: invite.code }, 201, "helper_join");
     }
     workflowCheckpoint = "registration_ui";
-    await withCandidatePageDeparture(playerPage, "navigation", () => playerPage.goto("/tournaments"));
+    await withCandidatePageDeparture(playerPage, "navigation", () => playerPage.goto("/tournaments"), "registration_ui");
     await withCandidatePageDeparture(playerPage, "navigation", async () => {
       await playerPage.getByLabel("Код приглашения").fill(invite.code);
       await expect(playerPage).toHaveURL(`${origin}/tournaments/${encodeURIComponent(slug)}?invite_code=${encodeURIComponent(invite.code.trim().toUpperCase())}`);
-    });
+    }, "registration_ui");
     await playerPage.getByRole("button", { name: "Зарегистрироваться" }).click();
     await expect(playerPage.getByRole("button", { name: "Отменить регистрацию" })).toBeVisible();
     await expect(playerPage.getByText("Регистрация завершена", { exact: true })).toBeVisible();
@@ -3401,7 +3705,7 @@ test("candidate:user-workflow", async ({ browser }, testInfo) => {
     workflowCheckpoint = "ready_check";
     await apiJson(organizer, "PATCH", `/tournaments/${slug}/status`, { status: "registration_closed" }, 200, "registration_close");
     await apiJson(organizer, "POST", `/tournaments/${slug}/deadlock/ready-check/start`, undefined, 201, "ready_check_start");
-    await withCandidatePageDeparture(playerPage, "navigation", () => playerPage.reload());
+    await withCandidatePageDeparture(playerPage, "navigation", () => playerPage.reload(), "ready_check");
     await playerPage.getByRole("button", { name: "Подтвердить участие" }).click();
     await expect(playerPage.getByRole("button", { name: "Отменить подтверждение" })).toBeVisible();
     await apiJson(organizer, "POST", `/tournaments/${slug}/deadlock/ready-check/vote`, { choice: "yes" }, 200, "ready_check_vote");
@@ -3425,13 +3729,13 @@ test("candidate:user-workflow", async ({ browser }, testInfo) => {
     workflowCheckpoint = "bracket_player_page_create";
     const playerBracket = await player.newPage();
     workflowCheckpoint = "bracket_player_navigation";
-    await withCandidatePageDeparture(playerBracket, "navigation", () => playerBracket.goto(`/tournaments/${slug}/bracket`));
+    await withCandidatePageDeparture(playerBracket, "navigation", () => playerBracket.goto(`/tournaments/${slug}/bracket`), "bracket_player_navigation");
     workflowCheckpoint = "bracket_player_shell";
     await expect(playerBracket.getByTestId("bracket-shell")).toBeVisible();
     workflowCheckpoint = "bracket_organizer_page_create";
     const organizerPage = await organizer.newPage();
     workflowCheckpoint = "bracket_organizer_navigation";
-    await withCandidatePageDeparture(organizerPage, "navigation", () => organizerPage.goto(`/tournaments/${slug}/bracket`));
+    await withCandidatePageDeparture(organizerPage, "navigation", () => organizerPage.goto(`/tournaments/${slug}/bracket`), "bracket_organizer_navigation");
     workflowCheckpoint = "bracket_organizer_shell";
     await expect(organizerPage.getByTestId("bracket-shell")).toBeVisible();
     workflowCheckpoint = "bracket_summary";
@@ -3456,7 +3760,7 @@ test("candidate:user-workflow", async ({ browser }, testInfo) => {
     expect(backgroundBracketRequests).toBe(0);
     playerBracket.off("request", recordBackgroundBracketRequest);
     workflowCheckpoint = "bracket_player_reload";
-    await withCandidatePageDeparture(playerBracket, "navigation", () => playerBracket.reload());
+    await withCandidatePageDeparture(playerBracket, "navigation", () => playerBracket.reload(), "bracket_player_reload");
     const expectedTime = Date.parse(scheduled);
     workflowCheckpoint = "bracket_schedule_display";
     await expect.poll(async () => playerBracket.locator("time[datetime]").evaluateAll((items, targetTime) => items.some((item) => {
@@ -3465,7 +3769,7 @@ test("candidate:user-workflow", async ({ browser }, testInfo) => {
       return Number.isFinite(parsed) && Math.abs(parsed - targetTime) <= 5_000;
     }), expectedTime)).toBe(true);
     workflowCheckpoint = "bracket_organizer_reload";
-    await withCandidatePageDeparture(organizerPage, "navigation", () => organizerPage.reload());
+    await withCandidatePageDeparture(organizerPage, "navigation", () => organizerPage.reload(), "bracket_organizer_reload");
     const organizerMatchCards = organizerPage.getByTestId("bracket-match");
     await expect(organizerMatchCards).toHaveCount(1);
     const organizerMatchCard = organizerMatchCards.first();

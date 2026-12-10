@@ -1403,7 +1403,7 @@ class CandidateWorkflowContractTests(unittest.TestCase):
             "async function withCandidatePublicPageNavigation<T>(", 1
         )[1].split("\n}\n", 1)[0]
         self.assertEqual(public_navigation.count("settleCandidatePageImages(page)"), 2)
-        self.assertIn('withCandidatePageDeparture(page, "navigation", perform)', public_navigation)
+        self.assertIn('withCandidatePageDeparture(page, "navigation", perform, checkpoint)', public_navigation)
         self.assertIn("activePageImageNavigation.set(page, navigation)", image_wrapper)
         self.assertIn("sourceUrl: safeCandidatePageUrl(page)", image_wrapper)
         self.assertIn("navigation.destinationUrl = safeCandidatePageUrl(page)", image_wrapper)
@@ -1446,6 +1446,67 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         )[0]
         self.assertIn("failureOwnership: (requestKey: object) => CandidateRequestOwnership", cancellation_tracker_type)
         self.assertIn("clearContext: () => void", cancellation_tracker_type)
+        request_diagnostic_metadata = candidate_spec.split(
+            "function candidateRequestDiagnosticMetadata(", 1
+        )[1].split("\n}", 1)[0]
+        self.assertIn("request.frame() === page.mainFrame()", request_diagnostic_metadata)
+        self.assertIn("candidateRequestMethod(request.method())", request_diagnostic_metadata)
+        self.assertIn("targetFamily: candidatePolicyRouteFamilyFromUrl(request.url())", request_diagnostic_metadata)
+        request_target_relation = candidate_spec.split(
+            "function candidateRequestTargetRelation(", 1
+        )[1].split("\n}", 1)[0]
+        for relation in (
+            "source_family_match",
+            "target_family_match",
+            "source_and_target_family_match",
+            "other_family",
+            "unknown",
+            "not_applicable",
+        ):
+            self.assertIn(f'"{relation}"', request_target_relation)
+        request_method_type = candidate_spec.split("type CandidateRequestMethod =", 1)[1].split(";", 1)[0]
+        reporter_methods = candidate_reporter.split(
+            "const REQUEST_FAILURE_METHODS = new Set([", 1
+        )[1].split("]);", 1)[0]
+        self.assertEqual(
+            set(re.findall(r'"([A-Za-z]+)"', request_method_type)),
+            set(re.findall(r'"([A-Za-z]+)"', reporter_methods)),
+        )
+        for type_name, reporter_name in (
+            ("CandidateDepartureAction", "REQUEST_FAILURE_DEPARTURE_ACTIONS"),
+            ("CandidateRequestPageRelation", "REQUEST_FAILURE_PAGE_RELATIONS"),
+            ("CandidateRequestFrameRelation", "REQUEST_FAILURE_FRAME_RELATIONS"),
+            ("CandidateRequestTargetRelation", "REQUEST_FAILURE_TARGET_RELATIONS"),
+        ):
+            type_values = candidate_spec.split(f"type {type_name} =", 1)[1].split(";", 1)[0]
+            reporter_values = candidate_reporter.split(
+                f"const {reporter_name} = new Set([", 1
+            )[1].split("]);", 1)[0]
+            expected_values = set(re.findall(r'"([a-z][a-z0-9_]*)"', type_values))
+            if type_name == "CandidateDepartureAction":
+                expected_values.update({"not_applicable", "unavailable"})
+            self.assertEqual(
+                expected_values,
+                set(re.findall(r'"([a-z][a-z0-9_]*)"', reporter_values)),
+            )
+        departure_result_type = candidate_spec.split("type CandidateDepartureResult =", 1)[1].split(";", 1)[0]
+        departure_result_values = set(re.findall(r'"([a-z][a-z0-9_]*)"', departure_result_type))
+        departure_result_values.add("not_applicable")
+        reporter_results = candidate_reporter.split(
+            "const REQUEST_FAILURE_DEPARTURE_RESULTS = new Set([", 1
+        )[1].split("]);", 1)[0]
+        self.assertEqual(
+            departure_result_values,
+            set(re.findall(r'"([a-z][a-z0-9_]*)"', reporter_results)),
+        )
+        request_failure_emitter = candidate_spec.split(
+            "function emitCandidateRequestFailureDiagnostic(", 1
+        )[1].split("function candidateCspDirectiveCategory(", 1)[0]
+        self.assertIn("departure_checkpoint: diagnostic.departure?.checkpoint ?? \"none\"", request_failure_emitter)
+        self.assertIn("departure_action: diagnostic.departure?.action ?? \"not_applicable\"", request_failure_emitter)
+        self.assertIn("departure_result: diagnostic.departure?.result ?? \"not_applicable\"", request_failure_emitter)
+        self.assertIn("target_relation: candidateRequestTargetRelation(diagnostic)", request_failure_emitter)
+        self.assertNotIn("request.url()", request_failure_emitter)
         candidate_failure_classifier = candidate_spec.split("function candidateRequestFailureCode(", 1)[1].split(
             "\n}", 1
         )[0]
@@ -1461,6 +1522,9 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         self.assertIn("beginOwnedAction(page, action)", page_departure_helper)
         self.assertIn("endOwnedAction(scope)", page_departure_helper)
         self.assertIn("primaryFailure === undefined", page_departure_helper)
+        self.assertIn('departure.result = "completed"', page_departure_helper)
+        self.assertIn('departure.result = "failed"', page_departure_helper)
+        self.assertIn("departure.destinationFamily = candidatePolicyRouteFamilyFromPage(page)", page_departure_helper)
         self.assertIn('withCandidatePageDeparture(coverPage, "page_close"', candidate_spec)
         self.assertNotIn("await page.goto(", candidate_spec)
         self.assertNotIn("await adminPage.goto(", candidate_spec)
@@ -1598,6 +1662,19 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         self.assertIn("workflowApiTraceByContext.set(context, workflowApiTrace);", user_workflow)
         self.assertIn("workflowCheckpoint = \"setup_contexts\"", user_workflow)
         self.assertIn("workflowCheckpoint = \"match_schedule\"", user_workflow)
+        for departure_call in (
+            'withCandidatePageDeparture(coverPage, "navigation", () => coverPage.goto("/tournaments/new"), "cover_upload")',
+            'withCandidatePageDeparture(coverPage, "page_close", () => coverPage.close(), "cover_upload")',
+            'withCandidatePageDeparture(playerPage, "navigation", () => playerPage.goto("/profile/me"), "profile_edit")',
+            'withCandidatePageDeparture(playerPage, "navigation", () => playerPage.goto("/tournaments"), "registration_ui")',
+            '}, "registration_ui");',
+            'withCandidatePageDeparture(playerPage, "navigation", () => playerPage.reload(), "ready_check")',
+            'withCandidatePageDeparture(playerBracket, "navigation", () => playerBracket.goto(`/tournaments/${slug}/bracket`), "bracket_player_navigation")',
+            'withCandidatePageDeparture(organizerPage, "navigation", () => organizerPage.goto(`/tournaments/${slug}/bracket`), "bracket_organizer_navigation")',
+            'withCandidatePageDeparture(playerBracket, "navigation", () => playerBracket.reload(), "bracket_player_reload")',
+            'withCandidatePageDeparture(organizerPage, "navigation", () => organizerPage.reload(), "bracket_organizer_reload")',
+        ):
+            self.assertIn(departure_call, user_workflow)
         self.assertIn("emitCandidateWorkflowCheckpointDiagnostic(testInfo, workflowCheckpoint, workflowApiTrace, error);", user_workflow)
         csrf_helper = candidate_spec.split("async function csrf(", 1)[1].split(
             "async function apiJson", 1
@@ -1629,6 +1706,15 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         page_error_names = candidate_spec.split("function candidatePolicyPageErrorName(", 1)[1].split(
             "function candidatePolicyReactErrorCode(", 1
         )[0]
+        page_error_name_type = candidate_spec.split("type CandidatePolicyPageErrorName =", 1)[1].split(";", 1)[0]
+        page_error_name_values = set(re.findall(r'"([a-z][a-z0-9_]*)"', page_error_name_type))
+        reporter_page_error_names = candidate_reporter.split(
+            "const POLICY_STATE_PAGE_ERROR_NAMES = new Set([", 1
+        )[1].split("]);", 1)[0]
+        self.assertEqual(
+            page_error_name_values,
+            set(re.findall(r'"([a-z][a-z0-9_]*)"', reporter_page_error_names)),
+        )
         react_code = candidate_spec.split("function candidatePolicyReactErrorCode(", 1)[1].split(
             "function candidatePolicyPageErrorRouteFamily(", 1
         )[0]
@@ -1636,12 +1722,45 @@ class CandidateWorkflowContractTests(unittest.TestCase):
             "function candidatePolicyPageErrorDetailKey(", 1
         )[0]
         self.assertIn('case "Unhandled Promise Rejection":', page_error_names)
+        self.assertIn('if (constructor?.name === "DOMException") return "dom_exception";', page_error_names)
+        for name in (
+            "AbortError",
+            "InvalidStateError",
+            "NotFoundError",
+            "SecurityError",
+            "NetworkError",
+            "DataCloneError",
+            "NotReadableError",
+        ):
+            self.assertIn(f'case "{name}"', page_error_names)
+        self.assertIn('return "other"', page_error_names)
         self.assertIn("Error|TypeError|ReferenceError|RangeError|SyntaxError|URIError|EvalError|AggregateError", react_code)
         self.assertIn("^Minified React error #([1-9]\\d{0,3});", react_code)
         self.assertIn(
             "Number.isSafeInteger(value) && value >= 0 && value < 10_000_000 ? value + 1",
             web_error_location,
         )
+        asset_identity = candidate_spec.split(
+            "function candidatePolicyPageErrorSourceAssetSha256(", 1
+        )[1].split("\n}", 1)[0]
+        self.assertIn("parsedUrl.origin !== new URL(origin).origin", asset_identity)
+        self.assertIn("parsedUrl.pathname", asset_identity)
+        self.assertIn("createHash(\"sha256\").update(parsedUrl.pathname, \"utf8\").digest(\"hex\")", asset_identity)
+        self.assertIn("\\/_next\\/static\\/", asset_identity)
+        self.assertIn("\\.m?js$", asset_identity)
+        self.assertIn("source_asset_sha256: candidatePolicyPageErrorSourceAssetSha256(location.url)", web_error_location)
+        self.assertIn("detail.source_asset_sha256", candidate_spec.split(
+            "function candidatePolicyPageErrorDetailKey(", 1
+        )[1].split("\n}", 1)[0])
+        page_detail_type = candidate_spec.split("type CandidatePolicyPageErrorDetail = {", 1)[1].split(
+            "\n};", 1
+        )[0]
+        self.assertIn("source_asset_sha256: string | \"unavailable\"", page_detail_type)
+        page_detail_keys = candidate_reporter.split(
+            "const POLICY_STATE_PAGE_DETAIL_KEYS = new Set([", 1
+        )[1].split("]);", 1)[0]
+        self.assertIn('"source_asset_sha256"', page_detail_keys)
+        self.assertIn("expect(evidence.pageErrors).toBe(0);", candidate_spec)
         checkpoint_type = candidate_spec.split("type CandidateWorkflowCheckpoint =", 1)[1].split(";", 1)[0]
         spec_checkpoints = set(re.findall(r'"([a-z][a-z0-9_]*)"', checkpoint_type))
         reporter_checkpoint_block = candidate_reporter.split(
@@ -1695,11 +1814,11 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         schedule_refresh_steps = (
             'await apiJson(organizer, "PATCH", `/tournaments/${slug}/matches/${match!.id}/schedule`',
             "expect(backgroundBracketRequests).toBe(0);",
-            'await withCandidatePageDeparture(playerBracket, "navigation", () => playerBracket.reload());',
+            'await withCandidatePageDeparture(playerBracket, "navigation", () => playerBracket.reload(), "bracket_player_reload");',
             'workflowCheckpoint = "bracket_schedule_display";',
             'await expect.poll(async () => playerBracket.locator("time[datetime]")',
             'workflowCheckpoint = "bracket_organizer_reload";',
-            'await withCandidatePageDeparture(organizerPage, "navigation", () => organizerPage.reload());',
+            'await withCandidatePageDeparture(organizerPage, "navigation", () => organizerPage.reload(), "bracket_organizer_reload");',
             'await expect(organizerMatchCards).toHaveCount(1);',
             "const organizerMatchCard = organizerMatchCards.first();",
             'await expect(organizerMatchCard.getByRole("button", { name: "ОК" })).toBeVisible();',
