@@ -3446,15 +3446,34 @@ jobs:
           cache: npm
           cache-dependency-path: target-source/platform/apps/platform_web/package-lock.json
 
-      - name: Install candidate browser test dependencies
+      - name: Install candidate Node dependencies
+        timeout-minutes: 10
+        working-directory: target-source/platform/apps/platform_web
+        run: |
+          set -euo pipefail
+          printf 'CANDIDATE_PREP role=target phase=npm_ci event=start utc=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          npm ci
+          printf 'CANDIDATE_PREP role=target phase=npm_ci event=finish utc=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+      - name: Install candidate Playwright browsers and OS dependencies
+        timeout-minutes: 20
         working-directory: target-source/platform/apps/platform_web
         env:
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/platform-candidate-playwright-browsers
         run: |
           set -euo pipefail
-          npm ci
+          printf 'CANDIDATE_PREP role=target phase=playwright_install event=start utc=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           ./node_modules/.bin/playwright install --with-deps chromium webkit
+          printf 'CANDIDATE_PREP role=target phase=playwright_install event=finish utc=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+      - name: Install candidate NSS tools
+        timeout-minutes: 5
+        working-directory: target-source/platform/apps/platform_web
+        run: |
+          set -euo pipefail
+          printf 'CANDIDATE_PREP role=target phase=nss_tools event=start utc=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           sudo apt-get install -y --no-install-recommends libnss3-tools
+          printf 'CANDIDATE_PREP role=target phase=nss_tools event=finish utc=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
       - name: Verify and safely materialize the exact release artifact
         id: candidate_artifact
@@ -3953,15 +3972,34 @@ jobs:
           cache: npm
           cache-dependency-path: target-source/platform/apps/platform_web/package-lock.json
 
-      - name: Install browser test dependencies
+      - name: Install baseline Node dependencies
+        timeout-minutes: 10
+        working-directory: target-source/platform/apps/platform_web
+        run: |
+          set -euo pipefail
+          printf 'CANDIDATE_PREP role=baseline phase=npm_ci event=start utc=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          npm ci
+          printf 'CANDIDATE_PREP role=baseline phase=npm_ci event=finish utc=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+      - name: Install baseline Playwright browsers and OS dependencies
+        timeout-minutes: 20
         working-directory: target-source/platform/apps/platform_web
         env:
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/platform-baseline-playwright-browsers
         run: |
           set -euo pipefail
-          npm ci
+          printf 'CANDIDATE_PREP role=baseline phase=playwright_install event=start utc=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           ./node_modules/.bin/playwright install --with-deps chromium webkit
+          printf 'CANDIDATE_PREP role=baseline phase=playwright_install event=finish utc=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+      - name: Install baseline NSS tools
+        timeout-minutes: 5
+        working-directory: target-source/platform/apps/platform_web
+        run: |
+          set -euo pipefail
+          printf 'CANDIDATE_PREP role=baseline phase=nss_tools event=start utc=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           sudo apt-get install -y --no-install-recommends libnss3-tools
+          printf 'CANDIDATE_PREP role=baseline phase=nss_tools event=finish utc=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
       - name: Authenticate and extract exact archive handoff
         id: handoff

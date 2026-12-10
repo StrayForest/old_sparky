@@ -434,20 +434,48 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         browser_cache_cases = (
             (
                 target,
-                "Install candidate browser test dependencies",
+                (
+                    ("Install candidate Node dependencies", 10, "npm_ci", "npm ci"),
+                    (
+                        "Install candidate Playwright browsers and OS dependencies",
+                        20,
+                        "playwright_install",
+                        "./node_modules/.bin/playwright install --with-deps chromium webkit",
+                    ),
+                    (
+                        "Install candidate NSS tools",
+                        5,
+                        "nss_tools",
+                        "sudo apt-get install -y --no-install-recommends libnss3-tools",
+                    ),
+                ),
                 "Run full journeys against the immutable candidate artifact",
                 "platform-candidate-playwright-browsers",
                 "Verify and safely materialize the exact release artifact",
             ),
             (
                 baseline,
-                "Install browser test dependencies",
+                (
+                    ("Install baseline Node dependencies", 10, "npm_ci", "npm ci"),
+                    (
+                        "Install baseline Playwright browsers and OS dependencies",
+                        20,
+                        "playwright_install",
+                        "./node_modules/.bin/playwright install --with-deps chromium webkit",
+                    ),
+                    (
+                        "Install baseline NSS tools",
+                        5,
+                        "nss_tools",
+                        "sudo apt-get install -y --no-install-recommends libnss3-tools",
+                    ),
+                ),
                 "Run the full journey suite against the exact active baseline E artifact",
                 "platform-baseline-playwright-browsers",
                 "Authenticate and extract exact archive handoff",
             ),
         )
-        for block, install_name, acceptance_name, cache_name, materialize_name in browser_cache_cases:
+        for block, install_steps, acceptance_name, cache_name, materialize_name in browser_cache_cases:
             self.assertIn("POSTGRES_DB: platformdb_test", block)
             self.assertIn("POSTGRES_USER: platform_candidate", block)
             self.assertIn(
@@ -465,13 +493,19 @@ class CandidateWorkflowContractTests(unittest.TestCase):
                 block,
             )
             cache_binding = f"PLAYWRIGHT_BROWSERS_PATH: ${{{{ runner.temp }}}}/{cache_name}"
-            install_step = _named_step_block(block, install_name)
             acceptance_step = _named_step_block(block, acceptance_name)
             materialize_step = _named_step_block(block, materialize_name)
-            self.assertIn(cache_binding, install_step)
             self.assertIn(cache_binding, acceptance_step)
             self.assertIn("platform_candidate_acceptance.py", acceptance_step)
-            self.assertLess(block.index(install_name), block.index(materialize_name))
+            for install_name, timeout, phase, command in install_steps:
+                install_step = _named_step_block(block, install_name)
+                self.assertIn(f"timeout-minutes: {timeout}", install_step)
+                self.assertIn(command, install_step)
+                self.assertIn(f"phase={phase} event=start", install_step)
+                self.assertIn(f"phase={phase} event=finish", install_step)
+                self.assertLess(block.index(install_name), block.index(materialize_name))
+                if phase == "playwright_install":
+                    self.assertIn(cache_binding, install_step)
             self.assertLess(block.index(materialize_name), block.index(acceptance_name))
             self.assertNotIn(cache_name, materialize_step)
             self.assertIn("total\": 10, \"passed\": 10, \"failed\": 0, \"skipped\": 0, \"flaky\": 0", self.source)
