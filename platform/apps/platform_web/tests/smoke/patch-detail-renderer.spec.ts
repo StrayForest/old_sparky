@@ -153,6 +153,55 @@ test("four parsed patch DTOs render correct hero and ability ownership at mobile
     canonical_entity_names: ["Charged Shot", "Split Shot", "Rain of Arrows", "Superior Duration"],
   };
   expect(patchAcceptanceIssues(referencedCanonicalEntities)).toEqual([]);
+  const nestedDoormanChange = (
+    changes: string[],
+    changeReferences?: PlatformPatchSection["change_references"],
+    kind: PlatformPatchSection["kind"] = "item",
+    canonicalEntityNames: string[] = ["Doorman"],
+  ): PlatformPatchDetail => ({
+    ...acceptanceDetail(
+      "[Items]\nRestorative Locket: nested hero change",
+      changes,
+      {
+        kind,
+        title: "Restorative Locket",
+        item_name: "Restorative Locket",
+        change_references: changeReferences,
+      },
+    ),
+    canonical_entity_names: canonicalEntityNames,
+  });
+  const referencedNestedDoormanChange = nestedDoormanChange(
+    ["Doorman: Заряд больше не восстанавливается"],
+    [{ change_index: 0, entities: [{ kind: "hero", name: "The Doorman" }] }],
+  );
+  expect(patchAcceptanceIssues(referencedNestedDoormanChange)).not.toContain("detached_owner_or_header");
+  expect(patchAcceptanceIssues(nestedDoormanChange(
+    ["The Doorman: Заряд больше не восстанавливается"],
+    [{ change_index: 0, entities: [{ kind: "hero", name: "The Doorman" }] }],
+    "item",
+    ["The Doorman"],
+  ))).not.toContain("detached_owner_or_header");
+  expect(patchAcceptanceIssues(nestedDoormanChange(
+    ["Doorman: Заряд больше не восстанавливается"],
+  ))).toContain("detached_owner_or_header");
+  expect(patchAcceptanceIssues(nestedDoormanChange(
+    ["Doorman: Заряд больше не восстанавливается"],
+    [{ change_index: 1, entities: [{ kind: "hero", name: "The Doorman" }] }],
+  ))).toContain("detached_owner_or_header");
+  expect(patchAcceptanceIssues(nestedDoormanChange(
+    ["Doorman: Заряд больше не восстанавливается"],
+    [{ change_index: 0, entities: [{ kind: "hero", name: "Solomon" }] }],
+  ))).toContain("detached_owner_or_header");
+  expect(patchAcceptanceIssues(nestedDoormanChange(
+    ["Doorman: Заряд больше не восстанавливается"],
+    [{ change_index: 0, entities: [{ kind: "hero", name: "The Doorman" }] }],
+    "general",
+  ))).toContain("detached_owner_or_header");
+  expect(patchAcceptanceIssues(nestedDoormanChange(
+    ["Doorman:"],
+    [{ change_index: 0, entities: [{ kind: "hero", name: "The Doorman" }] }],
+  ))).toContain("detached_owner_or_header");
   expect(patchAcceptanceIssues(acceptanceDetail(
     "[General]\nCooldown reduced by 2 seconds\n[Items]",
     ["Перезарядка reduced by 2 seconds"],

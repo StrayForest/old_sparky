@@ -25,11 +25,16 @@ const OWNER_OR_SECTION_LABELS = [
 const BASELINE_WORD = "(?:обычн\\p{L}*|базов\\p{L}*|прежн\\p{L}*|нормальн\\p{L}*|исходн\\p{L}*)";
 const MIXED_ENGLISH_PATCH_WORD = /\b(?:now|from|to|by|per|with|for|increased?|reduced?|decreased?|improved?|lowered?|raised?|removed?|added|fixed|deals?|grants?|gains?|loses?|less|more|better|worse|effective|effectively|damage|cooldown|duration|range|radius|speed|health|healing|resist(?:ance)?|scaling|increases?|reduces?|decreases?|changed|base|fire|rate|bullets?|shots?|seconds?|minutes?)\b/iu;
 
-type PatchRow = { section: PlatformPatchSection; change: string; abilityName?: string };
+type PatchRow = {
+  section: PlatformPatchSection;
+  change: string;
+  sectionChangeIndex?: number;
+  abilityName?: string;
+};
 
 function allRows(patch: PlatformPatchDetail): PatchRow[] {
   return patch.sections.flatMap((section) => [
-    ...section.changes.map((change) => ({ section, change })),
+    ...section.changes.map((change, sectionChangeIndex) => ({ section, change, sectionChangeIndex })),
     ...section.abilities.flatMap((ability) => ability.changes.map((change) => ({
       section,
       change,
@@ -107,14 +112,37 @@ function hasSubstantiveEnglish(value: string, labels: string[]): boolean {
   return MIXED_ENGLISH_PATCH_WORD.test(remaining);
 }
 
-function isDetachedOwnerOrHeader(change: string, labels: string[]): boolean {
+function normalizedHeroReferenceName(value: string): string {
+  return value.trim().replace(/^the\s+/iu, "").toLocaleLowerCase();
+}
+
+function hasReferencedNestedHeroPrefix(row: PatchRow, label: string, change: string): boolean {
+  if (row.section.kind !== "item" || row.sectionChangeIndex === undefined) return false;
+  const prefix = new RegExp(`^${escapeRegex(label)}\\s*(?::|[—–-])\\s*`, "iu").exec(change);
+  if (!prefix || !change.slice(prefix[0].length).trim()) return false;
+  return row.section.change_references?.some((reference) => (
+    reference.change_index === row.sectionChangeIndex
+    && reference.entities.some((entity) => (
+      entity.kind === "hero"
+      && (
+        entity.name.trim().toLocaleLowerCase() === label.trim().toLocaleLowerCase()
+        || normalizedHeroReferenceName(entity.name) === label.trim().toLocaleLowerCase()
+      )
+    ))
+  )) ?? false;
+}
+
+function isDetachedOwnerOrHeader(row: PatchRow, change: string, labels: string[]): boolean {
   const trimmed = change.trim();
   if (/^(?:general|heroes|items|objectives|mid[- ]boss|street brawl|общие изменения|герои|предметы)\s*:?\s*$/iu.test(trimmed)) {
     return true;
   }
   for (const label of labels) {
     if (!label || label.length < 3) continue;
-    if (new RegExp(`^${escapeRegex(label)}\\s*(?::|[—–-])`, "iu").test(trimmed)) return true;
+    if (new RegExp(`^${escapeRegex(label)}\\s*(?::|[—–-])`, "iu").test(trimmed)) {
+      if (hasReferencedNestedHeroPrefix(row, label, trimmed)) continue;
+      return true;
+    }
   }
   return /(?:^|\s)(?:general|heroes|items|objectives|предметы|герои)\s*:\s*$/iu.test(trimmed);
 }
@@ -220,7 +248,7 @@ export function patchAcceptanceIssues(patch: PlatformPatchDetail): PatchAcceptan
     const { change } = row;
     const trimmed = change.trim();
     if (RAW_STEAM_MARKUP.test(change)) issues.add("steam_markup");
-    if (isDetachedOwnerOrHeader(trimmed, labels)) issues.add("detached_owner_or_header");
+    if (isDetachedOwnerOrHeader(row, trimmed, labels)) issues.add("detached_owner_or_header");
     // Canonical names, recognized abbreviations/units and numeric-only rows
     // may remain English; substantive Latin prose must be localized.
     if (hasSubstantiveEnglish(trimmed, labels)) issues.add("untranslated_change");
