@@ -98,6 +98,8 @@ type RequestEvidence = {
   consoleErrors: number;
   cspViolations: number;
   pageErrorGroups: Map<CandidatePolicyPageErrorClass, number>;
+  pageErrorDetailGroups: Map<string, CandidatePolicyPageErrorDetail>;
+  pageErrorLocations: WeakMap<Error, CandidatePolicyPageErrorLocation>;
   consoleErrorGroups: Map<string, CandidatePolicyConsoleEntry>;
   pageErrorsTruncated: boolean;
   consoleErrorsTruncated: boolean;
@@ -337,6 +339,48 @@ type CandidateApiOperation =
 
 type CandidatePolicyConsoleCategory = "csp" | "resource_http" | "next_rsc_fallback" | "hydration" | "network" | "other";
 type CandidatePolicyPageErrorClass = "syntax_error" | "type_error" | "reference_error" | "range_error" | "error" | "other" | "unavailable";
+type CandidatePolicyPageErrorName =
+  | "error"
+  | "type_error"
+  | "reference_error"
+  | "range_error"
+  | "syntax_error"
+  | "uri_error"
+  | "eval_error"
+  | "aggregate_error"
+  | "dom_exception"
+  | "unhandled_rejection"
+  | "other"
+  | "unavailable";
+type CandidatePolicyPageErrorRouteFamily =
+  | "home"
+  | "tournament_list"
+  | "tournament_detail"
+  | "bracket"
+  | "admin"
+  | "patch_detail"
+  | "other_local"
+  | "external"
+  | "unknown"
+  | "not_applicable";
+type CandidatePolicyPageErrorSourceFamily =
+  | "next_static"
+  | "next_runtime"
+  | "same_origin_other"
+  | "external"
+  | "inline"
+  | "unknown";
+type CandidatePolicyPageErrorDetail = {
+  error_name: CandidatePolicyPageErrorName;
+  react_error_code: number | "none";
+  navigation_checkpoint: CandidatePublicNavigationCheckpoint | "none";
+  route_family: CandidatePolicyPageErrorRouteFamily;
+  source_family: CandidatePolicyPageErrorSourceFamily;
+  source_line: number | "unavailable";
+  source_column: number | "unavailable";
+  count: number;
+};
+type CandidatePolicyPageErrorLocation = Pick<CandidatePolicyPageErrorDetail, "source_family" | "source_line" | "source_column">;
 type CandidatePolicyConsoleEntry = {
   category: CandidatePolicyConsoleCategory;
   family: CandidateRequestFailureFamily | "unavailable";
@@ -456,6 +500,7 @@ type CandidatePolicyStateDiagnostic = {
   console_errors: CandidatePolicyConsoleEntry[];
   page_truncated: boolean;
   page_errors: Array<{ error_class: CandidatePolicyPageErrorClass; count: number }>;
+  page_error_details: CandidatePolicyPageErrorDetail[];
 };
 
 type CandidateWorkflowCheckpointDiagnostic = {
@@ -536,7 +581,7 @@ function safeHttpStatus(status: number): number | "invalid" {
 
 function candidatePolicyPageErrorClass(error: unknown): CandidatePolicyPageErrorClass {
   if (!(error instanceof Error)) return "unavailable";
-  switch (error.name) {
+  switch (error.name.split(":", 1)[0]?.trim()) {
     case "SyntaxError": return "syntax_error";
     case "TypeError": return "type_error";
     case "ReferenceError": return "reference_error";
@@ -544,6 +589,139 @@ function candidatePolicyPageErrorClass(error: unknown): CandidatePolicyPageError
     case "Error": return "error";
     default: return "other";
   }
+}
+
+function candidatePolicyErrorProperty(error: unknown, property: "name" | "message"): string | null {
+  if (typeof error !== "object" || error === null) return null;
+  try {
+    const value = (error as Record<string, unknown>)[property];
+    return typeof value === "string" ? value.slice(0, 512) : null;
+  } catch {
+    return null;
+  }
+}
+
+function candidatePolicyPageErrorName(error: unknown): CandidatePolicyPageErrorName {
+  const name = candidatePolicyErrorProperty(error, "name");
+  const normalizedName = name?.split(":", 1)[0]?.trim();
+  if (!normalizedName) return "unavailable";
+  if (typeof error === "object" && error !== null) {
+    try {
+      const constructor = (error as { constructor?: { name?: unknown } }).constructor;
+      if (constructor?.name === "DOMException") return "dom_exception";
+    } catch { /* fall through to the closed name mapping */ }
+  }
+  switch (normalizedName) {
+    case "Error": return "error";
+    case "TypeError": return "type_error";
+    case "ReferenceError": return "reference_error";
+    case "RangeError": return "range_error";
+    case "SyntaxError": return "syntax_error";
+    case "URIError": return "uri_error";
+    case "EvalError": return "eval_error";
+    case "AggregateError": return "aggregate_error";
+    case "DOMException":
+    case "AbortError":
+    case "NotAllowedError":
+    case "NotFoundError":
+    case "QuotaExceededError":
+    case "SecurityError": return "dom_exception";
+    case "Unhandled Promise Rejection":
+    case "UnhandledRejection":
+    case "UnhandledPromiseRejection":
+    case "UnhandledPromiseRejectionError": return "unhandled_rejection";
+    default: return "other";
+  }
+}
+
+function candidatePolicyReactErrorCode(error: unknown): number | "none" {
+  const message = candidatePolicyErrorProperty(error, "message");
+  const reactMessage = message?.replace(
+    /^(?:Error|TypeError|ReferenceError|RangeError|SyntaxError|URIError|EvalError|AggregateError): /u,
+    "",
+  );
+  const match = reactMessage ? /^Minified React error #([1-9]\d{0,3});/u.exec(reactMessage) : null;
+  return match ? Number(match[1]) : "none";
+}
+
+function candidatePolicyPageErrorRouteFamily(page: Page): CandidatePolicyPageErrorRouteFamily {
+  try {
+    const rawPageUrl = page.url();
+    if (rawPageUrl.length > 4096) return "unknown";
+    const pageUrl = new URL(rawPageUrl);
+    if (pageUrl.protocol !== "http:" && pageUrl.protocol !== "https:") return "unknown";
+    if (pageUrl.origin !== new URL(origin).origin) return "external";
+    const route = pageUrl.pathname;
+    if (route === "/") return "home";
+    if (/^\/tournaments\/?$/u.test(route)) return "tournament_list";
+    if (/^\/tournaments\/[^/]+\/bracket\/?$/u.test(route)) return "bracket";
+    if (/^\/tournaments\/[^/]+\/?$/u.test(route)) return "tournament_detail";
+    if (/^\/admin\/?$/u.test(route)) return "admin";
+    if (/^\/patches\/[^/]+\/?$/u.test(route)) return "patch_detail";
+    return "other_local";
+  } catch {
+    return "unknown";
+  }
+}
+
+function candidatePolicyPageErrorSourceFamily(sourceUrl: string): CandidatePolicyPageErrorSourceFamily {
+  if (!sourceUrl || sourceUrl.length > 4096) return "unknown";
+  if (sourceUrl.startsWith("blob:") || sourceUrl.startsWith("data:")) return "inline";
+  if (sourceUrl.startsWith("webpack-internal://") || sourceUrl.startsWith("webpack://")) return "next_runtime";
+  try {
+    const parsedUrl = new URL(sourceUrl);
+    if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") return "unknown";
+    if (parsedUrl.origin !== new URL(origin).origin) return "external";
+    if (parsedUrl.pathname.startsWith("/_next/static/")) return "next_static";
+    if (parsedUrl.pathname.startsWith("/_next/")) return "next_runtime";
+    return "same_origin_other";
+  } catch {
+    return "unknown";
+  }
+}
+
+function candidatePolicyPageErrorLocation(location: { url: string; line: number; column: number }): CandidatePolicyPageErrorLocation {
+  const boundedCoordinate = (value: number): number | "unavailable" => (
+    Number.isSafeInteger(value) && value >= 0 && value < 10_000_000 ? value + 1 : "unavailable"
+  );
+  return {
+    source_family: candidatePolicyPageErrorSourceFamily(location.url),
+    source_line: boundedCoordinate(location.line),
+    source_column: boundedCoordinate(location.column),
+  };
+}
+
+function candidatePolicyPageErrorDetailKey(detail: CandidatePolicyPageErrorDetail): string {
+  return [
+    detail.error_name,
+    detail.react_error_code,
+    detail.navigation_checkpoint,
+    detail.route_family,
+    detail.source_family,
+    detail.source_line,
+    detail.source_column,
+  ].join(":");
+}
+
+function candidatePolicyPageErrorDetail(
+  evidence: RequestEvidence,
+  page: Page,
+  error: unknown,
+): CandidatePolicyPageErrorDetail {
+  const navigation = evidence.activePageImageNavigation.get(page);
+  const errorLocation = error instanceof Error ? evidence.pageErrorLocations.get(error) : undefined;
+  return {
+    error_name: candidatePolicyPageErrorName(error),
+    react_error_code: candidatePolicyReactErrorCode(error),
+    navigation_checkpoint: navigation?.checkpoint ?? "none",
+    route_family: navigation ? "not_applicable" : candidatePolicyPageErrorRouteFamily(page),
+    ...(errorLocation ?? {
+      source_family: "unknown" as const,
+      source_line: "unavailable" as const,
+      source_column: "unavailable" as const,
+    }),
+    count: 1,
+  };
 }
 
 function candidatePolicyConsoleFailure(text: string): Omit<CandidatePolicyConsoleEntry, "count"> {
@@ -571,7 +749,7 @@ function candidatePolicyConsoleFailure(text: string): Omit<CandidatePolicyConsol
   return { category: "other", family: "unavailable", http_status: "unavailable" };
 }
 
-function recordCandidatePolicyPageError(evidence: RequestEvidence, error: unknown): void {
+function recordCandidatePolicyPageError(evidence: RequestEvidence, page: Page, error: unknown): void {
   if (evidence.pageErrors >= 255) {
     evidence.pageErrorsTruncated = true;
     return;
@@ -585,6 +763,20 @@ function recordCandidatePolicyPageError(evidence: RequestEvidence, error: unknow
     evidence.pageErrorGroups.set(errorClass, count + 1);
   } else if (evidence.pageErrorGroups.size < 4) {
     evidence.pageErrorGroups.set(errorClass, 1);
+  } else {
+    evidence.pageErrorsTruncated = true;
+  }
+  const detail = candidatePolicyPageErrorDetail(evidence, page, error);
+  const detailKey = candidatePolicyPageErrorDetailKey(detail);
+  const existingDetail = evidence.pageErrorDetailGroups.get(detailKey);
+  if (existingDetail) {
+    if (existingDetail.count >= 255) {
+      evidence.pageErrorsTruncated = true;
+    } else {
+      existingDetail.count += 1;
+    }
+  } else if (evidence.pageErrorDetailGroups.size < 4) {
+    evidence.pageErrorDetailGroups.set(detailKey, detail);
   } else {
     evidence.pageErrorsTruncated = true;
   }
@@ -1342,6 +1534,8 @@ function emitCandidatePolicyStateDiagnostic(evidence: RequestEvidence): void {
     const pageErrors = [...evidence.pageErrorGroups.entries()]
       .sort(([left], [right]) => left.localeCompare(right))
       .map(([error_class, count]) => ({ error_class, count }));
+    const pageErrorDetails = [...evidence.pageErrorDetailGroups.values()]
+      .sort((left, right) => candidatePolicyPageErrorDetailKey(left).localeCompare(candidatePolicyPageErrorDetailKey(right)));
     const payload: CandidatePolicyStateDiagnostic = {
       project: evidence.project,
       journey: evidence.journey,
@@ -1355,6 +1549,7 @@ function emitCandidatePolicyStateDiagnostic(evidence: RequestEvidence): void {
       console_errors: consoleErrors,
       page_truncated: evidence.pageErrorsTruncated,
       page_errors: pageErrors,
+      page_error_details: pageErrorDetails,
     };
     console.info("[candidate-policy-state-diagnostic] ", JSON.stringify(payload));
   } catch {
@@ -1821,6 +2016,8 @@ async function attachPolicy(context: BrowserContext, testInfo: TestInfo): Promis
     consoleErrors: 0,
     cspViolations: 0,
     pageErrorGroups: new Map(),
+    pageErrorDetailGroups: new Map(),
+    pageErrorLocations: new WeakMap(),
     consoleErrorGroups: new Map(),
     pageErrorsTruncated: false,
     consoleErrorsTruncated: false,
@@ -1982,8 +2179,14 @@ async function attachPolicy(context: BrowserContext, testInfo: TestInfo): Promis
     evidence.pageImageFailuresTruncated.clear();
     evidence.requestCancellationTracker.clearContext();
   });
+  context.on("weberror", (webError) => {
+    try {
+      const error = webError.error();
+      evidence.pageErrorLocations.set(error, candidatePolicyPageErrorLocation(webError.location()));
+    } catch { /* location metadata never replaces the strict pageerror policy */ }
+  });
   context.on("page", (page) => {
-    page.on("pageerror", (error) => { recordCandidatePolicyPageError(evidence, error); });
+    page.on("pageerror", (error) => { recordCandidatePolicyPageError(evidence, page, error); });
     page.on("console", (message) => {
       if (message.type() === "error") recordCandidatePolicyConsoleError(evidence, message.text());
     });
@@ -2243,9 +2446,13 @@ function candidateWorkflowCleanupStatus(status: number): number | "unavailable" 
   return typeof safeStatus === "number" ? safeStatus : "unavailable";
 }
 
-async function csrf(context: BrowserContext, cleanupTrace?: CandidateWorkflowCleanupTrace): Promise<string> {
+async function csrf(
+  context: BrowserContext,
+  cleanupTrace?: CandidateWorkflowCleanupTrace,
+  forceFresh = false,
+): Promise<string> {
   const cached = csrfByContext.get(context);
-  if (cached) return cached;
+  if (cached && !forceFresh) return cached;
   const response = await context.request.get(`${origin}/api/v1/auth/csrf`);
   const actualStatus = response.status();
   if (cleanupTrace) cleanupTrace.actual_status = candidateWorkflowCleanupStatus(actualStatus);
@@ -2380,7 +2587,7 @@ async function logout(
     actual_status: "unavailable",
   };
   try {
-    const token = await csrf(context, trace);
+    const token = await csrf(context, trace, true);
     trace.stage = "logout_request";
     trace.expected_status = 204;
     trace.actual_status = "unavailable";

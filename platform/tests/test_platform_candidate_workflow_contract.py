@@ -1565,7 +1565,7 @@ class CandidateWorkflowContractTests(unittest.TestCase):
             self.assertIn(signature, policy_classifier)
         self.assertIn('return { category: "other"', policy_classifier)
         policy_listener = candidate_spec.split("async function attachPolicy(", 1)[1].split("\n}\n", 1)[0]
-        self.assertIn('page.on("pageerror", (error) => { recordCandidatePolicyPageError(evidence, error); });', policy_listener)
+        self.assertIn('page.on("pageerror", (error) => { recordCandidatePolicyPageError(evidence, page, error); });', policy_listener)
         self.assertIn("recordCandidatePolicyConsoleError(evidence, message.text())", policy_listener)
         assert_policy = candidate_spec.split("async function assertPolicy(", 1)[1].split("\n}\n", 1)[0]
         self.assertIn("emitCandidatePolicyStateDiagnostic(evidence)", assert_policy)
@@ -1599,6 +1599,49 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         self.assertIn("workflowCheckpoint = \"setup_contexts\"", user_workflow)
         self.assertIn("workflowCheckpoint = \"match_schedule\"", user_workflow)
         self.assertIn("emitCandidateWorkflowCheckpointDiagnostic(testInfo, workflowCheckpoint, workflowApiTrace, error);", user_workflow)
+        csrf_helper = candidate_spec.split("async function csrf(", 1)[1].split(
+            "async function apiJson", 1
+        )[0]
+        logout_helper = candidate_spec.split("async function logout(", 1)[1].split(
+            'test("candidate:artifact-identity"', 1
+        )[0]
+        self.assertIn("forceFresh = false", csrf_helper)
+        self.assertIn("if (cached && !forceFresh) return cached;", csrf_helper)
+        self.assertIn("await csrf(context, trace, true)", logout_helper)
+        self.assertLess(
+            logout_helper.index("await csrf(context, trace, true)"),
+            logout_helper.index('context.request.post(`${origin}/api/v1/auth/logout`'),
+        )
+        policy_context = candidate_spec.split("async function attachPolicy(", 1)[1].split(
+            "return evidence;", 1
+        )[0]
+        self.assertIn('context.on("weberror", (webError) => {', policy_context)
+        self.assertIn("evidence.pageErrorLocations.set(error, candidatePolicyPageErrorLocation(webError.location()))", policy_context)
+        self.assertEqual(policy_context.count('page.on("pageerror"'), 1)
+        self.assertIn("recordCandidatePolicyPageError(evidence, page, error)", policy_context)
+        policy_state_emitter = candidate_spec.split(
+            "function emitCandidatePolicyStateDiagnostic(", 1
+        )[1].split("function candidateWorkflowErrorClass(", 1)[0]
+        self.assertIn("page_error_details: pageErrorDetails", policy_state_emitter)
+        self.assertIn("candidatePolicyPageErrorDetailKey(left).localeCompare", policy_state_emitter)
+        self.assertIn("evidence.pageErrorDetailGroups.size < 4", candidate_spec)
+        self.assertIn("expect(evidence.pageErrors).toBe(0);", candidate_spec)
+        page_error_names = candidate_spec.split("function candidatePolicyPageErrorName(", 1)[1].split(
+            "function candidatePolicyReactErrorCode(", 1
+        )[0]
+        react_code = candidate_spec.split("function candidatePolicyReactErrorCode(", 1)[1].split(
+            "function candidatePolicyPageErrorRouteFamily(", 1
+        )[0]
+        web_error_location = candidate_spec.split("function candidatePolicyPageErrorLocation(", 1)[1].split(
+            "function candidatePolicyPageErrorDetailKey(", 1
+        )[0]
+        self.assertIn('case "Unhandled Promise Rejection":', page_error_names)
+        self.assertIn("Error|TypeError|ReferenceError|RangeError|SyntaxError|URIError|EvalError|AggregateError", react_code)
+        self.assertIn("^Minified React error #([1-9]\\d{0,3});", react_code)
+        self.assertIn(
+            "Number.isSafeInteger(value) && value >= 0 && value < 10_000_000 ? value + 1",
+            web_error_location,
+        )
         checkpoint_type = candidate_spec.split("type CandidateWorkflowCheckpoint =", 1)[1].split(";", 1)[0]
         spec_checkpoints = set(re.findall(r'"([a-z][a-z0-9_]*)"', checkpoint_type))
         reporter_checkpoint_block = candidate_reporter.split(

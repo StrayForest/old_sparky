@@ -1498,6 +1498,39 @@ const policyStatePayload = (overrides = {}) => ({
   ],
   page_truncated: false,
   ...overrides,
+  page_error_details: overrides.page_error_details ?? (overrides.page_errors
+    ? overrides.page_errors.map((entry) => ({
+      error_name: entry.error_class,
+      react_error_code: "none",
+      navigation_checkpoint: "none",
+      route_family: "unknown",
+      source_family: "unknown",
+      source_line: "unavailable",
+      source_column: "unavailable",
+      count: entry.count,
+    }))
+    : [
+      {
+        error_name: "type_error",
+        react_error_code: 418,
+        navigation_checkpoint: "none",
+        route_family: "home",
+        source_family: "next_static",
+        source_line: 12345,
+        source_column: 67,
+        count: 1,
+      },
+      {
+        error_name: "reference_error",
+        react_error_code: "none",
+        navigation_checkpoint: "none",
+        route_family: "home",
+        source_family: "unknown",
+        source_line: "unavailable",
+        source_column: "unavailable",
+        count: 1,
+      },
+    ]),
 });
 const policyStatePayloadFor = (journey, project, overrides = {}) => policyStatePayload({
   project,
@@ -1520,13 +1553,16 @@ const policyStateFailure = policyStateFailureReport(policyStateTitle, "failed", 
   policyStateEvent(policyStatePayload(), policyStateTitle),
 ]);
 assert.equal(policyStateFailure.status, "failed");
+assert.deepEqual(policyStateFailure.test_counts, { total: 10, passed: 9, failed: 1, skipped: 0, flaky: 0 });
 assert.equal((reporterOutput.match(/\[candidate-policy-state-diagnostic-safe\]/gu) ?? []).length, 2);
 assert.ok(reporterOutput.includes(
   "[candidate-policy-state-diagnostic-safe] journey=candidate:anonymous-public-routes@desktop-chromium"
   + " project=desktop-chromium checkpoint=assert_policy external_origin_count=1 failed_local_count=2"
   + " page_error_count=2 console_error_count=3 csp_violation_count=4"
   + " console_truncated=false console_errors=csp:unavailable:unavailable:1,resource_http:content_api:503:2"
-  + " page_truncated=false page_errors=type_error:1,reference_error:1\n",
+  + " page_truncated=false page_errors=type_error:1,reference_error:1"
+  + " page_error_details=type_error:418:none:home:next_static:12345:67:1"
+  + ",reference_error:none:none:home:unknown:unavailable:unavailable:1\n",
 ));
 assert.doesNotMatch(reporterOutput, /candidate-policy-state-diagnostic\] /u);
 
@@ -1638,6 +1674,21 @@ const maxPageGroups = [
   "reference_error",
   "range_error",
 ].map((error_class) => ({ error_class, count: 63 }));
+const maxPageErrorDetails = [
+  ["aggregate_error", 9999, "admin_navigation", "not_applicable", "same_origin_other", 10_000_000, 10_000_000],
+  ["unhandled_rejection", "none", "home_mobile_navigation", "not_applicable", "next_runtime", 10_000_000, 10_000_000],
+  ["dom_exception", 9999, "tournament_hard_reload", "not_applicable", "external", "unavailable", "unavailable"],
+  ["uri_error", "none", "none", "external", "inline", "unavailable", "unavailable"],
+].map(([error_name, react_error_code, navigation_checkpoint, route_family, source_family, source_line, source_column]) => ({
+  error_name,
+  react_error_code,
+  navigation_checkpoint,
+  route_family,
+  source_family,
+  source_line,
+  source_column,
+  count: 63,
+}));
 const policyStateMaximum = policyStateFailureReport(policyStateTitle, "failed", [policyStateEvent(policyStatePayload({
   external_origin_count: 255,
   failed_local_count: 255,
@@ -1646,9 +1697,36 @@ const policyStateMaximum = policyStateFailureReport(policyStateTitle, "failed", 
   csp_violation_count: 255,
   console_errors: maxConsoleGroups,
   page_errors: maxPageGroups,
+  page_error_details: maxPageErrorDetails,
 }))]);
 assert.equal(policyStateMaximum.status, "failed");
 assert.equal((reporterOutput.match(/\[candidate-policy-state-diagnostic-safe\]/gu) ?? []).length, 1);
+
+const policyStateDetailTruncation = policyStateFailureReport(policyStateTitle, "failed", [policyStateEvent(policyStatePayload({
+  page_error_count: 3,
+  page_errors: [
+    { error_class: "type_error", count: 2 },
+    { error_class: "reference_error", count: 1 },
+  ],
+  page_error_details: [
+    {
+      error_name: "type_error",
+      react_error_code: 418,
+      navigation_checkpoint: "tournament_detail_navigation",
+      route_family: "not_applicable",
+      source_family: "next_runtime",
+      source_line: 24,
+      source_column: 9,
+      count: 2,
+    },
+  ],
+  page_truncated: true,
+}))]);
+assert.equal(policyStateDetailTruncation.status, "failed");
+assert.equal((reporterOutput.match(/\[candidate-policy-state-diagnostic-safe\]/gu) ?? []).length, 1);
+assert.match(reporterOutput,
+  /page_error_count=3 .* page_truncated=true page_errors=type_error:2,reference_error:1 page_error_details=type_error:418:tournament_detail_navigation:not_applicable:next_runtime:24:9:2/u);
+assert.doesNotMatch(reporterOutput, /PRIVATE_POLICY_MARKER|private_family|private-project/u);
 
 const invalidPolicyState = (mutate) => {
   const payload = structuredClone(policyStatePayload());
@@ -1673,11 +1751,35 @@ const invalidPolicyStateEvents = [
   policyStateEvent(invalidPolicyState((payload) => { payload.console_truncated = true; payload.console_error_count = 2; })),
   policyStateEvent(invalidPolicyState((payload) => { payload.page_errors[0].error_class = "PRIVATE_POLICY_MARKER"; })),
   policyStateEvent(invalidPolicyState((payload) => { payload.page_errors[0].count = 0; })),
+  policyStateEvent(invalidPolicyState((payload) => { payload.page_error_details[0].error_name = "PRIVATE_POLICY_MARKER"; })),
+  policyStateEvent(invalidPolicyState((payload) => { payload.page_error_details[0].react_error_code = 10000; })),
+  policyStateEvent(invalidPolicyState((payload) => { payload.page_error_details[0].navigation_checkpoint = "private-checkpoint"; })),
+  policyStateEvent(invalidPolicyState((payload) => { payload.page_error_details[0].route_family = "not_applicable"; })),
+  policyStateEvent(invalidPolicyState((payload) => { payload.page_error_details[0].source_family = "private-source"; })),
+  policyStateEvent(invalidPolicyState((payload) => { payload.page_error_details[0].source_line = 0; })),
+  policyStateEvent(invalidPolicyState((payload) => { payload.page_error_details[0].source_column = 10_000_001; })),
+  policyStateEvent(invalidPolicyState((payload) => { payload.page_error_details[0].count = 0; })),
+  policyStateEvent(invalidPolicyState((payload) => { payload.page_error_details[0].private_stack = "PRIVATE_POLICY_MARKER"; })),
+  policyStateEvent(invalidPolicyState((payload) => {
+    payload.page_error_details.push(...Array(3).fill(payload.page_error_details[0]));
+    payload.page_error_count = 5;
+    payload.page_errors = [{ error_class: "type_error", count: 5 }];
+  })),
+  policyStateEvent(invalidPolicyState((payload) => {
+    payload.page_error_details = [payload.page_error_details[0], { ...payload.page_error_details[0] }];
+  })),
+  policyStateEvent(invalidPolicyState((payload) => { payload.page_error_details[0].navigation_checkpoint = "home_mobile_navigation"; })),
+  policyStateEvent(invalidPolicyState((payload) => {
+    payload.page_error_details[0].navigation_checkpoint = "home_mobile_navigation";
+    payload.page_error_details[0].route_family = "unknown";
+  })),
+  policyStateEvent(invalidPolicyState((payload) => { payload.page_truncated = true; payload.page_error_count = 1; })),
+  policyStateEvent(invalidPolicyState((payload) => { payload.page_error_details = []; })),
   policyStateEvent(invalidPolicyState((payload) => { payload.page_error_count = 1; })),
   policyStateEvent(invalidPolicyState((payload) => { payload.page_truncated = true; payload.page_error_count = 1; })),
   {
     title: policyStateTitle,
-    chunk: `${policyStateLine().trimEnd()}${" ".repeat(1600)}\n`,
+    chunk: `${policyStateLine().trimEnd()}${" ".repeat(3100)}\n`,
   },
   { title: policyStateTitle, chunk: `${policyStateLine().trimEnd()}\r\n` },
 ];

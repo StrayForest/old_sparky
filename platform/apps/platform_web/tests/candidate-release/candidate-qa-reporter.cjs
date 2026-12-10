@@ -252,7 +252,7 @@ const CSP_PROBE_DIRECTIVES = new Set(["script", "image", "connect", "other"]);
 const CSP_PROBE_DISPOSITIONS = new Set(["enforce", "report", "other"]);
 const CSP_PROBE_BLOCKED_URIS = new Set(["inline", "probe_image", "probe_fetch", "other"]);
 const POLICY_STATE_DIAGNOSTIC_PREFIX = "[candidate-policy-state-diagnostic] ";
-const POLICY_STATE_DIAGNOSTIC_MAX_BYTES = 1536;
+const POLICY_STATE_DIAGNOSTIC_MAX_BYTES = 3072;
 const POLICY_STATE_DIAGNOSTIC_LIMITS = new Map([
   ["candidate:artifact-identity", new Map(PUBLIC_PROJECTS.map((project) => [project, 1]))],
   ["candidate:anonymous-public-routes", new Map(PUBLIC_PROJECTS.map((project) => [project, 2]))],
@@ -271,6 +271,7 @@ const POLICY_STATE_DIAGNOSTIC_TOP_KEYS = new Set([
   "console_truncated",
   "console_errors",
   "page_errors",
+  "page_error_details",
   "page_truncated",
 ]);
 const POLICY_STATE_CONSOLE_KEYS = new Set(["category", "family", "http_status", "count"]);
@@ -291,6 +292,61 @@ const POLICY_STATE_PAGE_CLASSES = new Set([
   "error",
   "other",
   "unavailable",
+]);
+const POLICY_STATE_PAGE_DETAIL_KEYS = new Set([
+  "error_name",
+  "react_error_code",
+  "navigation_checkpoint",
+  "route_family",
+  "source_family",
+  "source_line",
+  "source_column",
+  "count",
+]);
+const POLICY_STATE_PAGE_ERROR_NAMES = new Set([
+  "error",
+  "type_error",
+  "reference_error",
+  "range_error",
+  "syntax_error",
+  "uri_error",
+  "eval_error",
+  "aggregate_error",
+  "dom_exception",
+  "unhandled_rejection",
+  "other",
+  "unavailable",
+]);
+const POLICY_STATE_NAVIGATION_CHECKPOINTS = new Set([
+  "home_mobile_navigation",
+  "home_desktop_navigation",
+  "tournament_list_navigation",
+  "tournament_detail_navigation",
+  "bracket_navigation",
+  "home_reset_navigation",
+  "tournament_link_click",
+  "tournament_hard_reload",
+  "admin_navigation",
+]);
+const POLICY_STATE_PAGE_ROUTE_FAMILIES = new Set([
+  "home",
+  "tournament_list",
+  "tournament_detail",
+  "bracket",
+  "admin",
+  "patch_detail",
+  "other_local",
+  "external",
+  "unknown",
+  "not_applicable",
+]);
+const POLICY_STATE_PAGE_SOURCE_FAMILIES = new Set([
+  "next_static",
+  "next_runtime",
+  "same_origin_other",
+  "external",
+  "inline",
+  "unknown",
 ]);
 
 function policyStateDiagnosticLimit(journey, project) {
@@ -826,7 +882,9 @@ function safePolicyStateDiagnostic(line, identity) {
     || !Array.isArray(payload.console_errors)
     || payload.console_errors.length > 6
     || !Array.isArray(payload.page_errors)
-    || payload.page_errors.length > 4) return null;
+    || payload.page_errors.length > 4
+    || !Array.isArray(payload.page_error_details)
+    || payload.page_error_details.length > 4) return null;
 
   let consoleCount = 0;
   const seenConsoleGroups = new Set();
@@ -862,10 +920,51 @@ function safePolicyStateDiagnostic(line, identity) {
     return null;
   }
 
+  let pageDetailCount = 0;
+  const seenPageDetails = new Set();
+  for (const detail of payload.page_error_details) {
+    if (!exactKeys(detail, POLICY_STATE_PAGE_DETAIL_KEYS)
+      || !POLICY_STATE_PAGE_ERROR_NAMES.has(detail.error_name)
+      || !(detail.react_error_code === "none"
+        || (Number.isSafeInteger(detail.react_error_code) && detail.react_error_code >= 1 && detail.react_error_code <= 9999))
+      || !(detail.navigation_checkpoint === "none"
+        || POLICY_STATE_NAVIGATION_CHECKPOINTS.has(detail.navigation_checkpoint))
+      || !POLICY_STATE_PAGE_ROUTE_FAMILIES.has(detail.route_family)
+      || !(detail.navigation_checkpoint === "none"
+        ? detail.route_family !== "not_applicable"
+        : detail.route_family === "not_applicable")
+      || !POLICY_STATE_PAGE_SOURCE_FAMILIES.has(detail.source_family)
+      || !(detail.source_line === "unavailable"
+        || (Number.isSafeInteger(detail.source_line) && detail.source_line >= 1 && detail.source_line <= 10_000_000))
+      || !(detail.source_column === "unavailable"
+        || (Number.isSafeInteger(detail.source_column) && detail.source_column >= 1 && detail.source_column <= 10_000_000))
+      || !boundedCount(detail.count, 255)
+      || detail.count < 1) return null;
+    const group = [
+      detail.error_name,
+      detail.react_error_code,
+      detail.navigation_checkpoint,
+      detail.route_family,
+      detail.source_family,
+      detail.source_line,
+      detail.source_column,
+    ].join(":");
+    if (seenPageDetails.has(group)) return null;
+    seenPageDetails.add(group);
+    pageDetailCount += detail.count;
+  }
+  if (payload.page_truncated ? pageDetailCount > payload.page_error_count : pageDetailCount !== payload.page_error_count) {
+    return null;
+  }
+
   const consoleErrors = payload.console_errors.map((error) => (
     `${error.category}:${error.family}:${error.http_status}:${error.count}`
   )).join(",") || "none";
   const pageErrors = payload.page_errors.map((error) => `${error.error_class}:${error.count}`).join(",") || "none";
+  const pageErrorDetails = payload.page_error_details.map((detail) => (
+    `${detail.error_name}:${detail.react_error_code}:${detail.navigation_checkpoint}:${detail.route_family}`
+      + `:${detail.source_family}:${detail.source_line}:${detail.source_column}:${detail.count}`
+  )).join(",") || "none";
   return `[candidate-policy-state-diagnostic-safe] journey=${identity.id}`
     + ` project=${project} checkpoint=assert_policy`
     + ` external_origin_count=${payload.external_origin_count}`
@@ -874,7 +973,8 @@ function safePolicyStateDiagnostic(line, identity) {
     + ` console_error_count=${payload.console_error_count}`
     + ` csp_violation_count=${payload.csp_violation_count}`
     + ` console_truncated=${payload.console_truncated} console_errors=${consoleErrors}`
-    + ` page_truncated=${payload.page_truncated} page_errors=${pageErrors}\n`;
+    + ` page_truncated=${payload.page_truncated} page_errors=${pageErrors}`
+    + ` page_error_details=${pageErrorDetails}\n`;
 }
 
 function safeWorkflowCheckpointDiagnostic(line, identity) {
