@@ -1307,6 +1307,13 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         candidate_spec = (
             REPOSITORY_ROOT / "platform/apps/platform_web/tests/candidate-release/candidate-acceptance.spec.ts"
         ).read_text(encoding="utf-8")
+        candidate_reporter = (
+            REPOSITORY_ROOT / "platform/apps/platform_web/tests/candidate-release/candidate-qa-reporter.cjs"
+        ).read_text(encoding="utf-8")
+        candidate_reporter_contract = (
+            REPOSITORY_ROOT
+            / "platform/apps/platform_web/tests/candidate-release/candidate-qa-reporter-contract.cjs"
+        ).read_text(encoding="utf-8")
         tournament_routes = (
             REPOSITORY_ROOT / "platform/apps/platform_api/app/api/routes/tournaments.py"
         ).read_text(encoding="utf-8")
@@ -1658,6 +1665,27 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         self.assertIn("api_operation: trace.operation", workflow_emitter)
         self.assertIn("api_stage: trace.stage", workflow_emitter)
         user_workflow = candidate_spec.split('test("candidate:user-workflow"', 1)[1].split("\n});", 1)[0]
+        invite_navigation = user_workflow.split("const normalizedInviteCode =", 1)[1].split(
+            'workflowCheckpoint = "ready_check";', 1
+        )[0]
+        self.assertLess(
+            invite_navigation.index("waitForCandidateInviteFlight"),
+            invite_navigation.index('.getByLabel("Код приглашения").fill(invite.code)'),
+        )
+        self.assertIn("pathname: inviteTargetPath", invite_navigation)
+        self.assertIn("inviteCode: normalizedInviteCode", invite_navigation)
+        self.assertIn("candidateInviteFlightResponseCompleted", invite_navigation)
+        self.assertIn("finally {\n      inviteFlightWaiter.cancel();", invite_navigation)
+        self.assertLess(
+            invite_navigation.index("candidateInviteFlightResponseCompleted"),
+            invite_navigation.index('.getByRole("button", { name: "Зарегистрироваться" }).click()'),
+        )
+        self.assertIn('headers.rsc === "1"', candidate_reporter)
+        self.assertIn('"next-router-prefetch"', candidate_reporter)
+        self.assertIn('"next-router-segment-prefetch"', candidate_reporter)
+        self.assertIn("candidateInviteFlightWaiterContract()", candidate_reporter_contract)
+        self.assertIn('headers: () => ({}),', candidate_reporter_contract)
+        self.assertIn("new Promise(() => undefined)", candidate_reporter_contract)
         self.assertLess(user_workflow.index("try {"), user_workflow.index("const sessions = loadSessions();"))
         self.assertIn("workflowApiTraceByContext.set(context, workflowApiTrace);", user_workflow)
         self.assertIn("workflowCheckpoint = \"setup_contexts\"", user_workflow)

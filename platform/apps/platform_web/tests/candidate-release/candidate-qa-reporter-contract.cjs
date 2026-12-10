@@ -1,5 +1,6 @@
 /* eslint @typescript-eslint/no-require-imports: "off" -- This contract runs as CommonJS. */
 const assert = require("node:assert/strict");
+const { EventEmitter } = require("node:events");
 const fs = require("node:fs");
 const path = require("node:path");
 const Reporter = require("./candidate-qa-reporter.cjs");
@@ -3287,7 +3288,82 @@ async function lifecycleCleanupHelperContract() {
   });
 }
 
-lifecycleCleanupHelperContract().then(() => {
+async function candidateInviteFlightWaiterContract() {
+  const page = new EventEmitter();
+  const frame = {};
+  page.mainFrame = () => frame;
+  const expected = {
+    origin: "https://candidate.example",
+    pathname: "/tournaments/fixture-slug",
+    inviteCode: "ABC123",
+  };
+  const request = (overrides = {}) => ({
+    url: () => "https://candidate.example/tournaments/fixture-slug?invite_code=ABC123&_rsc=flight-token",
+    method: () => "GET",
+    resourceType: () => "fetch",
+    isNavigationRequest: () => false,
+    frame: () => frame,
+    headers: () => ({ rsc: "1" }),
+    ...overrides,
+  });
+  const response = (requestValue, overrides = {}) => ({
+    request: () => requestValue,
+    status: () => 200,
+    finished: async () => null,
+    ...overrides,
+  });
+  const initialResponseListeners = page.listenerCount("response");
+  const initialFailureListeners = page.listenerCount("requestfailed");
+
+  const delayedWaiter = Reporter.waitForCandidateInviteFlight(page, expected, 1_000);
+  const prefetched = request({
+    headers: () => ({ rsc: "1", "next-router-prefetch": "1" }),
+  });
+  const segmentPrefetched = request({
+    headers: () => ({ rsc: "1", "next-router-segment-prefetch": "1" }),
+  });
+  const nonFlightFetch = request({
+    headers: () => ({}),
+  });
+  page.emit("response", response(prefetched));
+  page.emit("response", response(segmentPrefetched));
+  page.emit("response", response(nonFlightFetch));
+  assert.equal(page.listenerCount("response"), initialResponseListeners + 1);
+  setTimeout(() => page.emit("response", response(request(), {
+    finished: () => new Promise((resolve) => setTimeout(() => resolve(null), 10)),
+  })), 5);
+  const delayedResult = await delayedWaiter.promise;
+  assert.equal(delayedResult.kind, "response");
+  assert.equal(await Reporter.candidateInviteFlightResponseCompleted(delayedResult.response), true);
+  delayedWaiter.cancel();
+  assert.equal(page.listenerCount("response"), initialResponseListeners);
+  assert.equal(page.listenerCount("requestfailed"), initialFailureListeners);
+
+  const failedWaiter = Reporter.waitForCandidateInviteFlight(page, expected, 1_000);
+  setTimeout(() => page.emit("requestfailed", request()), 1);
+  assert.deepEqual(await failedWaiter.promise, { kind: "request_failed" });
+
+  const timeoutWaiter = Reporter.waitForCandidateInviteFlight(page, expected, 5);
+  assert.deepEqual(await timeoutWaiter.promise, { kind: "timeout" });
+
+  const cancelledWaiter = Reporter.waitForCandidateInviteFlight(page, expected, 1_000);
+  cancelledWaiter.cancel();
+  assert.deepEqual(await cancelledWaiter.promise, { kind: "cancelled" });
+  assert.equal(page.listenerCount("response"), initialResponseListeners);
+  assert.equal(page.listenerCount("requestfailed"), initialFailureListeners);
+
+  assert.equal(await Reporter.candidateInviteFlightResponseCompleted(response(request(), {
+    status: () => 503,
+  })), false);
+  assert.equal(await Reporter.candidateInviteFlightResponseCompleted(response(request(), {
+    finished: async () => new Error("private synthetic failure"),
+  })), false);
+  assert.equal(await Reporter.candidateInviteFlightResponseCompleted(response(request(), {
+    finished: () => new Promise(() => undefined),
+  }), 5), false);
+}
+
+Promise.all([lifecycleCleanupHelperContract(), candidateInviteFlightWaiterContract()]).then(() => {
   process.stdout.write("candidate-qa-reporter-contract: PASS\n");
 }).catch((error) => {
   process.stderr.write(`${error?.stack ?? error}\n`);

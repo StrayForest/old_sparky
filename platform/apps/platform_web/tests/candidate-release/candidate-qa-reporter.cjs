@@ -1775,6 +1775,93 @@ function createCandidateRequestCancellationTracker(origin) {
   });
 }
 
+const CANDIDATE_INVITE_FLIGHT_TIMEOUT_MS = 15_000;
+
+function isCandidateInviteFlightRequest(request, page, expected) {
+  try {
+    const requestUrl = new URL(request.url());
+    const headers = request.headers();
+    const inviteCodes = requestUrl.searchParams.getAll("invite_code");
+    const frameworkParams = [...requestUrl.searchParams.keys()]
+      .filter((key) => key !== "invite_code" && key !== "_rsc");
+    return request.method() === "GET"
+      && request.resourceType() === "fetch"
+      && request.isNavigationRequest() === false
+      && request.frame() === page.mainFrame()
+      && headers.rsc === "1"
+      && requestUrl.origin === expected.origin
+      && requestUrl.pathname === expected.pathname
+      && inviteCodes.length === 1
+      && inviteCodes[0] === expected.inviteCode
+      && requestUrl.searchParams.getAll("_rsc").length <= 1
+      && frameworkParams.length === 0
+      && !Object.prototype.hasOwnProperty.call(headers, "next-router-prefetch")
+      && !Object.prototype.hasOwnProperty.call(headers, "next-router-segment-prefetch");
+  } catch {
+    return false;
+  }
+}
+
+function waitForCandidateInviteFlight(page, expected, timeoutMs = CANDIDATE_INVITE_FLIGHT_TIMEOUT_MS) {
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > CANDIDATE_INVITE_FLIGHT_TIMEOUT_MS) {
+    throw new TypeError("Candidate invite Flight wait timeout is invalid.");
+  }
+  let resolveResult;
+  let settled = false;
+  let timer;
+  const promise = new Promise((resolve) => { resolveResult = resolve; });
+  const cleanup = () => {
+    if (timer !== undefined) clearTimeout(timer);
+    try { page.off("response", onResponse); } catch { /* detached pages still release the wait */ }
+    try { page.off("requestfailed", onRequestFailed); } catch { /* detached pages still release the wait */ }
+  };
+  const finish = (result) => {
+    if (settled) return;
+    settled = true;
+    cleanup();
+    resolveResult(result);
+  };
+  const onResponse = (response) => {
+    if (!isCandidateInviteFlightRequest(response.request(), page, expected)) return;
+    finish({ kind: "response", response });
+  };
+  const onRequestFailed = (request) => {
+    if (!isCandidateInviteFlightRequest(request, page, expected)) return;
+    finish({ kind: "request_failed" });
+  };
+  page.on("response", onResponse);
+  page.on("requestfailed", onRequestFailed);
+  timer = setTimeout(() => finish({ kind: "timeout" }), timeoutMs);
+  return {
+    promise,
+    cancel: () => finish({ kind: "cancelled" }),
+  };
+}
+
+async function candidateInviteFlightResponseCompleted(response, timeoutMs = CANDIDATE_INVITE_FLIGHT_TIMEOUT_MS) {
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > CANDIDATE_INVITE_FLIGHT_TIMEOUT_MS) {
+    return false;
+  }
+  let timer;
+  try {
+    if (response.status() !== 200) return false;
+    const finished = await Promise.race([
+      Promise.resolve().then(() => response.finished()).then(
+        (value) => ({ kind: "finished", value }),
+        () => ({ kind: "failed" }),
+      ),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve({ kind: "timeout" }), timeoutMs);
+      }),
+    ]);
+    return finished.kind === "finished" && finished.value === null;
+  } catch {
+    return false;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 function errorChains(result) {
   const errors = Array.isArray(result?.errors) ? result.errors.slice(0, 4) : [];
   if (!errors.length && result?.error && typeof result.error === "object") errors.push(result.error);
@@ -2418,5 +2505,7 @@ class CandidateQaReporter {
 
 CandidateQaReporter.settleCandidateLifecycle = settleCandidateLifecycle;
 CandidateQaReporter.createCandidateRequestCancellationTracker = createCandidateRequestCancellationTracker;
+CandidateQaReporter.waitForCandidateInviteFlight = waitForCandidateInviteFlight;
+CandidateQaReporter.candidateInviteFlightResponseCompleted = candidateInviteFlightResponseCompleted;
 CandidateQaReporter.isApprovedSameOriginBundledGameAssetRedirect = isApprovedSameOriginBundledGameAssetRedirect;
 module.exports = CandidateQaReporter;

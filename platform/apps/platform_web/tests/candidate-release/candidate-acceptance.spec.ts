@@ -118,6 +118,9 @@ type CandidateLifecycleFailures = {
   policy_failure_count: number;
   close_failure_count: number;
 };
+type CandidateInviteFlightWaitResult =
+  | { kind: "response"; response: Response }
+  | { kind: "request_failed" | "timeout" | "cancelled" };
 
 /* eslint @typescript-eslint/no-require-imports: "off" -- shared with the CommonJS reporter contract. */
 const candidateLifecycle = require("./candidate-qa-reporter.cjs") as {
@@ -131,6 +134,13 @@ const candidateLifecycle = require("./candidate-qa-reporter.cjs") as {
 };
 const candidateRequestCancellation = require("./candidate-qa-reporter.cjs") as {
   createCandidateRequestCancellationTracker: (requestOrigin: string) => CandidateRequestCancellationTracker;
+};
+const candidateInviteFlight = require("./candidate-qa-reporter.cjs") as {
+  waitForCandidateInviteFlight: (
+    page: Page,
+    expected: { origin: string; pathname: string; inviteCode: string },
+  ) => { promise: Promise<CandidateInviteFlightWaitResult>; cancel: () => void };
+  candidateInviteFlightResponseCompleted: (response: Response) => Promise<boolean>;
 };
 const candidateAdminDenial = require("./candidate-qa-reporter.cjs") as {
   isApprovedSameOriginBundledGameAssetRedirect: (input: {
@@ -3694,10 +3704,30 @@ test("candidate:user-workflow", async ({ browser }, testInfo) => {
     }
     workflowCheckpoint = "registration_ui";
     await withCandidatePageDeparture(playerPage, "navigation", () => playerPage.goto("/tournaments"), "registration_ui");
-    await withCandidatePageDeparture(playerPage, "navigation", async () => {
-      await playerPage.getByLabel("Код приглашения").fill(invite.code);
-      await expect(playerPage).toHaveURL(`${origin}/tournaments/${encodeURIComponent(slug)}?invite_code=${encodeURIComponent(invite.code.trim().toUpperCase())}`);
-    }, "registration_ui");
+    const normalizedInviteCode = invite.code.trim().toUpperCase();
+    const inviteTargetPath = `/tournaments/${encodeURIComponent(slug)}`;
+    const inviteFlightWaiter = candidateInviteFlight.waitForCandidateInviteFlight(playerPage, {
+      origin,
+      pathname: inviteTargetPath,
+      inviteCode: normalizedInviteCode,
+    });
+    try {
+      await withCandidatePageDeparture(playerPage, "navigation", async () => {
+        await playerPage.getByLabel("Код приглашения").fill(invite.code);
+        await expect(playerPage).toHaveURL(`${origin}${inviteTargetPath}?invite_code=${encodeURIComponent(normalizedInviteCode)}`);
+      }, "registration_ui");
+      const inviteFlightResult = await inviteFlightWaiter.promise;
+      if (inviteFlightResult.kind !== "response") {
+        throw new Error("Candidate invite route transition did not complete successfully.");
+      }
+      expect(
+        await candidateInviteFlight.candidateInviteFlightResponseCompleted(inviteFlightResult.response),
+        "Candidate invite route response must return HTTP 200 and finish.",
+      ).toBe(true);
+      await expect(playerPage.getByRole("button", { name: "Зарегистрироваться" })).toBeVisible();
+    } finally {
+      inviteFlightWaiter.cancel();
+    }
     await playerPage.getByRole("button", { name: "Зарегистрироваться" }).click();
     await expect(playerPage.getByRole("button", { name: "Отменить регистрацию" })).toBeVisible();
     await expect(playerPage.getByText("Регистрация завершена", { exact: true })).toBeVisible();
