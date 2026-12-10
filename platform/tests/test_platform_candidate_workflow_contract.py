@@ -1453,12 +1453,12 @@ class CandidateWorkflowContractTests(unittest.TestCase):
             "home_desktop_navigation",
             "tournament_list_navigation",
             "tournament_detail_navigation",
-            "bracket_navigation",
             "home_reset_navigation",
             "tournament_link_click",
             "tournament_hard_reload",
         ):
             self.assertIn(f'withCandidatePublicPageNavigation(page, "{checkpoint}"', anonymous_journey)
+        self.assertIn('withCandidatePublicPageNavigation(bracketPage, "bracket_navigation"', anonymous_journey)
         self.assertIn('withCandidatePublicPageNavigation(\n      createdAdminPage,\n      "admin_navigation",', anonymous_journey)
         public_content = candidate_spec.split(
             'test("candidate:public-content-rendering"', 1
