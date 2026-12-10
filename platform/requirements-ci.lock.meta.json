@@ -20,7 +20,7 @@
     }
   ],
   "lock_file": "requirements-ci.lock.txt",
-  "lock_sha256": "5fa912b9cf7131c37fa44ba3b8ef5510d37d4c4c113606d037cff7a110accaca",
+  "lock_sha256": "2f789b2d5a7b8d4e0b8a6b2cf82749abf4ecbf120b8d723cdc5bdf85d37476f2",
   "schema": 1,
   "target": {
     "architecture": "x86_64",
