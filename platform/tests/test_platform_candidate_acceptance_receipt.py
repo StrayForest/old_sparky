@@ -3,8 +3,10 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import re
 import stat
 import tempfile
+import textwrap
 import unittest
 from collections.abc import Callable
 from pathlib import Path
@@ -67,6 +69,19 @@ def _candidate_receipt() -> dict[str, object]:
 
 def _bytes(value: dict[str, object]) -> bytes:
     return (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+
+
+def _workflow_receipt_artifact_digest_normalizer() -> tuple[Callable[..., str], str]:
+    workflow = Path(__file__).parents[2] / ".github/workflows/platform-production-deploy.yml"
+    source = workflow.read_text(encoding="utf-8")
+    start_marker = "          def _normalise_receipt_artifact_digest(value, metadata_path, label):\n"
+    end_marker = '          if os.environ.get("RECONCILE_MODE") == "true"'
+    start = source.index(start_marker)
+    end = source.index(end_marker, start)
+    namespace = {"Path": Path, "json": json, "re": re}
+    code = textwrap.dedent(source[start:end])
+    exec(compile(code, str(workflow), "exec"), namespace)
+    return namespace["_normalise_receipt_artifact_digest"], source
 
 
 def _expected_for(raw: bytes, **overrides: str) -> dict[str, str]:
@@ -769,6 +784,37 @@ class CandidateAcceptanceReceiptTests(unittest.TestCase):
             self.assertEqual(stored.read_bytes(), raw)
             self.assertEqual(stat.S_IMODE(stored.stat().st_mode), 0o600)
             self.assertEqual(stored.stat().st_uid, 0)
+
+    def test_deploy_receipt_artifact_digests_normalize_both_verified_envelopes(self) -> None:
+        normalize, workflow = _workflow_receipt_artifact_digest_normalizer()
+        observed = {
+            "candidate_gate": (
+                "3e8610563de1db1561655605ca126a349a878c34fe8a01494bd382a349f6c37b",
+                "CANDIDATE_GATE_RECEIPT_ARTIFACT_DIGEST",
+                "candidate-gate-proof/artifact-metadata.json",
+            ),
+            "baseline_candidate_gate": (
+                "a64fcf16bc6ee6a69b4b790ae7e14705395d5037c8811ae8ecbeac80371f28e6",
+                "BASELINE_CANDIDATE_GATE_RECEIPT_ARTIFACT_DIGEST",
+                "baseline-candidate-gate-proof/artifact-metadata.json",
+            ),
+        }
+        for slot, (raw_digest, env_name, metadata_path) in observed.items():
+            self.assertRegex(
+                workflow,
+                rf'"receipt_artifact_digest": _normalise_receipt_artifact_digest\(\s*os\.environ\["{env_name}"\]',
+            )
+            self.assertIn(metadata_path, workflow)
+            expected = f"sha256:{raw_digest}"
+            with tempfile.TemporaryDirectory() as temporary:
+                metadata = Path(temporary) / f"{slot}.json"
+                metadata.write_text(json.dumps({"digest": expected}), encoding="ascii")
+                self.assertEqual(normalize(raw_digest, metadata, slot), expected)
+                self.assertEqual(normalize(expected, metadata, slot), expected)
+                wrong = next(value[0] for other_slot, value in observed.items() if other_slot != slot)
+                for bad in ("", raw_digest.upper(), f"sha256:sha256:{raw_digest}", "g" * 64, wrong):
+                    with self.subTest(slot=slot, bad=bad), self.assertRaises(SystemExit):
+                        normalize(bad, metadata, slot)
 
     def test_runtime_deploy_binds_target_and_baseline_archive_slots_separately(self) -> None:
         target_sha = "a" * 40

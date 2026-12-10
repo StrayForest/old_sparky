@@ -5759,6 +5759,18 @@ jobs:
                       raise ValueError("duplicate JSON key")
                   result[key] = value
               return result
+          def _normalise_receipt_artifact_digest(value, metadata_path, label):
+              match = re.fullmatch(r"(?:sha256:)?([0-9a-f]{64})", value) if isinstance(value, str) else None
+              if match is None:
+                  raise SystemExit(f"{label} receipt artifact digest is malformed")
+              canonical = f"sha256:{match.group(1)}"
+              try:
+                  metadata = json.loads(Path(metadata_path).read_text(encoding="ascii"))
+              except (OSError, UnicodeError, json.JSONDecodeError):
+                  raise SystemExit(f"{label} receipt artifact metadata is unavailable") from None
+              if not isinstance(metadata, dict) or metadata.get("digest") != canonical:
+                  raise SystemExit(f"{label} receipt artifact digest mismatches authenticated metadata")
+              return canonical
           if os.environ.get("RECONCILE_MODE") == "true" or os.environ.get("CANDIDATE_GATE_REQUIRED") == "true":
               try:
                   baseline = json.loads(
@@ -5839,7 +5851,11 @@ jobs:
                   "receipt": receipt,
                   "receipt_sha256": os.environ["CANDIDATE_GATE_RECEIPT_SHA256"],
                   "receipt_artifact_id": os.environ["CANDIDATE_GATE_RECEIPT_ARTIFACT_ID"],
-                  "receipt_artifact_digest": os.environ["CANDIDATE_GATE_RECEIPT_ARTIFACT_DIGEST"],
+                  "receipt_artifact_digest": _normalise_receipt_artifact_digest(
+                      os.environ["CANDIDATE_GATE_RECEIPT_ARTIFACT_DIGEST"],
+                      Path(os.environ["RUNNER_TEMP"]) / "candidate-gate-proof/artifact-metadata.json",
+                      "target",
+                  ),
                   "workflow_run_id": os.environ["GITHUB_RUN_ID"],
                   "workflow_run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
                   "archive_origin": target_origin,
@@ -5862,7 +5878,11 @@ jobs:
                   "schema_version": 1, "receipt": baseline_receipt,
                   "receipt_sha256": os.environ["BASELINE_CANDIDATE_GATE_RECEIPT_SHA256"],
                   "receipt_artifact_id": os.environ["BASELINE_CANDIDATE_GATE_RECEIPT_ARTIFACT_ID"],
-                  "receipt_artifact_digest": os.environ["BASELINE_CANDIDATE_GATE_RECEIPT_ARTIFACT_DIGEST"],
+                  "receipt_artifact_digest": _normalise_receipt_artifact_digest(
+                      os.environ["BASELINE_CANDIDATE_GATE_RECEIPT_ARTIFACT_DIGEST"],
+                      Path(os.environ["RUNNER_TEMP"]) / "baseline-candidate-gate-proof/artifact-metadata.json",
+                      "baseline",
+                  ),
                   "workflow_run_id": os.environ["GITHUB_RUN_ID"],
                   "workflow_run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
                   "archive_origin": baseline_origin,
