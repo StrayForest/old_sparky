@@ -299,6 +299,7 @@ const POLICY_STATE_DIAGNOSTIC_TOP_KEYS = new Set([
   "console_errors",
   "page_errors",
   "page_error_details",
+  "page_error_failure",
   "page_truncated",
 ]);
 const POLICY_STATE_CONSOLE_KEYS = new Set(["category", "family", "http_status", "count"]);
@@ -331,6 +332,12 @@ const POLICY_STATE_PAGE_DETAIL_KEYS = new Set([
   "source_asset_sha256",
   "count",
 ]);
+const POLICY_STATE_PAGE_ERROR_FAILURE_KEYS = new Set(["name", "message", "stack"]);
+const POLICY_STATE_PAGE_ERROR_FAILURE_NAMES = new Set([
+  "Error", "TypeError", "ReferenceError", "RangeError", "SyntaxError", "URIError", "EvalError", "AggregateError",
+  "DOMException", "AbortError", "NetworkError", "SecurityError", "TimeoutError", "WebKitNetworkError",
+]);
+const POLICY_STATE_PAGE_ERROR_STACK_FRAME = /^\/_next\/static\/(?:(?!\.{1,2}(?:\/|$))[A-Za-z0-9._-]+\/)*(?!\.{1,2}(?:\/|$))[A-Za-z0-9._-]+\.m?js(?::[0-9]{1,8}:[0-9]{1,8})?$/u;
 const POLICY_STATE_PAGE_ERROR_NAMES = new Set([
   "error",
   "type_error",
@@ -952,6 +959,21 @@ function safeCspProbeDiagnostic(line, identity) {
     + ` fetch_route_aborts=${payload.fetch_route_abort_count}\n`;
 }
 
+function safePolicyStatePageErrorMessage(raw) {
+  return raw
+    .replace(/[\u0000-\u001f\u007f]/gu, " ")
+    .replace(/https?:\/\/[^\s)]+/giu, "[url]")
+    .replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/giu, "[email]")
+    .replace(/\b(Bearer|Basic)\s+[^\s,;]+/giu, "$1 [redacted]")
+    .replace(/\b(authorization|proxy-authorization|cookie|set-cookie|token|password|credential|secret|session|csrf|api[_-]?key)\b\s*[:=]\s*[^,;\s]+/giu, "$1=[redacted]")
+    .replace(/\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*\b/gu, "[jwt]")
+    .replace(/\b[A-Fa-f0-9]{32,}\b/gu, "[opaque]")
+    .replace(/\b[A-Za-z0-9_-]{48,}\b/gu, "[opaque]")
+    .replace(/\s+/gu, " ")
+    .trim()
+    .slice(0, 512);
+}
+
 function safePolicyStateDiagnostic(line, identity) {
   const identityJourney = identity.id.slice(0, identity.id.lastIndexOf("@"));
   if (!policyStateDiagnosticLimit(identityJourney, identity.projectName)
@@ -1059,6 +1081,38 @@ function safePolicyStateDiagnostic(line, identity) {
     return null;
   }
 
+  let pageErrorFailure = "";
+  if (payload.page_error_failure !== null) {
+    const failureScope = identity.id === "candidate:anonymous-public-routes@iphone-13-webkit"
+      && payload.project === "iphone-13-webkit"
+      && payload.journey === "candidate:anonymous-public-routes"
+      && payload.page_error_count > 0
+      && payload.page_error_details.some((detail) => (
+        detail.navigation_checkpoint === "home_reset_navigation"
+        && detail.source_family === "next_static"
+      ));
+    const failure = payload.page_error_failure;
+    if (!failureScope
+      || !exactKeys(failure, POLICY_STATE_PAGE_ERROR_FAILURE_KEYS)
+      || typeof failure.name !== "string"
+      || Buffer.byteLength(failure.name, "utf8") > 128
+      || typeof failure.message !== "string"
+      || Buffer.byteLength(failure.message, "utf8") > 8192
+      || !Array.isArray(failure.stack)
+      || failure.stack.length > 4
+      || failure.stack.some((frame) => (
+        typeof frame !== "string"
+        || Buffer.byteLength(frame, "utf8") > 256
+        || !POLICY_STATE_PAGE_ERROR_STACK_FRAME.test(frame)
+        || /(?:[A-Fa-f0-9]{32,}|[A-Za-z0-9_-]{48,})/u.test(frame)
+      ))) return null;
+    const name = POLICY_STATE_PAGE_ERROR_FAILURE_NAMES.has(failure.name) ? failure.name : "other";
+    const message = safePolicyStatePageErrorMessage(failure.message);
+    pageErrorFailure = ` page_error_failure_name=${name}`
+      + ` page_error_failure_message=${JSON.stringify(message)}`
+      + ` page_error_failure_stack=${failure.stack.join(",") || "none"}`;
+  }
+
   const consoleErrors = payload.console_errors.map((error) => (
     `${error.category}:${error.family}:${error.http_status}:${error.count}`
   )).join(",") || "none";
@@ -1076,7 +1130,8 @@ function safePolicyStateDiagnostic(line, identity) {
     + ` csp_violation_count=${payload.csp_violation_count}`
     + ` console_truncated=${payload.console_truncated} console_errors=${consoleErrors}`
     + ` page_truncated=${payload.page_truncated} page_errors=${pageErrors}`
-    + ` page_error_details=${pageErrorDetails}\n`;
+    + ` page_error_details=${pageErrorDetails}`
+    + `${pageErrorFailure}\n`;
 }
 
 function safeWorkflowCheckpointDiagnostic(line, identity) {

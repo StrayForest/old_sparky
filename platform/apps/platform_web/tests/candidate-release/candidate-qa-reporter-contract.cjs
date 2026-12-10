@@ -1498,6 +1498,7 @@ const policyStatePayload = (overrides = {}) => ({
     { error_class: "reference_error", count: 1 },
   ],
   page_truncated: false,
+  page_error_failure: null,
   ...overrides,
   page_error_details: overrides.page_error_details ?? (overrides.page_errors
     ? overrides.page_errors.map((entry) => ({
@@ -1575,6 +1576,71 @@ assert.ok(reporterOutput.includes(
   + ",reference_error:none:none:home:unknown:unavailable:unavailable:unavailable:1\n",
 ));
 assert.doesNotMatch(reporterOutput, /candidate-policy-state-diagnostic\] /u);
+
+const webkitPolicyTitle = "candidate:anonymous-public-routes@iphone-13-webkit";
+const webkitPolicyPayload = (failure = {}) => policyStatePayloadFor("candidate:anonymous-public-routes", "iphone-13-webkit", {
+  external_origin_count: 0,
+  failed_local_count: 0,
+  page_error_count: 2,
+  page_errors: [{ error_class: "other", count: 2 }],
+  page_error_details: [{
+    error_name: "other",
+    react_error_code: "none",
+    navigation_checkpoint: "home_reset_navigation",
+    route_family: "not_applicable",
+    source_family: "next_static",
+    source_line: 1,
+    source_column: 32511,
+    source_asset_sha256: "d020c3c73a16644ca9b5c5112d182814795d570fb36e4813358f7b80448e736d",
+    count: 2,
+  }],
+  page_error_failure: {
+    name: "WebKitNetworkError",
+    message: "Load failed https://private.invalid/path?token=PRIVATE_TOKEN user@example.test Bearer PRIVATE_BEARER cookie=PRIVATE_COOKIE eyJabc.eyJdef.sig 0123456789abcdef0123456789abcdef",
+    stack: ["/_next/static/chunks/2ac5b3y8enzkq.js:1:32511"],
+    ...failure,
+  },
+});
+const webkitPolicyFailure = policyStateFailureReport(webkitPolicyTitle, "failed", [
+  policyStateEvent(webkitPolicyPayload(), webkitPolicyTitle),
+]);
+assert.equal(webkitPolicyFailure.status, "failed");
+assert.ok(reporterOutput.includes(
+  "page_error_failure_name=WebKitNetworkError"
+  + " page_error_failure_message=\"Load failed [url] [email] Bearer [redacted] cookie=[redacted] [jwt] [opaque]\""
+  + " page_error_failure_stack=/_next/static/chunks/2ac5b3y8enzkq.js:1:32511",
+));
+assert.doesNotMatch(reporterOutput, /private\.invalid|PRIVATE_TOKEN|PRIVATE_BEARER|PRIVATE_COOKIE|user@example\.test|eyJabc|0123456789abcdef0123456789abcdef/u);
+
+const invalidWebkitFailurePayloads = [
+  webkitPolicyPayload({ stack: ["https://private.invalid/_next/static/chunks/x.js?token=PRIVATE_TOKEN:1:2"] }),
+  webkitPolicyPayload({ stack: ["/_next/static/../chunks/x.js:1:2"] }),
+  webkitPolicyPayload({ stack: Array.from({ length: 5 }, () => "/_next/static/chunks/x.js:1:2") }),
+  webkitPolicyPayload({ message: "x".repeat(8193) }),
+];
+const invalidWebkitFailureReport = policyStateFailureReport(webkitPolicyTitle, "failed", invalidWebkitFailurePayloads.map(
+  (payload) => policyStateEvent(payload, webkitPolicyTitle),
+));
+assert.equal(invalidWebkitFailureReport.status, "failed");
+assert.doesNotMatch(reporterOutput, /page_error_failure_name=WebKitNetworkError/u);
+const desktopFailureTitle = "candidate:anonymous-public-routes@desktop-chromium";
+const desktopFailurePayload = policyStatePayloadFor("candidate:anonymous-public-routes", "desktop-chromium", {
+  page_error_count: 1,
+  page_errors: [{ error_class: "other", count: 1 }],
+  page_error_details: webkitPolicyPayload().page_error_details.map((detail) => ({ ...detail, count: 1 })),
+  page_error_failure: webkitPolicyPayload().page_error_failure,
+});
+const desktopFailureReport = policyStateFailureReport(desktopFailureTitle, "failed", [
+  policyStateEvent(desktopFailurePayload, desktopFailureTitle),
+]);
+assert.equal(desktopFailureReport.status, "failed");
+assert.doesNotMatch(reporterOutput, /page_error_failure_name=WebKitNetworkError/u);
+const opaqueNameFailureReport = policyStateFailureReport(webkitPolicyTitle, "failed", [
+  policyStateEvent(webkitPolicyPayload({ name: "PRIVATE_OPAQUE_NAME_0123456789abcdef0123456789abcdef" }), webkitPolicyTitle),
+]);
+assert.equal(opaqueNameFailureReport.status, "failed");
+assert.ok(reporterOutput.includes("page_error_failure_name=other"));
+assert.doesNotMatch(reporterOutput, /PRIVATE_OPAQUE_NAME|0123456789abcdef0123456789abcdef/u);
 
 for (const project of ["desktop-chromium", "pixel-5-chromium", "iphone-13-webkit"]) {
   const artifactTitle = `candidate:artifact-identity@${project}`;
@@ -1773,7 +1839,7 @@ const policyStateMaximumLine = policyStateLine(policyStatePayload({
   page_errors: maxPageGroups,
   page_error_details: maxPageErrorDetails,
 }));
-assert.equal(Buffer.byteLength(policyStateMaximumLine, "utf8"), 2261);
+assert.equal(Buffer.byteLength(policyStateMaximumLine, "utf8"), 2287);
 const exactLimitPolicyStateReport = policyStateFailureReport(policyStateTitle, "failed", [
   {
     title: policyStateTitle,

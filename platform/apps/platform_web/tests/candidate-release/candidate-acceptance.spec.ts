@@ -104,6 +104,7 @@ type RequestEvidence = {
   cspViolations: number;
   pageErrorGroups: Map<CandidatePolicyPageErrorClass, number>;
   pageErrorDetailGroups: Map<string, CandidatePolicyPageErrorDetail>;
+  pageErrorFailureDetail: CandidatePolicyPageErrorFailureDetail | null;
   pageErrorLocations: WeakMap<Error, CandidatePolicyPageErrorLocation>;
   consoleErrorGroups: Map<string, CandidatePolicyConsoleEntry>;
   pageErrorsTruncated: boolean;
@@ -449,6 +450,11 @@ type CandidatePolicyPageErrorDetail = {
   count: number;
 };
 type CandidatePolicyPageErrorLocation = Pick<CandidatePolicyPageErrorDetail, "source_family" | "source_asset_sha256" | "source_line" | "source_column">;
+type CandidatePolicyPageErrorFailureDetail = {
+  name: string;
+  message: string;
+  stack: string[];
+};
 type CandidatePageDepartureDiagnosticContext = {
   id: number;
   page: Page;
@@ -590,6 +596,7 @@ type CandidatePolicyStateDiagnostic = {
   page_truncated: boolean;
   page_errors: Array<{ error_class: CandidatePolicyPageErrorClass; count: number }>;
   page_error_details: CandidatePolicyPageErrorDetail[];
+  page_error_failure: CandidatePolicyPageErrorFailureDetail | null;
 };
 
 type CandidateWorkflowCheckpointDiagnostic = {
@@ -680,11 +687,11 @@ function candidatePolicyPageErrorClass(error: unknown): CandidatePolicyPageError
   }
 }
 
-function candidatePolicyErrorProperty(error: unknown, property: "name" | "message"): string | null {
+function candidatePolicyErrorProperty(error: unknown, property: "name" | "message" | "stack", maxLength = 512): string | null {
   if (typeof error !== "object" || error === null) return null;
   try {
     const value = (error as Record<string, unknown>)[property];
-    return typeof value === "string" ? value.slice(0, 512) : null;
+    return typeof value === "string" ? value.slice(0, maxLength) : null;
   } catch {
     return null;
   }
@@ -837,6 +844,30 @@ function candidatePolicyPageErrorLocation(location: { url: string; line: number;
   };
 }
 
+function candidatePolicyPageErrorStack(error: Error): string[] {
+  const rawStack = candidatePolicyErrorProperty(error, "stack", 8192);
+  if (!rawStack) return [];
+  try {
+    const sameOrigin = new URL(origin).origin;
+    const framePath = /^(\/_next\/static\/(?:[A-Za-z0-9._-]+\/)*[A-Za-z0-9._-]+\.m?js)(?::([0-9]{1,8}):([0-9]{1,8}))?/u;
+    const frames: string[] = [];
+    for (const rawFrame of rawStack.split(/\r?\n/u).slice(1, 17)) {
+      const originIndex = rawFrame.indexOf(sameOrigin);
+      if (originIndex < 0) continue;
+      const match = framePath.exec(rawFrame.slice(originIndex + sameOrigin.length));
+      if (!match) continue;
+      const pathSegments = match[1].slice("/_next/static/".length).split("/");
+      if (pathSegments.some((segment) => segment === "." || segment === "..")) continue;
+      const normalized = `${match[1]}${match[2] && match[3] ? `:${match[2]}:${match[3]}` : ""}`;
+      if (!frames.includes(normalized)) frames.push(normalized);
+      if (frames.length >= 4) break;
+    }
+    return frames;
+  } catch {
+    return [];
+  }
+}
+
 function candidatePolicyPageErrorDetailKey(detail: CandidatePolicyPageErrorDetail): string {
   return [
     detail.error_name,
@@ -915,6 +946,20 @@ function recordCandidatePolicyPageError(evidence: RequestEvidence, page: Page, e
     evidence.pageErrorsTruncated = true;
   }
   const detail = candidatePolicyPageErrorDetail(evidence, page, error);
+  if (
+    evidence.pageErrorFailureDetail === null
+    && evidence.project === "iphone-13-webkit"
+    && evidence.journey === "candidate:anonymous-public-routes"
+    && detail.navigation_checkpoint === "home_reset_navigation"
+    && detail.source_family === "next_static"
+    && error instanceof Error
+  ) {
+    evidence.pageErrorFailureDetail = {
+      name: candidatePolicyErrorProperty(error, "name", 128) ?? "unavailable",
+      message: candidatePolicyErrorProperty(error, "message", 2048) ?? "unavailable",
+      stack: candidatePolicyPageErrorStack(error),
+    };
+  }
   const detailKey = candidatePolicyPageErrorDetailKey(detail);
   const existingDetail = evidence.pageErrorDetailGroups.get(detailKey);
   if (existingDetail) {
@@ -1823,6 +1868,7 @@ function emitCandidatePolicyStateDiagnostic(evidence: RequestEvidence): void {
       page_truncated: evidence.pageErrorsTruncated,
       page_errors: pageErrors,
       page_error_details: pageErrorDetails,
+      page_error_failure: evidence.pageErrorFailureDetail,
     };
     console.info("[candidate-policy-state-diagnostic] ", JSON.stringify(payload));
   } catch {
@@ -2295,6 +2341,7 @@ async function attachPolicy(context: BrowserContext, testInfo: TestInfo): Promis
     cspViolations: 0,
     pageErrorGroups: new Map(),
     pageErrorDetailGroups: new Map(),
+    pageErrorFailureDetail: null,
     pageErrorLocations: new WeakMap(),
     consoleErrorGroups: new Map(),
     pageErrorsTruncated: false,
