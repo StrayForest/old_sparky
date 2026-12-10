@@ -59,12 +59,16 @@ pending operation. Each marker contains an allowlisted stage and substep ID, a
 an integer elapsed time bounded to 600,000 ms. The reporter re-emits only
 markers matching that protocol; malformed and unknown markers are discarded.
 An unmatched start marker identifies the last operation entered before a
-timeout or interruption. Instrumentation covers reset-context creation,
-password-reset request and code handling, reset confirmation and session
-invalidation, fixture cleanup, and the extra/reset context closes. It does not
-change assertions, error propagation, the 45-second test timeout, or zero
-retries. Marker-write failures are ignored so diagnostics cannot replace the
-test result.
+timeout or interruption. The wrong-action, missing-action and rejected
+password-reset response checks emit separate closed markers for challenge
+delivery, submit click and counter wait; the wrong-action case also marks its
+alert assertion. This identifies the last operation reached without exposing
+the delivered token or response. Instrumentation also covers reset-context
+creation, reset-page setup, reset confirmation and session invalidation,
+fixture cleanup, and the extra/reset context closes. It does not change
+assertions, error propagation, the 45-second test timeout, or zero retries.
+Marker-write failures are ignored so diagnostics cannot replace the test
+result.
 
 Stage `02-login-and-second-session` emits the closed substep IDs
 `profile-navigation`, `logout-click`, `logout-redirect`,

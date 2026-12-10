@@ -51,7 +51,16 @@ type AuthDiagnosticSubstep =
   | "reset-page-setup"
   | "reset-request-challenge"
   | "reset-request-submit"
-  | "reset-request-response-code"
+  | "reset-request-wrong-action-deliver"
+  | "reset-request-wrong-action-submit"
+  | "reset-request-wrong-action-counter"
+  | "reset-request-wrong-action-alert"
+  | "reset-request-missing-action-deliver"
+  | "reset-request-missing-action-submit"
+  | "reset-request-missing-action-counter"
+  | "reset-request-rejected-deliver"
+  | "reset-request-rejected-submit"
+  | "reset-request-rejected-counter"
   | "reset-mail-code-retrieval"
   | "reset-code-confirm"
   | "reset-password-submit"
@@ -447,18 +456,36 @@ test("auth lifecycle uses the real API, local mail capture, and strict verificat
         await resetRequestForm.locator('button[type="submit"]').click();
         await expect(resetPage.locator(".auth-turnstile")).toBeVisible();
       });
-      await diagnosticSubstep("03-password-reset-and-session-invalidation", "reset-request-response-code", async () => {
-        await deliver(resetPage, "wrong-action", "reset_request");
-        await resetRequestForm.locator('button[type="submit"]').click();
-        await waitForCounter("wrong_action", 1);
-        await expect(resetPage.locator(".auth-error[role='alert']")).toBeVisible();
-        await deliver(resetPage, "missing-action", "reset_request");
-        await resetRequestForm.locator('button[type="submit"]').click();
-        await waitForCounter("missing_action", 1);
-        await deliver(resetPage, "rejected", "reset_request");
-        await resetRequestForm.locator('button[type="submit"]').click();
-        await waitForCounter("rejected", 2);
-      });
+      await diagnosticSubstep("03-password-reset-and-session-invalidation", "reset-request-wrong-action-deliver", () =>
+        deliver(resetPage, "wrong-action", "reset_request")
+      );
+      await diagnosticSubstep("03-password-reset-and-session-invalidation", "reset-request-wrong-action-submit", () =>
+        resetRequestForm.locator('button[type="submit"]').click()
+      );
+      await diagnosticSubstep("03-password-reset-and-session-invalidation", "reset-request-wrong-action-counter", () =>
+        waitForCounter("wrong_action", 1)
+      );
+      await diagnosticSubstep("03-password-reset-and-session-invalidation", "reset-request-wrong-action-alert", () =>
+        expect(resetPage.locator(".auth-error[role='alert']")).toBeVisible()
+      );
+      await diagnosticSubstep("03-password-reset-and-session-invalidation", "reset-request-missing-action-deliver", () =>
+        deliver(resetPage, "missing-action", "reset_request")
+      );
+      await diagnosticSubstep("03-password-reset-and-session-invalidation", "reset-request-missing-action-submit", () =>
+        resetRequestForm.locator('button[type="submit"]').click()
+      );
+      await diagnosticSubstep("03-password-reset-and-session-invalidation", "reset-request-missing-action-counter", () =>
+        waitForCounter("missing_action", 1)
+      );
+      await diagnosticSubstep("03-password-reset-and-session-invalidation", "reset-request-rejected-deliver", () =>
+        deliver(resetPage, "rejected", "reset_request")
+      );
+      await diagnosticSubstep("03-password-reset-and-session-invalidation", "reset-request-rejected-submit", () =>
+        resetRequestForm.locator('button[type="submit"]').click()
+      );
+      await diagnosticSubstep("03-password-reset-and-session-invalidation", "reset-request-rejected-counter", () =>
+        waitForCounter("rejected", 2)
+      );
       await diagnosticSubstep("03-password-reset-and-session-invalidation", "reset-request-submit", async () => {
         await deliver(resetPage, "valid", "reset_request");
         await resetRequestForm.locator('button[type="submit"]').click();

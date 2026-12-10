@@ -304,6 +304,26 @@ const authSubstepPass = exerciseReporter({ attempts: [expectedAttempt], authSubs
 assert.equal(authSubstepPass.end, undefined);
 assert.match(authSubstepPass.output, /AUTH_E2E_SUBSTEP event=start stage=03-password-reset-and-session-invalidation step=session-invalidation outcome=started elapsed_ms=0/u);
 assert.match(authSubstepPass.output, /AUTH_E2E_SUBSTEP event=end stage=03-password-reset-and-session-invalidation step=session-invalidation outcome=passed elapsed_ms=42/u);
+const resetResponseDiagnosticSteps = [
+  "reset-request-wrong-action-deliver",
+  "reset-request-wrong-action-submit",
+  "reset-request-wrong-action-counter",
+  "reset-request-wrong-action-alert",
+  "reset-request-missing-action-deliver",
+  "reset-request-missing-action-submit",
+  "reset-request-missing-action-counter",
+  "reset-request-rejected-deliver",
+  "reset-request-rejected-submit",
+  "reset-request-rejected-counter"
+];
+for (const step of resetResponseDiagnosticSteps) {
+  assert.ok(spec.includes(`"${step}"`), `auth lifecycle source omits the closed ${step} diagnostic`);
+  assert.ok(reporter.includes(`"${step}"`), `auth lifecycle reporter omits the closed ${step} diagnostic`);
+  const marker = `AUTH_E2E_SUBSTEP event=start stage=03-password-reset-and-session-invalidation step=${step} outcome=started elapsed_ms=0\n`;
+  const projected = exerciseReporter({ attempts: [expectedAttempt], authSubstepOutput: [marker] });
+  assert.match(projected.output, new RegExp(`AUTH_E2E_SUBSTEP event=start stage=03-password-reset-and-session-invalidation step=${step} outcome=started elapsed_ms=0`, "u"));
+}
+assert.doesNotMatch(reporter, /reset-request-response-code/u);
 const logoutDiagnosticMarker = "AUTH_E2E_LOGOUT_DIAGNOSTIC stage=02-login-and-second-session present=yes visible=yes enabled=yes status=204\n";
 const logoutDiagnosticPass = exerciseReporter({ attempts: [expectedAttempt], authSubstepOutput: [logoutDiagnosticMarker] });
 assert.match(logoutDiagnosticPass.output, /AUTH_E2E_LOGOUT_DIAGNOSTIC stage=02-login-and-second-session present=yes visible=yes enabled=yes status=204/u);
