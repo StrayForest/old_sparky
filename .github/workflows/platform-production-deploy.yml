@@ -4540,7 +4540,20 @@ jobs:
           import sys
           import zipfile
 
-          zip_path, output_path, receipt_digest, source_sha, slug, outer_id, outer_digest, run_id, attempt, classifier_id, classifier_attempt, security_digest, baseline_digest = sys.argv[1:]
+          def canonical_release_artifact_digest(value):
+              if not isinstance(value, str):
+                  raise SystemExit("CANDIDATE_GATE_RECEIPT_FAILURE role=P reason=release_artifact_digest_invalid")
+              digest = value[len("sha256:"):] if value.startswith("sha256:") else value
+              if re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+                  raise SystemExit("CANDIDATE_GATE_RECEIPT_FAILURE role=P reason=release_artifact_digest_invalid")
+              return f"sha256:{digest}"
+
+          def require_release_artifact_digest(receipt_digest, expected_digest):
+              if receipt_digest != expected_digest:
+                  raise SystemExit("CANDIDATE_GATE_RECEIPT_FAILURE role=P reason=release_artifact_digest_mismatch")
+
+          zip_path, output_path, receipt_digest, source_sha, slug, outer_id, release_digest_input, run_id, attempt, classifier_id, classifier_attempt, security_digest, baseline_digest = sys.argv[1:]
+          expected_release_digest = canonical_release_artifact_digest(release_digest_input)
           with zipfile.ZipFile(zip_path, allowZip64=False) as archive:
               infos = archive.infolist()
               if len(infos) != 1 or infos[0].filename != "gate-receipt.json" or infos[0].is_dir() or infos[0].file_size > 1_000_000:
@@ -4564,12 +4577,13 @@ jobs:
           if set(value) != keys or value.get("schema_version") != 1 or value.get("kind") != "platform-candidate-acceptance" or value.get("status") != "passed":
               raise SystemExit("candidate receipt schema or status is invalid")
           if (value.get("source_sha") != source_sha or value.get("release_slug") != slug
-                  or value.get("outer_artifact_id") != outer_id or value.get("outer_artifact_digest") != outer_digest
+                  or value.get("outer_artifact_id") != outer_id
                   or value.get("workflow_run_id") != run_id or value.get("workflow_run_attempt") != attempt
                   or value.get("classifier_run_id") != classifier_id or value.get("classifier_run_attempt") != classifier_attempt
                   or value.get("security_provenance_digest") != (security_digest or None)
                   or value.get("baseline_runtime_proof_digest") != (baseline_digest or None)):
               raise SystemExit("candidate receipt source, run or release artifact binding is invalid")
+          require_release_artifact_digest(value.get("outer_artifact_digest"), expected_release_digest)
           if security_digest and value.get("security_provenance_digest") != security_digest:
               raise SystemExit("candidate receipt security provenance differs")
           if not security_digest and value.get("security_provenance_digest") is not None:

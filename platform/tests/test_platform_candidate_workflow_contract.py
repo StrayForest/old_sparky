@@ -3085,6 +3085,63 @@ class CandidateWorkflowContractTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertFalse(output.exists())
 
+        production = _job_block(self.source, "production")
+        receipt_step = _named_step_block(
+            production,
+            "Download and verify exact prepublication candidate receipt",
+        )
+        self.assertIn(
+            "expected_release_digest = canonical_release_artifact_digest(release_digest_input)",
+            receipt_step,
+        )
+        self.assertIn(
+            'require_release_artifact_digest(value.get("outer_artifact_digest"), expected_release_digest)',
+            receipt_step,
+        )
+        self.assertIn(
+            "CANDIDATE_GATE_RECEIPT_FAILURE role=P reason=release_artifact_digest_invalid",
+            receipt_step,
+        )
+        self.assertIn(
+            "CANDIDATE_GATE_RECEIPT_FAILURE role=P reason=release_artifact_digest_mismatch",
+            receipt_step,
+        )
+        helper_start = receipt_step.index("          def canonical_release_artifact_digest(")
+        helper_end = receipt_step.index("          zip_path, output_path, receipt_digest", helper_start)
+        helper_source = textwrap.dedent(receipt_step[helper_start:helper_end])
+        helper_namespace: dict[str, object] = {"re": re}
+        exec(helper_source, helper_namespace)
+        canonicalize = helper_namespace["canonical_release_artifact_digest"]
+        require_match = helper_namespace["require_release_artifact_digest"]
+        release_digest = "a" * 64
+        canonical_digest = "sha256:" + release_digest
+        for supplied in (release_digest, canonical_digest):
+            with self.subTest(release_digest_input=supplied[:8]):
+                self.assertEqual(canonicalize(supplied), canonical_digest)
+        for malformed in (
+            None,
+            "sha256:sha256:" + release_digest,
+            release_digest.upper(),
+            "a" * 63,
+            "g" * 64,
+        ):
+            with self.subTest(malformed_release_digest=malformed):
+                with self.assertRaises(SystemExit) as failure:
+                    canonicalize(malformed)
+                self.assertEqual(
+                    failure.exception.code,
+                    "CANDIDATE_GATE_RECEIPT_FAILURE role=P reason=release_artifact_digest_invalid",
+                )
+        require_match(canonical_digest, canonical_digest)
+        for receipt_digest in (release_digest, "sha256:" + "b" * 64):
+            with self.subTest(receipt_digest=receipt_digest[:8]):
+                with self.assertRaises(SystemExit) as failure:
+                    require_match(receipt_digest, canonical_digest)
+                self.assertEqual(
+                    failure.exception.code,
+                    "CANDIDATE_GATE_RECEIPT_FAILURE role=P reason=release_artifact_digest_mismatch",
+                )
+
     def test_baseline_identity_diagnostics_and_handoff_cleanup_are_closed(self) -> None:
         baseline = _job_block(self.source, "baseline-candidate-acceptance")
         identity = _named_step_block(
