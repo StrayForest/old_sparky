@@ -3468,6 +3468,7 @@ jobs:
           [[ "$CANDIDATE_ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
           outer_digest="${CANDIDATE_ARTIFACT_DIGEST#sha256:}"
           [[ "$outer_digest" =~ ^[0-9a-f]{64}$ ]]
+          printf 'outer_artifact_digest=sha256:%s\n' "$outer_digest" >> "$GITHUB_OUTPUT"
           root="$RUNNER_TEMP/platform-candidate-acceptance"
           install -d -m 700 "$root"
           metadata="$root/artifact-metadata.json"
@@ -3711,7 +3712,7 @@ jobs:
         shell: bash
         env:
           PLATFORM_CANDIDATE_ARTIFACT_ID: ${{ env.CANDIDATE_ARTIFACT_ID }}
-          PLATFORM_CANDIDATE_ARTIFACT_DIGEST: ${{ env.CANDIDATE_ARTIFACT_DIGEST }}
+          PLATFORM_CANDIDATE_ARTIFACT_DIGEST: ${{ steps.candidate_artifact.outputs.outer_artifact_digest }}
           PLATFORM_CANDIDATE_SOURCE_SHA: ${{ env.TARGET_SHA }}
           PLATFORM_CANDIDATE_RELEASE_SLUG: ${{ steps.candidate_artifact.outputs.release_slug }}
           PLATFORM_CANDIDATE_CLASSIFIER_RUN_ID: ${{ env.CLASSIFIER_RUN_ID }}
@@ -3788,7 +3789,7 @@ jobs:
           TARGET_ARCHIVE: ${{ steps.candidate_artifact.outputs.archive_path }}
           TARGET_ARCHIVE_SHA256: ${{ steps.candidate_artifact.outputs.archive_sha256 }}
           TARGET_ARTIFACT_ID: ${{ env.CANDIDATE_ARTIFACT_ID }}
-          TARGET_ARTIFACT_DIGEST: ${{ env.CANDIDATE_ARTIFACT_DIGEST }}
+          TARGET_ARTIFACT_DIGEST: ${{ steps.candidate_artifact.outputs.outer_artifact_digest }}
           TARGET_RELEASE_SLUG: ${{ steps.candidate_artifact.outputs.release_slug }}
           TARGET_SHA: ${{ env.TARGET_SHA }}
         run: |
@@ -4050,24 +4051,77 @@ jobs:
           ARCHIVE_ORIGINS: ${{ steps.handoff.outputs.origins_json }}
         run: |
           set -euo pipefail
-          /usr/bin/python3 - "$ARCHIVE_ORIGINS" "$GITHUB_API_URL" "$GITHUB_REPOSITORY" "$GH_TOKEN" <<'PY'
+          /usr/bin/python3 - "$ARCHIVE_ORIGINS" "$GITHUB_REPOSITORY" <<'PY'
           import json, subprocess, sys
-          origins = json.loads(sys.argv[1])
-          api, repository, token = sys.argv[2:]
+
+          def fail(role, reason):
+              print(f"ARTIFACT_IDENTITY_FAILURE role={role} reason={reason}", file=sys.stderr)
+              raise SystemExit(1)
+
+          def fail_both(reason):
+              print(f"ARTIFACT_IDENTITY_FAILURE role=E reason={reason}", file=sys.stderr)
+              print(f"ARTIFACT_IDENTITY_FAILURE role=P reason={reason}", file=sys.stderr)
+              raise SystemExit(1)
+
+          if len(sys.argv) != 3:
+              fail_both("validator_arguments_invalid")
+          try:
+              origins = json.loads(sys.argv[1])
+          except (TypeError, ValueError):
+              fail_both("handoff_origins_invalid")
+          repository = sys.argv[2]
+          if not isinstance(origins, dict) or not isinstance(repository, str) or not repository:
+              fail_both("validator_inputs_invalid")
           for role in ("baseline", "candidate"):
-              item = origins[role]
-              result = subprocess.run(["gh", "api",
-                                       f"repos/{repository}/actions/artifacts/{item['outer_artifact_id']}"],
-                                      check=True, capture_output=True, timeout=20)
-              value = json.loads(result.stdout)
+              role_code = "E" if role == "baseline" else "P"
+              item = origins.get(role) if isinstance(origins, dict) else None
+              if not isinstance(item, dict):
+                  fail(role_code, "handoff_identity_missing")
+              try:
+                  artifact_id = int(item["outer_artifact_id"])
+                  run_id = int(item["run_id"])
+                  attempt = int(item["run_attempt"])
+              except (KeyError, TypeError, ValueError, OverflowError):
+                  fail(role_code, "handoff_identity_invalid")
+              try:
+                  result = subprocess.run(
+                      ["gh", "api", f"repos/{repository}/actions/artifacts/{artifact_id}"],
+                      check=False,
+                      capture_output=True,
+                      timeout=20,
+                  )
+              except subprocess.TimeoutExpired:
+                  fail(role_code, "metadata_request_timeout")
+              except OSError:
+                  fail(role_code, "metadata_transport_failed")
+              if result.returncode != 0:
+                  fail(role_code, "metadata_request_failed")
+              try:
+                  value = json.loads(result.stdout)
+              except (TypeError, ValueError):
+                  fail(role_code, "metadata_json_invalid")
+              if not isinstance(value, dict):
+                  fail(role_code, "metadata_shape_invalid")
+              if value.get("id") != artifact_id:
+                  fail(role_code, "artifact_id_mismatch")
+              if value.get("expired") is not False:
+                  fail(role_code, "artifact_expired_or_unknown")
+              if value.get("digest") != item.get("outer_artifact_digest"):
+                  fail(role_code, "artifact_digest_mismatch")
+              if value.get("name") != f"platform-release-artifact-{run_id}-{attempt}":
+                  fail(role_code, "artifact_name_mismatch")
               run = value.get("workflow_run")
-              if (value.get("id") != int(item["outer_artifact_id"]) or value.get("expired") is not False
-                      or value.get("digest") != item["outer_artifact_digest"]
-                      or value.get("name") != f"platform-release-artifact-{item['run_id']}-{item['run_attempt']}"
-                      or not isinstance(run, dict) or run.get("id") != int(item["run_id"])
-                      or run.get("head_sha") != item["source_sha"] or run.get("head_branch") != "dev"
-                      or (run.get("run_attempt") is not None and run.get("run_attempt") != int(item["run_attempt"]))):
-                  raise SystemExit(f"{role} original release artifact identity changed")
+              if not isinstance(run, dict):
+                  fail(role_code, "workflow_run_missing")
+              if run.get("id") != run_id:
+                  fail(role_code, "workflow_run_id_mismatch")
+              if run.get("head_sha") != item.get("source_sha"):
+                  fail(role_code, "source_sha_mismatch")
+              if run.get("head_branch") != "dev":
+                  fail(role_code, "source_branch_mismatch")
+              # GitHub may omit run_attempt from artifact metadata; if present, it must match.
+              if run.get("run_attempt") is not None and run.get("run_attempt") != attempt:
+                  fail(role_code, "workflow_run_attempt_mismatch")
           PY
 
       - name: Run the full journey suite against the exact active baseline E artifact
@@ -4166,6 +4220,51 @@ jobs:
           set -euo pipefail
           root="$RUNNER_TEMP/platform-baseline-candidate-acceptance"
           if [[ -d "$root" && ! -L "$root" ]]; then
+            if [[ -f "$root/origins.json" && ! -L "$root/origins.json" ]]; then
+              archive_names="$(/usr/bin/python3 - "$root/origins.json" <<'PY'
+          import json, os, re, stat, sys
+
+          path = sys.argv[1]
+          fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+          try:
+              metadata = os.fstat(fd)
+              if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.geteuid()
+                      or metadata.st_nlink != 1 or stat.S_IMODE(metadata.st_mode) != 0o600
+                      or metadata.st_size > 65536):
+                  raise SystemExit("handoff origin manifest identity invalid")
+              raw = os.read(fd, 65537)
+          finally:
+              os.close(fd)
+          if len(raw) > 65536:
+              raise SystemExit("handoff origin manifest exceeds limit")
+          try:
+              origins = json.loads(raw)
+          except (UnicodeDecodeError, json.JSONDecodeError):
+              raise SystemExit("handoff origin manifest is malformed")
+          if (not isinstance(origins, dict) or set(origins) != {"schema_version", "baseline", "candidate"}
+                  or origins.get("schema_version") != 1):
+              raise SystemExit("handoff origin manifest shape invalid")
+          names = []
+          for role in ("baseline", "candidate"):
+              item = origins.get(role)
+              slug = item.get("release_slug") if isinstance(item, dict) else None
+              if not isinstance(slug, str) or re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", slug) is None:
+                  raise SystemExit("handoff release slug invalid")
+              names.append(f"{slug}.tar.gz")
+          if len(set(names)) != 2:
+              raise SystemExit("handoff archive names are not unique")
+          for name in names:
+              print(name)
+          PY
+              )"
+              mapfile -t handoff_archives <<< "$archive_names"
+              [[ "${#handoff_archives[@]}" -eq 2 ]]
+              for archive in "${handoff_archives[@]}"; do
+                [[ "$archive" =~ ^[a-z0-9]+(-[a-z0-9]+)*\.tar\.gz$ ]]
+                rm -f -- "$root/$archive"
+              done
+              rm -f -- "$root/origins.json"
+            fi
             rm -f -- "$root/session-state.json" "$root/fixture-cleanup.json" "$root/journeys.json" \
               "$root/handoff-metadata.json" "$root/handoff.zip" "$root/gate-receipt.json" "$root/compatibility-receipt.json"
             find "$root" -mindepth 1 -maxdepth 1 -type d -exec rm -rf -- {} +

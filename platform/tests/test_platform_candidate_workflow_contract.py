@@ -2794,6 +2794,123 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         self.assertIn("target and baseline job archive origins disagree", self.source)
         self.assertIn("--baseline-runtime-proof-digest", baseline)
 
+    def test_candidate_outer_digest_is_canonical_for_receipt_and_baseline_handoff(self) -> None:
+        target = _job_block(self.source, "target-candidate-acceptance")
+        artifact = _named_step_block(
+            target,
+            "Verify and safely materialize the exact release artifact",
+        )
+        normalizer_lines = [
+            line.strip()
+            for line in artifact.splitlines()
+            if line.strip() in {
+                'outer_digest="${CANDIDATE_ARTIFACT_DIGEST#sha256:}"',
+                '[[ "$outer_digest" =~ ^[0-9a-f]{64}$ ]]',
+                "printf 'outer_artifact_digest=sha256:%s\\n' \"$outer_digest\" >> \"$GITHUB_OUTPUT\"",
+            }
+        ]
+        self.assertEqual(len(normalizer_lines), 3)
+        candidate_gate = _named_step_block(
+            target,
+            "Run full journeys against the immutable candidate artifact",
+        )
+        self.assertIn(
+            "PLATFORM_CANDIDATE_ARTIFACT_DIGEST: ${{ steps.candidate_artifact.outputs.outer_artifact_digest }}",
+            candidate_gate,
+        )
+        seal = _named_step_block(
+            target,
+            "Seal exact target and baseline archives for isolated baseline acceptance",
+        )
+        self.assertIn(
+            "TARGET_ARTIFACT_DIGEST: ${{ steps.candidate_artifact.outputs.outer_artifact_digest }}",
+            seal,
+        )
+
+        for supplied in ("a" * 64, "sha256:" + "a" * 64):
+            with tempfile.TemporaryDirectory() as temp_dir:
+                output = Path(temp_dir) / "github-output"
+                result = subprocess.run(
+                    ["bash", "-euo", "pipefail", "-c", "\n".join(normalizer_lines)],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    env={
+                        **os.environ,
+                        "CANDIDATE_ARTIFACT_DIGEST": supplied,
+                        "GITHUB_OUTPUT": str(output),
+                    },
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(
+                    output.read_text(encoding="utf-8"),
+                    "outer_artifact_digest=sha256:" + "a" * 64 + "\n",
+                )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output = Path(temp_dir) / "github-output"
+            result = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", "\n".join(normalizer_lines)],
+                check=False,
+                capture_output=True,
+                text=True,
+                env={
+                    **os.environ,
+                    "CANDIDATE_ARTIFACT_DIGEST": "sha256:" + "A" * 64,
+                    "GITHUB_OUTPUT": str(output),
+                },
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(output.exists())
+
+    def test_baseline_identity_diagnostics_and_handoff_cleanup_are_closed(self) -> None:
+        baseline = _job_block(self.source, "baseline-candidate-acceptance")
+        identity = _named_step_block(
+            baseline,
+            "Revalidate original GitHub release artifact identities",
+        )
+        self.assertIn("ARTIFACT_IDENTITY_FAILURE role={role} reason={reason}", identity)
+        self.assertIn("ARTIFACT_IDENTITY_FAILURE role=E reason={reason}", identity)
+        self.assertIn("ARTIFACT_IDENTITY_FAILURE role=P reason={reason}", identity)
+        self.assertIn('role_code = "E" if role == "baseline" else "P"', identity)
+        self.assertIn('run.get("run_attempt") is not None', identity)
+        reason_codes = set(re.findall(
+            r'fail(?:_both)?\([^\n]*"([a-z_]+)"\)',
+            identity,
+        ))
+        self.assertEqual(reason_codes, {
+            "artifact_digest_mismatch",
+            "artifact_expired_or_unknown",
+            "artifact_id_mismatch",
+            "artifact_name_mismatch",
+            "handoff_identity_invalid",
+            "handoff_identity_missing",
+            "handoff_origins_invalid",
+            "metadata_json_invalid",
+            "metadata_request_failed",
+            "metadata_request_timeout",
+            "metadata_shape_invalid",
+            "metadata_transport_failed",
+            "source_branch_mismatch",
+            "source_sha_mismatch",
+            "validator_arguments_invalid",
+            "validator_inputs_invalid",
+            "workflow_run_attempt_mismatch",
+            "workflow_run_id_mismatch",
+            "workflow_run_missing",
+        })
+
+        cleanup = _named_step_block(baseline, "Remove baseline acceptance data")
+        self.assertIn('if [[ -f "$root/origins.json" && ! -L "$root/origins.json" ]]', cleanup)
+        self.assertIn('for role in ("baseline", "candidate"):', cleanup)
+        self.assertIn('names.append(f"{slug}.tar.gz")', cleanup)
+        self.assertIn('for archive in "${handoff_archives[@]}"', cleanup)
+        self.assertIn('rm -f -- "$root/$archive"', cleanup)
+        self.assertIn('rm -f -- "$root/origins.json"', cleanup)
+        self.assertIn('rmdir -- "$root"', cleanup)
+        self.assertIn('test ! -e "$root" && test ! -L "$root"', cleanup)
+        self.assertNotIn('rm -rf -- "$root/"*', cleanup)
+
     def test_aggregate_is_mandatory_before_host_deployment_and_schemas_are_closed(self) -> None:
         target = _job_block(self.source, "target-candidate-acceptance")
         baseline = _job_block(self.source, "baseline-candidate-acceptance")
