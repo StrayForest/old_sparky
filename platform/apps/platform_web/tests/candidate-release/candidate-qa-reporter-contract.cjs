@@ -1612,6 +1612,19 @@ assert.ok(reporterOutput.includes(
 ));
 assert.doesNotMatch(reporterOutput, /private\.invalid|PRIVATE_TOKEN|PRIVATE_BEARER|PRIVATE_COOKIE|user@example\.test|eyJabc|0123456789abcdef0123456789abcdef/u);
 
+const homeDesktopFailure = webkitPolicyPayload();
+homeDesktopFailure.page_error_details = homeDesktopFailure.page_error_details.map((detail) => ({
+  ...detail,
+  navigation_checkpoint: "home_desktop_navigation",
+}));
+const homeDesktopReport = policyStateFailureReport(webkitPolicyTitle, "failed", [
+  policyStateEvent(homeDesktopFailure, webkitPolicyTitle),
+]);
+assert.equal(homeDesktopReport.status, "failed");
+assert.ok(reporterOutput.includes("page_error_failure_name=WebKitNetworkError"));
+assert.ok(reporterOutput.includes("page_errors=other:2"));
+assert.doesNotMatch(reporterOutput, /home_reset_navigation/u);
+
 const invalidWebkitFailurePayloads = [
   webkitPolicyPayload({ stack: ["https://private.invalid/_next/static/chunks/x.js?token=PRIVATE_TOKEN:1:2"] }),
   webkitPolicyPayload({ stack: ["/_next/static/../chunks/x.js:1:2"] }),
@@ -1634,7 +1647,30 @@ const desktopFailureReport = policyStateFailureReport(desktopFailureTitle, "fail
   policyStateEvent(desktopFailurePayload, desktopFailureTitle),
 ]);
 assert.equal(desktopFailureReport.status, "failed");
-assert.doesNotMatch(reporterOutput, /page_error_failure_name=WebKitNetworkError/u);
+assert.ok(reporterOutput.includes("page_error_failure_name=WebKitNetworkError"));
+
+const unrelatedLaterDetailPayload = webkitPolicyPayload({
+  name: "TypeError",
+  message: "first unrelated pageerror",
+  stack: [],
+});
+unrelatedLaterDetailPayload.page_error_details = [{
+  error_name: "other",
+  react_error_code: "none",
+  navigation_checkpoint: "home_reset_navigation",
+  route_family: "not_applicable",
+  source_family: "next_static",
+  source_line: 1,
+  source_column: 32511,
+  source_asset_sha256: "d020c3c73a16644ca9b5c5112d182814795d570fb36e4813358f7b80448e736d",
+  count: 2,
+}];
+const unrelatedLaterDetailReport = policyStateFailureReport(webkitPolicyTitle, "failed", [
+  policyStateEvent(unrelatedLaterDetailPayload, webkitPolicyTitle),
+]);
+assert.equal(unrelatedLaterDetailReport.status, "failed");
+assert.ok(reporterOutput.includes('page_error_failure_name=TypeError page_error_failure_message="first unrelated pageerror"'));
+assert.doesNotMatch(reporterOutput, /page_error_failure_message=.*later detail/u);
 const opaqueNameFailureReport = policyStateFailureReport(webkitPolicyTitle, "failed", [
   policyStateEvent(webkitPolicyPayload({ name: "PRIVATE_OPAQUE_NAME_0123456789abcdef0123456789abcdef" }), webkitPolicyTitle),
 ]);

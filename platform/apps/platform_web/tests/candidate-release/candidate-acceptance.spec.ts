@@ -948,10 +948,7 @@ function recordCandidatePolicyPageError(evidence: RequestEvidence, page: Page, e
   const detail = candidatePolicyPageErrorDetail(evidence, page, error);
   if (
     evidence.pageErrorFailureDetail === null
-    && evidence.project === "iphone-13-webkit"
     && evidence.journey === "candidate:anonymous-public-routes"
-    && detail.navigation_checkpoint === "home_reset_navigation"
-    && detail.source_family === "next_static"
     && error instanceof Error
   ) {
     evidence.pageErrorFailureDetail = {

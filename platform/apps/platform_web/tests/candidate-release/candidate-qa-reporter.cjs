@@ -1083,14 +1083,11 @@ function safePolicyStateDiagnostic(line, identity) {
 
   let pageErrorFailure = "";
   if (payload.page_error_failure !== null) {
-    const failureScope = identity.id === "candidate:anonymous-public-routes@iphone-13-webkit"
-      && payload.project === "iphone-13-webkit"
+    const failureScope = identity.id === `candidate:anonymous-public-routes@${identity.projectName}`
+      && PUBLIC_PROJECTS.includes(identity.projectName)
+      && payload.project === identity.projectName
       && payload.journey === "candidate:anonymous-public-routes"
-      && payload.page_error_count > 0
-      && payload.page_error_details.some((detail) => (
-        detail.navigation_checkpoint === "home_reset_navigation"
-        && detail.source_family === "next_static"
-      ));
+      && payload.page_error_count > 0;
     const failure = payload.page_error_failure;
     if (!failureScope
       || !exactKeys(failure, POLICY_STATE_PAGE_ERROR_FAILURE_KEYS)

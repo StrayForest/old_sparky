@@ -1660,15 +1660,23 @@ class CandidateWorkflowContractTests(unittest.TestCase):
             "if (\n    evidence.pageErrorFailureDetail === null", 1
         )[1].split("\n  }", 1)[0]
         for field in (
-            'evidence.project === "iphone-13-webkit"',
             'evidence.journey === "candidate:anonymous-public-routes"',
-            'detail.navigation_checkpoint === "home_reset_navigation"',
-            'detail.source_family === "next_static"',
             "error instanceof Error",
             'candidatePolicyErrorProperty(error, "message", 2048)',
             "candidatePolicyPageErrorStack(error)",
         ):
             self.assertIn(field, page_error_failure_scope)
+        for field in (
+            'evidence.project === "iphone-13-webkit"',
+            'detail.navigation_checkpoint === "home_reset_navigation"',
+            'detail.source_family === "next_static"',
+        ):
+            self.assertNotIn(field, page_error_failure_scope)
+        self.assertIn(
+            'withCandidatePublicPageNavigation(page, "home_desktop_navigation", () => page.goto("/"))',
+            candidate_spec,
+        )
+        self.assertIn("expect(evidence.pageErrors).toBe(0);", candidate_spec)
         page_error_stack = candidate_spec.split("function candidatePolicyPageErrorStack(", 1)[1].split(
             "\n}\n", 1
         )[0]
