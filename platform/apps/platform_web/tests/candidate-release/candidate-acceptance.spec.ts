@@ -3025,11 +3025,16 @@ test("candidate:anonymous-public-routes", async ({ browser }, testInfo) => {
   const bracketLink = page.getByRole("link", { name: "Перейти к сетке" });
   const bracketHref = await bracketLink.getAttribute("href");
   expect(bracketHref).toBe(`/tournaments/${publicTournamentSlug}/bracket`);
-  await withCandidatePublicPageNavigation(page, "bracket_navigation", async () => {
-    await bracketLink.click();
-    await expect(page).toHaveURL(new URL(bracketHref!, origin).href);
-  });
-  await expect(page.getByTestId("bracket-shell").or(page.getByTestId("bracket-empty"))).toBeVisible();
+  // This fresh fixture intentionally has a pending bracket, so its UI link is disabled.
+  // Load the public route in a second page without cancelling detail-page image requests.
+  const bracketPage = await anonymous.newPage();
+  await bracketPage.setViewportSize({ width: 1920, height: 1080 });
+  await withCandidatePublicPageNavigation(bracketPage, "bracket_navigation", () => bracketPage.goto(bracketHref!, {
+    waitUntil: "domcontentloaded",
+    timeout: 15_000,
+  }));
+  await expect(bracketPage.getByTestId("bracket-shell").or(bracketPage.getByTestId("bracket-empty"))).toBeVisible();
+  await withCandidatePageDeparture(bracketPage, "page_close", () => bracketPage.close(), "bracket_navigation");
   await withCandidatePublicPageNavigation(page, "home_reset_navigation", () => page.goto("/"));
   const initialNonce = await page.locator("script[nonce]").first().evaluate((element) => (element as HTMLScriptElement).nonce);
   expect(initialNonce).toBeTruthy();
@@ -3110,6 +3115,13 @@ test("candidate:anonymous-public-routes", async ({ browser }, testInfo) => {
   );
   if (!ownedAdminDenial) await emitAdminDiagnostic();
   expect(ownedAdminDenial).toBe(true);
+  await assertPolicy(anonymous);
+  await withCandidatePageDeparture(adminPage!, "page_close", () => adminPage!.close(), "admin_navigation");
+  await withCandidatePageDeparture(page, "page_close", () => page.close(), "tournament_hard_reload");
+  await expect.poll(
+    () => [...evidence.inFlightRequestsByPage.values()].reduce((total, requests) => total + requests.size, 0),
+    { timeout: 15_000 },
+  ).toBe(0);
   await assertPolicy(anonymous);
   expect(evidence.externalOrigins.size).toBe(0);
   await assertPolicy(organizer);
