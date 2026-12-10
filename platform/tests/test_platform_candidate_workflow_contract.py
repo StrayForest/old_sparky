@@ -2941,6 +2941,47 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         self.assertIn("target and baseline job archive origins disagree", self.source)
         self.assertIn("--baseline-runtime-proof-digest", baseline)
 
+        runner_source = Path(candidate_acceptance.__file__).read_text(encoding="utf-8")
+        self.assertIn("self.server.archive_sha256", runner_source)
+        self.assertIn("candidate, 8010, 3000, args.archive_sha256", runner_source)
+        self.assertNotIn('os.environ["PLATFORM_CANDIDATE_ARCHIVE_SHA256"]', runner_source)
+
+        archive_sha = "e" * 64
+        ambient_target_sha = "a" * 64
+        with tempfile.TemporaryDirectory(prefix="candidate-gateway-identity-") as temp_dir:
+            candidate_root = Path(temp_dir)
+            (candidate_root / "RELEASE.json").write_text(
+                json.dumps({
+                    "source_git_commit": "f" * 40,
+                    "release_slug": "gha-123456-1-ffffffffffff",
+                }),
+                encoding="ascii",
+            )
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("PLATFORM_CANDIDATE_ARCHIVE_SHA256", None)
+                without_ambient_digest = json.loads(
+                    candidate_acceptance._candidate_identity_payload(candidate_root, archive_sha)
+                )
+            with mock.patch.dict(
+                os.environ, {"PLATFORM_CANDIDATE_ARCHIVE_SHA256": ambient_target_sha}, clear=False
+            ):
+                with_ambient_target_digest = json.loads(
+                    candidate_acceptance._candidate_identity_payload(candidate_root, archive_sha)
+                )
+            self.assertEqual(without_ambient_digest["artifact_digest"], archive_sha)
+            self.assertEqual(with_ambient_target_digest["artifact_digest"], archive_sha)
+            for malformed_digest in (
+                "sha256:" + archive_sha,
+                archive_sha.upper(),
+                "e" * 63,
+                "g" * 64,
+            ):
+                with self.subTest(malformed_digest=malformed_digest):
+                    with self.assertRaises(candidate_acceptance.CandidateError):
+                        candidate_acceptance._candidate_identity_payload(
+                            candidate_root, malformed_digest
+                        )
+
     def test_candidate_outer_digest_is_canonical_for_receipt_and_baseline_handoff(self) -> None:
         target = _job_block(self.source, "target-candidate-acceptance")
         artifact = _named_step_block(

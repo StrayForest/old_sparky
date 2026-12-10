@@ -1252,11 +1252,38 @@ class CandidateGateway(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = False
 
-    def __init__(self, address: tuple[str, int], candidate_root: Path, api_port: int, web_port: int):
+    def __init__(
+        self,
+        address: tuple[str, int],
+        candidate_root: Path,
+        api_port: int,
+        web_port: int,
+        archive_sha256: str,
+    ):
         self.candidate_root = candidate_root
         self.api_port = api_port
         self.web_port = web_port
+        self.archive_sha256 = archive_sha256
         super().__init__(address, CandidateHandler)
+
+
+def _candidate_identity_payload(candidate_root: Path, archive_sha256: str) -> bytes:
+    if not isinstance(archive_sha256, str) or not HEX_RE.fullmatch(archive_sha256):
+        raise CandidateError(
+            "candidate archive identity digest is malformed",
+            stage_code="candidate_gateway",
+            reason_code="identity_mismatch",
+        )
+    release_path = candidate_root / "RELEASE.json"
+    release_info = json.loads(release_path.read_text(encoding="ascii"))
+    body = json.dumps({
+        "schema_version": 1,
+        "source_sha": release_info["source_git_commit"],
+        "release_slug": release_info["release_slug"],
+        "release_json_sha256": _sha(release_path),
+        "artifact_digest": archive_sha256,
+    }, sort_keys=True, separators=(",", ":")).encode()
+    return body
 
 
 class CandidateHandler(BaseHTTPRequestHandler):
@@ -1272,15 +1299,9 @@ class CandidateHandler(BaseHTTPRequestHandler):
             return
         parsed = urlsplit(self.path)
         if parsed.path == "/_candidate/identity":
-            release_path = self.server.candidate_root / "RELEASE.json"
-            release_info = json.loads(release_path.read_text(encoding="ascii"))
-            body = json.dumps({
-                "schema_version": 1,
-                "source_sha": release_info["source_git_commit"],
-                "release_slug": release_info["release_slug"],
-                "release_json_sha256": _sha(release_path),
-                "artifact_digest": os.environ["PLATFORM_CANDIDATE_ARCHIVE_SHA256"],
-            }, sort_keys=True, separators=(",", ":")).encode()
+            body = _candidate_identity_payload(
+                self.server.candidate_root, self.server.archive_sha256
+            )
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -1969,7 +1990,9 @@ def run_acceptance(args: argparse.Namespace) -> None:
             task_worker, python=venv / "bin" / "python", cwd=candidate, env=worker_env, node=worker_node,
         )
         current_stage = "candidate_gateway"
-        gateway = CandidateGateway(("127.0.0.1", 8443), candidate, 8010, 3000)
+        gateway = CandidateGateway(
+            ("127.0.0.1", 8443), candidate, 8010, 3000, args.archive_sha256
+        )
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         tls.load_cert_chain(cert, root / "candidate.key")
         def require_candidate_sni(_socket: ssl.SSLSocket, server_name: str | None, _context: ssl.SSLContext) -> None:
