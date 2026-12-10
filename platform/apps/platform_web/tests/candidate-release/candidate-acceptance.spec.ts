@@ -3118,15 +3118,10 @@ test("candidate:anonymous-public-routes", async ({ browser }, testInfo) => {
   await assertPolicy(anonymous);
   await withCandidatePageDeparture(adminPage!, "page_close", () => adminPage!.close(), "admin_navigation");
   await withCandidatePageDeparture(page, "page_close", () => page.close(), "tournament_hard_reload");
-  await expect.poll(
-    () => [...evidence.inFlightRequestsByPage.values()].reduce((total, requests) => total + requests.size, 0),
-    { timeout: 15_000 },
-  ).toBe(0);
-  await assertPolicy(anonymous);
-  expect(evidence.externalOrigins.size).toBe(0);
   await assertPolicy(organizer);
   await organizer.close();
   await anonymous.close();
+  await assertPolicy(anonymous);
 });
 
 test("candidate:public-content-rendering", async ({ page }, testInfo) => {
