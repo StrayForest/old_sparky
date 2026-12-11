@@ -211,6 +211,7 @@ HOST_TOOLS_PROVISIONING_FILES = frozenset(
         "platform/tools/platform_production_deploy_supervisor.sh",
         "platform/tools/platform_recovery_bootstrap.py",
         "platform/tools/platform_release_deploy.sh",
+        "platform/tools/platform_release_preflight.sh",
         "platform/tools/platform_release_restore_runtime.sh",
         "platform/tools/platform_release_rollback.sh",
         "platform/tools/platform_release_systemd_state.py",

@@ -752,6 +752,7 @@ class PlatformCiClassifierTests(unittest.TestCase):
             "platform/tools/platform_production_deploy_supervisor.sh",
             "platform/tools/platform_recovery_bootstrap.py",
             "platform/tools/platform_release_deploy.sh",
+            "platform/tools/platform_release_preflight.sh",
             "platform/tools/platform_release_restore_runtime.sh",
             "platform/tools/platform_release_rollback.sh",
             "platform/tools/platform_release_systemd_state.py",
@@ -853,6 +854,7 @@ class PlatformCiClassifierTests(unittest.TestCase):
             "platform/tools/platform_install_nginx.py",
             "platform/tools/platform_nginx_public_gate.py",
             "platform/tools/platform_release_deploy.sh",
+            "platform/tools/platform_release_preflight.sh",
             "platform/tools/platform_release_transaction.py",
             "platform/tools/platform_test_catalog.py",
         }
@@ -872,6 +874,28 @@ class PlatformCiClassifierTests(unittest.TestCase):
         self.assertFalse(c22_manifest["deployable"])
         self.assertFalse(c22_manifest["fallback"])
         validate_manifest(c22_manifest, expected_target_sha=self.TARGET_SHA)
+
+        actual_c32_range = [
+            "platform/docs/deployment-runbook.md",
+            "platform/tests/test_platform_candidate_deploy_lifecycle.py",
+            "platform/tools/platform_release_deploy.sh",
+            "platform/tools/platform_release_preflight.sh",
+        ]
+        actual_c32_manifest = classify(
+            actual_c32_range,
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        self.assertTrue(_is_host_tools_provisioning_only(actual_c32_range))
+        self.assertTrue(_is_host_tools_c_bootstrap_only(actual_c32_range))
+        self.assertEqual(actual_c32_manifest["class"], "full")
+        self.assertEqual(actual_c32_manifest["expected_gates"], list(FULL_GATE_IDS))
+        self.assertEqual(actual_c32_manifest["reason"], CANDIDATE_PACKAGING_REASON)
+        self.assertFalse(actual_c32_manifest["runtime_sensitive"])
+        self.assertFalse(actual_c32_manifest["deployable"])
+        self.assertFalse(actual_c32_manifest["fallback"])
+        validate_manifest(actual_c32_manifest, expected_target_sha=self.TARGET_SHA)
 
         c22_recovery_overlap = (
             "platform/tools/platform_deploy_smoke_impl.py",
@@ -921,7 +945,13 @@ class PlatformCiClassifierTests(unittest.TestCase):
         self.assertNotEqual(near_sibling_manifest["reason"], CANDIDATE_PACKAGING_REASON)
         self.assertTrue(near_sibling_manifest["deployable"])
 
-        mixed_app = sorted(c22_paths | {"platform/apps/platform_web/package.json"})
+        mixed_app = sorted(
+            c22_paths
+            | {
+                "platform/apps/platform_web/package.json",
+                "platform/tools/platform_build_release.sh",
+            }
+        )
         self.assertFalse(_is_host_tools_provisioning_only(mixed_app))
         self.assertFalse(_is_host_tools_c_bootstrap_only(mixed_app))
         mixed_app_manifest = classify(
@@ -932,6 +962,7 @@ class PlatformCiClassifierTests(unittest.TestCase):
         )
         self.assertNotEqual(mixed_app_manifest["reason"], CANDIDATE_PACKAGING_REASON)
         self.assertTrue(mixed_app_manifest["deployable"])
+        self.assertTrue(mixed_app_manifest["runtime_sensitive"])
 
         publisher_only = classify(
             [publisher_companion],
