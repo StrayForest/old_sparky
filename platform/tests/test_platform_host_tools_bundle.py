@@ -23,7 +23,7 @@ from types import SimpleNamespace
 import unittest
 import warnings
 import zipfile
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import yaml
 
@@ -816,7 +816,11 @@ class HostToolsBundleTests(unittest.TestCase):
         self.assertEqual(kwargs["timeout"], 3600)
 
         failure_output = StringIO()
-        with patch.object(operator_provisioner.os, "geteuid", return_value=0), redirect_stdout(failure_output):
+        with (
+            patch.object(operator_provisioner.os, "geteuid", return_value=0),
+            patch.object(operator_provisioner.os, "umask"),
+            redirect_stdout(failure_output),
+        ):
             rejected = operator_provisioner.main([
                 "provision",
                 "--target-sha", target_sha,
@@ -1552,6 +1556,10 @@ class HostToolsBundleTests(unittest.TestCase):
             expected_names = {"manifest.json", "capabilities.txt", *(path for _digest, path in digests)}
             payloads = {path: digest for digest, path in digests}
             payloads.update({"manifest.json": manifest_hash, "capabilities.txt": capabilities_hash})
+            clock = SimpleNamespace(
+                monotonic=Mock(side_effect=[100.0, 100.0, 100.5]),
+                sleep=Mock(),
+            )
             ssh_dir = runner_temp / "platform-host-capability-ssh"
             capability = (
                 f"HOST_TOOLS schema=1 source_sha={SOURCE_SHA} generation={SOURCE_SHA} dispatcher=4 artifact_prepare=2 "
@@ -1595,14 +1603,7 @@ class HostToolsBundleTests(unittest.TestCase):
                 if argv[:2] == ["/usr/bin/ssh-keygen", "-lf"]:
                     self.assertIn(argv[2], {str(ssh_dir / "known_hosts.scan"), str(ssh_dir / "known_hosts")})
                     self.assertEqual(argv[3:], ["-E", "sha256"])
-                    return subprocess.run(
-                        argv,
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.DEVNULL,
-                        timeout=5,
-                        check=True,
-                    ).stdout
+                    return f"256 {actual_fingerprint} production.example.test (ED25519)\n".encode("ascii")
                 raise AssertionError(f"unexpected local SSH helper command: {argv!r}")
 
             def remote(_argv: list[str], *args: str, **kwargs: object) -> bytes:
@@ -1655,8 +1656,8 @@ class HostToolsBundleTests(unittest.TestCase):
             ), patch.object(
                 installed_check, "_locked_final_generation_check", side_effect=[False, True]
             ) as final_check, patch.object(
-                installed_check.time, "monotonic", side_effect=[100.0, 100.0, 100.5]
-            ), patch.object(installed_check.time, "sleep") as lock_wait:
+                installed_check, "time", clock
+            ):
                 checked_dir, checked_generation, created = installed_check.verify_installed_generation(
                     SOURCE_SHA, "production-host-tools-v4", contract, wait_seconds=1800,
                     fail_fast_on_generation_absence=True,
@@ -1666,7 +1667,7 @@ class HostToolsBundleTests(unittest.TestCase):
             self.assertTrue(created)
             self.assertFalse(ssh_dir.exists())
             self.assertEqual(final_check.call_count, 2)
-            lock_wait.assert_called_once_with(5)
+            clock.sleep.assert_called_once_with(5)
             v3_rows = [
                 (f"{index:064x}", f"platform_tool_{index}.py")
                 for index in range(14)
