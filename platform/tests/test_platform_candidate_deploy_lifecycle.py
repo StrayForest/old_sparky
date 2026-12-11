@@ -348,6 +348,7 @@ class CandidateDeployLifecycleTests(unittest.TestCase):
 
     def test_missing_wrong_digest_and_skipped_compatibility_proof_fail_before_preflight(self) -> None:
         cases = (
+            ("archive checksum mismatch", "archive-checksum-mismatch"),
             ("candidate receipt missing", "candidate-missing"),
             ("candidate receipt digest mismatch", "candidate-wrong-digest"),
             ("baseline receipt missing", "baseline-missing"),
@@ -363,6 +364,8 @@ class CandidateDeployLifecycleTests(unittest.TestCase):
                 env = self._environment()
                 if variant == "candidate-missing":
                     env["PLATFORM_CANDIDATE_CI_RECEIPT_PATH"] = str(self.shared / "missing.json")
+                elif variant == "archive-checksum-mismatch":
+                    env["PLATFORM_CANDIDATE_ARTIFACT_SHA256"] = "0" * 64
                 elif variant == "candidate-wrong-digest":
                     env["PLATFORM_CANDIDATE_CI_RECEIPT_SHA256"] = "0" * 64
                 elif variant == "baseline-missing":
@@ -379,14 +382,91 @@ class CandidateDeployLifecycleTests(unittest.TestCase):
                 result = self._run(env)
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn("class=candidate_gate", result.stderr)
+                expected_stage = (
+                    "archive_checksum"
+                    if variant == "archive-checksum-mismatch"
+                    else "acceptance_binding"
+                )
+                self.assertIn(
+                    f"RELEASE_DEPLOY_DIAG schema=1 status=failed stage={expected_stage}",
+                    result.stderr,
+                )
                 self.assertFalse(self.preflight_log.exists(), result.stdout + result.stderr)
                 self.assertEqual((self.app / "current").resolve(), self.releases / self.baseline_slug)
                 self.assertFalse((self.shared / ".release-operation.json").exists())
 
     def test_exact_target_baseline_and_compatibility_receipts_reach_preflight_before_mutation(self) -> None:
+        empty_app = self.root / "empty-preflight-app"
+        empty_app.mkdir()
+        diagnostic_fd_output = self.root / "preflight-phase.txt"
+        preflight_probe = subprocess.run(
+            [
+                "/bin/bash",
+                "-c",
+                'exec 3>"$1"; shift; exec /bin/bash "$@"',
+                "preflight-phase-capture",
+                str(diagnostic_fd_output),
+                str(TOOLS_ROOT / "platform_release_preflight.sh"),
+                "--app-dir",
+                str(empty_app),
+                "--diagnostic-fd",
+                "3",
+            ],
+            text=True,
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(preflight_probe.returncode, 1, preflight_probe.stdout + preflight_probe.stderr)
+        self.assertEqual(
+            diagnostic_fd_output.read_text(encoding="ascii"),
+            "RELEASE_PREFLIGHT_DIAG schema=1 status=failed phase=release_layout\n",
+        )
+
+        preflight = self.tools / "platform_release_preflight.sh"
+        preflight.write_text(
+            "#!/usr/bin/env bash\n"
+            "set -eu\n"
+            f"printf '%s\\n' preflight >> {str(self.preflight_log)!r}\n"
+            "printf '%s\\n' 'RELEASE_PREFLIGHT_DIAG schema=1 status=failed phase=db_warmup' >&3\n"
+            "printf '%s\\n' 'secret-sentinel-must-not-forward' >&2\n"
+            "exit 41\n",
+            encoding="ascii",
+        )
+        preflight.chmod(0o755)
         result = self._run(self._environment())
         self.assertEqual(result.returncode, 41, result.stdout + result.stderr)
         self.assertEqual(self.preflight_log.read_text(encoding="ascii"), "preflight\n")
+        self.assertIn(
+            "RELEASE_DEPLOY_DIAG schema=1 status=failed stage=quiet_preflight phase=db_warmup",
+            result.stderr,
+        )
+        self.assertNotIn("secret-sentinel-must-not-forward", result.stdout + result.stderr)
+        self.assertEqual((self.app / "current").resolve(), self.releases / self.baseline_slug)
+        self.assertFalse((self.shared / ".release-operation.json").exists())
+
+        self.preflight_log.unlink()
+        preflight.write_text(
+            "#!/usr/bin/env bash\n"
+            "set -eu\n"
+            f"printf '%s\\n' preflight >> {str(self.preflight_log)!r}\n"
+            "printf '%s%0300d\\n' 'RELEASE_PREFLIGHT_DIAG schema=1 status=failed phase=db_warmup ' 0 >&3\n"
+            "printf '%s\\n' 'RELEASE_PREFLIGHT_DIAG schema=1 status=failed phase=db_warmup' >&3\n"
+            "printf '%s\\n' 'secret-sentinel-must-not-forward' >&2\n"
+            "exit 41\n",
+            encoding="ascii",
+        )
+        preflight.chmod(0o755)
+        malformed_result = self._run(self._environment())
+        self.assertEqual(malformed_result.returncode, 41, malformed_result.stdout + malformed_result.stderr)
+        self.assertIn(
+            "RELEASE_DEPLOY_DIAG schema=1 status=failed stage=quiet_preflight phase=unknown",
+            malformed_result.stderr,
+        )
+        self.assertNotIn(
+            "secret-sentinel-must-not-forward",
+            malformed_result.stdout + malformed_result.stderr,
+        )
         self.assertEqual((self.app / "current").resolve(), self.releases / self.baseline_slug)
         self.assertFalse((self.shared / ".release-operation.json").exists())
 

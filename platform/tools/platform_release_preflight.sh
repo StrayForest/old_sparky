@@ -11,6 +11,7 @@ REQUIRE_VERIFIED_BACKUP=0
 REQUIRE_EDGE_PARITY=0
 DEFER_ACTIVE_ALEMBIC_REVISION_CHECK=0
 ALLOW_LEGACY_API_WEB_TRANSPORT=0
+PREFLIGHT_DIAGNOSTIC_FD=""
 BACKUP_MAX_AGE_HOURS="24"
 EXPECTED_NODE_VERSION="26.3.1"
 DB_TIMEOUT_BIN="/usr/bin/timeout"
@@ -55,6 +56,18 @@ while [[ $# -gt 0 ]]; do
       ALLOW_LEGACY_API_WEB_TRANSPORT=1
       shift
       ;;
+    --diagnostic-fd)
+      if [[ $# -lt 2 || "$2" != "3" ]]; then
+        echo "--diagnostic-fd accepts only 3." >&2
+        exit 1
+      fi
+      if ! { : >&3; } 2>/dev/null; then
+        echo "--diagnostic-fd 3 is not open." >&2
+        exit 1
+      fi
+      PREFLIGHT_DIAGNOSTIC_FD="3"
+      shift 2
+      ;;
     --backup-max-age-hours)
       if [[ $# -lt 2 ]]; then
         echo "--backup-max-age-hours requires a number." >&2
@@ -91,6 +104,7 @@ fi
 PUBLIC_RELEASE_SLUG="unavailable"
 PUBLIC_SOURCE_SHA="unavailable"
 PUBLIC_RESULT_STATUS="passed"
+PREFLIGHT_PHASE="release_layout"
 
 public_status() {
   local status="$1"
@@ -102,16 +116,32 @@ fail() {
   exit 1
 }
 
+emit_preflight_diagnostic() {
+  local phase="$PREFLIGHT_PHASE"
+  case "$phase" in
+    release_layout|canonical_env|shared_runtime|rendered_env_verify|dotenv_contract|edge_policy|config_contract|db_warmup|alembic_revision|verified_backup)
+      ;;
+    *)
+      phase="release_layout"
+      ;;
+  esac
+  if [[ "$PREFLIGHT_DIAGNOSTIC_FD" == "3" ]]; then
+    { printf 'RELEASE_PREFLIGHT_DIAG schema=1 status=failed phase=%s\n' "$phase" >&3; } 2>/dev/null || true
+  fi
+}
+
 on_exit() {
   local exit_status="$?"
   trap - EXIT
   if [[ "$exit_status" -ne 0 ]]; then
+    emit_preflight_diagnostic
     public_status failed >&2
   fi
   exit "$exit_status"
 }
 trap on_exit EXIT
 
+PREFLIGHT_PHASE="release_layout"
 CURRENT_TARGET=""
 PREVIOUS_TARGET=""
 if [[ -L "$APP_DIR/current" ]]; then
@@ -262,11 +292,13 @@ else
   PUBLIC_RESULT_STATUS="review"
 fi
 
+PREFLIGHT_PHASE="canonical_env"
 [[ -f "$ENV_FILE" && ! -L "$ENV_FILE" ]] || fail "Shared env file is missing or unsafe: $ENV_FILE"
 [[ "$(stat -c '%u:%g:%a:%h' "$ENV_FILE" 2>/dev/null)" == "0:0:600:1" ]] \
   || fail "Canonical env must remain root:root 0600 with one link."
 pass
 
+PREFLIGHT_PHASE="shared_runtime"
 [[ -x "$PYTHON_BIN" ]] || fail "Shared Python runtime is missing: $PYTHON_BIN"
 pass
 
@@ -276,6 +308,7 @@ NODE_VERSION="$("$NODE_BIN" -p "process.versions.node" 2>/dev/null)"
   || fail "Node runtime must be exactly $EXPECTED_NODE_VERSION; got $NODE_VERSION."
 pass
 
+PREFLIGHT_PHASE="release_layout"
 for required_path in \
   "$CURRENT_TARGET/RELEASE.json" \
   "$CURRENT_TARGET/apps/platform_web/.next/standalone/server.js" \
@@ -289,9 +322,11 @@ for required_path in \
 done
 pass
 
+PREFLIGHT_PHASE="canonical_env"
 load_env_as_data
 pass
 
+PREFLIGHT_PHASE="rendered_env_verify"
 [[ -d "$SHARED_DIR/env" ]] || fail "Rendered service env directory is missing: $SHARED_DIR/env"
 RENDER_SERVICE_ENVS_TOOL="$SCRIPT_DIR/platform_render_service_envs.py"
 [[ -f "$RENDER_SERVICE_ENVS_TOOL" && ! -L "$RENDER_SERVICE_ENVS_TOOL" ]] \
@@ -308,6 +343,7 @@ fi
   || fail "Rendered service envs are stale or unsafe."
 pass
 
+PREFLIGHT_PHASE="dotenv_contract"
 SAFE_ENV_TOOL="$SCRIPT_DIR/platform_safe_env_exec.py"
 [[ -f "$SAFE_ENV_TOOL" && ! -L "$SAFE_ENV_TOOL" ]] \
   || fail "Safe environment parser is missing or unsafe."
@@ -337,6 +373,7 @@ if safe.load_env_file(env_path) != smoke.load_env(env_path):
 PY
 pass
 
+PREFLIGHT_PHASE="edge_policy"
 if [[ "$REQUIRE_EDGE_PARITY" -eq 1 ]]; then
   EDGE_POLICY_TOOL="$SCRIPT_DIR/platform_validate_edge_policy.py"
   [[ -f "$EDGE_POLICY_TOOL" && ! -L "$EDGE_POLICY_TOOL" ]] \
@@ -347,6 +384,7 @@ if [[ "$REQUIRE_EDGE_PARITY" -eq 1 ]]; then
   pass
 fi
 
+PREFLIGHT_PHASE="config_contract"
 for required_env_key in \
   PLATFORM_ENVIRONMENT \
   PLATFORM_DATABASE_URL \
@@ -381,6 +419,7 @@ CONFIG_CHECK_OUTPUT="$(
   || fail "Production configuration contract validation failed."
 pass
 
+PREFLIGHT_PHASE="db_warmup"
 DB_CHECK_OUTPUT="$(
   cd "$CURRENT_TARGET" && \
   PLATFORM_ENV_FILE="$ENV_FILE" \
@@ -396,6 +435,7 @@ DB_CHECK_OUTPUT="$(
 [[ "$DB_CHECK_OUTPUT" == *"platform-db-ok"* ]] || fail "Database warm-up check failed."
 pass
 
+PREFLIGHT_PHASE="alembic_revision"
 # Do not route read-only Alembic introspection through the active release's
 # shell wrapper: during the transition deployment that wrapper may predate the
 # safe dotenv parser. The canonical env is already parsed and exported above.
@@ -419,6 +459,7 @@ if [[ "$DEFER_ACTIVE_ALEMBIC_REVISION_CHECK" -eq 0 ]]; then
 fi
 pass
 
+PREFLIGHT_PHASE="verified_backup"
 if [[ "$REQUIRE_VERIFIED_BACKUP" -eq 1 ]]; then
   "$PYTHON_BIN" -B "$CURRENT_TARGET/tools/platform_backup_restore_drill.py" \
     --output-dir "$SHARED_DIR/backups" \
@@ -427,4 +468,5 @@ if [[ "$REQUIRE_VERIFIED_BACKUP" -eq 1 ]]; then
   pass
 fi
 
+PREFLIGHT_PHASE="release_layout"
 public_status "$PUBLIC_RESULT_STATUS"

@@ -54,6 +54,29 @@ public_status() {
   fi
 }
 
+report_candidate_gate_failure() {
+  local stage="$1"
+  local phase="${2:-}"
+  case "$stage" in
+    archive_checksum|acceptance_binding)
+      printf 'RELEASE_DEPLOY_DIAG schema=1 status=failed stage=%s\n' "$stage" >&2
+      ;;
+    quiet_preflight)
+      case "$phase" in
+        release_layout|canonical_env|shared_runtime|rendered_env_verify|dotenv_contract|edge_policy|config_contract|db_warmup|alembic_revision|verified_backup)
+          ;;
+        *)
+          phase="unknown"
+          ;;
+      esac
+      printf 'RELEASE_DEPLOY_DIAG schema=1 status=failed stage=quiet_preflight phase=%s\n' "$phase" >&2
+      ;;
+    *)
+      printf 'RELEASE_DEPLOY_DIAG schema=1 status=failed stage=unknown\n' >&2
+      ;;
+  esac
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --app-dir)
@@ -755,6 +778,7 @@ wait_for_activation_readiness() {
 release_preflight() {
   local active_revision_flag=()
   local legacy_api_transport_flag=()
+  local diagnostic_fd_flag=()
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --defer-active-alembic-revision-check)
@@ -762,6 +786,14 @@ release_preflight() {
         ;;
       --allow-legacy-api-web-transport)
         legacy_api_transport_flag=(--allow-legacy-api-web-transport)
+        ;;
+      --diagnostic-fd)
+        if [[ $# -lt 2 || "$2" != "3" ]]; then
+          public_status failed argument >&2
+          return 1
+        fi
+        diagnostic_fd_flag=(--diagnostic-fd 3)
+        shift
         ;;
       *)
         public_status failed argument >&2
@@ -794,6 +826,7 @@ release_preflight() {
     --app-dir "$APP_DIR" \
     "${active_revision_flag[@]}" \
     "${legacy_api_transport_flag[@]}" \
+    "${diagnostic_fd_flag[@]}" \
     "${previous_flag[@]}" \
     --require-verified-backup \
     --require-edge-parity \
@@ -2167,21 +2200,75 @@ if [[ "$RESUME" -eq 0 ]]; then
   esac
   CANDIDATE_SOURCE_SHA="${CANDIDATE_SOURCE_SHA:-${PLATFORM_EXPECTED_TARGET_SHA:-}}"
   actual_archive_sha="$(/usr/bin/sha256sum -- "$ARTIFACT" | /usr/bin/awk '{print $1}')" || {
+    report_candidate_gate_failure archive_checksum
     public_status failed candidate_gate >&2
     exit 1
   }
   [[ "$actual_archive_sha" == "$CANDIDATE_ARTIFACT_SHA256" ]] || {
+    report_candidate_gate_failure archive_checksum
     public_status failed candidate_gate >&2
     exit 1
   }
-  verify_candidate_acceptance_binding || exit 1
+  if ! verify_candidate_acceptance_binding >/dev/null 2>/dev/null; then
+    report_candidate_gate_failure acceptance_binding
+    public_status failed candidate_gate >&2
+    exit 1
+  fi
   if transaction_path_present; then
     public_status failed pending_operation >&2
     exit 3
   fi
-  run_release_preflight_quiet --defer-active-alembic-revision-check \
-    --allow-legacy-api-web-transport \
-    >/dev/null 2>/dev/null
+  preflight_diagnostic_phase=""
+  if preflight_diagnostic_phase="$(
+    run_release_preflight_quiet --diagnostic-fd 3 \
+      --defer-active-alembic-revision-check \
+      --allow-legacy-api-web-transport \
+      3>&1 >/dev/null 2>/dev/null |
+      /usr/bin/python3 -I -B -c '
+import re
+import sys
+
+allowed = {
+    "release_layout", "canonical_env", "shared_runtime", "rendered_env_verify",
+    "dotenv_contract", "edge_policy", "config_contract", "db_warmup",
+    "alembic_revision", "verified_backup",
+}
+marker = re.compile(rb"RELEASE_PREFLIGHT_DIAG schema=1 status=failed phase=([a-z_]+)\n")
+found = None
+matches = 0
+invalid = False
+stream = sys.stdin.buffer
+while True:
+    line = stream.readline(256)
+    if not line:
+        break
+    if len(line) == 256 and not line.endswith(b"\n"):
+        invalid = True
+        while line and not line.endswith(b"\n"):
+            line = stream.readline(256)
+        continue
+    match = marker.fullmatch(line)
+    if match:
+        phase = match.group(1).decode("ascii")
+        if phase in allowed:
+            matches += 1
+            found = phase
+            if matches > 1:
+                invalid = True
+        else:
+            invalid = True
+    else:
+        invalid = True
+if matches == 1 and not invalid:
+    print(found)
+')"; then
+    :
+  else
+    preflight_status=$?
+    report_candidate_gate_failure quiet_preflight "$preflight_diagnostic_phase"
+    public_status failed candidate_gate >&2
+    exit "$preflight_status"
+  fi
   # The installed host validator has already authenticated and extracted this
   # private bootstrap tree. Check its browser source, active provider and copy
   # reserve before stopping any application writer or creating a receipt.

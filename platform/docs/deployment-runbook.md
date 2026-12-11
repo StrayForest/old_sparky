@@ -2,7 +2,7 @@
 
 - Status: Active how-to
 - Owner: Production operator
-- Last reviewed: 2026-12-04
+- Last reviewed: 2026-12-11
 
 Use this document for the normal immutable release path. CSP mode changes and production browser/live-user evidence are intentionally isolated in [`csp-live-qa-runbook.md`](csp-live-qa-runbook.md); do not load that document for routine releases.
 
@@ -237,6 +237,8 @@ gh run watch <run-id> --repo StrayForest/old_sparky --exit-status
 ```
 
 The deploy workflow checks out the exact commit, builds and attests the release and wheelhouse, verifies digest and `TARGET_SHA`, then transfers it. Host control comes only from reviewed `HOST_TOOLS_SHA`, never the secret-bearing app checkout. The VPS validates the artifact and invokes the guarded state machine without source checkout or dependency resolution. Record run URL/ID, target SHA, release slug, smoke result and host-tools SHA in the handoff and receipt. Before quiescing services, the supervisor extracts the authenticated artifact to `/tmp/old-sparky-release-bootstrap.<six-characters>/<release-slug>` and passes that exact extracted release to the host-tools deploy child as `--bootstrap-release`. The child validates its canonical path, ownership and artifact identity before proceeding; a rejected bootstrap preflight leaves the public gate and active release untouched.
+
+For a failed pre-mutation candidate gate, inspect only `/var/tmp/oldsparky-release-diagnostics/<run-id>-<attempt>/candidate.json` and `candidate.stderr`. Bind the metadata to the exact child run/attempt/source/slug and require `capture_state=complete`, `stderr_truncated=false`, and at most 65,536 stored stderr bytes before interpreting it. The closed `RELEASE_DEPLOY_DIAG` stages are `archive_checksum`, `acceptance_binding`, and `quiet_preflight`; the last may include one closed `RELEASE_PREFLIGHT_DIAG` phase. These markers identify the failed check, not its underlying cause. Missing, duplicate, malformed or truncated diagnostics remain unknown; preserve host-local files privately and do not infer mutation state from a missing marker.
 
 Archives may carry `deploy/python-venv-policy.json` (`schema: 1`) with `transition: require_proven_reuse` or explicit `require_fresh_venv`.
 `require_proven_reuse` keeps strict shared-venv proof, rejects dependency-skip requests and requires `max(5 GiB, ceil(10% of filesystem)) + 128 MiB` free; proof or space failure aborts before replacement or pointer changes. The source-bound normal release updates the reviewed systemd templates with the candidate; the exact-SHA Security gate and automatic deployment chain remain required. Do not pass one-off threshold overrides or install the unit outside that chain.
