@@ -3075,6 +3075,16 @@ except lock.VerificationLockError as exc:
         self.assertEqual(workflow_data["jobs"]["release-runtime"]["runs-on"], "ubuntu-latest")
         self.assertEqual(workflow_data["jobs"]["release-runtime-real"]["runs-on"], "ubuntu-latest")
         self.assertEqual(workflow_data["jobs"]["backend-privileged"]["runs-on"], "ubuntu-24.04")
+        nginx_prerequisite = next(
+            step
+            for step in workflow_data["jobs"]["backend-privileged"]["steps"]
+            if step.get("name") == "Install required Nginx integration-test executables"
+        )
+        self.assertIn(
+            "python3 platform/tools/platform_playwright_apt_scope.py -- --install-ubuntu-packages nginx-core openssl",
+            nginx_prerequisite["run"],
+        )
+        self.assertNotIn("sudo apt-get", nginx_prerequisite["run"])
         web_hermetic = workflow_data["jobs"]["web-hermetic"]
         web_build = workflow_data["jobs"]["web-hermetic-build"]
         web_core = workflow_data["jobs"]["web-hermetic-core"]

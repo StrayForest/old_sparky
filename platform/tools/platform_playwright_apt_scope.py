@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run pinned Playwright dependency installation with Ubuntu-only APT sources.
+"""Run fixed CI dependency installs with validated Ubuntu-only APT sources.
 
 The runner's normal Ubuntu source and mirror files are validated and copied
 into a private temporary tree. Only its fixed mirror-file URI is rewritten to
@@ -42,7 +42,6 @@ APT_URIS = {
     "archive.ubuntu.com",
     "azure.archive.ubuntu.com",
     "security.ubuntu.com",
-    "us-east-2.ec2.archive.ubuntu.com",
 }
 
 
@@ -108,7 +107,7 @@ def validate_ubuntu_sources(data: bytes) -> bytes:
             ):
                 continue
             match = re.fullmatch(r"https?://([^/:?#]+)(/ubuntu)/?", uri)
-            if match is None or match.group(1).lower() not in APT_URIS:
+            if match is None or not _is_ubuntu_archive_host(match.group(1).lower()):
                 raise AptScopeError(
                     "Ubuntu source URI is outside the approved archive hosts"
                 )
@@ -134,18 +133,41 @@ def validate_runner_mirror_list(data: bytes) -> bytes:
         ("https://archive.ubuntu.com/ubuntu/", 2),
         ("https://security.ubuntu.com/ubuntu/", 3),
     ]
-    approved_primaries = {
-        ("http://azure.archive.ubuntu.com/ubuntu/", 1),
-        ("http://us-east-2.ec2.archive.ubuntu.com/ubuntu/", 1),
-    }
-    if (
-        parsed not in ([primary, *approved_tails] for primary in approved_primaries)
-        and parsed != approved_tails
-    ):
+    has_approved_primary = (
+        len(parsed) == 3
+        and parsed[0][1] == 1
+        and (
+            parsed[0][0] == "http://azure.archive.ubuntu.com/ubuntu/"
+            or (
+                parsed[0][0].startswith("http://")
+                and parsed[0][0].endswith("/ubuntu/")
+                and _is_aws_ubuntu_region_host(
+                    parsed[0][0][len("http://") : -len("/ubuntu/")]
+                )
+            )
+        )
+        and parsed[1:] == approved_tails
+    )
+    if not has_approved_primary and parsed != approved_tails:
         raise AptScopeError(
             "Ubuntu mirror list differs from the runner's signed official mirror set"
         )
     return data
+
+
+def _is_ubuntu_archive_host(host: str) -> bool:
+    return host in APT_URIS or _is_aws_ubuntu_region_host(host)
+
+
+def _is_aws_ubuntu_region_host(host: str) -> bool:
+    suffix = ".ec2.archive.ubuntu.com"
+    if not host.endswith(suffix):
+        return False
+    region = host[: -len(suffix)]
+    return (
+        len(region) <= 32
+        and re.fullmatch(r"(?:[a-z0-9]+-){2,4}[0-9]+", region) is not None
+    )
 
 
 def validate_host_environment(env: dict[str, str]) -> None:
@@ -194,6 +216,47 @@ def validate_playwright_argv(argv: Sequence[str]) -> None:
         raise AptScopeError(
             "command is outside the fixed Playwright dependency-install contract"
         )
+
+
+def validate_dependency_argv(argv: Sequence[str]) -> tuple[str, ...] | None:
+    """Return a fixed Ubuntu package set, or validate a Playwright install."""
+    values = tuple(argv)
+    if values and values[0] == "--install-ubuntu-packages":
+        packages = values[1:]
+        if packages not in {
+            ("nginx-core", "openssl"),
+            ("libnss3-tools",),
+        }:
+            raise AptScopeError("package request is outside the fixed CI allowlist")
+        return packages
+    validate_playwright_argv(argv)
+    return None
+
+
+def run_apt_package_install(packages: Sequence[str], *, env: dict[str, str]) -> int:
+    """Update and install one fixed package set within the same scoped APT state."""
+
+    def exit_code(returncode: int) -> int:
+        if returncode == 0:
+            return 0
+        return returncode if returncode > 0 else 128 - returncode
+
+    update = subprocess.run(["sudo", "apt-get", "update"], check=False, env=env)
+    if update.returncode != 0:
+        return exit_code(update.returncode)
+    install = subprocess.run(
+        [
+            "sudo",
+            "apt-get",
+            "install",
+            "--yes",
+            "--no-install-recommends",
+            *packages,
+        ],
+        check=False,
+        env=env,
+    )
+    return exit_code(install.returncode)
 
 
 @dataclass(frozen=True)
@@ -582,14 +645,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if not args or args[0] != "--" or len(args) < 2:
         print(
-            "usage: platform_playwright_apt_scope.py -- <fixed Playwright dependency command>",
+            "usage: platform_playwright_apt_scope.py -- <fixed CI dependency command>",
             file=sys.stderr,
         )
         return 2
     command = args[1:]
     try:
         validate_host_environment(dict(os.environ))
-        validate_playwright_argv(command)
+        package_set = validate_dependency_argv(command)
         source_info = UBUNTU_SOURCES.lstat()
         if (
             not stat.S_ISREG(source_info.st_mode)
@@ -614,26 +677,29 @@ def main(argv: Sequence[str] | None = None) -> int:
             mirror_bytes = validate_runner_mirror_list(UBUNTU_MIRRORS.read_bytes())
         scope = prepare_scope(source_bytes, mirror_bytes=mirror_bytes)
     except (AptScopeError, OSError, KeyError) as exc:
-        print(f"Playwright APT source scope refused: {exc}", file=sys.stderr)
+        print(f"CI APT source scope refused: {exc}", file=sys.stderr)
         return 2
     result_code = 1
     cleanup_error: Exception | None = None
     try:
         command_env = os.environ.copy()
         command_env.pop("APT_CONFIG", None)
-        completed = subprocess.run(command, check=False, env=command_env)
-        result_code = (
-            completed.returncode
-            if completed.returncode >= 0
-            else 128 - completed.returncode
-        )
+        if package_set is None:
+            completed = subprocess.run(command, check=False, env=command_env)
+            result_code = (
+                completed.returncode
+                if completed.returncode >= 0
+                else 128 - completed.returncode
+            )
+        else:
+            result_code = run_apt_package_install(package_set, env=command_env)
     finally:
         try:
             cleanup_scope(scope)
         except Exception as exc:  # noqa: BLE001 - cleanup must fail the install closed
             cleanup_error = exc
     if cleanup_error is not None:
-        print("Playwright APT temporary scope cleanup failed", file=sys.stderr)
+        print("CI APT temporary scope cleanup failed", file=sys.stderr)
         return 2
     return result_code
 

@@ -797,8 +797,7 @@ jobs:
       - name: Install required Nginx integration-test executables
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends nginx-core openssl
+          python3 platform/tools/platform_playwright_apt_scope.py -- --install-ubuntu-packages nginx-core openssl
           test -x /usr/sbin/nginx
           test -x /usr/bin/openssl
       - name: Provision fixed root-owned global verification lock

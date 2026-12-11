@@ -464,7 +464,7 @@ class CandidateWorkflowContractTests(unittest.TestCase):
                         "Install candidate NSS tools",
                         5,
                         "nss_tools",
-                        "sudo apt-get install -y --no-install-recommends libnss3-tools",
+                        'python3 "$GITHUB_WORKSPACE/platform/tools/platform_playwright_apt_scope.py" -- --install-ubuntu-packages libnss3-tools',
                     ),
                 ),
                 "Run full journeys against the immutable candidate artifact",
@@ -485,7 +485,7 @@ class CandidateWorkflowContractTests(unittest.TestCase):
                         "Install baseline NSS tools",
                         5,
                         "nss_tools",
-                        "sudo apt-get install -y --no-install-recommends libnss3-tools",
+                        'python3 "$GITHUB_WORKSPACE/platform/tools/platform_playwright_apt_scope.py" -- --install-ubuntu-packages libnss3-tools',
                     ),
                 ),
                 "Run the full journey suite against the exact active baseline E artifact",
@@ -510,7 +510,7 @@ class CandidateWorkflowContractTests(unittest.TestCase):
                 block,
             )
             self.assertIn(
-                "sudo apt-get install -y --no-install-recommends libnss3-tools",
+                'python3 "$GITHUB_WORKSPACE/platform/tools/platform_playwright_apt_scope.py" -- --install-ubuntu-packages libnss3-tools',
                 block,
             )
             cache_binding = f"PLAYWRIGHT_BROWSERS_PATH: ${{{{ runner.temp }}}}/{cache_name}"
@@ -2949,11 +2949,28 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
         )
         self.assertEqual(playwright_apt_scope.validate_ubuntu_sources(source), source)
         self.assertEqual(playwright_apt_scope.validate_runner_mirror_list(mirrors), mirrors)
+        for aws_region in ("us-east-1", "us-east-2", "us-west-2", "ap-southeast-1", "us-gov-west-1"):
+            regional_mirrors = mirrors.replace(
+                b"http://azure.archive.ubuntu.com/ubuntu/",
+                f"http://{aws_region}.ec2.archive.ubuntu.com/ubuntu/".encode(),
+            )
+            self.assertEqual(
+                playwright_apt_scope.validate_runner_mirror_list(regional_mirrors),
+                regional_mirrors,
+            )
         direct_source = source.replace(
             b"mirror+file:/etc/apt/apt-mirrors.txt",
             b"http://azure.archive.ubuntu.com/ubuntu",
         )
         self.assertEqual(playwright_apt_scope.validate_ubuntu_sources(direct_source), direct_source)
+        regional_source = source.replace(
+            b"mirror+file:/etc/apt/apt-mirrors.txt",
+            b"http://us-west-2.ec2.archive.ubuntu.com/ubuntu",
+        )
+        self.assertEqual(
+            playwright_apt_scope.validate_ubuntu_sources(regional_source),
+            regional_source,
+        )
         with self.assertRaises(playwright_apt_scope.AptScopeError):
             playwright_apt_scope.validate_ubuntu_sources(
                 direct_source.replace(b"azure.archive.ubuntu.com", b"packages.microsoft.com")
@@ -2971,11 +2988,100 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
             mirrors.replace(b"security.ubuntu.com", b"packages.microsoft.com"),
             mirrors.replace(b"priority:2", b"priority:1"),
             mirrors + b"https://example.com/ubuntu/\tpriority:3\n",
+            mirrors.replace(
+                b"azure.archive.ubuntu.com",
+                b"us-west-2.ec2.archive.ubuntu.com.attacker.example",
+            ),
+            mirrors.replace(
+                b"http://azure.archive.ubuntu.com/ubuntu/",
+                b"http://user@us-west-2.ec2.archive.ubuntu.com:80/ubuntu/",
+            ),
+            mirrors.replace(
+                b"http://azure.archive.ubuntu.com/ubuntu/",
+                b"http://us-west-2.ec2.archive.ubuntu.com/other/",
+            ),
+            mirrors.replace(
+                b"http://azure.archive.ubuntu.com/ubuntu/\tpriority:1",
+                b"http://us-west-2.ec2.archive.ubuntu.com/ubuntu/\tpriority:2",
+            ),
         ):
             with self.subTest(bad_mirrors=bad_mirrors[-100:]), self.assertRaises(
                 playwright_apt_scope.AptScopeError
             ):
                 playwright_apt_scope.validate_runner_mirror_list(bad_mirrors)
+
+        self.assertEqual(
+            playwright_apt_scope.validate_dependency_argv(
+                ["--install-ubuntu-packages", "nginx-core", "openssl"]
+            ),
+            ("nginx-core", "openssl"),
+        )
+        self.assertEqual(
+            playwright_apt_scope.validate_dependency_argv(
+                ["--install-ubuntu-packages", "libnss3-tools"]
+            ),
+            ("libnss3-tools",),
+        )
+        with self.assertRaises(playwright_apt_scope.AptScopeError):
+            playwright_apt_scope.validate_dependency_argv(
+                ["--install-ubuntu-packages", "curl"]
+            )
+        with mock.patch.object(
+            playwright_apt_scope.subprocess,
+            "run",
+            side_effect=(
+                types.SimpleNamespace(returncode=0),
+                types.SimpleNamespace(returncode=0),
+            ),
+        ) as apt_commands:
+            self.assertEqual(
+                playwright_apt_scope.run_apt_package_install(
+                    ("nginx-core", "openssl"), env={}
+                ),
+                0,
+            )
+        self.assertEqual(
+            [call.args[0] for call in apt_commands.call_args_list],
+            [
+                ["sudo", "apt-get", "update"],
+                [
+                    "sudo",
+                    "apt-get",
+                    "install",
+                    "--yes",
+                    "--no-install-recommends",
+                    "nginx-core",
+                    "openssl",
+                ],
+            ],
+        )
+        with mock.patch.object(
+            playwright_apt_scope.subprocess,
+            "run",
+            return_value=types.SimpleNamespace(returncode=100),
+        ) as apt_update_failure:
+            self.assertEqual(
+                playwright_apt_scope.run_apt_package_install(
+                    ("libnss3-tools",), env={}
+                ),
+                100,
+            )
+        self.assertEqual(apt_update_failure.call_count, 1)
+        with mock.patch.object(
+            playwright_apt_scope.subprocess,
+            "run",
+            side_effect=(
+                types.SimpleNamespace(returncode=0),
+                types.SimpleNamespace(returncode=37),
+            ),
+        ) as apt_install_failure:
+            self.assertEqual(
+                playwright_apt_scope.run_apt_package_install(
+                    ("libnss3-tools",), env={}
+                ),
+                37,
+            )
+        self.assertEqual(apt_install_failure.call_count, 2)
 
         root = Path("/tmp/oldsparky-playwright-apt-0123456789abcdef")
         scoped_source = playwright_apt_scope.render_scoped_sources(source, root)

@@ -3431,7 +3431,7 @@ jobs:
         run: |
           set -euo pipefail
           printf 'CANDIDATE_PREP role=target phase=nss_tools event=start utc=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          sudo apt-get install -y --no-install-recommends libnss3-tools
+          python3 "$GITHUB_WORKSPACE/platform/tools/platform_playwright_apt_scope.py" -- --install-ubuntu-packages libnss3-tools
           printf 'CANDIDATE_PREP role=target phase=nss_tools event=finish utc=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
       - name: Verify and safely materialize the exact release artifact
@@ -3957,7 +3957,7 @@ jobs:
         run: |
           set -euo pipefail
           printf 'CANDIDATE_PREP role=baseline phase=nss_tools event=start utc=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          sudo apt-get install -y --no-install-recommends libnss3-tools
+          python3 "$GITHUB_WORKSPACE/platform/tools/platform_playwright_apt_scope.py" -- --install-ubuntu-packages libnss3-tools
           printf 'CANDIDATE_PREP role=baseline phase=nss_tools event=finish utc=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
       - name: Authenticate and extract exact archive handoff
