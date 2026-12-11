@@ -326,6 +326,14 @@ jobs:
           path: trusted-classifier
           fetch-depth: 1
           persist-credentials: false
+
+      - name: Checkout exact pinned host-tools source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ env.HOST_TOOLS_SHA }}
+          fetch-depth: 1
+          path: host-tools-source
+          persist-credentials: false
       - name: Authenticate automatic reconciliation caller
         if: ${{ inputs.mode == 'baseline-reconcile' }}
         shell: bash
@@ -646,8 +654,6 @@ jobs:
     permissions:
       actions: read
       contents: read
-      id-token: write
-      attestations: write
     env:
       TARGET_SHA: ${{ github.sha }}
     outputs:
@@ -731,6 +737,7 @@ jobs:
           /usr/bin/python3 "$host_tools_source/platform/tools/platform_host_tools_bundle.py" verify \
             --bundle "$RUNNER_TEMP/host-tools-artifact/platform-host-tools-bundle.zip" \
             --expected-source-sha "$HOST_TOOLS_SHA" \
+            --source-root "$host_tools_source" \
             --contract-dir "$RUNNER_TEMP/host-tools-artifact/contract"
           test -f "$RUNNER_TEMP/host-tools-artifact/platform-host-tools-bundle.zip"
           test ! -L "$RUNNER_TEMP/host-tools-artifact/platform-host-tools-bundle.zip"
@@ -756,11 +763,6 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Attest exact host-tools bundle
-        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
-        with:
-          subject-path: ${{ runner.temp }}/host-tools-artifact/platform-host-tools-bundle.zip
-
       - name: Remove host-tools build data
         if: ${{ always() }}
         shell: bash
@@ -768,7 +770,7 @@ jobs:
           rm -rf -- "$GITHUB_WORKSPACE/target-source" "$GITHUB_WORKSPACE/host-tools-source"
           rm -rf -- "$RUNNER_TEMP/host-tools-artifact"
 
-  # This is a read-only capability gate. It consumes the attested bundle as
+  # This is a read-only capability gate. It consumes the source-bound bundle as
   # data, checks the already provisioned immutable generation, and then invokes
   # only that generation's fixed capability command. It never uploads,
   # installs, or executes candidate/repository source on production.
@@ -797,19 +799,18 @@ jobs:
       host_tools_capabilities_sha256: ${{ steps.host-tools-handoff.outputs.capabilities_sha256 }}
       host_tools_files_contract_sha256: ${{ steps.host-tools-handoff.outputs.files_contract_sha256 }}
       host_tools_modes_contract_sha256: ${{ steps.host-tools-handoff.outputs.modes_contract_sha256 }}
-      host_tools_signer_workflow: ${{ steps.host-tools-handoff.outputs.signer_workflow }}
+      host_tools_producer_workflow_path: ${{ steps.host-tools-handoff.outputs.producer_workflow_path }}
       host_tools_source_ref: ${{ steps.host-tools-handoff.outputs.source_ref }}
       host_tools_source_digest: ${{ steps.host-tools-handoff.outputs.source_digest }}
-      host_tools_attestation_run_id: ${{ steps.host-tools-handoff.outputs.attestation_run_id }}
-      host_tools_attestation_run_attempt: ${{ steps.host-tools-handoff.outputs.attestation_run_attempt }}
-      host_tools_attestation_job_id: ${{ steps.host-tools-handoff.outputs.attestation_job_id }}
+      host_tools_producer_run_id: ${{ steps.host-tools-handoff.outputs.producer_run_id }}
+      host_tools_producer_run_attempt: ${{ steps.host-tools-handoff.outputs.producer_run_attempt }}
+      host_tools_producer_job_id: ${{ steps.host-tools-handoff.outputs.producer_job_id }}
       baseline_identity: ${{ steps.active-baseline.outputs.identity }}
       baseline_source_sha: ${{ steps.active-baseline.outputs.source_sha }}
       host_tools_handoff_artifact_id: ${{ steps.publish-host-tools-handoff.outputs.artifact-id }}
       host_tools_handoff_artifact_digest: ${{ steps.publish-host-tools-handoff.outputs.artifact-digest }}
     permissions:
       actions: read
-      attestations: read
       contents: read
     env:
       TARGET_SHA: ${{ github.sha }}
@@ -828,13 +829,21 @@ jobs:
           path: target-source
           persist-credentials: false
 
+      - name: Checkout exact pinned host-tools source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ env.HOST_TOOLS_SHA }}
+          fetch-depth: 1
+          path: host-tools-source
+          persist-credentials: false
+
       - name: Download and verify exact host-tools artifact
         uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
         with:
           artifact-ids: ${{ env.HOST_TOOLS_ARTIFACT_ID }}
           path: ${{ runner.temp }}/host-tools-download
 
-      - name: Rebind outer artifact and attest exact inner bundle before extraction
+      - name: Rebind outer artifact and verify source-bound inner bundle before extraction
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -997,14 +1006,6 @@ jobs:
               raise
           PY
           bundle_path="$RUNNER_TEMP/host-tools-download/platform-host-tools-bundle.zip"
-          attestation_json="$RUNNER_TEMP/host-tools-attestation.json"
-          gh attestation verify "$bundle_path" \
-            --repo "$GITHUB_REPOSITORY" \
-            --signer-workflow StrayForest/old_sparky/.github/workflows/platform-production-deploy.yml \
-            --source-ref refs/heads/dev \
-            --source-digest "$TARGET_SHA" \
-            --format json > "$attestation_json"
-          test -s "$attestation_json"
 
       - name: Validate host-tools artifact envelope and bundle
         shell: bash
@@ -1041,6 +1042,18 @@ jobs:
           IFS= read -r toolset_version < "$contract_dir/toolset_version"
           test "$source_sha" = "$HOST_TOOLS_SHA"
           test "$toolset_version" = "$HOST_TOOLS_TOOLSET_VERSION"
+          test "$(git -C "$GITHUB_WORKSPACE/host-tools-source" rev-parse HEAD)" = "$HOST_TOOLS_SHA"
+          test -z "$(git -C "$GITHUB_WORKSPACE/host-tools-source" status --porcelain=v1 --untracked-files=all -- platform/tools)"
+          artifact_contract_dir="$contract_dir"
+          verified_contract_dir="$RUNNER_TEMP/host-tools-verified-contract"
+          /usr/bin/python3 -I -B "$GITHUB_WORKSPACE/host-tools-source/platform/tools/platform_host_tools_bundle.py" verify \
+            --bundle "$bundle_path" --expected-source-sha "$HOST_TOOLS_SHA" \
+            --source-root "$GITHUB_WORKSPACE/host-tools-source" \
+            --contract-dir "$verified_contract_dir"
+          for contract_file in source_sha toolset_version manifest.sha256 capabilities.sha256 files.sha256 files.modes; do
+            cmp -- "$artifact_contract_dir/$contract_file" "$verified_contract_dir/$contract_file"
+          done
+          contract_dir="$verified_contract_dir"
           case "$toolset_version" in
             production-host-tools-v3|production-host-tools-v4|production-host-tools-v5) ;;
             *) echo "host-tools toolset version is unsupported" >&2; exit 1 ;;
@@ -1297,7 +1310,6 @@ jobs:
           bundle_path="$RUNNER_TEMP/host-tools-download/platform-host-tools-bundle.zip"
           contract_dir="$RUNNER_TEMP/host-tools-download/contract"
           inner_root="$RUNNER_TEMP/platform-host-tools-inner/platform-host-tools"
-          attestation_json="$RUNNER_TEMP/host-tools-attestation.json"
           jobs_json="$RUNNER_TEMP/host-tools-build-jobs.json"
           curl --fail-with-body --silent --show-error --location --max-filesize 1048576 \
             --header "Authorization: Bearer $GH_TOKEN" \
@@ -1326,6 +1338,21 @@ jobs:
           ]
           if len(matches) != 1:
               raise SystemExit("exact successful host-tools build job is missing")
+          steps = matches[0].get("steps")
+          expected_steps = {
+              "Build and verify deterministic host-tools bundle",
+              "Publish exact host-tools bundle",
+          }
+          if not isinstance(steps, list):
+              raise SystemExit("exact host-tools producer steps are missing")
+          passed_steps = {
+              row.get("name") for row in steps
+              if isinstance(row, dict)
+              and row.get("status") == "completed"
+              and row.get("conclusion") == "success"
+          }
+          if not expected_steps.issubset(passed_steps):
+              raise SystemExit("exact host-tools producer steps did not pass")
           print(matches[0]["id"])
           PY
           )"
@@ -1346,51 +1373,6 @@ jobs:
           IFS= read -r capabilities_sha256 < "$contract_dir/capabilities.sha256"
           files_contract_sha256="$(sha256sum "$contract_dir/files.sha256" | awk '{print $1}')"
           modes_contract_sha256="$(sha256sum "$contract_dir/files.modes" | awk '{print $1}')"
-          /usr/bin/python3 - "$attestation_json" "$bundle_sha256" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$TARGET_SHA" "$HOST_TOOLS_ARTIFACT_NAME" <<'PY'
-          import json
-          import sys
-          from pathlib import Path
-          values = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-          expected_bundle, run_id, attempt, source, artifact_name = sys.argv[2:]
-          if not isinstance(values, list) or not values:
-              raise SystemExit("host-tools attestation JSON is not a non-empty array")
-          build = "https://github.com/StrayForest/old_sparky/.github/workflows/platform-production-deploy.yml@refs/heads/dev"
-          repo = "https://github.com/StrayForest/old_sparky"
-          runner = f"https://github.com/StrayForest/old_sparky/actions/runs/{run_id}/attempts/{attempt}"
-          matches = 0
-          for item in values:
-              if not isinstance(item, dict):
-                  continue
-              result = item.get("verificationResult")
-              signature = result.get("signature") if isinstance(result, dict) else None
-              certificate = signature.get("certificate") if isinstance(signature, dict) else None
-              claims = (
-                  certificate.get("extensions", certificate)
-                  if isinstance(certificate, dict)
-                  else None
-              )
-              statement = result.get("statement") if isinstance(result, dict) else None
-              if not isinstance(claims, dict) or not isinstance(statement, dict):
-                  continue
-              if (
-                  claims.get("issuer") != "https://token.actions.githubusercontent.com"
-                  or claims.get("sourceRepositoryURI") != repo
-                  or claims.get("sourceRepositoryRef") != "refs/heads/dev"
-                  or claims.get("sourceRepositoryDigest") != source
-                  or claims.get("buildConfigURI") != build
-                  or claims.get("buildSignerURI") != build
-                  or claims.get("runInvocationURI") != runner
-              ):
-                  continue
-              subjects = statement.get("subject")
-              if not isinstance(subjects, list) or len(subjects) != 1 or not isinstance(subjects[0], dict):
-                  continue
-              digest = subjects[0].get("digest")
-              if isinstance(digest, dict) and set(digest) == {"sha256"} and digest.get("sha256") == expected_bundle:
-                  matches += 1
-          if matches != 1:
-              raise SystemExit("host-tools attestation certificate/source/run/subject policy failed")
-          PY
           handoff="$RUNNER_TEMP/platform-host-tools-handoff.json"
           /usr/bin/python3 -I -B "$inner_root/platform_workflow_input_guard.py" host-tools \
             --output "$handoff" \
@@ -1405,12 +1387,12 @@ jobs:
             --capabilities-sha256 "$capabilities_sha256" \
             --files-contract-sha256 "$files_contract_sha256" \
             --modes-contract-sha256 "$modes_contract_sha256" \
-            --signer-workflow "StrayForest/old_sparky/.github/workflows/platform-production-deploy.yml" \
+            --producer-workflow-path ".github/workflows/platform-production-deploy.yml" \
             --source-ref refs/heads/dev \
             --source-digest "$TARGET_SHA" \
-            --attestation-run-id "$GITHUB_RUN_ID" \
-            --attestation-run-attempt "$GITHUB_RUN_ATTEMPT" \
-            --attestation-job-id "$build_job_id"
+            --producer-run-id "$GITHUB_RUN_ID" \
+            --producer-run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --producer-job-id "$build_job_id"
           expected_owner="$(id -u)"
           test "$(stat -c '%F:%u:%h:%a' -- "$handoff")" = "regular file:${expected_owner}:1:600"
           /usr/bin/python3 -I -B "$inner_root/platform_workflow_input_guard.py" host-tools \
@@ -1424,9 +1406,9 @@ jobs:
               for key in (
                   "artifact_id", "artifact_name", "artifact_size", "artifact_digest",
                   "bundle_sha256", "manifest_sha256", "capabilities_sha256",
-                  "files_contract_sha256", "modes_contract_sha256", "signer_workflow",
-                  "source_ref", "source_digest", "attestation_run_id",
-                  "attestation_run_attempt", "attestation_job_id",
+                  "files_contract_sha256", "modes_contract_sha256", "producer_workflow_path",
+                  "source_ref", "source_digest", "producer_run_id",
+                  "producer_run_attempt", "producer_job_id",
               ):
                   output.write(f"{key}={payload[key]}\n")
           PY
@@ -1526,7 +1508,6 @@ jobs:
           set -euo pipefail
           rm -f -- "$RUNNER_TEMP/host-tools-final-artifact.zip" \
             "$RUNNER_TEMP/host-tools-final-artifact-metadata.json" \
-            "$RUNNER_TEMP/host-tools-attestation.json" \
             "$RUNNER_TEMP/host-tools-build-jobs.json" \
             "$RUNNER_TEMP/platform-host-tools-handoff.json" \
             "$RUNNER_TEMP/platform-host-capabilities-output"
@@ -2089,7 +2070,6 @@ jobs:
     timeout-minutes: 30
     permissions:
       actions: read
-      attestations: read
       contents: read
       statuses: read
     outputs:
@@ -2281,12 +2261,48 @@ jobs:
                   and (type(failed_job.get("run_attempt")) is not int
                        or failed_job.get("run_attempt") != int(attempt)))):
               raise SystemExit("failed production job is not bound to the exact failed attempt")
+          build_names = {
+              "Build immutable release artifact in CI",
+              "Build deploy-only immutable release artifact in CI",
+          }
+          build_matches = [job for job in jobs if isinstance(job, dict) and job.get("name") in build_names]
+          build_by_name = {
+              name: [job for job in build_matches if job.get("name") == name]
+              for name in build_names
+          }
+          if any(len(rows) != 1 for rows in build_by_name.values()):
+              raise SystemExit("failed release artifact builder job identity is missing or ambiguous")
+          for job in build_matches:
+              if (type(job.get("id")) is not int or job["id"] <= 0
+                  or type(job.get("run_id")) is not int or job["run_id"] != int(run_id)
+                  or job.get("head_sha") != source
+                  or job.get("status") != "completed"
+                  or ("run_attempt" in job
+                      and (type(job.get("run_attempt")) is not int
+                           or job.get("run_attempt") != int(attempt)))):
+                  raise SystemExit("failed release artifact builder is not bound to the exact attempt")
+          successful_builds = [job for job in build_matches if job.get("conclusion") == "success"]
+          skipped_builds = [job for job in build_matches if job.get("conclusion") == "skipped"]
+          if len(successful_builds) != 1 or len(skipped_builds) != 1:
+              raise SystemExit("failed release artifact builder mode is ambiguous")
+          build_job = successful_builds[0]
+          steps = build_job.get("steps")
+          builder_step_names = {
+              "Build immutable release artifact",
+              "Build and attest immutable release artifact",
+          }
+          builder_steps = [step for step in steps if isinstance(step, dict)
+                           and step.get("name") in builder_step_names] if isinstance(steps, list) else []
+          if (len(builder_steps) != 1 or builder_steps[0].get("status") != "completed"
+              or builder_steps[0].get("conclusion") != "success"):
+              raise SystemExit("failed release artifact builder step did not complete successfully")
           with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="ascii") as stream:
               stream.write(f"source_sha={source}\n")
               stream.write(f"artifact_id={artifact_id}\n")
               stream.write(f"artifact_digest={artifact_digest}\n")
               stream.write(f"artifact_size={artifact_size}\n")
               stream.write(f"deploy_job_id={failed_job['id']}\n")
+              stream.write(f"build_job_id={build_job['id']}\n")
           PY
 
       - name: Download authenticated failed-job and release evidence
@@ -2310,7 +2326,7 @@ jobs:
             "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/artifacts/${{ steps.failed_attempt.outputs.artifact_id }}/zip" \
             --output "$RUNNER_TEMP/recovery-proof/release-artifact.zip"
 
-      - name: Validate failed marker, report-only diagnostic, signed release, and live baseline
+      - name: Validate failed marker, report-only diagnostic, source-bound release, and live baseline
         id: verify_recovery
         shell: bash
         env:
@@ -2447,59 +2463,6 @@ jobs:
           )"
           [[ "$FAILED_RELEASE_JSON_SHA256" =~ ^[0-9a-f]{64}$ ]]
           export FAILED_RELEASE_JSON_SHA256
-          /usr/bin/gh attestation verify "$release_archive" --repo "$GITHUB_REPOSITORY" \
-            --cert-identity "https://github.com/StrayForest/old_sparky/.github/workflows/platform-production-deploy.yml@refs/heads/dev" \
-            --cert-oidc-issuer "https://token.actions.githubusercontent.com" \
-            --source-ref refs/heads/dev --source-digest "$FAILED_SOURCE_SHA" --format json \
-            > "$proof/attestation-certificate.json"
-          /usr/bin/gh attestation verify "$release_archive" --repo "$GITHUB_REPOSITORY" \
-            --signer-workflow StrayForest/old_sparky/.github/workflows/platform-production-deploy.yml \
-            --source-ref refs/heads/dev --source-digest "$FAILED_SOURCE_SHA" --format json \
-            > "$proof/attestation-signer.json"
-          /usr/bin/python3 - "$proof/attestation-certificate.json" "$proof/attestation-signer.json" "$FAILED_RUN_ID" "$FAILED_RUN_ATTEMPT" "$FAILED_SOURCE_SHA" "$release_archive" "$GITHUB_REPOSITORY" <<'PY'
-          import hashlib
-          import json
-          from pathlib import Path
-          import sys
-          cert_path, signer_path, run_id, attempt, source, archive_path, repo = sys.argv[1:]
-          bundle_hash = hashlib.sha256()
-          with Path(archive_path).open("rb") as bundle_stream:
-              for chunk in iter(lambda: bundle_stream.read(1024 * 1024), b""):
-                  bundle_hash.update(chunk)
-          bundle_sha = bundle_hash.hexdigest()
-          build = f"https://github.com/{repo}/.github/workflows/platform-production-deploy.yml@refs/heads/dev"
-          repo_uri = f"https://github.com/{repo}"
-          invocation = f"https://github.com/{repo}/actions/runs/{run_id}/attempts/{attempt}"
-          def count(path, certificate_policy):
-              values = json.loads(Path(path).read_text(encoding="utf-8"))
-              if not isinstance(values, list) or not values:
-                  raise SystemExit("failed release attestation output is malformed")
-              matches = 0
-              for item in values:
-                  result = item.get("verificationResult") if isinstance(item, dict) else None
-                  signature = result.get("signature") if isinstance(result, dict) else None
-                  certificate = signature.get("certificate") if isinstance(signature, dict) else None
-                  claims = certificate.get("extensions", certificate) if isinstance(certificate, dict) else None
-                  statement = result.get("statement") if isinstance(result, dict) else None
-                  if not isinstance(claims, dict) or not isinstance(statement, dict):
-                      continue
-                  base_match = (claims.get("issuer") == "https://token.actions.githubusercontent.com"
-                      and claims.get("sourceRepositoryURI") == repo_uri
-                      and claims.get("sourceRepositoryRef") == "refs/heads/dev"
-                      and claims.get("sourceRepositoryDigest") == source
-                      and claims.get("buildConfigURI") == build
-                      and claims.get("buildSignerURI") == build
-                      and claims.get("runInvocationURI") == invocation)
-                  # The corresponding gh invocation independently enforced
-                  # either exact certificate identity or signer workflow.
-                  subjects = statement.get("subject")
-                  digest = subjects[0].get("digest") if isinstance(subjects, list) and len(subjects) == 1 and isinstance(subjects[0], dict) else None
-                  if base_match and isinstance(digest, dict) and set(digest) == {"sha256"} and digest.get("sha256") == bundle_sha:
-                      matches += 1
-              return matches
-          if count(cert_path, True) != 1 or count(signer_path, False) != 1:
-              raise SystemExit("failed release attestation did not uniquely bind the exact attempt")
-          PY
           /usr/bin/python3 - "$ACTIVE_BASELINE_JSON" "$INCREMENTAL_MANIFEST_B64" "$FAILED_SOURCE_SHA" "$TARGET_SHA" "$FAILED_RUN_ID" "$FAILED_RUN_ATTEMPT" "$REPORT_ONLY_CONFIRMATION" "$GITHUB_OUTPUT" "$SOURCE_SECURITY_RUN_ID" "$SOURCE_SECURITY_RUN_ATTEMPT" "$proof" <<'PY'
           from __future__ import annotations
           import base64
@@ -2768,8 +2731,6 @@ jobs:
     permissions:
       actions: read
       contents: read
-      id-token: write
-      attestations: write
     env:
       TARGET_SHA: ${{ github.sha }}
       RUNTIME_PROFILE: ${{ inputs.runtime_profile }}
@@ -2792,7 +2753,7 @@ jobs:
           path: trusted-release-builder
           fetch-depth: 1
           persist-credentials: false
-      - name: Build and attest immutable release artifact
+      - name: Build immutable release artifact
         id: release-builder
         uses: ./trusted-release-builder/.github/actions/platform-release-build
         with:
@@ -2819,8 +2780,6 @@ jobs:
     permissions:
       actions: read
       contents: read
-      id-token: write
-      attestations: write
     env:
       TARGET_SHA: ${{ github.sha }}
       RUNTIME_PROFILE: ${{ inputs.runtime_profile }}
@@ -2843,7 +2802,7 @@ jobs:
           path: trusted-release-builder
           fetch-depth: 1
           persist-credentials: false
-      - name: Build and attest immutable release artifact
+      - name: Build immutable release artifact
         id: release-builder
         uses: ./trusted-release-builder/.github/actions/platform-release-build
         with:
@@ -4412,7 +4371,6 @@ jobs:
     environment: production
     permissions:
       actions: read
-      attestations: read
       contents: read
       statuses: write
     env:
@@ -4452,12 +4410,12 @@ jobs:
       HOST_TOOLS_CAPABILITIES_SHA256: ${{ needs.host-capability-preflight.outputs.host_tools_capabilities_sha256 }}
       HOST_TOOLS_FILES_CONTRACT_SHA256: ${{ needs.host-capability-preflight.outputs.host_tools_files_contract_sha256 }}
       HOST_TOOLS_MODES_CONTRACT_SHA256: ${{ needs.host-capability-preflight.outputs.host_tools_modes_contract_sha256 }}
-      HOST_TOOLS_SIGNER_WORKFLOW: ${{ needs.host-capability-preflight.outputs.host_tools_signer_workflow }}
+      HOST_TOOLS_PRODUCER_WORKFLOW_PATH: ${{ needs.host-capability-preflight.outputs.host_tools_producer_workflow_path }}
       HOST_TOOLS_SOURCE_REF: ${{ needs.host-capability-preflight.outputs.host_tools_source_ref }}
       HOST_TOOLS_SOURCE_DIGEST: ${{ needs.host-capability-preflight.outputs.host_tools_source_digest }}
-      HOST_TOOLS_ATTESTATION_RUN_ID: ${{ needs.host-capability-preflight.outputs.host_tools_attestation_run_id }}
-      HOST_TOOLS_ATTESTATION_RUN_ATTEMPT: ${{ needs.host-capability-preflight.outputs.host_tools_attestation_run_attempt }}
-      HOST_TOOLS_ATTESTATION_JOB_ID: ${{ needs.host-capability-preflight.outputs.host_tools_attestation_job_id }}
+      HOST_TOOLS_PRODUCER_RUN_ID: ${{ needs.host-capability-preflight.outputs.host_tools_producer_run_id }}
+      HOST_TOOLS_PRODUCER_RUN_ATTEMPT: ${{ needs.host-capability-preflight.outputs.host_tools_producer_run_attempt }}
+      HOST_TOOLS_PRODUCER_JOB_ID: ${{ needs.host-capability-preflight.outputs.host_tools_producer_job_id }}
       HOST_TOOLS_HANDOFF_ARTIFACT_ID: ${{ needs.host-capability-preflight.outputs.host_tools_handoff_artifact_id }}
       HOST_TOOLS_HANDOFF_ARTIFACT_DIGEST: ${{ needs.host-capability-preflight.outputs.host_tools_handoff_artifact_digest }}
       ACTIVE_BASELINE_JSON: ${{ needs.host-capability-preflight.outputs.baseline_identity }}
@@ -5248,8 +5206,8 @@ jobs:
           [[ "$HOST_TOOLS_MODES_CONTRACT_SHA256" =~ ^[0-9a-f]{64}$ ]]
           [[ "$HOST_TOOLS_SOURCE_DIGEST" = "$TARGET_SHA" ]]
           [[ "$HOST_TOOLS_SOURCE_REF" = refs/heads/dev ]]
-          [[ "$HOST_TOOLS_ATTESTATION_RUN_ID" = "$GITHUB_RUN_ID" ]]
-          [[ "$HOST_TOOLS_ATTESTATION_RUN_ATTEMPT" = "$GITHUB_RUN_ATTEMPT" ]]
+          [[ "$HOST_TOOLS_PRODUCER_RUN_ID" = "$GITHUB_RUN_ID" ]]
+          [[ "$HOST_TOOLS_PRODUCER_RUN_ATTEMPT" = "$GITHUB_RUN_ATTEMPT" ]]
           api_headers=(
             --header "Authorization: Bearer $GH_TOKEN"
             --header "Accept: application/vnd.github+json"
@@ -5489,20 +5447,28 @@ jobs:
               raise
           PY
           bundle_path="$outer_dir/platform-host-tools-bundle.zip"
-          attestation_path="$RUNNER_TEMP/host-tools-production-attestation.json"
-          gh attestation verify "$bundle_path" \
-            --repo "$GITHUB_REPOSITORY" \
-            --signer-workflow "$HOST_TOOLS_SIGNER_WORKFLOW" \
-            --source-ref "$HOST_TOOLS_SOURCE_REF" \
-            --source-digest "$TARGET_SHA" \
-            --format json > "$attestation_path"
-          test -s "$attestation_path"
+          host_tools_source="$GITHUB_WORKSPACE/host-tools-source"
+          test "$(git -C "$host_tools_source" rev-parse HEAD)" = "$HOST_TOOLS_SHA"
+          test -z "$(git -C "$host_tools_source" status --porcelain=v1 --untracked-files=all -- platform/tools)"
+          verified_contract="$RUNNER_TEMP/host-tools-production-verified-contract"
+          /usr/bin/python3 -I -B "$host_tools_source/platform/tools/platform_host_tools_bundle.py" verify \
+            --bundle "$bundle_path" --expected-source-sha "$HOST_TOOLS_SHA" \
+            --source-root "$host_tools_source" --contract-dir "$verified_contract"
+          for contract_file in source_sha toolset_version manifest.sha256 capabilities.sha256 files.sha256 files.modes; do
+            cmp -- "$outer_dir/contract/$contract_file" "$verified_contract/$contract_file"
+          done
+          cp -- "$verified_contract/manifest.sha256" "$outer_dir/contract/manifest.sha256"
+          cp -- "$verified_contract/capabilities.sha256" "$outer_dir/contract/capabilities.sha256"
+          cp -- "$verified_contract/files.sha256" "$outer_dir/contract/files.sha256"
+          cp -- "$verified_contract/files.modes" "$outer_dir/contract/files.modes"
+          cp -- "$verified_contract/source_sha" "$outer_dir/contract/source_sha"
+          cp -- "$verified_contract/toolset_version" "$outer_dir/contract/toolset_version"
           jobs_path="$RUNNER_TEMP/host-tools-production-jobs.json"
           curl --fail-with-body --silent --show-error --location --max-filesize 1048576 \
             "${api_headers[@]}" \
             "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs?per_page=100" \
             --output "$jobs_path"
-          /usr/bin/python3 - "$input_path" "$handoff_path" "$attestation_path" "$jobs_path" "$bundle_path" "$outer_dir" "$TARGET_SHA" "$HOST_TOOLS_SHA" "$HOST_TOOLS_ARTIFACT_ID" "$HOST_TOOLS_ARTIFACT_NAME" "$HOST_TOOLS_ARTIFACT_SIZE" "$HOST_TOOLS_ARTIFACT_DIGEST" "$HOST_TOOLS_BUNDLE_SHA256" "$HOST_TOOLS_MANIFEST_SHA256" "$HOST_TOOLS_CAPABILITIES_SHA256" "$HOST_TOOLS_FILES_CONTRACT_SHA256" "$HOST_TOOLS_MODES_CONTRACT_SHA256" "$HOST_TOOLS_SIGNER_WORKFLOW" "$HOST_TOOLS_SOURCE_REF" "$HOST_TOOLS_ATTESTATION_RUN_ID" "$HOST_TOOLS_ATTESTATION_RUN_ATTEMPT" "$HOST_TOOLS_ATTESTATION_JOB_ID" "$HOST_TOOLS_TOOLSET_VERSION" <<'PY'
+          /usr/bin/python3 - "$input_path" "$handoff_path" "$jobs_path" "$bundle_path" "$outer_dir" "$TARGET_SHA" "$HOST_TOOLS_SHA" "$HOST_TOOLS_ARTIFACT_ID" "$HOST_TOOLS_ARTIFACT_NAME" "$HOST_TOOLS_ARTIFACT_SIZE" "$HOST_TOOLS_ARTIFACT_DIGEST" "$HOST_TOOLS_BUNDLE_SHA256" "$HOST_TOOLS_MANIFEST_SHA256" "$HOST_TOOLS_CAPABILITIES_SHA256" "$HOST_TOOLS_FILES_CONTRACT_SHA256" "$HOST_TOOLS_MODES_CONTRACT_SHA256" "$HOST_TOOLS_PRODUCER_WORKFLOW_PATH" "$HOST_TOOLS_SOURCE_REF" "$HOST_TOOLS_PRODUCER_RUN_ID" "$HOST_TOOLS_PRODUCER_RUN_ATTEMPT" "$HOST_TOOLS_PRODUCER_JOB_ID" "$HOST_TOOLS_TOOLSET_VERSION" <<'PY'
           import hashlib
           import json
           import os
@@ -5513,18 +5479,18 @@ jobs:
           import zipfile
 
           (
-              input_path, handoff_path, attestation_path, jobs_path, bundle_path, outer_dir,
+              input_path, handoff_path, jobs_path, bundle_path, outer_dir,
               target_sha, host_tools_sha, artifact_id, artifact_name, artifact_size, artifact_digest,
               bundle_sha, manifest_sha, capabilities_sha, files_contract_sha, modes_contract_sha,
-              signer_workflow, source_ref, attestation_run_id, attestation_attempt, attestation_job_id,
+              producer_workflow_path, source_ref, producer_run_id, producer_attempt, producer_job_id,
               expected_toolset_version,
           ) = sys.argv[1:]
           handoff = json.loads(Path(handoff_path).read_text(encoding="ascii"))
           expected_handoff = {
               "schema", "target_sha", "host_tools_sha", "artifact_id", "artifact_name", "artifact_size",
               "artifact_digest", "bundle_sha256", "manifest_sha256", "capabilities_sha256",
-              "files_contract_sha256", "modes_contract_sha256", "signer_workflow", "source_ref",
-              "source_digest", "attestation_run_id", "attestation_run_attempt", "attestation_job_id",
+              "files_contract_sha256", "modes_contract_sha256", "producer_workflow_path", "source_ref",
+              "source_digest", "producer_run_id", "producer_run_attempt", "producer_job_id",
           }
           if set(handoff) != expected_handoff:
               raise SystemExit("host-tools handoff schema is not closed")
@@ -5534,15 +5500,15 @@ jobs:
               "artifact_digest": artifact_digest, "bundle_sha256": bundle_sha,
               "manifest_sha256": manifest_sha, "capabilities_sha256": capabilities_sha,
               "files_contract_sha256": files_contract_sha, "modes_contract_sha256": modes_contract_sha,
-              "signer_workflow": signer_workflow, "source_ref": source_ref, "source_digest": target_sha,
-              "attestation_run_id": attestation_run_id, "attestation_run_attempt": attestation_attempt,
-              "attestation_job_id": attestation_job_id,
+              "producer_workflow_path": producer_workflow_path, "source_ref": source_ref, "source_digest": target_sha,
+              "producer_run_id": producer_run_id, "producer_run_attempt": producer_attempt,
+              "producer_job_id": producer_job_id,
           }
           if handoff != expected_values:
               raise SystemExit("host-tools handoff does not match final environment binding")
           if re.fullmatch(r"platform-host-tools-bundle-([1-9][0-9]{0,31})-([1-9][0-9]{0,31})", artifact_name) is None:
               raise SystemExit("host-tools artifact name is malformed")
-          if artifact_name.rsplit("-", 2)[-2:] != [attestation_run_id, attestation_attempt]:
+          if artifact_name.rsplit("-", 2)[-2:] != [producer_run_id, producer_attempt]:
               raise SystemExit("host-tools artifact name is not attempt-bound")
           rows = json.loads(Path(jobs_path).read_text(encoding="utf-8")).get("jobs")
           if not isinstance(rows, list):
@@ -5551,55 +5517,16 @@ jobs:
               row for row in rows
               if isinstance(row, dict)
               and type(row.get("id")) is int
-              and row.get("id") == int(attestation_job_id)
+              and row.get("id") == int(producer_job_id)
               and row.get("name") == "Build deterministic host-tools bundle in CI"
-              and row.get("run_id") == int(attestation_run_id)
-              and row.get("run_attempt") == int(attestation_attempt)
+              and row.get("run_id") == int(producer_run_id)
+              and row.get("run_attempt") == int(producer_attempt)
               and row.get("status") == "completed"
               and row.get("conclusion") == "success"
               and row.get("head_sha") == target_sha
           ]
           if len(jobs) != 1:
-              raise SystemExit("host-tools attestation job identity is not exact")
-          attestations = json.loads(Path(attestation_path).read_text(encoding="utf-8"))
-          if not isinstance(attestations, list) or not attestations:
-              raise SystemExit("host-tools attestation response is empty")
-          build_uri = "https://github.com/StrayForest/old_sparky/.github/workflows/platform-production-deploy.yml@refs/heads/dev"
-          repository_uri = "https://github.com/StrayForest/old_sparky"
-          invocation_uri = f"https://github.com/StrayForest/old_sparky/actions/runs/{attestation_run_id}/attempts/{attestation_attempt}"
-          attestation_matches = 0
-          for item in attestations:
-              if not isinstance(item, dict):
-                  continue
-              result = item.get("verificationResult")
-              signature = result.get("signature") if isinstance(result, dict) else None
-              certificate = signature.get("certificate") if isinstance(signature, dict) else None
-              claims = (
-                  certificate.get("extensions", certificate)
-                  if isinstance(certificate, dict)
-                  else None
-              )
-              statement = result.get("statement") if isinstance(result, dict) else None
-              if not isinstance(claims, dict) or not isinstance(statement, dict):
-                  continue
-              if (
-                  claims.get("issuer") != "https://token.actions.githubusercontent.com"
-                  or claims.get("sourceRepositoryURI") != repository_uri
-                  or claims.get("sourceRepositoryRef") != source_ref
-                  or claims.get("sourceRepositoryDigest") != target_sha
-                  or claims.get("buildConfigURI") != build_uri
-                  or claims.get("buildSignerURI") != build_uri
-                  or claims.get("runInvocationURI") != invocation_uri
-              ):
-                  continue
-              subjects = statement.get("subject")
-              if not isinstance(subjects, list) or len(subjects) != 1 or not isinstance(subjects[0], dict):
-                  continue
-              digest = subjects[0].get("digest")
-              if isinstance(digest, dict) and set(digest) == {"sha256"} and digest.get("sha256") == bundle_sha:
-                  attestation_matches += 1
-          if attestation_matches != 1:
-              raise SystemExit("host-tools attestation certificate/source/run/subject policy failed")
+              raise SystemExit("host-tools producer job identity is not exact")
 
           common_files = {
               "platform_workflow_remote_dispatch.py", "platform_workflow_input_guard.py",
@@ -6255,7 +6182,7 @@ jobs:
             "$RUNNER_TEMP/host-tools-production-attempt.json" \
             "$RUNNER_TEMP/host-tools-handoff-metadata.json" "$RUNNER_TEMP/host-tools-handoff.zip" \
             "$RUNNER_TEMP/host-tools-production-metadata.json" "$RUNNER_TEMP/host-tools-production.zip" \
-            "$RUNNER_TEMP/host-tools-production-attestation.json" "$RUNNER_TEMP/host-tools-production-jobs.json"
+            "$RUNNER_TEMP/host-tools-production-jobs.json"
           rm -rf -- "$RUNNER_TEMP/host-tools-production-envelope" "$RUNNER_TEMP/host-tools-handoff"
           if [[ -e "$ssh_dir" || -L "$ssh_dir" ]]; then
             test -d "$ssh_dir" && test ! -L "$ssh_dir"

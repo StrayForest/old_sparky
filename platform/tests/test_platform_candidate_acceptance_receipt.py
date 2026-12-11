@@ -861,10 +861,10 @@ class CandidateAcceptanceReceiptTests(unittest.TestCase):
             "bundle_sha256": "d" * 64, "manifest_sha256": "e" * 64,
             "capabilities_sha256": "f" * 64, "files_contract_sha256": "0" * 64,
             "modes_contract_sha256": "1" * 64,
-            "signer_workflow": input_guard.HOST_TOOLS_SIGNER_WORKFLOW,
+            "producer_workflow_path": input_guard.HOST_TOOLS_PRODUCER_WORKFLOW_PATH,
             "source_ref": "refs/heads/dev", "source_digest": target_sha,
-            "attestation_run_id": "123456", "attestation_run_attempt": "2",
-            "attestation_job_id": "123457",
+            "producer_run_id": "123456", "producer_run_attempt": "2",
+            "producer_job_id": "123457",
         }
         compatibility, compatibility_sha = _baseline_compatibility_receipt(
             baseline_gate["archive_origin"], target_gate["archive_origin"],
@@ -920,10 +920,10 @@ class CandidateAcceptanceReceiptTests(unittest.TestCase):
                 "bundle_sha256": "d" * 64, "manifest_sha256": "e" * 64,
                 "capabilities_sha256": "f" * 64, "files_contract_sha256": "0" * 64,
                 "modes_contract_sha256": "1" * 64,
-                "signer_workflow": input_guard.HOST_TOOLS_SIGNER_WORKFLOW,
+                "producer_workflow_path": input_guard.HOST_TOOLS_PRODUCER_WORKFLOW_PATH,
                 "source_ref": "refs/heads/dev", "source_digest": "a" * 40,
-                "attestation_run_id": "123456", "attestation_run_attempt": "2",
-                "attestation_job_id": "123457",
+                "producer_run_id": "123456", "producer_run_attempt": "2",
+                "producer_job_id": "123457",
             },
             "baseline_identity": {
                 "schema": 1, "source_sha": "87547df2abd4aa06a07f4dd4b4f730e9912707e1",

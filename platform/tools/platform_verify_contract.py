@@ -835,8 +835,10 @@ def _production_secret_scope_issues(production_text: str) -> list[str]:
             issues.append("host-tools bundle manifest must bind to HOST_TOOLS_SHA")
         if '--source-sha "$TARGET_SHA"' in host_build_step or '--expected-source-sha "$TARGET_SHA"' in host_build_step:
             issues.append("host-tools bundle must not bind its generation to TARGET_SHA")
-        if "actions/upload-artifact@" not in host_build or "actions/attest-build-provenance@" not in host_build:
-            issues.append("host-tools bundle builder must publish and attest its exact bundle")
+        if "actions/upload-artifact@" not in host_build or "artifact_digest:" not in host_build:
+            issues.append("host-tools bundle builder must publish the exact API-digested bundle")
+        if "id-token: write" in host_build or "attestations: write" in host_build:
+            issues.append("host-tools bundle builder must not depend on online signing permissions")
         if "artifact_id:" not in host_build or "artifact_digest:" not in host_build:
             issues.append("host-tools bundle builder must expose exact artifact outputs")
         if "id: publish-host-tools" not in host_build:
@@ -877,8 +879,10 @@ def _production_secret_scope_issues(production_text: str) -> list[str]:
             or "persist-credentials: false" not in host_preflight
         ):
             issues.append("host capability preflight must checkout the exact target only for the shared verifier")
-        if "platform_host_tools_bundle.py" in host_preflight:
-            issues.append("host capability preflight must not execute the bundle verifier")
+        verifier_source_at = host_preflight.find('"$GITHUB_WORKSPACE/host-tools-source/platform/tools/platform_host_tools_bundle.py" verify')
+        verifier_extract_at = host_preflight.find('/usr/bin/unzip -qq -n "$bundle_path"')
+        if not (0 <= verifier_source_at < verifier_extract_at):
+            issues.append("host capability preflight must verify bundle data from the exact clean C checkout before extraction")
         for command in ("/usr/bin/zipinfo", "/usr/bin/unzip", "files.sha256", "files.modes"):
             if command not in host_preflight:
                 issues.append(f"host capability preflight must validate bundle data with {command}")
@@ -1037,8 +1041,8 @@ def _production_secret_scope_issues(production_text: str) -> list[str]:
             continue
         if "environment: production" in candidate or _production_job_secret_names(candidate):
             issues.append(f"{job_id} must remain a secret-free candidate job")
-        if "id-token: write" not in candidate or "attestations: write" not in candidate:
-            issues.append(f"{job_id} must retain artifact attestation permissions")
+        if "id-token: write" in candidate or "attestations: write" in candidate:
+            issues.append(f"{job_id} must not require online artifact signing permissions")
         if "ref: ${{ github.workflow_sha }}" not in candidate:
             issues.append(f"{job_id} must load the builder from the immutable workflow source")
         if "uses: ./trusted-release-builder/.github/actions/platform-release-build" not in candidate:
@@ -1093,13 +1097,14 @@ def _production_secret_scope_issues(production_text: str) -> list[str]:
         'python-version: "3.12"',
         "actions/upload-artifact@",
         "if-no-files-found: error",
-        "actions/attest-build-provenance@",
         "if: ${{ always() }}",
         "Remove candidate build tree",
         "platform-release-artifact-${{ github.run_id }}-${{ github.run_attempt }}",
     )
     if any(marker not in action_source for marker in action_markers):
-        issues.append("shared release builder must validate, build, publish, attest and clean the exact run artifact")
+        issues.append("shared release builder must validate, build, publish and clean the exact run artifact")
+    if "actions/attest-build-provenance@" in action_source:
+        issues.append("shared release builder must not require online artifact attestation")
     if 'git -C "$GITHUB_WORKSPACE/target-source" rev-parse HEAD' not in action_source:
         issues.append("shared builder must bind the separate candidate checkout to TARGET_SHA")
     if "platform_build_release.sh" not in builder_source or 'sudo env -i' not in builder_source:
@@ -2040,7 +2045,7 @@ def host_tools_pin_verification_issues(security_text: str) -> list[str]:
 
 
 def actionlint_workflow_issues(security_text: str) -> list[str]:
-    """Require authenticated, checksum-pinned workflow-expression linting."""
+    """Require checksum-pinned actionlint with an offline verified attestation."""
 
     issues: list[str] = []
     block = _workflow_job_block(security_text, "verification-contract")
@@ -2062,29 +2067,48 @@ def actionlint_workflow_issues(security_text: str) -> list[str]:
             ("8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8", "official archive SHA-256"),
             ("sha256sum --check --status", "checksum verification before extraction"),
             (
-                "gh attestation verify --repo rhysd/actionlint \\\n"
+                "gh attestation verify --bundle .github/attestations/actionlint-1.7.12-linux-amd64.jsonl \\\n"
+                "            --custom-trusted-root .github/attestations/sigstore-trusted-root.jsonl \\\n"
+                "            --repo rhysd/actionlint \\\n"
                 "            --signer-workflow rhysd/actionlint/.github/workflows/release.yaml \\\n"
                 "            --source-ref refs/tags/v1.7.12",
-                "pinned upstream release attestation identity",
+                "pinned offline upstream release attestation identity",
             ),
             ("test \"$(\"$tool\" -version | head -n 1)\" = 1.7.12", "exact actionlint version check"),
             ("ACTIONLINT_BIN=", "pinned binary passed to canonical gate"),
         ):
             if marker not in installer:
                 issues.append(f"verification-contract actionlint installer is missing {description}")
-        if "GH_TOKEN: ${{ github.token }}" not in installer:
-            issues.append("verification-contract actionlint attestation must use the job token")
+        if "GH_TOKEN" in installer:
+            issues.append("verification-contract actionlint attestation verification must not use a network token")
+        for marker, description, expected_digest in (
+            (
+                ".github/attestations/actionlint-1.7.12-linux-amd64.jsonl",
+                "pinned public attestation bundle",
+                "34ae24b586e445df6830ba852776c92d80c48c0fe21e7de114997c4314768e2d",
+            ),
+            (
+                ".github/attestations/sigstore-trusted-root.jsonl",
+                "pinned public Sigstore trusted root",
+                "b751601b8a079b8cbacff365715fa4f4dd769f90aed105cf517debc3903fcd91",
+            ),
+        ):
+            asset = PLATFORM_ROOT.parent / marker
+            try:
+                actual_digest = hashlib.sha256(asset.read_bytes()).hexdigest()
+            except OSError:
+                actual_digest = ""
+            if actual_digest != expected_digest:
+                issues.append(f"actionlint {description} is missing or has the wrong SHA-256")
         checksum_at = installer.find("sha256sum --check --status")
-        attestation_at = installer.find(
-            "gh attestation verify --repo rhysd/actionlint"
-        )
+        attestation_at = installer.find("gh attestation verify --bundle ")
         extraction_at = installer.find("tar --extract --gzip")
         if not (0 <= checksum_at < attestation_at < extraction_at):
             issues.append(
                 "verification-contract must checksum and attest the archive before extraction"
             )
-    if "attestations: write" not in block or "contents: read" not in block:
-        issues.append("verification-contract must retain read-only source and attestation permissions")
+    if "contents: read" not in block or "id-token:" in block or "attestations:" in block:
+        issues.append("verification-contract must use read-only source permission without online identity")
     gate_source = (PLATFORM_ROOT / "tools" / "platform_verify.py").read_text(
         encoding="utf-8"
     )

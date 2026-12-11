@@ -406,9 +406,7 @@ redirect) must contain exactly one matching candidate-failure diagnostic:
 `reason=invalid_marker child_exit=0 observed_bytes=1..512 dispatcher_exit=2`.
 Read it as strict UTF-8 from the private runner temporary file; do not upload
 or print raw job logs.
-The old release artifact and its attestation must bind **R.A**, the source SHA
-and derived release slug; its `RELEASE.json` digest must match the active
-host tuple. The required typed confirmation is an additional operator
+The old release artifact must bind **R.A**'s exact workflow run/attempt/source and both known builder-job rows, with exactly one completed success and the other completed-skipped; require a successful `Build immutable release artifact` step (legacy `Build and attest immutable release artifact` alias only for older source runs). Resolve artifact ID/name/size/SHA-256 from GitHub API and compare the downloaded outer ZIP digest/size and closed inventory. Bind the inner archive source SHA and derived release slug to **R.A**; its `RELEASE.json` digest must match the active host tuple. The API digest authenticates only the outer container; independent source/metadata checks bind the inner archive. The required typed confirmation is an additional operator
 acknowledgment; it cannot replace any of these proofs.
 
 Target **T** must be the current `dev` head and a first-parent descendant of
@@ -432,8 +430,8 @@ making protected writes. Any changed identity, pending transaction, failed
 read, stale source proof or incomplete API page retains the existing release
 and stops.
 
-An accepted exception runs the ordinary fresh **T** build, attestation,
-security checks, install and health path. Only a real successful deployment of
+An accepted exception runs the ordinary fresh **T** build, artifact API/source
+verification, security checks, install and health path. Only a real successful deployment of
 **T** publishes a green deployment status; **R** remains failed. Never rerun
 the failed child, manually run an installer, weaken a fallback check or use
 this exception for a normal deployment.

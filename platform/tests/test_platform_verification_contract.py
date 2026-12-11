@@ -3894,13 +3894,13 @@ except lock.VerificationLockError as exc:
             )
         self.assertIn("web-pr-only", _workflow_job_block(workflow_text, "host-tools-pin-preflight"))
         missing_actionlint_attestation = workflow_text.replace(
-            "gh attestation verify --repo rhysd/actionlint \\\n",
-            "gh attestation verify --repo other/tool \\\n",
+            "--repo rhysd/actionlint \\\n",
+            "--repo other/tool \\\n",
             1,
         )
         self.assertTrue(
             any(
-                "pinned upstream release attestation identity" in issue
+                "pinned offline upstream release attestation identity" in issue
                 for issue in actionlint_workflow_issues(missing_actionlint_attestation)
             )
         )
@@ -3911,8 +3911,42 @@ except lock.VerificationLockError as exc:
         )
         self.assertTrue(
             any(
-                "pinned upstream release attestation identity" in issue
+                "pinned offline upstream release attestation identity" in issue
                 for issue in actionlint_workflow_issues(missing_actionlint_signer)
+            )
+        )
+        missing_offline_bundle = workflow_text.replace(
+            "--bundle .github/attestations/actionlint-1.7.12-linux-amd64.jsonl \\\n",
+            "--bundle /tmp/unpinned-bundle.jsonl \\\n",
+            1,
+        )
+        self.assertTrue(
+            any(
+                "pinned offline upstream release attestation identity" in issue
+                for issue in actionlint_workflow_issues(missing_offline_bundle)
+            )
+        )
+        missing_offline_trusted_root = workflow_text.replace(
+            "--custom-trusted-root .github/attestations/sigstore-trusted-root.jsonl \\\n",
+            "--custom-trusted-root /tmp/unpinned-root.jsonl \\\n",
+            1,
+        )
+        self.assertTrue(
+            any(
+                "pinned offline upstream release attestation identity" in issue
+                for issue in actionlint_workflow_issues(missing_offline_trusted_root)
+            )
+        )
+        tokenized_offline_verification = workflow_text.replace(
+            '          install_root="$RUNNER_TEMP/platform-actionlint-1.7.12"\n',
+            '          export GH_TOKEN=unexpected\n'
+            '          install_root="$RUNNER_TEMP/platform-actionlint-1.7.12"\n',
+            1,
+        )
+        self.assertTrue(
+            any(
+                "must not use a network token" in issue
+                for issue in actionlint_workflow_issues(tokenized_offline_verification)
             )
         )
         missing_actionlint_checksum = workflow_text.replace(

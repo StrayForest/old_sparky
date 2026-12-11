@@ -167,9 +167,7 @@ SSR_CAPACITY_MEMORY_WATCH_WORKLOADS = frozenset(
         SSR_HTML_CPU_PROFILE_20S_WORKLOAD,
     }
 )
-HOST_TOOLS_SIGNER_WORKFLOW = (
-    "StrayForest/old_sparky/.github/workflows/platform-production-deploy.yml"
-)
+HOST_TOOLS_PRODUCER_WORKFLOW_PATH = ".github/workflows/platform-production-deploy.yml"
 
 
 class WorkflowInputError(ValueError):
@@ -1381,8 +1379,8 @@ def validate_baseline_compatibility_receipt(
 def validate_host_tools_payload(payload: Mapping[str, Any]) -> dict[str, str]:
     """Validate the closed host-tools handoff consumed before production SSH.
 
-    The handoff binds the API artifact envelope, the attested inner bundle and
-    the exact contract sidecars used to validate the immutable host generation.
+    The handoff binds the API artifact envelope, exact-source bundle bytes and
+    the contract sidecars used to validate the immutable host generation.
     Every value is serialized as a bounded string so runner and remote
     consumers share one representation.
     """
@@ -1401,12 +1399,12 @@ def validate_host_tools_payload(payload: Mapping[str, Any]) -> dict[str, str]:
         "capabilities_sha256",
         "files_contract_sha256",
         "modes_contract_sha256",
-        "signer_workflow",
+        "producer_workflow_path",
         "source_ref",
         "source_digest",
-        "attestation_run_id",
-        "attestation_run_attempt",
-        "attestation_job_id",
+        "producer_run_id",
+        "producer_run_attempt",
+        "producer_job_id",
     }
     _require_exact_keys(payload, keys)
     _validate_schema(payload.get("schema"))
@@ -1430,24 +1428,24 @@ def validate_host_tools_payload(payload: Mapping[str, Any]) -> dict[str, str]:
         value = _require_string(payload, field)
         if HEX_DIGEST_RE.fullmatch(value) is None:
             raise _invalid()
-    signer_workflow = _require_string(payload, "signer_workflow")
+    producer_workflow_path = _require_string(payload, "producer_workflow_path")
     source_ref = _require_string(payload, "source_ref")
     source_digest = _require_string(payload, "source_digest")
-    if signer_workflow != HOST_TOOLS_SIGNER_WORKFLOW or source_ref != "refs/heads/dev":
+    if producer_workflow_path != HOST_TOOLS_PRODUCER_WORKFLOW_PATH or source_ref != "refs/heads/dev":
         raise _invalid()
     if source_digest != target_sha:
         raise _invalid()
-    attestation_run_id = _validate_run_id(payload.get("attestation_run_id"))
-    attestation_run_attempt = _validate_run_id(payload.get("attestation_run_attempt"))
-    attestation_job_id = _validate_run_id(payload.get("attestation_job_id"))
+    producer_run_id = _validate_run_id(payload.get("producer_run_id"))
+    producer_run_attempt = _validate_run_id(payload.get("producer_run_attempt"))
+    producer_job_id = _validate_run_id(payload.get("producer_job_id"))
     artifact_match = re.fullmatch(
         r"platform-host-tools-bundle-([1-9][0-9]{0,31})-([1-9][0-9]{0,31})",
         artifact_name,
     )
     if (
         artifact_match is None
-        or artifact_match.group(1) != attestation_run_id
-        or artifact_match.group(2) != attestation_run_attempt
+        or artifact_match.group(1) != producer_run_id
+        or artifact_match.group(2) != producer_run_attempt
     ):
         raise _invalid()
     return {
@@ -1463,12 +1461,12 @@ def validate_host_tools_payload(payload: Mapping[str, Any]) -> dict[str, str]:
         "capabilities_sha256": _require_string(payload, "capabilities_sha256"),
         "files_contract_sha256": _require_string(payload, "files_contract_sha256"),
         "modes_contract_sha256": _require_string(payload, "modes_contract_sha256"),
-        "signer_workflow": signer_workflow,
+        "producer_workflow_path": producer_workflow_path,
         "source_ref": source_ref,
         "source_digest": source_digest,
-        "attestation_run_id": attestation_run_id,
-        "attestation_run_attempt": attestation_run_attempt,
-        "attestation_job_id": attestation_job_id,
+        "producer_run_id": producer_run_id,
+        "producer_run_attempt": producer_run_attempt,
+        "producer_job_id": producer_job_id,
     }
 
 
@@ -1745,12 +1743,12 @@ def _host_tools_from_args(args: argparse.Namespace) -> dict[str, str]:
         "capabilities_sha256": args.capabilities_sha256,
         "files_contract_sha256": args.files_contract_sha256,
         "modes_contract_sha256": args.modes_contract_sha256,
-        "signer_workflow": args.signer_workflow,
+        "producer_workflow_path": args.producer_workflow_path,
         "source_ref": args.source_ref,
         "source_digest": args.source_digest,
-        "attestation_run_id": args.attestation_run_id,
-        "attestation_run_attempt": args.attestation_run_attempt,
-        "attestation_job_id": args.attestation_job_id,
+        "producer_run_id": args.producer_run_id,
+        "producer_run_attempt": args.producer_run_attempt,
+        "producer_job_id": args.producer_job_id,
     }
     return validate_host_tools_payload(payload)
 
@@ -1855,12 +1853,12 @@ def _parser() -> argparse.ArgumentParser:
         "capabilities-sha256",
         "files-contract-sha256",
         "modes-contract-sha256",
-        "signer-workflow",
+        "producer-workflow-path",
         "source-ref",
         "source-digest",
-        "attestation-run-id",
-        "attestation-run-attempt",
-        "attestation-job-id",
+        "producer-run-id",
+        "producer-run-attempt",
+        "producer-job-id",
     ):
         host_tools.add_argument(f"--{argument}")
 
@@ -1932,12 +1930,12 @@ def main(argv: list[str] | None = None) -> int:
                     "capabilities-sha256",
                     "files-contract-sha256",
                     "modes-contract-sha256",
-                    "signer-workflow",
+                    "producer-workflow-path",
                     "source-ref",
                     "source-digest",
-                    "attestation-run-id",
-                    "attestation-run-attempt",
-                    "attestation-job-id",
+                    "producer-run-id",
+                    "producer-run-attempt",
+                    "producer-job-id",
                 )
             ):
                 raise _invalid()

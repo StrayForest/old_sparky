@@ -3206,7 +3206,7 @@ class PlatformReleaseBuildContractTests(unittest.TestCase):
         self.assertEqual(inputs.get("web_compression"), "enabled")
         self.assertEqual(inputs.get("mode"), "deploy")
 
-    def test_backup_helper_bundle_is_source_bound_attested_and_staged_without_current_fallback(self) -> None:
+    def test_backup_helper_bundle_is_source_bound_without_sigstore_and_staged_without_current_fallback(self) -> None:
         security = (
             REPO_ROOT / ".github/workflows/platform-security.yml"
         ).read_text(encoding="utf-8")
@@ -3235,10 +3235,10 @@ class PlatformReleaseBuildContractTests(unittest.TestCase):
 
         build_start = security.index("      - name: Build exact-source backup verifier helper bundle")
         publish_start = security.index("      - name: Publish exact-source backup verifier helper bundle", build_start)
-        attest_start = security.index("      - name: Attest exact-source backup verifier helper bundle", publish_start)
         build_step = security[build_start:publish_start]
-        publish_step = security[publish_start:attest_start]
-        attest_step = security[attest_start:]
+        publish_end = security.find("\n      - name:", publish_start + 1)
+        publish_step = security[publish_start:publish_end if publish_end >= 0 else None]
+        self.assertNotIn("attest-build-provenance", security)
         self.assertIn('"platform/tools/{name}"', build_step)
         self.assertIn('"sha256": hashlib.sha256(data).hexdigest()', build_step)
         self.assertIn('"schema": 1', build_step)
@@ -3247,124 +3247,31 @@ class PlatformReleaseBuildContractTests(unittest.TestCase):
         self.assertIn('"files": entries', build_step)
         self.assertIn('name: platform-backup-verifier-${{ github.run_id }}-${{ github.run_attempt }}', publish_step)
         self.assertIn("if-no-files-found: error", publish_step)
-        self.assertIn("actions/attest-build-provenance@", attest_step)
-        self.assertIn("subject-path: ${{ runner.temp }}/platform-backup-verifier.zip", attest_step)
 
         verify_start = backup.index("      - name: Download and verify exact-source backup helper bundle")
         stage_start = backup.index("      - name: Stage the verified helper bundle on the production host", verify_start)
         verify_step = backup[verify_start:stage_start]
         stage_start_body = backup[stage_start:]
         for binding in (
-            "--signer-workflow StrayForest/old_sparky/.github/workflows/platform-security.yml",
-            "--source-ref refs/heads/dev",
-            "--source-digest \"$SOURCE_SHA\"",
-            "runInvocationURI",
-            "expected_runner",
-            "subjects[0][\"digest\"].get(\"sha256\") == digest",
+            '"digest"',
+            '"size_in_bytes"',
+            'row["workflow_run"].get("id") == int(run_id)',
+            'row["workflow_run"].get("head_sha") == source_sha',
+            'expected_paths.add("platform-backup-verifier/manifest.json")',
+            'hashlib.sha256(data).hexdigest() != row["sha256"]',
+            'source_root = Path(sys.argv[3])',
         ):
             self.assertIn(binding, verify_step)
-        self.assertIn('expected_paths.add("platform-backup-verifier/manifest.json")', verify_step)
+        self.assertNotIn("gh attestation verify", verify_step)
+        self.assertNotIn("signer_workflow", verify_step)
         self.assertIn("len(infos) != len(expected_paths)", verify_step)
         self.assertIn('"files"}', verify_step)
         self.assertIn('hashlib.sha256(data).hexdigest() != row["sha256"]', verify_step)
         self.assertIn('"bundle_sha256={digest}\\n"', verify_step)
         self.assertIn('stage="/tmp/oldsparky-backup-verifier-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"', stage_start_body)
 
-        attestation_checker_start = backup.index(
-            '/usr/bin/python3 -I -B - "$artifact_dir/attestation.json"'
-        )
-        attestation_checker_start = backup.index("<<'PY'\n", attestation_checker_start) + len("<<'PY'\n")
-        attestation_checker_end = backup.index("\n          PY", attestation_checker_start)
-        attestation_checker = textwrap.dedent(
-            backup[attestation_checker_start:attestation_checker_end]
-        )
-        diagnostic_input = {
-            "verificationResult": {
-                "signature": {
-                    "certificate": {
-                        "issuer": "private-issuer-marker",
-                        "sourceRepositoryURI": "private-repository-marker",
-                        "sourceRepositoryRef": "refs/heads/dev",
-                        "sourceRepositoryDigest": "private-source-marker",
-                        "buildConfigURI": "private-build-marker",
-                        "buildSignerURI": "private-signer-marker",
-                        "runInvocationURI": "private-run-marker",
-                    }
-                },
-                "statement": {
-                    "subject": [{"digest": {"sha256": "private-subject-marker"}}]
-                },
-            }
-        }
-        passing_diagnostic_input = {
-            "verificationResult": {
-                "signature": {
-                    "certificate": {
-                        "issuer": "https://token.actions.githubusercontent.com",
-                        "sourceRepositoryURI": "https://github.com/StrayForest/old_sparky",
-                        "sourceRepositoryRef": "refs/heads/dev",
-                        "sourceRepositoryDigest": "b" * 40,
-                        "buildConfigURI": "https://github.com/StrayForest/old_sparky/.github/workflows/platform-security.yml@refs/heads/dev",
-                        "buildSignerURI": "https://github.com/StrayForest/old_sparky/.github/workflows/platform-security.yml@refs/heads/dev",
-                        "runInvocationURI": "https://github.com/StrayForest/old_sparky/actions/runs/12345678901/attempts/2",
-                    }
-                },
-                "statement": {
-                    "subject": [{"digest": {"sha256": "a" * 64}}]
-                },
-            }
-        }
-        with tempfile.TemporaryDirectory() as temporary:
-            attestation_json = Path(temporary) / "attestation.json"
-            attestation_json.write_text(
-                json.dumps([passing_diagnostic_input]), encoding="utf-8"
-            )
-            args = [
-                sys.executable, "-I", "-B", "-", str(attestation_json),
-                "a" * 64, "12345678901", "2", "b" * 40,
-            ]
-            accepted = subprocess.run(
-                args,
-                input=attestation_checker,
-                text=True,
-                capture_output=True,
-                check=False,
-            )
-            self.assertEqual(accepted.returncode, 0, accepted.stderr)
-            self.assertEqual(accepted.stderr, "")
-
-            attestation_json.write_text(
-                json.dumps([diagnostic_input] * 299 + [passing_diagnostic_input]),
-                encoding="utf-8",
-            )
-            rejected = subprocess.run(
-                args,
-                input=attestation_checker,
-                text=True,
-                capture_output=True,
-                check=False,
-            )
-            self.assertNotEqual(rejected.returncode, 0)
-            diagnostic_line = next(
-                line for line in rejected.stderr.splitlines()
-                if line.startswith("{") and "backup_attestation_policy_diagnostic" in line
-            )
-            diagnostic = json.loads(diagnostic_line)
-            self.assertEqual(diagnostic["kind"], "backup_attestation_policy_diagnostic")
-            self.assertEqual(diagnostic["source_sha"], "b" * 40)
-            self.assertEqual(diagnostic["run_id"], "12345678901")
-            self.assertEqual(diagnostic["run_attempt"], "2")
-            self.assertEqual(diagnostic["bundle_sha256"], "a" * 64)
-            self.assertEqual(diagnostic["certificate_shape"], "flat")
-            self.assertEqual(diagnostic["candidate_count"], 256)
-            self.assertTrue(diagnostic["candidate_count_capped"])
-            self.assertTrue(all(type(value) is bool for value in diagnostic["checks"].values()))
-            self.assertFalse(any(marker in rejected.stderr for marker in (
-                "private-issuer-marker", "private-repository-marker",
-                "private-source-marker", "private-build-marker",
-                "private-signer-marker", "private-run-marker",
-                "private-subject-marker",
-            )))
+        self.assertNotIn("gh attestation verify", backup)
+        self.assertNotIn("attestation.json", backup)
 
         extract_start = backup.index('            helper_dir="$helper_stage/tools"', stage_start)
         extract_end = backup.index('          else\n            failure_stage=preflight', extract_start)
@@ -3430,6 +3337,86 @@ class PlatformReleaseBuildContractTests(unittest.TestCase):
         self.assertIn('"${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/workflows/platform-production-deploy.yml/dispatches"', dispatch_region)
         self.assertIn('--header "Authorization: Bearer $GH_TOKEN"', dispatch_region)
         self.assertNotIn("curl https://", guarded_region)
+
+    def test_failed_release_recovery_uses_exact_builder_and_api_artifact_proof(self) -> None:
+        workflow = (
+            REPO_ROOT / ".github/workflows/platform-production-deploy.yml"
+        ).read_text(encoding="utf-8")
+        recovery = workflow_job(workflow, "validate-recovery-baseline")
+        self.assertNotIn("attestations: read", recovery)
+        self.assertNotIn("gh attestation verify", recovery)
+        self.assertIn('"Build immutable release artifact in CI"', recovery)
+        self.assertIn('"Build deploy-only immutable release artifact in CI"', recovery)
+        self.assertIn('type(job.get("id")) is not int', recovery)
+        self.assertIn('job["run_id"] != int(run_id)', recovery)
+        self.assertIn('job.get("head_sha") != source', recovery)
+        self.assertIn('job.get("status") != "completed"', recovery)
+        self.assertIn('len(builder_steps) != 1', recovery)
+        self.assertIn('builder_steps[0].get("conclusion") != "success"', recovery)
+        self.assertIn('FAILED_ARTIFACT_DIGEST', recovery)
+        self.assertIn('outer_digest.hexdigest() != expected.removeprefix("sha256:")', recovery)
+        self.assertIn('provenance.get("source_git_commit") != source', recovery)
+        self.assertIn('inputs.mode == \'recovery-deploy\'', recovery)
+
+        marker = "          build_names = {"
+        start = workflow.index(marker)
+        end = workflow.index('          with Path(os.environ["GITHUB_OUTPUT"])', start)
+        validator = textwrap.dedent(workflow[start:end])
+        source = "a" * 40
+        base_job = {
+            "id": 73003,
+            "run_id": 72002,
+            "run_attempt": 3,
+            "head_sha": source,
+            "status": "completed",
+            "conclusion": "success",
+            "name": "Build deploy-only immutable release artifact in CI",
+            "steps": [{
+                "name": "Build immutable release artifact",
+                "status": "completed",
+                "conclusion": "success",
+            }],
+        }
+        skipped_job = {
+            "id": 73004,
+            "run_id": 72002,
+            "run_attempt": 3,
+            "head_sha": source,
+            "status": "completed",
+            "conclusion": "skipped",
+            "name": "Build immutable release artifact in CI",
+            "steps": [],
+        }
+
+        def verify(rows: list[dict[str, object]]) -> dict[str, object]:
+            namespace: dict[str, object] = {
+                "jobs": rows,
+                "run_id": "72002",
+                "attempt": "3",
+                "source": source,
+            }
+            exec(validator, namespace)
+            return namespace
+
+        self.assertEqual(verify([base_job, skipped_job])["build_job"]["id"], 73003)
+        for invalid in (
+            {key: value for key, value in base_job.items() if key != "id"},
+            {**base_job, "id": True},
+            {**base_job, "run_id": 72004},
+            {**base_job, "run_attempt": 2},
+            {**base_job, "head_sha": "b" * 40},
+            {**base_job, "conclusion": "failure"},
+            {**base_job, "steps": [*base_job["steps"], {
+                "name": "Build immutable release artifact",
+                "status": "completed",
+                "conclusion": "failure",
+            }]},
+        ):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(SystemExit):
+                    verify([invalid, skipped_job])
+        with self.assertRaises(SystemExit):
+            verify([base_job, {**skipped_job, "conclusion": "success"}])
 
     def test_baseline_runtime_profile_restores_ready_vote_admission_limits(self) -> None:
         workflow = DEPLOY_SUPERVISOR.read_text()
@@ -4254,8 +4241,8 @@ verify_active_profile_switch_identity
             self.assertIn("uses: ./trusted-release-builder/.github/actions/platform-release-build", producer)
             self.assertIn("Keep the trusted local-action checkout through runner post hooks", producer)
             self.assertNotIn('rm -rf -- "$trusted_builder"', producer)
-            self.assertIn("id-token: write", producer)
-            self.assertIn("attestations: write", producer)
+            self.assertNotIn("id-token: write", producer)
+            self.assertNotIn("attestations: write", producer)
             self.assertNotIn("environment: production", producer)
             self.assertNotRegex(producer, r"PROD_SSH_(?:HOST|USER|KEY)|secrets\.")
 
@@ -4313,13 +4300,13 @@ verify_active_profile_switch_identity
             'python-version: "3.12"',
             "actions/upload-artifact@",
             "if-no-files-found: error",
-            "actions/attest-build-provenance@",
             "platform-release-artifact-${{ github.run_id }}-${{ github.run_attempt }}",
             "if: ${{ always() }}",
             "Remove candidate build tree",
         )
         for marker in action_markers:
             self.assertIn(marker, action)
+        self.assertNotIn("actions/attest-build-provenance@", action)
         self.assertIn('git -C "$GITHUB_WORKSPACE/target-source" rev-parse HEAD', action)
         self.assertIn('sudo cp -a "$GITHUB_WORKSPACE/target-source/."', build_script)
         self.assertIn('"$ci_build_root/platform/tools/platform_build_release.sh"', build_script)
@@ -8816,11 +8803,11 @@ cleanup
                 "'--artifact-digest', 'c' * 64, '--bundle-sha256', 'd' * 64, "
                 "'--manifest-sha256', 'e' * 64, '--capabilities-sha256', 'f' * 64, "
                 "'--files-contract-sha256', '0' * 64, '--modes-contract-sha256', "
-                "'1' * 64, '--signer-workflow', "
-                "'StrayForest/old_sparky/.github/workflows/platform-production-deploy.yml', "
+                "'1' * 64, '--producer-workflow-path', "
+                "'.github/workflows/platform-production-deploy.yml', "
                 "'--source-ref', 'refs/heads/dev', '--source-digest', 'a' * 40, "
-                "'--attestation-run-id', '123456', '--attestation-run-attempt', '2', "
-                "'--attestation-job-id', '654321']))"
+                "'--producer-run-id', '123456', '--producer-run-attempt', '2', "
+                "'--producer-job-id', '654321']))"
             )
             write_result = subprocess.run(
                 ["/usr/bin/python3", "-c", writer, str(handoff_path)],
@@ -8976,17 +8963,17 @@ cleanup
                         "0" * 64,
                         "--modes-contract-sha256",
                         "1" * 64,
-                        "--signer-workflow",
-                        "StrayForest/old_sparky/.github/workflows/platform-production-deploy.yml",
+                        "--producer-workflow-path",
+                        ".github/workflows/platform-production-deploy.yml",
                         "--source-ref",
                         "refs/heads/dev",
                         "--source-digest",
                         target_sha,
-                        "--attestation-run-id",
+                        "--producer-run-id",
                         run_id,
-                        "--attestation-run-attempt",
+                        "--producer-run-attempt",
                         attempt,
-                        "--attestation-job-id",
+                        "--producer-job-id",
                         "654321",
                     ]
                 ),
@@ -10332,12 +10319,12 @@ cleanup
             "capabilities_sha256": "f" * 64,
             "files_contract_sha256": "0" * 64,
             "modes_contract_sha256": "1" * 64,
-            "signer_workflow": "StrayForest/old_sparky/.github/workflows/platform-production-deploy.yml",
+            "producer_workflow_path": ".github/workflows/platform-production-deploy.yml",
             "source_ref": "refs/heads/dev",
             "source_digest": target_sha,
-            "attestation_run_id": "123456",
-            "attestation_run_attempt": "2",
-            "attestation_job_id": "123457",
+            "producer_run_id": "123456",
+            "producer_run_attempt": "2",
+            "producer_job_id": "123457",
         }
         baseline = {
             "schema": 1,

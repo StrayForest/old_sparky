@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import ast
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -687,8 +688,19 @@ def _validate_manifest(
     return payload
 
 
-def verify_bundle(bundle: Path, expected_source_sha: str | None = None) -> dict[str, object]:
-    """Verify a bundle without extracting or executing any member."""
+def verify_bundle(
+    bundle: Path,
+    expected_source_sha: str | None = None,
+    *,
+    source_root: Path | None = None,
+) -> dict[str, object]:
+    """Verify a bundle without extracting or executing any member.
+
+    When ``source_root`` is supplied, independently bind every executable
+    member to the exact checked-out source bytes. Production consumers use
+    this after validating the source checkout's pin and GitHub artifact
+    metadata; the bundle's own manifest is never the source of trust.
+    """
 
     try:
         metadata = bundle.lstat()
@@ -752,6 +764,16 @@ def verify_bundle(bundle: Path, expected_source_sha: str | None = None) -> dict[
     for name, record in records.items():
         if _sha256_bytes(members[name]) != record["sha256"]:
             raise HostToolsBundleError("host-tools member digest is invalid")
+    if source_root is not None:
+        _regular_directory(source_root)
+        _regular_directory(source_root / "platform")
+        _regular_directory(source_root / "platform" / "tools")
+        for name in layout["files"]:
+            source_bytes = _read_source(_source_path(source_root, name))
+            if members[name] != source_bytes:
+                raise HostToolsBundleError(
+                    "host-tools member differs from exact source"
+                )
 
     return {
         "manifest": manifest,
@@ -1125,6 +1147,46 @@ def verify_artifact_metadata(
         or archive_stat.st_size != payload["size_in_bytes"]
     ):
         raise HostToolsBundleError("host-tools artifact archive size is invalid")
+    descriptor = -1
+    try:
+        descriptor = os.open(
+            archive_path,
+            os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
+        )
+        opened = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(opened.st_mode)
+            or opened.st_nlink != 1
+            or (opened.st_dev, opened.st_ino, opened.st_size)
+            != (archive_stat.st_dev, archive_stat.st_ino, archive_stat.st_size)
+        ):
+            raise HostToolsBundleError("host-tools artifact archive changed before read")
+        digest = hashlib.sha256()
+        total = 0
+        while True:
+            chunk = os.read(descriptor, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_ARTIFACT_ARCHIVE_BYTES:
+                raise HostToolsBundleError("host-tools artifact archive exceeds its bound")
+            digest.update(chunk)
+        after = os.fstat(descriptor)
+        if (
+            (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+            != (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns)
+            or total != payload["size_in_bytes"]
+        ):
+            raise HostToolsBundleError("host-tools artifact archive changed during read")
+    except HostToolsBundleError:
+        raise
+    except OSError as exc:
+        raise HostToolsBundleError("host-tools artifact archive cannot be read") from exc
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+    if f"sha256:{digest.hexdigest()}" != artifact_digest:
+        raise HostToolsBundleError("host-tools artifact archive digest is invalid")
     workflow_run = payload.get("workflow_run")
     if not isinstance(workflow_run, dict):
         raise HostToolsBundleError("host-tools artifact workflow binding is invalid")
@@ -1149,6 +1211,131 @@ def verify_artifact_metadata(
         raise HostToolsBundleError("host-tools artifact workflow binding is invalid")
 
 
+def extract_artifact_archive(
+    archive_path: Path, destination: Path, *, expected_digest: str
+) -> None:
+    """Safely extract the fixed host-tools upload-artifact envelope."""
+
+    allowed_files = {
+        "platform-host-tools-bundle.zip",
+        "contract/source_sha",
+        "contract/toolset_version",
+        "contract/manifest.sha256",
+        "contract/capabilities.sha256",
+        "contract/files.sha256",
+        "contract/files.modes",
+    }
+    if re.fullmatch(r"sha256:[0-9a-f]{64}", expected_digest) is None:
+        raise HostToolsBundleError("host-tools artifact digest argument is invalid")
+    try:
+        before = archive_path.lstat()
+    except OSError as exc:
+        raise HostToolsBundleError("host-tools artifact archive is unavailable") from exc
+    if (
+        not stat.S_ISREG(before.st_mode)
+        or stat.S_ISLNK(before.st_mode)
+        or before.st_nlink != 1
+        or before.st_size > MAX_ARTIFACT_ARCHIVE_BYTES
+    ):
+        raise HostToolsBundleError("host-tools artifact archive metadata is unsafe")
+    descriptor = -1
+    try:
+        descriptor = os.open(
+            archive_path,
+            os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
+        )
+        opened = os.fstat(descriptor)
+        if (opened.st_dev, opened.st_ino, opened.st_size) != (
+            before.st_dev, before.st_ino, before.st_size,
+        ):
+            raise HostToolsBundleError("host-tools artifact archive changed before read")
+        data = bytearray()
+        while len(data) <= MAX_ARTIFACT_ARCHIVE_BYTES:
+            chunk = os.read(descriptor, MAX_ARTIFACT_ARCHIVE_BYTES + 1 - len(data))
+            if not chunk:
+                break
+            data.extend(chunk)
+        if (
+            len(data) != opened.st_size
+            or len(data) > MAX_ARTIFACT_ARCHIVE_BYTES
+            or f"sha256:{hashlib.sha256(data).hexdigest()}" != expected_digest
+        ):
+            raise HostToolsBundleError("host-tools artifact archive digest is invalid")
+        with zipfile.ZipFile(io.BytesIO(data), "r", allowZip64=False) as archive:
+            infos = archive.infolist()
+            if len(infos) > 8:
+                raise HostToolsBundleError("host-tools artifact archive inventory is too large")
+            contents: dict[str, bytes] = {}
+            directory_entries = []
+            for info in infos:
+                kind = stat.S_IFMT(info.external_attr >> 16)
+                mode = (info.external_attr >> 16) & 0o777
+                if info.is_dir():
+                    if (
+                        info.filename != "contract/"
+                        or kind not in {0, stat.S_IFDIR}
+                        or mode not in {0, 0o755}
+                    ):
+                        raise HostToolsBundleError("host-tools artifact archive directory is unsafe")
+                    directory_entries.append(info)
+                    continue
+                name = info.filename
+                if (
+                    name not in allowed_files
+                    or name in contents
+                    or kind not in {0, stat.S_IFREG}
+                    or mode not in {0, 0o600, 0o644}
+                    or info.file_size < 0
+                    or info.file_size > MAX_BUNDLE_BYTES
+                    or info.compress_size > MAX_ARTIFACT_ARCHIVE_BYTES
+                    or info.flag_bits & 0x1
+                ):
+                    raise HostToolsBundleError("host-tools artifact archive member is unsafe")
+                member_data = archive.read(info)
+                if len(member_data) != info.file_size:
+                    raise HostToolsBundleError("host-tools artifact archive member changed")
+                contents[name] = member_data
+        after = os.fstat(descriptor)
+        if (
+            (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+            != (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns)
+            or set(contents) != allowed_files
+            or len(directory_entries) > 1
+            or any(item.filename != "contract/" for item in directory_entries)
+        ):
+            raise HostToolsBundleError("host-tools artifact archive inventory is invalid")
+    except HostToolsBundleError:
+        raise
+    except (OSError, zipfile.BadZipFile, zipfile.LargeZipFile) as exc:
+        raise HostToolsBundleError("host-tools artifact archive is invalid") from exc
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+
+    if destination.exists() or destination.is_symlink():
+        raise HostToolsBundleError("host-tools artifact destination already exists")
+    try:
+        destination.mkdir(mode=0o700)
+        (destination / "contract").mkdir(mode=0o700)
+        for name, data in contents.items():
+            output = destination / name
+            fd = os.open(
+                output,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+            try:
+                with os.fdopen(fd, "wb", closefd=False) as stream:
+                    stream.write(data)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.fchmod(fd, 0o600)
+            finally:
+                os.close(fd)
+    except OSError as exc:
+        raise HostToolsBundleError("host-tools artifact extraction failed") from exc
+
+
 def verify_workflow_attempt(
     metadata_path: Path,
     *,
@@ -1158,6 +1345,7 @@ def verify_workflow_attempt(
     repository: str,
     expected_branch: str,
     expected_event: str,
+    expected_workflow_path: str | None = None,
 ) -> None:
     """Validate the authoritative GitHub workflow-run-attempt response."""
 
@@ -1175,8 +1363,15 @@ def verify_workflow_attempt(
     if expected_branch != "dev" or expected_event not in {
         "push",
         "workflow_dispatch",
+        "workflow_run",
     }:
         raise HostToolsBundleError("host-tools workflow route is invalid")
+    if expected_workflow_path is not None and (
+        not isinstance(expected_workflow_path, str)
+        or not expected_workflow_path.startswith(".github/workflows/")
+        or "/../" in expected_workflow_path
+    ):
+        raise HostToolsBundleError("host-tools workflow path is invalid")
     payload = _read_bounded_json(
         metadata_path,
         description="host-tools workflow attempt metadata",
@@ -1200,6 +1395,10 @@ def verify_workflow_attempt(
         or type(payload.get("head_branch")) is not str
         or payload.get("event") != expected_event
         or type(payload.get("event")) is not str
+        or (
+            expected_workflow_path is not None
+            and payload.get("path") != expected_workflow_path
+        )
         or repository_payload.get("full_name") != repository
         or repository_payload.get("name") != name
         or not isinstance(owner_payload, dict)
@@ -1218,7 +1417,8 @@ def _parser() -> argparse.ArgumentParser:
     verify = subparsers.add_parser("verify")
     verify.add_argument("--bundle", required=True)
     verify.add_argument("--expected-source-sha", required=True)
-    verify.add_argument("--contract-dir", required=True)
+    verify.add_argument("--source-root")
+    verify.add_argument("--contract-dir")
     metadata = subparsers.add_parser("verify-artifact-metadata")
     metadata.add_argument("--metadata", required=True)
     metadata.add_argument("--artifact-id", required=True)
@@ -1229,6 +1429,10 @@ def _parser() -> argparse.ArgumentParser:
     metadata.add_argument("--expected-branch", required=True)
     metadata.add_argument("--artifact-digest", required=True)
     metadata.add_argument("--archive", required=True)
+    extract = subparsers.add_parser("extract-artifact-archive")
+    extract.add_argument("--archive", required=True)
+    extract.add_argument("--expected-digest", required=True)
+    extract.add_argument("--destination", required=True)
     attempt = subparsers.add_parser("verify-workflow-attempt")
     attempt.add_argument("--metadata", required=True)
     attempt.add_argument("--run-id", required=True)
@@ -1237,6 +1441,7 @@ def _parser() -> argparse.ArgumentParser:
     attempt.add_argument("--repository", required=True)
     attempt.add_argument("--expected-branch", required=True)
     attempt.add_argument("--expected-event", required=True)
+    attempt.add_argument("--expected-workflow-path")
     return parser
 
 
@@ -1255,9 +1460,12 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if arguments.command == "verify":
             summary = verify_bundle(
-                Path(arguments.bundle), expected_source_sha=arguments.expected_source_sha
+                Path(arguments.bundle),
+                expected_source_sha=arguments.expected_source_sha,
+                source_root=(Path(arguments.source_root) if arguments.source_root else None),
             )
-            write_contract_files(summary, Path(arguments.contract_dir))
+            if arguments.contract_dir:
+                write_contract_files(summary, Path(arguments.contract_dir))
             print(
                 "HOST_TOOLS_BUNDLE schema=1 status=verified "
                 f"source_sha={summary['manifest']['source_sha']} "
@@ -1277,6 +1485,13 @@ def main(argv: list[str] | None = None) -> int:
                 archive_path=Path(arguments.archive),
             )
             print("HOST_TOOLS_BUNDLE schema=1 artifact_metadata=verified")
+        elif arguments.command == "extract-artifact-archive":
+            extract_artifact_archive(
+                Path(arguments.archive),
+                Path(arguments.destination),
+                expected_digest=arguments.expected_digest,
+            )
+            print("HOST_TOOLS_BUNDLE schema=1 artifact_archive=extracted")
         else:
             verify_workflow_attempt(
                 Path(arguments.metadata),
@@ -1286,6 +1501,7 @@ def main(argv: list[str] | None = None) -> int:
                 repository=arguments.repository,
                 expected_branch=arguments.expected_branch,
                 expected_event=arguments.expected_event,
+                expected_workflow_path=arguments.expected_workflow_path,
             )
             print("HOST_TOOLS_BUNDLE schema=1 workflow_attempt=verified")
         return 0

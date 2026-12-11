@@ -108,15 +108,15 @@ commit **S** selects R and records its exact ordered 14-member closure; it
 does not change the installed host generation. The earlier immutable generation
 `f5365c6a56a7e8dad21054e8ae69e0001914adae` remains a separate historical pin;
 that historical pin does not establish its continued presence or which
-generation is active. Native installed-generation attestation and the
+generation is active. The installed-generation manifest verifier and the
 production retention ledger are the authorities for that state. The
 bounded `host-capabilities` self-test for the new generation must still include
 `release_baseline=1`, `retained_load_export_cleanup=1`,
 `retained_load_source_binding=1`, and `python_bytecode_disabled=1` before the
 active app may accept a runner/app source mismatch. This pin is source
 provenance, not installation evidence: the new generation still requires
-ordinary exact-S full-CI/preflight attestation and approved out-of-band root
-provisioning and self-test at
+ordinary exact-S full-CI, preflight source/artifact verification, and approved
+out-of-band root provisioning and self-test at
 `/opt/oldsparky/platform/shared/host-tools/3bde55d29ab7e7b1102b0f1f36608f7ffd4a73ab`.
 Do not infer that the new generation or final pin-bearing application SHA is
 installed from this repository value.
@@ -177,21 +177,26 @@ use only fixed absolute `/usr/bin/id`, `/usr/bin/stat`, `/usr/bin/sha256sum`,
 exact generation path. The SSH
 identity invariant is explicit: the configured deployment identity must
 return `id -u == 0`; a non-root identity is a closed failure, not an implicit
-sudo fallback. The secret-free `build-host-tools` job publishes and attests
-the exact pinned bundle. The environment-approved `host-capability-preflight`
-performs full artifact validation before release build/preflight work:
-bounded ID/name/source/digest/size, archive/member, inner-bundle attestation,
-and exact successful builder run/attempt checks. Before the first host write,
-the production consumer independently rebinds the closed handoff and
-revalidates its signed artifact. Since nested `workflow_run.run_attempt` may
-be absent, the capability gate binds the exact attempt using the authoritative
-`/actions/runs/<run_id>/attempts/<run_attempt>` jobs API and attestation
-invocation URI; the builder does not repeat that artifact/API fetch.
+sudo fallback. The secret-free `build-host-tools` job publishes the exact
+pinned bundle as a GitHub Actions artifact. The environment-approved
+`host-capability-preflight` performs full artifact validation before release
+build/preflight work: exact artifact ID/name/source/run/attempt, API size and
+digest, closed outer ZIP, closed inner inventory and manifest, and successful
+exact builder job/steps. The outer Actions artifact digest authenticates the
+downloaded ZIP container; the inner bundle is independently verified against
+**C**'s source bytes and modes selected by the exact **P** pin. The manifest is
+checked as data, not used as the source of trust. Before the first host write,
+the production consumer rebinds the closed handoff, re-fetches exact artifact
+metadata, and repeats the source/content checks. A missing or mismatched attempt
+field in nested artifact metadata is resolved only through the authoritative
+`/actions/runs/<run_id>/attempts/<run_attempt>` jobs API; no Sigstore lookup is
+part of this normal production artifact proof.
 
 The secret-free candidate release build may run in parallel with this host
 capability gate after its own source and proof prerequisites. Production waits
 for both the immutable artifact build and successful host capability preflight
-before transfer or install, then revalidates the signed artifact. The consumer
+before transfer or install, then revalidates the exact API/source-bound
+artifact. The consumer
 invokes only the exact immutable dispatcher path with `/usr/bin/python3.12 -I -B`.
 Toolset v3 publishes the explicit `python_bytecode_disabled` capability and
 the `retained_load_export_cleanup` capability. The
@@ -302,18 +307,23 @@ current merged `dev` **P**. It refuses AUTO-parent and deployment-child
 artifacts; routes (b)/(c) remain separate contracts. Workflows never install.
 
 Prepare official isolated GitHub CLI v2.105.0 per the
-[attestation procedure](production-host-tools-attestation-verification.md), and
-keep its private directory/cleanup trap active through the command. The helper
-enforces version/path and runs verification; do not use `gh` from `PATH`.
+[artifact verification procedure](production-host-tools-attestation-verification.md),
+and keep its private directory/cleanup trap active through the command. The
+helper enforces version/path and uses it for authenticated GitHub API reads and
+artifact download; do not use `gh` from `PATH`.
 
-Required inputs: root-owned canonical `/root/old_sparky` or explicitly selected managed worktree `/tmp/oldsparky-p-candidate-c29`, with `HEAD`, `origin/dev` and authoritative GitHub `dev` equal **P** (resolver derives **C**); exact successful Security **P** run/attempt; and exact production `workflow_dispatch` at **P** with dispatch-input artifact proving `mode=preflight` and Security identity, plus both artifact IDs. Tracked changes fail; untracked paths are ignored. Before pin resolution or bundle loading, the helper binds the operator, pin resolver, bundle verifier and `platform/contracts/host_tools_pin.json` to **P**'s tree bytes/modes, root-owned file identities, fixed non-writable parents and no-follow reads. Managed mode requires the exact registered path plus `--managed-worktree`; it checks the root-owned non-symlink `.git` file, admin directory, `commondir`, backpointer and common directory, rechecking device/inode identity before and under lock. `/tmp` is the only writable ancestor (root-owned `01777`); descendants are root-owned and group/other non-writable. No arbitrary source root is accepted. Missing or substituted paths fail even if Git hides them. Builder, upload, attestation and dispatch validation must succeed. The sole failed job/step pair may be `Verify immutable production host capabilities` / `Validate root SSH identity and installed generation` (API-redacted label: `Validate *** SSH identity and installed generation`). Fetch only its unique positive `steps[].number` log as plain text with pinned CLI API `2026-03-10`, into private `0600` output capped at 2 MiB (`--allow-escape-sequences` only for this capture). Require the exact missing-**C** diagnostic followed by terminal 10 outside echoed source; any extra error, skip, missing log or ambiguous binding aborts.
+Required inputs: root-owned canonical `/root/old_sparky` or explicitly selected managed worktree `/tmp/oldsparky-p-candidate-c29`, with `HEAD`, `origin/dev` and authoritative GitHub `dev` equal **P** (resolver derives **C**); exact successful Security **P** run/attempt; and exact production `workflow_dispatch` at **P** with dispatch-input artifact proving `mode=preflight` and Security identity, plus both artifact IDs. Tracked changes fail; untracked paths are ignored. Before pin resolution or bundle loading, the helper binds the operator, pin resolver, bundle verifier and `platform/contracts/host_tools_pin.json` to **P**'s tree bytes/modes, root-owned file identities, fixed non-writable parents and no-follow reads. Managed mode requires the exact registered path plus `--managed-worktree`; it checks the root-owned non-symlink `.git` file, admin directory, `commondir`, backpointer and common directory, rechecking device/inode identity before and under lock. `/tmp` is the only writable ancestor (root-owned `01777`); descendants are root-owned and group/other non-writable. No arbitrary source root is accepted. Missing or substituted paths fail even if Git hides them. Require the exact preflight run/attempt, dispatch-input and bundle artifact API records, successful builder job/steps, outer digest, and independent **P**-pin-to-**C** member/source/mode comparison. The only failed job/step pair may be `Verify immutable production host capabilities` / `Validate root SSH identity and installed generation` (API-redacted label: `Validate *** SSH identity and installed generation`). Fetch only its unique positive `steps[].number` log as plain text with pinned CLI API `2026-03-10`, into private `0600` output capped at 2 MiB (`--allow-escape-sequences` only for this capture). Require the exact missing-**C** diagnostic followed by terminal 10 outside echoed source; any extra error, skip, missing log or ambiguous binding aborts.
 
 After install, a fresh same-**P** preflight must pass fully, including installed host capability.
 
 Use that preflight's bundle name `platform-host-tools-bundle-<run-id>-<attempt>`
 and input name `platform-production-deploy-input-<run-id>-<attempt>`. The helper
-rechecks API metadata, digests, run binding, Sigstore and v5 inventory. Do not
-manually extract, substitute a PR candidate or print logs.
+rechecks the exact run/attempt, successful builder and sole eligible missing-**C**
+failure; authenticates both artifact API records and outer ZIP digests; resolves
+**C** again from **P**; and checks the v5 inventory, member bytes and modes
+against that source. It does not use a self-declared manifest or a Sigstore
+lookup as provenance. Do not manually extract, substitute a PR candidate or
+print logs.
 
 Run this from the prepared verifier shell as root, filling the run/attempt and
 artifact IDs from the exact API records and using an operator change identifier
@@ -361,9 +371,10 @@ identity is uncertain, it stops without deleting that path.
 
 Success prints generation inode, receipt path and SHA-256. The root-only receipt is
 `/root/.oldsparky/host-tools-provision-<preflight-run-id>-<attempt>/provisioning-receipt.json`.
-It binds active source/pin/lock identity, producer runs and artifacts,
-outer/inner/attestation/manifest and `missing_generation_step_sha256` digests,
-self-test and published inode; its digest is separate, not self-referential. Temporary downloads
+It binds active source/pin/lock identity, Security and preflight runs,
+builder/failed job IDs, artifact ID/name/API digest, outer and inner ZIP
+digests, source SHA, manifest and `missing_generation_step_sha256`, self-test
+and published inode; its digest is separate, not self-referential. Temporary downloads
 and logs are removed. Before rename, inspect only fixed stage/receipt paths
 before a new authorized attempt. On uncertain post-rename identity, stop and
 use release recovery; never glob-delete or change permissions to retry.
@@ -451,12 +462,13 @@ evidence. Apply each future closure change with the C → P procedure below.
    `tests.test_platform_host_tools_bundle.HostToolsBundleTests.test_host_tools_provisioning_adr_matches_enforced_generation_pin`
    against P; the host-control closure must match **C** byte for byte.
 3. Require full CI success for exact merged **P**, then use the documented
-   read-only `mode=preflight` run at **P** to produce the signed
+   read-only `mode=preflight` run at **P** to produce the source-bound
    `build-host-tools` bundle. Verify its exact workflow run/attempt, successful
-   builder job, artifact ID/name/digest, inner manifest and closure. The sole
+   builder job, artifact ID/name/API digest, inner manifest and closure against
+   the **P**-pinned **C** source and modes. The sole
    eligible pre-install failure is that gate's exact missing-**C** refusal
    before build, transaction, transfer or protected write; every other failure
-   is ineligible. The signed bundle is evidence for provisioning, not
+   is ineligible. The source/API-bound bundle is evidence for provisioning, not
    deployment authority; the pull-request candidate artifact is not the source.
 4. Provision and self-test `/opt/oldsparky/platform/shared/host-tools/<C>/`
    through the approved root-only console or host-image authority. Record **P**
@@ -490,12 +502,7 @@ evidence. Apply each future closure change with the C → P procedure below.
    deployed-source proof, cumulative classifier result and lock-held host
    recheck remain mandatory.
 
-For route (b), the pre-child fallback applies only if the official verifier
-is unavailable at its fixed window and all other source/backup checks passed.
-Cancel that exact AUTO run before child dispatch; confirm terminal cancellation, no child, app/host write, pending transaction or competing operation, and discard its bundle. Continue only through route (a) on current **P**, with
-successful exact Security and read-only `mode=preflight` builder/attestation
-evidence and verified bindings. After provisioning/self-testing **C**, require
-fresh successful same-**P** preflight including installed host capability.
+For route (b), pre-child fallback applies only if the qualified GitHub API/artifact/source verifier is unavailable at its fixed window and other source/backup checks passed. Identity, digest, manifest, mode or source mismatches are hard refusals, not fallback conditions. Cancel that exact AUTO run before child dispatch; confirm terminal cancellation, no child, app/host write, pending transaction or competitor, and discard its bundle. Continue via route (a) on current **P**, with successful exact Security and read-only `mode=preflight` builder/API/source evidence and verified bindings. After **C** provisioning/self-test, require fresh passing same-**P** preflight including installed host capability.
 The missing-**C** retry applies only to a sole read-only generation-gate failure
 before writes. AUTO returns terminal exit 10 immediately only when authenticated
 `test -d /opt/oldsparky/platform/shared/host-tools/<C>` returns 1, with exact
@@ -526,10 +533,11 @@ existing backup only. Verify the new attempt and fresh child; never rerun
 child/partial jobs or manually dispatch `mode=deploy`.
 
 This avoids self-referential merge-SHA pins and ensures the reviewed generation
-is built, attested, provisioned and tested before use. Never pin a mutable branch,
+is built from reviewed source, verified against GitHub artifact API metadata and
+the independent pin, provisioned and tested before use. Never pin a mutable branch,
 copy a generation, upload an installer, self-install from CI, bypass baseline
 proof or manually dispatch normal deployment. Repeat **C → P**, signed
-provisioning and automatic reconcile for the next intentional bump.
+source/API-verified provisioning and automatic reconcile for the next intentional bump.
 
 ## Runner and active-application source binding
 
@@ -567,7 +575,7 @@ app-side capability before accepting runner/application mismatch.
 Source **C** `5849001b78aed824527f474c4c3586108019c402` updates the 15-member v4 pin with the dispatcher’s bounded Python-helper launch and export-removal status protocol. Application workflow and CPU-pair changes remain app-side. This is provenance, not installation proof; production requires exact-target CI, signed preflight/provenance, approved provisioning and installed self-test. The host-control trust boundary is independent of application releases and cannot be repaired by candidate code in a secret-bearing job. A host image or operator must provision each reviewed generation before deployment; this is the rollback/supply-chain trade-off for preventing candidate source from becoming production authority.
 
 Source **C** `c635240ba9e146e12e1d3a4d43c65224bf87553e` adds bounded private public-browser failure reports and makes validated failed counts fail the outer launch even when Playwright exits zero. Pin-only **P** `e78b290344d288ae9b137390871b3d28187ade09` records its exact 15-member closure, including dispatcher SHA-256 `5d62f944185af3926705b563844ff819268cf7827ca9d7cb5b01398a8da12da6`. Exact-P CI, signed preflight, approved provisioning and installed self-test remain required. At PR preparation on 2026-10-20, installed **C** was `5849001b78aed824527f474c4c3586108019c402` per CURRENT; this is historical state, not activation proof.
-The current pinned dispatcher/supervisor route includes the bounded A↔B runtime-profile workflow. The pin-only change refreshes the exact 15-member v4 closure; it does not establish installation. Exact-target CI, the signed host-tools artifact, approved provisioning and installed-generation self-test remain required before using the route.
+The current pinned dispatcher/supervisor route includes the bounded A↔B runtime-profile workflow. The pin-only change refreshes the exact 15-member v4 closure; it does not establish installation. Exact-target CI, the API/source-bound host-tools artifact, approved provisioning and installed-generation self-test remain required before using the route.
 ## Current pin verification and provisioning
 Ordinary deployable routes strictly resolve
 `platform/contracts/host_tools_pin.json` from the exact checkout with

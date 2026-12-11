@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Root-only publisher for an exactly attested production host-tools bundle.
+"""Root-only publisher for an exactly source-bound production host-tools bundle.
 
 This operator utility is independent of the host-tools bundle closure.  It
 accepts only the read-only preflight recovery route documented in the
-host-tools provisioning ADR: a successful exact-SHA Security run, a signed
-bundle from a preflight whose sole failure was the exact missing-generation
+host-tools provisioning ADR: a successful exact-SHA Security run, an
+API-authenticated bundle from a preflight whose sole failure was the exact missing-generation
 check, and an independently verified, current source pin.  Candidate archive
 members are treated as data through verification and staging; only the fixed
 installed capability command runs after no-replace publication.
@@ -406,9 +406,6 @@ def verify_gh(gh: Path) -> None:
     version = safe_run([str(gh), "version"], output_limit=4096)
     if version.returncode != 0 or not version.stdout.startswith(b"gh version 2.105.0 "):
         stop("official_gh_version_mismatch")
-    supported = safe_run([str(gh), "attestation", "verify", "--help"], output_limit=65536)
-    if supported.returncode != 0:
-        stop("official_gh_attestation_unavailable")
 
 
 def api_json(gh: Path, endpoint: str, *, limit: int = 2_000_000) -> dict[str, Any]:
@@ -549,19 +546,20 @@ def verify_preflight_job_set(jobs: list[dict[str, Any]], *, mode: str) -> dict[s
     required_builder_steps = {
         "Build and verify deterministic host-tools bundle": "success",
         "Publish exact host-tools bundle": "success",
-        "Attest exact host-tools bundle": "success",
     }
-    if not isinstance(build_steps, list) or any(
-        sum(
-            isinstance(step, dict)
-            and step.get("name") == name
-            and step.get("status") == "completed"
-            and step.get("conclusion") == conclusion
-            for step in build_steps
-        ) != 1
-        for name, conclusion in required_builder_steps.items()
-    ):
+    if not isinstance(build_steps, list):
         stop("preflight_builder_steps_invalid")
+    for name, conclusion in required_builder_steps.items():
+        matches = [step for step in build_steps if isinstance(step, dict) and step.get("name") == name]
+        if (
+            len(matches) != 1
+            or matches[0].get("status") != "completed"
+            or matches[0].get("conclusion") != conclusion
+        ):
+            stop("preflight_builder_steps_invalid")
+    build_job_id = build.get("id")
+    if type(build_job_id) is not int or build_job_id <= 0:
+        stop("preflight_builder_job_id")
     failed = [row for row in jobs if row.get("conclusion") == "failure"]
     host_gate = [row for row in jobs if row.get("name") == "Verify immutable production host capabilities"]
     if len(failed) != 1 or len(host_gate) != 1 or failed[0] is not host_gate[0]:
@@ -613,7 +611,7 @@ def verify_preflight_job_set(jobs: list[dict[str, Any]], *, mode: str) -> dict[s
     if type(failed_job_id) is not int or failed_job_id <= 0:
         stop("preflight_failed_job_id")
     return {
-        "validate_job_id": validate.get("id"), "build_job_id": build.get("id"),
+        "validate_job_id": validate.get("id"), "build_job_id": build_job_id,
         "failed_job_id": failed_job_id, "failed_step_number": selected_failed["number"],
     }
 
@@ -1086,20 +1084,41 @@ def unpack_outer_artifact(outer_path: Path, destination: Path) -> tuple[Path, di
     try:
         with zipfile.ZipFile(outer_path, "r", allowZip64=False) as archive:
             infos = archive.infolist()
-            names = {item.filename for item in infos if not item.is_dir()}
+            file_infos = [item for item in infos if not item.is_dir()]
+            names = {item.filename for item in file_infos}
             directory_entries = [item for item in infos if item.is_dir()]
-            if names != EXPECTED_PARENT_MEMBERS or len(directory_entries) > 1 or any(item.filename != "contract/" for item in directory_entries):
+            if (
+                names != EXPECTED_PARENT_MEMBERS
+                or len(file_infos) != len(EXPECTED_PARENT_MEMBERS)
+                or len(names) != len(file_infos)
+                or len(directory_entries) > 1
+                or any(item.filename != "contract/" for item in directory_entries)
+            ):
                 stop("outer_artifact_inventory")
             contents: dict[str, bytes] = {}
+            total_uncompressed = 0
+            total_compressed = 0
             for item in infos:
                 kind = stat.S_IFMT(item.external_attr >> 16)
                 mode = (item.external_attr >> 16) & 0o777
                 if item.is_dir():
                     continue
-                if kind not in {0, stat.S_IFREG} or mode not in {0, 0o600}:
+                member_limit = 4 * 1024 * 1024 if item.filename == "platform-host-tools-bundle.zip" else 65536
+                if (
+                    kind not in {0, stat.S_IFREG}
+                    or mode not in {0, 0o600}
+                    or item.file_size < 0
+                    or item.file_size > member_limit
+                    or item.compress_size < 0
+                    or item.compress_size > 8 * 1024 * 1024
+                    or item.compress_type not in {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED}
+                    or item.flag_bits & 0x1
+                ):
                     stop("outer_artifact_member_metadata")
-                if item.file_size > 4 * 1024 * 1024:
-                    stop("outer_artifact_member_size")
+                total_uncompressed += item.file_size
+                total_compressed += item.compress_size
+                if total_uncompressed > 8 * 1024 * 1024 or total_compressed > 8 * 1024 * 1024:
+                    stop("outer_artifact_total_size")
                 contents[item.filename] = archive.read(item)
     except (OSError, zipfile.BadZipFile, zipfile.LargeZipFile):
         stop("outer_artifact_invalid")
@@ -1125,7 +1144,9 @@ def validate_bundle_contract(bundle_path: Path, raw_contracts: dict[str, bytes],
         stop("trusted_bundle_verifier_unavailable")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    summary = module.verify_bundle(bundle_path, expected_source_sha=host_tools_sha)
+    summary = module.verify_bundle(
+        bundle_path, expected_source_sha=host_tools_sha, source_root=source_root,
+    )
     manifest = summary["manifest"]
     members = summary["members"]
     toolset = manifest.get("toolset_version")
@@ -1171,88 +1192,6 @@ def validate_bundle_contract(bundle_path: Path, raw_contracts: dict[str, bytes],
     if mode_contract != expected_modes:
         stop("outer_modes_contract_mismatch")
     return manifest, members, str(toolset), sha256(raw_contracts["contract/files.sha256"])
-
-
-def verify_attestation(
-    gh: Path, bundle_path: Path, *, target_sha: str, preflight_run_id: str, preflight_attempt: str,
-    bundle_sha256: str, scratch: Path,
-) -> tuple[str, str]:
-    result = safe_run([
-        str(gh), "attestation", "verify", str(bundle_path), "--repo", REPOSITORY,
-        "--signer-workflow", "StrayForest/old_sparky/.github/workflows/platform-production-deploy.yml",
-        "--source-ref", "refs/heads/dev", "--source-digest", target_sha, "--format", "json",
-    ], output_limit=2 * 1024 * 1024, env=gh_auth_environment())
-    if result.returncode != 0 or result.stderr:
-        stop("signed_attestation_verification_failed")
-    rows = bounded_json(result.stdout, limit=2 * 1024 * 1024, stage="attestation_json_invalid")
-    if not isinstance(rows, list) or not rows:
-        stop("attestation_row_count")
-    invocation = f"https://github.com/{REPOSITORY}/actions/runs/{preflight_run_id}/attempts/{preflight_attempt}"
-
-    def row_failure(row: object) -> str | None:
-        if not isinstance(row, dict):
-            return "attestation_statement_missing"
-        verification = row.get("verificationResult")
-        if (
-            not isinstance(verification, dict)
-            or not isinstance(verification.get("verifiedTimestamps"), list)
-            or not verification["verifiedTimestamps"]
-        ):
-            return "attestation_timestamp_missing"
-        statement = verification.get("statement")
-        signature = verification.get("signature")
-        certificate = signature.get("certificate") if isinstance(signature, dict) else None
-        if not isinstance(statement, dict) or not isinstance(certificate, dict):
-            return "attestation_statement_missing"
-        subjects = statement.get("subject")
-        if (
-            not isinstance(subjects, list) or len(subjects) != 1
-            or not isinstance(subjects[0], dict)
-            or subjects[0].get("name") != "platform-host-tools-bundle.zip"
-            or subjects[0].get("digest") != {"sha256": bundle_sha256}
-            or statement.get("predicateType") != "https://slsa.dev/provenance/v1"
-            or certificate.get("sourceRepositoryURI") != f"https://github.com/{REPOSITORY}"
-            or certificate.get("sourceRepositoryRef") != "refs/heads/dev"
-            or certificate.get("sourceRepositoryDigest") != target_sha
-            or certificate.get("githubWorkflowRepository") != REPOSITORY
-            or certificate.get("githubWorkflowName") != "Platform production deploy"
-            or certificate.get("githubWorkflowRef") != "refs/heads/dev"
-            or certificate.get("githubWorkflowSHA") != target_sha
-            or certificate.get("githubWorkflowTrigger") != "workflow_dispatch"
-            or certificate.get("runInvocationURI") != invocation
-        ):
-            return "attestation_certificate_binding"
-        predicate = statement.get("predicate")
-        build = predicate.get("buildDefinition") if isinstance(predicate, dict) else None
-        external = build.get("externalParameters") if isinstance(build, dict) else None
-        workflow = external.get("workflow") if isinstance(external, dict) else None
-        dependencies = build.get("resolvedDependencies") if isinstance(build, dict) else None
-        run_details = predicate.get("runDetails") if isinstance(predicate, dict) else None
-        metadata = run_details.get("metadata") if isinstance(run_details, dict) else None
-        if (
-            workflow != {
-                "repository": f"https://github.com/{REPOSITORY}",
-                "path": ".github/workflows/platform-production-deploy.yml",
-                "ref": "refs/heads/dev",
-            }
-            or not isinstance(dependencies, list) or len(dependencies) != 1
-            or not isinstance(dependencies[0], dict)
-            or dependencies[0].get("uri") != f"git+https://github.com/{REPOSITORY}@refs/heads/dev"
-            or not isinstance(dependencies[0].get("digest"), dict)
-            or dependencies[0]["digest"].get("gitCommit") != target_sha
-            or not isinstance(metadata, dict) or metadata.get("invocationId") != invocation
-        ):
-            return "attestation_workflow_binding"
-        return None
-
-    failures = [row_failure(row) for row in rows]
-    matching = [index for index, failure in enumerate(failures) if failure is None]
-    if len(matching) != 1:
-        if len(rows) == 1:
-            stop(failures[0] or "attestation_row_count")
-        stop("attestation_row_count")
-    # Keep the parsed verifier output only in memory and bind its digest in the receipt.
-    return sha256(result.stdout), invocation
 
 
 def validate_account_contract(old_host_tools_sha: str) -> tuple[str, str]:
@@ -1917,18 +1856,19 @@ def provision_locked(args: argparse.Namespace, expected_bootstrap: dict[str, Any
             or bundle_run.get("id") != int(args.preflight_run_id)
             or bundle_run.get("head_sha") != target_sha
             or bundle_run.get("head_branch") != "dev"
-            or (bundle_run.get("run_attempt") is not None and bundle_run.get("run_attempt") != int(args.preflight_run_attempt))
+            or (
+                bundle_run.get("run_attempt") is not None
+                and (
+                    type(bundle_run.get("run_attempt")) is not int
+                    or bundle_run.get("run_attempt") != int(args.preflight_run_attempt)
+                )
+            )
         ):
             stop("bundle_artifact_binding")
         unpack = scratch / "bundle"
         unpack.mkdir(mode=0o700)
         bundle_path, contracts = unpack_outer_artifact(scratch / "bundle-artifact.zip", unpack)
         bundle_sha = sha256(checked_file(bundle_path, mode=0o600, max_bytes=4 * 1024 * 1024))
-        attestation_sha, invocation = verify_attestation(
-            gh, bundle_path, target_sha=target_sha,
-            preflight_run_id=args.preflight_run_id, preflight_attempt=args.preflight_run_attempt,
-            bundle_sha256=bundle_sha, scratch=scratch,
-        )
         manifest, member_bytes, toolset, files_contract_sha = validate_bundle_contract(
             bundle_path, contracts, host_tools_sha, Path(args.source_root),
         )
@@ -1989,10 +1929,15 @@ def provision_locked(args: argparse.Namespace, expected_bootstrap: dict[str, Any
                     "security_run_id": args.security_run_id, "security_run_attempt": int(args.security_run_attempt),
                     "preflight_run_id": args.preflight_run_id, "preflight_run_attempt": int(args.preflight_run_attempt),
                     "preflight_failed_job_id": job_ids["failed_job_id"],
+                    "preflight_builder_job_id": job_ids["build_job_id"],
                     "missing_generation_step_sha256": failed_step_sha,
                     "bundle_artifact_id": artifact_id, "bundle_artifact_name": artifact_name,
                     "outer_artifact_sha256": outer_digest, "inner_bundle_sha256": bundle_sha,
-                    "attestation_json_sha256": attestation_sha, "attestation_invocation": invocation,
+                    "bundle_artifact_api_digest": metadata["digest"],
+                    "bundle_producer_workflow_path": ".github/workflows/platform-production-deploy.yml",
+                    "bundle_producer_run_id": int(args.preflight_run_id),
+                    "bundle_producer_run_attempt": int(args.preflight_run_attempt),
+                    "bundle_source_sha": host_tools_sha,
                     "toolset_version": toolset, "manifest_sha256": result["manifest_sha256"],
                     "capabilities_sha256": result["capabilities_sha256"],
                     "files_contract_sha256": files_contract_sha,

@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import stat
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
+from unittest import mock
+import zipfile
 
 from tools import platform_backup_restore_drill
 
@@ -1159,7 +1163,7 @@ class BackupProbeWorkflowContractTests(unittest.TestCase):
             "\n      - name:", artifact_producer_start + 1
         )
         artifact_consumer_start = autodeploy.index(
-            "      - name: Download exact uploaded host-tools bundle and contract"
+            "      - name: Authenticate exact host-tools artifact and source bytes"
         )
         artifact_consumer_end = autodeploy.index(
             "\n      - name:", artifact_consumer_start + 1
@@ -1169,7 +1173,7 @@ class BackupProbeWorkflowContractTests(unittest.TestCase):
             autodeploy[artifact_producer_start:artifact_producer_end],
         )
         self.assertIn(
-            f"name: {bootstrap_artifact_name}",
+            'artifact_name="platform-host-tools-bootstrap-${SOURCE_RUN_ID}-${SOURCE_RUN_ATTEMPT}-${GITHUB_RUN_ATTEMPT}"',
             autodeploy[artifact_consumer_start:artifact_consumer_end],
         )
         self.assertIn(
@@ -1256,7 +1260,10 @@ class BackupProbeWorkflowContractTests(unittest.TestCase):
         self.assertIn("--wait-for-generation-seconds 1800", readiness_job)
         self.assertIn("--fail-fast-on-generation-absence", readiness_job)
         self.assertIn("if: ${{ always() }}", readiness_job)
-        self.assertIn('rm -rf -- "$RUNNER_TEMP/host-tools-bootstrap" "$RUNNER_TEMP/platform-host-capability-ssh"', readiness_job)
+        self.assertIn(
+            'rm -rf -- "$RUNNER_TEMP/host-tools-bootstrap" "$RUNNER_TEMP/host-tools-bootstrap-verified-contract" "$RUNNER_TEMP/platform-host-capability-ssh"',
+            readiness_job,
+        )
         final_dispatch = autodeploy[readiness_end:]
         self.assertIn("needs.host-readiness.result == 'success'", final_dispatch)
         self.assertIn("Revalidate current dev and exact successful Security run", final_dispatch)
@@ -1382,6 +1389,152 @@ class BackupProbeWorkflowContractTests(unittest.TestCase):
             timeout=5,
         )
         self.assertNotEqual(missing_backup.returncode, 0)
+
+    def test_backup_helper_member_limits_reject_bombs_before_archive_reads(self) -> None:
+        consumer = _heredoc_after(
+            self.source,
+            '"$bundle_path" "$SOURCE_SHA" "$GITHUB_WORKSPACE/source/platform/tools" "$GITHUB_OUTPUT"',
+        )
+        extractor = _heredoc_after(
+            self.source,
+            '"$helper_stage/bundle.zip" "$bundle_sha" "$source_sha" "$helper_dir" 7>&7',
+        )
+        names = (
+            "platform_backup_restore_drill.py",
+            "platform_disk_policy.py",
+            "platform_live_qa_guard.py",
+            "platform_live_qa_machine_lock.py",
+            "platform_release_retention.py",
+            "platform_build_node_cache.py",
+            "platform_storage_maintenance.py",
+            "platform_storage_evidence_summary.py",
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            bundle = root / "oversized-helper.zip"
+            manifest = {
+                "schema": 1,
+                "repository": "StrayForest/old_sparky",
+                "source_sha": SOURCE_SHA,
+                "files": [],
+            }
+            with zipfile.ZipFile(bundle, "w", compression=zipfile.ZIP_DEFLATED) as writer:
+                for name in names:
+                    payload = b"x" * (2 * 1024 * 1024 + 1) if name == names[0] else b"x"
+                    manifest["files"].append(
+                        {
+                            "path": f"platform/tools/{name}",
+                            "source_mode": 0o755 if name in {
+                                "platform_backup_restore_drill.py",
+                                "platform_live_qa_guard.py",
+                                "platform_release_retention.py",
+                                "platform_storage_maintenance.py",
+                            } else 0o644,
+                            "size": len(payload),
+                            "sha256": hashlib.sha256(payload).hexdigest(),
+                        }
+                    )
+                    info = zipfile.ZipInfo(f"platform-backup-verifier/{name}")
+                    info.create_system = 3
+                    info.external_attr = (stat.S_IFREG | 0o444) << 16
+                    info.compress_type = zipfile.ZIP_DEFLATED
+                    writer.writestr(info, payload)
+                manifest_info = zipfile.ZipInfo("platform-backup-verifier/manifest.json")
+                manifest_info.create_system = 3
+                manifest_info.external_attr = (stat.S_IFREG | 0o444) << 16
+                manifest_info.compress_type = zipfile.ZIP_DEFLATED
+                writer.writestr(manifest_info, json.dumps(manifest).encode("ascii"))
+
+            source_root = root / "source"
+            source_root.mkdir()
+            output = root / "output"
+            destination = root / "destination"
+            archive_digest = hashlib.sha256(bundle.read_bytes()).hexdigest()
+            cases = (
+                (
+                    consumer,
+                    ["consumer.py", str(bundle), SOURCE_SHA, str(source_root), str(output)],
+                    "backup verifier member metadata is invalid",
+                ),
+                (
+                    extractor,
+                    ["extractor.py", str(bundle), archive_digest, SOURCE_SHA, str(destination)],
+                    "backup helper member metadata is invalid",
+                ),
+            )
+            for source, argv, expected_error in cases:
+                with self.subTest(consumer=argv[0]):
+                    with mock.patch.object(
+                        zipfile.ZipFile, "read", side_effect=AssertionError("payload read")
+                    ) as read:
+                        with mock.patch.object(sys, "argv", argv):
+                            with self.assertRaises(SystemExit) as failure:
+                                exec(compile(source, argv[0], "exec"), {})
+                    self.assertEqual(str(failure.exception), expected_error)
+                    read.assert_not_called()
+
+            aggregate_bundle = root / "aggregate-oversized-helper.zip"
+            aggregate_manifest = {
+                "schema": 1,
+                "repository": "StrayForest/old_sparky",
+                "source_sha": SOURCE_SHA,
+                "files": [],
+            }
+            with zipfile.ZipFile(aggregate_bundle, "w", compression=zipfile.ZIP_DEFLATED) as writer:
+                for index, name in enumerate(names):
+                    payload = b"x" * (2 * 1024 * 1024) if index < 5 else b"x"
+                    aggregate_manifest["files"].append(
+                        {
+                            "path": f"platform/tools/{name}",
+                            "source_mode": 0o755 if name in {
+                                "platform_backup_restore_drill.py",
+                                "platform_live_qa_guard.py",
+                                "platform_release_retention.py",
+                                "platform_storage_maintenance.py",
+                            } else 0o644,
+                            "size": len(payload),
+                            "sha256": hashlib.sha256(payload).hexdigest(),
+                        }
+                    )
+                    info = zipfile.ZipInfo(f"platform-backup-verifier/{name}")
+                    info.create_system = 3
+                    info.external_attr = (stat.S_IFREG | 0o444) << 16
+                    info.compress_type = zipfile.ZIP_DEFLATED
+                    writer.writestr(info, payload)
+                manifest_info = zipfile.ZipInfo("platform-backup-verifier/manifest.json")
+                manifest_info.create_system = 3
+                manifest_info.external_attr = (stat.S_IFREG | 0o444) << 16
+                manifest_info.compress_type = zipfile.ZIP_DEFLATED
+                writer.writestr(manifest_info, json.dumps(aggregate_manifest).encode("ascii"))
+
+            aggregate_cases = (
+                (
+                    consumer,
+                    ["consumer.py", str(aggregate_bundle), SOURCE_SHA, str(source_root), str(root / "aggregate-output")],
+                    "backup verifier bundle exceeds its bound",
+                ),
+                (
+                    extractor,
+                    [
+                        "extractor.py",
+                        str(aggregate_bundle),
+                        hashlib.sha256(aggregate_bundle.read_bytes()).hexdigest(),
+                        SOURCE_SHA,
+                        str(root / "aggregate-destination"),
+                    ],
+                    "backup helper bundle exceeds its bound",
+                ),
+            )
+            for source, argv, expected_error in aggregate_cases:
+                with self.subTest(consumer=argv[0], bound="aggregate"):
+                    with mock.patch.object(
+                        zipfile.ZipFile, "read", side_effect=AssertionError("payload read")
+                    ) as read:
+                        with mock.patch.object(sys, "argv", argv):
+                            with self.assertRaises(SystemExit) as failure:
+                                exec(compile(source, argv[0], "exec"), {})
+                    self.assertEqual(str(failure.exception), expected_error)
+                    read.assert_not_called()
 
     def test_probe_skips_database_env_and_backup_summary_paths(self) -> None:
         self.assertIn('if [[ "$operation" != authorization-probe ]]; then\n            test -f "$runtime/shared/.env.platform"', self.source)

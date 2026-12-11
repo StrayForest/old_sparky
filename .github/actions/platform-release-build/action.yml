@@ -1,5 +1,5 @@
 name: Platform release candidate builder
-description: Build and attest the exact deployment source with trusted workflow code.
+description: Build the exact deployment source with trusted workflow code.
 inputs:
   target-sha:
     description: Exact source commit selected by production dispatch.
@@ -95,10 +95,6 @@ runs:
         path: ci-release/*
         if-no-files-found: error
         retention-days: 14
-    - name: Attest immutable release artifact
-      uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
-      with:
-        subject-path: ci-release/*.tar.gz
     - name: Remove candidate build tree
       if: ${{ always() }}
       shell: bash

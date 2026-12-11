@@ -252,9 +252,29 @@ HOST_TOOLS_PROVISIONING_FILES = frozenset(
         "platform/tests/test_platform_release_audit_hardening.py",
         "platform/tests/test_platform_release_venv_rollback.py",
         "platform/tests/test_platform_remote_workflow_guards.py",
+        ".github/actions/platform-release-build/action.yml",
+        ".github/workflows/platform-production-autodeploy.yml",
+        ".github/workflows/platform-production-backup.yml",
+        ".github/workflows/platform-production-deploy.yml",
         ".github/workflows/platform-security.yml",
+        ".github/attestations/actionlint-1.7.12-linux-amd64.jsonl",
+        ".github/attestations/sigstore-trusted-root.jsonl",
         ".github/workflows/platform-production-recovery-bootstrap-abort.yml",
         ".github/workflows/platform-production-release-recover.yml",
+        "platform/tests/test_platform_backup_probe_workflow_contract.py",
+        "platform/tests/test_platform_recovery_workflow_caller.py",
+    }
+)
+HOST_TOOLS_PROVENANCE_COMPANION_FILES = frozenset(
+    {
+        ".github/actions/platform-release-build/action.yml",
+        ".github/workflows/platform-production-autodeploy.yml",
+        ".github/workflows/platform-production-backup.yml",
+        ".github/workflows/platform-production-deploy.yml",
+        "platform/tests/test_platform_backup_probe_workflow_contract.py",
+        "platform/tests/test_platform_recovery_workflow_caller.py",
+        ".github/attestations/actionlint-1.7.12-linux-amd64.jsonl",
+        ".github/attestations/sigstore-trusted-root.jsonl",
     }
 )
 
@@ -649,8 +669,15 @@ def _is_host_tools_provisioning_only(files: Sequence[str]) -> bool:
         and path not in HOST_TOOLS_RUNTIME_TEST_FILES
         for path in files
     )
+    has_provenance_companion = any(
+        path in HOST_TOOLS_PROVENANCE_COMPANION_FILES for path in files
+    )
     return bool(
         any(path in HOST_TOOLS_PROVISIONING_FILES for path in files)
+        and (
+            not has_provenance_companion
+            or "platform/tools/platform_host_tools_bundle.py" in files
+        )
         and (
             not has_unbundled_live_qa_runtime
             or any(path in C_RUNTIME_ENTRYPOINTS for path in files)

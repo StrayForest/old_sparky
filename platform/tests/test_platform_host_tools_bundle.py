@@ -53,7 +53,7 @@ C_WEB_LOCK_BASE_SOURCE_SHA = "f426674892f69c34bfe4670b3c3d473af754cd9c"
 PIN_SHA = json.loads(
     (REPO_ROOT / pin.PIN_RELATIVE_PATH).read_text(encoding="utf-8")
 )["host_tools_sha"]
-ARTIFACT_DIGEST = "sha256:" + "e" * 64
+ARTIFACT_DIGEST = "sha256:4a70fe9aa6436e02c2dea340fbd1e352e4ef2d8ce6ca52ad25d4b95471fc8bf2"
 
 
 def _release_receipt(
@@ -122,7 +122,6 @@ class HostToolsBundleTests(unittest.TestCase):
                     for name in (
                         "Build and verify deterministic host-tools bundle",
                         "Publish exact host-tools bundle",
-                        "Attest exact host-tools bundle",
                     )
                 ],
             },
@@ -529,13 +528,13 @@ class HostToolsBundleTests(unittest.TestCase):
                 with patch.object(
                     operator_provisioner,
                     "safe_run",
-                    side_effect=[
-                        subprocess.CompletedProcess([str(gh), "version"], 0, b"gh version 2.105.0 test\n", b""),
-                        subprocess.CompletedProcess([str(gh), "attestation", "verify", "--help"], 0, b"help\n", b""),
-                    ],
+                    return_value=subprocess.CompletedProcess(
+                        [str(gh), "version"], 0, b"gh version 2.105.0 test\n", b"",
+                    ),
                 ) as safe_run:
                     operator_provisioner.verify_gh(gh)
-                    self.assertEqual(safe_run.call_count, 2)
+                    self.assertEqual(safe_run.call_count, 1)
+                    self.assertEqual(safe_run.call_args.args[0], [str(gh), "version"])
 
     def test_operator_gh_binary_download_enforces_bound_during_stream(self) -> None:
         with tempfile.TemporaryDirectory(prefix="host-tools-gh-bound-") as temporary:
@@ -1092,104 +1091,53 @@ class HostToolsBundleTests(unittest.TestCase):
         with self.assertRaisesRegex(operator_provisioner.ProvisionError, "preflight_skipped_job_set_mismatch"):
             operator_provisioner.verify_preflight_job_set(unexpected_success, mode="preflight")
 
-    def test_operator_attestation_accepts_only_unique_fully_bound_match(self) -> None:
-        repository = operator_provisioner.REPOSITORY
-        target_sha = "a" * 40
-        bundle_sha = "c" * 64
-        run_id = "12345"
-        attempt = "1"
-        invocation = f"https://github.com/{repository}/actions/runs/{run_id}/attempts/{attempt}"
-        repository_uri = f"https://github.com/{repository}"
-        workflow_path = ".github/workflows/platform-production-deploy.yml"
+    def test_operator_provisioning_uses_exact_artifact_and_builder_provenance(self) -> None:
+        self.assertFalse(hasattr(operator_provisioner, "verify_attestation"))
+        jobs = self._preflight_jobs_fixture()
+        verified = operator_provisioner.verify_preflight_job_set(jobs, mode="preflight")
+        self.assertEqual(verified["build_job_id"], 2)
+        self.assertEqual(verified["failed_job_id"], 3)
 
-        def exact_row() -> dict[str, object]:
-            return {"verificationResult": {
-                "verifiedTimestamps": ["2026-11-27T00:00:00Z"],
-                "statement": {
-                    "subject": [{"name": "platform-host-tools-bundle.zip", "digest": {"sha256": bundle_sha}}],
-                    "predicateType": "https://slsa.dev/provenance/v1",
-                    "predicate": {
-                        "buildDefinition": {
-                            "externalParameters": {"workflow": {
-                                "repository": repository_uri,
-                                "path": workflow_path,
-                                "ref": "refs/heads/dev",
-                            }},
-                            "resolvedDependencies": [{
-                                "uri": f"git+{repository_uri}@refs/heads/dev",
-                                "digest": {"gitCommit": target_sha},
-                            }],
-                        },
-                        "runDetails": {"metadata": {"invocationId": invocation}},
-                    },
-                },
-                "signature": {"certificate": {
-                    "sourceRepositoryURI": repository_uri,
-                    "sourceRepositoryRef": "refs/heads/dev",
-                    "sourceRepositoryDigest": target_sha,
-                    "githubWorkflowRepository": repository,
-                    "githubWorkflowName": "Platform production deploy",
-                    "githubWorkflowRef": "refs/heads/dev",
-                    "githubWorkflowSHA": target_sha,
-                    "githubWorkflowTrigger": "workflow_dispatch",
-                    "runInvocationURI": invocation,
-                }},
-            }}
+        duplicate_step = self._preflight_jobs_fixture()
+        build = next(row for row in duplicate_step if row["name"] == "Build deterministic host-tools bundle in CI")
+        build["steps"].append(
+            {
+                "name": "Publish exact host-tools bundle",
+                "status": "completed",
+                "conclusion": "failure",
+            }
+        )
+        with self.assertRaisesRegex(
+            operator_provisioner.ProvisionError, "preflight_builder_steps_invalid",
+        ):
+            operator_provisioner.verify_preflight_job_set(duplicate_step, mode="preflight")
 
-        def changed_row(path: tuple[object, ...], value: object) -> dict[str, object]:
-            row = json.loads(json.dumps(exact_row()))
-            current: object = row
-            for part in path[:-1]:
-                current = current[part]  # type: ignore[index]
-            current[path[-1]] = value  # type: ignore[index]
-            return row
+        missing_step = self._preflight_jobs_fixture()
+        build = next(row for row in missing_step if row["name"] == "Build deterministic host-tools bundle in CI")
+        build["steps"] = [
+            step for step in build["steps"]
+            if step["name"] != "Publish exact host-tools bundle"
+        ]
+        with self.assertRaisesRegex(
+            operator_provisioner.ProvisionError, "preflight_builder_steps_invalid",
+        ):
+            operator_provisioner.verify_preflight_job_set(missing_step, mode="preflight")
 
-        with tempfile.TemporaryDirectory(prefix="host-tools-attestation-source-") as temporary:
-            scratch = Path(temporary)
-            bundle_path = scratch / "bundle.zip"
-
-            def verify(rows: list[object]) -> tuple[str, str]:
-                completed = subprocess.CompletedProcess([], 0, json.dumps(rows).encode(), b"")
-                with patch.object(operator_provisioner, "safe_run", return_value=completed):
-                    return operator_provisioner.verify_attestation(
-                        Path("/root/.private-gh/bin/gh"), bundle_path,
-                        target_sha=target_sha, preflight_run_id=run_id, preflight_attempt=attempt,
-                        bundle_sha256=bundle_sha, scratch=scratch,
-                    )
-
-            current = exact_row()
-            historical = changed_row(
-                ("verificationResult", "signature", "certificate", "sourceRepositoryDigest"),
-                "b" * 40,
-            )
-            result = verify([historical, current])
-            self.assertEqual(result, (hashlib.sha256(json.dumps([historical, current]).encode()).hexdigest(), invocation))
-
-            for path, value in (
-                (("verificationResult", "signature", "certificate", "sourceRepositoryDigest"), "b" * 40),
-                (("verificationResult", "signature", "certificate", "runInvocationURI"),
-                 f"https://github.com/{repository}/actions/runs/9/attempts/1"),
-                (("verificationResult", "signature", "certificate", "sourceRepositoryURI"),
-                 "https://github.com/Other/repository"),
+    def test_operator_outer_artifact_rejects_duplicate_members_before_extraction(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="host-tools-outer-duplicate-") as temporary:
+            root = Path(temporary)
+            outer = root / "outer.zip"
+            with zipfile.ZipFile(outer, "w", compression=zipfile.ZIP_STORED) as archive:
+                for name in sorted(operator_provisioner.EXPECTED_PARENT_MEMBERS):
+                    archive.writestr(name, b"fixture")
+                archive.writestr("contract/source_sha", b"replaced")
+            destination = root / "extracted"
+            destination.mkdir(mode=0o700)
+            with self.assertRaisesRegex(
+                operator_provisioner.ProvisionError, "outer_artifact_inventory",
             ):
-                with self.subTest(path=path), self.assertRaisesRegex(
-                    operator_provisioner.ProvisionError, "attestation_certificate_binding",
-                ):
-                    verify([changed_row(path, value)])
-
-            with self.assertRaisesRegex(operator_provisioner.ProvisionError, "attestation_row_count"):
-                verify([current, current])
-            with self.assertRaisesRegex(operator_provisioner.ProvisionError, "attestation_row_count"):
-                verify([])
-            with self.assertRaisesRegex(operator_provisioner.ProvisionError, "attestation_statement_missing"):
-                verify([{"verificationResult": {"verifiedTimestamps": ["2026-11-27T00:00:00Z"]}}])
-            with self.assertRaisesRegex(operator_provisioner.ProvisionError, "attestation_statement_missing"):
-                verify([changed_row(("verificationResult", "signature"), {})])
-            with self.assertRaisesRegex(operator_provisioner.ProvisionError, "attestation_timestamp_missing"):
-                verify([changed_row(("verificationResult", "verifiedTimestamps"), [])])
-            with self.assertRaisesRegex(operator_provisioner.ProvisionError, "attestation_certificate_binding"):
-                verify([changed_row(("verificationResult", "statement", "subject", 0, "name"), "other.zip")])
-            self.assertEqual(list(scratch.iterdir()), [])
+                operator_provisioner.unpack_outer_artifact(outer, destination)
+            self.assertEqual(list(destination.iterdir()), [])
 
     def test_installed_checker_reports_closed_stage_for_remote_nonzero(self) -> None:
         cases = (
@@ -4274,180 +4222,28 @@ class HostToolsBundleTests(unittest.TestCase):
             verification,
         )
 
-    def test_host_attestation_policy_accepts_flat_verified_certificate_claims(self) -> None:
+    def test_host_artifact_handoffs_use_source_and_api_provenance(self) -> None:
         workflow = (REPO_ROOT / ".github/workflows/platform-production-deploy.yml").read_text(
             encoding="utf-8"
         )
         preflight = workflow.split("  host-capability-preflight:", 1)[1].split(
             "  validate-active-baseline:", 1
         )[0]
-        handoff_steps = [
-            step
-            for step in _workflow_step_blocks(preflight)
-            if "- name: Create closed host-tools handoff after final verification" in step
-        ]
-        self.assertEqual(len(handoff_steps), 1)
-        marker = (
-            "          /usr/bin/python3 - \"$attestation_json\" \"$bundle_sha256\" "
-            "\"$GITHUB_RUN_ID\" \"$GITHUB_RUN_ATTEMPT\" \"$TARGET_SHA\" "
-            "\"$HOST_TOOLS_ARTIFACT_NAME\" <<'PY'\n"
-        )
-        self.assertIn(marker, handoff_steps[0])
-        policy = handoff_steps[0].split(marker, 1)[1].split("\n          PY", 1)[0]
-        policy = "\n".join(
-            line[10:] if line.startswith("          ") else line
-            for line in policy.splitlines()
-        )
         production = workflow.split("  production:", 1)[1]
-        self.assertEqual(handoff_steps[0].count('certificate.get("extensions", certificate)'), 1)
-        self.assertEqual(production.count('certificate.get("extensions", certificate)'), 1)
-        production_policy_start = production.index("          attestation_matches = 0\n")
-        production_policy_end = production.index("\n          common_files = {", production_policy_start)
-        production_policy = "\n".join(
-            line[10:] if line.startswith("          ") else line
-            for line in production[production_policy_start:production_policy_end].splitlines()
-        )
-
-        source_sha = "a" * 40
-        bundle_sha = "b" * 64
-        run_id = "123456789"
-        attempt = "2"
-        artifact_name = f"platform-host-tools-bundle-{run_id}-{attempt}"
-        build_uri = (
-            "https://github.com/StrayForest/old_sparky/.github/workflows/"
-            "platform-production-deploy.yml@refs/heads/dev"
-        )
-        stale_result = {
-            "verificationResult": {
-                "signature": {
-                    "certificate": {
-                        "issuer": "https://token.actions.githubusercontent.com",
-                        "sourceRepositoryURI": "https://github.com/StrayForest/old_sparky",
-                        "sourceRepositoryRef": "refs/heads/dev",
-                        "sourceRepositoryDigest": "c" * 40,
-                        "buildConfigURI": build_uri,
-                        "buildSignerURI": build_uri,
-                        "runInvocationURI": "https://github.com/StrayForest/old_sparky/actions/runs/1/attempts/1",
-                    }
-                },
-                "statement": {"subject": [{"digest": {"sha256": bundle_sha}}]},
-            }
-        }
-        current_result = {
-            "verificationResult": {
-                "signature": {
-                    "certificate": {
-                        "issuer": "https://token.actions.githubusercontent.com",
-                        "sourceRepositoryURI": "https://github.com/StrayForest/old_sparky",
-                        "sourceRepositoryRef": "refs/heads/dev",
-                        "sourceRepositoryDigest": source_sha,
-                        "buildConfigURI": build_uri,
-                        "buildSignerURI": build_uri,
-                        "runInvocationURI": (
-                            "https://github.com/StrayForest/old_sparky/actions/runs/"
-                            f"{run_id}/attempts/{attempt}"
-                        ),
-                    }
-                },
-                "statement": {"subject": [{"digest": {"sha256": bundle_sha}}]},
-            }
-        }
-        legacy_stale_result = json.loads(json.dumps(stale_result))
-        legacy_current_result = json.loads(json.dumps(current_result))
-        for legacy_result in (legacy_stale_result, legacy_current_result):
-            certificate = legacy_result["verificationResult"]["signature"]["certificate"]
-            legacy_result["verificationResult"]["signature"]["certificate"] = {
-                "extensions": certificate
-            }
-
-        def changed_result(path: tuple[object, ...], value: object) -> dict[str, object]:
-            changed = json.loads(json.dumps(current_result))
-            target: object = changed
-            for part in path[:-1]:
-                target = target[part]  # type: ignore[index]
-            target[path[-1]] = value  # type: ignore[index]
-            return changed
-
-        arguments = [
-            bundle_sha,
-            run_id,
-            attempt,
-            source_sha,
-            artifact_name,
-        ]
-        with tempfile.TemporaryDirectory() as temporary:
-            attestation_path = Path(temporary) / "verified-attestations.json"
-
-            def run_policy(values: list[dict[str, object]]) -> subprocess.CompletedProcess[str]:
-                attestation_path.write_text(json.dumps(values), encoding="utf-8")
-                return subprocess.run(
-                    [sys.executable, "-c", policy, str(attestation_path), *arguments],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-
-            result = run_policy([stale_result, current_result])
-            self.assertEqual(result.returncode, 0, result.stderr)
-            legacy_result = run_policy([legacy_stale_result, legacy_current_result])
-            self.assertEqual(legacy_result.returncode, 0, legacy_result.stderr)
-            duplicate_result = run_policy([current_result, current_result])
-            self.assertNotEqual(duplicate_result.returncode, 0)
-            for invalid_result in (
-                changed_result(
-                    ("verificationResult", "signature", "certificate", "sourceRepositoryDigest"),
-                    "c" * 40,
-                ),
-                changed_result(
-                    ("verificationResult", "signature", "certificate", "runInvocationURI"),
-                    "https://github.com/StrayForest/old_sparky/actions/runs/9/attempts/1",
-                ),
-                changed_result(
-                    ("verificationResult", "statement", "subject", 0, "digest", "sha256"),
-                    "d" * 64,
-                ),
-            ):
-                self.assertNotEqual(run_policy([invalid_result]).returncode, 0)
-
-        def run_production_policy(values: list[dict[str, object]]) -> None:
-            namespace = {
-                "attestations": values,
-                "build_uri": build_uri,
-                "repository_uri": "https://github.com/StrayForest/old_sparky",
-                "invocation_uri": (
-                    "https://github.com/StrayForest/old_sparky/actions/runs/"
-                    f"{run_id}/attempts/{attempt}"
-                ),
-                "source_ref": "refs/heads/dev",
-                "target_sha": source_sha,
-                "bundle_sha": bundle_sha,
-            }
-            exec(production_policy, namespace)
-
-        run_production_policy([stale_result, current_result])
-        run_production_policy([legacy_stale_result, legacy_current_result])
-        with self.assertRaisesRegex(
-            SystemExit, "host-tools attestation certificate/source/run/subject policy failed"
-        ):
-            run_production_policy([current_result, current_result])
-        for invalid_result in (
-            changed_result(
-                ("verificationResult", "signature", "certificate", "sourceRepositoryDigest"),
-                "c" * 40,
-            ),
-            changed_result(
-                ("verificationResult", "signature", "certificate", "runInvocationURI"),
-                "https://github.com/StrayForest/old_sparky/actions/runs/9/attempts/1",
-            ),
-            changed_result(
-                ("verificationResult", "statement", "subject", 0, "digest", "sha256"),
-                "d" * 64,
-            ),
-        ):
-            with self.assertRaisesRegex(
-                SystemExit, "host-tools attestation certificate/source/run/subject policy failed"
-            ):
-                run_production_policy([invalid_result])
+        for job in (preflight, production):
+            self.assertIn("/actions/artifacts/", job)
+            self.assertIn("--source-root", job)
+            self.assertIn("rev-parse HEAD", job)
+            self.assertIn("status --porcelain=v1", job)
+            self.assertNotIn("gh attestation verify", job)
+            self.assertNotIn("signer_workflow", job)
+        self.assertIn('"producer_workflow_path"', preflight)
+        self.assertIn('"producer_run_id"', preflight)
+        self.assertIn('"producer_run_attempt"', preflight)
+        self.assertIn('"producer_job_id"', preflight)
+        self.assertIn("HOST_TOOLS_PRODUCER_JOB_ID", production)
+        self.assertIn("HOST_TOOLS_PRODUCER_RUN_ID", production)
+        self.assertIn("HOST_TOOLS_PRODUCER_RUN_ATTEMPT", production)
 
     def _source_fixture(self, root: Path) -> Path:
         source_root = root / "source"
@@ -5131,6 +4927,335 @@ class HostToolsBundleTests(unittest.TestCase):
             with self.assertRaises(bundle.HostToolsBundleError):
                 bundle.verify_bundle(oversized, expected_source_sha=SOURCE_SHA)
 
+    def test_artifact_envelope_P_and_inner_bundle_C_bind_independently(self) -> None:
+        # Keep the workflow-head source (P), pinned host-tools generation (C),
+        # Security run, and AUTO artifact producer identities independent so
+        # a fixture cannot accidentally use one SHA/ID for every trust edge.
+        p_sha = "7" * 40
+        c_sha = "8" * 40
+        security_run_id, security_attempt = "71001", "2"
+        auto_run_id, auto_attempt, auto_job_id = "72002", "3", 73003
+        artifact_id = "74004"
+        expected_auto_workflow = ".github/workflows/platform-production-autodeploy.yml"
+        expected_security_workflow = ".github/workflows/platform-security.yml"
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = self._source_fixture(root)
+            inner = root / "platform-host-tools-bundle.zip"
+            summary = bundle.build_bundle(source, c_sha, inner)
+            verified = bundle.verify_bundle(
+                inner, expected_source_sha=c_sha, source_root=source,
+            )
+            contract_dir = root / "contract"
+            bundle.write_contract_files(verified, contract_dir)
+
+            artifact_name = (
+                f"platform-host-tools-bootstrap-{security_run_id}-"
+                f"{security_attempt}-{auto_attempt}"
+            )
+            outer = root / "outer-artifact.zip"
+            with zipfile.ZipFile(outer, "w", compression=zipfile.ZIP_DEFLATED) as writer:
+                inner_info = zipfile.ZipInfo("platform-host-tools-bundle.zip")
+                inner_info.create_system = 3
+                inner_info.external_attr = (stat.S_IFREG | 0o600) << 16
+                inner_info.compress_type = zipfile.ZIP_DEFLATED
+                writer.writestr(inner_info, inner.read_bytes())
+                for contract_path in sorted(contract_dir.iterdir()):
+                    info = zipfile.ZipInfo(f"contract/{contract_path.name}")
+                    info.create_system = 3
+                    info.external_attr = (stat.S_IFREG | 0o600) << 16
+                    info.compress_type = zipfile.ZIP_DEFLATED
+                    writer.writestr(info, contract_path.read_bytes())
+
+            artifact_digest = "sha256:" + hashlib.sha256(outer.read_bytes()).hexdigest()
+            metadata = root / "artifact-metadata.json"
+            metadata.write_text(
+                json.dumps(
+                    {
+                        "id": int(artifact_id),
+                        "name": artifact_name,
+                        "expired": False,
+                        "digest": artifact_digest,
+                        "size_in_bytes": outer.stat().st_size,
+                        "workflow_run": {
+                            "id": int(auto_run_id),
+                            "run_attempt": int(auto_attempt),
+                            "head_branch": "dev",
+                            "head_sha": p_sha,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            bundle.verify_artifact_metadata(
+                metadata,
+                artifact_id=artifact_id,
+                artifact_name=artifact_name,
+                run_id=auto_run_id,
+                run_attempt=auto_attempt,
+                source_sha=p_sha,
+                expected_branch="dev",
+                artifact_digest=artifact_digest,
+                archive_path=outer,
+            )
+
+            def attempt_metadata(path: Path, *, run_id: str, attempt: str, workflow: str, event: str) -> None:
+                path.write_text(
+                    json.dumps(
+                        {
+                            "id": int(run_id),
+                            "run_attempt": int(attempt),
+                            "head_sha": p_sha,
+                            "head_branch": "dev",
+                            "event": event,
+                            "path": workflow,
+                            "repository": {
+                                "full_name": "StrayForest/old_sparky",
+                                "name": "old_sparky",
+                                "owner": {"login": "StrayForest"},
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+            security_metadata = root / "security-attempt.json"
+            attempt_metadata(
+                security_metadata,
+                run_id=security_run_id,
+                attempt=security_attempt,
+                workflow=expected_security_workflow,
+                event="push",
+            )
+            bundle.verify_workflow_attempt(
+                security_metadata,
+                run_id=security_run_id,
+                run_attempt=security_attempt,
+                source_sha=p_sha,
+                repository="StrayForest/old_sparky",
+                expected_branch="dev",
+                expected_event="push",
+                expected_workflow_path=expected_security_workflow,
+            )
+            auto_metadata = root / "auto-attempt.json"
+            attempt_metadata(
+                auto_metadata,
+                run_id=auto_run_id,
+                attempt=auto_attempt,
+                workflow=expected_auto_workflow,
+                event="workflow_run",
+            )
+            bundle.verify_workflow_attempt(
+                auto_metadata,
+                run_id=auto_run_id,
+                run_attempt=auto_attempt,
+                source_sha=p_sha,
+                repository="StrayForest/old_sparky",
+                expected_branch="dev",
+                expected_event="workflow_run",
+                expected_workflow_path=expected_auto_workflow,
+            )
+            for field, invalid_value in (
+                ("id", int(security_run_id)),
+                ("run_attempt", int(security_attempt)),
+                ("head_sha", c_sha),
+                ("head_branch", "release"),
+                ("event", "push"),
+                ("path", expected_security_workflow),
+                (
+                    "repository",
+                    {
+                        "full_name": "attacker/old_sparky",
+                        "name": "old_sparky",
+                        "owner": {"login": "attacker"},
+                    },
+                ),
+            ):
+                invalid_attempt = json.loads(auto_metadata.read_text(encoding="utf-8"))
+                invalid_attempt[field] = invalid_value
+                auto_metadata.write_text(json.dumps(invalid_attempt), encoding="utf-8")
+                with self.subTest(attempt_field=field):
+                    with self.assertRaises(bundle.HostToolsBundleError):
+                        bundle.verify_workflow_attempt(
+                            auto_metadata,
+                            run_id=auto_run_id,
+                            run_attempt=auto_attempt,
+                            source_sha=p_sha,
+                            repository="StrayForest/old_sparky",
+                            expected_branch="dev",
+                            expected_event="workflow_run",
+                            expected_workflow_path=expected_auto_workflow,
+                        )
+                attempt_metadata(
+                    auto_metadata,
+                    run_id=auto_run_id,
+                    attempt=auto_attempt,
+                    workflow=expected_auto_workflow,
+                    event="workflow_run",
+                )
+
+            # The AUTO producer job is a distinct identity and is required
+            # alongside the artifact's workflow-run binding by the workflow.
+            self.assertNotEqual(auto_job_id, int(security_run_id))
+            autodeploy = (REPO_ROOT / ".github/workflows/platform-production-autodeploy.yml").read_text(
+                encoding="utf-8"
+            )
+            job_command = (
+                '/usr/bin/python3 - "$jobs" "$GITHUB_RUN_ID" '
+                '"$GITHUB_RUN_ATTEMPT" "$TARGET_SHA" <<\'PY\'\n'
+            )
+            job_start = autodeploy.index(job_command) + len(job_command)
+            job_end = autodeploy.index("\n          PY", job_start)
+            job_consumer = textwrap.dedent(autodeploy[job_start:job_end])
+            jobs_path = root / "auto-jobs.json"
+            required_steps = (
+                "Build exact host-tools bundle for root provisioning",
+                "Publish exact root-provisioning host-tools artifact",
+            )
+            jobs_path.write_text(
+                json.dumps(
+                    {
+                        "total_count": 1,
+                        "jobs": [
+                            {
+                                "id": auto_job_id,
+                                "name": "dispatch",
+                                "run_id": int(auto_run_id),
+                                "run_attempt": int(auto_attempt),
+                                "head_sha": p_sha,
+                                "status": "completed",
+                                "conclusion": "success",
+                                "steps": [
+                                    {"name": step, "status": "completed", "conclusion": "success"}
+                                    for step in required_steps
+                                ],
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with patch.object(
+                sys, "argv", ["auto-job-check.py", str(jobs_path), auto_run_id, auto_attempt, p_sha]
+            ):
+                exec(compile(job_consumer, "auto-host-tools-producer-job-check", "exec"), {})
+
+            for mutate in (
+                lambda payload: payload["jobs"][0].pop("id"),
+                lambda payload: payload["jobs"][0].update(id=True),
+                lambda payload: payload["jobs"][0].update(run_id=int(security_run_id)),
+                lambda payload: payload["jobs"][0].update(run_attempt=int(security_attempt)),
+                lambda payload: payload["jobs"][0].update(head_sha=c_sha),
+                lambda payload: payload["jobs"][0].update(name="build-host-tools"),
+                lambda payload: payload["jobs"][0]["steps"].append(
+                    {
+                        "name": required_steps[0],
+                        "status": "completed",
+                        "conclusion": "failure",
+                    }
+                ),
+            ):
+                invalid_jobs = json.loads(jobs_path.read_text(encoding="utf-8"))
+                mutate(invalid_jobs)
+                jobs_path.write_text(json.dumps(invalid_jobs), encoding="utf-8")
+                with self.assertRaises(SystemExit):
+                    with patch.object(
+                        sys,
+                        "argv",
+                        ["auto-job-check.py", str(jobs_path), auto_run_id, auto_attempt, p_sha],
+                    ):
+                        exec(compile(job_consumer, "auto-host-tools-producer-job-check", "exec"), {})
+
+            extracted = root / "extracted"
+            bundle.extract_artifact_archive(outer, extracted, expected_digest=artifact_digest)
+            exact_inner = extracted / "platform-host-tools-bundle.zip"
+            self.assertEqual(
+                bundle.verify_bundle(
+                    exact_inner, expected_source_sha=c_sha, source_root=source,
+                )["manifest"]["source_sha"],
+                c_sha,
+            )
+
+            source_link = root / "source-root-link"
+            source_link.symlink_to(source, target_is_directory=True)
+            with self.assertRaisesRegex(
+                bundle.HostToolsBundleError, "source directory is unsafe",
+            ):
+                bundle.verify_bundle(exact_inner, expected_source_sha=c_sha, source_root=source_link)
+            source_link.unlink()
+
+            source_member = source / "platform" / "tools" / bundle.HOST_TOOL_FILES[0]
+            source_original = source_member.read_bytes()
+            source_mode = stat.S_IMODE(source_member.stat().st_mode)
+            source_peer = root / "hardlink-peer"
+            source_peer.write_bytes(source_original)
+            os.chmod(source_peer, source_mode)
+            source_member.unlink()
+            source_member.symlink_to(source_peer)
+            with self.assertRaisesRegex(
+                bundle.HostToolsBundleError, "source file metadata is unsafe",
+            ):
+                bundle.verify_bundle(exact_inner, expected_source_sha=c_sha, source_root=source)
+            source_member.unlink()
+            source_member.write_bytes(source_original)
+            os.chmod(source_member, source_mode)
+            source_member.unlink()
+            os.link(source_peer, source_member)
+            with self.assertRaisesRegex(
+                bundle.HostToolsBundleError, "source file metadata is unsafe",
+            ):
+                bundle.verify_bundle(exact_inner, expected_source_sha=c_sha, source_root=source)
+            source_member.unlink()
+            source_member.write_bytes(source_original)
+            os.chmod(source_member, source_mode)
+
+            # A self-consistent rehashed inner archive cannot override the
+            # independently supplied C source tree.
+            tampered_members = dict(verified["members"])
+            target = bundle.HOST_TOOL_FILES[0]
+            forged_data = tampered_members[target] + b"# forged member\n"
+            forged_manifest = json.loads(tampered_members["manifest.json"])
+            for record in forged_manifest["files"]:
+                if record["path"] == target:
+                    record["sha256"] = hashlib.sha256(forged_data).hexdigest()
+                    break
+            tampered_members[target] = forged_data
+            tampered_members["manifest.json"] = (
+                json.dumps(forged_manifest, sort_keys=True, separators=(",", ":")) + "\n"
+            ).encode("ascii")
+            forged = root / "self-rehashed-tampered.zip"
+            with zipfile.ZipFile(forged, "w", compression=zipfile.ZIP_STORED) as writer:
+                for name, data in sorted(tampered_members.items()):
+                    info = zipfile.ZipInfo(f"{bundle.MEMBER_ROOT}/{name}")
+                    info.create_system = 3
+                    info.external_attr = (stat.S_IFREG | bundle.EXECUTABLE_MODE) << 16
+                    if name in {"manifest.json", "capabilities.txt"}:
+                        info.external_attr = (stat.S_IFREG | bundle.DATA_MODE) << 16
+                    writer.writestr(info, data)
+            with self.assertRaisesRegex(
+                bundle.HostToolsBundleError, "differs from exact source",
+            ):
+                bundle.verify_bundle(forged, expected_source_sha=c_sha, source_root=source)
+
+            wrong_p = json.loads(metadata.read_text(encoding="utf-8"))
+            wrong_p["workflow_run"]["head_sha"] = c_sha
+            metadata.write_text(json.dumps(wrong_p), encoding="utf-8")
+            with self.assertRaisesRegex(
+                bundle.HostToolsBundleError, "workflow binding is invalid",
+            ):
+                bundle.verify_artifact_metadata(
+                    metadata,
+                    artifact_id=artifact_id,
+                    artifact_name=artifact_name,
+                    run_id=auto_run_id,
+                    run_attempt=auto_attempt,
+                    source_sha=p_sha,
+                    expected_branch="dev",
+                    artifact_digest=artifact_digest,
+                    archive_path=outer,
+                )
+
     def test_generated_mode_contract_passes_workflow_consumer(self) -> None:
         """Keep files.modes aligned with the production shell consumer.
 
@@ -5158,7 +5283,19 @@ class HostToolsBundleTests(unittest.TestCase):
             source = self._source_fixture(root)
             archive = root / "bundle.zip"
             summary = bundle.build_bundle(source, SOURCE_SHA, archive)
-            verified = bundle.verify_bundle(archive, expected_source_sha=SOURCE_SHA)
+            verified = bundle.verify_bundle(
+                archive, expected_source_sha=SOURCE_SHA, source_root=source,
+            )
+            source_member = source / "platform/tools" / bundle.HOST_TOOL_FILES[0]
+            original_source_member = source_member.read_bytes()
+            source_member.write_bytes(original_source_member + b"# source drift\n")
+            with self.assertRaisesRegex(
+                bundle.HostToolsBundleError, "differs from exact source",
+            ):
+                bundle.verify_bundle(
+                    archive, expected_source_sha=SOURCE_SHA, source_root=source,
+                )
+            source_member.write_bytes(original_source_member)
             contract = root / "contract"
             bundle.write_contract_files(verified, contract)
             raw_contracts = {
@@ -5509,6 +5646,45 @@ raise SystemExit(module.main(["host-capabilities"]))
             metadata = Path(temporary) / "metadata.json"
             archive = Path(temporary) / "artifact.zip"
             archive.write_bytes(b"zip")
+            outer_archive = Path(temporary) / "outer.zip"
+            outer_members = {
+                "platform-host-tools-bundle.zip": b"inner bundle",
+                "contract/source_sha": (SOURCE_SHA + "\n").encode("ascii"),
+                "contract/toolset_version": b"production-host-tools-v5\n",
+                "contract/manifest.sha256": b"a" * 64 + b"\n",
+                "contract/capabilities.sha256": b"b" * 64 + b"\n",
+                "contract/files.sha256": b"c" * 64 + b"  platform/tools/example.py\n",
+                "contract/files.modes": b"555  platform/tools/example.py\n",
+            }
+            with zipfile.ZipFile(outer_archive, "w") as writer:
+                for name, data in outer_members.items():
+                    writer.writestr(name, data)
+            extracted = Path(temporary) / "extracted"
+            outer_digest = "sha256:" + hashlib.sha256(outer_archive.read_bytes()).hexdigest()
+            bundle.extract_artifact_archive(
+                outer_archive, extracted, expected_digest=outer_digest,
+            )
+            for name, data in outer_members.items():
+                target = extracted / name
+                self.assertEqual(target.read_bytes(), data)
+                self.assertEqual(target.lstat().st_mode & 0o777, 0o600)
+            with self.assertRaisesRegex(
+                bundle.HostToolsBundleError, "archive digest is invalid",
+            ):
+                bundle.extract_artifact_archive(
+                    outer_archive, Path(temporary) / "wrong-digest",
+                    expected_digest="sha256:" + "0" * 64,
+                )
+            unsafe_archive = Path(temporary) / "unsafe-outer.zip"
+            with zipfile.ZipFile(unsafe_archive, "w") as writer:
+                writer.writestr("../escape", b"replaced")
+            with self.assertRaisesRegex(
+                bundle.HostToolsBundleError, "member is unsafe",
+            ):
+                bundle.extract_artifact_archive(
+                    unsafe_archive, Path(temporary) / "unsafe-extracted",
+                    expected_digest="sha256:" + hashlib.sha256(unsafe_archive.read_bytes()).hexdigest(),
+                )
             metadata.write_text(
                 json.dumps(
                     {
@@ -5538,6 +5714,22 @@ raise SystemExit(module.main(["host-capabilities"]))
                 artifact_digest=ARTIFACT_DIGEST,
                 archive_path=archive,
             )
+            archive.write_bytes(b"bad")
+            with self.assertRaisesRegex(
+                bundle.HostToolsBundleError, "archive digest is invalid",
+            ):
+                bundle.verify_artifact_metadata(
+                    metadata,
+                    artifact_id="123",
+                    artifact_name="platform-host-tools-bundle-99-1",
+                    run_id="99",
+                    run_attempt="1",
+                    source_sha=SOURCE_SHA,
+                    expected_branch="dev",
+                    artifact_digest=ARTIFACT_DIGEST,
+                    archive_path=archive,
+                )
+            archive.write_bytes(b"zip")
             metadata.write_text(
                 json.dumps(
                     {

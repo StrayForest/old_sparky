@@ -793,9 +793,17 @@ class PlatformCiClassifierTests(unittest.TestCase):
             "platform/tests/test_platform_release_audit_hardening.py",
             "platform/tests/test_platform_release_venv_rollback.py",
             "platform/tests/test_platform_remote_workflow_guards.py",
+            ".github/actions/platform-release-build/action.yml",
+            ".github/attestations/actionlint-1.7.12-linux-amd64.jsonl",
+            ".github/attestations/sigstore-trusted-root.jsonl",
+            ".github/workflows/platform-production-autodeploy.yml",
+            ".github/workflows/platform-production-backup.yml",
+            ".github/workflows/platform-production-deploy.yml",
             ".github/workflows/platform-security.yml",
             ".github/workflows/platform-production-recovery-bootstrap-abort.yml",
             ".github/workflows/platform-production-release-recover.yml",
+            "platform/tests/test_platform_backup_probe_workflow_contract.py",
+            "platform/tests/test_platform_recovery_workflow_caller.py",
         }
         self.assertEqual(HOST_TOOLS_PROVISIONING_FILES, expected_c)
         publisher_companion = (
@@ -809,8 +817,12 @@ class PlatformCiClassifierTests(unittest.TestCase):
         )
         self.assertNotIn(publisher_companion, HOST_TOOLS_PROVISIONING_FILES)
         self.assertNotIn(lock_companion, HOST_TOOLS_PROVISIONING_FILES)
-        for p_only in (
+        self.assertFalse(_is_host_tools_provisioning_only([
+            "platform/tools/platform_install_nginx.py",
+            "platform/tools/platform_release_rollback.sh",
             ".github/workflows/platform-production-deploy.yml",
+        ]))
+        for p_only in (
             ".github/workflows/platform-host-tools-candidate.yml",
             "platform/contracts/host_tools_pin.json",
             "platform/tools/platform_candidate_acceptance.py",
@@ -833,6 +845,52 @@ class PlatformCiClassifierTests(unittest.TestCase):
         self.assertFalse(manifest["runtime_sensitive"])
         self.assertEqual(manifest["reason"], CANDIDATE_PACKAGING_REASON)
         validate_manifest(manifest, expected_target_sha=self.TARGET_SHA)
+
+        production_provenance_change = [
+            ".github/actions/platform-release-build/action.yml",
+            ".github/attestations/actionlint-1.7.12-linux-amd64.jsonl",
+            ".github/attestations/sigstore-trusted-root.jsonl",
+            ".github/workflows/platform-production-autodeploy.yml",
+            ".github/workflows/platform-production-backup.yml",
+            ".github/workflows/platform-production-deploy.yml",
+            ".github/workflows/platform-security.yml",
+            "platform/tests/test_platform_backup_probe_workflow_contract.py",
+            "platform/tests/test_platform_candidate_acceptance_receipt.py",
+            "platform/tests/test_platform_host_tools_bundle.py",
+            "platform/tests/test_platform_live_qa_wrappers.py",
+            "platform/tests/test_platform_recovery_workflow_caller.py",
+            "platform/tests/test_platform_release_build_contract.py",
+            "platform/tests/test_platform_verification_contract.py",
+            "platform/tools/platform_host_tools_bundle.py",
+            "platform/tools/platform_host_tools_provision_operator.py",
+            "platform/tools/platform_workflow_input_guard.py",
+            "platform/tools/platform_verify_contract.py",
+            "platform/tools/platform_ci_classifier.py",
+            "platform/tests/test_platform_ci_classifier.py",
+            "platform/tools/platform_test_catalog.py",
+        ]
+        production_provenance_manifest = classify(
+            production_provenance_change,
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        self.assertTrue(_is_host_tools_provisioning_only(production_provenance_change))
+        self.assertEqual(production_provenance_manifest["class"], "full")
+        self.assertEqual(production_provenance_manifest["expected_gates"], list(FULL_GATE_IDS))
+        self.assertEqual(production_provenance_manifest["reason"], CANDIDATE_PACKAGING_REASON)
+        self.assertFalse(production_provenance_manifest["deployable"])
+        self.assertFalse(production_provenance_manifest["runtime_sensitive"])
+        self.assertFalse(production_provenance_manifest["fallback"])
+        mixed_provenance_app = classify(
+            (*production_provenance_change, "platform/apps/platform_web/package.json"),
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        self.assertNotEqual(mixed_provenance_app["reason"], CANDIDATE_PACKAGING_REASON)
+        self.assertTrue(mixed_provenance_app["deployable"])
+        self.assertTrue(mixed_provenance_app["runtime_sensitive"])
 
         c22_paths = {
             "platform/docs/CURRENT.md",
@@ -1191,7 +1249,7 @@ class PlatformCiClassifierTests(unittest.TestCase):
         self.assertEqual(c18_auto["route_reason"], CANDIDATE_PACKAGING_REASON)
 
         with_activation = classify(
-            files + [".github/workflows/platform-production-deploy.yml"],
+            files + [".github/workflows/platform-host-tools-candidate.yml"],
             event="push",
             target_sha=self.TARGET_SHA,
             branch="dev",
@@ -1199,7 +1257,7 @@ class PlatformCiClassifierTests(unittest.TestCase):
         self.assertTrue(with_activation["deployable"])
         self.assertTrue(with_activation["runtime_sensitive"])
         self.assertFalse(_is_host_tools_provisioning_only(
-            files + [".github/workflows/platform-production-deploy.yml"]
+            files + [".github/workflows/platform-host-tools-candidate.yml"]
         ))
         validate_manifest(with_activation, expected_target_sha=self.TARGET_SHA)
 

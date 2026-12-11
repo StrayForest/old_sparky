@@ -92,7 +92,7 @@ to `dev`. The chain is:
    not application HTTPS/SNI or public-edge acceptance, and a mismatch blocks
    production writes. Source C and its CI do not install C; installed C2
    remains authoritative until the documented C→P provisioning flow completes.
-   P pins exact C and builds the signed v5 bundle (43 tool files, 45 installed
+   P pins exact C and builds the source-bound v5 bundle (43 tool files, 45 installed
    members; see the host-tools ADR). Exact-P preflight verifies artifact and
    generation; dispatchers use `/usr/bin/python3.12 -I -B`.
    Host bundle/source bind to `HOST_TOOLS_SHA`; app artifact, provenance,
@@ -236,7 +236,7 @@ gh run list \
 gh run watch <run-id> --repo StrayForest/old_sparky --exit-status
 ```
 
-The deploy workflow checks out the exact commit, builds and attests the release and wheelhouse, verifies digest and `TARGET_SHA`, then transfers it. Host control comes only from reviewed `HOST_TOOLS_SHA`, never the secret-bearing app checkout. The VPS validates the artifact and invokes the guarded state machine without source checkout or dependency resolution. Record run URL/ID, target SHA, release slug, smoke result and host-tools SHA in the handoff and receipt. Before quiescing services, the supervisor extracts the authenticated artifact to `/tmp/old-sparky-release-bootstrap.<six-characters>/<release-slug>` and passes that exact extracted release to the host-tools deploy child as `--bootstrap-release`. The child validates its canonical path, ownership and artifact identity before proceeding; a rejected bootstrap preflight leaves the public gate and active release untouched.
+The deploy workflow checks out the exact commit, builds the release and wheelhouse, and binds the uploaded artifact's GitHub API identity/digest and downloaded bytes to `TARGET_SHA` before transfer. Host control comes only from reviewed `HOST_TOOLS_SHA`, never the secret-bearing app checkout. The VPS validates the artifact and invokes the guarded state machine without source checkout or dependency resolution. Record run URL/ID, target SHA, release slug, smoke result and host-tools SHA in the handoff and receipt. Before quiescing services, the supervisor extracts the authenticated artifact to `/tmp/old-sparky-release-bootstrap.<six-characters>/<release-slug>` and passes that exact extracted release to the host-tools deploy child as `--bootstrap-release`. The child validates its canonical path, ownership and artifact identity before proceeding; a rejected bootstrap preflight leaves the public gate and active release untouched.
 
 For a failed pre-mutation candidate gate, inspect only `/var/tmp/oldsparky-release-diagnostics/<run-id>-<attempt>/candidate.json` and `candidate.stderr`. Bind the metadata to the exact child run/attempt/source/slug and require `capture_state=complete`, `stderr_truncated=false`, and at most 65,536 stored stderr bytes before interpreting it. The closed `RELEASE_DEPLOY_DIAG` stages are `archive_checksum`, `acceptance_binding`, and `quiet_preflight`; the last may include one closed `RELEASE_PREFLIGHT_DIAG` phase. These markers identify the failed check, not its underlying cause. Missing, duplicate, malformed or truncated diagnostics remain unknown; preserve host-local files privately and do not infer mutation state from a missing marker.
 
@@ -295,7 +295,9 @@ for the exact evidence and tuple contract.
 For a host-tools closure change, require exact-C full Security. C's AUTO may
 terminally refuse strict old-pin resolution before dispatch; verify no mutation
 and never force a no-op. On P, require exact Security and a separate
-`mode=preflight` that builds and attests C. Let the original AUTO finish only
+   `mode=preflight` that builds C. Verify its exact run/attempt, successful builder
+   job and steps, artifact API identity and outer digest, then compare the closed
+   inner bundle's bytes and modes with C selected by exact P. Let the original AUTO finish only
 with the authenticated missing-C host-readiness refusal; its backup must pass
 and no child, transfer, write, live waiter or transaction may remain. Provision
 using only that exact P artifact/run/attempt, require fresh same-P preflight,
@@ -483,7 +485,7 @@ not reversed. Supply the exact successful security run ID/attempt, the exact
 completed recovery-build producer run ID/attempt, and the exact completed
 publisher run ID/attempt; then type `ABORT-RECOVERY-BOOTSTRAP-RETAINED-ONLY`.
 The workflow validates those exact attempts, route artifact, schema-3 evidence,
-bundle digest and build attestation before it reads `PROD_SSH_*` secrets or
+bundle digest and builder/API/source evidence before it reads `PROD_SSH_*` secrets or
 opens SSH. The bundle source SHA **A**, producer workflow SHA **B**, and
 publisher workflow SHA **C** are separate bindings: attestation uses **B**,
 while the evidence and inner bundle name bind **A**, **P**, and **C**. The

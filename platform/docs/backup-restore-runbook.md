@@ -233,21 +233,22 @@ auto-deploy only checks its exact proof. Use this order:
    Require full, deployable and non-fallback classification for a normal app
    release. Global-guidance routes do not qualify; documented recovery,
    bootstrap, candidate and docs routes use their own procedures.
-2. If the pinned host-tools closure changes, first complete ADR **C→P**: exact-P full CI and read-only `mode=preflight` signed bundle, route-(a) operator provisioning/self-test, then a fresh exact-P capability preflight. The operator accepts route (a) only; the AUTO-parent bundle is separate readiness evidence, never route-(a) input. If C is unchanged, verify the installed generation.
+2. If the pinned host-tools closure changes, first complete ADR **C→P**: exact-P full CI and read-only `mode=preflight` source/API-bound bundle proof, route-(a) operator provisioning/self-test, then a fresh exact-P capability preflight. The operator accepts route (a) only; the AUTO-parent bundle is separate readiness evidence, never route-(a) input. If C is unchanged, verify the installed generation.
 3. After exact Security PASS and any required C→P route, inspect for a successful restore-verified receipt or active create producer bound to that Security ID/attempt/SHA. Reuse or wait; AUTO never dispatches backups. If absent with no failed, cancelled or duplicate match, confirm the shared slot is unowned and dispatch exactly one create within AUTO's proof wait. Require `security_started <= created_at <= run_started_at <= backup_job.started_at`.
 4. Verify exact Security and create-only receipt, archive identity, restore/Alembic and keep-one retention proofs; AUTO consumes that receipt. Never create a second backup for the same Security ID/attempt/SHA.
 
 Do not substitute a run ID, attempt or SHA. If a run failed/cancelled, multiple matches exist,
 AUTO's wait ended or `dev` moved, follow [deployment recovery](deployment-runbook.md#preconditions); never duplicate, rebind or manually deploy.
 
-Run through GitHub Actions, not a production shell. Security polling is bounded
-to 30 minutes within the 120-minute job deadline; attestation is capped at
-10 minutes and SSH at 60. Guards re-fetch exact runs/attempts and stable job
-sets; malformed pages or identity drift fail closed. Job timestamps remain
-run-bounded and ordered. The backup verifies the exact restore job, artifact
-digest, attestation and helper manifest before staging. On push, only the exact
-finalizer/auth baseline jobs may be skipped; their closed skipped shapes and
-run-bounded timestamps remain mandatory.
+Run through GitHub Actions, not a production shell. Security completion polling
+is bounded to 30 minutes and attempt-job stabilization to 15 minutes within the
+120-minute job deadline; SSH is capped at 60 minutes. Guards re-fetch exact
+runs/attempts and stable job sets; malformed pages or identity drift fail
+closed. Job timestamps remain run-bounded and ordered.
+
+Before SSH inputs or helper staging, the backup workflow authenticates the exact `StrayForest/old_sparky` Security run/attempt through GitHub API: successful `push` of `.github/workflows/platform-security.yml` on `dev`, `head_sha` equal to dispatch SHA and current `dev`, with settled attempt jobs and successful `Verification contract`. It selects one unexpired `platform-backup-verifier-<run-id>-<attempt>` artifact and checks API ID, size and SHA-256 digest. The downloaded outer ZIP must match digest/size before opening and contain exactly one safe regular member, `platform-backup-verifier.zip`.
+
+The inner helper ZIP is separate from the Actions outer ZIP. Its closed inventory is eight fixed helper files plus `manifest.json`, which declares repository/source SHA, paths, modes, sizes and hashes. The consumer checks members against the manifest and independently compares all eight bytes and modes with the clean exact-source checkout; recalculating the manifest cannot authorize substituted helpers. Nothing is extracted or executed before validation. The outer API digest authenticates only the container. On push, only exact finalizer/auth baseline jobs may be skipped, with their closed shapes and run-bounded timestamps still required.
 
 After staging, an `always()` finalizer removes any leftover run-specific helper
 bundle before deleting the SSH material. Transfer, the remote backup operation,
@@ -291,8 +292,9 @@ release -> retained-load -> build -> live-QA. Backup-only does not apply
 production-release, source-artifact, transient-browser or live-QA retention.
 The workflow verifies the source-bound keep-one retention proof and that the
 new archive is restore/Alembic/checksum/freshness verified. Its
-fixed success marker records the exact workflow source SHA, attested bundle
-digest, and hashes of the staged storage-maintenance and backup-drill helpers.
+fixed success marker records the exact workflow source SHA, GitHub artifact API
+identity and outer digest, source-bound helper bundle digest, and hashes of the
+staged storage-maintenance and backup-drill helpers.
 The workflow compares the bounded public keep-one projection with the raw
 archive identity before it emits the receipt; the public artifact contains no
 private retention proof, paths or proof digests. Failure diagnostics stay in
@@ -308,7 +310,8 @@ source-artifact, transient and live-QA retention.
 Use the `authorization-probe` operation to exercise the source-bound scratch
 authorization boundary without creating or restore-verifying a backup. It
 requires the exact successful Security run ID, attempt and source SHA for the
-current `dev` head, and uses the same attested staged helper bundle. The probe
+current `dev` head, and uses the same verified source-bound staged helper
+bundle. The probe
 takes the canonical lock order (release, retained-load, build-output,
 live-QA), applies the existing transient-unit limits and START/DONE identity
 checks, then checks the scratch mount, cgroup limits and the 1 GiB host-memory
@@ -376,9 +379,9 @@ For a probe-gated backup, dispatch one canonical `create` run while that exact
 Security run is in progress or after it succeeds, within AUTO's proof wait, and set
 `authorization_probe_before_create=true`. The create run reserves the existing
 `platform-production-deploy` concurrency group while it waits for the exact
-Security attempt to complete successfully and validates its artifact,
-attestation and staged helper bundle. No production SSH or helper staging runs
-before those checks pass. The workflow then runs the isolated probe first and
+Security attempt to complete successfully and validates the GitHub API artifact
+identity/digest and exact-source helper bundle. No production SSH or helper
+staging runs before those checks pass. The workflow then runs the isolated probe first and
 requires its durable, closed receipt to report `completed` with confirmed
 cleanup and matching workflow/Security/source/bundle bindings. Only after that
 receipt passes does the same reserved run start a second remote operation. It
@@ -503,7 +506,8 @@ existing lock behavior.
 Dispatch `Platform production backup` from reviewed `dev` with
 `operation=verify-existing`, the exact successful security-run ID/attempt and
 source SHA, and `evict_build_node_cache=true`. The workflow fetches and
-attestation-checks the exact source-bound helper bundle before staging it.
+validates the authenticated Security artifact and exact source-bound helper
+bundle before staging it.
 The bounded public result reports only cache status, Node version, allocated
 bytes, tree digest and receipt names; it does not publish backup metadata or
 private restore diagnostics. Leave the option false when cache eviction is

@@ -62,14 +62,13 @@ on:
         required: false
         type: string
       resume_compaction_bundle_sha256:
-        description: "Exact prior attested helper bundle digest for compaction recovery"
+        description: "Exact prior source-verified helper bundle digest for compaction recovery"
         required: false
         type: string
 
 permissions:
   contents: read
   actions: read
-  attestations: read
 
 concurrency:
   group: platform-production-deploy
@@ -82,6 +81,27 @@ jobs:
     timeout-minutes: 120
     environment: production
     steps:
+      - name: Checkout exact source for backup helper verification
+        if: ${{ inputs.operation == 'create' || inputs.operation == 'verify-existing' || inputs.operation == 'authorization-probe' }}
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ inputs.source_sha }}
+          fetch-depth: 1
+          path: source
+          persist-credentials: false
+
+      - name: Require exact checked-out helper source
+        if: ${{ inputs.operation == 'create' || inputs.operation == 'verify-existing' || inputs.operation == 'authorization-probe' }}
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = "StrayForest/old_sparky"
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git -C "$GITHUB_WORKSPACE/source" rev-parse HEAD)" = "$SOURCE_SHA"
+          test -z "$(git -C "$GITHUB_WORKSPACE/source" status --porcelain=v1 --untracked-files=all -- platform/tools)"
+
       - name: Require the reviewed dev ref
         shell: bash
         env:
@@ -499,120 +519,14 @@ jobs:
               if not stat.S_ISREG(opened.st_mode) or opened.st_uid != os.getuid() or opened.st_nlink != 1 or stat.S_IMODE(opened.st_mode) != 0o600 or opened.st_size != len(data):
                   raise SystemExit("backup verifier bundle staging metadata is invalid")
           digest = hashlib.sha256(data).hexdigest()
-          attestation_path = root / "attestation.json"
           with output.open("a", encoding="ascii") as stream:
               stream.write(f"bundle_path={target}\n")
               stream.write(f"bundle_sha256={digest}\n")
-              stream.write(f"attestation_path={attestation_path}\n")
           PY
           bundle_path="$artifact_dir/platform-backup-verifier.zip"
-          before="$(stat -c '%d:%i:%h:%s:%u:%g:%a' "$bundle_path")"
           bundle_sha="$(sha256sum "$bundle_path" | awk '{print $1}')"
           test "$bundle_sha" = "$(awk -F= '$1 == "bundle_sha256" {print $2}' "$GITHUB_OUTPUT")"
-          timeout --signal=TERM --kill-after=15s 600s gh attestation verify "$bundle_path" \
-            --repo "$REPOSITORY" \
-            --signer-workflow StrayForest/old_sparky/.github/workflows/platform-security.yml \
-            --source-ref refs/heads/dev \
-            --source-digest "$SOURCE_SHA" \
-            --format json > "$artifact_dir/attestation.json"
-          after="$(stat -c '%d:%i:%h:%s:%u:%g:%a' "$bundle_path")"
-          test "$before" = "$after"
-          test "$(sha256sum "$bundle_path" | awk '{print $1}')" = "$bundle_sha"
-          /usr/bin/python3 -I -B - "$artifact_dir/attestation.json" "$bundle_sha" "$SECURITY_RUN_ID" "$SECURITY_RUN_ATTEMPT" "$SOURCE_SHA" <<'PY'
-          import json
-          import sys
-          from pathlib import Path
-
-          attestation_path = Path(sys.argv[1])
-          if attestation_path.stat().st_size > 2 * 1024 * 1024:
-              raise SystemExit("attestation output exceeds its fixed bound")
-          values = json.loads(attestation_path.read_text(encoding="utf-8"))
-          digest, run_id, attempt, source_sha = sys.argv[2:]
-          expected_build = "https://github.com/StrayForest/old_sparky/.github/workflows/platform-security.yml@refs/heads/dev"
-          expected_repo = "https://github.com/StrayForest/old_sparky"
-          expected_runner = f"https://github.com/StrayForest/old_sparky/actions/runs/{run_id}/attempts/{attempt}"
-          if not isinstance(values, list) or not values:
-              raise SystemExit("attestation output is empty")
-          policy_checks = (
-              "issuer",
-              "source_repository",
-              "source_ref",
-              "source_digest",
-              "build_config",
-              "build_signer",
-              "run_invocation",
-              "subject_count",
-              "subject_digest",
-          )
-          best_diagnostic = None
-          for item in values[:256]:
-              result = item.get("verificationResult") if isinstance(item, dict) else None
-              signature = result.get("signature") if isinstance(result, dict) else None
-              certificate = signature.get("certificate") if isinstance(signature, dict) else None
-              statement = result.get("statement") if isinstance(result, dict) else None
-              subjects = statement.get("subject") if isinstance(statement, dict) else None
-              checks = {
-                  "issuer": isinstance(certificate, dict)
-                  and certificate.get("issuer") == "https://token.actions.githubusercontent.com",
-                  "source_repository": isinstance(certificate, dict)
-                  and certificate.get("sourceRepositoryURI") == expected_repo,
-                  "source_ref": isinstance(certificate, dict)
-                  and certificate.get("sourceRepositoryRef") == "refs/heads/dev",
-                  "source_digest": isinstance(certificate, dict)
-                  and certificate.get("sourceRepositoryDigest") == source_sha,
-                  "build_config": isinstance(certificate, dict)
-                  and certificate.get("buildConfigURI") == expected_build,
-                  "build_signer": isinstance(certificate, dict)
-                  and certificate.get("buildSignerURI") == expected_build,
-                  "run_invocation": isinstance(certificate, dict)
-                  and certificate.get("runInvocationURI") == expected_runner,
-                  "subject_count": isinstance(subjects, list) and len(subjects) == 1,
-                  "subject_digest": isinstance(subjects, list)
-                  and len(subjects) == 1
-                  and isinstance(subjects[0], dict)
-                  and isinstance(subjects[0].get("digest"), dict)
-                  and subjects[0]["digest"].get("sha256") == digest,
-              }
-              if all(checks.values()):
-                  break
-              certificate_shape = (
-                  "invalid"
-                  if not isinstance(certificate, dict)
-                  else "extensions"
-                  if isinstance(certificate.get("extensions"), dict)
-                  else "flat"
-              )
-              candidate = {
-                  "shape": certificate_shape,
-                  "checks": checks,
-                  "score": sum(bool(value) for value in checks.values()),
-              }
-              if best_diagnostic is None or candidate["score"] > best_diagnostic["score"]:
-                  best_diagnostic = candidate
-          else:
-              diagnostic = {
-                  "schema": 1,
-                  "kind": "backup_attestation_policy_diagnostic",
-                  "status": "mismatch",
-                  "source_sha": source_sha,
-                  "run_id": run_id,
-                  "run_attempt": attempt,
-                  "bundle_sha256": digest,
-                  "candidate_count": min(len(values), 256),
-                  "candidate_count_capped": len(values) > 256,
-                  "certificate_shape": (
-                      "invalid" if best_diagnostic is None else best_diagnostic["shape"]
-                  ),
-                  "checks": (
-                      {name: False for name in policy_checks}
-                      if best_diagnostic is None
-                      else best_diagnostic["checks"]
-                  ),
-              }
-              print(json.dumps(diagnostic, sort_keys=True, separators=(",", ":")), file=sys.stderr)
-              raise SystemExit("backup verifier attestation policy failed")
-          PY
-          /usr/bin/python3 -I -B - "$bundle_path" "$SOURCE_SHA" "$GITHUB_OUTPUT" <<'PY'
+          /usr/bin/python3 -I -B - "$bundle_path" "$SOURCE_SHA" "$GITHUB_WORKSPACE/source/platform/tools" "$GITHUB_OUTPUT" <<'PY'
           import hashlib
           import json
           from pathlib import Path
@@ -623,7 +537,8 @@ jobs:
 
           bundle_path = Path(sys.argv[1])
           source_sha = sys.argv[2]
-          output = Path(sys.argv[3])
+          source_root = Path(sys.argv[3])
+          output = Path(sys.argv[4])
           expected_names = (
               "platform_backup_restore_drill.py",
               "platform_disk_policy.py",
@@ -644,6 +559,9 @@ jobs:
               "platform_storage_maintenance.py": 0o755,
               "platform_storage_evidence_summary.py": 0o644,
           }
+          MAX_HELPER_MEMBER_BYTES = 2 * 1024 * 1024
+          MAX_HELPER_TOTAL_BYTES = 8 * 1024 * 1024
+          MAX_HELPER_MANIFEST_BYTES = 64 * 1024
           with zipfile.ZipFile(bundle_path) as archive:
               infos = archive.infolist()
               expected_paths = {f"platform-backup-verifier/{name}" for name in expected_names}
@@ -653,8 +571,36 @@ jobs:
               by_name = {item.filename: item for item in infos}
               manifest_info = by_name["platform-backup-verifier/manifest.json"]
               manifest_mode = (manifest_info.external_attr >> 16) & 0o177777
-              if not stat.S_ISREG(manifest_mode) or stat.S_IMODE(manifest_mode) != 0o444 or manifest_info.file_size > 65536:
+              if (
+                  not stat.S_ISREG(manifest_mode)
+                  or stat.S_IMODE(manifest_mode) != 0o444
+                  or manifest_info.file_size < 0
+                  or manifest_info.file_size > MAX_HELPER_MANIFEST_BYTES
+                  or manifest_info.compress_size < 0
+                  or manifest_info.compress_size > MAX_HELPER_MANIFEST_BYTES
+                  or manifest_info.flag_bits & 0x1
+              ):
                   raise SystemExit("backup verifier manifest metadata is invalid")
+              total_uncompressed = 0
+              total_compressed = 0
+              for name in expected_names:
+                  item = by_name[f"platform-backup-verifier/{name}"]
+                  mode = (item.external_attr >> 16) & 0o177777
+                  if (
+                      not stat.S_ISREG(mode)
+                      or stat.S_IMODE(mode) != 0o444
+                      or item.file_size <= 0
+                      or item.file_size > MAX_HELPER_MEMBER_BYTES
+                      or item.compress_size < 0
+                      or item.compress_size > MAX_HELPER_TOTAL_BYTES
+                      or item.compress_type not in {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED}
+                      or item.flag_bits & 0x1
+                  ):
+                      raise SystemExit("backup verifier member metadata is invalid")
+                  total_uncompressed += item.file_size
+                  total_compressed += item.compress_size
+                  if total_uncompressed > MAX_HELPER_TOTAL_BYTES or total_compressed > MAX_HELPER_TOTAL_BYTES:
+                      raise SystemExit("backup verifier bundle exceeds its bound")
               manifest = json.loads(archive.read(manifest_info).decode("ascii"))
               if set(manifest) != {"schema", "repository", "source_sha", "files"} or manifest.get("schema") != 1 or manifest.get("repository") != "StrayForest/old_sparky" or manifest.get("source_sha") != source_sha:
                   raise SystemExit("backup verifier manifest binding is invalid")
@@ -672,9 +618,17 @@ jobs:
                   seen.add(name)
                   item = by_name[f"platform-backup-verifier/{name}"]
                   mode = (item.external_attr >> 16) & 0o177777
+                  if row["size"] != item.file_size:
+                      raise SystemExit("backup verifier member size differs from manifest")
                   data = archive.read(item)
                   if not stat.S_ISREG(mode) or stat.S_IMODE(mode) != 0o444 or len(data) != row["size"] or hashlib.sha256(data).hexdigest() != row["sha256"]:
                       raise SystemExit("backup verifier member bytes or mode differ from manifest")
+                  source = source_root / name
+                  source_stat = source.lstat()
+                  if not stat.S_ISREG(source_stat.st_mode) or stat.S_ISLNK(source_stat.st_mode) or stat.S_IMODE(source_stat.st_mode) != expected_source_modes[name]:
+                      raise SystemExit("exact-source backup helper metadata is invalid")
+                  if source.read_bytes() != data:
+                      raise SystemExit("backup helper bytes differ from exact reviewed source")
           if seen != set(expected_names):
               raise SystemExit("backup verifier member set differs from manifest")
           with zipfile.ZipFile(bundle_path) as archive:
@@ -2912,6 +2866,9 @@ jobs:
               "platform_storage_maintenance.py": 0o755,
               "platform_storage_evidence_summary.py": 0o644,
           }
+          MAX_HELPER_MEMBER_BYTES = 2 * 1024 * 1024
+          MAX_HELPER_TOTAL_BYTES = 8 * 1024 * 1024
+          MAX_HELPER_MANIFEST_BYTES = 64 * 1024
           raw = archive_path.read_bytes()
           if hashlib.sha256(raw).hexdigest() != expected_archive_sha:
               raise SystemExit("backup helper archive digest mismatch")
@@ -2925,8 +2882,36 @@ jobs:
               by_name = {item.filename: item for item in infos}
               manifest_info = by_name["platform-backup-verifier/manifest.json"]
               manifest_mode = (manifest_info.external_attr >> 16) & 0o177777
-              if not stat.S_ISREG(manifest_mode) or stat.S_IMODE(manifest_mode) != 0o444 or manifest_info.file_size > 65536:
+              if (
+                  not stat.S_ISREG(manifest_mode)
+                  or stat.S_IMODE(manifest_mode) != 0o444
+                  or manifest_info.file_size < 0
+                  or manifest_info.file_size > MAX_HELPER_MANIFEST_BYTES
+                  or manifest_info.compress_size < 0
+                  or manifest_info.compress_size > MAX_HELPER_MANIFEST_BYTES
+                  or manifest_info.flag_bits & 0x1
+              ):
                   raise SystemExit("backup helper manifest metadata is invalid")
+              total_uncompressed = 0
+              total_compressed = 0
+              for name in names:
+                  info = by_name[f"platform-backup-verifier/{name}"]
+                  mode = (info.external_attr >> 16) & 0o177777
+                  if (
+                      not stat.S_ISREG(mode)
+                      or stat.S_IMODE(mode) != 0o444
+                      or info.file_size <= 0
+                      or info.file_size > MAX_HELPER_MEMBER_BYTES
+                      or info.compress_size < 0
+                      or info.compress_size > MAX_HELPER_TOTAL_BYTES
+                      or info.compress_type not in {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED}
+                      or info.flag_bits & 0x1
+                  ):
+                      raise SystemExit("backup helper member metadata is invalid")
+                  total_uncompressed += info.file_size
+                  total_compressed += info.compress_size
+                  if total_uncompressed > MAX_HELPER_TOTAL_BYTES or total_compressed > MAX_HELPER_TOTAL_BYTES:
+                      raise SystemExit("backup helper bundle exceeds its bound")
               manifest = json.loads(archive.read(manifest_info).decode("ascii"))
               if set(manifest) != {"schema", "repository", "source_sha", "files"} or manifest.get("schema") != 1 or manifest.get("repository") != "StrayForest/old_sparky" or manifest.get("source_sha") != source_sha:
                   raise SystemExit("backup helper manifest binding is invalid")
@@ -2944,6 +2929,8 @@ jobs:
                   seen.add(name)
                   info = by_name[f"platform-backup-verifier/{name}"]
                   mode = (info.external_attr >> 16) & 0o177777
+                  if row["size"] != info.file_size:
+                      raise SystemExit("backup helper member size differs from manifest")
                   data = archive.read(info)
                   if not stat.S_ISREG(mode) or stat.S_IMODE(mode) != 0o444 or len(data) != row["size"] or hashlib.sha256(data).hexdigest() != row["sha256"]:
                       raise SystemExit("backup helper member bytes or mode differ from manifest")

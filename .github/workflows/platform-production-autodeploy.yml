@@ -40,9 +40,7 @@ jobs:
       host_tools_artifact_digest: ${{ steps.publish-host-tools.outputs.artifact-digest }}
     permissions:
       actions: write
-      attestations: write
       contents: read
-      id-token: write
       statuses: read
     if: >-
       github.event.workflow_run.event == 'push' &&
@@ -878,6 +876,7 @@ jobs:
           /usr/bin/python3 "$host_tools_source/platform/tools/platform_host_tools_bundle.py" verify \
             --bundle "$RUNNER_TEMP/platform-host-tools-artifact/platform-host-tools-bundle.zip" \
             --expected-source-sha "$HOST_TOOLS_SHA" \
+            --source-root "$host_tools_source" \
             --contract-dir "$RUNNER_TEMP/platform-host-tools-artifact/contract"
           IFS= read -r toolset_version < "$RUNNER_TEMP/platform-host-tools-artifact/contract/toolset_version"
           case "$toolset_version" in
@@ -895,12 +894,6 @@ jobs:
           path: ${{ runner.temp }}/platform-host-tools-artifact
           if-no-files-found: error
           retention-days: 14
-
-      - name: Attest exact root-provisioning host-tools bundle
-        if: ${{ steps.gate.outputs.deploy == 'true' }}
-        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
-        with:
-          subject-path: ${{ runner.temp }}/platform-host-tools-artifact/platform-host-tools-bundle.zip
 
       - name: Remove host-tools build source and local artifact
         if: ${{ always() }}
@@ -1030,6 +1023,11 @@ jobs:
       TARGET_SHA: ${{ github.event.workflow_run.head_sha }}
       HOST_TOOLS_SHA: ${{ needs.dispatch.outputs.host_tools_sha }}
       HOST_TOOLS_TOOLSET_VERSION: ${{ needs.dispatch.outputs.host_tools_toolset_version }}
+      HOST_TOOLS_ARTIFACT_ID: ${{ needs.dispatch.outputs.host_tools_artifact_id }}
+      HOST_TOOLS_ARTIFACT_DIGEST: ${{ needs.dispatch.outputs.host_tools_artifact_digest }}
+      SOURCE_RUN_ID: ${{ github.event.workflow_run.id }}
+      SOURCE_RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+      GH_TOKEN: ${{ github.token }}
     steps:
       - name: Checkout exact tested source containing shared verifier
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -1038,20 +1036,100 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Download exact uploaded host-tools bundle and contract
-        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+      - name: Checkout exact pinned host-tools source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          name: platform-host-tools-bootstrap-${{ github.event.workflow_run.id }}-${{ github.event.workflow_run.run_attempt }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/host-tools-bootstrap
+          ref: ${{ needs.dispatch.outputs.host_tools_sha }}
+          fetch-depth: 1
+          path: host-tools-source
+          persist-credentials: false
 
-      - name: Revalidate bundle bytes against exact host-tools pin
+      - name: Authenticate exact host-tools artifact and source bytes
         shell: bash
         run: |
           set -euo pipefail
+          umask 077
+          [[ "$HOST_TOOLS_ARTIFACT_ID" =~ ^[1-9][0-9]{0,31}$ ]]
+          [[ "$SOURCE_RUN_ID" =~ ^[1-9][0-9]{0,31}$ && "$SOURCE_RUN_ATTEMPT" =~ ^[1-9][0-9]{0,31}$ ]]
+          [[ "$GITHUB_RUN_ID" =~ ^[1-9][0-9]{0,31}$ && "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]{0,31}$ ]]
+          test "$GITHUB_REPOSITORY" = "StrayForest/old_sparky"
+          test "$GITHUB_SERVER_URL" = "https://github.com"
+          artifact_name="platform-host-tools-bootstrap-${SOURCE_RUN_ID}-${SOURCE_RUN_ATTEMPT}-${GITHUB_RUN_ATTEMPT}"
+          metadata="$RUNNER_TEMP/host-tools-bootstrap-metadata.json"
+          archive="$RUNNER_TEMP/host-tools-bootstrap-artifact.zip"
+          headers=(
+            --header "Authorization: Bearer $GH_TOKEN"
+            --header "Accept: application/vnd.github+json"
+            --header "X-GitHub-Api-Version: 2022-11-28"
+          )
+          curl --fail-with-body --silent --show-error --location --max-filesize 1048576 \
+            "${headers[@]}" "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/artifacts/${HOST_TOOLS_ARTIFACT_ID}" \
+            --output "$metadata"
+          curl --fail-with-body --silent --show-error --location --max-filesize 8388608 \
+            --header "Authorization: Bearer $GH_TOKEN" \
+            --header "Accept: application/vnd.github+json" \
+            --header "X-GitHub-Api-Version: 2022-11-28" \
+            "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/artifacts/${HOST_TOOLS_ARTIFACT_ID}/zip" \
+            --output "$archive"
+          /usr/bin/python3 -I -B "$GITHUB_WORKSPACE/platform/tools/platform_host_tools_bundle.py" verify-artifact-metadata \
+            --metadata "$metadata" --artifact-id "$HOST_TOOLS_ARTIFACT_ID" \
+            --artifact-name "$artifact_name" --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" --source-sha "$TARGET_SHA" \
+            --expected-branch dev --artifact-digest "$HOST_TOOLS_ARTIFACT_DIGEST" --archive "$archive"
+          run_metadata="$RUNNER_TEMP/host-tools-bootstrap-run.json"
+          jobs="$RUNNER_TEMP/host-tools-bootstrap-jobs.json"
+          curl --fail-with-body --silent --show-error --location --max-filesize 1048576 \
+            "${headers[@]}" "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}" \
+            --output "$run_metadata"
+          /usr/bin/python3 -I -B "$GITHUB_WORKSPACE/platform/tools/platform_host_tools_bundle.py" verify-workflow-attempt \
+            --metadata "$run_metadata" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --source-sha "$TARGET_SHA" --repository "$GITHUB_REPOSITORY" \
+            --expected-branch dev --expected-event workflow_run \
+            --expected-workflow-path .github/workflows/platform-production-autodeploy.yml
+          curl --fail-with-body --silent --show-error --location --max-filesize 2097152 \
+            "${headers[@]}" "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs?per_page=100" \
+            --output "$jobs"
+          /usr/bin/python3 - "$jobs" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$TARGET_SHA" <<'PY'
+          import json, sys
+          from pathlib import Path
+          data=json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          run_id, attempt = map(int, sys.argv[2:4])
+          source = sys.argv[4]
+          rows=data.get("jobs") if isinstance(data, dict) else None
+          if type(data.get("total_count")) is not int or not isinstance(rows,list) or data["total_count"] != len(rows):
+              raise SystemExit("exact AUTO job inventory is incomplete")
+          matches=[
+              j for j in rows
+              if isinstance(j,dict) and type(j.get("id")) is int and j["id"] > 0
+              and j.get("name")=="dispatch" and j.get("run_id")==run_id
+              and j.get("run_attempt")==attempt and j.get("head_sha")==source
+              and j.get("status")=="completed" and j.get("conclusion")=="success"
+          ]
+          if len(matches)!=1: raise SystemExit("exact AUTO producer job is not successful")
+          steps=matches[0].get("steps")
+          expected={"Build exact host-tools bundle for root provisioning","Publish exact root-provisioning host-tools artifact"}
+          if not isinstance(steps,list): raise SystemExit("exact AUTO producer steps are missing")
+          for name in expected:
+              matching_steps=[s for s in steps if isinstance(s,dict) and s.get("name")==name]
+              if len(matching_steps)!=1 or matching_steps[0].get("status")!="completed" or matching_steps[0].get("conclusion")!="success":
+                  raise SystemExit("exact AUTO artifact producer steps did not pass")
+          PY
+          /usr/bin/python3 -I -B "$GITHUB_WORKSPACE/platform/tools/platform_host_tools_bundle.py" extract-artifact-archive \
+            --archive "$archive" --expected-digest "$HOST_TOOLS_ARTIFACT_DIGEST" \
+            --destination "$RUNNER_TEMP/host-tools-bootstrap"
+          host_tools_source="$GITHUB_WORKSPACE/host-tools-source"
+          test "$(git -C "$host_tools_source" rev-parse HEAD)" = "$HOST_TOOLS_SHA"
+          test -z "$(git -C "$host_tools_source" status --porcelain=v1 --untracked-files=all -- platform/tools)"
+          verified_contract="$RUNNER_TEMP/host-tools-bootstrap-verified-contract"
           /usr/bin/python3 -I -B "$GITHUB_WORKSPACE/platform/tools/platform_host_tools_bundle.py" verify \
             --bundle "$RUNNER_TEMP/host-tools-bootstrap/platform-host-tools-bundle.zip" \
             --expected-source-sha "$HOST_TOOLS_SHA" \
-            --contract-dir "$RUNNER_TEMP/host-tools-bootstrap/contract"
+            --source-root "$host_tools_source" \
+            --contract-dir "$verified_contract"
+          for contract_file in source_sha toolset_version manifest.sha256 capabilities.sha256 files.sha256 files.modes; do
+            cmp -- "$RUNNER_TEMP/host-tools-bootstrap/contract/$contract_file" "$verified_contract/$contract_file"
+          done
+          printf 'HOST_TOOLS_VERIFIED_CONTRACT=%s\n' "$verified_contract" >> "$GITHUB_ENV"
 
       - name: Verify exact installed generation with shared read-only verifier
         id: host-ready
@@ -1066,15 +1144,15 @@ jobs:
           test "$GITHUB_SERVER_URL" = "https://github.com"
           [[ "$TARGET_SHA" =~ ^[0-9a-f]{40}$ && "$HOST_TOOLS_SHA" =~ ^[0-9a-f]{40}$ ]]
           [[ "$HOST_TOOLS_TOOLSET_VERSION" =~ ^production-host-tools-v[345]$ ]]
-          IFS= read -r bundle_source < "$RUNNER_TEMP/host-tools-bootstrap/contract/source_sha"
-          IFS= read -r bundle_version < "$RUNNER_TEMP/host-tools-bootstrap/contract/toolset_version"
+          IFS= read -r bundle_source < "$HOST_TOOLS_VERIFIED_CONTRACT/source_sha"
+          IFS= read -r bundle_version < "$HOST_TOOLS_VERIFIED_CONTRACT/toolset_version"
           test "$bundle_source" = "$HOST_TOOLS_SHA"
           test "$bundle_version" = "$HOST_TOOLS_TOOLSET_VERSION"
           /usr/bin/timeout --signal=TERM --kill-after=5s 35m \
             /usr/bin/python3 -I -B "$GITHUB_WORKSPACE/platform/tools/platform_host_tools_installed_check.py" \
               --source-sha "$HOST_TOOLS_SHA" \
               --toolset-version "$HOST_TOOLS_TOOLSET_VERSION" \
-              --contract-dir "$RUNNER_TEMP/host-tools-bootstrap/contract" \
+              --contract-dir "$HOST_TOOLS_VERIFIED_CONTRACT" \
               --wait-for-generation-seconds 1800 \
               --fail-fast-on-generation-absence
 
@@ -1083,7 +1161,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          rm -rf -- "$RUNNER_TEMP/host-tools-bootstrap" "$RUNNER_TEMP/platform-host-capability-ssh"
+          rm -rf -- "$RUNNER_TEMP/host-tools-bootstrap" "$RUNNER_TEMP/host-tools-bootstrap-verified-contract" "$RUNNER_TEMP/platform-host-capability-ssh"
 
   dispatch-production:
     name: Revalidate exact source and dispatch normal production child

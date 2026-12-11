@@ -3513,12 +3513,12 @@ class LiveQaWrapperContractTests(unittest.TestCase):
             "capabilities_sha256": "f" * 64,
             "files_contract_sha256": "0" * 64,
             "modes_contract_sha256": "1" * 64,
-            "signer_workflow": platform_workflow_input_guard.HOST_TOOLS_SIGNER_WORKFLOW,
+            "producer_workflow_path": platform_workflow_input_guard.HOST_TOOLS_PRODUCER_WORKFLOW_PATH,
             "source_ref": "refs/heads/dev",
             "source_digest": "a" * 40,
-            "attestation_run_id": "123456",
-            "attestation_run_attempt": "2",
-            "attestation_job_id": "654321",
+            "producer_run_id": "123456",
+            "producer_run_attempt": "2",
+            "producer_job_id": "654321",
         }
         self.assertEqual(
             validate_host_tools_payload(valid),
@@ -3530,9 +3530,9 @@ class LiveQaWrapperContractTests(unittest.TestCase):
             ("artifact_name", "platform-host-tools-bundle-123456-0"),
             ("artifact_name", "platform-host-tools-bundle-654321-2"),
             ("source_digest", "b" * 40),
-            ("signer_workflow", "wrong/repository/workflow.yml"),
+            ("producer_workflow_path", "wrong/repository/workflow.yml"),
             ("artifact_size", "0"),
-            ("attestation_job_id", None),
+            ("producer_job_id", None),
         ):
             with self.subTest(field=field):
                 with self.assertRaises(WorkflowInputError):
@@ -5522,12 +5522,12 @@ class LiveQaWrapperContractTests(unittest.TestCase):
             "capabilities_sha256": "f" * 64,
             "files_contract_sha256": "0" * 64,
             "modes_contract_sha256": "1" * 64,
-            "signer_workflow": platform_workflow_input_guard.HOST_TOOLS_SIGNER_WORKFLOW,
+            "producer_workflow_path": platform_workflow_input_guard.HOST_TOOLS_PRODUCER_WORKFLOW_PATH,
             "source_ref": "refs/heads/dev",
             "source_digest": "a" * 40,
-            "attestation_run_id": "123456",
-            "attestation_run_attempt": "2",
-            "attestation_job_id": "654321",
+            "producer_run_id": "123456",
+            "producer_run_attempt": "2",
+            "producer_job_id": "654321",
         }
         valid_deploy = {**valid, "schema": 2, "host_tools": host_tools}
         target_sha = "a" * 40

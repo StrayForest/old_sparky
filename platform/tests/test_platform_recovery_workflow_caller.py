@@ -84,11 +84,26 @@ def _payloads() -> dict[str, object]:
             "workflow_id": 100, "status": "completed", "conclusion": "failure",
         },
         f"/actions/runs/{RUN_ID}/attempts/{RUN_ATTEMPT}/jobs?page=1": {
-            "total_count": 1,
+            "total_count": 3,
             "jobs": [{
                 "id": 901, "name": "Deploy production", "run_id": int(RUN_ID),
                 "head_sha": SOURCE_SHA, "status": "completed",
                 "conclusion": "failure",
+            }, {
+                "id": 903,
+                "name": "Build deploy-only immutable release artifact in CI",
+                "run_id": int(RUN_ID), "run_attempt": int(RUN_ATTEMPT),
+                "head_sha": SOURCE_SHA, "status": "completed",
+                "conclusion": "success",
+                "steps": [{
+                    "name": "Build immutable release artifact",
+                    "status": "completed", "conclusion": "success",
+                }],
+            }, {
+                "id": 904, "name": "Build immutable release artifact in CI",
+                "run_id": int(RUN_ID), "run_attempt": int(RUN_ATTEMPT),
+                "head_sha": SOURCE_SHA, "status": "completed",
+                "conclusion": "skipped", "steps": [],
             }],
         },
         f"/commits/{SOURCE_SHA}/statuses?page=1": [
@@ -215,6 +230,7 @@ class RecoveryWorkflowCallerTests(unittest.TestCase):
         self.assertIn(f"artifact_digest={ARTIFACT_DIGEST}\n", output)
         self.assertIn("artifact_size=1234\n", output)
         self.assertIn("deploy_job_id=901\n", output)
+        self.assertIn("build_job_id=903\n", output)
 
         for request, timeout in requests:
             self.assertEqual(timeout, 20)
@@ -244,7 +260,7 @@ class RecoveryWorkflowCallerTests(unittest.TestCase):
         document = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
         recovery_steps = document["jobs"]["validate-recovery-baseline"]["steps"]
         downloader = next(step for step in recovery_steps if step.get("name") == "Download authenticated failed-job and release evidence")
-        verifier = next(step for step in recovery_steps if step.get("name") == "Validate failed marker, report-only diagnostic, signed release, and live baseline")
+        verifier = next(step for step in recovery_steps if step.get("name") == "Validate failed marker, report-only diagnostic, source-bound release, and live baseline")
         for output_name in ("artifact_id", "artifact_size", "deploy_job_id"):
             self.assertIn(f"steps.failed_attempt.outputs.{output_name}", downloader["run"])
         for output_name in ("source_sha", "artifact_id", "artifact_digest", "artifact_size"):
