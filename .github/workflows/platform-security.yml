@@ -1241,6 +1241,7 @@ jobs:
           path: ${{ runner.temp }}/platform-web-artifact-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Install WebKit system dependencies for the pinned Playwright runner
         run: >-
+          python3 platform/tools/platform_playwright_apt_scope.py --
           platform/tools/platform_node.sh
           platform/apps/platform_web/node_modules/@playwright/test/cli.js
           install-deps webkit
@@ -1292,6 +1293,7 @@ jobs:
         run: npm ci
       - name: Install pinned Chromium system dependencies
         run: >-
+          python3 platform/tools/platform_playwright_apt_scope.py --
           platform/tools/platform_node.sh
           platform/apps/platform_web/node_modules/@playwright/test/cli.js
           install-deps chromium

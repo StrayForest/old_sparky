@@ -22,6 +22,7 @@ from urllib.parse import urlsplit
 
 from tools import platform_candidate_acceptance as candidate_acceptance
 from tools import platform_host_tools_bundle as host_tools
+from tools import platform_playwright_apt_scope as playwright_apt_scope
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = REPOSITORY_ROOT / ".github/workflows/platform-production-deploy.yml"
@@ -457,7 +458,7 @@ class CandidateWorkflowContractTests(unittest.TestCase):
                         "Install candidate Playwright browsers and OS dependencies",
                         20,
                         "playwright_install",
-                        "./node_modules/.bin/playwright install --with-deps chromium webkit",
+                        'python3 "$GITHUB_WORKSPACE/platform/tools/platform_playwright_apt_scope.py" -- ./node_modules/.bin/playwright install --with-deps chromium webkit',
                     ),
                     (
                         "Install candidate NSS tools",
@@ -478,7 +479,7 @@ class CandidateWorkflowContractTests(unittest.TestCase):
                         "Install baseline Playwright browsers and OS dependencies",
                         20,
                         "playwright_install",
-                        "./node_modules/.bin/playwright install --with-deps chromium webkit",
+                        'python3 "$GITHUB_WORKSPACE/platform/tools/platform_playwright_apt_scope.py" -- ./node_modules/.bin/playwright install --with-deps chromium webkit',
                     ),
                     (
                         "Install baseline NSS tools",
@@ -504,7 +505,10 @@ class CandidateWorkflowContractTests(unittest.TestCase):
                 block,
             )
             self.assertIn("image: redis:7", block)
-            self.assertIn("playwright install --with-deps chromium webkit", block)
+            self.assertIn(
+                'platform/tools/platform_playwright_apt_scope.py" -- ./node_modules/.bin/playwright install --with-deps chromium webkit',
+                block,
+            )
             self.assertIn(
                 "sudo apt-get install -y --no-install-recommends libnss3-tools",
                 block,
@@ -2921,6 +2925,199 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         self.assertIn("--role baseline", baseline)
         self.assertIn("--role baseline", self.source)
         self.assertIn("needs.target-candidate-acceptance.result == 'success'", baseline)
+
+    def test_playwright_apt_scope_is_closed_signed_and_sandbox_traversable(self) -> None:
+        source = b"""Types: deb
+URIs: mirror+file:/etc/apt/apt-mirrors.txt
+Suites: noble noble-updates noble-backports
+Components: main universe restricted multiverse
+Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+
+Types: deb
+URIs: mirror+file:/etc/apt/apt-mirrors.txt
+Suites: noble-security
+Components: main universe restricted multiverse
+Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+"""
+        mirrors = (
+            b"http://azure.archive.ubuntu.com/ubuntu/\tpriority:1\n"
+            b"https://archive.ubuntu.com/ubuntu/\tpriority:2\n"
+            b"https://security.ubuntu.com/ubuntu/\tpriority:3\n"
+        )
+        self.assertEqual(playwright_apt_scope.validate_ubuntu_sources(source), source)
+        self.assertEqual(playwright_apt_scope.validate_runner_mirror_list(mirrors), mirrors)
+        direct_source = source.replace(
+            b"mirror+file:/etc/apt/apt-mirrors.txt",
+            b"http://azure.archive.ubuntu.com/ubuntu",
+        )
+        self.assertEqual(playwright_apt_scope.validate_ubuntu_sources(direct_source), direct_source)
+        with self.assertRaises(playwright_apt_scope.AptScopeError):
+            playwright_apt_scope.validate_ubuntu_sources(
+                direct_source.replace(b"azure.archive.ubuntu.com", b"packages.microsoft.com")
+            )
+        for bad_source in (
+            source.replace(b"/usr/share/keyrings/ubuntu-archive-keyring.gpg", b""),
+            source + b"Trusted: yes\n",
+            source.replace(b"noble-security", b"jammy-security"),
+        ):
+            with self.subTest(bad_source=bad_source[-96:]), self.assertRaises(
+                playwright_apt_scope.AptScopeError
+            ):
+                playwright_apt_scope.validate_ubuntu_sources(bad_source)
+        for bad_mirrors in (
+            mirrors.replace(b"security.ubuntu.com", b"packages.microsoft.com"),
+            mirrors.replace(b"priority:2", b"priority:1"),
+            mirrors + b"https://example.com/ubuntu/\tpriority:3\n",
+        ):
+            with self.subTest(bad_mirrors=bad_mirrors[-100:]), self.assertRaises(
+                playwright_apt_scope.AptScopeError
+            ):
+                playwright_apt_scope.validate_runner_mirror_list(bad_mirrors)
+
+        root = Path("/tmp/oldsparky-playwright-apt-0123456789abcdef")
+        scoped_source = playwright_apt_scope.render_scoped_sources(source, root)
+        self.assertNotIn(b"/etc/apt/apt-mirrors.txt", scoped_source)
+        self.assertEqual(
+            scoped_source.count(
+                b"mirror+file:/tmp/oldsparky-playwright-apt-0123456789abcdef/apt-mirrors.txt"
+            ),
+            2,
+        )
+        config = playwright_apt_scope.render_apt_config(root).decode("ascii")
+        self.assertIn(f'Dir::Etc::sourcelist "{root}/ubuntu.sources";', config)
+        self.assertIn(f'Dir::Etc::sourceparts "{root}/sources.list.d";', config)
+        self.assertIn(f'Dir::State::lists "{root}/lists";', config)
+        self.assertNotIn("APT_CONFIG", config)
+
+        scope = playwright_apt_scope.AptScope(
+            root=root,
+            config=Path("/etc/apt/apt.conf.d/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz.conf"),
+            config_bytes=config.encode("ascii"),
+            root_identity=(8, 10),
+            config_identity=(8, 13),
+            source_bytes=scoped_source,
+        )
+        effective = "\n".join(
+            (
+                f'Dir::Etc::sourcelist "{root}/ubuntu.sources";',
+                f'Dir::Etc::sourceparts "{root}/sources.list.d";',
+                f'Dir::State::lists "{root}/lists";',
+            )
+        )
+        playwright_apt_scope.validate_effective_apt_config(effective, scope)
+        with mock.patch.object(
+            playwright_apt_scope.subprocess,
+            "run",
+            return_value=types.SimpleNamespace(returncode=0, stdout=effective),
+        ) as sudo_dump:
+            playwright_apt_scope.verify_effective_apt_config(scope)
+        self.assertEqual(
+            sudo_dump.call_args.args[0],
+            ["sudo", "--", "env", "-u", "APT_CONFIG", "apt-config", "dump"],
+        )
+        for bad_effective in (
+            effective.replace("/ubuntu.sources", "/host-sources.list"),
+            effective + 'APT::Update::Error-Mode "any";\n',
+        ):
+            with self.assertRaises(playwright_apt_scope.AptScopeError):
+                playwright_apt_scope.validate_effective_apt_config(bad_effective, scope)
+        with mock.patch.object(
+            playwright_apt_scope.subprocess,
+            "run",
+            return_value=types.SimpleNamespace(
+                returncode=0,
+                stdout=effective.replace("/lists", "/global-lists"),
+            ),
+        ):
+            with self.assertRaises(playwright_apt_scope.AptScopeError):
+                playwright_apt_scope.verify_effective_apt_config(scope)
+
+        def metadata(kind: int, mode: int, uid: int, inode: int) -> types.SimpleNamespace:
+            return types.SimpleNamespace(
+                st_mode=kind | mode,
+                st_uid=uid,
+                st_dev=8,
+                st_ino=inode,
+            )
+
+        playwright_apt_scope.validate_scope_metadata(
+            metadata(stat.S_IFDIR, 0o755, 0, 10),
+            metadata(stat.S_IFREG, 0o644, 0, 11),
+            metadata(stat.S_IFDIR, 0o700, 123, 12),
+            metadata(stat.S_IFREG, 0o644, 0, 13),
+            apt_uid=123,
+        )
+        for unsafe in (
+            (metadata(stat.S_IFDIR, 0o700, 0, 10), metadata(stat.S_IFREG, 0o644, 0, 11), metadata(stat.S_IFDIR, 0o700, 123, 12), metadata(stat.S_IFREG, 0o644, 0, 13)),
+            (metadata(stat.S_IFDIR, 0o755, 0, 10), metadata(stat.S_IFREG, 0o600, 0, 11), metadata(stat.S_IFDIR, 0o700, 123, 12), metadata(stat.S_IFREG, 0o644, 0, 13)),
+            (metadata(stat.S_IFDIR, 0o755, 0, 10), metadata(stat.S_IFREG, 0o644, 0, 11), metadata(stat.S_IFDIR, 0o700, 0, 12), metadata(stat.S_IFREG, 0o644, 0, 13)),
+        ):
+            with self.assertRaises(playwright_apt_scope.AptScopeError):
+                playwright_apt_scope.validate_scope_metadata(*unsafe, apt_uid=123)
+
+        playwright_apt_scope.validate_cleanup_identity(
+            scope,
+            metadata(stat.S_IFDIR, 0o755, 0, 10),
+            metadata(stat.S_IFREG, 0o644, 0, 13),
+            config.encode("ascii"),
+        )
+        with self.assertRaises(playwright_apt_scope.AptScopeError):
+            playwright_apt_scope.validate_cleanup_identity(
+                scope,
+                metadata(stat.S_IFDIR, 0o755, 0, 10),
+                metadata(stat.S_IFREG, 0o644, 0, 14),
+                config.encode("ascii"),
+            )
+        with tempfile.TemporaryDirectory(prefix="apt-scope-partial-config-") as temporary:
+            partial_config = Path(temporary) / "override.conf"
+            partial_config.write_bytes(b"Dir::Etc::sourcelist \"partial")
+            actual_info = partial_config.lstat()
+            root_owned_info = types.SimpleNamespace(
+                st_mode=stat.S_IFREG | 0o644,
+                st_uid=0,
+                st_dev=actual_info.st_dev,
+                st_ino=actual_info.st_ino,
+            )
+            remove_calls: list[list[str]] = []
+
+            def remove_partial(argv: list[str], _input_bytes: bytes | None) -> None:
+                remove_calls.append(argv)
+                partial_config.unlink()
+
+            playwright_apt_scope.remove_partial_override(
+                partial_config,
+                (actual_info.st_dev, actual_info.st_ino),
+                sudo_runner=remove_partial,
+                lstat=lambda _path: root_owned_info,
+            )
+            self.assertFalse(partial_config.exists())
+            self.assertEqual(len(remove_calls), 1)
+            partial_config.write_bytes(b"foreign file")
+            foreign_info = partial_config.lstat()
+            foreign_root_info = types.SimpleNamespace(
+                st_mode=stat.S_IFREG | 0o644,
+                st_uid=0,
+                st_dev=foreign_info.st_dev,
+                st_ino=foreign_info.st_ino,
+            )
+            playwright_apt_scope.remove_partial_override(
+                partial_config,
+                (foreign_info.st_dev, foreign_info.st_ino + 1),
+                sudo_runner=remove_partial,
+                lstat=lambda _path: foreign_root_info,
+            )
+            self.assertTrue(partial_config.exists())
+            self.assertEqual(len(remove_calls), 1)
+
+        helper_source = (REPOSITORY_ROOT / "platform/tools/platform_playwright_apt_scope.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn('command_env.pop("APT_CONFIG", None)', helper_source)
+        create_offset = helper_source.index('set -C; : > "$1"')
+        identity_offset = helper_source.index("config_identity = (config_info.st_dev, config_info.st_ino)")
+        write_offset = helper_source.index('sudo_runner(["tee", str(config)], config_bytes)')
+        self.assertLess(create_offset, identity_offset)
+        self.assertLess(identity_offset, write_offset)
 
     def test_original_baseline_artifact_is_authenticated_before_candidate_execution(self) -> None:
         target = _job_block(self.source, "target-candidate-acceptance")

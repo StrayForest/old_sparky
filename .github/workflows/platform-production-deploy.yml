@@ -3422,7 +3422,7 @@ jobs:
         run: |
           set -euo pipefail
           printf 'CANDIDATE_PREP role=target phase=playwright_install event=start utc=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          ./node_modules/.bin/playwright install --with-deps chromium webkit
+          python3 "$GITHUB_WORKSPACE/platform/tools/platform_playwright_apt_scope.py" -- ./node_modules/.bin/playwright install --with-deps chromium webkit
           printf 'CANDIDATE_PREP role=target phase=playwright_install event=finish utc=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
       - name: Install candidate NSS tools
@@ -3948,7 +3948,7 @@ jobs:
         run: |
           set -euo pipefail
           printf 'CANDIDATE_PREP role=baseline phase=playwright_install event=start utc=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          ./node_modules/.bin/playwright install --with-deps chromium webkit
+          python3 "$GITHUB_WORKSPACE/platform/tools/platform_playwright_apt_scope.py" -- ./node_modules/.bin/playwright install --with-deps chromium webkit
           printf 'CANDIDATE_PREP role=baseline phase=playwright_install event=finish utc=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
       - name: Install baseline NSS tools

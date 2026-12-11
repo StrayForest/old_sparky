@@ -3109,7 +3109,7 @@ except lock.VerificationLockError as exc:
         )
         self.assertEqual(
             " ".join(webkit_dependency_step["run"].split()),
-            "platform/tools/platform_node.sh platform/apps/platform_web/node_modules/@playwright/test/cli.js install-deps webkit",
+            "python3 platform/tools/platform_playwright_apt_scope.py -- platform/tools/platform_node.sh platform/apps/platform_web/node_modules/@playwright/test/cli.js install-deps webkit",
         )
         self.assertLess(
             next(i for i, step in enumerate(web_steps) if step.get("name") == "Install locked web dependencies"),
@@ -3121,7 +3121,13 @@ except lock.VerificationLockError as exc:
         )
         self.assertIn("platform-web-build-${{ github.run_id }}-${{ github.run_attempt }}", " ".join(str(step) for step in web_core["steps"]))
         self.assertIn("platform-web-build-${{ github.run_id }}-${{ github.run_attempt }}", " ".join(str(step) for step in web_smoke["steps"]))
-        self.assertIn("install-deps chromium", " ".join(str(step) for step in web_smoke["steps"]))
+        chromium_dependency_step = next(
+            step for step in web_smoke["steps"] if step.get("name") == "Install pinned Chromium system dependencies"
+        )
+        self.assertEqual(
+            " ".join(chromium_dependency_step["run"].split()),
+            "python3 platform/tools/platform_playwright_apt_scope.py -- platform/tools/platform_node.sh platform/apps/platform_web/node_modules/@playwright/test/cli.js install-deps chromium",
+        )
         self.assertEqual(
             next(step for step in web_smoke["steps"] if step.get("name") == "Run exact smoke project pair on isolated runner")["run"],
             "python3 tools/platform_verify.py web-hermetic",
