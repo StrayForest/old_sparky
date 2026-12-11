@@ -2927,12 +2927,15 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         self.assertIn("needs.target-candidate-acceptance.result == 'success'", baseline)
 
     def test_playwright_apt_scope_is_closed_signed_and_sandbox_traversable(self) -> None:
-        source = b"""Types: deb
+        source = b"""## Ubuntu archive sources on the hosted runner.
+# This comment is ignored by apt's deb822 parser.
+Types: deb
 URIs: mirror+file:/etc/apt/apt-mirrors.txt
 Suites: noble noble-updates noble-backports
 Components: main universe restricted multiverse
 Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
 
+# Separate security stanza.
 Types: deb
 URIs: mirror+file:/etc/apt/apt-mirrors.txt
 Suites: noble-security

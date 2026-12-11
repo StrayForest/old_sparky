@@ -54,6 +54,8 @@ def _parse_deb822(data: bytes) -> list[dict[str, str]]:
     stanzas: list[dict[str, str]] = []
     stanza: dict[str, str] = {}
     for raw_line in text.splitlines():
+        if raw_line.startswith("#"):
+            continue
         if not raw_line.strip():
             if stanza:
                 stanzas.append(stanza)
