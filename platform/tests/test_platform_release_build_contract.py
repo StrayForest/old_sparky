@@ -503,6 +503,7 @@ class PlatformReleaseBuildContractTests(unittest.TestCase):
                 run_id,
                 attempt,
                 host_tools_sha,
+                "/fixture/extracted-bootstrap-release",
             ],
             input=isolated,
             text=True,
@@ -6535,10 +6536,10 @@ fail 'private lock detail must not cross the public channel'
             missing_shell = root / "missing-bash"
             self.assertFalse(missing_shell.exists())
             missing_spawn_runner, substitutions = runner.replace(
-                'command = ["/bin/bash", candidate,',
-                f"command = [{str(missing_shell)!r}, candidate,",
+                '"/bin/bash", candidate,',
+                f"{str(missing_shell)!r}, candidate,",
                 1,
-            ), runner.count('command = ["/bin/bash", candidate,')
+            ), runner.count('"/bin/bash", candidate,')
             self.assertEqual(substitutions, 1)
             spawn_failed, spawn_slug, spawn_dir = invoke(
                 missing_candidate,
