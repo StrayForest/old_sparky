@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import http.client
 from pathlib import Path
@@ -216,12 +217,18 @@ class CandidateNginxRenderedIntegrationTests(unittest.TestCase):
                     timeout=10,
                 )
                 _wait_for_status(https_port, "/", 200, process)
-                status, _, body = _https_request(https_port, "/api/v1/health/ready")
+                status, _, body = _wait_for_status(
+                    https_port, "/api/v1/health/ready", 200, process
+                )
                 self.assertEqual((status, body), (200, b"api-candidate"))
-                status, headers, body = _https_request(https_port, "/_next/static/candidate.txt")
+                status, headers, body = _wait_for_status(
+                    https_port, "/_next/static/candidate.txt", 200, process
+                )
                 self.assertEqual((status, body), (200, b"candidate-static\n"))
                 self.assertEqual(headers.get("cache-control"), "public, max-age=31536000, immutable")
-                status, headers, _ = _http_request(http_port, "/candidate")
+                status, headers, _ = _wait_for_status(
+                    http_port, "/candidate", 301, process, request=_http_request
+                )
                 self.assertEqual(status, 301)
                 self.assertEqual(headers.get("location"), "https://old-sparky.com/candidate")
             finally:
@@ -243,6 +250,45 @@ class CandidateNginxRenderedIntegrationTests(unittest.TestCase):
                 api_server.server_close()
                 web_server.server_close()
 
+    def test_wait_for_status_returns_the_accepted_response_without_repeating(self) -> None:
+        responses = [
+            (503, {"cache-control": "no-store"}, b"platform-origin-maintenance"),
+            (
+                200,
+                {"cache-control": "public, max-age=31536000, immutable"},
+                b"candidate-static\n",
+            ),
+        ]
+        requests: list[tuple[int, str]] = []
+
+        class RunningProcess:
+            def poll(self) -> None:
+                return None
+
+        def request(port: int, path: str) -> tuple[int, dict[str, str], bytes]:
+            requests.append((port, path))
+            return responses.pop(0)
+
+        accepted = _wait_for_status(
+            18443,
+            "/_next/static/candidate.txt",
+            200,
+            RunningProcess(),
+            request=request,
+        )
+
+        self.assertEqual(
+            accepted,
+            (
+                200,
+                {"cache-control": "public, max-age=31536000, immutable"},
+                b"candidate-static\n",
+            ),
+        )
+        self.assertEqual(
+            requests,
+            [(18443, "/_next/static/candidate.txt")] * 2,
+        )
 
 class _UpstreamHandler(BaseHTTPRequestHandler):
     response_body = b""
@@ -314,15 +360,23 @@ def _wait_for_listener(port: int, process: subprocess.Popen[str]) -> None:
     raise AssertionError(f"isolated Nginx did not bind loopback port {port}")
 
 
-def _wait_for_status(port: int, path: str, expected: int, process: subprocess.Popen[str]) -> None:
+def _wait_for_status(
+    port: int,
+    path: str,
+    expected: int,
+    process: subprocess.Popen[str],
+    *,
+    request: Callable[[int, str], tuple[int, dict[str, str], bytes]] = _https_request,
+) -> tuple[int, dict[str, str], bytes]:
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         if process.poll() is not None:
             raise AssertionError(f"isolated Nginx exited early with status {process.returncode}")
         try:
-            status, _, _ = _https_request(port, path)
+            response = request(port, path)
+            status, _, _ = response
             if status == expected:
-                return
+                return response
         except OSError:
             pass
         time.sleep(0.05)
