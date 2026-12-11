@@ -2059,7 +2059,7 @@ class WorkflowProvenanceTests(unittest.TestCase):
             {"no_op": True, "runtime_required": False},
         )
 
-        p_paths = [*host_paths, ".github/workflows/platform-production-deploy.yml"]
+        p_paths = [*host_paths, ".github/workflows/platform-host-tools-candidate.yml"]
         activated = classify(
             p_paths, event="push", branch="dev", target_sha=self.SHA
         )

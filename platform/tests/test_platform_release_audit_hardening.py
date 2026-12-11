@@ -1691,19 +1691,22 @@ class ReleaseHardeningContractTests(unittest.TestCase):
             workflow = path.read_text(encoding="utf-8")
             if "platform/tools/" in workflow:
                 if path.name == "platform-production-backup.yml":
-                    # This workflow consumes only the source-bound helper
-                    # bundle produced by the exact successful dev security
-                    # run; it deliberately does not checkout or execute a
-                    # workflow-branch tree.
-                    self.assertNotRegex(
+                    # The helper bytes are rederived from the exact source
+                    # checkout and compared with the downloaded bundle; the
+                    # workflow-branch tree is never treated as that source.
+                    self.assertRegex(
                         workflow,
-                        r"(?m)^\s+uses:\s*actions/checkout@",
+                        r"(?m)^\s+uses:\s*actions/checkout@[0-9a-f]{40}",
                         path.name,
                     )
+                    self.assertIn("ref: ${{ inputs.source_sha }}", workflow)
+                    self.assertIn('rev-parse HEAD)" = "$SOURCE_SHA"', workflow)
                     self.assertIn('run.get("event") != "push"', workflow)
                     self.assertIn('run.get("head_branch") != "dev"', workflow)
                     self.assertIn('run.get("head_sha") != source_sha', workflow)
-                    self.assertIn("gh attestation verify \"$bundle_path\"", workflow)
+                    self.assertNotIn("gh attestation verify", workflow)
+                    self.assertIn('row.get("digest", "")', workflow)
+                    self.assertIn('sha256sum "$artifact_dir/outer.zip"', workflow)
                     self.assertIn('manifest.get("source_sha") != source_sha', workflow)
                 else:
                     self.assertRegex(workflow, r"actions/checkout@[0-9a-f]{40}", path.name)

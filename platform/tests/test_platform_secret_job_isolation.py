@@ -46,6 +46,7 @@ class ProductionSecretJobIsolationTests(unittest.TestCase):
         self.assertIn('"$ci_build_root/platform/tools/platform_build_release.sh"', build_source)
         self.assertIn("actions/upload-artifact@", action_source)
         self.assertIn("value: ${{ steps.publish.outputs.artifact-id }}", action_source)
+        self.assertNotIn("actions/attest", action_source)
         for producer_name in ("build-release", "build-deploy-release"):
             producer = jobs[producer_name]
             self.assertIn(
@@ -53,13 +54,22 @@ class ProductionSecretJobIsolationTests(unittest.TestCase):
                 producer,
             )
             self.assertIn("artifact_id:", producer)
-            self.assertIn("id-token: write", producer)
-            self.assertIn("attestations: write", producer)
+            self.assertIn("actions: read", producer)
+            self.assertIn("contents: read", producer)
+            self.assertNotIn("id-token: write", producer)
+            self.assertNotIn("attestations: write", producer)
             self.assertNotRegex(producer, r"secrets\.PROD_SSH_")
             self.assertNotIn("environment: production", producer)
         self.assertIn("needs.host-capability-preflight.result == 'success'", jobs["preflight"])
         self.assertIn('/usr/bin/python3.12 -I -B "$HOST_TOOLS_DISPATCHER"', jobs["preflight"])
         self.assertNotIn("current/tools/platform_workflow_remote_dispatch.py", jobs["preflight"])
+        host_preflight = jobs["host-capability-preflight"]
+        self.assertIn("Rebind outer artifact and verify source-bound inner bundle before extraction", host_preflight)
+        self.assertIn('actions/artifacts/${HOST_TOOLS_ARTIFACT_ID}', host_preflight)
+        self.assertIn('actions/artifacts/${HOST_TOOLS_ARTIFACT_ID}/zip', host_preflight)
+        self.assertIn('workflow_run.get("head_sha") != source_sha', host_preflight)
+        self.assertIn('--expected-source-sha "$HOST_TOOLS_SHA"', host_preflight)
+        self.assertIn('--source-root "$GITHUB_WORKSPACE/host-tools-source"', host_preflight)
         self.assertIn("inputs.mode == 'deploy' || inputs.mode == 'preflight'", jobs["build-host-tools"])
         self.assertIn("inputs.mode == 'deploy' || inputs.mode == 'preflight'", jobs["host-capability-preflight"])
         self.assertIn("needs:\n      - validate-dispatch\n      - build-release", source)
@@ -322,14 +332,27 @@ class ProductionSecretJobIsolationTests(unittest.TestCase):
                     self.assertIn("path: target-source", body, f"{workflow_name}:{job_name}")
                     self.assertIn("needs.validate-dispatch.result == 'success'", body)
                     self.assertLess(
-                        body.index("Rebind outer artifact and attest exact inner bundle before extraction"),
+                        body.index("Rebind outer artifact and verify source-bound inner bundle before extraction"),
                         body.index("Validate root SSH identity and installed generation"),
+                    )
+                    self.assertIn('actions/artifacts/${HOST_TOOLS_ARTIFACT_ID}', body)
+                    self.assertIn('--expected-source-sha "$HOST_TOOLS_SHA"', body)
+                    self.assertIn('--source-root "$GITHUB_WORKSPACE/host-tools-source"', body)
+                    self.assertIn("workflow_run.get(\"head_sha\") != source_sha", body)
+                    self.assertNotIn("gh attestation verify", body)
+                    self.assertNotIn("attestations: write", body)
+                    self.assertIn(
+                        '/usr/bin/python3 -I -B "$GITHUB_WORKSPACE/host-tools-source/platform/tools/platform_host_tools_bundle.py" verify',
+                        body,
+                    )
+                    self.assertNotIn(
+                        '$GITHUB_WORKSPACE/target-source/platform/tools/platform_host_tools_bundle.py',
+                        body,
                     )
                     self.assertIn(
                         '"$GITHUB_WORKSPACE/target-source/platform/tools/platform_host_tools_installed_check.py"',
                         body,
                     )
-                    self.assertNotIn("platform_host_tools_bundle.py", body, f"{workflow_name}:{job_name}")
                 elif job_name == "cpu-diagnostic-pair":
                     self.assertIn("ref: ${{ env.TARGET_SHA }}", body)
                     self.assertIn("test \"$(git rev-parse HEAD)\" = \"$TARGET_SHA\"", body)

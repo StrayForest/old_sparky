@@ -4586,7 +4586,7 @@ class HostToolsBundleTests(unittest.TestCase):
                 "changed_source_paths": (
                     installer,
                     rollback,
-                    ".github/workflows/platform-production-deploy.yml",
+                    ".github/workflows/platform-host-tools-candidate.yml",
                 )
             },
             {

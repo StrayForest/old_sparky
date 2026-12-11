@@ -1759,7 +1759,7 @@ class PlatformReleaseBuildContractTests(unittest.TestCase):
         )
         outer_verification = self._workflow_step_run(
             workflow,
-            "Rebind outer artifact and attest exact inner bundle before extraction",
+            "Rebind outer artifact and verify source-bound inner bundle before extraction",
         )
         final_handoff = self._workflow_step_run(
             workflow, "Create closed host-tools handoff after final verification"
@@ -1774,19 +1774,25 @@ class PlatformReleaseBuildContractTests(unittest.TestCase):
                 "/actions/artifacts/${HOST_TOOLS_ARTIFACT_ID}/zip"
             ),
         )
-        self.assertIn("gh attestation verify", outer_verification)
+        self.assertNotIn("gh attestation verify", host_capability)
+        self.assertIn("HOST_TOOLS_ARTIFACT_DIGEST", outer_verification)
+        self.assertIn("sha256sum -c", outer_verification)
         self.assertIn('payload.get("digest") != digest', outer_verification)
         self.assertIn('workflow_run.get("id") != int(run_id)', outer_verification)
         self.assertIn('workflow_run.get("head_sha") != source_sha', outer_verification)
-        self.assertIn("runInvocationURI", final_handoff)
+        self.assertIn("--producer-workflow-path", final_handoff)
+        self.assertIn("--producer-run-attempt", final_handoff)
+        self.assertIn("--producer-job-id", final_handoff)
         self.assertIn(
             "actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs",
             final_handoff,
         )
         self.assertIn('row.get("run_attempt") == attempt', final_handoff)
         self.assertIn('row.get("conclusion") == "success"', final_handoff)
-        self.assertNotIn("actions/checkout@", host_preflight)
-        self.assertNotIn("platform_host_tools_bundle.py", host_preflight)
+        self.assertIn("platform_host_tools_bundle.py", host_preflight)
+        self.assertIn('--expected-source-sha "$HOST_TOOLS_SHA"', host_preflight)
+        self.assertIn('--source-root "$GITHUB_WORKSPACE/host-tools-source"', host_preflight)
+        self.assertIn('rev-parse HEAD)', host_preflight)
         self.assertIn("HOST_TOOLS_TOOLSET_VERSION", host_preflight)
         self.assertIn('test "$toolset_version" = "$HOST_TOOLS_TOOLSET_VERSION"', host_preflight)
         self.assertIn("production-host-tools-v3|production-host-tools-v4", host_preflight)

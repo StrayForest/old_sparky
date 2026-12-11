@@ -360,11 +360,28 @@ class CandidateWorkflowContractTests(unittest.TestCase):
             candidate_acceptance._sudo_python("pass")
         self.assertEqual(sudo.call_args.args[0][:3], ["sudo", "-n", "/usr/bin/python3"])
 
-    def test_signed_preflight_bundle_validator_accepts_v5_and_rejects_drift(self) -> None:
+    def test_source_bound_preflight_bundle_validator_accepts_v5_and_rejects_drift(self) -> None:
         preflight = _job_block(self.source, "host-capability-preflight")
-        self.assertLess(preflight.index("gh attestation verify"), preflight.index("Validate host-tools artifact envelope and bundle"))
-        self.assertIn('--signer-workflow StrayForest/old_sparky/.github/workflows/platform-production-deploy.yml', preflight)
-        self.assertIn('--source-digest "$TARGET_SHA"', preflight)
+        self.assertLess(
+            preflight.index("Rebind outer artifact and verify source-bound inner bundle before extraction"),
+            preflight.index("Validate host-tools artifact envelope and bundle"),
+        )
+        self.assertIn('actions/artifacts/${HOST_TOOLS_ARTIFACT_ID}', preflight)
+        self.assertIn('payload.get("id") != int(artifact_id)', preflight)
+        self.assertIn('payload.get("name") != artifact_name', preflight)
+        self.assertIn('payload.get("expired") is not False', preflight)
+        self.assertIn('payload.get("size_in_bytes") <= 0', preflight)
+        self.assertIn('payload.get("digest") != digest', preflight)
+        self.assertIn('workflow_run.get("id") != int(run_id)', preflight)
+        self.assertIn('workflow_run.get("head_sha") != source_sha', preflight)
+        self.assertIn('HOST_TOOLS_ARTIFACT_NAME: platform-host-tools-bundle-${{ github.run_id }}-${{ github.run_attempt }}', preflight)
+        self.assertIn('HOST_TOOLS_ARTIFACT_DIGEST: ${{ needs.build-host-tools.outputs.artifact_digest }}', preflight)
+        self.assertIn('printf \'%s  %s\\n\' "$outer_digest" "$outer_path" | sha256sum -c', preflight)
+        self.assertIn('sha256:[0-9a-f]{64}', preflight)
+        self.assertIn('--expected-source-sha "$HOST_TOOLS_SHA"', preflight)
+        self.assertIn('--source-root "$GITHUB_WORKSPACE/host-tools-source"', preflight)
+        self.assertIn('cmp -- "$artifact_contract_dir/$contract_file" "$verified_contract_dir/$contract_file"', preflight)
+        self.assertNotIn("gh attestation verify", preflight)
         self.assertIn('"candidate_release_control"', preflight)
         self.assertIn('"max_file_count": 43 if version == "production-host-tools-v5" else 32', preflight)
         self.assertIn('"max_file_count": 43 if expected_toolset_version == "production-host-tools-v5" else 32', self.source)

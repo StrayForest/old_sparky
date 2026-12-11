@@ -773,6 +773,8 @@ class PlatformCiClassifierTests(unittest.TestCase):
             "platform/tools/platform_verify.py",
             "platform/tools/platform_verify_contract.py",
             "platform/tests/test_platform_host_tools_bundle.py",
+            "platform/tests/test_platform_candidate_workflow_contract.py",
+            "platform/tests/test_platform_secret_job_isolation.py",
             "platform/tests/test_platform_recovery_bootstrap.py",
             "platform/tests/test_platform_release_build_contract.py",
             "platform/tests/test_platform_release_capture_probe.py",
@@ -828,7 +830,6 @@ class PlatformCiClassifierTests(unittest.TestCase):
             "platform/tools/platform_candidate_acceptance.py",
             "platform/tools/platform_candidate_baseline.py",
             "platform/tools/platform_candidate_qa_fixtures.py",
-            "platform/tests/test_platform_candidate_workflow_contract.py",
         ):
             self.assertNotIn(p_only, HOST_TOOLS_PROVISIONING_FILES)
         files = sorted(HOST_TOOLS_PROVISIONING_FILES | {"platform/docs/deployment-runbook.md"})
@@ -856,10 +857,12 @@ class PlatformCiClassifierTests(unittest.TestCase):
             ".github/workflows/platform-security.yml",
             "platform/tests/test_platform_backup_probe_workflow_contract.py",
             "platform/tests/test_platform_candidate_acceptance_receipt.py",
+            "platform/tests/test_platform_candidate_workflow_contract.py",
             "platform/tests/test_platform_host_tools_bundle.py",
             "platform/tests/test_platform_live_qa_wrappers.py",
             "platform/tests/test_platform_recovery_workflow_caller.py",
             "platform/tests/test_platform_release_build_contract.py",
+            "platform/tests/test_platform_secret_job_isolation.py",
             "platform/tests/test_platform_verification_contract.py",
             "platform/tools/platform_host_tools_bundle.py",
             "platform/tools/platform_host_tools_provision_operator.py",
