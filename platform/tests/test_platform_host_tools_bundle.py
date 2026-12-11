@@ -4943,7 +4943,7 @@ class HostToolsBundleTests(unittest.TestCase):
             root = Path(temporary)
             source = self._source_fixture(root)
             inner = root / "platform-host-tools-bundle.zip"
-            summary = bundle.build_bundle(source, c_sha, inner)
+            bundle.build_bundle(source, c_sha, inner)
             verified = bundle.verify_bundle(
                 inner, expected_source_sha=c_sha, source_root=source,
             )
