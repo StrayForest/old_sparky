@@ -9,6 +9,7 @@ owns the larger transaction and supplies the exact proof needed to reopen.
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import http.client
 import importlib.util
@@ -45,6 +46,28 @@ PROCESS_ROOT = Path("/proc")
 CGROUP_ROOT = Path("/sys/fs/cgroup")
 MAX_DRAIN_TIMEOUT = 600
 MAX_SAFE_READ_BYTES = 8 * 1024 * 1024
+MAX_PRIVATE_DIAGNOSTIC_BYTES = 2048
+GATE_DIAGNOSTIC_PHASES = frozenset({
+    "close_precondition",
+    "transaction_precondition",
+    "close_receipt_parse",
+    "close_transaction_binding",
+    "active_vhost_validation",
+    "nginx_generation_inventory",
+    "close_intent_write",
+    "snippet_write",
+    "maintenance_vhost_write",
+    "nginx_config_test",
+    "maintenance_dump_check",
+    "nginx_generation_replace",
+    "closed_generation_verify",
+    "closed_receipt_write",
+    "verify_closed_precondition",
+    "verify_closed_generation",
+    "unknown",
+})
+GATE_DIAGNOSTIC_ENABLED = False
+GATE_DIAGNOSTIC_PHASE = "unknown"
 RECEIPT_SCHEMA = 2
 HOST_PROOF_NAME = ".candidate-host-gate.json"
 HOST_PROOF_SCHEMA = 2
@@ -79,6 +102,26 @@ CANDIDATE_READINESS_DIRECTIVES = (
     "include /etc/nginx/snippets/deadlock-platform-security-headers.conf",
     'add_header Cache-Control "no-store" always',
 )
+
+
+def _set_gate_diagnostic_phase(phase: str) -> None:
+    global GATE_DIAGNOSTIC_PHASE
+    GATE_DIAGNOSTIC_PHASE = phase if phase in GATE_DIAGNOSTIC_PHASES else "unknown"
+
+
+def _emit_private_gate_detail(kind: str, data: bytes) -> None:
+    """Emit bounded, single-line detail for the supervisor's private capture only."""
+    allowed_kinds = {"validator_error", "command_stderr"}
+    if kind not in allowed_kinds:
+        kind = "validator_error"
+    sample = data[:MAX_PRIVATE_DIAGNOSTIC_BYTES]
+    encoded = base64.b64encode(sample).decode("ascii")
+    print(
+        "RELEASE_GATE_PRIVATE_DETAIL schema=1 kind={} bytes={} truncated={} base64={}".format(
+            kind, len(sample), str(len(data) > len(sample)).lower(), encoded
+        ),
+        file=sys.stderr,
+    )
 REQUIRED_HOST_CHECKS = (
     "api_health_live",
     "api_health_ready",
@@ -559,8 +602,13 @@ def _run(command: list[str], *, timeout: float) -> str:
             env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C", "LC_ALL": "C"},
         )
     except subprocess.TimeoutExpired as exc:
+        if GATE_DIAGNOSTIC_ENABLED and isinstance(exc.stderr, (str, bytes)):
+            detail = exc.stderr if isinstance(exc.stderr, bytes) else exc.stderr.encode("utf-8", errors="replace")
+            _emit_private_gate_detail("command_stderr", detail)
         raise GateError("A bounded Nginx gate command timed out") from exc
     if result.returncode:
+        if GATE_DIAGNOSTIC_ENABLED:
+            _emit_private_gate_detail("command_stderr", result.stderr.encode("utf-8", errors="replace"))
         raise GateError(f"Nginx gate command failed ({Path(command[0]).name})")
     return result.stdout
 
@@ -969,8 +1017,13 @@ def _check_config_dump(*, maintenance: bool, candidate: bool = False) -> tuple[s
             env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C", "LC_ALL": "C"},
         )
     except subprocess.TimeoutExpired as exc:
+        if GATE_DIAGNOSTIC_ENABLED and isinstance(exc.stderr, (str, bytes)):
+            detail = exc.stderr if isinstance(exc.stderr, bytes) else exc.stderr.encode("utf-8", errors="replace")
+            _emit_private_gate_detail("command_stderr", detail)
         raise GateError("Nginx config dump timed out safely") from exc
     if result.returncode:
+        if GATE_DIAGNOSTIC_ENABLED:
+            _emit_private_gate_detail("command_stderr", result.stderr.encode("utf-8", errors="replace"))
         raise GateError("Nginx config dump failed")
     dumped = result.stdout + "\n" + result.stderr
     inventory = _validate_public_config_dump(dumped, maintenance=maintenance, candidate=candidate)
@@ -2426,6 +2479,7 @@ def close_gate(
     receipt_path: Path,
     drain_timeout_seconds: int,
 ) -> dict[str, Any]:
+    _set_gate_diagnostic_phase("close_precondition")
     if os.geteuid() != 0:
         raise GateError("Public gate operations require root")
     if not 1 <= drain_timeout_seconds <= MAX_DRAIN_TIMEOUT:
@@ -2435,6 +2489,7 @@ def close_gate(
     old_root = _parse_pointer_argument(expected_current, app)
     previous_root = _parse_pointer_argument(expected_previous, app)
     state, state_raw = _transaction_state(transaction_state_path, app)
+    _set_gate_diagnostic_phase("transaction_precondition")
     if not _is_hex(state.get("baseline_compatibility_receipt_sha256"), (64,)):
         raise GateError("Transaction has no exact baseline compatibility receipt binding")
     if not _is_hex(state.get("baseline_ci_receipt_sha256"), (64,)):
@@ -2463,6 +2518,7 @@ def close_gate(
     resuming: dict[str, Any] | None = None
     prior_open_digest: str | None = None
     closed_forward: tuple[dict[str, Any], bytes] | None = None
+    _set_gate_diagnostic_phase("close_receipt_parse")
     if receipt_path.exists() or receipt_path.is_symlink():
         prior_raw, _prior_stat = _read_regular(receipt_path, expected_owner=0)
         existing = _load_receipt(receipt_path)
@@ -2504,6 +2560,7 @@ def close_gate(
             prior_open_digest = existing.get("prior_open_receipt_sha256")
         else:
             raise GateError("A public gate receipt already exists; recover it before closing again")
+    _set_gate_diagnostic_phase("close_transaction_binding")
     if _pointer_target(app, "current") != old_root or _pointer_target(app, "previous") != previous_root:
         raise GateError("Release pointers do not match the expected pre-quiesce identities")
     target_path, target_source, target_artifact, target_ci_receipt = _transaction_candidate_identity(state)
@@ -2525,6 +2582,7 @@ def close_gate(
                 app, state, state_raw, closed_forward[0], closed_forward[1],
                 current=old_root, previous=cast(Path, previous_root),
             )
+    _set_gate_diagnostic_phase("active_vhost_validation")
     _check_enabled_link()
     old_config, old_stat = _read_regular(VHOST_AVAILABLE, expected_owner=0)
     if stat.S_IMODE(old_stat.st_mode) & 0o022:
@@ -2562,10 +2620,12 @@ def close_gate(
                 before.get("device"), before.get("inode")
             ):
                 raise GateError("Interrupted Nginx gate has unexpected active-vhost drift")
+            _set_gate_diagnostic_phase("maintenance_vhost_write")
             _write_vhost_if_unchanged(active_stat, active_digest, maintenance)
         # A closing intent may outlive a master generation. The unit stop below
         # establishes a fresh cgroup-empty boundary; old_workers is diagnostic
         # only and never authorizes activation.
+        _set_gate_diagnostic_phase("nginx_generation_inventory")
         try:
             properties, _digest, master = _nginx_unit_identity(active=True)
             old_workers = _workers(master)
@@ -2578,6 +2638,7 @@ def close_gate(
             master = int(resuming.get("nginx_master_pid", 0))
             old_workers = {}
     else:
+        _set_gate_diagnostic_phase("nginx_generation_inventory")
         _unit_properties, _unit_digest, master = _nginx_unit_identity(active=True)
         old_workers = _workers(master)
         intent = {
@@ -2612,14 +2673,21 @@ def close_gate(
             "created_unix_ns": time.time_ns(),
         }
         # Durable intent precedes every on-disk Nginx mutation.
+        _set_gate_diagnostic_phase("close_intent_write")
         _atomic_private_json(receipt_path, intent)
+        _set_gate_diagnostic_phase("snippet_write")
         _atomic_write_root_file(PUBLIC_GATE_SNIPPET, PUBLIC_GATE_CLOSED_BYTES)
+        _set_gate_diagnostic_phase("maintenance_vhost_write")
         _write_vhost_if_unchanged(old_stat, _sha256(old_config), maintenance)
+    _set_gate_diagnostic_phase("snippet_write")
     _atomic_write_root_file(PUBLIC_GATE_SNIPPET, PUBLIC_GATE_CLOSED_BYTES)
+    _set_gate_diagnostic_phase("nginx_config_test")
     _run([NGINX_BIN, "-t"], timeout=30)
+    _set_gate_diagnostic_phase("maintenance_dump_check")
     _check_config_dump(maintenance=True)
     # Stop the old master generation before starting from the persistent closed
     # config. This closes the respawn window between worker enumeration and reload.
+    _set_gate_diagnostic_phase("nginx_generation_replace")
     generation_proof = _replace_nginx_generation_with_closed_config(
         drain_timeout_seconds,
         candidate=candidate_exists,
@@ -2628,6 +2696,7 @@ def close_gate(
     )
     # Disk parsing is only one part of closure; live probes and exact old-worker
     # exit prove the loaded generation actually denies every tested route.
+    _set_gate_diagnostic_phase("closed_generation_verify")
     result = dict(intent)
     result["state"] = "closed"
     result["closed_unix_ns"] = time.time_ns()
@@ -2636,6 +2705,7 @@ def close_gate(
     result["closed_receipt_sha256"] = _sha256(intent_bytes)
     result["gate_snippet_current_identity"] = _file_identity(PUBLIC_GATE_SNIPPET)
     result["nginx_generation_stop_proof"] = generation_proof
+    _set_gate_diagnostic_phase("closed_receipt_write")
     _atomic_private_json(receipt_path, result)
     final_receipt, _ = _read_regular(receipt_path, expected_owner=0)
     result["receipt_sha256"] = _sha256(final_receipt)
@@ -2666,6 +2736,7 @@ def verify_closed(
     transaction_state_path: Path,
     receipt_path: Path,
 ) -> dict[str, Any]:
+    _set_gate_diagnostic_phase("verify_closed_precondition")
     receipt = _load_receipt(receipt_path)
     app = _checked_absolute_directory(app_dir)
     state, _ = _transaction_state(transaction_state_path, app)
@@ -2752,6 +2823,7 @@ def verify_closed(
     if expected_vhost_identity != _file_identity(VHOST_AVAILABLE):
         raise GateError("Maintenance vhost identity drifted after closure")
     _check_enabled_link()
+    _set_gate_diagnostic_phase("verify_closed_generation")
     _run([NGINX_BIN, "-t"], timeout=30)
     _check_config_dump(maintenance=True)
     proof = (
@@ -3137,15 +3209,20 @@ def _replace_nginx_generation_with_closed_config(
     else:
         if expected_master is not None and old_master != expected_master:
             raise GateError("Nginx master generation changed before maintenance closure")
+        _set_gate_diagnostic_phase("nginx_generation_replace")
         _run([SYSTEMCTL_BIN, "stop", "nginx.service"], timeout=timeout)
         stopped, stopped_digest, _ = _nginx_unit_identity(active=False)
         if stopped_digest != unit_digest:
             raise GateError("Dedicated Nginx unit changed during maintenance closure")
         _assert_nginx_unit_generation_absent(stopped)
         _assert_public_listeners_absent()
+    _set_gate_diagnostic_phase("nginx_config_test")
     _run([NGINX_BIN, "-t"], timeout=30)
+    _set_gate_diagnostic_phase("maintenance_dump_check")
     _check_config_dump(maintenance=True, candidate=candidate)
+    _set_gate_diagnostic_phase("nginx_generation_replace")
     _run([SYSTEMCTL_BIN, "start", "nginx.service"], timeout=timeout)
+    _set_gate_diagnostic_phase("closed_generation_verify")
     _wait_for_active_closed_nginx(unit_digest, timeout)
     _local_probes()
     return {
@@ -3704,6 +3781,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             command.add_argument("--candidate-source-sha", required=True)
             command.add_argument("--candidate-artifact-sha256", required=True)
             command.add_argument("--drain-timeout-seconds", type=int, required=True)
+            command.add_argument("--diagnostic", action="store_true")
+        elif name == "verify-closed":
+            command.add_argument("--diagnostic", action="store_true")
         elif name == "stage-candidate-public":
             command.add_argument("--drain-timeout-seconds", type=int, required=True)
         elif name == "open":
@@ -3724,8 +3804,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
+    global GATE_DIAGNOSTIC_ENABLED, GATE_DIAGNOSTIC_PHASE
+    GATE_DIAGNOSTIC_ENABLED = False
+    GATE_DIAGNOSTIC_PHASE = "unknown"
     try:
         args = parse_args(argv)
+        GATE_DIAGNOSTIC_ENABLED = bool(getattr(args, "diagnostic", False))
+        GATE_DIAGNOSTIC_PHASE = "unknown"
         if args.command == "close":
             result = close_gate(
                 app_dir=args.app_dir,
@@ -3795,9 +3880,20 @@ def main(argv: list[str] | None = None) -> int:
                 sort_keys=True,
             )
         )
+        GATE_DIAGNOSTIC_ENABLED = False
         return 0
     except (GateError, OSError, ValueError, subprocess.SubprocessError) as exc:
-        print(f"public gate failed: {exc}", file=sys.stderr)
+        if GATE_DIAGNOSTIC_ENABLED:
+            phase = GATE_DIAGNOSTIC_PHASE if GATE_DIAGNOSTIC_PHASE in GATE_DIAGNOSTIC_PHASES else "unknown"
+            print(
+                f"RELEASE_GATE_DIAG schema=1 status=failed phase={phase}",
+                file=sys.stderr,
+            )
+            _emit_private_gate_detail("validator_error", str(exc).encode("utf-8", errors="replace"))
+            print("public gate failed: diagnostic captured", file=sys.stderr)
+        else:
+            print(f"public gate failed: {exc}", file=sys.stderr)
+        GATE_DIAGNOSTIC_ENABLED = False
         return 1
 
 

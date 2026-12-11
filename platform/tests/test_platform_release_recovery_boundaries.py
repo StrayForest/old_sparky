@@ -8111,6 +8111,136 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         )
         self.assertEqual((self.root / "systemctl.log").read_text(), "")
 
+    def test_first_quiesce_gate_diagnostics_are_closed_and_preserve_success_path(self) -> None:
+        """Exercise the real first-quiesce caller with isolated tool doubles."""
+
+        source = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+
+        def function_slice(name: str, next_marker: str) -> str:
+            start = source.index(f"{name}() {{")
+            return source[start:source.index(next_marker, start)]
+
+        report = function_slice("report_candidate_gate_failure", "\nwhile [[ $# -gt 0 ]]")
+        ensure = function_slice("ensure_public_gate_closed", "\nverify_quiesce_receipt() {")
+        quiesce = function_slice("quiesce_runtime_writers", "\noriginal_current_from_transaction() {")
+        self.assertIn(
+            "ensure_public_gate_closed || {\n    public_status failed candidate_gate >&2\n    return 1\n  }",
+            quiesce,
+        )
+
+        shared = self.root / "shared"
+        shared.mkdir()
+        state_path = shared / ".release-operation.json"
+        gate_path = shared / ".release-public-gate.json"
+        public_gate_tool = self.root / "platform_nginx_public_gate.py"
+        transaction_tool = self.root / "platform_release_transaction.py"
+        call_log = self.root / "gate-calls.log"
+        public_gate_tool.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "args=sys.argv[1:]\n"
+            "diagnostic='--diagnostic' in args\n"
+            "args=[item for item in args if item != '--diagnostic']\n"
+            "command=args[0]\n"
+            "options=dict(zip(args[1::2], args[2::2]))\n"
+            "with open(os.environ['TEST_GATE_CALL_LOG'], 'a', encoding='ascii') as f: f.write(command+'\\n')\n"
+            "if os.environ.get('TEST_GATE_FAILURE') == command: raise SystemExit(17)\n"
+            "if command == 'close':\n"
+            "    if not diagnostic or options.get('--expected-current') != '/fixture/current': raise SystemExit(18)\n"
+            "    with open(options['--receipt'], 'w', encoding='ascii') as f: json.dump({'state':'closed'}, f)\n"
+            "elif command == 'verify-closed' and not diagnostic: raise SystemExit(19)\n",
+            encoding="ascii",
+        )
+        public_gate_tool.chmod(0o755)
+        public_gate_tool_bytes = public_gate_tool.read_bytes()
+        transaction_tool.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, sys\n"
+            "command=sys.argv[1]\n"
+            "with open(os.environ['TEST_GATE_CALL_LOG'], 'a', encoding='ascii') as f: f.write(command+'\\n')\n"
+            "if command == 'bind-public-gate-close' and os.environ.get('TEST_GATE_FAILURE') == 'bind': raise SystemExit(23)\n",
+            encoding="ascii",
+        )
+        transaction_tool.chmod(0o755)
+        shell = self.root / "first-quiesce-gate-fixture.sh"
+        shell.write_text(
+            "set +e\n" + report
+            + "\npublic_status() { printf 'RELEASE_DEPLOY schema=1 status=%s class=%s\\n' \"$1\" \"$2\"; }\n"
+            + ensure
+            + "\nquiesce_receipt_exists() { return 1; }\n"
+            + "transaction_exists() { return 1; }\n"
+            + "capture_pre_migration_service_state() { return 0; }\n"
+            + "prepare_quiesce_receipt() { return 0; }\n"
+            + "verify_quiesce_receipt() { return 0; }\n"
+            + quiesce
+            + "\nquiesce_runtime_writers\nresult=$?\nprintf 'CALLER_EXIT=%s\\n' \"$result\"\nexit 0\n",
+            encoding="utf-8",
+        )
+
+        def run_case(
+            *, failure: str = "", state_bytes: bytes = b'{"current_before":"/fixture/current","previous_before":null}\n',
+            gate_bytes: bytes | None = None, omit_tool: bool = False,
+        ) -> subprocess.CompletedProcess[str]:
+            state_path.write_bytes(state_bytes)
+            state_path.chmod(0o600)
+            if gate_bytes is None:
+                gate_path.unlink(missing_ok=True)
+            else:
+                gate_path.write_bytes(gate_bytes)
+                gate_path.chmod(0o600)
+            if omit_tool:
+                public_gate_tool.unlink(missing_ok=True)
+            else:
+                public_gate_tool.write_bytes(public_gate_tool_bytes)
+                public_gate_tool.chmod(0o755)
+            call_log.unlink(missing_ok=True)
+            environment = os.environ.copy()
+            environment.update({
+                "PUBLIC_GATE_TOOL": str(public_gate_tool),
+                "TRANSACTION_TOOL": str(transaction_tool),
+                "TRANSACTION_STATE": str(state_path),
+                "SHARED_DIR": str(shared),
+                "APP_DIR": str(self.root / "app"),
+                "CANDIDATE_HINT": str(self.root / "releases" / "candidate"),
+                "CANDIDATE_SOURCE_SHA": "a" * 40,
+                "CANDIDATE_ARTIFACT_SHA256": "b" * 64,
+                "WRITERS_QUIESCED": "0",
+                "INITIAL_INSTALL": "1",
+                "TEST_GATE_FAILURE": failure,
+                "TEST_GATE_CALL_LOG": str(call_log),
+            })
+            return subprocess.run(
+                ["/bin/bash", str(shell)], cwd=self.root, env=environment,
+                text=True, capture_output=True, timeout=5, check=False,
+            )
+
+        cases = (
+            ("tool_missing_or_unsafe", {"omit_tool": True}),
+            ("transaction_parse", {"state_bytes": b"not-json\n"}),
+            ("gate_receipt_parse", {"gate_bytes": b"not-json\n"}),
+            ("close", {"failure": "close"}),
+            ("bind", {"failure": "bind"}),
+            ("verify", {"failure": "verify-closed"}),
+        )
+        for phase, options in cases:
+            with self.subTest(phase=phase):
+                result = run_case(**options)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("CALLER_EXIT=1", result.stdout)
+                self.assertIn(
+                    f"RELEASE_DEPLOY_DIAG schema=1 status=failed stage=public_gate_close phase={phase}",
+                    result.stderr,
+                )
+                self.assertIn("RELEASE_DEPLOY schema=1 status=failed class=candidate_gate", result.stderr)
+
+        success = run_case()
+        self.assertEqual(success.returncode, 0, success.stderr)
+        self.assertIn("CALLER_EXIT=0", success.stdout)
+        self.assertNotIn("RELEASE_DEPLOY_DIAG", success.stderr)
+        self.assertEqual(call_log.read_text(encoding="ascii").splitlines(), [
+            "close", "bind-public-gate-close", "verify-closed",
+        ])
+
     def test_killed_release_body_cannot_leave_a_background_child_holding_lock(
         self,
     ) -> None:
@@ -11351,6 +11481,8 @@ args = sys.argv[1:] if __name__ == '__main__' else [
     '--receipt', '/tmp/shared/.release-public-gate.json',
     '--drain-timeout-seconds', '1',
 ]
+if '--diagnostic' in args:
+    args = [argument for argument in args if argument != '--diagnostic']
 if not args:
     raise SystemExit(2)
 command = args[0]

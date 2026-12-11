@@ -892,21 +892,57 @@ server {
             mock.patch.object(MODULE, "_nginx_unit_identity", return_value=({"ActiveState": "active"}, "a" * 64, 10)),
             mock.patch.object(MODULE, "_atomic_private_json", side_effect=persist),
             mock.patch.object(MODULE, "_write_vhost_if_unchanged", side_effect=mutate),
-            mock.patch.object(MODULE, "_run", side_effect=MODULE.GateError("simulated reload interruption")),
+            mock.patch.object(
+                MODULE.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess(
+                    [MODULE.NGINX_BIN, "-t"], 1, "", "synthetic nginx config failure secret-sentinel"
+                ),
+            ),
         ):
-            with self.assertRaisesRegex(MODULE.GateError, "simulated reload interruption"):
-                MODULE.close_gate(
-                    app_dir=app,
-                    expected_current=str(old),
-                    expected_previous="none",
-                    candidate_release=candidate,
-                    candidate_source_sha="b" * 40,
-                    candidate_artifact_sha256="c" * 64,
-                    transaction_state_path=transaction_path,
-                    receipt_path=receipt_path,
-                    drain_timeout_seconds=30,
-                )
+            stderr = io.StringIO()
+            stdout = io.StringIO()
+            with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(stdout):
+                result = MODULE.main([
+                    "close", "--diagnostic",
+                    "--app-dir", str(app),
+                    "--expected-current", str(old),
+                    "--expected-previous", "none",
+                    "--candidate-release", str(candidate),
+                    "--candidate-source-sha", "b" * 40,
+                    "--candidate-artifact-sha256", "c" * 64,
+                    "--transaction-state", str(transaction_path),
+                    "--receipt", str(receipt_path),
+                    "--drain-timeout-seconds", "30",
+                ])
         self.assertEqual(events, [("intent", "closing"), ("vhost", "maintenance")])
+        self.assertEqual(result, 1)
+        self.assertEqual(stdout.getvalue(), "")
+        diagnostic = stderr.getvalue()
+        self.assertIn(
+            "RELEASE_GATE_DIAG schema=1 status=failed phase=nginx_config_test\n",
+            diagnostic,
+        )
+        self.assertNotIn("secret-sentinel", diagnostic)
+        detail_line = next(
+            line for line in diagnostic.splitlines()
+            if line.startswith("RELEASE_GATE_PRIVATE_DETAIL schema=1 kind=command_stderr ")
+        )
+        encoded = detail_line.rsplit(" base64=", 1)[1]
+        self.assertLessEqual(len(encoded), 2800)
+        self.assertEqual(
+            __import__("base64").b64decode(encoded),
+            b"synthetic nginx config failure secret-sentinel",
+        )
+        self.assertIn("public gate failed: diagnostic captured", diagnostic)
+
+    def test_private_gate_detail_is_bounded_and_reports_truncation(self) -> None:
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            MODULE._emit_private_gate_detail("command_stderr", b"x" * 3000)
+        line = stderr.getvalue().strip()
+        self.assertIn("bytes=2048 truncated=true", line)
+        self.assertNotIn("x" * 64, line)
 
     def test_new_install_supersedes_opened_p_with_independent_baseline_ci_identity(self) -> None:
         with tempfile.TemporaryDirectory(dir="/root") as raw_root:

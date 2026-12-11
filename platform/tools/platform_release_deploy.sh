@@ -71,6 +71,16 @@ report_candidate_gate_failure() {
       esac
       printf 'RELEASE_DEPLOY_DIAG schema=1 status=failed stage=quiet_preflight phase=%s\n' "$phase" >&2
       ;;
+    public_gate_close)
+      case "$phase" in
+        tool_missing_or_unsafe|transaction_parse|gate_receipt_parse|close|bind|verify)
+          ;;
+        *)
+          phase="unknown"
+          ;;
+      esac
+      printf 'RELEASE_DEPLOY_DIAG schema=1 status=failed stage=public_gate_close phase=%s\n' "$phase" >&2
+      ;;
     *)
       printf 'RELEASE_DEPLOY_DIAG schema=1 status=failed stage=unknown\n' >&2
       ;;
@@ -1398,6 +1408,7 @@ PY
 ensure_public_gate_closed() {
   local expected_current expected_previous gate_receipt
   [[ -f "$PUBLIC_GATE_TOOL" && ! -L "$PUBLIC_GATE_TOOL" ]] || {
+    report_candidate_gate_failure public_gate_close tool_missing_or_unsafe
     public_status failed candidate_gate >&2
     return 1
   }
@@ -1411,7 +1422,10 @@ except (OSError, UnicodeError, json.JSONDecodeError):
 target=value.get("current_before")
 print(target if isinstance(target,str) else "none")
 PY
-)" || return 1
+  )" || {
+    report_candidate_gate_failure public_gate_close transaction_parse
+    return 1
+  }
   expected_previous="$(/usr/bin/python3 -I - "$TRANSACTION_STATE" <<'PY'
 import json, sys
 from pathlib import Path
@@ -1422,7 +1436,10 @@ except (OSError, UnicodeError, json.JSONDecodeError):
 target=value.get("previous_before")
 print(target if isinstance(target,str) else "none")
 PY
-)" || return 1
+  )" || {
+    report_candidate_gate_failure public_gate_close transaction_parse
+    return 1
+  }
   gate_receipt="$SHARED_DIR/.release-public-gate.json"
   if [[ -e "$gate_receipt" || -L "$gate_receipt" ]]; then
     local gate_state
@@ -1437,36 +1454,57 @@ if not isinstance(value, dict):
     raise SystemExit(1)
 print(value.get("state", ""))
 PY
-)" || return 1
+    )" || {
+      report_candidate_gate_failure public_gate_close gate_receipt_parse
+      return 1
+    }
     if [[ "$gate_state" == closing ]]; then
-      /usr/bin/python3 -I -B "$PUBLIC_GATE_TOOL" close \
+      /usr/bin/python3 -I -B "$PUBLIC_GATE_TOOL" close --diagnostic \
         --app-dir "$APP_DIR" --expected-current "$expected_current" \
         --expected-previous "$expected_previous" --candidate-release "$CANDIDATE_HINT" \
         --candidate-source-sha "$CANDIDATE_SOURCE_SHA" \
         --candidate-artifact-sha256 "$CANDIDATE_ARTIFACT_SHA256" \
         --transaction-state "$TRANSACTION_STATE" --receipt "$gate_receipt" \
-        --drain-timeout-seconds 120 >/dev/null 2>/dev/null || return 1
+        --drain-timeout-seconds 120 >/dev/null || {
+          report_candidate_gate_failure public_gate_close close
+          return 1
+        }
     fi
     /usr/bin/python3 -I "$TRANSACTION_TOOL" bind-public-gate-close \
-      --state "$TRANSACTION_STATE" --gate-receipt "$gate_receipt" >/dev/null 2>/dev/null || return 1
-    /usr/bin/python3 -I -B "$PUBLIC_GATE_TOOL" verify-closed \
+      --state "$TRANSACTION_STATE" --gate-receipt "$gate_receipt" >/dev/null || {
+        report_candidate_gate_failure public_gate_close bind
+        return 1
+      }
+    /usr/bin/python3 -I -B "$PUBLIC_GATE_TOOL" verify-closed --diagnostic \
       --app-dir "$APP_DIR" --expected-current "$expected_current" \
       --expected-previous "$expected_previous" --candidate-release "$CANDIDATE_HINT" \
-      --transaction-state "$TRANSACTION_STATE" --receipt "$gate_receipt" >/dev/null 2>/dev/null || return 1
+      --transaction-state "$TRANSACTION_STATE" --receipt "$gate_receipt" >/dev/null || {
+        report_candidate_gate_failure public_gate_close verify
+        return 1
+      }
   else
-    /usr/bin/python3 -I -B "$PUBLIC_GATE_TOOL" close \
+    /usr/bin/python3 -I -B "$PUBLIC_GATE_TOOL" close --diagnostic \
       --app-dir "$APP_DIR" --expected-current "$expected_current" \
       --expected-previous "$expected_previous" --candidate-release "$CANDIDATE_HINT" \
       --candidate-source-sha "$CANDIDATE_SOURCE_SHA" \
       --candidate-artifact-sha256 "$CANDIDATE_ARTIFACT_SHA256" \
       --transaction-state "$TRANSACTION_STATE" --receipt "$gate_receipt" \
-      --drain-timeout-seconds 120 >/dev/null 2>/dev/null || return 1
+      --drain-timeout-seconds 120 >/dev/null || {
+        report_candidate_gate_failure public_gate_close close
+        return 1
+      }
     /usr/bin/python3 -I "$TRANSACTION_TOOL" bind-public-gate-close \
-      --state "$TRANSACTION_STATE" --gate-receipt "$gate_receipt" >/dev/null 2>/dev/null || return 1
-    /usr/bin/python3 -I -B "$PUBLIC_GATE_TOOL" verify-closed \
+      --state "$TRANSACTION_STATE" --gate-receipt "$gate_receipt" >/dev/null || {
+        report_candidate_gate_failure public_gate_close bind
+        return 1
+      }
+    /usr/bin/python3 -I -B "$PUBLIC_GATE_TOOL" verify-closed --diagnostic \
       --app-dir "$APP_DIR" --expected-current "$expected_current" \
       --expected-previous "$expected_previous" --candidate-release "$CANDIDATE_HINT" \
-      --transaction-state "$TRANSACTION_STATE" --receipt "$gate_receipt" >/dev/null 2>/dev/null || return 1
+      --transaction-state "$TRANSACTION_STATE" --receipt "$gate_receipt" >/dev/null || {
+        report_candidate_gate_failure public_gate_close verify
+        return 1
+      }
   fi
 }
 
