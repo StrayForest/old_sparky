@@ -255,6 +255,14 @@ def _is_hex(value: object, lengths: tuple[int, ...]) -> bool:
     )
 
 
+def _is_sha256_digest(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", value) is not None
+
+
+def _is_proof_digest(value: object) -> bool:
+    return _is_hex(value, (64,)) or _is_sha256_digest(value)
+
+
 def _checked_directory(path: Path, *, owner: int | None = None) -> os.stat_result:
     try:
         info = path.lstat()
@@ -2198,11 +2206,17 @@ def _candidate_acceptance_receipt(app: Path, transaction: dict[str, Any], candid
         for field in positive
     ):
         raise GateError("Candidate acceptance receipt run identities are malformed")
-    digest_fields = (
-        "outer_artifact_digest", "security_provenance_digest", "baseline_runtime_proof_digest",
+    if not _is_sha256_digest(value.get("outer_artifact_digest")):
+        raise GateError("Candidate acceptance receipt digest is malformed")
+    if not _is_proof_digest(value.get("security_provenance_digest")):
+        raise GateError("Candidate acceptance receipt digest is malformed")
+    baseline_proof_digest = value.get("baseline_runtime_proof_digest")
+    if baseline_proof_digest is not None and not _is_proof_digest(baseline_proof_digest):
+        raise GateError("Candidate acceptance receipt digest is malformed")
+    content_digest_fields = (
         "public_fixture_manifest_sha256", "journey_report_sha256", "cleanup_receipt_sha256",
     )
-    if any(not _is_hex(value.get(field), (64,)) for field in digest_fields):
+    if any(not _is_hex(value.get(field), (64,)) for field in content_digest_fields):
         raise GateError("Candidate acceptance receipt digest is malformed")
     if value.get("public_source_id") != "https://old-sparky.com/api/v1/content/patch-index":
         raise GateError("Candidate acceptance source identity is unexpected")

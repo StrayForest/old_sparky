@@ -27,6 +27,12 @@ assert SPEC is not None and SPEC.loader is not None
 MODULE = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = MODULE
 SPEC.loader.exec_module(MODULE)
+PRODUCER_PATH = Path(__file__).resolve().parents[1] / "tools" / "platform_candidate_acceptance_receipt.py"
+PRODUCER_SPEC = importlib.util.spec_from_file_location("platform_candidate_acceptance_receipt", PRODUCER_PATH)
+assert PRODUCER_SPEC is not None and PRODUCER_SPEC.loader is not None
+PRODUCER = importlib.util.module_from_spec(PRODUCER_SPEC)
+sys.modules[PRODUCER_SPEC.name] = PRODUCER
+PRODUCER_SPEC.loader.exec_module(PRODUCER)
 
 
 def _stat(*, mode: int, uid: int = 0, nlink: int = 1, dev: int = 1, ino: int = 2) -> os.stat_result:
@@ -835,6 +841,128 @@ server {
         with mock.patch.object(MODULE, "_read_regular", return_value=(raw, metadata_stat)):
             with self.assertRaisesRegex(MODULE.GateError, "does not match"):
                 MODULE._verify_staged_candidate(candidate, "b" * 40)
+
+    def test_candidate_acceptance_consumer_matches_producer_digest_contract(self) -> None:
+        source_sha = "a" * 40
+        release_slug = f"gha-123-1-{source_sha[:12]}"
+        candidate = Path("/tmp/app/releases") / release_slug
+        archive_sha = "b" * 64
+        outer_digest = "sha256:" + "c" * 64
+        security_digest = "d" * 64
+
+        def producer_value(
+            baseline_proof: str | None,
+            security_proof: str = security_digest,
+        ) -> dict[str, object]:
+            return {
+                "schema_version": 1,
+                "kind": "platform-candidate-acceptance",
+                "status": "passed",
+                "source_sha": source_sha,
+                "release_slug": release_slug,
+                "artifact_sha256": archive_sha,
+                "outer_artifact_id": "456",
+                "outer_artifact_digest": outer_digest,
+                "workflow_run_id": "123",
+                "workflow_run_attempt": "1",
+                "classifier_run_id": "789",
+                "classifier_run_attempt": "1",
+                "security_provenance_digest": security_proof,
+                "baseline_runtime_proof_digest": baseline_proof,
+                "public_source_id": "https://old-sparky.com/api/v1/content/patch-index",
+                "public_fixture_manifest_sha256": "e" * 64,
+                "journey_report_sha256": "f" * 64,
+                "cleanup_receipt_sha256": "0" * 64,
+                "journeys": list(MODULE.ACCEPTANCE_JOURNEYS),
+                "test_counts": {"total": 10, "passed": 10, "failed": 0, "skipped": 0, "flaky": 0},
+                "checks": {name: "passed" for name in MODULE.ACCEPTANCE_CHECKS},
+            }
+
+        def consume(value: dict[str, object]) -> dict[str, object]:
+            raw = PRODUCER._json_bytes(value)
+            transaction = {
+                "operation": "install",
+                "candidate_release": str(candidate),
+                "candidate_source_sha": source_sha,
+                "candidate_artifact_sha256": archive_sha,
+                "candidate_ci_receipt_sha256": hashlib.sha256(raw).hexdigest(),
+            }
+            with (
+                mock.patch.object(MODULE, "_checked_directory"),
+                mock.patch.object(
+                    MODULE,
+                    "_read_regular",
+                    return_value=(raw, _stat(mode=stat.S_IFREG | 0o600, uid=0, nlink=1)),
+                ),
+            ):
+                return MODULE._candidate_acceptance_receipt(Path("/tmp/app"), transaction, candidate)
+
+        expected_template = producer_value(None)
+        expected = {
+            "source_sha": source_sha,
+            "release_slug": release_slug,
+            "archive_sha256": archive_sha,
+            "outer_artifact_id": "456",
+            "outer_artifact_digest": outer_digest,
+            "workflow_run_id": "123",
+            "workflow_run_attempt": "1",
+            "classifier_run_id": "789",
+            "classifier_run_attempt": "1",
+            "archive_origin_run_id": "123",
+            "archive_origin_run_attempt": "1",
+            "security_provenance_digest": security_digest,
+            "baseline_proof_digest": "none",
+            "candidate_receipt_sha256": hashlib.sha256(PRODUCER._json_bytes(expected_template)).hexdigest(),
+        }
+        produced = PRODUCER.validate_receipt(PRODUCER._json_bytes(expected_template), expected=expected)
+        self.assertIsNone(produced["baseline_runtime_proof_digest"])
+
+        accepted = consume(produced)
+        self.assertEqual(accepted["outer_artifact_digest"], outer_digest)
+        self.assertIsNone(accepted["baseline_runtime_proof_digest"])
+
+        prefixed_security = "sha256:" + "9" * 64
+        prefixed_security_value = producer_value(None, prefixed_security)
+        prefixed_security_expected = {
+            **expected,
+            "security_provenance_digest": prefixed_security,
+            "candidate_receipt_sha256": hashlib.sha256(
+                PRODUCER._json_bytes(prefixed_security_value)
+            ).hexdigest(),
+        }
+        prefixed_security_produced = PRODUCER.validate_receipt(
+            PRODUCER._json_bytes(prefixed_security_value), expected=prefixed_security_expected,
+        )
+        self.assertEqual(consume(prefixed_security_produced)["security_provenance_digest"], prefixed_security)
+
+        for proof in ("1" * 64, "sha256:" + "2" * 64):
+            with self.subTest(baseline_proof=proof[:12]):
+                value = producer_value(proof)
+                producer_expected = {**expected, "baseline_proof_digest": proof}
+                producer_expected["candidate_receipt_sha256"] = hashlib.sha256(PRODUCER._json_bytes(value)).hexdigest()
+                produced_with_proof = PRODUCER.validate_receipt(PRODUCER._json_bytes(value), expected=producer_expected)
+                accepted_with_proof = consume(produced_with_proof)
+                self.assertEqual(accepted_with_proof["baseline_runtime_proof_digest"], proof)
+
+        invalid_receipts = (
+            ("outer missing canonical prefix", "outer_artifact_digest", "c" * 64),
+            ("outer wrong prefix", "outer_artifact_digest", "sha512:" + "c" * 64),
+            ("outer uppercase hex", "outer_artifact_digest", "sha256:" + "C" * 64),
+            ("outer wrong length", "outer_artifact_digest", "sha256:" + "c" * 63),
+            ("proof wrong prefix", "security_provenance_digest", "sha512:" + "d" * 64),
+            ("proof uppercase hex", "security_provenance_digest", "D" * 64),
+            ("proof wrong length", "security_provenance_digest", "d" * 63),
+            ("security proof missing", "security_provenance_digest", None),
+            ("baseline non-null sentinel", "baseline_runtime_proof_digest", "none"),
+            ("baseline invalid non-null", "baseline_runtime_proof_digest", "not-a-digest"),
+            ("content digest prefix", "journey_report_sha256", "sha256:" + "f" * 64),
+            ("content digest uppercase", "journey_report_sha256", "F" * 64),
+        )
+        for label, field, invalid in invalid_receipts:
+            with self.subTest(invalid=label), self.assertRaisesRegex(MODULE.GateError, "digest is malformed"):
+                value = producer_value(None)
+                value[field] = invalid
+                consume(value)
 
     def test_absent_future_candidate_is_allowed_only_when_internal_phase_allows_it(self) -> None:
         app = Path("/opt/oldsparky/platform")

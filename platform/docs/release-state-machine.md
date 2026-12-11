@@ -21,6 +21,16 @@ keep their baseline/runtime proof dependencies; authenticated no-op routes do
 not build. The shared consumer waits for the selected artifact and successful
 host-capability preflight before transfer or install.
 
+## Candidate acceptance receipt digests
+
+Before close intent, the host gate validates the producer's exact
+prepublication receipt. `outer_artifact_digest` is canonical
+`sha256:<64 lowercase hex>` and distinct from inner `artifact_sha256`.
+Security and present baseline proof digests accept bare or prefixed lowercase
+64-hex; an absent baseline proof is JSON `null`. Content digests stay bare
+lowercase 64-hex. All source, run-attempt, receipt, journey, count and check
+bindings remain mandatory before the public gate can close.
+
 ## State flow
 
 ```text
