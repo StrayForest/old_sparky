@@ -573,7 +573,16 @@ def _validate_candidate_host_proof_contract(proof):
     return runpy.run_path('GATE_TOOLS_PATH')['_validate_candidate_host_proof_contract'](proof)
 args = sys.argv[1:] if __name__ == '__main__' else ['__contract_import__', '--app-dir', '/tmp', '--transaction-state', '/tmp/state', '--receipt', '/tmp/receipt']
 command = args[0]
-opts = dict(zip(args[1::2], args[2::2]))
+opts = {}
+index = 1
+while index < len(args):
+    if args[index] == '--diagnostic':
+        index += 1
+        continue
+    if index + 1 >= len(args) or args[index + 1].startswith('--'):
+        raise SystemExit(2)
+    opts[args[index]] = args[index + 1]
+    index += 2
 shared = Path(opts['--app-dir']) / 'shared'
 state_path = Path(opts['--transaction-state'])
 gate_path = Path(opts['--receipt'])
