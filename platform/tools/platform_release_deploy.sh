@@ -8,6 +8,7 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
 APP_DIR="${PLATFORM_APP_DIR:-/opt/oldsparky/platform}"
 ARTIFACT=""
+BOOTSTRAP_RELEASE=""
 RESUME=0
 ABORT_RETAINED=0
 ABORT_GATE_GUARD_REFUSED=0
@@ -65,6 +66,11 @@ while [[ $# -gt 0 ]]; do
       ARTIFACT="$2"
       shift 2
       ;;
+    --bootstrap-release)
+      [[ $# -ge 2 ]] || { public_status failed argument >&2; exit 1; }
+      BOOTSTRAP_RELEASE="$2"
+      shift 2
+      ;;
     --resume)
       RESUME=1
       shift
@@ -94,7 +100,8 @@ while [[ $# -gt 0 ]]; do
       ;;
     --help|-h)
       cat <<'EOF'
-Usage: platform_release_deploy.sh --artifact <artifact.tar.gz> [--app-dir <path>]
+Usage: platform_release_deploy.sh --artifact <artifact.tar.gz> \
+         --bootstrap-release <authenticated-extracted-release> [--app-dir <path>]
        platform_release_deploy.sh --resume [--app-dir <path>]
        platform_release_deploy.sh --abort-retained \
          --confirm-migration-not-reversed [--app-dir <path>]
@@ -143,6 +150,14 @@ if [[ "$ABORT_RETAINED" -eq 1 && ( "$RESUME" -eq 1 || -n "$ARTIFACT" ) ]]; then
   exit 1
 fi
 if [[ "$ABORT_RETAINED" -eq 0 && "$RESUME" -eq 0 && -z "$ARTIFACT" ]]; then
+  public_status failed argument >&2
+  exit 1
+fi
+if [[ "$RESUME" -eq 0 && "$ABORT_RETAINED" -eq 0 && -z "$BOOTSTRAP_RELEASE" ]]; then
+  public_status failed argument >&2
+  exit 1
+fi
+if [[ ( "$RESUME" -eq 1 || "$ABORT_RETAINED" -eq 1 ) && -n "$BOOTSTRAP_RELEASE" ]]; then
   public_status failed argument >&2
   exit 1
 fi
@@ -2170,7 +2185,7 @@ if [[ "$RESUME" -eq 0 ]]; then
   # The installed host validator has already authenticated and extracted this
   # private bootstrap tree. Check its browser source, active provider and copy
   # reserve before stopping any application writer or creating a receipt.
-  bootstrap_release="$(cd "$TOOLS_DIR/.." && pwd -P)" || exit 1
+  bootstrap_release="$BOOTSTRAP_RELEASE"
   bootstrap_slug="$(basename "$ARTIFACT" .tar.gz)"
   bootstrap_source_sha="${PLATFORM_EXPECTED_TARGET_SHA:-}"
   if [[ ! "$bootstrap_source_sha" =~ ^[0-9a-f]{40}$ ]]; then

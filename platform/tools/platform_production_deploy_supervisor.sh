@@ -1116,6 +1116,7 @@ if candidate_result="$(
   /usr/bin/python3.12 -I -B - \
     "$candidate_deploy" "$artifact_path" "$runtime" "$release_slug" \
     "$target_sha" "$artifact_run_id" "$artifact_attempt" "$host_tools_sha" \
+    "$bootstrap_dir/$artifact_slug" \
     <<'PY'
 import errno
 import base64
@@ -1130,7 +1131,7 @@ import subprocess
 import sys
 import time
 
-candidate, artifact, runtime, release_slug, source_sha, run_id, attempt, host_tools_sha = sys.argv[1:]
+candidate, artifact, runtime, release_slug, source_sha, run_id, attempt, host_tools_sha, bootstrap_release = sys.argv[1:]
 capture_limit = 64 * 1024
 capture_timeout_seconds = 1800.0
 pipe_eof_grace_seconds = 1.0
@@ -1404,7 +1405,12 @@ try:
     child_env["PLATFORM_CANDIDATE_DEADLINE_MONOTONIC_NS"] = str(
         int(capture_deadline * 1_000_000_000)
     )
-    command = ["/bin/bash", candidate, "--artifact", artifact, "--app-dir", runtime]
+    command = [
+        "/bin/bash", candidate,
+        "--artifact", artifact,
+        "--app-dir", runtime,
+        "--bootstrap-release", bootstrap_release,
+    ]
     child = subprocess.Popen(
         command,
         stdin=subprocess.DEVNULL,

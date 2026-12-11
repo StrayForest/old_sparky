@@ -7242,6 +7242,10 @@ fail 'private lock detail must not cross the public channel'
         deploy = (TOOLS_DIR / "platform_release_deploy.sh").read_text(
             encoding="utf-8"
         )
+        self.assertIn('    --bootstrap-release)', deploy)
+        self.assertIn('bootstrap_release="$BOOTSTRAP_RELEASE"', deploy)
+        self.assertNotIn('bootstrap_release="$(cd "$TOOLS_DIR/.."', deploy)
+        self.assertIn('preflight --app-dir "$APP_DIR" --release "$bootstrap_release"', deploy)
         first_deferred = deploy.index(
             "run_release_preflight_quiet --defer-active-alembic-revision-check"
         )
@@ -7267,6 +7271,8 @@ fail 'private lock detail must not cross the public channel'
         supervisor = (TOOLS_DIR / "platform_production_deploy_supervisor.sh").read_text(
             encoding="utf-8"
         )
+        self.assertIn('"$bootstrap_dir/$artifact_slug"', supervisor)
+        self.assertIn('"--bootstrap-release", bootstrap_release', supervisor)
         self.assertIn(
             "--allow-legacy-api-web-transport)",
             preflight,

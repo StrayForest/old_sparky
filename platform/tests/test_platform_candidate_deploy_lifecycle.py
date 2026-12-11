@@ -228,6 +228,18 @@ class CandidateDeployLifecycleTests(unittest.TestCase):
         self.archive = self.root / f"{self.target_slug}.tar.gz"
         self.archive.write_bytes(b"fixture archive; artifact validation is downstream of receipts\n")
         self.archive_sha = hashlib.sha256(self.archive.read_bytes()).hexdigest()
+        bootstrap_suffix = hashlib.sha256(str(self.root).encode("utf-8")).hexdigest()[:6]
+        self.bootstrap_parent = Path(f"/tmp/old-sparky-release-bootstrap.{bootstrap_suffix}")
+        self.bootstrap_parent.mkdir(mode=0o700)
+        self.bootstrap_parent.chmod(0o700)
+        self.bootstrap_release = self.bootstrap_parent / self.target_slug
+        self.bootstrap_release.mkdir(mode=0o700)
+        bootstrap_manifest = self.bootstrap_release / "RELEASE.json"
+        bootstrap_manifest.write_text(
+            json.dumps({"release_slug": self.target_slug, "source_git_commit": self.target_sha}),
+            encoding="ascii",
+        )
+        bootstrap_manifest.chmod(0o444)
 
         self.candidate_receipt = self._store_receipt(
             f"candidate-acceptance/{self.target_slug}",
@@ -286,6 +298,8 @@ class CandidateDeployLifecycleTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.lock.cleanup()
+        if self.bootstrap_parent.is_dir() and not self.bootstrap_parent.is_symlink():
+            shutil.rmtree(self.bootstrap_parent)
         self.temp.cleanup()
 
     def _store_receipt(self, relative_parent: str, raw: bytes) -> Path:
@@ -319,6 +333,7 @@ class CandidateDeployLifecycleTests(unittest.TestCase):
         }
         args = ["--resume", "--app-dir", str(self.app)] if resume else [
             "--artifact", str(self.archive), "--app-dir", str(self.app),
+            "--bootstrap-release", str(self.bootstrap_release),
         ]
         return subprocess.run(
             [
@@ -981,12 +996,49 @@ with open(os.environ['PLATFORM_TEST_EVENT_LOG'],'a') as out: out.write(event+'\\
             )
             preflight.chmod(0o555)
             validator = host_tools_dir / "platform_validate_release_artifact.py"
-            validator.write_text("raise SystemExit(0)\n", encoding="ascii")
+            validator.write_text(
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                "args = dict(zip(sys.argv[1::2], sys.argv[2::2]))\n"
+                "bootstrap = Path(args['--extract-bootstrap-to'])\n"
+                "slug = args['--release-slug']\n"
+                "release = bootstrap / slug\n"
+                "release.mkdir(mode=0o755)\n"
+                "payload = {'release_slug': slug, 'source_git_commit': args['--expected-source-commit']}\n"
+                "release_json = release / 'RELEASE.json'\n"
+                "release_json.write_text(json.dumps(payload, sort_keys=True), encoding='ascii')\n"
+                "release_json.chmod(0o444)\n",
+                encoding="ascii",
+            )
             validator.chmod(0o555)
             controller_events = self.root / "supervisor-controller-events.log"
+            bootstrap_argument = self.root / "supervisor-bootstrap-release.json"
             controller = host_tools_dir / "platform_release_deploy.sh"
             controller.write_text(
                 "#!/usr/bin/env bash\nset -eu\n"
+                "bootstrap_release=''\n"
+                "while [[ $# -gt 0 ]]; do\n"
+                "  case \"$1\" in\n"
+                "    --artifact|--app-dir) shift 2 ;;\n"
+                "    --bootstrap-release) bootstrap_release=\"$2\"; shift 2 ;;\n"
+                "    *) exit 91 ;;\n"
+                "  esac\n"
+                "done\n"
+                "[[ -n \"$bootstrap_release\" && -d \"$bootstrap_release\" && ! -L \"$bootstrap_release\" ]]\n"
+                "[[ -f \"$bootstrap_release/RELEASE.json\" && ! -L \"$bootstrap_release/RELEASE.json\" ]]\n"
+                "/usr/bin/python3 - \"$bootstrap_release\" \"$(dirname \"$0\")\" \"$PLATFORM_TEST_BOOTSTRAP_ARGUMENT\" <<'PY'\n"
+                "import json, re, sys\n"
+                "from pathlib import Path\n"
+                "release, tools, output = map(Path, sys.argv[1:])\n"
+                "payload = json.loads((release / 'RELEASE.json').read_text(encoding='ascii'))\n"
+                "if release.resolve(strict=True) != release or release.parent.parent != Path('/tmp'):\n"
+                "    raise SystemExit(92)\n"
+                "if re.fullmatch(r'old-sparky-release-bootstrap\\.[A-Za-z0-9]{6}', release.parent.name) is None:\n"
+                "    raise SystemExit(93)\n"
+                "if tools in release.parents or release.name != payload.get('release_slug'):\n"
+                "    raise SystemExit(94)\n"
+                "output.write_text(json.dumps({'bootstrap_release': str(release), 'tools_dir': str(tools), **payload}, sort_keys=True), encoding='ascii')\n"
+                "PY\n"
                 "printf 'controller\\n' >> \"$PLATFORM_TEST_CONTROLLER_EVENTS\"\n"
                 f"printf '%s\\n' 'RELEASE_DEPLOY schema=1 status=passed class=candidate-gated-deployment release_slug={target_slug} source_sha={target_sha}'\n",
                 encoding="ascii",
@@ -1112,6 +1164,7 @@ with open(os.environ['PLATFORM_TEST_EVENT_LOG'],'a') as out: out.write(event+'\\
                     "HOME": str(self.root),
                     "PLATFORM_TEST_SYSTEMCTL_LOG": str(systemctl_log),
                     "PLATFORM_TEST_CONTROLLER_EVENTS": str(controller_events),
+                    "PLATFORM_TEST_BOOTSTRAP_ARGUMENT": str(bootstrap_argument),
                 },
                 timeout=30,
                 check=False,
@@ -1126,6 +1179,16 @@ with open(os.environ['PLATFORM_TEST_EVENT_LOG'],'a') as out: out.write(event+'\\
             self.assertTrue(systemctl_log.exists())
             self.assertTrue(all("is-active" in line for line in systemctl_log.read_text().splitlines()))
             self.assertEqual(controller_events.read_text(encoding="ascii").splitlines(), ["controller", "verify-opened"])
+            bootstrap_proof = json.loads(bootstrap_argument.read_text(encoding="ascii"))
+            bootstrap_path = Path(bootstrap_proof["bootstrap_release"])
+            self.assertRegex(
+                str(bootstrap_path),
+                rf"^/tmp/old-sparky-release-bootstrap\.[A-Za-z0-9]{{6}}/{target_slug}$",
+            )
+            self.assertNotEqual(bootstrap_proof["tools_dir"], str(bootstrap_path))
+            self.assertNotIn(Path(bootstrap_proof["tools_dir"]), bootstrap_path.parents)
+            self.assertEqual(bootstrap_proof["release_slug"], target_slug)
+            self.assertEqual(bootstrap_proof["source_git_commit"], target_sha)
             self.assertEqual((self.app / "current").resolve(), baseline)
             self.assertEqual((self.app / "previous").resolve(), previous)
             self.assertFalse(artifact_dir.exists())

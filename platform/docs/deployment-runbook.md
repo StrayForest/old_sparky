@@ -236,11 +236,7 @@ gh run list \
 gh run watch <run-id> --repo StrayForest/old_sparky --exit-status
 ```
 
-The deploy workflow checks out the exact commit, builds and attests the release
-and wheelhouse, verifies digest and `TARGET_SHA`, then transfers it. Host control
-comes only from reviewed `HOST_TOOLS_SHA`, never the secret-bearing app checkout. The VPS validates the
-artifact and invokes the guarded state machine without source checkout or dependency resolution.
-Record run URL/ID, target SHA, release slug, smoke result and host-tools SHA in the handoff and receipt.
+The deploy workflow checks out the exact commit, builds and attests the release and wheelhouse, verifies digest and `TARGET_SHA`, then transfers it. Host control comes only from reviewed `HOST_TOOLS_SHA`, never the secret-bearing app checkout. The VPS validates the artifact and invokes the guarded state machine without source checkout or dependency resolution. Record run URL/ID, target SHA, release slug, smoke result and host-tools SHA in the handoff and receipt. Before quiescing services, the supervisor extracts the authenticated artifact to `/tmp/old-sparky-release-bootstrap.<six-characters>/<release-slug>` and passes that exact extracted release to the host-tools deploy child as `--bootstrap-release`. The child validates its canonical path, ownership and artifact identity before proceeding; a rejected bootstrap preflight leaves the public gate and active release untouched.
 
 Archives may carry `deploy/python-venv-policy.json` (`schema: 1`) with `transition: require_proven_reuse` or explicit `require_fresh_venv`.
 `require_proven_reuse` keeps strict shared-venv proof, rejects dependency-skip requests and requires `max(5 GiB, ceil(10% of filesystem)) + 128 MiB` free; proof or space failure aborts before replacement or pointer changes. The source-bound normal release updates the reviewed systemd templates with the candidate; the exact-SHA Security gate and automatic deployment chain remain required. Do not pass one-off threshold overrides or install the unit outside that chain.
