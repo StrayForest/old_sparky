@@ -254,9 +254,22 @@ async function installWidgetStub(page: Page): Promise<void> {
 
 async function deliver(page: Page, kind: string, action: string): Promise<void> {
   await expect(page.locator(".auth-turnstile")).toBeVisible();
+  await expect.poll(
+    () => page.evaluate((expectedAction) => (
+      window.__authE2eWidget?.action === expectedAction &&
+      typeof window.__authE2eDeliver === "function"
+    ), action),
+    { timeout: 5_000 }
+  ).toBe(true);
   await page.evaluate(({ kind, action }) => {
+    if (
+      window.__authE2eWidget?.action !== action ||
+      typeof window.__authE2eDeliver !== "function"
+    ) {
+      throw new Error("Auth E2E Turnstile callback is unavailable.");
+    }
     const token = `auth-e2e:${kind}:${action}`;
-    window.__authE2eDeliver?.(token);
+    window.__authE2eDeliver(token);
   }, { kind, action });
 }
 

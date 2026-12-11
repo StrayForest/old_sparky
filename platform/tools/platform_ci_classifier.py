@@ -231,6 +231,7 @@ HOST_TOOLS_PROVISIONING_FILES = frozenset(
         "platform/tools/platform_test_catalog.py",
         "platform/tools/platform_verify.py",
         "platform/tools/platform_verify_contract.py",
+        "platform/apps/platform_web/tests/smoke/auth-lifecycle-e2e.spec.ts",
         "platform/tests/test_platform_host_tools_bundle.py",
         "platform/tests/test_platform_candidate_workflow_contract.py",
         "platform/tests/test_platform_secret_job_isolation.py",
