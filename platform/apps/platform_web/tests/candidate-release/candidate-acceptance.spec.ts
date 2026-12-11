@@ -772,6 +772,17 @@ function candidatePolicyErrorProperty(error: unknown, property: "name" | "messag
   }
 }
 
+const candidatePolicyPageErrorFailureNames = new Set([
+  "Error", "TypeError", "ReferenceError", "RangeError", "SyntaxError", "URIError", "EvalError", "AggregateError",
+  "DOMException", "AbortError", "NetworkError", "SecurityError", "TimeoutError", "WebKitNetworkError",
+]);
+
+function candidatePolicyPageErrorFailureName(error: unknown): string {
+  const rawName = candidatePolicyErrorProperty(error, "name", 128);
+  const normalizedName = rawName?.split(":", 1)[0]?.trim();
+  return normalizedName && candidatePolicyPageErrorFailureNames.has(normalizedName) ? normalizedName : "other";
+}
+
 function candidatePolicyPageErrorName(error: unknown): CandidatePolicyPageErrorName {
   const name = candidatePolicyErrorProperty(error, "name");
   const normalizedName = name?.split(":", 1)[0]?.trim();
@@ -934,6 +945,7 @@ function candidatePolicyPageErrorStack(error: Error): string[] {
       const pathSegments = match[1].slice("/_next/static/".length).split("/");
       if (pathSegments.some((segment) => segment === "." || segment === "..")) continue;
       const normalized = `${match[1]}${match[2] && match[3] ? `:${match[2]}:${match[3]}` : ""}`;
+      if (Buffer.byteLength(normalized, "utf8") > 256) continue;
       if (!frames.includes(normalized)) frames.push(normalized);
       if (frames.length >= 4) break;
     }
@@ -1157,7 +1169,7 @@ function recordCandidatePolicyPageError(evidence: RequestEvidence, page: Page, e
     const capturedAtMs = performance.now();
     const rscRequests = candidatePageErrorRscRequestsAtError(evidence, page, capturedAtMs);
     evidence.pageErrorFailureDetail = {
-      name: candidatePolicyErrorProperty(error, "name", 128) ?? "unavailable",
+      name: candidatePolicyPageErrorFailureName(error),
       message: candidatePolicyErrorProperty(error, "message", 2048) ?? "unavailable",
       stack: candidatePolicyPageErrorStack(error),
       page,

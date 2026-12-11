@@ -279,7 +279,7 @@ const CSP_PROBE_DIRECTIVES = new Set(["script", "image", "connect", "other"]);
 const CSP_PROBE_DISPOSITIONS = new Set(["enforce", "report", "other"]);
 const CSP_PROBE_BLOCKED_URIS = new Set(["inline", "probe_image", "probe_fetch", "other"]);
 const POLICY_STATE_DIAGNOSTIC_PREFIX = "[candidate-policy-state-diagnostic] ";
-const POLICY_STATE_DIAGNOSTIC_MAX_BYTES = 3072;
+const POLICY_STATE_DIAGNOSTIC_MAX_BYTES = 24576;
 const POLICY_STATE_DIAGNOSTIC_LIMITS = new Map([
   ["candidate:artifact-identity", new Map(PUBLIC_PROJECTS.map((project) => [project, 1]))],
   ["candidate:anonymous-public-routes", new Map(PUBLIC_PROJECTS.map((project) => [project, 2]))],
@@ -1240,6 +1240,11 @@ function safePolicyStateDiagnostic(line, identity) {
     + `${pageErrorFailure}\n`;
 }
 
+function rejectedPolicyStateDiagnostic(identity, reason) {
+  return `[candidate-policy-state-diagnostic-rejected-safe] journey=${identity.id}`
+    + ` project=${identity.projectName} reason=${reason}\n`;
+}
+
 function safeWorkflowCheckpointDiagnostic(line, identity) {
   if (identity.id !== "candidate:user-workflow@desktop-chromium"
     || !line.startsWith(WORKFLOW_CHECKPOINT_DIAGNOSTIC_PREFIX)
@@ -1734,7 +1739,7 @@ function consumeLifecycleDiagnosticLines(state, text, identity, remaining) {
   return accepted;
 }
 
-function consumeBoundedDiagnosticLines(state, text, identity, remaining, maxBytes, writer) {
+function consumeBoundedDiagnosticLines(state, text, identity, remaining, maxBytes, writer, onRejected = null) {
   let offset = 0;
   let accepted = 0;
   while (offset < text.length) {
@@ -1744,6 +1749,9 @@ function consumeBoundedDiagnosticLines(state, text, identity, remaining, maxByte
     if (!state.dropping) {
       const size = Buffer.byteLength(segment, "utf8");
       if (state.bytes + size + (newline === -1 ? 0 : 1) > maxBytes) {
+        const rejectedLine = `${state.line}${segment}`;
+        if (accepted < remaining && rejectedLine.startsWith(POLICY_STATE_DIAGNOSTIC_PREFIX)
+          && onRejected?.(identity, "oversize")) accepted += 1;
         state.line = "";
         state.bytes = 0;
         state.dropping = newline === -1;
@@ -2345,9 +2353,14 @@ class CandidateQaReporter {
         POLICY_STATE_DIAGNOSTIC_MAX_BYTES,
         (line, eventIdentity) => {
           const safeLine = safePolicyStateDiagnostic(line, eventIdentity);
-          if (!safeLine) return false;
           const pending = this.policyStatePendingDiagnostics.get(eventIdentity.id) ?? [];
-          pending.push(safeLine);
+          pending.push(safeLine ?? rejectedPolicyStateDiagnostic(eventIdentity, "schema"));
+          this.policyStatePendingDiagnostics.set(eventIdentity.id, pending);
+          return true;
+        },
+        (eventIdentity, reason) => {
+          const pending = this.policyStatePendingDiagnostics.get(eventIdentity.id) ?? [];
+          pending.push(rejectedPolicyStateDiagnostic(eventIdentity, reason));
           this.policyStatePendingDiagnostics.set(eventIdentity.id, pending);
           return true;
         },

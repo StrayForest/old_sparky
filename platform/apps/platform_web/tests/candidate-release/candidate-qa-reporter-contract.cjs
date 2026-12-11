@@ -1675,6 +1675,48 @@ assert.ok(reporterOutput.includes(
 ));
 assert.doesNotMatch(reporterOutput, /private\.invalid|PRIVATE_TOKEN|PRIVATE_BEARER|PRIVATE_COOKIE|user@example\.test|eyJabc|0123456789abcdef0123456789abcdef/u);
 
+const maxPageErrorRscRequests = webkitPolicyPayload().page_error_failure.nearby_rsc_requests;
+const maxPolicyFailurePayload = policyStatePayloadFor("candidate:anonymous-public-routes", "iphone-13-webkit", {
+  external_origin_count: 255,
+  failed_local_count: 255,
+  page_error_count: 4,
+  console_error_count: 6,
+  csp_violation_count: 255,
+  console_errors: ["csp", "resource_http", "next_rsc_fallback", "hydration", "network", "other"].map((category) => ({
+    category,
+    family: "unavailable",
+    http_status: "unavailable",
+    count: 1,
+  })),
+  page_errors: ["syntax_error", "type_error", "reference_error", "range_error"].map((error_class) => ({
+    error_class,
+    count: 1,
+  })),
+  page_error_failure: {
+    name: "WebKitNetworkError",
+    message: `${"\u0000".repeat(2046)}🧪`,
+    stack: Array.from({ length: 4 }, () => "/_next/static/chunks/2ac5b3y8enzkq.js:1:32511"),
+    nearby_rsc_requests: Array.from({ length: 4 }, (_, index) => ({
+      ...maxPageErrorRscRequests[index % maxPageErrorRscRequests.length],
+      ordinal: index + 1,
+      age_at_error_ms: 20000 + index,
+    })),
+    nearby_rsc_requests_truncated: true,
+  },
+});
+const maxPolicyLine = policyStateLine(maxPolicyFailurePayload);
+assert.ok(Buffer.byteLength(maxPolicyLine, "utf8") <= 24576);
+assert.ok(Buffer.byteLength(maxPolicyLine, "utf8") > 15000);
+const maxPolicyReport = policyStateFailureReport(webkitPolicyTitle, "failed", [
+  policyStateEvent(maxPolicyFailurePayload, webkitPolicyTitle),
+]);
+assert.equal(maxPolicyReport.status, "failed");
+assert.ok(reporterOutput.includes("page_error_failure_name=WebKitNetworkError"));
+assert.ok(reporterOutput.includes("page_error_failure_message="));
+assert.ok(reporterOutput.includes("page_error_failure_stack=/_next/static/chunks/2ac5b3y8enzkq.js:1:32511"));
+assert.ok(reporterOutput.includes("page_error_rsc_temporal_only=truncated=true,"));
+assert.doesNotMatch(reporterOutput, /\u0000|candidate-policy-state-diagnostic\] |\[candidate-policy-state-diagnostic-rejected-safe\]/u);
+
 const invalidRscContextReport = policyStateFailureReport(webkitPolicyTitle, "failed", [
   policyStateEvent(webkitPolicyPayload({
     nearby_rsc_requests: [{
@@ -1685,7 +1727,21 @@ const invalidRscContextReport = policyStateFailureReport(webkitPolicyTitle, "fai
 ]);
 assert.equal(invalidRscContextReport.status, "failed");
 assert.doesNotMatch(reporterOutput, /\[candidate-policy-state-diagnostic-safe\]/u);
+assert.ok(reporterOutput.includes("[candidate-policy-state-diagnostic-rejected-safe] journey=candidate:anonymous-public-routes@iphone-13-webkit project=iphone-13-webkit reason=schema"));
 assert.doesNotMatch(reporterOutput, /candidate\.local\.test|PRIVATE_RSC_QUERY|_rsc/u);
+
+const oversizedPolicyReport = policyStateFailureReport(webkitPolicyTitle, "failed", [
+  {
+    title: webkitPolicyTitle,
+    chunk: policyStateLineAtBytes(
+      policyStatePayloadFor("candidate:anonymous-public-routes", "iphone-13-webkit"),
+      24577,
+    ),
+  },
+]);
+assert.equal(oversizedPolicyReport.status, "failed");
+assert.ok(reporterOutput.includes("[candidate-policy-state-diagnostic-rejected-safe] journey=candidate:anonymous-public-routes@iphone-13-webkit project=iphone-13-webkit reason=oversize"));
+assert.doesNotMatch(reporterOutput, /\[candidate-policy-state-diagnostic\] |private-extra-title|PRIVATE_POLICY_MARKER/u);
 
 const rscQueryFailure = policyStateFailureReport(webkitPolicyTitle, "failed", [
   policyStateEvent(webkitPolicyPayload({
@@ -2058,7 +2114,7 @@ const invalidPolicyStateEvents = [
   policyStateEvent(invalidPolicyState((payload) => { payload.page_truncated = true; payload.page_error_count = 1; })),
   {
     title: policyStateTitle,
-    chunk: `${policyStateLine().trimEnd()}${" ".repeat(3585)}\n`,
+    chunk: policyStateLineAtBytes(policyStatePayload(), 24577),
   },
   { title: policyStateTitle, chunk: `${policyStateLine().trimEnd()}\r\n` },
 ];
@@ -2071,6 +2127,7 @@ for (const invalidEvent of invalidPolicyStateEvents) {
   const rejectedPolicyState = policyStateFailureReport(policyStateTitle, "failed", [invalidEvent]);
   assert.equal(rejectedPolicyState.status, "failed");
   assert.equal((reporterOutput.match(/\[candidate-policy-state-diagnostic-safe\]/gu) ?? []).length, 0);
+  assert.equal((reporterOutput.match(/\[candidate-policy-state-diagnostic-rejected-safe\]/gu) ?? []).length, 1);
   assert.doesNotMatch(reporterOutput, /candidate-policy-state-diagnostic\] |PRIVATE_POLICY_MARKER|private_family|private-project/u);
   assert.doesNotMatch(JSON.stringify(rejectedPolicyState), /candidate-policy-state-diagnostic|PRIVATE_POLICY_MARKER|private_family/u);
 }

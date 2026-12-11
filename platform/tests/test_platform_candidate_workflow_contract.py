@@ -1662,10 +1662,16 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         for field in (
             'evidence.journey === "candidate:anonymous-public-routes"',
             "error instanceof Error",
+            "candidatePolicyPageErrorFailureName(error)",
             'candidatePolicyErrorProperty(error, "message", 2048)',
             "candidatePolicyPageErrorStack(error)",
         ):
             self.assertIn(field, page_error_failure_scope)
+        failure_name = candidate_spec.split("function candidatePolicyPageErrorFailureName(", 1)[1].split(
+            "\n}", 1
+        )[0]
+        self.assertIn('candidatePolicyPageErrorFailureNames.has(normalizedName)', failure_name)
+        self.assertIn('? normalizedName : "other"', failure_name)
         for field in (
             'evidence.project === "iphone-13-webkit"',
             'detail.navigation_checkpoint === "home_reset_navigation"',
@@ -1683,6 +1689,7 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         self.assertIn("new URL(origin).origin", page_error_stack)
         self.assertIn('rawFrame.indexOf(sameOrigin)', page_error_stack)
         self.assertIn('segment === "." || segment === ".."', page_error_stack)
+        self.assertIn('Buffer.byteLength(normalized, "utf8") > 256', page_error_stack)
         self.assertIn("frames.length >= 4", page_error_stack)
         policy_classifier = candidate_spec.split("function candidatePolicyConsoleFailure(", 1)[1].split(
             "\n}\n", 1
