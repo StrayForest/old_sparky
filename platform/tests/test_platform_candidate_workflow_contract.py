@@ -458,13 +458,13 @@ class CandidateWorkflowContractTests(unittest.TestCase):
                         "Install candidate Playwright browsers and OS dependencies",
                         20,
                         "playwright_install",
-                        'python3 "$GITHUB_WORKSPACE/platform/tools/platform_playwright_apt_scope.py" -- ./node_modules/.bin/playwright install --with-deps chromium webkit',
+                        'python3 "$GITHUB_WORKSPACE/target-source/platform/tools/platform_playwright_apt_scope.py" -- ./node_modules/.bin/playwright install --with-deps chromium webkit',
                     ),
                     (
                         "Install candidate NSS tools",
                         5,
                         "nss_tools",
-                        'python3 "$GITHUB_WORKSPACE/platform/tools/platform_playwright_apt_scope.py" -- --install-ubuntu-packages libnss3-tools',
+                        'python3 "$GITHUB_WORKSPACE/target-source/platform/tools/platform_playwright_apt_scope.py" -- --install-ubuntu-packages libnss3-tools',
                     ),
                 ),
                 "Run full journeys against the immutable candidate artifact",
@@ -479,13 +479,13 @@ class CandidateWorkflowContractTests(unittest.TestCase):
                         "Install baseline Playwright browsers and OS dependencies",
                         20,
                         "playwright_install",
-                        'python3 "$GITHUB_WORKSPACE/platform/tools/platform_playwright_apt_scope.py" -- ./node_modules/.bin/playwright install --with-deps chromium webkit',
+                        'python3 "$GITHUB_WORKSPACE/target-source/platform/tools/platform_playwright_apt_scope.py" -- ./node_modules/.bin/playwright install --with-deps chromium webkit',
                     ),
                     (
                         "Install baseline NSS tools",
                         5,
                         "nss_tools",
-                        'python3 "$GITHUB_WORKSPACE/platform/tools/platform_playwright_apt_scope.py" -- --install-ubuntu-packages libnss3-tools',
+                        'python3 "$GITHUB_WORKSPACE/target-source/platform/tools/platform_playwright_apt_scope.py" -- --install-ubuntu-packages libnss3-tools',
                     ),
                 ),
                 "Run the full journey suite against the exact active baseline E artifact",
@@ -494,6 +494,7 @@ class CandidateWorkflowContractTests(unittest.TestCase):
             ),
         )
         for block, install_steps, acceptance_name, cache_name, materialize_name in browser_cache_cases:
+            self.assertEqual(block.count("\n          path: target-source\n"), 1)
             self.assertIn("POSTGRES_DB: platformdb_test", block)
             self.assertIn("POSTGRES_USER: platform_candidate", block)
             self.assertIn(
@@ -506,11 +507,15 @@ class CandidateWorkflowContractTests(unittest.TestCase):
             )
             self.assertIn("image: redis:7", block)
             self.assertIn(
-                'platform/tools/platform_playwright_apt_scope.py" -- ./node_modules/.bin/playwright install --with-deps chromium webkit',
+                'target-source/platform/tools/platform_playwright_apt_scope.py" -- ./node_modules/.bin/playwright install --with-deps chromium webkit',
                 block,
             )
             self.assertIn(
-                'python3 "$GITHUB_WORKSPACE/platform/tools/platform_playwright_apt_scope.py" -- --install-ubuntu-packages libnss3-tools',
+                'python3 "$GITHUB_WORKSPACE/target-source/platform/tools/platform_playwright_apt_scope.py" -- --install-ubuntu-packages libnss3-tools',
+                block,
+            )
+            self.assertNotIn(
+                '$GITHUB_WORKSPACE/platform/tools/platform_playwright_apt_scope.py',
                 block,
             )
             cache_binding = f"PLAYWRIGHT_BROWSERS_PATH: ${{{{ runner.temp }}}}/{cache_name}"

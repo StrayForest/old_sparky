@@ -530,7 +530,14 @@ not age; artifacts expire after 7 days. If expired or revalidation fails, stop
 and start a new exact-P Security attempt through the normal chain. Otherwise
 rerun **all jobs once** on the terminal AUTO run; `backup-proof` revalidates the
 existing backup only. Verify the new attempt and fresh child; never rerun
-child/partial jobs or manually dispatch `mode=deploy`.
+child/partial jobs or manually dispatch `mode=deploy`. If the rerun acceptance
+is uncertain, hash-bind its private marker/log; never reuse the spent wrapper.
+Reconcile AUTO metadata/jobs and attempt 2, all-ref AUTO/deploy/backup, and exact-P
+child/transaction state in two complete snapshots at least 60 seconds apart. A
+reviewed fresh one-shot may send the documented all-jobs rerun only if both show
+attempt 1 remains latest terminal failure, attempt 2 is absent, no queued/active
+competitor, child or transaction exists, and original source/backup/provisioning/
+preflight/current-release guards still pass. Otherwise stop and reconcile.
 
 This avoids self-referential merge-SHA pins and ensures the reviewed generation
 is built from reviewed source, verified against GitHub artifact API metadata and

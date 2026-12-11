@@ -301,11 +301,11 @@ and never force a no-op. On P, require exact Security and a separate
 with the authenticated missing-C host-readiness refusal; its backup must pass
 and no child, transfer, write, live waiter or transaction may remain. Provision
 using only that exact P artifact/run/attempt, require fresh same-P preflight,
-then retry all jobs once on the original AUTO. Revalidate Security and backup;
-never provision from AUTO or while active. The
+then retry all jobs once on the original AUTO. Revalidate Security and backup; never provision from AUTO or while active. The
 [host-tools ADR](adr/production-host-tools-provisioning.md) defines the exact
-artifact and failure evidence. Never rerun a child or manually deploy.
-Do not run `platform_build_release.sh` or `platform_release_deploy.sh` directly for a normal release.
+artifact and failure evidence. Never rerun a child or manually deploy. For an
+uncertain rerun request, retain its marker/log and follow the ADR's two-snapshot
+procedure. Do not run `platform_build_release.sh` or `platform_release_deploy.sh` directly for a normal release.
 They are workflow implementation details; direct server execution is limited to explicitly authorized recovery or rollback.
 
 ### Legacy renderer transition
