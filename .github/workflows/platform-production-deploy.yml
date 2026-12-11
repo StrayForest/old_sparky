@@ -4835,6 +4835,14 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
+      - name: Checkout exact pinned host-tools source for production verifier
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ env.HOST_TOOLS_SHA }}
+          path: host-tools-source
+          fetch-depth: 1
+          persist-credentials: false
+
       - name: Revalidate deployable exact classifier artifact immediately before production writes
         shell: bash
         env:
@@ -5866,6 +5874,17 @@ jobs:
           run_remote_readonly /usr/bin/python3.12 -I -B "$HOST_TOOLS_DISPATCHER" host-contract \
             "$HOST_TOOLS_SHA" "$HOST_TOOLS_MANIFEST_SHA256" "$HOST_TOOLS_CAPABILITIES_SHA256" \
             | /usr/bin/head -c 512 | cmp -s <(printf '%s\n' "$expected_remote")
+
+      - name: Remove exact pinned host-tools source
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          host_tools_source="$GITHUB_WORKSPACE/host-tools-source"
+          if [[ -d "$host_tools_source" && ! -L "$host_tools_source" ]]; then
+            rm -rf -- "$host_tools_source"
+          fi
+          test ! -e "$host_tools_source" && test ! -L "$host_tools_source"
 
       - name: Upload verified CI artifact
         shell: bash

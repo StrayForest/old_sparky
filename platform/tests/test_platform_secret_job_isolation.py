@@ -81,6 +81,41 @@ class ProductionSecretJobIsolationTests(unittest.TestCase):
         self.assertIn("PUBLISHED_ARTIFACT_ID", jobs["production"])
         self.assertNotIn("id-token: write", jobs["production"])
 
+        production = jobs["production"]
+        host_source_checkout = production.index(
+            "Checkout exact pinned host-tools source for production verifier"
+        )
+        host_tools_revalidation = production.index(
+            "Revalidate host-tools contract before production side effects"
+        )
+        self.assertLess(host_source_checkout, host_tools_revalidation)
+        self.assertLess(
+            host_source_checkout,
+            production.index("Validate deployment secrets"),
+        )
+        self.assertIn("ref: ${{ env.HOST_TOOLS_SHA }}", production)
+        self.assertIn("path: host-tools-source", production)
+        self.assertIn("fetch-depth: 1", production)
+        self.assertIn("persist-credentials: false", production)
+        host_contract = production[
+            host_tools_revalidation : production.index(
+                "Upload verified CI artifact", host_tools_revalidation
+            )
+        ]
+        self.assertIn('git -C "$host_tools_source" rev-parse HEAD', host_contract)
+        self.assertIn(
+            'git -C "$host_tools_source" status --porcelain=v1 --untracked-files=all -- platform/tools',
+            host_contract,
+        )
+        self.assertLess(
+            host_tools_revalidation,
+            production.index("Remove exact pinned host-tools source"),
+        )
+        self.assertIn(
+            'test ! -e "$host_tools_source" && test ! -L "$host_tools_source"',
+            production,
+        )
+
     def test_external_load_dag_propagates_setup_and_cleanup_barriers(self) -> None:
         source = _workflow("platform-production-external-load.yml")
         jobs = _job_blocks(source)
