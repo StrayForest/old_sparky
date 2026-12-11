@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import io
 import json
+import os
 import re
 import stat
 import tempfile
 import textwrap
 import unittest
 from collections.abc import Callable
+from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -993,7 +996,9 @@ class CandidateAcceptanceReceiptTests(unittest.TestCase):
             qa_run_id="3000", qa_attempt="1", classifier_run_id="789", classifier_attempt="1",
             security_digest="d" * 64, baseline_proof_digest="none",
         )
-        value, digest = _baseline_compatibility_receipt(baseline["archive_origin"], target["archive_origin"])
+        value, digest = _baseline_compatibility_receipt(
+            baseline["archive_origin"], target["archive_origin"]
+        )
         raw = _bytes(value)
         path = f"{dispatcher.RUNTIME_ROOT}/shared/baseline-compatibility/{baseline_slug}/{digest}.json"
         result = {"path": path, "sha256": digest}
@@ -1015,6 +1020,83 @@ class CandidateAcceptanceReceiptTests(unittest.TestCase):
         self.assertIn("verify-baseline-compatibility-stdin", argv)
         self.assertIn("--expected-baseline-b64", argv)
         self.assertNotIn("--receipt-input", argv)
+
+    def test_dispatcher_compatibility_command_runs_the_real_helper_cli(self) -> None:
+        target = _gate_envelope(
+            source_sha=SOURCE_SHA, release_slug=RELEASE_SLUG, archive_sha256=ARCHIVE_SHA,
+            outer_id="456", outer_digest=OUTER_DIGEST, origin_run_id="123", origin_attempt="2",
+            qa_run_id="3000", qa_attempt="1", classifier_run_id="789", classifier_attempt="1",
+            security_digest="d" * 64, baseline_proof_digest="none",
+        )
+        baseline_sha = "9" * 40
+        baseline_slug = "gha-987-1-" + baseline_sha[:12]
+        baseline = _gate_envelope(
+            source_sha=baseline_sha, release_slug=baseline_slug, archive_sha256="6" * 64,
+            outer_id="654", outer_digest="sha256:" + "5" * 64, origin_run_id="987", origin_attempt="1",
+            qa_run_id="3000", qa_attempt="1", classifier_run_id="789", classifier_attempt="1",
+            security_digest="d" * 64, baseline_proof_digest="none",
+        )
+        value, digest = _baseline_compatibility_receipt(baseline["archive_origin"], target["archive_origin"])
+        raw = _bytes(value)
+        with tempfile.TemporaryDirectory(dir="/root") as temporary:
+            app = Path(temporary) / "platform"
+            shared = app / "shared"
+            shared.mkdir(parents=True, mode=0o755)
+            os.chmod(shared, 0o755)
+            self.assertEqual(stat.S_IMODE(shared.stat().st_mode), 0o755)
+            self.assertFalse((shared / "baseline-compatibility").exists())
+
+            def invoke_real_cli(arguments: list[str], **kwargs) -> SimpleNamespace:
+                self.assertIn("verify-baseline-compatibility-stdin", arguments)
+                self.assertIn(str(dispatcher.CANDIDATE_ACCEPTANCE_RECEIPT_HELPER), arguments)
+                self.assertEqual(kwargs["input"], raw)
+                self.assertEqual(kwargs["cwd"], "/")
+                self.assertEqual(kwargs["timeout"], 30)
+                self.assertEqual(
+                    kwargs["env"],
+                    {
+                        "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                        "LANG": "C",
+                        "LC_ALL": "C",
+                    },
+                )
+                cli_arguments = arguments[arguments.index(str(dispatcher.CANDIDATE_ACCEPTANCE_RECEIPT_HELPER)) + 1:]
+                self.assertEqual(cli_arguments[0], "verify-baseline-compatibility-stdin")
+                self.assertEqual(cli_arguments[cli_arguments.index("--app-dir") + 1], str(app))
+                self.assertEqual(
+                    cli_arguments[cli_arguments.index("--expected-receipt-sha256") + 1],
+                    digest,
+                )
+                output = io.StringIO()
+                stdin = SimpleNamespace(buffer=io.BytesIO(raw))
+                with (
+                    mock.patch.object(receipt, "APP_DIR", app),
+                    mock.patch.object(receipt.sys, "stdin", stdin),
+                    redirect_stdout(output),
+                ):
+                    returncode = receipt.main(cli_arguments)
+                return SimpleNamespace(returncode=returncode, stdout=output.getvalue().encode("ascii"))
+
+            with (
+                mock.patch.object(dispatcher, "RUNTIME_ROOT", app),
+                mock.patch.object(dispatcher, "_trusted_helper", return_value=True),
+                mock.patch.object(dispatcher.subprocess, "run", side_effect=invoke_real_cli) as run,
+            ):
+                stored = dispatcher._store_baseline_compatibility_receipt({
+                    "candidate_gate": target,
+                    "baseline_candidate_gate": baseline,
+                    "baseline_compatibility_receipt": value,
+                    "baseline_compatibility_receipt_sha256": digest,
+                })
+
+            expected_path = shared / "baseline-compatibility" / baseline_slug / f"{digest}.json"
+            self.assertEqual(stored, {"path": str(expected_path), "sha256": digest})
+            self.assertEqual(run.call_count, 1)
+            self.assertTrue(expected_path.is_file())
+            self.assertEqual(expected_path.read_bytes(), raw)
+            self.assertEqual(stat.S_IMODE(expected_path.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(expected_path.parent.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(expected_path.parent.parent.stat().st_mode), 0o700)
 
     def test_supervisor_gated_argv_is_closed_and_returns_before_legacy_mutations(self) -> None:
         source = (Path(dispatcher.__file__).with_name("platform_production_deploy_supervisor.sh")).read_text()

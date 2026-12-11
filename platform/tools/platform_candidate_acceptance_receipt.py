@@ -941,22 +941,6 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     arguments = _parse_args(argv)
-    expected = {
-        "source_sha": arguments.expected_source_sha,
-        "release_slug": arguments.expected_release_slug,
-        "archive_sha256": arguments.expected_archive_sha256,
-        "outer_artifact_id": arguments.expected_outer_artifact_id,
-        "outer_artifact_digest": arguments.expected_outer_artifact_digest,
-        "archive_origin_run_id": arguments.expected_archive_origin_run_id,
-        "archive_origin_run_attempt": arguments.expected_archive_origin_run_attempt,
-        "workflow_run_id": arguments.expected_workflow_run_id,
-        "workflow_run_attempt": arguments.expected_workflow_run_attempt,
-        "classifier_run_id": arguments.expected_classifier_run_id,
-        "classifier_run_attempt": arguments.expected_classifier_run_attempt,
-        "security_provenance_digest": arguments.expected_security_provenance_digest,
-        "baseline_proof_digest": arguments.expected_baseline_proof_digest,
-        "candidate_receipt_sha256": arguments.expected_candidate_receipt_sha256,
-    }
     try:
         if arguments.command == "verify-baseline-compatibility-stdin":
             try:
@@ -987,21 +971,38 @@ def main(argv: list[str] | None = None) -> int:
                 baseline_receipt_sha256=arguments.expected_baseline_receipt_sha256,
                 baseline_compatibility_receipt_sha256=arguments.expected_baseline_compatibility_receipt_sha256,
             )
-        elif arguments.command == "verify-and-store":
-            result = verify_and_store(
-                app_dir=Path(arguments.app_dir),
-                receipt_input=Path(arguments.receipt_input),
-                expected=expected,
-            )
-        else:
-            raw = sys.stdin.buffer.read(MAX_RECEIPT_BYTES + 1)
-            if len(raw) > MAX_RECEIPT_BYTES:
-                _stop("candidate_receipt_size_invalid")
-            result = verify_and_store_bytes(
-                app_dir=Path(arguments.app_dir),
-                raw=raw,
-                expected=expected,
-            )
+        elif arguments.command in {"verify-and-store", "verify-and-store-stdin"}:
+            expected = {
+                "source_sha": arguments.expected_source_sha,
+                "release_slug": arguments.expected_release_slug,
+                "archive_sha256": arguments.expected_archive_sha256,
+                "outer_artifact_id": arguments.expected_outer_artifact_id,
+                "outer_artifact_digest": arguments.expected_outer_artifact_digest,
+                "archive_origin_run_id": arguments.expected_archive_origin_run_id,
+                "archive_origin_run_attempt": arguments.expected_archive_origin_run_attempt,
+                "workflow_run_id": arguments.expected_workflow_run_id,
+                "workflow_run_attempt": arguments.expected_workflow_run_attempt,
+                "classifier_run_id": arguments.expected_classifier_run_id,
+                "classifier_run_attempt": arguments.expected_classifier_run_attempt,
+                "security_provenance_digest": arguments.expected_security_provenance_digest,
+                "baseline_proof_digest": arguments.expected_baseline_proof_digest,
+                "candidate_receipt_sha256": arguments.expected_candidate_receipt_sha256,
+            }
+            if arguments.command == "verify-and-store":
+                result = verify_and_store(
+                    app_dir=Path(arguments.app_dir),
+                    receipt_input=Path(arguments.receipt_input),
+                    expected=expected,
+                )
+            else:
+                raw = sys.stdin.buffer.read(MAX_RECEIPT_BYTES + 1)
+                if len(raw) > MAX_RECEIPT_BYTES:
+                    _stop("candidate_receipt_size_invalid")
+                result = verify_and_store_bytes(
+                    app_dir=Path(arguments.app_dir),
+                    raw=raw,
+                    expected=expected,
+                )
     except ReceiptError as exc:
         print(f"candidate acceptance receipt refused: {exc.stage}", file=sys.stderr)
         return 1
