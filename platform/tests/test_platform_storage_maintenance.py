@@ -3172,7 +3172,7 @@ class PlatformStorageMaintenanceTests(unittest.TestCase):
         self.assertIn('sleep "$sleep_seconds"', workflow)
         self.assertIn("time.monotonic_ns() + 6_900_000_000_000", workflow)
         self.assertIn("remaining_ns < 3_600_000_000_000", workflow)
-        self.assertIn("timeout --signal=TERM --kill-after=15s 600s gh attestation verify", workflow)
+        self.assertNotIn("gh attestation verify", workflow)
         timeout_seconds = workflow_document["jobs"]["backup"]["timeout-minutes"] * 60
         total_job_budget_seconds = 120 * 60
         poll_seconds = 30 * 60
@@ -3289,7 +3289,7 @@ class PlatformStorageMaintenanceTests(unittest.TestCase):
         self.assertIn('"platform_backup_restore_drill.py"', workflow)
         self.assertNotIn('"--verify-latest-existing"', workflow)
         self.assertIn("--verify-existing-backup-only", workflow)
-        self.assertIn("gh attestation verify", workflow)
+        self.assertNotIn("gh attestation verify", workflow)
         self.assertIn("/tmp/oldsparky-backup-verifier-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}", workflow)
         self.assertNotIn("--check-latest", workflow)
         self.assertIn("evict_build_node_cache", workflow)
@@ -4119,27 +4119,23 @@ class PlatformStorageMaintenanceTests(unittest.TestCase):
             '"$RUNNER_TEMP/platform-backup-verifier.zip"',
             producer_workflow,
         )
-        attestation_script = workflow_python(
-            '/usr/bin/python3 -I -B - "$artifact_dir/attestation.json"'
-        )
         bundle_validation_script = workflow_python(
-            '/usr/bin/python3 -I -B - "$bundle_path" "$SOURCE_SHA"'
+            '/usr/bin/python3 -I -B - "$bundle_path" "$SOURCE_SHA" '
+            '"$GITHUB_WORKSPACE/source/platform/tools" "$GITHUB_OUTPUT"'
         )
         extraction_script = workflow_python(
             '/usr/bin/python3 -I -B - "$helper_stage/bundle.zip" "$bundle_sha"'
         )
-        self.assertLess(
-            workflow.index('test "$bundle_sha" = "$(awk -F='),
-            workflow.index("gh attestation verify \"$bundle_path\""),
+        self.assertNotIn("gh attestation verify", workflow)
+        self.assertIn('source_root = Path(sys.argv[3])', bundle_validation_script)
+        self.assertIn("source.read_bytes() != data", bundle_validation_script)
+        self.assertIn(
+            "exact-source backup helper metadata is invalid", bundle_validation_script
         )
         self.assertLess(
-            workflow.index("gh attestation verify \"$bundle_path\""),
             workflow.index(
-                "- name: Stage the verified helper bundle on the production host"
+                '"$GITHUB_WORKSPACE/source/platform/tools" "$GITHUB_OUTPUT" <<\'PY\''
             ),
-        )
-        self.assertLess(
-            workflow.index("backup verifier attestation policy failed"),
             workflow.index(
                 "- name: Stage the verified helper bundle on the production host"
             ),
@@ -4216,6 +4212,7 @@ class PlatformStorageMaintenanceTests(unittest.TestCase):
                 bundle_validation_script,
                 str(producer_archive),
                 source_sha,
+                str(producer_tools),
                 str(fixture_root / "producer-manifest-output.env"),
             )
             self.assertEqual(
@@ -4249,6 +4246,12 @@ class PlatformStorageMaintenanceTests(unittest.TestCase):
                 row["path"].removeprefix("platform/tools/"): row
                 for row in manifest_rows
             }
+            fixture_source_tools = fixture_root / "exact-source-tools"
+            fixture_source_tools.mkdir()
+            for name in names:
+                source_path = fixture_source_tools / name
+                source_path.write_bytes(payloads[name])
+                source_path.chmod(source_modes[name])
             valid_manifest = {
                 "schema": 1,
                 "repository": "StrayForest/old_sparky",
@@ -4285,81 +4288,11 @@ class PlatformStorageMaintenanceTests(unittest.TestCase):
                         archive.writestr(duplicate, payloads[names[0]])
 
             write_bundle()
-            bundle_sha = hashlib.sha256(bundle_path.read_bytes()).hexdigest()
-            attestation_path = fixture_root / "attestation.json"
-            expected_workflow = (
-                "https://github.com/StrayForest/old_sparky/.github/workflows/"
-                "platform-security.yml@refs/heads/dev"
-            )
-            valid_attestation = [
-                {
-                    "verificationResult": {
-                        "signature": {
-                            "certificate": {
-                                "issuer": "https://token.actions.githubusercontent.com",
-                                "sourceRepositoryURI": (
-                                    "https://github.com/StrayForest/old_sparky"
-                                ),
-                                "sourceRepositoryRef": "refs/heads/dev",
-                                "sourceRepositoryDigest": source_sha,
-                                "buildConfigURI": expected_workflow,
-                                "buildSignerURI": expected_workflow,
-                                "runInvocationURI": (
-                                    "https://github.com/StrayForest/old_sparky/"
-                                    "actions/runs/123456/attempts/2"
-                                ),
-                            }
-                        },
-                        "statement": {
-                            "subject": [{"digest": {"sha256": bundle_sha}}]
-                        },
-                    }
-                }
-            ]
-
-            def attestations_pass(values: object) -> bool:
-                attestation_path.write_text(json.dumps(values), encoding="utf-8")
-                result = run_inline(
-                    attestation_script,
-                    str(attestation_path),
-                    bundle_sha,
-                    "123456",
-                    "2",
-                    source_sha,
-                )
-                return result.returncode == 0
-
-            self.assertTrue(attestations_pass(valid_attestation))
-            for field, wrong in (
-                ("sourceRepositoryDigest", "b" * 40),
-                (
-                    "runInvocationURI",
-                    "https://github.com/StrayForest/old_sparky/"
-                    "actions/runs/123457/attempts/2",
-                ),
-            ):
-                broken = json.loads(json.dumps(valid_attestation))
-                broken[0]["verificationResult"]["signature"]["certificate"][
-                    field
-                ] = wrong
-                self.assertFalse(attestations_pass(broken), field)
-            broken_subject = json.loads(json.dumps(valid_attestation))
-            broken_subject[0]["verificationResult"]["statement"]["subject"][0][
-                "digest"
-            ]["sha256"] = "c" * 64
-            self.assertFalse(attestations_pass(broken_subject), "subject digest")
-            broken_subject[0]["verificationResult"]["statement"]["subject"][0][
-                "digest"
-            ]["sha256"] = bundle_sha
-            broken_subject[0]["verificationResult"]["statement"]["subject"].append(
-                {"digest": {"sha256": bundle_sha}}
-            )
-            self.assertFalse(attestations_pass(broken_subject), "multiple subjects")
-
             valid_zip = run_inline(
                 bundle_validation_script,
                 str(bundle_path),
                 source_sha,
+                str(fixture_source_tools),
                 str(fixture_root / "manifest-output.env"),
             )
             self.assertEqual(valid_zip.returncode, 0, valid_zip.stderr)
@@ -4412,9 +4345,35 @@ class PlatformStorageMaintenanceTests(unittest.TestCase):
                     bundle_validation_script,
                     str(bundle_path),
                     source_sha,
+                    str(fixture_source_tools),
                     str(fixture_root / "rejected-manifest-output.env"),
                 )
                 self.assertNotEqual(rejected.returncode, 0, reason)
+
+            source_path = fixture_source_tools / names[0]
+            source_payload = source_path.read_bytes()
+            source_path.write_bytes(source_payload + b"drift")
+            source_drift = run_inline(
+                bundle_validation_script,
+                str(bundle_path),
+                source_sha,
+                str(fixture_source_tools),
+                str(fixture_root / "source-drift-output.env"),
+            )
+            self.assertNotEqual(source_drift.returncode, 0, "source byte drift")
+            source_path.unlink()
+            source_path.symlink_to(fixture_source_tools / names[1])
+            source_symlink = run_inline(
+                bundle_validation_script,
+                str(bundle_path),
+                source_sha,
+                str(fixture_source_tools),
+                str(fixture_root / "source-symlink-output.env"),
+            )
+            self.assertNotEqual(source_symlink.returncode, 0, "source symlink")
+            source_path.unlink()
+            source_path.write_bytes(source_payload)
+            source_path.chmod(source_modes[names[0]])
 
             write_bundle()
             archive_sha = hashlib.sha256(bundle_path.read_bytes()).hexdigest()
@@ -4446,7 +4405,7 @@ class PlatformStorageMaintenanceTests(unittest.TestCase):
                     for path in output_dir.iterdir()
                 )
             )
-            isolated_tools = fixture_root / "attested-tools"
+            isolated_tools = fixture_root / "source-verified-tools"
             staged_archive_sha = hashlib.sha256(producer_archive.read_bytes()).hexdigest()
             staged_extraction = run_inline(
                 extraction_script,

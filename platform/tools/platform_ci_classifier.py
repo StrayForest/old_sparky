@@ -234,6 +234,7 @@ HOST_TOOLS_PROVISIONING_FILES = frozenset(
         "platform/tests/test_platform_host_tools_bundle.py",
         "platform/tests/test_platform_candidate_workflow_contract.py",
         "platform/tests/test_platform_secret_job_isolation.py",
+        "platform/tests/test_platform_storage_maintenance.py",
         "platform/tests/test_platform_recovery_bootstrap.py",
         "platform/tests/test_platform_release_build_contract.py",
         "platform/tests/test_platform_release_capture_probe.py",

@@ -8172,8 +8172,8 @@ cleanup
                     "    steps:", workflow.index(f"  {job_id}:")
                 )
             ]
-            self.assertIn("id-token: write", build_permissions)
-            self.assertIn("attestations: write", build_permissions)
+            self.assertNotIn("id-token: write", build_permissions)
+            self.assertNotIn("attestations: write", build_permissions)
 
         # Execute the actual upload shell body against a fake authoritative
         # API that returns B while the pinned target remains A.  The first
