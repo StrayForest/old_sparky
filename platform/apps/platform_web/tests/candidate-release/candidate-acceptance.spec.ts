@@ -3296,24 +3296,25 @@ test("candidate:anonymous-public-routes", async ({ browser }, testInfo) => {
   );
   const anonymous = await browser.newContext(projectContextOptions(testInfo));
   const evidence = await attachPolicy(anonymous, testInfo);
-  const page = await anonymous.newPage();
-  await page.setViewportSize({ width: 390, height: 844 });
-  await withCandidatePublicPageNavigation(page, "home_mobile_navigation", () => page.goto("/"));
-  await expect(page.locator(".home-flow-card")).toHaveCount(3);
-  await expect(page.locator(".home-flow-card h3")).toHaveText([
+  const mobilePage = await anonymous.newPage();
+  await mobilePage.setViewportSize({ width: 390, height: 844 });
+  await withCandidatePublicPageNavigation(mobilePage, "home_mobile_navigation", () => mobilePage.goto("/"));
+  await expect(mobilePage.locator(".home-flow-card")).toHaveCount(3);
+  await expect(mobilePage.locator(".home-flow-card h3")).toHaveText([
     "Выбери турнир",
     "Подтверди готовность",
     "Попади в команду",
   ]);
-  await expect(page.locator(".home-flow-card img")).toHaveCount(0);
-  const mobileCardHeight = await page.locator(".home-flow-card").first().evaluate((card) => Math.round(card.getBoundingClientRect().height));
+  await expect(mobilePage.locator(".home-flow-card img")).toHaveCount(0);
+  const mobileCardHeight = await mobilePage.locator(".home-flow-card").first().evaluate((card) => Math.round(card.getBoundingClientRect().height));
   expect(mobileCardHeight).toBe(94);
-  const mobileNumberStyle = await page.locator(".home-flow-number").first().evaluate((element) => {
+  const mobileNumberStyle = await mobilePage.locator(".home-flow-number").first().evaluate((element) => {
     const style = getComputedStyle(element);
     return { background: style.backgroundImage, border: style.borderTopWidth, shadow: style.boxShadow };
   });
   expect(mobileNumberStyle).toEqual({ background: "none", border: "0px", shadow: "none" });
-  await assertNoOverflow(page);
+  await assertNoOverflow(mobilePage);
+  const page = await anonymous.newPage();
   await page.setViewportSize({ width: 1920, height: 1080 });
   await withCandidatePublicPageNavigation(page, "home_desktop_navigation", () => page.goto("/"));
   const desktopCardHeight = await page.locator(".home-flow-card").first().evaluate((card) => Math.round(card.getBoundingClientRect().height));
@@ -3435,6 +3436,7 @@ test("candidate:anonymous-public-routes", async ({ browser }, testInfo) => {
   await assertPolicy(anonymous);
   await withCandidatePageDeparture(adminPage!, "page_close", () => adminPage!.close(), "admin_navigation");
   await withCandidatePageDeparture(page, "page_close", () => page.close(), "tournament_hard_reload");
+  await withCandidatePageDeparture(mobilePage, "page_close", () => mobilePage.close(), "home_mobile_navigation");
   await assertPolicy(organizer);
   await organizer.close();
   await anonymous.close();
