@@ -533,9 +533,12 @@ def _locked_generation_members(
 
 def verify_installed_generation(
     sha: str, toolset_version: str, contract_dir: Path, *, wait_seconds: int = 0,
+    fail_fast_on_generation_absence: bool = False,
 ) -> tuple[Path, Path, bool]:
     if type(wait_seconds) is not int or not 0 <= wait_seconds <= 1800:
         raise VerificationError("host-tools generation wait is invalid")
+    if type(fail_fast_on_generation_absence) is not bool:
+        raise VerificationError("host-tools generation absence policy is invalid")
     if SHA_RE.fullmatch(sha) is None or toolset_version not in {"production-host-tools-v3", "production-host-tools-v4", "production-host-tools-v5"}:
         raise VerificationError("host-tools generation pin is invalid")
     host, user, key = (os.environ.get(name, "") for name in ("PROD_SSH_HOST", "PROD_SSH_USER", "PROD_SSH_KEY"))
@@ -561,6 +564,8 @@ def verify_installed_generation(
             except RemoteCommandFailure as exc:
                 if exc.returncode != 1:
                     raise
+                if fail_fast_on_generation_absence:
+                    raise GenerationAbsent("exact host-tools generation is not installed") from exc
                 if time.monotonic() >= deadline:
                     raise GenerationAbsent("exact host-tools generation is not installed") from exc
                 time.sleep(min(10, max(0.0, deadline - time.monotonic())))
@@ -716,6 +721,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--toolset-version", required=True)
     parser.add_argument("--contract-dir", required=True)
     parser.add_argument("--wait-for-generation-seconds", type=int, default=0)
+    parser.add_argument("--fail-fast-on-generation-absence", action="store_true")
     args = parser.parse_args(argv)
     if not 0 <= args.wait_for_generation_seconds <= 1800:
         parser.error("generation wait must be between 0 and 1800 seconds")
@@ -723,6 +729,7 @@ def main(argv: list[str] | None = None) -> int:
         ssh_dir, generation, created = verify_installed_generation(
             args.source_sha, args.toolset_version, Path(args.contract_dir),
             wait_seconds=args.wait_for_generation_seconds,
+            fail_fast_on_generation_absence=args.fail_fast_on_generation_absence,
         )
         output = Path(os.environ["GITHUB_ENV"])
         with output.open("a", encoding="utf-8") as stream:

@@ -1075,7 +1075,8 @@ jobs:
               --source-sha "$HOST_TOOLS_SHA" \
               --toolset-version "$HOST_TOOLS_TOOLSET_VERSION" \
               --contract-dir "$RUNNER_TEMP/host-tools-bootstrap/contract" \
-              --wait-for-generation-seconds 1800
+              --wait-for-generation-seconds 1800 \
+              --fail-fast-on-generation-absence
 
       - name: Remove host-readiness verifier material
         if: ${{ always() }}

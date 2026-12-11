@@ -722,6 +722,224 @@ class HostToolsBundleTests(unittest.TestCase):
         self.assertEqual(printed, "")
         self.assertEqual(refusal, "locked_operator_stderr")
 
+    def test_operator_managed_worktree_cli_reexec_is_source_bound(self) -> None:
+        identity = {
+            "directories": {"/tmp/oldsparky-p-candidate-c29": {"device": 1, "inode": 2}},
+            "files": {"worktree_git_file": {"sha256": "a" * 64}},
+        }
+        bootstrap = {
+            "lock_helper_path": "/opt/oldsparky/shared/release-lock",
+            "managed_worktree_identity": identity,
+        }
+        target_sha = "a" * 40
+        host_tools_sha = "b" * 40
+        receipt_output = (
+            f"HOST_TOOLS_PROVISION status=passed target_sha={target_sha} "
+            f"host_tools_sha={host_tools_sha} generation_inode=12:34 self_test=passed "
+            f"receipt_sha256={'c' * 64} "
+            "receipt_path=/root/.oldsparky/host-tools-provision-2-1/provisioning-receipt.json\n"
+        ).encode("ascii")
+        command_calls: list[tuple[list[str], dict[str, object]]] = []
+        validate_calls: list[tuple[Path, dict[str, object]]] = []
+        bootstrap_calls: list[tuple[Path, dict[str, object]]] = []
+
+        def capture_locked_command(argv: list[str], **kwargs: object) -> SimpleNamespace:
+            command_calls.append((argv, kwargs))
+            return SimpleNamespace(returncode=0, stdout=receipt_output, stderr=b"")
+
+        def validate_source(root: Path, **kwargs: object) -> str:
+            validate_calls.append((root, kwargs))
+            return host_tools_sha
+
+        def active_lock(root: Path, **kwargs: object) -> dict[str, object]:
+            bootstrap_calls.append((root, kwargs))
+            return bootstrap
+
+        output = StringIO()
+        with (
+            patch.object(operator_provisioner.os, "geteuid", return_value=0),
+            patch.object(operator_provisioner.os, "umask"),
+            patch.object(operator_provisioner, "_managed_worktree_identity", return_value=identity),
+            patch.object(operator_provisioner, "validate_source", side_effect=validate_source),
+            patch.object(operator_provisioner, "active_lock_bootstrap", side_effect=active_lock),
+            patch.object(operator_provisioner, "verify_gh"),
+            patch.object(operator_provisioner, "gh_auth_environment", return_value={}),
+            patch.object(operator_provisioner, "safe_run", side_effect=capture_locked_command),
+            redirect_stdout(output),
+        ):
+            result = operator_provisioner.main([
+                "provision",
+                "--target-sha", target_sha,
+                "--source-root", str(operator_provisioner.MANAGED_WORKTREE_ROOT),
+                "--managed-worktree",
+                "--gh", "/tmp/qualified-gh",
+                "--security-run-id", "1",
+                "--security-run-attempt", "1",
+                "--preflight-run-id", "2",
+                "--preflight-run-attempt", "1",
+                "--bundle-artifact-id", "3",
+                "--dispatch-input-artifact-id", "4",
+                "--operator-change-id", "managed-worktree-test",
+            ])
+        self.assertEqual(result, 0)
+        self.assertEqual(output.getvalue(), receipt_output.decode("ascii"))
+        self.assertEqual(
+            validate_calls,
+            [(
+                operator_provisioner.MANAGED_WORKTREE_ROOT,
+                {"target_sha": target_sha, "managed_worktree": True,
+                 "expected_worktree_identity": identity},
+            )],
+        )
+        self.assertEqual(
+            bootstrap_calls,
+            [(
+                operator_provisioner.MANAGED_WORKTREE_ROOT,
+                {"target_sha": target_sha, "target_host_tools_sha": host_tools_sha,
+                 "managed_worktree_identity": identity},
+            )],
+        )
+        self.assertEqual(len(command_calls), 1)
+        command, kwargs = command_calls[0]
+        self.assertIn("--managed-worktree", command)
+        self.assertEqual(
+            command[command.index("--source-root") + 1],
+            str(operator_provisioner.MANAGED_WORKTREE_ROOT),
+        )
+        self.assertEqual(
+            command[5],
+            str(operator_provisioner.MANAGED_WORKTREE_ROOT)
+            + "/platform/tools/platform_host_tools_provision_operator.py",
+        )
+        expected = json.loads(command[command.index("--_expected-bootstrap") + 1])
+        self.assertEqual(expected["managed_worktree_identity"], identity)
+        self.assertEqual(kwargs["timeout"], 3600)
+
+        failure_output = StringIO()
+        with patch.object(operator_provisioner.os, "geteuid", return_value=0), redirect_stdout(failure_output):
+            rejected = operator_provisioner.main([
+                "provision",
+                "--target-sha", target_sha,
+                "--source-root", "/tmp/unregistered-worktree",
+                "--gh", "/tmp/qualified-gh",
+                "--security-run-id", "1",
+                "--security-run-attempt", "1",
+                "--preflight-run-id", "2",
+                "--preflight-run-attempt", "1",
+                "--bundle-artifact-id", "3",
+                "--dispatch-input-artifact-id", "4",
+                "--operator-change-id", "unregistered-worktree-test",
+            ])
+        self.assertEqual(rejected, 2)
+        self.assertEqual(
+            failure_output.getvalue(),
+            "HOST_TOOLS_PROVISION status=blocked stage=source_root_not_canonical\n",
+        )
+
+    def test_operator_managed_worktree_metadata_and_checkout_binding(self) -> None:
+        with ExitStack() as cleanup:
+            temporary = cleanup.enter_context(tempfile.TemporaryDirectory())
+            root = Path(temporary)
+            repository = root / "repository"
+            remote = root / "remote.git"
+            repository.mkdir()
+
+            def git(*args: str, check: bool = True) -> subprocess.CompletedProcess[bytes]:
+                return subprocess.run(
+                    ["/usr/bin/git", *args],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    check=check,
+                )
+
+            git("init", "-b", "dev", str(repository))
+            git("-C", str(repository), "config", "user.name", "Platform Test")
+            git("-C", str(repository), "config", "user.email", "platform-test@example.invalid")
+            (repository / "tracked.txt").write_text("committed\n", encoding="ascii")
+            git("-C", str(repository), "add", "tracked.txt")
+            git("-C", str(repository), "commit", "-m", "fixture")
+            git("init", "--bare", str(remote))
+            git("-C", str(repository), "remote", "add", "origin", str(remote))
+            git("-C", str(repository), "push", "-u", "origin", "dev")
+
+            worktree = Path(tempfile.mkdtemp(prefix="oldsparky-managed-worktree-test-", dir="/tmp"))
+            worktree.rmdir()
+            git("-C", str(repository), "worktree", "add", "--detach", str(worktree), "HEAD")
+            cleanup.callback(
+                git, "-C", str(repository), "worktree", "remove", "--force", str(worktree), check=False
+            )
+            git_file = worktree / ".git"
+            admin_dir = Path(git_file.read_text(encoding="ascii").strip().removeprefix("gitdir: "))
+            common_dir = repository / ".git"
+            def inspect(path: Path = worktree, *, registered: Path = worktree,
+                        admin: Path = admin_dir, common: Path = common_dir) -> dict[str, object]:
+                with (
+                    patch.object(operator_provisioner, "MANAGED_WORKTREE_ROOT", registered),
+                    patch.object(operator_provisioner, "MANAGED_WORKTREE_ADMIN_DIR", admin),
+                    patch.object(operator_provisioner, "MANAGED_WORKTREE_COMMON_DIR", common),
+                ):
+                    return operator_provisioner._managed_worktree_identity(path)
+
+            identity = inspect()
+            self.assertEqual(identity["directories"][str(worktree)]["inode"], worktree.stat().st_ino)
+            target_sha = git("-C", str(worktree), "rev-parse", "HEAD").stdout.decode("ascii").strip()
+            with patch.object(operator_provisioner, "_verify_trusted_source_files"):
+                operator_provisioner._verify_source_checkout(worktree, target_sha)
+                (worktree / "tracked.txt").write_text("dirty\n", encoding="ascii")
+                with self.assertRaises(operator_provisioner.ProvisionError):
+                    operator_provisioner._verify_source_checkout(worktree, target_sha)
+                git("-C", str(worktree), "restore", "--source=HEAD", "--worktree", "--", "tracked.txt")
+                operator_provisioner._verify_source_checkout(worktree, target_sha)
+
+            git_bytes = git_file.read_bytes()
+            git_mode = stat.S_IMODE(git_file.stat().st_mode)
+            git_file.unlink()
+            git_file.symlink_to(admin_dir)
+            with self.assertRaises(operator_provisioner.ProvisionError):
+                inspect()
+            git_file.unlink()
+            git_file.write_bytes(git_bytes)
+            git_file.chmod(git_mode)
+
+            commondir_file = admin_dir / "commondir"
+            commondir_bytes = commondir_file.read_bytes()
+            commondir_mode = stat.S_IMODE(commondir_file.stat().st_mode)
+            commondir_file.write_text("wrong\n", encoding="ascii")
+            with self.assertRaises(operator_provisioner.ProvisionError):
+                inspect()
+            commondir_file.write_bytes(commondir_bytes)
+            commondir_file.chmod(commondir_mode)
+
+            gitdir_file = admin_dir / "gitdir"
+            gitdir_bytes = gitdir_file.read_bytes()
+            gitdir_mode = stat.S_IMODE(gitdir_file.stat().st_mode)
+            gitdir_file.write_text("/tmp/replaced/.git\n", encoding="ascii")
+            with self.assertRaises(operator_provisioner.ProvisionError):
+                inspect()
+            gitdir_file.write_bytes(gitdir_bytes)
+            gitdir_file.chmod(gitdir_mode)
+
+            with self.assertRaises(operator_provisioner.ProvisionError):
+                inspect(common=repository)
+            with self.assertRaises(operator_provisioner.ProvisionError):
+                inspect(registered=Path("/tmp/unregistered-worktree"))
+
+            unsafe_parent = Path(tempfile.mkdtemp(prefix="oldsparky-unsafe-parent-", dir="/tmp"))
+            unsafe_parent.chmod(0o777)
+            cleanup.callback(unsafe_parent.rmdir)
+            unsafe_worktree = unsafe_parent / "candidate"
+            git("-C", str(repository), "worktree", "add", "--detach", str(unsafe_worktree), "HEAD")
+            cleanup.callback(
+                git, "-C", str(repository), "worktree", "remove", "--force",
+                str(unsafe_worktree), check=False,
+            )
+            unsafe_git_file = unsafe_worktree / ".git"
+            unsafe_admin = Path(
+                unsafe_git_file.read_text(encoding="ascii").strip().removeprefix("gitdir: ")
+            )
+            with self.assertRaises(operator_provisioner.ProvisionError):
+                inspect(path=unsafe_worktree, registered=unsafe_worktree, admin=unsafe_admin)
+
     def test_operator_preflight_accepts_only_closed_mode_specific_skips(self) -> None:
         jobs = self._preflight_jobs_fixture()
         workflow = yaml.safe_load(
@@ -1434,14 +1652,21 @@ class HostToolsBundleTests(unittest.TestCase):
                 },
             ), patch.object(installed_check, "_run", side_effect=local_command), patch.object(
                 installed_check, "_remote", side_effect=remote
-            ):
+            ), patch.object(
+                installed_check, "_locked_final_generation_check", side_effect=[False, True]
+            ) as final_check, patch.object(
+                installed_check.time, "monotonic", side_effect=[100.0, 100.0, 100.5]
+            ), patch.object(installed_check.time, "sleep") as lock_wait:
                 checked_dir, checked_generation, created = installed_check.verify_installed_generation(
-                    SOURCE_SHA, "production-host-tools-v4", contract
+                    SOURCE_SHA, "production-host-tools-v4", contract, wait_seconds=1800,
+                    fail_fast_on_generation_absence=True,
                 )
             self.assertEqual(checked_dir, ssh_dir)
             self.assertEqual(str(checked_generation), generation)
             self.assertTrue(created)
             self.assertFalse(ssh_dir.exists())
+            self.assertEqual(final_check.call_count, 2)
+            lock_wait.assert_called_once_with(5)
             v3_rows = [
                 (f"{index:064x}", f"platform_tool_{index}.py")
                 for index in range(14)
@@ -1678,6 +1903,96 @@ class HostToolsBundleTests(unittest.TestCase):
                     )
 
             self.assertEqual(generation_attempts, 2)
+            self.assertFalse(ssh_dir.exists())
+
+    def test_host_generation_checker_fails_fast_on_missing_generation_and_cleans(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            runner_temp = root / "runner-temp"
+            runner_temp.mkdir()
+            contract = self._installed_checker_contract(root)
+            ssh_dir = runner_temp / "platform-host-capability-ssh"
+            generation = f"{installed_check.GENERATION_ROOT}/{SOURCE_SHA}"
+            generation_attempts = 0
+
+            def create_ssh(*_args: object, **_kwargs: object) -> tuple[Path, list[str], bool]:
+                ssh_dir.mkdir(mode=0o700)
+                (ssh_dir / "id_ed25519").write_text("synthetic-private-key\n", encoding="ascii")
+                (ssh_dir / "id_ed25519").chmod(0o600)
+                return ssh_dir, ["ssh", "fixed"], True
+
+            def remote(_argv: list[str], *args: str, **_kwargs: object) -> bytes:
+                nonlocal generation_attempts
+                if args == ("/usr/bin/id", "-u"):
+                    return b"0\n"
+                if args[:3] == ("/usr/bin/test", "-d", generation):
+                    generation_attempts += 1
+                    raise installed_check.RemoteCommandFailure(1, stage="generation_presence")
+                raise AssertionError("fail-fast absence must stop before other remote checks")
+
+            with patch.dict(
+                os.environ,
+                {
+                    "RUNNER_TEMP": str(runner_temp),
+                    "PROD_SSH_HOST": "production.example.test",
+                    "PROD_SSH_USER": "operator",
+                    "PROD_SSH_KEY": "synthetic-private-key",
+                },
+            ), patch.object(installed_check, "_safe_host_ssh", side_effect=create_ssh), patch.object(
+                installed_check, "_remote", side_effect=remote
+            ), patch.object(installed_check.time, "sleep") as sleep:
+                with self.assertRaisesRegex(
+                    installed_check.GenerationAbsent, "exact host-tools generation is not installed"
+                ):
+                    installed_check.verify_installed_generation(
+                        SOURCE_SHA, "production-host-tools-v4", contract,
+                        wait_seconds=1800, fail_fast_on_generation_absence=True,
+                    )
+
+            self.assertEqual(generation_attempts, 1)
+            sleep.assert_not_called()
+            self.assertFalse(ssh_dir.exists())
+
+    def test_host_generation_checker_fail_fast_preserves_non_absence_remote_failures(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            runner_temp = root / "runner-temp"
+            runner_temp.mkdir()
+            contract = self._installed_checker_contract(root)
+            ssh_dir = runner_temp / "platform-host-capability-ssh"
+
+            def create_ssh(*_args: object, **_kwargs: object) -> tuple[Path, list[str], bool]:
+                ssh_dir.mkdir(mode=0o700)
+                (ssh_dir / "id_ed25519").write_text("synthetic-private-key\n", encoding="ascii")
+                (ssh_dir / "id_ed25519").chmod(0o600)
+                return ssh_dir, ["ssh", "fixed"], True
+
+            def remote(_argv: list[str], *args: str, **_kwargs: object) -> bytes:
+                if args == ("/usr/bin/id", "-u"):
+                    return b"0\n"
+                if args[:2] == ("/usr/bin/test", "-d"):
+                    raise installed_check.RemoteCommandFailure(255, stage="generation_presence")
+                raise AssertionError("transport failure must remain fail-closed")
+
+            with patch.dict(
+                os.environ,
+                {
+                    "RUNNER_TEMP": str(runner_temp),
+                    "PROD_SSH_HOST": "production.example.test",
+                    "PROD_SSH_USER": "operator",
+                    "PROD_SSH_KEY": "synthetic-private-key",
+                },
+            ), patch.object(installed_check, "_safe_host_ssh", side_effect=create_ssh), patch.object(
+                installed_check, "_remote", side_effect=remote
+            ):
+                with self.assertRaises(installed_check.RemoteCommandFailure) as failure:
+                    installed_check.verify_installed_generation(
+                        SOURCE_SHA, "production-host-tools-v4", contract,
+                        wait_seconds=1800, fail_fast_on_generation_absence=True,
+                    )
+
+            self.assertEqual(failure.exception.returncode, 255)
+            self.assertEqual(failure.exception.stage, "generation_presence")
             self.assertFalse(ssh_dir.exists())
 
     def test_installed_generation_checker_closes_local_contract_rows(self) -> None:

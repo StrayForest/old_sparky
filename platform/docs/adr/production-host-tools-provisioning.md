@@ -306,25 +306,7 @@ Prepare official isolated GitHub CLI v2.105.0 per the
 keep its private directory/cleanup trap active through the command. The helper
 enforces version/path and runs verification; do not use `gh` from `PATH`.
 
-Required inputs: root-owned canonical `/root/old_sparky` where `HEAD`,
-`origin/dev` and authoritative GitHub `dev` equal **P** (resolver derives
-**C**); exact successful Security **P** run/attempt; and exact production
-`workflow_dispatch` at **P**, with dispatch-input artifact proving
-`mode=preflight` and Security identity, plus both artifact IDs. Any tracked
-change reported by Git fails; untracked paths are ignored. After startup and
-before pin resolution or bundle loading, the helper binds the operator, pin
-resolver, bundle verifier and `platform/contracts/host_tools_pin.json` to **P**'s
-tree bytes/modes, root-owned regular-file identities, fixed non-writable
-parents and no-follow stable reads. Missing or substituted paths fail even if
-Git hides them. Builder, bundle upload, attestation and dispatch validation
-must succeed. The sole failed job/step pair may be `Verify immutable production
-host capabilities` / `Validate root SSH identity and installed generation`; the
-API may redact the label only as `Validate *** SSH identity and installed generation`.
-Use its unique positive `steps[].number` to fetch only per-step plain text with
-pinned CLI API version `2026-03-10`, into private `0600` output capped at 2 MiB
-(`--allow-escape-sequences` only for that file capture). Require the exact
-missing-**C** diagnostic followed by terminal 10 outside echoed source; any
-extra error, skip, missing log or ambiguous binding aborts.
+Required inputs: root-owned canonical `/root/old_sparky` or explicitly selected managed worktree `/tmp/oldsparky-p-candidate-c29`, with `HEAD`, `origin/dev` and authoritative GitHub `dev` equal **P** (resolver derives **C**); exact successful Security **P** run/attempt; and exact production `workflow_dispatch` at **P** with dispatch-input artifact proving `mode=preflight` and Security identity, plus both artifact IDs. Tracked changes fail; untracked paths are ignored. Before pin resolution or bundle loading, the helper binds the operator, pin resolver, bundle verifier and `platform/contracts/host_tools_pin.json` to **P**'s tree bytes/modes, root-owned file identities, fixed non-writable parents and no-follow reads. Managed mode requires the exact registered path plus `--managed-worktree`; it checks the root-owned non-symlink `.git` file, admin directory, `commondir`, backpointer and common directory, rechecking device/inode identity before and under lock. `/tmp` is the only writable ancestor (root-owned `01777`); descendants are root-owned and group/other non-writable. No arbitrary source root is accepted. Missing or substituted paths fail even if Git hides them. Builder, upload, attestation and dispatch validation must succeed. The sole failed job/step pair may be `Verify immutable production host capabilities` / `Validate root SSH identity and installed generation` (API-redacted label: `Validate *** SSH identity and installed generation`). Fetch only its unique positive `steps[].number` log as plain text with pinned CLI API `2026-03-10`, into private `0600` output capped at 2 MiB (`--allow-escape-sequences` only for this capture). Require the exact missing-**C** diagnostic followed by terminal 10 outside echoed source; any extra error, skip, missing log or ambiguous binding aborts.
 
 After install, a fresh same-**P** preflight must pass fully, including installed host capability.
 
@@ -339,7 +321,7 @@ that contains no secret or personal data:
 
 ```bash
 set -euo pipefail
-SOURCE_ROOT=/root/old_sparky
+SOURCE_ROOT=/tmp/oldsparky-p-candidate-c29
 TARGET_SHA=<40-lowercase-hex-P>
 SECURITY_RUN_ID=<exact-security-run-id>
 SECURITY_RUN_ATTEMPT=<exact-security-run-attempt>
@@ -354,7 +336,7 @@ test -z "$(/usr/bin/git -C "$SOURCE_ROOT" status --porcelain=v1 --untracked-file
 test "$("$GH" api repos/StrayForest/old_sparky/commits/dev --jq .sha)" = "$TARGET_SHA"
 /usr/bin/python3.12 -I -B \
   "$SOURCE_ROOT/platform/tools/platform_host_tools_provision_operator.py" provision \
-  --target-sha "$TARGET_SHA" --source-root "$SOURCE_ROOT" --gh "$GH" \
+  --target-sha "$TARGET_SHA" --source-root "$SOURCE_ROOT" --managed-worktree --gh "$GH" \
   --security-run-id "$SECURITY_RUN_ID" --security-run-attempt "$SECURITY_RUN_ATTEMPT" \
   --preflight-run-id "$PREFLIGHT_RUN_ID" --preflight-run-attempt "$PREFLIGHT_RUN_ATTEMPT" \
   --bundle-artifact-id "$BUNDLE_ARTIFACT_ID" \
@@ -515,9 +497,13 @@ successful exact Security and read-only `mode=preflight` builder/attestation
 evidence and verified bindings. After provisioning/self-testing **C**, require
 fresh successful same-**P** preflight including installed host capability.
 The missing-**C** retry applies only to a sole read-only generation-gate failure
-before writes. It includes terminal AUTO `host-readiness` exit 10 after its
-1,800-second wait, with exact `Exact host-tools generation is not installed yet.`
-output. Only the original AUTO attempt (attempt 1) qualifies. Authenticate its
+before writes. AUTO returns terminal exit 10 immediately only when authenticated
+`test -d /opt/oldsparky/platform/shared/host-tools/<C>` returns 1, with exact
+diagnostic `Exact host-tools generation is not installed yet.`; other SSH or
+non-1 results fail. Installed-generation metadata, member digest, capability
+and self-test checks remain strict; canonical-lock contention retains its
+1,800-second retry budget. Only the original AUTO attempt (attempt 1) qualifies.
+Authenticate its
 completed run and exact-attempt `/actions/runs/{id}/attempts/{attempt}/jobs` API records;
 require repository `StrayForest/old_sparky`, workflow path
 `.github/workflows/platform-production-autodeploy.yml`, event `workflow_run`, branch

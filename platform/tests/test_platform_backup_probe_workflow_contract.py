@@ -1254,6 +1254,7 @@ class BackupProbeWorkflowContractTests(unittest.TestCase):
         self.assertIn("needs.dispatch.outputs.deploy == 'true'", readiness_job)
         self.assertIn("platform_host_tools_installed_check.py", readiness_job)
         self.assertIn("--wait-for-generation-seconds 1800", readiness_job)
+        self.assertIn("--fail-fast-on-generation-absence", readiness_job)
         self.assertIn("if: ${{ always() }}", readiness_job)
         self.assertIn('rm -rf -- "$RUNNER_TEMP/host-tools-bootstrap" "$RUNNER_TEMP/platform-host-capability-ssh"', readiness_job)
         final_dispatch = autodeploy[readiness_end:]

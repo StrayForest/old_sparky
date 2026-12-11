@@ -49,6 +49,11 @@ APP = Path("/opt/oldsparky/platform")
 SHARED = APP / "shared"
 GENERATIONS = SHARED / "host-tools"
 SOURCE_ROOT = Path("/root/old_sparky")
+MANAGED_WORKTREE_ROOT = Path("/tmp/oldsparky-p-candidate-c29")
+MANAGED_WORKTREE_ADMIN_DIR = Path(
+    "/root/old_sparky/.git/worktrees/oldsparky-p-candidate-c29"
+)
+MANAGED_WORKTREE_COMMON_DIR = Path("/root/old_sparky/.git")
 PRIVATE_ROOT = Path("/root/.oldsparky")
 EXPECTED_PARENT_MEMBERS = {
     "platform-host-tools-bundle.zip",
@@ -704,10 +709,112 @@ def parse_missing_generation_log(raw: bytes) -> str:
     return sha256(raw)
 
 
-def validate_source(source_root: Path, *, target_sha: str) -> str:
+def _managed_worktree_identity(source_root: Path) -> dict[str, Any]:
+    if source_root != MANAGED_WORKTREE_ROOT or Path("/tmp") not in source_root.parents:
+        stop("managed_worktree_not_registered")
+
+    def directory_state(path: Path, *, mode: int | None = None) -> dict[str, int | str]:
+        try:
+            info = path.lstat()
+        except OSError:
+            stop("managed_worktree_directory_unavailable")
+        if (
+            not stat.S_ISDIR(info.st_mode)
+            or stat.S_ISLNK(info.st_mode)
+            or (info.st_uid, info.st_gid) != (0, 0)
+            or (mode is not None and stat.S_IMODE(info.st_mode) != mode)
+            or (mode is None and stat.S_IMODE(info.st_mode) & 0o022)
+        ):
+            stop("managed_worktree_directory_metadata")
+        return {
+            "path": str(path),
+            "device": info.st_dev,
+            "inode": info.st_ino,
+            "uid": info.st_uid,
+            "gid": info.st_gid,
+            "mode": stat.S_IMODE(info.st_mode),
+        }
+
+    def file_state(path: Path, expected: bytes) -> dict[str, int | str]:
+        try:
+            info = path.lstat()
+        except OSError:
+            stop("managed_worktree_git_metadata_unavailable")
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or stat.S_ISLNK(info.st_mode)
+            or (info.st_uid, info.st_gid) != (0, 0)
+            or info.st_nlink != 1
+            or stat.S_IMODE(info.st_mode) & 0o022
+        ):
+            stop("managed_worktree_git_metadata")
+        actual = checked_file(path, mode=None, max_bytes=4096)
+        if actual != expected:
+            stop("managed_worktree_git_linkage")
+        return {
+            "path": str(path),
+            "device": info.st_dev,
+            "inode": info.st_ino,
+            "uid": info.st_uid,
+            "gid": info.st_gid,
+            "mode": stat.S_IMODE(info.st_mode),
+            "sha256": sha256(actual),
+        }
+
+    admin = MANAGED_WORKTREE_ADMIN_DIR
+    common_dir = MANAGED_WORKTREE_COMMON_DIR
+    git_file = source_root / ".git"
+    common_dir_file = admin / "commondir"
+    backpointer_file = admin / "gitdir"
+    git_bytes = f"gitdir: {admin}\n".encode("ascii")
+    common_dir_relative = os.path.relpath(common_dir, admin)
+    common_dir_bytes = f"{common_dir_relative}\n".encode("ascii")
+    backpointer_bytes = f"{git_file}\n".encode("ascii")
+
+    directory_paths = sorted(
+        {Path("/"), *source_root.parents, source_root, *common_dir.parents, common_dir,
+         *admin.parents, admin},
+        key=lambda item: (len(item.parts), str(item)),
+    )
+    directories: dict[str, dict[str, int | str]] = {}
+    for path in directory_paths:
+        expected_mode = 0o755 if path == Path("/") else 0o1777 if path == Path("/tmp") else None
+        directories[str(path)] = directory_state(path, mode=expected_mode)
+    files = {
+        "worktree_git_file": file_state(git_file, git_bytes),
+        "admin_commondir": file_state(common_dir_file, common_dir_bytes),
+        "admin_gitdir": file_state(backpointer_file, backpointer_bytes),
+    }
+    if Path(os.path.normpath(str(admin / common_dir_relative))) != common_dir:
+        stop("managed_worktree_common_dir_mismatch")
+    identity: dict[str, Any] = {"directories": directories, "files": files}
+    for path in directory_paths:
+        expected_mode = directories[str(path)]["mode"]
+        if directory_state(path, mode=expected_mode) != directories[str(path)]:
+            stop("managed_worktree_directory_changed")
+    for key, path, expected in (
+        ("worktree_git_file", git_file, git_bytes),
+        ("admin_commondir", common_dir_file, common_dir_bytes),
+        ("admin_gitdir", backpointer_file, backpointer_bytes),
+    ):
+        if file_state(path, expected) != files[key]:
+            stop("managed_worktree_git_metadata_changed")
+    return identity
+
+
+def validate_source(
+    source_root: Path, *, target_sha: str, managed_worktree: bool = False,
+    expected_worktree_identity: dict[str, Any] | None = None,
+) -> str:
     if os.geteuid() != 0:
         stop("root_required")
-    if source_root != SOURCE_ROOT:
+    if managed_worktree:
+        if source_root != MANAGED_WORKTREE_ROOT:
+            stop("managed_worktree_not_registered")
+        worktree_identity = _managed_worktree_identity(source_root)
+        if expected_worktree_identity is not None and worktree_identity != expected_worktree_identity:
+            stop("managed_worktree_identity_changed")
+    elif source_root != SOURCE_ROOT or expected_worktree_identity is not None:
         stop("source_root_not_canonical")
     root_info = source_root.lstat()
     helper_info = Path(__file__).lstat()
@@ -740,6 +847,13 @@ def validate_source(source_root: Path, *, target_sha: str) -> str:
     host_tools_sha = resolver.stdout.decode("ascii", "strict").strip()
     if TARGET_RE.fullmatch(host_tools_sha) is None:
         stop("target_pin_resolution_invalid")
+    if managed_worktree:
+        final_identity = _managed_worktree_identity(source_root)
+        if final_identity != worktree_identity or (
+            expected_worktree_identity is not None
+            and final_identity != expected_worktree_identity
+        ):
+            stop("managed_worktree_identity_changed")
     return host_tools_sha
 
 
@@ -1492,9 +1606,18 @@ def _load_trusted_source_module(name: str, path: Path, *, source_root: Path, tar
 
 def active_lock_bootstrap(
     source_root: Path, *, target_sha: str, target_host_tools_sha: str,
+    managed_worktree_identity: dict[str, Any] | None = None,
     app_root: Path = APP, generation_root: Path = GENERATIONS,
 ) -> dict[str, Any]:
     """Bind the release lock executable to the active pin and installed generation."""
+    if source_root == MANAGED_WORKTREE_ROOT:
+        if (
+            managed_worktree_identity is None
+            or _managed_worktree_identity(source_root) != managed_worktree_identity
+        ):
+            stop("managed_worktree_identity_changed")
+    elif managed_worktree_identity is not None:
+        stop("managed_worktree_identity_unexpected")
     if (
         generation_root != app_root / "shared/host-tools"
         or TARGET_RE.fullmatch(target_sha) is None
@@ -1615,7 +1738,7 @@ def active_lock_bootstrap(
     ):
         stop("active_lock_helper_binding")
     generation_info = generation.lstat()
-    return {
+    result = {
         "active_release": str(release_root),
         "active_release_source_sha": release["source_git_commit"],
         "current_link_device": current_info.st_dev,
@@ -1634,14 +1757,19 @@ def active_lock_bootstrap(
         "lock_helper_sha256": lock_digest,
         "toolset_version": installed["toolset_version"],
     }
+    if managed_worktree_identity is not None:
+        result["managed_worktree_identity"] = managed_worktree_identity
+    return result
 
 
 def revalidate_active_lock_bootstrap(
     source_root: Path, *, target_sha: str, target_host_tools_sha: str, expected: dict[str, Any],
     app_root: Path = APP, generation_root: Path = GENERATIONS,
 ) -> None:
+    managed_identity = expected.get("managed_worktree_identity")
     actual = active_lock_bootstrap(
         source_root, target_sha=target_sha, target_host_tools_sha=target_host_tools_sha,
+        managed_worktree_identity=managed_identity,
         app_root=app_root, generation_root=generation_root,
     )
     if actual != expected:
@@ -1739,9 +1867,22 @@ def provision_locked(args: argparse.Namespace, expected_bootstrap: dict[str, Any
         stop("target_sha_invalid")
     if args.bundle_artifact_id == args.dispatch_input_artifact_id:
         stop("artifact_ids_must_be_distinct")
-    host_tools_sha = validate_source(Path(args.source_root), target_sha=target_sha)
+    managed_worktree = bool(getattr(args, "managed_worktree", False))
+    source_root = Path(args.source_root)
+    if managed_worktree and args.source_root != str(MANAGED_WORKTREE_ROOT):
+        stop("managed_worktree_not_registered")
+    worktree_identity = _managed_worktree_identity(source_root) if managed_worktree else None
+    expected_worktree_identity = expected_bootstrap.get("managed_worktree_identity")
+    if managed_worktree != (expected_worktree_identity is not None):
+        stop("locked_managed_worktree_binding_invalid")
+    if managed_worktree and worktree_identity != expected_worktree_identity:
+        stop("managed_worktree_identity_changed")
+    host_tools_sha = validate_source(
+        source_root, target_sha=target_sha, managed_worktree=managed_worktree,
+        expected_worktree_identity=expected_worktree_identity,
+    )
     revalidate_active_lock_bootstrap(
-        Path(args.source_root), target_sha=target_sha, target_host_tools_sha=host_tools_sha,
+        source_root, target_sha=target_sha, target_host_tools_sha=host_tools_sha,
         expected=expected_bootstrap,
     )
     assert_release_lock_held(expected_bootstrap)
@@ -1815,11 +1956,14 @@ def provision_locked(args: argparse.Namespace, expected_bootstrap: dict[str, Any
             if locked != before:
                 stop("locked_release_state_changed")
             # Rebind the authoritative source, pin and producer immediately before writes.
-            locked_host_sha = validate_source(Path(args.source_root), target_sha=target_sha)
+            locked_host_sha = validate_source(
+                source_root, target_sha=target_sha, managed_worktree=managed_worktree,
+                expected_worktree_identity=expected_worktree_identity,
+            )
             if locked_host_sha != host_tools_sha:
                 stop("locked_target_pin_changed")
             revalidate_active_lock_bootstrap(
-                Path(args.source_root), target_sha=target_sha, target_host_tools_sha=host_tools_sha,
+                source_root, target_sha=target_sha, target_host_tools_sha=host_tools_sha,
                 expected=expected_bootstrap,
             )
             artifact_owner_status, owner_helper_sha = validate_account_contract(before["old_sha"])
@@ -1895,18 +2039,28 @@ def provision(args: argparse.Namespace) -> int:
         stop("target_sha_invalid")
     if args.bundle_artifact_id == args.dispatch_input_artifact_id:
         stop("artifact_ids_must_be_distinct")
+    managed_worktree = bool(getattr(args, "managed_worktree", False))
     source_root = Path(args.source_root)
-    host_tools_sha = validate_source(source_root, target_sha=target_sha)
+    if managed_worktree and args.source_root != str(MANAGED_WORKTREE_ROOT):
+        stop("managed_worktree_not_registered")
+    worktree_identity = _managed_worktree_identity(source_root) if managed_worktree else None
+    host_tools_sha = validate_source(
+        source_root, target_sha=target_sha, managed_worktree=managed_worktree,
+        expected_worktree_identity=worktree_identity,
+    )
     bootstrap = active_lock_bootstrap(
         source_root, target_sha=target_sha, target_host_tools_sha=host_tools_sha,
+        managed_worktree_identity=worktree_identity,
     )
     gh = Path(args.gh)
     verify_gh(gh)
     command = [
         bootstrap["lock_helper_path"], "--run", "/usr/bin/python3.12", "-I", "-B",
-        str(SOURCE_ROOT / "platform/tools/platform_host_tools_provision_operator.py"),
+        str(source_root / "platform/tools/platform_host_tools_provision_operator.py"),
         "_provision_locked",
     ]
+    if managed_worktree:
+        command.append("--managed-worktree")
     for key, flag in (
         ("target_sha", "--target-sha"), ("source_root", "--source-root"), ("gh", "--gh"),
         ("security_run_id", "--security-run-id"), ("security_run_attempt", "--security-run-attempt"),
@@ -1960,6 +2114,7 @@ def main(argv: list[str] | None = None) -> int:
     for command_parser in (run, locked):
         command_parser.add_argument("--target-sha", required=True)
         command_parser.add_argument("--source-root", default=str(SOURCE_ROOT))
+        command_parser.add_argument("--managed-worktree", action="store_true")
         command_parser.add_argument("--gh", required=True, help="official isolated gh v2.105.0 binary prepared per owner ADR")
         command_parser.add_argument("--security-run-id", required=True)
         command_parser.add_argument("--security-run-attempt", required=True)
