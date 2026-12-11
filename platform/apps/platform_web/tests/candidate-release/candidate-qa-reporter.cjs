@@ -332,7 +332,49 @@ const POLICY_STATE_PAGE_DETAIL_KEYS = new Set([
   "source_asset_sha256",
   "count",
 ]);
-const POLICY_STATE_PAGE_ERROR_FAILURE_KEYS = new Set(["name", "message", "stack"]);
+const POLICY_STATE_PAGE_ERROR_FAILURE_KEYS = new Set([
+  "name", "message", "stack", "nearby_rsc_requests", "nearby_rsc_requests_truncated",
+]);
+const POLICY_STATE_PAGE_ERROR_RSC_REQUEST_KEYS = new Set([
+  "ordinal",
+  "route",
+  "age_at_error_ms",
+  "page_relation",
+  "same_origin",
+  "checkpoint",
+  "checkpoint_at_error",
+  "departure_action",
+  "departure_result",
+  "action_at_error",
+  "departure_result_at_error",
+  "method",
+  "resource_type",
+  "is_navigation",
+  "rsc_header_present",
+  "prefetch_header_present",
+  "segment_prefetch_header_present",
+  "state_tree_header_present",
+  "pending_at_error",
+  "outcome_at_error",
+  "outcome",
+  "http_status",
+  "failure_code",
+  "ownership",
+]);
+const POLICY_STATE_PAGE_ERROR_RSC_ROUTES = new Set(["terms", "privacy"]);
+const POLICY_STATE_PAGE_ERROR_RSC_OUTCOMES = new Set(["pending", "finished", "http_error", "request_failed"]);
+const POLICY_STATE_PAGE_ERROR_RSC_FAILURE_CODES = new Set([
+  "none", "aborted", "blocked_csp", "blocked_response_policy", "blocked_client", "dns",
+  "timeout", "connection", "network", "other", "unknown", "unavailable",
+]);
+const POLICY_STATE_PAGE_ERROR_RSC_OWNERSHIP = new Set([
+  "not_applicable", "unavailable", "captured_active", "captured_closed", "started_during_navigation",
+  "started_during_page_close", "outside_action", "navigation", "untracked",
+]);
+const POLICY_STATE_PAGE_ERROR_RSC_RESOURCE_TYPES = new Set([
+  "document", "stylesheet", "image", "font", "script", "fetch", "xhr", "media", "other",
+]);
+const POLICY_STATE_PAGE_ERROR_RSC_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "other"]);
 const POLICY_STATE_PAGE_ERROR_FAILURE_NAMES = new Set([
   "Error", "TypeError", "ReferenceError", "RangeError", "SyntaxError", "URIError", "EvalError", "AggregateError",
   "DOMException", "AbortError", "NetworkError", "SecurityError", "TimeoutError", "WebKitNetworkError",
@@ -963,6 +1005,8 @@ function safePolicyStatePageErrorMessage(raw) {
   return raw
     .replace(/[\u0000-\u001f\u007f]/gu, " ")
     .replace(/https?:\/\/[^\s)]+/giu, "[url]")
+    .replace(/\b(?:localhost|(?:[A-Za-z0-9-]+\.)+[A-Za-z0-9-]+|(?:\d{1,3}\.){3}\d{1,3})(?::\d{1,5})?\/[^\s)]*/giu, "[url]")
+    .replace(/\/[^\s)]*\?[^\s)]*/gu, "[url]")
     .replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/giu, "[email]")
     .replace(/\b(Bearer|Basic)\s+[^\s,;]+/giu, "$1 [redacted]")
     .replace(/\b(authorization|proxy-authorization|cookie|set-cookie|token|password|credential|secret|session|csrf|api[_-]?key)\b\s*[:=]\s*[^,;\s]+/giu, "$1=[redacted]")
@@ -972,6 +1016,65 @@ function safePolicyStatePageErrorMessage(raw) {
     .replace(/\s+/gu, " ")
     .trim()
     .slice(0, 512);
+}
+
+function safePolicyStatePageErrorRscRequest(request) {
+  if (!exactKeys(request, POLICY_STATE_PAGE_ERROR_RSC_REQUEST_KEYS)
+    || !Number.isSafeInteger(request.ordinal) || request.ordinal < 1 || request.ordinal > 16
+    || !POLICY_STATE_PAGE_ERROR_RSC_ROUTES.has(request.route)
+    || !(request.age_at_error_ms === "over_30m"
+      || (Number.isSafeInteger(request.age_at_error_ms) && request.age_at_error_ms >= 0 && request.age_at_error_ms <= 1_800_000))
+    || !["same_page", "other_page", "unavailable"].includes(request.page_relation)
+    || request.same_origin !== true
+    || !(request.checkpoint === "none" || POLICY_STATE_NAVIGATION_CHECKPOINTS.has(request.checkpoint))
+    || !(request.checkpoint_at_error === "none" || POLICY_STATE_NAVIGATION_CHECKPOINTS.has(request.checkpoint_at_error))
+    || !["none", "navigation", "page_close"].includes(request.departure_action)
+    || !["none", "active", "completed", "failed", "unavailable"].includes(request.departure_result)
+    || !["none", "navigation", "page_close"].includes(request.action_at_error)
+    || !["none", "active", "completed", "failed", "unavailable"].includes(request.departure_result_at_error)
+    || !POLICY_STATE_PAGE_ERROR_RSC_METHODS.has(request.method)
+    || !POLICY_STATE_PAGE_ERROR_RSC_RESOURCE_TYPES.has(request.resource_type)
+    || typeof request.is_navigation !== "boolean"
+    || typeof request.rsc_header_present !== "boolean"
+    || typeof request.prefetch_header_present !== "boolean"
+    || typeof request.segment_prefetch_header_present !== "boolean"
+    || typeof request.state_tree_header_present !== "boolean"
+    || typeof request.pending_at_error !== "boolean"
+    || !POLICY_STATE_PAGE_ERROR_RSC_OUTCOMES.has(request.outcome_at_error)
+    || !POLICY_STATE_PAGE_ERROR_RSC_OUTCOMES.has(request.outcome)
+    || !((request.http_status === "unavailable")
+      || (Number.isSafeInteger(request.http_status) && request.http_status >= 100 && request.http_status <= 599))
+    || !POLICY_STATE_PAGE_ERROR_RSC_FAILURE_CODES.has(request.failure_code)
+    || !POLICY_STATE_PAGE_ERROR_RSC_OWNERSHIP.has(request.ownership)
+    || (request.pending_at_error !== (request.outcome_at_error === "pending"))
+    || (request.outcome === "request_failed"
+      && (request.failure_code === "none" || request.failure_code === "unavailable" || request.ownership === "not_applicable" || request.ownership === "unavailable"))
+    || (request.outcome !== "request_failed" && request.failure_code !== "none")) return false;
+  return true;
+}
+
+function formatPolicyStatePageErrorRscRequests(requests) {
+  return requests.map((request) => [
+    request.ordinal,
+    request.route,
+    `age_ms=${request.age_at_error_ms}`,
+    `page=${request.page_relation}`,
+    `checkpoint=${request.checkpoint}>${request.checkpoint_at_error}`,
+    `action=${request.departure_action}>${request.action_at_error}`,
+    `result=${request.departure_result}>${request.departure_result_at_error}`,
+    `${request.method}:${request.resource_type}`,
+    `nav=${request.is_navigation}`,
+    `rsc=${request.rsc_header_present}`,
+    `prefetch=${request.prefetch_header_present}`,
+    `segment=${request.segment_prefetch_header_present}`,
+    `state=${request.state_tree_header_present}`,
+    `pending_at_error=${request.pending_at_error}`,
+    `outcome_at_error=${request.outcome_at_error}`,
+    `outcome=${request.outcome}`,
+    `http=${request.http_status}`,
+    `failure=${request.failure_code}`,
+    `ownership=${request.ownership}`,
+  ].join(":")).join("|") || "none";
 }
 
 function safePolicyStateDiagnostic(line, identity) {
@@ -1097,6 +1200,10 @@ function safePolicyStateDiagnostic(line, identity) {
       || Buffer.byteLength(failure.message, "utf8") > 8192
       || !Array.isArray(failure.stack)
       || failure.stack.length > 4
+      || !Array.isArray(failure.nearby_rsc_requests)
+      || failure.nearby_rsc_requests.length > 4
+      || typeof failure.nearby_rsc_requests_truncated !== "boolean"
+      || failure.nearby_rsc_requests.some((request) => !safePolicyStatePageErrorRscRequest(request))
       || failure.stack.some((frame) => (
         typeof frame !== "string"
         || Buffer.byteLength(frame, "utf8") > 256
@@ -1107,7 +1214,9 @@ function safePolicyStateDiagnostic(line, identity) {
     const message = safePolicyStatePageErrorMessage(failure.message);
     pageErrorFailure = ` page_error_failure_name=${name}`
       + ` page_error_failure_message=${JSON.stringify(message)}`
-      + ` page_error_failure_stack=${failure.stack.join(",") || "none"}`;
+      + ` page_error_failure_stack=${failure.stack.join(",") || "none"}`
+      + ` page_error_rsc_temporal_only=truncated=${failure.nearby_rsc_requests_truncated},`
+      + `${formatPolicyStatePageErrorRscRequests(failure.nearby_rsc_requests)}`;
   }
 
   const consoleErrors = payload.console_errors.map((error) => (
