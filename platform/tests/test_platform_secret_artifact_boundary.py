@@ -920,6 +920,93 @@ printf 'RESULT=%s\n' "$result"
         self.assertIn("extract_single_manifest", validator)
         self.assertIn("platform_safe_zip", validator)
 
+        workflow = yaml.safe_load(source)
+        dispatch = workflow["jobs"]["dispatch"]
+        self.assertEqual(
+            dispatch["outputs"]["host_tools_artifact_digest"],
+            "${{ steps.normalize-host-tools-artifact-digest.outputs.artifact_digest }}",
+        )
+        steps = dispatch["steps"]
+        publish_index = next(
+            index for index, step in enumerate(steps) if step.get("id") == "publish-host-tools"
+        )
+        normalize = next(
+            step
+            for step in steps
+            if step.get("id") == "normalize-host-tools-artifact-digest"
+        )
+        self.assertGreater(steps.index(normalize), publish_index)
+        self.assertEqual(
+            normalize["env"]["RAW_ARTIFACT_DIGEST"],
+            "${{ steps.publish-host-tools.outputs.artifact-digest }}",
+        )
+        self.assertIn('[[ "$RAW_ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ ]]', normalize["run"])
+        self.assertIn(
+            "printf 'artifact_digest=sha256:%s\\n' \"$RAW_ARTIFACT_DIGEST\" >> \"$GITHUB_OUTPUT\"",
+            normalize["run"],
+        )
+
+        with tempfile.TemporaryDirectory(prefix="auto-host-tools-digest-") as temporary:
+            github_output = Path(temporary) / "github-output"
+            github_output.write_text("", encoding="ascii")
+            raw_digest = hashlib.sha256(b"upload-artifact raw digest fixture").hexdigest()
+            env = {
+                **os.environ,
+                "GITHUB_OUTPUT": str(github_output),
+                "RAW_ARTIFACT_DIGEST": raw_digest,
+            }
+            command = [
+                "/usr/bin/bash",
+                "--noprofile",
+                "--norc",
+                "-e",
+                "-o",
+                "pipefail",
+                "-c",
+                normalize["run"],
+            ]
+            accepted = subprocess.run(
+                command,
+                check=False,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(accepted.returncode, 0, accepted.stderr)
+            self.assertEqual(
+                github_output.read_text(encoding="ascii"),
+                f"artifact_digest=sha256:{raw_digest}\n",
+            )
+
+            github_output.write_text("", encoding="ascii")
+            env["RAW_ARTIFACT_DIGEST"] = f"sha256:{raw_digest}"
+            rejected = subprocess.run(
+                command,
+                check=False,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertEqual(github_output.read_text(encoding="ascii"), "")
+
+        readiness = next(
+            job
+            for job in workflow["jobs"].values()
+            if job.get("name") == "Wait for exact host-tools generation readiness"
+        )
+        self.assertEqual(
+            readiness["env"]["HOST_TOOLS_ARTIFACT_DIGEST"],
+            "${{ needs.dispatch.outputs.host_tools_artifact_digest }}",
+        )
+        verifier = next(
+            step
+            for step in readiness["steps"]
+            if step.get("name") == "Authenticate exact host-tools artifact and source bytes"
+        )
+        self.assertIn('--artifact-digest "$HOST_TOOLS_ARTIFACT_DIGEST"', verifier["run"])
+        self.assertIn('--expected-digest "$HOST_TOOLS_ARTIFACT_DIGEST"', verifier["run"])
+
     def test_production_secret_classifier_extractor_is_bounded_and_no_candidate(self) -> None:
         source = (WORKFLOW_ROOT / "platform-production-deploy.yml").read_text(
             encoding="utf-8"

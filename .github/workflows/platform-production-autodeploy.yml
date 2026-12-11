@@ -37,7 +37,7 @@ jobs:
       host_tools_sha: ${{ steps.host-tools-pin.outputs.host_tools_sha }}
       host_tools_toolset_version: ${{ steps.host-tools-build.outputs.toolset_version }}
       host_tools_artifact_id: ${{ steps.publish-host-tools.outputs.artifact-id }}
-      host_tools_artifact_digest: ${{ steps.publish-host-tools.outputs.artifact-digest }}
+      host_tools_artifact_digest: ${{ steps.normalize-host-tools-artifact-digest.outputs.artifact_digest }}
     permissions:
       actions: write
       contents: read
@@ -894,6 +894,17 @@ jobs:
           path: ${{ runner.temp }}/platform-host-tools-artifact
           if-no-files-found: error
           retention-days: 14
+
+      - name: Normalize root-provisioning artifact digest
+        id: normalize-host-tools-artifact-digest
+        if: ${{ steps.gate.outputs.deploy == 'true' }}
+        shell: bash
+        env:
+          RAW_ARTIFACT_DIGEST: ${{ steps.publish-host-tools.outputs.artifact-digest }}
+        run: |
+          set -euo pipefail
+          [[ "$RAW_ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          printf 'artifact_digest=sha256:%s\n' "$RAW_ARTIFACT_DIGEST" >> "$GITHUB_OUTPUT"
 
       - name: Remove host-tools build source and local artifact
         if: ${{ always() }}
