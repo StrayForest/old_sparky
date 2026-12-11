@@ -313,10 +313,14 @@ class ReleaseHardeningContractTests(unittest.TestCase):
         )
         lock_call = deploy.rindex("acquire_release_lock\n")
         preflight = deploy.index(
-            "run_release_preflight_quiet --defer-active-alembic-revision-check"
+            "run_release_preflight_quiet --diagnostic-fd 3"
+        )
+        deferred_revision_check = deploy.index(
+            "--defer-active-alembic-revision-check", preflight
         )
         self.assertLess(lock_call, preflight)
-        self.assertLess(preflight, quiesce_call)
+        self.assertLess(preflight, deferred_revision_check)
+        self.assertLess(deferred_revision_check, quiesce_call)
         self.assertLess(quiesce_call, stage)
         self.assertLess(stage, migration)
         self.assertIn("release_preflight", deploy[stage:migration])

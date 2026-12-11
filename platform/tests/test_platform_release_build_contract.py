@@ -7248,9 +7248,14 @@ fail 'private lock detail must not cross the public channel'
         self.assertNotIn('bootstrap_release="$(cd "$TOOLS_DIR/.."', deploy)
         self.assertIn('preflight --app-dir "$APP_DIR" --release "$bootstrap_release"', deploy)
         first_deferred = deploy.index(
-            "run_release_preflight_quiet --defer-active-alembic-revision-check"
+            "run_release_preflight_quiet --diagnostic-fd 3"
         )
-        first_quiesce = deploy.index("quiesce_runtime_writers", first_deferred)
+        first_deferred_option = deploy.index(
+            "--defer-active-alembic-revision-check", first_deferred
+        )
+        first_quiesce = deploy.index("quiesce_runtime_writers", first_deferred_option)
+        self.assertLess(first_deferred, first_deferred_option)
+        self.assertLess(first_deferred_option, first_quiesce)
         stage = deploy.index('"$INSTALL_TOOL" --stage-only', first_quiesce)
         self.assertLess(first_deferred, first_quiesce)
         self.assertLess(first_quiesce, stage)
@@ -7259,9 +7264,9 @@ fail 'private lock detail must not cross the public channel'
         )
         self.assertLess(stage, second_deferred)
         self.assertEqual(
-            deploy.count("run_release_preflight_quiet --defer-active-alembic-revision-check"),
+            deploy.count("run_release_preflight_quiet --diagnostic-fd 3"),
             1,
-            "only the initial pre-migration gate defers active graph parity",
+            "only the initial pre-migration gate emits bounded diagnostics",
         )
         self.assertEqual(
             deploy.count("release_preflight --defer-active-alembic-revision-check"),
@@ -7327,11 +7332,15 @@ fail 'private lock detail must not cross the public channel'
             candidate_preflight_function,
         )
         pre_normalization_check = candidate_deploy.index(
-            "run_release_preflight_quiet --defer-active-alembic-revision-check"
+            "run_release_preflight_quiet --diagnostic-fd 3"
         )
         migration_gate = candidate_deploy.index(
             "release_preflight --defer-active-alembic-revision-check",
             pre_normalization_check + 1,
+        )
+        self.assertIn(
+            "--defer-active-alembic-revision-check",
+            candidate_deploy[pre_normalization_check:migration_gate],
         )
         strict_post_smoke = candidate_deploy.rfind("  release_preflight\n")
         self.assertIn(
