@@ -112,10 +112,10 @@ type RequestEvidence = {
   browserNon2xxResponses: CandidateBrowserNon2xxResponse[];
   browserNon2xxResponsesTruncated: boolean;
   policyStateDiagnosticEmitted: boolean;
-  pageErrorRscRequests: CandidatePageErrorRscRequest[];
-  pageErrorRscRequestsByRequest: WeakMap<Request, CandidatePageErrorRscRequest>;
-  pageErrorRscRequestsTruncated: boolean;
-  nextPageErrorRscRequestOrdinal: number;
+  pageErrorRequests: CandidatePageErrorRequest[];
+  pageErrorRequestsByRequest: WeakMap<Request, CandidatePageErrorRequest>;
+  pageErrorRequestsTruncated: boolean;
+  nextPageErrorRequestOrdinal: number;
 };
 type CandidateLifecyclePhase = "session_context_init" | "user_workflow_cleanup";
 type CandidateLifecycleFailures = {
@@ -460,16 +460,15 @@ type CandidatePolicyPageErrorFailureDetail = {
   stack: string[];
   capturedAtMs: number;
   page: Page;
-  nearbyRscRequests: CandidatePageErrorRscRequestCorrelation[];
-  nearbyRscRequestsTruncated: boolean;
+  nearbyRequests: CandidatePageErrorRequestCorrelation[];
+  nearbyRequestsTruncated: boolean;
 };
-type CandidatePageErrorRscRoute = "terms" | "privacy";
-type CandidatePageErrorRscOutcome = "pending" | "finished" | "http_error" | "request_failed";
-type CandidatePageErrorRscRequest = {
+type CandidatePageErrorRequestOutcome = "pending" | "finished" | "http_error" | "request_failed";
+type CandidatePageErrorRequest = {
   request: Request;
   page: Page;
   ordinal: number;
-  route: CandidatePageErrorRscRoute;
+  route: CandidateRequestRouteFamily;
   startedAtMs: number;
   completedAtMs: number | null;
   checkpoint: CandidatePublicNavigationCheckpoint | "none";
@@ -478,28 +477,29 @@ type CandidatePageErrorRscRequest = {
   method: CandidateRequestMethod;
   resourceType: CandidateRequestFailureResourceType;
   isNavigation: boolean;
+  frameRelation: CandidateRequestFrameRelation;
   rscHeaderPresent: boolean;
   prefetchHeaderPresent: boolean;
   segmentPrefetchHeaderPresent: boolean;
   stateTreeHeaderPresent: boolean;
-  outcome: CandidatePageErrorRscOutcome;
+  outcome: CandidatePageErrorRequestOutcome;
   httpStatus: number | "unavailable";
   failureCode: CandidateRequestFailureCode | "none" | "unavailable";
   ownership: CandidateRequestOwnership | "not_applicable" | "unavailable";
 };
-type CandidatePageErrorRscRequestCorrelation = {
-  request: CandidatePageErrorRscRequest;
+type CandidatePageErrorRequestCorrelation = {
+  request: CandidatePageErrorRequest;
   pageRelation: CandidateRequestPageRelation;
   ageAtErrorMs: number | "over_30m";
   pendingAtError: boolean;
-  outcomeAtError: CandidatePageErrorRscOutcome;
+  outcomeAtError: CandidatePageErrorRequestOutcome;
   errorCheckpoint: CandidatePublicNavigationCheckpoint | "none";
   actionAtError: CandidateDepartureAction | "none";
   departureResultAtError: CandidateDepartureResult | "none";
 };
-type CandidatePolicyPageErrorRscRequestDiagnostic = {
+type CandidatePolicyPageErrorRequestDiagnostic = {
   ordinal: number;
-  route: CandidatePageErrorRscRoute;
+  route: CandidateRequestRouteFamily;
   age_at_error_ms: number | "over_30m";
   page_relation: CandidateRequestPageRelation;
   same_origin: true;
@@ -512,13 +512,14 @@ type CandidatePolicyPageErrorRscRequestDiagnostic = {
   method: CandidateRequestMethod;
   resource_type: CandidateRequestFailureResourceType;
   is_navigation: boolean;
+  frame_relation: CandidateRequestFrameRelation;
   rsc_header_present: boolean;
   prefetch_header_present: boolean;
   segment_prefetch_header_present: boolean;
   state_tree_header_present: boolean;
   pending_at_error: boolean;
-  outcome_at_error: CandidatePageErrorRscOutcome;
-  outcome: CandidatePageErrorRscOutcome;
+  outcome_at_error: CandidatePageErrorRequestOutcome;
+  outcome: CandidatePageErrorRequestOutcome;
   http_status: number | "unavailable";
   failure_code: CandidateRequestFailureCode | "none" | "unavailable";
   ownership: CandidateRequestOwnership | "not_applicable" | "unavailable";
@@ -527,8 +528,8 @@ type CandidatePolicyPageErrorFailureDiagnostic = {
   name: string;
   message: string;
   stack: string[];
-  nearby_rsc_requests: CandidatePolicyPageErrorRscRequestDiagnostic[];
-  nearby_rsc_requests_truncated: boolean;
+  nearby_requests: CandidatePolicyPageErrorRequestDiagnostic[];
+  nearby_requests_truncated: boolean;
 };
 type CandidatePageDepartureDiagnosticContext = {
   id: number;
@@ -1015,7 +1016,7 @@ function candidatePolicyConsoleFailure(text: string): Omit<CandidatePolicyConsol
   return { category: "other", family: "unavailable", http_status: "unavailable" };
 }
 
-function trackCandidatePageErrorRscRequest(
+function trackCandidatePageErrorRequest(
   evidence: RequestEvidence,
   page: Page,
   request: Request,
@@ -1028,25 +1029,28 @@ function trackCandidatePageErrorRscRequest(
     requestHeaders = request.headers();
   } catch { return; }
   if (requestUrl.origin !== origin) return;
-  const route: CandidatePageErrorRscRoute | null = requestUrl.pathname === "/terms"
-    ? "terms"
-    : requestUrl.pathname === "/privacy" ? "privacy" : null;
-  if (!route || (requestHeaders.rsc !== "1" && !requestUrl.searchParams.has("_rsc"))) return;
+  const isRsc = requestHeaders.rsc === "1" || requestUrl.searchParams.has("_rsc");
+  let resourceType: CandidateRequestFailureResourceType;
+  try { resourceType = candidateRequestResourceType(request); } catch { return; }
+  if (!isRsc && resourceType !== "fetch" && resourceType !== "xhr") return;
   const navigation = evidence.activePageImageNavigation.get(page);
   const departure = evidence.activeDeparturesByPage.get(page);
-  const record: CandidatePageErrorRscRequest = {
+  let frameRelation: CandidateRequestFrameRelation = "unavailable";
+  try { frameRelation = request.frame() === page.mainFrame() ? "main_frame" : "subframe"; } catch { /* worker requests have no frame */ }
+  const record: CandidatePageErrorRequest = {
     request,
     page,
-    ordinal: ++evidence.nextPageErrorRscRequestOrdinal,
-    route,
+    ordinal: ++evidence.nextPageErrorRequestOrdinal,
+    route: candidatePolicyRouteFamilyFromUrl(request.url()),
     startedAtMs: performance.now(),
     completedAtMs: null,
     checkpoint: navigation?.checkpoint ?? "none",
     departureAction: departure?.action ?? "none",
     departureResult: departure?.result ?? "none",
     method: candidateRequestMethod(request.method()),
-    resourceType: candidateRequestResourceType(request),
+    resourceType,
     isNavigation: request.isNavigationRequest(),
+    frameRelation,
     rscHeaderPresent: requestHeaders.rsc === "1",
     prefetchHeaderPresent: typeof requestHeaders["next-router-prefetch"] === "string"
       && requestHeaders["next-router-prefetch"].length > 0,
@@ -1059,33 +1063,33 @@ function trackCandidatePageErrorRscRequest(
     failureCode: "none",
     ownership: "not_applicable",
   };
-  if (evidence.pageErrorRscRequests.length >= 16) {
-    const completedIndex = evidence.pageErrorRscRequests.findIndex((entry) => entry.outcome !== "pending");
+  if (evidence.pageErrorRequests.length >= 16) {
+    const completedIndex = evidence.pageErrorRequests.findIndex((entry) => entry.outcome !== "pending");
     if (completedIndex < 0) {
-      evidence.pageErrorRscRequestsTruncated = true;
+      evidence.pageErrorRequestsTruncated = true;
       return;
     }
-    const [discarded] = evidence.pageErrorRscRequests.splice(completedIndex, 1);
-    evidence.pageErrorRscRequestsByRequest.delete(discarded.request);
-    evidence.pageErrorRscRequestsTruncated = true;
+    const [discarded] = evidence.pageErrorRequests.splice(completedIndex, 1);
+    evidence.pageErrorRequestsByRequest.delete(discarded.request);
+    evidence.pageErrorRequestsTruncated = true;
   }
-  evidence.pageErrorRscRequests.push(record);
-  evidence.pageErrorRscRequestsByRequest.set(request, record);
+  evidence.pageErrorRequests.push(record);
+  evidence.pageErrorRequestsByRequest.set(request, record);
 }
 
-function finishCandidatePageErrorRscRequest(evidence: RequestEvidence, request: Request): void {
-  const record = evidence.pageErrorRscRequestsByRequest.get(request);
+function finishCandidatePageErrorRequest(evidence: RequestEvidence, request: Request): void {
+  const record = evidence.pageErrorRequestsByRequest.get(request);
   if (!record) return;
   record.completedAtMs = performance.now();
   if (record.outcome === "pending") record.outcome = "finished";
 }
 
-function recordCandidatePageErrorRscResponse(
+function recordCandidatePageErrorRequestResponse(
   evidence: RequestEvidence,
   request: Request,
   status: number | "invalid",
 ): void {
-  const record = evidence.pageErrorRscRequestsByRequest.get(request);
+  const record = evidence.pageErrorRequestsByRequest.get(request);
   if (!record) return;
   if (typeof status === "number" && status >= 100 && status <= 599) {
     record.httpStatus = status;
@@ -1093,13 +1097,13 @@ function recordCandidatePageErrorRscResponse(
   }
 }
 
-function recordCandidatePageErrorRscFailure(
+function recordCandidatePageErrorRequestFailure(
   evidence: RequestEvidence,
   request: Request,
   errorText: string | null | undefined,
   ownership: CandidateRequestOwnership,
 ): void {
-  const record = evidence.pageErrorRscRequestsByRequest.get(request);
+  const record = evidence.pageErrorRequestsByRequest.get(request);
   if (!record) return;
   record.completedAtMs = performance.now();
   record.outcome = "request_failed";
@@ -1107,12 +1111,12 @@ function recordCandidatePageErrorRscFailure(
   record.ownership = ownership;
 }
 
-function candidatePageErrorRscRequestsAtError(
+function candidatePageErrorRequestsAtError(
   evidence: RequestEvidence,
   page: Page,
   capturedAtMs: number,
-): { requests: CandidatePageErrorRscRequestCorrelation[]; truncated: boolean } {
-  const requests = evidence.pageErrorRscRequests.filter((request) => (
+): { requests: CandidatePageErrorRequestCorrelation[]; truncated: boolean } {
+  const requests = evidence.pageErrorRequests.filter((request) => (
     request.startedAtMs <= capturedAtMs
     && (request.outcome === "pending"
       || (request.completedAtMs !== null && capturedAtMs - request.completedAtMs <= 10_000))
@@ -1167,15 +1171,15 @@ function recordCandidatePolicyPageError(evidence: RequestEvidence, page: Page, e
     && error instanceof Error
   ) {
     const capturedAtMs = performance.now();
-    const rscRequests = candidatePageErrorRscRequestsAtError(evidence, page, capturedAtMs);
+    const nearbyRequests = candidatePageErrorRequestsAtError(evidence, page, capturedAtMs);
     evidence.pageErrorFailureDetail = {
       name: candidatePolicyPageErrorFailureName(error),
       message: candidatePolicyErrorProperty(error, "message", 2048) ?? "unavailable",
       stack: candidatePolicyPageErrorStack(error),
       page,
       capturedAtMs,
-      nearbyRscRequests: rscRequests.requests,
-      nearbyRscRequestsTruncated: evidence.pageErrorRscRequestsTruncated || rscRequests.truncated,
+      nearbyRequests: nearbyRequests.requests,
+      nearbyRequestsTruncated: evidence.pageErrorRequestsTruncated || nearbyRequests.truncated,
     };
   }
   const detailKey = candidatePolicyPageErrorDetailKey(detail);
@@ -2103,7 +2107,7 @@ function candidatePolicyPageErrorFailureDiagnostic(
     name: detail.name,
     message: detail.message,
     stack: detail.stack,
-    nearby_rsc_requests: detail.nearbyRscRequests.map(({ request, ...correlation }) => ({
+    nearby_requests: detail.nearbyRequests.map(({ request, ...correlation }) => ({
       ordinal: request.ordinal,
       route: request.route,
       age_at_error_ms: correlation.ageAtErrorMs,
@@ -2118,6 +2122,7 @@ function candidatePolicyPageErrorFailureDiagnostic(
       method: request.method,
       resource_type: request.resourceType,
       is_navigation: request.isNavigation,
+      frame_relation: request.frameRelation,
       rsc_header_present: request.rscHeaderPresent,
       prefetch_header_present: request.prefetchHeaderPresent,
       segment_prefetch_header_present: request.segmentPrefetchHeaderPresent,
@@ -2129,7 +2134,7 @@ function candidatePolicyPageErrorFailureDiagnostic(
       failure_code: request.failureCode,
       ownership: request.ownership,
     })),
-      nearby_rsc_requests_truncated: detail.nearbyRscRequestsTruncated,
+      nearby_requests_truncated: detail.nearbyRequestsTruncated,
   };
 }
 
@@ -2606,16 +2611,16 @@ async function attachPolicy(context: BrowserContext, testInfo: TestInfo): Promis
     browserNon2xxResponses: [],
     browserNon2xxResponsesTruncated: false,
     policyStateDiagnosticEmitted: false,
-    pageErrorRscRequests: [],
-    pageErrorRscRequestsByRequest: new WeakMap(),
-    pageErrorRscRequestsTruncated: false,
-    nextPageErrorRscRequestOrdinal: 0,
+    pageErrorRequests: [],
+    pageErrorRequestsByRequest: new WeakMap(),
+    pageErrorRequestsTruncated: false,
+    nextPageErrorRequestOrdinal: 0,
   };
   evidenceByContext.set(context, evidence);
   context.on("response", (response) => {
     const status = safeHttpStatus(response.status());
     const request = response.request();
-    recordCandidatePageErrorRscResponse(evidence, request, status);
+    recordCandidatePageErrorRequestResponse(evidence, request, status);
     if (typeof status === "number" && status >= 200 && status < 300) return;
     if (evidence.browserNon2xxResponses.length >= 64) {
       evidence.browserNon2xxResponsesTruncated = true;
@@ -2697,7 +2702,7 @@ async function attachPolicy(context: BrowserContext, testInfo: TestInfo): Promis
   context.on("request", (request) => {
     const page = candidatePageForRequest(request);
     if (!page) return;
-    try { trackCandidatePageErrorRscRequest(evidence, page, request); } catch { /* diagnostic metadata is optional */ }
+    try { trackCandidatePageErrorRequest(evidence, page, request); } catch { /* diagnostic metadata is optional */ }
     try { trackCandidateRequestDiagnosticStart(evidence, page, request); } catch { /* diagnostic metadata is optional */ }
     try { trackCandidatePageImageRequest(evidence, page, request); } catch { /* strict policy still owns failures */ }
     try {
@@ -2719,7 +2724,7 @@ async function attachPolicy(context: BrowserContext, testInfo: TestInfo): Promis
     }
   });
   context.on("requestfinished", (request) => {
-    finishCandidatePageErrorRscRequest(evidence, request);
+    finishCandidatePageErrorRequest(evidence, request);
     finishCandidateRequestDiagnostic(evidence, request);
     finishCandidatePageImageRequest(evidence, request);
     evidence.requestCancellationTracker.requestFinished(request);
@@ -2727,7 +2732,7 @@ async function attachPolicy(context: BrowserContext, testInfo: TestInfo): Promis
   context.on("requestfailed", (request) => {
     const errorText = request.failure()?.errorText;
     const ownership = evidence.requestCancellationTracker.failureOwnership(request);
-    recordCandidatePageErrorRscFailure(evidence, request, errorText, ownership);
+    recordCandidatePageErrorRequestFailure(evidence, request, errorText, ownership);
     const expectedCancellation = evidence.requestCancellationTracker.isExpectedCancellation(
       request,
       evidence.engine,

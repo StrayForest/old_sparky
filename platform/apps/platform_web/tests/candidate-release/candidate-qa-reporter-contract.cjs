@@ -1598,10 +1598,10 @@ const webkitPolicyPayload = (failure = {}) => policyStatePayloadFor("candidate:a
     name: "WebKitNetworkError",
     message: "Load failed https://private.invalid/path?token=PRIVATE_TOKEN user@example.test Bearer PRIVATE_BEARER cookie=PRIVATE_COOKIE eyJabc.eyJdef.sig 0123456789abcdef0123456789abcdef",
     stack: ["/_next/static/chunks/2ac5b3y8enzkq.js:1:32511"],
-    nearby_rsc_requests: [
+    nearby_requests: [
       {
         ordinal: 1,
-        route: "terms",
+        route: "other_local",
         age_at_error_ms: 20000,
         page_relation: "same_page",
         same_origin: true,
@@ -1614,6 +1614,7 @@ const webkitPolicyPayload = (failure = {}) => policyStatePayloadFor("candidate:a
         method: "GET",
         resource_type: "fetch",
         is_navigation: false,
+        frame_relation: "main_frame",
         rsc_header_present: true,
         prefetch_header_present: true,
         segment_prefetch_header_present: false,
@@ -1627,7 +1628,7 @@ const webkitPolicyPayload = (failure = {}) => policyStatePayloadFor("candidate:a
       },
       {
         ordinal: 2,
-        route: "privacy",
+        route: "other_local",
         age_at_error_ms: 1100,
         page_relation: "same_page",
         same_origin: true,
@@ -1640,6 +1641,7 @@ const webkitPolicyPayload = (failure = {}) => policyStatePayloadFor("candidate:a
         method: "GET",
         resource_type: "fetch",
         is_navigation: false,
+        frame_relation: "main_frame",
         rsc_header_present: true,
         prefetch_header_present: false,
         segment_prefetch_header_present: true,
@@ -1652,7 +1654,7 @@ const webkitPolicyPayload = (failure = {}) => policyStatePayloadFor("candidate:a
         ownership: "not_applicable",
       },
     ],
-    nearby_rsc_requests_truncated: false,
+    nearby_requests_truncated: false,
     ...failure,
   },
 });
@@ -1666,16 +1668,41 @@ assert.ok(reporterOutput.includes(
   + " page_error_failure_stack=/_next/static/chunks/2ac5b3y8enzkq.js:1:32511",
 ));
 assert.ok(reporterOutput.includes(
-  "page_error_rsc_temporal_only=truncated=false,1:terms:age_ms=20000:page=same_page:"
+  "page_error_request_temporal_only=truncated=false,1:other_local:age_ms=20000:page=same_page:"
   + "checkpoint=home_reset_navigation>home_reset_navigation:action=navigation>navigation:"
-  + "result=active>active:GET:fetch:nav=false:rsc=true:prefetch=true:segment=false:state=true:"
+  + "result=active>active:GET:fetch:nav=false:frame=main_frame:rsc=true:prefetch=true:segment=false:state=true:"
   + "pending_at_error=true:outcome_at_error=pending:outcome=request_failed:http=unavailable:"
-  + "failure=aborted:ownership=started_during_navigation|2:privacy:age_ms=1100:page=same_page:"
+  + "failure=aborted:ownership=started_during_navigation|2:other_local:age_ms=1100:page=same_page:"
   + "checkpoint=home_reset_navigation>home_reset_navigation",
 ));
 assert.doesNotMatch(reporterOutput, /private\.invalid|PRIVATE_TOKEN|PRIVATE_BEARER|PRIVATE_COOKIE|user@example\.test|eyJabc|0123456789abcdef0123456789abcdef/u);
 
-const maxPageErrorRscRequests = webkitPolicyPayload().page_error_failure.nearby_rsc_requests;
+const homeFetchRequest = {
+  ...webkitPolicyPayload().page_error_failure.nearby_requests[0],
+  ordinal: 3,
+  route: "home",
+  resource_type: "fetch",
+  rsc_header_present: false,
+  prefetch_header_present: false,
+  segment_prefetch_header_present: false,
+  state_tree_header_present: false,
+  age_at_error_ms: 20_000,
+};
+const homeFetchFailure = webkitPolicyPayload({ nearby_requests: [homeFetchRequest] });
+const homeFetchReport = policyStateFailureReport(webkitPolicyTitle, "failed", [
+  policyStateEvent(homeFetchFailure, webkitPolicyTitle),
+]);
+assert.equal(homeFetchReport.status, "failed");
+assert.ok(reporterOutput.includes(
+  "page_error_request_temporal_only=truncated=false,3:home:age_ms=20000:page=same_page:"
+  + "checkpoint=home_reset_navigation>home_reset_navigation:action=navigation>navigation:"
+  + "result=active>active:GET:fetch:nav=false:frame=main_frame:rsc=false:prefetch=false:segment=false:state=false:"
+  + "pending_at_error=true:outcome_at_error=pending:outcome=request_failed:http=unavailable:"
+  + "failure=aborted:ownership=started_during_navigation",
+));
+assert.doesNotMatch(reporterOutput, /private\.invalid|PRIVATE_TOKEN|PRIVATE_BEARER|PRIVATE_COOKIE|user@example\.test|eyJabc|0123456789abcdef0123456789abcdef/u);
+
+const maxPageErrorRequests = webkitPolicyPayload().page_error_failure.nearby_requests;
 const maxPolicyFailurePayload = policyStatePayloadFor("candidate:anonymous-public-routes", "iphone-13-webkit", {
   external_origin_count: 255,
   failed_local_count: 255,
@@ -1696,12 +1723,12 @@ const maxPolicyFailurePayload = policyStatePayloadFor("candidate:anonymous-publi
     name: "WebKitNetworkError",
     message: `${"\u0000".repeat(2046)}🧪`,
     stack: Array.from({ length: 4 }, () => "/_next/static/chunks/2ac5b3y8enzkq.js:1:32511"),
-    nearby_rsc_requests: Array.from({ length: 4 }, (_, index) => ({
-      ...maxPageErrorRscRequests[index % maxPageErrorRscRequests.length],
+    nearby_requests: Array.from({ length: 4 }, (_, index) => ({
+      ...maxPageErrorRequests[index % maxPageErrorRequests.length],
       ordinal: index + 1,
       age_at_error_ms: 20000 + index,
     })),
-    nearby_rsc_requests_truncated: true,
+    nearby_requests_truncated: true,
   },
 });
 const maxPolicyLine = policyStateLine(maxPolicyFailurePayload);
@@ -1714,18 +1741,18 @@ assert.equal(maxPolicyReport.status, "failed");
 assert.ok(reporterOutput.includes("page_error_failure_name=WebKitNetworkError"));
 assert.ok(reporterOutput.includes("page_error_failure_message="));
 assert.ok(reporterOutput.includes("page_error_failure_stack=/_next/static/chunks/2ac5b3y8enzkq.js:1:32511"));
-assert.ok(reporterOutput.includes("page_error_rsc_temporal_only=truncated=true,"));
+assert.ok(reporterOutput.includes("page_error_request_temporal_only=truncated=true,"));
 assert.doesNotMatch(reporterOutput, /\u0000|candidate-policy-state-diagnostic\] |\[candidate-policy-state-diagnostic-rejected-safe\]/u);
 
-const invalidRscContextReport = policyStateFailureReport(webkitPolicyTitle, "failed", [
+const invalidRequestContextReport = policyStateFailureReport(webkitPolicyTitle, "failed", [
   policyStateEvent(webkitPolicyPayload({
-    nearby_rsc_requests: [{
-      ...webkitPolicyPayload().page_error_failure.nearby_rsc_requests[0],
+    nearby_requests: [{
+      ...webkitPolicyPayload().page_error_failure.nearby_requests[0],
       url: "https://candidate.local.test/terms?_rsc=PRIVATE_RSC_QUERY",
     }],
   }), webkitPolicyTitle),
 ]);
-assert.equal(invalidRscContextReport.status, "failed");
+assert.equal(invalidRequestContextReport.status, "failed");
 assert.doesNotMatch(reporterOutput, /\[candidate-policy-state-diagnostic-safe\]/u);
 assert.ok(reporterOutput.includes("[candidate-policy-state-diagnostic-rejected-safe] journey=candidate:anonymous-public-routes@iphone-13-webkit project=iphone-13-webkit reason=schema"));
 assert.doesNotMatch(reporterOutput, /candidate\.local\.test|PRIVATE_RSC_QUERY|_rsc/u);
@@ -1752,12 +1779,12 @@ assert.equal(rscQueryFailure.status, "failed");
 assert.ok(reporterOutput.includes('page_error_failure_message="Load failed [url] then [url]"'));
 assert.doesNotMatch(reporterOutput, /candidate\.local\.test|PRIVATE_RSC_TOKEN|PRIVATE_RELATIVE_TOKEN|_rsc=/u);
 
-const homeDesktopFailure = webkitPolicyPayload({ nearby_rsc_requests_truncated: true });
+const homeDesktopFailure = webkitPolicyPayload({ nearby_requests_truncated: true });
 homeDesktopFailure.page_error_details = homeDesktopFailure.page_error_details.map((detail) => ({
   ...detail,
   navigation_checkpoint: "home_desktop_navigation",
 }));
-homeDesktopFailure.page_error_failure.nearby_rsc_requests = homeDesktopFailure.page_error_failure.nearby_rsc_requests.map((request) => ({
+homeDesktopFailure.page_error_failure.nearby_requests = homeDesktopFailure.page_error_failure.nearby_requests.map((request) => ({
   ...request,
   checkpoint: "home_desktop_navigation",
   checkpoint_at_error: "home_desktop_navigation",
@@ -1768,7 +1795,7 @@ const homeDesktopReport = policyStateFailureReport(webkitPolicyTitle, "failed", 
 assert.equal(homeDesktopReport.status, "failed");
 assert.ok(reporterOutput.includes("page_error_failure_name=WebKitNetworkError"));
 assert.ok(reporterOutput.includes("page_errors=other:2"));
-assert.ok(reporterOutput.includes("page_error_rsc_temporal_only=truncated=true,"));
+assert.ok(reporterOutput.includes("page_error_request_temporal_only=truncated=true,"));
 assert.doesNotMatch(reporterOutput, /home_reset_navigation/u);
 
 const invalidWebkitFailurePayloads = [
@@ -1776,7 +1803,7 @@ const invalidWebkitFailurePayloads = [
   webkitPolicyPayload({ stack: ["/_next/static/../chunks/x.js:1:2"] }),
   webkitPolicyPayload({ stack: Array.from({ length: 5 }, () => "/_next/static/chunks/x.js:1:2") }),
   webkitPolicyPayload({ message: "x".repeat(8193) }),
-  webkitPolicyPayload({ nearby_rsc_requests: Array.from({ length: 5 }, () => webkitPolicyPayload().page_error_failure.nearby_rsc_requests[0]) }),
+  webkitPolicyPayload({ nearby_requests: Array.from({ length: 5 }, () => webkitPolicyPayload().page_error_failure.nearby_requests[0]) }),
 ];
 const invalidWebkitFailureReport = policyStateFailureReport(webkitPolicyTitle, "failed", invalidWebkitFailurePayloads.map(
   (payload) => policyStateEvent(payload, webkitPolicyTitle),
