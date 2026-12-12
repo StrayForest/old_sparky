@@ -233,15 +233,32 @@ class HostToolsBundleTests(unittest.TestCase):
                 )
                 stack.enter_context(patch.object(operator_provisioner.importlib.util, "spec_from_file_location", spec_mock))
                 stack.enter_context(patch.object(operator_provisioner.importlib.util, "module_from_spec", return_value=guard))
+                original_umask = os.umask(0)
+                os.umask(original_umask)
                 try:
-                    operator_provisioner.provision_locked(args, {"managed_worktree_identity": None})
-                except operator_provisioner.ProvisionError as exc:
-                    reason = exc.stage
-                except AssertionError:
-                    reason = "post_guard_sentinel"
-                else:
-                    self.fail("mock provisioning unexpectedly completed")
+                    try:
+                        operator_provisioner.provision_locked(args, {"managed_worktree_identity": None})
+                    except operator_provisioner.ProvisionError as exc:
+                        reason = exc.stage
+                    except AssertionError:
+                        reason = "post_guard_sentinel"
+                    else:
+                        self.fail("mock provisioning unexpectedly completed")
+                finally:
+                    os.umask(original_umask)
                 return reason, calls, validate_mock.call_count
+
+        def run_and_check_umask(*, under_lock: bool, observed: dict[str, object]) -> tuple[str, int, int]:
+            expected_umask = os.umask(0)
+            os.umask(expected_umask)
+            try:
+                result = run_boundary(under_lock=under_lock, observed=observed)
+                actual_umask = os.umask(0)
+                os.umask(expected_umask)
+                self.assertEqual(actual_umask, expected_umask)
+                return result
+            finally:
+                os.umask(expected_umask)
 
         # A harmless capacity sample crosses either real guard; the pre-lock
         # case then stops at guard loading, and the locked case reaches the
@@ -249,7 +266,7 @@ class HostToolsBundleTests(unittest.TestCase):
         for under_lock in (False, True):
             drift = {**baseline, "available_bytes": baseline["available_bytes"] - 4096}
             with self.subTest(under_lock=under_lock):
-                reason, _, _ = run_boundary(under_lock=under_lock, observed=drift)
+                reason, _, _ = run_and_check_umask(under_lock=under_lock, observed=drift)
                 self.assertEqual(reason, "post_guard_sentinel" if under_lock else "liveqa_guard_unavailable")
 
         # Each actual source snapshot performs its reserve check before a
@@ -257,7 +274,7 @@ class HostToolsBundleTests(unittest.TestCase):
         below = {**baseline, "available_bytes": required - 1}
         for under_lock in (False, True):
             with self.subTest(under_lock=under_lock):
-                reason, calls, validate_calls = run_boundary(under_lock=under_lock, observed=below)
+                reason, calls, validate_calls = run_and_check_umask(under_lock=under_lock, observed=below)
                 self.assertEqual(reason, "disk_reserve_changed")
                 self.assertEqual(validate_calls, 1)
                 self.assertEqual(calls, 2 if not under_lock else 3)
