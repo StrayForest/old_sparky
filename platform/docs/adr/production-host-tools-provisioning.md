@@ -359,7 +359,7 @@ at exact mode `0644`; verify the pin via `platform_host_tools_pin.validate_relea
 and active v4 generation via `platform_host_tools_bundle.verify_installed_generation`,
 including all digests. Run only that generation's lock helper, never `current/tools`.
 Under lock it rechecks the snapshot and validates release/service/disk/source, `dev` and
-**P**→**C**; active v3 or any drift fails closed before publication.
+**P**→**C**; active v3 or any drift fails closed before publication. Every release-state read enforces the configured free-space reserve; before/after and under-lock comparisons bind current and previous slugs, active source SHA, old-generation inode and required reserve, ignoring only observed `available_bytes` because filesystem accounting can change between adjacent read-only snapshots. A later snapshot below reserve still aborts before account, LiveQA, stage, receipt or publication changes; identity or reserve changes remain a closed refusal.
 It accepts a valid `oldsparky-load-artifacts` account or creates both user and group when absent; partial/invalid accounts abort, and only the old generation's bound `owner` command runs.
 
 It verifies exact 45-member v5 inventory/modes/digests, stages root-owned bytes

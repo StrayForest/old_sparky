@@ -1507,9 +1507,7 @@ def source_release_state(host_tools_sha: str) -> dict[str, Any]:
     space = os.statvfs("/")
     available = space.f_bavail * space.f_frsize
     total = space.f_blocks * space.f_frsize
-    required = max(5 * 1024**3, (total + 9) // 10)
-    if available < required:
-        stop("disk_reserve_changed")
+    required = require_disk_reserve(available, total)
     target = GENERATIONS / host_tools_sha
     if target.exists() or target.is_symlink():
         stop("generation_already_present")
@@ -1518,6 +1516,45 @@ def source_release_state(host_tools_sha: str) -> dict[str, Any]:
         "old_inode": (old_info.st_dev, old_info.st_ino),
         "available_bytes": available, "required_free_bytes": required,
     }
+
+
+def require_disk_reserve(available_bytes: int, total_bytes: int) -> int:
+    """Require the fixed production free-space reserve on every state read."""
+    required = max(5 * 1024**3, (total_bytes + 9) // 10)
+    if available_bytes < required:
+        stop("disk_reserve_changed")
+    return required
+
+
+def same_release_state(first: dict[str, Any], second: dict[str, Any]) -> bool:
+    """Compare release identity while allowing harmless free-byte fluctuation.
+
+    `source_release_state` checks the disk reserve on each call. The exact free
+    byte count is a capacity observation, not release identity, and may vary
+    between two sequential reads without any release-state change.
+    """
+    expected_fields = {
+        "current", "previous", "old_sha", "old_inode", "available_bytes", "required_free_bytes",
+    }
+    if set(first) != expected_fields or set(second) != expected_fields:
+        stop("release_state_snapshot_invalid")
+    for snapshot in (first, second):
+        if (
+            type(snapshot["available_bytes"]) is not int
+            or type(snapshot["required_free_bytes"]) is not int
+            or snapshot["available_bytes"] < snapshot["required_free_bytes"]
+        ):
+            stop("disk_reserve_changed")
+    identity_fields = ("current", "previous", "old_sha", "old_inode", "required_free_bytes")
+    return all(first[field] == second[field] for field in identity_fields)
+
+
+def require_stable_release_state(
+    expected: dict[str, Any], observed: dict[str, Any], *, under_lock: bool
+) -> None:
+    """Fail closed when release identity changes at either operator boundary."""
+    if not same_release_state(observed, expected):
+        stop("locked_release_state_changed" if under_lock else "release_state_changed_before_lock")
 
 
 def _load_trusted_source_module(name: str, path: Path, *, source_root: Path, target_sha: str) -> Any:
@@ -1876,8 +1913,7 @@ def provision_locked(args: argparse.Namespace, expected_bootstrap: dict[str, Any
         # account creation, after all evidence and archive bytes are verified.
         before = source_release_state(host_tools_sha)
         after = source_release_state(host_tools_sha)
-        if before != after:
-            stop("release_state_changed_before_lock")
+        require_stable_release_state(before, after, under_lock=False)
         # The caller owns the release lock. The second canonical LiveQA lock is
         # opened from the active installed release and held through receipt.
         guard_path = Path(before["current"][0]) / "tools/platform_live_qa_guard.py"
@@ -1893,8 +1929,7 @@ def provision_locked(args: argparse.Namespace, expected_bootstrap: dict[str, Any
             stop("liveqa_machine_lock_or_idle_check")
         try:
             locked = source_release_state(host_tools_sha)
-            if locked != before:
-                stop("locked_release_state_changed")
+            require_stable_release_state(before, locked, under_lock=True)
             # Rebind the authoritative source, pin and producer immediately before writes.
             locked_host_sha = validate_source(
                 source_root, target_sha=target_sha, managed_worktree=managed_worktree,

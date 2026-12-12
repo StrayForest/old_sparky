@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import ast
 import base64
 import hashlib
+import inspect
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -94,6 +96,184 @@ def _release_receipt(
 
 
 class HostToolsBundleTests(unittest.TestCase):
+    def test_operator_release_state_guards_allow_capacity_drift_above_reserve(self) -> None:
+        before = {
+            "current": "release-a",
+            "previous": "release-b",
+            "old_sha": "a" * 40,
+            "old_inode": 123,
+            "available_bytes": 8_000_000_000,
+            "required_free_bytes": 5 * 1024**3,
+        }
+        after = {**before, "available_bytes": before["available_bytes"] - 4096}
+
+        for under_lock in (False, True):
+            with self.subTest(under_lock=under_lock):
+                operator_provisioner.require_stable_release_state(
+                    before, after, under_lock=under_lock
+                )
+
+    def test_operator_release_state_guards_reject_reserve_and_identity_changes(self) -> None:
+        snapshot = {
+            "current": "release-a",
+            "previous": "release-b",
+            "old_sha": "a" * 40,
+            "old_inode": 123,
+            "available_bytes": 8_000_000_000,
+            "required_free_bytes": 5 * 1024**3,
+        }
+        for field, value in (
+            ("current", "release-c"),
+            ("previous", "release-c"),
+            ("old_sha", "b" * 40),
+            ("old_inode", 124),
+            ("required_free_bytes", 6 * 1024**3),
+        ):
+            with self.subTest(field=field):
+                changed = {**snapshot, field: value}
+                self.assertFalse(operator_provisioner.same_release_state(snapshot, changed))
+
+        below_reserve = {**snapshot, "available_bytes": 5 * 1024**3 - 1}
+        for under_lock in (False, True):
+            with self.subTest(under_lock=under_lock), self.assertRaises(operator_provisioner.ProvisionError):
+                operator_provisioner.require_stable_release_state(
+                    snapshot, below_reserve, under_lock=under_lock
+                )
+
+    def test_operator_provisioner_wires_both_release_state_guards(self) -> None:
+        provision_ast = ast.parse(inspect.getsource(operator_provisioner.provision_locked))
+        source_state_ast = ast.parse(inspect.getsource(operator_provisioner.source_release_state))
+        comparisons = [
+            node for node in ast.walk(provision_ast)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "require_stable_release_state"
+        ]
+        reserve_checks = [
+            node for node in ast.walk(source_state_ast)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "require_disk_reserve"
+        ]
+        self.assertEqual(len(comparisons), 2)
+        self.assertEqual(len(reserve_checks), 1)
+
+    def test_operator_provision_locked_release_state_boundaries_precede_mutations(self) -> None:
+        host_sha = "b" * 40
+        required = 5 * 1024**3
+        baseline = {
+            "current": ("/tmp/active", "release-a"),
+            "previous": "release-b",
+            "old_sha": "a" * 40,
+            "old_inode": 123,
+            "available_bytes": 8_000_000_000,
+            "required_free_bytes": required,
+        }
+        args = SimpleNamespace(
+            target_sha="c" * 40,
+            bundle_artifact_id="3",
+            dispatch_input_artifact_id="4",
+            managed_worktree=False,
+            source_root=str(REPO_ROOT),
+            gh="/tmp/qualified-gh",
+            preflight_run_id="2",
+            preflight_run_attempt="1",
+            security_run_id="1",
+            security_run_attempt="1",
+        )
+
+        def run_boundary(*, under_lock: bool, observed: dict[str, object]) -> tuple[str, int, int]:
+            snapshots = [dict(baseline), dict(baseline), dict(observed)] if under_lock else [dict(baseline), dict(observed)]
+            calls = 0
+
+            def read_snapshot(_host_sha: str) -> dict[str, object]:
+                nonlocal calls
+                snapshot = snapshots[calls]
+                calls += 1
+                operator_provisioner.require_disk_reserve(
+                    int(snapshot["available_bytes"]), 10 * 1024**3
+                )
+                return snapshot
+
+            def forbidden_after_guard(*_args: object, **_kwargs: object) -> object:
+                raise AssertionError("release-state guard crossed into account or write work")
+
+            with tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
+                validate_mock = Mock(return_value=host_sha)
+                guard = SimpleNamespace(
+                    _open_machine_lock=lambda: os.open(os.devnull, os.O_RDONLY),
+                    assert_liveqa_idle=lambda: None,
+                )
+                for name, value in {
+                    "validate_source": validate_mock,
+                    "revalidate_active_lock_bootstrap": Mock(),
+                    "assert_release_lock_held": Mock(),
+                    "verify_gh": Mock(),
+                    "read_dispatch_input_artifact": Mock(return_value=({"mode": "preflight"}, {}, "digest")),
+                    "verify_security_and_preflight": Mock(return_value=({}, {}, {}, "step-sha")),
+                    "download_artifact": Mock(return_value=(
+                        {"workflow_run": {"id": 2, "head_sha": args.target_sha, "head_branch": "dev"}},
+                        "outer-digest",
+                        "platform-host-tools-bundle-2-1",
+                    )),
+                    "unpack_outer_artifact": Mock(return_value=(Path(temporary) / "bundle.zip", {})),
+                    "checked_file": Mock(return_value=b"bundle"),
+                    "validate_bundle_contract": Mock(return_value=({}, {}, "v5", "files-digest")),
+                    "source_release_state": Mock(side_effect=read_snapshot),
+                    "validate_account_contract": Mock(side_effect=forbidden_after_guard),
+                    "publish_with_receipt": Mock(side_effect=forbidden_after_guard),
+                }.items():
+                    stack.enter_context(patch.object(operator_provisioner, name, value))
+                stack.enter_context(patch.object(operator_provisioner.os, "geteuid", return_value=0))
+                stack.enter_context(patch.dict(operator_provisioner.os.environ, {"PLATFORM_RELEASE_LOCK_SUPERVISED": "1"}))
+                stack.enter_context(patch.object(operator_provisioner.tempfile, "mkdtemp", return_value=temporary))
+                spec_mock = Mock(
+                    return_value=SimpleNamespace(loader=SimpleNamespace(exec_module=lambda _module: None))
+                    if under_lock else None
+                )
+                stack.enter_context(patch.object(operator_provisioner.importlib.util, "spec_from_file_location", spec_mock))
+                stack.enter_context(patch.object(operator_provisioner.importlib.util, "module_from_spec", return_value=guard))
+                try:
+                    operator_provisioner.provision_locked(args, {"managed_worktree_identity": None})
+                except operator_provisioner.ProvisionError as exc:
+                    reason = exc.stage
+                except AssertionError:
+                    reason = "post_guard_sentinel"
+                else:
+                    self.fail("mock provisioning unexpectedly completed")
+                return reason, calls, validate_mock.call_count
+
+        # A harmless capacity sample crosses either real guard; the pre-lock
+        # case then stops at guard loading, and the locked case reaches the
+        # subsequent source rebind sentinel.
+        for under_lock in (False, True):
+            drift = {**baseline, "available_bytes": baseline["available_bytes"] - 4096}
+            with self.subTest(under_lock=under_lock):
+                reason, _, _ = run_boundary(under_lock=under_lock, observed=drift)
+                self.assertEqual(reason, "post_guard_sentinel" if under_lock else "liveqa_guard_unavailable")
+
+        # Each actual source snapshot performs its reserve check before a
+        # comparator or any account/stage/publish operation can run.
+        below = {**baseline, "available_bytes": required - 1}
+        for under_lock in (False, True):
+            with self.subTest(under_lock=under_lock):
+                reason, calls, validate_calls = run_boundary(under_lock=under_lock, observed=below)
+                self.assertEqual(reason, "disk_reserve_changed")
+                self.assertEqual(validate_calls, 1)
+                self.assertEqual(calls, 2 if not under_lock else 3)
+
+    def test_operator_release_state_guard_rejects_unexpected_snapshot_fields(self) -> None:
+        snapshot = {
+            "current": "release-a",
+            "previous": "release-b",
+            "old_sha": "a" * 40,
+            "old_inode": 123,
+            "available_bytes": 8_000_000_000,
+            "required_free_bytes": 5 * 1024**3,
+        }
+        with self.assertRaises(operator_provisioner.ProvisionError):
+            operator_provisioner.same_release_state(snapshot, {**snapshot, "extra": 1})
+
     @staticmethod
     def _preflight_jobs_fixture() -> list[dict[str, object]]:
         skipped = [
