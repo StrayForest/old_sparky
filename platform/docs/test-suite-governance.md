@@ -127,6 +127,7 @@ the canonical wrapper restores the current schema. Test-runner teardown preserve
 root, disposable Redis DB 15 and the `nginx` executable for the mandatory
 isolated public-gate integration test; it does not require PostgreSQL. The
 catalog preflight fails closed before test discovery when Nginx is missing.
+`test_platform_nginx_public_gate` covers cgroup/PID binding, resume, listener ordering and retention with tempfile/mocked tests; its real-Nginx case is isolated.
 The verifier resolves the safe dotenv once and passes the validated mapping
 to the child and timeout cleanup. CI provisions Redis 7 for both lanes; teardown flushes only DB 15. On timeout, the parent reaps
 its direct child before reacquiring the privileged lock; cleanup errors do not replace timeout 124. `backend-integration` and

@@ -569,14 +569,7 @@ source_sha=<exact-full-SHA>`.
 
 ## Nginx-only changes
 
-Nginx public routing belongs to fixed C. Before quiesce, shared-venv swap or
-pointer change, C verifies maintenance config, stops dedicated `nginx.service`,
-proves its cgroup and public 80/443/8443 listeners are empty, then starts the
-closed config and confirms bounded 503 probes. This restart removes old worker
-generations; reload alone is insufficient. C stages candidate config without
-reload and opens it only after exact private host proof. Never edit the gate
-snippet or execute the target archive's Nginx installer; use the automatic
-release chain and the [rollback runbook](production-rollback-runbook.md).
+Nginx routing belongs to fixed C. Before stopping, C binds the dedicated no-drop-in unit, cgroup-v2 root and slice/group inodes, and complete master/worker PID-start-time set; unsupported or changing identity aborts. After stop, empty `ControlGroup` is accepted only against that snapshot, with the old group absent or same-inode and empty, recorded processes gone, and 80/443/8443 listeners absent. C repeats these checks before closed config and 503 probes. Resume requires matching transaction/quiesce receipts; legacy receipts cannot prove an inactive unit, so retain them and use signed recovery. Never infer identity, edit Nginx files, remove receipts, or run the archive installer. Candidate config opens after exact host proof; use the automatic release chain and [rollback runbook](production-rollback-runbook.md).
 
 ## Rollback
 

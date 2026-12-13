@@ -72,12 +72,7 @@ remains unchanged. The post-open edge monitor is GET-only and informational;
 failure cannot fail or roll back a passed release. Worker drain is cleanup;
 replay does not claim completion. CDN caches may converge later, but candidate
 bytes are unreachable before gate opening.
-To make the close durable across Nginx worker respawns, the trusted controller
-validates the maintenance config, stops the dedicated Nginx unit, proves the
-old cgroup and public listeners are empty, then starts the closed generation and
-probes all maintenance routes before recording the closed receipt. This brief
-Nginx restart happens while the old application is intact and precedes quiesce
-or shared-runtime changes.
+Before stop, C binds the dedicated unit/digest, cgroup root/slice/group inodes, and complete cgroup PID/start-time set, which must match the serving master/workers; unsupported or changing identity aborts before mutation. `closing` durably binds this snapshot; `closed`/`opened` schemas are unchanged. After stop, empty `ControlGroup` requires the snapshot, absent or same-inode empty group, gone processes, and no public 80/443/8443 listeners. C repeats checks before starting closed config and probing maintenance routes, while the old app is intact and before quiesce/runtime changes. Resume requires matching transaction/quiesce receipts. Legacy `closing` without a snapshot cannot prove an inactive generation; retain its journal and fail closed. Never infer an empty cgroup or bypass locked recovery.
 Only a persisted closed receipt plus live 503 probes establishes maintenance
 closure. A failure before the vhost switch can leave an unused snippet on disk
 while the prior release continues serving; retain the transaction and use the

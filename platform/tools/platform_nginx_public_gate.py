@@ -477,11 +477,16 @@ def _load_receipt(path: Path) -> dict[str, Any]:
             "emergency_stop_requested_unix_ns", "emergency_stop_proof",
         },
     }
-    extras = set(value) - required - state_fields[value["state"]]
+    optional_closing_fields = {"nginx_generation_identity"} if value["state"] == "closing" else set()
+    extras = set(value) - required - state_fields[value["state"]] - optional_closing_fields
     if required - set(value) or extras:
         raise GateError("Public gate receipt fields are incomplete or unexpected")
     if not _is_hex(value["operation_id"], (32,)) or not _is_hex(value["maintenance_sha256"], (64,)):
         raise GateError("Public gate receipt identity is malformed")
+    if "nginx_generation_identity" in value:
+        generation_identity = _validate_nginx_generation_identity(value["nginx_generation_identity"])
+        if generation_identity["master_pid"] != value.get("nginx_master_pid"):
+            raise GateError("Closing receipt generation identity differs from its master PID")
     if not _is_hex(value.get("baseline_compatibility_receipt_sha256"), (64,)):
         raise GateError("Public gate compatibility receipt digest is malformed")
     if not _is_hex(value.get("baseline_ci_receipt_sha256"), (64,)):
@@ -510,7 +515,7 @@ def _load_receipt(path: Path) -> dict[str, Any]:
                 or proof.get("unit") != "nginx.service"
                 or not _is_hex(proof.get("unit_sha256"), (64,))
                 or type(proof.get("old_master_pid")) is not int or proof.get("old_master_pid", 0) <= 1
-                or not isinstance(proof.get("stopped_control_group"), str)
+                or proof.get("stopped_control_group") != "/system.slice/nginx.service"
                 or proof.get("generation_absent") is not True
                 or proof.get("listeners_absent") != [80, 443, 8443]
                 or type(proof.get("new_master_pid")) is not int or proof.get("new_master_pid", 0) <= 1
@@ -670,6 +675,163 @@ def _workers(master_pid: int) -> dict[int, dict[str, Any]]:
     if not workers:
         raise GateError("No live Nginx worker processes were found")
     return workers
+
+
+def _cgroup2_root_identity() -> tuple[int, int]:
+    root = CGROUP_ROOT
+    try:
+        root_info = root.lstat()
+        controllers_info = (root / "cgroup.controllers").lstat()
+    except OSError as exc:
+        raise GateError("Dedicated Nginx cgroup v2 hierarchy is unavailable") from exc
+    if (stat.S_ISLNK(root_info.st_mode) or not stat.S_ISDIR(root_info.st_mode)
+            or stat.S_ISLNK(controllers_info.st_mode) or not stat.S_ISREG(controllers_info.st_mode)):
+        raise GateError("Dedicated Nginx cgroup v2 hierarchy is unsupported")
+    try:
+        mountinfo = Path("/proc/self/mountinfo").read_text(encoding="ascii")
+    except OSError as exc:
+        raise GateError("Cannot verify the Nginx cgroup v2 mount") from exc
+
+    def unescape_mount_field(value: str) -> str:
+        return re.sub(r"\\([0-7]{3})", lambda match: chr(int(match.group(1), 8)), value)
+
+    cgroup2_mounts = []
+    for line in mountinfo.splitlines():
+        before, separator, after = line.partition(" - ")
+        if not separator:
+            continue
+        left = before.split()
+        right = after.split()
+        if len(left) > 4 and right and right[0] == "cgroup2":
+            cgroup2_mounts.append(unescape_mount_field(left[4]))
+    if str(root) not in cgroup2_mounts:
+        raise GateError("Nginx cgroup v2 mount identity is unsupported")
+    return root_info.st_dev, root_info.st_ino
+
+
+def _read_cgroup_generation_members(group: Path) -> set[int]:
+    pending = [group]
+    members: set[int] = set()
+    while pending:
+        directory = pending.pop()
+        try:
+            entries = list(os.scandir(directory))
+        except OSError as exc:
+            raise GateError("Cannot read the dedicated Nginx cgroup tree") from exc
+        process_file = directory / "cgroup.procs"
+        try:
+            process_info = process_file.lstat()
+            raw = process_file.read_text(encoding="ascii")
+        except OSError as exc:
+            raise GateError("Cannot read the dedicated Nginx cgroup process list") from exc
+        if stat.S_ISLNK(process_info.st_mode) or not stat.S_ISREG(process_info.st_mode):
+            raise GateError("Dedicated Nginx cgroup process list is not a regular control file")
+        for line in raw.splitlines():
+            if not line:
+                continue
+            if re.fullmatch(r"[1-9][0-9]*", line) is None:
+                raise GateError("Dedicated Nginx cgroup process list is malformed")
+            pid = int(line)
+            if pid in members:
+                raise GateError("Nginx process appears in multiple cgroup levels")
+            members.add(pid)
+        for entry in entries:
+            try:
+                entry_stat = entry.stat(follow_symlinks=False)
+            except OSError as exc:
+                raise GateError("Cannot inspect the dedicated Nginx cgroup tree") from exc
+            if stat.S_ISLNK(entry_stat.st_mode):
+                raise GateError("Dedicated Nginx cgroup tree contains a symlink")
+            if stat.S_ISDIR(entry_stat.st_mode):
+                pending.append(Path(entry.path))
+    return members
+
+
+def _capture_nginx_generation_identity(
+    properties: dict[str, str], unit_digest: str, master_pid: int,
+) -> dict[str, Any]:
+    control_group = properties.get("ControlGroup")
+    if control_group != "/system.slice/nginx.service":
+        raise GateError("Active Nginx unit has no exact dedicated control group")
+    root_device, root_inode = _cgroup2_root_identity()
+    system_slice = CGROUP_ROOT / "system.slice"
+    group = system_slice / "nginx.service"
+    try:
+        slice_info = system_slice.lstat()
+        group_info = group.lstat()
+    except OSError as exc:
+        raise GateError("Active Nginx cgroup identity is unavailable") from exc
+    if (stat.S_ISLNK(slice_info.st_mode) or not stat.S_ISDIR(slice_info.st_mode)
+            or stat.S_ISLNK(group_info.st_mode) or not stat.S_ISDIR(group_info.st_mode)):
+        raise GateError("Active Nginx cgroup identity is unsafe")
+    try:
+        master_identity = _process_identity(master_pid)
+    except GateError:
+        raise
+    if master_identity is None or master_identity[1] == "Z":
+        raise GateError("Active Nginx master process identity is unavailable")
+    workers = _workers(master_pid)
+    identities: dict[int, int] = {master_pid: master_identity[0]}
+    identities.update({pid: int(value["start_time"]) for pid, value in workers.items()})
+    members = _read_cgroup_generation_members(group)
+    if members != set(identities):
+        raise GateError("Active Nginx unit cgroup does not match its master and worker processes")
+    second_members = _read_cgroup_generation_members(group)
+    group_after = group.lstat()
+    if (second_members != members or (group_after.st_dev, group_after.st_ino) !=
+            (group_info.st_dev, group_info.st_ino)):
+        raise GateError("Active Nginx cgroup changed during generation inventory")
+    for pid, start_time in identities.items():
+        current = _process_identity(pid)
+        if current is None or current[0] != start_time or current[1] == "Z":
+            raise GateError("Active Nginx process generation changed during inventory")
+    return {
+        "control_group": control_group,
+        "root_device": root_device,
+        "root_inode": root_inode,
+        "slice_device": slice_info.st_dev,
+        "slice_inode": slice_info.st_ino,
+        "group_device": group_info.st_dev,
+        "group_inode": group_info.st_ino,
+        "unit_sha256": unit_digest,
+        "master_pid": master_pid,
+        "processes": [
+            {"pid": pid, "start_time": start_time}
+            for pid, start_time in sorted(identities.items())
+        ],
+    }
+
+
+def _validate_nginx_generation_identity(value: object) -> dict[str, Any]:
+    fields = {
+        "control_group", "root_device", "root_inode", "slice_device", "slice_inode",
+        "group_device", "group_inode", "unit_sha256", "master_pid", "processes",
+    }
+    if not isinstance(value, dict) or set(value) != fields:
+        raise GateError("Nginx generation identity is incomplete")
+    if (value.get("control_group") != "/system.slice/nginx.service"
+            or not _is_hex(value.get("unit_sha256"), (64,))
+            or type(value.get("master_pid")) is not int or value.get("master_pid", 0) <= 1):
+        raise GateError("Nginx generation identity is malformed")
+    for key in ("root_device", "root_inode", "slice_device", "slice_inode", "group_device", "group_inode"):
+        if type(value.get(key)) is not int or value.get(key, -1) < 0:
+            raise GateError("Nginx cgroup identity is malformed")
+    processes = value.get("processes")
+    if not isinstance(processes, list) or not processes:
+        raise GateError("Nginx generation process inventory is malformed")
+    seen: set[int] = set()
+    found_master = False
+    for process in processes:
+        if (not isinstance(process, dict) or set(process) != {"pid", "start_time"}
+                or type(process.get("pid")) is not int or process.get("pid", 0) <= 1
+                or type(process.get("start_time")) is not int or process.get("start_time", -1) < 0
+                or process["pid"] in seen):
+            raise GateError("Nginx generation process inventory is malformed")
+        seen.add(process["pid"])
+        found_master = found_master or process["pid"] == value["master_pid"]
+    if not found_master:
+        raise GateError("Nginx generation process inventory omits its master")
+    return value
 
 
 def _master_pid() -> int:
@@ -2626,6 +2788,38 @@ def close_gate(
             adopted["receipt_sha256"] = digest
             return adopted
         intent = resuming
+        saved_generation_identity = intent.get("nginx_generation_identity")
+        if saved_generation_identity is not None:
+            generation_identity = _validate_nginx_generation_identity(saved_generation_identity)
+            try:
+                properties, _digest, master = _nginx_unit_identity(active=True)
+            except GateError:
+                stopped, stopped_digest, _ = _nginx_unit_identity(active=False)
+                if stopped_digest != generation_identity["unit_sha256"]:
+                    raise GateError("Dedicated Nginx unit changed during interrupted generation stop")
+                _assert_nginx_unit_generation_absent(stopped, generation_identity)
+                _assert_public_listeners_absent()
+                master = generation_identity["master_pid"]
+            else:
+                current_identity = _capture_nginx_generation_identity(properties, _digest, master)
+                if current_identity != generation_identity:
+                    raise GateError("Nginx generation changed after its durable pre-stop identity was recorded")
+        else:
+            try:
+                properties, _digest, master = _nginx_unit_identity(active=True)
+                old_workers = _workers(master)
+                generation_identity = _capture_nginx_generation_identity(properties, _digest, master)
+            except GateError as exc:
+                raise GateError("Interrupted close has no durable pre-stop Nginx generation identity") from exc
+            if master != intent.get("nginx_master_pid"):
+                raise GateError("Legacy closing receipt master differs from the active Nginx generation")
+            intent["nginx_generation_identity"] = generation_identity
+            _set_gate_diagnostic_phase("close_intent_write")
+            _atomic_private_json(receipt_path, intent)
+        old_workers = {
+            int(worker["pid"]): worker for worker in intent.get("old_workers", [])
+            if isinstance(worker, dict) and type(worker.get("pid")) is int
+        }
         active_bytes, active_stat = _read_regular(VHOST_AVAILABLE, expected_owner=0)
         active_digest = _sha256(active_bytes)
         if active_digest != intent["maintenance_sha256"]:
@@ -2636,25 +2830,11 @@ def close_gate(
                 raise GateError("Interrupted Nginx gate has unexpected active-vhost drift")
             _set_gate_diagnostic_phase("maintenance_vhost_write")
             _write_vhost_if_unchanged(active_stat, active_digest, maintenance)
-        # A closing intent may outlive a master generation. The unit stop below
-        # establishes a fresh cgroup-empty boundary; old_workers is diagnostic
-        # only and never authorizes activation.
-        _set_gate_diagnostic_phase("nginx_generation_inventory")
-        try:
-            properties, _digest, master = _nginx_unit_identity(active=True)
-            old_workers = _workers(master)
-        except GateError:
-            if not resuming:
-                raise
-            properties, _digest, _main_pid = _nginx_unit_identity(active=False)
-            _assert_nginx_unit_generation_absent(properties)
-            _assert_public_listeners_absent()
-            master = int(resuming.get("nginx_master_pid", 0))
-            old_workers = {}
     else:
         _set_gate_diagnostic_phase("nginx_generation_inventory")
         _unit_properties, _unit_digest, master = _nginx_unit_identity(active=True)
         old_workers = _workers(master)
+        generation_identity = _capture_nginx_generation_identity(_unit_properties, _unit_digest, master)
         intent = {
             "schema_version": RECEIPT_SCHEMA,
             "state": "closing",
@@ -2683,6 +2863,7 @@ def close_gate(
             "maintenance_sha256": _sha256(maintenance),
             "nginx_master_pid": master,
             "old_workers": list(old_workers.values()),
+            "nginx_generation_identity": generation_identity,
             "drain_timeout_seconds": drain_timeout_seconds,
             "created_unix_ns": time.time_ns(),
         }
@@ -2706,12 +2887,13 @@ def close_gate(
         drain_timeout_seconds,
         candidate=candidate_exists,
         expected_master=master,
-        allow_inactive_resume=resuming is not None,
+        pre_stop_identity=generation_identity,
     )
     # Disk parsing is only one part of closure; live probes and exact old-worker
     # exit prove the loaded generation actually denies every tested route.
     _set_gate_diagnostic_phase("closed_generation_verify")
     result = dict(intent)
+    result.pop("nginx_generation_identity", None)
     result["state"] = "closed"
     result["closed_unix_ns"] = time.time_ns()
     result["maintenance_vhost_identity"] = _file_identity(VHOST_AVAILABLE)
@@ -3082,8 +3264,7 @@ def _validate_host_proof(
 
 
 def _restore_gate_closed_after_open_failure(
-    timeout: int, receipt_path: Path, receipt: dict[str, Any], *,
-    allow_inactive_resume: bool = False,
+    timeout: int, receipt_path: Path, receipt: dict[str, Any],
 ) -> dict[str, Any]:
     """Re-establish closure after recording a replayable intent outside the gate receipt."""
     marker_path = _reclose_marker_path(receipt)
@@ -3091,19 +3272,27 @@ def _restore_gate_closed_after_open_failure(
     marker = _load_reclose_marker(marker_path, receipt=receipt, receipt_raw=receipt_raw)
     if marker is not None and marker.get("state") in {"emergency-stopping", "failed-closed"}:
         raise GateError("Nginx emergency-stop marker forbids reactivation")
+    pre_stop_identity: dict[str, Any] | None = None
     if marker is not None and marker.get("state") == "reclosing":
         old_master = cast(int, marker["old_master_pid"])
-    else:
-        _properties, _unit_digest, old_master = _nginx_unit_identity(active=True)
+        stored_identity = marker.get("pre_stop_identity")
+        if stored_identity is not None:
+            pre_stop_identity = _validate_nginx_generation_identity(stored_identity)
+            if pre_stop_identity["master_pid"] != old_master:
+                raise GateError("Nginx reclose marker master identity differs from its cgroup proof")
+    if pre_stop_identity is None:
+        properties, unit_digest, old_master = _nginx_unit_identity(active=True)
+        pre_stop_identity = _capture_nginx_generation_identity(properties, unit_digest, old_master)
     _persist_reclose_marker(
         marker_path, receipt, receipt_raw, state="reclosing", old_master_pid=old_master,
+        pre_stop_identity=pre_stop_identity,
     )
     _atomic_write_root_file(PUBLIC_GATE_SNIPPET, PUBLIC_GATE_CLOSED_BYTES)
     _run([NGINX_BIN, "-t"], timeout=30)
     _check_config_dump(maintenance=True, candidate=True)
     proof = _replace_nginx_generation_with_closed_config(
         timeout, candidate=True, expected_master=old_master,
-        allow_inactive_resume=allow_inactive_resume,
+        pre_stop_identity=pre_stop_identity,
     )
     _persist_reclose_marker(marker_path, receipt, receipt_raw, state="closed", generation_proof=proof)
     return proof
@@ -3188,52 +3377,86 @@ def _assert_public_listeners_absent() -> None:
                 raise GateError("An origin listener remains after emergency Nginx stop")
 
 
-def _assert_nginx_unit_generation_absent(properties: dict[str, str]) -> None:
+def _assert_nginx_unit_generation_absent(
+    properties: dict[str, str], identity: dict[str, Any],
+) -> None:
+    identity = _validate_nginx_generation_identity(identity)
     control_group = properties.get("ControlGroup")
-    if not isinstance(control_group, str) or not control_group.startswith("/system.slice/nginx.service"):
-        raise GateError("Stopped Nginx unit has no verified dedicated control group")
+    if control_group not in ("", identity["control_group"]):
+        raise GateError("Stopped Nginx unit changed its dedicated control group")
+    if _cgroup2_root_identity() != (identity["root_device"], identity["root_inode"]):
+        raise GateError("Nginx cgroup v2 mount changed during generation stop")
     root = CGROUP_ROOT
-    group = (root / control_group.lstrip("/")).resolve(strict=True)
-    if group.parent != root / "system.slice" or group.name != "nginx.service":
-        raise GateError("Stopped Nginx control group escaped the dedicated unit")
+    system_slice = root / "system.slice"
     try:
-        subgroups = [child for child in group.rglob("*") if child.is_dir()]
-        process_files = [group / "cgroup.procs"] + [child / "cgroup.procs" for child in subgroups]
-        for process_file in process_files:
-            if process_file.read_text(encoding="ascii").strip():
-                raise GateError("An Nginx unit process remains after stop")
+        slice_info = system_slice.lstat()
     except OSError as exc:
-        raise GateError("Cannot verify the stopped Nginx unit process generation") from exc
+        raise GateError("Stopped Nginx system.slice identity is unavailable") from exc
+    if (stat.S_ISLNK(slice_info.st_mode)
+            or (slice_info.st_dev, slice_info.st_ino) != (identity["slice_device"], identity["slice_inode"])):
+        raise GateError("Stopped Nginx system.slice identity changed")
+    group = system_slice / "nginx.service"
+    try:
+        group_info = group.lstat()
+    except FileNotFoundError:
+        group_info = None
+    except OSError as exc:
+        raise GateError("Cannot verify the stopped Nginx cgroup path") from exc
+    if group_info is not None:
+        if (stat.S_ISLNK(group_info.st_mode) or not stat.S_ISDIR(group_info.st_mode)
+                or (group_info.st_dev, group_info.st_ino) !=
+                (identity["group_device"], identity["group_inode"])):
+            raise GateError("Stopped Nginx cgroup identity changed")
+        if _read_cgroup_generation_members(group):
+            raise GateError("An Nginx unit process remains after stop")
+    for process in identity["processes"]:
+        current = _process_identity(process["pid"])
+        if current is not None and current[0] == process["start_time"] and current[1] != "Z":
+            raise GateError("A recorded Nginx generation process remains after stop")
 
 
 def _replace_nginx_generation_with_closed_config(
     timeout: int, *, candidate: bool, expected_master: int | None = None,
-    allow_inactive_resume: bool = False,
+    pre_stop_identity: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Stop the complete edge generation, prove absence, then start closed config."""
     try:
-        _properties, unit_digest, old_master = _nginx_unit_identity(active=True)
+        properties, unit_digest, old_master = _nginx_unit_identity(active=True)
     except GateError:
-        if not allow_inactive_resume:
-            raise
+        if pre_stop_identity is None:
+            raise GateError("Inactive Nginx cannot be resumed without a persisted pre-stop generation proof")
         stopped, unit_digest, _ = _nginx_unit_identity(active=False)
-        old_master = expected_master or 0
-        _assert_nginx_unit_generation_absent(stopped)
+        pre_stop_identity = _validate_nginx_generation_identity(pre_stop_identity)
+        old_master = pre_stop_identity["master_pid"]
+        if expected_master is not None and old_master != expected_master:
+            raise GateError("Persisted Nginx generation proof differs from the expected master")
+        if unit_digest != pre_stop_identity["unit_sha256"]:
+            raise GateError("Dedicated Nginx unit changed during interrupted generation stop")
+        _assert_nginx_unit_generation_absent(stopped, pre_stop_identity)
         _assert_public_listeners_absent()
     else:
         if expected_master is not None and old_master != expected_master:
             raise GateError("Nginx master generation changed before maintenance closure")
+        current_identity = _capture_nginx_generation_identity(properties, unit_digest, old_master)
+        if pre_stop_identity is not None and current_identity != _validate_nginx_generation_identity(pre_stop_identity):
+            raise GateError("Nginx generation changed after its pre-stop identity was captured")
+        pre_stop_identity = current_identity
         _set_gate_diagnostic_phase("nginx_generation_replace")
         _run([SYSTEMCTL_BIN, "stop", "nginx.service"], timeout=timeout)
         stopped, stopped_digest, _ = _nginx_unit_identity(active=False)
         if stopped_digest != unit_digest:
             raise GateError("Dedicated Nginx unit changed during maintenance closure")
-        _assert_nginx_unit_generation_absent(stopped)
+        _assert_nginx_unit_generation_absent(stopped, pre_stop_identity)
         _assert_public_listeners_absent()
     _set_gate_diagnostic_phase("nginx_config_test")
     _run([NGINX_BIN, "-t"], timeout=30)
     _set_gate_diagnostic_phase("maintenance_dump_check")
     _check_config_dump(maintenance=True, candidate=candidate)
+    stopped, stopped_digest, _ = _nginx_unit_identity(active=False)
+    if stopped_digest != unit_digest:
+        raise GateError("Dedicated Nginx unit changed before closed-generation start")
+    _assert_nginx_unit_generation_absent(stopped, pre_stop_identity)
+    _assert_public_listeners_absent()
     _set_gate_diagnostic_phase("nginx_generation_replace")
     _run([SYSTEMCTL_BIN, "start", "nginx.service"], timeout=timeout)
     _set_gate_diagnostic_phase("closed_generation_verify")
@@ -3243,7 +3466,7 @@ def _replace_nginx_generation_with_closed_config(
         "unit": "nginx.service",
         "unit_sha256": unit_digest,
         "old_master_pid": old_master,
-        "stopped_control_group": stopped.get("ControlGroup"),
+        "stopped_control_group": pre_stop_identity["control_group"],
         "generation_absent": True,
         "listeners_absent": [80, 443, 8443],
         "new_master_pid": _master_pid(),
@@ -3279,7 +3502,18 @@ def _load_reclose_marker(path: Path, *, receipt: dict[str, Any], receipt_raw: by
     if not isinstance(marker, dict) or marker.get("state") not in state_fields:
         raise GateError("Nginx reclose marker state is unsupported")
     expected_keys = base_fields | state_fields[marker["state"]]
-    if (set(marker) != expected_keys or marker.get("schema_version") != 1
+    marker_schema = marker.get("schema_version")
+    marker_v2_fields = {
+        "reclosing": {"old_master_pid", "pre_stop_identity"},
+        "emergency-stopping": {"emergency_stop_requested_unix_ns", "pre_stop_identity"},
+        "failed-closed": {
+            "emergency_stop_requested_unix_ns", "emergency_stop_proof", "closed_unix_ns",
+            "pre_stop_identity",
+        },
+    }
+    if marker_schema == 2 and marker.get("state") in marker_v2_fields:
+        expected_keys = base_fields | marker_v2_fields[marker["state"]]
+    if (set(marker) != expected_keys or marker_schema not in {1, 2}
             or marker.get("kind") != "platform-nginx-reclose-marker"
             or marker.get("operation_id") != receipt.get("operation_id")
             or marker.get("closed_receipt_sha256") != receipt.get("closed_receipt_sha256")
@@ -3291,6 +3525,12 @@ def _load_reclose_marker(path: Path, *, receipt: dict[str, Any], receipt_raw: by
         type(marker.get("old_master_pid")) is not int or marker.get("old_master_pid", 0) <= 1
     ):
         raise GateError("Nginx reclose intent has no exact serving master identity")
+    if marker_schema == 2 and marker["state"] == "reclosing":
+        identity = _validate_nginx_generation_identity(marker.get("pre_stop_identity"))
+        if identity["master_pid"] != marker["old_master_pid"]:
+            raise GateError("Nginx reclose intent does not bind its exact master cgroup")
+    if marker_schema == 2 and marker["state"] in {"emergency-stopping", "failed-closed"}:
+        _validate_nginx_generation_identity(marker.get("pre_stop_identity"))
     receipt_digest = _sha256(receipt_raw)
     # Once the open receipt was committed, its immutable closed-state digest
     # still links the marker to the same gate even though receipt bytes changed.
@@ -3309,6 +3549,7 @@ def _load_reclose_marker(path: Path, *, receipt: dict[str, Any], receipt_raw: by
             raise GateError("Nginx reclose generation proof is malformed")
         if (proof.get("unit") != "nginx.service" or not _is_hex(proof.get("unit_sha256"), (64,))
                 or type(proof.get("old_master_pid")) is not int or proof.get("old_master_pid", 0) <= 1
+                or proof.get("stopped_control_group") != "/system.slice/nginx.service"
                 or proof.get("generation_absent") is not True or proof.get("listeners_absent") != [80, 443, 8443]
                 or type(proof.get("new_master_pid")) is not int or proof.get("new_master_pid", 0) <= 1
                 or proof.get("old_master_pid") == proof.get("new_master_pid")):
@@ -3319,6 +3560,7 @@ def _load_reclose_marker(path: Path, *, receipt: dict[str, Any], receipt_raw: by
 def _persist_reclose_marker(
     path: Path, receipt: dict[str, Any], receipt_raw: bytes, *, state: str,
     generation_proof: dict[str, Any] | None = None, old_master_pid: int | None = None,
+    pre_stop_identity: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     app = Path(cast(str, receipt.get("app_dir")))
     transaction_path = app / "shared" / ".release-operation.json"
@@ -3329,7 +3571,7 @@ def _persist_reclose_marker(
     if not _is_hex(transaction_gate_digest, (64,)):
         raise GateError("Reclose marker has no typed transaction gate binding")
     marker: dict[str, Any] = {
-        "schema_version": 1,
+        "schema_version": 2,
         "kind": "platform-nginx-reclose-marker",
         "state": state,
         "operation_id": receipt["operation_id"],
@@ -3350,8 +3592,17 @@ def _persist_reclose_marker(
     elif state == "reclosing":
         if type(old_master_pid) is not int or old_master_pid <= 1:
             raise GateError("Nginx reclose intent requires the serving master PID")
+        if pre_stop_identity is None:
+            raise GateError("Nginx reclose intent requires its pre-stop cgroup identity")
+        pre_stop_identity = _validate_nginx_generation_identity(pre_stop_identity)
+        if pre_stop_identity["master_pid"] != old_master_pid:
+            raise GateError("Nginx reclose intent master differs from its cgroup identity")
         marker["old_master_pid"] = old_master_pid
+        marker["pre_stop_identity"] = pre_stop_identity
     elif state == "emergency-stopping":
+        if pre_stop_identity is None:
+            raise GateError("Emergency-stop intent requires its pre-stop cgroup identity")
+        marker["pre_stop_identity"] = _validate_nginx_generation_identity(pre_stop_identity)
         marker["emergency_stop_requested_unix_ns"] = time.time_ns()
     _atomic_private_json(path, marker)
     return marker
@@ -3384,10 +3635,10 @@ def _resume_reclose_marker(receipt_path: Path, receipt: dict[str, Any], timeout:
         _emergency_stop_nginx(receipt_path, receipt)
         raise GateError("Nginx emergency-stop marker forbids opening")
     if marker.get("state") == "reclosing":
-        # Inactive nginx is an allowed recovery state only after the exact
-        # persisted reclose marker and transaction binding have been checked.
+        # An inactive generation can be resumed only from the exact pre-stop
+        # cgroup/process identity stored before the stop command.
         _restore_gate_closed_after_open_failure(
-            timeout, receipt_path, receipt, allow_inactive_resume=True,
+            timeout, receipt_path, receipt,
         )
         receipt_raw, _ = _read_regular(receipt_path, expected_owner=0)
         marker = _load_reclose_marker(marker_path, receipt=receipt, receipt_raw=receipt_raw)
@@ -3412,20 +3663,27 @@ def _resume_reclose_marker(receipt_path: Path, receipt: dict[str, Any], timeout:
 
 
 def _emergency_stop_nginx(receipt_path: Path, receipt: dict[str, Any]) -> dict[str, Any]:
+    receipt_raw, _ = _read_regular(receipt_path, expected_owner=0)
+    marker_path = _reclose_marker_path(receipt)
+    existing_marker = _load_reclose_marker(marker_path, receipt=receipt, receipt_raw=receipt_raw)
     try:
-        _properties, unit_digest, main_pid = _nginx_unit_identity(active=True)
+        properties, unit_digest, main_pid = _nginx_unit_identity(active=True)
+        pre_stop_identity = _capture_nginx_generation_identity(properties, unit_digest, main_pid)
         active = True
     except GateError:
         stopped, unit_digest, _ = _nginx_unit_identity(active=False)
-        _assert_nginx_unit_generation_absent(stopped)
+        stored_identity = existing_marker.get("pre_stop_identity") if existing_marker else None
+        if stored_identity is None:
+            raise GateError("Inactive Nginx has no persisted emergency-stop generation identity")
+        pre_stop_identity = _validate_nginx_generation_identity(stored_identity)
+        _assert_nginx_unit_generation_absent(stopped, pre_stop_identity)
         _assert_public_listeners_absent()
-        main_pid = 0
         active = False
+        main_pid = pre_stop_identity["master_pid"]
     _closed_receipt_digest(receipt, receipt_path)
-    receipt_raw, _ = _read_regular(receipt_path, expected_owner=0)
-    marker_path = _reclose_marker_path(receipt)
     intent = _persist_reclose_marker(
         marker_path, receipt, receipt_raw, state="emergency-stopping",
+        pre_stop_identity=pre_stop_identity,
     )
     # The separate durable marker precedes both snippet mutation and unit stop.
     _atomic_write_root_file(PUBLIC_GATE_SNIPPET, PUBLIC_GATE_CLOSED_BYTES)
@@ -3434,7 +3692,7 @@ def _emergency_stop_nginx(receipt_path: Path, receipt: dict[str, Any]) -> dict[s
     stopped_properties, stopped_unit_digest, _ = _nginx_unit_identity(active=False)
     if stopped_unit_digest != unit_digest:
         raise GateError("Dedicated Nginx unit changed during emergency stop")
-    _assert_nginx_unit_generation_absent(stopped_properties)
+    _assert_nginx_unit_generation_absent(stopped_properties, pre_stop_identity)
     _assert_public_listeners_absent()
     gate_data, gate_info = _read_regular(PUBLIC_GATE_SNIPPET, expected_owner=0)
     if gate_data != PUBLIC_GATE_CLOSED_BYTES or stat.S_IMODE(gate_info.st_mode) != 0o644:

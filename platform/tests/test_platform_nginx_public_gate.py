@@ -39,7 +39,164 @@ def _stat(*, mode: int, uid: int = 0, nlink: int = 1, dev: int = 1, ino: int = 2
     return os.stat_result((mode, ino, dev, nlink, uid, 0, 0, 0, 0, 0))
 
 
+def _generation_identity(root: Path, group: Path, *, master_pid: int = 100) -> dict[str, object]:
+    root_info = root.stat()
+    slice_info = group.parent.stat()
+    group_info = group.stat()
+    return {
+        "control_group": "/system.slice/nginx.service",
+        "root_device": root_info.st_dev,
+        "root_inode": root_info.st_ino,
+        "slice_device": slice_info.st_dev,
+        "slice_inode": slice_info.st_ino,
+        "group_device": group_info.st_dev,
+        "group_inode": group_info.st_ino,
+        "unit_sha256": "a" * 64,
+        "master_pid": master_pid,
+        "processes": [{"pid": master_pid, "start_time": 9001}],
+    }
+
+
 class PlatformNginxPublicGateTests(unittest.TestCase):
+    def test_generation_inventory_rejects_missing_exact_control_group_before_filesystem_scan(self) -> None:
+        with (
+            mock.patch.object(MODULE, "_cgroup2_root_identity") as root_identity,
+            mock.patch.object(MODULE, "_process_identity") as process_identity,
+            mock.patch.object(MODULE, "_workers") as workers,
+        ):
+            with self.assertRaisesRegex(MODULE.GateError, "no exact dedicated control group"):
+                MODULE._capture_nginx_generation_identity(
+                    {"ControlGroup": ""}, "a" * 64, 321,
+                )
+        root_identity.assert_not_called()
+        process_identity.assert_not_called()
+        workers.assert_not_called()
+
+    def test_generation_inventory_requires_exact_master_worker_cgroup_members(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            group = root / "system.slice" / "nginx.service"
+            group.mkdir(parents=True)
+            (group / "cgroup.procs").write_text("322\n", encoding="ascii")
+            with (
+                mock.patch.object(MODULE, "CGROUP_ROOT", root),
+                mock.patch.object(MODULE, "_cgroup2_root_identity", return_value=(1, 2)),
+                mock.patch.object(MODULE, "_process_identity", return_value=(9001, "S")),
+                mock.patch.object(MODULE, "_workers", return_value={}),
+            ):
+                with self.assertRaisesRegex(MODULE.GateError, "does not match its master"):
+                    MODULE._capture_nginx_generation_identity(
+                        {"ControlGroup": "/system.slice/nginx.service"}, "a" * 64, 321,
+                    )
+
+    def test_unsupported_active_generation_aborts_before_systemctl_stop(self) -> None:
+        active = {
+            "ActiveState": "active", "SubState": "running", "MainPID": "321",
+            "ControlGroup": "/system.slice/nginx.service",
+        }
+        with (
+            mock.patch.object(MODULE, "_nginx_unit_identity", return_value=(active, "a" * 64, 321)),
+            mock.patch.object(MODULE, "_capture_nginx_generation_identity", side_effect=MODULE.GateError("unsupported cgroup")),
+            mock.patch.object(MODULE, "_run") as run,
+        ):
+            with self.assertRaisesRegex(MODULE.GateError, "unsupported cgroup"):
+                MODULE._replace_nginx_generation_with_closed_config(30, candidate=True)
+        run.assert_not_called()
+
+    def test_same_call_replaces_generation_only_after_full_cgroup_and_listener_proof(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "cgroup"
+            group = root / "system.slice" / "nginx.service"
+            group.mkdir(parents=True)
+            process_file = group / "cgroup.procs"
+            process_file.write_text("100\n", encoding="ascii")
+            identity = _generation_identity(root, group, master_pid=100)
+            active = {
+                "ActiveState": "active", "SubState": "running", "MainPID": "100",
+                "ControlGroup": "/system.slice/nginx.service",
+            }
+            inactive = {
+                "ActiveState": "inactive", "SubState": "dead", "MainPID": "0",
+                "ControlGroup": "",
+            }
+            events: list[str] = []
+
+            def run(command: list[str], *, timeout: int) -> bytes:
+                del timeout
+                if command == [MODULE.SYSTEMCTL_BIN, "stop", "nginx.service"]:
+                    events.append("stop")
+                    process_file.unlink()
+                    group.rmdir()
+                elif command == [MODULE.SYSTEMCTL_BIN, "start", "nginx.service"]:
+                    events.append("start")
+                else:
+                    events.append("config-test")
+                return b""
+
+            def assert_absent(_properties: dict[str, str], _identity: dict[str, object]) -> None:
+                events.append("cgroup-absent")
+                original_assert_absent(_properties, _identity)
+
+            original_assert_absent = MODULE._assert_nginx_unit_generation_absent
+
+            with (
+                mock.patch.object(MODULE, "CGROUP_ROOT", root),
+                mock.patch.object(MODULE, "_nginx_unit_identity", side_effect=[
+                    (active, "a" * 64, 100), (inactive, "a" * 64, 0),
+                    (inactive, "a" * 64, 0),
+                ]),
+                mock.patch.object(MODULE, "_capture_nginx_generation_identity", return_value=identity),
+                mock.patch.object(MODULE, "_cgroup2_root_identity", return_value=(
+                    identity["root_device"], identity["root_inode"],
+                )),
+                mock.patch.object(MODULE, "_process_identity", return_value=None),
+                mock.patch.object(MODULE, "_assert_nginx_unit_generation_absent", side_effect=assert_absent),
+                mock.patch.object(MODULE, "_assert_public_listeners_absent", side_effect=lambda: events.append("listeners-absent")),
+                mock.patch.object(MODULE, "_check_config_dump"),
+                mock.patch.object(MODULE, "_wait_for_active_closed_nginx"),
+                mock.patch.object(MODULE, "_local_probes"),
+                mock.patch.object(MODULE, "_master_pid", return_value=200),
+                mock.patch.object(MODULE, "_run", side_effect=run),
+            ):
+                proof = MODULE._replace_nginx_generation_with_closed_config(
+                    30, candidate=True, expected_master=100,
+                )
+            self.assertEqual(proof["stopped_control_group"], "/system.slice/nginx.service")
+            self.assertEqual(events.count("cgroup-absent"), 2)
+            self.assertLess(events.index("stop"), events.index("cgroup-absent"))
+            self.assertLess(events.index("listeners-absent"), events.index("start"))
+            self.assertLess(events.index("config-test"), events.index("start"))
+
+    def test_controller_preserves_transaction_when_gate_close_state_changed_or_is_unknown(self) -> None:
+        controller = SCRIPT_PATH.with_name("platform_release_deploy.sh").read_text(encoding="utf-8")
+        self.assertIn("CLOSE_GATE_RECOVERY_HOLD=1", controller)
+        hold_branch = controller.index('elif [[ "$CLOSE_GATE_RECOVERY_HOLD" -eq 1 ]]; then')
+        generic_recovery = controller.index("recover_after_failure", hold_branch)
+        self.assertLess(hold_branch, generic_recovery)
+        self.assertIn("Preserve both for the documented recovery workflow", controller[hold_branch:generic_recovery])
+        function_start = controller.index("retain_after_public_gate_failure() {")
+        function_end = controller.index("\n}\n", function_start) + 3
+        function_source = controller[function_start:function_end]
+        decision_cases = """
+CLOSE_GATE_RECOVERY_HOLD=0
+retain_after_public_gate_failure absent closing:next
+[[ "$CLOSE_GATE_RECOVERY_HOLD" == 1 ]] || exit 11
+CLOSE_GATE_RECOVERY_HOLD=0
+retain_after_public_gate_failure opened:before opened:before
+[[ "$CLOSE_GATE_RECOVERY_HOLD" == 0 ]] || exit 12
+CLOSE_GATE_RECOVERY_HOLD=0
+retain_after_public_gate_failure closing:same closing:same
+[[ "$CLOSE_GATE_RECOVERY_HOLD" == 1 ]] || exit 13
+CLOSE_GATE_RECOVERY_HOLD=0
+retain_after_public_gate_failure unknown unknown
+[[ "$CLOSE_GATE_RECOVERY_HOLD" == 1 ]] || exit 14
+"""
+        completed = subprocess.run(
+            ["/usr/bin/bash", "-c", function_source + decision_cases],
+            check=False, capture_output=True, timeout=5,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr.decode("utf-8", "replace"))
+
     def test_maintenance_renderer_denies_ipv4_ipv6_http_and_https_without_content_routes(self) -> None:
         rendered = MODULE.render_maintenance_config().decode("ascii")
         MODULE._listen_signature(rendered.encode("ascii"))
@@ -123,15 +280,74 @@ http {
             group.mkdir(parents=True)
             process_file = group / "cgroup.procs"
             process_file.write_text("321\n", encoding="ascii")
-            properties = {"ControlGroup": "/system.slice/nginx.service"}
+            properties = {"ControlGroup": ""}
+            identity = _generation_identity(cgroup_root, group)
             with mock.patch.object(MODULE, "CGROUP_ROOT", cgroup_root):
-                with self.assertRaisesRegex(MODULE.GateError, "process remains"):
-                    MODULE._assert_nginx_unit_generation_absent(properties)
+                with (
+                    mock.patch.object(MODULE, "_cgroup2_root_identity", return_value=(
+                        identity["root_device"], identity["root_inode"],
+                    )),
+                    mock.patch.object(MODULE, "_process_identity", return_value=None),
+                ):
+                    with self.assertRaisesRegex(MODULE.GateError, "process remains"):
+                        MODULE._assert_nginx_unit_generation_absent(properties, identity)
                 # This PID represents a worker respawned after the durable
                 # close intent; it remains in the unit cgroup even if it has
                 # already closed listening sockets but still owns keepalive.
                 process_file.write_text("", encoding="ascii")
-                MODULE._assert_nginx_unit_generation_absent(properties)
+                with (
+                    mock.patch.object(MODULE, "_cgroup2_root_identity", return_value=(
+                        identity["root_device"], identity["root_inode"],
+                    )),
+                    mock.patch.object(MODULE, "_process_identity", return_value=None),
+                ):
+                    MODULE._assert_nginx_unit_generation_absent(properties, identity)
+
+    def test_empty_control_group_property_uses_only_exact_pre_stop_cgroup_proof(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            group = root / "system.slice" / "nginx.service"
+            group.mkdir(parents=True)
+            (group / "cgroup.procs").write_text("", encoding="ascii")
+            identity = _generation_identity(root, group)
+            inactive = {"ActiveState": "inactive", "SubState": "dead", "MainPID": "0", "ControlGroup": ""}
+            with (
+                mock.patch.object(MODULE, "CGROUP_ROOT", root),
+                mock.patch.object(MODULE, "_cgroup2_root_identity", return_value=(
+                    identity["root_device"], identity["root_inode"],
+                )),
+                mock.patch.object(MODULE, "_process_identity", return_value=None),
+            ):
+                MODULE._assert_nginx_unit_generation_absent(inactive, identity)
+                (group / "cgroup.procs").unlink()
+                group.rmdir()
+                MODULE._assert_nginx_unit_generation_absent(inactive, identity)
+
+    def test_stopped_generation_rejects_replaced_cgroup_and_surviving_recorded_pid(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            group = root / "system.slice" / "nginx.service"
+            group.mkdir(parents=True)
+            (group / "cgroup.procs").write_text("", encoding="ascii")
+            identity = _generation_identity(root, group)
+            inactive = {"ActiveState": "inactive", "SubState": "dead", "MainPID": "0", "ControlGroup": ""}
+            with (
+                mock.patch.object(MODULE, "CGROUP_ROOT", root),
+                mock.patch.object(MODULE, "_cgroup2_root_identity", return_value=(
+                    identity["root_device"], identity["root_inode"],
+                )),
+                mock.patch.object(MODULE, "_process_identity", return_value=(9001, "S")),
+            ):
+                group.rename(group.with_name("nginx.service.old"))
+                group.mkdir()
+                (group / "cgroup.procs").write_text("", encoding="ascii")
+                with self.assertRaisesRegex(MODULE.GateError, "identity changed"):
+                    MODULE._assert_nginx_unit_generation_absent(inactive, identity)
+                (group / "cgroup.procs").unlink()
+                group.rmdir()
+                group.with_name("nginx.service.old").rename(group)
+                with self.assertRaisesRegex(MODULE.GateError, "process remains"):
+                    MODULE._assert_nginx_unit_generation_absent(inactive, identity)
 
     def test_failed_open_reclose_stops_candidate_generation_before_closed_start(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -140,6 +356,7 @@ http {
             group.mkdir(parents=True)
             process_file = group / "cgroup.procs"
             process_file.write_text("", encoding="ascii")
+            pre_stop_identity = _generation_identity(cgroup_root, group, master_pid=100)
             events: list[list[str]] = []
             receipt_path = Path(temporary) / "shared" / ".release-public-gate.json"
             receipt = {"app_dir": str(Path(temporary)), "operation_id": "f" * 32,
@@ -157,8 +374,9 @@ http {
 
             def persist(_path: Path, _receipt: dict[str, object], _raw: bytes, *, state: str,
                         generation_proof: dict[str, object] | None = None,
-                        old_master_pid: int | None = None) -> dict[str, object]:
-                del generation_proof
+                        old_master_pid: int | None = None,
+                        pre_stop_identity: dict[str, object] | None = None) -> dict[str, object]:
+                del generation_proof, pre_stop_identity
                 events.append(["marker", state, old_master_pid])
                 return {}
 
@@ -175,10 +393,14 @@ http {
             }
             inactive = {
                 "ActiveState": "inactive", "SubState": "dead", "MainPID": "0",
-                "ControlGroup": "/system.slice/nginx.service",
+                "ControlGroup": "",
             }
             with (
                 mock.patch.object(MODULE, "CGROUP_ROOT", cgroup_root),
+                mock.patch.object(MODULE, "_capture_nginx_generation_identity", return_value=pre_stop_identity),
+                mock.patch.object(MODULE, "_cgroup2_root_identity", return_value=(
+                    pre_stop_identity["root_device"], pre_stop_identity["root_inode"],
+                )),
                 mock.patch.object(MODULE, "_atomic_write_root_file", side_effect=lambda *_: events.append(["closed-snippet"])),
                 mock.patch.object(MODULE, "_nginx_unit_identity", side_effect=[
                     (properties, "a" * 64, 100), (properties, "a" * 64, 100), (inactive, "a" * 64, 0),
@@ -221,6 +443,7 @@ http {
             group = Path(temporary) / "cgroup" / "system.slice" / "nginx.service"
             group.mkdir(parents=True)
             (group / "cgroup.procs").write_text("", encoding="ascii")
+            pre_stop_identity = _generation_identity(Path(temporary) / "cgroup", group, master_pid=100)
             transaction = {"public_gate_operation_id": receipt["operation_id"],
                            "public_gate_receipt_sha256": "c" * 64}
             unit_properties = {
@@ -229,7 +452,7 @@ http {
             }
             stopped_properties = {
                 "ActiveState": "inactive", "SubState": "dead", "MainPID": "0",
-                "ControlGroup": "/system.slice/nginx.service",
+                "ControlGroup": "",
             }
             events: list[str] = []
             run_count = 0
@@ -254,8 +477,14 @@ http {
                 mock.patch.object(MODULE, "_closed_receipt_digest", return_value="b" * 64),
                 mock.patch.object(MODULE, "_nginx_unit_identity", side_effect=[
                     (unit_properties, "d" * 64, 100), (unit_properties, "d" * 64, 100),
+                    (unit_properties, "d" * 64, 100), (stopped_properties, "d" * 64, 0),
                     (stopped_properties, "d" * 64, 0),
                 ]),
+                mock.patch.object(MODULE, "_capture_nginx_generation_identity", return_value=pre_stop_identity),
+                mock.patch.object(MODULE, "_cgroup2_root_identity", return_value=(
+                    pre_stop_identity["root_device"], pre_stop_identity["root_inode"],
+                )),
+                mock.patch.object(MODULE, "_process_identity", return_value=None),
                 mock.patch.object(MODULE, "_run", side_effect=run),
                 mock.patch.object(MODULE, "_check_config_dump"),
                 mock.patch.object(MODULE, "_assert_public_listeners_absent"),
@@ -301,12 +530,14 @@ http {
             group.mkdir(parents=True)
             cgroup_procs = group / "cgroup.procs"
             cgroup_procs.write_text("", encoding="ascii")
+            pre_stop_identity = _generation_identity(cgroup_root, group, master_pid=100)
+            pre_stop_identity["unit_sha256"] = "d" * 64
             transaction = {"public_gate_operation_id": receipt["operation_id"],
                            "public_gate_receipt_sha256": "c" * 64}
             properties = {"ActiveState": "active", "SubState": "running", "MainPID": "100",
                           "ControlGroup": "/system.slice/nginx.service"}
             inactive = {"ActiveState": "inactive", "SubState": "dead", "MainPID": "0",
-                        "ControlGroup": "/system.slice/nginx.service"}
+                        "ControlGroup": ""}
             running = True
             master_pid = 100
             events: list[str] = []
@@ -344,6 +575,11 @@ http {
                 mock.patch.object(MODULE, "CGROUP_ROOT", cgroup_root),
                 mock.patch.object(MODULE, "_transaction_state", return_value=(transaction, b"typed transaction")),
                 mock.patch.object(MODULE, "_nginx_unit_identity", side_effect=unit_identity),
+                mock.patch.object(MODULE, "_capture_nginx_generation_identity", return_value=pre_stop_identity),
+                mock.patch.object(MODULE, "_cgroup2_root_identity", return_value=(
+                    pre_stop_identity["root_device"], pre_stop_identity["root_inode"],
+                )),
+                mock.patch.object(MODULE, "_process_identity", return_value=None),
                 mock.patch.object(MODULE, "_run", side_effect=run),
                 mock.patch.object(MODULE, "_check_config_dump"),
                 mock.patch.object(MODULE, "_assert_public_listeners_absent", side_effect=lambda: events.append("listeners-absent")),
@@ -375,12 +611,15 @@ http {
             cgroup_procs.write_text("4321\n", encoding="ascii")
             with (
                 mock.patch.object(MODULE, "CGROUP_ROOT", cgroup_root),
+                mock.patch.object(MODULE, "_cgroup2_root_identity", return_value=(
+                    pre_stop_identity["root_device"], pre_stop_identity["root_inode"],
+                )),
                 mock.patch.object(MODULE, "_nginx_unit_identity", side_effect=unit_identity),
                 mock.patch.object(MODULE, "_run", side_effect=run),
             ):
                 with self.assertRaisesRegex(MODULE.GateError, "process remains"):
                     MODULE._replace_nginx_generation_with_closed_config(
-                        30, candidate=True, expected_master=100, allow_inactive_resume=True,
+                        30, candidate=True, expected_master=100, pre_stop_identity=pre_stop_identity,
                     )
             self.assertNotIn("start", events[events.index("start") + 1:])
 
@@ -539,6 +778,9 @@ http {
         with (
             mock.patch.object(MODULE, "_nginx_unit_identity", side_effect=[({}, "c" * 64, 321), (properties, "c" * 64, 0)]),
             mock.patch.object(MODULE, "_closed_receipt_digest", return_value="b" * 64),
+            mock.patch.object(MODULE, "_capture_nginx_generation_identity", return_value={
+                "control_group": "/system.slice/nginx.service", "master_pid": 321,
+            }),
             mock.patch.object(MODULE, "_atomic_write_root_file", side_effect=lambda *_args, **_kwargs: events.append("closed-snippet")),
             mock.patch.object(MODULE, "_reclose_marker_path", return_value=Path("/tmp/reclose-marker.json")),
             mock.patch.object(MODULE, "_persist_reclose_marker", side_effect=lambda *_args, **_kwargs: (events.append("intent"), intent_marker)[1]),
@@ -583,6 +825,29 @@ http {
         fake_stat = _stat(mode=stat.S_IFREG | 0o600)
         with mock.patch.object(MODULE, "_read_regular", return_value=(raw, fake_stat)):
             self.assertEqual(MODULE._load_receipt(Path("/private/receipt"))["state"], "closing")
+        value["nginx_generation_identity"] = {
+            "control_group": "/system.slice/nginx.service",
+            "root_device": 1, "root_inode": 2,
+            "slice_device": 1, "slice_inode": 3,
+            "group_device": 1, "group_inode": 4,
+            "unit_sha256": "a" * 64, "master_pid": 10,
+            "processes": [{"pid": 10, "start_time": 6}],
+        }
+        raw = MODULE._json_bytes(value)
+        with mock.patch.object(MODULE, "_read_regular", return_value=(raw, fake_stat)):
+            loaded = MODULE._load_receipt(Path("/private/receipt"))
+        self.assertEqual(loaded["nginx_generation_identity"], value["nginx_generation_identity"])
+        malformed = dict(value)
+        malformed_identity = dict(value["nginx_generation_identity"], master_pid=11)
+        malformed_identity["processes"] = [
+            {"pid": 10, "start_time": 6}, {"pid": 11, "start_time": 8},
+        ]
+        malformed["nginx_generation_identity"] = malformed_identity
+        with (
+            mock.patch.object(MODULE, "_read_regular", return_value=(MODULE._json_bytes(malformed), fake_stat)),
+            self.assertRaisesRegex(MODULE.GateError, "differs from its master PID"),
+        ):
+            MODULE._load_receipt(Path("/private/receipt"))
         value["unowned"] = True
         raw = json.dumps(value).encode()
         with mock.patch.object(MODULE, "_read_regular", return_value=(raw, fake_stat)):
@@ -996,12 +1261,26 @@ server {
         }
         events: list[tuple[str, object]] = []
         fake_file_stat = _stat(mode=stat.S_IFREG | 0o644, ino=22)
+        generation_identity = {
+            "control_group": "/system.slice/nginx.service",
+            "root_device": 1, "root_inode": 2,
+            "slice_device": 1, "slice_inode": 3,
+            "group_device": 1, "group_inode": 4,
+            "unit_sha256": "a" * 64, "master_pid": 10,
+            "processes": [
+                {"pid": 10, "start_time": 6},
+                {"pid": 11, "start_time": 7},
+            ],
+        }
+        persisted_intents: list[dict[str, object]] = []
 
         def persist(_path: Path, value: dict[str, object]) -> None:
             events.append(("intent", value["state"]))
+            persisted_intents.append(value.copy())
 
         def mutate(_info: os.stat_result, _digest: str, _content: bytes) -> None:
             self.assertEqual(events, [("intent", "closing")])
+            self.assertEqual(persisted_intents[0]["nginx_generation_identity"], generation_identity)
             events.append(("vhost", "maintenance"))
 
         with (
@@ -1018,6 +1297,7 @@ server {
             mock.patch.object(MODULE, "_master_pid", return_value=10),
             mock.patch.object(MODULE, "_workers", return_value={11: {"pid": 11, "start_time": 7, "title_sha256": "f" * 64}}),
             mock.patch.object(MODULE, "_nginx_unit_identity", return_value=({"ActiveState": "active"}, "a" * 64, 10)),
+            mock.patch.object(MODULE, "_capture_nginx_generation_identity", return_value=generation_identity),
             mock.patch.object(MODULE, "_atomic_private_json", side_effect=persist),
             mock.patch.object(MODULE, "_write_vhost_if_unchanged", side_effect=mutate),
             mock.patch.object(
@@ -1220,7 +1500,15 @@ server {
             self.assertNotEqual(old_ci_digest, new_state["baseline_ci_receipt_sha256"])
             acceptance.assert_called_once()
 
-    def test_close_gate_dispatches_authenticated_opened_rollback_supersession(self) -> None:
+    @mock.patch.object(MODULE, "_capture_nginx_generation_identity", return_value={
+        "control_group": "/system.slice/nginx.service",
+        "root_device": 1, "root_inode": 2,
+        "slice_device": 1, "slice_inode": 3,
+        "group_device": 1, "group_inode": 4,
+        "unit_sha256": "6" * 64, "master_pid": 101,
+        "processes": [{"pid": 101, "start_time": 6}],
+    })
+    def test_close_gate_dispatches_authenticated_opened_rollback_supersession(self, _capture_mock) -> None:
         with tempfile.TemporaryDirectory() as raw_root:
             app = Path(raw_root) / "app"
             releases = app / "releases"

@@ -12,6 +12,7 @@ BOOTSTRAP_RELEASE=""
 RESUME=0
 ABORT_RETAINED=0
 ABORT_GATE_GUARD_REFUSED=0
+CLOSE_GATE_RECOVERY_HOLD=0
 CONFIRM_MIGRATION_NOT_REVERSED=0
 PUBLIC_RELEASE_SLUG="unavailable"
 PUBLIC_SOURCE_SHA="unavailable"
@@ -84,6 +85,74 @@ report_candidate_gate_failure() {
     *)
       printf 'RELEASE_DEPLOY_DIAG schema=1 status=failed stage=unknown\n' >&2
       ;;
+  esac
+}
+
+public_gate_receipt_snapshot() {
+  /usr/bin/python3 -I - "$1" <<'PY'
+import hashlib
+import json
+import os
+import stat
+import sys
+
+path = sys.argv[1]
+def _closed_pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate key")
+        result[key] = value
+    return result
+
+try:
+    before = os.lstat(path)
+except FileNotFoundError:
+    print("absent")
+    raise SystemExit(0)
+except OSError:
+    print("unknown")
+    raise SystemExit(0)
+if (not stat.S_ISREG(before.st_mode) or stat.S_ISLNK(before.st_mode)
+        or before.st_uid != 0 or stat.S_IMODE(before.st_mode) != 0o600 or before.st_nlink != 1):
+    print("unknown")
+    raise SystemExit(0)
+flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+try:
+    fd = os.open(path, flags)
+    with os.fdopen(fd, "rb") as stream:
+        current = os.fstat(stream.fileno())
+        raw = stream.read(1024 * 1024 + 1)
+except OSError:
+    print("unknown")
+    raise SystemExit(0)
+if (len(raw) > 1024 * 1024 or (current.st_dev, current.st_ino, current.st_uid,
+        current.st_mode, current.st_nlink) != (before.st_dev, before.st_ino, before.st_uid,
+        before.st_mode, before.st_nlink)):
+    print("unknown")
+    raise SystemExit(0)
+try:
+    value = json.loads(raw, object_pairs_hook=lambda pairs: _closed_pairs(pairs))
+except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+    print("unknown")
+    raise SystemExit(0)
+state = value.get("state") if isinstance(value, dict) else None
+if not isinstance(state, str):
+    print("unknown")
+else:
+    print(f"{state}:{hashlib.sha256(raw).hexdigest()}")
+PY
+}
+
+retain_after_public_gate_failure() {
+  local before="$1" after="$2"
+  if [[ "$before" != "$after" ]]; then
+    CLOSE_GATE_RECOVERY_HOLD=1
+    return 0
+  fi
+  case "$before" in
+    absent|opened:*) ;;
+    *) CLOSE_GATE_RECOVERY_HOLD=1 ;;
   esac
 }
 
@@ -1406,8 +1475,9 @@ PY
 }
 
 ensure_public_gate_closed() {
-  local expected_current expected_previous gate_receipt
+  local expected_current expected_previous gate_receipt gate_before gate_after
   [[ -f "$PUBLIC_GATE_TOOL" && ! -L "$PUBLIC_GATE_TOOL" ]] || {
+    CLOSE_GATE_RECOVERY_HOLD=1
     report_candidate_gate_failure public_gate_close tool_missing_or_unsafe
     public_status failed candidate_gate >&2
     return 1
@@ -1423,6 +1493,7 @@ target=value.get("current_before")
 print(target if isinstance(target,str) else "none")
 PY
   )" || {
+    CLOSE_GATE_RECOVERY_HOLD=1
     report_candidate_gate_failure public_gate_close transaction_parse
     return 1
   }
@@ -1437,10 +1508,12 @@ target=value.get("previous_before")
 print(target if isinstance(target,str) else "none")
 PY
   )" || {
+    CLOSE_GATE_RECOVERY_HOLD=1
     report_candidate_gate_failure public_gate_close transaction_parse
     return 1
   }
   gate_receipt="$SHARED_DIR/.release-public-gate.json"
+  gate_before="$(public_gate_receipt_snapshot "$gate_receipt")" || gate_before=unknown
   if [[ -e "$gate_receipt" || -L "$gate_receipt" ]]; then
     local gate_state
     gate_state="$(/usr/bin/python3 -I - "$gate_receipt" <<'PY'
@@ -1455,6 +1528,7 @@ if not isinstance(value, dict):
 print(value.get("state", ""))
 PY
     )" || {
+      CLOSE_GATE_RECOVERY_HOLD=1
       report_candidate_gate_failure public_gate_close gate_receipt_parse
       return 1
     }
@@ -1466,12 +1540,16 @@ PY
         --candidate-artifact-sha256 "$CANDIDATE_ARTIFACT_SHA256" \
         --transaction-state "$TRANSACTION_STATE" --receipt "$gate_receipt" \
         --drain-timeout-seconds 120 >/dev/null || {
+          gate_after="$(public_gate_receipt_snapshot "$gate_receipt")" || gate_after=unknown
+          retain_after_public_gate_failure "$gate_before" "$gate_after"
           report_candidate_gate_failure public_gate_close close
           return 1
         }
     fi
     /usr/bin/python3 -I "$TRANSACTION_TOOL" bind-public-gate-close \
       --state "$TRANSACTION_STATE" --gate-receipt "$gate_receipt" >/dev/null || {
+        gate_after="$(public_gate_receipt_snapshot "$gate_receipt")" || gate_after=unknown
+        retain_after_public_gate_failure "$gate_before" "$gate_after"
         report_candidate_gate_failure public_gate_close bind
         return 1
       }
@@ -1479,6 +1557,8 @@ PY
       --app-dir "$APP_DIR" --expected-current "$expected_current" \
       --expected-previous "$expected_previous" --candidate-release "$CANDIDATE_HINT" \
       --transaction-state "$TRANSACTION_STATE" --receipt "$gate_receipt" >/dev/null || {
+        gate_after="$(public_gate_receipt_snapshot "$gate_receipt")" || gate_after=unknown
+        retain_after_public_gate_failure "$gate_before" "$gate_after"
         report_candidate_gate_failure public_gate_close verify
         return 1
       }
@@ -1490,11 +1570,15 @@ PY
       --candidate-artifact-sha256 "$CANDIDATE_ARTIFACT_SHA256" \
       --transaction-state "$TRANSACTION_STATE" --receipt "$gate_receipt" \
       --drain-timeout-seconds 120 >/dev/null || {
+        gate_after="$(public_gate_receipt_snapshot "$gate_receipt")" || gate_after=unknown
+        retain_after_public_gate_failure "$gate_before" "$gate_after"
         report_candidate_gate_failure public_gate_close close
         return 1
       }
     /usr/bin/python3 -I "$TRANSACTION_TOOL" bind-public-gate-close \
       --state "$TRANSACTION_STATE" --gate-receipt "$gate_receipt" >/dev/null || {
+        gate_after="$(public_gate_receipt_snapshot "$gate_receipt")" || gate_after=unknown
+        retain_after_public_gate_failure "$gate_before" "$gate_after"
         report_candidate_gate_failure public_gate_close bind
         return 1
       }
@@ -1502,6 +1586,8 @@ PY
       --app-dir "$APP_DIR" --expected-current "$expected_current" \
       --expected-previous "$expected_previous" --candidate-release "$CANDIDATE_HINT" \
       --transaction-state "$TRANSACTION_STATE" --receipt "$gate_receipt" >/dev/null || {
+        gate_after="$(public_gate_receipt_snapshot "$gate_receipt")" || gate_after=unknown
+        retain_after_public_gate_failure "$gate_before" "$gate_after"
         report_candidate_gate_failure public_gate_close verify
         return 1
       }
@@ -1930,6 +2016,11 @@ on_exit() {
     if [[ "$ABORT_GATE_GUARD_REFUSED" -eq 1 ]]; then
       # The explicit abort was refused before mutation. Do not let the generic
       # EXIT recovery path reinterpret the same ambiguous publication state.
+      recovery_status=1
+    elif [[ "$CLOSE_GATE_RECOVERY_HOLD" -eq 1 ]]; then
+      # A changed or ambiguous gate receipt binds the prepared quiesce state.
+      # Preserve both for the documented recovery workflow; do not restore or
+      # clear state while the Nginx generation boundary is unproved.
       recovery_status=1
     else
       recover_after_failure
