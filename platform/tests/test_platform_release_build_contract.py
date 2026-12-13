@@ -4889,7 +4889,7 @@ fail 'private lock detail must not cross the public channel'
 
         stages = {
             "helper_metadata": 'if [[ ! -f "$lock_helper"',
-            "release_supervise": "platform_release_lock_supervise_deploy",
+            "release_supervise": 'platform_release_lock_supervise_deploy "${ORIGINAL_ARGS[@]}" || {',
             "release_open": "platform_release_lock_open ||",
             "retained_supervise": "platform_retained_load_lock_supervise",
             "retained_open": "platform_retained_load_lock_open \\",
