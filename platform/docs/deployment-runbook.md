@@ -117,10 +117,10 @@ to `dev`. The chain is:
    artifact/run/attempt; pass fresh same-P preflight before AUTO retry. If
    strict reuse cannot deploy, withhold backup and follow the host-tools ADR;
    a pin/bundle is not installation proof.
-6. After host preflight, the builder emits target archive/provenance.
-   `candidate-acceptance` binds target and authenticated E; it gates deploy,
-   recovery-deploy and non-no-op baseline-reconcile. Cumulative no-ops skip
-   receipts/writes; `runtime_required` controls only baseline-runtime proof.
+6. After host preflight, the builder emits target archive/provenance; `validate-security-provenance` authenticates
+   exact source Security snapshots for deploy, recovery-deploy and app-bearing `baseline-reconcile`.
+   Candidate acceptance binds that digest into both receipts; cumulative no-ops skip receipts/writes,
+   and `runtime_required` controls only baseline-runtime proof.
    Before transfer or DB/host writes, require both target/E receipts, all ten
    journeys, fixture absence and matching E/target Alembic heads; the runner has no
    production credentials. C stores root-owned mode-0600 receipts at

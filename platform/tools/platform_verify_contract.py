@@ -1121,11 +1121,16 @@ def _production_secret_scope_issues(production_text: str) -> list[str]:
     if 'payload.get("target_sha") != target_sha' not in handoff_source or 'payload.get("classifier_run_attempt") != attempt' not in handoff_source:
         issues.append("shared builder handoff must remain bound to exact target and classifier attempt")
     security_needs = _workflow_job_needs(security_provenance)
-    if not {"build-release", "build-deploy-release"}.issubset(security_needs):
+    if not {
+        "build-release",
+        "build-deploy-release",
+        "validate-active-baseline",
+    }.issubset(security_needs):
         issues.append("security provenance validator must wait for the mode-selected release producer")
     for selected in (
         "inputs.mode == 'deploy' && needs.build-deploy-release.result == 'success'",
         "inputs.mode == 'recovery-deploy' && needs.build-release.result == 'success'",
+        "inputs.mode == 'baseline-reconcile' &&\n         needs.build-release.result == 'success' &&\n         needs.validate-active-baseline.result == 'success' &&\n         needs.validate-active-baseline.outputs.cumulative_no_op == 'false'",
     ):
         if selected not in security_provenance:
             issues.append("security provenance validator must require the producer selected by mode")

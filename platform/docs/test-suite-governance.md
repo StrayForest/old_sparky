@@ -51,8 +51,7 @@ The workflow-only `candidate-acceptance` gate follows exact-SHA Security and imm
 it is required before `deploy`, `recovery-deploy` and every `baseline-reconcile` whose authenticated
 cumulative range has `cumulative_no_op=false`, independent of `runtime_required`, outside local `ci`.
 Only a `baseline-reconcile` with an authenticated cumulative no-op skips candidate receipts and
-performs no deployment writes. For `baseline-reconcile`, `runtime_required` controls only the separate
-baseline-runtime proof; candidate receipts leave its digest empty when that proof is not required.
+performs no deployment writes. App-bearing reconciliation validates source Security snapshots and binds their digest into both receipts; `runtime_required` controls only the baseline-runtime proof, whose digest may be empty when it is not required.
 Each target and baseline acceptance run uses an isolated `platformdb_test` database with schema `platform`, Redis database 15 and a private TLS origin.
 The generated CA is trusted by OS trust, Playwright Node's system CA and a per-run Chromium NSS database under temporary `HOME`; TLS stays strict and cleanup removes that database.
 The candidate runner preserves `chromiumSandbox: true`; it copies only the exact Chromium 1228 helper from the locked Playwright browser cache through the noninteractive root-owned system Python stager into a per-run, token-marked root-owned `/usr/local/lib` directory (root:root mode `4755`, one link, traversable but not writable by the runner). Before launch it verifies the helper digest, non-root browser user, `NoNewPrivs=0` and a mount without `nosuid`/`noexec`; only the browser child receives `CHROME_DEVEL_SANDBOX`, and exact marker-bound cleanup follows browser process-group exit.

@@ -2,7 +2,7 @@
 
 - Status: Active source of current production state
 - Owner: Platform maintainers
-- Last reviewed: 2026-12-03
+- Last reviewed: 2026-12-13
 
 Read this page for live pins, pending release work, open QA gates and hard
 operational limits. Product contracts, procedures and detailed run evidence
@@ -34,14 +34,18 @@ belong in the linked owner documents below.
   backup verification or child dispatch because C29's host-tools closure does
   not match the still-active C2 pin. No production child, host-tools
   provisioning or application activation occurred.
-- The prepared P candidate is a descendant of C29; its pin records the exact
-  43-member C29 host-tools paths, modes and digests. P carries separately
-  scoped activation and acceptance companions without changing those pinned
-  tool bytes. Exact-P Security and the documented preflight/provisioning
-  sequence remain required before any host mutation. The last verified live
-  E/C2 probe was
-  `2026-12-02T10:26:44Z`; production and its installed C2 pin remain unchanged.
-  See the [host-tools provisioning ADR](adr/production-host-tools-provisioning.md),
+- Current `dev` source P is
+  `7495b25725439d8296b69d3c371600cd147971e4`; its exact-SHA Security run
+  `49154334850/1` passed. P pins the exact 43-member host-tools closure from C
+  `5220884a510582443bb06598c44489254d88d0a7`. The approved provisioner
+  installed that generation and a fresh same-P preflight passed. The original
+  AUTO run `49155417327/2` then dispatched child `49157682501/1`; the child
+  stopped before gate close because its candidate receipt lacked the required
+  source Security provenance digest. No public CLOSED receipt was written and
+  the active application remains e587. The pending P workflow fix makes
+  app-bearing baseline reconciliation validate and bind that digest. The
+  last verified live E probe remains
+  `2026-12-02T10:26:44Z`. See the [host-tools provisioning ADR](adr/production-host-tools-provisioning.md),
   [release state machine](release-state-machine.md), and
   [deployment runbook](deployment-runbook.md).
 - For e587, push-to-production-workflow completion was 17:37 from the push

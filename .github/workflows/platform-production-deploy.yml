@@ -2819,6 +2819,7 @@ jobs:
       - validate-dispatch
       - build-release
       - build-deploy-release
+      - validate-active-baseline
     outputs:
       security_ready: ${{ steps.security_provenance.outputs.security_ready }}
       security_digest: ${{ steps.security_provenance.outputs.security_digest }}
@@ -2828,7 +2829,11 @@ jobs:
       github.event_name == 'workflow_dispatch' &&
       (
         (inputs.mode == 'deploy' && needs.build-deploy-release.result == 'success') ||
-        (inputs.mode == 'recovery-deploy' && needs.build-release.result == 'success')
+        (inputs.mode == 'recovery-deploy' && needs.build-release.result == 'success') ||
+        (inputs.mode == 'baseline-reconcile' &&
+         needs.build-release.result == 'success' &&
+         needs.validate-active-baseline.result == 'success' &&
+         needs.validate-active-baseline.outputs.cumulative_no_op == 'false')
       )
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -3322,6 +3327,7 @@ jobs:
           needs.build-release.result == 'success' &&
           needs.validate-active-baseline.result == 'success' &&
           needs.validate-active-baseline.outputs.cumulative_no_op == 'false' &&
+          needs.validate-security-provenance.result == 'success' &&
           (
             needs.validate-active-baseline.outputs.runtime_required == 'false' ||
             (
@@ -3863,6 +3869,7 @@ jobs:
       (inputs.mode == 'deploy' || inputs.mode == 'recovery-deploy' ||
        (inputs.mode == 'baseline-reconcile' && inputs.no_backup_noop_only != true &&
         needs.validate-active-baseline.outputs.cumulative_no_op == 'false' &&
+        needs.validate-security-provenance.result == 'success' &&
         (needs.validate-active-baseline.outputs.runtime_required == 'false' ||
          (needs.validate-active-baseline.outputs.runtime_required == 'true' &&
           needs.validate-baseline-runtime-proof.result == 'success'))))
@@ -4354,6 +4361,7 @@ jobs:
           needs.build-release.result == 'success' &&
           needs.validate-active-baseline.result == 'success' &&
           needs.validate-active-baseline.outputs.cumulative_no_op == 'false' &&
+          needs.validate-security-provenance.result == 'success' &&
           (
             needs.candidate-acceptance.result == 'success' &&
             (

@@ -577,6 +577,22 @@ class CandidateError(RuntimeError):
         self.cleanup_failed = False
 
 
+def _validate_security_provenance_requirement(
+    workflow_mode: str,
+    security_digest: str,
+) -> None:
+    if workflow_mode not in {"deploy", "recovery-deploy", "baseline-reconcile"}:
+        return
+    if not security_digest or not HEX_RE.fullmatch(
+        security_digest.removeprefix("sha256:")
+    ):
+        raise CandidateError(
+            "candidate release lacks valid exact security provenance",
+            stage_code="candidate_artifact",
+            reason_code="identity_mismatch",
+        )
+
+
 def _validate_baseline_runtime_proof_policy(
     workflow_mode: str,
     proof_digest: str,
@@ -2210,23 +2226,15 @@ def main() -> int:
                     stage_code="candidate_artifact",
                     reason_code="identity_mismatch",
                 )
-        if args.security_provenance_digest and not HEX_RE.fullmatch(args.security_provenance_digest.removeprefix("sha256:")):
-            raise CandidateError(
-                "candidate security provenance is malformed",
-                stage_code="candidate_artifact",
-                reason_code="identity_mismatch",
-            )
+        _validate_security_provenance_requirement(
+            args.workflow_mode,
+            args.security_provenance_digest,
+        )
         _validate_baseline_runtime_proof_policy(
             args.workflow_mode,
             args.baseline_runtime_proof_digest,
             args.baseline_runtime_proof_required,
         )
-        if args.workflow_mode in {"deploy", "recovery-deploy"} and not args.security_provenance_digest:
-            raise CandidateError(
-                "candidate release lacks exact security provenance",
-                stage_code="candidate_artifact",
-                reason_code="identity_mismatch",
-            )
         if not args.receipt_output.is_absolute() or args.receipt_output.exists() or args.receipt_output.is_symlink():
             raise CandidateError(
                 "candidate receipt output must be absolute and fresh",

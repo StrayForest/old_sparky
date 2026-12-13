@@ -84,7 +84,7 @@ def _evaluate_workflow_if(expression: str, values: dict[str, object]) -> bool:
     )
     translated = re.sub(r"(?<![=!<>])!(?!=)", " not ", translated)
     translated = re.sub(r"(?<!['\"])\btrue\b(?!['\"])", "True", translated)
-    tree = ast.parse(translated, mode="eval")
+    tree = ast.parse(translated.strip(), mode="eval")
 
     def evaluate(node: ast.AST) -> object:
         if isinstance(node, ast.Expression):
@@ -3559,11 +3559,13 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
         baseline = _job_block(self.source, "baseline-candidate-acceptance")
         aggregate = _job_block(self.source, "candidate-acceptance")
         production = _job_block(self.source, "production")
+        security_provenance = _job_block(self.source, "validate-security-provenance")
         handoff = self.source[self.source.index("base = json.loads(Path(input_path)") :]
         target_if = _job_if_expression(target)
         baseline_if = _job_if_expression(baseline)
         aggregate_if = _job_if_expression(aggregate)
         production_if = _job_if_expression(production)
+        security_provenance_if = _job_if_expression(security_provenance)
         common_values: dict[str, object] = {
             "inputs.mode": "baseline-reconcile",
             "inputs.no_backup_noop_only": False,
@@ -3586,6 +3588,15 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
             (True, False, "skipped", False),
             (True, True, "success", False),
         )
+        for cumulative_no_op, expected in ((False, True), (True, False)):
+            values = {
+                **common_values,
+                "needs.validate-active-baseline.outputs.cumulative_no_op": (
+                    "true" if cumulative_no_op else "false"
+                ),
+            }
+            self.assertEqual(expected, _evaluate_workflow_if(security_provenance_if, values))
+
         for cumulative_no_op, runtime_required, proof_result, expected in cases:
             with self.subTest(
                 cumulative_no_op=cumulative_no_op,
@@ -3622,6 +3633,40 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
                 self.assertEqual(expected, baseline_runs)
                 self.assertEqual(expected, aggregate_runs)
                 self.assertEqual(expected, production_runs)
+
+        for provenance_result in ("failure", "skipped"):
+            security_failure_values = {
+                **common_values,
+                "needs.validate-active-baseline.outputs.cumulative_no_op": "false",
+                "needs.validate-active-baseline.outputs.runtime_required": "false",
+                "needs.validate-baseline-runtime-proof.result": "skipped",
+                "needs.validate-security-provenance.result": provenance_result,
+                "needs.target-candidate-acceptance.result": "skipped",
+                "needs.baseline-candidate-acceptance.result": "skipped",
+                "needs.candidate-acceptance.result": "skipped",
+            }
+            with self.subTest(security_provenance_result=provenance_result):
+                self.assertFalse(_evaluate_workflow_if(target_if, security_failure_values))
+                self.assertFalse(_evaluate_workflow_if(baseline_if, security_failure_values))
+                self.assertFalse(_evaluate_workflow_if(aggregate_if, security_failure_values))
+                self.assertFalse(_evaluate_workflow_if(production_if, security_failure_values))
+
+        security_provenance_cases = (
+            ("baseline-reconcile", "", False),
+            ("baseline-reconcile", "none", False),
+            ("baseline-reconcile", "sha256:invalid", False),
+            ("baseline-reconcile", "d" * 64, True),
+            ("baseline-reconcile", "sha256:" + "d" * 64, True),
+            ("deploy", "", False),
+            ("recovery-deploy", "", False),
+        )
+        for mode, digest, accepted in security_provenance_cases:
+            with self.subTest(workflow_mode=mode, security_digest=digest[:12]):
+                if accepted:
+                    candidate_acceptance._validate_security_provenance_requirement(mode, digest)
+                else:
+                    with self.assertRaises(candidate_acceptance.CandidateError):
+                        candidate_acceptance._validate_security_provenance_requirement(mode, digest)
 
         proof_policy_cases = (
             ("baseline-reconcile", "", None, False),
