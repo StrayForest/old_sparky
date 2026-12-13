@@ -4,7 +4,7 @@
 - Owner: Production operator
 - Last reviewed: 2026-11-30
 
-Use this procedure for an explicitly authorized production application rollback.
+Use for production rollback required by the assigned task; keep all guards below.
 It switches the application release pointers to the exact verified previous
 release; it does **not** automatically downgrade Alembic. Review database
 compatibility first. Never bypass a missing or mismatched rollback receipt,

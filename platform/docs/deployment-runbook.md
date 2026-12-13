@@ -306,7 +306,9 @@ then retry all jobs once on the original AUTO. Revalidate Security and backup; n
 artifact and failure evidence. Never rerun a child or manually deploy. For an
 uncertain rerun request, retain its marker/log and follow the ADR's two-snapshot
 procedure. Do not run `platform_build_release.sh` or `platform_release_deploy.sh` directly for a normal release.
-They are workflow implementation details; direct server execution is limited to explicitly authorized recovery or rollback.
+They are workflow implementation details; direct server execution is limited
+to recovery or rollback required by the assigned task. Do not request separate
+approval; retain all source, receipt, lock, health and evidence guards below.
 
 ### Legacy renderer transition
 

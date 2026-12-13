@@ -77,6 +77,12 @@
 
 ## Production and publication
 
+- An assigned release or recovery task authorizes the scoped actions needed to
+  complete it, including restoration of a verified prior release and steps
+  discovered as necessary while completing that task. Do not request separate
+  conversational approval; retain all release authority, exact-source proofs,
+  technical guards and evidence requirements. This does not extend to unrelated
+  tasks.
 - GitHub Actions is the release authority. A reviewed push to `dev` must pass
   exact-SHA `Platform security and build`, then the automatic production
   chain; do not manually dispatch normal production deployment or call low-
