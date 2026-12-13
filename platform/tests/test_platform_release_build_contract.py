@@ -568,7 +568,7 @@ class PlatformReleaseBuildContractTests(unittest.TestCase):
         )
 
     def _install_supervisor_fixture(
-        self, root: Path
+        self, root: Path, *, deploy_lock_wait_seconds: int = 120
     ) -> tuple[Path, Path, Path, Path]:
         """Install an exact supervisor copy under the production path shape.
 
@@ -665,6 +665,16 @@ class PlatformReleaseBuildContractTests(unittest.TestCase):
             destination = generation_dir / name
             if name == "platform_release_lock.sh":
                 destination.write_text(lock_source, encoding="utf-8")
+            elif name == "platform_production_deploy_supervisor.sh":
+                supervisor_source = (TOOLS_DIR / name).read_text(encoding="utf-8")
+                destination.write_text(
+                    supervisor_source.replace(
+                        "flock -w 120 -E",
+                        f"flock -w {deploy_lock_wait_seconds} -E",
+                        1,
+                    ),
+                    encoding="utf-8",
+                )
             else:
                 shutil.copyfile(TOOLS_DIR / name, destination)
             os.chown(destination, 0, 0)
@@ -4879,7 +4889,7 @@ fail 'private lock detail must not cross the public channel'
 
         stages = {
             "helper_metadata": 'if [[ ! -f "$lock_helper"',
-            "release_supervise": "platform_release_lock_supervise",
+            "release_supervise": "platform_release_lock_supervise_deploy",
             "release_open": "platform_release_lock_open ||",
             "retained_supervise": "platform_retained_load_lock_supervise",
             "retained_open": "platform_retained_load_lock_open \\",
@@ -4890,6 +4900,110 @@ fail 'private lock detail must not cross the public channel'
                     supervisor.index(f"set_lock_failure_context {stage}"),
                     supervisor.index(operation),
                 )
+
+    def test_only_production_deploy_uses_bounded_release_lock_wait(self) -> None:
+        lock_source = (TOOLS_DIR / "platform_release_lock.sh").read_text(
+            encoding="utf-8"
+        )
+        supervisor = DEPLOY_SUPERVISOR.read_text(encoding="utf-8")
+        deploy_supervisor = re.search(
+            r"(?ms)^platform_release_lock_supervise_deploy\(\) \{.*?^\}",
+            supervisor,
+        )
+        self.assertIsNotNone(deploy_supervisor)
+        deploy_source = deploy_supervisor.group(0)
+        self.assertIn('/usr/bin/flock -w 120 -E "$PLATFORM_RELEASE_LOCK_CONFLICT_EXIT_CODE"', deploy_source)
+        for required_check in (
+            "platform_release_lock_select_path",
+            "platform_release_lock_prepare",
+            "platform_release_lock_supervisor_holds",
+            '"${PLATFORM_RELEASE_LOCK_FD:-}"',
+            'env -u PLATFORM_RELEASE_LOCK_FD',
+            "--close \"$PLATFORM_RELEASE_LOCK_PATH\"",
+        ):
+            self.assertIn(required_check, deploy_source)
+
+        default_supervisor = re.search(
+            r"(?ms)^platform_release_lock_supervise\(\) \{.*?^\}",
+            lock_source,
+        )
+        retained_supervisor = re.search(
+            r"(?ms)^platform_retained_load_lock_supervise\(\) \{.*?^\}",
+            lock_source,
+        )
+        self.assertIsNotNone(default_supervisor)
+        self.assertIsNotNone(retained_supervisor)
+        self.assertIn("flock -n", default_supervisor.group(0))
+        self.assertNotIn("flock -w", default_supervisor.group(0))
+        self.assertIn("flock -n", retained_supervisor.group(0))
+        self.assertNotIn("flock -w", retained_supervisor.group(0))
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            lock_path = root / "release.lock"
+            lock_path.touch(mode=0o600)
+            helper_path = root / "platform_release_lock.sh"
+            fixture_source = lock_source.replace(
+                'PLATFORM_RELEASE_LOCK_CANONICAL_PATH="/run/lock/oldsparky-platform-release.lock"',
+                f'PLATFORM_RELEASE_LOCK_CANONICAL_PATH="{lock_path}"',
+                1,
+            )
+            helper_path.write_text(fixture_source, encoding="utf-8")
+            fixture = textwrap.dedent(
+                f"""\
+                source {shlex.quote(str(helper_path))}
+                platform_release_lock_prepare() {{ return 0; }}
+                platform_release_lock_select_path() {{
+                  PLATFORM_RELEASE_LOCK_PATH={shlex.quote(str(lock_path))}
+                }}
+                platform_release_lock_supervisor_holds() {{ return 0; }}
+                {deploy_source.replace("flock -w 120 -E", "flock -w 1 -E")}
+                platform_release_lock_supervise_deploy "$@"
+                """
+            )
+            environment = os.environ.copy()
+            environment.pop("PLATFORM_RELEASE_LOCK_FD", None)
+            environment.pop("PLATFORM_RELEASE_LOCK_SUPERVISED", None)
+
+            lock_fd = os.open(lock_path, os.O_RDWR)
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            waiter = subprocess.Popen(
+                ["/bin/bash", "-c", fixture, "/bin/sh", "-c", "printf callback"],
+                env=environment,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            time.sleep(0.15)
+            self.assertIsNone(waiter.poll(), "deployment callback ran before lock release")
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            stdout, stderr = waiter.communicate(timeout=5)
+            self.assertEqual(waiter.returncode, 0, stderr)
+            self.assertEqual(stdout, "callback")
+
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            timeout_waiter = subprocess.Popen(
+                ["/bin/bash", "-c", fixture, "/bin/sh", "-c", "printf must-not-run"],
+                env=environment,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            timeout_stdout, _ = timeout_waiter.communicate(timeout=5)
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
+            self.assertEqual(timeout_waiter.returncode, 73)
+            self.assertEqual(timeout_stdout, "")
+
+            callback_failure = subprocess.run(
+                ["/bin/bash", "-c", fixture, "/bin/sh", "-c", "exit 73"],
+                env=environment,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=5,
+            )
+            self.assertEqual(callback_failure.returncode, 73)
 
     def test_runtime_config_summary_cannot_pollute_deployment_success_marker(self) -> None:
         supervisor = DEPLOY_SUPERVISOR.read_text(encoding="utf-8")
@@ -5105,7 +5219,8 @@ fail 'private lock detail must not cross the public channel'
         with tempfile.TemporaryDirectory() as temporary:
             fixture_root = Path(temporary)
             fixture, release_lock, retained_lock, generation_dir = self._install_supervisor_fixture(
-                fixture_root
+                fixture_root,
+                deploy_lock_wait_seconds=1,
             )
 
             def cleanup_fixture() -> None:

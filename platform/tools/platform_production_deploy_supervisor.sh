@@ -776,8 +776,32 @@ fi
 ORIGINAL_ARGS=("$@")
 # shellcheck source=/dev/null
 source "$lock_helper"
+
+# Only this production entrypoint waits for scheduled maintenance to release
+# the canonical lock. Reuse the shared helper's path, metadata and live-owner
+# checks; keep every other release-lock consumer nonblocking.
+platform_release_lock_supervise_deploy() {
+  platform_release_lock_select_path \
+    || return "$PLATFORM_RELEASE_LOCK_CONFLICT_EXIT_CODE"
+  if [[ "${PLATFORM_RELEASE_LOCK_SUPERVISED:-}" == "1" ]]; then
+    [[ -z "${PLATFORM_RELEASE_LOCK_FD:-}" ]] \
+      || return "$PLATFORM_RELEASE_LOCK_CONFLICT_EXIT_CODE"
+    platform_release_lock_supervisor_holds \
+      || return "$PLATFORM_RELEASE_LOCK_CONFLICT_EXIT_CODE"
+    return 0
+  fi
+  [[ -z "${PLATFORM_RELEASE_LOCK_FD:-}" ]] \
+    || return "$PLATFORM_RELEASE_LOCK_CONFLICT_EXIT_CODE"
+  platform_release_lock_prepare \
+    || return "$PLATFORM_RELEASE_LOCK_CONFLICT_EXIT_CODE"
+  /usr/bin/env -u PLATFORM_RELEASE_LOCK_FD \
+    PLATFORM_RELEASE_LOCK_SUPERVISED=1 \
+    /usr/bin/flock -w 120 -E "$PLATFORM_RELEASE_LOCK_CONFLICT_EXIT_CODE" \
+      --close "$PLATFORM_RELEASE_LOCK_PATH" "$0" "$@"
+}
+
 set_lock_failure_context release_supervise
-platform_release_lock_supervise "${ORIGINAL_ARGS[@]}" || {
+platform_release_lock_supervise_deploy "${ORIGINAL_ARGS[@]}" || {
   lock_status=$?
   if [[ "$lock_status" -eq "$PLATFORM_RELEASE_LOCK_CONFLICT_EXIT_CODE" ]]; then
     fail "another platform release or recovery operation is active"

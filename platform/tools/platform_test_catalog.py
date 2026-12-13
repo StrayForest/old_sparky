@@ -741,6 +741,11 @@ TEST_CONTOUR_OVERRIDES: Mapping[tuple[str, str, str], str] = {
         "PlatformReleaseBuildContractTests",
         "test_profile_switch_refuses_identity_profile_or_lock_drift_before_write",
     ): "backend-tool-contract",
+    (
+        "test_platform_release_build_contract",
+        "PlatformReleaseBuildContractTests",
+        "test_only_production_deploy_uses_bounded_release_lock_wait",
+    ): "backend-tool-contract",
 }
 
 # Filled after the implementation snapshot is stable.  The contract compares
@@ -749,10 +754,10 @@ TEST_CONTOUR_OVERRIDES: Mapping[tuple[str, str, str], str] = {
 EXPECTED_SNAPSHOT: Mapping[str, object] = {
     "module_count": 187,
     "module_digest": "eccc1c204da2665e100ae49e13f9c3e65f12c156350e27fce4c741d2ee6da3dc",
-    "test_count": 2678,
-    "test_id_digest": "78f95fe9bfae2846ee3ab20c2435df1c7ab342d1d792fa1ef9a4a60bdead82ba",
-    "backend_test_count": 2593,
-    "backend_test_id_digest": "9e455ea18817b7be66280e17a125d7bef6bec8254e51ec1b9519a52ede81b7ba",
+    "test_count": 2679,
+    "test_id_digest": "ebc02a40edb0d155a7005c4a6cd892182b1a601fb32706785dc784b8c5c1d132",
+    "backend_test_count": 2594,
+    "backend_test_id_digest": "d616d6828c0e20735928f39ebe6421dbd951a519d94d0fe4809bfc3d0f63b439",
     "verification_test_count": 85,
     "verification_test_id_digest": "2915ea5c1daf7bb80336a206d66972e2cf015a7b66b325463d8da2e65eba2e0e",
     "verification_classifier_test_count": 46,
@@ -782,8 +787,8 @@ EXPECTED_CONTOUR_SNAPSHOT: Mapping[str, Mapping[str, object]] = {
     "backend-tool-contract": {
         "module_count": 58,
         "module_digest": "171555bb6fd1064e2f8ac89b12749d93ff4f22b37d6abd5398f45e06ba6cd520",
-        "test_count": 764,
-        "test_id_digest": "53ff43c76ce95ddec42e42106f7dc70d94987edb15686132d2b3681b49347d23",
+        "test_count": 765,
+        "test_id_digest": "b7ec6cbf903a4119950d7d8b86706bf40a4546578d10f08888c3abc75796730f",
     },
     "backend-integration": {
         "module_count": 43,

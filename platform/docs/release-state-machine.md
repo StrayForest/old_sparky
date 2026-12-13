@@ -103,12 +103,13 @@ Production deploy has one additional lock edge: it acquires the release lock
 first, then `/run/lock/oldsparky-retained-load-matrix.lock`, and holds both
 through candidate activation, runtime-profile mutation, service
 restart/readiness, final smoke and the success boundary. Retained-load and
-cleanup acquire only the second lock; storage maintenance acquires the release
-lock and then the second lock; rollback, release recovery and service recovery
-acquire only the release lock. No path acquires these locks in the reverse
-order, so deploy cannot deadlock with a retained-load, maintenance or recovery
-operation. Recovery passes the inherited release-lock file descriptor through
-rollback and runtime restore and keeps it held for the final Nginx/readiness checks.
+cleanup acquire only the second lock; storage maintenance acquires release then
+second; rollback, release recovery and service recovery acquire only release, so
+the order cannot deadlock. Production waits at most 120 seconds for the release
+lock before its only callback; timeout fails closed, and other consumers remain
+nonblocking. Exit 73 is ambiguous between acquisition and callback. Recovery
+passes the inherited release-lock descriptor through rollback and runtime
+restore, keeping it held for final Nginx/readiness checks.
 
 ## Installation topology
 
