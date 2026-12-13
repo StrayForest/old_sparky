@@ -61,6 +61,31 @@ const required = [
   "candidate:user-workflow@desktop-chromium",
 ];
 const candidateSourceFile = path.resolve(__dirname, "candidate-acceptance.spec.ts");
+const candidateAcceptanceSource = fs.readFileSync(candidateSourceFile, "utf8");
+const navigationWrapperStart = candidateAcceptanceSource.indexOf("async function withCandidatePublicPageNavigation");
+const navigationWrapperEnd = candidateAcceptanceSource.indexOf("\nfunction isCandidateRouteRscFetch", navigationWrapperStart);
+assert.ok(navigationWrapperStart >= 0 && navigationWrapperEnd > navigationWrapperStart);
+const navigationWrapperSource = candidateAcceptanceSource.slice(navigationWrapperStart, navigationWrapperEnd);
+assert.ok(navigationWrapperSource.indexOf("await prepare?.();") < navigationWrapperSource.indexOf("withCandidatePageDeparture"));
+const rscFetchHelperStart = candidateAcceptanceSource.indexOf("function isCandidateRouteRscFetch");
+const rscFetchHelperEnd = candidateAcceptanceSource.indexOf("\nasync function assertPolicy", rscFetchHelperStart);
+assert.ok(rscFetchHelperStart >= 0 && rscFetchHelperEnd > rscFetchHelperStart);
+const rscFetchHelperSource = candidateAcceptanceSource.slice(rscFetchHelperStart, rscFetchHelperEnd);
+assert.match(rscFetchHelperSource, /requestUrl\.origin === new URL\(origin\)\.origin/u);
+assert.match(rscFetchHelperSource, /requestUrl\.pathname === pathname/u);
+assert.match(rscFetchHelperSource, /request\.method\(\) === "GET"/u);
+assert.match(rscFetchHelperSource, /request\.resourceType\(\) === "fetch"/u);
+assert.match(rscFetchHelperSource, /request\.headers\(\)\.rsc === "1"/u);
+assert.match(rscFetchHelperSource, /inFlightRequestsByPage\.get\(page\)/u);
+assert.match(rscFetchHelperSource, /await link\.hover\(\)/u);
+assert.match(rscFetchHelperSource, /requestAnimationFrame\(\(\) => requestAnimationFrame/u);
+assert.match(rscFetchHelperSource, /await request\.response\(\)/u);
+assert.match(rscFetchHelperSource, /await response\.finished\(\)/u);
+assert.match(rscFetchHelperSource, /policyRequestFailureCount > failuresBefore/u);
+assert.match(rscFetchHelperSource, /Candidate route RSC request failed before navigation/u);
+assert.match(candidateAcceptanceSource, /header\.site-header nav a\[href="\/tournaments"\]/u);
+assert.match(candidateAcceptanceSource, /tournamentNavigationLink\.click\(\)/u);
+assert.match(candidateAcceptanceSource, /settleCandidateRouteRscFetchBeforeNavigation\(page, tournamentNavigationLink, "\/tournaments"\)/u);
 const saved = {
   mkdirSync: fs.mkdirSync,
   writeFileSync: fs.writeFileSync,

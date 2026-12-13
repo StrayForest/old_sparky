@@ -1,5 +1,15 @@
 import { expect, request, test } from "@playwright/test";
-import type { APIRequestContext, Browser, BrowserContext, BrowserContextOptions, Page, Request, Response, TestInfo } from "@playwright/test";
+import type {
+  APIRequestContext,
+  Browser,
+  BrowserContext,
+  BrowserContextOptions,
+  Locator,
+  Page,
+  Request,
+  Response,
+  TestInfo,
+} from "@playwright/test";
 import type { PlatformPatchDetail, PlatformPatchSection } from "../../lib/platform-types";
 import { formatPatchDate, formatPatchTitle } from "../../lib/patch-format";
 import { DEADLOCK_RANK_ASSET_VERSION } from "../../lib/deadlock";
@@ -2920,8 +2930,10 @@ async function withCandidatePublicPageNavigation<T>(
   page: Page,
   checkpoint: CandidatePublicNavigationCheckpoint,
   perform: () => Promise<T>,
+  prepare?: () => Promise<void>,
 ): Promise<T> {
   await settleCandidatePageImages(page);
+  await prepare?.();
   const evidence = evidenceByContext.get(page.context());
   if (!evidence) throw new Error("Candidate browser policy was not installed.");
   const navigation: CandidatePageImageNavigation = {
@@ -2944,6 +2956,52 @@ async function withCandidatePublicPageNavigation<T>(
     throw error;
   } finally {
     evidence.activePageImageNavigation.delete(page);
+  }
+}
+
+function isCandidateRouteRscFetch(request: Request, pathname: string): boolean {
+  try {
+    const requestUrl = new URL(request.url());
+    return requestUrl.origin === new URL(origin).origin
+      && requestUrl.pathname === pathname
+      && request.method() === "GET"
+      && request.resourceType() === "fetch"
+      && (request.headers().rsc === "1" || requestUrl.searchParams.has("_rsc"));
+  } catch {
+    return false;
+  }
+}
+
+async function settleCandidateRouteRscFetchBeforeNavigation(
+  page: Page,
+  link: Locator,
+  pathname: string,
+): Promise<void> {
+  const evidence = evidenceByContext.get(page.context());
+  if (!evidence) throw new Error("Candidate browser policy was not installed.");
+  const failuresBefore = evidence.policyRequestFailureCount;
+  const viewport = await page.evaluate(() => ({
+    x: Math.max(0, window.innerWidth - 1),
+    y: Math.max(0, window.innerHeight - 1),
+  }));
+  await page.mouse.move(viewport.x, viewport.y);
+  await link.hover();
+  while (true) {
+    await page.evaluate(() => new Promise<void>((resolve) => {
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+    }));
+    if (evidence.policyRequestFailureCount > failuresBefore) {
+      throw new Error("Candidate route request failed before navigation.");
+    }
+    const pending = [...(evidence.inFlightRequestsByPage.get(page) ?? [])]
+      .filter((request) => isCandidateRouteRscFetch(request, pathname));
+    if (pending.length === 0) return;
+    await Promise.all(pending.map(async (request) => {
+      const response = await request.response();
+      if (!response || await response.finished() || request.failure()) {
+        throw new Error("Candidate route RSC request failed before navigation.");
+      }
+    }));
   }
 }
 
@@ -3357,15 +3415,17 @@ test("candidate:anonymous-public-routes", async ({ browser }, testInfo) => {
   await withCandidatePublicPageNavigation(page, "home_reset_navigation", () => page.goto("/"));
   const initialNonce = await page.locator("script[nonce]").first().evaluate((element) => (element as HTMLScriptElement).nonce);
   expect(initialNonce).toBeTruthy();
+  const tournamentNavigationLink = page.locator('header.site-header nav a[href="/tournaments"]');
+  await expect(tournamentNavigationLink).toHaveCount(1);
   await withCandidatePublicPageNavigation(page, "tournament_link_click", async () => {
-    await page.getByRole("link", { name: /Турниры/u }).first().click();
+    await tournamentNavigationLink.click();
     await expect(page).toHaveURL(/\/tournaments$/u);
     await expect(card).toBeVisible();
     await expect.poll(async () => card.evaluate((node) => {
       const pictures = [...node.querySelectorAll("img")];
       return pictures.every((item) => item.complete && item.naturalWidth > 0);
     })).toBe(true);
-  });
+  }, () => settleCandidateRouteRscFetchBeforeNavigation(page, tournamentNavigationLink, "/tournaments"));
   expect(await page.locator("script[nonce]").first().evaluate((element) => (element as HTMLScriptElement).nonce)).toBe(initialNonce);
   const hardReload = await withCandidatePublicPageNavigation(page, "tournament_hard_reload", () => page.reload());
   const reloadedPolicy = hardReload?.headers()["content-security-policy"] ?? "";
