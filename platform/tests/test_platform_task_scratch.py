@@ -78,8 +78,10 @@ class PlatformTaskScratchTests(unittest.TestCase):
     def test_interrupt_stops_child_and_cleans_task_root(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             marker = Path(temporary) / "scratch-path"
+            terminated = Path(temporary) / "child-terminated"
             child_code = (
-                "import os, pathlib, sys, time; "
+                "import os, pathlib, signal, sys, time; "
+                "signal.signal(signal.SIGTERM, lambda *_: (pathlib.Path(sys.argv[2]).write_text('yes'), sys.exit(0))); "
                 "pathlib.Path(sys.argv[1]).write_text(os.environ['TASK_OUTPUT_DIR']); "
                 "time.sleep(30)"
             )
@@ -92,10 +94,10 @@ class PlatformTaskScratchTests(unittest.TestCase):
                     "-c",
                     child_code,
                     str(marker),
+                    str(terminated),
                 ],
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                text=True,
+                stderr=subprocess.DEVNULL,
             )
             deadline = time.monotonic() + 5
             while not marker.exists() and time.monotonic() < deadline:
@@ -103,7 +105,120 @@ class PlatformTaskScratchTests(unittest.TestCase):
             self.assertTrue(marker.exists(), "child did not start")
             process.terminate()
             self.assertEqual(process.wait(timeout=5), 143)
+            self.assertEqual(terminated.read_text(encoding="utf-8"), "yes")
             self.assertFalse(Path(marker.read_text(encoding="utf-8")).exists())
+
+    def test_foreign_uid_permission_denied_references_are_not_probed(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            root = self.make_root(parent)
+            proc_root = parent / "proc"
+            process = proc_root / "424242"
+            process.mkdir(parents=True)
+            (process / "status").write_text("Uid:\t2000\t2000\t2000\t2000\n", encoding="ascii")
+            real_readlink = os.readlink
+
+            def guarded_readlink(
+                path: os.PathLike[str] | str, *args: object, **kwargs: object
+            ) -> str:
+                if str(path).startswith(str(process)):
+                    raise PermissionError("foreign UID proc references are not readable")
+                return real_readlink(path, *args, **kwargs)
+
+            with mock.patch.object(scratch.os, "geteuid", return_value=1234), mock.patch.object(
+                scratch.os, "readlink", side_effect=guarded_readlink
+            ) as readlink:
+                self.assertFalse(scratch._process_references(root, proc_root=proc_root))
+            readlink.assert_not_called()
+
+    def test_same_uid_permission_denied_references_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            root = self.make_root(parent)
+            proc_root = parent / "proc"
+            process = proc_root / "424242"
+            process.mkdir(parents=True)
+            uid = 1234
+            (process / "status").write_text(
+                f"Uid:\t{uid}\t{uid}\t{uid}\t{uid}\n", encoding="ascii"
+            )
+
+            def denied_readlink(path: os.PathLike[str] | str, *args: object, **kwargs: object) -> str:
+                if str(path) == str(process / "cwd"):
+                    raise PermissionError("same UID proc reference is not readable")
+                return os.readlink(path, *args, **kwargs)
+
+            with mock.patch.object(scratch.os, "geteuid", return_value=uid), mock.patch.object(
+                scratch.os, "readlink", side_effect=denied_readlink
+            ):
+                with self.assertRaisesRegex(scratch.ScratchRefused, "process reference inventory is incomplete"):
+                    scratch._process_references(root, proc_root=proc_root)
+
+    def test_owner_identity_in_any_uid_slot_is_scanned(self) -> None:
+        uid = 1234
+        for owner_slot in range(4):
+            with self.subTest(owner_slot=owner_slot), tempfile.TemporaryDirectory() as temporary:
+                parent = Path(temporary)
+                root = self.make_root(parent)
+                proc_root = parent / "proc"
+                process = proc_root / "424242"
+                process.mkdir(parents=True)
+                process_uids = [2000] * 4
+                process_uids[owner_slot] = uid
+                (process / "status").write_text(
+                    "Uid:\t" + "\t".join(str(value) for value in process_uids) + "\n",
+                    encoding="ascii",
+                )
+                (process / "cwd").symlink_to(root)
+                with mock.patch.object(scratch.os, "geteuid", return_value=uid):
+                    self.assertTrue(scratch._process_references(root, proc_root=proc_root))
+
+    def test_root_scans_foreign_uid_process_references(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            root = self.make_root(parent)
+            proc_root = parent / "proc"
+            process = proc_root / "424242"
+            process.mkdir(parents=True)
+            (process / "status").write_text("Uid:\t2000\t2000\t2000\t2000\n", encoding="ascii")
+            (process / "cwd").symlink_to(root)
+            with mock.patch.object(scratch.os, "geteuid", return_value=0):
+                self.assertTrue(scratch._process_references(root, proc_root=proc_root))
+
+    def test_unknown_uid_inventory_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            root = self.make_root(parent)
+            proc_root = parent / "proc"
+            process = proc_root / "424242"
+            process.mkdir(parents=True)
+            (process / "status").write_text("Name:\tunknown\n", encoding="ascii")
+            with self.assertRaisesRegex(scratch.ScratchRefused, "process owner inventory is incomplete"):
+                scratch._process_references(root, proc_root=proc_root)
+
+    def test_real_same_uid_active_consumer_is_detected(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            root = self.make_root(parent)
+            retained = root / "active.txt"
+            retained.write_text("active", encoding="utf-8")
+            ready = parent / "ready"
+            code = (
+                "import pathlib, sys, time; "
+                "f=open(sys.argv[1], 'rb'); "
+                "pathlib.Path(sys.argv[2]).write_text('ready'); "
+                "time.sleep(30)"
+            )
+            process = subprocess.Popen([sys.executable, "-c", code, str(retained), str(ready)])
+            try:
+                deadline = time.monotonic() + 5
+                while not ready.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(ready.exists(), "consumer did not start")
+                self.assertTrue(scratch._process_references(root))
+            finally:
+                process.terminate()
+                process.wait(timeout=5)
 
     def test_dirty_git_clone_is_retained(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

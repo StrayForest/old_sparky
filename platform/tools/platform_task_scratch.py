@@ -157,10 +157,10 @@ def _parse_mountpoints(content: str) -> set[str]:
         raise ScratchRefused("mount inventory is malformed") from exc
 
 
-def _process_references(root: Path) -> bool:
+def _process_references(root: Path, *, proc_root: Path = Path("/proc")) -> bool:
     target = str(root)
     try:
-        pids = os.listdir("/proc")
+        pids = os.listdir(proc_root)
     except OSError as exc:
         raise ScratchRefused("process inventory is unavailable") from exc
 
@@ -171,24 +171,27 @@ def _process_references(root: Path) -> bool:
     for pid in pids:
         if not pid.isdecimal() or int(pid) == os.getpid():
             continue
-        process = Path("/proc") / pid
+        process = proc_root / pid
         try:
             status = (process / "status").read_text(encoding="ascii")
         except FileNotFoundError:
             continue
         except OSError as exc:
             raise ScratchRefused("process owner inventory is incomplete") from exc
-        effective_uid: int | None = None
+        process_uids: tuple[int, ...] | None = None
         for line in status.splitlines():
             if line.startswith("Uid:"):
                 try:
-                    effective_uid = int(line.split()[2])
+                    process_uids = tuple(int(value) for value in line.split()[1:])
                 except (ValueError, IndexError) as exc:
                     raise ScratchRefused("process owner inventory is malformed") from exc
                 break
-        if effective_uid is None:
+        if process_uids is None or len(process_uids) != 4:
             raise ScratchRefused("process owner inventory is incomplete")
-        if effective_uid not in {0, os.geteuid()}:
+        # A private 0700 root is accessible to its owner. For an unprivileged
+        # caller, check every Linux credential slot so real/effective/saved/fs
+        # UID changes do not hide an owner process. Root can inspect every UID.
+        if os.geteuid() != 0 and os.geteuid() not in process_uids:
             continue
         for name in ("cwd", "exe", "root"):
             try:

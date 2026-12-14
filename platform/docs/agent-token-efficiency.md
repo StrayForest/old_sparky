@@ -146,9 +146,17 @@ required evidence, review, safety checks and release gates.
 
   The helper removes symlink leaves without following them. It refuses a
   replaced root, mount, shared hard link, special file, `.env*` path, any Git
-  metadata (including clean clones), active process reference, or changed
-  closed inventory. Git clones may contain ignored user files, stashes or
-  unique refs even when their status is clean; inspect and remove those only
+  metadata (including clean clones), same-owner active process reference, or
+  changed closed inventory. An unprivileged process check uses the scratch
+  owner's real, effective, saved and filesystem UIDs; the private 0700 root
+  prevents unrelated UIDs from traversing it. An invocation as root scans all
+  UID identities and refuses incomplete process references. An unprivileged
+  helper does not inspect foreign-UID process references. Do not pass the root
+  to another UID. If a privileged or cross-UID process may retain a passed cwd
+  or file descriptor, keep the root and use its native privileged lifecycle to
+  prove the consumer stopped before owner closeout. Git clones may contain
+  ignored user files, stashes or unique refs
+  even when their status is clean; inspect and remove those only
   through an exact owner procedure. A refused root remains for its owner to
   inspect. SIGKILL, host failure and power loss cannot run finalization; do not
   broaden cleanup to compensate. A linked worktree remains governed by the
