@@ -2265,9 +2265,10 @@ def _handoff_closed_forward_install(
             or previous != Path(cast(str, forward.get("current_before")))):
         raise GateError("Closed P gate and saved forward journal do not bind the live P/E pair")
     current_vhost_identity = _file_identity(VHOST_AVAILABLE)
+    candidate_vhost_active = receipt.get("maintenance_vhost_identity") != current_vhost_identity
     if _read_regular(PUBLIC_GATE_SNIPPET, expected_owner=0)[0] != PUBLIC_GATE_CLOSED_BYTES:
         raise GateError("Closed forward gate snippet drifted before rollback handoff")
-    if receipt.get("maintenance_vhost_identity") != current_vhost_identity:
+    if candidate_vhost_active:
         prior_candidate = Path(cast(str, forward.get("candidate_release")))
         try:
             _source_sha, _dependency_sha, prior_rendered, _vhost_sha, _renderer_sha = _candidate_config_inputs(prior_candidate)
@@ -2278,7 +2279,11 @@ def _handoff_closed_forward_install(
         raise GateError("Closed forward maintenance renderer digest drifted before rollback handoff")
     _check_enabled_link()
     _run([NGINX_BIN, "-t"], timeout=30)
-    _check_config_dump(maintenance=True)
+    # A resumed P install may already have the exact candidate vhost installed
+    # behind the closed snippet. In that case the Nginx dump must be validated
+    # as a candidate config (including its single gate include), not as the
+    # plain maintenance vhost whose server block contains a literal 503.
+    _check_config_dump(maintenance=True, candidate=candidate_vhost_active)
     _local_probes()
     _archive_prior_open_gate(app, raw)
     unit_properties, unit_digest, master = _nginx_unit_identity(active=True)
@@ -2490,10 +2495,12 @@ def stage_candidate_public(
         expected_current,
         expected_previous,
         candidate,
-        check_pointers=(operation == "install"),
+        check_pointers=False,
     )
-    if operation == "rollback":
-        _verify_post_switch_pointers(app, gate_receipt)
+    # Both install and rollback stage candidate public configuration only after
+    # pointer activation. The receipt still binds the immutable before-state,
+    # while the live topology must be the exact post-switch candidate pair.
+    _verify_post_switch_pointers(app, gate_receipt)
     closed_bytes, _ = _read_regular(receipt_path, expected_owner=0)
     closed_digest = _sha256(closed_bytes)
     _validate_transaction_gate_binding(

@@ -1217,6 +1217,329 @@ server {
         with self.assertRaisesRegex(MODULE.GateError, "phase is not permitted"):
             verify("prepared")
 
+    def test_install_and_rollback_stage_validate_post_switch_pointers_and_reach_open(self) -> None:
+        candidate_source = "a" * 40
+        candidate_artifact = "b" * 64
+        candidate_ci = "c" * 64
+        baseline_ci = "d" * 64
+        compatibility = "e" * 64
+        quiesce = "f" * 64
+        stage_digests = {
+            "candidate_vhost_sha256": "1" * 64,
+            "candidate_source_vhost_sha256": "2" * 64,
+            "candidate_renderer_sha256": "3" * 64,
+            "candidate_nginx_dependencies_sha256": "4" * 64,
+            "candidate_static_sha256": "5" * 64,
+            "public_listener_inventory_sha256": "6" * 64,
+            "candidate_unit_config_sha256": "7" * 64,
+        }
+
+        for topology in ("first-install", "upgrade", "rollback-E"):
+            with self.subTest(topology=topology), tempfile.TemporaryDirectory() as temporary:
+                app = Path(temporary) / "platform"
+                releases = app / "releases"
+                shared = app / "shared"
+                releases.mkdir(parents=True)
+                shared.mkdir()
+                prior_current = None
+                prior_previous = None
+                old_current = None
+                old_previous = None
+                candidate = releases / "gha-123-1-aaaaaaaaaaaa"
+                operation = "install"
+                if topology in {"upgrade", "rollback-E"}:
+                    old_current = releases / "gha-100-1-bbbbbbbbbbbb"
+                    old_current.mkdir()
+                    prior_current = old_current
+                    if topology == "upgrade":
+                        old_previous = releases / "gha-90-1-cccccccccccc"
+                        old_previous.mkdir()
+                        prior_previous = old_previous
+                    else:
+                        candidate = releases / "gha-90-1-cccccccccccc"
+                        candidate.mkdir()
+                        prior_previous = candidate
+                        old_previous = candidate
+                        operation = "rollback"
+                candidate_nginx = candidate / "deploy" / "nginx"
+                candidate_nginx.mkdir(parents=True, exist_ok=True)
+                (candidate_nginx / "deadlock-platform.conf").write_text("server {}\n", encoding="utf-8")
+                candidate.chmod(0o755)
+
+                receipt_path = shared / ".release-public-gate.json"
+                state_path = shared / ".release-operation.json"
+                stage_path = shared / MODULE.STAGE_RECEIPT_NAME
+                proof_path = shared / MODULE.HOST_PROOF_NAME
+                snippet_path = Path(temporary) / "gate.conf"
+                vhost_path = Path(temporary) / "available.conf"
+                snippet_path.write_bytes(MODULE.PUBLIC_GATE_CLOSED_BYTES)
+                vhost_path.write_bytes(b"maintenance")
+                gate = {
+                    "state": "closed", "operation": operation, "operation_id": "9" * 32,
+                    "app_dir": str(app), "candidate_release": str(candidate),
+                    "candidate_source_sha": candidate_source,
+                    "candidate_artifact_sha256": candidate_artifact,
+                    "candidate_ci_receipt_sha256": candidate_ci,
+                    "baseline_ci_receipt_sha256": baseline_ci,
+                    "baseline_compatibility_receipt_sha256": compatibility,
+                    "current_before": str(prior_current) if prior_current else None,
+                    "previous_before": str(prior_previous) if prior_previous else None,
+                    "quiesce_state_sha256": quiesce, "vhost_path": str(vhost_path),
+                }
+                gate_raw = MODULE._json_bytes(gate)
+                receipt_path.write_bytes(gate_raw)
+                receipt_path.chmod(0o600)
+                state = {
+                    "operation": operation,
+                    "phase": "services-restarted" if operation == "rollback" else "nginx-pending",
+                    "operation_id": gate["operation_id"], "app_dir": str(app),
+                    "candidate_release": str(candidate), "candidate_source_sha": candidate_source,
+                    "candidate_artifact_sha256": candidate_artifact,
+                    "candidate_ci_receipt_sha256": candidate_ci,
+                    "baseline_ci_receipt_sha256": baseline_ci,
+                    "baseline_compatibility_receipt_sha256": compatibility,
+                    "current_before": gate["current_before"], "previous_before": gate["previous_before"],
+                    "public_gate_operation_id": gate["operation_id"],
+                    "public_gate_receipt_sha256": hashlib.sha256(gate_raw).hexdigest(),
+                    "public_gate_quiesce_sha256": quiesce,
+                    "public_gate_target_release": str(candidate),
+                    "public_gate_target_source_sha": candidate_source,
+                    "public_gate_target_artifact_sha256": candidate_artifact,
+                    "public_gate_target_ci_receipt_sha256": candidate_ci,
+                }
+
+                def set_live_pointers(*, current: Path | None, previous: Path | None) -> None:
+                    for name in ("current", "previous"):
+                        pointer = app / name
+                        if pointer.is_symlink() or pointer.exists():
+                            pointer.unlink()
+                    if current is not None:
+                        (app / "current").symlink_to(current)
+                    if previous is not None:
+                        (app / "previous").symlink_to(previous)
+
+                def invoke_stage() -> dict[str, object]:
+                    return MODULE.stage_candidate_public(
+                        app_dir=app,
+                        expected_current=str(prior_current) if prior_current else "none",
+                        expected_previous=str(prior_previous) if prior_previous else "none",
+                        candidate_release=candidate,
+                        transaction_state_path=state_path,
+                        receipt_path=receipt_path,
+                        drain_timeout_seconds=120,
+                    )
+
+                rendered = b"server { listen 443 ssl; server_name old-sparky.com; }\n"
+                with contextlib.ExitStack() as stack:
+                    patchers = (
+                        mock.patch.object(MODULE, "_load_receipt", return_value=gate),
+                        mock.patch.object(MODULE, "_transaction_state", return_value=(state, b"transaction")),
+                        mock.patch.object(MODULE, "_candidate_acceptance_receipt"),
+                        mock.patch.object(MODULE, "_check_gate_snippet_closed"),
+                        mock.patch.object(MODULE, "_candidate_config_inputs", return_value=(b"vhost", b"deps", rendered, candidate_source, "8" * 64)),
+                        mock.patch.object(MODULE, "_validate_public_config_dump"),
+                        mock.patch.object(MODULE, "_candidate_readiness_access_policy_digest", return_value="9" * 64),
+                        mock.patch.object(MODULE, "_validate_candidate_main_source"),
+                        mock.patch.object(MODULE, "_static_tree_digest", return_value="a" * 64),
+                        mock.patch.object(MODULE, "_verify_candidate_configs_installed"),
+                        mock.patch.object(MODULE, "_run", return_value=""),
+                        mock.patch.object(MODULE, "_check_config_dump", return_value=("b" * 64, [])),
+                        mock.patch.object(MODULE, "_workers", return_value={}),
+                        mock.patch.object(MODULE, "_master_pid", return_value=101),
+                        mock.patch.object(MODULE, "_wait_for_drain"),
+                        mock.patch.object(MODULE, "_local_probes"),
+                        mock.patch.object(MODULE, "_private_candidate_listener_probe"),
+                        mock.patch.object(MODULE, "_candidate_stage_digests", return_value=stage_digests),
+                        mock.patch.object(MODULE, "_validate_host_proof"),
+                        mock.patch.object(MODULE, "_verify_staged_candidate"),
+                        mock.patch.object(MODULE, "_resume_reclose_marker", return_value=None),
+                        mock.patch.object(MODULE, "_clear_reclose_marker"),
+                        mock.patch.object(MODULE, "_origin_certificate_der", return_value=b"test-cert"),
+                        mock.patch.object(MODULE, "VHOST_AVAILABLE", vhost_path),
+                        mock.patch.object(MODULE, "PUBLIC_GATE_SNIPPET", snippet_path),
+                    )
+                    for patcher in patchers:
+                        stack.enter_context(patcher)
+                    stage_validation = stack.enter_context(mock.patch.object(
+                        MODULE,
+                        "_validate_stage_receipt_for_transaction",
+                        wraps=MODULE._validate_stage_receipt_for_transaction,
+                    ))
+                    # Drift in either live pointer fails closed before a stage receipt is written.
+                    set_live_pointers(current=old_current, previous=old_previous)
+                    with self.assertRaisesRegex(MODULE.GateError, "transaction-bound candidate activation"):
+                        invoke_stage()
+                    self.assertFalse(stage_path.exists())
+                    if topology in {"upgrade", "rollback-E"}:
+                        set_live_pointers(current=candidate, previous=old_previous)
+                        with self.assertRaisesRegex(MODULE.GateError, "transaction-bound candidate activation"):
+                            invoke_stage()
+                        self.assertFalse(stage_path.exists())
+
+                    # The immutable receipt still binds the old pointer snapshot.
+                    with self.assertRaisesRegex(MODULE.GateError, "current-release binding differs"):
+                        MODULE.stage_candidate_public(
+                            app_dir=app, expected_current=str(candidate), expected_previous="none",
+                            candidate_release=candidate, transaction_state_path=state_path,
+                            receipt_path=receipt_path, drain_timeout_seconds=120,
+                        )
+                    self.assertFalse(stage_path.exists())
+
+                    # A first install has no previous pointer; an upgrade has
+                    # previous=old current. Both stage only at this exact live topology.
+                    set_live_pointers(current=candidate, previous=old_current)
+                    stage_result = invoke_stage()
+                    self.assertTrue(stage_path.is_file())
+                    stage_digest = hashlib.sha256(stage_path.read_bytes()).hexdigest()
+                    self.assertEqual(stage_result["receipt_sha256"], stage_digest)
+
+                    proof_path.write_bytes(b"{}")
+                    proof_path.chmod(0o600)
+                    state.update(
+                        phase="host-smoke-passed",
+                        public_gate_stage_receipt_sha256=stage_digest,
+                        candidate_host_receipt_sha256=hashlib.sha256(b"{}").hexdigest(),
+                    )
+                    opened = MODULE.open_gate(
+                        app_dir=app,
+                        expected_current=str(prior_current) if prior_current else "none",
+                        expected_previous=str(prior_previous) if prior_previous else "none",
+                        candidate_release=candidate,
+                        transaction_state_path=state_path,
+                        receipt_path=receipt_path,
+                        candidate_pass_receipt=proof_path,
+                    )
+                    self.assertEqual(opened["state"], "opened")
+                    self.assertEqual(snippet_path.read_bytes(), MODULE.PUBLIC_GATE_OPEN_BYTES)
+                    stage_validation.assert_called()
+
+    def test_closed_forward_handoff_accepts_exact_candidate_generation_only_as_candidate_dump(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            app = Path(temporary) / "platform"
+            releases = app / "releases"
+            shared = app / "shared"
+            releases.mkdir(parents=True)
+            shared.mkdir()
+            candidate = releases / "gha-123-1-aaaaaaaaaaaa"
+            e_release = releases / "gha-90-1-cccccccccccc"
+            candidate.mkdir()
+            e_release.mkdir()
+            (candidate / "deploy").mkdir()
+            shutil.copytree(
+                Path(__file__).resolve().parents[1] / "deploy" / "nginx",
+                candidate / "deploy" / "nginx",
+            )
+            (app / "current").symlink_to(candidate)
+            (app / "previous").symlink_to(e_release)
+
+            shared_candidate = shared / "forward-release-evidence"
+            shared_candidate.mkdir()
+            vhost_path = Path(temporary) / "available.conf"
+            main_path = Path(temporary) / "nginx.conf"
+            headers_path = Path(temporary) / "headers.conf"
+            snippet_path = Path(temporary) / "gate.conf"
+            vhost_path.write_bytes(b"placeholder")
+            main_path.write_bytes((candidate / "deploy/nginx/nginx.conf").read_bytes())
+            headers_path.write_bytes((candidate / "deploy/nginx/snippets/deadlock-platform-security-headers.conf").read_bytes())
+            snippet_path.write_bytes(MODULE.PUBLIC_GATE_CLOSED_BYTES)
+            source_sha = "a" * 40
+            artifact_sha = "b" * 64
+            candidate_ci = "c" * 64
+            baseline_ci = "d" * 64
+            compatibility = "e" * 64
+            quiesce = "f" * 64
+            op_id = "9" * 32
+            forward = {
+                "operation": "install", "recovery_authorized_from_phase": "nginx-pending",
+                "public_gate_receipt_sha256": "0" * 64, "public_gate_operation_id": op_id,
+                "candidate_release": str(candidate), "candidate_source_sha": source_sha,
+                "candidate_artifact_sha256": artifact_sha,
+                "candidate_ci_receipt_sha256": candidate_ci,
+                "baseline_ci_receipt_sha256": baseline_ci,
+                "baseline_compatibility_receipt_sha256": compatibility,
+                "public_gate_quiesce_sha256": quiesce,
+                "current_before": str(e_release),
+            }
+            old_receipt = {
+                "state": "closed", "operation": "install", "operation_id": op_id,
+                "candidate_release": str(candidate), "candidate_source_sha": source_sha,
+                "candidate_artifact_sha256": artifact_sha,
+                "candidate_ci_receipt_sha256": candidate_ci,
+                "baseline_ci_receipt_sha256": baseline_ci,
+                "baseline_compatibility_receipt_sha256": compatibility,
+                "quiesce_state_sha256": quiesce,
+                "maintenance_vhost_identity": {"sha256": "0" * 64},
+                "nginx_generation_stop_proof": {"unit_sha256": "1" * 64, "new_master_pid": 101},
+                "maintenance_sha256": hashlib.sha256(MODULE.render_maintenance_config()).hexdigest(),
+            }
+            receipt_path = shared / ".release-public-gate.json"
+            receipt_raw = MODULE._json_bytes(old_receipt)
+            receipt_path.write_bytes(receipt_raw)
+            receipt_path.chmod(0o600)
+            forward["public_gate_receipt_sha256"] = hashlib.sha256(receipt_raw).hexdigest()
+            forward_raw = MODULE._json_bytes(forward)
+            forward_digest = hashlib.sha256(forward_raw).hexdigest()
+            (shared_candidate / f"{forward_digest}.json").write_bytes(forward_raw)
+            (shared_candidate / f"{forward_digest}.json").chmod(0o600)
+            state = {
+                "operation": "rollback", "public_gate_target_release": str(e_release),
+                "public_gate_target_source_sha": "c" * 40,
+                "public_gate_target_artifact_sha256": "d" * 64,
+                "public_gate_target_ci_receipt_sha256": "e" * 64,
+                "forward_install_journal_sha256": forward_digest,
+                "baseline_ci_receipt_sha256": baseline_ci,
+                "baseline_compatibility_receipt_sha256": compatibility,
+            }
+            candidate_rendered = MODULE._candidate_config_inputs(candidate)[2]
+            vhost_path.write_bytes(candidate_rendered)
+            calls: list[tuple[bool, bool]] = []
+            real_read_regular = MODULE._read_regular
+            real_file_identity = MODULE._file_identity
+
+            def read_regular(path: Path, *, expected_owner: int | None = None):
+                if path == MODULE.PUBLIC_GATE_SNIPPET:
+                    return MODULE.PUBLIC_GATE_CLOSED_BYTES, _stat(mode=stat.S_IFREG | 0o644)
+                return real_read_regular(path, expected_owner=expected_owner)
+
+            def file_identity(path: Path):
+                if path == MODULE.PUBLIC_GATE_SNIPPET:
+                    return {"sha256": hashlib.sha256(MODULE.PUBLIC_GATE_CLOSED_BYTES).hexdigest()}
+                return real_file_identity(path)
+
+            def validate_dump(*, maintenance: bool, candidate: bool = False):
+                calls.append((maintenance, candidate))
+                try:
+                    return MODULE._validate_public_config_dump(
+                        candidate_rendered.decode("utf-8"), maintenance=maintenance, candidate=candidate,
+                    )
+                except MODULE.GateError as exc:
+                    raise MODULE.GateError(f"candidate={candidate}: {exc}") from exc
+
+            with (
+                mock.patch.object(MODULE, "VHOST_AVAILABLE", vhost_path),
+                mock.patch.object(MODULE, "NGINX_MAIN_CONFIG", main_path),
+                mock.patch.object(MODULE, "NGINX_SECURITY_SNIPPET", headers_path),
+                mock.patch.object(MODULE, "_read_regular", side_effect=read_regular),
+                mock.patch.object(MODULE, "_file_identity", side_effect=file_identity),
+                mock.patch.object(MODULE, "_check_enabled_link"),
+                mock.patch.object(MODULE, "_run", return_value=""),
+                mock.patch.object(MODULE, "_check_config_dump", side_effect=validate_dump),
+                mock.patch.object(MODULE, "_local_probes"),
+                mock.patch.object(MODULE, "_archive_prior_open_gate"),
+                mock.patch.object(MODULE, "_nginx_unit_identity", return_value=({"ActiveState": "active"}, "1" * 64, 101)),
+            ):
+                with self.assertRaisesRegex(MODULE.GateError, "An effective public Nginx server block is not closed"):
+                    MODULE._validate_public_config_dump(
+                        candidate_rendered.decode("utf-8"), maintenance=True, candidate=False,
+                    )
+                handed = MODULE._handoff_closed_forward_install(
+                    app, state, b"state", old_receipt, receipt_raw,
+                    current=candidate, previous=e_release,
+                )
+            self.assertEqual(calls, [(True, True)])
+            self.assertEqual(handed["operation"], "rollback")
+            self.assertEqual(handed["candidate_release"], str(e_release))
+
     def test_candidate_acceptance_consumer_matches_producer_digest_contract(self) -> None:
         source_sha = "a" * 40
         release_slug = f"gha-123-1-{source_sha[:12]}"
