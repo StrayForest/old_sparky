@@ -127,6 +127,10 @@ to `dev`. The chain is:
    `shared/candidate-acceptance/<slug>/<receipt_sha256>.json`; moved `dev`
    aborts. Pre-journey failures emit only closed `stage`/`reason` codes; use them with the exact attempt-bound job to identify the precondition. See [test-suite governance](test-suite-governance.md) for bindings and privacy rules.
 
+   If original E `e587696c3e320ae32484d5b3ba826b94745af5ec` has expired, acceptance can use only its pinned prior GitHub chain while GitHub retains the pre-expiry artifacts.
+   The verifier checks the original producer and prior jobs, exact artifact IDs/digests, closed ZIPs, receipts and unchanged E manifest; it reruns baseline journeys.
+   A 404 only selects this full chain after recorded expiry and grants no authority alone; errors, missing artifacts or mismatches fail closed. Local ZIPs never authorize.
+
 ### Recovery-bootstrap baseline reconciliation
 
 This automatic-only path authenticates exact source/caller/parent attempts, the pinned host baseline and its deployment proof, plus first-parent ancestry to `dev`. Classification follows event ownership (the bundled live-QA installer stays full/runtime). Bootstrap-only is a verified no-op; deployable routes require canonical gates and exact-target runtime proof when sensitive. When reconciliation needs `baseline-runtime`, Auto dispatches it on the exact target; the guard verifies every canonical source Security gate, then the proof reuses them and must pass both runtime gates before its distinct status and receipt complete. Operators never dispatch this proof manually.

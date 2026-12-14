@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import base64
 import ast
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import fcntl
 import hashlib
 import importlib.util
@@ -38,6 +38,7 @@ from tools import platform_runtime_profile_workflow
 from tools import platform_workflow_input_guard
 from tools import platform_live_qa_runtime_install
 from tools import platform_fetch_artifact_metadata
+from tools import platform_baseline_artifact_expiry_fallback as expired_E
 from tools import platform_configure_shared_env
 from tools import platform_build_node_cache
 from tools import platform_storage_maintenance
@@ -79,6 +80,134 @@ def workflow_job(source: str, name: str) -> str:
 
 
 class PlatformReleaseBuildContractTests(unittest.TestCase):
+    def test_expired_E_fallback_requires_explicit_pinned_GH_metadata_and_archive(self) -> None:
+        expected = {
+            "source_sha": expired_E.E_SHA, "release_slug": expired_E.E_SLUG,
+            "release_json_sha256": expired_E.E_RELEASE_JSON, "artifact_id": expired_E.E_ARTIFACT,
+            "artifact_digest": expired_E.E_OUTER, "run_id": expired_E.E_RUN,
+            "run_attempt": expired_E.E_ATTEMPT,
+        }
+        import io
+        import tarfile
+        manifest = (json.dumps({"source_git_commit": expired_E.E_SHA, "release_slug": expired_E.E_SLUG},
+                               sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+        expected["release_json_sha256"] = hashlib.sha256(manifest).hexdigest()
+        tar_bytes = io.BytesIO()
+        with tarfile.open(fileobj=tar_bytes, mode="w:gz") as archive:
+            member = tarfile.TarInfo(f"{expired_E.E_SLUG}/RELEASE.json")
+            member.size = len(manifest)
+            archive.addfile(member, io.BytesIO(manifest))
+        archive_bytes = tar_bytes.getvalue()
+        origins = {"schema_version": 1, "baseline": expected}
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "private"
+            root.mkdir(mode=0o700)
+            with patch.object(expired_E, "E_INNER", hashlib.sha256(archive_bytes).hexdigest()), \
+                 patch.object(expired_E, "E_RELEASE_JSON", hashlib.sha256(manifest).hexdigest()), \
+                 patch.object(expired_E, "_api_status", return_value=(404, None)), \
+                 patch.object(expired_E, "_after_pinned_expiry", return_value=True), \
+                 patch.object(expired_E, "_validate_original_E_producer"), \
+                 patch.object(expired_E, "_download_prior", return_value=({f"{expired_E.E_SLUG}.tar.gz": archive_bytes}, {}, {})), \
+                 patch.object(expired_E, "_verify_receipts", return_value=(origins, expected)):
+                result = expired_E.verify_expired_fallback(root=root, expected=expected)
+                self.assertEqual(Path(result["archive_path"]).read_bytes(), archive_bytes)
+                existing = root / "handoff.tar.gz"
+                existing.write_bytes(archive_bytes)
+                verified = expired_E.verify_expired_fallback(root=root, expected=expected, archive_path=existing)
+                self.assertEqual(verified["archive_sha256"], hashlib.sha256(archive_bytes).hexdigest())
+                with self.assertRaises(expired_E.FallbackError):
+                    expired_E.verify_expired_fallback(root=root, expected={**expected, "source_sha": "0" * 40})
+                self.assertTrue(existing.exists())
+                existing.write_bytes(b"substituted")
+                with self.assertRaises(expired_E.FallbackError):
+                    expired_E.verify_expired_fallback(root=root, expected=expected, archive_path=existing)
+
+    def test_expired_E_fallback_fails_closed_for_live_or_missing_GH_metadata(self) -> None:
+        expected = {
+            "source_sha": expired_E.E_SHA, "release_slug": expired_E.E_SLUG,
+            "release_json_sha256": expired_E.E_RELEASE_JSON, "artifact_id": expired_E.E_ARTIFACT,
+            "artifact_digest": expired_E.E_OUTER, "run_id": expired_E.E_RUN,
+            "run_attempt": expired_E.E_ATTEMPT,
+        }
+        metadata = {"id": int(expired_E.E_ARTIFACT),
+                    "name": f"platform-release-artifact-{expired_E.E_RUN}-{expired_E.E_ATTEMPT}",
+                    "digest": expired_E.E_OUTER, "size_in_bytes": 74032583, "expired": False,
+                    "workflow_run": {"id": int(expired_E.E_RUN), "head_sha": expired_E.E_SHA,
+                                     "head_branch": "dev", "run_attempt": int(expired_E.E_ATTEMPT)}}
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "private"
+            root.mkdir(mode=0o700)
+            with patch.object(expired_E, "_api_status", return_value=(200, metadata)), \
+                 patch.object(expired_E, "_after_pinned_expiry", return_value=True), \
+                 patch.object(expired_E, "_download_prior") as download:
+                with self.assertRaises(expired_E.FallbackError):
+                    expired_E.verify_expired_fallback(root=root, expected=expected)
+                download.assert_not_called()
+            with patch.object(expired_E, "_api_status", side_effect=expired_E.FallbackError("github_api_request_failed")), \
+                 patch.object(expired_E, "_download_prior") as download:
+                with self.assertRaises(expired_E.FallbackError):
+                    expired_E.verify_expired_fallback(root=root, expected=expected)
+                download.assert_not_called()
+            with patch.object(expired_E, "_api_status", return_value=(404, None)), \
+                 patch.object(expired_E, "_after_pinned_expiry", return_value=True), \
+                 patch.object(expired_E, "_validate_original_E_producer"), \
+                 patch.object(expired_E, "_download_prior", side_effect=expired_E.FallbackError("pinned_prior_artifact_identity_invalid")) as download:
+                with self.assertRaises(expired_E.FallbackError):
+                    expired_E.verify_expired_fallback(root=root, expected=expected)
+                download.assert_called_once()
+        prior_metadata = {
+            "id": expired_E.INPUT_ID,
+            "name": f"platform-candidate-acceptance-inputs-{expired_E.PRIOR_RUN}-{expired_E.PRIOR_ATTEMPT}",
+            "digest": expired_E.INPUT_DIGEST, "size_in_bytes": expired_E.INPUT_SIZE, "expired": True,
+            "created_at": "2026-12-14T00:12:13Z",
+            "workflow_run": {"id": int(expired_E.PRIOR_RUN), "head_sha": expired_E.PRIOR_SHA,
+                             "head_branch": "dev", "run_attempt": int(expired_E.PRIOR_ATTEMPT),
+                             "repository_id": expired_E.REPO_ID, "head_repository_id": expired_E.REPO_ID},
+        }
+        with patch.object(expired_E, "_json_api", return_value=prior_metadata):
+            with self.assertRaises(expired_E.FallbackError):
+                expired_E._artifact_meta(expired_E.INPUT_ID, prior_metadata["name"], expired_E.INPUT_DIGEST, expired_E.INPUT_SIZE)
+
+    def test_expired_E_fallback_is_shared_by_both_acceptance_consumers(self) -> None:
+        workflow = (REPO_ROOT / ".github/workflows/platform-production-deploy.yml").read_text(encoding="utf-8")
+        self.assertIn("--active-json \"$ACTIVE_BASELINE_JSON\"", workflow)
+        self.assertIn("--archive", workflow)
+        self.assertIn("--origins-json", workflow)
+        self.assertIn("if role == \"baseline\" and value.get(\"expired\") is True:", workflow)
+        self.assertIn("original_E_expiry_metadata_invalid", (TOOLS_DIR / "platform_baseline_artifact_expiry_fallback.py").read_text(encoding="utf-8"))
+
+    def test_expired_E_fallback_second_consumer_cli_requires_exact_handoff(self) -> None:
+        candidate = {
+            "source_sha": expired_E.PRIOR_SHA,
+            "release_slug": f"gha-{expired_E.PRIOR_RUN}-{expired_E.PRIOR_ATTEMPT}-{expired_E.PRIOR_SHA[:12]}",
+            "artifact_sha256": "daf730efc16ca1cad21e30713d4bb83be0fdfb68ed1bdd3412e725f37d90c359",
+            "release_json_sha256": "0b3a980691d781b6601516611244afe2891bb5090332fea613f4ff6f5c4d5637",
+            "outer_artifact_id": expired_E.TARGET_ARTIFACT_ID,
+            "outer_artifact_digest": expired_E.TARGET_ARTIFACT_DIGEST,
+            "run_id": expired_E.PRIOR_RUN, "run_attempt": expired_E.PRIOR_ATTEMPT,
+        }
+        origins = {"schema_version": 1, "baseline": {
+            "source_sha": expired_E.E_SHA, "release_slug": expired_E.E_SLUG,
+            "artifact_sha256": expired_E.E_INNER, "release_json_sha256": expired_E.E_RELEASE_JSON,
+            "outer_artifact_id": expired_E.E_ARTIFACT, "outer_artifact_digest": expired_E.E_OUTER,
+            "run_id": expired_E.E_RUN, "run_attempt": expired_E.E_ATTEMPT,
+        }, "candidate": candidate}
+        with tempfile.TemporaryDirectory() as temporary:
+            archive = Path(temporary) / "baseline.tar.gz"
+            archive.write_bytes(b"fixture")
+            argv = ["fallback.py", "--root", temporary, "--archive", str(archive),
+                    "--origins-json", json.dumps(origins, sort_keys=True, separators=(",", ":"))]
+            result = {"archive_path": str(archive), "origins": origins}
+            with patch.object(sys, "argv", argv), patch.object(expired_E, "verify_expired_fallback", return_value=result):
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(expired_E._main(), 0)
+            bad = {**origins, "baseline": {**origins["baseline"], "source_sha": "0" * 40}}
+            argv[-1] = json.dumps(bad, sort_keys=True, separators=(",", ":"))
+            with patch.object(sys, "argv", argv), patch.object(expired_E, "verify_expired_fallback") as verify:
+                with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                    self.assertEqual(expired_E._main(), 1)
+                verify.assert_not_called()
+
     def test_operator_storage_retention_units_are_installed_safely(self) -> None:
         installer = (TOOLS_DIR / "platform_install_systemd_units.sh").read_text(
             encoding="utf-8"

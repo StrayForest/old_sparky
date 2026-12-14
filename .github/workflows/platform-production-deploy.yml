@@ -3603,23 +3603,40 @@ jobs:
           rows = listing.get("artifacts") if isinstance(listing, dict) else None
           name = f"platform-release-artifact-{run_id}-{attempt}"
           matches = [row for row in rows if isinstance(row, dict) and row.get("name") == name] if isinstance(rows, list) else []
+          if not matches and (run_id, attempt, source, slug) == (
+                  "46333083805", "1", "e587696c3e320ae32484d5b3ba826b94745af5ec",
+                  "gha-46333083805-1-e587696c3e32"):
+              print("fallback-missing")
+              raise SystemExit(0)
           if len(matches) != 1:
               raise SystemExit("original active baseline release artifact is missing or ambiguous")
           item = matches[0]
           digest = item.get("digest")
           linked = item.get("workflow_run")
-          if (type(item.get("id")) is not int or item["id"] <= 0 or item.get("expired") is not False
+          if (type(item.get("id")) is not int or item["id"] <= 0 or type(item.get("expired")) is not bool
                   or not isinstance(digest, str) or re.fullmatch(r"sha256:[0-9a-f]{64}", digest) is None
                   or not isinstance(linked, dict) or linked.get("id") != int(run_id)
                   or linked.get("head_sha") != source or linked.get("head_branch") != "dev"
                   or (linked.get("run_attempt") is not None and linked.get("run_attempt") != int(attempt))):
               raise SystemExit("original active baseline artifact metadata is invalid")
+          if item.get("expired") is True:
+              print("fallback-expired")
+              raise SystemExit(0)
           print(item["id"])
           PY
           )"
+          if [[ "$artifact_id" == fallback-* ]]; then
+            /usr/bin/python3 "$GITHUB_WORKSPACE/target-source/platform/tools/platform_baseline_artifact_expiry_fallback.py" \
+              --root "$root/expired-E-fallback" --active-json "$ACTIVE_BASELINE_JSON" --github-output "$GITHUB_OUTPUT"
+            exit 0
+          fi
           artifact_meta="$root/artifact-metadata.json"
           outer="$root/release-artifact.zip"
-          gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${artifact_id}" > "$artifact_meta"
+          if ! gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${artifact_id}" > "$artifact_meta"; then
+            /usr/bin/python3 "$GITHUB_WORKSPACE/target-source/platform/tools/platform_baseline_artifact_expiry_fallback.py" \
+              --root "$root/expired-E-fallback" --active-json "$ACTIVE_BASELINE_JSON" --github-output "$GITHUB_OUTPUT"
+            exit 0
+          fi
           expected_size="$(/usr/bin/python3 - "$artifact_meta" "$artifact_id" "$baseline_run_id" "$baseline_attempt" "$baseline_sha" <<'PY'
           import json, re, sys
           from pathlib import Path
@@ -3628,16 +3645,26 @@ jobs:
           linked = value.get("workflow_run")
           size = value.get("size_in_bytes")
           if (value.get("id") != int(artifact_id) or value.get("name") != f"platform-release-artifact-{run_id}-{attempt}"
-                  or value.get("expired") is not False or not isinstance(size, int) or isinstance(size, bool)
+                  or not isinstance(size, int) or isinstance(size, bool)
                   or not 1 <= size <= 2_000_000_000 or not isinstance(linked, dict)
                   or linked.get("id") != int(run_id) or linked.get("head_sha") != source
                   or linked.get("head_branch") != "dev"
                   or (linked.get("run_attempt") is not None and linked.get("run_attempt") != int(attempt))
                   or not re.fullmatch(r"sha256:[0-9a-f]{64}", str(value.get("digest", "")))):
               raise SystemExit("original active baseline artifact API identity is invalid")
-          print(size)
+          if value.get("expired") is True:
+              print("expired")
+          elif value.get("expired") is False:
+              print(size)
+          else:
+              raise SystemExit("original active baseline artifact expiry state is invalid")
           PY
           )"
+          if [[ "$expected_size" == expired ]]; then
+            /usr/bin/python3 "$GITHUB_WORKSPACE/target-source/platform/tools/platform_baseline_artifact_expiry_fallback.py" \
+              --root "$root/expired-E-fallback" --active-json "$ACTIVE_BASELINE_JSON" --github-output "$GITHUB_OUTPUT"
+            exit 0
+          fi
           outer_digest="$(/usr/bin/python3 - "$artifact_meta" <<'PY'
           import json, sys
           from pathlib import Path
@@ -4053,10 +4080,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           ARCHIVE_ORIGINS: ${{ steps.handoff.outputs.origins_json }}
+          BASELINE_ARCHIVE: ${{ steps.handoff.outputs.baseline_archive }}
         run: |
           set -euo pipefail
           /usr/bin/python3 - "$ARCHIVE_ORIGINS" "$GITHUB_REPOSITORY" <<'PY'
-          import json, subprocess, sys
+          import json, os, subprocess, sys
+          from pathlib import Path
 
           def fail(role, reason):
               print(f"ARTIFACT_IDENTITY_FAILURE role={role} reason={reason}", file=sys.stderr)
@@ -4066,6 +4095,19 @@ jobs:
               print(f"ARTIFACT_IDENTITY_FAILURE role=E reason={reason}", file=sys.stderr)
               print(f"ARTIFACT_IDENTITY_FAILURE role=P reason={reason}", file=sys.stderr)
               raise SystemExit(1)
+
+          def verify_pinned_expiry_chain(role_code, origins_json):
+              helper = Path("target-source/platform/tools/platform_baseline_artifact_expiry_fallback.py").resolve()
+              try:
+                  fallback = subprocess.run(
+                      ["/usr/bin/python3", str(helper), "--root", str(Path(os.environ["RUNNER_TEMP"]) / "expired-E-fallback"),
+                       "--archive", os.environ["BASELINE_ARCHIVE"], "--origins-json", origins_json],
+                      check=False, capture_output=True, timeout=300,
+                  )
+              except (subprocess.TimeoutExpired, OSError):
+                  fail(role_code, "pinned_expiry_chain_unavailable")
+              if fallback.returncode != 0:
+                  fail(role_code, "pinned_expiry_chain_invalid")
 
           if len(sys.argv) != 3:
               fail_both("validator_arguments_invalid")
@@ -4099,6 +4141,9 @@ jobs:
               except OSError:
                   fail(role_code, "metadata_transport_failed")
               if result.returncode != 0:
+                  if role == "baseline" and artifact_id == int("15339066072"):
+                      verify_pinned_expiry_chain(role_code, sys.argv[1])
+                      continue
                   fail(role_code, "metadata_request_failed")
               try:
                   value = json.loads(result.stdout)
@@ -4108,6 +4153,9 @@ jobs:
                   fail(role_code, "metadata_shape_invalid")
               if value.get("id") != artifact_id:
                   fail(role_code, "artifact_id_mismatch")
+              if role == "baseline" and value.get("expired") is True:
+                  verify_pinned_expiry_chain(role_code, sys.argv[1])
+                  continue
               if value.get("expired") is not False:
                   fail(role_code, "artifact_expired_or_unknown")
               if value.get("digest") != item.get("outer_artifact_digest"):
