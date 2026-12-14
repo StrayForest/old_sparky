@@ -284,6 +284,162 @@ class PlatformReleaseBuildContractTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("trusted_tools_layout", result.stderr)
 
+    def test_candidate_systemd_logging_sources_are_archive_validated_and_candidate_bound(self) -> None:
+        deploy = (TOOLS_DIR / "platform_release_deploy.sh").read_text(encoding="utf-8")
+        validator = (TOOLS_DIR / "platform_validate_release_artifact.py").read_text(encoding="utf-8")
+        self.assertEqual(deploy.count('"$TOOLS_DIR/platform_install_systemd_units.sh"'), 3)
+        self.assertEqual(deploy.count('PLATFORM_DEPLOY_SOURCE_DIR="$CANDIDATE/deploy"'), 3)
+        self.assertIn("report_systemd_candidate_install_failure", deploy)
+        self.assertIn(
+            "RELEASE_INSTALL_DIAG schema=1 status=failed class=layout "
+            "stage=runtime_prepare exit_status=1 release_slug=%s",
+            deploy,
+        )
+        self.assertIn("REQUIRED_DEPLOY_INSTALL_FILES", validator)
+        self.assertIn("release deploy source mode", validator)
+        archive_preflight = deploy.index("if ! run_candidate_artifact_preflight; then")
+        first_quiesce = deploy.index("quiesce_runtime_writers", archive_preflight)
+        self.assertLess(archive_preflight, first_quiesce)
+        installer = deploy.index('"$TOOLS_DIR/platform_install_systemd_units.sh"')
+        restart = deploy.index("timing_record restart start", installer)
+        stage_gate = deploy.index('"$PUBLIC_GATE_TOOL" stage-candidate-public', restart)
+        open_gate = deploy.index('"$PUBLIC_GATE_TOOL" open', stage_gate)
+        self.assertLess(installer, restart)
+        self.assertLess(restart, stage_gate)
+        self.assertLess(stage_gate, open_gate)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            app = root / "app"
+            host_tools = app / "shared" / "host-tools"
+            host_tools.mkdir(parents=True)
+            candidate = app / "releases" / "gha-123456-1-aaaaaaaaaaaa"
+            candidate.mkdir(parents=True)
+            candidate_deploy = candidate / "deploy"
+            shutil.copytree(REPO_ROOT / "platform/deploy", candidate_deploy)
+            source_paths = tuple(
+                candidate_deploy / relative.removeprefix("deploy/")
+                for relative in artifact_validator.REQUIRED_DEPLOY_INSTALL_FILES
+            )
+            self.assertEqual(len(source_paths), 6)
+            self.assertTrue(all(path.is_file() and not path.is_symlink() for path in source_paths))
+            self.assertTrue(all(stat.S_IMODE(path.stat().st_mode) == 0o644 for path in source_paths))
+
+            generation_inputs = []
+            for name in CANDIDATE_RELEASE_HOST_TOOL_NAMES:
+                source = TOOLS_DIR / name
+                generation_inputs.append((
+                    name,
+                    hashlib.sha256(source.read_bytes()).hexdigest(),
+                    stat.S_IMODE(source.stat().st_mode),
+                ))
+            generation_sha = hashlib.sha1(
+                "\n".join(
+                    f"{name}:{digest}:{mode:o}" for name, digest, mode in generation_inputs
+                ).encode("ascii")
+            ).hexdigest()
+            generation = host_tools / generation_sha
+            generation.mkdir(mode=0o755)
+            for name in CANDIDATE_RELEASE_HOST_TOOL_NAMES:
+                shutil.copy2(TOOLS_DIR / name, generation / name)
+            generation.chmod(0o555)
+            logging_tool = generation / "platform_install_logging.sh"
+            destinations = {
+                "PLATFORM_JOURNALD_DIR": root / "etc/systemd/journald.conf.d",
+                "PLATFORM_RSYSLOG_DIR": root / "etc/rsyslog.d",
+                "PLATFORM_LOGROTATE_DIR": root / "etc/logrotate.d",
+            }
+            fake_systemctl = root / "systemctl"
+            fake_systemctl.write_text(
+                "#!/usr/bin/env bash\n"
+                "case \"${1:-}\" in\n"
+                "  is-active) printf 'inactive\\n'; exit 3 ;;\n"
+                "  *) exit 0 ;;\n"
+                "esac\n",
+                encoding="ascii",
+            )
+            fake_systemctl.chmod(0o755)
+            base_env = {
+                **os.environ,
+                "PLATFORM_SYSTEMCTL_BIN": str(fake_systemctl),
+                **{key: str(value) for key, value in destinations.items()},
+            }
+            base_env.pop("PLATFORM_DEPLOY_SOURCE_DIR", None)
+            old_fallback = subprocess.run(
+                [str(logging_tool)], env=base_env, text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+            )
+            self.assertNotEqual(old_fallback.returncode, 0)
+            self.assertFalse((host_tools / "deploy").exists())
+            candidate_bound = subprocess.run(
+                [str(logging_tool)],
+                env={**base_env, "PLATFORM_DEPLOY_SOURCE_DIR": str(candidate_deploy)},
+                text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+            )
+            self.assertEqual(candidate_bound.returncode, 0, candidate_bound.stderr)
+            installed = (
+                destinations["PLATFORM_JOURNALD_DIR"] / "60-deadlock-platform-retention.conf",
+                destinations["PLATFORM_RSYSLOG_DIR"] / "05-deadlock-platform.conf",
+                *(destinations["PLATFORM_LOGROTATE_DIR"] / name for name in ("nginx", "rsyslog", "btmp", "ufw")),
+            )
+            for source, output in zip(source_paths, installed, strict=True):
+                self.assertEqual(output.read_bytes(), source.read_bytes())
+
+    def test_candidate_systemd_install_failure_uses_existing_bounded_marker(self) -> None:
+        supervisor = (TOOLS_DIR / "platform_production_deploy_supervisor.sh").read_text(
+            encoding="utf-8"
+        )
+        runner = self._candidate_diagnostic_runner_source(supervisor)
+        source_sha = "a" * 40
+        run_id = "123456"
+        attempt = "1"
+        slug = f"gha-{run_id}-{attempt}-{source_sha[:12]}"
+        marker = (
+            "RELEASE_INSTALL_DIAG schema=1 status=failed class=layout "
+            f"stage=runtime_prepare exit_status=1 release_slug={slug}\n"
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            candidate = root / "candidate.sh"
+            candidate.write_text(
+                "#!/usr/bin/env bash\n"
+                f"printf '%s' {shlex.quote(marker)} >&2\n"
+                "exit 1\n",
+                encoding="ascii",
+            )
+            candidate.chmod(0o700)
+            result = self._run_candidate_diagnostic_runner(
+                runner,
+                candidate=candidate,
+                diagnostic_parent=root / "diagnostics",
+                release_slug=slug,
+                source_sha=source_sha,
+                run_id=run_id,
+                attempt=attempt,
+                host_tools_sha="b" * 40,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                result.stdout,
+                "candidate_status=1 capture_state=complete "
+                "install_diag_state=classified install_diag_reason=matched "
+                "install_class=layout install_stage=runtime_prepare install_exit=1\n",
+            )
+            harness = self._candidate_diagnostic_marker_harness(
+                supervisor,
+                result=result.stdout.rstrip("\n"),
+                release_slug=slug,
+                source_sha=source_sha,
+            )
+            public = subprocess.run(
+                ["/bin/bash", "--noprofile", "--norc", "-c", harness],
+                text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                env={"PATH": "/usr/bin:/bin"}, check=False,
+            )
+            self.assertEqual(public.returncode, 1, public.stderr)
+            self.assertIn("candidate_class=layout candidate_stage=runtime_prepare", public.stdout)
+            self.assertNotIn("RELEASE_INSTALL_DIAG", public.stdout)
+
     def test_expired_E_fallback_requires_explicit_pinned_GH_metadata_and_archive(self) -> None:
         expected = {
             "source_sha": expired_E.E_SHA, "release_slug": expired_E.E_SLUG,
@@ -10299,7 +10455,6 @@ cleanup
 
             policy_archive = root / f"{RELEASE_SLUG}.tar.gz"
             archive_builder = ReleaseArtifactFixtureBuilder(policy_archive)
-            archive_builder.add_directory(f"{RELEASE_SLUG}/deploy", mode=0o755)
             archive_builder.add_file(
                 f"{RELEASE_SLUG}/deploy/python-venv-policy.json",
                 b'{"schema":1,"transition":"require_proven_reuse"}\n',

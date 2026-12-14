@@ -67,6 +67,14 @@ REQUIRED_CANDIDATE_MIGRATION_HELPERS = (
     "tools/platform_tournament_list_read_model_recovery.py",
     "tools/platform_release_migration_guard.py",
 )
+REQUIRED_DEPLOY_INSTALL_FILES = (
+    "deploy/journald/60-deadlock-platform-retention.conf",
+    "deploy/rsyslog/05-deadlock-platform.conf",
+    "deploy/logrotate/nginx",
+    "deploy/logrotate/rsyslog",
+    "deploy/logrotate/btmp",
+    "deploy/logrotate/ufw",
+)
 
 RELEASE_KEYS = {
     "artifact_format_version",
@@ -997,6 +1005,7 @@ def _required_members(
         "apps/platform_web/.next/standalone/server.js",
         *REQUIRED_RUNTIME_DIAGNOSTIC_HELPERS,
         *REQUIRED_CANDIDATE_MIGRATION_HELPERS,
+        *REQUIRED_DEPLOY_INSTALL_FILES,
     )
     required_directories = (
         "wheelhouse",
@@ -1019,6 +1028,15 @@ def _required_members(
             if member.mode != 0o644:
                 raise ArtifactError(
                     f"candidate migration helper mode is invalid: {relative}"
+                )
+        if relative in REQUIRED_DEPLOY_INSTALL_FILES:
+            if member.size <= 0:
+                raise ArtifactError(
+                    f"release archive is missing required deploy content: {relative}"
+                )
+            if member.mode != 0o644:
+                raise ArtifactError(
+                    f"release deploy source mode is invalid: {relative}"
                 )
     for relative in required_directories:
         member = by_name.get(f"{release_slug}/{relative}")

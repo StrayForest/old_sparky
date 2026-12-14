@@ -124,6 +124,19 @@ class ArchiveBuilder:
             b"from pathlib import Path\n",
             mode=0o644,
         )
+        for directory in (
+            "deploy",
+            "deploy/journald",
+            "deploy/rsyslog",
+            "deploy/logrotate",
+        ):
+            self.add_directory(f"{RELEASE_SLUG}/{directory}")
+        for relative in validator.REQUIRED_DEPLOY_INSTALL_FILES:
+            self.add_file(
+                f"{RELEASE_SLUG}/{relative}",
+                b"# required release deploy source fixture\n",
+                mode=0o644,
+            )
         self._add_liveqa_runtime()
 
     def _add_liveqa_runtime(self) -> None:
@@ -1661,6 +1674,42 @@ class PlatformReleaseArtifactValidationTests(unittest.TestCase):
             builder.write()
             with self.assertRaisesRegex(validator.ArtifactError, "missing required file"):
                 validator.validate_archive(symlink, release_slug=RELEASE_SLUG)
+
+    def test_deploy_installer_sources_are_required_nonempty_regular_mode_0644(self) -> None:
+        for index, relative in enumerate(validator.REQUIRED_DEPLOY_INSTALL_FILES):
+            member_name = f"{RELEASE_SLUG}/{relative}"
+            missing = self.root / f"missing-deploy-source-{index}.tar.gz"
+            builder = ArchiveBuilder(missing)
+            builder.entries = [
+                entry for entry in builder.entries if entry[0].name != member_name
+            ]
+            builder.write()
+            with self.assertRaisesRegex(
+                validator.ArtifactError,
+                "missing required file|omits a parent directory",
+            ):
+                validator.validate_archive(missing, release_slug=RELEASE_SLUG)
+
+            empty = self.root / f"empty-deploy-source-{index}.tar.gz"
+            builder = ArchiveBuilder(empty)
+            for entry_index, (member, _content) in enumerate(builder.entries):
+                if member.name == member_name:
+                    member.size = 0
+                    builder.entries[entry_index] = (member, b"")
+                    break
+            builder.write()
+            with self.assertRaisesRegex(validator.ArtifactError, "required deploy content"):
+                validator.validate_archive(empty, release_slug=RELEASE_SLUG)
+
+            wrong_mode = self.root / f"wrong-mode-deploy-source-{index}.tar.gz"
+            builder = ArchiveBuilder(wrong_mode)
+            for member, _content in builder.entries:
+                if member.name == member_name:
+                    member.mode = 0o755
+                    break
+            builder.write()
+            with self.assertRaisesRegex(validator.ArtifactError, "release deploy source mode"):
+                validator.validate_archive(wrong_mode, release_slug=RELEASE_SLUG)
 
     def test_rollback_state_is_reserved_for_the_installer(self) -> None:
         artifact = self.root / "rollback-state.tar.gz"

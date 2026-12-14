@@ -819,6 +819,11 @@ run_initial_systemd_candidate() {
     >/dev/null 2>/dev/null
 }
 
+report_systemd_candidate_install_failure() {
+  printf 'RELEASE_INSTALL_DIAG schema=1 status=failed class=layout stage=runtime_prepare exit_status=1 release_slug=%s\n' \
+    "$PUBLIC_RELEASE_SLUG" >&2
+}
+
 run_live_qa_reconcile() {
   local supervisor_deadline_ns now_ns remaining_ns reserve_ns budget_seconds child_status
   local started_ns finished_ns elapsed_ns
@@ -2786,12 +2791,22 @@ if [[ "$phase" == "activation-pending" ]]; then
   # clean first install performs its persistent activation only after smoke
   # has passed and the durable systemd-activation-pending phase is recorded.
   if [[ "$INITIAL_INSTALL" -eq 1 ]]; then
-    PLATFORM_ENABLE_SYSTEMD_UNITS=0 PLATFORM_SYSTEMD_SOURCE_DIR="$CANDIDATE/deploy/systemd" \
-      run_initial_systemd_candidate "$TOOLS_DIR/platform_install_systemd_units.sh"
+    if ! PLATFORM_ENABLE_SYSTEMD_UNITS=0 \
+      PLATFORM_SYSTEMD_SOURCE_DIR="$CANDIDATE/deploy/systemd" \
+      PLATFORM_DEPLOY_SOURCE_DIR="$CANDIDATE/deploy" \
+      run_initial_systemd_candidate "$TOOLS_DIR/platform_install_systemd_units.sh"; then
+      report_systemd_candidate_install_failure
+      exit 1
+    fi
   else
     candidate_env
-    PLATFORM_ENABLE_SYSTEMD_UNITS=0 PLATFORM_SYSTEMD_SOURCE_DIR="$CANDIDATE/deploy/systemd" \
-      "$TOOLS_DIR/platform_install_systemd_units.sh" >/dev/null 2>/dev/null
+    if ! PLATFORM_ENABLE_SYSTEMD_UNITS=0 \
+      PLATFORM_SYSTEMD_SOURCE_DIR="$CANDIDATE/deploy/systemd" \
+      PLATFORM_DEPLOY_SOURCE_DIR="$CANDIDATE/deploy" \
+      "$TOOLS_DIR/platform_install_systemd_units.sh" >/dev/null 2>/dev/null; then
+      report_systemd_candidate_install_failure
+      exit 1
+    fi
   fi
   timing_record restart start
   run_systemctl restart deadlock-api deadlock-worker deadlock-web \
@@ -2841,8 +2856,13 @@ if [[ "$phase" == "systemd-activation-pending" ]]; then
     public_status failed systemd >&2
     exit 1
   }
-  PLATFORM_ENABLE_SYSTEMD_UNITS=1 PLATFORM_SYSTEMD_SOURCE_DIR="$CANDIDATE/deploy/systemd" \
-    run_initial_systemd_candidate "$TOOLS_DIR/platform_install_systemd_units.sh"
+  if ! PLATFORM_ENABLE_SYSTEMD_UNITS=1 \
+    PLATFORM_SYSTEMD_SOURCE_DIR="$CANDIDATE/deploy/systemd" \
+    PLATFORM_DEPLOY_SOURCE_DIR="$CANDIDATE/deploy" \
+    run_initial_systemd_candidate "$TOOLS_DIR/platform_install_systemd_units.sh"; then
+    report_systemd_candidate_install_failure
+    exit 1
+  fi
   run_systemctl restart deadlock-api deadlock-worker deadlock-web \
     >/dev/null 2>/dev/null || {
     public_status failed service_state >&2

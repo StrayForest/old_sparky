@@ -2687,6 +2687,11 @@ else:
             helper.parent.mkdir(parents=True, exist_ok=True)
             helper.write_text("# candidate migration helper fixture\n")
             helper.chmod(0o644)
+        for relative in platform_validate_release_artifact.REQUIRED_DEPLOY_INSTALL_FILES:
+            source = release / relative
+            source.parent.mkdir(parents=True, exist_ok=True)
+            source.write_text("# required release deploy source fixture\n")
+            source.chmod(0o644)
         self.add_liveqa_runtime(release)
         for tool_name in RELEASE_HELPER_NAMES:
             helper = release / "tools" / tool_name
