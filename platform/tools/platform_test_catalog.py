@@ -754,10 +754,10 @@ TEST_CONTOUR_OVERRIDES: Mapping[tuple[str, str, str], str] = {
 EXPECTED_SNAPSHOT: Mapping[str, object] = {
     "module_count": 187,
     "module_digest": "eccc1c204da2665e100ae49e13f9c3e65f12c156350e27fce4c741d2ee6da3dc",
-    "test_count": 2700,
-    "test_id_digest": "7fc050c9e9c9c48180c3edb36f123e84e397dbb9c6ef1b5b99f080ea35979ba3",
-    "backend_test_count": 2615,
-    "backend_test_id_digest": "108bc8b866a4adf0b1da729b1fb5f237f91a3dab2ab5352d77ed02e36fa2bfb0",
+    "test_count": 2707,
+    "test_id_digest": "80c30d7d0688fd313e8eea4ba9f7588ac13fccca6ca0cbcee015e0c0d91fbc1b",
+    "backend_test_count": 2622,
+    "backend_test_id_digest": "421be38cfb810c5a06ff6e3734bbf21ac9e3d2913dd72f0fbcbff20b1a7f9e2d",
     "verification_test_count": 85,
     "verification_test_id_digest": "2915ea5c1daf7bb80336a206d66972e2cf015a7b66b325463d8da2e65eba2e0e",
     "verification_classifier_test_count": 46,
@@ -773,7 +773,7 @@ CONTOUR_RATIONALE: Mapping[str, str] = {
     "backend-unit": "pure unit/domain/backend behavior without external operator resources",
     "backend-tool-contract": "hermetic repository tools, backup restore diagnostics, source-bound artifact proofs and read-only release-capture diagnostics without root-owned host state",
     "backend-integration": "PostgreSQL/Redis workflows and concurrency behavior",
-    "backend-privileged": "root/service-identity, release/install/systemd, artifact ownership, privileged wrappers, candidate transaction ordering, root-owned candidate acceptance receipts, isolated Nginx public-gate and C-rendered application-vhost integration with fail-closed Nginx/OpenSSL prerequisites, verified ephemeral scratch PostgreSQL diagnostics, root-owned API plan-directory permission fixtures and API/worker service-recovery fixtures",
+    "backend-privileged": "root/service-identity, release/install/systemd, artifact ownership, privileged wrappers, candidate transaction ordering, root-owned candidate acceptance receipts, isolated Nginx public-gate and C-rendered application-vhost integration with fail-closed Nginx/OpenSSL prerequisites, verified ephemeral scratch PostgreSQL diagnostics, root-owned API plan-directory permission fixtures, API/worker service-recovery fixtures and exact candidate service identity checks",
     "performance-contract": "deterministic load, observer and acceptance contracts",
     VERIFICATION_CONTOUR: "registry, workflow and profile ownership self-tests",
 }
@@ -799,8 +799,8 @@ EXPECTED_CONTOUR_SNAPSHOT: Mapping[str, Mapping[str, object]] = {
     "backend-privileged": {
         "module_count": 35,
         "module_digest": "f2f29e4f33abadb314ec5d8d4b4b7ec274acf84526994d694d05282330e6d742",
-        "test_count": 879,
-        "test_id_digest": "f3786fe829828ead494c2ed1d00ef12f772a4ae486e5a9c8aa48ccc3f66be0e1",
+        "test_count": 886,
+        "test_id_digest": "59842b6138e4e5daf9f22873a30cc62fc1a0d9290fca7980b3eb9817f90796e3",
     },
     "performance-contract": {
         "module_count": 13,

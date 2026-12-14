@@ -76,7 +76,7 @@ certificate for the pinned loopback endpoint. The application vhost source
 remains unchanged. The post-open edge monitor is GET-only and informational;
 failure cannot fail or roll back a passed release. Worker drain is cleanup;
 replay does not claim completion. CDN caches may converge later, but candidate
-bytes are unreachable before gate opening.
+bytes are unreachable before gate opening. During rollback `prepared`, candidate-mode closed-config validation is allowed only for the exact failed P lineage after the archived forward receipt/journal, P acceptance/release, C-rendered/installed Nginx files, closed snippet, `nginx -t`, bound generation, and local 503 probes all match; missing or drifting evidence fails closed on the maintenance path.
 Before stop, C binds the dedicated unit/digest, cgroup root/slice/group inodes, and complete cgroup PID/start-time set, which must match the serving master/workers; unsupported or changing identity aborts before mutation. `closing` durably binds this snapshot; `closed`/`opened` schemas are unchanged. After stop, empty `ControlGroup` requires the snapshot, absent or same-inode empty group, gone processes, and no public 80/443/8443 listeners. C repeats checks before starting closed config and probing maintenance routes, while the old app is intact and before quiesce/runtime changes. Resume requires matching transaction/quiesce receipts. Legacy `closing` without a snapshot cannot prove an inactive generation; retain its journal and fail closed. Never infer an empty cgroup or bypass locked recovery.
 Only a persisted closed receipt plus live 503 probes establishes maintenance
 closure. A failure before the vhost switch can leave an unused snippet on disk

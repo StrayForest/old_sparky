@@ -88,6 +88,30 @@ report_candidate_gate_failure() {
   esac
 }
 
+forward_public_gate_stage_diagnostic() {
+  local output="$1" line phase bytes encoded
+  # The diagnostic helper is trusted code, but only its closed phase enum and
+  # bounded root-private detail record may reach the candidate sink. Never
+  # forward its raw exception text or command output.
+  [[ "${#output}" -le 8192 ]] || return 0
+  while IFS= read -r line; do
+    if [[ "$line" =~ ^RELEASE_GATE_DIAG\ schema=1\ status=failed\ phase=([a-z_]+)$ ]]; then
+      phase="${BASH_REMATCH[1]}"
+      case "$phase" in
+        stage_candidate_precondition|stage_candidate_binding|stage_candidate_acceptance|stage_candidate_config|stage_nginx_config_test|stage_nginx_effective_dump|stage_nginx_reload|stage_nginx_worker_drain|stage_closed_origin_probe|stage_private_origin_probe|stage_receipt_write)
+          printf 'RELEASE_GATE_DIAG schema=1 status=failed phase=%s\n' "$phase" >&2
+          ;;
+      esac
+    elif [[ "$line" =~ ^RELEASE_GATE_PRIVATE_DETAIL\ schema=1\ kind=(validator_error|command_stderr)\ bytes=([0-9]{1,4})\ truncated=(true|false)\ base64=([A-Za-z0-9+/=]*)$ ]]; then
+      bytes="${BASH_REMATCH[2]}"
+      encoded="${BASH_REMATCH[4]}"
+      if (( bytes <= 2048 )) && (( ${#encoded} <= 2732 )); then
+        printf '%s\n' "$line" >&2
+      fi
+    fi
+  done <<< "$output"
+}
+
 public_gate_receipt_snapshot() {
   /usr/bin/python3 -I - "$1" <<'PY'
 import hashlib
@@ -2962,15 +2986,18 @@ if [[ "$phase" == "nginx-pending" ]]; then
   expected_current="${CURRENT_BEFORE:-none}"
   expected_previous="$(printf '%s' "$TRANSACTION_JSON" | json_field previous_before)"
   expected_previous="${expected_previous:-none}"
-  /usr/bin/python3 -I -B "$PUBLIC_GATE_TOOL" stage-candidate-public \
+  if stage_gate_output="$(/usr/bin/python3 -I -B "$PUBLIC_GATE_TOOL" stage-candidate-public \
     --app-dir "$APP_DIR" --expected-current "$expected_current" \
     --expected-previous "$expected_previous" \
     --candidate-release "$CANDIDATE" --transaction-state "$TRANSACTION_STATE" \
     --receipt "$SHARED_DIR/.release-public-gate.json" --drain-timeout-seconds 120 \
-    >/dev/null 2>/dev/null || {
+    --diagnostic 2>&1)"; then
+    :
+  else
+    forward_public_gate_stage_diagnostic "$stage_gate_output"
       public_status failed candidate_gate >&2
       exit 1
-    }
+  fi
   /usr/bin/python3 -I "$TRANSACTION_TOOL" record-candidate-public-stage \
     --state "$TRANSACTION_STATE" \
     --stage-receipt "$SHARED_DIR/.release-public-gate-stage.json" \

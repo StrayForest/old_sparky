@@ -64,6 +64,17 @@ GATE_DIAGNOSTIC_PHASES = frozenset({
     "closed_receipt_write",
     "verify_closed_precondition",
     "verify_closed_generation",
+    "stage_candidate_precondition",
+    "stage_candidate_binding",
+    "stage_candidate_acceptance",
+    "stage_candidate_config",
+    "stage_nginx_config_test",
+    "stage_nginx_effective_dump",
+    "stage_nginx_reload",
+    "stage_nginx_worker_drain",
+    "stage_closed_origin_probe",
+    "stage_private_origin_probe",
+    "stage_receipt_write",
     "unknown",
 })
 GATE_DIAGNOSTIC_ENABLED = False
@@ -2231,41 +2242,9 @@ def _handoff_closed_forward_install(
     *, current: Path, previous: Path,
 ) -> dict[str, Any]:
     """Bind an already-closed failed P activation to its typed P-to-E rollback."""
-    forward_digest = state.get("forward_install_journal_sha256")
-    if not _is_hex(forward_digest, (64,)):
-        raise GateError("Pending-install rollback has no content-addressed forward journal")
-    forward_path = app / "shared" / "forward-release-evidence" / f"{forward_digest}.json"
-    forward_raw, forward_stat = _read_regular(forward_path, expected_owner=0)
-    if (stat.S_IMODE(forward_stat.st_mode) != 0o600 or forward_stat.st_nlink != 1
-            or _sha256(forward_raw) != forward_digest):
-        raise GateError("Archived forward install journal identity is unsafe")
-    try:
-        forward = json.loads(forward_raw, object_pairs_hook=_json_no_duplicates)
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise GateError("Archived forward install journal is malformed") from exc
-    old_receipt_digest = _sha256(raw)
-    if (not isinstance(forward, dict) or forward.get("operation") != "install"
-            or forward.get("recovery_authorized_from_phase") not in {
-                "activation-pending", "services-restarted", "nginx-pending", "host-smoke-passed",
-                "nginx-applied", "smoke-passed", "systemd-activation-pending", "systemd-activated",
-                "activation-committed",
-            }
-            or forward.get("public_gate_receipt_sha256") != old_receipt_digest
-            or forward.get("public_gate_operation_id") != receipt.get("operation_id")
-            or receipt.get("state") != "closed" or receipt.get("operation") != "install"
-            or receipt.get("candidate_release") != forward.get("candidate_release")
-            or receipt.get("candidate_source_sha") != forward.get("candidate_source_sha")
-            or receipt.get("candidate_artifact_sha256") != forward.get("candidate_artifact_sha256")
-            or receipt.get("candidate_ci_receipt_sha256") != forward.get("candidate_ci_receipt_sha256")
-            or receipt.get("baseline_ci_receipt_sha256") != forward.get("baseline_ci_receipt_sha256")
-            or receipt.get("baseline_compatibility_receipt_sha256") != forward.get("baseline_compatibility_receipt_sha256")
-            or receipt.get("quiesce_state_sha256") != forward.get("public_gate_quiesce_sha256")
-            or _pointer_target(app, "current") != current or _pointer_target(app, "previous") != previous
-            or current.name != Path(cast(str, forward.get("candidate_release"))).name
-            or previous != Path(cast(str, forward.get("current_before")))):
-        raise GateError("Closed P gate and saved forward journal do not bind the live P/E pair")
-    current_vhost_identity = _file_identity(VHOST_AVAILABLE)
-    candidate_vhost_active = receipt.get("maintenance_vhost_identity") != current_vhost_identity
+    forward, candidate_vhost_active, old_receipt_digest = _closed_forward_install_binding(
+        app, state, receipt, raw, current=current, previous=previous,
+    )
     if _read_regular(PUBLIC_GATE_SNIPPET, expected_owner=0)[0] != PUBLIC_GATE_CLOSED_BYTES:
         raise GateError("Closed forward gate snippet drifted before rollback handoff")
     if candidate_vhost_active:
@@ -2324,6 +2303,109 @@ def _handoff_closed_forward_install(
     }
     _atomic_private_json(app / "shared" / ".release-public-gate.json", handed)
     return handed
+
+
+def _closed_forward_install_binding(
+    app: Path, state: dict[str, Any], receipt: dict[str, Any], raw: bytes,
+    *, current: Path, previous: Path,
+) -> tuple[dict[str, Any], bool, str]:
+    """Validate the immutable install lineage and identify an exact P vhost behind CLOSED."""
+    forward_digest = state.get("forward_install_journal_sha256")
+    if not _is_hex(forward_digest, (64,)):
+        raise GateError("Pending-install rollback has no content-addressed forward journal")
+    forward_path = app / "shared" / "forward-release-evidence" / f"{forward_digest}.json"
+    forward_raw, forward_stat = _read_regular(forward_path, expected_owner=0)
+    if (stat.S_IMODE(forward_stat.st_mode) != 0o600 or forward_stat.st_nlink != 1
+            or _sha256(forward_raw) != forward_digest):
+        raise GateError("Archived forward install journal identity is unsafe")
+    try:
+        forward = json.loads(forward_raw, object_pairs_hook=_json_no_duplicates)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise GateError("Archived forward install journal is malformed") from exc
+    old_receipt_digest = _sha256(raw)
+    if (not isinstance(forward, dict) or forward.get("operation") != "install"
+            or forward.get("recovery_authorized_from_phase") not in {
+                "activation-pending", "services-restarted", "nginx-pending", "host-smoke-passed",
+                "nginx-applied", "smoke-passed", "systemd-activation-pending", "systemd-activated",
+                "activation-committed",
+            }
+            or forward.get("public_gate_receipt_sha256") != old_receipt_digest
+            or forward.get("public_gate_operation_id") != receipt.get("operation_id")
+            or receipt.get("state") != "closed" or receipt.get("operation") != "install"
+            or receipt.get("candidate_release") != forward.get("candidate_release")
+            or receipt.get("candidate_source_sha") != forward.get("candidate_source_sha")
+            or receipt.get("candidate_artifact_sha256") != forward.get("candidate_artifact_sha256")
+            or receipt.get("candidate_ci_receipt_sha256") != forward.get("candidate_ci_receipt_sha256")
+            or receipt.get("baseline_ci_receipt_sha256") != forward.get("baseline_ci_receipt_sha256")
+            or receipt.get("baseline_compatibility_receipt_sha256") != forward.get("baseline_compatibility_receipt_sha256")
+            or receipt.get("quiesce_state_sha256") != forward.get("public_gate_quiesce_sha256")
+            or _pointer_target(app, "current") != current or _pointer_target(app, "previous") != previous
+            or current.name != Path(cast(str, forward.get("candidate_release"))).name
+            or previous != Path(cast(str, forward.get("current_before")))):
+        raise GateError("Closed P gate and saved forward journal do not bind the live P/E pair")
+    current_vhost_identity = _file_identity(VHOST_AVAILABLE)
+    candidate_vhost_active = receipt.get("maintenance_vhost_identity") != current_vhost_identity
+    return forward, candidate_vhost_active, old_receipt_digest
+
+
+def _verified_closed_forward_candidate(
+    app: Path, state: dict[str, Any], receipt: dict[str, Any],
+) -> bool:
+    """Prove a rollback-prepared closed P vhost before using candidate dump rules."""
+    if state.get("operation") != "rollback" or state.get("phase") != "prepared":
+        return False
+    if receipt.get("operation") != "rollback" or receipt.get("state") != "closed":
+        return False
+    closed_digest = receipt.get("closed_receipt_sha256")
+    if not _is_hex(closed_digest, (64,)):
+        raise GateError("Rollback closed gate has no forward install receipt digest")
+    archived_path = app / "shared" / "public-gate-receipts" / f"{closed_digest}.json"
+    try:
+        archived_raw, archived_info = _read_regular(archived_path, expected_owner=0)
+    except GateError as exc:
+        raise GateError("Rollback closed gate has no archived forward install receipt") from exc
+    if (
+        stat.S_IMODE(archived_info.st_mode) != 0o600
+        or archived_info.st_nlink != 1
+        or _sha256(archived_raw) != closed_digest
+    ):
+        raise GateError("Archived forward install receipt identity is unsafe")
+    # Validate the archived receipt with the same closed schema and identity
+    # checks used for the live canonical receipt. Its content hash alone does
+    # not make an otherwise malformed receipt valid lineage evidence.
+    try:
+        archived_receipt = _load_receipt(archived_path)
+    except GateError as exc:
+        raise GateError("Archived forward install receipt is malformed") from exc
+    if (
+        not isinstance(archived_receipt, dict)
+        or archived_receipt.get("operation") != "install"
+        or archived_receipt.get("state") != "closed"
+        or receipt.get("candidate_release") != receipt.get("previous_before")
+        or Path(cast(str, receipt.get("current_before"))) != Path(cast(str, archived_receipt.get("candidate_release")))
+        or Path(cast(str, receipt.get("previous_before"))) != Path(cast(str, archived_receipt.get("current_before")))
+    ):
+        raise GateError("Rollback gate does not bind the exact forward P/E pointer pair")
+    current = Path(cast(str, receipt.get("current_before")))
+    previous = Path(cast(str, receipt.get("previous_before")))
+    forward, candidate_vhost_active, _ = _closed_forward_install_binding(
+        app, state, archived_receipt, archived_raw, current=current, previous=previous,
+    )
+    if not candidate_vhost_active:
+        return False
+    prior_candidate = Path(cast(str, forward.get("candidate_release")))
+    try:
+        _verify_staged_candidate(prior_candidate, str(forward.get("candidate_source_sha", "")))
+        _candidate_acceptance_receipt(app, forward, prior_candidate)
+        _source_sha, _dependency_sha, rendered, _vhost_sha, _renderer_sha = _candidate_config_inputs(prior_candidate)
+        _verify_candidate_configs_installed(prior_candidate, rendered)
+    except Exception as exc:
+        raise GateError("Rollback closed P vhost is not the exact trusted forward candidate") from exc
+    if receipt.get("maintenance_vhost_identity") != _file_identity(VHOST_AVAILABLE):
+        raise GateError("Rollback closed P vhost identity differs from its receipt")
+    if _read_regular(PUBLIC_GATE_SNIPPET, expected_owner=0)[0] != PUBLIC_GATE_CLOSED_BYTES:
+        raise GateError("Rollback closed P gate snippet is not exactly closed")
+    return True
 
 
 def _candidate_acceptance_receipt(app: Path, transaction: dict[str, Any], candidate: Path) -> dict[str, Any]:
@@ -2469,6 +2551,7 @@ def stage_candidate_public(
     receipt_path: Path,
     drain_timeout_seconds: int,
 ) -> dict[str, Any]:
+    _set_gate_diagnostic_phase("stage_candidate_precondition")
     if os.geteuid() != 0:
         raise GateError("Public gate operations require root")
     if not 1 <= drain_timeout_seconds <= MAX_DRAIN_TIMEOUT:
@@ -2501,6 +2584,7 @@ def stage_candidate_public(
     # pointer activation. The receipt still binds the immutable before-state,
     # while the live topology must be the exact post-switch candidate pair.
     _verify_post_switch_pointers(app, gate_receipt)
+    _set_gate_diagnostic_phase("stage_candidate_binding")
     closed_bytes, _ = _read_regular(receipt_path, expected_owner=0)
     closed_digest = _sha256(closed_bytes)
     _validate_transaction_gate_binding(
@@ -2517,8 +2601,10 @@ def stage_candidate_public(
         or target_ci_receipt != gate_receipt.get("candidate_ci_receipt_sha256")
     ):
         raise GateError("Transaction candidate source/artifact identity differs")
+    _set_gate_diagnostic_phase("stage_candidate_acceptance")
     _candidate_acceptance_receipt(app, transaction, candidate)
 
+    _set_gate_diagnostic_phase("stage_candidate_config")
     _check_gate_snippet_closed()
     candidate_vhost = candidate / "deploy" / "nginx" / "deadlock-platform.conf"
     vhost_source, _ = _read_regular(candidate_vhost, expected_owner=0)
@@ -2537,16 +2623,23 @@ def stage_candidate_public(
     _static_tree_digest(candidate)
     _check_gate_snippet_closed()
     _verify_candidate_configs_installed(candidate, rendered_vhost)
+    _set_gate_diagnostic_phase("stage_nginx_config_test")
     _run([NGINX_BIN, "-t"], timeout=30)
+    _set_gate_diagnostic_phase("stage_nginx_effective_dump")
     effective_sha256, inventory = _check_config_dump(maintenance=True, candidate=True)
     _check_gate_snippet_closed()
     old_workers = _workers(_master_pid())
+    _set_gate_diagnostic_phase("stage_nginx_reload")
     _run([NGINX_BIN, "-s", "reload"], timeout=30)
+    _set_gate_diagnostic_phase("stage_nginx_worker_drain")
     _wait_for_drain(old_workers, drain_timeout_seconds)
+    _set_gate_diagnostic_phase("stage_closed_origin_probe")
     _local_probes()
     _check_gate_snippet_closed()
+    _set_gate_diagnostic_phase("stage_private_origin_probe")
     _private_candidate_listener_probe(candidate)
     effective_sha256, inventory = _check_config_dump(maintenance=True, candidate=True)
+    _set_gate_diagnostic_phase("stage_receipt_write")
     digests = _candidate_stage_digests(
         candidate,
         effective_dump_sha256=effective_sha256,
@@ -3025,10 +3118,19 @@ def verify_closed(
     )
     if expected_vhost_identity != _file_identity(VHOST_AVAILABLE):
         raise GateError("Maintenance vhost identity drifted after closure")
+    active_vhost, _active_vhost_info = _read_regular(VHOST_AVAILABLE, expected_owner=0)
+    closed_candidate_config = False
+    if active_vhost != render_maintenance_config():
+        # A failed forward P install can leave its exact candidate vhost
+        # installed behind the already-closed snippet. During the typed
+        # rollback's prepared phase, accept that topology only when the
+        # rollback receipt, archived forward CLOSED receipt, forward journal,
+        # candidate acceptance and installed C-rendered files all agree.
+        closed_candidate_config = _verified_closed_forward_candidate(app, state, receipt)
     _check_enabled_link()
     _set_gate_diagnostic_phase("verify_closed_generation")
     _run([NGINX_BIN, "-t"], timeout=30)
-    _check_config_dump(maintenance=True)
+    _check_config_dump(maintenance=True, candidate=closed_candidate_config)
     proof = (
         reclose_marker["generation_stop_proof"]
         if reclose_marker is not None and reclose_marker.get("state") == "closed"
@@ -4065,6 +4167,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             command.add_argument("--diagnostic", action="store_true")
         elif name == "stage-candidate-public":
             command.add_argument("--drain-timeout-seconds", type=int, required=True)
+            command.add_argument("--diagnostic", action="store_true")
         elif name == "open":
             command.add_argument("--candidate-pass-receipt", type=Path, required=True)
             command.add_argument("--drain-timeout-seconds", type=int, default=120)

@@ -1112,7 +1112,12 @@ def _bounded_command(argv: list[str], *, maximum: int, timeout: int = 30) -> tup
                 process.stdout.close()
 
 
-def _parse_show_fields(output: str, expected: tuple[str, ...]) -> dict[str, str]:
+def _parse_show_fields(
+    output: str,
+    expected: tuple[str, ...],
+    *,
+    optional_empty: tuple[str, ...] = (),
+) -> dict[str, str]:
     if not isinstance(output, str) or len(output.encode("ascii", errors="strict")) > 32 * 1024:
         raise StateError("systemd properties are malformed")
     fields: dict[str, str] = {}
@@ -1126,19 +1131,29 @@ def _parse_show_fields(output: str, expected: tuple[str, ...]) -> dict[str, str]
             raise StateError("systemd properties are malformed")
         else:
             fields[key] = value
-    if set(fields) != set(expected):
+    missing = set(expected) - set(fields)
+    if set(fields) - set(expected) or missing - set(optional_empty):
         raise StateError("systemd properties are incomplete")
+    for key in optional_empty:
+        fields.setdefault(key, "")
     return fields
 
 
 def _fixed_show(unit: str, properties: tuple[str, ...]) -> dict[str, str]:
     status, output = _bounded_command(
-        [SYSTEMCTL_PATH, "show", unit, "--no-pager", "--property=" + ",".join(properties)],
+        [SYSTEMCTL_PATH, "show", "--all", unit, "--no-pager", "--property=" + ",".join(properties)],
         maximum=32 * 1024,
     )
     if status != 0:
         raise StateError("fixed systemd unit properties are unavailable")
-    return _parse_show_fields(output, properties)
+    optional_empty = ("EnvironmentFiles",) if "EnvironmentFiles" in properties else ()
+    return _parse_show_fields(output, properties, optional_empty=optional_empty)
+
+
+def _require_no_environment_files(properties: dict[str, str]) -> None:
+    value = properties.get("EnvironmentFiles")
+    if value not in {"", "-", "[]"}:
+        raise StateError("systemd environment-file configuration is unexpected")
 
 
 def _fixed_jobs() -> list[tuple[str, str, str, str]]:
@@ -1479,11 +1494,11 @@ def candidate_unit_config_digest(app_dir: Path) -> str:
     """
     service_properties = (
         "Id", "FragmentPath", "DropInPaths", "NeedDaemonReload", "LoadState", "User", "Group",
-        "WorkingDirectory", "ExecStart", "EnvironmentFiles",
+        "WorkingDirectory", "ExecStart", "Environment", "EnvironmentFiles",
     )
     runtime_service_properties = (
         "Id", "FragmentPath", "DropInPaths", "NeedDaemonReload", "LoadState", "ActiveState", "SubState",
-        "User", "Group", "WorkingDirectory", "ExecStart", "EnvironmentFiles",
+        "User", "Group", "WorkingDirectory", "ExecStart", "Environment", "EnvironmentFiles",
     )
     timer_properties = (
         "Id", "FragmentPath", "DropInPaths", "NeedDaemonReload", "LoadState", "ActiveState", "SubState",
@@ -1525,6 +1540,8 @@ def candidate_unit_config_digest(app_dir: Path) -> str:
                 or observed.get("NeedDaemonReload", "no") != "no"
                 or (unit in timer_targets and observed.get("Unit") != timer_targets[unit])):
             raise StateError("Installed service unit path or drop-in inventory is unexpected")
+        if unit in {"deadlock-api.service", "deadlock-web.service", "deadlock-worker.service"}:
+            _require_no_environment_files(observed)
         raw = _read_cloudflare_source_file(expected_path, maximum=128 * 1024, label="installed service unit")
         info = expected_path.lstat()
         if stat.S_IMODE(info.st_mode) != 0o644:

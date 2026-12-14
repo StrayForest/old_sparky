@@ -124,9 +124,13 @@ def _write_content_addressed(path: Path, raw: bytes) -> None:
 
 
 def _systemctl_properties(unit: str) -> dict[str, str]:
+    requested = (
+        "LoadState", "ActiveState", "SubState", "MainPID", "FragmentPath", "DropInPaths",
+        "User", "Group", "WorkingDirectory", "ExecStart", "Environment", "EnvironmentFiles", "UnitFileState",
+    )
     result = subprocess.run(
-        ["/usr/bin/systemctl", "show", unit, "--no-pager",
-         "--property=LoadState,ActiveState,SubState,MainPID,FragmentPath,DropInPaths,User,Group,WorkingDirectory,ExecStart,EnvironmentFiles,UnitFileState"],
+        ["/usr/bin/systemctl", "show", "--all", unit, "--no-pager",
+         "--property=" + ",".join(requested)],
         capture_output=True, text=True, check=False, timeout=10,
         env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C", "LC_ALL": "C"},
     )
@@ -135,10 +139,100 @@ def _systemctl_properties(unit: str) -> dict[str, str]:
     properties: dict[str, str] = {}
     for line in result.stdout.splitlines():
         key, separator, value = line.partition("=")
-        if not separator or key in properties:
+        if not separator or key not in requested or key in properties:
             raise HostSmokeError("systemd unit state is malformed")
         properties[key] = value
+    missing = set(requested) - set(properties)
+    if missing - {"EnvironmentFiles"}:
+        raise HostSmokeError("systemd unit state is incomplete")
+    properties.setdefault("EnvironmentFiles", "")
     return properties
+
+
+def _environment_value(props: dict[str, str], name: str, expected: str) -> bool:
+    """Require one exact systemd Environment assignment without exposing values."""
+    assignments = props.get("Environment", "")
+    if not isinstance(assignments, str):
+        return False
+    found = [token.partition("=") for token in assignments.split()
+             if token.partition("=")[0] == name]
+    return len(found) == 1 and found[0][1] == "=" and found[0][2] == expected
+
+
+def _service_environment_valid(props: dict[str, str], expected: dict[str, str]) -> bool:
+    return (
+        props.get("EnvironmentFiles") in ("", "-", "[]")
+        and all(_environment_value(props, name, value) for name, value in expected.items())
+    )
+
+
+def _service_unit_identity_valid(props: dict[str, str], owner: str) -> bool:
+    return (
+        props.get("LoadState") == "loaded"
+        and props.get("ActiveState") == "active"
+        and props.get("SubState") == "running"
+        and props.get("User") == owner
+        and props.get("Group") == owner
+        and props.get("DropInPaths") in ("", "-", "[]")
+        and props.get("WorkingDirectory") == str(APP_DIR / "current")
+    )
+
+
+def _process_environment_valid(environment: list[bytes], expected: dict[str, str]) -> bool:
+    values: dict[str, list[bytes]] = {name: [] for name in expected}
+    for raw in environment:
+        key, separator, value = raw.partition(b"=")
+        if not separator:
+            continue
+        try:
+            name = key.decode("ascii")
+        except UnicodeDecodeError:
+            continue
+        if name in values:
+            values[name].append(value)
+    return all(values[name] == [value.encode("ascii")] for name, value in expected.items())
+
+
+def _service_process_cwd(candidate: Path, unit: str) -> Path:
+    try:
+        release = candidate.resolve(strict=True)
+        metadata = candidate.lstat()
+    except OSError as exc:
+        raise HostSmokeError("candidate release directory is unavailable") from exc
+    if (not candidate.is_absolute() or candidate != release
+            or candidate.parent != APP_DIR / "releases"
+            or not stat.S_ISDIR(metadata.st_mode) or stat.S_ISLNK(metadata.st_mode)
+            or stat.S_IMODE(metadata.st_mode) & 0o022):
+        raise HostSmokeError("candidate release directory identity is unsafe")
+    if unit != "deadlock-web.service":
+        return release
+    parts = ("apps", "platform_web", ".next", "standalone")
+    current = release
+    for part in parts:
+        current = current / part
+        try:
+            info = current.lstat()
+        except OSError as exc:
+            raise HostSmokeError("candidate web standalone directory is unavailable") from exc
+        if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                or info.st_uid != metadata.st_uid or info.st_gid != metadata.st_gid
+                or stat.S_IMODE(info.st_mode) & 0o022):
+            raise HostSmokeError("candidate web standalone directory identity is unsafe")
+    server = current / "server.js"
+    try:
+        server_info = server.lstat()
+    except OSError as exc:
+        raise HostSmokeError("candidate web standalone entrypoint is unavailable") from exc
+    if (not stat.S_ISREG(server_info.st_mode) or stat.S_ISLNK(server_info.st_mode)
+            or server_info.st_uid != metadata.st_uid or server_info.st_gid != metadata.st_gid
+            or stat.S_IMODE(server_info.st_mode) & 0o022):
+        raise HostSmokeError("candidate web standalone entrypoint identity is unsafe")
+    return current
+
+
+def _validate_service_process_cwd(candidate: Path, unit: str, process_cwd: Path) -> None:
+    if process_cwd != _service_process_cwd(candidate, unit):
+        raise HostSmokeError("final production service process is not the candidate release")
 
 
 def _service_identity(candidate: Path) -> tuple[dict[str, dict[str, str]], bool]:
@@ -151,10 +245,7 @@ def _service_identity(candidate: Path) -> tuple[dict[str, dict[str, str]], bool]
     profiler_clear = True
     for unit, (owner, entrypoint, env_name) in expected.items():
         props = _systemctl_properties(unit)
-        if (props.get("LoadState") != "loaded" or props.get("ActiveState") != "active"
-                or props.get("SubState") != "running" or props.get("User") != owner
-                or props.get("Group") != owner or props.get("DropInPaths") not in ("", "-", "[]")
-                or props.get("WorkingDirectory") != str(APP_DIR / "current")):
+        if not _service_unit_identity_valid(props, owner):
             raise HostSmokeError("final production service configuration is not active")
         main_pid = props.get("MainPID", "")
         if not main_pid.isdecimal() or int(main_pid) <= 1:
@@ -164,11 +255,20 @@ def _service_identity(candidate: Path) -> tuple[dict[str, dict[str, str]], bool]
             environment = Path(f"/proc/{main_pid}/environ").read_bytes().split(b"\0")
         except OSError as exc:
             raise HostSmokeError("final production service process is not inspectable") from exc
-        if process_cwd != candidate.resolve(strict=True):
-            raise HostSmokeError("final production service process is not the candidate release")
+        _validate_service_process_cwd(candidate, unit, process_cwd)
         expected_env_file = str(SHARED_DIR / "env" / env_name)
-        if expected_env_file not in props.get("EnvironmentFiles", ""):
+        runtime_name = unit.removeprefix("deadlock-").removesuffix(".service")
+        expected_environment = {
+            "PLATFORM_ENV_FILE": expected_env_file,
+            "PLATFORM_SHARED_DIR": str(SHARED_DIR),
+            "PLATFORM_RUNTIME_SERVICE": runtime_name,
+        }
+        if unit == "deadlock-web.service":
+            expected_environment["NODE_ENV"] = "production"
+        if not _service_environment_valid(props, expected_environment):
             raise HostSmokeError("final production service environment file differs")
+        if not _process_environment_valid(environment, expected_environment):
+            raise HostSmokeError("final production service process environment differs")
         if entrypoint not in props.get("ExecStart", ""):
             raise HostSmokeError("final production service entrypoint differs")
         if unit == "deadlock-api.service":

@@ -33,6 +33,18 @@ assert PRODUCER_SPEC is not None and PRODUCER_SPEC.loader is not None
 PRODUCER = importlib.util.module_from_spec(PRODUCER_SPEC)
 sys.modules[PRODUCER_SPEC.name] = PRODUCER
 PRODUCER_SPEC.loader.exec_module(PRODUCER)
+SMOKE_PATH = Path(__file__).resolve().parents[1] / "tools" / "platform_candidate_host_smoke.py"
+SMOKE_SPEC = importlib.util.spec_from_file_location("platform_candidate_host_smoke", SMOKE_PATH)
+assert SMOKE_SPEC is not None and SMOKE_SPEC.loader is not None
+SMOKE = importlib.util.module_from_spec(SMOKE_SPEC)
+sys.modules[SMOKE_SPEC.name] = SMOKE
+SMOKE_SPEC.loader.exec_module(SMOKE)
+SYSTEMD_PATH = Path(__file__).resolve().parents[1] / "tools" / "platform_release_systemd_state.py"
+SYSTEMD_SPEC = importlib.util.spec_from_file_location("platform_release_systemd_state", SYSTEMD_PATH)
+assert SYSTEMD_SPEC is not None and SYSTEMD_SPEC.loader is not None
+SYSTEMD = importlib.util.module_from_spec(SYSTEMD_SPEC)
+sys.modules[SYSTEMD_SPEC.name] = SYSTEMD
+SYSTEMD_SPEC.loader.exec_module(SYSTEMD)
 
 
 def _stat(*, mode: int, uid: int = 0, nlink: int = 1, dev: int = 1, ino: int = 2) -> os.stat_result:
@@ -58,6 +70,186 @@ def _generation_identity(root: Path, group: Path, *, master_pid: int = 100) -> d
 
 
 class PlatformNginxPublicGateTests(unittest.TestCase):
+    def test_candidate_service_identity_matches_real_units_and_standalone_web_cwd(self) -> None:
+        platform_root = Path(__file__).resolve().parents[1]
+        expected = {
+            "deadlock-api.service": ("api", "api.env", "oldsparky-api"),
+            "deadlock-web.service": ("web", "web.env", "oldsparky-web"),
+            "deadlock-worker.service": ("worker", "worker.env", "oldsparky-worker"),
+        }
+        for unit, (runtime, env_name, owner) in expected.items():
+            with self.subTest(unit=unit):
+                unit_text = (platform_root / "deploy" / "systemd" / unit).read_text(encoding="utf-8")
+                service = unit_text.split("[Service]", 1)[1].split("[Install]", 1)[0]
+                self.assertFalse(any(line.startswith("EnvironmentFile=") for line in service.splitlines()))
+                assignments = [
+                    line.partition("=")[2]
+                    for line in service.splitlines()
+                    if line.startswith("Environment=")
+                ]
+                properties = {"Environment": " ".join(assignments), "EnvironmentFiles": ""}
+                shared = str(SMOKE.SHARED_DIR)
+                required = {
+                    "PLATFORM_ENV_FILE": str(SMOKE.SHARED_DIR / "env" / env_name),
+                    "PLATFORM_SHARED_DIR": shared,
+                    "PLATFORM_RUNTIME_SERVICE": runtime,
+                }
+                if unit == "deadlock-web.service":
+                    required["NODE_ENV"] = "production"
+                self.assertTrue(SMOKE._service_environment_valid(properties, required))
+                unit_properties = {
+                    "LoadState": "loaded", "ActiveState": "active", "SubState": "running",
+                    "User": owner, "Group": owner, "DropInPaths": "",
+                    "WorkingDirectory": "/opt/oldsparky/platform/current",
+                }
+                self.assertTrue(SMOKE._service_unit_identity_valid(unit_properties, owner))
+                unit_properties["DropInPaths"] = "/run/systemd/system.control/deadlock-web.service.d/50-MemoryMax.conf"
+                self.assertFalse(SMOKE._service_unit_identity_valid(unit_properties, owner))
+                process_environment = [f"{name}={value}".encode("ascii") for name, value in required.items()]
+                self.assertTrue(SMOKE._process_environment_valid(process_environment, required))
+                self.assertIn(f"User={owner}", service)
+                self.assertIn(f"Group={owner}", service)
+                self.assertIn("WorkingDirectory=/opt/oldsparky/platform/current", service)
+                self.assertIn(
+                    f"ExecStart=/opt/oldsparky/platform/current/tools/platform_run_{runtime}.sh",
+                    service,
+                )
+
+        with tempfile.TemporaryDirectory() as temporary:
+            app_dir = Path(temporary) / "platform"
+            candidate = app_dir / "releases" / "candidate"
+            standalone = candidate / "apps/platform_web/.next/standalone"
+            standalone.mkdir(parents=True)
+            (standalone / "server.js").write_text("// fixture", encoding="utf-8")
+            launcher = (platform_root / "tools" / "platform_run_web.sh").read_text(encoding="utf-8")
+            self.assertIn('cd "$PLATFORM_ROOT_DIR/apps/platform_web"', launcher)
+            self.assertIn(".next/standalone/server.js", launcher)
+            with mock.patch.object(SMOKE, "APP_DIR", app_dir):
+                self.assertEqual(SMOKE._service_process_cwd(candidate, "deadlock-web.service"), standalone)
+                SMOKE._validate_service_process_cwd(candidate, "deadlock-web.service", standalone)
+                for wrong_cwd in (
+                    candidate,
+                    candidate / "apps/platform_web",
+                    candidate / "apps/platform_web/.next",
+                ):
+                    with self.subTest(wrong_cwd=wrong_cwd), self.assertRaises(SMOKE.HostSmokeError):
+                        SMOKE._validate_service_process_cwd(candidate, "deadlock-web.service", wrong_cwd)
+                for strict_unit in ("deadlock-api.service", "deadlock-worker.service"):
+                    SMOKE._validate_service_process_cwd(candidate, strict_unit, candidate)
+                    with self.assertRaises(SMOKE.HostSmokeError):
+                        SMOKE._validate_service_process_cwd(candidate, strict_unit, standalone)
+
+            foreign = app_dir / "releases" / "other"
+            foreign_standalone = foreign / "apps/platform_web/.next/standalone"
+            foreign_standalone.mkdir(parents=True)
+            (foreign_standalone / "server.js").write_text("// foreign", encoding="utf-8")
+            with mock.patch.object(SMOKE, "APP_DIR", app_dir):
+                with self.assertRaises(SMOKE.HostSmokeError):
+                    SMOKE._validate_service_process_cwd(candidate, "deadlock-web.service", foreign_standalone)
+
+            linked = app_dir / "releases" / "linked"
+            (linked / "apps/platform_web/.next").mkdir(parents=True)
+            (linked / "apps/platform_web/.next/standalone").symlink_to(standalone, target_is_directory=True)
+            with mock.patch.object(SMOKE, "APP_DIR", app_dir):
+                with self.assertRaisesRegex(SMOKE.HostSmokeError, "standalone directory identity"):
+                    SMOKE._service_process_cwd(linked, "deadlock-web.service")
+
+            foreign_root = Path(temporary) / "foreign-release"
+            (foreign_root / "apps/platform_web/.next/standalone").mkdir(parents=True)
+            (foreign_root / "apps/platform_web/.next/standalone/server.js").write_text("// foreign", encoding="utf-8")
+            with mock.patch.object(SMOKE, "APP_DIR", app_dir):
+                with self.assertRaisesRegex(SMOKE.HostSmokeError, "release directory identity"):
+                    SMOKE._service_process_cwd(foreign_root, "deadlock-web.service")
+
+    def test_candidate_service_environment_rejects_duplicate_wrong_or_missing_binding(self) -> None:
+        expected = str(SMOKE.SHARED_DIR / "env" / "api.env")
+        props = {
+            "Environment": f"PLATFORM_ENV_FILE={expected} PLATFORM_RUNTIME_SERVICE=api",
+            "EnvironmentFiles": "",
+        }
+        self.assertTrue(SMOKE._environment_value(props, "PLATFORM_ENV_FILE", expected))
+        self.assertTrue(SMOKE._service_environment_valid(props, {"PLATFORM_ENV_FILE": expected}))
+        props["Environment"] += f" PLATFORM_ENV_FILE={expected}"
+        self.assertFalse(SMOKE._environment_value(props, "PLATFORM_ENV_FILE", expected))
+        self.assertFalse(SMOKE._service_environment_valid(props, {"PLATFORM_ENV_FILE": expected}))
+        with mock.patch.object(
+            SYSTEMD, "_bounded_command",
+            return_value=(0, "Id=deadlock-api.service\nEnvironment=PLATFORM_ENV_FILE=/expected\n"),
+        ) as bounded:
+            self.assertEqual(
+                SYSTEMD._fixed_show("deadlock-api.service", ("Id", "Environment", "EnvironmentFiles")),
+                {"Id": "deadlock-api.service", "Environment": "PLATFORM_ENV_FILE=/expected", "EnvironmentFiles": ""},
+            )
+            self.assertIn("--all", bounded.call_args.args[0])
+        SYSTEMD._require_no_environment_files({"EnvironmentFiles": ""})
+        with self.assertRaisesRegex(SYSTEMD.StateError, "environment-file configuration is unexpected"):
+            SYSTEMD._require_no_environment_files({"EnvironmentFiles": "/tmp/unexpected.env"})
+        with mock.patch.object(
+            SYSTEMD, "_bounded_command",
+            return_value=(0, "Id=deadlock-api.service\nEnvironment=PLATFORM_ENV_FILE=/expected\nEnvironmentFiles=/tmp/unexpected.env\n"),
+        ):
+            observed = SYSTEMD._fixed_show("deadlock-api.service", ("Id", "Environment", "EnvironmentFiles"))
+            with self.assertRaisesRegex(SYSTEMD.StateError, "environment-file configuration is unexpected"):
+                SYSTEMD._require_no_environment_files(observed)
+        with mock.patch.object(SYSTEMD, "_bounded_command", return_value=(0, "Id=deadlock-api.service\n")):
+            with self.assertRaisesRegex(SYSTEMD.StateError, "properties are incomplete"):
+                SYSTEMD._fixed_show("deadlock-api.service", ("Id", "Environment", "EnvironmentFiles"))
+        show_output = (
+            "LoadState=loaded\nActiveState=active\nSubState=running\nMainPID=321\n"
+            "FragmentPath=/etc/systemd/system/deadlock-api.service\nDropInPaths=\n"
+            "User=oldsparky-api\nGroup=oldsparky-api\n"
+            "WorkingDirectory=/opt/oldsparky/platform/current\n"
+            "ExecStart=/opt/oldsparky/platform/current/tools/platform_run_api.sh\n"
+            f"Environment=PLATFORM_ENV_FILE={expected} PLATFORM_RUNTIME_SERVICE=api\n"
+            "UnitFileState=enabled\n"
+        )
+        with mock.patch.object(
+            SMOKE.subprocess, "run",
+            return_value=subprocess.CompletedProcess([], 0, show_output, ""),
+        ) as show:
+            parsed = SMOKE._systemctl_properties("deadlock-api.service")
+            self.assertEqual(parsed["Environment"], f"PLATFORM_ENV_FILE={expected} PLATFORM_RUNTIME_SERVICE=api")
+            self.assertEqual(parsed["EnvironmentFiles"], "")
+            self.assertIn("--all", show.call_args.args[0])
+        with mock.patch.object(
+            SMOKE.subprocess, "run",
+            return_value=subprocess.CompletedProcess(
+                [], 0, "\n".join(line for line in show_output.splitlines() if not line.startswith("Environment=")) + "\n", "",
+            ),
+        ):
+            with self.assertRaisesRegex(SMOKE.HostSmokeError, "systemd unit state is incomplete"):
+                SMOKE._systemctl_properties("deadlock-api.service")
+        with mock.patch.object(
+            SMOKE.subprocess, "run",
+            return_value=subprocess.CompletedProcess(
+                [], 0, show_output.replace("UnitFileState=", f"EnvironmentFiles={expected} (ignore_errors=no)\nUnitFileState="), "",
+            ),
+        ):
+            parsed = SMOKE._systemctl_properties("deadlock-api.service")
+            self.assertFalse(SMOKE._service_environment_valid(parsed, {"PLATFORM_ENV_FILE": expected}))
+        with mock.patch.object(
+            SMOKE.subprocess, "run",
+            return_value=subprocess.CompletedProcess([], 0, show_output + "Environment=duplicate\n", ""),
+        ):
+            with self.assertRaisesRegex(SMOKE.HostSmokeError, "systemd unit state is malformed"):
+                SMOKE._systemctl_properties("deadlock-api.service")
+        props["Environment"] = f"PLATFORM_ENV_FILE={expected} PLATFORM_ENV_FILE=/tmp/other.env"
+        self.assertFalse(SMOKE._environment_value(props, "PLATFORM_ENV_FILE", expected))
+        self.assertFalse(SMOKE._service_environment_valid(props, {"PLATFORM_ENV_FILE": expected}))
+        props.pop("Environment")
+        self.assertFalse(SMOKE._service_environment_valid(props, {"PLATFORM_ENV_FILE": expected}))
+        good_process_env = [f"PLATFORM_ENV_FILE={expected}".encode("ascii")]
+        self.assertTrue(SMOKE._process_environment_valid(
+            good_process_env, {"PLATFORM_ENV_FILE": expected},
+        ))
+        self.assertFalse(SMOKE._process_environment_valid(
+            good_process_env + [b"PLATFORM_ENV_FILE=/tmp/other.env"],
+            {"PLATFORM_ENV_FILE": expected},
+        ))
+        self.assertFalse(SMOKE._process_environment_valid(
+            [b"PLATFORM_ENV_FILE=/tmp/other.env"], {"PLATFORM_ENV_FILE": expected},
+        ))
+
     def test_generation_inventory_rejects_missing_exact_control_group_before_filesystem_scan(self) -> None:
         with (
             mock.patch.object(MODULE, "_cgroup2_root_identity") as root_identity,
@@ -1438,6 +1630,45 @@ server {
                 Path(__file__).resolve().parents[1] / "deploy" / "nginx",
                 candidate / "deploy" / "nginx",
             )
+            source_sha = "a" * 40
+            artifact_sha = "b" * 64
+            acceptance = {
+                "schema_version": 1,
+                "kind": "platform-candidate-acceptance",
+                "status": "passed",
+                "source_sha": source_sha,
+                "release_slug": candidate.name,
+                "artifact_sha256": artifact_sha,
+                "outer_artifact_id": "456",
+                "outer_artifact_digest": "sha256:" + "c" * 64,
+                "workflow_run_id": "123",
+                "workflow_run_attempt": "1",
+                "classifier_run_id": "789",
+                "classifier_run_attempt": "1",
+                "security_provenance_digest": "d" * 64,
+                "baseline_runtime_proof_digest": None,
+                "public_source_id": "https://old-sparky.com/api/v1/content/patch-index",
+                "public_fixture_manifest_sha256": "e" * 64,
+                "journey_report_sha256": "f" * 64,
+                "cleanup_receipt_sha256": "0" * 64,
+                "journeys": list(MODULE.ACCEPTANCE_JOURNEYS),
+                "test_counts": {"total": 10, "passed": 10, "failed": 0, "skipped": 0, "flaky": 0},
+                "checks": {name: "passed" for name in MODULE.ACCEPTANCE_CHECKS},
+            }
+            acceptance_raw = MODULE._json_bytes(acceptance)
+            candidate_ci = hashlib.sha256(acceptance_raw).hexdigest()
+            metadata = {
+                "artifact_format_version": 1,
+                "release_slug": candidate.name,
+                "source_git_commit": source_sha,
+            }
+            (candidate / "RELEASE.json").write_bytes(MODULE._json_bytes(metadata))
+            (candidate / "RELEASE.json").chmod(0o444)
+            acceptance_dir = shared / "candidate-acceptance" / candidate.name
+            acceptance_dir.mkdir(parents=True)
+            acceptance_path = acceptance_dir / f"{candidate_ci}.json"
+            acceptance_path.write_bytes(acceptance_raw)
+            acceptance_path.chmod(0o600)
             (app / "current").symlink_to(candidate)
             (app / "previous").symlink_to(e_release)
 
@@ -1451,9 +1682,6 @@ server {
             main_path.write_bytes((candidate / "deploy/nginx/nginx.conf").read_bytes())
             headers_path.write_bytes((candidate / "deploy/nginx/snippets/deadlock-platform-security-headers.conf").read_bytes())
             snippet_path.write_bytes(MODULE.PUBLIC_GATE_CLOSED_BYTES)
-            source_sha = "a" * 40
-            artifact_sha = "b" * 64
-            candidate_ci = "c" * 64
             baseline_ci = "d" * 64
             compatibility = "e" * 64
             quiesce = "f" * 64
@@ -1470,21 +1698,43 @@ server {
                 "current_before": str(e_release),
             }
             old_receipt = {
-                "state": "closed", "operation": "install", "operation_id": op_id,
+                "schema_version": 2, "state": "closed", "operation": "install", "operation_id": op_id,
+                "app_dir": str(app), "current_before": str(e_release),
+                "previous_before": str(releases / "gha-80-1-dddddddddddd"), "vhost_path": str(vhost_path),
                 "candidate_release": str(candidate), "candidate_source_sha": source_sha,
                 "candidate_artifact_sha256": artifact_sha,
                 "candidate_ci_receipt_sha256": candidate_ci,
                 "baseline_ci_receipt_sha256": baseline_ci,
                 "baseline_compatibility_receipt_sha256": compatibility,
+                "prior_open_receipt_sha256": None,
                 "quiesce_state_sha256": quiesce,
+                "vhost_before": {"sha256": "2" * 64, "device": 1, "inode": 2, "mode": 0o644, "owner": 0},
+                "gate_snippet_before": None,
                 "maintenance_vhost_identity": {"sha256": "0" * 64},
-                "nginx_generation_stop_proof": {"unit_sha256": "1" * 64, "new_master_pid": 101},
+                "gate_snippet_current_identity": {"sha256": "3" * 64},
+                "nginx_master_pid": 101,
+                "old_workers": [],
+                "drain_timeout_seconds": 30,
+                "created_unix_ns": 1,
+                "closed_unix_ns": 2,
+                "closed_receipt_sha256": "4" * 64,
+                "nginx_generation_stop_proof": {
+                    "unit": "nginx.service", "unit_sha256": "1" * 64,
+                    "old_master_pid": 90, "stopped_control_group": "/system.slice/nginx.service",
+                    "generation_absent": True, "listeners_absent": [80, 443, 8443],
+                    "new_master_pid": 101, "verified_unix_ns": 3,
+                },
                 "maintenance_sha256": hashlib.sha256(MODULE.render_maintenance_config()).hexdigest(),
             }
             receipt_path = shared / ".release-public-gate.json"
             receipt_raw = MODULE._json_bytes(old_receipt)
             receipt_path.write_bytes(receipt_raw)
             receipt_path.chmod(0o600)
+            archived_receipt_dir = shared / "public-gate-receipts"
+            archived_receipt_dir.mkdir()
+            archived_receipt_path = archived_receipt_dir / f"{hashlib.sha256(receipt_raw).hexdigest()}.json"
+            archived_receipt_path.write_bytes(receipt_raw)
+            archived_receipt_path.chmod(0o600)
             forward["public_gate_receipt_sha256"] = hashlib.sha256(receipt_raw).hexdigest()
             forward_raw = MODULE._json_bytes(forward)
             forward_digest = hashlib.sha256(forward_raw).hexdigest()
@@ -1501,6 +1751,16 @@ server {
             }
             with mock.patch.object(MODULE, "__file__", str(trusted_gate_module)):
                 candidate_rendered = MODULE._candidate_config_inputs(candidate)[2]
+            rendered_text = candidate_rendered.decode("utf-8")
+            self.assertIn("listen 127.0.0.1:8443 ssl;", rendered_text)
+            self.assertIn("server_name old-sparky.com;", rendered_text)
+            self.assertIn("ssl_certificate /opt/oldsparky/platform/shared/tls/old-sparky.com-origin.pem;", rendered_text)
+            self.assertIn("location /api/ {\n        proxy_pass http://platform_api;", rendered_text)
+            self.assertIn("location / {\n        proxy_pass http://platform_web;", rendered_text)
+            self.assertNotIn("listen 127.0.0.1:8443 ssl default_server;", rendered_text)
+            source_vhost_text = (candidate / "deploy/nginx/deadlock-platform.conf").read_text(encoding="utf-8")
+            self.assertIn("upstream platform_api {\n    server 127.0.0.1:8010;", source_vhost_text)
+            self.assertIn("upstream platform_web {\n    server 127.0.0.1:3000;", source_vhost_text)
             vhost_path.write_bytes(candidate_rendered)
             calls: list[tuple[bool, bool]] = []
             real_read_regular = MODULE._read_regular
@@ -1525,6 +1785,39 @@ server {
                 except MODULE.GateError as exc:
                     raise MODULE.GateError(f"candidate={candidate}: {exc}") from exc
 
+            # Build the same expanded file sequence that `nginx -T` emits for
+            # this real renderer output: main config, installed candidate
+            # vhost, its included security snippet, and the independent gate
+            # snippet. The only difference between the two topologies is the
+            # exact gate snippet bytes.
+            def effective_dump(gate_bytes: bytes) -> str:
+                return "\n".join((
+                    "# configuration file /etc/nginx/nginx.conf:",
+                    main_path.read_text(encoding="utf-8"),
+                    "# configuration file /etc/nginx/sites-enabled/oldsparky-platform.conf:",
+                    candidate_rendered.decode("utf-8"),
+                    "# configuration file /etc/nginx/snippets/deadlock-platform-security-headers.conf:",
+                    headers_path.read_text(encoding="utf-8"),
+                    "# configuration file /etc/nginx/snippets/oldsparky-public-gate.conf:",
+                    gate_bytes.decode("ascii"),
+                ))
+
+            closed_inventory = MODULE._validate_public_config_dump(
+                effective_dump(MODULE.PUBLIC_GATE_CLOSED_BYTES), maintenance=True, candidate=True,
+            )
+            open_inventory = MODULE._validate_public_config_dump(
+                effective_dump(MODULE.PUBLIC_GATE_OPEN_BYTES), maintenance=False, candidate=True,
+            )
+            self.assertEqual(len(closed_inventory), 4)
+            self.assertEqual(open_inventory, closed_inventory)
+            listener_counts: dict[str, int] = {}
+            for row in closed_inventory:
+                for endpoint in row["listen"]:
+                    listener_counts[endpoint] = listener_counts.get(endpoint, 0) + 1
+            self.assertEqual(listener_counts, {
+                "80": 2, "[::]:80": 2, "443": 1, "[::]:443": 1, "127.0.0.1:8443": 1,
+            })
+
             with (
                 mock.patch.object(MODULE, "VHOST_AVAILABLE", vhost_path),
                 mock.patch.object(MODULE, "NGINX_MAIN_CONFIG", main_path),
@@ -1536,7 +1829,6 @@ server {
                 mock.patch.object(MODULE, "_run", return_value=""),
                 mock.patch.object(MODULE, "_check_config_dump", side_effect=validate_dump),
                 mock.patch.object(MODULE, "_local_probes"),
-                mock.patch.object(MODULE, "_archive_prior_open_gate"),
                 mock.patch.object(MODULE, "_nginx_unit_identity", return_value=({"ActiveState": "active"}, "1" * 64, 101)),
             ):
                 with self.assertRaisesRegex(MODULE.GateError, "An effective public Nginx server block is not closed"):
@@ -1550,6 +1842,45 @@ server {
             self.assertEqual(calls, [(True, True)])
             self.assertEqual(handed["operation"], "rollback")
             self.assertEqual(handed["candidate_release"], str(e_release))
+            state["phase"] = "prepared"
+            with (
+                mock.patch.object(MODULE, "VHOST_AVAILABLE", vhost_path),
+                mock.patch.object(MODULE, "NGINX_MAIN_CONFIG", main_path),
+                mock.patch.object(MODULE, "NGINX_SECURITY_SNIPPET", headers_path),
+                mock.patch.object(MODULE, "_read_regular", side_effect=read_regular),
+                mock.patch.object(MODULE, "_file_identity", side_effect=file_identity),
+                mock.patch.object(MODULE, "__file__", str(trusted_gate_module)),
+            ):
+                self.assertTrue(MODULE._verified_closed_forward_candidate(app, state, handed))
+                wrong_journal = dict(state)
+                wrong_journal["forward_install_journal_sha256"] = "f" * 64
+                with self.assertRaisesRegex(MODULE.GateError, "Cannot safely open required file"):
+                    MODULE._verified_closed_forward_candidate(app, wrong_journal, handed)
+
+                exact_vhost = vhost_path.read_bytes()
+                vhost_path.write_bytes(exact_vhost + b"# drift\n")
+                with self.assertRaisesRegex(MODULE.GateError, "exact trusted forward candidate"):
+                    MODULE._verified_closed_forward_candidate(app, state, handed)
+                vhost_path.write_bytes(exact_vhost)
+
+            # Opening the independent snippet cannot qualify as a closed
+            # candidate handoff, even when the candidate files remain exact.
+            snippet_path.write_bytes(MODULE.PUBLIC_GATE_OPEN_BYTES)
+            def read_gate_snippet(path: Path, *, expected_owner: int | None = None):
+                if path == MODULE.PUBLIC_GATE_SNIPPET:
+                    return snippet_path.read_bytes(), _stat(mode=stat.S_IFREG | 0o644)
+                return real_read_regular(path, expected_owner=expected_owner)
+
+            with (
+                mock.patch.object(MODULE, "VHOST_AVAILABLE", vhost_path),
+                mock.patch.object(MODULE, "NGINX_MAIN_CONFIG", main_path),
+                mock.patch.object(MODULE, "NGINX_SECURITY_SNIPPET", headers_path),
+                mock.patch.object(MODULE, "_read_regular", side_effect=read_gate_snippet),
+                mock.patch.object(MODULE, "_file_identity", side_effect=file_identity),
+                mock.patch.object(MODULE, "__file__", str(trusted_gate_module)),
+                self.assertRaisesRegex(MODULE.GateError, "snippet is not exactly closed"),
+            ):
+                MODULE._verified_closed_forward_candidate(app, state, handed)
 
     def test_candidate_acceptance_consumer_matches_producer_digest_contract(self) -> None:
         source_sha = "a" * 40
@@ -1795,6 +2126,159 @@ server {
         line = stderr.getvalue().strip()
         self.assertIn("bytes=2048 truncated=true", line)
         self.assertNotIn("x" * 64, line)
+
+    def test_private_origin_stage_probe_uses_pinned_loopback_tls_and_worker_contract(self) -> None:
+        candidate = Path("/opt/oldsparky/platform/releases/gha-123-1-aaaaaaaaaaaa")
+        certificate = b"exact-origin-certificate-der"
+        calls: list[tuple[str, str, bytes, int]] = []
+
+        def https_response(address: str, route: str, pinned: bytes, *, port: int = 443):
+            calls.append((address, route, pinned, port))
+            if route.startswith("/api/"):
+                body = b'{"status":"ok","service":"deadlock-platform-api"}'
+                return 200, body, {"content-type": "application/json"}
+            return 200, b"<html>candidate</html>", {"content-type": "text/html; charset=utf-8"}
+
+        service_identity = mock.Mock(return_value=({}, True))
+        worker_ping = mock.Mock(return_value=True)
+        with (
+            mock.patch.object(MODULE, "_origin_certificate_der", return_value=certificate) as cert,
+            mock.patch.object(MODULE, "_https_response", side_effect=https_response),
+            mock.patch.object(
+                MODULE.runpy, "run_path",
+                return_value={"_service_identity": service_identity, "_worker_ping": worker_ping},
+            ),
+        ):
+            MODULE._private_candidate_listener_probe(candidate)
+            self.assertEqual(MODULE.TLS_CERTIFICATE, Path("/opt/oldsparky/platform/shared/tls/old-sparky.com-origin.pem"))
+            cert.assert_called_once_with()
+            self.assertEqual(calls, [
+                ("127.0.0.1", "/api/v1/health/live", certificate, 8443),
+                ("127.0.0.1", "/api/v1/health/ready", certificate, 8443),
+                ("127.0.0.1", "/", certificate, 8443),
+            ])
+            service_identity.assert_called_once_with(candidate)
+            worker_ping.assert_called_once_with(candidate)
+
+            worker_ping.return_value = False
+            with self.assertRaisesRegex(MODULE.GateError, "Private candidate worker is not ready"):
+                MODULE._private_candidate_listener_probe(candidate)
+
+    def test_private_https_exchange_is_direct_get_with_canonical_sni_host_and_exact_pin(self) -> None:
+        address = "127.0.0.1"
+        route = "/api/v1/health/live"
+        certificate = b"exact-origin-certificate-der"
+        fake_socket = mock.Mock()
+        fake_tls = mock.MagicMock()
+        fake_tls.__enter__.return_value = fake_tls
+        fake_tls.getpeercert.return_value = certificate
+        context = mock.Mock()
+        context.wrap_socket.return_value = fake_tls
+        response = mock.Mock()
+        response.status = 200
+        response.read.return_value = b'{"status":"ok"}'
+        response.getheaders.return_value = [("Content-Type", "application/json")]
+
+        with (
+            mock.patch.object(MODULE.socket, "socket", return_value=fake_socket) as socket_create,
+            mock.patch.object(MODULE.ssl, "SSLContext", return_value=context) as ssl_context,
+            mock.patch.object(MODULE.http.client, "HTTPResponse", return_value=response),
+        ):
+            status, body, headers = MODULE._https_exchange(
+                address, route, certificate, port=8443,
+            )
+
+        socket_create.assert_called_once_with(MODULE.socket.AF_INET, MODULE.socket.SOCK_STREAM)
+        fake_socket.settimeout.assert_called_once_with(5)
+        fake_socket.connect.assert_called_once_with((address, 8443))
+        ssl_context.assert_called_once_with(MODULE.ssl.PROTOCOL_TLS_CLIENT)
+        self.assertFalse(context.check_hostname)
+        self.assertEqual(context.verify_mode, MODULE.ssl.CERT_NONE)
+        context.wrap_socket.assert_called_once_with(fake_socket, server_hostname="old-sparky.com")
+        fake_tls.getpeercert.assert_called_once_with(binary_form=True)
+        fake_tls.sendall.assert_called_once_with(
+            b"GET /api/v1/health/live HTTP/1.1\r\n"
+            b"Host: old-sparky.com\r\nConnection: close\r\n\r\n"
+        )
+        fake_socket.close.assert_called_once_with()
+        self.assertEqual((status, body, headers), (200, b'{"status":"ok"}', [("Content-Type", "application/json")]))
+
+    def test_origin_certificate_reader_accepts_root_owned_mode_0600_pin(self) -> None:
+        der = b"exact-origin-certificate-der"
+        pem = b"-----BEGIN CERTIFICATE-----\ntest\n-----END CERTIFICATE-----\n"
+        stat_result = _stat(mode=stat.S_IFREG | 0o600, uid=0, nlink=1)
+        with (
+            mock.patch.object(MODULE, "_checked_directory") as checked_directory,
+            mock.patch.object(MODULE, "_read_regular", return_value=(pem, stat_result)) as read_regular,
+            mock.patch.object(MODULE.ssl, "PEM_cert_to_DER_cert", return_value=der),
+            mock.patch.object(
+                MODULE.subprocess, "run",
+                return_value=subprocess.CompletedProcess(["openssl"], 0, stdout="", stderr=""),
+            ) as openssl,
+        ):
+            self.assertEqual(MODULE._origin_certificate_der(), der)
+        checked_directory.assert_called_once_with(MODULE.TLS_CERTIFICATE.parent, owner=0)
+        read_regular.assert_called_once_with(MODULE.TLS_CERTIFICATE, expected_owner=0)
+        self.assertEqual(openssl.call_count, 2)
+        self.assertTrue(all(call.kwargs["input"] == der for call in openssl.call_args_list))
+
+    def test_candidate_stage_diagnostic_cli_emits_closed_phase_and_redacted_detail(self) -> None:
+        args = [
+            "stage-candidate-public", "--diagnostic",
+            "--app-dir", "/opt/oldsparky/platform",
+            "--expected-current", "/opt/oldsparky/platform/releases/old",
+            "--expected-previous", "none",
+            "--candidate-release", "/opt/oldsparky/platform/releases/new",
+            "--transaction-state", "/opt/oldsparky/platform/shared/.release-operation.json",
+            "--receipt", "/opt/oldsparky/platform/shared/.release-public-gate.json",
+            "--drain-timeout-seconds", "120",
+        ]
+
+        def fail_private_probe(**_kwargs):
+            MODULE._set_gate_diagnostic_phase("stage_private_origin_probe")
+            raise MODULE.GateError("private-origin secret-sentinel")
+
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(MODULE, "stage_candidate_public", side_effect=fail_private_probe),
+            contextlib.redirect_stderr(stderr),
+        ):
+            result = MODULE.main(args)
+        diagnostic = stderr.getvalue()
+        self.assertEqual(result, 1)
+        self.assertIn(
+            "RELEASE_GATE_DIAG schema=1 status=failed phase=stage_private_origin_probe",
+            diagnostic,
+        )
+        self.assertNotIn("private-origin secret-sentinel", diagnostic)
+        detail = next(line for line in diagnostic.splitlines() if line.startswith("RELEASE_GATE_PRIVATE_DETAIL "))
+        encoded = detail.rsplit(" base64=", 1)[1]
+        self.assertEqual(__import__("base64").b64decode(encoded), b"private-origin secret-sentinel")
+
+    def test_stage_diagnostic_forwarder_accepts_only_closed_phase_and_private_detail(self) -> None:
+        controller = SCRIPT_PATH.with_name("platform_release_deploy.sh").read_text(encoding="utf-8")
+        start = controller.index("forward_public_gate_stage_diagnostic() {")
+        end = controller.index("\n}\n", start) + 3
+        function = controller[start:end]
+        evidence = "\n".join((
+            "RELEASE_GATE_DIAG schema=1 status=failed phase=stage_private_origin_probe",
+            "RELEASE_GATE_PRIVATE_DETAIL schema=1 kind=validator_error bytes=6 truncated=false base64=c2VjcmV0",
+            "RELEASE_GATE_DIAG schema=1 status=failed phase=arbitrary_path",
+            "raw secret-sentinel /etc/private",
+        ))
+        result = subprocess.run(
+            ["bash", "-c", function + "\nforward_public_gate_stage_diagnostic \"$1\"\n", "test", evidence],
+            check=False, capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("phase=stage_private_origin_probe", result.stderr)
+        self.assertIn("base64=c2VjcmV0", result.stderr)
+        self.assertNotIn("arbitrary_path", result.stderr)
+        self.assertNotIn("secret-sentinel", result.stderr)
+        stage_start = controller.index("stage_gate_output=\"$(")
+        stage_call = controller[stage_start:controller.index("record-candidate-public-stage", stage_start)]
+        self.assertIn("--diagnostic", stage_call)
+        self.assertIn("forward_public_gate_stage_diagnostic", stage_call)
 
     def test_new_install_supersedes_opened_p_with_independent_baseline_ci_identity(self) -> None:
         with tempfile.TemporaryDirectory(dir="/root") as raw_root:
