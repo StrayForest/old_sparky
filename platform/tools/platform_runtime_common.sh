@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 
 PLATFORM_ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PLATFORM_TOOLS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 _platform_root_parent="$(cd "$PLATFORM_ROOT_DIR/.." && pwd)"
 if [[ "$(basename "$_platform_root_parent")" == "releases" && -d "$_platform_root_parent/../shared" ]]; then
   _platform_default_app_dir="$(cd "$_platform_root_parent/.." && pwd)"
@@ -51,6 +52,7 @@ if [[ -z "${PLATFORM_NODE_BIN:-}" ]]; then
 fi
 
 export PLATFORM_ROOT_DIR
+export PLATFORM_TOOLS_DIR
 export PLATFORM_APP_DIR
 export PLATFORM_SHARED_DIR
 export PLATFORM_ENV_FILE
@@ -82,7 +84,7 @@ platform_load_env_file() {
   if [[ ! -f "$PLATFORM_ENV_FILE" ]]; then
     return 0
   fi
-  local safe_env_tool="$PLATFORM_ROOT_DIR/tools/platform_safe_env_exec.py"
+  local safe_env_tool="$PLATFORM_TOOLS_DIR/platform_safe_env_exec.py"
   if [[ ! -f "$safe_env_tool" || -L "$safe_env_tool" ]]; then
     echo "Safe environment parser is missing or unsafe: $safe_env_tool" >&2
     exit 1

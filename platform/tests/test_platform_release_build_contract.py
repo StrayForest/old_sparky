@@ -80,6 +80,119 @@ def workflow_job(source: str, name: str) -> str:
 
 
 class PlatformReleaseBuildContractTests(unittest.TestCase):
+    def test_flat_host_tools_alembic_controller_preflight_binds_candidate_before_quiesce(self) -> None:
+        source_runner = TOOLS_DIR / "platform_run_alembic.sh"
+        deploy = (TOOLS_DIR / "platform_release_deploy.sh").read_text(encoding="utf-8")
+        self.assertIn("run_candidate_controller_preflight", deploy)
+        preflight_call = deploy.index("if ! run_candidate_controller_preflight; then")
+        self.assertLess(
+            preflight_call,
+            deploy.index("quiesce_runtime_writers", preflight_call),
+        )
+        self.assertIn(
+            'transaction_tool="$TOOLS_DIR/platform_release_transaction.py"',
+            source_runner.read_text(encoding="utf-8"),
+        )
+
+        with tempfile.TemporaryDirectory() as temporary:
+            app = Path(temporary) / "app"
+            shared = app / "shared"
+            host_tools = shared / "host-tools"
+            generation = host_tools / ("a" * 40)
+            # Keep the release hint canonical without creating a candidate tree.
+            candidate = app / "releases" / "gha-123-1-aaaaaaaaaaaa"
+            (generation).mkdir(parents=True)
+            (shared / "venv/bin").mkdir(parents=True)
+            (shared / "env").mkdir(parents=True)
+            candidate.parent.mkdir(parents=True)
+            (shared / ".env.platform").write_text(
+                "PLATFORM_ENVIRONMENT=production\n", encoding="ascii"
+            )
+            (shared / ".env.platform").chmod(0o600)
+            python = shared / "venv/bin/python"
+            runtime_marker = Path(temporary) / "shared-python-invoked"
+            python.write_text(
+                f"#!/bin/sh\nprintf invoked > {shlex.quote(str(runtime_marker))}\n",
+                encoding="ascii",
+            )
+            python.chmod(0o755)
+            for name in (
+                "platform_run_alembic.sh",
+                "platform_runtime_common.sh",
+                "platform_safe_env_exec.py",
+                "platform_release_lock.sh",
+                "platform_release_transaction.py",
+                "platform_release_preflight.sh",
+                "platform_release_migration_guard.py",
+                "platform_tournament_list_read_model_recovery.py",
+            ):
+                shutil.copy2(TOOLS_DIR / name, generation / name)
+            (generation / "platform_run_alembic.sh").chmod(0o755)
+            environment = {
+                **os.environ,
+                "PLATFORM_APP_DIR": str(app),
+                "PLATFORM_SHARED_DIR": str(shared),
+                "PLATFORM_ENV_FILE": str(shared / ".env.platform"),
+                "PLATFORM_PYTHON_BIN": str(python),
+                "PLATFORM_ROOT_DIR": str(candidate),
+                "PLATFORM_RELEASE_CONTROLLER": "1",
+                "PYTHONPATH": str(candidate),
+            }
+            result = subprocess.run(
+                [
+                    str(generation / "platform_run_alembic.sh"),
+                    "--controller-preflight",
+                    "--candidate-dir",
+                    str(candidate),
+                ],
+                env=environment, text=True, capture_output=True, check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                result.stdout,
+                "RELEASE_ALEMBIC_PREFLIGHT schema=1 status=passed\n",
+            )
+            self.assertFalse(runtime_marker.exists())
+
+            (shared / ".env.platform").write_text(
+                "PLATFORM_ENVIRONMENT=development\n", encoding="ascii"
+            )
+            result = subprocess.run(
+                [
+                    str(generation / "platform_run_alembic.sh"),
+                    "--controller-preflight",
+                    "--candidate-dir",
+                    str(candidate),
+                ],
+                env=environment,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("reason=production_context", result.stderr)
+            (shared / ".env.platform").write_text(
+                "PLATFORM_ENVIRONMENT=production\n", encoding="ascii"
+            )
+
+            wrong_layout = host_tools / ("b" * 40) / "tools"
+            wrong_layout.mkdir(parents=True)
+            shutil.copy2(generation / "platform_run_alembic.sh", wrong_layout)
+            shutil.copy2(generation / "platform_runtime_common.sh", wrong_layout)
+            shutil.copy2(generation / "platform_safe_env_exec.py", wrong_layout)
+            result = subprocess.run(
+                [
+                    str(wrong_layout / "platform_run_alembic.sh"),
+                    "--controller-preflight",
+                    "--candidate-dir",
+                    str(candidate),
+                ],
+                env={**environment, "PLATFORM_ROOT_DIR": str(candidate)},
+                text=True, capture_output=True, check=False,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("trusted_tools_layout", result.stderr)
+
     def test_expired_E_fallback_requires_explicit_pinned_GH_metadata_and_archive(self) -> None:
         expected = {
             "source_sha": expired_E.E_SHA, "release_slug": expired_E.E_SLUG,
@@ -7644,7 +7757,9 @@ fail 'private lock detail must not cross the public channel'
         stop = alembic.index(
             "run_systemctl stop deadlock-api deadlock-worker deadlock-web"
         )
-        guard = alembic.index("platform_release_migration_guard.py")
+        guard = alembic.index(
+            'migration_guard="$PLATFORM_ROOT_DIR/tools/platform_release_migration_guard.py"'
+        )
         recovery = alembic.index('"$PLATFORM_PYTHON_BIN" "$recovery_tool"', guard)
         migration = alembic.index('exec "$PLATFORM_PYTHON_BIN" -m alembic', recovery)
         self.assertLess(deferred_preflight, stop)

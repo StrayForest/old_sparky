@@ -255,6 +255,7 @@ Missing policy retains legacy behavior only for historical artifacts; neither ex
 The production Alembic wrapper keeps the exact `upgrade head` allowlist. Its
 candidate-bound read-only revision check runs under quiesced locks before
 catalog recovery, per the [migration guard ADR](adr/candidate-forward-migration-guard.md).
+Before gate close, a no-database Alembic-controller preflight validates flat trusted-C helper paths, shared runtime and exact candidate path; trusted helpers remain C-sibling, migration helpers candidate-bound, with transaction identity rechecked after staging.
 The helper acts only when `alembic_version` is `20260901_0050` and the
 historical 0051 table exists. It validates table/constraints, backfills the
 projection idempotently and repairs only invalid concurrent indexes before

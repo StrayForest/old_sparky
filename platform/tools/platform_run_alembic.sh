@@ -2,11 +2,64 @@
 set -Eeuo pipefail
 
 TOOLS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REQUESTED_PLATFORM_ROOT_DIR="${PLATFORM_ROOT_DIR:-}"
 # shellcheck disable=SC1091
 source "$TOOLS_DIR/platform_runtime_common.sh"
 
+if [[ "${1:-}" == "--controller-preflight" ]]; then
+  candidate_dir="${3:-}"
+  if [[ "$#" -ne 3 || "$2" != "--candidate-dir" ]]; then
+    printf 'RELEASE_ALEMBIC_PREFLIGHT schema=1 status=failed reason=arguments\n' >&2
+    exit 2
+  fi
+  platform_load_env_file
+  if [[ "${PLATFORM_RELEASE_CONTROLLER:-}" != "1" \
+    || "${PLATFORM_ENVIRONMENT:-}" != "production" ]]; then
+    printf 'RELEASE_ALEMBIC_PREFLIGHT schema=1 status=failed reason=production_context\n' >&2
+    exit 1
+  fi
+  tools_slug="$(basename -- "$TOOLS_DIR")"
+  if [[ ! "$tools_slug" =~ ^[0-9a-f]{40}$ \
+    || "$TOOLS_DIR" != "$PLATFORM_SHARED_DIR/host-tools/$tools_slug" \
+    || ! -d "$TOOLS_DIR" || -L "$TOOLS_DIR" ]]; then
+    printf 'RELEASE_ALEMBIC_PREFLIGHT schema=1 status=failed reason=trusted_tools_layout\n' >&2
+    exit 1
+  fi
+  for helper in platform_safe_env_exec.py platform_release_lock.sh platform_release_transaction.py \
+    platform_release_preflight.sh platform_release_migration_guard.py \
+    platform_tournament_list_read_model_recovery.py; do
+    if [[ ! -f "$TOOLS_DIR/$helper" || -L "$TOOLS_DIR/$helper" ]]; then
+      printf 'RELEASE_ALEMBIC_PREFLIGHT schema=1 status=failed reason=trusted_helper_missing\n' >&2
+      exit 1
+    fi
+  done
+  if [[ "$PLATFORM_APP_DIR" != /* || ! -d "$PLATFORM_SHARED_DIR" \
+    || "$PLATFORM_ENV_FILE" != "$PLATFORM_SHARED_DIR/.env.platform" \
+    || "$PLATFORM_PYTHON_BIN" != "$PLATFORM_SHARED_DIR/venv/bin/python" \
+    || ! -x "$PLATFORM_PYTHON_BIN" ]]; then
+    printf 'RELEASE_ALEMBIC_PREFLIGHT schema=1 status=failed reason=shared_runtime_context\n' >&2
+    exit 1
+  fi
+  candidate_parent_real="$(readlink -m -- "$PLATFORM_APP_DIR/releases")"
+  candidate_real="$(readlink -m -- "$candidate_dir")"
+  candidate_slug="$(basename -- "$candidate_dir")"
+  if [[ "$candidate_real" != "$candidate_parent_real/$candidate_slug" \
+    || ! "$candidate_slug" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,179}$ \
+    || "$REQUESTED_PLATFORM_ROOT_DIR" != "$candidate_dir" ]]; then
+    printf 'RELEASE_ALEMBIC_PREFLIGHT schema=1 status=failed reason=candidate_binding\n' >&2
+    exit 1
+  fi
+  printf 'RELEASE_ALEMBIC_PREFLIGHT schema=1 status=passed\n'
+  exit 0
+fi
+
 platform_load_env_file
 ORIGINAL_ARGS=("$@")
+if [[ "${PLATFORM_RELEASE_CONTROLLER:-}" == "1" \
+  && "${PLATFORM_ENVIRONMENT:-}" != "production" ]]; then
+  echo "Release controller requires the production Alembic environment." >&2
+  exit 1
+fi
 SYSTEMCTL_BIN="${PLATFORM_SYSTEMCTL_BIN:-/usr/bin/systemctl}"
 SYSTEMCTL_TIMEOUT_BIN="/usr/bin/timeout"
 ALEMBIC_TIMEOUT_BIN="/usr/bin/timeout"
@@ -75,6 +128,11 @@ if [[ "${PLATFORM_ENVIRONMENT:-}" == "production" \
   exit 2
 fi
 
+if [[ "$is_production_upgrade" -eq 1 && -n "$REQUESTED_PLATFORM_ROOT_DIR" ]]; then
+  PLATFORM_ROOT_DIR="$REQUESTED_PLATFORM_ROOT_DIR"
+  export PLATFORM_ROOT_DIR
+fi
+
 platform_require_python
 
 if [[ "$is_production_upgrade" -eq 1 ]]; then
@@ -109,7 +167,7 @@ if [[ "$is_production_upgrade" -eq 1 ]]; then
   fi
   trap platform_release_lock_close EXIT
   transaction_state="$PLATFORM_APP_DIR/shared/.release-operation.json"
-  transaction_tool="$PLATFORM_ROOT_DIR/tools/platform_release_transaction.py"
+  transaction_tool="$TOOLS_DIR/platform_release_transaction.py"
   if [[ ! -f "$transaction_state" || -L "$transaction_state" ]]; then
     echo "Production Alembic upgrade requires a durable release transaction." >&2
     exit 1

@@ -706,13 +706,31 @@ candidate_env() {
   export PLATFORM_PYTHON_BIN="$SHARED_VENV/bin/python"
   export PLATFORM_SHARED_DIR="$SHARED_DIR"
   export PLATFORM_APP_DIR="$APP_DIR"
-  export PLATFORM_ROOT_DIR="$CANDIDATE"
-  export PYTHONPATH="$CANDIDATE${PYTHONPATH:+:$PYTHONPATH}"
+  export PLATFORM_RELEASE_CONTROLLER=1
+  local candidate_root="${CANDIDATE:-$CANDIDATE_HINT}"
+  export PLATFORM_ROOT_DIR="$candidate_root"
+  export PYTHONPATH="$candidate_root${PYTHONPATH:+:$PYTHONPATH}"
 }
 
 run_candidate_controller() {
   candidate_env
   (cd "$CANDIDATE" && "$@") >/dev/null 2>/dev/null
+}
+
+run_candidate_controller_preflight() {
+  candidate_env
+  local output status
+  if output="$(cd "$TOOLS_DIR" && "$TOOLS_DIR/platform_run_alembic.sh" \
+    --controller-preflight --candidate-dir "$CANDIDATE_HINT" 2>&1)"; then
+    [[ "$output" == "RELEASE_ALEMBIC_PREFLIGHT schema=1 status=passed" ]]
+    return $?
+  else
+    status=$?
+  fi
+  if [[ "$output" =~ ^RELEASE_ALEMBIC_PREFLIGHT\ schema=1\ status=failed\ reason=(arguments|production_context|trusted_tools_layout|trusted_helper_missing|shared_runtime_context|candidate_binding)$ ]]; then
+    printf '%s\n' "$output" >&2
+  fi
+  return "$status"
 }
 
 systemd_now_ns() {
@@ -2431,6 +2449,10 @@ if matches == 1 and not invalid:
       fi
     fi
     public_status failed liveqa_preflight >&2
+    exit 1
+  fi
+  if ! run_candidate_controller_preflight; then
+    public_status failed preflight >&2
     exit 1
   fi
   if [[ "$bootstrap_source_sha" =~ ^[0-9a-f]{40}$ \
