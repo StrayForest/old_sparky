@@ -63,6 +63,10 @@ REQUIRED_RUNTIME_DIAGNOSTIC_HELPERS = (
     "tools/platform_storage_evidence_summary.py",
     "tools/platform_media_migration_diagnostics_summary.py",
 )
+REQUIRED_CANDIDATE_MIGRATION_HELPERS = (
+    "tools/platform_tournament_list_read_model_recovery.py",
+    "tools/platform_release_migration_guard.py",
+)
 
 RELEASE_KEYS = {
     "artifact_format_version",
@@ -992,6 +996,7 @@ def _required_members(
         "apps/platform_web/package-lock.json",
         "apps/platform_web/.next/standalone/server.js",
         *REQUIRED_RUNTIME_DIAGNOSTIC_HELPERS,
+        *REQUIRED_CANDIDATE_MIGRATION_HELPERS,
     )
     required_directories = (
         "wheelhouse",
@@ -1006,6 +1011,15 @@ def _required_members(
             raise ArtifactError(
                 f"release archive is missing required helper content: {relative}"
             )
+        if relative in REQUIRED_CANDIDATE_MIGRATION_HELPERS:
+            if member.size <= 0:
+                raise ArtifactError(
+                    f"release archive is missing required helper content: {relative}"
+                )
+            if member.mode != 0o644:
+                raise ArtifactError(
+                    f"candidate migration helper mode is invalid: {relative}"
+                )
     for relative in required_directories:
         member = by_name.get(f"{release_slug}/{relative}")
         if member is None or not member.isdir():

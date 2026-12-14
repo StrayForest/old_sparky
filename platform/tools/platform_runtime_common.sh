@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
 
+if [[ "${PLATFORM_RELEASE_CONTROLLER:-}" == "1" ]]; then
+  PLATFORM_CANDIDATE_ROOT_DIR="${PLATFORM_CANDIDATE_ROOT_DIR:-${PLATFORM_ROOT_DIR:-}}"
+  export PLATFORM_CANDIDATE_ROOT_DIR
+fi
+
 PLATFORM_ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PLATFORM_TOOLS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 _platform_root_parent="$(cd "$PLATFORM_ROOT_DIR/.." && pwd)"

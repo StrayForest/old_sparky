@@ -708,6 +708,7 @@ candidate_env() {
   export PLATFORM_APP_DIR="$APP_DIR"
   export PLATFORM_RELEASE_CONTROLLER=1
   local candidate_root="${CANDIDATE:-$CANDIDATE_HINT}"
+  export PLATFORM_CANDIDATE_ROOT_DIR="$candidate_root"
   export PLATFORM_ROOT_DIR="$candidate_root"
   export PYTHONPATH="$candidate_root${PYTHONPATH:+:$PYTHONPATH}"
 }
@@ -731,6 +732,20 @@ run_candidate_controller_preflight() {
     printf '%s\n' "$output" >&2
   fi
   return "$status"
+}
+
+run_candidate_artifact_preflight() {
+  local release_slug
+  release_slug="$(basename -- "$ARTIFACT" .tar.gz)"
+  [[ "$release_slug" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,179}$ \
+    && "$CANDIDATE_SOURCE_SHA" =~ ^[0-9a-f]{40}$ \
+    && -f "$ARTIFACT.sha256" && ! -L "$ARTIFACT.sha256" ]] || return 1
+  /usr/bin/python3 -I -B "$TOOLS_DIR/platform_validate_release_artifact.py" \
+    --artifact "$ARTIFACT" \
+    --checksum "$ARTIFACT.sha256" \
+    --release-slug "$release_slug" \
+    --expected-source-commit "$CANDIDATE_SOURCE_SHA" \
+    >/dev/null 2>/dev/null
 }
 
 systemd_now_ns() {
@@ -2449,6 +2464,11 @@ if matches == 1 and not invalid:
       fi
     fi
     public_status failed liveqa_preflight >&2
+    exit 1
+  fi
+  if ! run_candidate_artifact_preflight; then
+    printf 'RELEASE_ALEMBIC_PREFLIGHT schema=1 status=failed reason=candidate_artifact\n' >&2
+    public_status failed preflight >&2
     exit 1
   fi
   if ! run_candidate_controller_preflight; then

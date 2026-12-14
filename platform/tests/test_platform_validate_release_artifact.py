@@ -114,6 +114,16 @@ class ArchiveBuilder:
             f"{RELEASE_SLUG}/tools/platform_media_migration_diagnostics_summary.py",
             b"#!/usr/bin/env python3\nprint('media migration summary')\n",
         )
+        self.add_file(
+            f"{RELEASE_SLUG}/tools/platform_tournament_list_read_model_recovery.py",
+            b"from pathlib import Path\n",
+            mode=0o644,
+        )
+        self.add_file(
+            f"{RELEASE_SLUG}/tools/platform_release_migration_guard.py",
+            b"from pathlib import Path\n",
+            mode=0o644,
+        )
         self._add_liveqa_runtime()
 
     def _add_liveqa_runtime(self) -> None:
@@ -1604,6 +1614,53 @@ class PlatformReleaseArtifactValidationTests(unittest.TestCase):
             builder.write()
             with self.assertRaisesRegex(validator.ArtifactError, "helper content"):
                 validator.validate_archive(artifact, release_slug=RELEASE_SLUG)
+
+    def test_candidate_migration_helpers_are_required_regular_files_with_source_modes(self) -> None:
+        for index, relative in enumerate(validator.REQUIRED_CANDIDATE_MIGRATION_HELPERS):
+            missing = self.root / f"missing-candidate-migration-helper-{index}.tar.gz"
+            builder = ArchiveBuilder(missing)
+            member_name = f"{RELEASE_SLUG}/{relative}"
+            builder.entries = [
+                entry for entry in builder.entries if entry[0].name != member_name
+            ]
+            builder.write()
+            with self.assertRaisesRegex(validator.ArtifactError, "missing required file"):
+                validator.validate_archive(missing, release_slug=RELEASE_SLUG)
+
+            empty = self.root / f"empty-candidate-migration-helper-{index}.tar.gz"
+            builder = ArchiveBuilder(empty)
+            for entry_index, (member, _content) in enumerate(builder.entries):
+                if member.name == member_name:
+                    member.size = 0
+                    builder.entries[entry_index] = (member, b"")
+                    break
+            builder.write()
+            with self.assertRaisesRegex(validator.ArtifactError, "missing required helper content"):
+                validator.validate_archive(empty, release_slug=RELEASE_SLUG)
+
+            wrong_mode = self.root / f"wrong-mode-candidate-migration-helper-{index}.tar.gz"
+            builder = ArchiveBuilder(wrong_mode)
+            for member, _content in builder.entries:
+                if member.name == member_name:
+                    member.mode = 0o755
+                    break
+            builder.write()
+            with self.assertRaisesRegex(validator.ArtifactError, "candidate migration helper mode"):
+                validator.validate_archive(wrong_mode, release_slug=RELEASE_SLUG)
+
+            symlink = self.root / f"symlink-candidate-migration-helper-{index}.tar.gz"
+            builder = ArchiveBuilder(symlink)
+            builder.entries = [
+                entry for entry in builder.entries if entry[0].name != member_name
+            ]
+            target_helper = next(
+                path for path in validator.REQUIRED_CANDIDATE_MIGRATION_HELPERS
+                if path != relative
+            )
+            builder.add_symlink(member_name, Path(target_helper).name)
+            builder.write()
+            with self.assertRaisesRegex(validator.ArtifactError, "missing required file"):
+                validator.validate_archive(symlink, release_slug=RELEASE_SLUG)
 
     def test_rollback_state_is_reserved_for_the_installer(self) -> None:
         artifact = self.root / "rollback-state.tar.gz"

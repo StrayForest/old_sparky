@@ -46,6 +46,7 @@ from tools import platform_live_qa_guard
 from tools import platform_build_live_qa_runtime
 from tools import platform_test_catalog
 from tools import platform_release_venv_capacity as venv_capacity
+from tools.platform_host_tools_pin import CANDIDATE_RELEASE_HOST_TOOL_NAMES
 from tools import platform_validate_release_artifact as artifact_validator
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
@@ -83,28 +84,93 @@ class PlatformReleaseBuildContractTests(unittest.TestCase):
     def test_flat_host_tools_alembic_controller_preflight_binds_candidate_before_quiesce(self) -> None:
         source_runner = TOOLS_DIR / "platform_run_alembic.sh"
         deploy = (TOOLS_DIR / "platform_release_deploy.sh").read_text(encoding="utf-8")
+        runtime_common = (TOOLS_DIR / "platform_runtime_common.sh").read_text(encoding="utf-8")
         self.assertIn("run_candidate_controller_preflight", deploy)
+        self.assertIn('export PLATFORM_CANDIDATE_ROOT_DIR="$candidate_root"', deploy)
+        self.assertIn("PLATFORM_CANDIDATE_ROOT_DIR=", runtime_common)
+        artifact_preflight = deploy.index("if ! run_candidate_artifact_preflight; then")
         preflight_call = deploy.index("if ! run_candidate_controller_preflight; then")
+        self.assertLess(artifact_preflight, preflight_call)
         self.assertLess(
             preflight_call,
             deploy.index("quiesce_runtime_writers", preflight_call),
         )
+        self.assertLess(artifact_preflight, deploy.index("quiesce_runtime_writers", preflight_call))
+        self.assertIn('--expected-source-commit "$CANDIDATE_SOURCE_SHA"', deploy)
         self.assertIn(
             'transaction_tool="$TOOLS_DIR/platform_release_transaction.py"',
             source_runner.read_text(encoding="utf-8"),
+        )
+        runner_source = source_runner.read_text(encoding="utf-8")
+        candidate_root_capture = runner_source.split("# shellcheck", 1)[0]
+        candidate_root_capture += 'printf "%s" "$REQUESTED_PLATFORM_ROOT_DIR"\n'
+        for controller, expected_root in (
+            (None, "/ordinary-platform-root"),
+            ("1", "/release-candidate-root"),
+        ):
+            capture_environment = {
+                **os.environ,
+                "PLATFORM_ROOT_DIR": "/ordinary-platform-root",
+                "PLATFORM_CANDIDATE_ROOT_DIR": "/release-candidate-root",
+            }
+            if controller is None:
+                capture_environment.pop("PLATFORM_RELEASE_CONTROLLER", None)
+            else:
+                capture_environment["PLATFORM_RELEASE_CONTROLLER"] = controller
+            captured = subprocess.run(
+                ["/bin/bash", "-c", candidate_root_capture],
+                env=capture_environment,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(captured.returncode, 0, captured.stderr)
+            self.assertEqual(captured.stdout, expected_root)
+        candidate_transaction_binding = runner_source.index(
+            'candidate_root="$(readlink -f -- "$PLATFORM_ROOT_DIR"'
+        )
+        candidate_helper_check = runner_source.index(
+            'recovery_tool="$PLATFORM_ROOT_DIR/tools/platform_tournament_list_read_model_recovery.py"'
+        )
+        staged_preflight = runner_source.index('"$TOOLS_DIR/platform_release_preflight.sh"')
+        service_stop = runner_source.index("run_systemctl stop deadlock-api deadlock-worker deadlock-web")
+        self.assertLess(candidate_transaction_binding, candidate_helper_check)
+        self.assertLess(candidate_helper_check, staged_preflight)
+        self.assertLess(candidate_helper_check, service_stop)
+        self.assertIn(
+            'recovery_tool="$PLATFORM_ROOT_DIR/tools/platform_tournament_list_read_model_recovery.py"',
+            runner_source,
         )
 
         with tempfile.TemporaryDirectory() as temporary:
             app = Path(temporary) / "app"
             shared = app / "shared"
             host_tools = shared / "host-tools"
-            generation = host_tools / ("a" * 40)
+            bundle_names = CANDIDATE_RELEASE_HOST_TOOL_NAMES
+            self.assertEqual(len(bundle_names), 43)
+            self.assertNotIn("platform_tournament_list_read_model_recovery.py", bundle_names)
+            generation_inputs = []
+            for name in bundle_names:
+                source = TOOLS_DIR / name
+                generation_inputs.append((
+                    name,
+                    hashlib.sha256(source.read_bytes()).hexdigest(),
+                    stat.S_IMODE(source.stat().st_mode),
+                ))
+            generation_sha = hashlib.sha1(
+                "\n".join(
+                    f"{name}:{digest}:{mode:o}" for name, digest, mode in generation_inputs
+                ).encode("ascii")
+            ).hexdigest()
+            generation = host_tools / generation_sha
             # Keep the release hint canonical without creating a candidate tree.
             candidate = app / "releases" / "gha-123-1-aaaaaaaaaaaa"
-            (generation).mkdir(parents=True)
+            generation.mkdir(parents=True)
             (shared / "venv/bin").mkdir(parents=True)
             (shared / "env").mkdir(parents=True)
             candidate.parent.mkdir(parents=True)
+            for name in bundle_names:
+                shutil.copy2(TOOLS_DIR / name, generation / name)
             (shared / ".env.platform").write_text(
                 "PLATFORM_ENVIRONMENT=production\n", encoding="ascii"
             )
@@ -116,18 +182,6 @@ class PlatformReleaseBuildContractTests(unittest.TestCase):
                 encoding="ascii",
             )
             python.chmod(0o755)
-            for name in (
-                "platform_run_alembic.sh",
-                "platform_runtime_common.sh",
-                "platform_safe_env_exec.py",
-                "platform_release_lock.sh",
-                "platform_release_transaction.py",
-                "platform_release_preflight.sh",
-                "platform_release_migration_guard.py",
-                "platform_tournament_list_read_model_recovery.py",
-            ):
-                shutil.copy2(TOOLS_DIR / name, generation / name)
-            (generation / "platform_run_alembic.sh").chmod(0o755)
             environment = {
                 **os.environ,
                 "PLATFORM_APP_DIR": str(app),
@@ -135,6 +189,7 @@ class PlatformReleaseBuildContractTests(unittest.TestCase):
                 "PLATFORM_ENV_FILE": str(shared / ".env.platform"),
                 "PLATFORM_PYTHON_BIN": str(python),
                 "PLATFORM_ROOT_DIR": str(candidate),
+                "PLATFORM_CANDIDATE_ROOT_DIR": str(candidate),
                 "PLATFORM_RELEASE_CONTROLLER": "1",
                 "PYTHONPATH": str(candidate),
             }
@@ -153,6 +208,42 @@ class PlatformReleaseBuildContractTests(unittest.TestCase):
                 "RELEASE_ALEMBIC_PREFLIGHT schema=1 status=passed\n",
             )
             self.assertFalse(runtime_marker.exists())
+
+            wrong_candidate = app / "releases" / "gha-124-1-bbbbbbbbbbbb"
+            result = subprocess.run(
+                [
+                    str(generation / "platform_run_alembic.sh"),
+                    "--controller-preflight",
+                    "--candidate-dir",
+                    str(candidate),
+                ],
+                env={**environment, "PLATFORM_CANDIDATE_ROOT_DIR": str(wrong_candidate)},
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("reason=candidate_binding", result.stderr)
+            self.assertFalse(runtime_marker.exists())
+
+            trusted_transaction = generation / "platform_release_transaction.py"
+            trusted_transaction.unlink()
+            result = subprocess.run(
+                [
+                    str(generation / "platform_run_alembic.sh"),
+                    "--controller-preflight",
+                    "--candidate-dir",
+                    str(candidate),
+                ],
+                env=environment,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("reason=trusted_helper_missing", result.stderr)
+            self.assertFalse(runtime_marker.exists())
+            shutil.copy2(TOOLS_DIR / "platform_release_transaction.py", trusted_transaction)
 
             (shared / ".env.platform").write_text(
                 "PLATFORM_ENVIRONMENT=development\n", encoding="ascii"
@@ -7757,15 +7848,22 @@ fail 'private lock detail must not cross the public channel'
         stop = alembic.index(
             "run_systemctl stop deadlock-api deadlock-worker deadlock-web"
         )
-        guard = alembic.index(
+        candidate_helper_check = alembic.index(
             'migration_guard="$PLATFORM_ROOT_DIR/tools/platform_release_migration_guard.py"'
         )
-        recovery = alembic.index('"$PLATFORM_PYTHON_BIN" "$recovery_tool"', guard)
+        guard_execution = alembic.index(
+            '"$PLATFORM_PYTHON_BIN" -I -B "$migration_guard"',
+            candidate_helper_check,
+        )
+        recovery = alembic.index(
+            '"$PLATFORM_PYTHON_BIN" "$recovery_tool"', guard_execution
+        )
         migration = alembic.index('exec "$PLATFORM_PYTHON_BIN" -m alembic', recovery)
         self.assertLess(deferred_preflight, stop)
-        self.assertLess(candidate_transaction_check, guard)
-        self.assertLess(stop, guard)
-        self.assertLess(guard, recovery)
+        self.assertLess(candidate_transaction_check, candidate_helper_check)
+        self.assertLess(candidate_helper_check, stop)
+        self.assertLess(stop, guard_execution)
+        self.assertLess(guard_execution, recovery)
         self.assertLess(recovery, migration)
         self.assertIn('migration_guard_args+=(--allow-empty-database)', alembic)
 

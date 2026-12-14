@@ -415,6 +415,7 @@ authority.
 The C2 pin has 15 source entries; the installed manifest has 16 including metadata. All eight Security gates apply.
 The flat-Alembic C route requires the exact `platform_release_deploy.sh`, `platform_run_alembic.sh`,
 and `platform_runtime_common.sh` trio; partial or unrelated-controller ranges remain runtime-sensitive.
+The controller preflight validates flat C helpers and runtime context only; candidate migration helpers remain regular source-bound release files, validated in the authenticated target archive before quiescence and rechecked under the staged candidate after transaction and pointer identities are bound.
 
 The sole web exception is `platform/apps/platform_web/package-lock.json`,
 admitted only beside a genuine C host-tools source member in an otherwise

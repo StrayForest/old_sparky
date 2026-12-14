@@ -3,6 +3,9 @@ set -Eeuo pipefail
 
 TOOLS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REQUESTED_PLATFORM_ROOT_DIR="${PLATFORM_ROOT_DIR:-}"
+if [[ "${PLATFORM_RELEASE_CONTROLLER:-}" == "1" ]]; then
+  REQUESTED_PLATFORM_ROOT_DIR="${PLATFORM_CANDIDATE_ROOT_DIR:-$REQUESTED_PLATFORM_ROOT_DIR}"
+fi
 # shellcheck disable=SC1091
 source "$TOOLS_DIR/platform_runtime_common.sh"
 
@@ -25,9 +28,12 @@ if [[ "${1:-}" == "--controller-preflight" ]]; then
     printf 'RELEASE_ALEMBIC_PREFLIGHT schema=1 status=failed reason=trusted_tools_layout\n' >&2
     exit 1
   fi
-  for helper in platform_safe_env_exec.py platform_release_lock.sh platform_release_transaction.py \
-    platform_release_preflight.sh platform_release_migration_guard.py \
-    platform_tournament_list_read_model_recovery.py; do
+  for helper in \
+    platform_safe_env_exec.py \
+    platform_release_lock.sh \
+    platform_release_transaction.py \
+    platform_release_preflight.sh \
+    platform_release_migration_guard.py; do
     if [[ ! -f "$TOOLS_DIR/$helper" || -L "$TOOLS_DIR/$helper" ]]; then
       printf 'RELEASE_ALEMBIC_PREFLIGHT schema=1 status=failed reason=trusted_helper_missing\n' >&2
       exit 1
@@ -242,6 +248,17 @@ print(record.get("candidate_release") or "")
     exit 1
   fi
 
+  # These helpers are candidate app data, not members of the flat trusted C
+  # generation. The target archive was validated before quiescence; recheck
+  # the staged candidate path after its transaction and pointers are bound.
+  recovery_tool="$PLATFORM_ROOT_DIR/tools/platform_tournament_list_read_model_recovery.py"
+  migration_guard="$PLATFORM_ROOT_DIR/tools/platform_release_migration_guard.py"
+  if [[ ! -f "$recovery_tool" || -L "$recovery_tool" \
+    || ! -f "$migration_guard" || -L "$migration_guard" ]]; then
+    echo "Production candidate migration helpers are missing or unsafe." >&2
+    exit 1
+  fi
+
   # Repeat the complete release preflight after staging, while the deploy
   # wrapper holds the release lock. This closes the preflight->staging TOCTOU
   # window before the first database mutation.
@@ -269,11 +286,6 @@ print(record.get("candidate_release") or "")
   # release wrapper restarts services only after pointer activation, or after
   # a failed command when the durable pre-migration snapshot proves that the
   # original pointers and release identities are still safe.
-  recovery_tool="$PLATFORM_ROOT_DIR/tools/platform_tournament_list_read_model_recovery.py"
-  if [[ ! -f "$recovery_tool" || -L "$recovery_tool" ]]; then
-    echo "Production Alembic recovery helper is missing or unsafe." >&2
-    exit 1
-  fi
   if [[ -n "${transaction_fields[3]:-}" || -n "${transaction_fields[4]:-}" ]]; then
     run_systemctl stop deadlock-api deadlock-worker deadlock-web
     for service in deadlock-api deadlock-worker deadlock-web; do
@@ -289,11 +301,6 @@ print(record.get("candidate_release") or "")
   # the exact install transaction/pointers were verified above. Validate the
   # live database revision against that candidate's sole forward graph before
   # recovery helpers or Alembic can write anything.
-  migration_guard="$PLATFORM_ROOT_DIR/tools/platform_release_migration_guard.py"
-  if [[ ! -f "$migration_guard" || -L "$migration_guard" ]]; then
-    echo "Production candidate migration guard is missing or unsafe." >&2
-    exit 1
-  fi
   migration_guard_args=(
     --candidate-dir "$PLATFORM_ROOT_DIR"
   )

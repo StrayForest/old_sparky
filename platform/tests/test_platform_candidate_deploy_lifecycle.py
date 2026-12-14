@@ -228,6 +228,9 @@ class CandidateDeployLifecycleTests(unittest.TestCase):
         self.archive = self.root / f"{self.target_slug}.tar.gz"
         self.archive.write_bytes(b"fixture archive; artifact validation is downstream of receipts\n")
         self.archive_sha = hashlib.sha256(self.archive.read_bytes()).hexdigest()
+        self.archive.with_name(f"{self.archive.name}.sha256").write_text(
+            f"{self.archive_sha}  {self.archive.name}\n", encoding="ascii"
+        )
         bootstrap_suffix = hashlib.sha256(str(self.root).encode("utf-8")).hexdigest()[:6]
         self.bootstrap_parent = Path(f"/tmp/old-sparky-release-bootstrap.{bootstrap_suffix}")
         self.bootstrap_parent.mkdir(mode=0o700)
@@ -533,6 +536,18 @@ exit 0
 
         preflight = self.tools / "platform_release_preflight.sh"
         write_executable(preflight, "#!/usr/bin/env bash\nprintf 'preflight\\n' >> \"$PLATFORM_TEST_EVENT_LOG\"\nexit 0\n")
+        artifact_validator = self.tools / "platform_validate_release_artifact.py"
+        write_executable(artifact_validator, f"""#!/usr/bin/env python3
+import os, sys
+args = dict(zip(sys.argv[1::2], sys.argv[2::2]))
+if (args.get('--artifact') != {str(self.archive)!r}
+        or args.get('--checksum') != {str(self.archive.with_name(f'{self.archive.name}.sha256'))!r}
+        or args.get('--release-slug') != {self.target_slug!r}
+        or args.get('--expected-source-commit') != {self.target_sha!r}):
+    raise SystemExit(92)
+with open(os.environ['PLATFORM_TEST_EVENT_LOG'], 'a') as out:
+    out.write('artifact-validation\\n')
+""")
         runtime = self.tools / "platform_live_qa_runtime_install.py"
         write_executable(runtime, """#!/usr/bin/env python3
 import os, sys
@@ -701,6 +716,11 @@ with open(os.environ['PLATFORM_TEST_EVENT_LOG'],'a') as out: out.write(event+'\\
         self.assertEqual(
             [event for event in observed if event.startswith("verify-closed:")],
             ["verify-closed:quiesce-pending", "verify-closed:staged"],
+        )
+        self.assertLess(observed.index("artifact-validation"), observed.index("close"))
+        self.assertLess(
+            observed.index("artifact-validation"),
+            observed.index("systemd:stop deadlock-cloudflare-ips.timer"),
         )
         self.assertLess(
             observed.index("verify-closed:staged"), observed.index("migration"),
