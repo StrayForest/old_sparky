@@ -99,6 +99,8 @@ RUNTIME_SENSITIVE_FILES = frozenset(
         # change must pass through a deployable full route so AUTO builds and
         # installs the exact target release instead of reconciling as a no-op.
         "platform/tools/platform_production_deploy_supervisor.sh",
+        "platform/tools/platform_run_alembic.sh",
+        "platform/tools/platform_runtime_common.sh",
         "platform/tests/test_platform_release_build_contract.py",
         "platform/tests/test_platform_live_qa_guard.py",
         "platform/tests/test_platform_live_qa_runtime_install.py",
@@ -214,6 +216,8 @@ HOST_TOOLS_PROVISIONING_FILES = frozenset(
         "platform/tools/platform_release_preflight.sh",
         "platform/tools/platform_release_restore_runtime.sh",
         "platform/tools/platform_release_rollback.sh",
+        "platform/tools/platform_run_alembic.sh",
+        "platform/tools/platform_runtime_common.sh",
         "platform/tools/platform_release_systemd_state.py",
         "platform/tools/platform_release_timing.py",
         "platform/tools/platform_release_transaction.py",
@@ -337,6 +341,15 @@ HOST_TOOLS_RUNTIME_TEST_FILES = frozenset(
         "platform/tests/test_platform_live_qa_runtime_install.py",
     }
 )
+HOST_TOOLS_FLAT_ALEMBIC_HELPER_FILES = frozenset(
+    {
+        "platform/tools/platform_run_alembic.sh",
+        "platform/tools/platform_runtime_common.sh",
+    }
+)
+HOST_TOOLS_FLAT_ALEMBIC_C_RANGE = HOST_TOOLS_FLAT_ALEMBIC_HELPER_FILES | {
+    "platform/tools/platform_release_deploy.sh"
+}
 C_RUNTIME_ENTRYPOINTS = frozenset(
     {
         # Immutable C release controllers may pair with the LiveQA helper for
@@ -673,6 +686,10 @@ def _is_host_tools_provisioning_only(files: Sequence[str]) -> bool:
         and path not in HOST_TOOLS_RUNTIME_TEST_FILES
         for path in files
     )
+    has_unpaired_flat_alembic_runtime = (
+        any(path in HOST_TOOLS_FLAT_ALEMBIC_HELPER_FILES for path in files)
+        and not HOST_TOOLS_FLAT_ALEMBIC_C_RANGE.issubset(files)
+    )
     has_provenance_companion = any(
         path in HOST_TOOLS_PROVENANCE_COMPANION_FILES for path in files
     )
@@ -686,6 +703,7 @@ def _is_host_tools_provisioning_only(files: Sequence[str]) -> bool:
             not has_unbundled_live_qa_runtime
             or any(path in C_RUNTIME_ENTRYPOINTS for path in files)
         )
+        and not has_unpaired_flat_alembic_runtime
         and all(
             path in HOST_TOOLS_PROVISIONING_FILES
             or path in HOST_TOOLS_C_ROUTE_COMPANION_FILES

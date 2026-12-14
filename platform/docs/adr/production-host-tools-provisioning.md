@@ -401,9 +401,8 @@ authenticated baseline helper may also report operational no-action when the
 incoming route is recovery-bootstrap-only and the storage-triggered cumulative
 range stays within the exact recovery, storage and docs sets. It preserves the
 manifest and baseline; no app build, activation or marker occurs.
-A range containing application changes proceeds
-only when the cumulative route is full, deployable and non-fallback, with exact-target
-runtime gates when required. Immediately before protected release work, the
+A range containing application changes proceeds only when the cumulative route is full, deployable and non-fallback, with
+exact-target runtime gates when required. Immediately before protected release work, the
 pinned supervisor rereads and compares the complete baseline tuple while
 holding both production locks. **P** remains the application target and
 `HOST_TOOLS_SHA=C` names the bytes at the immutable generation path; never
@@ -412,10 +411,10 @@ authority.
 
 ## C2 to v5 candidate-controller bootstrap
 
-`validate-c-bootstrap` verifies the immutable active pin and exact 43-member
-candidate bundle without live-E/SSH access; it emits no SHA or authority. The
-C2 pin lists 15 source entries; its installed manifest has 16 entries including
-metadata. All eight Security gates still apply.
+`validate-c-bootstrap` verifies the active pin and exact 43-member C bundle without live-E/SSH; it emits no authority.
+The C2 pin has 15 source entries; the installed manifest has 16 including metadata. All eight Security gates apply.
+The flat-Alembic C route requires the exact `platform_release_deploy.sh`, `platform_run_alembic.sh`,
+and `platform_runtime_common.sh` trio; partial or unrelated-controller ranges remain runtime-sensitive.
 
 The sole web exception is `platform/apps/platform_web/package-lock.json`,
 admitted only beside a genuine C host-tools source member in an otherwise

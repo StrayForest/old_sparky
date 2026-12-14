@@ -2978,6 +2978,73 @@ class PlatformCiClassifierTests(unittest.TestCase):
         self.assertFalse(complete_c18_route["deployable"])
         validate_manifest(complete_c18_route, expected_target_sha=self.TARGET_SHA)
 
+        flat_alembic_c_source = [
+            "platform/docs/adr/production-host-tools-provisioning.md",
+            "platform/docs/deployment-runbook.md",
+            "platform/tests/test_platform_ci_classifier.py",
+            "platform/tests/test_platform_release_build_contract.py",
+            "platform/tools/platform_ci_classifier.py",
+            "platform/tools/platform_release_deploy.sh",
+            "platform/tools/platform_run_alembic.sh",
+            "platform/tools/platform_runtime_common.sh",
+            "platform/tools/platform_test_catalog.py",
+        ]
+        flat_alembic_c_route = classify(
+            flat_alembic_c_source,
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        self.assertTrue(_is_host_tools_c_bootstrap_only(flat_alembic_c_source))
+        self.assertEqual(flat_alembic_c_route["class"], "full")
+        self.assertEqual(flat_alembic_c_route["reason"], CANDIDATE_PACKAGING_REASON)
+        self.assertEqual(flat_alembic_c_route["expected_gates"], list(FULL_GATE_IDS))
+        self.assertFalse(flat_alembic_c_route["runtime_sensitive"])
+        self.assertFalse(flat_alembic_c_route["deployable"])
+        published_c_followup_paths = [
+            "platform/docs/adr/production-host-tools-provisioning.md",
+            "platform/tests/test_platform_ci_classifier.py",
+            "platform/tools/platform_ci_classifier.py",
+        ]
+        published_c_followup_route = classify(
+            published_c_followup_paths,
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        self.assertTrue(_is_host_tools_c_bootstrap_only(published_c_followup_paths))
+        self.assertEqual(published_c_followup_route["class"], "full")
+        self.assertEqual(
+            published_c_followup_route["reason"], CANDIDATE_PACKAGING_REASON
+        )
+        self.assertEqual(
+            published_c_followup_route["expected_gates"], list(FULL_GATE_IDS)
+        )
+        self.assertFalse(published_c_followup_route["runtime_sensitive"])
+        self.assertFalse(published_c_followup_route["deployable"])
+        for helper in (
+            "platform/tools/platform_run_alembic.sh",
+            "platform/tools/platform_runtime_common.sh",
+        ):
+            with self.subTest(unpaired_helper=helper):
+                unpaired_route = classify(
+                    [helper],
+                    event="push",
+                    target_sha=self.TARGET_SHA,
+                    branch="dev",
+                )
+                self.assertFalse(_is_host_tools_c_bootstrap_only([helper]))
+                self.assertTrue(unpaired_route["runtime_sensitive"])
+                self.assertNotEqual(
+                    unpaired_route["reason"], CANDIDATE_PACKAGING_REASON
+                )
+        with self.subTest(unrelated_controller_does_not_pair_runtime_common=True):
+            unrelated_pair = [
+                "platform/tools/platform_runtime_common.sh",
+                "platform/tools/platform_recovery_bootstrap.py",
+            ]
+            self.assertFalse(_is_host_tools_c_bootstrap_only(unrelated_pair))
+
         for excluded_path in (
             ".github/workflows/platform-unreviewed-controller.yml",
             ".github/workflows/platform-production-deploy.yml",
