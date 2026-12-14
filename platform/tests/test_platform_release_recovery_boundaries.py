@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import tarfile
 import threading
 import time
 import unittest
@@ -26,6 +28,11 @@ from zoneinfo import ZoneInfo
 from tests import platform_chromium_sandbox_fixture
 from tests import platform_test_lock_support as lock_support
 from tests.test_platform_candidate_acceptance_receipt import _opened_install_fixture
+from tests.test_platform_validate_release_artifact import (
+    ArchiveBuilder,
+    RELEASE_SLUG as VALIDATOR_FIXTURE_SLUG,
+    release_payload,
+)
 from tools import platform_candidate_acceptance_receipt as candidate_receipt
 from tools import platform_live_qa_runtime_install as live_qa_runtime
 from tools import platform_recovery_bootstrap as recovery
@@ -43,6 +50,47 @@ RECOVERY_WRAPPER = REPO_ROOT / "platform/tools/platform_recover_pending.sh"
 TRANSACTION_TOOL = REPO_ROOT / "platform/tools/platform_release_transaction.py"
 SYSTEMD_STATE_TOOL = REPO_ROOT / "platform/tools/platform_release_systemd_state.py"
 STATE_NAME = ".release-operation.json"
+
+
+def write_authenticated_candidate_artifact(
+    artifact: Path, *, release_slug: str, source_sha: str
+) -> None:
+    """Build a complete validator-approved candidate archive for controller fixtures."""
+
+    fixture_archive = artifact.with_name(f".{artifact.name}.validator-fixture")
+    builder = ArchiveBuilder(
+        fixture_archive,
+        payload=release_payload(
+            release_ref=release_slug,
+            release_slug=release_slug,
+            source_git_commit=source_sha,
+        ),
+    )
+    builder.write()
+    prefix = f"{VALIDATOR_FIXTURE_SLUG}/"
+    with tarfile.open(fixture_archive, "r:gz") as source, tarfile.open(
+        artifact, "w:gz"
+    ) as target:
+        for member in source:
+            original_name = member.name
+            content_file = source.extractfile(member) if member.isfile() else None
+            content = content_file.read() if content_file is not None else None
+            if original_name == VALIDATOR_FIXTURE_SLUG:
+                member.name = release_slug
+            elif original_name.startswith(prefix):
+                member.name = f"{release_slug}/{original_name.removeprefix(prefix)}"
+            else:
+                raise AssertionError("validator fixture archive escaped its root")
+            if "path" in member.pax_headers:
+                member.pax_headers = dict(member.pax_headers)
+                member.pax_headers["path"] = member.name
+            target.addfile(member, io.BytesIO(content) if content is not None else None)
+    fixture_archive.unlink()
+    artifact.chmod(0o644)
+    digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
+    checksum = Path(f"{artifact}.sha256")
+    checksum.write_text(f"{digest}  {artifact.name}\n", encoding="ascii")
+    checksum.chmod(0o644)
 
 
 class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
@@ -1463,7 +1511,9 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             target_sha = "a" * 40
             target_slug = f"gha-123-1-{target_sha[:12]}"
             artifact = self.root / f"{target_slug}.tar.gz"
-            artifact.write_bytes(b"not reached after the quiesce receipt")
+            write_authenticated_candidate_artifact(
+                artifact, release_slug=target_slug, source_sha=target_sha
+            )
             candidate_metadata_dir = self.root / f"{target_slug}-metadata"
             candidate_metadata_dir.mkdir()
             (candidate_metadata_dir / "RELEASE.json").write_text(
@@ -7960,7 +8010,11 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             candidate_source_sha="a" * 40,
         )
         artifact = self.root / f"{candidate.name}.tar.gz"
-        artifact.write_bytes(b"not reached")
+        write_authenticated_candidate_artifact(
+            artifact,
+            release_slug=candidate.name,
+            source_sha="a" * 40,
+        )
         gate_env = self.install_candidate_gate_receipts(
             candidate,
             current,
