@@ -2799,12 +2799,17 @@ async function attachPolicy(context: BrowserContext, testInfo: TestInfo): Promis
       evidence.pageErrorLocations.set(error, candidatePolicyPageErrorLocation(webError.location()));
     } catch { /* location metadata never replaces the strict pageerror policy */ }
   });
-  context.on("page", (page) => {
+  const boundPolicyPages = new WeakSet<Page>();
+  const bindPolicyPage = (page: Page): void => {
+    if (boundPolicyPages.has(page)) return;
+    boundPolicyPages.add(page);
     page.on("pageerror", (error) => { recordCandidatePolicyPageError(evidence, page, error); });
     page.on("console", (message) => {
       if (message.type() === "error") recordCandidatePolicyConsoleError(evidence, message.text());
     });
-  });
+  };
+  context.on("page", bindPolicyPage);
+  for (const page of context.pages()) bindPolicyPage(page);
   return evidence;
 }
 

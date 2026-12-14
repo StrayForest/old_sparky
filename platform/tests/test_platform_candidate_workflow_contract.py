@@ -1734,6 +1734,15 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         policy_listener = candidate_spec.split("async function attachPolicy(", 1)[1].split("\n}\n", 1)[0]
         self.assertIn('page.on("pageerror", (error) => { recordCandidatePolicyPageError(evidence, page, error); });', policy_listener)
         self.assertIn("recordCandidatePolicyConsoleError(evidence, message.text())", policy_listener)
+        self.assertIn("const boundPolicyPages = new WeakSet<Page>();", policy_listener)
+        self.assertIn("const bindPolicyPage = (page: Page): void => {", policy_listener)
+        self.assertIn("if (boundPolicyPages.has(page)) return;", policy_listener)
+        self.assertIn('context.on("page", bindPolicyPage);', policy_listener)
+        self.assertIn("for (const page of context.pages()) bindPolicyPage(page);", policy_listener)
+        self.assertLess(
+            policy_listener.index('context.on("page", bindPolicyPage);'),
+            policy_listener.index("for (const page of context.pages()) bindPolicyPage(page);"),
+        )
         assert_policy = candidate_spec.split("async function assertPolicy(", 1)[1].split("\n}\n", 1)[0]
         self.assertIn("emitCandidatePolicyStateDiagnostic(evidence)", assert_policy)
         self.assertLess(
@@ -2070,6 +2079,10 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         self.assertIn(".slice(startCount)\n    ), directivesBefore);", candidate_spec)
         self.assertNotIn("consoleErrors.length).toBeGreaterThanOrEqual(3)", candidate_spec)
         self.assertIn("expect(pageErrors).toEqual([]);", public_content)
+        self.assertLess(
+            public_content.index("await assertPolicy(page.context());"),
+            public_content.index("expect(pageErrors).toEqual([]);"),
+        )
         self.assertIn('expect(cspProbes.map((event) => event.effectiveDirective)).toContain("img-src");', candidate_spec)
         self.assertIn('expect(cspProbes.map((event) => event.effectiveDirective)).toContain("connect-src");', candidate_spec)
         self.assertIn('expect(cspProbes.some((event) => event.effectiveDirective === "script-src" || event.effectiveDirective === "script-src-elem")).toBe(true);', candidate_spec)
