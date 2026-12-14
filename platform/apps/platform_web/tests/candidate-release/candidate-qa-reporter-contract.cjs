@@ -1779,8 +1779,40 @@ const invalidRequestContextReport = policyStateFailureReport(webkitPolicyTitle, 
 ]);
 assert.equal(invalidRequestContextReport.status, "failed");
 assert.doesNotMatch(reporterOutput, /\[candidate-policy-state-diagnostic-safe\]/u);
-assert.ok(reporterOutput.includes("[candidate-policy-state-diagnostic-rejected-safe] journey=candidate:anonymous-public-routes@iphone-13-webkit project=iphone-13-webkit reason=schema"));
+assert.ok(reporterOutput.includes(
+  "[candidate-policy-state-diagnostic-rejected-safe] journey=candidate:anonymous-public-routes@iphone-13-webkit"
+  + " project=iphone-13-webkit reason=request_fields page_error_class=other"
+  + " error_name=WebKitNetworkError step=home_reset_navigation",
+));
 assert.doesNotMatch(reporterOutput, /candidate\.local\.test|PRIVATE_RSC_QUERY|_rsc/u);
+
+const invalidRequestRouteReport = policyStateFailureReport(webkitPolicyTitle, "failed", [
+  policyStateEvent(webkitPolicyPayload({ nearby_requests: [{
+    ...webkitPolicyPayload().page_error_failure.nearby_requests[0],
+    route: "private-route-family",
+  }] }), webkitPolicyTitle),
+]);
+assert.equal(invalidRequestRouteReport.status, "failed");
+assert.ok(reporterOutput.includes(
+  "reason=request_route page_error_class=other error_name=WebKitNetworkError step=home_reset_navigation",
+));
+assert.doesNotMatch(reporterOutput, /private-route-family/u);
+
+const sparseWebkitFailure = webkitPolicyPayload({
+  name: "TypeError",
+  message: "",
+  stack: [],
+  nearby_requests: [],
+  nearby_requests_truncated: false,
+});
+const sparseWebkitFailureReport = policyStateFailureReport(webkitPolicyTitle, "failed", [
+  policyStateEvent(sparseWebkitFailure, webkitPolicyTitle),
+]);
+assert.equal(sparseWebkitFailureReport.status, "failed");
+assert.ok(reporterOutput.includes("[candidate-policy-state-diagnostic-safe]"));
+assert.ok(reporterOutput.includes("page_error_failure_name=TypeError"));
+assert.doesNotMatch(reporterOutput, /\[candidate-policy-state-diagnostic-rejected-safe\]/u);
+assert.equal(sparseWebkitFailureReport.test_counts.failed, 1);
 
 const oversizedPolicyReport = policyStateFailureReport(webkitPolicyTitle, "failed", [
   {

@@ -374,6 +374,16 @@ const POLICY_STATE_PAGE_ERROR_REQUEST_OWNERSHIP = new Set([
   "not_applicable", "unavailable", "captured_active", "captured_closed", "started_during_navigation",
   "started_during_page_close", "outside_action", "navigation", "untracked",
 ]);
+const POLICY_STATE_DIAGNOSTIC_REJECTION_REASONS = new Set([
+  "oversize", "envelope", "json", "top_level", "counts", "collections",
+  "console_entry", "console_count", "page_entry", "page_count", "page_detail",
+  "page_detail_count", "failure_shape", "failure_stack",
+  "request_fields", "request_ordinal", "request_route", "request_age",
+  "request_relation", "request_origin", "request_checkpoint", "request_departure",
+  "request_method", "request_resource_type", "request_navigation", "request_frame",
+  "request_headers", "request_outcome", "request_http_status", "request_failure_code",
+  "request_ownership", "request_consistency",
+]);
 const POLICY_STATE_PAGE_ERROR_REQUEST_RESOURCE_TYPES = new Set([
   "document", "stylesheet", "image", "font", "script", "fetch", "xhr", "media", "other",
 ]);
@@ -1021,40 +1031,40 @@ function safePolicyStatePageErrorMessage(raw) {
     .slice(0, 512);
 }
 
-function safePolicyStatePageErrorRequest(request) {
-  if (!exactKeys(request, POLICY_STATE_PAGE_ERROR_REQUEST_KEYS)
-    || !Number.isSafeInteger(request.ordinal) || request.ordinal < 1 || request.ordinal > 16
-    || !POLICY_STATE_PAGE_ERROR_REQUEST_ROUTES.has(request.route)
-    || !(request.age_at_error_ms === "over_30m"
-      || (Number.isSafeInteger(request.age_at_error_ms) && request.age_at_error_ms >= 0 && request.age_at_error_ms <= 1_800_000))
-    || !["same_page", "other_page", "unavailable"].includes(request.page_relation)
-    || request.same_origin !== true
-    || !(request.checkpoint === "none" || POLICY_STATE_NAVIGATION_CHECKPOINTS.has(request.checkpoint))
-    || !(request.checkpoint_at_error === "none" || POLICY_STATE_NAVIGATION_CHECKPOINTS.has(request.checkpoint_at_error))
-    || !["none", "navigation", "page_close"].includes(request.departure_action)
+function policyStatePageErrorRequestRejectionReason(request) {
+  if (!exactKeys(request, POLICY_STATE_PAGE_ERROR_REQUEST_KEYS)) return "request_fields";
+  if (!Number.isSafeInteger(request.ordinal) || request.ordinal < 1 || request.ordinal > 16) return "request_ordinal";
+  if (!POLICY_STATE_PAGE_ERROR_REQUEST_ROUTES.has(request.route)) return "request_route";
+  if (!(request.age_at_error_ms === "over_30m"
+    || (Number.isSafeInteger(request.age_at_error_ms) && request.age_at_error_ms >= 0 && request.age_at_error_ms <= 1_800_000))) return "request_age";
+  if (!["same_page", "other_page", "unavailable"].includes(request.page_relation)) return "request_relation";
+  if (request.same_origin !== true) return "request_origin";
+  if (!(request.checkpoint === "none" || POLICY_STATE_NAVIGATION_CHECKPOINTS.has(request.checkpoint))
+    || !(request.checkpoint_at_error === "none" || POLICY_STATE_NAVIGATION_CHECKPOINTS.has(request.checkpoint_at_error))) return "request_checkpoint";
+  if (!["none", "navigation", "page_close"].includes(request.departure_action)
     || !["none", "active", "completed", "failed", "unavailable"].includes(request.departure_result)
     || !["none", "navigation", "page_close"].includes(request.action_at_error)
-    || !["none", "active", "completed", "failed", "unavailable"].includes(request.departure_result_at_error)
-    || !POLICY_STATE_PAGE_ERROR_REQUEST_METHODS.has(request.method)
-    || !POLICY_STATE_PAGE_ERROR_REQUEST_RESOURCE_TYPES.has(request.resource_type)
-    || typeof request.is_navigation !== "boolean"
-    || !["main_frame", "subframe", "unavailable"].includes(request.frame_relation)
-    || typeof request.rsc_header_present !== "boolean"
+    || !["none", "active", "completed", "failed", "unavailable"].includes(request.departure_result_at_error)) return "request_departure";
+  if (!POLICY_STATE_PAGE_ERROR_REQUEST_METHODS.has(request.method)) return "request_method";
+  if (!POLICY_STATE_PAGE_ERROR_REQUEST_RESOURCE_TYPES.has(request.resource_type)) return "request_resource_type";
+  if (typeof request.is_navigation !== "boolean") return "request_navigation";
+  if (!["main_frame", "subframe", "unavailable"].includes(request.frame_relation)) return "request_frame";
+  if (typeof request.rsc_header_present !== "boolean"
     || typeof request.prefetch_header_present !== "boolean"
     || typeof request.segment_prefetch_header_present !== "boolean"
-    || typeof request.state_tree_header_present !== "boolean"
-    || typeof request.pending_at_error !== "boolean"
+    || typeof request.state_tree_header_present !== "boolean") return "request_headers";
+  if (typeof request.pending_at_error !== "boolean"
     || !POLICY_STATE_PAGE_ERROR_REQUEST_OUTCOMES.has(request.outcome_at_error)
-    || !POLICY_STATE_PAGE_ERROR_REQUEST_OUTCOMES.has(request.outcome)
-    || !((request.http_status === "unavailable")
-      || (Number.isSafeInteger(request.http_status) && request.http_status >= 100 && request.http_status <= 599))
-    || !POLICY_STATE_PAGE_ERROR_REQUEST_FAILURE_CODES.has(request.failure_code)
-    || !POLICY_STATE_PAGE_ERROR_REQUEST_OWNERSHIP.has(request.ownership)
-    || (request.pending_at_error !== (request.outcome_at_error === "pending"))
+    || !POLICY_STATE_PAGE_ERROR_REQUEST_OUTCOMES.has(request.outcome)) return "request_outcome";
+  if (!(request.http_status === "unavailable")
+    && !(Number.isSafeInteger(request.http_status) && request.http_status >= 100 && request.http_status <= 599)) return "request_http_status";
+  if (!POLICY_STATE_PAGE_ERROR_REQUEST_FAILURE_CODES.has(request.failure_code)) return "request_failure_code";
+  if (!POLICY_STATE_PAGE_ERROR_REQUEST_OWNERSHIP.has(request.ownership)) return "request_ownership";
+  if (request.pending_at_error !== (request.outcome_at_error === "pending")
     || (request.outcome === "request_failed"
       && (request.failure_code === "none" || request.failure_code === "unavailable" || request.ownership === "not_applicable" || request.ownership === "unavailable"))
-    || (request.outcome !== "request_failed" && request.failure_code !== "none")) return false;
-  return true;
+    || (request.outcome !== "request_failed" && request.failure_code !== "none")) return "request_consistency";
+  return null;
 }
 
 function formatPolicyStatePageErrorRequests(requests) {
@@ -1082,17 +1092,68 @@ function formatPolicyStatePageErrorRequests(requests) {
   ].join(":")).join("|") || "none";
 }
 
-function safePolicyStateDiagnostic(line, identity) {
+function safePolicyStateFailureAttribution(payload) {
+  const result = {
+    page_error_class: "unavailable",
+    error_name: "unavailable",
+    step: "unavailable",
+  };
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return result;
+
+  const pageErrors = payload.page_errors;
+  if (Array.isArray(pageErrors) && pageErrors.length === 1) {
+    const [pageError] = pageErrors;
+    if (exactKeys(pageError, POLICY_STATE_PAGE_KEYS)
+      && POLICY_STATE_PAGE_CLASSES.has(pageError.error_class)
+      && boundedCount(pageError.count, 255)
+      && pageError.count > 0) {
+      result.page_error_class = pageError.error_class;
+    }
+  }
+
+  const failureName = payload.page_error_failure?.name;
+  if (typeof failureName === "string"
+    && Buffer.byteLength(failureName, "utf8") <= 128
+    && POLICY_STATE_PAGE_ERROR_FAILURE_NAMES.has(failureName)) {
+    result.error_name = failureName;
+  }
+
+  const details = payload.page_error_details;
+  if (Array.isArray(details) && details.length === 1) {
+    const [detail] = details;
+    if (exactKeys(detail, POLICY_STATE_PAGE_DETAIL_KEYS)
+      && POLICY_STATE_PAGE_ERROR_NAMES.has(detail.error_name)
+      && (detail.react_error_code === "none"
+        || (Number.isSafeInteger(detail.react_error_code) && detail.react_error_code >= 1 && detail.react_error_code <= 9999))
+      && (detail.navigation_checkpoint === "none"
+        || POLICY_STATE_NAVIGATION_CHECKPOINTS.has(detail.navigation_checkpoint))
+      && POLICY_STATE_PAGE_ROUTE_FAMILIES.has(detail.route_family)
+      && (detail.navigation_checkpoint === "none"
+        ? detail.route_family !== "not_applicable"
+        : detail.route_family === "not_applicable")
+      && boundedCount(detail.count, 255)
+      && detail.count > 0) {
+      result.step = detail.navigation_checkpoint;
+    }
+  }
+  return result;
+}
+
+function safePolicyStateDiagnostic(line, identity, onRejected = () => {}) {
+  const reject = (reason, payload = null) => {
+    onRejected(reason, safePolicyStateFailureAttribution(payload));
+    return null;
+  };
   const identityJourney = identity.id.slice(0, identity.id.lastIndexOf("@"));
   if (!policyStateDiagnosticLimit(identityJourney, identity.projectName)
     || !line.startsWith(POLICY_STATE_DIAGNOSTIC_PREFIX)
     || line.includes("\r")
-    || Buffer.byteLength(`${line}\n`, "utf8") > POLICY_STATE_DIAGNOSTIC_MAX_BYTES) return null;
+    || Buffer.byteLength(`${line}\n`, "utf8") > POLICY_STATE_DIAGNOSTIC_MAX_BYTES) return reject("envelope");
   let payload;
   try {
     payload = JSON.parse(line.slice(POLICY_STATE_DIAGNOSTIC_PREFIX.length));
   } catch {
-    return null;
+    return reject("json");
   }
   const project = identity.projectName;
   if (!exactKeys(payload, POLICY_STATE_DIAGNOSTIC_TOP_KEYS)
@@ -1100,19 +1161,19 @@ function safePolicyStateDiagnostic(line, identity) {
     || !policyStateDiagnosticLimit(payload.journey, project)
     || identity.id !== `${payload.journey}@${project}`
     || payload.checkpoint !== "assert_policy"
-    || !boundedCount(payload.external_origin_count, 255)
-    || !boundedCount(payload.failed_local_count, 255)
-    || !boundedCount(payload.page_error_count, 255)
-    || !boundedCount(payload.console_error_count, 255)
-    || !boundedCount(payload.csp_violation_count, 255)
     || typeof payload.console_truncated !== "boolean"
     || typeof payload.page_truncated !== "boolean"
     || !Array.isArray(payload.console_errors)
-    || payload.console_errors.length > 6
     || !Array.isArray(payload.page_errors)
+    || !Array.isArray(payload.page_error_details)) return reject("top_level", payload);
+  if (!boundedCount(payload.external_origin_count, 255)
+    || !boundedCount(payload.failed_local_count, 255)
+    || !boundedCount(payload.page_error_count, 255)
+    || !boundedCount(payload.console_error_count, 255)
+    || !boundedCount(payload.csp_violation_count, 255)) return reject("counts", payload);
+  if (payload.console_errors.length > 6
     || payload.page_errors.length > 4
-    || !Array.isArray(payload.page_error_details)
-    || payload.page_error_details.length > 4) return null;
+    || payload.page_error_details.length > 4) return reject("collections", payload);
 
   let consoleCount = 0;
   const seenConsoleGroups = new Set();
@@ -1123,14 +1184,14 @@ function safePolicyStateDiagnostic(line, identity) {
       || !(error.http_status === "unavailable"
         || (Number.isSafeInteger(error.http_status) && error.http_status >= 100 && error.http_status <= 599))
       || !boundedCount(error.count, 255)
-      || error.count < 1) return null;
+      || error.count < 1) return reject("console_entry", payload);
     const group = `${error.category}:${error.family}:${error.http_status}`;
-    if (seenConsoleGroups.has(group)) return null;
+    if (seenConsoleGroups.has(group)) return reject("console_entry", payload);
     seenConsoleGroups.add(group);
     consoleCount += error.count;
   }
   if (payload.console_truncated ? consoleCount > payload.console_error_count : consoleCount !== payload.console_error_count) {
-    return null;
+    return reject("console_count", payload);
   }
 
   let pageCount = 0;
@@ -1140,12 +1201,12 @@ function safePolicyStateDiagnostic(line, identity) {
       || !POLICY_STATE_PAGE_CLASSES.has(error.error_class)
       || !boundedCount(error.count, 255)
       || error.count < 1
-      || seenPageClasses.has(error.error_class)) return null;
+      || seenPageClasses.has(error.error_class)) return reject("page_entry", payload);
     seenPageClasses.add(error.error_class);
     pageCount += error.count;
   }
   if (payload.page_truncated ? pageCount > payload.page_error_count : pageCount !== payload.page_error_count) {
-    return null;
+    return reject("page_count", payload);
   }
 
   let pageDetailCount = 0;
@@ -1170,7 +1231,7 @@ function safePolicyStateDiagnostic(line, identity) {
         || (typeof detail.source_asset_sha256 === "string" && /^[0-9a-f]{64}$/u.test(detail.source_asset_sha256)))
       || (detail.source_asset_sha256 !== "unavailable" && detail.source_family !== "next_static")
       || !boundedCount(detail.count, 255)
-      || detail.count < 1) return null;
+      || detail.count < 1) return reject("page_detail", payload);
     const group = [
       detail.error_name,
       detail.react_error_code,
@@ -1181,12 +1242,12 @@ function safePolicyStateDiagnostic(line, identity) {
       detail.source_column,
       detail.source_asset_sha256,
     ].join(":");
-    if (seenPageDetails.has(group)) return null;
+    if (seenPageDetails.has(group)) return reject("page_detail", payload);
     seenPageDetails.add(group);
     pageDetailCount += detail.count;
   }
   if (payload.page_truncated ? pageDetailCount > payload.page_error_count : pageDetailCount !== payload.page_error_count) {
-    return null;
+    return reject("page_detail_count", payload);
   }
 
   let pageErrorFailure = "";
@@ -1207,14 +1268,17 @@ function safePolicyStateDiagnostic(line, identity) {
       || failure.stack.length > 4
       || !Array.isArray(failure.nearby_requests)
       || failure.nearby_requests.length > 4
-      || typeof failure.nearby_requests_truncated !== "boolean"
-      || failure.nearby_requests.some((request) => !safePolicyStatePageErrorRequest(request))
-      || failure.stack.some((frame) => (
+      || typeof failure.nearby_requests_truncated !== "boolean") return reject("failure_shape", payload);
+    const invalidRequest = failure.nearby_requests
+      .map((request) => policyStatePageErrorRequestRejectionReason(request))
+      .find((reason) => reason !== null);
+    if (invalidRequest) return reject(invalidRequest, payload);
+    if (failure.stack.some((frame) => (
         typeof frame !== "string"
         || Buffer.byteLength(frame, "utf8") > 256
         || !POLICY_STATE_PAGE_ERROR_STACK_FRAME.test(frame)
         || /(?:[A-Fa-f0-9]{32,}|[A-Za-z0-9_-]{48,})/u.test(frame)
-      ))) return null;
+      ))) return reject("failure_stack", payload);
     const name = POLICY_STATE_PAGE_ERROR_FAILURE_NAMES.has(failure.name) ? failure.name : "other";
     const message = safePolicyStatePageErrorMessage(failure.message);
     pageErrorFailure = ` page_error_failure_name=${name}`
@@ -1245,9 +1309,20 @@ function safePolicyStateDiagnostic(line, identity) {
     + `${pageErrorFailure}\n`;
 }
 
-function rejectedPolicyStateDiagnostic(identity, reason) {
+function rejectedPolicyStateDiagnostic(identity, reason, attribution = null) {
+  const rejectionReason = POLICY_STATE_DIAGNOSTIC_REJECTION_REASONS.has(reason)
+    ? reason
+    : "top_level";
+  const safeAttribution = attribution ?? {
+    page_error_class: "unavailable",
+    error_name: "unavailable",
+    step: "unavailable",
+  };
   return `[candidate-policy-state-diagnostic-rejected-safe] journey=${identity.id}`
-    + ` project=${identity.projectName} reason=${reason}\n`;
+    + ` project=${identity.projectName} reason=${rejectionReason}`
+    + ` page_error_class=${safeAttribution.page_error_class}`
+    + ` error_name=${safeAttribution.error_name}`
+    + ` step=${safeAttribution.step}\n`;
 }
 
 function safeWorkflowCheckpointDiagnostic(line, identity) {
@@ -2357,9 +2432,16 @@ class CandidateQaReporter {
         policyStateRemaining,
         POLICY_STATE_DIAGNOSTIC_MAX_BYTES,
         (line, eventIdentity) => {
-          const safeLine = safePolicyStateDiagnostic(line, eventIdentity);
+          let rejectionReason = "top_level";
+          let attribution = null;
+          const safeLine = safePolicyStateDiagnostic(line, eventIdentity, (reason, safeFields) => {
+            rejectionReason = reason;
+            attribution = safeFields;
+          });
           const pending = this.policyStatePendingDiagnostics.get(eventIdentity.id) ?? [];
-          pending.push(safeLine ?? rejectedPolicyStateDiagnostic(eventIdentity, "schema"));
+          pending.push(safeLine ?? rejectedPolicyStateDiagnostic(
+            eventIdentity, rejectionReason, attribution,
+          ));
           this.policyStatePendingDiagnostics.set(eventIdentity.id, pending);
           return true;
         },
