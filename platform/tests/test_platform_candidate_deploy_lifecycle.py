@@ -601,7 +601,9 @@ if command == 'close':
       'current_before':state['current_before'],'previous_before':state['previous_before'],
       'quiesce_state_sha256':hashlib.sha256(raw).hexdigest()}
     gate_path.write_text(json.dumps(value,sort_keys=True,separators=(',',':'))+'\\n'); gate_path.chmod(0o600); log('close')
-elif command == 'verify-closed': log('verify-closed')
+elif command == 'verify-closed':
+    state = json.loads(state_path.read_text())
+    log('verify-closed:' + state['phase'])
 elif command == 'stage-candidate-public':
     state = json.loads(state_path.read_text()); gate = json.loads(gate_path.read_text())
     fields = {'candidate_vhost_sha256':'1'*64,'candidate_source_vhost_sha256':'2'*64,'candidate_renderer_sha256':'3'*64,'candidate_nginx_dependencies_sha256':'4'*64,'candidate_static_sha256':'5'*64,'public_listener_inventory_sha256':'6'*64,'candidate_unit_config_sha256':'7'*64}
@@ -674,6 +676,13 @@ with open(os.environ['PLATFORM_TEST_EVENT_LOG'],'a') as out: out.write(event+'\\
         })
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         observed = events.read_text(encoding="ascii").splitlines()
+        self.assertEqual(
+            [event for event in observed if event.startswith("verify-closed:")],
+            ["verify-closed:quiesce-pending", "verify-closed:staged"],
+        )
+        self.assertLess(
+            observed.index("verify-closed:staged"), observed.index("migration"),
+        )
         self.assertLess(observed.index("close"), observed.index("systemd:stop deadlock-cloudflare-ips.timer"))
         self.assertLess(observed.index("systemd:stop deadlock-api deadlock-worker deadlock-web"), observed.index("stage"))
         self.assertLess(observed.index("runtime:reconcile"), observed.index("nginx-install"))

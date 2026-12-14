@@ -2940,7 +2940,7 @@ def verify_closed(
     phase = state.get("phase")
     operation = state.get("operation")
     allowed_phases = {
-        "install": {"quiesce-pending", "nginx-pending"},
+        "install": {"quiesce-pending", "staged", "nginx-pending"},
         "rollback": {
             "prepared", "venv-transitioned", "current-switched", "pointers-switched",
             "rollback-runtime-pending", "rollback-cache-purged", "services-restarted",
@@ -2956,7 +2956,7 @@ def verify_closed(
     )
     if operation == "install" and phase == "quiesce-pending" and candidate_exists:
         raise GateError("Candidate appeared before the pre-quiesce closed-gate proof")
-    if operation == "rollback" or phase == "nginx-pending":
+    if operation == "rollback" or phase in {"staged", "nginx-pending"}:
         _verify_staged_candidate(candidate, receipt.get("candidate_source_sha", ""))
     if phase in {"nginx-pending", "services-restarted"}:
         _validate_stage_receipt_for_transaction(

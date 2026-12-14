@@ -1107,6 +1107,116 @@ server {
             with self.assertRaisesRegex(MODULE.GateError, "does not match"):
                 MODULE._verify_staged_candidate(candidate, "b" * 40)
 
+    def test_verify_closed_accepts_staged_install_before_migration_only_with_exact_bindings(self) -> None:
+        app = Path("/opt/oldsparky/platform")
+        candidate = app / "releases" / "gha-123-1-aaaaaaaaaaaa"
+        current = app / "releases" / "gha-100-1-bbbbbbbbbbbb"
+        previous = app / "releases" / "gha-90-1-cccccccccccc"
+        receipt_path = app / "shared" / ".release-public-gate.json"
+        state_path = app / "shared" / ".release-operation.json"
+        gate_identity = {"sha256": "d" * 64, "owner": 0, "mode": 0o644}
+        vhost_identity = {"sha256": "e" * 64, "owner": 0, "mode": 0o644}
+        proof = {
+            "unit_sha256": "f" * 64,
+            "new_master_pid": 222,
+            "old_master_pid": 111,
+        }
+        receipt = {
+            "state": "closed",
+            "operation": "install",
+            "operation_id": "1" * 32,
+            "app_dir": str(app),
+            "current_before": str(current),
+            "previous_before": str(previous),
+            "candidate_release": str(candidate),
+            "candidate_source_sha": "a" * 40,
+            "candidate_artifact_sha256": "b" * 64,
+            "candidate_ci_receipt_sha256": "c" * 64,
+            "baseline_compatibility_receipt_sha256": "8" * 64,
+            "baseline_ci_receipt_sha256": "9" * 64,
+            "quiesce_state_sha256": "7" * 64,
+            "maintenance_sha256": hashlib.sha256(b"maintenance").hexdigest(),
+            "maintenance_vhost_identity": vhost_identity,
+            "gate_snippet_current_identity": gate_identity,
+            "nginx_generation_stop_proof": proof,
+        }
+        receipt_raw = MODULE._json_bytes(receipt)
+        receipt_digest = hashlib.sha256(receipt_raw).hexdigest()
+
+        def verify(phase: str):
+            state = {
+                "operation": "install",
+                "phase": phase,
+                "public_gate_operation_id": receipt["operation_id"],
+                "public_gate_receipt_sha256": receipt_digest,
+                "public_gate_quiesce_sha256": receipt["quiesce_state_sha256"],
+                "baseline_compatibility_receipt_sha256": receipt["baseline_compatibility_receipt_sha256"],
+                "baseline_ci_receipt_sha256": receipt["baseline_ci_receipt_sha256"],
+                "candidate_release": str(candidate),
+                "candidate_source_sha": receipt["candidate_source_sha"],
+                "candidate_artifact_sha256": receipt["candidate_artifact_sha256"],
+                "candidate_ci_receipt_sha256": receipt["candidate_ci_receipt_sha256"],
+                "current_before": str(current),
+                "previous_before": str(previous),
+            }
+            unit_properties = {"ControlGroup": "/system.slice/nginx.service"}
+            candidate_check = mock.Mock()
+            binding_check = mock.Mock()
+
+            def read_regular(path, **_kwargs):
+                if path == MODULE.PUBLIC_GATE_SNIPPET:
+                    return MODULE.PUBLIC_GATE_CLOSED_BYTES, _stat(mode=stat.S_IFREG | 0o644)
+                return receipt_raw, _stat(mode=stat.S_IFREG | 0o600)
+
+            with (
+                mock.patch.object(MODULE, "_load_receipt", return_value=receipt),
+                mock.patch.object(MODULE, "_checked_absolute_directory", return_value=app),
+                mock.patch.object(MODULE, "_transaction_state", return_value=(state, b"transaction")),
+                mock.patch.object(MODULE, "_resume_reclose_marker", return_value=None),
+                mock.patch.object(MODULE, "_candidate_path", return_value=(candidate, True)),
+                mock.patch.object(MODULE, "_verify_staged_candidate", candidate_check),
+                mock.patch.object(MODULE, "_verify_bindings", binding_check),
+                mock.patch.object(MODULE, "_read_regular", side_effect=read_regular),
+                mock.patch.object(MODULE, "render_maintenance_config", return_value=b"maintenance"),
+                mock.patch.object(MODULE, "_file_identity", side_effect=lambda path: (
+                    vhost_identity if path == MODULE.VHOST_AVAILABLE else gate_identity
+                )),
+                mock.patch.object(MODULE, "_check_enabled_link"),
+                mock.patch.object(MODULE, "_run"),
+                mock.patch.object(MODULE, "_check_config_dump", return_value=("", [])),
+                mock.patch.object(MODULE, "_nginx_unit_identity", return_value=(
+                    unit_properties, proof["unit_sha256"], proof["new_master_pid"],
+                )),
+                mock.patch.object(MODULE, "_local_probes"),
+                mock.patch.object(
+                    MODULE,
+                    "_validate_transaction_gate_binding",
+                    wraps=MODULE._validate_transaction_gate_binding,
+                ) as transaction_binding,
+            ):
+                result = MODULE.verify_closed(
+                    app_dir=app,
+                    expected_current=str(current),
+                    expected_previous=str(previous),
+                    candidate_release=candidate,
+                    transaction_state_path=state_path,
+                    receipt_path=receipt_path,
+                )
+            return result, candidate_check, binding_check, transaction_binding
+
+        closed, staged_candidate_check, pointer_binding_check, transaction_binding = verify("staged")
+        self.assertEqual(closed, receipt)
+        staged_candidate_check.assert_called_once_with(candidate, receipt["candidate_source_sha"])
+        pointer_binding_check.assert_called_once_with(
+            receipt, app, str(current), str(previous), candidate, check_pointers=True,
+        )
+        transaction_binding.assert_called_once_with(
+            mock.ANY, receipt, receipt_digest, phase="staged",
+        )
+
+        with self.assertRaisesRegex(MODULE.GateError, "phase is not permitted"):
+            verify("prepared")
+
     def test_candidate_acceptance_consumer_matches_producer_digest_contract(self) -> None:
         source_sha = "a" * 40
         release_slug = f"gha-123-1-{source_sha[:12]}"

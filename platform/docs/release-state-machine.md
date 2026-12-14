@@ -42,7 +42,7 @@ canonical release lock `/run/lock/oldsparky-platform-release.lock`
     -> close public origin gate and bind close receipt to transaction
     -> quiesce writers
 candidate artifact
-    -> staged
+    -> staged (reverify closed gate before migration)
     -> first-install systemd baseline captured (initial installs only)
     -> migration-pending
     -> migration-applied
@@ -59,9 +59,11 @@ candidate artifact
 ```
 
 The deploy wrapper holds the release-independent lock through preflight,
-closure, migration, activation and recovery. Candidate code and assets stay
-behind the closed gate through final service configuration and private host
-proof. Before opening, schema-2 host proof binds a schema-1 ordered 33-check
+closure, migration, activation and recovery. After stage-only, install verifies
+the exact staged source and rechecks the closed gate while current/previous
+still match their pre-transaction bindings; candidate code stays behind that
+gate through final service configuration and private host proof. Before opening,
+schema-2 host proof binds a schema-1 ordered 33-check
 pre-open smoke receipt and rendered readiness policy. Checks cover identity,
 services, DB `SELECT 1`, private TLS API/web, headers and CSP. C validates one
 exact 18-directive readiness block and changes only `satisfy any` to
