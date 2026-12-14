@@ -166,8 +166,22 @@ class LiveQaRuntimeInstallTests(unittest.TestCase):
 
     def test_deploy_preflights_live_qa_before_migration_and_pointer_switch(self) -> None:
         deploy = (SCRIPT.parent / "platform_release_deploy.sh").read_text(encoding="utf-8")
+        installer = SCRIPT.read_text(encoding="utf-8")
         supervisor = (SCRIPT.parent / "platform_production_deploy_supervisor.sh").read_text(
             encoding="utf-8"
+        )
+        preflight_match = re.search(
+            r"^def preflight\(.*?^def parser\(",
+            installer,
+            re.MULTILINE | re.DOTALL,
+        )
+        self.assertIsNotNone(preflight_match)
+        candidate_preflight = preflight_match.group(0)
+        self.assertIn("_candidate_source_plan(", candidate_preflight)
+        self.assertIn("_require_provider_copy_capacity(", candidate_preflight)
+        self.assertIn(
+            "additional_bytes=_artifact_stage_reserve(artifact, resolved)",
+            candidate_preflight,
         )
         self.assertIn(
             'child_env["PLATFORM_EXPECTED_TARGET_SHA"] = source_sha', supervisor
@@ -3641,6 +3655,38 @@ os._exit(0)
                     "package_lock_sha256": new_lock_sha,
                     "engine_tree_sha256": new_engine_sha,
                 }
+                release_metadata = {
+                    "schema": 1,
+                    "source_git_commit": candidate_sha,
+                    "python_venv_install_evidence": {
+                        "schema": 1,
+                        "builder_allocated_bytes": 4096 * 32,
+                        "wheelhouse_expanded_bytes": 4096 * 64,
+                        "host_overhead_bytes": 4096 * 16,
+                    },
+                }
+                release_json = new_suite / "RELEASE.json"
+                release_json.write_text(
+                    json.dumps(release_metadata, sort_keys=True) + "\n",
+                    encoding="ascii",
+                )
+                os.chmod(release_json, 0o444)
+                artifact = root / (new_suite.name + ".tar.gz")
+                with tarfile.open(artifact, "w:gz") as archive:
+                    root_member = tarfile.TarInfo(new_suite.name)
+                    root_member.type = tarfile.DIRTYPE
+                    root_member.mode = 0o555
+                    archive.addfile(root_member)
+                    release_member = tarfile.TarInfo(
+                        new_suite.name + "/RELEASE.json"
+                    )
+                    release_bytes = release_json.read_bytes()
+                    release_member.size = len(release_bytes)
+                    release_member.mode = 0o444
+                    archive.addfile(
+                        release_member, io.BytesIO(release_bytes),
+                    )
+                os.chmod(artifact, 0o444)
                 with (
                     mock.patch.multiple(runtime, PAYLOAD_ROOT=payload_root),
                     mock.patch.object(runtime, "_read_manifest", return_value={"source_sha": old_sha}),
@@ -3655,16 +3701,112 @@ os._exit(0)
                     self.assertEqual(source_root, provider_root)
                     self.assertEqual(planned["provider_sha"], candidate_sha)
                     self.assertEqual(planned["package_lock_sha256"], new_lock_sha)
-                    runtime._require_provider_copy_capacity(
-                        source_root, new_suite, candidate_manifest,
+                    block = 4096
+                    total_blocks = 10_000_000
+                    capacity = mock.Mock(
+                        f_frsize=block,
+                        f_blocks=total_blocks,
+                        f_bavail=0,
                     )
-                    with mock.patch.object(runtime.os, "statvfs", return_value=mock.Mock(
-                        f_frsize=4096, f_blocks=10_000_000, f_bavail=1,
-                    )):
-                        with self.assertRaisesRegex(runtime.InstallerError, "capacity is insufficient"):
+                    active_token = runtime._PREFLIGHT_DIAGNOSTIC_ACTIVE.set(True)
+                    stage_token = runtime._PREFLIGHT_DIAGNOSTIC_STAGE.set(None)
+                    try:
+                        with mock.patch.object(runtime.os, "statvfs", return_value=capacity):
+                            artifact_reserve = runtime._artifact_stage_reserve(
+                                artifact, new_suite,
+                            )
+                        self.assertEqual(
+                            runtime._PREFLIGHT_DIAGNOSTIC_STAGE.get(),
+                            "runtime_preflight_artifact_reserve",
+                        )
+
+                        def allocated(size: int) -> int:
+                            return ((size + block - 1) // block) * block
+
+                        projected_copy = sum(
+                            allocated(
+                                runtime._regular(
+                                    source_root / relative,
+                                    allow_sandbox=(
+                                        relative
+                                        == runtime.RUNTIME_SANDBOX_RELATIVE.as_posix()
+                                    ),
+                                ).st_size
+                            )
+                            for relative in engine_files
+                        )
+                        projected_copy += allocated(
+                            runtime._regular(
+                                new_suite / "web/package-lock.json",
+                            ).st_size
+                        )
+                        projected_copy += (
+                            len(engine_files) + len(engine_links) + 64
+                        ) * block
+                        total_bytes = total_blocks * block
+                        exact_required = (
+                            runtime._provider_disk_floor(total_bytes)
+                            + projected_copy
+                            + artifact_reserve
+                            + runtime.HOST_FREE_SPACE_LEAD_BYTES
+                        )
+                        self.assertEqual(exact_required % block, 0)
+                        capacity.f_bavail = exact_required // block
+                        with mock.patch.object(
+                            runtime.os, "statvfs", return_value=capacity,
+                        ):
                             runtime._require_provider_copy_capacity(
                                 source_root, new_suite, candidate_manifest,
                             )
+                            self.assertEqual(
+                                runtime._PREFLIGHT_DIAGNOSTIC_STAGE.get(),
+                                "runtime_preflight_capacity",
+                            )
+                            # The artifact-bound second check includes the exact
+                            # extraction/venv reserve at equality.
+                            runtime._PREFLIGHT_DIAGNOSTIC_STAGE.set(
+                                "runtime_preflight_artifact_reserve",
+                            )
+                            runtime._require_provider_copy_capacity(
+                                source_root,
+                                new_suite,
+                                candidate_manifest,
+                                additional_bytes=artifact_reserve,
+                            )
+                            self.assertEqual(
+                                runtime._PREFLIGHT_DIAGNOSTIC_STAGE.get(),
+                                "runtime_preflight_capacity",
+                            )
+                        capacity.f_bavail -= 1
+                        with mock.patch.object(
+                            runtime.os, "statvfs", return_value=capacity,
+                        ):
+                            # The provider-only pass still fits; the second
+                            # artifact-reserve pass fails one filesystem block
+                            # below the combined threshold.
+                            runtime._require_provider_copy_capacity(
+                                source_root, new_suite, candidate_manifest,
+                            )
+                            runtime._PREFLIGHT_DIAGNOSTIC_STAGE.set(
+                                "runtime_preflight_artifact_reserve",
+                            )
+                            with self.assertRaisesRegex(
+                                runtime.InstallerError,
+                                "capacity is insufficient",
+                            ):
+                                runtime._require_provider_copy_capacity(
+                                    source_root,
+                                    new_suite,
+                                    candidate_manifest,
+                                    additional_bytes=artifact_reserve,
+                                )
+                            self.assertEqual(
+                                runtime._PREFLIGHT_DIAGNOSTIC_STAGE.get(),
+                                "runtime_preflight_capacity",
+                            )
+                    finally:
+                        runtime._PREFLIGHT_DIAGNOSTIC_STAGE.reset(stage_token)
+                        runtime._PREFLIGHT_DIAGNOSTIC_ACTIVE.reset(active_token)
                     old_tree_before = (
                         runtime._runtime_file_map(
                             provider_root,
