@@ -8,6 +8,10 @@
 - Follow [`platform/docs/agent-token-efficiency.md`](platform/docs/agent-token-efficiency.md)
   for the single permanent checkout, temporary-worktree lifecycle, bounded
   task-artifact cleanup, compact handoffs and bounded reads.
+- Run task-local builds, browser/test commands and temporary project copies
+  through `platform/tools/platform_task_scratch.py`; it owns only its exact
+  private scratch root and refuses cleanup when ownership or activity is
+  unclear. Use the documented linked-worktree lifecycle for Git worktrees.
 - The primary agent coordinates only: delegate repository inspection, edits,
   checks and operational work to `gpt-6-luna`, selecting reasoning effort by
   task complexity. It assigns scope and reports results; it does not inspect or

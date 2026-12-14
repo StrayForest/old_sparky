@@ -111,6 +111,55 @@ required evidence, review, safety checks and release gates.
 
 ### Close task-owned generated artifacts
 
+- For new task-local build, browser, test and temporary-copy work, run the
+  command from the repository root through the scoped scratch owner:
+
+  ```bash
+  python3 platform/tools/platform_task_scratch.py -- <command> [arguments...]
+  ```
+
+  It creates one private `/tmp/oldsparky-task-*` directory, exports it as
+  `TASK_OUTPUT_DIR` and `TMPDIR` (also `TMP`, `TEMP`), waits for the child
+  process group, and closes that exact directory on normal exit, command
+  failure, or handled interrupt/termination. Configure build and test outputs
+  explicitly under `$TASK_OUTPUT_DIR`; keep retained reports, credentials and
+  private evidence at their existing owner paths outside it. Existing shared
+  XDG/npm/pip caches and Playwright browser installs remain in use by default.
+  Add `--isolate-caches` to put XDG, npm, pip and Python bytecode caches in the
+  task directory. Add `--isolate-playwright-browsers` only when a disposable
+  browser install is intended; that option may download browser binaries.
+  `TMPDIR` does not redirect build tools' normal project output directories;
+  configure those under `$TASK_OUTPUT_DIR` or run them from a disposable
+  source copy there.
+  Examples:
+
+  ```bash
+  python3 platform/tools/platform_task_scratch.py -- sh -c 'pytest --basetemp "$TASK_OUTPUT_DIR/test-results"'
+  python3 platform/tools/platform_task_scratch.py -- sh -c 'cmake -S . -B "$TASK_OUTPUT_DIR/build" && cmake --build "$TASK_OUTPUT_DIR/build"'
+  python3 platform/tools/platform_task_scratch.py -- sh -c 'mkdir "$TASK_OUTPUT_DIR/source" && git archive HEAD | tar --exclude=".env*" --exclude="*/.env*" -x -C "$TASK_OUTPUT_DIR/source"'
+  ```
+
+  The helper removes symlink leaves without following them. It refuses a
+  replaced root, mount, shared hard link, special file, `.env*` path, any Git
+  metadata (including clean clones), active process reference, or changed
+  closed inventory. Git clones may contain ignored user files, stashes or
+  unique refs even when their status is clean; inspect and remove those only
+  through an exact owner procedure. A refused root remains for its owner to
+  inspect. SIGKILL, host failure and power loss cannot run finalization; do not
+  broaden cleanup to compensate. A linked worktree remains governed by the
+  exact lock, integrate, unlock and remove lifecycle above.
+- For legacy agent scratch created before this helper, clean only a root or
+  subtree already bound by the owner's existing private inventory. The closed
+  inventory must identify every descendant's device, inode, owner, mode, link
+  count, size and modification time, record evidence digests, and mark retained
+  evidence. Check for active consumers, verify no dirty clone or linked
+  worktree, then quarantine and recheck that exact root before removal. If the
+  inventory is absent or stale, the root mixes unknown files with evidence, or
+  any consumer remains, leave it and report the owner gap. Apply the same rule
+  to old clones: verify local refs, stashes, `.env*` files, ignored files and
+  active consumers, and remove only the exact disposable clone root. Names,
+  age, cache type and directory prefixes do not establish ownership. This is
+  a manual owner closeout, not a timer or a broad collector.
 - Each task owner tracks the exact generated files, directories, processes and
   ports it creates. Keep output in a named task-owned location; do not scatter
   outputs through the checkout, `/tmp` or Codex private state.

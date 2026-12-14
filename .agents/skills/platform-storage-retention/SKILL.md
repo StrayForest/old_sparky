@@ -12,10 +12,13 @@ calling the task complete.
 
 ## Invariants
 
-- Root-owned task caches and temporary linked worktrees follow the separate
-  `platform/docs/operator-storage-retention-runbook.md`. Do not route that
-  allowlist through the production release/backup retention workflow below;
-  the two cleanup owners and locks are distinct.
+- New agent task scratch is scoped to the exact root created and finalized by
+  `platform/tools/platform_task_scratch.py`, as documented in
+  `platform/docs/agent-token-efficiency.md`. Legacy root-owned caches and
+  temporary linked worktrees follow the separate
+  `platform/docs/operator-storage-retention-runbook.md`. Do not route either
+  cleanup owner through the production release/backup retention workflow
+  below; the cleanup owners and locks are distinct.
 - Operate only on the canonical platform host and `platformdb`; never touch
   `sparkydb`, user data, R2 objects, TLS material, `.env` files, or arbitrary
   `/tmp` paths.

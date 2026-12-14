@@ -359,6 +359,7 @@ KNOWN_TEST_MODULES = frozenset(
     test_platform_media_storage
     test_platform_media_worker
     test_platform_operator_storage_retention
+    test_platform_task_scratch
     test_platform_migrate_legacy_r2
     test_platform_migrate_media
     test_platform_model_indexes
@@ -569,6 +570,7 @@ TOOL_MODULES = frozenset(
         "test_platform_media_storage",
         "test_platform_media_worker",
         "test_platform_operator_storage_retention",
+        "test_platform_task_scratch",
         "test_platform_migrate_legacy_r2",
         "test_platform_model_indexes",
         "test_platform_noop_source_binding",
@@ -752,12 +754,12 @@ TEST_CONTOUR_OVERRIDES: Mapping[tuple[str, str, str], str] = {
 # the sorted current IDs to these digests; a new test therefore needs an
 # explicit catalog update instead of silently inheriting a module default.
 EXPECTED_SNAPSHOT: Mapping[str, object] = {
-    "module_count": 187,
-    "module_digest": "eccc1c204da2665e100ae49e13f9c3e65f12c156350e27fce4c741d2ee6da3dc",
-    "test_count": 2707,
-    "test_id_digest": "80c30d7d0688fd313e8eea4ba9f7588ac13fccca6ca0cbcee015e0c0d91fbc1b",
-    "backend_test_count": 2622,
-    "backend_test_id_digest": "421be38cfb810c5a06ff6e3734bbf21ac9e3d2913dd72f0fbcbff20b1a7f9e2d",
+    "module_count": 188,
+    "module_digest": "d256299b853e6e33c00b758d38cbf60b905ea29aa01f9812bd5d72bebb68734a",
+    "test_count": 2717,
+    "test_id_digest": "8e9cc43dc53022c163fc5664742d8a4d1275c176dab100b95f0dac0ffeda5c00",
+    "backend_test_count": 2632,
+    "backend_test_id_digest": "db9802b2b037f732fc7dce8bfe22bc74fd1201ddf6cb14ccd08238780a66d858",
     "verification_test_count": 85,
     "verification_test_id_digest": "2915ea5c1daf7bb80336a206d66972e2cf015a7b66b325463d8da2e65eba2e0e",
     "verification_classifier_test_count": 46,
@@ -785,10 +787,10 @@ EXPECTED_CONTOUR_SNAPSHOT: Mapping[str, Mapping[str, object]] = {
         "test_id_digest": "a27b5493471bbd599cce8425b1270c87f602966695b5e474cb95bdd29d8d0ab9",
     },
     "backend-tool-contract": {
-        "module_count": 58,
-        "module_digest": "171555bb6fd1064e2f8ac89b12749d93ff4f22b37d6abd5398f45e06ba6cd520",
-        "test_count": 766,
-        "test_id_digest": "dbda24247d3f53e4e3a5e4da9e0c7f538c6a3fa7b8fa94ca83f59ffc13589700",
+        "module_count": 59,
+        "module_digest": "dd61a09d8216999b4263e83a69716440ebf03e628309725de8c85cf5ff6b3eb4",
+        "test_count": 776,
+        "test_id_digest": "d1ac43667c6c417737acb2d7babea544592f1d7da3b233e5e6ae9bd8a98e418f",
     },
     "backend-integration": {
         "module_count": 43,
