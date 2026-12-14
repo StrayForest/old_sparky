@@ -128,7 +128,7 @@ to `dev`. The chain is:
    aborts. Pre-journey failures emit only closed `stage`/`reason` codes; use them with the exact attempt-bound job to identify the precondition. See [test-suite governance](test-suite-governance.md) for bindings and privacy rules.
 
    If original E `e587696c3e320ae32484d5b3ba826b94745af5ec` has expired, acceptance can use only its pinned prior GitHub chain while GitHub retains the pre-expiry artifacts.
-   The verifier checks the original producer and prior jobs, exact artifact IDs/digests, closed ZIPs, receipts and unchanged E manifest; it reruns baseline journeys.
+   The verifier checks the original producer and prior jobs, exact artifact IDs/digests, closed ZIPs, receipts and unchanged E manifest; it reruns baseline journeys. On the baseline job's second check, the current handoff must carry the exact pinned E origin and archive bytes. Its new P origin is checked separately against the current run's GitHub artifact metadata; the pinned chain independently checks its earlier P receipt and artifacts.
    A 404 only selects this full chain after recorded expiry and grants no authority alone; errors, missing artifacts or mismatches fail closed. Local ZIPs never authorize.
 
 ### Recovery-bootstrap baseline reconciliation

@@ -419,6 +419,39 @@ def _verify_receipts(inputs: dict[str, bytes], baseline_zip: dict[str, bytes], t
     return origins, baseline_expected
 
 
+def _validate_current_handoff_origins(origins: dict) -> None:
+    fields = {"source_sha", "release_slug", "artifact_sha256", "release_json_sha256",
+              "outer_artifact_id", "outer_artifact_digest", "run_id", "run_attempt"}
+    if (set(origins) != {"schema_version", "baseline", "candidate"}
+            or type(origins.get("schema_version")) is not int or origins["schema_version"] != 1):
+        _fail("expired_E_handoff_identity_not_pinned")
+    baseline_expected = {
+        "source_sha": E_SHA, "release_slug": E_SLUG, "artifact_sha256": E_INNER,
+        "release_json_sha256": E_RELEASE_JSON, "outer_artifact_id": E_ARTIFACT,
+        "outer_artifact_digest": E_OUTER, "run_id": E_RUN, "run_attempt": E_ATTEMPT,
+    }
+    if origins.get("baseline") != baseline_expected:
+        _fail("expired_E_handoff_identity_not_pinned")
+
+    candidate = origins.get("candidate")
+    if not isinstance(candidate, dict) or set(candidate) != fields:
+        _fail("expired_E_handoff_candidate_invalid")
+    if any(not isinstance(value, str) for value in candidate.values()):
+        _fail("expired_E_handoff_candidate_invalid")
+    source_sha = candidate["source_sha"]
+    run_id = candidate["run_id"]
+    run_attempt = candidate["run_attempt"]
+    if (re.fullmatch(r"[0-9a-f]{40}", source_sha) is None
+            or re.fullmatch(r"[1-9][0-9]{0,31}", run_id) is None
+            or re.fullmatch(r"[1-9][0-9]{0,31}", run_attempt) is None
+            or candidate["release_slug"] != f"gha-{run_id}-{run_attempt}-{source_sha[:12]}"
+            or HEX64.fullmatch(candidate["artifact_sha256"]) is None
+            or HEX64.fullmatch(candidate["release_json_sha256"]) is None
+            or re.fullmatch(r"sha256:[0-9a-f]{64}", candidate["outer_artifact_digest"]) is None
+            or re.fullmatch(r"[1-9][0-9]{0,31}", candidate["outer_artifact_id"]) is None):
+        _fail("expired_E_handoff_candidate_invalid")
+
+
 def verify_expired_fallback(*, root: Path, expected: dict, archive_path: Path | None = None) -> dict:
     """Use only the exact expired E identity and one authenticated GH chain."""
     if (expected != {"source_sha": E_SHA, "release_slug": E_SLUG, "release_json_sha256": E_RELEASE_JSON,
@@ -500,17 +533,10 @@ def _main() -> int:
             if args.archive is None or args.origins_json is None or args.github_output is not None:
                 _fail("expired_fallback_invocation_invalid")
             supplied = _strict_json((args.origins_json + "\n").encode("ascii"))
-            if (set(supplied) != {"schema_version", "baseline", "candidate"}
-                    or supplied.get("schema_version") != 1
-                    or supplied.get("baseline") != {"source_sha": E_SHA, "release_slug": E_SLUG,
-                        "artifact_sha256": E_INNER, "release_json_sha256": E_RELEASE_JSON,
-                        "outer_artifact_id": E_ARTIFACT, "outer_artifact_digest": E_OUTER,
-                        "run_id": E_RUN, "run_attempt": E_ATTEMPT}):
-                _fail("expired_E_handoff_identity_not_pinned")
+            _validate_current_handoff_origins(supplied)
         result = verify_expired_fallback(root=args.root, expected=expected, archive_path=args.archive)
         if args.origins_json:
-            origins = _strict_json((args.origins_json + "\n").encode("ascii"))
-            if origins != result["origins"]:
+            if supplied["baseline"] != result["origins"].get("baseline"):
                 _fail("expired_E_handoff_origin_mismatch")
         if args.github_output:
             values = (("baseline_archive_path", result["archive_path"]), ("baseline_archive_sha256", E_INNER),

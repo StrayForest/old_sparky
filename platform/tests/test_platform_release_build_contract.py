@@ -177,7 +177,18 @@ class PlatformReleaseBuildContractTests(unittest.TestCase):
         self.assertIn("original_E_expiry_metadata_invalid", (TOOLS_DIR / "platform_baseline_artifact_expiry_fallback.py").read_text(encoding="utf-8"))
 
     def test_expired_E_fallback_second_consumer_cli_requires_exact_handoff(self) -> None:
+        candidate_sha = "ef0fdce0decc0bbcda14525dc77384a5ae177b32"
+        candidate_run = "49199936833"
         candidate = {
+            "source_sha": candidate_sha,
+            "release_slug": f"gha-{candidate_run}-1-{candidate_sha[:12]}",
+            "artifact_sha256": "db98698c18c506ba1446c3e42fe50665c9b7230ee9ac97617b58662d153ae5ff",
+            "release_json_sha256": "909f44c5efc2d5c758309906fd266616814bac452a66584021fac59e89aa572e",
+            "outer_artifact_id": "16711623194",
+            "outer_artifact_digest": "sha256:5e174a1cf9a351485e647fbf4032d5a69d91c8cf5fda4239d916836bad5a179e",
+            "run_id": candidate_run, "run_attempt": "1",
+        }
+        pinned_candidate = {
             "source_sha": expired_E.PRIOR_SHA,
             "release_slug": f"gha-{expired_E.PRIOR_RUN}-{expired_E.PRIOR_ATTEMPT}-{expired_E.PRIOR_SHA[:12]}",
             "artifact_sha256": "daf730efc16ca1cad21e30713d4bb83be0fdfb68ed1bdd3412e725f37d90c359",
@@ -197,10 +208,20 @@ class PlatformReleaseBuildContractTests(unittest.TestCase):
             archive.write_bytes(b"fixture")
             argv = ["fallback.py", "--root", temporary, "--archive", str(archive),
                     "--origins-json", json.dumps(origins, sort_keys=True, separators=(",", ":"))]
-            result = {"archive_path": str(archive), "origins": origins}
+            result = {"archive_path": str(archive), "origins": {
+                "schema_version": 1, "baseline": origins["baseline"], "candidate": pinned_candidate,
+            }}
             with patch.object(sys, "argv", argv), patch.object(expired_E, "verify_expired_fallback", return_value=result):
                 with redirect_stdout(io.StringIO()):
+                    # The pinned prior target P legitimately differs from the current
+                    # target P; only the unchanged E row is shared across runs.
                     self.assertEqual(expired_E._main(), 0)
+            bad_candidate = {**origins, "candidate": {**candidate, "source_sha": "0" * 40}}
+            argv[-1] = json.dumps(bad_candidate, sort_keys=True, separators=(",", ":"))
+            with patch.object(sys, "argv", argv), patch.object(expired_E, "verify_expired_fallback") as verify:
+                with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                    self.assertEqual(expired_E._main(), 1)
+                verify.assert_not_called()
             bad = {**origins, "baseline": {**origins["baseline"], "source_sha": "0" * 40}}
             argv[-1] = json.dumps(bad, sort_keys=True, separators=(",", ":"))
             with patch.object(sys, "argv", argv), patch.object(expired_E, "verify_expired_fallback") as verify:

@@ -3537,6 +3537,15 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
         self.assertIn("ARTIFACT_IDENTITY_FAILURE role=P reason={reason}", identity)
         self.assertIn('role_code = "E" if role == "baseline" else "P"', identity)
         self.assertIn('run.get("run_attempt") is not None', identity)
+        self.assertIn('if role == "baseline" and value.get("expired") is True:', identity)
+        self.assertIn('verify_pinned_expiry_chain(role_code, sys.argv[1])', identity)
+        self.assertIn('if value.get("digest") != item.get("outer_artifact_digest"):', identity)
+        self.assertIn('if value.get("name") != f"platform-release-artifact-{run_id}-{attempt}":', identity)
+        self.assertIn('if run.get("id") != run_id:', identity)
+        self.assertIn('if run.get("head_sha") != item.get("source_sha"):', identity)
+        self.assertIn('if run.get("run_attempt") is not None and run.get("run_attempt") != attempt:', identity)
+        self.assertLess(identity.index('if role == "baseline" and value.get("expired") is True:'),
+                        identity.index('if value.get("digest") != item.get("outer_artifact_digest"):'))
         reason_codes = set(re.findall(
             r'fail(?:_both)?\([^\n]*"([a-z_]+)"\)',
             identity,
@@ -3575,6 +3584,71 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
         self.assertIn('rmdir -- "$root"', cleanup)
         self.assertIn('test ! -e "$root" && test ! -L "$root"', cleanup)
         self.assertNotIn('rm -rf -- "$root/"*', cleanup)
+
+    def test_expired_E_fallback_keeps_current_P_bound_to_current_GH_artifact(self) -> None:
+        baseline = _job_block(self.source, "baseline-candidate-acceptance")
+        identity = _named_step_block(
+            baseline,
+            "Revalidate original GitHub release artifact identities",
+        )
+        marker = '          /usr/bin/python3 - "$ARCHIVE_ORIGINS" "$GITHUB_REPOSITORY" <<\'PY\'\n'
+        start = identity.index(marker) + len(marker)
+        end = identity.index("          PY\n", start)
+        script = textwrap.dedent(identity[start:end])
+        candidate_sha = "ef0fdce0decc0bbcda14525dc77384a5ae177b32"
+        origins = {
+            "schema_version": 1,
+            "baseline": {
+                "source_sha": "e587696c3e320ae32484d5b3ba826b94745af5ec",
+                "release_slug": "gha-46333083805-1-e587696c3e32",
+                "artifact_sha256": "8f79ea09cd5fdda5cae0f812fa7ded6a5ede7d03893037dc1b6112a63e0610c2",
+                "release_json_sha256": "631afaec8fbd33a0908597dab1f6b345f325c89fe54b0fac589f3ca40dfb72b5",
+                "outer_artifact_id": "15339066072",
+                "outer_artifact_digest": "sha256:1697e2cb258359a1b500a819a4f97382f15dc40bd3ddf09c07a5aee8b1d13388",
+                "run_id": "46333083805", "run_attempt": "1",
+            },
+            "candidate": {
+                "source_sha": candidate_sha,
+                "release_slug": "gha-49199936833-1-ef0fdce0decc",
+                "artifact_sha256": "db98698c18c506ba1446c3e42fe50665c9b7230ee9ac97617b58662d153ae5ff",
+                "release_json_sha256": "909f44c5efc2d5c758309906fd266616814bac452a66584021fac59e89aa572e",
+                "outer_artifact_id": "16711623194",
+                "outer_artifact_digest": "sha256:5e174a1cf9a351485e647fbf4032d5a69d91c8cf5fda4239d916836bad5a179e",
+                "run_id": "49199936833", "run_attempt": "1",
+            },
+        }
+
+        def fake_run(command, **_kwargs):
+            if command[0] == "/usr/bin/python3":
+                return types.SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+            artifact_id = int(command[-1].rsplit("/", 1)[-1])
+            if artifact_id == 15339066072:
+                return types.SimpleNamespace(returncode=1, stdout=b"", stderr=b"")
+            candidate = origins["candidate"]
+            metadata = {
+                "id": int(candidate["outer_artifact_id"]),
+                "name": f"platform-release-artifact-{candidate['run_id']}-{candidate['run_attempt']}",
+                "expired": False,
+                "digest": candidate["outer_artifact_digest"],
+                "workflow_run": {"id": int(candidate["run_id"]), "head_sha": candidate_sha,
+                                 "head_branch": "dev", "run_attempt": int(candidate["run_attempt"])},
+            }
+            return types.SimpleNamespace(returncode=0, stdout=json.dumps(metadata).encode(), stderr=b"")
+
+        code = compile(script, "production_identity_step.py", "exec")
+        with mock.patch.object(sys, "argv", ["identity-step", json.dumps(origins), "StrayForest/old_sparky"]), \
+             mock.patch("subprocess.run", side_effect=fake_run), mock.patch.object(sys, "stderr"), \
+             mock.patch.dict(os.environ, {"RUNNER_TEMP": "/tmp", "BASELINE_ARCHIVE": "/tmp/e.tar.gz"}):
+            exec(code, {})
+
+        substituted = json.loads(json.dumps(origins))
+        substituted["candidate"]["source_sha"] = "80faa7b07a3ee2dce2fec6ea6185b57d2eb0e491"
+        with mock.patch.object(sys, "argv", ["identity-step", json.dumps(substituted), "StrayForest/old_sparky"]), \
+             mock.patch("subprocess.run", side_effect=fake_run), mock.patch.object(sys, "stderr"), \
+             mock.patch.dict(os.environ, {"RUNNER_TEMP": "/tmp", "BASELINE_ARCHIVE": "/tmp/e.tar.gz"}):
+            with self.assertRaises(SystemExit) as failure:
+                exec(code, {})
+        self.assertEqual(failure.exception.code, 1)
 
     def test_aggregate_is_mandatory_before_host_deployment_and_schemas_are_closed(self) -> None:
         target = _job_block(self.source, "target-candidate-acceptance")
