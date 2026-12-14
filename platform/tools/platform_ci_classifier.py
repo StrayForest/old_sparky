@@ -334,6 +334,16 @@ LIVE_QA_RUNTIME_C_FILES = frozenset(
         "platform/tests/test_platform_live_qa_runtime_install.py",
     }
 )
+# The immutable host-tools generation owns the artifact-bound LiveQA capacity
+# admission helper. Keep its narrow preflight-only C correction paired with
+# that helper's contract test; changing the installer alone remains runtime-
+# sensitive and deployable through the normal application route.
+LIVE_QA_RUNTIME_PREFLIGHT_C_RANGE = frozenset(
+    {
+        "platform/tools/platform_live_qa_runtime_install.py",
+        "platform/tests/test_platform_live_qa_runtime_install.py",
+    }
+)
 # These C-owned tests exercise the installer through immutable host tooling,
 # but changing a test module does not change the deployed runtime source. Keep
 # this set exact so a test-only C correction remains on the full, non-runtime
@@ -692,6 +702,9 @@ def _is_host_tools_provisioning_only(files: Sequence[str]) -> bool:
         any(path in HOST_TOOLS_FLAT_ALEMBIC_HELPER_FILES for path in files)
         and not HOST_TOOLS_FLAT_ALEMBIC_C_RANGE.issubset(files)
     )
+    has_liveqa_runtime_preflight_c_pair = (
+        LIVE_QA_RUNTIME_PREFLIGHT_C_RANGE.issubset(files)
+    )
     has_provenance_companion = any(
         path in HOST_TOOLS_PROVENANCE_COMPANION_FILES for path in files
     )
@@ -703,6 +716,7 @@ def _is_host_tools_provisioning_only(files: Sequence[str]) -> bool:
         )
         and (
             not has_unbundled_live_qa_runtime
+            or has_liveqa_runtime_preflight_c_pair
             or any(path in C_RUNTIME_ENTRYPOINTS for path in files)
         )
         and not has_unpaired_flat_alembic_runtime

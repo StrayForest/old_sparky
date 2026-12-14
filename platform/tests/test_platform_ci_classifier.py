@@ -27,6 +27,7 @@ from tools.platform_ci_classifier import (
     HOST_TOOLS_C_LOCK_COMPANION_PATH,
     HOST_TOOLS_PROVISIONING_FILES,
     HOST_TOOLS_RUNTIME_TEST_FILES,
+    LIVE_QA_RUNTIME_PREFLIGHT_C_RANGE,
     DOCS_ONLY_GATE_IDS,
     DOCS_ONLY_REASON,
     FULL_GATE_IDS,
@@ -2818,6 +2819,40 @@ class PlatformCiClassifierTests(unittest.TestCase):
 
         runtime_test = "platform/tests/test_platform_live_qa_runtime_install.py"
         self.assertEqual(HOST_TOOLS_RUNTIME_TEST_FILES, {runtime_test})
+        self.assertEqual(
+            LIVE_QA_RUNTIME_PREFLIGHT_C_RANGE,
+            {installer, runtime_test},
+        )
+        preflight_c_change = classify(
+            [installer, runtime_test, "platform/docs/deployment-runbook.md"],
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        self.assertEqual(preflight_c_change["class"], "full")
+        self.assertEqual(preflight_c_change["expected_gates"], list(FULL_GATE_IDS))
+        self.assertEqual(preflight_c_change["reason"], CANDIDATE_PACKAGING_REASON)
+        self.assertFalse(preflight_c_change["fallback"])
+        self.assertFalse(preflight_c_change["deployable"])
+        self.assertFalse(preflight_c_change["runtime_sensitive"])
+
+        incomplete_preflight_c_change = classify(
+            [installer, "platform/docs/deployment-runbook.md"],
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        self.assertTrue(incomplete_preflight_c_change["deployable"])
+        self.assertTrue(incomplete_preflight_c_change["runtime_sensitive"])
+        mixed_preflight_c_change = classify(
+            [installer, runtime_test, live_qa_guard],
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        self.assertTrue(mixed_preflight_c_change["deployable"])
+        self.assertTrue(mixed_preflight_c_change["runtime_sensitive"])
+
         test_only_c_change = classify(
             [
                 runtime_test,

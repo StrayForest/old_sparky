@@ -164,6 +164,180 @@ class LiveQaRuntimeInstallTests(unittest.TestCase):
         finally:
             shutil.rmtree(bootstrap)
 
+    def test_bootstrap_preflight_reserves_artifact_when_active_provider_is_reused(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source_sha = "d" * 40
+            slug = f"gha-1-1-{source_sha[:12]}"
+            release = root / slug
+            release.mkdir(mode=0o755)
+            evidence = {
+                "schema": 1,
+                "builder_allocated_bytes": 4096,
+                "wheelhouse_expanded_bytes": 8192,
+                "host_overhead_bytes": runtime.HOST_FREE_SPACE_LEAD_BYTES,
+            }
+            release_file = release / "RELEASE.json"
+            deploy = release / "deploy"
+            deploy.mkdir(mode=0o755)
+            policy = deploy / "python-venv-policy.json"
+            artifact = root / f"{slug}.tar.gz"
+
+            def write_fixture(policy_transition: str, *, with_evidence: bool) -> None:
+                os.chmod(release, 0o755)
+                metadata: dict[str, object] = {
+                    "release_slug": slug,
+                    "source_git_commit": source_sha,
+                }
+                if with_evidence:
+                    metadata["python_venv_install_evidence"] = evidence
+                release_file.write_text(
+                    json.dumps(metadata, sort_keys=True) + "\n", encoding="ascii",
+                )
+                release_file.chmod(0o444)
+                policy.write_text(
+                    json.dumps(
+                        {"schema": 1, "transition": policy_transition},
+                        sort_keys=True,
+                    ) + "\n",
+                    encoding="ascii",
+                )
+                policy.chmod(0o644)
+                os.chmod(release, 0o555)
+                if artifact.exists():
+                    artifact.chmod(0o644)
+                with tarfile.open(artifact, "w:gz") as archive:
+                    root_member = tarfile.TarInfo(slug)
+                    root_member.type = tarfile.DIRTYPE
+                    root_member.mode = 0o555
+                    archive.addfile(root_member)
+                    release_member = tarfile.TarInfo(f"{slug}/RELEASE.json")
+                    raw_release = release_file.read_bytes()
+                    release_member.size = len(raw_release)
+                    release_member.mode = 0o444
+                    archive.addfile(release_member, io.BytesIO(raw_release))
+                    deploy_member = tarfile.TarInfo(f"{slug}/deploy")
+                    deploy_member.type = tarfile.DIRTYPE
+                    deploy_member.mode = 0o755
+                    archive.addfile(deploy_member)
+                    policy_member = tarfile.TarInfo(
+                        f"{slug}/deploy/python-venv-policy.json"
+                    )
+                    raw_policy = policy.read_bytes()
+                    policy_member.size = len(raw_policy)
+                    policy_member.mode = 0o644
+                    archive.addfile(policy_member, io.BytesIO(raw_policy))
+                artifact.chmod(0o444)
+
+            write_fixture("require_fresh_venv", with_evidence=True)
+
+            payload_root = root / "runtime-payloads"
+            payload_root.mkdir(mode=0o755)
+            block = 4096
+            fake_fs = mock.Mock(f_frsize=block, f_blocks=2_000_000, f_bavail=0)
+
+            def invoke_preflight() -> dict[str, object]:
+                return runtime.preflight(
+                    root / "app",
+                    release,
+                    bootstrap_slug=slug,
+                    artifact=artifact,
+                )
+
+            source_token = runtime._PREFLIGHT_EXPECTED_SOURCE_SHA.set(source_sha)
+            active_token = runtime._PREFLIGHT_DIAGNOSTIC_ACTIVE.set(True)
+            stage_token = runtime._PREFLIGHT_DIAGNOSTIC_STAGE.set(None)
+            try:
+                with (
+                    mock.patch.object(runtime, "PAYLOAD_ROOT", payload_root),
+                    mock.patch.object(runtime, "_require_release_lock"),
+                    mock.patch.object(
+                        runtime,
+                        "_safe_bootstrap_release",
+                        return_value=(release, source_sha, slug),
+                    ),
+                    mock.patch.object(
+                        runtime,
+                        "_candidate_source_plan",
+                        return_value=(
+                            {"version": 2},
+                            {"provider_sha": source_sha},
+                            None,
+                        ),
+                    ),
+                    mock.patch.object(
+                        runtime,
+                        "_require_provider_copy_capacity",
+                        side_effect=AssertionError("provider copy must not be reserved"),
+                    ),
+                    mock.patch.object(runtime.os, "statvfs", return_value=fake_fs),
+                ):
+                    total_bytes = fake_fs.f_blocks * block
+                    reserve = runtime._artifact_stage_reserve(
+                        artifact, release, include_fresh_venv=True,
+                    )
+                    exact_required = (
+                        runtime._provider_disk_floor(total_bytes)
+                        + reserve
+                        + runtime.HOST_FREE_SPACE_LEAD_BYTES
+                    )
+                    self.assertEqual(exact_required % block, 0)
+                    fake_fs.f_bavail = exact_required // block
+                    result = invoke_preflight()
+                    self.assertFalse(result["provider_copy_required"])
+                    self.assertEqual(result["provider_source_sha"], source_sha)
+                    self.assertEqual(
+                        runtime._PREFLIGHT_DIAGNOSTIC_STAGE.get(),
+                        "runtime_preflight_capacity",
+                    )
+
+                    fake_fs.f_bavail = (exact_required - block) // block
+                    with self.assertRaisesRegex(
+                        runtime.InstallerError, "capacity is insufficient",
+                    ):
+                        invoke_preflight()
+                    self.assertEqual(
+                        runtime._PREFLIGHT_DIAGNOSTIC_STAGE.get(),
+                        "runtime_preflight_capacity",
+                    )
+
+                    write_fixture("require_proven_reuse", with_evidence=False)
+                    reuse_reserve = runtime._artifact_stage_reserve(
+                        artifact, release, include_fresh_venv=False,
+                    )
+                    self.assertLess(reuse_reserve, reserve)
+                    with self.assertRaisesRegex(
+                        runtime.InstallerError, "bootstrap venv reserve is invalid",
+                    ):
+                        runtime._artifact_stage_reserve(
+                            artifact, release, include_fresh_venv=True,
+                        )
+                    reuse_required = (
+                        runtime._provider_disk_floor(total_bytes)
+                        + reuse_reserve
+                        + runtime.HOST_FREE_SPACE_LEAD_BYTES
+                    )
+                    fake_fs.f_bavail = reuse_required // block
+                    result = invoke_preflight()
+                    self.assertFalse(result["provider_copy_required"])
+                    self.assertEqual(
+                        runtime._PREFLIGHT_DIAGNOSTIC_STAGE.get(),
+                        "runtime_preflight_capacity",
+                    )
+
+                    write_fixture("unknown", with_evidence=False)
+                    with self.assertRaisesRegex(
+                        runtime.InstallerError, "bootstrap venv policy is invalid",
+                    ):
+                        invoke_preflight()
+                    policy.unlink()
+                    with self.assertRaises(runtime.InstallerError):
+                        invoke_preflight()
+            finally:
+                runtime._PREFLIGHT_DIAGNOSTIC_STAGE.reset(stage_token)
+                runtime._PREFLIGHT_DIAGNOSTIC_ACTIVE.reset(active_token)
+                runtime._PREFLIGHT_EXPECTED_SOURCE_SHA.reset(source_token)
+
     def test_deploy_preflights_live_qa_before_migration_and_pointer_switch(self) -> None:
         deploy = (SCRIPT.parent / "platform_release_deploy.sh").read_text(encoding="utf-8")
         installer = SCRIPT.read_text(encoding="utf-8")
@@ -179,9 +353,27 @@ class LiveQaRuntimeInstallTests(unittest.TestCase):
         candidate_preflight = preflight_match.group(0)
         self.assertIn("_candidate_source_plan(", candidate_preflight)
         self.assertIn("_require_provider_copy_capacity(", candidate_preflight)
+        self.assertIn("venv_policy = _bootstrap_venv_policy(resolved)", candidate_preflight)
+        self.assertIn("artifact_reserve = _artifact_stage_reserve(", candidate_preflight)
         self.assertIn(
-            "additional_bytes=_artifact_stage_reserve(artifact, resolved)",
+            'include_fresh_venv=venv_policy == "require_fresh_venv"',
             candidate_preflight,
+        )
+        self.assertIn("_require_host_capacity(", candidate_preflight)
+        self.assertIn("if artifact is not None:", candidate_preflight)
+        artifact_preflight_match = re.search(
+            r"^run_candidate_artifact_preflight\(\) \{\n(?P<body>.*?)^\}",
+            deploy,
+            re.MULTILINE | re.DOTALL,
+        )
+        self.assertIsNotNone(artifact_preflight_match)
+        self.assertIn(
+            '"$TOOLS_DIR/platform_validate_release_artifact.py"',
+            artifact_preflight_match.group("body"),
+        )
+        self.assertIn(
+            '--expected-source-commit "$CANDIDATE_SOURCE_SHA"',
+            artifact_preflight_match.group("body"),
         )
         self.assertIn(
             'child_env["PLATFORM_EXPECTED_TARGET_SHA"] = source_sha', supervisor
@@ -268,6 +460,9 @@ class LiveQaRuntimeInstallTests(unittest.TestCase):
             "RELEASE_INSTALL_DIAG schema=1 status=failed class=liveqa_runtime "
             "stage=runtime_prepare exit_status=1 release_slug=%s"
         )
+        candidate_artifact_preflight = deploy.index(
+            "if ! run_candidate_artifact_preflight; then", bootstrap_preflight,
+        )
         normal_quiesce = deploy.index("  quiesce_runtime_writers\n", bootstrap_preflight)
         resume_preflight = deploy.index('preflight --app-dir "$APP_DIR" --release "$CANDIDATE"')
         resume_quiesce = deploy.index("  quiesce_runtime_writers\n", resume_preflight)
@@ -278,6 +473,7 @@ class LiveQaRuntimeInstallTests(unittest.TestCase):
         self.assertLess(bootstrap_preflight, normal_quiesce)
         self.assertLess(bootstrap_preflight, preflight_diag)
         self.assertLess(preflight_diag, normal_quiesce)
+        self.assertLess(candidate_artifact_preflight, normal_quiesce)
         self.assertLess(resume_preflight, resume_quiesce)
         self.assertLess(resume_quiesce, migration)
         self.assertLess(migration, pointer)

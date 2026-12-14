@@ -2093,6 +2093,28 @@ def _provider_disk_floor(total_bytes: int) -> int:
     return max(HOST_MINIMUM_FREE_BYTES, percentage_floor) + HOST_FREE_SPACE_LEAD_BYTES
 
 
+def _require_host_capacity(*, projected_bytes: int, additional_bytes: int) -> None:
+    """Keep the host floor plus bounded future stage allocations available."""
+    _set_preflight_diagnostic_stage("runtime_preflight_capacity")
+    _directory(PAYLOAD_ROOT)
+    filesystem = os.statvfs(PAYLOAD_ROOT)
+    block = filesystem.f_frsize
+    if block <= 0:
+        raise InstallerError("typed runtime provider filesystem block size is invalid")
+    if (
+        type(projected_bytes) is not int
+        or projected_bytes < 0
+        or type(additional_bytes) is not int
+        or additional_bytes < 0
+    ):
+        raise InstallerError("typed runtime provider capacity reserve is invalid")
+    total = filesystem.f_blocks * block
+    available = filesystem.f_bavail * block
+    floor = _provider_disk_floor(total)
+    if available < floor + projected_bytes + additional_bytes + HOST_FREE_SPACE_LEAD_BYTES:
+        raise InstallerError("typed runtime provider capacity is insufficient")
+
+
 def _require_provider_copy_capacity(
     source_root: Path,
     runtime_source: Path,
@@ -2100,7 +2122,7 @@ def _require_provider_copy_capacity(
     *,
     additional_bytes: int = 0,
 ) -> None:
-    """Reserve the normal host floor before copying a candidate-owned engine."""
+    """Reserve the host floor and copy allocation for a candidate-owned engine."""
 
     _set_preflight_diagnostic_stage("runtime_preflight_capacity")
     _directory(PAYLOAD_ROOT)
@@ -2126,11 +2148,10 @@ def _require_provider_copy_capacity(
     projected += allocated(_regular(runtime_source / "web/package-lock.json").st_size)
     # Include all directory entries and filesystem bookkeeping conservatively.
     projected += (len(engine_files) + len(engine_links) + 64) * block
-    total = filesystem.f_blocks * block
-    available = filesystem.f_bavail * block
-    floor = _provider_disk_floor(total)
-    if additional_bytes < 0 or available < floor + projected + additional_bytes + 128 * 1024**2:
-        raise InstallerError("typed runtime provider capacity is insufficient")
+    _require_host_capacity(
+        projected_bytes=projected,
+        additional_bytes=additional_bytes,
+    )
 
 
 def _require_provider_write_floor(destination: Path, next_file_bytes: int = 0) -> None:
@@ -2148,10 +2169,51 @@ def _require_provider_write_floor(destination: Path, next_file_bytes: int = 0) -
         raise InstallerError("typed runtime provider write would breach host floor")
 
 
-def _artifact_stage_reserve(artifact: Path, release: Path) -> int:
-    """Bound extraction and fresh-venv bytes while the artifact is still on disk."""
+def _bootstrap_venv_policy(release: Path) -> str:
+    """Read the exact source-bound install policy before admitting disk use."""
+
+    _set_preflight_diagnostic_stage("runtime_preflight_artifact")
+    _directory(release)
+    deploy = release / "deploy"
+    _directory(deploy)
+    policy_path = deploy / "python-venv-policy.json"
+    policy_metadata = _regular(policy_path, mode=0o644, maximum=1024)
+    raw = _read_bounded_regular(
+        policy_path,
+        metadata=policy_metadata,
+        maximum=1024,
+        mode=0o644,
+    )
+    try:
+        policy = json.loads(raw.decode("utf-8"), object_pairs_hook=_strict_object)
+    except (UnicodeError, json.JSONDecodeError, TypeError) as exc:
+        raise InstallerError("bootstrap venv policy is invalid") from exc
+    if (
+        not isinstance(policy, dict)
+        or set(policy) != {"schema", "transition"}
+        or type(policy.get("schema")) is not int
+        or policy["schema"] != 1
+        or not isinstance(policy.get("transition"), str)
+        or policy.get("transition") not in {
+            "require_proven_reuse",
+            "require_fresh_venv",
+        }
+    ):
+        raise InstallerError("bootstrap venv policy is invalid")
+    return policy["transition"]
+
+
+def _artifact_stage_reserve(
+    artifact: Path,
+    release: Path,
+    *,
+    include_fresh_venv: bool = True,
+) -> int:
+    """Bound archive expansion and, only for fresh policy, venv peak bytes."""
 
     _set_preflight_diagnostic_stage("runtime_preflight_artifact_reserve")
+    if type(include_fresh_venv) is not bool:
+        raise InstallerError("bootstrap venv reserve policy is invalid")
     if (
         not artifact.is_absolute()
         or Path(os.path.abspath(artifact)) != artifact
@@ -2161,32 +2223,42 @@ def _artifact_stage_reserve(artifact: Path, release: Path) -> int:
     _regular(artifact, maximum=256 * 1024**2)
     release_json = release / "RELEASE.json"
     release_metadata = _regular(release_json, maximum=MAX_RELEASE_JSON_BYTES)
-    try:
-        metadata = json.loads(
-            _read_bounded_regular(
-                release_json,
-                metadata=release_metadata,
-                maximum=MAX_RELEASE_JSON_BYTES,
-            ).decode("ascii"),
-            object_pairs_hook=_strict_object,
-        )
-        evidence = metadata["python_venv_install_evidence"]
-        if (
-            not isinstance(evidence, dict)
-            or evidence.get("schema") != 1
-            or any(
-                type(evidence.get(key)) is not int
-                or not 0 < evidence[key] <= 1024**3
+    fresh_venv_reserve = 0
+    if include_fresh_venv:
+        try:
+            metadata = json.loads(
+                _read_bounded_regular(
+                    release_json,
+                    metadata=release_metadata,
+                    maximum=MAX_RELEASE_JSON_BYTES,
+                ).decode("ascii"),
+                object_pairs_hook=_strict_object,
+            )
+            evidence = metadata["python_venv_install_evidence"]
+            if (
+                not isinstance(evidence, dict)
+                or evidence.get("schema") != 1
+                or any(
+                    type(evidence.get(key)) is not int
+                    or not 0 < evidence[key] <= 1024**3
+                    for key in (
+                        "builder_allocated_bytes",
+                        "wheelhouse_expanded_bytes",
+                        "host_overhead_bytes",
+                    )
+                )
+            ):
+                raise InstallerError("bootstrap venv reserve is invalid")
+            fresh_venv_reserve = sum(
+                evidence[key]
                 for key in (
                     "builder_allocated_bytes",
                     "wheelhouse_expanded_bytes",
                     "host_overhead_bytes",
                 )
             )
-        ):
-            raise InstallerError("bootstrap venv reserve is invalid")
-    except (KeyError, UnicodeError, json.JSONDecodeError, TypeError) as exc:
-        raise InstallerError("bootstrap venv reserve is invalid") from exc
+        except (KeyError, UnicodeError, json.JSONDecodeError, TypeError) as exc:
+            raise InstallerError("bootstrap venv reserve is invalid") from exc
     block = os.statvfs(PAYLOAD_ROOT).f_frsize
     if block <= 0:
         raise InstallerError("bootstrap filesystem block size is invalid")
@@ -2237,14 +2309,7 @@ def _artifact_stage_reserve(artifact: Path, release: Path) -> int:
             raise InstallerError("bootstrap artifact inventory is invalid")
     except (OSError, tarfile.TarError) as exc:
         raise InstallerError("bootstrap artifact could not be inspected") from exc
-    return expanded + sum(
-        evidence[key]
-        for key in (
-            "builder_allocated_bytes",
-            "wheelhouse_expanded_bytes",
-            "host_overhead_bytes",
-        )
-    )
+    return expanded + fresh_venv_reserve
 
 
 def _candidate_source_plan(
@@ -4124,13 +4189,29 @@ def preflight(
     manifest, provider, provider_source = _candidate_source_plan(
         app_dir, resolved, source_sha,
     )
-    if provider_source is not None and artifact is not None:
-        _require_provider_copy_capacity(
-            provider_source,
-            resolved / "liveqa-runtime",
-            manifest,
-            additional_bytes=_artifact_stage_reserve(artifact, resolved),
+    if artifact is not None:
+        venv_policy = _bootstrap_venv_policy(resolved)
+        artifact_reserve = _artifact_stage_reserve(
+            artifact,
+            resolved,
+            include_fresh_venv=venv_policy == "require_fresh_venv",
         )
+        if provider_source is not None:
+            _require_provider_copy_capacity(
+                provider_source,
+                resolved / "liveqa-runtime",
+                manifest,
+                additional_bytes=artifact_reserve,
+            )
+        else:
+            # The target artifact still needs staging and, for an explicit
+            # fresh-venv policy, the measured venv/wheel reserve even when its
+            # browser provider can be reused. Admission must happen before the
+            # caller quiesces services or closes the public gate.
+            _require_host_capacity(
+                projected_bytes=0,
+                additional_bytes=artifact_reserve,
+            )
     return {
         "source_sha": source_sha,
         "runtime_version": manifest["version"],
