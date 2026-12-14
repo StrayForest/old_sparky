@@ -3,6 +3,7 @@ const assert = require("node:assert/strict");
 const { EventEmitter } = require("node:events");
 const fs = require("node:fs");
 const path = require("node:path");
+const typescript = require("typescript");
 const Reporter = require("./candidate-qa-reporter.cjs");
 
 const bundledImageRedirect = (overrides = {}) => ({
@@ -62,6 +63,15 @@ const required = [
 ];
 const candidateSourceFile = path.resolve(__dirname, "candidate-acceptance.spec.ts");
 const candidateAcceptanceSource = fs.readFileSync(candidateSourceFile, "utf8");
+function loadCandidateAcceptanceFunction(name, nextFunctionName) {
+  const start = candidateAcceptanceSource.indexOf(`function ${name}(`);
+  const end = candidateAcceptanceSource.indexOf(`\nfunction ${nextFunctionName}(`, start);
+  assert.ok(start >= 0 && end > start, `candidate source function ${name} is present`);
+  const compiled = typescript.transpileModule(candidateAcceptanceSource.slice(start, end), {
+    compilerOptions: { target: typescript.ScriptTarget.ES2022 },
+  }).outputText;
+  return new Function(`${compiled}; return ${name};`)();
+}
 const navigationWrapperStart = candidateAcceptanceSource.indexOf("async function withCandidatePublicPageNavigation");
 const navigationWrapperEnd = candidateAcceptanceSource.indexOf("\nfunction isCandidateRouteRscFetch", navigationWrapperStart);
 assert.ok(navigationWrapperStart >= 0 && navigationWrapperEnd > navigationWrapperStart);
@@ -1702,6 +1712,67 @@ assert.ok(reporterOutput.includes(
 ));
 assert.doesNotMatch(reporterOutput, /private\.invalid|PRIVATE_TOKEN|PRIVATE_BEARER|PRIVATE_COOKIE|user@example\.test|eyJabc|0123456789abcdef0123456789abcdef/u);
 
+const actualNearbyRequestProducer = loadCandidateAcceptanceFunction(
+  "candidatePageErrorRequestsAtError",
+  "recordCandidatePolicyPageError",
+);
+const actualPageErrorFailureSerializer = loadCandidateAcceptanceFunction(
+  "candidatePolicyPageErrorFailureDiagnostic",
+  "candidateWorkflowErrorClass",
+);
+const wrappedPage = {};
+const wrappedRequestLedger = Array.from({ length: 16 }, (_, index) => {
+  const startedAtMs = index * 10;
+  return {
+    request: {},
+    page: wrappedPage,
+    ordinal: index + 2,
+    route: "other_local",
+    startedAtMs,
+    completedAtMs: startedAtMs + 5,
+    checkpoint: "home_reset_navigation",
+    departureAction: "navigation",
+    departureResult: "active",
+    method: "GET",
+    resourceType: "fetch",
+    isNavigation: false,
+    frameRelation: "main_frame",
+    rscHeaderPresent: true,
+    prefetchHeaderPresent: true,
+    segmentPrefetchHeaderPresent: false,
+    stateTreeHeaderPresent: true,
+    outcome: "finished",
+    httpStatus: "unavailable",
+    failureCode: "none",
+    ownership: "not_applicable",
+  };
+});
+const actualNearby = actualNearbyRequestProducer({
+  pageErrorRequests: wrappedRequestLedger,
+  activePageImageNavigation: new Map(),
+  activeDeparturesByPage: new Map(),
+}, wrappedPage, 1000);
+assert.deepEqual(wrappedRequestLedger.map((request) => request.ordinal), Array.from({ length: 16 }, (_, index) => index + 2));
+assert.deepEqual(actualNearby.requests.map((correlation) => correlation.request.ordinal), [17, 16, 15, 14]);
+const wrappedSerializedFailure = actualPageErrorFailureSerializer({
+  name: "WebKitNetworkError",
+  message: "Load failed",
+  stack: [],
+  nearbyRequests: actualNearby.requests,
+  nearbyRequestsTruncated: actualNearby.truncated,
+});
+assert.deepEqual(wrappedSerializedFailure.nearby_requests.map((request) => request.ordinal), [1, 2, 3, 4]);
+const wrappedOrdinalPayload = webkitPolicyPayload();
+wrappedOrdinalPayload.page_error_failure = wrappedSerializedFailure;
+const wrappedOrdinalReport = policyStateFailureReport(webkitPolicyTitle, "failed", [
+  policyStateEvent(wrappedOrdinalPayload, webkitPolicyTitle),
+]);
+assert.equal(wrappedOrdinalReport.status, "failed");
+assert.equal(wrappedOrdinalReport.test_counts.failed, 1);
+assert.ok(reporterOutput.includes("page_error_request_temporal_only=truncated=true,1:other_local:"));
+assert.ok(reporterOutput.includes("|2:other_local:"));
+assert.doesNotMatch(reporterOutput, /candidate-policy-state-diagnostic-rejected-safe.*reason=request_ordinal/u);
+
 const homeFetchRequest = {
   ...webkitPolicyPayload().page_error_failure.nearby_requests[0],
   ordinal: 3,
@@ -1797,6 +1868,15 @@ assert.ok(reporterOutput.includes(
   "reason=request_route page_error_class=other error_name=WebKitNetworkError step=home_reset_navigation",
 ));
 assert.doesNotMatch(reporterOutput, /private-route-family/u);
+
+const outOfRangeRequestOrdinalReport = policyStateFailureReport(webkitPolicyTitle, "failed", [
+  policyStateEvent(webkitPolicyPayload({ nearby_requests: [{
+    ...webkitPolicyPayload().page_error_failure.nearby_requests[0],
+    ordinal: 17,
+  }] }), webkitPolicyTitle),
+]);
+assert.equal(outOfRangeRequestOrdinalReport.status, "failed");
+assert.ok(reporterOutput.includes("reason=request_ordinal page_error_class=other error_name=WebKitNetworkError step=home_reset_navigation"));
 
 const sparseWebkitFailure = webkitPolicyPayload({
   name: "TypeError",

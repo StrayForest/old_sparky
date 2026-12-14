@@ -1483,7 +1483,29 @@ class CandidateWorkflowContractTests(unittest.TestCase):
             "tournament_link_click",
             "tournament_hard_reload",
         ):
-            self.assertIn(f'withCandidatePublicPageNavigation(page, "{checkpoint}"', anonymous_journey)
+            if checkpoint == "home_reset_navigation":
+                self.assertIn(
+                    'withCandidatePublicPageNavigation(\n    page,\n    "home_reset_navigation",',
+                    anonymous_journey,
+                )
+            else:
+                self.assertIn(f'withCandidatePublicPageNavigation(page, "{checkpoint}"', anonymous_journey)
+        self.assertIn(
+            '() => settleCandidatePendingRscFetchesBeforeNavigation(page)',
+            anonymous_journey,
+        )
+        pending_rsc_drain = candidate_spec.split(
+            "async function settleCandidatePendingRscFetchesBeforeNavigation(", 1
+        )[1].split("\n}", 1)[0]
+        self.assertIn("inFlightRequestsByPage.get(page)", pending_rsc_drain)
+        self.assertIn("isCandidateSameOriginRscFetch(request)", pending_rsc_drain)
+        self.assertIn("const deadline = Date.now() + 10_000;", pending_rsc_drain)
+        self.assertIn("Promise.race([", pending_rsc_drain)
+        self.assertIn("await request.response()", pending_rsc_drain)
+        self.assertIn("await response.finished()", pending_rsc_drain)
+        self.assertIn("request.failure()", pending_rsc_drain)
+        self.assertNotIn("waitForTimeout", pending_rsc_drain)
+        self.assertNotIn("page.goto", pending_rsc_drain)
         self.assertIn('withCandidatePublicPageNavigation(bracketPage, "bracket_navigation"', anonymous_journey)
         self.assertIn('withCandidatePublicPageNavigation(\n      createdAdminPage,\n      "admin_navigation",', anonymous_journey)
         public_content = candidate_spec.split(
@@ -1829,6 +1851,20 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         self.assertIn("evidence.pageErrorLocations.set(error, candidatePolicyPageErrorLocation(webError.location()))", policy_context)
         self.assertEqual(policy_context.count('page.on("pageerror"'), 1)
         self.assertIn("recordCandidatePolicyPageError(evidence, page, error)", policy_context)
+        request_correlation = candidate_spec.split(
+            "type CandidatePageErrorRequestCorrelation = {", 1
+        )[1].split("\n};", 1)[0]
+        self.assertIn("ordinal: number;", request_correlation)
+        request_correlation_producer = candidate_spec.split(
+            "function candidatePageErrorRequestsAtError(", 1
+        )[1].split("function recordCandidatePolicyPageError(", 1)[0]
+        self.assertIn("return right.startedAtMs - left.startedAtMs || left.ordinal - right.ordinal;", request_correlation_producer)
+        self.assertIn("requests.slice(0, 4).map((request, index)", request_correlation_producer)
+        self.assertIn("ordinal: index + 1,", request_correlation_producer)
+        request_failure_serializer = candidate_spec.split(
+            "function candidatePolicyPageErrorFailureDiagnostic(", 1
+        )[1].split("function candidateWorkflowErrorClass(", 1)[0]
+        self.assertIn("ordinal: correlation.ordinal,", request_failure_serializer)
         policy_state_emitter = candidate_spec.split(
             "function emitCandidatePolicyStateDiagnostic(", 1
         )[1].split("function candidateWorkflowErrorClass(", 1)[0]

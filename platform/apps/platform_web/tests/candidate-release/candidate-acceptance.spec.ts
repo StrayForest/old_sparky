@@ -499,6 +499,7 @@ type CandidatePageErrorRequest = {
 };
 type CandidatePageErrorRequestCorrelation = {
   request: CandidatePageErrorRequest;
+  ordinal: number;
   pageRelation: CandidateRequestPageRelation;
   ageAtErrorMs: number | "over_30m";
   pendingAtError: boolean;
@@ -1140,12 +1141,13 @@ function candidatePageErrorRequestsAtError(
     return right.startedAtMs - left.startedAtMs || left.ordinal - right.ordinal;
   });
   const truncated = requests.length > 4;
-  return { requests: requests.slice(0, 4).map((request) => {
+  return { requests: requests.slice(0, 4).map((request, index) => {
     const currentNavigation = evidence.activePageImageNavigation.get(request.page);
     const currentDeparture = evidence.activeDeparturesByPage.get(request.page);
     const ageAtErrorMs = Math.max(0, Math.round(capturedAtMs - request.startedAtMs));
     return {
       request,
+      ordinal: index + 1,
       pageRelation: request.page === page ? "same_page" : "other_page",
       ageAtErrorMs: ageAtErrorMs > 30 * 60 * 1000 ? "over_30m" : ageAtErrorMs,
       pendingAtError: request.outcome === "pending",
@@ -2118,7 +2120,7 @@ function candidatePolicyPageErrorFailureDiagnostic(
     message: detail.message,
     stack: detail.stack,
     nearby_requests: detail.nearbyRequests.map(({ request, ...correlation }) => ({
-      ordinal: request.ordinal,
+      ordinal: correlation.ordinal,
       route: request.route,
       age_at_error_ms: correlation.ageAtErrorMs,
       page_relation: correlation.pageRelation,
@@ -2967,13 +2969,55 @@ async function withCandidatePublicPageNavigation<T>(
 function isCandidateRouteRscFetch(request: Request, pathname: string): boolean {
   try {
     const requestUrl = new URL(request.url());
+    return requestUrl.pathname === pathname
+      && isCandidateSameOriginRscFetch(request);
+  } catch {
+    return false;
+  }
+}
+
+function isCandidateSameOriginRscFetch(request: Request): boolean {
+  try {
+    const requestUrl = new URL(request.url());
     return requestUrl.origin === new URL(origin).origin
-      && requestUrl.pathname === pathname
       && request.method() === "GET"
       && request.resourceType() === "fetch"
       && (request.headers().rsc === "1" || requestUrl.searchParams.has("_rsc"));
   } catch {
     return false;
+  }
+}
+
+async function settleCandidatePendingRscFetchesBeforeNavigation(page: Page): Promise<void> {
+  const evidence = evidenceByContext.get(page.context());
+  if (!evidence) throw new Error("Candidate browser policy was not installed.");
+  const failuresBefore = evidence.policyRequestFailureCount;
+  const deadline = Date.now() + 10_000;
+  while (true) {
+    if (evidence.policyRequestFailureCount > failuresBefore) {
+      throw new Error("Candidate route request failed before navigation.");
+    }
+    const pending = [...(evidence.inFlightRequestsByPage.get(page) ?? [])]
+      .filter((request) => isCandidateSameOriginRscFetch(request));
+    if (pending.length === 0) return;
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new Error("Candidate route RSC request did not settle before navigation.");
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        Promise.all(pending.map(async (request) => {
+          const response = await request.response();
+          if (!response || await response.finished() || request.failure()) {
+            throw new Error("Candidate route RSC request failed before navigation.");
+          }
+        })),
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => reject(new Error("Candidate route RSC request did not settle before navigation.")), remaining);
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
   }
 }
 
@@ -3417,7 +3461,12 @@ test("candidate:anonymous-public-routes", async ({ browser }, testInfo) => {
   }));
   await expect(bracketPage.getByTestId("bracket-shell").or(bracketPage.getByTestId("bracket-empty"))).toBeVisible();
   await withCandidatePageDeparture(bracketPage, "page_close", () => bracketPage.close(), "bracket_navigation");
-  await withCandidatePublicPageNavigation(page, "home_reset_navigation", () => page.goto("/"));
+  await withCandidatePublicPageNavigation(
+    page,
+    "home_reset_navigation",
+    () => page.goto("/"),
+    () => settleCandidatePendingRscFetchesBeforeNavigation(page),
+  );
   const initialNonce = await page.locator("script[nonce]").first().evaluate((element) => (element as HTMLScriptElement).nonce);
   expect(initialNonce).toBeTruthy();
   const tournamentNavigationLink = page.locator('header.site-header nav a[href="/tournaments"]');
