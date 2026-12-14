@@ -3240,7 +3240,14 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
         self.assertIn("run.get(\"conclusion\") != \"success\"", target)
         self.assertIn("/actions/runs/${baseline_run_id}/artifacts?per_page=100", target)
         self.assertIn("original active baseline release artifact is missing or ambiguous", target)
-        self.assertIn("value.get(\"expired\") is not False", target)
+        self.assertIn('payload.get("expired") is not False', target)
+        self.assertIn('type(item.get("expired")) is not bool', target)
+        self.assertIn('if item.get("expired") is True:', target)
+        self.assertIn('if value.get("expired") is True:', target)
+        self.assertIn('elif value.get("expired") is False:', target)
+        self.assertIn('if not matches and (run_id, attempt, source, slug) == (', target)
+        self.assertIn('"46333083805", "1", "e587696c3e320ae32484d5b3ba826b94745af5ec"', target)
+        self.assertIn('--active-json "$ACTIVE_BASELINE_JSON"', target)
         self.assertIn("payload.get(\"digest\") != f\"sha256:{digest}\"", target)
         self.assertIn("original baseline RELEASE.json differs from the live host identity", target)
         self.assertIn("candidate-acceptance-inputs-${{ github.run_id }}-${{ github.run_attempt }}", target)
@@ -3534,6 +3541,8 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
             "metadata_request_timeout",
             "metadata_shape_invalid",
             "metadata_transport_failed",
+            "pinned_expiry_chain_invalid",
+            "pinned_expiry_chain_unavailable",
             "source_branch_mismatch",
             "source_sha_mismatch",
             "validator_arguments_invalid",
