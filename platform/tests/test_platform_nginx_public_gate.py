@@ -1425,6 +1425,15 @@ server {
             candidate.mkdir()
             e_release.mkdir()
             (candidate / "deploy").mkdir()
+            trusted_tools = Path(temporary) / "trusted-tools"
+            trusted_tools.mkdir()
+            trusted_gate_module = trusted_tools / "platform_nginx_public_gate.py"
+            trusted_gate_module.write_bytes(b"trusted renderer fixture root\n")
+            trusted_gate_module.chmod(0o644)
+            source_renderer = Path(__file__).resolve().parents[1] / "tools" / "platform_install_nginx.py"
+            trusted_renderer = trusted_tools / "platform_install_nginx.py"
+            shutil.copyfile(source_renderer, trusted_renderer)
+            trusted_renderer.chmod(stat.S_IMODE(source_renderer.stat().st_mode))
             shutil.copytree(
                 Path(__file__).resolve().parents[1] / "deploy" / "nginx",
                 candidate / "deploy" / "nginx",
@@ -1490,7 +1499,8 @@ server {
                 "baseline_ci_receipt_sha256": baseline_ci,
                 "baseline_compatibility_receipt_sha256": compatibility,
             }
-            candidate_rendered = MODULE._candidate_config_inputs(candidate)[2]
+            with mock.patch.object(MODULE, "__file__", str(trusted_gate_module)):
+                candidate_rendered = MODULE._candidate_config_inputs(candidate)[2]
             vhost_path.write_bytes(candidate_rendered)
             calls: list[tuple[bool, bool]] = []
             real_read_regular = MODULE._read_regular
@@ -1522,6 +1532,7 @@ server {
                 mock.patch.object(MODULE, "_read_regular", side_effect=read_regular),
                 mock.patch.object(MODULE, "_file_identity", side_effect=file_identity),
                 mock.patch.object(MODULE, "_check_enabled_link"),
+                mock.patch.object(MODULE, "__file__", str(trusted_gate_module)),
                 mock.patch.object(MODULE, "_run", return_value=""),
                 mock.patch.object(MODULE, "_check_config_dump", side_effect=validate_dump),
                 mock.patch.object(MODULE, "_local_probes"),
