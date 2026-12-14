@@ -755,6 +755,8 @@ class PlatformCiClassifierTests(unittest.TestCase):
             "platform/tools/platform_release_preflight.sh",
             "platform/tools/platform_release_restore_runtime.sh",
             "platform/tools/platform_release_rollback.sh",
+            "platform/tools/platform_run_alembic.sh",
+            "platform/tools/platform_runtime_common.sh",
             "platform/tools/platform_release_systemd_state.py",
             "platform/tools/platform_release_timing.py",
             "platform/tools/platform_release_transaction.py",

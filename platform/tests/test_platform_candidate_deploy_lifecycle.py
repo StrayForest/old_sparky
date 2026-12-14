@@ -539,7 +539,24 @@ import os, sys
 with open(os.environ['PLATFORM_TEST_EVENT_LOG'], 'a') as out: out.write('runtime:' + sys.argv[1] + '\\n')
 """)
         migration = self.tools / "platform_run_alembic.sh"
-        write_executable(migration, "#!/usr/bin/env bash\nprintf 'migration\\n' >> \"$PLATFORM_TEST_EVENT_LOG\"\nexit 0\n")
+        shutil.copy2(TOOLS_ROOT / "platform_runtime_common.sh", self.tools)
+        shutil.copy2(TOOLS_ROOT / "platform_safe_env_exec.py", self.tools)
+        write_executable(migration, """#!/usr/bin/env bash
+set -euo pipefail
+TOOLS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$TOOLS_DIR/platform_runtime_common.sh"
+if [[ "${1:-}" == "--controller-preflight" ]]; then
+  platform_load_env_file
+  [[ "${PLATFORM_RELEASE_CONTROLLER:-}" == "1" && "${PLATFORM_ENVIRONMENT:-}" == "production" ]] || {
+    printf 'RELEASE_ALEMBIC_PREFLIGHT schema=1 status=failed reason=production_context\\n' >&2
+    exit 1
+  }
+  printf 'RELEASE_ALEMBIC_PREFLIGHT schema=1 status=passed\\n'
+  exit 0
+fi
+printf 'migration\\n' >> "$PLATFORM_TEST_EVENT_LOG"
+exit 0
+""")
         units = self.tools / "platform_install_systemd_units.sh"
         write_executable(units, "#!/usr/bin/env bash\nprintf 'unit-install\\n' >> \"$PLATFORM_TEST_EVENT_LOG\"\nexit 0\n")
         installer = self.tools / "platform_release_install.sh"
@@ -663,6 +680,11 @@ if event is None: raise SystemExit(8)
 with open(os.environ['PLATFORM_TEST_EVENT_LOG'],'a') as out: out.write(event+'\\n')
 """)
 
+        (self.shared / ".env.platform").write_text(
+            "PLATFORM_ENVIRONMENT=production\nPLATFORM_TESTING=1\n",
+            encoding="ascii",
+        )
+        (self.shared / ".env.platform").chmod(0o600)
         result = self._run({
             **self._environment(),
             "PLATFORM_EXPECTED_TARGET_SHA": self.target_sha,

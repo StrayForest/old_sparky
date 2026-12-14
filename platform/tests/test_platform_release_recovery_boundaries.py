@@ -74,6 +74,15 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             self.temp_dir.cleanup()
             raise
 
+    def install_flat_test_host_tools(self) -> None:
+        """Place the isolated deploy controller at the production flat-C path."""
+
+        source_tools = self.tools_dir
+        generation = self.shared / "host-tools" / ("c" * 40)
+        generation.parent.mkdir(mode=0o755)
+        shutil.copytree(source_tools, generation)
+        self.tools_dir = generation
+
     def tearDown(self) -> None:
         try:
             outcome = getattr(self, "_outcome", None)
@@ -1417,6 +1426,11 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             if index:
                 self.tearDown()
                 self.setUp()
+            self.install_flat_test_host_tools()
+            shared_python = self.shared / "venv" / "bin" / "python"
+            shared_python.parent.mkdir(parents=True, mode=0o755)
+            shared_python.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="ascii")
+            shared_python.chmod(0o755)
             generation = self.install_recovery_generation()
             baseline_sha = "b" * 40
             baseline_slug = f"gha-122-1-{baseline_sha[:12]}"
@@ -1481,6 +1495,11 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
                 '  /bin/kill -KILL "$$"\n'
                 "  timing_record quiesce end\n",
             )
+            (self.shared / ".env.platform").write_text(
+                "PLATFORM_ENVIRONMENT=production\nPLATFORM_TESTING=1\n",
+                encoding="ascii",
+            )
+            (self.shared / ".env.platform").chmod(0o600)
             result = self.run_script(
                 interrupted,
                 "--artifact",
@@ -7931,6 +7950,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
     def test_sigkill_after_snapshot_leaves_abortable_receipt_without_transaction(
         self,
     ) -> None:
+        self.install_flat_test_host_tools()
         current, _previous, candidate = self.prepare_install_state(
             with_fake_python=True,
             service_state_required=True,
@@ -7971,6 +7991,11 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             '  /bin/kill -KILL "$$"\n'
             '  "$INSTALL_TOOL" --stage-only "$ARTIFACT" "$APP_DIR"\n',
         )
+        (self.shared / ".env.platform").write_text(
+            "PLATFORM_ENVIRONMENT=production\nPLATFORM_TESTING=1\n",
+            encoding="ascii",
+        )
+        (self.shared / ".env.platform").chmod(0o600)
         result = self.run_script(
             interrupted,
             "--artifact",
