@@ -131,6 +131,11 @@ required evidence, review, safety checks and release gates.
   `TMPDIR` does not redirect build tools' normal project output directories;
   configure those under `$TASK_OUTPUT_DIR` or run them from a disposable
   source copy there.
+  Run commands that deliberately hand fixtures or work to another UID through
+  their native documented runner outside the private 0700 scratch root; that
+  root cannot be traversed by the delegated UID. Use the scratch helper for
+  temporary project-local output owned by the invoking task, not when the
+  harness requires cross-UID access.
   Examples:
 
   ```bash

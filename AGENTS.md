@@ -11,7 +11,12 @@
 - Run task-local builds, browser/test commands and temporary project copies
   through `platform/tools/platform_task_scratch.py`; it owns only its exact
   private scratch root and refuses cleanup when ownership or activity is
-  unclear. Use the documented linked-worktree lifecycle for Git worktrees.
+  unclear. Run commands that deliberately hand fixtures or work to another
+  UID through their native documented runner outside the private 0700 scratch
+  root; that root cannot be traversed by the delegated UID. Use the scratch
+  helper for temporary project-local output owned by the invoking task, not
+  when the harness requires cross-UID access. Use the documented
+  linked-worktree lifecycle for Git worktrees.
 - The primary agent coordinates only: delegate repository inspection, edits,
   checks and operational work to `gpt-6-luna`, selecting reasoning effort by
   task complexity. It assigns scope and reports results; it does not inspect or
