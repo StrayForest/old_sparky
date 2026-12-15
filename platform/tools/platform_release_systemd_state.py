@@ -1409,8 +1409,8 @@ def _cloudflare_source_sha(release: Path) -> str:
     return source_sha
 
 
-def _trusted_cloudflare_exec_start(app_dir: Path) -> tuple[str, ...]:
-    tools_dir = Path(__file__).resolve().parent
+def _trusted_cloudflare_exec_start(app_dir: Path, tools_dir: Path | None = None) -> tuple[str, ...]:
+    tools_dir = Path(__file__).resolve().parent if tools_dir is None else tools_dir
     return (
         "/bin/bash", str(tools_dir / "platform_release_lock_exec.sh"),
         "--app-dir", str(app_dir), "--",
@@ -1419,8 +1419,8 @@ def _trusted_cloudflare_exec_start(app_dir: Path) -> tuple[str, ...]:
     )
 
 
-def render_trusted_cloudflare_service(app_dir: Path) -> bytes:
-    tools_dir = Path(__file__).resolve().parent
+def render_trusted_cloudflare_service(app_dir: Path, tools_dir: Path | None = None) -> bytes:
+    tools_dir = Path(__file__).resolve().parent if tools_dir is None else tools_dir
     text = f"""[Unit]
 Description=Validate and refresh Cloudflare origin IP ranges for Nginx
 After=network-online.target nginx.service
@@ -1448,6 +1448,13 @@ LockPersonality=true
 
 
 def _cloudflare_exec_start(value: str, app_dir: Path) -> tuple[str, ...]:
+    argv, _canonical = _canonical_cloudflare_exec_start(value, app_dir)
+    return argv
+
+
+def _canonical_cloudflare_exec_start(
+    value: str, app_dir: Path, tools_dir: Path | None = None,
+) -> tuple[tuple[str, ...], str]:
     if not value.startswith("{ ") or not value.endswith(" }"):
         raise StateError("Cloudflare unit ExecStart is malformed")
     fields: dict[str, str] = {}
@@ -1458,22 +1465,54 @@ def _cloudflare_exec_start(value: str, app_dir: Path) -> tuple[str, ...]:
         fields[key] = field_value
     if tuple(fields) != CLOUDFLARE_EXEC_START_FIELDS or fields["ignore_errors"] != "no":
         raise StateError("Cloudflare unit ExecStart is malformed")
-    if (
-        fields["start_time"] != "[n/a]"
-        or fields["stop_time"] != "[n/a]"
-        or fields["pid"] != "0"
-        or fields["code"] != "(null)"
-        or fields["status"] != "0/0"
-    ):
-        raise StateError("Cloudflare unit ExecStart metadata changed")
     try:
         argv = tuple(shlex.split(fields["argv[]"], posix=True))
     except ValueError as exc:
         raise StateError("Cloudflare unit ExecStart is malformed") from exc
-    expected = _trusted_cloudflare_exec_start(app_dir)
+    expected = _trusted_cloudflare_exec_start(app_dir, tools_dir)
     if fields["path"] != expected[0] or argv != expected:
         raise StateError("Cloudflare unit command identity changed")
-    return argv
+    _validate_cloudflare_exec_runtime(fields)
+    canonical = dict(fields)
+    canonical.update({
+        "start_time": "[n/a]", "stop_time": "[n/a]", "pid": "0",
+        "code": "(null)", "status": "0/0",
+    })
+    rendered = "{ " + " ; ".join(
+        f"{key}={canonical[key]}" for key in CLOUDFLARE_EXEC_START_FIELDS
+    ) + " }"
+    return argv, rendered
+
+
+def _validate_cloudflare_exec_runtime(fields: dict[str, str]) -> None:
+    """Validate systemd's volatile ExecStart status before canonicalizing it."""
+    start_text = fields["start_time"]
+    stop_text = fields["stop_time"]
+    start = None if start_text == "[n/a]" else _systemd_timestamp(start_text[1:-1]) if (
+        start_text.startswith("[") and start_text.endswith("]")
+    ) else None
+    stop = None if stop_text == "[n/a]" else _systemd_timestamp(stop_text[1:-1]) if (
+        stop_text.startswith("[") and stop_text.endswith("]")
+    ) else None
+    if start_text != "[n/a]" and start is None or stop_text != "[n/a]" and stop is None:
+        raise StateError("Cloudflare unit runtime timestamp is malformed")
+    if start is None:
+        if stop is not None or fields["pid"] != "0" or fields["code"] != "(null)" or fields["status"] != "0/0":
+            raise StateError("Cloudflare unit runtime metadata is inconsistent")
+        return
+    if stop is not None and stop < start:
+        raise StateError("Cloudflare unit runtime timestamps are inconsistent")
+    if re.fullmatch(r"(?:0|[1-9][0-9]{0,8})", fields["pid"]) is None:
+        raise StateError("Cloudflare unit runtime PID is malformed")
+    if fields["code"] not in {"(null)", "exited", "killed", "dumped", "core-dump"}:
+        raise StateError("Cloudflare unit runtime code is malformed")
+    if re.fullmatch(r"[0-9]{1,3}(?:/(?:[0-9]{1,3}|[A-Z_]{1,32}))?", fields["status"]) is None:
+        raise StateError("Cloudflare unit runtime status is malformed")
+    if stop is None:
+        if fields["pid"] == "0" or fields["code"] != "(null)" or fields["status"] != "0/0":
+            raise StateError("Running Cloudflare unit metadata is inconsistent")
+    elif fields["code"] == "(null)":
+        raise StateError("Completed Cloudflare unit metadata is inconsistent")
 
 
 def _source_cloudflare_exec_start(release: Path) -> tuple[tuple[str, ...], str]:
@@ -1485,7 +1524,7 @@ def _source_cloudflare_exec_start(release: Path) -> tuple[tuple[str, ...], str]:
     return _trusted_cloudflare_exec_start(app_dir), hashlib.sha256(raw).hexdigest()
 
 
-def candidate_unit_config_digest(app_dir: Path) -> str:
+def candidate_unit_config_digest(app_dir: Path, *, trusted_tools_dir: Path | None = None) -> str:
     """Hash installed release-service files plus the loaded systemd config.
 
     Every path/property set is closed. File bytes and effective systemd
@@ -1547,8 +1586,13 @@ def candidate_unit_config_digest(app_dir: Path) -> str:
         if stat.S_IMODE(info.st_mode) != 0o644:
             raise StateError("Installed service unit mode is unsafe")
         if unit == CLOUDFLARE_UNIT:
-            argv = _cloudflare_exec_start(observed.get("ExecStart", ""), app_dir)
-            if argv != _trusted_cloudflare_exec_start(app_dir) or raw != render_trusted_cloudflare_service(app_dir):
+            argv, observed["ExecStart"] = _canonical_cloudflare_exec_start(
+                observed.get("ExecStart", ""), app_dir, trusted_tools_dir,
+            )
+            if (
+                argv != _trusted_cloudflare_exec_start(app_dir, trusted_tools_dir)
+                or raw != render_trusted_cloudflare_service(app_dir, trusted_tools_dir)
+            ):
                 raise StateError("Installed Cloudflare service differs from immutable C template")
         rows.append({
             "unit": unit,

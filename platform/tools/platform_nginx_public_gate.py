@@ -470,7 +470,7 @@ def _load_receipt(path: Path) -> dict[str, Any]:
         "opened": {
             "closed_unix_ns", "maintenance_vhost_identity", "closed_receipt_sha256",
             "gate_snippet_current_identity", "nginx_generation_stop_proof", "opened_unix_ns", "candidate_vhost_identity",
-            "gate_snippet_open_identity", "candidate_host_proof_sha256",
+            "gate_snippet_open_identity", "candidate_host_proof_sha256", "closing_intent_sha256",
         },
         "baseline-restored": {
             "closed_unix_ns", "maintenance_vhost_identity", "closed_receipt_sha256",
@@ -3849,8 +3849,16 @@ def _record_opened(
     receipt_path: Path, receipt: dict[str, Any], receipt_digest: str,
     host_proof_digest: str,
 ) -> dict[str, Any]:
+    if (
+        receipt.get("state") != "closed"
+        or not isinstance(receipt.get("closed_receipt_sha256"), str)
+        or not re.fullmatch(r"[0-9a-f]{64}", receipt["closed_receipt_sha256"])
+        or not re.fullmatch(r"[0-9a-f]{64}", receipt_digest)
+    ):
+        raise GateError("Closed gate receipt intent is unavailable or malformed")
     opened = dict(receipt)
     opened["state"] = "opened"
+    opened["closing_intent_sha256"] = receipt["closed_receipt_sha256"]
     opened["closed_receipt_sha256"] = receipt_digest
     opened["opened_unix_ns"] = time.time_ns()
     opened["candidate_vhost_identity"] = _file_identity(VHOST_AVAILABLE)

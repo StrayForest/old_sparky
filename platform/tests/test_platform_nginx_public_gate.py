@@ -859,14 +859,15 @@ http {
                       "operation_id": "a" * 32, "app_dir": str(app),
                       "closed_receipt_sha256": "b" * 64}
             closed_raw = MODULE._json_bytes(closed)
+            closed_digest = hashlib.sha256(closed_raw).hexdigest()
             receipt_path.write_bytes(closed_raw)
             receipt_path.chmod(0o600)
             marker_path = shared / MODULE.RECLOSE_MARKER_NAME
             marker = {
                 "schema_version": 1, "kind": "platform-nginx-reclose-marker", "state": "closed",
                 "operation_id": closed["operation_id"],
-                "gate_receipt_sha256": hashlib.sha256(closed_raw).hexdigest(),
-                "closed_receipt_sha256": closed["closed_receipt_sha256"],
+                "gate_receipt_sha256": closed_digest,
+                "closed_receipt_sha256": closed_digest,
                 "transaction_gate_receipt_sha256": "c" * 64, "requested_unix_ns": 1,
                 "generation_stop_proof": {
                     "unit": "nginx.service", "unit_sha256": "d" * 64, "old_master_pid": 101,
@@ -879,8 +880,10 @@ http {
             marker_path.write_bytes(MODULE._json_bytes(marker))
             marker_path.chmod(0o600)
             with mock.patch.object(MODULE, "_file_identity", return_value={"inode": 5}):
-                opened = MODULE._record_opened(receipt_path, closed, closed["closed_receipt_sha256"], "d" * 64)
+                opened = MODULE._record_opened(receipt_path, closed, closed_digest, "d" * 64)
             self.assertEqual(opened["state"], "opened")
+            self.assertEqual(opened["closing_intent_sha256"], closed["closed_receipt_sha256"])
+            self.assertEqual(opened["closed_receipt_sha256"], closed_digest)
             self.assertFalse(marker_path.exists())
 
             marker["operation_id"] = "f" * 32
@@ -919,6 +922,7 @@ http {
             opened = {
                 **closed,
                 "state": "opened",
+                "closing_intent_sha256": intent_digest,
                 "closed_receipt_sha256": closed_digest,
                 "opened_unix_ns": 3,
             }
@@ -1468,6 +1472,7 @@ server {
                 vhost_path.write_bytes(b"maintenance")
                 gate = {
                     "state": "closed", "operation": operation, "operation_id": "9" * 32,
+                    "closed_receipt_sha256": "0" * 64,
                     "app_dir": str(app), "candidate_release": str(candidate),
                     "candidate_source_sha": candidate_source,
                     "candidate_artifact_sha256": candidate_artifact,
@@ -2017,7 +2022,7 @@ server {
                 MODULE._candidate_path(candidate, app, allow_absent=False)
 
     def test_close_persists_intent_before_vhost_mutation_and_keeps_crash_state(self) -> None:
-        app = Path("/opt/oldsparky/platform")
+        app = Path(tempfile.gettempdir()) / f"oldsparky-platform-gate-{os.getpid()}-{time.time_ns()}"
         old = app / "releases" / "old"
         candidate = app / "releases" / "candidate"
         receipt_path = app / "shared" / ".release-public-gate.json"
@@ -2098,7 +2103,11 @@ server {
                     "--receipt", str(receipt_path),
                     "--drain-timeout-seconds", "30",
                 ])
-        self.assertEqual(events, [("intent", "closing"), ("vhost", "maintenance")])
+        self.assertEqual(
+            events,
+            [("intent", "closing"), ("vhost", "maintenance")],
+            f"result={result}; diagnostic={stderr.getvalue()}",
+        )
         self.assertEqual(result, 1)
         self.assertEqual(stdout.getvalue(), "")
         diagnostic = stderr.getvalue()

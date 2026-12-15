@@ -803,6 +803,25 @@ SOURCE_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 RELEASE_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,179}$")
 MAX_RELEASE_JSON_BYTES = 64 * 1024
 SOURCE_BINDING_ARGUMENT_MAX_BYTES = 16 * 1024
+INCIDENT_PREDECESSOR_SOURCE_SHA = "1b3b150bd0b6ff2f68b5a78e05b15715ed9ab91c"
+INCIDENT_PREDECESSOR_RELEASE_SLUG = "gha-49409072065-1-1b3b150bd0b6"
+INCIDENT_PREDECESSOR_RELEASE_JSON_SHA256 = "97939583340f031fcc605df8a52da46d628880967f703bfd9546040ec0d7012c"
+INCIDENT_PREDECESSOR_PROOF_KEYS = frozenset({
+    "schema", "status", "source_sha", "release_slug", "release_json_sha256",
+    "archive_sha256", "outer_artifact_id", "outer_artifact_digest",
+    "candidate_receipt_sha256", "security_provenance_digest", "security_run_id",
+    "security_run_attempt", "baseline_source_sha", "baseline_release_slug",
+    "baseline_archive_sha256", "baseline_receipt_sha256",
+    "baseline_compatibility_receipt_sha256", "operation_id", "gate_closed_unix_ns",
+    "gate_opened_unix_ns", "closed_receipt_sha256", "opened_receipt_sha256",
+    "stage_receipt_sha256", "host_proof_sha256", "preopen_smoke_sha256",
+    "host_checks_passed", "preopen_checks_passed", "transaction_pending",
+    "historical_candidate_unit_config_sha256",
+    "historical_candidate_unit_config_reproducible",
+    "current_candidate_unit_config_sha256", "current_candidate_unit_config_validated",
+    "current_candidate_unit_config_host_tools_sha",
+    "deploy_workflow_conclusion_attested", "historical_closed_receipt_preimage_available",
+})
 
 
 def _parse_active_release_receipt(raw: bytes, *, release_slug: str) -> dict[str, object]:
@@ -1025,6 +1044,100 @@ def _release_baseline() -> dict[str, object]:
         "release_ino": release_after.st_ino,
         "pending_operation": False,
     }
+
+
+def _committed_predecessor_proof() -> int:
+    """Emit one fixed, read-only attestation for the retained P host proof."""
+
+    if os.geteuid() != 0 or not _host_baseline_generation_ready():
+        return _fail()
+    try:
+        baseline = _release_baseline()
+        if (
+            baseline.get("schema") != 1
+            or baseline.get("source_sha") != INCIDENT_PREDECESSOR_SOURCE_SHA
+            or baseline.get("release_slug") != INCIDENT_PREDECESSOR_RELEASE_SLUG
+            or baseline.get("release_json_sha256") != INCIDENT_PREDECESSOR_RELEASE_JSON_SHA256
+            or baseline.get("pending_operation") is not False
+        ):
+            return _fail()
+        helper_path = ACTIVE_TOOLS_DIR / "platform_candidate_acceptance_receipt.py"
+        helper_source = _stable_host_file(helper_path, mode=0o555)
+        if helper_source is None:
+            return _fail()
+        namespace: dict[str, object] = {
+            "__file__": str(helper_path),
+            "__name__": "_pinned_candidate_acceptance_receipt",
+        }
+        exec(compile(helper_source, str(helper_path), "exec"), namespace)
+        verifier = namespace.get("verify_historical_opened_gate_incident")
+        if not callable(verifier):
+            return _fail()
+        proof = verifier()
+        baseline_after = _release_baseline()
+        if (
+            baseline_after != baseline
+            or not isinstance(proof, dict)
+            or set(proof) != INCIDENT_PREDECESSOR_PROOF_KEYS
+            or type(proof.get("schema")) is not int
+            or proof.get("schema") != 1
+            or proof.get("status") != "committed_host_predecessor"
+            or proof.get("source_sha") != INCIDENT_PREDECESSOR_SOURCE_SHA
+            or proof.get("release_slug") != INCIDENT_PREDECESSOR_RELEASE_SLUG
+            or proof.get("release_json_sha256") != INCIDENT_PREDECESSOR_RELEASE_JSON_SHA256
+            or proof.get("transaction_pending") is not False
+            or proof.get("deploy_workflow_conclusion_attested") is not False
+            or proof.get("historical_closed_receipt_preimage_available") is not False
+            or proof.get("host_checks_passed") != 14
+            or proof.get("preopen_checks_passed") != 33
+            or proof.get("historical_candidate_unit_config_sha256")
+            != "60340eaf8b124be7e071251bc54b2b97955db1a5cb55dbba7d96a5dc937b6299"
+            or proof.get("historical_candidate_unit_config_reproducible") is not False
+            or proof.get("current_candidate_unit_config_sha256")
+            != "a35a6bc156f6f3f380b95ec076e312059c740ebb42a52e7d98ff3694786bb226"
+            or proof.get("current_candidate_unit_config_validated") is not True
+            or proof.get("current_candidate_unit_config_host_tools_sha")
+            != "968017b49ddbd8b7acef64ab3cb6a94fc18b2c98"
+            or type(proof.get("gate_closed_unix_ns")) is not int
+            or type(proof.get("gate_opened_unix_ns")) is not int
+            or proof["gate_opened_unix_ns"] <= proof["gate_closed_unix_ns"]
+            or any(
+                not isinstance(proof.get(key), str)
+                or HEX_DIGEST_RE.fullmatch(proof[key]) is None
+                for key in (
+                    "release_json_sha256", "archive_sha256", "candidate_receipt_sha256",
+                    "security_provenance_digest", "baseline_archive_sha256",
+                    "baseline_receipt_sha256", "baseline_compatibility_receipt_sha256",
+                    "closed_receipt_sha256", "opened_receipt_sha256", "stage_receipt_sha256",
+                    "host_proof_sha256", "preopen_smoke_sha256",
+                    "historical_candidate_unit_config_sha256",
+                    "current_candidate_unit_config_sha256",
+                )
+            )
+            or not isinstance(proof.get("outer_artifact_digest"), str)
+            or re.fullmatch(r"sha256:[0-9a-f]{64}", proof["outer_artifact_digest"]) is None
+            or not isinstance(proof.get("outer_artifact_id"), str)
+            or re.fullmatch(r"[1-9][0-9]{0,31}", proof["outer_artifact_id"]) is None
+            or not isinstance(proof.get("operation_id"), str)
+            or re.fullmatch(r"[0-9a-f]{32}", proof["operation_id"]) is None
+            or proof.get("current_candidate_unit_config_host_tools_sha")
+            != "968017b49ddbd8b7acef64ab3cb6a94fc18b2c98"
+            or type(proof.get("host_checks_passed")) is not int
+            or type(proof.get("preopen_checks_passed")) is not int
+        ):
+            return _fail()
+    except Exception:
+        return _fail()
+    try:
+        output = json.dumps(
+            proof, ensure_ascii=True, allow_nan=False, sort_keys=True, separators=(",", ":")
+        ).encode("ascii")
+    except (TypeError, ValueError, UnicodeError):
+        return _fail()
+    if len(output) > 4096:
+        return _fail()
+    sys.stdout.buffer.write(output + b"\n")
+    return 0
 
 
 def _baseline_identity_matches(expected: object, actual: object) -> bool:
@@ -4668,6 +4781,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if arguments == ["host-capabilities"]:
         return _host_capabilities()
+    if arguments == ["host-active-predecessor-proof"]:
+        return _committed_predecessor_proof()
     if arguments == ["host-release-baseline"] or (
         arguments and arguments[0] == "host-release-baseline-match"
     ):

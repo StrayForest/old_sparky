@@ -407,7 +407,7 @@ pinned supervisor rereads and compares the complete baseline tuple while
 holding both production locks. **P** remains the application target and
 `HOST_TOOLS_SHA=C` names the bytes at the immutable generation path; never
 require `TARGET_SHA == HOST_TOOLS_SHA` or treat the CI artifact as deployment
-authority.
+authority. The one closed-preimage incident exception and its fixed P-only proof contract are documented in the [committed predecessor procedure](../deployment-runbook-predecessor-attestation.md).
 
 ## C2 to v5 candidate-controller bootstrap
 
