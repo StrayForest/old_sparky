@@ -762,8 +762,9 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
                             archive.write_bytes(receipt_path.read_bytes())
                             archive.chmod(0o600)
                     gate = dict(prior_gate)
-                    for key in ("closed_receipt_sha256", "opened_unix_ns", "candidate_vhost_identity",
-                                "gate_snippet_open_identity", "candidate_host_proof_sha256"):
+                    for key in ("closed_receipt_sha256", "closing_intent_sha256", "opened_unix_ns",
+                                "candidate_vhost_identity", "gate_snippet_open_identity",
+                                "candidate_host_proof_sha256"):
                         gate.pop(key, None)
                     close_time = time.time_ns()
                     gate.update({
@@ -1057,12 +1058,19 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
             'PUBLIC_GATE_SNIPPET_PATH = Path("/etc/nginx/snippets/oldsparky-public-gate.conf")',
             'PUBLIC_GATE_SNIPPET_PATH = Path("' + str(self.root / "nginx/snippets/oldsparky-public-gate.conf") + '")',
         )
-        source = source.replace(
-            'def _candidate_unit_config_digest(app_dir: Path) -> str:\n'
+        unit_config_helper = (
+            'def _candidate_unit_config_digest(app_dir: Path, *, trusted_tools_dir: Path | None = None) -> str:\n'
             '    module = runpy.run_path(str(SYSTEMD_STATE_HELPER_PATH))\n'
-            '    return module["candidate_unit_config_digest"](app_dir)',
-            'def _candidate_unit_config_digest(app_dir: Path) -> str:\n'
+            '    if trusted_tools_dir is not None and trusted_tools_dir != INCIDENT_C968_TOOLS_DIR:\n'
+            '        _stop("candidate_gate_unit_config_tools_identity_invalid")\n'
+            '    return module["candidate_unit_config_digest"](app_dir, trusted_tools_dir=trusted_tools_dir)'
+        )
+        self.assertEqual(source.count(unit_config_helper), 1, "candidate unit-config test hook changed")
+        source = source.replace(
+            unit_config_helper,
+            'def _candidate_unit_config_digest(app_dir: Path, *, trusted_tools_dir: Path | None = None) -> str:\n'
             '    return "9" * 64',
+            1,
         )
         validator.write_text(source, encoding="utf-8")
 
