@@ -5,10 +5,10 @@ description: Use when implementing OldSparky FastAPI, PostgreSQL, Redis, Celery,
 
 # Deadlock Backend Production
 
-This repository-owned skill is the canonical OldSparky backend overlay for the
-installed `/root/.codex/skills/deadlock-backend-production/SKILL.md` copy. Edit
-this file first, then copy it to that installed path to keep the active local
-skill synchronized. Do not make the installed copy the only source of a rule.
+This repository-owned skill is the OldSparky backend source of truth. It is
+loaded from this repository for project work; machine-global skill
+installations are independently owned and are not synchronized as part of
+ordinary repository changes.
 
 ## Workflow
 
@@ -56,12 +56,9 @@ Contact fields require an explicit privacy decision before public exposure.
 Authorization and workflow state remain server-side, even when the web client
 renders capability DTOs or Cloudflare Access adds an edge check.
 
-## Installed skill synchronization
+## Optional machine-global installation
 
-When this tracked skill changes, synchronize the local installed copy with:
-
-```bash
-cd /root/old_sparky
-cp .agents/skills/deadlock-backend-production/SKILL.md \
-  /root/.codex/skills/deadlock-backend-production/SKILL.md
-```
+Only when the operator explicitly needs this backend guidance outside the
+repository, first inspect the exact machine-global target and compare it with
+this source. Do not overwrite a divergent or user-managed copy automatically;
+leave it unchanged and report the difference for owner review.

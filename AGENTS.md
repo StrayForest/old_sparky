@@ -6,8 +6,10 @@
 - Read `platform/docs/CURRENT.md`, then use `platform/docs/README.md` to route
   the task to its owner document. Keep routine context focused.
 - Follow [`platform/docs/agent-token-efficiency.md`](platform/docs/agent-token-efficiency.md)
-  for the single permanent checkout, temporary-worktree lifecycle, bounded
-  task-artifact cleanup, compact handoffs and bounded reads.
+  for checkout reuse, temporary-copy closeout, task-artifact cleanup, compact
+  handoffs and bounded reads. Use the supplied checkout by default; create a
+  clone or linked worktree only for a concrete task need, and close that exact
+  copy when its local work is complete.
 - Run task-local builds, browser/test commands and temporary project copies
   through `platform/tools/platform_task_scratch.py`; it owns only its exact
   private scratch root and refuses cleanup when ownership or activity is
@@ -15,8 +17,9 @@
   UID through their native documented runner outside the private 0700 scratch
   root; that root cannot be traversed by the delegated UID. Use the scratch
   helper for temporary project-local output owned by the invoking task, not
-  when the harness requires cross-UID access. Use the documented
-  linked-worktree lifecycle for Git worktrees.
+  when the harness requires cross-UID access. For an exact published worktree
+  that no longer needs local state, use the task-worktree closeout procedure;
+  it preserves the branch and does not wait for PR merge.
 - The primary agent coordinates only: delegate repository inspection, edits,
   checks and operational work to `gpt-6-luna`, selecting reasoning effort by
   task complexity. It assigns scope and reports results; it does not inspect or

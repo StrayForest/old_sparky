@@ -2,7 +2,7 @@
 
 - Status: Active operational procedure
 - Owner: Production operator
-- Last reviewed: 2026-11-21
+- Last reviewed: 2026-12-15
 
 The standalone `deadlock-operator-storage-retention.timer` runs
 `deadlock-operator-storage-retention.service` daily at 07:00, after backup and
@@ -29,6 +29,18 @@ only fixed category labels, candidate/removed counts, blocked/busy counts,
 reclaimable bytes and a closed status/reason. Output never includes paths,
 basenames, process details, arguments, environment values or report contents.
 The preview is a category-level capacity check, not a per-file deletion plan.
+
+## Task-owned worktree closeout
+
+This daily retention job is a backstop for eligible inactive worktrees; it is
+not the task closeout procedure. The timer only removes worktrees whose branch
+is already integrated into the locally available `origin/dev`. Task owners
+must close their own temporary worktree when local work is complete, including
+when its published PR is still open. Use the exact branch-preserving closeout
+in the [agent work protocol](agent-token-efficiency.md#orchestrator-and-delegation),
+which verifies the live remote branch and does not require merge into `dev`.
+Do not wait for this timer to reclaim a completed task copy, and do not broaden
+the timer's integrated-worktree eligibility.
 
 ## Exact cleanup scope
 

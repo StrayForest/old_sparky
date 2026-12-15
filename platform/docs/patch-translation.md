@@ -2,11 +2,11 @@
 
 - Status: Active / DB-first implementation deployed
 - Owner: Platform maintainers
-- Last reviewed: 2026-11-11
+- Last reviewed: 2026-12-15
 
 This document owns the contract for automatic Russian translation of Deadlock patch-note changes.
 
-## Source implementation — 2026-11-11
+## Durable translation implementation
 
 Translation state is durable in the PostgreSQL `platform.patch_translations`
 table. A record is identified by the patch ID, the hash of the extracted
@@ -79,12 +79,11 @@ follow-up text remains with the same item after the group. References point to
 the resulting ordered change indexes; they never move child text into General,
 another item or a referenced hero/ability section.
 
-Hero section `title` and `hero_name` remain canonical catalog identities.
-When `hero_display_name` is a nonblank, distinct localized name, the web uses it
-as the visible heading and shows the canonical English title as a secondary
-label. If the localized name is absent, blank or equal to the canonical title
-(case-insensitively), the canonical title appears once. This presentation does
-not alter entity IDs, parser keys or protected translation terms.
+Hero section `title` and `hero_name` remain canonical catalog identities and
+the web uses that canonical title as the visible heading. The localized
+`hero_display_name` is metadata for translation and readiness checks; it is not
+rendered as a heading or subtitle. This presentation does not alter entity
+IDs, parser keys or protected translation terms.
 
 These descriptors are extracted from original Steam BBCode/HTML before source
 normalization and are attached only when an exact sequence maps to one parsed
@@ -164,8 +163,8 @@ as a short hero name to the canonical catalog entity, including when scope
 headings and changes are inline BBCode in one paragraph. Do not merge adjacent
 source groups into a single change, leave a group heading in change text, drop
 an unmatched line, or route an entity change into General. Structural titles
-and entity labels use canonical English names; localized display labels may
-appear only as separate subtitles when the UI explicitly requests them.
+and entity labels use canonical English names. Localized hero display metadata
+is not rendered as a label on patch detail pages.
 Mode-specific hero changes are separate hero sections carrying their source
 mode label in `mode_name`; the mode heading must not become a change under the
 preceding hero ability or General. A catalog-backed auxiliary ability can be

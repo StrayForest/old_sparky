@@ -2,7 +2,7 @@
 
 - Status: Active backlog and priority map
 - Owner: Platform maintainers
-- Last reviewed: 2026-11-23
+- Last reviewed: 2026-12-15
 
 For the production baseline and immediate engineering target, read [`CURRENT.md`](CURRENT.md). This file deliberately omits release diaries and detailed audit evidence.
 
@@ -10,16 +10,19 @@ For the production baseline and immediate engineering target, read [`CURRENT.md`
 
 ### AS-18 — Hot-path capacity and backpressure
 
-**Resolved.** Participant slots, idempotent join, non-locking ordinary ready
-votes, conditional ETag reads, bounded pools and priority queues are
-implemented and deployed. The package covers join capacity slots,
-compact conditional workflow reads, bounded API/worker pools, Celery
-priority/backpressure and retained load evidence. Existing 128-shard ready
-votes and PostgreSQL workflow authority remain in force. Ready Check uses the
-server-known timing contract, and passive grid changes are visible after
-manual reload. Ready Vote additionally uses a process-local adaptive
-admission boundary and bounded browser retries; production Pareto evidence
-for the unchanged 15k/20k external workloads remains an operator gate.
+**Implementation deployed; production capacity certification remains open.**
+Participant slots, idempotent join, non-locking ordinary ready votes,
+conditional ETag reads, bounded pools and priority queues are implemented and
+deployed. The package covers join capacity slots, compact conditional workflow
+reads, bounded API/worker pools, Celery priority/backpressure and retained load
+evidence. Existing 128-shard ready votes and PostgreSQL workflow authority
+remain in force. Ready Check uses the server-known timing contract, and
+passive grid changes are visible after manual reload. Ready Vote additionally
+uses a process-local adaptive admission boundary and bounded browser retries.
+Production evidence does not certify a server capacity ceiling: the current
+matrix has unresolved attribution and request-join cells. No matrix rerun is
+pending; see [CURRENT](CURRENT.md#qa-and-cleanup-gates) and the
+[performance matrix](../performance/README.md#current-11-profile-production-matrix).
 
 ### AS-17 — End-to-end release transaction and recovery
 

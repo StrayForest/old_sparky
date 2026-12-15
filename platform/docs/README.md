@@ -2,11 +2,11 @@
 
 - Status: Active
 - Owner: Platform maintainers
-- Last reviewed: 2026-11-23
+- Last reviewed: 2026-12-15
 
-Start with [`CURRENT.md`](CURRENT.md) for verified production state and the
-current engineering priority. Then follow the route below to the owner document
-for the task. Open deeper references only when the task needs them.
+Start with [`CURRENT.md`](CURRENT.md) for verified production state and open
+gates. Then follow the route below to the owner document for the task. Open
+deeper references only when the task needs them.
 
 ## Navigation tree
 
@@ -14,7 +14,7 @@ for the task. Open deeper references only when the task needs them.
 
 | Task | Owner document |
 | --- | --- |
-| Current production state and next priority | [Current state](CURRENT.md) |
+| Current production state and open gates | [Current state](CURRENT.md) |
 | Prioritized backlog | [Roadmap](platform-roadmap.md) |
 | Local setup, verification, commit and push | [Development guide](development-guide.md) |
 | Focused agent reads and handoffs | [Agent work protocol](agent-token-efficiency.md) |
@@ -44,7 +44,7 @@ for the task. Open deeper references only when the task needs them.
 | --- | --- |
 | Normal production release and exceptional recovery paths | [Deployment runbook](deployment-runbook.md); [candidate LiveQA preflight diagnostics](liveqa-runtime-preflight-diagnostics.md) |
 | Manual exact-ID patch-detail cache reparse | [Patch translation repair runbook](patch-translation-repair-runbook.md#manual-exact-id-repair) |
-| Out-of-band host-tools generation provisioning | [Host-tools provisioning ADR](adr/production-host-tools-provisioning.md#one-time-operator-provisioning-out-of-band) |
+| Out-of-band host-tools generation provisioning | [Host-tools provisioning ADR](adr/production-host-tools-provisioning.md#one-time-operator-provisioning-out-of-band); [source-bound artifact verification](adr/production-host-tools-attestation-verification.md) |
 | Exact LiveQA bytecode-only payload repair | [LiveQA payload integrity repair](liveqa-payload-repair-runbook.md) |
 | Release transaction and recovery | [Release state machine](release-state-machine.md) |
 | Production application rollback | [Production rollback runbook](production-rollback-runbook.md) |
@@ -75,7 +75,7 @@ for the task. Open deeper references only when the task needs them.
 | Public QA recovery after pre-roster provisioning refusal | [Public QA recovery](csp-live-qa-failed-provision-recovery.md) |
 | Remove exact LiveQA credential files after successful UserQA | [Post-UserQA cleanup](liveqa-post-userqa-cleanup.md) and [CSP/live QA](csp-live-qa-runbook.md) |
 | Clean up an expired exact LiveQA bundle roster | [Stale LiveQA bundle recovery](liveqa-stale-bundle-recovery.md) |
-| Missing immutable LiveQA engine provider | [Provider recovery](liveqa-provider-recovery.md) |
+| Missing or incompatible LiveQA engine provider | [Fail-closed recovery guidance](liveqa-provider-recovery.md) |
 | External fixture credential transport | [Credential transport](fixture-credential-transport.md) |
 | Cloudflare dashboard work | [Cloudflare checklist](cloudflare-production-checklist.md) |
 | Locally installed Codex archived-session retention | [Codex archive-retention procedure](codex-archive-retention.md) |
@@ -88,7 +88,7 @@ for the task. Open deeper references only when the task needs them.
 - Prune one consumed quarantined candidate: [signed quarantine-pruning ADR](adr/quarantined-candidate-pruning.md) and [deployment runbook](deployment-runbook.md#immutable-recovery-bootstrap).
 - Failed maintenance evidence and current-state acknowledgement: [host-local evidence ADR](adr/maintenance-failure-host-local-evidence.md) and [deployment runbook](deployment-runbook.md#immutable-recovery-bootstrap). The [encrypted transport ADR](adr/maintenance-failure-evidence-encryption.md) is historical.
 - Report-only failed-deployment recovery: [recovery bootstrap ADR](adr/recovery-bootstrap-retained-abort.md#operator-recovery-deployment-for-a-report-only-invalid-marker) and [manual workflow fallback](deployment-runbook.md#manual-workflow-fallback).
-- Secret-bearing workflow artifact boundary: [secret-job artifact boundary ADR](adr/secret-job-artifact-boundary.md).
+- Digest-bound trusted LiveQA runtime generation: [current ADR](adr/trusted-live-qa-runtime-generation.md); the [secret-job artifact boundary ADR](adr/secret-job-artifact-boundary.md) is superseded history.
 - Release-independent host-tools generations and trusted PR handoff: [host-tools provisioning ADR](adr/production-host-tools-provisioning.md).
 - Trusted CI-handoff source/merge identity: [source-versus-tested merge identity](adr/production-host-tools-provisioning.md#closed-source-versus-tested-merge-identity).
 - Private tournament bearer reads: [private bearer read boundary](adr/private-tournament-bearer-read-boundary.md).
@@ -96,6 +96,7 @@ for the task. Open deeper references only when the task needs them.
 - Public standalone Draft / Cloudflare edge boundary: [Draft edge ADR](adr/public-draft-edge-boundary.md) and [completion without result links](adr/public-draft-completion-without-result-links.md).
 - Standalone Draft implementation and Cloudflare deployment: [`platform_draft` README](../apps/platform_draft/README.md) and its [path-specific agent guide](../apps/platform_draft/AGENTS.md).
 - Historical implementation context: [`archive/`](archive/).
+- Exact 2026-10-15 LiveQA provider recovery evidence: [archived operator record](archive/liveqa-provider-recovery-2026-10-15.md).
 - 2026-11-13 simplification and performance audit: [archived audit](archive/simplification-performance-audit-2026-11-13.md).
 
 ## Reading and ownership rules
