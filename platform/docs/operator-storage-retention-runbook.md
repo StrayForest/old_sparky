@@ -84,14 +84,20 @@ under `platform/`. A collapsed ignored `platform/.cache/` entry is accepted
 only when its sole child is `platform-ci-venv`. These paths are disposable
 generated dependencies, caches or test outputs in a closed temporary
 worktree; matching names elsewhere are not eligible. The candidate tree must
-also contain no nested Git metadata, `.env*` paths, unsafe external symlinks,
-special files or mount crossings. Mount-point checks use `/proc/self/mountinfo`
-and reject same-filesystem bind mounts. Symlinks inside an exact disposable
-generated root (such as a venv interpreter link) are inventoried and unlinked
-without following their targets; external symlinks in source paths are
-rejected. Apply rechecks the generated roots against their preview inventories
-before removing them. The canonical checkout and its ignored data are never
-scanned.
+also contain no nested Git metadata, unsafe external symlinks, special files
+or mount crossings. The only `.env*` exception is the exact tracked template
+`platform/.env.platform.example`: it must exist as a regular, single-link,
+owner-matched mode-`0644` file, have mode `100644` in both the bound commit
+tree and index, and its raw bytes must hash to that same blob. The index entry
+must match the bound commit; missing, untracked, staged, modified,
+mode-changed, symlinked or other `.env*` paths make the worktree ineligible.
+Actual `.env` files and credentials remain protected. Mount-point checks use
+`/proc/self/mountinfo` and reject same-filesystem bind mounts. Symlinks inside
+an exact disposable generated root (such as a venv interpreter link) are
+inventoried and unlinked without following their targets; external symlinks
+in source paths are rejected. Apply rechecks the generated roots against their
+preview inventories before removing them. The canonical checkout and its
+ignored data are never scanned.
 
 Before a linked worktree is eligible, its attached branch must point at the
 same commit as the worktree `HEAD`, and that commit must be an ancestor of the
@@ -111,10 +117,13 @@ Targets with an open file, working directory, executable or mapped-file
 reference are skipped. npm caches are also protected while a relevant npm/Node
 process is active. A nonzero result or validation/deletion failure stops the
 service and records bounded status/reason fields; do not retry blindly or
-delete a busy target manually. The tool never touches `.env*`, reports,
-credentials, Codex history, branch refs, arbitrary ignored files or unlisted
-caches. Add a new category only by changing its owner implementation and
-focused tests; do not create a second timer.
+delete a busy target manually. The tool never touches actual `.env` files,
+credentials, reports, Codex history, branch refs, arbitrary ignored files or
+unlisted caches. It accepts the exact tracked `.env.platform.example` only
+after the bound-tree and index checks above; native worktree removal then
+removes the containing temporary checkout. Add a new category only by
+changing its owner implementation and focused tests; do not create a second
+timer.
 
 ## Preview and verification
 

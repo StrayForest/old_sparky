@@ -3349,7 +3349,7 @@ class ReleaseHardeningContractTests(unittest.TestCase):
 
                 def build_retention_plan(app_dir, *, keep, min_age_days):
                     assert Path(app_dir).name == 'platform'
-                    assert keep == 5 and min_age_days == 0
+                    assert keep == 2 and min_age_days == 0
                     candidate = SimpleNamespace(
                         path=Path('/private/release-candidate'),
                         modified_at=datetime.datetime(
@@ -3582,7 +3582,7 @@ class ReleaseHardeningContractTests(unittest.TestCase):
                 },
             )
             self.assertEqual(release_preview_record["status"], "complete")
-            self.assertEqual(release_preview_record["keep"], 5)
+            self.assertEqual(release_preview_record["keep"], 2)
             self.assertEqual(release_preview_record["min_age_days"], 0)
             self.assertEqual(
                 release_preview_record["current_release_id"], "release-current"

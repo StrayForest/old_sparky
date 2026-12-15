@@ -402,6 +402,9 @@ class OperatorStorageRetentionTests(unittest.TestCase):
         self.configure_roots()
         worktree = self.root / "managed-worktree"
         self.make_tree(worktree)
+        template = worktree / retention.TRACKED_ENV_TEMPLATE
+        template.parent.mkdir(parents=True)
+        template.write_bytes(b"# synthetic tracked template\n")
         records = [(worktree, "task-branch", False)]
         commits = {
             "refs/remotes/origin/dev": "a" * 40,
@@ -414,6 +417,7 @@ class OperatorStorageRetentionTests(unittest.TestCase):
             mock.patch.object(retention, "_worktree_records", return_value=records),
             mock.patch.object(retention, "_same_common_directory", return_value=True),
             mock.patch.object(retention, "_worktree_status", return_value=(True, ())),
+            mock.patch.object(retention, "_tracked_env_template_blob", return_value="b" * 40),
             mock.patch.object(retention, "process_references", return_value=False),
             mock.patch.object(
                 retention,
@@ -460,13 +464,18 @@ class OperatorStorageRetentionTests(unittest.TestCase):
             encoding="ascii",
         )
         (checkout / "README.md").write_text("source", encoding="ascii")
-        git("add", ".gitignore", "README.md")
+        template = checkout / retention.TRACKED_ENV_TEMPLATE
+        template.parent.mkdir(parents=True)
+        template.write_bytes(b"# synthetic tracked template\n")
+        template.chmod(0o644)
+        git("add", ".gitignore", "README.md", retention.TRACKED_ENV_TEMPLATE.as_posix())
         git("commit", "-m", "seed")
         commit = git("rev-parse", "HEAD")
         git("update-ref", "refs/remotes/origin/dev", commit)
         worktree = self.root / "tmp" / "oldsparky-c-candidate"
         worktree.parent.mkdir()
         git("worktree", "add", "-b", "candidate-c", str(worktree), commit)
+        (worktree / retention.TRACKED_ENV_TEMPLATE).chmod(0o644)
         cache = worktree / "platform/.ruff_cache"
         cache.mkdir(parents=True)
         (cache / "cache.bin").write_bytes(b"generated")
@@ -489,6 +498,14 @@ class OperatorStorageRetentionTests(unittest.TestCase):
             mock.patch.object(retention, "process_references", return_value=False),
             mock.patch.object(retention, "_managed_worktree", return_value=True),
         ):
+            template_info = (worktree / retention.TRACKED_ENV_TEMPLATE).lstat()
+            self.assertEqual(template_info.st_uid, os.geteuid())
+            self.assertEqual(retention.stat.S_IMODE(template_info.st_mode), 0o644)
+            self.assertEqual(template_info.st_nlink, 1)
+            self.assertEqual(template_info.st_dev, worktree.lstat().st_dev)
+            self.assertLessEqual(
+                template_info.st_size, retention.TRACKED_ENV_TEMPLATE_MAX_BYTES
+            )
             clean, dependencies = retention._worktree_status(worktree)
             self.assertTrue(clean)
             candidate = retention._worktree_candidate(

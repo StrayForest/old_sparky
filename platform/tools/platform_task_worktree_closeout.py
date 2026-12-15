@@ -195,7 +195,7 @@ def inspect_worktree(
         retention._tree_allocated_bytes(
             path, owner_uid=retention.EXPECTED_OWNER_UID
         )
-        retention._validate_worktree_contents(path)
+        retention._validate_worktree_contents(path, expected_head=head)
         if retention.process_references(path):
             raise CloseoutRefused("worktree still has active process references")
     except retention.RetentionError as exc:

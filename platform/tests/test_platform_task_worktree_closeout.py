@@ -27,7 +27,18 @@ class TaskWorktreeCloseoutTests(unittest.TestCase):
         self.git(self.checkout, "config", "user.email", "closeout@example.invalid")
         (self.checkout / ".gitignore").write_text("platform/.ruff_cache/\n", encoding="ascii")
         (self.checkout / "README.md").write_text("seed\n", encoding="ascii")
-        self.git(self.checkout, "add", ".gitignore", "README.md")
+        template = self.checkout / "platform/.env.platform.example"
+        template.parent.mkdir(parents=True)
+        self.template_bytes = b"# synthetic tracked template\nPLATFORM_ENVIRONMENT=test\n"
+        template.write_bytes(self.template_bytes)
+        template.chmod(0o644)
+        self.git(
+            self.checkout,
+            "add",
+            ".gitignore",
+            "README.md",
+            "platform/.env.platform.example",
+        )
         self.git(self.checkout, "commit", "-m", "seed")
         self.git(self.root, "init", "--bare", "-b", "dev", "origin.git")
         self.git(self.checkout, "remote", "add", "origin", str(self.origin))
@@ -79,6 +90,115 @@ class TaskWorktreeCloseoutTests(unittest.TestCase):
                 branch=self.branch,
                 expected_head=self.head,
                 apply=apply,
+            )
+
+    def reset_template(self) -> Path:
+        template = self.worktree / "platform/.env.platform.example"
+        if template.is_symlink() or template.exists():
+            template.unlink()
+        template.write_bytes(self.template_bytes)
+        template.chmod(0o644)
+        self.git(self.worktree, "reset", "--", "platform/.env.platform.example")
+        return template
+
+    def test_exact_clean_tracked_env_template_is_allowed(self) -> None:
+        retention._validate_worktree_contents(
+            self.worktree, expected_head=self.head
+        )
+        self.assertIn("preview", self.invoke())
+
+    def test_env_template_refuses_absent_untracked_modified_and_staged_data(self) -> None:
+        template = self.worktree / "platform/.env.platform.example"
+        template.unlink()
+        with self.assertRaisesRegex(retention.RetentionError, "unavailable"):
+            retention._validate_worktree_contents(
+                self.worktree, expected_head=self.head
+            )
+
+        template = self.reset_template()
+        self.git(self.worktree, "rm", "--cached", "--", "platform/.env.platform.example")
+        with self.assertRaisesRegex(retention.RetentionError, "absent or ambiguous"):
+            retention._validate_worktree_contents(
+                self.worktree, expected_head=self.head
+            )
+
+        template = self.reset_template()
+        template.write_bytes(self.template_bytes + b"changed\n")
+        with self.assertRaisesRegex(retention.RetentionError, "bytes differ"):
+            retention._validate_worktree_contents(
+                self.worktree, expected_head=self.head
+            )
+
+        self.reset_template()
+        template.write_bytes(self.template_bytes + b"staged change\n")
+        self.git(self.worktree, "add", "--", "platform/.env.platform.example")
+        with self.assertRaisesRegex(retention.RetentionError, "differs from its clean tree"):
+            retention._validate_worktree_contents(
+                self.worktree, expected_head=self.head
+            )
+
+        self.reset_template()
+        self.git(
+            self.worktree,
+            "update-index",
+            "--skip-worktree",
+            "--",
+            "platform/.env.platform.example",
+        )
+        template.write_bytes(self.template_bytes + b"skip-worktree change\n")
+        clean, _ = retention._worktree_status(self.worktree)
+        self.assertTrue(clean)
+        with self.assertRaisesRegex(retention.RetentionError, "bytes differ"):
+            retention._validate_worktree_contents(
+                self.worktree, expected_head=self.head
+            )
+        self.git(
+            self.worktree,
+            "update-index",
+            "--no-skip-worktree",
+            "--",
+            "platform/.env.platform.example",
+        )
+
+    def test_env_template_refuses_mode_owner_symlink_and_other_env_paths(self) -> None:
+        template = self.worktree / "platform/.env.platform.example"
+        template.chmod(0o600)
+        with self.assertRaisesRegex(retention.RetentionError, "metadata is unsafe"):
+            retention._validate_worktree_contents(
+                self.worktree, expected_head=self.head
+            )
+
+        template = self.reset_template()
+        with mock.patch.object(
+            retention, "EXPECTED_OWNER_UID", os.geteuid() + 1
+        ), self.assertRaisesRegex(retention.RetentionError, "metadata is unsafe"):
+            retention._validate_worktree_contents(
+                self.worktree, expected_head=self.head
+            )
+
+        template = self.reset_template()
+        hardlink = self.root / "template-hardlink"
+        os.link(template, hardlink)
+        with self.assertRaisesRegex(retention.RetentionError, "metadata is unsafe"):
+            retention._validate_worktree_contents(
+                self.worktree, expected_head=self.head
+            )
+        hardlink.unlink()
+
+        template = self.reset_template()
+        template.unlink()
+        template.symlink_to(self.worktree / "README.md")
+        with self.assertRaisesRegex(retention.RetentionError, "metadata is unsafe"):
+            retention._validate_worktree_contents(
+                self.worktree, expected_head=self.head
+            )
+
+        self.reset_template()
+        other_env = self.worktree / "platform/.env.local"
+        other_env.write_bytes(b"private fixture\n")
+        with self.assertRaisesRegex(retention.RetentionError, "protected residual"):
+            retention._validate_worktree_contents(
+                self.worktree, expected_head=self.head
             )
 
     def test_remote_url_must_name_the_single_canonical_repository(self) -> None:
