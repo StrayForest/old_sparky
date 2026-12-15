@@ -807,6 +807,7 @@ jobs:
       host_tools_producer_job_id: ${{ steps.host-tools-handoff.outputs.producer_job_id }}
       baseline_identity: ${{ steps.active-baseline.outputs.identity }}
       baseline_source_sha: ${{ steps.active-baseline.outputs.source_sha }}
+      predecessor_proof_json: ${{ steps.predecessor-proof.outputs.proof_json }}
       host_tools_handoff_artifact_id: ${{ steps.publish-host-tools-handoff.outputs.artifact-id }}
       host_tools_handoff_artifact_digest: ${{ steps.publish-host-tools-handoff.outputs.artifact-digest }}
     permissions:
@@ -1498,6 +1499,139 @@ jobs:
           with output.open("a", encoding="utf-8") as stream:
               stream.write(f"identity={compact}\n")
               stream.write(f"source_sha={value['source_sha']}\n")
+          source.unlink()
+          PY
+
+      - name: Read exact committed P host-predecessor proof
+        id: predecessor-proof
+        if: ${{ steps.active-baseline.outputs.source_sha == '1b3b150bd0b6ff2f68b5a78e05b15715ed9ab91c' || steps.active-baseline.outputs.release_slug == 'gha-49409072065-1-1b3b150bd0b6' }}
+        shell: bash
+        env:
+          PROD_SSH_HOST: ${{ secrets.PROD_SSH_HOST }}
+          PROD_SSH_USER: ${{ secrets.PROD_SSH_USER }}
+          PROD_SSH_KEY: ${{ secrets.PROD_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test -n "${PROD_SSH_HOST:-}" && test -n "${PROD_SSH_USER:-}" && test -n "${PROD_SSH_KEY:-}"
+          remote=(ssh -n -T -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -F "$HOST_TOOLS_SSH_DIR/config" -i "$HOST_TOOLS_SSH_DIR/id_ed25519" "$PROD_SSH_USER@$PROD_SSH_HOST")
+          proof_output="$RUNNER_TEMP/platform-active-predecessor-proof.json"
+          proof_status=0
+          if (
+            ulimit -f 16
+            exec /usr/bin/timeout --signal=TERM --kill-after=2s 15s \
+              "${remote[@]}" /usr/bin/python3.12 -I -B "$HOST_TOOLS_DISPATCHER" host-active-predecessor-proof
+          ) 2>/dev/null < /dev/null > "$proof_output"; then
+            :
+          else
+            proof_status="$?"
+          fi
+          test "$proof_status" = 0 || { echo "Immutable host predecessor proof failed." >&2; exit 1; }
+          test "$(stat -c '%F:%h:%a' -- "$proof_output")" = "regular file:1:600" || {
+            echo "Immutable host predecessor proof output file is unsafe." >&2; exit 1;
+          }
+          /usr/bin/python3 - "$proof_output" "$GITHUB_OUTPUT" <<'PY'
+          import json
+          from pathlib import Path
+          import sys
+
+          source, output = map(Path, sys.argv[1:])
+          raw = source.read_bytes()
+          keys = {
+              "schema", "status", "source_sha", "release_slug", "release_json_sha256",
+              "archive_sha256", "outer_artifact_id", "outer_artifact_digest",
+              "candidate_receipt_sha256", "security_provenance_digest", "security_run_id",
+              "security_run_attempt", "baseline_source_sha", "baseline_release_slug",
+              "baseline_archive_sha256", "baseline_receipt_sha256",
+              "baseline_compatibility_receipt_sha256", "operation_id", "gate_closed_unix_ns",
+              "gate_opened_unix_ns", "closed_receipt_sha256", "opened_receipt_sha256",
+              "stage_receipt_sha256", "host_proof_sha256", "preopen_smoke_sha256",
+              "host_checks_passed", "preopen_checks_passed", "transaction_pending",
+              "deploy_workflow_conclusion_attested", "historical_closed_receipt_preimage_available",
+              "historical_candidate_unit_config_sha256", "historical_candidate_unit_config_reproducible",
+              "current_candidate_unit_config_sha256", "current_candidate_unit_config_validated",
+              "current_candidate_unit_config_host_tools_sha",
+          }
+          expected = {
+              "schema": 1,
+              "status": "committed_host_predecessor",
+              "source_sha": "1b3b150bd0b6ff2f68b5a78e05b15715ed9ab91c",
+              "release_slug": "gha-49409072065-1-1b3b150bd0b6",
+              "release_json_sha256": "97939583340f031fcc605df8a52da46d628880967f703bfd9546040ec0d7012c",
+              "archive_sha256": "9d6a544832c716ab78d6dd9b9f11fd8abff6eec68cb207f14904608674cd859a",
+              "outer_artifact_id": "16818251297",
+              "outer_artifact_digest": "sha256:ecbe8c39a84ead0b97473e00aac4d8c9e33959ca236792be985f58a603476276",
+              "candidate_receipt_sha256": "b31f603a324626a2b235af1908e07d6b8489ea83858307373b1e96f5f80ae551",
+              "security_provenance_digest": "f359012e7c493731dbd879f3cd96cc5a4a49de06e684e73f7aa087dad759a053",
+              "security_run_id": "49398653773",
+              "security_run_attempt": "1",
+              "baseline_source_sha": "e587696c3e320ae32484d5b3ba826b94745af5ec",
+              "baseline_release_slug": "gha-46333083805-1-e587696c3e32",
+              "baseline_archive_sha256": "8f79ea09cd5fdda5cae0f812fa7ded6a5ede7d03893037dc1b6112a63e0610c2",
+              "baseline_receipt_sha256": "e256345f8bc63fa8401ecafff493f264fcf066b9c5d04b04b9072da0187846af",
+              "baseline_compatibility_receipt_sha256": "1146294007f76f94da0a2775c7fc5ba0e2eb6d1b26275cad0756f934ec80b5a5",
+              "operation_id": "a66c62d212cbd491444f5b39f6fc9746",
+              "gate_closed_unix_ns": 1797288447228932385,
+              "gate_opened_unix_ns": 1797288589189726593,
+              "closed_receipt_sha256": "4bb20215b1e4cadc866e2e80763518ea024ee3b881e33be7e8cfb6e8f7ff9aa7",
+              "opened_receipt_sha256": "c354b79db74d171b7abe107176c8fea2ab0c857095f1c8738eb7aecea6f0bd78",
+              "stage_receipt_sha256": "4539c44c2dc1ea6ba68d979828d352f043d30a9cdffbb38adb036913a5c2cf9d",
+              "host_proof_sha256": "06302a43bb0248affe01d538c2faa13c470065c03b463dc193cd377f7423c965",
+              "preopen_smoke_sha256": "867cac23dc350a0bd995201caf9276532c92ff32f094b4d258d9b0ea96339dcf",
+              "host_checks_passed": 14,
+              "preopen_checks_passed": 33,
+              "transaction_pending": False,
+              "deploy_workflow_conclusion_attested": False,
+              "historical_closed_receipt_preimage_available": False,
+              "historical_candidate_unit_config_sha256": "60340eaf8b124be7e071251bc54b2b97955db1a5cb55dbba7d96a5dc937b6299",
+              "historical_candidate_unit_config_reproducible": False,
+              "current_candidate_unit_config_sha256": "a35a6bc156f6f3f380b95ec076e312059c740ebb42a52e7d98ff3694786bb226",
+              "current_candidate_unit_config_validated": True,
+              "current_candidate_unit_config_host_tools_sha": "968017b49ddbd8b7acef64ab3cb6a94fc18b2c98",
+          }
+
+          def unique_object(pairs):
+              result = {}
+              for key, value in pairs:
+                  if key in result:
+                      raise ValueError("duplicate key")
+                  result[key] = value
+              return result
+
+          if len(raw) > 4096 or raw.count(b"\n") != 1 or not raw.endswith(b"\n"):
+              raise SystemExit("immutable host predecessor proof is oversized or malformed")
+          try:
+              value = json.loads(raw[:-1].decode("ascii"), object_pairs_hook=unique_object)
+          except (UnicodeError, json.JSONDecodeError, ValueError):
+              raise SystemExit("immutable host predecessor proof is malformed") from None
+          if (
+              not isinstance(value, dict) or set(value) != keys
+              or type(value.get("schema")) is not int
+              or type(value.get("gate_closed_unix_ns")) is not int
+              or type(value.get("gate_opened_unix_ns")) is not int
+              or type(value.get("host_checks_passed")) is not int
+              or type(value.get("preopen_checks_passed")) is not int
+              or any(type(value.get(name)) is not str for name in keys - {
+                  "schema", "gate_closed_unix_ns", "gate_opened_unix_ns",
+                  "host_checks_passed", "preopen_checks_passed", "transaction_pending",
+                  "deploy_workflow_conclusion_attested", "historical_closed_receipt_preimage_available",
+                  "historical_candidate_unit_config_reproducible",
+                  "current_candidate_unit_config_validated",
+              })
+              or any(type(value.get(name)) is not bool for name in (
+                  "transaction_pending", "deploy_workflow_conclusion_attested",
+                  "historical_closed_receipt_preimage_available",
+                  "historical_candidate_unit_config_reproducible",
+                  "current_candidate_unit_config_validated",
+              ))
+              or value != expected
+          ):
+              raise SystemExit("immutable host predecessor proof does not match the fixed P tuple")
+          compact = json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+          if raw[:-1].decode("ascii") != compact:
+              raise SystemExit("immutable host predecessor proof encoding is not canonical")
+          with output.open("a", encoding="ascii") as stream:
+              stream.write(f"proof_json={compact}\n")
           source.unlink()
           PY
 
@@ -3388,6 +3522,7 @@ jobs:
       BASELINE_RUNTIME_PROOF_DIGEST: ${{ needs.validate-baseline-runtime-proof.outputs.proof_receipt_digest }}
       BASELINE_RUNTIME_REQUIRED: ${{ needs.validate-active-baseline.outputs.runtime_required }}
       BASELINE_IDENTITY_JSON: ${{ needs.host-capability-preflight.outputs.baseline_identity }}
+      BASELINE_PREDECESSOR_PROOF_JSON: ${{ needs.host-capability-preflight.outputs.predecessor_proof_json }}
       CANDIDATE_DATABASE_URL: postgresql+asyncpg://platform_candidate:candidate-ci-only-password@127.0.0.1:5432/platformdb_test
       CANDIDATE_REDIS_URL: redis://127.0.0.1:6379/15
     steps:
@@ -3547,14 +3682,17 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          ACTIVE_BASELINE_JSON: ${{ env.BASELINE_IDENTITY_JSON }}
+          ACTIVE_BASELINE_JSON: ${{ needs.host-capability-preflight.outputs.baseline_identity }}
+          BASELINE_PREDECESSOR_PROOF_JSON: ${{ needs.host-capability-preflight.outputs.predecessor_proof_json }}
         run: |
           set -euo pipefail
           umask 077
+          test "$GITHUB_REPOSITORY" = "StrayForest/old_sparky"
+          test "$GITHUB_SERVER_URL" = "https://github.com"
           root="$RUNNER_TEMP/platform-candidate-acceptance/baseline"
           install -d -m 700 "$root"
           /usr/bin/python3 - "$ACTIVE_BASELINE_JSON" "$GITHUB_OUTPUT" <<'PY'
-          import json, re, sys
+          import json, os, re, sys
           from pathlib import Path
           value = json.loads(sys.argv[1])
           expected = {"schema", "source_sha", "release_slug", "release_json_sha256",
@@ -3570,36 +3708,171 @@ jobs:
                                str(value.get("release_slug", "")))
           if match is None or match.group(3) != value["source_sha"][:12]:
               raise SystemExit("active baseline release origin is malformed")
+          incident_source = "1b3b150bd0b6ff2f68b5a78e05b15715ed9ab91c"
+          incident_slug = "gha-49409072065-1-1b3b150bd0b6"
+          incident_run_id, incident_attempt = "49409072065", "1"
+          incident_components = (
+              value["source_sha"] == incident_source,
+              value["release_slug"] == incident_slug,
+              match.group(1) == incident_run_id,
+              match.group(2) == incident_attempt,
+          )
+          is_incident = any(incident_components)
+          if is_incident and not all(incident_components):
+              raise SystemExit("active baseline partially matches the fixed P incident")
+          proof_raw = os.environ.get("BASELINE_PREDECESSOR_PROOF_JSON", "")
+          if is_incident:
+              proof_expected = {
+                  "schema": 1,
+                  "status": "committed_host_predecessor",
+                  "source_sha": incident_source,
+                  "release_slug": incident_slug,
+                  "release_json_sha256": "97939583340f031fcc605df8a52da46d628880967f703bfd9546040ec0d7012c",
+                  "archive_sha256": "9d6a544832c716ab78d6dd9b9f11fd8abff6eec68cb207f14904608674cd859a",
+                  "outer_artifact_id": "16818251297",
+                  "outer_artifact_digest": "sha256:ecbe8c39a84ead0b97473e00aac4d8c9e33959ca236792be985f58a603476276",
+                  "candidate_receipt_sha256": "b31f603a324626a2b235af1908e07d6b8489ea83858307373b1e96f5f80ae551",
+                  "security_provenance_digest": "f359012e7c493731dbd879f3cd96cc5a4a49de06e684e73f7aa087dad759a053",
+                  "security_run_id": "49398653773",
+                  "security_run_attempt": "1",
+                  "baseline_source_sha": "e587696c3e320ae32484d5b3ba826b94745af5ec",
+                  "baseline_release_slug": "gha-46333083805-1-e587696c3e32",
+                  "baseline_archive_sha256": "8f79ea09cd5fdda5cae0f812fa7ded6a5ede7d03893037dc1b6112a63e0610c2",
+                  "baseline_receipt_sha256": "e256345f8bc63fa8401ecafff493f264fcf066b9c5d04b04b9072da0187846af",
+                  "baseline_compatibility_receipt_sha256": "1146294007f76f94da0a2775c7fc5ba0e2eb6d1b26275cad0756f934ec80b5a5",
+                  "operation_id": "a66c62d212cbd491444f5b39f6fc9746",
+                  "gate_closed_unix_ns": 1797288447228932385,
+                  "gate_opened_unix_ns": 1797288589189726593,
+                  "closed_receipt_sha256": "4bb20215b1e4cadc866e2e80763518ea024ee3b881e33be7e8cfb6e8f7ff9aa7",
+                  "opened_receipt_sha256": "c354b79db74d171b7abe107176c8fea2ab0c857095f1c8738eb7aecea6f0bd78",
+                  "stage_receipt_sha256": "4539c44c2dc1ea6ba68d979828d352f043d30a9cdffbb38adb036913a5c2cf9d",
+                  "host_proof_sha256": "06302a43bb0248affe01d538c2faa13c470065c03b463dc193cd377f7423c965",
+                  "preopen_smoke_sha256": "867cac23dc350a0bd995201caf9276532c92ff32f094b4d258d9b0ea96339dcf",
+                  "host_checks_passed": 14,
+                  "preopen_checks_passed": 33,
+                  "transaction_pending": False,
+                  "deploy_workflow_conclusion_attested": False,
+                  "historical_closed_receipt_preimage_available": False,
+                  "historical_candidate_unit_config_sha256": "60340eaf8b124be7e071251bc54b2b97955db1a5cb55dbba7d96a5dc937b6299",
+                  "historical_candidate_unit_config_reproducible": False,
+                  "current_candidate_unit_config_sha256": "a35a6bc156f6f3f380b95ec076e312059c740ebb42a52e7d98ff3694786bb226",
+                  "current_candidate_unit_config_validated": True,
+                  "current_candidate_unit_config_host_tools_sha": "968017b49ddbd8b7acef64ab3cb6a94fc18b2c98",
+              }
+              try:
+                  proof = json.loads(proof_raw)
+              except (TypeError, ValueError):
+                  raise SystemExit("fixed P host-predecessor proof is missing or malformed") from None
+              if (
+                  not isinstance(proof, dict)
+                  or set(proof) != set(proof_expected)
+                  or type(proof.get("schema")) is not int
+                  or type(proof.get("gate_closed_unix_ns")) is not int
+                  or type(proof.get("gate_opened_unix_ns")) is not int
+                  or type(proof.get("host_checks_passed")) is not int
+                  or type(proof.get("preopen_checks_passed")) is not int
+                  or any(type(proof.get(name)) is not str for name in set(proof_expected) - {
+                      "schema", "gate_closed_unix_ns", "gate_opened_unix_ns",
+                      "host_checks_passed", "preopen_checks_passed", "transaction_pending",
+                      "deploy_workflow_conclusion_attested", "historical_closed_receipt_preimage_available",
+                      "historical_candidate_unit_config_reproducible",
+                      "current_candidate_unit_config_validated",
+                  })
+                  or any(type(proof.get(name)) is not bool for name in (
+                      "transaction_pending", "deploy_workflow_conclusion_attested",
+                      "historical_closed_receipt_preimage_available",
+                      "historical_candidate_unit_config_reproducible",
+                      "current_candidate_unit_config_validated",
+                  ))
+                  or proof != proof_expected
+                  or proof_raw != json.dumps(proof, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+                  or value["source_sha"] != proof["source_sha"]
+                  or value["release_slug"] != proof["release_slug"]
+                  or value["release_json_sha256"] != proof["release_json_sha256"]
+              ):
+                  raise SystemExit("fixed P host-predecessor proof does not bind the active identity")
+          elif proof_raw:
+              raise SystemExit("host-predecessor proof is not allowed for an ordinary baseline")
           with Path(sys.argv[2]).open("a", encoding="utf-8") as output:
               for key, item in (("source_sha", value["source_sha"]),
                                 ("release_slug", value["release_slug"]),
                                 ("release_json_sha256", value["release_json_sha256"]),
-                                ("run_id", match.group(1)), ("run_attempt", match.group(2))):
+                                ("run_id", match.group(1)), ("run_attempt", match.group(2)),
+                                ("incident_predecessor", "true" if is_incident else "false")):
                   output.write(f"{key}={item}\n")
           PY
           baseline_run_id="$(sed -n 's/^run_id=//p' "$GITHUB_OUTPUT" | tail -n 1)"
           baseline_attempt="$(sed -n 's/^run_attempt=//p' "$GITHUB_OUTPUT" | tail -n 1)"
           baseline_sha="$(sed -n 's/^source_sha=//p' "$GITHUB_OUTPUT" | tail -n 1)"
           baseline_slug="$(sed -n 's/^release_slug=//p' "$GITHUB_OUTPUT" | tail -n 1)"
+          baseline_incident="$(sed -n 's/^incident_predecessor=//p' "$GITHUB_OUTPUT" | tail -n 1)"
+          [[ "$baseline_incident" =~ ^(true|false)$ ]]
           run_meta="$root/original-run.json"
           workflow_meta="$root/deploy-workflow.json"
           artifact_list="$root/artifacts.json"
+          incident_jobs="$root/incident-jobs.json"
           gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${baseline_run_id}/attempts/${baseline_attempt}" > "$run_meta"
           gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/platform-production-deploy.yml" > "$workflow_meta"
           gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${baseline_run_id}/artifacts?per_page=100" > "$artifact_list"
-          artifact_id="$(/usr/bin/python3 - "$run_meta" "$workflow_meta" "$artifact_list" "$baseline_run_id" "$baseline_attempt" "$baseline_sha" "$baseline_slug" <<'PY'
-          import json, re, sys
+          if [[ "$baseline_incident" == true ]]; then
+            gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${baseline_run_id}/attempts/${baseline_attempt}/jobs?per_page=100" > "$incident_jobs"
+          fi
+          artifact_id="$(/usr/bin/python3 - "$run_meta" "$workflow_meta" "$artifact_list" "$incident_jobs" "$baseline_incident" "$baseline_run_id" "$baseline_attempt" "$baseline_sha" "$baseline_slug" <<'PY'
+          import json, os, re, sys
           from pathlib import Path
-          run_path, workflow_path, list_path, run_id, attempt, source, slug = sys.argv[1:]
+          run_path, workflow_path, list_path, jobs_path, incident_text, run_id, attempt, source, slug = sys.argv[1:]
           run = json.loads(Path(run_path).read_text(encoding="utf-8"))
           workflow = json.loads(Path(workflow_path).read_text(encoding="utf-8"))
           listing = json.loads(Path(list_path).read_text(encoding="utf-8"))
+          incident = incident_text == "true"
+          if incident_text not in {"true", "false"}:
+              raise SystemExit("original active baseline incident selector is invalid")
           if (run.get("id") != int(run_id) or run.get("run_attempt") != int(attempt)
                   or run.get("head_sha") != source or run.get("head_branch") != "dev"
                   or run.get("event") != "workflow_dispatch" or run.get("status") != "completed"
-                  or run.get("conclusion") != "success" or run.get("workflow_id") != workflow.get("id")
+                  or run.get("workflow_id") != workflow.get("id")
                   or workflow.get("path") != ".github/workflows/platform-production-deploy.yml"):
-              raise SystemExit("original active baseline deployment run is not the exact successful producer")
+              raise SystemExit("original active baseline deployment run is not the exact producer")
+          if run.get("conclusion") == "success":
+              pass
+          elif incident and run.get("conclusion") == "failure":
+              proof_raw = os.environ.get("BASELINE_PREDECESSOR_PROOF_JSON", "")
+              try:
+                  proof = json.loads(proof_raw)
+              except (TypeError, ValueError):
+                  raise SystemExit("fixed P host-predecessor proof is unavailable") from None
+              jobs_payload = json.loads(Path(jobs_path).read_text(encoding="utf-8"))
+              rows = jobs_payload.get("jobs") if isinstance(jobs_payload, dict) else None
+              if (not isinstance(rows, list) or type(jobs_payload.get("total_count")) is not int
+                      or jobs_payload["total_count"] != len(rows) or len(rows) > 100):
+                  raise SystemExit("exact failed P deployment job listing is malformed")
+              matches = [
+                  row for row in rows
+                  if isinstance(row, dict) and row.get("id") == 152090067910
+                  and row.get("name") == "Deploy production"
+              ]
+              if len(matches) != 1:
+                  raise SystemExit("exact failed P Deploy production job is missing or ambiguous")
+              job = matches[0]
+              if (job.get("run_id") != int(run_id) or job.get("run_attempt") != int(attempt)
+                      or job.get("head_sha") != source or job.get("head_branch") != "dev"
+                      or job.get("status") != "completed" or job.get("conclusion") != "failure"):
+                  raise SystemExit("exact failed P Deploy production job binding is invalid")
+              steps = job.get("steps")
+              failed_steps = [
+                  row for row in steps
+                  if isinstance(row, dict) and row.get("status") == "completed"
+                  and row.get("conclusion") == "failure"
+              ] if isinstance(steps, list) else []
+              if (len(failed_steps) != 1
+                      or failed_steps[0].get("name") != "Run production preflight or deployment"):
+                  raise SystemExit("exact P deployment marker-consumer failure was not recorded")
+              if (proof.get("source_sha") != source or proof.get("release_slug") != slug
+                      or proof.get("outer_artifact_id") != "16818251297"
+                      or proof.get("outer_artifact_digest") != "sha256:ecbe8c39a84ead0b97473e00aac4d8c9e33959ca236792be985f58a603476276"):
+                  raise SystemExit("fixed P host-predecessor proof is not bound to the producer artifact")
+          else:
+              raise SystemExit("original active baseline deployment run is not an allowed producer")
           rows = listing.get("artifacts") if isinstance(listing, dict) else None
           name = f"platform-release-artifact-{run_id}-{attempt}"
           matches = [row for row in rows if isinstance(row, dict) and row.get("name") == name] if isinstance(rows, list) else []
@@ -3619,6 +3892,12 @@ jobs:
                   or linked.get("head_sha") != source or linked.get("head_branch") != "dev"
                   or (linked.get("run_attempt") is not None and linked.get("run_attempt") != int(attempt))):
               raise SystemExit("original active baseline artifact metadata is invalid")
+          if incident:
+              proof_raw = os.environ.get("BASELINE_PREDECESSOR_PROOF_JSON", "")
+              proof = json.loads(proof_raw)
+              if (item["id"] != int(proof["outer_artifact_id"])
+                      or digest != proof["outer_artifact_digest"]):
+                  raise SystemExit("original P artifact does not match the host-predecessor proof")
           if item.get("expired") is True:
               print("fallback-expired")
               raise SystemExit(0)
@@ -3637,10 +3916,10 @@ jobs:
               --root "$root/expired-E-fallback" --active-json "$ACTIVE_BASELINE_JSON" --github-output "$GITHUB_OUTPUT"
             exit 0
           fi
-          expected_size="$(/usr/bin/python3 - "$artifact_meta" "$artifact_id" "$baseline_run_id" "$baseline_attempt" "$baseline_sha" <<'PY'
-          import json, re, sys
+          expected_size="$(/usr/bin/python3 - "$artifact_meta" "$artifact_id" "$baseline_run_id" "$baseline_attempt" "$baseline_sha" "$baseline_incident" <<'PY'
+          import json, os, re, sys
           from pathlib import Path
-          path, artifact_id, run_id, attempt, source = sys.argv[1:]
+          path, artifact_id, run_id, attempt, source, incident_text = sys.argv[1:]
           value = json.loads(Path(path).read_text(encoding="utf-8"))
           linked = value.get("workflow_run")
           size = value.get("size_in_bytes")
@@ -3652,6 +3931,11 @@ jobs:
                   or (linked.get("run_attempt") is not None and linked.get("run_attempt") != int(attempt))
                   or not re.fullmatch(r"sha256:[0-9a-f]{64}", str(value.get("digest", "")))):
               raise SystemExit("original active baseline artifact API identity is invalid")
+          if incident_text == "true":
+              proof = json.loads(os.environ.get("BASELINE_PREDECESSOR_PROOF_JSON", ""))
+              if (value.get("id") != int(proof["outer_artifact_id"])
+                      or value.get("digest") != proof["outer_artifact_digest"]):
+                  raise SystemExit("original P artifact metadata differs from host-predecessor proof")
           if value.get("expired") is True:
               print("expired")
           elif value.get("expired") is False:
@@ -3674,11 +3958,11 @@ jobs:
           gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${artifact_id}/zip" > "$outer"
           test "$(stat -c '%s' -- "$outer")" = "$expected_size"
           printf '%s  %s\n' "$outer_digest" "$outer" | sha256sum -c - >/dev/null 2>&1
-          /usr/bin/python3 - "$outer" "$root" "$baseline_slug" "$baseline_sha" "$(sed -n 's/^release_json_sha256=//p' "$GITHUB_OUTPUT" | tail -n 1)" "$artifact_id" "$outer_digest" "$baseline_run_id" "$baseline_attempt" "$GITHUB_OUTPUT" <<'PY'
+          /usr/bin/python3 - "$outer" "$root" "$baseline_slug" "$baseline_sha" "$(sed -n 's/^release_json_sha256=//p' "$GITHUB_OUTPUT" | tail -n 1)" "$artifact_id" "$outer_digest" "$baseline_run_id" "$baseline_attempt" "$GITHUB_OUTPUT" "$baseline_incident" <<'PY'
           import hashlib, json, os, re, stat, sys, zipfile
           from pathlib import Path
           import tarfile
-          outer, root, slug, source, release_json_sha, artifact_id, digest, run_id, attempt, output = sys.argv[1:]
+          outer, root, slug, source, release_json_sha, artifact_id, digest, run_id, attempt, output, incident_text = sys.argv[1:]
           members = [f"{slug}.tar.gz", f"{slug}.tar.gz.sha256", "RELEASE.provenance.json"]
           destination = Path(root)
           with zipfile.ZipFile(outer, allowZip64=False) as bundle:
@@ -3695,6 +3979,12 @@ jobs:
                           target.write(chunk)
           archive_path = destination / members[0]
           archive_sha = hashlib.sha256(archive_path.read_bytes()).hexdigest()
+          if incident_text == "true":
+              proof = json.loads(os.environ.get("BASELINE_PREDECESSOR_PROOF_JSON", ""))
+              if (proof.get("archive_sha256") != archive_sha
+                      or proof.get("outer_artifact_id") != artifact_id
+                      or proof.get("outer_artifact_digest") != f"sha256:{digest}"):
+                  raise SystemExit("original P archive does not match the host-predecessor proof")
           provenance = json.loads((destination / members[2]).read_text(encoding="utf-8"))
           if provenance != {"schema": 1, "artifact_file": members[0], "artifact_sha256": archive_sha, "source_git_commit": source}:
               raise SystemExit("original baseline provenance does not bind the exact archive")
@@ -6123,20 +6413,32 @@ jobs:
               exit 1
             fi
           fi
-          if [[ "$ssh_rc" = 0 && "$public_line" == 'RELEASE_DEPLOY schema=1 status=passed class=candidate-gated-deployment '* ]]; then
+          if [[ "$ssh_rc" = 0 ]]; then
             /usr/bin/python3 - "$public_line" "$TARGET_SHA" "$GITHUB_OUTPUT" <<'PY'
           import re
+          import os
           import sys
 
           line, target, output_path = sys.argv[1:]
+          mode = os.environ.get("WORKFLOW_MODE", "")
+          run_id = os.environ.get("GITHUB_RUN_ID", "")
+          attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "")
           match = re.fullmatch(
-              r"RELEASE_DEPLOY schema=1 status=passed class=candidate-gated-deployment"
+              r"RELEASE_DEPLOY schema=1 status=passed class=deployment"
               r" release_slug=(gha-[1-9][0-9]{0,31}-[1-9][0-9]{0,31}-[0-9a-f]{12})"
               r" source_sha=([0-9a-f]{40})",
               line,
           )
-          if match is None or match.group(2) != target:
-              raise SystemExit("passed deployment marker did not bind the exact target SHA")
+          if (
+              mode not in {"deploy", "recovery-deploy", "baseline-reconcile"}
+              or re.fullmatch(r"[1-9][0-9]{0,31}", run_id) is None
+              or re.fullmatch(r"[1-9][0-9]{0,31}", attempt) is None
+              or re.fullmatch(r"[0-9a-f]{40}", target) is None
+              or match is None
+              or match.group(1) != f"gha-{run_id}-{attempt}-{target[:12]}"
+              or match.group(2) != target
+          ):
+              raise SystemExit("passed deployment marker did not bind the exact actual deployment")
           with open(output_path, "a", encoding="ascii") as output:
               output.write(f"deployed_release_slug={match.group(1)}\n")
               output.write(f"deployed_source_sha={match.group(2)}\n")

@@ -3285,8 +3285,13 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
     def test_original_baseline_artifact_is_authenticated_before_candidate_execution(self) -> None:
         target = _job_block(self.source, "target-candidate-acceptance")
         self.assertIn("ACTIVE_BASELINE_JSON", target)
+        self.assertIn(
+            "BASELINE_PREDECESSOR_PROOF_JSON: ${{ needs.host-capability-preflight.outputs.predecessor_proof_json }}",
+            target,
+        )
         self.assertIn("/actions/runs/${baseline_run_id}/attempts/${baseline_attempt}", target)
-        self.assertIn("run.get(\"conclusion\") != \"success\"", target)
+        self.assertIn('if run.get("conclusion") == "success":', target)
+        self.assertIn('elif incident and run.get("conclusion") == "failure":', target)
         self.assertIn("/actions/runs/${baseline_run_id}/artifacts?per_page=100", target)
         self.assertIn("original active baseline release artifact is missing or ambiguous", target)
         self.assertIn('payload.get("expired") is not False', target)
@@ -3300,6 +3305,35 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
         self.assertIn("payload.get(\"digest\") != f\"sha256:{digest}\"", target)
         self.assertIn("original baseline RELEASE.json differs from the live host identity", target)
         self.assertIn("candidate-acceptance-inputs-${{ github.run_id }}-${{ github.run_attempt }}", target)
+        for incident_binding in (
+            "1b3b150bd0b6ff2f68b5a78e05b15715ed9ab91c",
+            "gha-49409072065-1-1b3b150bd0b6",
+            "97939583340f031fcc605df8a52da46d628880967f703bfd9546040ec0d7012c",
+            "9d6a544832c716ab78d6dd9b9f11fd8abff6eec68cb207f14904608674cd859a",
+            "16818251297",
+            "sha256:ecbe8c39a84ead0b97473e00aac4d8c9e33959ca236792be985f58a603476276",
+            "c354b79db74d171b7abe107176c8fea2ab0c857095f1c8738eb7aecea6f0bd78",
+            "4bb20215b1e4cadc866e2e80763518ea024ee3b881e33be7e8cfb6e8f7ff9aa7",
+            "4539c44c2dc1ea6ba68d979828d352f043d30a9cdffbb38adb036913a5c2cf9d",
+            "06302a43bb0248affe01d538c2faa13c470065c03b463dc193cd377f7423c965",
+            "60340eaf8b124be7e071251bc54b2b97955db1a5cb55dbba7d96a5dc937b6299",
+            "a35a6bc156f6f3f380b95ec076e312059c740ebb42a52e7d98ff3694786bb226",
+            "968017b49ddbd8b7acef64ab3cb6a94fc18b2c98",
+            "152090067910",
+            "Run production preflight or deployment",
+            "historical_closed_receipt_preimage_available",
+            "deploy_workflow_conclusion_attested",
+            "original P artifact does not match the host-predecessor proof",
+            "original P archive does not match the host-predecessor proof",
+        ):
+            self.assertIn(incident_binding, target)
+        host_capability = _job_block(self.source, "host-capability-preflight")
+        self.assertIn("predecessor_proof_json: ${{ steps.predecessor-proof.outputs.proof_json }}", host_capability)
+        self.assertIn("Read exact committed P host-predecessor proof", host_capability)
+        self.assertIn("host-active-predecessor-proof", host_capability)
+        self.assertIn("raw.count(b\"\\n\") != 1", host_capability)
+        self.assertIn("immutable host predecessor proof does not match the fixed P tuple", host_capability)
+        self.assertIn("host-predecessor proof is not allowed for an ordinary baseline", target)
 
         producer_source = (
             REPOSITORY_ROOT / "platform/tools/platform_candidate_acceptance.py"
