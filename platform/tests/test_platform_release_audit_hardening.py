@@ -2538,7 +2538,7 @@ class ReleaseHardeningContractTests(unittest.TestCase):
         self.assertIn('timeout --foreground 180s "$python_bin" -I -B -', workflow)
         self.assertIn('"$runtime" "$current_id" "$previous_id"', workflow)
         self.assertIn("MAX_CANDIDATES = 32", workflow)
-        self.assertIn("module.build_retention_plan(\n                  runtime,\n                  keep=5,\n                  min_age_days=0,", workflow)
+        self.assertIn("module.build_retention_plan(\n                  runtime,\n                  keep=2,\n                  min_age_days=0,", workflow)
         self.assertIn("module.prune_runtime_cache(\n                  apply=False,\n                  keep=1,\n                  app_dir=runtime,", workflow)
         self.assertIn('"kind": "release_retention_preview"', workflow)
         self.assertIn('"kind": "liveqa_cache_preview"', workflow)

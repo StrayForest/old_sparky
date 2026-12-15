@@ -33,6 +33,11 @@ belong in the linked owner documents below.
   the [host-tools provisioning ADR](adr/production-host-tools-provisioning.md),
   [release state machine](release-state-machine.md), and
   [deployment runbook](deployment-runbook.md).
+- Installed release maintenance still keeps five newest releases, plus
+  `current`, `previous`, its three required pins and the validated shared-venv
+  origin. The reviewed source target reduces the newest-release count to two
+  while preserving those additive protections; it is pending deployment and
+  is not the installed production setting yet.
 - Installed-origin API acceptance for patch `1848664643342973` passed: the
   Russian patch detail returns 27 changes, with the leaderboard heading at
   index 21, its four descriptions at indexes 22–25, and the Beta Season 2

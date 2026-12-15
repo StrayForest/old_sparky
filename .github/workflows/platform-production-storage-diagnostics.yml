@@ -1151,7 +1151,7 @@ jobs:
                   "kind": "release_retention_preview",
                   "status": "unavailable",
                   "error_class": error_class,
-                  "keep": 5,
+                  "keep": 2,
                   "min_age_days": 0,
                   "current_release_id": expected_current,
                   "previous_release_id": expected_previous,
@@ -1217,7 +1217,7 @@ jobs:
                   exec(compile(source, str(path), "exec", dont_inherit=True), module.__dict__)
               plan = module.build_retention_plan(
                   runtime,
-                  keep=5,
+                  keep=2,
                   min_age_days=0,
               )
               if (
@@ -1246,7 +1246,7 @@ jobs:
                   "kind": "release_retention_preview",
                   "status": "incomplete" if truncated else "complete",
                   "error_class": "none",
-                  "keep": 5,
+                  "keep": 2,
                   "min_age_days": 0,
                   "current_release_id": current.name,
                   "previous_release_id": previous.name,
@@ -1272,7 +1272,7 @@ jobs:
           else
             preview_class=inspection_error
             (( retention_preview_rc == 124 )) && preview_class=timeout
-            printf '{"schema":1,"kind":"release_retention_preview","status":"unavailable","error_class":"%s","keep":5,"min_age_days":0,"current_release_id":"%s","previous_release_id":"%s","protected_release_ids":[],"retained_count":null,"candidate_count":null,"reclaimable_bytes":null,"truncated":false,"candidates":[]}\n' \
+            printf '{"schema":1,"kind":"release_retention_preview","status":"unavailable","error_class":"%s","keep":2,"min_age_days":0,"current_release_id":"%s","previous_release_id":"%s","protected_release_ids":[],"retained_count":null,"candidate_count":null,"reclaimable_bytes":null,"truncated":false,"candidates":[]}\n' \
               "$preview_class" "$current_id" "$previous_id"
           fi
 
