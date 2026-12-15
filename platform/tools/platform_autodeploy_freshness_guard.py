@@ -53,17 +53,20 @@ def validate_dev_response(raw: bytes, expected_sha: str) -> bool:
 def validate_dev_ref_response(raw: bytes, expected_sha: str) -> bool:
     """Return true only for an exact, bounded ``refs/heads/dev`` commit ref."""
 
-    if not _valid_expected_sha(expected_sha):
-        return False
+    return _valid_expected_sha(expected_sha) and parse_dev_ref_sha(raw) == expected_sha
+
+
+def parse_dev_ref_sha(raw: bytes) -> str | None:
+    """Return the bounded commit SHA for the exact dev ref, or ``None``."""
+
     payload = _decode_bounded_object(raw)
     if payload is None or payload.get("ref") != "refs/heads/dev":
-        return False
+        return None
     commit = payload.get("object")
-    return (
-        isinstance(commit, dict)
-        and commit.get("type") == "commit"
-        and commit.get("sha") == expected_sha
-    )
+    sha = commit.get("sha") if isinstance(commit, dict) else None
+    if not isinstance(commit, dict) or commit.get("type") != "commit":
+        return None
+    return sha if isinstance(sha, str) and SHA_RE.fullmatch(sha) is not None else None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -77,8 +80,19 @@ def main(argv: list[str] | None = None) -> int:
             raw = stream.read(MAX_RESPONSE_BYTES + 1)
     except OSError:
         return 2
-    validator = validate_dev_ref_response if args.response_kind == "git-ref" else validate_dev_response
-    if not validator(raw, args.expected_sha):
+    if args.response_kind == "git-ref":
+        if not _valid_expected_sha(args.expected_sha):
+            print("current dev source does not match the exact tested commit", file=sys.stderr)
+            return 1
+        observed_sha = parse_dev_ref_sha(raw)
+        if observed_sha is None:
+            print("current dev ref identity is malformed", file=sys.stderr)
+            return 1
+        if observed_sha != args.expected_sha:
+            print("current dev head differs from exact tested commit", file=sys.stderr)
+            return 3
+        return 0
+    if not validate_dev_response(raw, args.expected_sha):
         print("current dev source does not match the exact tested commit", file=sys.stderr)
         return 1
     return 0

@@ -465,6 +465,19 @@ class SourceBindingDispatchTests(unittest.TestCase):
                 ]),
                 0,
             )
+            moved_ref_response = json.dumps(
+                {"ref": "refs/heads/dev", "object": {"type": "commit", "sha": "b" * 40}},
+                separators=(",", ":"),
+            ).encode("ascii")
+            response_path.write_bytes(moved_ref_response)
+            with patch("sys.stderr", new=io.StringIO()):
+                self.assertEqual(
+                    freshness_guard_main([
+                        "--response", str(response_path), "--response-kind", "git-ref",
+                        "--expected-sha", tested_sha,
+                    ]),
+                    3,
+                )
 
     def test_schema_two_is_closed_across_load_cleanup_and_live_inputs(self) -> None:
         external = validate_external_payload(_external_payload())

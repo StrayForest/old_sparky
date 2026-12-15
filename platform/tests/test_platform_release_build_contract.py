@@ -8714,6 +8714,8 @@ cleanup
             self.assertIn("--expected-sha \"$TARGET_SHA\"", body)
         self.assertNotIn("branches/dev", upload)
         self.assertNotIn("branches/dev", activation)
+        self.assertIn("current dev ref could not be verified", upload)
+        self.assertIn("dev moved from $TARGET_SHA to a different commit", upload)
         self.assertIn("emit_pre_ssh_diagnostic dev_head_probe_failed", activation)
         self.assertIn('exit 1', activation)
 
@@ -8830,10 +8832,20 @@ cleanup
                 '{"schema":"1"}\n', encoding="utf-8"
             )
             fake_curl = fake_bin / "curl"
+            dev_ref = json.dumps(
+                {
+                    "ref": "refs/heads/dev",
+                    "object": {"type": "commit", "sha": current_dev_sha},
+                },
+                separators=(",", ":"),
+            )
             fake_curl.write_text(
-                "#!/bin/sh\nprintf '%s\\n' "
-                + json.dumps(json.dumps({"commit": {"sha": current_dev_sha}}))
-                + "\n",
+                "#!/bin/sh\n"
+                "output=''\n"
+                "while [ $# -gt 0 ]; do\n"
+                "  if [ \"$1\" = '--output' ]; then output=$2; shift 2; else shift; fi\n"
+                "done\n"
+                f"printf '%s\\n' {shlex.quote(dev_ref)} > \"$output\"\n",
                 encoding="utf-8",
             )
             fake_curl.chmod(0o755)
@@ -8848,6 +8860,7 @@ cleanup
             environment.update(
                 {
                     "PATH": f"{fake_bin}:/usr/bin:/bin",
+                    "GITHUB_WORKSPACE": str(REPO_ROOT),
                     "GITHUB_API_URL": "https://api.github.invalid",
                     "GITHUB_REPOSITORY": "StrayForest/old_sparky",
                     "GH_TOKEN": "contract-test-token",
@@ -8965,7 +8978,11 @@ cleanup
                 "#!/bin/sh\n"
                 "if [ \"$TEST_CURL_STATUS\" != 0 ]; then "
                 "printf '%s\\n' 'private curl sentinel' >&2; exit \"$TEST_CURL_STATUS\"; fi\n"
-                "printf '{\"commit\":{\"sha\":\"%s\"}}\\n' \"$TEST_BRANCH_SHA\"\n",
+                "output=''\n"
+                "while [ $# -gt 0 ]; do\n"
+                "  if [ \"$1\" = '--output' ]; then output=$2; shift 2; else shift; fi\n"
+                "done\n"
+                "printf '{\"ref\":\"refs/heads/dev\",\"object\":{\"type\":\"commit\",\"sha\":\"%s\"}}\\n' \"$TEST_BRANCH_SHA\" > \"$output\"\n",
                 encoding="utf-8",
             )
             timeout = fake_bin / "timeout"
@@ -8988,6 +9005,7 @@ cleanup
             environment = {
                 **os.environ,
                 "PATH": f"{fake_bin}:{os.environ['PATH']}",
+                "GITHUB_WORKSPACE": str(REPO_ROOT),
                 "RUNNER_TEMP": str(runner_temp),
                 "TARGET_SHA": sha,
                 "GITHUB_API_URL": "https://api.github.com",

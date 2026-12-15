@@ -6293,7 +6293,12 @@ jobs:
               --output "$dev_ref"
             /usr/bin/python3 "$GITHUB_WORKSPACE/platform/tools/platform_autodeploy_freshness_guard.py" \
               --response "$dev_ref" --response-kind git-ref --expected-sha "$TARGET_SHA" || {
-                echo "Refusing production side effects: dev no longer names $TARGET_SHA." >&2
+                dev_ref_status="$?"
+                if [[ "$dev_ref_status" == 3 ]]; then
+                  echo "Refusing production side effects: dev moved from $TARGET_SHA to a different commit." >&2
+                else
+                  echo "Refusing production side effects: current dev ref could not be verified." >&2
+                fi
                 exit 1
               }
           }
@@ -6362,8 +6367,12 @@ jobs:
             :
           else
             pre_ssh_status="$?"
-            emit_pre_ssh_diagnostic dev_head_probe_failed
-            exit "$pre_ssh_status"
+            if [[ "$pre_ssh_status" == 3 ]]; then
+              emit_pre_ssh_diagnostic dev_head_mismatch
+            else
+              emit_pre_ssh_diagnostic dev_head_probe_failed
+            fi
+            exit 1
           fi
           trusted_probe="$AVAILABILITY_HELPER_PATH"
           if [[ "$AVAILABILITY_HELPER_READY" == true \
