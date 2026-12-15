@@ -38,7 +38,8 @@ class PlatformTaskScratchTests(unittest.TestCase):
                 os.environ,
                 {"XDG_CACHE_HOME": "shared-cache-sentinel", "PLAYWRIGHT_BROWSERS_PATH": "shared-browser-sentinel"},
             ):
-                status = scratch.run_command([sys.executable, "-c", code, str(receipt)])
+                with mock.patch.object(scratch, "_process_references", return_value=False):
+                    status = scratch.run_command([sys.executable, "-c", code, str(receipt)])
             self.assertEqual(status, 0)
             result = json.loads(receipt.read_text(encoding="utf-8"))
             self.assertEqual(result["tmp"], result["root"])
@@ -58,11 +59,12 @@ class PlatformTaskScratchTests(unittest.TestCase):
                 "'pip': os.environ['PIP_CACHE_DIR'], "
                 "'playwright': os.environ['PLAYWRIGHT_BROWSERS_PATH']}))"
             )
-            status = scratch.run_command(
-                [sys.executable, "-c", code, str(receipt)],
-                isolate_caches=True,
-                isolate_playwright=True,
-            )
+            with mock.patch.object(scratch, "_process_references", return_value=False):
+                status = scratch.run_command(
+                    [sys.executable, "-c", code, str(receipt)],
+                    isolate_caches=True,
+                    isolate_playwright=True,
+                )
             self.assertEqual(status, 0)
             result = json.loads(receipt.read_text(encoding="utf-8"))
             self.assertTrue(all(value.startswith(result["root"] + os.sep) for key, value in result.items() if key != "root"))
@@ -72,7 +74,9 @@ class PlatformTaskScratchTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             receipt = Path(temporary) / "scratch-path"
             code = "import os, pathlib, sys; pathlib.Path(sys.argv[1]).write_text(os.environ['TASK_OUTPUT_DIR']); raise SystemExit(7)"
-            self.assertEqual(scratch.run_command([sys.executable, "-c", code, str(receipt)]), 7)
+            with mock.patch.object(scratch, "_process_references", return_value=False):
+                status = scratch.run_command([sys.executable, "-c", code, str(receipt)])
+            self.assertEqual(status, 7)
             self.assertFalse(Path(receipt.read_text(encoding="utf-8")).exists())
 
     def test_interrupt_stops_child_and_cleans_task_root(self) -> None:
@@ -85,10 +89,16 @@ class PlatformTaskScratchTests(unittest.TestCase):
                 "pathlib.Path(sys.argv[1]).write_text(os.environ['TASK_OUTPUT_DIR']); "
                 "time.sleep(30)"
             )
+            harness_code = (
+                "import sys; from tools import platform_task_scratch as scratch; "
+                "scratch._process_references=lambda root: False; "
+                "raise SystemExit(scratch.main(sys.argv[1:]))"
+            )
             process = subprocess.Popen(
                 [
                     sys.executable,
-                    str(Path(scratch.__file__).resolve()),
+                    "-c",
+                    harness_code,
                     "--",
                     sys.executable,
                     "-c",
@@ -203,6 +213,8 @@ class PlatformTaskScratchTests(unittest.TestCase):
             retained = root / "active.txt"
             retained.write_text("active", encoding="utf-8")
             ready = parent / "ready"
+            proc_root = parent / "proc"
+            proc_root.mkdir()
             code = (
                 "import pathlib, sys, time; "
                 "f=open(sys.argv[1], 'rb'); "
@@ -215,7 +227,8 @@ class PlatformTaskScratchTests(unittest.TestCase):
                 while not ready.exists() and time.monotonic() < deadline:
                     time.sleep(0.02)
                 self.assertTrue(ready.exists(), "consumer did not start")
-                self.assertTrue(scratch._process_references(root))
+                (proc_root / str(process.pid)).symlink_to(Path("/proc") / str(process.pid))
+                self.assertTrue(scratch._process_references(root, proc_root=proc_root))
             finally:
                 process.terminate()
                 process.wait(timeout=5)
@@ -227,8 +240,9 @@ class PlatformTaskScratchTests(unittest.TestCase):
             changed = root / "untracked.txt"
             changed.write_text("retain", encoding="utf-8")
             identity = scratch._identity(root)
-            with self.assertRaisesRegex(scratch.ScratchRefused, "Git metadata"):
-                scratch.cleanup_task_root(root, identity)
+            with mock.patch.object(scratch, "_process_references", return_value=False):
+                with self.assertRaisesRegex(scratch.ScratchRefused, "Git metadata"):
+                    scratch.cleanup_task_root(root, identity)
             self.assertEqual(changed.read_text(encoding="utf-8"), "retain")
 
     def test_git_clone_is_retained_even_when_clean(self) -> None:
@@ -257,8 +271,9 @@ class PlatformTaskScratchTests(unittest.TestCase):
             link.parent.mkdir(parents=True)
             link.symlink_to(sys.executable)
             identity = scratch._identity(root)
-            with self.assertRaisesRegex(scratch.ScratchRefused, "Git metadata"):
-                scratch.cleanup_task_root(root, identity)
+            with mock.patch.object(scratch, "_process_references", return_value=False):
+                with self.assertRaisesRegex(scratch.ScratchRefused, "Git metadata"):
+                    scratch.cleanup_task_root(root, identity)
             self.assertTrue(root.exists())
             self.assertTrue(Path(sys.executable).is_file())
 
@@ -268,8 +283,9 @@ class PlatformTaskScratchTests(unittest.TestCase):
             environment_file = root / ".env.local"
             environment_file.write_text("private", encoding="utf-8")
             identity = scratch._identity(root)
-            with self.assertRaisesRegex(scratch.ScratchRefused, "environment file"):
-                scratch.cleanup_task_root(root, identity)
+            with mock.patch.object(scratch, "_process_references", return_value=False):
+                with self.assertRaisesRegex(scratch.ScratchRefused, "environment file"):
+                    scratch.cleanup_task_root(root, identity)
             self.assertEqual(environment_file.read_text(encoding="utf-8"), "private")
 
     def test_same_device_bind_mountpoint_is_refused(self) -> None:
@@ -292,7 +308,7 @@ class PlatformTaskScratchTests(unittest.TestCase):
                 scratch,
                 "_mountpoints",
                 return_value={str(mounted.absolute())},
-            ):
+            ), mock.patch.object(scratch, "_process_references", return_value=False):
                 with self.assertRaisesRegex(scratch.ScratchRefused, "mounted path"):
                     scratch.cleanup_task_root(root, identity)
             self.assertTrue(mounted.exists())
@@ -323,7 +339,8 @@ class PlatformTaskScratchTests(unittest.TestCase):
             root = self.make_root(parent)
             (root / "external-link").symlink_to(external)
             identity = scratch._identity(root)
-            scratch.cleanup_task_root(root, identity)
+            with mock.patch.object(scratch, "_process_references", return_value=False):
+                scratch.cleanup_task_root(root, identity)
             self.assertFalse(root.exists())
             self.assertEqual(external.read_text(encoding="utf-8"), "keep")
 
