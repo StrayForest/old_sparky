@@ -40,10 +40,13 @@ REPOSITORY = "StrayForest/old_sparky"
 TARGET_RE = re.compile(r"^[0-9a-f]{40}$")
 ID_RE = re.compile(r"^[1-9][0-9]{0,31}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-# The currently supported active release baseline is the v4 generation. The
-# candidate bundle may be a newer toolset, so active verification must remain
-# bound to this owner-defined baseline rather than the candidate's version.
-ACTIVE_HOST_TOOLS_TOOLSET_VERSION = "production-host-tools-v4"
+# An active release may still use the previous v4 generation or the current
+# v5 generation. Select only from this closed set using the pinned manifest;
+# never let an arbitrary manifest version define the accepted layout.
+ACTIVE_HOST_TOOLS_TOOLSET_VERSIONS = frozenset({
+    "production-host-tools-v4",
+    "production-host-tools-v5",
+})
 SUDO_HOST_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 APP = Path("/opt/oldsparky/platform")
 SHARED = APP / "shared"
@@ -800,8 +803,25 @@ def _managed_worktree_identity(source_root: Path) -> dict[str, Any]:
     return identity
 
 
+def authoritative_dev_ref_matches(document: object, target_sha: str) -> bool:
+    """Accept only the exact GitHub dev ref object for a valid target SHA."""
+    if (
+        not isinstance(target_sha, str)
+        or TARGET_RE.fullmatch(target_sha) is None
+        or not isinstance(document, dict)
+    ):
+        return False
+    commit = document.get("object")
+    return (
+        document.get("ref") == "refs/heads/dev"
+        and isinstance(commit, dict)
+        and commit.get("type") == "commit"
+        and commit.get("sha") == target_sha
+    )
+
+
 def validate_source(
-    source_root: Path, *, target_sha: str, managed_worktree: bool = False,
+    source_root: Path, *, target_sha: str, gh: Path, managed_worktree: bool = False,
     expected_worktree_identity: dict[str, Any] | None = None,
 ) -> str:
     if os.geteuid() != 0:
@@ -827,13 +847,17 @@ def validate_source(
     ):
         stop("trusted_operator_source_metadata")
     _verify_source_checkout(source_root, target_sha)
-    authoritative = safe_run([
-        "/usr/bin/curl", "--fail", "--silent", "--show-error", "--max-time", "8",
-        "--max-filesize", "65536", "--header", "Accept: application/vnd.github+json",
-        "--header", "Cache-Control: no-cache", f"https://api.github.com/repos/{REPOSITORY}/commits/dev",
-    ])
-    document = bounded_json(authoritative.stdout, limit=65536, stage="authoritative_dev_head_invalid")
-    if authoritative.returncode or not isinstance(document, dict) or document.get("sha") != target_sha:
+    authoritative = bounded_json(
+        call_gh(
+            gh,
+            ["api", "--hostname", "github.com", "--header", "Cache-Control: no-cache",
+             f"repos/{REPOSITORY}/git/ref/heads/dev"],
+            output_limit=65536,
+        ),
+        limit=65536,
+        stage="authoritative_dev_head_invalid",
+    )
+    if not authoritative_dev_ref_matches(authoritative, target_sha):
         stop("authoritative_dev_head_changed")
     resolver = safe_run([
         "/usr/bin/python3.12", "-I", "-B", str(source_root / "platform/tools/platform_host_tools_pin.py"),
@@ -1672,9 +1696,39 @@ def active_lock_bootstrap(
     )
     generation = generation_root / active_sha
     try:
+        generation_info_before = generation.lstat()
+    except OSError:
+        stop("active_host_generation_validation")
+    if (
+        not stat.S_ISDIR(generation_info_before.st_mode)
+        or stat.S_ISLNK(generation_info_before.st_mode)
+        or (generation_info_before.st_uid, generation_info_before.st_gid) != (0, 0)
+        or stat.S_IMODE(generation_info_before.st_mode) != 0o555
+        or generation_info_before.st_nlink != 2
+    ):
+        stop("active_host_generation_validation")
+    active_manifest = bounded_json(
+        checked_file(generation / "manifest.json", mode=0o444, max_bytes=65536),
+        limit=65536,
+        stage="active_host_generation_validation",
+    )
+    active_toolset_version = (
+        active_manifest.get("toolset_version") if isinstance(active_manifest, dict) else None
+    )
+    if (
+        not isinstance(active_manifest, dict)
+        or type(active_manifest.get("schema")) is not int
+        or active_manifest.get("schema") != 1
+        or active_manifest.get("source_sha") != active_sha
+        or active_manifest.get("generation") != active_sha
+        or not isinstance(active_toolset_version, str)
+        or active_toolset_version not in ACTIVE_HOST_TOOLS_TOOLSET_VERSIONS
+    ):
+        stop("active_host_generation_validation")
+    try:
         installed = bundle_module.verify_installed_generation(
             generation, expected_source_sha=active_sha,
-            expected_toolset_version=ACTIVE_HOST_TOOLS_TOOLSET_VERSION,
+            expected_toolset_version=active_toolset_version,
         )
     except Exception:
         stop("active_host_generation_validation")
@@ -1706,14 +1760,20 @@ def active_lock_bootstrap(
     lock_info = lock_path.lstat()
     lock_bytes = checked_file(lock_path, mode=0o555, max_bytes=512 * 1024)
     final_lock_info = lock_path.lstat()
+    generation_info = generation.lstat()
     if (
         lock_digest is None or sha256(lock_bytes) != lock_digest
         or (lock_info.st_uid, lock_info.st_gid, lock_info.st_nlink) != (0, 0, 1)
         or (lock_info.st_dev, lock_info.st_ino, lock_info.st_mtime_ns, lock_info.st_ctime_ns)
         != (final_lock_info.st_dev, final_lock_info.st_ino, final_lock_info.st_mtime_ns, final_lock_info.st_ctime_ns)
+        or (generation_info_before.st_dev, generation_info_before.st_ino, generation_info_before.st_mode,
+            generation_info_before.st_uid, generation_info_before.st_gid, generation_info_before.st_nlink,
+            generation_info_before.st_mtime_ns, generation_info_before.st_ctime_ns)
+        != (generation_info.st_dev, generation_info.st_ino, generation_info.st_mode,
+            generation_info.st_uid, generation_info.st_gid, generation_info.st_nlink,
+            generation_info.st_mtime_ns, generation_info.st_ctime_ns)
     ):
         stop("active_lock_helper_binding")
-    generation_info = generation.lstat()
     result = {
         "active_release": str(release_root),
         "active_release_source_sha": release["source_git_commit"],
@@ -1845,6 +1905,8 @@ def provision_locked(args: argparse.Namespace, expected_bootstrap: dict[str, Any
         stop("artifact_ids_must_be_distinct")
     managed_worktree = bool(getattr(args, "managed_worktree", False))
     source_root = Path(args.source_root)
+    gh = Path(args.gh)
+    verify_gh(gh)
     if managed_worktree and args.source_root != str(MANAGED_WORKTREE_ROOT):
         stop("managed_worktree_not_registered")
     worktree_identity = _managed_worktree_identity(source_root) if managed_worktree else None
@@ -1854,7 +1916,7 @@ def provision_locked(args: argparse.Namespace, expected_bootstrap: dict[str, Any
     if managed_worktree and worktree_identity != expected_worktree_identity:
         stop("managed_worktree_identity_changed")
     host_tools_sha = validate_source(
-        source_root, target_sha=target_sha, managed_worktree=managed_worktree,
+        source_root, target_sha=target_sha, gh=gh, managed_worktree=managed_worktree,
         expected_worktree_identity=expected_worktree_identity,
     )
     revalidate_active_lock_bootstrap(
@@ -1862,8 +1924,6 @@ def provision_locked(args: argparse.Namespace, expected_bootstrap: dict[str, Any
         expected=expected_bootstrap,
     )
     assert_release_lock_held(expected_bootstrap)
-    gh = Path(args.gh)
-    verify_gh(gh)
     scratch = Path(tempfile.mkdtemp(prefix="oldsparky-host-tools-operator.", dir="/tmp"))
     os.chmod(scratch, 0o700)
     try:
@@ -1932,7 +1992,7 @@ def provision_locked(args: argparse.Namespace, expected_bootstrap: dict[str, Any
             require_stable_release_state(before, locked, under_lock=True)
             # Rebind the authoritative source, pin and producer immediately before writes.
             locked_host_sha = validate_source(
-                source_root, target_sha=target_sha, managed_worktree=managed_worktree,
+                source_root, target_sha=target_sha, gh=gh, managed_worktree=managed_worktree,
                 expected_worktree_identity=expected_worktree_identity,
             )
             if locked_host_sha != host_tools_sha:
@@ -2021,19 +2081,19 @@ def provision(args: argparse.Namespace) -> int:
         stop("artifact_ids_must_be_distinct")
     managed_worktree = bool(getattr(args, "managed_worktree", False))
     source_root = Path(args.source_root)
+    gh = Path(args.gh)
+    verify_gh(gh)
     if managed_worktree and args.source_root != str(MANAGED_WORKTREE_ROOT):
         stop("managed_worktree_not_registered")
     worktree_identity = _managed_worktree_identity(source_root) if managed_worktree else None
     host_tools_sha = validate_source(
-        source_root, target_sha=target_sha, managed_worktree=managed_worktree,
+        source_root, target_sha=target_sha, gh=gh, managed_worktree=managed_worktree,
         expected_worktree_identity=worktree_identity,
     )
     bootstrap = active_lock_bootstrap(
         source_root, target_sha=target_sha, target_host_tools_sha=host_tools_sha,
         managed_worktree_identity=worktree_identity,
     )
-    gh = Path(args.gh)
-    verify_gh(gh)
     command = [
         bootstrap["lock_helper_path"], "--run", "/usr/bin/python3.12", "-I", "-B",
         str(source_root / "platform/tools/platform_host_tools_provision_operator.py"),

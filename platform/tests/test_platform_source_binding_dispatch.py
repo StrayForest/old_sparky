@@ -19,6 +19,9 @@ PLATFORM_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PLATFORM_ROOT))
 
 from tools import platform_workflow_remote_dispatch as dispatcher  # noqa: E402
+from tools.platform_host_tools_provision_operator import (  # noqa: E402
+    authoritative_dev_ref_matches,
+)
 from tools.platform_workflow_input_guard import (  # noqa: E402
     EXTERNAL_CONFIRMATION,
     WorkflowInputError,
@@ -31,6 +34,7 @@ from tools.platform_workflow_input_guard import (  # noqa: E402
 from tools.platform_autodeploy_freshness_guard import (  # noqa: E402
     main as freshness_guard_main,
     validate_dev_response,
+    validate_dev_ref_response,
 )
 
 
@@ -397,11 +401,37 @@ class SourceBindingDispatchTests(unittest.TestCase):
             {"name": "dev", "commit": {"sha": "b" * 40}},
             separators=(",", ":"),
         ).encode("ascii")
+        exact_ref_response = json.dumps(
+            {"ref": "refs/heads/dev", "object": {"type": "commit", "sha": tested_sha}},
+            separators=(",", ":"),
+        ).encode("ascii")
 
         self.assertTrue(validate_dev_response(exact_response, tested_sha))
         self.assertFalse(validate_dev_response(moved_response, tested_sha))
         self.assertFalse(validate_dev_response(b'{"name":"dev","commit":{}}', tested_sha))
         self.assertFalse(validate_dev_response(exact_response, ""))
+        self.assertTrue(validate_dev_ref_response(exact_ref_response, tested_sha))
+        exact_ref_payload = json.loads(exact_ref_response)
+        self.assertTrue(authoritative_dev_ref_matches(exact_ref_payload, tested_sha))
+        for invalid_document in (
+            {"ref": "refs/heads/main", "object": {"type": "commit", "sha": tested_sha}},
+            {"ref": "refs/heads/dev", "object": {"type": "tag", "sha": tested_sha}},
+            {"ref": "refs/heads/dev", "object": {"type": "commit", "sha": "b" * 40}},
+            {"ref": "refs/heads/dev", "object": {"type": "commit", "sha": tested_sha.upper()}},
+        ):
+            with self.subTest(invalid_document=invalid_document):
+                self.assertFalse(authoritative_dev_ref_matches(invalid_document, tested_sha))
+        for invalid_ref in (
+            json.dumps({"ref": "refs/heads/main", "object": {"type": "commit", "sha": tested_sha}}).encode(),
+            json.dumps({"ref": "refs/heads/dev", "object": {"type": "tag", "sha": tested_sha}}).encode(),
+            json.dumps({"ref": "refs/heads/dev", "object": {"type": "commit", "sha": "b" * 40}}).encode(),
+            b'{"ref":"refs/heads/dev","ref":"refs/heads/dev","object":{"type":"commit","sha":"' + tested_sha.encode() + b'"}',
+            exact_ref_response + b" " * (64 * 1024),
+            b"{",
+        ):
+            with self.subTest(invalid_ref=invalid_ref[:100]):
+                self.assertFalse(validate_dev_ref_response(invalid_ref, tested_sha))
+        self.assertFalse(validate_dev_ref_response(exact_ref_response, ""))
         with tempfile.TemporaryDirectory() as temp_dir:
             response_path = Path(temp_dir) / "branch-response.json"
             response_path.write_bytes(exact_response)
@@ -427,6 +457,14 @@ class SourceBindingDispatchTests(unittest.TestCase):
                     ]),
                     1,
                 )
+            response_path.write_bytes(exact_ref_response)
+            self.assertEqual(
+                freshness_guard_main([
+                    "--response", str(response_path), "--response-kind", "git-ref",
+                    "--expected-sha", tested_sha,
+                ]),
+                0,
+            )
 
     def test_schema_two_is_closed_across_load_cleanup_and_live_inputs(self) -> None:
         external = validate_external_payload(_external_payload())

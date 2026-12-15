@@ -343,7 +343,7 @@ OPERATOR_CHANGE_ID=<approved-change-id>
 test "$(git -C "$SOURCE_ROOT" rev-parse HEAD)" = "$TARGET_SHA"
 test "$(git -C "$SOURCE_ROOT" rev-parse origin/dev)" = "$TARGET_SHA"
 test -z "$(/usr/bin/git -C "$SOURCE_ROOT" status --porcelain=v1 --untracked-files=no)"
-test "$("$GH" api repos/StrayForest/old_sparky/commits/dev --jq .sha)" = "$TARGET_SHA"
+test "$("$GH" api repos/StrayForest/old_sparky/git/ref/heads/dev --jq 'select(.ref == "refs/heads/dev" and .object.type == "commit") | .object.sha')" = "$TARGET_SHA"
 /usr/bin/python3.12 -I -B \
   "$SOURCE_ROOT/platform/tools/platform_host_tools_provision_operator.py" provision \
   --target-sha "$TARGET_SHA" --source-root "$SOURCE_ROOT" --managed-worktree --gh "$GH" \
@@ -356,10 +356,10 @@ test "$("$GH" api repos/StrayForest/old_sparky/commits/dev --jq .sha)" = "$TARGE
 
 Before locking, bind active release source (ancestor of **P**) and the app pin
 at exact mode `0644`; verify the pin via `platform_host_tools_pin.validate_release_pin`
-and active v4 generation via `platform_host_tools_bundle.verify_installed_generation`,
-including all digests. Run only that generation's lock helper, never `current/tools`.
+and the pinned active v4 or v5 generation, including exact pin closure, member
+digests, modes and lock helper. Run only its lock helper, never `current/tools`.
 Under lock it rechecks the snapshot and validates release/service/disk/source, `dev` and
-**P**→**C**; active v3 or any drift fails closed before publication. Every release-state read enforces the configured free-space reserve; before/after and under-lock comparisons bind current and previous slugs, active source SHA, old-generation inode and required reserve, ignoring only observed `available_bytes` because filesystem accounting can change between adjacent read-only snapshots. A later snapshot below reserve still aborts before account, LiveQA, stage, receipt or publication changes; identity or reserve changes remain a closed refusal.
+**P**→**C**; any unsupported version or drift fails closed before publication. Every release-state read enforces the configured free-space reserve; before/after and under-lock comparisons bind current and previous slugs, active source SHA, old-generation inode and required reserve, ignoring only observed `available_bytes` because filesystem accounting can change between adjacent read-only snapshots. A later snapshot below reserve still aborts before account, LiveQA, stage, receipt or publication changes; identity or reserve changes remain a closed refusal.
 It accepts a valid `oldsparky-load-artifacts` account or creates both user and group when absent; partial/invalid accounts abort, and only the old generation's bound `owner` command runs.
 
 It verifies exact 45-member v5 inventory/modes/digests, stages root-owned bytes

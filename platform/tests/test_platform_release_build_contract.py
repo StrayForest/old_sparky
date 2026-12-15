@@ -3843,9 +3843,10 @@ class PlatformReleaseBuildContractTests(unittest.TestCase):
         freshness_step = autodeploy[freshness_start:freshness_end]
         self.assertIn('--header "Authorization: Bearer $GH_TOKEN"', freshness_step)
         self.assertIn(
-            '"${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/branches/dev"',
+            '"${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/git/ref/heads/dev"',
             freshness_step,
         )
+        self.assertIn('--response-kind git-ref', freshness_step)
         self.assertIn(
             '"${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/workflows/${SECURITY_WORKFLOW_FILE}"',
             freshness_step,
@@ -8703,19 +8704,20 @@ cleanup
         )
         for body in (upload, activation):
             self.assertIn(
-                '"${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/branches/dev"',
+                '"${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/git/ref/heads/dev"',
                 body,
             )
             self.assertIn("curl --fail-with-body --silent --show-error", body)
+            self.assertIn("--max-filesize 65536", body)
             self.assertIn('Authorization: Bearer $GH_TOKEN', body)
-            self.assertIn("current dev head SHA is malformed", body)
-            self.assertIn('payload["commit"]["sha"]', body)
-        self.assertIn('test "$dev_sha" = "$TARGET_SHA"', upload)
-        self.assertIn('if [[ "$dev_sha" != "$TARGET_SHA" ]]; then', activation)
-        self.assertIn("emit_pre_ssh_diagnostic dev_head_mismatch", activation)
+            self.assertIn("--response-kind git-ref", body)
+            self.assertIn("--expected-sha \"$TARGET_SHA\"", body)
+        self.assertNotIn("branches/dev", upload)
+        self.assertNotIn("branches/dev", activation)
+        self.assertIn("emit_pre_ssh_diagnostic dev_head_probe_failed", activation)
         self.assertIn('exit 1', activation)
 
-        first_api_read = upload.index("branch_json=")
+        first_api_read = upload.index('"${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/git/ref/heads/dev"')
         first_remote_dispatch = upload.index(
             'production-prepare-artifact < "$input_path"'
         )
@@ -8728,7 +8730,7 @@ cleanup
         self.assertNotIn("$DEPLOY_MODE'", upload)
         self.assertNotIn("$RUNTIME_PROFILE'", upload)
 
-        activation_api_read = activation.index("branch_json=")
+        activation_api_read = activation.index("dev_ref=")
         activation_ssh = activation.index("ssh -")
         self.assertLess(activation_api_read, activation_ssh)
         self.assertIn("stage=pre_ssh_dev_head ssh_rc=unavailable", activation)

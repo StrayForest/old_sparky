@@ -129,7 +129,9 @@ def _payloads() -> dict[str, object]:
         f"/commits/{TARGET_SHA}/statuses?page=1": [
             {"id": 2, "context": "platform/security-build", "state": "success"},
         ],
-        "/git/ref/heads/dev": {"ref": "refs/heads/dev", "object": {"sha": TARGET_SHA}},
+        "/git/ref/heads/dev": {
+            "ref": "refs/heads/dev", "object": {"type": "commit", "sha": TARGET_SHA},
+        },
         f"/actions/runs/{RUN_ID}/artifacts?page=1": {
             "total_count": 1,
             "artifacts": [{
@@ -237,6 +239,8 @@ class RecoveryWorkflowCallerTests(unittest.TestCase):
             self.assertEqual(request.get_header("Authorization"), "Bearer test-gh-token")
             self.assertEqual(request.get_header("Accept"), "application/vnd.github+json")
             self.assertEqual(request.get_header("X-github-api-version"), "2022-11-28")
+            if request.full_url.endswith("/git/ref/heads/dev"):
+                self.assertEqual(request.get_header("Cache-control"), "no-cache")
 
         requested = [request.full_url for request, _ in requests]
         api = "https://api.github.com/repos/StrayForest/old_sparky"

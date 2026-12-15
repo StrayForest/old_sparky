@@ -3274,7 +3274,9 @@ class HostToolsBundleTests(unittest.TestCase):
         generation.chmod(0o555)
         return generation
 
-    def _operator_lock_bootstrap_fixture(self, root: Path) -> tuple[Path, Path, Path, str, str, str]:
+    def _operator_lock_bootstrap_fixture(
+        self, root: Path, *, active_toolset_version: str = "production-host-tools-v4",
+    ) -> tuple[Path, Path, Path, str, str, str]:
         source_root = root / "source-checkout"
         for relative in operator_provisioner.TRUSTED_SOURCE_PATHS:
             source = REPO_ROOT / relative
@@ -3318,7 +3320,9 @@ class HostToolsBundleTests(unittest.TestCase):
         release = releases / "active-release"
         release.mkdir(parents=True)
         active_host_sha = "b" * 40
-        flattened = self._flattened_active_v4_release_pin_fixture(root / "flattened", active_host_sha)
+        flattened = self._flattened_active_release_pin_fixture(
+            root / "flattened", active_host_sha, toolset_version=active_toolset_version,
+        )
         shutil.copytree(flattened / "tools", release / "tools")
         shutil.copytree(flattened / "contracts", release / "contracts")
         (release / "contracts/host_tools_pin.json").chmod(0o644)
@@ -3334,7 +3338,7 @@ class HostToolsBundleTests(unittest.TestCase):
         staged_root.mkdir()
         staged = self._installed_generation_fixture(
             staged_root,
-            toolset_version="production-host-tools-v4",
+            toolset_version=active_toolset_version,
             source_from_pin=True,
             source_sha=active_host_sha,
         )
@@ -3427,16 +3431,22 @@ class HostToolsBundleTests(unittest.TestCase):
             target.chmod(stat.S_IMODE(source.stat().st_mode))
         return release
 
-    def _flattened_active_v4_release_pin_fixture(
-        self, root: Path, active_host_sha: str,
+    def _flattened_active_release_pin_fixture(
+        self, root: Path, active_host_sha: str, *, toolset_version: str,
     ) -> Path:
-        release = root / "active-v4-release"
+        layouts = {
+            "production-host-tools-v4": pin.CPU_DIAGNOSTIC_HOST_TOOL_NAMES,
+            "production-host-tools-v5": pin.CANDIDATE_RELEASE_HOST_TOOL_NAMES,
+        }
+        if toolset_version not in layouts:
+            raise AssertionError("unsupported active host-tools fixture version")
+        release = root / f"active-{toolset_version}-release"
         tools_dir = release / "tools"
         contracts_dir = release / "contracts"
         tools_dir.mkdir(parents=True)
         contracts_dir.mkdir()
         closure = []
-        names = pin.CPU_DIAGNOSTIC_HOST_TOOL_NAMES
+        names = layouts[toolset_version]
         for name in names:
             source = TOOLS_ROOT / name
             data = self._pinned_source_bytes(f"platform/tools/{name}")
@@ -3548,6 +3558,94 @@ class HostToolsBundleTests(unittest.TestCase):
                     )["closure"] if record["path"].endswith("/platform_release_lock.sh")
                 ),
             )
+
+        with tempfile.TemporaryDirectory(prefix="host-tools-lock-bootstrap-v5-") as temporary:
+            (
+                source_root, app, generation_root, target_sha, target_host_sha, active_host_sha,
+            ) = self._operator_lock_bootstrap_fixture(
+                Path(temporary), active_toolset_version="production-host-tools-v5",
+            )
+            with self._operator_root_owner_fixture(source_root, app):
+                snapshot = operator_provisioner.active_lock_bootstrap(
+                    source_root, target_sha=target_sha, target_host_tools_sha=target_host_sha, app_root=app,
+                    generation_root=generation_root,
+                )
+            self.assertEqual(snapshot["active_pin_sha"], active_host_sha)
+            self.assertEqual(snapshot["toolset_version"], "production-host-tools-v5")
+            self.assertEqual(
+                Path(snapshot["lock_helper_path"]), generation_root / active_host_sha / "platform_release_lock.sh",
+            )
+            self.assertEqual(
+                snapshot["lock_helper_sha256"],
+                next(
+                    record["sha256"] for record in json.loads(
+                        (app / "current/contracts/host_tools_pin.json").read_text(encoding="ascii")
+                    )["closure"] if record["path"].endswith("/platform_release_lock.sh")
+                ),
+            )
+
+            manifest_path = generation_root / active_host_sha / "manifest.json"
+            original_manifest = manifest_path.read_bytes()
+            for unsupported_version in ("production-host-tools-v3", "production-host-tools-v6"):
+                with self.subTest(unsupported_version=unsupported_version):
+                    manifest = json.loads(original_manifest)
+                    manifest["toolset_version"] = unsupported_version
+                    manifest_path.chmod(0o644)
+                    manifest_path.write_text(
+                        json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n", encoding="ascii",
+                    )
+                    manifest_path.chmod(0o444)
+                    try:
+                        with self._operator_root_owner_fixture(source_root, app):
+                            with self.assertRaisesRegex(
+                                operator_provisioner.ProvisionError, "active_host_generation_validation",
+                            ):
+                                operator_provisioner.active_lock_bootstrap(
+                                    source_root, target_sha=target_sha, target_host_tools_sha=target_host_sha,
+                                    app_root=app, generation_root=generation_root,
+                                )
+                    finally:
+                        manifest_path.chmod(0o644)
+                        manifest_path.write_bytes(original_manifest)
+                        manifest_path.chmod(0o444)
+
+            manifest = json.loads(original_manifest)
+            manifest["toolset_version"] = "production-host-tools-v4"
+            manifest_path.chmod(0o644)
+            manifest_path.write_text(
+                json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n", encoding="ascii",
+            )
+            manifest_path.chmod(0o444)
+            try:
+                with self._operator_root_owner_fixture(source_root, app):
+                    with self.assertRaisesRegex(
+                        operator_provisioner.ProvisionError, "active_host_generation_validation",
+                    ):
+                        operator_provisioner.active_lock_bootstrap(
+                            source_root, target_sha=target_sha, target_host_tools_sha=target_host_sha, app_root=app,
+                            generation_root=generation_root,
+                        )
+            finally:
+                manifest_path.chmod(0o644)
+                manifest_path.write_bytes(original_manifest)
+                manifest_path.chmod(0o444)
+
+            active_generation = generation_root / active_host_sha
+            alternate_generation = generation_root / "active-generation-alias-target"
+            active_generation.rename(alternate_generation)
+            active_generation.symlink_to(alternate_generation.name, target_is_directory=True)
+            try:
+                with self._operator_root_owner_fixture(source_root, app):
+                    with self.assertRaisesRegex(
+                        operator_provisioner.ProvisionError, "active_host_generation_validation",
+                    ):
+                        operator_provisioner.active_lock_bootstrap(
+                            source_root, target_sha=target_sha, target_host_tools_sha=target_host_sha, app_root=app,
+                            generation_root=generation_root,
+                        )
+            finally:
+                active_generation.unlink()
+                alternate_generation.rename(active_generation)
 
     def test_operator_lock_bootstrap_rejects_active_source_and_helper_drift(self) -> None:
         with tempfile.TemporaryDirectory(prefix="host-tools-lock-bootstrap-drift-") as temporary:

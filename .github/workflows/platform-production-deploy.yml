@@ -530,13 +530,16 @@ jobs:
               expected_target_sha=sys.argv[7],
           )
           PY
-          current_sha="$(curl --fail-with-body --silent --show-error \
+          dev_ref="$RUNNER_TEMP/platform-dev-ref-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.json"
+          curl --fail-with-body --silent --show-error --max-filesize 65536 \
             --header "Authorization: Bearer $GH_TOKEN" \
             --header "Accept: application/vnd.github+json" \
             --header "X-GitHub-Api-Version: 2022-11-28" \
-            "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/branches/dev" \
-            | /usr/bin/python3 -c 'import json,sys; print(json.load(sys.stdin)["commit"]["sha"])')"
-          [[ "$current_sha" =~ ^[0-9a-f]{40}$ && "$current_sha" == "$TARGET_SHA" ]] || {
+            --header "Cache-Control: no-cache" \
+            "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/git/ref/heads/dev" \
+            --output "$dev_ref"
+          /usr/bin/python3 "$GITHUB_WORKSPACE/platform/tools/platform_autodeploy_freshness_guard.py" \
+            --response "$dev_ref" --response-kind git-ref --expected-sha "$TARGET_SHA" || {
             echo "dev changed while authenticating the automatic caller; refusing reconciliation." >&2
             exit 1
           }
@@ -1782,6 +1785,7 @@ jobs:
                       "Authorization": "Bearer " + token,
                       "Accept": "application/vnd.github+json",
                       "X-GitHub-Api-Version": "2022-11-28",
+                      "Cache-Control": "no-cache",
                   },
               )
               try:
@@ -1863,10 +1867,12 @@ jobs:
           if not isinstance(baseline, dict) or not isinstance(incremental, dict):
               raise SystemExit("baseline handoff is malformed")
 
-          branch = fetch_json("/branches/dev")
-          commit = branch.get("commit") if isinstance(branch, dict) else None
-          current_dev = commit.get("sha") if isinstance(commit, dict) else None
-          if (branch.get("name") != "dev" if isinstance(branch, dict) else True) or current_dev != target:
+          dev_ref = fetch_json("/git/ref/heads/dev", limit=64 * 1024)
+          ref_object = dev_ref.get("object") if isinstance(dev_ref, dict) else None
+          current_dev = ref_object.get("sha") if isinstance(ref_object, dict) else None
+          if (dev_ref.get("ref") != "refs/heads/dev" if isinstance(dev_ref, dict) else True) \
+                  or not isinstance(ref_object, dict) or ref_object.get("type") != "commit" \
+                  or current_dev != target:
               raise SystemExit("target is no longer the exact current dev head")
 
           first_parent = subprocess.run(
@@ -2265,6 +2271,13 @@ jobs:
           opener = build_opener(NoRedirect())
           root = Path(output)
           root.mkdir(mode=0o700)
+          def unique_object(pairs):
+              result = {}
+              for key, value in pairs:
+                  if key in result:
+                      raise ValueError("duplicate JSON key")
+                  result[key] = value
+              return result
           def fetch(path: str, limit: int = 8 * 1024 * 1024) -> dict:
               if not path.startswith("/") or ".." in path.split("/"):
                   raise SystemExit("recovery API path is invalid")
@@ -2272,6 +2285,7 @@ jobs:
                   "Authorization": "Bearer " + token,
                   "Accept": "application/vnd.github+json",
                   "X-GitHub-Api-Version": "2022-11-28",
+                  "Cache-Control": "no-cache",
               })
               try:
                   with opener.open(request, timeout=20) as response:
@@ -2283,7 +2297,7 @@ jobs:
               if len(raw) > limit:
                   raise SystemExit("recovery API response exceeded its bound")
               try:
-                  value = json.loads(raw)
+                  value = json.loads(raw, object_pairs_hook=unique_object)
               except (UnicodeError, json.JSONDecodeError):
                   raise SystemExit("recovery API response is malformed") from None
               if not isinstance(value, dict):
@@ -2334,7 +2348,14 @@ jobs:
               raise SystemExit("source security target is malformed")
           security_jobs = pages(f"/actions/runs/{security_id}/attempts/{security_attempt}/jobs", "jobs")
           security_statuses = pages(f"/commits/{security_source}/statuses", "statuses")
-          current_dev = fetch("/git/ref/heads/dev")
+          current_dev = fetch("/git/ref/heads/dev", 64 * 1024)
+          ref_object = current_dev.get("object") if isinstance(current_dev, dict) else None
+          if (current_dev.get("ref") != "refs/heads/dev" if isinstance(current_dev, dict) else True) \
+                  or not isinstance(ref_object, dict) or ref_object.get("type") != "commit":
+              raise SystemExit("current dev ref identity is malformed")
+          current_dev_sha = ref_object.get("sha")
+          if not isinstance(current_dev_sha, str) or re.fullmatch(r"[0-9a-f]{40}", current_dev_sha) is None:
+              raise SystemExit("current dev ref commit is malformed")
           artifacts = pages(f"/actions/runs/{run_id}/artifacts", "artifacts")
           expected_name = f"platform-release-artifact-{run_id}-{attempt}"
           matches = [row for row in artifacts if isinstance(row, dict) and row.get("name") == expected_name]
@@ -2622,10 +2643,22 @@ jobs:
               incremental = json.loads(base64.b64decode(manifest_b64, validate=True))
           except (ValueError, json.JSONDecodeError):
               raise SystemExit("recovery classifier manifest is malformed") from None
-          dev_ref = json.loads((Path(proof) / "dev-ref.json").read_text(encoding="utf-8"))
+          def unique_object(pairs):
+              result = {}
+              for key, value in pairs:
+                  if key in result:
+                      raise ValueError("duplicate JSON key")
+                  result[key] = value
+              return result
+          dev_ref = json.loads(
+              (Path(proof) / "dev-ref.json").read_text(encoding="utf-8"),
+              object_pairs_hook=unique_object,
+          )
           dev_object = dev_ref.get("object") if isinstance(dev_ref, dict) else None
           current_sha = dev_object.get("sha") if isinstance(dev_object, dict) else None
-          if (dev_ref.get("ref") != "refs/heads/dev" or not isinstance(current_sha, str)
+          if (not isinstance(dev_ref, dict) or dev_ref.get("ref") != "refs/heads/dev"
+              or not isinstance(dev_object, dict)
+              or dev_object.get("type") != "commit" or not isinstance(current_sha, str)
               or re.fullmatch(r"[0-9a-f]{40}", current_sha) is None):
               raise SystemExit("current dev reference is unavailable")
           if subprocess.run(["git", "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip() != target:
@@ -2725,13 +2758,19 @@ jobs:
           [[ "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]{0,31}$ ]]
           test "$GITHUB_REPOSITORY" = "StrayForest/old_sparky"
           test "$GITHUB_REF" = "refs/heads/dev"
-          branch_json="$(curl --fail-with-body --silent --show-error \
+          dev_ref="$RUNNER_TEMP/platform-dev-ref-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.json"
+          curl --fail-with-body --silent --show-error --max-filesize 65536 \
             --header "Authorization: Bearer $GH_TOKEN" \
             --header "Accept: application/vnd.github+json" \
             --header "X-GitHub-Api-Version: 2022-11-28" \
-            "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/branches/dev")"
-          dev_sha="$(printf '%s' "$branch_json" | /usr/bin/python3 -c 'import json,sys; p=json.load(sys.stdin); s=p.get("commit",{}).get("sha"); assert p.get("name")=="dev" and isinstance(s,str) and len(s)==40 and all(c in "0123456789abcdef" for c in s); print(s)')"
-          test "$dev_sha" = "$TARGET_SHA" || { echo "dev changed before runtime proof dispatch" >&2; exit 1; }
+            --header "Cache-Control: no-cache" \
+            "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/git/ref/heads/dev" \
+            --output "$dev_ref"
+          /usr/bin/python3 "$GITHUB_WORKSPACE/platform/tools/platform_autodeploy_freshness_guard.py" \
+            --response "$dev_ref" --response-kind git-ref --expected-sha "$TARGET_SHA" || {
+              echo "dev changed before runtime proof dispatch" >&2
+              exit 1
+            }
           payload="$RUNNER_TEMP/platform-baseline-runtime-dispatch.json"
           umask 077
           /usr/bin/python3 - "$payload" <<'PY'
@@ -6243,10 +6282,20 @@ jobs:
           input_path="$RUNNER_TEMP/deploy-input/platform-production-deploy-input.json"
           test -s "$input_path"
           require_current_dev_head() {
-            local branch_json dev_sha
-            branch_json="$(curl --fail-with-body --silent --show-error --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --header "X-GitHub-Api-Version: 2022-11-28" "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/branches/dev")"
-            dev_sha="$(printf '%s' "$branch_json" | /usr/bin/python3 -c 'import json,sys; payload=json.load(sys.stdin); sha=payload["commit"]["sha"]; assert isinstance(sha,str) and len(sha)==40 and all(c in "0123456789abcdef" for c in sha), "current dev head SHA is malformed"; print(sha)')"
-            test "$dev_sha" = "$TARGET_SHA" || { echo "Refusing production side effects: dev moved from $TARGET_SHA to $dev_sha." >&2; exit 1; }
+            local dev_ref
+            dev_ref="$RUNNER_TEMP/platform-dev-ref-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.json"
+            curl --fail-with-body --silent --show-error --max-filesize 65536 \
+              --header "Authorization: Bearer $GH_TOKEN" \
+              --header "Accept: application/vnd.github+json" \
+              --header "X-GitHub-Api-Version: 2022-11-28" \
+              --header "Cache-Control: no-cache" \
+              "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/git/ref/heads/dev" \
+              --output "$dev_ref"
+            /usr/bin/python3 "$GITHUB_WORKSPACE/platform/tools/platform_autodeploy_freshness_guard.py" \
+              --response "$dev_ref" --response-kind git-ref --expected-sha "$TARGET_SHA" || {
+                echo "Refusing production side effects: dev no longer names $TARGET_SHA." >&2
+                exit 1
+              }
           }
           require_current_dev_head
           timeout --foreground 300s ssh -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -F "$SSH_DIR/config" -i "$SSH_DIR/id_ed25519" "$PROD_SSH_USER@$PROD_SSH_HOST" \
@@ -6294,23 +6343,27 @@ jobs:
           emit_pre_ssh_diagnostic() {
             printf 'RELEASE_REMOTE_DIAGNOSTIC schema=1 status=failed stage=pre_ssh_dev_head ssh_rc=unavailable reason=%s stdout_bytes=0 stderr_bytes=0\n' "$1"
           }
-          if branch_json="$(curl --fail-with-body --silent --show-error --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --header "X-GitHub-Api-Version: 2022-11-28" "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/branches/dev" 2>/dev/null)"; then
+          dev_ref="$RUNNER_TEMP/platform-dev-ref-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.json"
+          if curl --fail-with-body --silent --show-error --max-filesize 65536 \
+            --header "Authorization: Bearer $GH_TOKEN" \
+            --header "Accept: application/vnd.github+json" \
+            --header "X-GitHub-Api-Version: 2022-11-28" \
+            --header "Cache-Control: no-cache" \
+            "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/git/ref/heads/dev" \
+            --output "$dev_ref" 2>/dev/null; then
             :
           else
             pre_ssh_status="$?"
             emit_pre_ssh_diagnostic dev_head_probe_failed
             exit "$pre_ssh_status"
           fi
-          if dev_sha="$(printf '%s' "$branch_json" | /usr/bin/python3 -c 'import json,sys; payload=json.load(sys.stdin); sha=payload["commit"]["sha"]; assert isinstance(sha,str) and len(sha)==40 and all(c in "0123456789abcdef" for c in sha), "current dev head SHA is malformed"; print(sha)' 2>/dev/null)"; then
+          if /usr/bin/python3 "$GITHUB_WORKSPACE/platform/tools/platform_autodeploy_freshness_guard.py" \
+            --response "$dev_ref" --response-kind git-ref --expected-sha "$TARGET_SHA" 2>/dev/null; then
             :
           else
             pre_ssh_status="$?"
             emit_pre_ssh_diagnostic dev_head_probe_failed
             exit "$pre_ssh_status"
-          fi
-          if [[ "$dev_sha" != "$TARGET_SHA" ]]; then
-            emit_pre_ssh_diagnostic dev_head_mismatch
-            exit 1
           fi
           trusted_probe="$AVAILABILITY_HELPER_PATH"
           if [[ "$AVAILABILITY_HELPER_READY" == true \

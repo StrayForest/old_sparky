@@ -24,26 +24,52 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
+def _decode_bounded_object(raw: bytes) -> dict[str, Any] | None:
+    if not isinstance(raw, bytes) or not raw or len(raw) > MAX_RESPONSE_BYTES:
+        return None
+    try:
+        payload = json.loads(raw.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys)
+    except (UnicodeError, json.JSONDecodeError, ValueError, RecursionError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _valid_expected_sha(expected_sha: str) -> bool:
+    return isinstance(expected_sha, str) and SHA_RE.fullmatch(expected_sha) is not None
+
+
 def validate_dev_response(raw: bytes, expected_sha: str) -> bool:
     """Return true only for a bounded GitHub branch response bound to SHA."""
 
-    if not isinstance(expected_sha, str) or SHA_RE.fullmatch(expected_sha) is None:
+    if not _valid_expected_sha(expected_sha):
         return False
-    if not isinstance(raw, bytes) or not raw or len(raw) > MAX_RESPONSE_BYTES:
-        return False
-    try:
-        payload = json.loads(raw.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys)
-    except (UnicodeError, json.JSONDecodeError, ValueError):
-        return False
-    if not isinstance(payload, dict):
+    payload = _decode_bounded_object(raw)
+    if payload is None:
         return False
     commit = payload.get("commit")
     return isinstance(commit, dict) and commit.get("sha") == expected_sha
 
 
+def validate_dev_ref_response(raw: bytes, expected_sha: str) -> bool:
+    """Return true only for an exact, bounded ``refs/heads/dev`` commit ref."""
+
+    if not _valid_expected_sha(expected_sha):
+        return False
+    payload = _decode_bounded_object(raw)
+    if payload is None or payload.get("ref") != "refs/heads/dev":
+        return False
+    commit = payload.get("object")
+    return (
+        isinstance(commit, dict)
+        and commit.get("type") == "commit"
+        and commit.get("sha") == expected_sha
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--response", required=True)
+    parser.add_argument("--response-kind", choices=("branch", "git-ref"), default="branch")
     parser.add_argument("--expected-sha", required=True)
     args = parser.parse_args(argv)
     try:
@@ -51,7 +77,8 @@ def main(argv: list[str] | None = None) -> int:
             raw = stream.read(MAX_RESPONSE_BYTES + 1)
     except OSError:
         return 2
-    if not validate_dev_response(raw, args.expected_sha):
+    validator = validate_dev_ref_response if args.response_kind == "git-ref" else validate_dev_response
+    if not validator(raw, args.expected_sha):
         print("current dev source does not match the exact tested commit", file=sys.stderr)
         return 1
     return 0
