@@ -2023,7 +2023,13 @@ server {
                 MODULE._candidate_path(candidate, app, allow_absent=False)
 
     def test_close_persists_intent_before_vhost_mutation_and_keeps_crash_state(self) -> None:
-        app = Path(tempfile.gettempdir()) / f"oldsparky-platform-gate-{os.getpid()}-{time.time_ns()}"
+        app = Path("/tmp") / f"oldsparky-platform-gate-{os.getpid()}-{time.time_ns()}"
+        app.mkdir(mode=0o700)
+        self.addCleanup(shutil.rmtree, app, ignore_errors=True)
+        shared = app / "shared"
+        shared.mkdir(mode=0o700)
+        snippet_path = shared / ".release-public-gate-fixture.conf"
+        vhost_path = shared / "active-vhost-fixture.conf"
         old = app / "releases" / "old"
         candidate = app / "releases" / "candidate"
         receipt_path = app / "shared" / ".release-public-gate.json"
@@ -2062,9 +2068,10 @@ server {
         def mutate(_info: os.stat_result, _digest: str, _content: bytes) -> None:
             self.assertEqual(events, [("intent", "closing")])
             self.assertEqual(persisted_intents[0]["nginx_generation_identity"], generation_identity)
+            self.assertEqual(snippet_path.read_bytes(), MODULE.PUBLIC_GATE_CLOSED_BYTES)
             events.append(("vhost", "maintenance"))
 
-        with (
+        patchers = (
             mock.patch.object(MODULE.os, "geteuid", return_value=0),
             mock.patch.object(MODULE, "_checked_absolute_directory", return_value=app),
             mock.patch.object(MODULE, "_checked_directory", return_value=_stat(mode=stat.S_IFDIR | 0o755)),
@@ -2080,6 +2087,7 @@ server {
             mock.patch.object(MODULE, "_nginx_unit_identity", return_value=({"ActiveState": "active"}, "a" * 64, 10)),
             mock.patch.object(MODULE, "_capture_nginx_generation_identity", return_value=generation_identity),
             mock.patch.object(MODULE, "_atomic_private_json", side_effect=persist),
+            mock.patch.multiple(MODULE, PUBLIC_GATE_SNIPPET=snippet_path, VHOST_AVAILABLE=vhost_path),
             mock.patch.object(MODULE, "_write_vhost_if_unchanged", side_effect=mutate),
             mock.patch.object(
                 MODULE.subprocess,
@@ -2088,7 +2096,10 @@ server {
                     [MODULE.NGINX_BIN, "-t"], 1, "", "synthetic nginx config failure secret-sentinel"
                 ),
             ),
-        ):
+        )
+        with contextlib.ExitStack() as patch_stack:
+            for patcher in patchers:
+                patch_stack.enter_context(patcher)
             stderr = io.StringIO()
             stdout = io.StringIO()
             with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(stdout):

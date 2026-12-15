@@ -104,14 +104,8 @@ def _python_set_assignment(source: str, name: str) -> set[str]:
                 return value
     raise AssertionError(f"missing exact set assignment: {name}")
 
-# PR117 was merged as a real merge commit.  The push range is the first
-# parent (the branch before the merge) to that merge commit; the PR range is
-# the same base to the source head.  In particular, the PR fixture must not
-# use the second parent -> merge range, which is empty for a clean GitHub
-# merge and would hide the changed-file classifier regression.
-PR117_BASE_SHA = "adb9b56384db7f444596e752088990a39555de1b"
-PR117_HEAD_SHA = "7a20f9718c9debcd20d7dc0ac338218576b318a4"
-PR117_MERGE_SHA = "d6c4c0922289234735c62728991dffc0db410726"
+# PR117's exact changed-path set is retained in a bounded graph fixture. The
+# push range is first parent -> merge; the PR range is base -> source head.
 PR117_CHANGED_FILES = frozenset(
     {
         ".github/workflows/platform-host-tools-candidate.yml",
@@ -142,10 +136,11 @@ class PlatformCiClassifierTests(unittest.TestCase):
         payload: dict[str, object],
         target_sha: str,
         branch: str,
+        repo_root: Path | None = None,
     ) -> dict[str, object]:
         """Generate one artifact through the production classifier CLI."""
 
-        with tempfile.TemporaryDirectory() as temporary:
+        with tempfile.TemporaryDirectory(dir="/tmp") as temporary:
             root = Path(temporary)
             event_path = root / "event.json"
             output_path = root / "classifier-manifest.json"
@@ -163,7 +158,7 @@ class PlatformCiClassifierTests(unittest.TestCase):
                     "--event-file",
                     str(event_path),
                     "--repo-root",
-                    str(REPO_ROOT),
+                    str(repo_root or REPO_ROOT),
                     "--output",
                     str(output_path),
                 ],
@@ -186,7 +181,7 @@ class PlatformCiClassifierTests(unittest.TestCase):
         start = workflow.index(marker) + len(marker)
         end = workflow.index("          PY\n", start)
         contract = textwrap.dedent(workflow[start:end])
-        with tempfile.TemporaryDirectory() as temporary:
+        with tempfile.TemporaryDirectory(dir="/tmp") as temporary:
             root = Path(temporary)
             archive_path = self._write_production_classifier_archive(root, manifest)
             output_path = root / "github-output"
@@ -1274,49 +1269,72 @@ class PlatformCiClassifierTests(unittest.TestCase):
         validate_manifest(with_activation, expected_target_sha=self.TARGET_SHA)
 
     def test_pr117_first_parent_push_and_pr_ranges_generate_non_deployable_manifest(self) -> None:
-        self.assertNotEqual(PR117_HEAD_SHA, PR117_MERGE_SHA)
-        merge_parents = subprocess.check_output(
-            ["git", "rev-list", "--parents", "-n", "1", PR117_MERGE_SHA],
-            cwd=REPO_ROOT,
-            text=True,
-        ).split()
-        self.assertEqual(merge_parents[1:], [PR117_BASE_SHA, PR117_HEAD_SHA])
-        self.assertEqual(
-            set(
-                subprocess.check_output(
-                    ["git", "diff", "--name-only", PR117_BASE_SHA, PR117_HEAD_SHA, "--"],
-                    cwd=REPO_ROOT,
-                    text=True,
-                ).splitlines()
-            ),
-            PR117_CHANGED_FILES,
-        )
-        self.assertEqual(
-            subprocess.check_output(
-                ["git", "diff", "--name-only", PR117_HEAD_SHA, PR117_MERGE_SHA, "--"],
-                cwd=REPO_ROOT,
+        # A bounded synthetic graph preserves the exact historical PR117 path
+        # set and push/PR merge-parent semantics without requiring a full clone
+        # inside the isolated release-test checkout.
+        with tempfile.TemporaryDirectory(prefix="pr117-classifier-graph-", dir="/tmp") as temporary:
+            fixture_repo = Path(temporary) / "repo"
+            fixture_repo.mkdir()
+            subprocess.run(
+                ["git", "init", "--quiet", "--initial-branch=dev", str(fixture_repo)],
+                check=True,
+                capture_output=True,
                 text=True,
-            ),
-            "",
-        )
+            )
 
-        push_manifest = self._run_classifier_fixture(
-            event="push",
-            payload={"before": PR117_BASE_SHA, "after": PR117_MERGE_SHA},
-            target_sha=PR117_MERGE_SHA,
-            branch="dev",
-        )
-        pr_manifest = self._run_classifier_fixture(
-            event="pull_request",
-            payload={
-                "pull_request": {
-                    "base": {"sha": PR117_BASE_SHA},
-                    "head": {"sha": PR117_HEAD_SHA},
-                }
-            },
-            target_sha=PR117_MERGE_SHA,
-            branch="classifier-push-parity",
-        )
+            def fixture_git(*args: str, input_bytes: bytes | None = None) -> bytes:
+                result = subprocess.run(
+                    ["git", "-C", str(fixture_repo), *args],
+                    input=input_bytes,
+                    check=True,
+                    capture_output=True,
+                )
+                return result.stdout.strip()
+
+            fixture_git("config", "user.name", "OldSparky Test")
+            fixture_git("config", "user.email", "oldsparky-test@example.invalid")
+            base_tree = fixture_git("mktree", input_bytes=b"").decode("ascii")
+            base_sha = fixture_git("commit-tree", base_tree, "-m", "PR117 fixture base").decode("ascii")
+            for relative in sorted(PR117_CHANGED_FILES):
+                path = fixture_repo / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"bounded PR117 source fixture\n")
+            fixture_git("add", "--all")
+            head_tree = fixture_git("write-tree").decode("ascii")
+            head_sha = fixture_git(
+                "commit-tree", head_tree, "-p", base_sha, "-m", "PR117 fixture head"
+            ).decode("ascii")
+            merge_sha = fixture_git(
+                "commit-tree", head_tree, "-p", base_sha, "-p", head_sha,
+                "-m", "PR117 fixture merge",
+            ).decode("ascii")
+            fixture_git("update-ref", "refs/heads/dev", merge_sha)
+
+            merge_parents = fixture_git("rev-list", "--parents", "-n", "1", merge_sha).decode("ascii").split()
+            self.assertEqual(merge_parents[1:], [base_sha, head_sha])
+            changed = fixture_git("diff", "--name-only", base_sha, head_sha).decode("utf-8").splitlines()
+            self.assertEqual(set(changed), PR117_CHANGED_FILES)
+            self.assertEqual(fixture_git("diff", "--name-only", head_sha, merge_sha), b"")
+
+            push_manifest = self._run_classifier_fixture(
+                event="push",
+                payload={"before": base_sha, "after": merge_sha},
+                target_sha=merge_sha,
+                branch="dev",
+                repo_root=fixture_repo,
+            )
+            pr_manifest = self._run_classifier_fixture(
+                event="pull_request",
+                payload={
+                    "pull_request": {
+                        "base": {"sha": base_sha},
+                        "head": {"sha": head_sha},
+                    }
+                },
+                target_sha=merge_sha,
+                branch="classifier-push-parity",
+                repo_root=fixture_repo,
+            )
 
         for label, manifest in (("push", push_manifest), ("pull request", pr_manifest)):
             with self.subTest(event=label):
@@ -1326,7 +1344,7 @@ class PlatformCiClassifierTests(unittest.TestCase):
                 self.assertFalse(manifest["runtime_sensitive"])
                 self.assertFalse(manifest["deployable"])
                 self.assertEqual(manifest["reason"], CANDIDATE_PACKAGING_REASON)
-                validate_manifest(manifest, expected_target_sha=PR117_MERGE_SHA)
+                validate_manifest(manifest, expected_target_sha=merge_sha)
 
         # Auto-deploy consumes the generated artifact's authority bit.  This
         # exercises the same inline manifest contract that emits route_*
