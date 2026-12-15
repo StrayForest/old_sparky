@@ -6,10 +6,18 @@ The original closed public-gate receipt bytes were overwritten when the gate ope
 
 ## Procedure
 
-1. Publish and pass exact-SHA Security for the reviewed C-only host-tools change. Resolve the host pin against that exact source and follow the standard C provisioning procedure in the [host-tools ADR](adr/production-host-tools-provisioning.md).
+### C bootstrap context
+
+The non-activating C validator is accepted only for an exact `push` to `refs/heads/dev`, with the full, non-deployable C classifier tuple. A topic-branch `workflow_dispatch` or pull request runs the ordinary host-pin resolver and cannot validate the unpinned C source; do not retry that event or relax pin checks. After the reviewed C commit passes exact-SHA Security on `dev`, follow the standard C provisioning procedure in the [host-tools ADR](adr/production-host-tools-provisioning.md). Keep the active pin unchanged in C.
+
+1. In the reviewed P source, set `platform/contracts/host_tools_pin.json` to the exact C commit and regenerate its 43-member closure from that commit. Validate the pin against the full P target history before running Security.
 2. Select exact P as the target. Require the exact P source Security run and immutable release artifact producer, with matching run, attempt, artifact ID, digest, archive, `RELEASE.json`, candidate receipt and provenance.
 3. Run source-bound `workflow_dispatch` mode `preflight` against P with its dispatch-input and host-tools bundle artifacts. Provision only on the documented eligible missing-C failure. Then require a fresh successful preflight for the same P and retry the original AUTO attempt once.
 4. Before ordinary candidate acceptance, invoke the pinned, no-argument `host-active-predecessor-proof`. Accept its closed schema only if the active baseline remains exact P, pending markers are absent, all retained gate, stage, host, candidate, baseline and compatibility receipt hashes match, and the current C968 unit configuration digest is validated. The workflow must separately authenticate the exact failed P deployment attempt and successful P Security/artifact producers.
 5. Continue all normal target source, restore-verified backup, host preflight, candidate-gate and install checks. Only the new exact P attempt can become successful.
 
 Stop without changing release state if any source, run, artifact, host pointer, transaction marker or proof binding differs; if the host proof is unavailable; or if any current target check fails. Never rerun the prior deploy child, synthesize a deployment marker, or use this exception for another release.
+
+## Following normal releases
+
+This attestation applies only to the fixed P predecessor. For later releases, retain the exact closed receipt bytes and the separate close-intent digest; the ordinary opened-gate verifier must validate both. Require the exact prior workflow result and normal source, backup, preflight, candidate and install checks. The fixed P attestation must reject every other baseline.
