@@ -1413,7 +1413,7 @@ def verify_active_release_from_receipts(*, app_dir: Path, source_sha: str,
         baseline_archive_sha = baseline_receipt_projection.get("artifact_sha256")
         if not isinstance(baseline_archive_sha, str) or not HEX_RE.fullmatch(baseline_archive_sha):
             _stop("active_release_baseline_receipt_invalid")
-        baseline_receipt = _project_candidate_receipt(
+        _project_candidate_receipt(
             baseline_receipt_raw, source_sha=baseline_source_sha,
             release_slug=baseline_release_slug, receipt_sha256=baseline_receipt_sha,
             archive_sha256=baseline_archive_sha,
