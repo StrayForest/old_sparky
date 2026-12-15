@@ -188,12 +188,17 @@ class OperatorStorageRetentionTests(unittest.TestCase):
         self.configure_roots()
         worktree = self.root / "managed-worktree"
         self.make_tree(worktree)
+        template = worktree / retention.TRACKED_ENV_TEMPLATE
+        template.parent.mkdir(parents=True)
+        template.write_bytes(b"# synthetic tracked template\n")
+        template.chmod(0o644)
         with (
             mock.patch.object(retention, "_managed_worktree", return_value=True),
             mock.patch.object(retention, "MAIN_CHECKOUT", self.checkout),
             mock.patch.object(retention, "_worktree_records", return_value=[(worktree, "task-branch", False)]),
             mock.patch.object(retention, "_same_common_directory", return_value=True),
             mock.patch.object(retention, "_worktree_status", return_value=(True, ())),
+            mock.patch.object(retention, "_tracked_env_template_blob", return_value="b" * 40),
             mock.patch.object(retention, "process_references", return_value=False),
             mock.patch.object(
                 retention,

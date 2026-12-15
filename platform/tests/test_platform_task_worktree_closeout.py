@@ -44,6 +44,7 @@ class TaskWorktreeCloseoutTests(unittest.TestCase):
         self.git(self.checkout, "remote", "add", "origin", str(self.origin))
         self.git(self.checkout, "push", "-u", "origin", "dev")
         self.git(self.checkout, "worktree", "add", "-b", self.branch, str(self.worktree))
+        (self.worktree / "platform/.env.platform.example").chmod(0o644)
         (self.worktree / "task.txt").write_text("published task\n", encoding="ascii")
         self.git(self.worktree, "add", "task.txt")
         self.git(self.worktree, "commit", "-m", "task result")
