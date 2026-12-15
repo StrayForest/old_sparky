@@ -9067,12 +9067,22 @@ cleanup
                 *,
                 status: int,
                 remote_stderr: str = "private stderr sentinel\n",
+                mode: str = "deploy",
+                run_id: str = "123456789",
+                attempt: str = "1",
+                target: str = sha,
             ) -> subprocess.CompletedProcess[str]:
                 private_stdout.write_text(marker + "\n", encoding="utf-8")
                 private_stderr.write_text(remote_stderr, encoding="utf-8")
+                output_path = Path(environment["GITHUB_OUTPUT"])
+                output_path.unlink(missing_ok=True)
                 run_environment = {
                     **environment,
                     "TEST_REMOTE_STATUS": str(status),
+                    "WORKFLOW_MODE": mode,
+                    "GITHUB_RUN_ID": run_id,
+                    "GITHUB_RUN_ATTEMPT": attempt,
+                    "TARGET_SHA": target,
                 }
                 return subprocess.run(
                     ["/bin/bash", "-c", activation],
@@ -9206,9 +9216,44 @@ cleanup
                 )
                 with self.subTest(marker=passed_marker):
                     result = run_outer_consumer(passed_marker, status=0)
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(result.stdout, passed_marker + "\n")
+                    if marker_class == "deployment":
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(result.stdout, passed_marker + "\n")
+                        self.assertEqual(
+                            Path(environment["GITHUB_OUTPUT"]).read_text(encoding="ascii"),
+                            f"deployed_release_slug={slug}\n"
+                            f"deployed_source_sha={sha}\n",
+                        )
+                    else:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertEqual(result.stdout, "")
+                        self.assertIn("passed deployment marker", result.stderr)
+                        self.assertFalse(Path(environment["GITHUB_OUTPUT"]).exists())
                     self.assertNotIn("private", result.stdout + result.stderr)
+
+            for marker, overrides in (
+                (
+                    f"RELEASE_DEPLOY schema=1 status=passed class=deployment "
+                    f"release_slug=gha-123456789-2-{sha[:12]} source_sha={sha}",
+                    {},
+                ),
+                (
+                    f"RELEASE_DEPLOY schema=1 status=passed class=deployment "
+                    f"release_slug={slug} source_sha={'b' * 40}",
+                    {},
+                ),
+                (
+                    f"RELEASE_DEPLOY schema=1 status=passed class=deployment "
+                    f"release_slug={slug} source_sha={sha}",
+                    {"mode": "preflight"},
+                ),
+            ):
+                with self.subTest(passed_deployment_binding=(marker, overrides)):
+                    result = run_outer_consumer(marker, status=0, **overrides)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn("passed deployment marker", result.stderr)
+                    self.assertFalse(Path(environment["GITHUB_OUTPUT"]).exists())
 
             diagnostic_cases = (
                 ("missing_marker", 7, 0, 7, 7),

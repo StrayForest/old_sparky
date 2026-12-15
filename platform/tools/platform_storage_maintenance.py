@@ -404,7 +404,7 @@ def parse_args() -> argparse.Namespace:
         default=backup_restore_drill.SCRATCH_BACKEND_TMPFS_V1,
         help="Scratch filesystem backend for a newly created backup restore check.",
     )
-    parser.add_argument("--release-keep", type=int, default=5)
+    parser.add_argument("--release-keep", type=int, default=2)
     parser.add_argument("--test-artifact-max-age-days", type=int, default=7)
     parser.add_argument("--screenshot-max-age-days", type=int, default=30)
     parser.add_argument("--failed-build-max-age-days", type=int, default=1)

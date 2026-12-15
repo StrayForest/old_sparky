@@ -2,18 +2,20 @@
 
 - Status: Active working reference
 - Owner: Platform maintainers
-- Last reviewed: 2026-10-25
+- Last reviewed: 2026-12-15
 
 Use this protocol to reduce repeated context and tool output while preserving
 required evidence, review, safety checks and release gates.
 
 ## Orchestrator and delegation
 
-- Use one canonical checkout at `/root/old_sparky` and the latest approved
-  `dev` baseline as the task source. Do not revive superseded non-main task
-  branches or preserve abandoned task changes unless the user explicitly asks
-  to retain them. Never make a second checkout or archive copy as a safety
-  backup.
+- Reuse the supplied checkout and task branch. Use `/root/old_sparky` as the
+  canonical checkout when coordinating across linked worktrees; do not revive
+  superseded branches or copy a checkout as a safety backup. A linked worktree
+  is allowed when branch isolation materially helps; use an archived source
+  copy under task scratch when Git metadata is unnecessary. Make a separate
+  clone only when independent repository metadata is required. Record each
+  exact path and owner, then close the copy when its local work is complete.
 - Use one code executor by default. Add a second agent only for a concrete,
   independent read-only review or task that cannot safely be serialized; do
   not use parallel workers merely to increase throughput. The primary
@@ -22,18 +24,39 @@ required evidence, review, safety checks and release gates.
   reports results. It does not inspect or edit implementation files or run
   repository checks. Keep implementation ownership explicit and avoid
   overlapping edits.
-- A linked worktree is temporary and requires a concrete isolation need. Its
-  owner records exact path, branch, purpose and the task-close cleanup action
-  before creation and locks it with
-  `git worktree lock <path> --reason <task-id>` while task-owned work is active.
-  Do not create a worktree for routine review, context
-  separation or as a backup. At close, integrate the intended result into the
-  canonical branch, verify the exact worktree is inactive, unlock it with
-  `git worktree unlock <path>` and remove that exact path with
-  `git worktree remove <path>`. Do not use `--force`, broad globs or
-  `git worktree prune`. Preserve unrelated user files and untracked
-  inputs; do not generalize permission to discard one task's superseded work
-  into permission to remove other unowned work.
+- A linked worktree is a task-owned copy. Lock only your own active worktree
+  with `git worktree lock <path> --reason <task-id>` so routine retention cannot
+  remove it. Never lock or unlock another owner's worktree. At close, stop your
+  work and consumers, then unlock only your own recorded lock. Remove your
+  exact worktree whether its PR is open or merged; an open PR does not require
+  retaining a local copy. For a pushed branch, use the exact closeout command below. It
+  verifies the canonical GitHub `origin` branch still points to the expected
+  `HEAD`, checks that the worktree is clean except for exact allowlisted
+  generated paths, checks every descendant owner and active process, and
+  removes only that unlocked path with native Git. It leaves the branch ref
+  intact and does not require merge into `dev`.
+
+  From the trusted primary checkout's `platform/`, outside the target, preview
+  first. Run only the reviewed helper present in that checkout; never import or
+  execute the target worktree's unmerged helper as root. If the helper is not
+  yet available in the primary checkout, leave the path for trusted owner
+  closeout after integration and report that blocker.
+
+  ```bash
+  python3 -m tools.platform_task_worktree_closeout --path <absolute-worktree-path> --branch <exact-branch> --head <exact-40-or-64-digit-sha>
+  ```
+
+  If the preview is current and the exact path is yours, repeat with `--apply`.
+  The command accepts only the project GitHub origin and verifies generated
+  output inventories again before native Git removes the worktree. It does not
+  unlock worktrees, force removal, delete branches, or remove the primary
+  checkout. Locked, dirty, unpublished, active or ambiguous worktrees stay in
+  place for their owner. Preserve unique unpublished work and identify its
+  owner and next action in the handoff.
+  `/tmp/oldsparky-p-candidate-c29` is a protected host-tools provisioning
+  source and must never be removed. The daily operator retention timer remains
+  a separate backstop for inactive, clean, integrated candidates under its
+  exact allowlist; it is not task closeout.
 - Set reasoning effort to `low` for bounded research or mechanical work,
   `medium` for related multi-file changes or behavioral reasoning, and `high`
   for security, data integrity, release/recovery or broad cross-module work.
@@ -111,13 +134,62 @@ required evidence, review, safety checks and release gates.
 
 ### Close task-owned generated artifacts
 
-- Each task owner tracks the exact generated files, directories, processes and
-  ports it creates. Keep output in a named task-owned location; do not scatter
-  outputs through the checkout, `/tmp` or Codex private state.
-- After the task and its required review/gates finish, confirm owned processes
-  have exited and no active task still uses the output. Use the owner-approved
-  cleanup procedure for the exact generated paths, then verify those paths are
-  absent. Do not use broad recursive deletion or clean another task's outputs.
+- For disposable task-local build, browser, test and source-copy output, run
+  from the repository root through the scoped scratch owner:
+
+  ```bash
+  python3 platform/tools/platform_task_scratch.py -- <command> [arguments...]
+  ```
+
+  The helper creates one private `/tmp/oldsparky-task-*` directory, exports it
+  as `TASK_OUTPUT_DIR` and `TMPDIR` (also `TMP`, `TEMP`), waits for the child
+  process group, and verifies and removes that exact directory on normal exit,
+  command failure or handled interrupt/termination. Configure build and test
+  outputs explicitly under `$TASK_OUTPUT_DIR`; keep retained reports,
+  credentials and private evidence at their existing owner paths outside it.
+  Shared XDG/npm/pip caches and Playwright browsers remain shared by default.
+  Add `--isolate-caches` for disposable XDG/npm/pip/Python bytecode caches and
+  `--isolate-playwright-browsers` only when a disposable browser download is
+  intended. `TMPDIR` does not redirect project output directories; configure
+  those under `$TASK_OUTPUT_DIR` or run from a source copy there.
+  Run commands that hand fixtures to another UID through their native runner
+  outside the private 0700 root. Also use native owner workflows for privileged
+  host/database operations and durable production QA/report output; these
+  workflows have different identities and cleanup owners.
+  Examples:
+
+  ```bash
+  python3 platform/tools/platform_task_scratch.py -- sh -c 'pytest --basetemp "$TASK_OUTPUT_DIR/test-results"'
+  python3 platform/tools/platform_task_scratch.py -- sh -c 'cmake -S . -B "$TASK_OUTPUT_DIR/build" && cmake --build "$TASK_OUTPUT_DIR/build"'
+  python3 platform/tools/platform_task_scratch.py -- sh -c 'mkdir "$TASK_OUTPUT_DIR/source" && git archive HEAD | tar --exclude=".env*" --exclude="*/.env*" -x -C "$TASK_OUTPUT_DIR/source"'
+  ```
+
+  The helper rejects Git metadata, `.env*`, cross-device/mounted paths,
+  hardlinks, special files, active process references and changes to its closed
+  inventory. Symlink leaves are unlinked without following their targets. A
+  refusal prints the exact retained root; a successful child command then exits
+  with cleanup status 125. If the child already failed, cleanup refusal is
+  reported on stderr while its failure remains the exit status. SIGKILL, host
+  failure and power loss can prevent finalization; report any known leftover
+  root rather than deleting by prefix. Do not pass the private root to another
+  UID.
+- If a helper-created root remains after a crash or refusal, use its exact path
+  and owner output. Confirm the child/consumer is stopped and inspect the
+  contents before removing it. Do not create a second inventory or quarantine
+  protocol for a root whose closed inventory was already managed by the helper.
+  Older scratch and clones without helper ownership have no automatic cleanup:
+  keep them for owner review unless an existing private inventory binds the
+  exact root, every descendant and retained evidence. Names, age, cache type
+  and directory prefixes do not establish ownership. Shared-host legacy caches
+  and worktrees use the separate [operator storage-retention procedure](operator-storage-retention-runbook.md).
+- Each task owner closes its generated outputs and temporary copies after
+  review and required gates finish. Confirm task-owned processes have exited
+  and the helper completed cleanup (exit status 125 or a
+  `task scratch cleanup refused` message identifies a retained root), then
+  close any linked worktree with the exact branch-preserving procedure above.
+  Do not remove another task's outputs or user data. If a task output must
+  remain as evidence, move it to its existing durable owner path and record
+  that path in the handoff before closing scratch.
 - Preserve private reports, credentials, session/history databases, and other
   user-owned state. They are not disposable build artifacts. Do not create
   duplicate backups of caches or whole checkouts. Remove generated artifacts
@@ -130,29 +202,6 @@ required evidence, review, safety checks and release gates.
   timeout, batch and WAL caps, a successful checkpoint, and a post-check; stop
   on contention or a failed bound. Never truncate a live WAL or run a full
   `VACUUM` as routine artifact cleanup.
-- For task-local scratch under `/tmp` or a checkout `.tmp` path, use only the
-  exact paths in that task's existing private inventory; names or prefixes do
-  not establish ownership. The inventory must bind each removable root or
-  subtree to device/inode, owner, mode and a closed descendant inventory with
-  each entry's identity, owner, mode, link count and size/mtime; record
-  evidence digests and mark retained evidence.
-  Never create a per-run path diary to authorize deletion; if the task has no adequate inventory,
-  leave the scratch and report the gap.
-- Clean only after the owning executor, review and required gates finish. Check
-  `/proc` cwd, executable and open descriptors for consumers beneath each
-  exact path; never kill a consumer to make cleanup pass. Recheck the closed
-  inventory and root identity immediately before cleanup, refusing owner,
-  mode, inode, mount, symlink, hardlink, size/mtime or evidence-digest drift.
-- Move one exact disposable root/subtree to a unique sibling quarantine with
-  an atomic collision-safe no-replace rename on the same filesystem. Before
-  removal, recheck the root and the full closed descendant inventory there,
-  including identities, modes, links, size/mtime and evidence digests. On any
-  mismatch, restore only when the original path is vacant; otherwise leave
-  both paths and stop.
-  Never glob, sweep by prefix, cross filesystems or remove a mixed scratch root
-  that contains retained evidence. Preserve forensic evidence at its existing
-  private owner path with its recorded digest; verify cleaned paths are absent.
-
 - Keep one short active state in the task handoff: verified facts, source SHA,
   relevant run IDs, owners, blocker (if any) and the single next action. Link
   detailed evidence; do not paste the incident history into every handoff.

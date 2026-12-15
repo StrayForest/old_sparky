@@ -2,7 +2,7 @@
 
 - Status: Active operational procedure
 - Owner: Production operator
-- Last reviewed: 2026-11-21
+- Last reviewed: 2026-12-15
 
 The standalone `deadlock-operator-storage-retention.timer` runs
 `deadlock-operator-storage-retention.service` daily at 07:00, after backup and
@@ -30,6 +30,18 @@ reclaimable bytes and a closed status/reason. Output never includes paths,
 basenames, process details, arguments, environment values or report contents.
 The preview is a category-level capacity check, not a per-file deletion plan.
 
+## Task-owned worktree closeout
+
+This daily retention job is a backstop for eligible inactive worktrees; it is
+not the task closeout procedure. The timer only removes worktrees whose branch
+is already integrated into the locally available `origin/dev`. Task owners
+must close their own temporary worktree when local work is complete, including
+when its published PR is still open. Use the exact branch-preserving closeout
+in the [agent work protocol](agent-token-efficiency.md#orchestrator-and-delegation),
+which verifies the live remote branch and does not require merge into `dev`.
+Do not wait for this timer to reclaim a completed task copy, and do not broaden
+the timer's integrated-worktree eligibility.
+
 ## Exact cleanup scope
 
 The implementation allowlist contains only:
@@ -50,8 +62,15 @@ The implementation allowlist contains only:
   than 24 hours old.
 - Git-registered, root-owned, attached linked worktrees under
   `/root/old_sparky-*`, `/root/oldsparky-worktrees/`,
-  `/root/.codex/worktrees/` and `/dev/shm/oldsparky-*`. The canonical
-  checkout subtree is excluded from worktree discovery.
+  `/root/.codex/worktrees/`, `/dev/shm/oldsparky-*`, and the exact temporary
+  candidate names `/tmp/oldsparky-c-candidate`,
+  `/tmp/oldsparky-p-candidate`, `/tmp/oldsparky-p-candidate-c6` and
+  `/tmp/oldsparky-p-candidate-c9`. No additional suffix shape is accepted.
+  Discovery never treats an unregistered directory as a worktree candidate.
+  The canonical checkout subtree is excluded from worktree discovery, and
+  `/tmp/oldsparky-p-candidate-c29` is always protected as the production
+  host-tools provisioning source, including resolved-path and root-inode
+  aliases.
 
 The primary `/root/old_sparky` checkout is never eligible. A linked worktree
 is eligible only when unlocked, inactive, attached to a local branch, and
@@ -59,11 +78,33 @@ clean except for these exact ignored generated paths:
 `platform/.venv_platform`, `platform/.cache/platform-ci-venv`,
 `platform/apps/platform_web/node_modules`, `platform/apps/platform_web/.next`,
 `platform/apps/platform_web/test-results` and
-`platform/apps/platform_web/playwright-report`. A collapsed ignored
-`platform/.cache/` entry is accepted only when its sole child is
-`platform-ci-venv`. These paths are disposable generated dependencies or test
-outputs in a closed temporary worktree; matching names elsewhere are not
-eligible. The canonical checkout and its ignored data are never scanned.
+`platform/apps/platform_web/playwright-report`, `platform/.ruff_cache`, any
+`__pycache__` subtree under `platform/`, and regular `*.tsbuildinfo` files
+under `platform/`. A collapsed ignored `platform/.cache/` entry is accepted
+only when its sole child is `platform-ci-venv`. These paths are disposable
+generated dependencies, caches or test outputs in a closed temporary
+worktree; matching names elsewhere are not eligible. The candidate tree must
+also contain no nested Git metadata, unsafe external symlinks, special files
+or mount crossings. The only `.env*` exception is the exact tracked template
+`platform/.env.platform.example`: it must exist as a regular, single-link,
+owner-matched mode-`0644` file, have mode `100644` in both the bound commit
+tree and index, and its raw bytes must hash to that same blob. The index entry
+must match the bound commit; missing, untracked, staged, modified,
+mode-changed, symlinked or other `.env*` paths make the worktree ineligible.
+Actual `.env` files and credentials remain protected. Mount-point checks use
+`/proc/self/mountinfo` and reject same-filesystem bind mounts. Symlinks inside
+an exact disposable generated root (such as a venv interpreter link) are
+inventoried and unlinked without following their targets; external symlinks
+in source paths are rejected. Apply rechecks the generated roots against their
+preview inventories before removing them. The canonical checkout and its
+ignored data are never scanned.
+
+Before a linked worktree is eligible, its attached branch must point at the
+same commit as the worktree `HEAD`, and that commit must be an ancestor of the
+locally available `refs/remotes/origin/dev`. The timer does not fetch. A
+missing target ref or unpublished branch is skipped and reported as
+`unintegrated_worktrees`; refresh refs only through the documented Git
+workflow. The source branch ref is preserved when the worktree is removed.
 The tool removes an eligible closed worktree without force and preserves its
 branch ref. Dirty, untracked, unknown ignored data, detached worktrees and
 Git-locked worktrees are skipped. Task owners lock active temporary worktrees
@@ -76,10 +117,13 @@ Targets with an open file, working directory, executable or mapped-file
 reference are skipped. npm caches are also protected while a relevant npm/Node
 process is active. A nonzero result or validation/deletion failure stops the
 service and records bounded status/reason fields; do not retry blindly or
-delete a busy target manually. The tool never touches `.env*`, reports,
-credentials, Codex history, branch refs, arbitrary ignored files or unlisted
-caches. Add a new category only by changing its owner implementation and
-focused tests; do not create a second timer.
+delete a busy target manually. The tool never touches actual `.env` files,
+credentials, reports, Codex history, branch refs, arbitrary ignored files or
+unlisted caches. It accepts the exact tracked `.env.platform.example` only
+after the bound-tree and index checks above; native worktree removal then
+removes the containing temporary checkout. Add a new category only by
+changing its owner implementation and focused tests; do not create a second
+timer.
 
 ## Preview and verification
 

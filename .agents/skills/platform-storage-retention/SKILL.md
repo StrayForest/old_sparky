@@ -12,10 +12,14 @@ calling the task complete.
 
 ## Invariants
 
-- Root-owned task caches and temporary linked worktrees follow the separate
-  `platform/docs/operator-storage-retention-runbook.md`. Do not route that
-  allowlist through the production release/backup retention workflow below;
-  the two cleanup owners and locks are distinct.
+- New agent task scratch is scoped to the exact root created and finalized by
+  `platform/tools/platform_task_scratch.py`; task-owned linked worktrees use
+  the exact published-branch closeout in
+  `platform/docs/agent-token-efficiency.md`. Legacy root-owned caches and
+  unclaimed linked worktrees follow the separate
+  `platform/docs/operator-storage-retention-runbook.md`. Do not route these
+  cleanup owners through the production release/backup retention workflow
+  below; the cleanup owners and locks are distinct.
 - Operate only on the canonical platform host and `platformdb`; never touch
   `sparkydb`, user data, R2 objects, TLS material, `.env` files, or arbitrary
   `/tmp` paths.
@@ -80,7 +84,7 @@ calling the task complete.
    protected_releases=("$origin_slug" "<exact-installed-pin-1>" "<exact-installed-pin-2>" "<exact-installed-pin-3>")
    # Include the complete candidate list from this exact dry-run.
    expected_candidates=("<exact-preview-candidate-1>" "<exact-preview-candidate-2>" "<exact-preview-candidate-3>")
-   retention_args=(--app-dir /opt/oldsparky/platform --keep 5 --min-age-days 0)
+   retention_args=(--app-dir /opt/oldsparky/platform --keep 2 --min-age-days 0)
    for slug in "${protected_releases[@]}"; do
      retention_args+=(--protected-release "$slug")
    done
@@ -123,6 +127,14 @@ if (
     raise SystemExit(1)
 PY
    ```
+
+   This source policy keeps the two newest releases in addition to the live
+   `current`/`previous` pointers, configured pins and validated shared-venv
+   origin. The installed production unit still uses `--release-keep 5` until
+   this source change passes review and deploys. Do not use the new `--keep 2`
+   command against production before the installed unit and its validator both
+   report the reviewed `2` setting; use the currently deployed owner procedure
+   until then.
 
    The first invocation is read-only. Use its full candidate set as the exact
    repeated `--expected-candidate` list for apply. Review it against the full

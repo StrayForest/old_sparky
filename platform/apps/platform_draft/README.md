@@ -68,8 +68,8 @@ Local development uses Wrangler, for example:
 
 ```bash
 cd platform/apps/platform_draft
-npm ci
-npx wrangler dev --local
+../../tools/platform_web_npm.sh ci
+../../tools/platform_web_npm.sh exec -- wrangler dev --local
 ```
 
 Production publication runs through the repository workflow; do not deploy the

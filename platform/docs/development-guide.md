@@ -2,7 +2,7 @@
 
 - Status: Active how-to
 - Owner: Platform maintainers
-- Last reviewed: 2026-11-02
+- Last reviewed: 2026-12-15
 
 ## Scope boundary
 
@@ -22,6 +22,35 @@ Primary owners:
 1. Read [`CURRENT.md`](CURRENT.md).
 2. Use [`README.md`](README.md) to choose the one or two owner documents relevant to the change.
 3. Search headings or read bounded ranges in long audits/runbooks; do not load the entire documentation tree by default.
+
+## Task copies and temporary output
+
+Use the supplied or primary checkout first. Create a linked worktree only for
+an actual isolation need, and close only that exact task-owned worktree after
+its work, review and gates finish. From `platform/`, preview its closeout with
+the exact path, branch and completed HEAD. Run the command from the primary
+checkout, outside the target worktree; the active-process check refuses a
+closeout started inside the tree being removed. Use only a reviewed helper
+already present in that primary checkout; do not import the tool from the
+target worktree as root. If no trusted helper is available there, retain the
+worktree and report its exact path, branch and HEAD for owner closeout after
+the helper is integrated:
+
+```bash
+python3 -m tools.platform_task_worktree_closeout \
+  --path /absolute/path/to/worktree \
+  --branch exact-task-branch \
+  --head <exact-40-or-64-digit-sha>
+```
+
+Review the preview, then repeat the exact command with `--apply` to remove the
+worktree. The helper verifies the matching live `origin` ref and preserves the
+local branch. If it refuses, retain the worktree and report its exact path and
+reason; do not use force, broad cleanup or `git worktree prune`. Use
+`platform_task_scratch.py` for ephemeral task-owned build, browser, test or
+temporary source-copy output. Keep durable reports and evidence at their
+existing owner paths. Follow native documented workflows for database,
+production, privileged or cross-UID work and their required evidence.
 
 ## Bootstrap and local run
 
@@ -89,9 +118,9 @@ For the DB-free CPU/SSR contract smoke, use the `performance-contract` contour
 and only these focused selectors. Run it outside measured workload windows.
 The contour is cataloged without PostgreSQL or Redis requirements; do not
 substitute the `backend` aggregate or an integration contour, which performs
-resource readiness checks. Install the locked `.venv_platform` only when it is
-absent; otherwise reuse the existing locked test venv. Do not remove or replace
-an app/runtime venv or create a second test venv.
+resource readiness checks. Reuse the locked test venv at
+`.cache/platform-ci-venv`; do not install test dependencies into or replace the
+app/runtime `.venv_platform`, or create a second test venv.
 
 Use a private temporary env file containing only synthetic test settings. The
 explicit `PLATFORM_ENV_FILE` prevents settings from falling back to
@@ -100,44 +129,46 @@ the verifier or tests. The loopback URLs use port 1 and this contour does not
 open database or Redis connections.
 
 ```bash
-cd /root/old_sparky/platform
-set -euo pipefail
-if [[ ! -e .venv_platform && ! -L .venv_platform ]]; then
-  tools/platform_run_quiet.sh "locked Python 3.12 test venv install" -- \
-    env -i PATH=/usr/bin:/bin LANG=C LC_ALL=C \
-    PLATFORM_CI_PYTHON=/usr/bin/python3 \
-    PLATFORM_CI_VENV_DIR=.venv_platform \
-    tools/platform_install_ci_python.sh
-fi
+# Run from the active task checkout root.
+python3 platform/tools/platform_task_scratch.py -- sh -c '
+  set -euo pipefail
+  cd platform
+  if [[ ! -e .cache/platform-ci-venv && ! -L .cache/platform-ci-venv ]]; then
+    tools/platform_run_quiet.sh "locked Python 3.12 test venv install" -- \
+      env -i PATH=/usr/bin:/bin LANG=C LC_ALL=C \
+      PLATFORM_CI_PYTHON=/usr/bin/python3 \
+      PLATFORM_CI_VENV_DIR=.cache/platform-ci-venv \
+      tools/platform_install_ci_python.sh
+  fi
 
-umask 077
-testenv_dir="$(mktemp -d /tmp/oldsparky-dbfree-test-env.XXXXXX)"
-testenv_file="$testenv_dir/platform.env"
-trap 'rm -f -- "$testenv_file"; rmdir -- "$testenv_dir"' EXIT
-test_db_url='postgresql+asyncpg://127.0.0.1:1/platformdb_test'
-test_redis_url='redis://127.0.0.1:1/15'
-printf '%s\n' \
-  'PLATFORM_ENVIRONMENT=test' \
-  'PLATFORM_DB_SCHEMA=platform' \
-  "PLATFORM_DATABASE_URL=${test_db_url}" \
-  "PLATFORM_REDIS_URL=${test_redis_url}" > "$testenv_file"
-chmod 600 "$testenv_file"
+  umask 077
+  testenv_file="$TASK_OUTPUT_DIR/platform.env"
+  test_db_url="postgresql+asyncpg://127.0.0.1:1/platformdb_test"
+  test_redis_url="redis://127.0.0.1:1/15"
+  printf "%s\\n" \
+    "PLATFORM_ENVIRONMENT=test" \
+    "PLATFORM_DB_SCHEMA=platform" \
+    "PLATFORM_DATABASE_URL=${test_db_url}" \
+    "PLATFORM_REDIS_URL=${test_redis_url}" > "$testenv_file"
+  chmod 600 "$testenv_file"
 
-tools/platform_run_quiet.sh "CPU worker and SSR projection focused tests" -- \
-  env -i PATH=/usr/bin:/bin LANG=C LC_ALL=C \
-  PLATFORM_ENV_FILE="$testenv_file" \
-  PLATFORM_ENVIRONMENT=test \
-  PLATFORM_DB_SCHEMA=platform \
-  "PLATFORM_DATABASE_URL=${test_db_url}" \
-  "PLATFORM_REDIS_URL=${test_redis_url}" \
-  .venv_platform/bin/python tools/platform_verify.py performance-contract \
-  --focused \
-  tests.test_platform_cpu_profile.ReadyVoteCpuProfilerTests.test_cpu_worker_entrypoint_starts_in_cleared_environment \
-  tests.test_platform_cpu_profile.ReadyVoteCpuProfilerTests.test_ssr_request_correlation_projection_retains_only_closed_aggregates
+  tools/platform_run_quiet.sh "CPU worker and SSR projection focused tests" -- \
+    env -i PATH=/usr/bin:/bin LANG=C LC_ALL=C PYTHONDONTWRITEBYTECODE=1 \
+    PLATFORM_ENV_FILE="$testenv_file" \
+    PLATFORM_ENVIRONMENT=test \
+    PLATFORM_DB_SCHEMA=platform \
+    "PLATFORM_DATABASE_URL=${test_db_url}" \
+    "PLATFORM_REDIS_URL=${test_redis_url}" \
+    .cache/platform-ci-venv/bin/python tools/platform_verify.py performance-contract \
+    --focused \
+    tests.test_platform_cpu_profile.ReadyVoteCpuProfilerTests.test_cpu_worker_entrypoint_starts_in_cleared_environment \
+    tests.test_platform_cpu_profile.ReadyVoteCpuProfilerTests.test_ssr_request_correlation_projection_retains_only_closed_aggregates
+'
 ```
 
-The temporary env file is removed on success or failure. The safe-env parser
-rejects an empty file, so keep only the four synthetic assignments shown.
+The scratch helper removes the task-owned env file on success or failure. The
+safe-env parser rejects an empty file, so keep only the four synthetic
+assignments shown.
 
 The generator bootstraps its exact hash-locked pip-tools environment from
 [`requirements-ci-locker.lock.txt`](../requirements-ci-locker.lock.txt), so it
@@ -309,14 +340,13 @@ runtime dotenv, use a private test environment file with the same loopback
 resource names as CI:
 
 ```bash
-cd /root/old_sparky/platform
+# Run from the active task checkout root.
+python3 platform/tools/platform_task_scratch.py -- sh -c '
 set -euo pipefail
-original_umask="$(umask)"
+cd platform
 umask 077
-test_env_dir="$(mktemp -d)"
-test_env_file="$test_env_dir/test.env"
-trap 'rm -f -- "$test_env_file"; rmdir -- "$test_env_dir"' EXIT
-cat > "$test_env_file" <<'EOF'
+test_env_file="$TASK_OUTPUT_DIR/test.env"
+cat > "$test_env_file" <<EOF
 PLATFORM_ENVIRONMENT=test
 PLATFORM_DATABASE_URL=postgresql+asyncpg://platform_user:platform_password@127.0.0.1:5432/platformdb_test
 PLATFORM_DB_SCHEMA=platform
@@ -327,14 +357,16 @@ PLATFORM_CELERY_RESULT_BACKEND=redis://127.0.0.1:6379/14
 PLATFORM_OBJECT_STORAGE_BACKEND=local
 EOF
 chmod 600 "$test_env_file"
-umask "$original_umask"
-PLATFORM_ENV_FILE="$test_env_file" \
-  .venv_platform/bin/python tools/platform_verify.py backend-unit
+tools/platform_run_quiet.sh "backend-unit" -- \
+  env -i PATH=/usr/bin:/bin LANG=C LC_ALL=C PYTHONDONTWRITEBYTECODE=1 \
+  PLATFORM_ENV_FILE="$test_env_file" \
+  .cache/platform-ci-venv/bin/python tools/platform_verify.py backend-unit
+'
 ```
 
 Replace `backend-unit` with `backend-tool-contract` or
-`performance-contract` for those DB-free contours. The file contains only
-local test values and is removed when the shell exits. `PLATFORM_ENV_FILE`
+`performance-contract` for those DB-free contours. The scratch helper removes
+the private test env file on success or failure. `PLATFORM_ENV_FILE`
 selects the same dotenv for the wrapper and application settings; an explicit
 missing path disables dotenv loading, and an unset value keeps the default
 `platform/.env.platform`. Use `platform_prepare_test_runtime.py --apply` and

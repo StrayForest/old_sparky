@@ -2,7 +2,7 @@
 
 - Status: Active reference and maintenance how-to
 - Owner: Platform maintainers
-- Last reviewed: 2026-11-29
+- Last reviewed: 2026-12-15
 
 This document defines where platform facts belong and how to keep the
 repository's documentation, agent instructions and project skills coherent.
@@ -11,7 +11,7 @@ repository's documentation, agent instructions and project skills coherent.
 
 | Information | Owner |
 | --- | --- |
-| Current production state, verified release evidence and next priority | [`CURRENT.md`](CURRENT.md) |
+| Current production state, verified release evidence and open operational/QA gates | [`CURRENT.md`](CURRENT.md) |
 | Document routing and reading contract | [`README.md`](README.md) |
 | Product behavior, user roles, permissions and workflow contracts | [`product-reference.md`](product-reference.md) |
 | Components, data ownership and flow, trust boundaries and deployment topology | [`production-architecture.md`](production-architecture.md) |

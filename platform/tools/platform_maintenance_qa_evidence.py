@@ -104,7 +104,7 @@ EXPECTED_MAINTENANCE_ARGV = (
         for argument in ("--protected-release", slug)
     ),
     "--release-keep",
-    "5",
+    "2",
     "--test-artifact-max-age-days",
     "7",
     "--screenshot-max-age-days",

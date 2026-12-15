@@ -109,6 +109,48 @@ class PlatformReleaseRetentionTests(unittest.TestCase):
             {old_candidate.name},
         )
 
+    def test_keep_two_is_additive_to_required_pins_and_venv_origin(self) -> None:
+        current = self.add_release("release-current", age_days=40)
+        previous = self.add_release("release-previous", age_days=39)
+        required = retention.REQUIRED_PROTECTED_RELEASES
+        for index, slug in enumerate(required):
+            self.add_release(slug, age_days=50 + index)
+        origin = "release-venv-origin"
+        self.add_release(origin, age_days=60)
+        self.add_release("release-newest", age_days=1)
+        self.add_release("release-second-newest", age_days=2)
+        candidate = self.add_release("release-old-candidate", age_days=10)
+        self.link("current", current)
+        self.link("previous", previous)
+
+        with (
+            mock.patch.object(retention, "PRODUCTION_APP_DIR", self.app_dir),
+            mock.patch.object(
+                retention, "_resolve_shared_venv_origin", return_value=origin,
+            ),
+        ):
+            protected = retention._cli_protected_releases(self.app_dir, ())
+            plan = build_retention_plan(
+                self.app_dir,
+                keep=2,
+                min_age_days=0,
+                protect_releases=protected,
+                now=self.now,
+            )
+            retention._require_production_pins_present(plan, app_dir=self.app_dir)
+
+        self.assertEqual(
+            {entry.path.name for entry in plan.protected},
+            {current.name, previous.name},
+        )
+        self.assertEqual(
+            {entry.path.name for entry in plan.retained},
+            {*required, origin, "release-newest", "release-second-newest"},
+        )
+        self.assertEqual(
+            {entry.path.name for entry in plan.candidates}, {candidate.name}
+        )
+
     def test_protected_release_only_removes_matching_candidates_and_keeps_allowlist_exact(self) -> None:
         current = self.add_release("release-current", age_days=30)
         previous = self.add_release("release-previous", age_days=29)

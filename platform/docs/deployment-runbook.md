@@ -297,7 +297,7 @@ failed. Never rerun **R** or invoke an installer.
 See the [recovery-bootstrap ADR](adr/recovery-bootstrap-retained-abort.md#operator-recovery-deployment-for-a-report-only-invalid-marker)
 for the exact evidence and tuple contract.
 
-For a host-tools closure change, require exact-C full Security. C's AUTO may
+For a host-tools closure change, require exact-C full Security. The fixed predecessor exception uses the [committed predecessor procedure](deployment-runbook-predecessor-attestation.md#c-bootstrap-context). C's AUTO may
 terminally refuse strict old-pin resolution before dispatch; verify no mutation
 and never force a no-op. On P, require exact Security and a separate
    `mode=preflight` that builds C. Verify its exact run/attempt, successful builder

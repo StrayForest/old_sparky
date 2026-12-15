@@ -7,6 +7,7 @@ import argparse
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -26,10 +27,20 @@ VSCODE_SERVERS = HOME / ".vscode-server" / "cli" / "servers"
 TMP_ROOT = Path("/tmp")
 LOCK_PATH = Path("/run/oldsparky-operator-storage-retention.lock")
 EXPECTED_OWNER_UID = 0
+TRACKED_ENV_TEMPLATE = Path("platform/.env.platform.example")
+TRACKED_ENV_TEMPLATE_MODE = b"100644"
+TRACKED_ENV_TEMPLATE_MAX_BYTES = 64 * 1024
 
 CODEX_ARTIFACT_RE = re.compile(r"^codex-performance-(\d{8})$")
 VSCODE_SERVER_RE = re.compile(r"^(?:Stable|Insiders)-[0-9a-f]{40}$")
 TMP_BUILD_RE = re.compile(r"^oldsparky-web-hermetic\.[A-Za-z0-9_-]+$")
+TMP_WORKTREE_NAMES = {
+    "oldsparky-c-candidate",
+    "oldsparky-p-candidate",
+    "oldsparky-p-candidate-c6",
+    "oldsparky-p-candidate-c9",
+}
+PROTECTED_TMP_WORKTREES = {Path("/tmp/oldsparky-p-candidate-c29")}
 WORKTREE_DEPS = (
     Path("platform/.venv_platform"),
     Path("platform/.cache/platform-ci-venv"),
@@ -37,12 +48,14 @@ WORKTREE_DEPS = (
     Path("platform/apps/platform_web/.next"),
     Path("platform/apps/platform_web/test-results"),
     Path("platform/apps/platform_web/playwright-report"),
+    Path("platform/.ruff_cache"),
 )
 WORKTREE_SCAN_ROOTS = (
     (Path("/root"), "old_sparky-"),
     (Path("/root/oldsparky-worktrees"), None),
     (Path("/root/.codex/worktrees"), None),
     (Path("/dev/shm"), "oldsparky-"),
+    (Path("/tmp"), "linked-worktrees"),
 )
 CACHE_CHILDREN = (
     "ms-playwright",
@@ -84,13 +97,19 @@ class Candidate:
     identity: tuple[int, int, int, int]
     allocated_bytes: int
     worktree_branch: str | None = None
+    worktree_commit: str | None = None
+    integration_target_commit: str | None = None
+    worktree_generated_fingerprints: tuple[tuple[Path, str], ...] = ()
 
 
-def _run_git(*args: str, cwd: Path | None = None) -> bytes:
+def _run_git(
+    *args: str, cwd: Path | None = None, input_bytes: bytes | None = None
+) -> bytes:
     try:
         result = subprocess.run(
             ["git", "-C", str(cwd or MAIN_CHECKOUT), *args],
             check=True,
+            input=input_bytes,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
         )
@@ -174,10 +193,15 @@ def _tree_allocated_bytes(path: Path, *, owner_uid: int | None = None) -> int:
     if not stat.S_ISDIR(root_info.st_mode) or root_info.st_uid != owner_uid:
         raise RetentionError("candidate root metadata is unsafe")
     device = root_info.st_dev
+    mount_points = _mount_points()
     total = root_info.st_blocks * 512
+    if _absolute_path(path) in mount_points:
+        raise RetentionError("candidate tree contains a mount point")
     stack = [path]
     while stack:
         current = stack.pop()
+        if _absolute_path(current) in mount_points:
+            raise RetentionError("candidate tree contains a mount point")
         try:
             entries = list(os.scandir(current))
         except OSError as exc:
@@ -189,6 +213,8 @@ def _tree_allocated_bytes(path: Path, *, owner_uid: int | None = None) -> int:
                 raise RetentionError("candidate tree changed during scan") from exc
             if info.st_uid != owner_uid or info.st_dev != device:
                 raise RetentionError("candidate tree ownership or device is unsafe")
+            if _absolute_path(Path(entry.path)) in mount_points:
+                raise RetentionError("candidate tree contains a mount point")
             if stat.S_ISDIR(info.st_mode):
                 stack.append(Path(entry.path))
                 total += info.st_blocks * 512
@@ -197,6 +223,32 @@ def _tree_allocated_bytes(path: Path, *, owner_uid: int | None = None) -> int:
             else:
                 raise RetentionError("candidate tree contains a special file")
     return total
+
+
+def _absolute_path(path: Path) -> str:
+    return os.path.normpath(os.path.abspath(os.fspath(path)))
+
+
+def _mount_points() -> set[str]:
+    """Return visible mount points, including same-filesystem bind mounts."""
+    try:
+        lines = Path("/proc/self/mountinfo").read_text(encoding="ascii").splitlines()
+    except OSError as exc:
+        raise RetentionError("mount inventory unavailable") from exc
+    result: set[str] = set()
+    for line in lines:
+        fields = line.split()
+        if len(fields) < 6:
+            raise RetentionError("mount inventory malformed")
+        mountpoint = re.sub(
+            r"\\([0-7]{3})",
+            lambda match: chr(int(match.group(1), 8)),
+            fields[4],
+        )
+        if not mountpoint.startswith("/"):
+            raise RetentionError("mount inventory malformed")
+        result.add(os.path.normpath(mountpoint))
+    return result
 
 
 def _identity(path: Path) -> tuple[int, int, int, int]:
@@ -227,6 +279,41 @@ def _managed_worktree(path: Path) -> bool:
         return True
     if path.parent == Path("/dev/shm"):
         return path.name.startswith("oldsparky-")
+    if path.parent == TMP_ROOT:
+        return (
+            path.name in TMP_WORKTREE_NAMES
+            and not _is_protected_tmp_worktree(path)
+        )
+    return False
+
+
+def _protected_worktree_identity() -> tuple[int, int] | None:
+    for protected in PROTECTED_TMP_WORKTREES:
+        try:
+            info = protected.stat()
+        except OSError:
+            continue
+        if stat.S_ISDIR(info.st_mode):
+            return info.st_dev, info.st_ino
+    return None
+
+
+def _is_protected_tmp_worktree(path: Path) -> bool:
+    protected_identity = _protected_worktree_identity()
+    for protected in PROTECTED_TMP_WORKTREES:
+        if path == protected:
+            return True
+        try:
+            if path.resolve(strict=True) == protected.resolve(strict=True):
+                return True
+        except OSError:
+            pass
+    if protected_identity is not None:
+        try:
+            info = path.stat()
+        except OSError:
+            return False
+        return (info.st_dev, info.st_ino) == protected_identity
     return False
 
 
@@ -308,18 +395,432 @@ def _worktree_status(path: Path) -> tuple[bool, tuple[Path, ...]]:
             removable.add(Path("platform/.cache/platform-ci-venv"))
             continue
         matched = next(
-            (dependency for dependency in allowed if relative == dependency or dependency in relative.parents),
+            (
+                dependency
+                for dependency in allowed
+                if relative == dependency or dependency in relative.parents
+            ),
             None,
         )
+        if matched is None:
+            matched = _generated_worktree_root(relative, path)
         if matched is None:
             return False, ()
         removable.add(matched)
     return True, tuple(sorted(removable, key=str))
 
 
-def _worktree_candidate(path: Path, branch: str) -> Candidate:
+def _generated_worktree_root(relative: Path, worktree: Path) -> Path | None:
+    """Return the exact generated root for an ignored path, if allowlisted."""
+    if relative.is_absolute() or ".." in relative.parts or not relative.parts:
+        return None
+    if relative.parts[0] != "platform":
+        return None
+    for dependency in WORKTREE_DEPS:
+        if relative == dependency or dependency in relative.parents:
+            return dependency
+    for generated_dir in ("__pycache__", ".ruff_cache"):
+        if generated_dir in relative.parts:
+            index = relative.parts.index(generated_dir)
+            return Path(*relative.parts[: index + 1])
+    if relative.name.endswith(".tsbuildinfo"):
+        try:
+            if stat.S_ISREG((worktree / relative).lstat().st_mode):
+                return relative
+        except OSError:
+            pass
+    return None
+
+
+def _is_disposable_generated_path(relative: Path) -> bool:
+    if relative.is_absolute() or ".." in relative.parts or not relative.parts:
+        return False
+    for dependency in WORKTREE_DEPS:
+        if relative == dependency or dependency in relative.parents:
+            return True
+    return (
+        relative.parts[0] == "platform"
+        and (
+            "__pycache__" in relative.parts
+            or ".ruff_cache" in relative.parts
+            or relative.name.endswith(".tsbuildinfo")
+        )
+    )
+
+
+def _tree_fingerprint(path: Path) -> str:
+    """Bind ignored generated state to a no-follow metadata inventory."""
+    try:
+        root_info = path.lstat()
+    except OSError as exc:
+        raise RetentionError("generated path unavailable") from exc
+    if root_info.st_uid != EXPECTED_OWNER_UID:
+        raise RetentionError("generated path metadata is unsafe")
+    device = root_info.st_dev
+    mount_points = _mount_points()
+    if _absolute_path(path) in mount_points:
+        raise RetentionError("generated path contains a mount point")
+    digest = hashlib.sha256()
+    if stat.S_ISREG(root_info.st_mode):
+        digest.update(
+            repr(
+                (
+                    ".",
+                    root_info.st_dev,
+                    root_info.st_ino,
+                    root_info.st_mode,
+                    root_info.st_uid,
+                    root_info.st_gid,
+                    root_info.st_nlink,
+                    root_info.st_size,
+                    root_info.st_mtime_ns,
+                    root_info.st_ctime_ns,
+                )
+            ).encode("ascii")
+        )
+        return digest.hexdigest()
+    if not stat.S_ISDIR(root_info.st_mode):
+        raise RetentionError("generated path metadata is unsafe")
+    stack = [path]
+    while stack:
+        current = stack.pop()
+        if _absolute_path(current) in mount_points:
+            raise RetentionError("generated path contains a mount point")
+        try:
+            with os.scandir(current) as iterator:
+                entries = sorted(iterator, key=lambda entry: entry.name)
+        except OSError as exc:
+            raise RetentionError("generated path changed during inventory") from exc
+        for entry in entries:
+            child = Path(entry.path)
+            relative = child.relative_to(path)
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except OSError as exc:
+                raise RetentionError("generated path changed during inventory") from exc
+            if info.st_uid != EXPECTED_OWNER_UID or info.st_dev != device:
+                raise RetentionError("generated path ownership or device is unsafe")
+            if _absolute_path(child) in mount_points:
+                raise RetentionError("generated path contains a mount point")
+            if (len(relative.parts) > 1 and entry.name == ".git") or entry.name.startswith(
+                ".env"
+            ):
+                raise RetentionError("generated path contains protected residual data")
+            fields = (
+                relative.as_posix(),
+                info.st_dev,
+                info.st_ino,
+                info.st_mode,
+                info.st_uid,
+                info.st_gid,
+                info.st_nlink,
+                info.st_size,
+                info.st_mtime_ns,
+                info.st_ctime_ns,
+            )
+            digest.update(repr(fields).encode("utf-8", errors="surrogateescape"))
+            if stat.S_ISDIR(info.st_mode):
+                stack.append(child)
+            elif stat.S_ISLNK(info.st_mode):
+                digest.update(os.fsencode(os.readlink(child)))
+            elif not stat.S_ISREG(info.st_mode):
+                raise RetentionError("generated path contains a special file")
+    return digest.hexdigest()
+
+
+def _tracked_env_template_blob(path: Path, expected_head: str) -> str:
+    """Require the one reviewed env template to match tree, index and bytes."""
+    def stat_record(info: os.stat_result) -> tuple[int, ...]:
+        return (
+            info.st_dev,
+            info.st_ino,
+            info.st_mode,
+            info.st_uid,
+            info.st_gid,
+            info.st_nlink,
+            info.st_size,
+            info.st_mtime_ns,
+            info.st_ctime_ns,
+        )
+
+    if re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", expected_head) is None:
+        raise RetentionError("tracked env template commit identity is invalid")
+    if (
+        _commit(expected_head, cwd=path) != expected_head
+        or _commit("HEAD", cwd=path) != expected_head
+    ):
+        raise RetentionError("tracked env template commit identity changed")
+    try:
+        root_info = path.lstat()
+    except OSError as exc:
+        raise RetentionError("tracked env template root is unavailable") from exc
+    if not stat.S_ISDIR(root_info.st_mode) or root_info.st_uid != EXPECTED_OWNER_UID:
+        raise RetentionError("tracked env template root metadata is unsafe")
+    platform_dir = path / "platform"
+    try:
+        platform_info = platform_dir.lstat()
+    except OSError as exc:
+        raise RetentionError("tracked env template parent is unavailable") from exc
+    if (
+        not stat.S_ISDIR(platform_info.st_mode)
+        or platform_info.st_uid != EXPECTED_OWNER_UID
+        or platform_info.st_dev != root_info.st_dev
+    ):
+        raise RetentionError("tracked env template parent metadata is unsafe")
+
+    relative = os.fsencode(TRACKED_ENV_TEMPLATE.as_posix())
+    tree_records = _run_git(
+        "--literal-pathspecs",
+        "ls-tree",
+        "-z",
+        "--full-tree",
+        expected_head,
+        "--",
+        TRACKED_ENV_TEMPLATE.as_posix(),
+        cwd=path,
+    ).split(b"\0")
+    index_records = _run_git(
+        "--literal-pathspecs",
+        "ls-files",
+        "--stage",
+        "-z",
+        "--",
+        TRACKED_ENV_TEMPLATE.as_posix(),
+        cwd=path,
+    ).split(b"\0")
+    tree_entries = [record for record in tree_records if record]
+    index_entries = [record for record in index_records if record]
+    if len(tree_entries) != 1 or len(index_entries) != 1:
+        raise RetentionError("tracked env template is absent or ambiguous")
+
+    try:
+        tree_metadata, tree_path = tree_entries[0].split(b"\t", 1)
+        tree_mode, tree_kind, tree_oid = tree_metadata.split(b" ")
+        index_metadata, index_path = index_entries[0].split(b"\t", 1)
+        index_mode, index_oid, index_stage = index_metadata.split(b" ")
+    except ValueError as exc:
+        raise RetentionError("tracked env template Git metadata is malformed") from exc
+    if (
+        tree_path != relative
+        or index_path != relative
+        or tree_mode != TRACKED_ENV_TEMPLATE_MODE
+        or index_mode != TRACKED_ENV_TEMPLATE_MODE
+        or tree_kind != b"blob"
+        or index_stage != b"0"
+        or tree_oid != index_oid
+        or re.fullmatch(rb"(?:[0-9a-f]{40}|[0-9a-f]{64})", tree_oid) is None
+    ):
+        raise RetentionError("tracked env template differs from its clean tree entry")
+
+    template = path / TRACKED_ENV_TEMPLATE
+    try:
+        path_info = template.lstat()
+        if (
+            not stat.S_ISREG(path_info.st_mode)
+            or path_info.st_uid != EXPECTED_OWNER_UID
+            or stat.S_IMODE(path_info.st_mode) != 0o644
+            or path_info.st_nlink != 1
+            or path_info.st_dev != root_info.st_dev
+            or path_info.st_size > TRACKED_ENV_TEMPLATE_MAX_BYTES
+        ):
+            raise RetentionError("tracked env template metadata is unsafe")
+        flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW
+        descriptor = os.open(template, flags)
+        try:
+            opened = os.fstat(descriptor)
+            if (
+                not stat.S_ISREG(opened.st_mode)
+                or (opened.st_dev, opened.st_ino)
+                != (path_info.st_dev, path_info.st_ino)
+                or opened.st_uid != EXPECTED_OWNER_UID
+                or stat.S_IMODE(opened.st_mode) != 0o644
+                or opened.st_nlink != 1
+                or opened.st_dev != root_info.st_dev
+                or opened.st_size > TRACKED_ENV_TEMPLATE_MAX_BYTES
+            ):
+                raise RetentionError("tracked env template changed during validation")
+            with os.fdopen(descriptor, "rb", closefd=False) as stream:
+                content = stream.read(TRACKED_ENV_TEMPLATE_MAX_BYTES + 1)
+            after = os.fstat(descriptor)
+            if (
+                len(content) != opened.st_size
+                or len(content) > TRACKED_ENV_TEMPLATE_MAX_BYTES
+                or (
+                    after.st_dev,
+                    after.st_ino,
+                    after.st_mode,
+                    after.st_uid,
+                    after.st_nlink,
+                    after.st_size,
+                    after.st_mtime_ns,
+                    after.st_ctime_ns,
+                )
+                != (
+                    opened.st_dev,
+                    opened.st_ino,
+                    opened.st_mode,
+                    opened.st_uid,
+                    opened.st_nlink,
+                    opened.st_size,
+                    opened.st_mtime_ns,
+                    opened.st_ctime_ns,
+                )
+            ):
+                raise RetentionError("tracked env template changed during validation")
+        finally:
+            os.close(descriptor)
+        current_root = path.lstat()
+        current_platform = platform_dir.lstat()
+        current = template.lstat()
+        if (
+            stat_record(current_root) != stat_record(root_info)
+            or stat_record(current_platform) != stat_record(platform_info)
+            or stat_record(current) != stat_record(opened)
+            or current.st_dev != root_info.st_dev
+            or current_platform.st_dev != root_info.st_dev
+        ):
+            raise RetentionError("tracked env template path changed during validation")
+    except OSError as exc:
+        raise RetentionError("tracked env template is unavailable") from exc
+
+    hashed = _run_git(
+        "hash-object", "--no-filters", "--stdin", cwd=path, input_bytes=content
+    )
+    object_id = hashed.strip()
+    if object_id != tree_oid:
+        raise RetentionError("tracked env template bytes differ from the bound commit")
+    return object_id.decode("ascii")
+
+
+def _validate_worktree_contents(
+    path: Path, *, expected_head: str | None = None
+) -> None:
+    """Reject secret, nested-repository, external-link and cross-device content."""
+    root = path.resolve(strict=True)
+    device = path.lstat().st_dev
+    mount_points = _mount_points()
+    if _absolute_path(path) in mount_points:
+        raise RetentionError("worktree contains a mount point")
+    stack = [path]
+    while stack:
+        current = stack.pop()
+        if _absolute_path(current) in mount_points:
+            raise RetentionError("worktree contains a mount point")
+        with os.scandir(current) as iterator:
+            entries = list(iterator)
+        for entry in entries:
+            info = entry.stat(follow_symlinks=False)
+            child = Path(entry.path)
+            relative = child.relative_to(path)
+            if info.st_dev != device:
+                raise RetentionError("worktree crosses filesystem boundary")
+            if _absolute_path(child) in mount_points:
+                raise RetentionError("worktree contains a mount point")
+            if len(relative.parts) > 1 and entry.name == ".git":
+                raise RetentionError("worktree contains protected residual data")
+            if entry.name.startswith(".env") and relative != TRACKED_ENV_TEMPLATE:
+                raise RetentionError("worktree contains protected residual data")
+            if entry.name == ".env.platform.example" and (
+                relative != TRACKED_ENV_TEMPLATE or expected_head is None
+            ):
+                raise RetentionError("worktree contains protected residual data")
+            if stat.S_ISDIR(info.st_mode):
+                stack.append(child)
+            elif stat.S_ISLNK(info.st_mode):
+                if not _is_disposable_generated_path(relative):
+                    try:
+                        resolved = child.resolve(strict=True)
+                        resolved.relative_to(root)
+                    except (OSError, ValueError) as exc:
+                        raise RetentionError("worktree contains an external symlink") from exc
+            elif not stat.S_ISREG(info.st_mode):
+                raise RetentionError("worktree contains a special file")
+    if expected_head is not None:
+        _tracked_env_template_blob(path, expected_head)
+
+
+def _commit(revision: str, *, cwd: Path | None = None) -> str:
+    try:
+        value = _run_git(
+            "rev-parse", "--verify", f"{revision}^{{commit}}", cwd=cwd or MAIN_CHECKOUT
+        )
+    except RetentionError:
+        raise
+    commit = value.decode("ascii", errors="strict").strip()
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit):
+        raise RetentionError("git commit identity unavailable")
+    return commit
+
+
+def _is_ancestor(ancestor: str, descendant: str) -> bool:
+    result = subprocess.run(
+        ["git", "-C", str(MAIN_CHECKOUT), "merge-base", "--is-ancestor", ancestor, descendant],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    if result.returncode not in {0, 1}:
+        raise RetentionError("git ancestry check failed")
+    return result.returncode == 0
+
+
+def _revalidate_worktree_binding(candidate: Candidate) -> None:
+    branch = candidate.worktree_branch
+    branch_commit = candidate.worktree_commit
+    target_commit = candidate.integration_target_commit
+    if (
+        branch is None
+        or branch_commit is None
+        or target_commit is None
+        or not _managed_worktree(candidate.path)
+        or (candidate.path, branch, False) not in _worktree_records()
+        or not _same_common_directory(candidate.path)
+        or _commit(f"refs/heads/{branch}") != branch_commit
+        or _commit("HEAD", cwd=candidate.path) != branch_commit
+        or _commit("refs/remotes/origin/dev") != target_commit
+            or not _is_ancestor(branch_commit, target_commit)
+    ):
+        raise RetentionError("worktree integration identity changed")
+
+
+def _revalidate_generated_state(
+    candidate: Candidate,
+    dependencies: tuple[Path, ...],
+    *,
+    exact: bool = True,
+) -> None:
+    expected = dict(candidate.worktree_generated_fingerprints)
+    if (exact and set(expected) != set(dependencies)) or not set(dependencies).issubset(
+        expected
+    ):
+        raise RetentionError("worktree generated state changed")
+    for dependency in dependencies:
+        if _tree_fingerprint(candidate.path / dependency) != expected[dependency]:
+            raise RetentionError("worktree generated state changed")
+
+
+def _worktree_candidate(
+    path: Path,
+    branch: str,
+    branch_commit: str,
+    target_commit: str,
+    dependencies: tuple[Path, ...],
+) -> Candidate:
+    _validate_worktree_contents(path, expected_head=branch_commit)
     allocated = _tree_allocated_bytes(path)
-    return Candidate("linked_worktrees", path, _identity(path), allocated, branch)
+    return Candidate(
+        "linked_worktrees",
+        path,
+        _identity(path),
+        allocated,
+        branch,
+        branch_commit,
+        target_commit,
+        tuple(
+            (dependency, _tree_fingerprint(path / dependency))
+            for dependency in dependencies
+        ),
+    )
 
 
 def build_plan(
@@ -333,6 +834,7 @@ def build_plan(
         "dirty_or_unknown_worktrees": 0,
         "locked_worktrees": 0,
         "detached_worktrees": 0,
+        "unintegrated_worktrees": 0,
     }
     worktree_counts = {"registered_extra": 0, "unregistered_directories": 0}
 
@@ -424,6 +926,10 @@ def build_plan(
                 candidates.append(candidate)
 
     main_real = MAIN_CHECKOUT.resolve(strict=True)
+    try:
+        integration_target = _commit("refs/remotes/origin/dev")
+    except RetentionError:
+        integration_target = None
     registered: set[Path] = {main_real}
     for path, branch, locked in _worktree_records():
         try:
@@ -445,14 +951,25 @@ def build_plan(
             if not _same_common_directory(path):
                 skipped["dirty_or_unknown_worktrees"] += 1
                 continue
-            clean, _ = _worktree_status(path)
+            clean, dependencies = _worktree_status(path)
             if not clean:
                 skipped["dirty_or_unknown_worktrees"] += 1
+                continue
+            if integration_target is None:
+                skipped["unintegrated_worktrees"] += 1
+                continue
+            branch_commit = _commit(f"refs/heads/{branch}")
+            if branch_commit != _commit("HEAD", cwd=path) or not _is_ancestor(
+                branch_commit, integration_target
+            ):
+                skipped["unintegrated_worktrees"] += 1
                 continue
             if process_references(path):
                 skipped["busy"] += 1
                 continue
-            candidate = _worktree_candidate(path, branch)
+            candidate = _worktree_candidate(
+                path, branch, branch_commit, integration_target, dependencies
+            )
         except (OSError, RetentionError):
             skipped["unsafe"] += 1
             continue
@@ -465,7 +982,14 @@ def build_plan(
             if (
                 not child.is_dir()
                 or child.is_symlink()
-                or (pattern is not None and not child.name.startswith(pattern))
+                or (
+                    pattern == "linked-worktrees"
+                    and not _managed_worktree(child)
+                )
+                or (
+                    pattern not in {None, "linked-worktrees"}
+                    and not child.name.startswith(pattern)
+                )
             ):
                 continue
             try:
@@ -498,17 +1022,37 @@ def _revalidate(candidate: Candidate) -> None:
 def _remove_candidate(candidate: Candidate) -> int:
     _revalidate(candidate)
     if candidate.category == "linked_worktrees":
+        _revalidate_worktree_binding(candidate)
         clean, deps = _worktree_status(candidate.path)
-        if not clean or candidate.worktree_branch is None:
+        if not clean:
             raise RetentionError("worktree changed before removal")
+        _validate_worktree_contents(
+            candidate.path, expected_head=candidate.worktree_commit
+        )
+        _revalidate_generated_state(candidate, deps)
+        expected_fingerprints = dict(candidate.worktree_generated_fingerprints)
         for dependency in deps:
             path = candidate.path / dependency
             if path.exists() or path.is_symlink():
-                dependency_candidate = _candidate("worktree_dependency", path)
-                if dependency_candidate is None:
+                info = path.lstat()
+                if info.st_uid != EXPECTED_OWNER_UID:
                     raise RetentionError("worktree dependency metadata is unsafe")
-                _revalidate(dependency_candidate)
-                shutil.rmtree(path)
+                _revalidate_generated_state(candidate, (dependency,), exact=False)
+                if stat.S_ISDIR(info.st_mode):
+                    dependency_candidate = _candidate("worktree_dependency", path)
+                    if dependency_candidate is None:
+                        raise RetentionError("worktree dependency metadata is unsafe")
+                    _revalidate(dependency_candidate)
+                    if _tree_fingerprint(path) != expected_fingerprints[dependency]:
+                        raise RetentionError("worktree generated state changed")
+                    shutil.rmtree(path)
+                elif stat.S_ISREG(info.st_mode):
+                    if _tree_fingerprint(path) != expected_fingerprints[dependency]:
+                        raise RetentionError("worktree generated state changed")
+                    path.unlink()
+                else:
+                    raise RetentionError("worktree dependency metadata is unsafe")
+        _revalidate_worktree_binding(candidate)
         _run_git("worktree", "remove", str(candidate.path), cwd=MAIN_CHECKOUT)
         return candidate.allocated_bytes
     shutil.rmtree(candidate.path)

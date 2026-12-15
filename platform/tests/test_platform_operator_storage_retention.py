@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -187,13 +188,26 @@ class OperatorStorageRetentionTests(unittest.TestCase):
         self.configure_roots()
         worktree = self.root / "managed-worktree"
         self.make_tree(worktree)
+        template = worktree / retention.TRACKED_ENV_TEMPLATE
+        template.parent.mkdir(parents=True)
+        template.write_bytes(b"# synthetic tracked template\n")
+        template.chmod(0o644)
         with (
             mock.patch.object(retention, "_managed_worktree", return_value=True),
             mock.patch.object(retention, "MAIN_CHECKOUT", self.checkout),
             mock.patch.object(retention, "_worktree_records", return_value=[(worktree, "task-branch", False)]),
             mock.patch.object(retention, "_same_common_directory", return_value=True),
             mock.patch.object(retention, "_worktree_status", return_value=(True, ())),
+            mock.patch.object(retention, "_tracked_env_template_blob", return_value="b" * 40),
             mock.patch.object(retention, "process_references", return_value=False),
+            mock.patch.object(
+                retention,
+                "_commit",
+                side_effect=lambda revision, cwd=retention.MAIN_CHECKOUT: "b" * 40
+                if revision in {"refs/heads/task-branch", "HEAD"}
+                else "a" * 40,
+            ),
+            mock.patch.object(retention, "_is_ancestor", return_value=True),
         ):
             candidates, _, summary = retention.build_plan()
         self.assertIn(worktree, {candidate.path for candidate in candidates})
@@ -226,15 +240,38 @@ class OperatorStorageRetentionTests(unittest.TestCase):
         self.assertEqual(skipped["locked_worktrees"], 1)
 
     def test_worktree_managed_prefixes_are_explicit(self) -> None:
+        tmp_root = self.root / "tmp"
+        tmp_root.mkdir()
+        protected = tmp_root / "oldsparky-p-candidate-c29"
         for value in (
             "/root/old_sparky-task",
             "/root/oldsparky-worktrees/anything",
             "/root/.codex/worktrees/backup-task",
             "/dev/shm/oldsparky-task",
+            str(tmp_root / "oldsparky-c-candidate"),
+            str(tmp_root / "oldsparky-p-candidate"),
+            str(tmp_root / "oldsparky-p-candidate-c6"),
+            str(tmp_root / "oldsparky-p-candidate-c9"),
         ):
-            self.assertTrue(retention._managed_worktree(Path(value)), value)
+            with (
+                mock.patch.object(retention, "TMP_ROOT", tmp_root),
+                mock.patch.object(retention, "PROTECTED_TMP_WORKTREES", {protected}),
+                mock.patch.object(retention, "_protected_worktree_identity", return_value=None),
+            ):
+                self.assertTrue(retention._managed_worktree(Path(value)), value)
+        self.assertFalse(
+            retention._managed_worktree(tmp_root / "oldsparky-p-candidate-c10")
+        )
+        with (
+            mock.patch.object(retention, "TMP_ROOT", tmp_root),
+            mock.patch.object(retention, "PROTECTED_TMP_WORKTREES", {protected}),
+            mock.patch.object(retention, "_protected_worktree_identity", return_value=None),
+        ):
+            self.assertFalse(retention._managed_worktree(protected))
         for value in (
             "/tmp/oldsparky-unregistered",
+            "/tmp/oldsparky-c-candidate-extra",
+            "/tmp/oldsparky-p-candidate-c999",
             "/root/old_sparky",
             "/root/random-project",
             "/dev/shm/other-project",
@@ -259,6 +296,243 @@ class OperatorStorageRetentionTests(unittest.TestCase):
             clean, deps = retention._worktree_status(worktree)
         self.assertFalse(clean)
         self.assertEqual(deps, ())
+
+    def test_worktree_rejects_mountpoints_nested_git_and_secret_residuals(self) -> None:
+        worktree = self.root / "worktree"
+        nested = worktree / "platform/output"
+        nested.mkdir(parents=True)
+        with mock.patch.object(
+            retention, "_mount_points", return_value={str(nested)}
+        ), self.assertRaisesRegex(retention.RetentionError, "mount point"):
+            retention._tree_allocated_bytes(worktree, owner_uid=self.owner_uid)
+
+        with mock.patch.object(retention, "_mount_points", return_value=set()):
+            (nested / ".git").mkdir()
+            with self.assertRaisesRegex(retention.RetentionError, "protected residual"):
+                retention._validate_worktree_contents(worktree)
+            (nested / ".git").rmdir()
+            (nested / ".env.local").write_text("private", encoding="ascii")
+            with self.assertRaisesRegex(retention.RetentionError, "protected residual"):
+                retention._validate_worktree_contents(worktree)
+
+        root_info = worktree.lstat()
+
+        class ForeignEntry:
+            name = "foreign"
+            path = str(worktree / name)
+
+            def stat(self, *, follow_symlinks: bool = True):
+                return type(
+                    "Info",
+                    (),
+                    {
+                        "st_mode": 0o100644,
+                        "st_uid": self_owner + 1,
+                        "st_dev": root_info.st_dev,
+                        "st_blocks": 1,
+                    },
+                )()
+
+        self_owner = self.owner_uid
+        with (
+            mock.patch.object(retention, "_mount_points", return_value=set()),
+            mock.patch.object(retention.os, "scandir", return_value=[ForeignEntry()]),
+            self.assertRaisesRegex(retention.RetentionError, "ownership or device"),
+        ):
+            retention._tree_allocated_bytes(worktree, owner_uid=self.owner_uid)
+
+    def test_protected_candidate_aliases_are_never_managed(self) -> None:
+        tmp_root = self.root / "tmp"
+        protected = tmp_root / "oldsparky-p-candidate-c29"
+        protected.mkdir(parents=True)
+        alias = tmp_root / "oldsparky-p-candidate"
+        alias.symlink_to(protected, target_is_directory=True)
+        with (
+            mock.patch.object(retention, "TMP_ROOT", tmp_root),
+            mock.patch.object(retention, "PROTECTED_TMP_WORKTREES", {protected}),
+        ):
+            self.assertFalse(retention._managed_worktree(alias))
+
+        identity_alias = tmp_root / "oldsparky-c-candidate"
+        identity_alias.mkdir()
+        with (
+            mock.patch.object(retention, "TMP_ROOT", tmp_root),
+            mock.patch.object(retention, "PROTECTED_TMP_WORKTREES", {protected}),
+            mock.patch.object(
+                retention,
+                "_protected_worktree_identity",
+                return_value=(identity_alias.stat().st_dev, identity_alias.stat().st_ino),
+            ),
+        ):
+            self.assertFalse(retention._managed_worktree(identity_alias))
+
+    def test_worktree_generated_outputs_are_exact_and_unknown_ignored_data_blocks(self) -> None:
+        worktree = self.root / "worktree"
+        web = worktree / "platform/apps/platform_web"
+        (web / "node_modules").mkdir(parents=True)
+        (web / ".next").mkdir()
+        (web / "tsconfig.tsbuildinfo").write_text("generated", encoding="ascii")
+        python_cache = worktree / "platform/tools/__pycache__"
+        python_cache.mkdir(parents=True)
+        ruff_cache = worktree / "platform/.ruff_cache"
+        ruff_cache.mkdir()
+        ignored = (
+            b"!! platform/apps/platform_web/node_modules/\0"
+            b"!! platform/apps/platform_web/.next/\0"
+            b"!! platform/apps/platform_web/tsconfig.tsbuildinfo\0"
+            b"!! platform/tools/__pycache__/\0"
+            b"!! platform/.ruff_cache/\0"
+        )
+        with mock.patch.object(retention, "_run_git", return_value=ignored):
+            clean, deps = retention._worktree_status(worktree)
+        self.assertTrue(clean)
+        self.assertEqual(
+            set(deps),
+            {
+                Path("platform/apps/platform_web/node_modules"),
+                Path("platform/apps/platform_web/.next"),
+                Path("platform/apps/platform_web/tsconfig.tsbuildinfo"),
+                Path("platform/tools/__pycache__"),
+                Path("platform/.ruff_cache"),
+            },
+        )
+        with mock.patch.object(
+            retention, "_run_git", return_value=ignored + b"!! .env.local\0"
+        ):
+            clean, deps = retention._worktree_status(worktree)
+        self.assertFalse(clean)
+        self.assertEqual(deps, ())
+
+    def test_worktree_requires_published_ancestor_and_local_target_ref(self) -> None:
+        self.configure_roots()
+        worktree = self.root / "managed-worktree"
+        self.make_tree(worktree)
+        template = worktree / retention.TRACKED_ENV_TEMPLATE
+        template.parent.mkdir(parents=True)
+        template.write_bytes(b"# synthetic tracked template\n")
+        records = [(worktree, "task-branch", False)]
+        commits = {
+            "refs/remotes/origin/dev": "a" * 40,
+            "refs/heads/task-branch": "b" * 40,
+            "HEAD": "b" * 40,
+        }
+        with (
+            mock.patch.object(retention, "_managed_worktree", return_value=True),
+            mock.patch.object(retention, "MAIN_CHECKOUT", self.checkout),
+            mock.patch.object(retention, "_worktree_records", return_value=records),
+            mock.patch.object(retention, "_same_common_directory", return_value=True),
+            mock.patch.object(retention, "_worktree_status", return_value=(True, ())),
+            mock.patch.object(retention, "_tracked_env_template_blob", return_value="b" * 40),
+            mock.patch.object(retention, "process_references", return_value=False),
+            mock.patch.object(
+                retention,
+                "_commit",
+                side_effect=lambda revision, cwd=retention.MAIN_CHECKOUT: commits.get(revision),
+            ),
+        ):
+            with mock.patch.object(retention, "_is_ancestor", return_value=False):
+                candidates, skipped, _ = retention.build_plan()
+            self.assertNotIn(worktree, {candidate.path for candidate in candidates})
+            self.assertEqual(skipped["unintegrated_worktrees"], 1)
+            with mock.patch.object(retention, "_is_ancestor", return_value=True):
+                candidates, skipped, _ = retention.build_plan()
+            self.assertIn(worktree, {candidate.path for candidate in candidates})
+            self.assertEqual(skipped["unintegrated_worktrees"], 0)
+            commits.pop("refs/remotes/origin/dev")
+            candidates, skipped, _ = retention.build_plan()
+        self.assertNotIn(worktree, {candidate.path for candidate in candidates})
+        self.assertEqual(skipped["unintegrated_worktrees"], 1)
+
+    def test_exact_candidate_closeout_removes_worktree_and_preserves_branch_ref(self) -> None:
+        checkout = self.root / "checkout"
+        checkout.mkdir()
+
+        def git(*args: str, cwd: Path = checkout) -> str:
+            result = subprocess.run(
+                ["git", "-C", str(cwd), *args],
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            return result.stdout.strip()
+
+        git("init", "-b", "dev")
+        git("config", "user.name", "Retention Test")
+        git("config", "user.email", "retention@example.invalid")
+        (checkout / ".gitignore").write_text(
+            "platform/.ruff_cache/\n"
+            "platform/.venv_platform/\n"
+            "platform/apps/platform_web/.next/\n"
+            "platform/apps/platform_web/node_modules/\n"
+            "platform/apps/platform_web/*.tsbuildinfo\n",
+            encoding="ascii",
+        )
+        (checkout / "README.md").write_text("source", encoding="ascii")
+        template = checkout / retention.TRACKED_ENV_TEMPLATE
+        template.parent.mkdir(parents=True)
+        template.write_bytes(b"# synthetic tracked template\n")
+        template.chmod(0o644)
+        git("add", ".gitignore", "README.md", retention.TRACKED_ENV_TEMPLATE.as_posix())
+        git("commit", "-m", "seed")
+        commit = git("rev-parse", "HEAD")
+        git("update-ref", "refs/remotes/origin/dev", commit)
+        worktree = self.root / "tmp" / "oldsparky-c-candidate"
+        worktree.parent.mkdir()
+        git("worktree", "add", "-b", "candidate-c", str(worktree), commit)
+        (worktree / retention.TRACKED_ENV_TEMPLATE).chmod(0o644)
+        cache = worktree / "platform/.ruff_cache"
+        cache.mkdir(parents=True)
+        (cache / "cache.bin").write_bytes(b"generated")
+        venv_python = worktree / "platform/.venv_platform/bin/python"
+        venv_python.parent.mkdir(parents=True)
+        venv_python.symlink_to("/usr/bin/python3")
+        web_outputs = worktree / "platform/apps/platform_web"
+        (web_outputs / ".next/cache").mkdir(parents=True)
+        (web_outputs / ".next/cache/build.bin").write_bytes(b"generated")
+        (web_outputs / "node_modules/example").mkdir(parents=True)
+        (web_outputs / "node_modules/example/package.json").write_text(
+            "{}", encoding="ascii"
+        )
+        build_info = web_outputs / "tsconfig.tsbuildinfo"
+        build_info.write_text("generated", encoding="ascii")
+
+        with (
+            mock.patch.object(retention, "MAIN_CHECKOUT", checkout),
+            mock.patch.object(retention, "EXPECTED_OWNER_UID", os.geteuid()),
+            mock.patch.object(retention, "process_references", return_value=False),
+            mock.patch.object(retention, "_managed_worktree", return_value=True),
+        ):
+            template_info = (worktree / retention.TRACKED_ENV_TEMPLATE).lstat()
+            self.assertEqual(template_info.st_uid, os.geteuid())
+            self.assertEqual(retention.stat.S_IMODE(template_info.st_mode), 0o644)
+            self.assertEqual(template_info.st_nlink, 1)
+            self.assertEqual(template_info.st_dev, worktree.lstat().st_dev)
+            self.assertLessEqual(
+                template_info.st_size, retention.TRACKED_ENV_TEMPLATE_MAX_BYTES
+            )
+            clean, dependencies = retention._worktree_status(worktree)
+            self.assertTrue(clean)
+            candidate = retention._worktree_candidate(
+                worktree, "candidate-c", commit, commit, dependencies
+            )
+            (web_outputs / ".next/cache/build.bin").write_bytes(b"changed")
+            with self.assertRaisesRegex(retention.RetentionError, "generated state changed"):
+                retention._remove_candidate(candidate)
+            self.assertTrue(worktree.exists())
+            candidate = retention._worktree_candidate(
+                worktree, "candidate-c", commit, commit, dependencies
+            )
+            retention._remove_candidate(candidate)
+
+        self.assertFalse(worktree.exists())
+        self.assertEqual(
+            git("show-ref", "--hash", "--verify", "refs/heads/candidate-c"), commit
+        )
+        self.assertNotIn(str(worktree), git("worktree", "list", "--porcelain"))
+        self.assertFalse(venv_python.exists() or venv_python.is_symlink())
+        self.assertFalse(build_info.exists())
+        self.assertTrue(Path("/usr/bin/python3").exists())
 
 
 if __name__ == "__main__":

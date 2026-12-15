@@ -75,8 +75,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--keep",
         type=int,
-        default=5,
-        help="Keep this many newest releases in addition to protected symlink targets.",
+        default=2,
+        help=(
+            "Keep this many newest releases in addition to protected current/previous "
+            "targets, required pins and the validated shared-venv origin."
+        ),
     )
     parser.add_argument(
         "--min-age-days",
