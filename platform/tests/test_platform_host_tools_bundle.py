@@ -4494,6 +4494,21 @@ class HostToolsBundleTests(unittest.TestCase):
             for relative_path, expected_mode in indexed_modes.items():
                 (fixture / relative_path).chmod(expected_mode)
             payload["host_tools_sha"] = generation_base
+            if not base_available:
+                # The shallow checkout may not contain the deployed pin's
+                # commit. Its synthetic baseline must still bind the exact
+                # cloned source bytes and tracked modes, rather than pairing
+                # current C source with stale historical closure digests.
+                payload["closure"] = [
+                    {
+                        "mode": indexed_modes[relative_path],
+                        "path": relative_path,
+                        "sha256": hashlib.sha256(
+                            (fixture / relative_path).read_bytes()
+                        ).hexdigest(),
+                    }
+                    for relative_path in closure_paths
+                ]
             contract_path.write_text(
                 json.dumps(payload, indent=2, sort_keys=True) + "\n",
                 encoding="utf-8",
