@@ -7277,11 +7277,13 @@ fail 'private lock detail must not cross the public channel'
             )
 
             stuck_candidate = root / "stuck-candidate"
+            stuck_candidate_ready = root / "stuck-candidate-ready"
             stuck_candidate.write_text(
                 "#!/usr/bin/env bash\n"
                 "exec /usr/bin/python3 - <<'PYSTUCK'\n"
                 "import signal, time\n"
                 "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                f"open({str(stuck_candidate_ready)!r}, 'x').close()\n"
                 "while True: time.sleep(1)\n"
                 "PYSTUCK\n",
                 encoding="ascii",
@@ -7300,6 +7302,21 @@ fail 'private lock detail must not cross the public channel'
             self.assertIn(killpg_marker, bounded_reap_runner)
             bounded_reap_runner = bounded_reap_runner.replace(
                 killpg_marker,
+                # Freeze only the test runner's capture clock until the child
+                # confirms it installed its SIGTERM handler. This preserves
+                # the 0.3s cleanup budget while removing a scheduler race where
+                # SIGTERM could arrive before the child starts.
+                "real_monotonic = time.monotonic\n"
+                "capture_clock_origin = real_monotonic()\n"
+                "capture_ready_at = None\n"
+                "def synchronized_monotonic():\n"
+                "    global capture_ready_at\n"
+                f"    if not os.path.exists({str(stuck_candidate_ready)!r}):\n"
+                "        return capture_clock_origin\n"
+                "    if capture_ready_at is None:\n"
+                "        capture_ready_at = real_monotonic()\n"
+                "    return capture_clock_origin + real_monotonic() - capture_ready_at\n"
+                "time.monotonic = synchronized_monotonic\n"
                 "real_killpg = os.killpg\n"
                 "kill_seen = False\n"
                 "def injected_killpg(pgid, signum):\n"
@@ -7331,6 +7348,7 @@ fail 'private lock detail must not cross the public channel'
             )
             unreaped_metadata = json.loads((unreaped_dir / "candidate.json").read_text())
             self.assertTrue(unreaped_metadata["candidate_started"])
+            self.assertTrue(stuck_candidate_ready.is_file())
             self.assertIsNone(unreaped_metadata["candidate_exit_status"])
             self.assertFalse(unreaped_metadata["candidate_child_reaped"])
             self.assertTrue(unreaped_metadata["candidate_child_reap_failed"])
