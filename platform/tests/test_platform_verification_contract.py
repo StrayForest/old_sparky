@@ -2709,13 +2709,16 @@ class PlatformVerificationContractTests(unittest.TestCase):
     def test_canonical_test_runner_honors_explicit_ci_venv_dir(self) -> None:
         """The documented locked CI venv reaches the canonical shell runner."""
 
-        repo_root = Path(__file__).resolve().parents[2]
-        runner = repo_root / "platform/tools/platform_run_tests.sh"
-        with tempfile.TemporaryDirectory(
-            prefix=".tmp-platform-ci-venv-runner-", dir=repo_root / "platform"
-        ) as directory:
+        source_platform_root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory(prefix="platform-ci-venv-runner-") as directory:
             temp_root = Path(directory)
-            ci_venv = temp_root / "ci-venv"
+            platform_root = temp_root / "platform"
+            tools_root = platform_root / "tools"
+            tools_root.mkdir(parents=True)
+            for name in ("platform_run_tests.sh", "platform_runtime_common.sh"):
+                shutil.copy2(source_platform_root / "tools" / name, tools_root / name)
+            runner = tools_root / "platform_run_tests.sh"
+            ci_venv = platform_root / "ci-venv"
             fake_python = ci_venv / "bin" / "python"
             fake_python.parent.mkdir(parents=True)
             fake_python.write_text(
@@ -2739,14 +2742,14 @@ class PlatformVerificationContractTests(unittest.TestCase):
                     "PLATFORM_DB_SCHEMA": "platform",
                     "PLATFORM_REDIS_URL": "redis://127.0.0.1:6379/15",
                     "PLATFORM_ENV_FILE": str(temp_root / "missing.env"),
-                    "PLATFORM_CI_VENV_DIR": str(ci_venv.relative_to(repo_root / "platform")),
+                    "PLATFORM_CI_VENV_DIR": str(ci_venv.relative_to(platform_root)),
                     "PLATFORM_PYTHON_BIN": "/untrusted/ignored/python",
                     "PLATFORM_TEST_PYTHON_LOG": str(log_path),
                 }
             )
             result = subprocess.run(
                 [str(runner), "--contour", "backend", "--component-dir", str(temp_root / "components")],
-                cwd=repo_root / "platform",
+                cwd=platform_root,
                 env=env,
                 capture_output=True,
                 text=True,
@@ -2759,15 +2762,15 @@ class PlatformVerificationContractTests(unittest.TestCase):
             self.assertGreaterEqual(len(invocations), 2)
             self.assertTrue(all(path == str(fake_python) for path in invocations))
 
-            missing_venv = temp_root / "missing-python-venv"
+            missing_venv = platform_root / "missing-python-venv"
             missing_venv.mkdir()
             blocked_env = dict(env)
             blocked_env["PLATFORM_CI_VENV_DIR"] = str(
-                missing_venv.relative_to(repo_root / "platform")
+                missing_venv.relative_to(platform_root)
             )
             blocked = subprocess.run(
                 [str(runner), "--contour", "backend"],
-                cwd=repo_root / "platform",
+                cwd=platform_root,
                 env=blocked_env,
                 capture_output=True,
                 text=True,
