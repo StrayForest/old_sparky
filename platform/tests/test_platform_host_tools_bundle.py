@@ -2661,6 +2661,102 @@ class HostToolsBundleTests(unittest.TestCase):
                 self.assertIs(type(baseline[key]), int)
                 self.assertGreaterEqual(baseline[key], 0)
 
+    def test_incident_predecessor_proof_is_fixed_read_only_and_closed(self) -> None:
+        baseline = {
+            "schema": 1,
+            "source_sha": dispatcher.INCIDENT_PREDECESSOR_SOURCE_SHA,
+            "release_slug": dispatcher.INCIDENT_PREDECESSOR_RELEASE_SLUG,
+            "release_json_sha256": dispatcher.INCIDENT_PREDECESSOR_RELEASE_JSON_SHA256,
+            "current_link_dev": 1,
+            "current_link_ino": 2,
+            "release_dev": 1,
+            "release_ino": 3,
+            "pending_operation": False,
+        }
+        expected = {
+            "schema": 1,
+            "status": "committed_host_predecessor",
+            "source_sha": dispatcher.INCIDENT_PREDECESSOR_SOURCE_SHA,
+            "release_slug": dispatcher.INCIDENT_PREDECESSOR_RELEASE_SLUG,
+            "release_json_sha256": dispatcher.INCIDENT_PREDECESSOR_RELEASE_JSON_SHA256,
+            "transaction_pending": False,
+            "historical_candidate_unit_config_reproducible": False,
+            "current_candidate_unit_config_validated": True,
+            "deploy_workflow_conclusion_attested": False,
+            "historical_closed_receipt_preimage_available": False,
+            "host_checks_passed": 14,
+            "preopen_checks_passed": 33,
+        }
+        for key in (
+            "archive_sha256", "candidate_receipt_sha256", "security_provenance_digest",
+            "baseline_archive_sha256", "baseline_receipt_sha256",
+            "baseline_compatibility_receipt_sha256", "closed_receipt_sha256",
+            "opened_receipt_sha256", "stage_receipt_sha256", "host_proof_sha256",
+            "preopen_smoke_sha256",
+        ):
+            expected[key] = "a" * 64
+        expected["historical_candidate_unit_config_sha256"] = (
+            "60340eaf8b124be7e071251bc54b2b97955db1a5cb55dbba7d96a5dc937b6299"
+        )
+        expected["current_candidate_unit_config_sha256"] = (
+            "a35a6bc156f6f3f380b95ec076e312059c740ebb42a52e7d98ff3694786bb226"
+        )
+        expected.update({
+            "outer_artifact_id": "123",
+            "outer_artifact_digest": "sha256:" + "b" * 64,
+            "security_run_id": "456",
+            "security_run_attempt": "1",
+            "baseline_source_sha": "c" * 40,
+            "baseline_release_slug": "gha-789-1-cccccccccccc",
+            "operation_id": "d" * 32,
+            "current_candidate_unit_config_host_tools_sha": "968017b49ddbd8b7acef64ab3cb6a94fc18b2c98",
+            "gate_closed_unix_ns": 100,
+            "gate_opened_unix_ns": 200,
+        })
+        helper_source = (
+            "def verify_historical_opened_gate_incident():\n"
+            f"    return {expected!r}\n"
+        ).encode("ascii")
+        output = BytesIO()
+        with (
+            patch.object(dispatcher.os, "geteuid", return_value=0),
+            patch.object(dispatcher, "_host_baseline_generation_ready", return_value=True),
+            patch.object(dispatcher, "_release_baseline", return_value=baseline),
+            patch.object(dispatcher, "_stable_host_file", return_value=helper_source),
+            patch.object(dispatcher.sys, "stdout", SimpleNamespace(buffer=output)),
+        ):
+            self.assertEqual(dispatcher.main(["host-active-predecessor-proof"]), 0)
+        self.assertEqual(json.loads(output.getvalue()), expected)
+        self.assertTrue(output.getvalue().endswith(b"\n"))
+        self.assertFalse(expected["deploy_workflow_conclusion_attested"])
+        self.assertFalse(expected["historical_closed_receipt_preimage_available"])
+
+    def test_incident_predecessor_proof_rejects_unexpected_baseline_or_helper_output(self) -> None:
+        baseline = {
+            "schema": 1,
+            "source_sha": dispatcher.INCIDENT_PREDECESSOR_SOURCE_SHA,
+            "release_slug": dispatcher.INCIDENT_PREDECESSOR_RELEASE_SLUG,
+            "release_json_sha256": dispatcher.INCIDENT_PREDECESSOR_RELEASE_JSON_SHA256,
+            "pending_operation": False,
+        }
+        helper_source = b"def verify_historical_opened_gate_incident():\n    return {}\n"
+        for baseline_override, helper_bytes in (
+            ({**baseline, "source_sha": "0" * 40}, helper_source),
+            (baseline, b"def verify_historical_opened_gate_incident():\n    return {}\n"),
+            ({**baseline, "pending_operation": True}, helper_source),
+        ):
+            with self.subTest(baseline=baseline_override, helper=helper_bytes):
+                with (
+                    patch.object(dispatcher.os, "geteuid", return_value=0),
+                    patch.object(dispatcher, "_host_baseline_generation_ready", return_value=True),
+                    patch.object(dispatcher, "_release_baseline", return_value=baseline_override),
+                    patch.object(dispatcher, "_stable_host_file", return_value=helper_bytes),
+                    redirect_stdout(StringIO()),
+                ):
+                    self.assertNotEqual(
+                        dispatcher.main(["host-active-predecessor-proof"]), 0
+                    )
+
     def test_release_validator_accepts_only_the_exact_legacy_runtime_layout(self) -> None:
         validator_path = TOOLS_ROOT / "platform_validate_release_artifact.py"
         namespace: dict[str, object] = {"__name__": "_release_validator_fixture"}

@@ -27,6 +27,11 @@ APP_DIR = Path("/opt/oldsparky/platform")
 PUBLIC_VHOST_PATH = Path("/etc/nginx/sites-available/deadlock-platform")
 PUBLIC_GATE_SNIPPET_PATH = Path("/etc/nginx/snippets/oldsparky-public-gate.conf")
 SYSTEMD_STATE_HELPER_PATH = Path(__file__).resolve().with_name("platform_release_systemd_state.py")
+INCIDENT_C968_TOOLS_DIR = Path(
+    "/opt/oldsparky/platform/shared/host-tools/968017b49ddbd8b7acef64ab3cb6a94fc18b2c98"
+)
+INCIDENT_P_RECORDED_UNIT_CONFIG_SHA256 = "60340eaf8b124be7e071251bc54b2b97955db1a5cb55dbba7d96a5dc937b6299"
+INCIDENT_P_CURRENT_UNIT_CONFIG_SHA256 = "a35a6bc156f6f3f380b95ec076e312059c740ebb42a52e7d98ff3694786bb226"
 MAX_RECEIPT_BYTES = 1_000_000
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 HEX_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -595,21 +600,105 @@ def _strict_json(raw: bytes, stage: str) -> dict[str, Any]:
     return value
 
 
-def _candidate_unit_config_digest(app_dir: Path) -> str:
+def _candidate_unit_config_digest(app_dir: Path, *, trusted_tools_dir: Path | None = None) -> str:
     module = runpy.run_path(str(SYSTEMD_STATE_HELPER_PATH))
-    return module["candidate_unit_config_digest"](app_dir)
+    if trusted_tools_dir is not None and trusted_tools_dir != INCIDENT_C968_TOOLS_DIR:
+        _stop("candidate_gate_unit_config_tools_identity_invalid")
+    return module["candidate_unit_config_digest"](app_dir, trusted_tools_dir=trusted_tools_dir)
+
+
+def _validated_incident_current_unit_config_digest(app_dir: Path) -> str:
+    """Validate the live P/C968 unit rows against reviewed immutable inputs."""
+    if app_dir != APP_DIR or INCIDENT_C968_TOOLS_DIR.name != "968017b49ddbd8b7acef64ab3cb6a94fc18b2c98":
+        _stop("candidate_gate_unit_config_tools_identity_invalid")
+    for path, expected_mode in (
+        (INCIDENT_C968_TOOLS_DIR.parent, 0o755),
+        (INCIDENT_C968_TOOLS_DIR, 0o555),
+    ):
+        try:
+            before = path.lstat()
+            after = path.lstat()
+        except OSError:
+            _stop("candidate_gate_unit_config_pinned_source_invalid")
+        if (
+            not stat.S_ISDIR(before.st_mode)
+            or before.st_uid != 0 or before.st_gid != 0
+            or stat.S_IMODE(before.st_mode) != expected_mode
+            or before.st_nlink < 2
+            or (before.st_dev, before.st_ino, before.st_ctime_ns, before.st_mtime_ns)
+            != (after.st_dev, after.st_ino, after.st_ctime_ns, after.st_mtime_ns)
+        ):
+            _stop("candidate_gate_unit_config_pinned_source_invalid")
+    manifest_path = INCIDENT_C968_TOOLS_DIR / "manifest.json"
+    manifest_raw = _read_root_private(manifest_path, limit=128_000, mode=0o444)
+    manifest_sha256 = "b008512fd0fc12c1133096f54b27fe6a320281364acd74457aa742d1b6cbeae6"
+    if hashlib.sha256(manifest_raw).hexdigest() != manifest_sha256:
+        _stop("candidate_gate_unit_config_pinned_manifest_invalid")
+    manifest = _strict_json(manifest_raw, "candidate_gate_unit_config_pinned_manifest_invalid")
+    helper_entry = next((
+        entry for entry in manifest.get("files", [])
+        if isinstance(entry, dict) and entry.get("path") == "platform_release_systemd_state.py"
+    ), None)
+    if (
+        manifest.get("generation") != INCIDENT_C968_TOOLS_DIR.name
+        or manifest.get("source_sha") != INCIDENT_C968_TOOLS_DIR.name
+        or not isinstance(helper_entry, dict)
+        or helper_entry.get("sha256") != "dae7641856a209961cd2f10d1e3881599abe200ed868fc4755b4d9a452ccc0a1"
+        or helper_entry.get("mode") != 0o555
+        or "platform_release_systemd_state.py" not in manifest.get("components", {}).get("candidate_release_control", [])
+    ):
+        _stop("candidate_gate_unit_config_pinned_manifest_invalid")
+    pinned_path = INCIDENT_C968_TOOLS_DIR / "platform_release_systemd_state.py"
+    pinned_raw = _read_root_private(pinned_path, limit=512_000, mode=0o555)
+    pinned_sha256 = "dae7641856a209961cd2f10d1e3881599abe200ed868fc4755b4d9a452ccc0a1"
+    if hashlib.sha256(pinned_raw).hexdigest() != pinned_sha256:
+        _stop("candidate_gate_unit_config_pinned_source_invalid")
+    pinned_namespace: dict[str, Any] = {
+        "__file__": str(pinned_path), "__name__": "_pinned_c968_systemd_state",
+    }
+    try:
+        exec(compile(pinned_raw, str(pinned_path), "exec"), pinned_namespace)
+        pinned_render = pinned_namespace["render_trusted_cloudflare_service"](app_dir)
+        live_cloudflare_raw = _read_root_private(
+            Path("/etc/systemd/system/deadlock-cloudflare-ips.service"),
+            limit=128_000,
+            mode=0o644,
+        )
+        current_module = runpy.run_path(str(SYSTEMD_STATE_HELPER_PATH))
+        current_render = current_module["render_trusted_cloudflare_service"](
+            app_dir, tools_dir=INCIDENT_C968_TOOLS_DIR,
+        )
+    except Exception:
+        _stop("candidate_gate_unit_config_pinned_source_invalid")
+    if live_cloudflare_raw != pinned_render or current_render != pinned_render:
+        _stop("candidate_gate_unit_config_cloudflare_template_invalid")
+    try:
+        digest = current_module["candidate_unit_config_digest"](
+            app_dir, trusted_tools_dir=INCIDENT_C968_TOOLS_DIR,
+        )
+    except Exception:
+        _stop("candidate_gate_unit_config_live_rows_invalid")
+    return digest
 
 
 def verify_opened_gate(*, app_dir: Path, source_sha: str, release_slug: str,
                        archive_sha256: str, candidate_receipt_sha256: str,
                        baseline_source_sha: str, baseline_release_slug: str,
                        baseline_archive_sha256: str, baseline_receipt_sha256: str,
-                       baseline_compatibility_receipt_sha256: str) -> dict[str, str]:
+                       baseline_compatibility_receipt_sha256: str,
+                       _allow_anchored_historical_closed_digest: bool = False,
+                       _historical_unit_config_tools_dir: Path | None = None) -> dict[str, str]:
     """Independently verify the durable opened gate after transaction cleanup."""
     if os.geteuid() != 0:
         _stop("candidate_gate_root_required")
     if app_dir != APP_DIR or not SHA_RE.fullmatch(source_sha):
         _stop("candidate_gate_expected_identity_invalid")
+    if _allow_anchored_historical_closed_digest and (
+        source_sha != "1b3b150bd0b6ff2f68b5a78e05b15715ed9ab91c"
+        or release_slug != "gha-49409072065-1-1b3b150bd0b6"
+        or _historical_unit_config_tools_dir != INCIDENT_C968_TOOLS_DIR
+    ):
+        _stop("candidate_gate_historical_digest_exception_identity_invalid")
     slug_match = SLUG_RE.fullmatch(release_slug)
     if slug_match is None or slug_match.group(3) != source_sha[:12]:
         _stop("candidate_gate_expected_identity_invalid")
@@ -645,7 +734,7 @@ def verify_opened_gate(*, app_dir: Path, source_sha: str, release_slug: str,
     }
     candidate_path = app_dir / "releases" / release_slug
     if (
-        set(gate) != gate_required
+        set(gate) not in (gate_required, gate_required | {"closing_intent_sha256"})
         or type(gate.get("schema_version")) is not int
         or gate.get("schema_version") != 2 or gate.get("state") != "opened"
         or gate.get("operation") != "install" or gate.get("app_dir") != str(app_dir)
@@ -710,11 +799,30 @@ def verify_opened_gate(*, app_dir: Path, source_sha: str, release_slug: str,
     closed = dict(gate)
     closed["state"] = "closed"
     for field in (
-        "closed_receipt_sha256", "opened_unix_ns", "candidate_vhost_identity",
+        "opened_unix_ns", "candidate_vhost_identity",
         "gate_snippet_open_identity", "candidate_host_proof_sha256",
     ):
         closed.pop(field)
-    if hashlib.sha256(_json_bytes(closed)).hexdigest() != gate["closed_receipt_sha256"]:
+    closing_intent_digest = gate.pop("closing_intent_sha256", None)
+    closed.pop("closing_intent_sha256", None)
+    if closing_intent_digest is not None:
+        if not isinstance(closing_intent_digest, str) or not HEX_RE.fullmatch(closing_intent_digest):
+            _stop("candidate_gate_closing_intent_digest_invalid")
+        closed["closed_receipt_sha256"] = closing_intent_digest
+    else:
+        closed.pop("closed_receipt_sha256")
+    reconstructed_digest = hashlib.sha256(_json_bytes(closed)).hexdigest()
+    if (
+        reconstructed_digest != gate["closed_receipt_sha256"]
+        and not (
+            _allow_anchored_historical_closed_digest
+            and source_sha == "1b3b150bd0b6ff2f68b5a78e05b15715ed9ab91c"
+            and release_slug == "gha-49409072065-1-1b3b150bd0b6"
+            and gate.get("closed_receipt_sha256")
+            == "4bb20215b1e4cadc866e2e80763518ea024ee3b881e33be7e8cfb6e8f7ff9aa7"
+            and closing_intent_digest is None
+        )
+    ):
         _stop("candidate_gate_closed_receipt_digest_invalid")
     for field in ("maintenance_vhost_identity", "candidate_vhost_identity", "gate_snippet_open_identity"):
         identity = gate.get(field)
@@ -775,7 +883,15 @@ def verify_opened_gate(*, app_dir: Path, source_sha: str, release_slug: str,
         if not isinstance(proof.get(field), str) or not HEX_RE.fullmatch(proof[field]):
             _stop("candidate_host_proof_digest_invalid")
     try:
-        if _candidate_unit_config_digest(app_dir) != unit_config_sha:
+        if _historical_unit_config_tools_dir is not None:
+            if (
+                not _allow_anchored_historical_closed_digest
+                or unit_config_sha != INCIDENT_P_RECORDED_UNIT_CONFIG_SHA256
+                or _validated_incident_current_unit_config_digest(app_dir)
+                != INCIDENT_P_CURRENT_UNIT_CONFIG_SHA256
+            ):
+                _stop("candidate_gate_historical_unit_config_unverifiable")
+        elif _candidate_unit_config_digest(app_dir) != unit_config_sha:
             _stop("candidate_host_proof_service_config_changed")
     except ReceiptError:
         raise
@@ -896,6 +1012,172 @@ def verify_opened_gate(*, app_dir: Path, source_sha: str, release_slug: str,
             "operation_id": gate["operation_id"], "closed_receipt_sha256": gate["closed_receipt_sha256"],
             "baseline_compatibility_receipt_sha256": baseline_compatibility_receipt_sha256,
             "baseline_ci_receipt_sha256": baseline_receipt_sha256}
+
+
+def verify_historical_opened_gate_incident() -> dict[str, Any]:
+    """Verify the one retained P incident from authenticated host artifacts.
+
+    Its finalized closed receipt preimage was not retained. The immutable
+    stage/host/opened graph still binds the opaque closed digest, so this
+    narrowly fixed verifier reports that limitation explicitly and never
+    promotes the failed GitHub deployment job to success.
+    """
+    if os.geteuid() != 0:
+        _stop("candidate_gate_root_required")
+    source_sha = "1b3b150bd0b6ff2f68b5a78e05b15715ed9ab91c"
+    release_slug = "gha-49409072065-1-1b3b150bd0b6"
+    release_json_sha256 = "97939583340f031fcc605df8a52da46d628880967f703bfd9546040ec0d7012c"
+    archive_sha256 = "9d6a544832c716ab78d6dd9b9f11fd8abff6eec68cb207f14904608674cd859a"
+    candidate_receipt_sha256 = "b31f603a324626a2b235af1908e07d6b8489ea83858307373b1e96f5f80ae551"
+    baseline_source_sha = "e587696c3e320ae32484d5b3ba826b94745af5ec"
+    baseline_release_slug = "gha-46333083805-1-e587696c3e32"
+    baseline_archive_sha256 = "8f79ea09cd5fdda5cae0f812fa7ded6a5ede7d03893037dc1b6112a63e0610c2"
+    baseline_receipt_sha256 = "e256345f8bc63fa8401ecafff493f264fcf066b9c5d04b04b9072da0187846af"
+    compatibility_sha256 = "1146294007f76f94da0a2775c7fc5ba0e2eb6d1b26275cad0756f934ec80b5a5"
+    expected_opened_sha256 = "c354b79db74d171b7abe107176c8fea2ab0c857095f1c8738eb7aecea6f0bd78"
+    expected_closed_sha256 = "4bb20215b1e4cadc866e2e80763518ea024ee3b881e33be7e8cfb6e8f7ff9aa7"
+    expected_stage_sha256 = "4539c44c2dc1ea6ba68d979828d352f043d30a9cdffbb38adb036913a5c2cf9d"
+    expected_host_proof_sha256 = "06302a43bb0248affe01d538c2faa13c470065c03b463dc193cd377f7423c965"
+    expected_preopen_sha256 = "867cac23dc350a0bd995201caf9276532c92ff32f094b4d258d9b0ea96339dcf"
+    expected_operation_id = "a66c62d212cbd491444f5b39f6fc9746"
+    expected_closed_ns = 1797288447228932385
+    expected_opened_ns = 1797288589189726593
+
+    shared = APP_DIR / "shared"
+    current = APP_DIR / "current"
+    previous = APP_DIR / "previous"
+    try:
+        def verify_pointer(path: Path, expected: Path, stage: str) -> None:
+            try:
+                before = path.lstat()
+                target = os.readlink(path)
+                resolved = path.resolve(strict=True)
+                after = path.lstat()
+            except OSError:
+                _stop(stage)
+            if (
+                not stat.S_ISLNK(before.st_mode)
+                or before.st_uid != 0 or before.st_gid != 0 or before.st_nlink != 1
+                or (before.st_dev, before.st_ino, before.st_ctime_ns, before.st_mtime_ns)
+                != (after.st_dev, after.st_ino, after.st_ctime_ns, after.st_mtime_ns)
+                or os.readlink(path) != target
+                or not target.startswith("/opt/oldsparky/platform/releases/")
+                or resolved != expected
+            ):
+                _stop(stage)
+
+        verify_pointer(current, APP_DIR / "releases" / release_slug, "candidate_gate_incident_current_pointer_invalid")
+        verify_pointer(previous, APP_DIR / "releases" / baseline_release_slug, "candidate_gate_incident_previous_pointer_invalid")
+        for marker in (shared / ".release-operation.json", shared / ".release-systemd-state.json"):
+            if os.path.lexists(marker):
+                _stop("candidate_gate_incident_transaction_pending")
+        release_raw = _read_root_private(current.resolve(strict=True) / "RELEASE.json", limit=64_000, mode=None)
+        if hashlib.sha256(release_raw).hexdigest() != release_json_sha256:
+            _stop("candidate_gate_incident_release_digest_invalid")
+        release_value = _strict_json(release_raw, "candidate_gate_incident_release_json_invalid")
+        if release_value.get("source_git_commit") != source_sha or release_value.get("release_slug") != release_slug:
+            _stop("candidate_gate_incident_release_binding_invalid")
+        opened_raw = _read_root_private(shared / ".release-public-gate.json", limit=256_000)
+        if hashlib.sha256(opened_raw).hexdigest() != expected_opened_sha256:
+            _stop("candidate_gate_incident_opened_digest_invalid")
+        stage_raw = _read_root_private(shared / ".release-public-gate-stage.json", limit=256_000)
+        if hashlib.sha256(stage_raw).hexdigest() != expected_stage_sha256:
+            _stop("candidate_gate_incident_stage_digest_invalid")
+        proof_raw = read_bound_host_proof(
+            shared, proof_name=".candidate-host-gate.json", proof_sha256=expected_host_proof_sha256,
+            operation_id=expected_operation_id, kind="platform-candidate-host-gate",
+        )
+        proof_value = _strict_json(proof_raw, "candidate_gate_incident_host_proof_json_invalid")
+        stage_value = _strict_json(stage_raw, "candidate_gate_incident_stage_json_invalid")
+        gate_value = _strict_json(opened_raw, "candidate_gate_incident_opened_json_invalid")
+        preopen = proof_value.get("preopen_deploy_smoke")
+        if not isinstance(preopen, dict):
+            _stop("candidate_gate_incident_preopen_proof_invalid")
+        preopen_raw = _json_bytes(preopen)
+        if hashlib.sha256(preopen_raw).hexdigest() != expected_preopen_sha256:
+            _stop("candidate_gate_incident_preopen_digest_invalid")
+        candidate_raw = _read_root_private(
+            shared / "candidate-acceptance" / release_slug / f"{candidate_receipt_sha256}.json",
+            limit=MAX_RECEIPT_BYTES,
+        )
+        candidate_value = _strict_json(candidate_raw, "candidate_gate_incident_candidate_receipt_invalid")
+        compatibility_raw = _read_root_private(
+            shared / "baseline-compatibility" / baseline_release_slug / f"{compatibility_sha256}.json",
+            limit=MAX_RECEIPT_BYTES,
+        )
+        if hashlib.sha256(compatibility_raw).hexdigest() != compatibility_sha256:
+            _stop("candidate_gate_incident_compatibility_digest_invalid")
+        operation_id = gate_value.get("operation_id")
+        if (
+            operation_id != expected_operation_id
+            or gate_value.get("closed_unix_ns") != expected_closed_ns
+            or gate_value.get("opened_unix_ns") != expected_opened_ns
+            or gate_value.get("closed_receipt_sha256") != expected_closed_sha256
+            or gate_value.get("candidate_host_proof_sha256") != expected_host_proof_sha256
+            or stage_value.get("closed_receipt_sha256") != expected_closed_sha256
+            or stage_value.get("operation_id") != operation_id
+            or proof_value.get("gate_receipt_sha256") != expected_closed_sha256
+            or proof_value.get("public_gate_stage_receipt_sha256") != expected_stage_sha256
+            or proof_value.get("preopen_deploy_smoke_sha256") != expected_preopen_sha256
+            or candidate_value.get("security_provenance_digest") != "f359012e7c493731dbd879f3cd96cc5a4a49de06e684e73f7aa087dad759a053"
+        ):
+            _stop("candidate_gate_incident_graph_binding_invalid")
+        verified = verify_opened_gate(
+            app_dir=APP_DIR, source_sha=source_sha, release_slug=release_slug,
+            archive_sha256=archive_sha256, candidate_receipt_sha256=candidate_receipt_sha256,
+            baseline_source_sha=baseline_source_sha, baseline_release_slug=baseline_release_slug,
+            baseline_archive_sha256=baseline_archive_sha256, baseline_receipt_sha256=baseline_receipt_sha256,
+            baseline_compatibility_receipt_sha256=compatibility_sha256,
+            _allow_anchored_historical_closed_digest=True,
+            _historical_unit_config_tools_dir=INCIDENT_C968_TOOLS_DIR,
+        )
+        if verified.get("operation_id") != expected_operation_id:
+            _stop("candidate_gate_incident_graph_binding_invalid")
+        if not isinstance(preopen.get("checks"), dict) or sum(value is True for value in preopen["checks"].values()) != 33:
+            _stop("candidate_gate_incident_preopen_checks_invalid")
+        host_checks = proof_value.get("checks")
+        if not isinstance(host_checks, dict) or sum(value is True for value in host_checks.values()) != 14:
+            _stop("candidate_gate_incident_host_checks_invalid")
+    except OSError:
+        _stop("candidate_gate_incident_evidence_unavailable")
+
+    return {
+        "schema": 1,
+        "status": "committed_host_predecessor",
+        "source_sha": source_sha,
+        "release_slug": release_slug,
+        "release_json_sha256": release_json_sha256,
+        "archive_sha256": archive_sha256,
+        "outer_artifact_id": candidate_value["outer_artifact_id"],
+        "outer_artifact_digest": candidate_value["outer_artifact_digest"],
+        "candidate_receipt_sha256": candidate_receipt_sha256,
+        "security_provenance_digest": candidate_value["security_provenance_digest"],
+        "security_run_id": candidate_value["classifier_run_id"],
+        "security_run_attempt": candidate_value["classifier_run_attempt"],
+        "baseline_source_sha": baseline_source_sha,
+        "baseline_release_slug": baseline_release_slug,
+        "baseline_archive_sha256": baseline_archive_sha256,
+        "baseline_receipt_sha256": baseline_receipt_sha256,
+        "baseline_compatibility_receipt_sha256": compatibility_sha256,
+        "operation_id": expected_operation_id,
+        "gate_closed_unix_ns": expected_closed_ns,
+        "gate_opened_unix_ns": expected_opened_ns,
+        "closed_receipt_sha256": expected_closed_sha256,
+        "opened_receipt_sha256": expected_opened_sha256,
+        "stage_receipt_sha256": expected_stage_sha256,
+        "host_proof_sha256": expected_host_proof_sha256,
+        "preopen_smoke_sha256": expected_preopen_sha256,
+        "host_checks_passed": 14,
+        "preopen_checks_passed": 33,
+        "transaction_pending": False,
+        "deploy_workflow_conclusion_attested": False,
+        "historical_closed_receipt_preimage_available": False,
+        "historical_candidate_unit_config_sha256": INCIDENT_P_RECORDED_UNIT_CONFIG_SHA256,
+        "historical_candidate_unit_config_reproducible": False,
+        "current_candidate_unit_config_sha256": INCIDENT_P_CURRENT_UNIT_CONFIG_SHA256,
+        "current_candidate_unit_config_validated": True,
+        "current_candidate_unit_config_host_tools_sha": INCIDENT_C968_TOOLS_DIR.name,
+    }
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:

@@ -6,6 +6,7 @@ import io
 import json
 import os
 import re
+import shlex
 import stat
 import tempfile
 import textwrap
@@ -19,6 +20,7 @@ from unittest import mock
 from tools import platform_candidate_acceptance_receipt as receipt
 from tools import platform_candidate_host_smoke as host_smoke
 from tools import platform_nginx_public_gate as public_gate
+from tools import platform_release_systemd_state as systemd_state
 from tools import platform_workflow_input_guard as input_guard
 from tools import platform_workflow_remote_dispatch as dispatcher
 
@@ -212,6 +214,10 @@ def _opened_install_fixture(
         "drain_timeout_seconds": 120,
         "created_unix_ns": 1,
         "closed_unix_ns": 2,
+        # The close operation hashes its persisted closing intent before it
+        # finalizes the closed receipt. The opened receipt retains that digest
+        # separately from the finalized closed-file digest.
+        "closed_receipt_sha256": "d" * 64,
         "maintenance_vhost_identity": {
             "sha256": "4" * 64, "mode": 0o644, "owner": 0,
         },
@@ -321,6 +327,74 @@ def _opened_install_fixture(
 
 
 class CandidateAcceptanceReceiptTests(unittest.TestCase):
+    def test_cloudflare_exec_start_runtime_metadata_is_validated_and_canonicalized(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            app = Path(temporary)
+            expected = systemd_state._trusted_cloudflare_exec_start(app)
+            argv = " ".join(shlex.quote(value) for value in expected)
+            fields = {
+                "path": expected[0],
+                "argv[]": argv,
+                "ignore_errors": "no",
+                "start_time": "[Tue 2026-12-15 02:57:30 EET]",
+                "stop_time": "[Tue 2026-12-15 02:57:31 EET]",
+                "pid": "1137031",
+                "code": "exited",
+                "status": "0/SUCCESS",
+            }
+            rendered = "{ " + " ; ".join(
+                f"{key}={fields[key]}" for key in systemd_state.CLOUDFLARE_EXEC_START_FIELDS
+            ) + " }"
+            parsed, canonical = systemd_state._canonical_cloudflare_exec_start(rendered, app)
+            self.assertEqual(parsed, expected)
+            self.assertIn("start_time=[n/a]", canonical)
+            self.assertIn("stop_time=[n/a]", canonical)
+            self.assertIn("pid=0", canonical)
+            self.assertIn("code=(null)", canonical)
+            self.assertIn("status=0/0", canonical)
+            self.assertEqual(systemd_state._cloudflare_exec_start(canonical, app), expected)
+            later = dict(fields)
+            later.update(
+                start_time="[Tue 2026-12-15 03:57:30 EET]",
+                stop_time="[Tue 2026-12-15 03:57:31 EET]",
+                pid="1137999",
+            )
+            later_rendered = "{ " + " ; ".join(
+                f"{key}={later[key]}" for key in systemd_state.CLOUDFLARE_EXEC_START_FIELDS
+            ) + " }"
+            _later_argv, later_canonical = systemd_state._canonical_cloudflare_exec_start(
+                later_rendered, app,
+            )
+            self.assertEqual(later_canonical, canonical)
+
+    def test_cloudflare_exec_start_rejects_runtime_or_command_tampering(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            app = Path(temporary)
+            expected = systemd_state._trusted_cloudflare_exec_start(app)
+            fields = {
+                "path": expected[0],
+                "argv[]": " ".join(shlex.quote(value) for value in expected),
+                "ignore_errors": "no",
+                "start_time": "[Tue 2026-12-15 02:57:30 EET]",
+                "stop_time": "[Tue 2026-12-15 02:57:31 EET]",
+                "pid": "1137031",
+                "code": "exited",
+                "status": "0/SUCCESS",
+            }
+            fields["argv[]"] += " --unexpected"
+            rendered = "{ " + " ; ".join(
+                f"{key}={fields[key]}" for key in systemd_state.CLOUDFLARE_EXEC_START_FIELDS
+            ) + " }"
+            with self.assertRaisesRegex(systemd_state.StateError, "command identity"):
+                systemd_state._canonical_cloudflare_exec_start(rendered, app)
+            fields["argv[]"] = " ".join(shlex.quote(value) for value in expected)
+            fields["pid"] = "not-a-pid"
+            rendered = "{ " + " ; ".join(
+                f"{key}={fields[key]}" for key in systemd_state.CLOUDFLARE_EXEC_START_FIELDS
+            ) + " }"
+            with self.assertRaisesRegex(systemd_state.StateError, "runtime PID"):
+                systemd_state._canonical_cloudflare_exec_start(rendered, app)
+
     def test_host_proof_rotation_archives_exact_bytes_and_recovers_partial_canonical(self) -> None:
         with tempfile.TemporaryDirectory(dir="/root") as temporary:
             shared = Path(temporary) / "shared"
@@ -532,6 +606,7 @@ class CandidateAcceptanceReceiptTests(unittest.TestCase):
             stage_raw = stage_path.read_bytes()
             stage = json.loads(stage_raw)
             closed_digest = opened["closed_receipt_sha256"]
+            self.assertEqual(opened["closing_intent_sha256"], "d" * 64)
             proof_raw = proof_path.read_bytes()
             proof = json.loads(proof_raw)
             # The archive is an exact fallback if the canonical slot has since
@@ -680,6 +755,10 @@ class CandidateAcceptanceReceiptTests(unittest.TestCase):
                 "candidate_gate_receipt_binding_invalid",
             )
             reject_gate_mutation(
+                lambda value: value.update(closing_intent_sha256="e" * 64),
+                "candidate_gate_closed_receipt_digest_invalid",
+            )
+            reject_gate_mutation(
                 lambda value: value["nginx_generation_stop_proof"].update(
                     listeners_absent=[80, 443]
                 ),
@@ -746,6 +825,29 @@ class CandidateAcceptanceReceiptTests(unittest.TestCase):
                     baseline_archive_sha256=baseline_archive_sha, baseline_receipt_sha256=baseline_receipt_sha,
                     baseline_compatibility_receipt_sha256=compatibility_sha,
                 )
+
+    def test_historical_digest_exception_rejects_non_incident_identity(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            app = Path(temporary) / "platform"
+            with mock.patch.object(receipt, "APP_DIR", app):
+                with self.assertRaisesRegex(
+                    receipt.ReceiptError,
+                    "candidate_gate_historical_digest_exception_identity_invalid",
+                ):
+                    receipt.verify_opened_gate(
+                        app_dir=app,
+                        source_sha=SOURCE_SHA,
+                        release_slug=RELEASE_SLUG,
+                        archive_sha256=ARCHIVE_SHA,
+                        candidate_receipt_sha256="a" * 64,
+                        baseline_source_sha="9" * 40,
+                        baseline_release_slug="gha-987-1-" + "9" * 12,
+                        baseline_archive_sha256="8" * 64,
+                        baseline_receipt_sha256="7" * 64,
+                        baseline_compatibility_receipt_sha256="6" * 64,
+                        _allow_anchored_historical_closed_digest=True,
+                        _historical_unit_config_tools_dir=receipt.INCIDENT_C968_TOOLS_DIR,
+                    )
 
     def test_baseline_compatibility_proof_is_private_content_addressed_and_bound_to_both_archives(self) -> None:
         baseline_archive = {
