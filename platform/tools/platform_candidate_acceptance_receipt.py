@@ -12,6 +12,8 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import json
 import os
@@ -24,6 +26,8 @@ from typing import Any
 
 
 APP_DIR = Path("/opt/oldsparky/platform")
+RELEASE_LOCK_PATH = Path("/run/lock/oldsparky-platform-release.lock")
+RETAINED_LOAD_LOCK_PATH = Path("/run/lock/oldsparky-retained-load-matrix.lock")
 PUBLIC_VHOST_PATH = Path("/etc/nginx/sites-available/deadlock-platform")
 PUBLIC_GATE_SNIPPET_PATH = Path("/etc/nginx/snippets/oldsparky-public-gate.conf")
 SYSTEMD_STATE_HELPER_PATH = Path(__file__).resolve().with_name("platform_release_systemd_state.py")
@@ -607,6 +611,16 @@ def _candidate_unit_config_digest(app_dir: Path, *, trusted_tools_dir: Path | No
     return module["candidate_unit_config_digest"](app_dir, trusted_tools_dir=trusted_tools_dir)
 
 
+def _candidate_unit_stable_config_digest(app_dir: Path) -> str:
+    module = runpy.run_path(str(SYSTEMD_STATE_HELPER_PATH))
+    return module["candidate_unit_config_digest"](app_dir, stable_policy=True)
+
+
+def _validate_candidate_unit_runtime_state() -> None:
+    module = runpy.run_path(str(SYSTEMD_STATE_HELPER_PATH))
+    module["validate_candidate_unit_runtime_state"]()
+
+
 def _validated_incident_current_unit_config_digest(app_dir: Path) -> str:
     """Validate the live P/C968 unit rows against reviewed immutable inputs."""
     if app_dir != APP_DIR or INCIDENT_C968_TOOLS_DIR.name != "968017b49ddbd8b7acef64ab3cb6a94fc18b2c98":
@@ -891,8 +905,15 @@ def verify_opened_gate(*, app_dir: Path, source_sha: str, release_slug: str,
                 != INCIDENT_P_CURRENT_UNIT_CONFIG_SHA256
             ):
                 _stop("candidate_gate_historical_unit_config_unverifiable")
-        elif _candidate_unit_config_digest(app_dir) != unit_config_sha:
-            _stop("candidate_host_proof_service_config_changed")
+        elif proof.get("candidate_unit_config_policy") == "stable-config-v1":
+            if _candidate_unit_stable_config_digest(app_dir) != unit_config_sha:
+                _stop("candidate_host_proof_service_config_changed")
+            _validate_candidate_unit_runtime_state()
+        elif proof.get("candidate_unit_config_policy") is None:
+            if _candidate_unit_config_digest(app_dir) != unit_config_sha:
+                _stop("candidate_host_proof_service_config_changed")
+        else:
+            _stop("candidate_host_proof_unit_config_policy_invalid")
     except ReceiptError:
         raise
     except Exception:
@@ -908,15 +929,21 @@ def verify_opened_gate(*, app_dir: Path, source_sha: str, release_slug: str,
         "candidate_nginx_dependencies_sha256", "candidate_static_sha256", "public_listener_inventory_sha256",
         "candidate_unit_config_sha256",
     }
+    stable_policy = proof.get("candidate_unit_config_policy") == "stable-config-v1"
+    if stable_policy:
+        stage_keys.add("candidate_unit_config_policy")
     if (
         set(stage) != stage_keys or type(stage.get("schema_version")) is not int
-        or stage.get("schema_version") != 1 or stage.get("kind") != "platform-public-gate-stage"
+        or stage.get("schema_version") != (2 if stable_policy else 1)
+        or stage.get("kind") != "platform-public-gate-stage"
+        or (stable_policy and stage.get("candidate_unit_config_policy") != "stable-config-v1")
         or stage.get("operation_id") != gate["operation_id"]
         or stage.get("closed_receipt_sha256") != gate["closed_receipt_sha256"]
         or stage.get("candidate_release") != str(candidate_path)
         or stage.get("candidate_source_sha") != source_sha
         or stage.get("candidate_artifact_sha256") != archive_sha256
         or stage.get("candidate_ci_receipt_sha256") != candidate_receipt_sha256
+        or (stable_policy and stage.get("candidate_unit_config_policy") != proof.get("candidate_unit_config_policy"))
         or stage.get("candidate_vhost_sha256") != gate["candidate_vhost_identity"]["sha256"]
         or hashlib.sha256(stage_raw).hexdigest() != proof.get("public_gate_stage_receipt_sha256")
         or any(stage.get(field) != proof.get(field) for field in (
@@ -1010,8 +1037,401 @@ def verify_opened_gate(*, app_dir: Path, source_sha: str, release_slug: str,
     return {"state": "opened", "source_sha": source_sha, "release_slug": release_slug,
             "artifact_sha256": archive_sha256, "candidate_receipt_sha256": candidate_receipt_sha256,
             "operation_id": gate["operation_id"], "closed_receipt_sha256": gate["closed_receipt_sha256"],
+            "candidate_unit_config_sha256": unit_config_sha,
             "baseline_compatibility_receipt_sha256": baseline_compatibility_receipt_sha256,
             "baseline_ci_receipt_sha256": baseline_receipt_sha256}
+
+
+def _stable_release_pointer(path: Path, expected: Path, stage: str) -> tuple[int, int, int, int, str]:
+    try:
+        before = path.lstat()
+        target = os.readlink(path)
+        resolved = path.resolve(strict=True)
+        after = path.lstat()
+    except OSError:
+        _stop(stage)
+    if (
+        not stat.S_ISLNK(before.st_mode) or before.st_uid != 0 or before.st_gid != 0
+        or before.st_nlink != 1
+        or (before.st_dev, before.st_ino, before.st_ctime_ns, before.st_mtime_ns)
+        != (after.st_dev, after.st_ino, after.st_ctime_ns, after.st_mtime_ns)
+        or os.readlink(path) != target
+        or not target.startswith(str(APP_DIR / "releases") + "/")
+        or resolved != expected
+    ):
+        _stop(stage)
+    return before.st_dev, before.st_ino, before.st_ctime_ns, before.st_mtime_ns, target
+
+
+@contextmanager
+def _active_release_read_locks():
+    """Hold canonical shared locks while reading the committed release proof."""
+    lock_root = RELEASE_LOCK_PATH.parent
+    descriptors: list[int] = []
+    identities: list[tuple[Path, tuple[int, ...], int]] = []
+
+    def identity(metadata: os.stat_result) -> tuple[int, ...]:
+        return (
+            metadata.st_dev, metadata.st_ino, metadata.st_mode, metadata.st_uid,
+            metadata.st_gid, metadata.st_nlink, metadata.st_size,
+            metadata.st_mtime_ns, metadata.st_ctime_ns,
+        )
+
+    try:
+        try:
+            root_before = lock_root.lstat()
+            root_mode = stat.S_IMODE(root_before.st_mode)
+            if (
+                not stat.S_ISDIR(root_before.st_mode) or root_before.st_uid != 0
+                or (root_mode & 0o022 and not root_mode & 0o1000)
+                or lock_root.resolve(strict=True) != lock_root
+            ):
+                _stop("active_release_lock_root_invalid")
+            # Match the order held by production deploy and retained-load operations.
+            for path in (RELEASE_LOCK_PATH, RETAINED_LOAD_LOCK_PATH):
+                before = path.lstat()
+                if (
+                    not stat.S_ISREG(before.st_mode) or before.st_uid != 0 or before.st_gid != 0
+                    or before.st_nlink != 1 or stat.S_IMODE(before.st_mode) != 0o600
+                ):
+                    _stop("active_release_lock_file_invalid")
+                descriptor = os.open(
+                    path,
+                    os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_NONBLOCK", 0),
+                )
+                descriptors.append(descriptor)
+                opened = os.fstat(descriptor)
+                if identity(opened) != identity(before):
+                    _stop("active_release_lock_file_changed")
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except OSError:
+                    _stop("active_release_lock_busy")
+                after = path.lstat()
+                if identity(after) != identity(opened):
+                    _stop("active_release_lock_file_changed")
+                identities.append((path, identity(opened), descriptor))
+        except OSError:
+            _stop("active_release_lock_unavailable")
+        yield
+        for path, expected, descriptor in identities:
+            try:
+                unchanged = identity(os.fstat(descriptor)) == expected and identity(path.lstat()) == expected
+            except OSError:
+                unchanged = False
+            if not unchanged:
+                _stop("active_release_lock_file_changed")
+    finally:
+        for descriptor in reversed(descriptors):
+            os.close(descriptor)
+
+
+def _verify_active_release_under_lock(*, app_dir: Path, source_sha: str, release_slug: str,
+                          release_json_sha256: str, archive_sha256: str,
+                          candidate_receipt_sha256: str, baseline_source_sha: str,
+                          baseline_release_slug: str, baseline_release_json_sha256: str,
+                          baseline_archive_sha256: str, baseline_receipt_sha256: str,
+                          baseline_compatibility_receipt_sha256: str,
+                          run_id: str, run_attempt: str,
+                          classifier_run_id: str, classifier_run_attempt: str) -> dict[str, Any]:
+    """Reconfirm a committed release after a lost deploy marker, without writes."""
+    if os.geteuid() != 0 or app_dir != APP_DIR:
+        _stop("active_release_verification_root_or_path_invalid")
+    run_slug = f"gha-{run_id}-{run_attempt}-{source_sha[:12]}"
+    if (
+        not SHA_RE.fullmatch(source_sha) or not HEX_RE.fullmatch(release_json_sha256)
+        or not HEX_RE.fullmatch(archive_sha256) or not HEX_RE.fullmatch(candidate_receipt_sha256)
+        or not SHA_RE.fullmatch(baseline_source_sha) or not HEX_RE.fullmatch(baseline_release_json_sha256)
+        or not HEX_RE.fullmatch(baseline_archive_sha256) or not HEX_RE.fullmatch(baseline_receipt_sha256)
+        or not HEX_RE.fullmatch(baseline_compatibility_receipt_sha256)
+        or not DECIMAL_RE.fullmatch(run_id) or not DECIMAL_RE.fullmatch(run_attempt)
+        or not DECIMAL_RE.fullmatch(classifier_run_id) or not DECIMAL_RE.fullmatch(classifier_run_attempt)
+        or release_slug != run_slug
+    ):
+        _stop("active_release_verification_expected_identity_invalid")
+    current_path = APP_DIR / "releases" / release_slug
+    baseline_path = APP_DIR / "releases" / baseline_release_slug
+    current_pointer = _stable_release_pointer(APP_DIR / "current", current_path, "active_release_current_pointer_invalid")
+    previous_pointer = _stable_release_pointer(APP_DIR / "previous", baseline_path, "active_release_previous_pointer_invalid")
+    shared = APP_DIR / "shared"
+    if any(os.path.lexists(shared / name) for name in (
+        ".release-operation.json", ".release-systemd-state.json", ".release-transaction.json",
+    )):
+        _stop("active_release_transaction_pending")
+
+    def verify_release_json(path: Path, expected_sha: str, expected_source: str, expected_slug: str) -> None:
+        raw = _read_root_private(path / "RELEASE.json", limit=64_000, mode=None)
+        if hashlib.sha256(raw).hexdigest() != expected_sha:
+            _stop("active_release_manifest_digest_invalid")
+        value = _strict_json(raw, "active_release_manifest_invalid")
+        if value.get("source_git_commit") != expected_source or value.get("release_slug") != expected_slug:
+            _stop("active_release_manifest_binding_invalid")
+
+    verify_release_json(current_path, release_json_sha256, source_sha, release_slug)
+    verify_release_json(baseline_path, baseline_release_json_sha256, baseline_source_sha, baseline_release_slug)
+    verified = verify_opened_gate(
+        app_dir=app_dir, source_sha=source_sha, release_slug=release_slug,
+        archive_sha256=archive_sha256, candidate_receipt_sha256=candidate_receipt_sha256,
+        baseline_source_sha=baseline_source_sha, baseline_release_slug=baseline_release_slug,
+        baseline_archive_sha256=baseline_archive_sha256,
+        baseline_receipt_sha256=baseline_receipt_sha256,
+        baseline_compatibility_receipt_sha256=baseline_compatibility_receipt_sha256,
+    )
+    candidate_raw = _read_root_private(
+        shared / "candidate-acceptance" / release_slug / f"{candidate_receipt_sha256}.json",
+        limit=MAX_RECEIPT_BYTES,
+    )
+    candidate = _strict_json(candidate_raw, "active_release_candidate_receipt_invalid")
+    if (
+        candidate.get("workflow_run_id") != run_id
+        or candidate.get("workflow_run_attempt") != run_attempt
+        or candidate.get("classifier_run_id") != classifier_run_id
+        or candidate.get("classifier_run_attempt") != classifier_run_attempt
+    ):
+        _stop("active_release_workflow_identity_invalid")
+
+    gate_module = runpy.run_path(str(Path(__file__).resolve().with_name("platform_nginx_public_gate.py")))
+    certificate = gate_module["_origin_certificate_der"]()
+    for route in ("/api/v1/health/live", "/api/v1/health/ready"):
+        status, body, headers = gate_module["_https_response"]("127.0.0.1", route, certificate)
+        if status != 200 or len(body) > 1024 * 1024:
+            _stop("active_release_http_health_invalid")
+        if route.endswith("/ready"):
+            if "application/json" not in headers.get("content-type", "").lower():
+                _stop("active_release_http_health_invalid")
+            try:
+                health = _strict_json(body, "active_release_http_health_invalid")
+            except ReceiptError:
+                raise
+            if health.get("status") != "ok" or health.get("service") != "deadlock-platform-api":
+                _stop("active_release_http_health_invalid")
+    status, body, headers = gate_module["_https_response"]("127.0.0.1", "/", certificate)
+    if status != 200 or len(body) > 1024 * 1024 or "text/html" not in headers.get("content-type", "").lower():
+        _stop("active_release_web_health_invalid")
+    systemd_state = runpy.run_path(str(Path(__file__).resolve().with_name("platform_release_systemd_state.py")))
+    if (
+        systemd_state["candidate_unit_config_digest"](app_dir, stable_policy=True)
+        != verified.get("candidate_unit_config_sha256")
+    ):
+        _stop("active_release_systemd_config_changed_during_verification")
+    systemd_state["validate_candidate_unit_runtime_state"]()
+
+    if (
+        _stable_release_pointer(APP_DIR / "current", current_path, "active_release_current_pointer_changed")
+        != current_pointer
+        or _stable_release_pointer(APP_DIR / "previous", baseline_path, "active_release_previous_pointer_changed")
+        != previous_pointer
+        or any(os.path.lexists(shared / name) for name in (
+            ".release-operation.json", ".release-systemd-state.json", ".release-transaction.json",
+        ))
+    ):
+        _stop("active_release_state_changed_during_verification")
+    return {
+        "schema": 1,
+        "status": "opened_release_verified",
+        "source_sha": source_sha,
+        "release_slug": release_slug,
+        "release_json_sha256": release_json_sha256,
+        "archive_sha256": archive_sha256,
+        "candidate_receipt_sha256": candidate_receipt_sha256,
+        "candidate_unit_config_sha256": verified["candidate_unit_config_sha256"],
+        "baseline_source_sha": baseline_source_sha,
+        "baseline_release_slug": baseline_release_slug,
+        "baseline_release_json_sha256": baseline_release_json_sha256,
+        "baseline_receipt_sha256": baseline_receipt_sha256,
+        "baseline_compatibility_receipt_sha256": baseline_compatibility_receipt_sha256,
+        "workflow_run_id": run_id,
+        "workflow_run_attempt": run_attempt,
+        "classifier_run_id": classifier_run_id,
+        "classifier_run_attempt": classifier_run_attempt,
+        "operation_id": verified["operation_id"],
+        "opened_receipt_sha256": hashlib.sha256(_read_root_private(shared / ".release-public-gate.json", limit=256_000)).hexdigest(),
+        "host_proof_sha256": hashlib.sha256(_read_root_private(shared / ".candidate-host-gate.json", limit=256_000)).hexdigest(),
+        "transaction_pending": False,
+        "systemd_runtime_policy_validated": True,
+        "http_health_validated": True,
+        "write_performed": False,
+    }
+
+
+def verify_active_release(*, app_dir: Path, source_sha: str, release_slug: str,
+                          release_json_sha256: str, archive_sha256: str,
+                          candidate_receipt_sha256: str, baseline_source_sha: str,
+                          baseline_release_slug: str, baseline_release_json_sha256: str,
+                          baseline_archive_sha256: str, baseline_receipt_sha256: str,
+                          baseline_compatibility_receipt_sha256: str,
+                          run_id: str, run_attempt: str,
+                          classifier_run_id: str, classifier_run_attempt: str) -> dict[str, Any]:
+    with _active_release_read_locks():
+        return _verify_active_release_under_lock(
+            app_dir=app_dir, source_sha=source_sha, release_slug=release_slug,
+            release_json_sha256=release_json_sha256, archive_sha256=archive_sha256,
+            candidate_receipt_sha256=candidate_receipt_sha256,
+            baseline_source_sha=baseline_source_sha, baseline_release_slug=baseline_release_slug,
+            baseline_release_json_sha256=baseline_release_json_sha256,
+            baseline_archive_sha256=baseline_archive_sha256,
+            baseline_receipt_sha256=baseline_receipt_sha256,
+            baseline_compatibility_receipt_sha256=baseline_compatibility_receipt_sha256,
+            run_id=run_id, run_attempt=run_attempt,
+            classifier_run_id=classifier_run_id,
+            classifier_run_attempt=classifier_run_attempt,
+        )
+
+
+def _project_candidate_receipt(raw: bytes, *, source_sha: str, release_slug: str,
+                               receipt_sha256: str, archive_sha256: str) -> dict[str, Any]:
+    if hashlib.sha256(raw).hexdigest() != receipt_sha256:
+        _stop("active_release_receipt_projection_digest_invalid")
+    value = _strict_json(raw, "active_release_receipt_projection_json_invalid")
+    match = SLUG_RE.fullmatch(release_slug)
+    if match is None:
+        _stop("active_release_receipt_projection_identity_invalid")
+    expected = {
+        "source_sha": source_sha,
+        "release_slug": release_slug,
+        "archive_sha256": archive_sha256,
+        "outer_artifact_id": value.get("outer_artifact_id"),
+        "outer_artifact_digest": value.get("outer_artifact_digest"),
+        "archive_origin_run_id": match.group(1),
+        "archive_origin_run_attempt": match.group(2),
+        "workflow_run_id": value.get("workflow_run_id"),
+        "workflow_run_attempt": value.get("workflow_run_attempt"),
+        "classifier_run_id": value.get("classifier_run_id"),
+        "classifier_run_attempt": value.get("classifier_run_attempt"),
+        "security_provenance_digest": value.get("security_provenance_digest") or "none",
+        "baseline_proof_digest": value.get("baseline_runtime_proof_digest") or "none",
+        "candidate_receipt_sha256": receipt_sha256,
+    }
+    validate_receipt(raw, expected=expected)
+    return value
+
+
+def verify_active_release_from_receipts(*, app_dir: Path, source_sha: str,
+                                        release_slug: str, run_id: str,
+                                        run_attempt: str) -> dict[str, Any]:
+    """Reconfirm the active release from retained root-owned receipts only.
+
+    The four caller inputs identify the original deploy attempt. Every remaining
+    verifier input is projected from the stable opened gate, immutable release
+    manifests, and content-addressed root-owned CI receipts; no deployment
+    packet or writable recovery capability is accepted.
+    """
+    if os.geteuid() != 0 or app_dir != APP_DIR:
+        _stop("active_release_verification_root_or_path_invalid")
+    slug_match = SLUG_RE.fullmatch(release_slug)
+    if (
+        not SHA_RE.fullmatch(source_sha) or slug_match is None
+        or slug_match.group(3) != source_sha[:12]
+        or slug_match.group(1) != run_id or slug_match.group(2) != run_attempt
+        or not DECIMAL_RE.fullmatch(run_id) or not DECIMAL_RE.fullmatch(run_attempt)
+    ):
+        _stop("active_release_verification_expected_identity_invalid")
+
+    with _active_release_read_locks():
+        shared = app_dir / "shared"
+        gate_raw = _read_root_private(shared / ".release-public-gate.json", limit=256_000)
+        gate = _strict_json(gate_raw, "active_release_gate_projection_invalid")
+        if (
+            gate.get("state") != "opened"
+            or gate.get("candidate_source_sha") != source_sha
+            or gate.get("candidate_release") != str(app_dir / "releases" / release_slug)
+        ):
+            _stop("active_release_gate_projection_binding_invalid")
+        candidate_archive_sha = gate.get("candidate_artifact_sha256")
+        candidate_receipt_sha = gate.get("candidate_ci_receipt_sha256")
+        baseline_receipt_sha = gate.get("baseline_ci_receipt_sha256")
+        compatibility_sha = gate.get("baseline_compatibility_receipt_sha256")
+        if any(not isinstance(value, str) or not HEX_RE.fullmatch(value) for value in (
+            candidate_archive_sha, candidate_receipt_sha, baseline_receipt_sha, compatibility_sha,
+        )):
+            _stop("active_release_gate_projection_digest_invalid")
+
+        candidate_path = app_dir / "releases" / release_slug
+        candidate_manifest_raw = _read_root_private(candidate_path / "RELEASE.json", limit=64_000, mode=None)
+        candidate_manifest = _strict_json(candidate_manifest_raw, "active_release_manifest_invalid")
+        if (
+            candidate_manifest.get("source_git_commit") != source_sha
+            or candidate_manifest.get("release_slug") != release_slug
+        ):
+            _stop("active_release_manifest_binding_invalid")
+
+        previous_path = app_dir / "previous"
+        try:
+            pointer_before = previous_path.lstat()
+            previous_target = os.readlink(previous_path)
+            previous_resolved = previous_path.resolve(strict=True)
+            pointer_after = previous_path.lstat()
+        except OSError:
+            _stop("active_release_previous_pointer_invalid")
+        if (
+            not stat.S_ISLNK(pointer_before.st_mode) or pointer_before.st_uid != 0
+            or pointer_before.st_gid != 0 or pointer_before.st_nlink != 1
+            or (pointer_before.st_dev, pointer_before.st_ino, pointer_before.st_mtime_ns, pointer_before.st_ctime_ns)
+            != (pointer_after.st_dev, pointer_after.st_ino, pointer_after.st_mtime_ns, pointer_after.st_ctime_ns)
+            or not previous_target.startswith(str(app_dir / "releases") + "/")
+            or previous_target != str(app_dir / "releases" / Path(previous_target).name)
+            or previous_resolved != Path(previous_target)
+        ):
+            _stop("active_release_previous_pointer_invalid")
+        baseline_release_slug = Path(previous_target).name
+        baseline_slug_match = SLUG_RE.fullmatch(baseline_release_slug)
+        if baseline_slug_match is None:
+            _stop("active_release_baseline_identity_invalid")
+        baseline_path = app_dir / "releases" / baseline_release_slug
+        baseline_manifest_raw = _read_root_private(baseline_path / "RELEASE.json", limit=64_000, mode=None)
+        baseline_manifest = _strict_json(baseline_manifest_raw, "active_release_baseline_manifest_invalid")
+        baseline_source_sha = baseline_manifest.get("source_git_commit")
+        if (
+            not isinstance(baseline_source_sha, str)
+            or baseline_manifest.get("release_slug") != baseline_release_slug
+            or baseline_slug_match.group(3) != baseline_source_sha[:12]
+            or not SHA_RE.fullmatch(baseline_source_sha)
+        ):
+            _stop("active_release_baseline_manifest_binding_invalid")
+
+        candidate_receipt_raw = _read_root_private(
+            shared / "candidate-acceptance" / release_slug / f"{candidate_receipt_sha}.json",
+            limit=MAX_RECEIPT_BYTES,
+        )
+        candidate_receipt = _project_candidate_receipt(
+            candidate_receipt_raw, source_sha=source_sha, release_slug=release_slug,
+            receipt_sha256=candidate_receipt_sha, archive_sha256=candidate_archive_sha,
+        )
+        if (
+            candidate_receipt.get("workflow_run_id") != run_id
+            or candidate_receipt.get("workflow_run_attempt") != run_attempt
+        ):
+            _stop("active_release_workflow_identity_invalid")
+        baseline_receipt_raw = _read_root_private(
+            shared / "candidate-acceptance" / baseline_release_slug / f"{baseline_receipt_sha}.json",
+            limit=MAX_RECEIPT_BYTES,
+        )
+        baseline_receipt_projection = _strict_json(
+            baseline_receipt_raw, "active_release_baseline_receipt_invalid",
+        )
+        baseline_archive_sha = baseline_receipt_projection.get("artifact_sha256")
+        if not isinstance(baseline_archive_sha, str) or not HEX_RE.fullmatch(baseline_archive_sha):
+            _stop("active_release_baseline_receipt_invalid")
+        baseline_receipt = _project_candidate_receipt(
+            baseline_receipt_raw, source_sha=baseline_source_sha,
+            release_slug=baseline_release_slug, receipt_sha256=baseline_receipt_sha,
+            archive_sha256=baseline_archive_sha,
+        )
+
+        result = _verify_active_release_under_lock(
+            app_dir=app_dir, source_sha=source_sha, release_slug=release_slug,
+            release_json_sha256=hashlib.sha256(candidate_manifest_raw).hexdigest(),
+            archive_sha256=candidate_archive_sha, candidate_receipt_sha256=candidate_receipt_sha,
+            baseline_source_sha=baseline_source_sha, baseline_release_slug=baseline_release_slug,
+            baseline_release_json_sha256=hashlib.sha256(baseline_manifest_raw).hexdigest(),
+            baseline_archive_sha256=baseline_archive_sha, baseline_receipt_sha256=baseline_receipt_sha,
+            baseline_compatibility_receipt_sha256=compatibility_sha,
+            run_id=run_id, run_attempt=run_attempt,
+            classifier_run_id=candidate_receipt["classifier_run_id"],
+            classifier_run_attempt=candidate_receipt["classifier_run_attempt"],
+        )
+    return {**result, "workflow_conclusion_attested": False}
 
 
 def verify_historical_opened_gate_incident() -> dict[str, Any]:
@@ -1196,6 +1616,19 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     opened_command.add_argument("--expected-baseline-archive-sha256", required=True)
     opened_command.add_argument("--expected-baseline-receipt-sha256", required=True)
     opened_command.add_argument("--expected-baseline-compatibility-receipt-sha256", required=True)
+    active_command = commands.add_parser("verify-active-release")
+    for name in (
+        "app-dir", "expected-source-sha", "expected-release-slug", "expected-release-json-sha256",
+        "expected-archive-sha256", "expected-candidate-receipt-sha256", "expected-baseline-source-sha",
+        "expected-baseline-release-slug", "expected-baseline-release-json-sha256",
+        "expected-baseline-archive-sha256", "expected-baseline-receipt-sha256",
+        "expected-baseline-compatibility-receipt-sha256", "expected-run-id", "expected-run-attempt",
+        "expected-classifier-run-id", "expected-classifier-run-attempt",
+    ):
+        active_command.add_argument(f"--{name}", required=True)
+    receipt_active_command = commands.add_parser("verify-active-release-from-receipts")
+    for name in ("app-dir", "expected-source-sha", "expected-release-slug", "expected-run-id", "expected-run-attempt"):
+        receipt_active_command.add_argument(f"--{name}", required=True)
     compatibility_command = commands.add_parser("verify-baseline-compatibility-stdin")
     compatibility_command.add_argument("--app-dir", required=True)
     compatibility_command.add_argument("--expected-baseline-b64", required=True)
@@ -1252,6 +1685,29 @@ def main(argv: list[str] | None = None) -> int:
                 baseline_archive_sha256=arguments.expected_baseline_archive_sha256,
                 baseline_receipt_sha256=arguments.expected_baseline_receipt_sha256,
                 baseline_compatibility_receipt_sha256=arguments.expected_baseline_compatibility_receipt_sha256,
+            )
+        elif arguments.command == "verify-active-release":
+            result = verify_active_release(
+                app_dir=Path(arguments.app_dir), source_sha=arguments.expected_source_sha,
+                release_slug=arguments.expected_release_slug,
+                release_json_sha256=arguments.expected_release_json_sha256,
+                archive_sha256=arguments.expected_archive_sha256,
+                candidate_receipt_sha256=arguments.expected_candidate_receipt_sha256,
+                baseline_source_sha=arguments.expected_baseline_source_sha,
+                baseline_release_slug=arguments.expected_baseline_release_slug,
+                baseline_release_json_sha256=arguments.expected_baseline_release_json_sha256,
+                baseline_archive_sha256=arguments.expected_baseline_archive_sha256,
+                baseline_receipt_sha256=arguments.expected_baseline_receipt_sha256,
+                baseline_compatibility_receipt_sha256=arguments.expected_baseline_compatibility_receipt_sha256,
+                run_id=arguments.expected_run_id, run_attempt=arguments.expected_run_attempt,
+                classifier_run_id=arguments.expected_classifier_run_id,
+                classifier_run_attempt=arguments.expected_classifier_run_attempt,
+            )
+        elif arguments.command == "verify-active-release-from-receipts":
+            result = verify_active_release_from_receipts(
+                app_dir=Path(arguments.app_dir), source_sha=arguments.expected_source_sha,
+                release_slug=arguments.expected_release_slug, run_id=arguments.expected_run_id,
+                run_attempt=arguments.expected_run_attempt,
             )
         elif arguments.command in {"verify-and-store", "verify-and-store-stdin"}:
             expected = {

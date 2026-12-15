@@ -59,7 +59,7 @@ def candidate_proof(
 ) -> dict:
     preopen = preopen_receipt(operation_id, release, source, artifact, ci)
     proof = {
-        "schema_version": 2,
+        "schema_version": 3,
         "kind": "platform-candidate-host-gate",
         "status": "passed",
         "operation_id": operation_id,
@@ -78,6 +78,7 @@ def candidate_proof(
             "public_listener_inventory_sha256",
         )},
         "candidate_unit_config_sha256": stage["candidate_unit_config_sha256"],
+        "candidate_unit_config_policy": stage["candidate_unit_config_policy"],
         "baseline_compatibility_receipt_sha256": compatibility,
         "baseline_ci_receipt_sha256": baseline_ci,
         "preopen_deploy_smoke": preopen,
@@ -320,7 +321,7 @@ class CandidateReleaseGateTransactionTests(unittest.TestCase):
             "baseline_ci_receipt_sha256": baseline_ci_sha,
         })
         stage = {
-            "schema_version": 1, "kind": "platform-public-gate-stage", "operation_id": op,
+            "schema_version": 2, "kind": "platform-public-gate-stage", "operation_id": op,
             "closed_receipt_sha256": hashlib.sha256(gate_raw).hexdigest(), "candidate_release": release,
             "candidate_source_sha": source, "candidate_artifact_sha256": artifact,
             "candidate_ci_receipt_sha256": candidate_ci_sha,
@@ -328,6 +329,7 @@ class CandidateReleaseGateTransactionTests(unittest.TestCase):
             "candidate_renderer_sha256": "3" * 64, "candidate_nginx_dependencies_sha256": "e" * 64,
             "candidate_static_sha256": "f" * 64, "public_listener_inventory_sha256": "0" * 64,
             "candidate_unit_config_sha256": "1" * 64,
+            "candidate_unit_config_policy": "stable-config-v1",
         }
         stage_raw = write_json(stage_path, stage)
         proof = candidate_proof(

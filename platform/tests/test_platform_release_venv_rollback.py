@@ -62,7 +62,9 @@ class PlatformReleaseVenvRollbackTests(unittest.TestCase):
             tuple(f"tools/{name}" for name in RELEASE_HELPER_NAMES),
             platform_release_systemd_state.HELPER_RELATIVE_PATHS,
         )
-        self.temp_dir = tempfile.TemporaryDirectory()
+        # A later assertion runs the promoted interpreter as nobody; keep the
+        # fixture outside a root-only task scratch parent so that UID can traverse.
+        self.temp_dir = tempfile.TemporaryDirectory(dir="/tmp")
         self.root = Path(self.temp_dir.name)
         self._release_lock = None
         try:

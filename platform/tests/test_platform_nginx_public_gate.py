@@ -1428,6 +1428,7 @@ server {
             "candidate_static_sha256": "5" * 64,
             "public_listener_inventory_sha256": "6" * 64,
             "candidate_unit_config_sha256": "7" * 64,
+            "candidate_unit_config_policy": MODULE.UNIT_CONFIG_POLICY,
         }
 
         for topology in ("first-install", "upgrade", "rollback-E"):

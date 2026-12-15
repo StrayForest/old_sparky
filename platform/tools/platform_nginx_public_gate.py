@@ -81,7 +81,8 @@ GATE_DIAGNOSTIC_ENABLED = False
 GATE_DIAGNOSTIC_PHASE = "unknown"
 RECEIPT_SCHEMA = 2
 HOST_PROOF_NAME = ".candidate-host-gate.json"
-HOST_PROOF_SCHEMA = 2
+HOST_PROOF_SCHEMA = 3
+UNIT_CONFIG_POLICY = "stable-config-v1"
 PREOPEN_DEPLOY_SMOKE_SCHEMA = 1
 PREOPEN_DEPLOY_SMOKE_CHECK_SET_VERSION = 1
 STAGE_RECEIPT_NAME = ".release-public-gate-stage.json"
@@ -212,6 +213,7 @@ HOST_PROOF_V1_FIELDS = frozenset({
 HOST_PROOF_V2_FIELDS = HOST_PROOF_V1_FIELDS | frozenset({
     "preopen_deploy_smoke", "preopen_deploy_smoke_sha256",
 })
+HOST_PROOF_V3_FIELDS = HOST_PROOF_V2_FIELDS | frozenset({"candidate_unit_config_policy"})
 ACCEPTANCE_JOURNEYS = (
     "candidate:artifact-identity@desktop-chromium",
     "candidate:anonymous-public-routes@desktop-chromium",
@@ -594,15 +596,18 @@ def _load_stage_receipt(path: Path, app_dir: Path) -> dict[str, Any]:
         "public_listener_inventory_sha256",
         "candidate_unit_config_sha256",
     }
+    base_fields = set(fields)
+    stable_fields = base_fields | {"candidate_unit_config_policy"}
     if (
         not isinstance(value, dict)
-        or set(value) != fields
+        or frozenset(value) not in {frozenset(base_fields), frozenset(stable_fields)}
         or type(value.get("schema_version")) is not int
-        or value.get("schema_version") != 1
+        or value.get("schema_version") != (2 if "candidate_unit_config_policy" in value else 1)
         or value.get("kind") != "platform-public-gate-stage"
+        or ("candidate_unit_config_policy" in value and value.get("candidate_unit_config_policy") != UNIT_CONFIG_POLICY)
     ):
         raise GateError("Stage receipt schema is unsupported")
-    for field in fields - {"schema_version", "kind", "operation_id", "candidate_release", "candidate_source_sha"}:
+    for field in set(value) - {"schema_version", "kind", "operation_id", "candidate_release", "candidate_source_sha", "candidate_unit_config_policy"}:
         if not _is_hex(value.get(field), (64,)):
             raise GateError("Stage receipt contains a malformed digest")
     if not _is_hex(value.get("operation_id"), (32,)) or not _is_hex(value.get("candidate_source_sha"), (40, 64)):
@@ -2162,7 +2167,9 @@ def _verify_prior_open_rollback_for_new_install(
         _validate_preopen_deploy_smoke_binding(preopen, receipt, current, rendered)
     if proof.get("candidate_static_sha256") != _static_tree_digest(current):
         raise GateError("Prior rollback host proof static identity drifted")
-    if proof.get("candidate_unit_config_sha256") != _candidate_unit_config_sha(app):
+    if proof.get("candidate_unit_config_sha256") != _candidate_unit_config_sha(
+        app, stable_policy=proof.get("candidate_unit_config_policy") == UNIT_CONFIG_POLICY,
+    ):
         raise GateError("Prior rollback host proof service configuration drifted")
     return _archive_prior_open_gate(app, raw)
 
@@ -2505,7 +2512,10 @@ def _candidate_stage_digests(
         "candidate_nginx_dependencies_sha256": dependencies_sha,
         "candidate_static_sha256": _static_tree_digest(candidate),
         "public_listener_inventory_sha256": _sha256(_json_bytes({"servers": inventory})),
-        "candidate_unit_config_sha256": _candidate_unit_config_sha(candidate.parent.parent),
+        "candidate_unit_config_sha256": _candidate_unit_config_sha(
+            candidate.parent.parent, stable_policy=True,
+        ),
+        "candidate_unit_config_policy": UNIT_CONFIG_POLICY,
     }
 
 
@@ -2646,7 +2656,7 @@ def stage_candidate_public(
         inventory=inventory,
     )
     stage = {
-        "schema_version": 1,
+        "schema_version": 2,
         "kind": "platform-public-gate-stage",
         "operation_id": gate_receipt["operation_id"],
         "closed_receipt_sha256": closed_digest,
@@ -3174,9 +3184,9 @@ def _read_bound_host_proof(
         raise GateError("Exact archived host proof is unavailable or invalid") from exc
 
 
-def _candidate_unit_config_sha(app_dir: Path) -> str:
+def _candidate_unit_config_sha(app_dir: Path, *, stable_policy: bool = False) -> str:
     systemd_state = runpy.run_path(str(Path(__file__).resolve().with_name("platform_release_systemd_state.py")))
-    return systemd_state["candidate_unit_config_digest"](app_dir)
+    return systemd_state["candidate_unit_config_digest"](app_dir, stable_policy=stable_policy)
 
 
 def _validate_candidate_host_proof_contract(
@@ -3203,10 +3213,16 @@ def _validate_candidate_host_proof_contract(
             raise GateError("Legacy candidate host proof is not valid for this operation")
         return None
 
-    if proof["schema_version"] != HOST_PROOF_SCHEMA or set(proof) != HOST_PROOF_V2_FIELDS:
+    if proof["schema_version"] == 2 and set(proof) == HOST_PROOF_V2_FIELDS:
+        proof_fields = HOST_PROOF_V2_FIELDS
+    elif proof["schema_version"] == 3 and set(proof) == HOST_PROOF_V3_FIELDS:
+        proof_fields = HOST_PROOF_V3_FIELDS
+    else:
         raise GateError("Candidate host proof contains missing or unexpected fields")
     if set(checks) != set(REQUIRED_HOST_CHECKS) or any(value is not True for value in checks.values()):
         raise GateError("Candidate host proof check set is incomplete, unknown or failed")
+    if proof_fields is HOST_PROOF_V3_FIELDS and proof.get("candidate_unit_config_policy") != UNIT_CONFIG_POLICY:
+        raise GateError("Candidate host proof unit configuration policy is unsupported")
 
     preopen = proof.get("preopen_deploy_smoke")
     if not isinstance(preopen, dict) or set(preopen) != {
@@ -3336,8 +3352,18 @@ def _validate_host_proof(
     unit_config_digest = proof.get("candidate_unit_config_sha256")
     if not _is_hex(unit_config_digest, (64,)):
         raise GateError("Candidate host proof service configuration digest is malformed")
+    stable_policy = proof.get("candidate_unit_config_policy") == UNIT_CONFIG_POLICY
+    if stable_policy != (stage.get("candidate_unit_config_policy") == UNIT_CONFIG_POLICY):
+        raise GateError("Candidate host proof unit configuration policy differs from its stage")
     try:
-        current_unit_config_digest = _candidate_unit_config_sha(Path(str(state["app_dir"])))
+        current_unit_config_digest = _candidate_unit_config_sha(
+            Path(str(state["app_dir"])), stable_policy=stable_policy,
+        )
+        if stable_policy:
+            systemd_state = runpy.run_path(
+                str(Path(__file__).resolve().with_name("platform_release_systemd_state.py")),
+            )
+            systemd_state["validate_candidate_unit_runtime_state"]()
     except Exception as exc:
         raise GateError("Final systemd service configuration cannot be revalidated") from exc
     if current_unit_config_digest != unit_config_digest:
@@ -4065,7 +4091,9 @@ def open_baseline_current(
                 or proof.get("service_main_pids") != {unit: value["main_pid"] for unit, value in services.items()}
                 or timer.get("ActiveState") != proof.get("baseline_timer_active")
                 or timer.get("UnitFileState") != proof.get("baseline_timer_enabled")
-                or proof.get("candidate_unit_config_sha256") != _candidate_unit_config_sha(app)):
+                or proof.get("candidate_unit_config_sha256") != _candidate_unit_config_sha(
+                    app, stable_policy=proof.get("candidate_unit_config_policy") == UNIT_CONFIG_POLICY,
+                )):
             raise GateError("Baseline-current service identities changed after host proof")
     except GateError:
         raise

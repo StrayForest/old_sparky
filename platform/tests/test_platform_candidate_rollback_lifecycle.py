@@ -812,7 +812,7 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
                 if gate.get("state") != "closed": raise SystemExit(1)
             elif command == "stage-candidate-public":
                 gate_raw = receipt_path.read_bytes(); gate = json.loads(gate_raw)
-                stage = {"schema_version": 1, "kind": "platform-public-gate-stage",
+                stage = {"schema_version": 2, "kind": "platform-public-gate-stage",
                     "operation_id": gate["operation_id"], "closed_receipt_sha256": hashlib.sha256(gate_raw).hexdigest(),
                     "candidate_release": tx["public_gate_target_release"],
                     "candidate_source_sha": tx["public_gate_target_source_sha"],
@@ -821,7 +821,8 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
                     "candidate_vhost_sha256": "1"*64, "candidate_source_vhost_sha256": "2"*64,
                     "candidate_renderer_sha256": "3"*64, "candidate_nginx_dependencies_sha256": "4"*64,
                     "candidate_static_sha256": "5"*64, "public_listener_inventory_sha256": "6"*64,
-                    "candidate_unit_config_sha256": "7"*64}
+                    "candidate_unit_config_sha256": "7"*64,
+                    "candidate_unit_config_policy": "stable-config-v1"}
                 path = shared / ".release-public-gate-stage.json"
                 path.write_text(json.dumps(stage, sort_keys=True, separators=(",", ":"))+"\\n"); path.chmod(0o600)
             elif command == "open":
@@ -962,7 +963,7 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
                 "private_edge": {"scheme": "https", "host": "old-sparky.com", "connect_address": "127.0.0.1",
                     "port": 8443, "tls_server_name": "old-sparky.com", "certificate_sha256": "b"*64,
                     "readiness_policy_sha256": "c"*64}}
-            proof = {"schema_version": 2, "kind": "platform-candidate-host-gate", "status": "passed",
+            proof = {"schema_version": 3, "kind": "platform-candidate-host-gate", "status": "passed",
                 "operation_id": gate["operation_id"], "gate_receipt_sha256": hashlib.sha256(gate_raw).hexdigest(),
                 "candidate_release": tx["public_gate_target_release"], "candidate_source_sha": tx["public_gate_target_source_sha"],
                 "candidate_artifact_sha256": tx["public_gate_target_artifact_sha256"],
@@ -980,7 +981,8 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
                 "candidate_nginx_dependencies_sha256": stage["candidate_nginx_dependencies_sha256"],
                 "candidate_static_sha256": stage["candidate_static_sha256"],
                 "public_listener_inventory_sha256": stage["public_listener_inventory_sha256"],
-                "candidate_unit_config_sha256": stage["candidate_unit_config_sha256"]}
+                "candidate_unit_config_sha256": stage["candidate_unit_config_sha256"],
+                "candidate_unit_config_policy": stage["candidate_unit_config_policy"]}
             output = Path(values["--output"]); output.write_text(json.dumps(proof, sort_keys=True, separators=(",", ":"))+"\\n"); output.chmod(0o600)
         """).replace("GATE_TOOLS_PATH", str(TOOLS_ROOT / "platform_nginx_public_gate.py"))
         host_source = host_source.replace("PID_GENERATION_PATH", str(systemctl_generation))
@@ -1916,9 +1918,10 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
             "candidate_static_sha256": "5" * 64,
             "public_listener_inventory_sha256": "6" * 64,
             "candidate_unit_config_sha256": "7" * 64,
+            "candidate_unit_config_policy": "stable-config-v1",
         }
         stage = {
-            "schema_version": 1, "kind": "platform-public-gate-stage",
+            "schema_version": 2, "kind": "platform-public-gate-stage",
             "operation_id": gate["operation_id"],
             "closed_receipt_sha256": hashlib.sha256(gate_path.read_bytes()).hexdigest(),
             "candidate_release": str(self.e_release),
@@ -1962,7 +1965,7 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
             },
         }
         proof = {
-            "schema_version": 2, "kind": "platform-candidate-host-gate", "status": "passed",
+            "schema_version": 3, "kind": "platform-candidate-host-gate", "status": "passed",
             "operation_id": gate["operation_id"],
             "gate_receipt_sha256": hashlib.sha256(gate_path.read_bytes()).hexdigest(),
             "candidate_release": str(self.e_release),

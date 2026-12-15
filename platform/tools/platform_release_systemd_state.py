@@ -1524,12 +1524,17 @@ def _source_cloudflare_exec_start(release: Path) -> tuple[tuple[str, ...], str]:
     return _trusted_cloudflare_exec_start(app_dir), hashlib.sha256(raw).hexdigest()
 
 
-def candidate_unit_config_digest(app_dir: Path, *, trusted_tools_dir: Path | None = None) -> str:
+def candidate_unit_config_digest(
+    app_dir: Path, *, trusted_tools_dir: Path | None = None,
+    stable_policy: bool = False,
+) -> str:
     """Hash installed release-service files plus the loaded systemd config.
 
     Every path/property set is closed. File bytes and effective systemd
     properties are jointly bound so a stale daemon-reload or drop-in cannot
-    pass the final host gate.
+    pass the final host gate. The default retains the historical status-bound
+    digest. New opened-gate proofs use ``stable_policy=True`` and bind only
+    configuration plus UnitFileState; live state is checked separately.
     """
     service_properties = (
         "Id", "FragmentPath", "DropInPaths", "NeedDaemonReload", "LoadState", "User", "Group",
@@ -1562,6 +1567,37 @@ def candidate_unit_config_digest(app_dir: Path, *, trusted_tools_dir: Path | Non
         "deadlock-operator-storage-retention.timer": timer_properties,
         "deadlock-offsite-backup.timer": timer_properties,
     }
+    if stable_policy:
+        stable_service_properties = service_properties + ("UnitFileState",)
+        stable_runtime_service_properties = (
+            "Id", "FragmentPath", "DropInPaths", "NeedDaemonReload", "LoadState",
+            "User", "Group", "WorkingDirectory", "ExecStart", "Environment",
+            "EnvironmentFiles", "UnitFileState",
+        )
+        stable_timer_properties = (
+            "Id", "FragmentPath", "DropInPaths", "NeedDaemonReload", "LoadState",
+            "Unit", "UnitFileState",
+        )
+        units = {
+            "deadlock-api.service": stable_runtime_service_properties,
+            "deadlock-web.service": stable_runtime_service_properties,
+            "deadlock-worker.service": stable_runtime_service_properties,
+            "deadlock-cloudflare-ips.service": (
+                "Id", "FragmentPath", "DropInPaths", "NeedDaemonReload", "LoadState",
+                "ExecStart", "UnitFileState",
+            ),
+            "deadlock-maintenance.service": stable_service_properties,
+            "deadlock-logrotate.service": stable_service_properties,
+            "deadlock-offsite-backup.service": stable_service_properties,
+            "deadlock-health-monitor.service": stable_service_properties,
+            "deadlock-operator-storage-retention.service": stable_service_properties,
+            "deadlock-cloudflare-ips.timer": stable_timer_properties,
+            "deadlock-maintenance.timer": stable_timer_properties,
+            "deadlock-logrotate.timer": stable_timer_properties,
+            "deadlock-health-monitor.timer": stable_timer_properties,
+            "deadlock-operator-storage-retention.timer": stable_timer_properties,
+            "deadlock-offsite-backup.timer": stable_timer_properties,
+        }
     timer_targets = {
         "deadlock-cloudflare-ips.timer": "deadlock-cloudflare-ips.service",
         "deadlock-maintenance.timer": "deadlock-maintenance.service",
@@ -1601,6 +1637,62 @@ def candidate_unit_config_digest(app_dir: Path, *, trusted_tools_dir: Path | Non
         })
     canonical = json.dumps(rows, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("ascii")
     return hashlib.sha256(canonical).hexdigest()
+
+
+def validate_candidate_unit_runtime_state() -> None:
+    """Require the documented post-open service and timer state policy."""
+    simple_services = ("deadlock-api.service", "deadlock-web.service", "deadlock-worker.service")
+    for unit in simple_services:
+        state = _fixed_show(unit, ("Id", "ActiveState", "SubState", "UnitFileState"))
+        if (
+            state.get("Id") != unit or state.get("ActiveState") != "active"
+            or state.get("SubState") != "running" or state.get("UnitFileState") != "enabled"
+        ):
+            raise StateError("candidate runtime service state is unsupported")
+
+    oneshot_services = (
+        "deadlock-cloudflare-ips.service", "deadlock-maintenance.service",
+        "deadlock-logrotate.service", "deadlock-offsite-backup.service",
+        "deadlock-health-monitor.service", "deadlock-operator-storage-retention.service",
+    )
+    for unit in oneshot_services:
+        state = _fixed_show(unit, (
+            "Id", "ActiveState", "SubState", "UnitFileState", "Result",
+            "ExecMainCode", "ExecMainStatus",
+        ))
+        if state.get("Id") != unit or state.get("UnitFileState") != "static":
+            raise StateError("candidate oneshot unit file policy is unsupported")
+        inactive_ok = state.get("ActiveState") == "inactive" and state.get("SubState") == "dead"
+        completed_ok = (
+            state.get("ActiveState") == "active" and state.get("SubState") == "exited"
+            and state.get("Result") == "success" and state.get("ExecMainCode") == "1"
+            and state.get("ExecMainStatus") == "0"
+        )
+        if not (inactive_ok or completed_ok):
+            raise StateError("candidate oneshot runtime state is unsupported")
+
+    for unit in (
+        "deadlock-cloudflare-ips.timer", "deadlock-maintenance.timer",
+        "deadlock-logrotate.timer", "deadlock-health-monitor.timer",
+        "deadlock-operator-storage-retention.timer",
+    ):
+        state = _fixed_show(unit, ("Id", "ActiveState", "SubState", "UnitFileState"))
+        if (
+            state.get("Id") != unit or state.get("ActiveState") != "active"
+            or state.get("SubState") != "waiting" or state.get("UnitFileState") != "enabled"
+        ):
+            raise StateError("candidate timer runtime state is unsupported")
+
+    backup_timer = _fixed_show(
+        "deadlock-offsite-backup.timer", ("Id", "ActiveState", "SubState", "UnitFileState"),
+    )
+    if (
+        backup_timer.get("Id") != "deadlock-offsite-backup.timer"
+        or backup_timer.get("ActiveState") != "inactive"
+        or backup_timer.get("SubState") != "dead"
+        or backup_timer.get("UnitFileState") != "disabled"
+    ):
+        raise StateError("offsite backup timer policy is unsupported")
 
 def _read_cloudflare_source_file(path: Path, *, maximum: int, label: str) -> bytes:
     descriptor = -1

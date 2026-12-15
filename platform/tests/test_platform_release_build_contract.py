@@ -3843,10 +3843,13 @@ class PlatformReleaseBuildContractTests(unittest.TestCase):
         freshness_step = autodeploy[freshness_start:freshness_end]
         self.assertIn('--header "Authorization: Bearer $GH_TOKEN"', freshness_step)
         self.assertIn(
-            '"${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/git/ref/heads/dev"',
+            '"${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/branches/dev"',
             freshness_step,
         )
-        self.assertIn('--response-kind git-ref', freshness_step)
+        self.assertIn('--response "$metadata_dir/dev.json"', freshness_step)
+        self.assertIn('--expected-sha "$TARGET_SHA"', freshness_step)
+        self.assertNotIn('/git/ref/heads/dev', freshness_step)
+        self.assertNotIn('--response-kind git-ref', freshness_step)
         self.assertIn(
             '"${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/workflows/${SECURITY_WORKFLOW_FILE}"',
             freshness_step,
@@ -8240,7 +8243,11 @@ fail 'private lock detail must not cross the public channel'
 
         # Exercise the exact setup and always-cleanup shell bodies against both
         # zero-byte failure placeholders and completed JSON projections.
-        with tempfile.TemporaryDirectory(prefix="release-size-placeholder-") as temporary:
+        # runuser must traverse the fixture root to prove the child file itself
+        # stays private; TMPDIR can be a root-only task scratch directory.
+        with tempfile.TemporaryDirectory(
+            prefix="release-size-placeholder-", dir="/tmp"
+        ) as temporary:
             temp_root = Path(temporary)
             temp_root.chmod(0o755)
             private_source_dir = temp_root / "root-private-source"
@@ -9469,7 +9476,11 @@ cleanup
         )
         owner_check = "\n".join(owner_check_lines)
 
-        with tempfile.TemporaryDirectory(prefix="host-handoff-owner-") as temporary:
+        # This fixture drops to nobody; keep its parent outside the runner's
+        # private 0700 task scratch root so that the child identity can traverse.
+        with tempfile.TemporaryDirectory(
+            prefix="host-handoff-owner-", dir="/tmp"
+        ) as temporary:
             root = Path(temporary)
             root.chmod(0o711)
             handoff_dir = root / "runner-owned"

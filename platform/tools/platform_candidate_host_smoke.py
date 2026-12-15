@@ -511,10 +511,11 @@ def run(app_dir: Path, candidate: Path, transaction_path: Path, gate_path: Path,
         "candidate_ci_receipt_sha256",
         "candidate_source_vhost_sha256", "candidate_renderer_sha256",
         "candidate_nginx_dependencies_sha256", "candidate_static_sha256", "public_listener_inventory_sha256",
-        "candidate_unit_config_sha256",
+        "candidate_unit_config_sha256", "candidate_unit_config_policy",
     }
-    if (set(stage) != required_stage_keys or stage.get("schema_version") != 1
+    if (set(stage) != required_stage_keys or stage.get("schema_version") != 2
             or stage.get("kind") != "platform-public-gate-stage"
+            or stage.get("candidate_unit_config_policy") != gate_module["UNIT_CONFIG_POLICY"]
             or stage.get("closed_receipt_sha256") != gate_digest
             or stage.get("candidate_release") != str(candidate)
             or stage.get("candidate_source_sha") != source_sha
@@ -593,7 +594,9 @@ def run(app_dir: Path, candidate: Path, transaction_path: Path, gate_path: Path,
     services, profiler_unset = _service_identity(candidate)
     worker_ready = _worker_ping(candidate)
     systemd_state_module = runpy.run_path(str(Path(__file__).resolve().with_name("platform_release_systemd_state.py")))
-    unit_config_digest = systemd_state_module["candidate_unit_config_digest"](APP_DIR)
+    unit_config_digest = systemd_state_module["candidate_unit_config_digest"](
+        APP_DIR, stable_policy=True,
+    )
     if not SHA256_RE.fullmatch(unit_config_digest) or unit_config_digest != stage["candidate_unit_config_sha256"]:
         raise HostSmokeError("final service configuration digest is invalid")
     if not worker_ready:
@@ -629,6 +632,7 @@ def run(app_dir: Path, candidate: Path, transaction_path: Path, gate_path: Path,
         "candidate_static_sha256": stage["candidate_static_sha256"],
         "public_listener_inventory_sha256": stage["public_listener_inventory_sha256"],
         "candidate_unit_config_sha256": unit_config_digest,
+        "candidate_unit_config_policy": stage["candidate_unit_config_policy"],
         "baseline_compatibility_receipt_sha256": compatibility_digest,
         "baseline_ci_receipt_sha256": baseline_ci_digest,
         "preopen_deploy_smoke": preopen_deploy_smoke,

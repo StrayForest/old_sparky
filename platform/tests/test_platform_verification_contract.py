@@ -2514,7 +2514,9 @@ class PlatformVerificationContractTests(unittest.TestCase):
         """A non-root privileged launch must fail before unittest/resource imports."""
 
         repo_root = Path(__file__).resolve().parents[2]
-        with tempfile.TemporaryDirectory() as directory:
+        # This contract launches a non-root child; the private task scratch
+        # parent would hide the fixture despite these directory modes.
+        with tempfile.TemporaryDirectory(dir="/tmp") as directory:
             root = Path(directory)
             # Keep this probe runnable when the test itself is root-owned (for
             # example in a local container): the non-root child must be able to
@@ -2867,7 +2869,8 @@ except lock.VerificationLockError as exc:
                         pass
 
     def test_global_lock_serializes_root_and_non_root_on_same_inode(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
+        # The lock holder runs as nobody and needs to traverse this fixture.
+        with tempfile.TemporaryDirectory(dir="/tmp") as directory:
             root = Path(directory)
             root.chmod(0o755)
             lock_path = root / "platformdb-test.lock"

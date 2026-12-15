@@ -4755,6 +4755,7 @@ def _prepare_deployment(payload: dict[str, str]) -> int:
 def main(argv: list[str] | None = None) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
     external_fixture_identity: tuple[str, str] | None = None
+    reconciliation_identity: tuple[str, str] | None = None
     if len(arguments) == 4 and arguments[0] == "host-contract":
         generation_sha, manifest_sha, capabilities_sha = arguments[1:]
         if (
@@ -4803,7 +4804,17 @@ def main(argv: list[str] | None = None) -> int:
             return _fail()
         print("HOST_RELEASE_BASELINE status=match")
         return 0
-    if arguments == ["cpu-diagnostic-plan"]:
+    if (
+        len(arguments) == 5
+        and arguments[0] == "host-verify-opened-release"
+        and arguments[1] == "--run-id"
+        and RUN_ID_RE.fullmatch(arguments[2]) is not None
+        and arguments[3] == "--run-attempt"
+        and RUN_ID_RE.fullmatch(arguments[4]) is not None
+    ):
+        mode = "deployment"
+        reconciliation_identity = (arguments[2], arguments[4])
+    elif arguments == ["cpu-diagnostic-plan"]:
         mode = "cpu-diagnostic"
     elif arguments == ["cpu-diagnostic-memory-watch"]:
         mode = "cpu-memory-watch"
@@ -4964,6 +4975,127 @@ def main(argv: list[str] | None = None) -> int:
                 target_sha=app_target_sha,
                 expected_baseline_identity=expected_baseline,
             )
+        if arguments and arguments[0] == "host-verify-opened-release":
+            if (
+                reconciliation_identity is None
+                or not _host_baseline_generation_ready()
+                or not _verify_host_tools_contract(payload)
+                or payload.get("mode") != "deploy"
+            ):
+                return _fail()
+            run_id, run_attempt = reconciliation_identity
+            candidate_gate = payload.get("candidate_gate")
+            baseline_gate = payload.get("baseline_candidate_gate")
+            baseline = payload.get("baseline_identity")
+            if (
+                not isinstance(candidate_gate, dict) or not isinstance(baseline_gate, dict)
+                or not isinstance(baseline, dict)
+                or candidate_gate.get("workflow_run_id") != run_id
+                or candidate_gate.get("workflow_run_attempt") != run_attempt
+                or payload.get("release_slug") != f"gha-{run_id}-{run_attempt}-{str(payload.get('target_sha'))[:12]}"
+            ):
+                return _fail()
+            candidate_origin = candidate_gate.get("archive_origin")
+            baseline_origin = baseline_gate.get("archive_origin")
+            if not isinstance(candidate_origin, dict) or not isinstance(baseline_origin, dict):
+                return _fail()
+            helper_arguments = [
+                SUDO, "-n", "--", SYSTEM_PYTHON, "-I", "-B",
+                str(CANDIDATE_ACCEPTANCE_RECEIPT_HELPER), "verify-active-release",
+            ]
+            expected_values = {
+                "app-dir": str(RUNTIME_ROOT),
+                "expected-source-sha": payload["target_sha"],
+                "expected-release-slug": payload["release_slug"],
+                "expected-release-json-sha256": candidate_origin.get("release_json_sha256"),
+                "expected-archive-sha256": candidate_origin.get("artifact_sha256"),
+                "expected-candidate-receipt-sha256": candidate_gate.get("receipt_sha256"),
+                "expected-baseline-source-sha": baseline.get("source_sha"),
+                "expected-baseline-release-slug": baseline.get("release_slug"),
+                "expected-baseline-release-json-sha256": baseline.get("release_json_sha256"),
+                "expected-baseline-archive-sha256": baseline_origin.get("artifact_sha256"),
+                "expected-baseline-receipt-sha256": baseline_gate.get("receipt_sha256"),
+                "expected-baseline-compatibility-receipt-sha256": payload.get("baseline_compatibility_receipt_sha256"),
+                "expected-run-id": run_id,
+                "expected-run-attempt": run_attempt,
+                "expected-classifier-run-id": payload["classifier_run_id"],
+                "expected-classifier-run-attempt": payload["classifier_run_attempt"],
+            }
+            for name, value in expected_values.items():
+                if not isinstance(value, str) or not value:
+                    return _fail()
+                helper_arguments.extend([f"--{name}", value])
+            try:
+                result = subprocess.run(
+                    helper_arguments, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL, timeout=90, check=False,
+                    env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "PYTHONDONTWRITEBYTECODE": "1", "LC_ALL": "C"},
+                )
+                if result.returncode != 0 or len(result.stdout) > 16_384:
+                    return _fail()
+                verified = json.loads(
+                    result.stdout.decode("ascii", errors="strict").rstrip("\n"),
+                    object_pairs_hook=_reject_duplicate_json_keys,
+                )
+            except (OSError, RuntimeError, ValueError, TypeError, subprocess.SubprocessError):
+                return _fail()
+            if not isinstance(verified, dict):
+                return _fail()
+            expected_result = {
+                "schema": 1,
+                "status": "opened_release_verified",
+                "source_sha": payload["target_sha"],
+                "release_slug": payload["release_slug"],
+                "release_json_sha256": candidate_origin.get("release_json_sha256"),
+                "archive_sha256": candidate_origin.get("artifact_sha256"),
+                "candidate_receipt_sha256": candidate_gate.get("receipt_sha256"),
+                "candidate_unit_config_sha256": verified.get("candidate_unit_config_sha256"),
+                "baseline_source_sha": baseline.get("source_sha"),
+                "baseline_release_slug": baseline.get("release_slug"),
+                "baseline_release_json_sha256": baseline.get("release_json_sha256"),
+                "baseline_receipt_sha256": baseline_gate.get("receipt_sha256"),
+                "baseline_compatibility_receipt_sha256": payload.get("baseline_compatibility_receipt_sha256"),
+                "workflow_run_id": run_id,
+                "workflow_run_attempt": run_attempt,
+                "classifier_run_id": payload["classifier_run_id"],
+                "classifier_run_attempt": payload["classifier_run_attempt"],
+                "transaction_pending": False,
+                "systemd_runtime_policy_validated": True,
+                "http_health_validated": True,
+                "write_performed": False,
+            }
+            verified_keys = set(expected_result) | {
+                "operation_id", "opened_receipt_sha256", "host_proof_sha256",
+            }
+            if (
+                not isinstance(verified, dict) or set(verified) != verified_keys
+                or any(verified.get(key) != value for key, value in expected_result.items())
+            ):
+                return _fail()
+            operation_id = verified.get("operation_id")
+            opened_digest = verified.get("opened_receipt_sha256")
+            if not isinstance(operation_id, str) or re.fullmatch(r"[0-9a-f]{32}", operation_id) is None:
+                return _fail()
+            if not isinstance(opened_digest, str) or HEX_DIGEST_RE.fullmatch(opened_digest) is None:
+                return _fail()
+            if not isinstance(verified.get("host_proof_sha256"), str) or HEX_DIGEST_RE.fullmatch(
+                verified["host_proof_sha256"]
+            ) is None:
+                return _fail()
+            if not isinstance(verified.get("candidate_unit_config_sha256"), str) or HEX_DIGEST_RE.fullmatch(
+                verified["candidate_unit_config_sha256"]
+            ) is None:
+                return _fail()
+            print(
+                "HOST_RELEASE_RECONCILIATION schema=1 status=passed "
+                f"release_slug={payload['release_slug']} source_sha={payload['target_sha']} "
+                f"run_id={run_id} run_attempt={run_attempt} operation_id={operation_id} "
+                f"candidate_receipt_sha256={candidate_gate['receipt_sha256']} "
+                f"candidate_unit_config_sha256={verified['candidate_unit_config_sha256']} "
+                f"opened_receipt_sha256={opened_digest} "
+                f"host_proof_sha256={verified['host_proof_sha256']}"
+            )
+            return 0
         if arguments == ["production-prepare-artifact"]:
             if payload["mode"] != "deploy":
                 return _fail()

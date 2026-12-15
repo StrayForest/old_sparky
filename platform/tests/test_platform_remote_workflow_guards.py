@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+import contextlib
 import io
 import re
 from pathlib import Path
@@ -12,6 +13,7 @@ import tempfile
 import subprocess
 import textwrap
 import unittest
+from unittest import mock
 import uuid
 import zipfile
 import warnings
@@ -33,6 +35,7 @@ from tools import (  # noqa: E402
     platform_media_migration_diagnostics_summary,
     platform_prepare_artifact_dir,
     platform_live_qa_sequence,
+    platform_workflow_remote_dispatch,
 )
 
 
@@ -1075,6 +1078,103 @@ class AutomaticLiveQASequenceContractTests(unittest.TestCase):
         self.assertLess(target_receipt, release_transfer)
         self.assertLess(baseline_receipt, release_transfer)
         self.assertNotIn("postdeploy-handoff", production)
+
+        dispatcher = platform_workflow_remote_dispatch
+        source_sha = "a" * 40
+        run_id = "123"
+        attempt = "1"
+        release_slug = f"gha-{run_id}-{attempt}-{source_sha[:12]}"
+        candidate_receipt = "b" * 64
+        release_json = "c" * 64
+        archive = "d" * 64
+        baseline_sha = "e" * 40
+        baseline_slug = f"gha-789-1-{baseline_sha[:12]}"
+        baseline_json = "f" * 64
+        baseline_archive = "1" * 64
+        baseline_receipt = "2" * 64
+        compatibility = "3" * 64
+        payload = {
+            "mode": "deploy", "target_sha": source_sha, "release_slug": release_slug,
+            "classifier_run_id": "456", "classifier_run_attempt": "1",
+            "candidate_gate": {
+                "workflow_run_id": run_id, "workflow_run_attempt": attempt,
+                "receipt_sha256": candidate_receipt,
+                "archive_origin": {"release_json_sha256": release_json, "artifact_sha256": archive},
+            },
+            "baseline_candidate_gate": {
+                "receipt_sha256": baseline_receipt,
+                "archive_origin": {"release_json_sha256": baseline_json, "artifact_sha256": baseline_archive},
+            },
+            "baseline_identity": {
+                "source_sha": baseline_sha, "release_slug": baseline_slug,
+                "release_json_sha256": baseline_json,
+            },
+            "baseline_compatibility_receipt_sha256": compatibility,
+        }
+        helper_result = {
+            "schema": 1, "status": "opened_release_verified", "source_sha": source_sha,
+            "release_slug": release_slug, "release_json_sha256": release_json,
+            "archive_sha256": archive, "candidate_receipt_sha256": candidate_receipt,
+            "candidate_unit_config_sha256": "4" * 64,
+            "baseline_source_sha": baseline_sha, "baseline_release_slug": baseline_slug,
+            "baseline_release_json_sha256": baseline_json,
+            "baseline_receipt_sha256": baseline_receipt,
+            "baseline_compatibility_receipt_sha256": compatibility,
+            "workflow_run_id": run_id, "workflow_run_attempt": attempt,
+            "classifier_run_id": "456", "classifier_run_attempt": "1",
+            "operation_id": "5" * 32, "opened_receipt_sha256": "6" * 64,
+            "host_proof_sha256": "7" * 64, "transaction_pending": False,
+            "systemd_runtime_policy_validated": True, "http_health_validated": True,
+            "write_performed": False,
+        }
+
+        def dispatch_opened_proof(*, helper: dict[str, object], helper_rc: int = 0,
+                                  workflow_payload: dict[str, object] | None = None,
+                                  cli_run_id: str = run_id) -> tuple[int, str, list[str]]:
+            helper_process = subprocess.CompletedProcess(
+                args=["sudo", "candidate-acceptance-helper"], returncode=helper_rc,
+                stdout=(json.dumps(helper, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii"),
+                stderr=b"",
+            )
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with (
+                mock.patch.object(dispatcher, "_trusted_generation", return_value=True),
+                mock.patch.object(dispatcher, "_host_baseline_generation_ready", return_value=True),
+                mock.patch.object(dispatcher, "_verify_host_tools_contract", return_value=True),
+                mock.patch.object(dispatcher, "load_stdin_payload", return_value=workflow_payload or payload),
+                mock.patch.object(dispatcher.subprocess, "run", return_value=helper_process) as run_helper,
+                contextlib.redirect_stdout(stdout),
+                contextlib.redirect_stderr(stderr),
+            ):
+                result = dispatcher.main([
+                    "host-verify-opened-release", "--run-id", cli_run_id,
+                    "--run-attempt", attempt,
+                ])
+            return result, stdout.getvalue(), run_helper.call_args.args[0]
+
+        dispatch_status, reconciliation_marker, helper_call = dispatch_opened_proof(helper=helper_result)
+        self.assertEqual(dispatch_status, 0)
+        self.assertEqual(
+            helper_call[:8],
+            [dispatcher.SUDO, "-n", "--", "/usr/bin/python3.12", "-I", "-B",
+             str(dispatcher.CANDIDATE_ACCEPTANCE_RECEIPT_HELPER), "verify-active-release"],
+        )
+        self.assertRegex(
+            reconciliation_marker,
+            rf"^HOST_RELEASE_RECONCILIATION schema=1 status=passed release_slug={release_slug} source_sha={source_sha} run_id={run_id} run_attempt={attempt} operation_id={'5' * 32} candidate_receipt_sha256={candidate_receipt} candidate_unit_config_sha256={'4' * 64} opened_receipt_sha256={'6' * 64} host_proof_sha256={'7' * 64}\n$",
+        )
+        wrong_digest = dict(helper_result, candidate_unit_config_sha256="not-a-digest")
+        status, marker, _ = dispatch_opened_proof(helper=wrong_digest)
+        self.assertNotEqual(status, 0)
+        self.assertEqual(marker, "")
+        wrong_tuple = dict(helper_result, source_sha="9" * 40)
+        status, marker, _ = dispatch_opened_proof(helper=wrong_tuple)
+        self.assertNotEqual(status, 0)
+        self.assertEqual(marker, "")
+        status, marker, _ = dispatch_opened_proof(helper=helper_result, helper_rc=1)
+        self.assertNotEqual(status, 0)
+        self.assertEqual(marker, "")
 
     def test_public_failure_or_dev_advance_never_dispatches_userqa(self) -> None:
         from unittest.mock import patch

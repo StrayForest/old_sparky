@@ -638,8 +638,8 @@ elif command == 'verify-closed':
     log('verify-closed:' + state['phase'])
 elif command == 'stage-candidate-public':
     state = json.loads(state_path.read_text()); gate = json.loads(gate_path.read_text())
-    fields = {'candidate_vhost_sha256':'1'*64,'candidate_source_vhost_sha256':'2'*64,'candidate_renderer_sha256':'3'*64,'candidate_nginx_dependencies_sha256':'4'*64,'candidate_static_sha256':'5'*64,'public_listener_inventory_sha256':'6'*64,'candidate_unit_config_sha256':'7'*64}
-    value = {'schema_version':1,'kind':'platform-public-gate-stage','operation_id':gate['operation_id'],'closed_receipt_sha256':hashlib.sha256(gate_path.read_bytes()).hexdigest(),'candidate_release':state['candidate_release'],'candidate_source_sha':state['candidate_source_sha'],'candidate_artifact_sha256':state['candidate_artifact_sha256'],'candidate_ci_receipt_sha256':state['candidate_ci_receipt_sha256'],**fields}
+    fields = {'candidate_vhost_sha256':'1'*64,'candidate_source_vhost_sha256':'2'*64,'candidate_renderer_sha256':'3'*64,'candidate_nginx_dependencies_sha256':'4'*64,'candidate_static_sha256':'5'*64,'public_listener_inventory_sha256':'6'*64,'candidate_unit_config_sha256':'7'*64,'candidate_unit_config_policy':'stable-config-v1'}
+    value = {'schema_version':2,'kind':'platform-public-gate-stage','operation_id':gate['operation_id'],'closed_receipt_sha256':hashlib.sha256(gate_path.read_bytes()).hexdigest(),'candidate_release':state['candidate_release'],'candidate_source_sha':state['candidate_source_sha'],'candidate_artifact_sha256':state['candidate_artifact_sha256'],'candidate_ci_receipt_sha256':state['candidate_ci_receipt_sha256'],**fields}
     path = shared / '.release-public-gate-stage.json'; path.write_text(json.dumps(value,sort_keys=True,separators=(',',':'))+'\\n'); path.chmod(0o600); log('stage-public')
 elif command == 'open':
     gate = json.loads(gate_path.read_text()); gate['state'] = 'opened'; gate_path.write_text(json.dumps(gate,sort_keys=True,separators=(',',':'))+'\\n'); gate_path.chmod(0o600); log('open')
@@ -667,8 +667,8 @@ preopen={'schema_version':1,'kind':'platform-candidate-preopen-deploy-smoke','st
  'checks':{name:True for name in gate_tools['PREOPEN_DEPLOY_SMOKE_CHECKS']},'result_sha256':'a'*64,
  'private_edge':{'scheme':'https','host':'old-sparky.com','connect_address':'127.0.0.1','port':8443,
  'tls_server_name':'old-sparky.com','certificate_sha256':'b'*64,'readiness_policy_sha256':'c'*64}}
-fields=('candidate_vhost_sha256','candidate_source_vhost_sha256','candidate_renderer_sha256','candidate_nginx_dependencies_sha256','candidate_static_sha256','public_listener_inventory_sha256','candidate_unit_config_sha256')
-proof={'schema_version':2,'kind':'platform-candidate-host-gate','status':'passed','operation_id':gate['operation_id'],'gate_receipt_sha256':hashlib.sha256(gate_path.read_bytes()).hexdigest(),'candidate_release':state['candidate_release'],'candidate_source_sha':state['candidate_source_sha'],'candidate_artifact_sha256':state['candidate_artifact_sha256'],'candidate_ci_receipt_sha256':state['candidate_ci_receipt_sha256'],'current_before':state['current_before'],'previous_before':state['previous_before'],'checks':{name:True for name in gate_tools['REQUIRED_HOST_CHECKS']},'public_gate_stage_receipt_sha256':hashlib.sha256(stage_path.read_bytes()).hexdigest(),'baseline_compatibility_receipt_sha256':state['baseline_compatibility_receipt_sha256'],'baseline_ci_receipt_sha256':state['baseline_ci_receipt_sha256'],'preopen_deploy_smoke':preopen,'preopen_deploy_smoke_sha256':hashlib.sha256((json.dumps(preopen,sort_keys=True,separators=(',',':'))+'\\n').encode()).hexdigest()}
+fields=('candidate_vhost_sha256','candidate_source_vhost_sha256','candidate_renderer_sha256','candidate_nginx_dependencies_sha256','candidate_static_sha256','public_listener_inventory_sha256','candidate_unit_config_sha256','candidate_unit_config_policy')
+proof={'schema_version':3,'kind':'platform-candidate-host-gate','status':'passed','operation_id':gate['operation_id'],'gate_receipt_sha256':hashlib.sha256(gate_path.read_bytes()).hexdigest(),'candidate_release':state['candidate_release'],'candidate_source_sha':state['candidate_source_sha'],'candidate_artifact_sha256':state['candidate_artifact_sha256'],'candidate_ci_receipt_sha256':state['candidate_ci_receipt_sha256'],'current_before':state['current_before'],'previous_before':state['previous_before'],'checks':{name:True for name in gate_tools['REQUIRED_HOST_CHECKS']},'public_gate_stage_receipt_sha256':hashlib.sha256(stage_path.read_bytes()).hexdigest(),'baseline_compatibility_receipt_sha256':state['baseline_compatibility_receipt_sha256'],'baseline_ci_receipt_sha256':state['baseline_ci_receipt_sha256'],'preopen_deploy_smoke':preopen,'preopen_deploy_smoke_sha256':hashlib.sha256((json.dumps(preopen,sort_keys=True,separators=(',',':'))+'\\n').encode()).hexdigest()}
 proof.update({name:stage[name] for name in fields}); out=Path(args['--output']); out.write_text(json.dumps(proof,sort_keys=True,separators=(',',':'))+'\\n'); out.chmod(0o600)
 with open(os.environ['PLATFORM_TEST_EVENT_LOG'],'a') as stream: stream.write('preopen-smoke\\n')
 with open(os.environ['PLATFORM_TEST_EVENT_LOG'],'a') as stream: stream.write('host-pass\\n')
@@ -808,6 +808,7 @@ with open(os.environ['PLATFORM_TEST_EVENT_LOG'],'a') as out: out.write(event+'\\
             "candidate_static_sha256": "5" * 64,
             "public_listener_inventory_sha256": "6" * 64,
             "candidate_unit_config_sha256": "7" * 64,
+            "candidate_unit_config_policy": "stable-config-v1",
         }
         quiesce_digest = "8" * 64
         gate_raw = _json_bytes({
@@ -828,7 +829,7 @@ with open(os.environ['PLATFORM_TEST_EVENT_LOG'],'a') as out: out.write(event+'\\
         gate_path.chmod(0o600)
         gate_digest = hashlib.sha256(gate_raw).hexdigest()
         stage_raw = _json_bytes({
-            "schema_version": 1,
+            "schema_version": 2,
             "kind": "platform-public-gate-stage",
             "operation_id": operation_id,
             "closed_receipt_sha256": gate_digest,
@@ -878,7 +879,7 @@ with open(os.environ['PLATFORM_TEST_EVENT_LOG'],'a') as out: out.write(event+'\\
             },
         }
         proof = {
-            "schema_version": 2,
+            "schema_version": 3,
             "kind": "platform-candidate-host-gate",
             "status": "passed",
             "operation_id": operation_id,

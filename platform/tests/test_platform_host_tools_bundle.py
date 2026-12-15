@@ -984,7 +984,8 @@ class HostToolsBundleTests(unittest.TestCase):
             [(
                 operator_provisioner.MANAGED_WORKTREE_ROOT,
                 {"target_sha": target_sha, "managed_worktree": True,
-                 "expected_worktree_identity": identity},
+                 "expected_worktree_identity": identity,
+                 "gh": Path("/tmp/qualified-gh")},
             )],
         )
         self.assertEqual(
@@ -1015,6 +1016,7 @@ class HostToolsBundleTests(unittest.TestCase):
         with (
             patch.object(operator_provisioner.os, "geteuid", return_value=0),
             patch.object(operator_provisioner.os, "umask"),
+            patch.object(operator_provisioner, "verify_gh"),
             redirect_stdout(failure_output),
         ):
             rejected = operator_provisioner.main([

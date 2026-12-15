@@ -8,6 +8,8 @@ import os
 import re
 import shlex
 import stat
+import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
@@ -664,6 +666,50 @@ class CandidateAcceptanceReceiptTests(unittest.TestCase):
             gate_path.chmod(0o600)
             legacy_evidence.unlink()
 
+            stable_stage = copy.deepcopy(stage)
+            stable_stage.update({
+                "schema_version": 2,
+                "candidate_unit_config_policy": "stable-config-v1",
+            })
+            stable_stage_raw = _bytes(stable_stage)
+            stable_proof = copy.deepcopy(proof)
+            stable_proof.update({
+                "schema_version": 3,
+                "candidate_unit_config_policy": "stable-config-v1",
+                "public_gate_stage_receipt_sha256": hashlib.sha256(stable_stage_raw).hexdigest(),
+            })
+            stable_proof_raw = _bytes(stable_proof)
+            stable_proof_digest = hashlib.sha256(stable_proof_raw).hexdigest()
+            stable_evidence = shared / "candidate-host-evidence" / f"{stable_proof_digest}.json"
+            host_smoke._write_content_addressed(stable_evidence, stable_proof_raw)
+            stable_opened = copy.deepcopy(opened)
+            stable_opened["candidate_host_proof_sha256"] = stable_proof_digest
+            stage_path.write_bytes(stable_stage_raw)
+            stage_path.chmod(0o600)
+            gate_path.write_bytes(_bytes(stable_opened))
+            gate_path.chmod(0o600)
+            with (
+                mock.patch.object(receipt, "APP_DIR", app),
+                mock.patch.object(receipt, "PUBLIC_VHOST_PATH", vhost_path),
+                mock.patch.object(receipt, "PUBLIC_GATE_SNIPPET_PATH", gate_snippet_path),
+                mock.patch.object(receipt, "_candidate_unit_stable_config_digest", return_value="9" * 64),
+                mock.patch.object(receipt, "_validate_candidate_unit_runtime_state") as validate_runtime,
+            ):
+                stable_result = receipt.verify_opened_gate(
+                    app_dir=app, source_sha=SOURCE_SHA, release_slug=RELEASE_SLUG,
+                    archive_sha256=ARCHIVE_SHA, candidate_receipt_sha256=candidate_receipt_sha,
+                    baseline_source_sha=baseline_source_sha, baseline_release_slug=baseline_release_slug,
+                    baseline_archive_sha256=baseline_archive_sha, baseline_receipt_sha256=baseline_receipt_sha,
+                    baseline_compatibility_receipt_sha256=compatibility_sha,
+                )
+            self.assertEqual(stable_result["state"], "opened")
+            validate_runtime.assert_called_once_with()
+            gate_path.write_bytes(opened_raw)
+            gate_path.chmod(0o600)
+            stage_path.write_bytes(stage_raw)
+            stage_path.chmod(0o600)
+            stable_evidence.unlink()
+
             def reject_gate_mutation(
                 mutate: Callable[[dict[str, object]], object], reason: str,
             ) -> None:
@@ -825,6 +871,9 @@ class CandidateAcceptanceReceiptTests(unittest.TestCase):
                     baseline_archive_sha256=baseline_archive_sha, baseline_receipt_sha256=baseline_receipt_sha,
                     baseline_compatibility_receipt_sha256=compatibility_sha,
                 )
+        self._active_release_reconciliation_binds_exact_run_and_is_read_only()
+        self._active_release_reconciliation_rejects_other_workflow_attempt()
+        self._active_release_reconciliation_projects_retained_receipts()
 
     def test_historical_digest_exception_rejects_non_incident_identity(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -848,6 +897,377 @@ class CandidateAcceptanceReceiptTests(unittest.TestCase):
                         _allow_anchored_historical_closed_digest=True,
                         _historical_unit_config_tools_dir=receipt.INCIDENT_C968_TOOLS_DIR,
                     )
+
+    def _active_release_reconciliation_binds_exact_run_and_is_read_only(self) -> None:
+        def healthy_unit_state(unit: str, _properties: tuple[str, ...]) -> dict[str, str]:
+            if unit in {"deadlock-api.service", "deadlock-web.service", "deadlock-worker.service"}:
+                return {"Id": unit, "ActiveState": "active", "SubState": "running", "UnitFileState": "enabled"}
+            if unit.endswith(".timer"):
+                if unit == "deadlock-offsite-backup.timer":
+                    return {"Id": unit, "ActiveState": "inactive", "SubState": "dead", "UnitFileState": "disabled"}
+                return {"Id": unit, "ActiveState": "active", "SubState": "waiting", "UnitFileState": "enabled"}
+            return {
+                "Id": unit, "ActiveState": "inactive", "SubState": "dead", "UnitFileState": "static",
+                "Result": "success", "ExecMainCode": "1", "ExecMainStatus": "0",
+            }
+
+        with mock.patch.object(systemd_state, "_fixed_show", side_effect=healthy_unit_state):
+            systemd_state.validate_candidate_unit_runtime_state()
+        with mock.patch.object(
+            systemd_state, "_fixed_show",
+            side_effect=lambda unit, properties: (
+                {**healthy_unit_state(unit, properties), "UnitFileState": "disabled"}
+                if unit == "deadlock-api.service" else healthy_unit_state(unit, properties)
+            ),
+        ), self.assertRaisesRegex(systemd_state.StateError, "candidate runtime service state is unsupported"):
+            systemd_state.validate_candidate_unit_runtime_state()
+
+        with tempfile.TemporaryDirectory(dir="/root") as temporary:
+            app = Path(temporary) / "platform"
+            release_lock = Path(temporary) / "release.lock"
+            retained_lock = Path(temporary) / "retained-load.lock"
+            for lock_path in (release_lock, retained_lock):
+                lock_path.write_bytes(b"")
+                lock_path.chmod(0o600)
+            shared = app / "shared"
+            releases = app / "releases"
+            candidate_slug = RELEASE_SLUG
+            baseline_sha = "9" * 40
+            baseline_slug = "gha-789-1-" + baseline_sha[:12]
+            candidate_path = releases / candidate_slug
+            baseline_path = releases / baseline_slug
+            (shared / "candidate-acceptance" / candidate_slug).mkdir(parents=True, mode=0o700)
+            candidate_path.mkdir(parents=True, mode=0o755)
+            baseline_path.mkdir(parents=True, mode=0o755)
+            (shared / "candidate-acceptance" / baseline_slug).mkdir(parents=True, mode=0o700)
+            candidate_manifest = _bytes({"source_git_commit": SOURCE_SHA, "release_slug": candidate_slug})
+            baseline_manifest = _bytes({"source_git_commit": baseline_sha, "release_slug": baseline_slug})
+            for path, raw in (
+                (candidate_path / "RELEASE.json", candidate_manifest),
+                (baseline_path / "RELEASE.json", baseline_manifest),
+            ):
+                path.write_bytes(raw)
+                path.chmod(0o644)
+            candidate_raw = _bytes(_candidate_receipt())
+            candidate_digest = hashlib.sha256(candidate_raw).hexdigest()
+            candidate_receipt_path = shared / "candidate-acceptance" / candidate_slug / f"{candidate_digest}.json"
+            candidate_receipt_path.write_bytes(candidate_raw)
+            candidate_receipt_path.chmod(0o600)
+            opened = shared / ".release-public-gate.json"
+            proof = shared / ".candidate-host-gate.json"
+            opened.write_bytes(b'{"state":"opened"}\n')
+            proof.write_bytes(b'{"status":"passed"}\n')
+            opened.chmod(0o600)
+            proof.chmod(0o600)
+            baseline_archive = "8" * 64
+            baseline_receipt = "7" * 64
+            compatibility = "6" * 64
+            expected_pointer = (1, 2, 3, 4, "target")
+            gate_module = {
+                "_origin_certificate_der": lambda: b"certificate",
+                "_https_response": lambda _address, route, _certificate: (
+                    (200, b'{"status":"ok","service":"deadlock-platform-api"}', {"content-type":"application/json"})
+                    if route.endswith("/health/ready") else
+                    (200, b"ok", {"content-type":"text/plain"})
+                    if route.endswith("/health/live") else
+                    (200, b"<html></html>", {"content-type":"text/html"})
+                ),
+            }
+            systemd_module = {
+                "candidate_unit_config_digest": lambda _app_dir, *, stable_policy=False: "9" * 64,
+                "validate_candidate_unit_runtime_state": lambda: None,
+            }
+            def trusted_helper(path: str) -> dict[str, object]:
+                if path.endswith("platform_nginx_public_gate.py"):
+                    return gate_module
+                if path.endswith("platform_release_systemd_state.py"):
+                    return systemd_module
+                raise AssertionError("unexpected helper path")
+            before_bytes = {
+                path: path.read_bytes()
+                for path in (opened, proof, candidate_receipt_path, release_lock, retained_lock)
+            }
+            verification = {
+                "app_dir": app, "source_sha": SOURCE_SHA, "release_slug": candidate_slug,
+                "release_json_sha256": hashlib.sha256(candidate_manifest).hexdigest(),
+                "archive_sha256": ARCHIVE_SHA, "candidate_receipt_sha256": candidate_digest,
+                "baseline_source_sha": baseline_sha, "baseline_release_slug": baseline_slug,
+                "baseline_release_json_sha256": hashlib.sha256(baseline_manifest).hexdigest(),
+                "baseline_archive_sha256": baseline_archive, "baseline_receipt_sha256": baseline_receipt,
+                "baseline_compatibility_receipt_sha256": compatibility,
+                "run_id": "123", "run_attempt": "2", "classifier_run_id": "789",
+                "classifier_run_attempt": "1",
+            }
+            with (
+                mock.patch.object(receipt, "APP_DIR", app),
+                mock.patch.object(receipt, "RELEASE_LOCK_PATH", release_lock),
+                mock.patch.object(receipt, "RETAINED_LOAD_LOCK_PATH", retained_lock),
+                mock.patch.object(receipt.os, "geteuid", return_value=0),
+                mock.patch.object(receipt, "_stable_release_pointer", return_value=expected_pointer) as verify_pointer,
+                mock.patch.object(receipt, "verify_opened_gate", return_value={
+                    "operation_id": "a" * 32, "candidate_unit_config_sha256": "9" * 64,
+                }),
+                mock.patch.object(receipt.runpy, "run_path", side_effect=trusted_helper),
+            ):
+                result = receipt.verify_active_release(**verification)
+            self.assertEqual(result["status"], "opened_release_verified")
+            self.assertIs(result["write_performed"], False)
+            self.assertEqual(result["operation_id"], "a" * 32)
+            self.assertEqual({path: path.read_bytes() for path in before_bytes}, before_bytes)
+            self.assertEqual(verify_pointer.call_count, 4)
+            self.assertEqual(verify_pointer.call_args_list[0].args[:2], (app / "current", candidate_path))
+            self.assertEqual(verify_pointer.call_args_list[1].args[:2], (app / "previous", baseline_path))
+            self.assertEqual(verify_pointer.call_args_list[2].args[:2], (app / "current", candidate_path))
+            self.assertEqual(verify_pointer.call_args_list[3].args[:2], (app / "previous", baseline_path))
+
+            for active_lock in (release_lock, retained_lock):
+                lock_holder = subprocess.Popen(
+                    [
+                        sys.executable, "-I", "-c",
+                        "import fcntl, os, sys; fd=os.open(sys.argv[1], os.O_RDONLY); "
+                        "fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB); "
+                        "print('locked', flush=True); sys.stdin.readline(); os.close(fd)",
+                        str(active_lock),
+                    ],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True,
+                )
+                try:
+                    self.assertEqual(lock_holder.stdout.readline(), "locked\n")
+                    with (
+                        mock.patch.object(receipt, "APP_DIR", app),
+                        mock.patch.object(receipt, "RELEASE_LOCK_PATH", release_lock),
+                        mock.patch.object(receipt, "RETAINED_LOAD_LOCK_PATH", retained_lock),
+                        mock.patch.object(receipt.os, "geteuid", return_value=0),
+                        self.assertRaisesRegex(receipt.ReceiptError, "active_release_lock_busy"),
+                    ):
+                        receipt.verify_active_release(**verification)
+                finally:
+                    if lock_holder.stdin is not None:
+                        lock_holder.stdin.write("release\n")
+                        lock_holder.stdin.flush()
+                        lock_holder.stdin.close()
+                    self.assertEqual(lock_holder.wait(timeout=5), 0)
+                    if lock_holder.stdout is not None:
+                        lock_holder.stdout.close()
+                    if lock_holder.stderr is not None:
+                        lock_holder.stderr.close()
+
+            wrong_attempt = {**verification, "run_attempt": "3"}
+            with (
+                mock.patch.object(receipt, "APP_DIR", app),
+                mock.patch.object(receipt, "RELEASE_LOCK_PATH", release_lock),
+                mock.patch.object(receipt, "RETAINED_LOAD_LOCK_PATH", retained_lock),
+                mock.patch.object(receipt.os, "geteuid", return_value=0),
+                mock.patch.object(receipt, "_stable_release_pointer", return_value=expected_pointer),
+                mock.patch.object(receipt, "verify_opened_gate", return_value={
+                    "operation_id": "a" * 32, "candidate_unit_config_sha256": "9" * 64,
+                }),
+                mock.patch.object(receipt.runpy, "run_path", side_effect=trusted_helper),
+                self.assertRaisesRegex(receipt.ReceiptError, "active_release_verification_expected_identity_invalid"),
+            ):
+                receipt.verify_active_release(**wrong_attempt)
+
+            with (
+                mock.patch.object(receipt, "APP_DIR", app),
+                mock.patch.object(receipt, "RELEASE_LOCK_PATH", release_lock),
+                mock.patch.object(receipt, "RETAINED_LOAD_LOCK_PATH", retained_lock),
+                mock.patch.object(receipt.os, "geteuid", return_value=0),
+                mock.patch.object(receipt, "_stable_release_pointer", return_value=expected_pointer),
+                self.assertRaisesRegex(receipt.ReceiptError, "active_release_manifest_digest_invalid"),
+            ):
+                receipt.verify_active_release(**{
+                    **verification, "release_json_sha256": "4" * 64,
+                })
+
+            pending = shared / ".release-operation.json"
+            pending.write_bytes(b"{}\n")
+            pending.chmod(0o600)
+            with (
+                mock.patch.object(receipt, "APP_DIR", app),
+                mock.patch.object(receipt, "RELEASE_LOCK_PATH", release_lock),
+                mock.patch.object(receipt, "RETAINED_LOAD_LOCK_PATH", retained_lock),
+                mock.patch.object(receipt.os, "geteuid", return_value=0),
+                mock.patch.object(receipt, "_stable_release_pointer", return_value=expected_pointer),
+                self.assertRaisesRegex(receipt.ReceiptError, "active_release_transaction_pending"),
+            ):
+                receipt.verify_active_release(**verification)
+            pending.unlink()
+
+            with (
+                mock.patch.object(receipt, "APP_DIR", app),
+                mock.patch.object(receipt, "RELEASE_LOCK_PATH", release_lock),
+                mock.patch.object(receipt, "RETAINED_LOAD_LOCK_PATH", retained_lock),
+                mock.patch.object(receipt.os, "geteuid", return_value=0),
+                mock.patch.object(receipt, "_stable_release_pointer", return_value=expected_pointer),
+                mock.patch.object(receipt, "verify_opened_gate", return_value={
+                    "operation_id": "a" * 32, "candidate_unit_config_sha256": "9" * 64,
+                }),
+                mock.patch.object(receipt.runpy, "run_path", side_effect=trusted_helper),
+                self.assertRaisesRegex(receipt.ReceiptError, "active_release_http_health_invalid"),
+            ):
+                gate_module["_https_response"] = lambda *_args: (503, b"", {})
+                receipt.verify_active_release(**verification)
+
+    def _active_release_reconciliation_rejects_other_workflow_attempt(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/root") as temporary:
+            app = Path(temporary) / "platform"
+            release_lock = Path(temporary) / "release.lock"
+            retained_lock = Path(temporary) / "retained-load.lock"
+            for lock_path in (release_lock, retained_lock):
+                lock_path.write_bytes(b"")
+                lock_path.chmod(0o600)
+            with (
+                mock.patch.object(receipt, "APP_DIR", app),
+                mock.patch.object(receipt, "RELEASE_LOCK_PATH", release_lock),
+                mock.patch.object(receipt, "RETAINED_LOAD_LOCK_PATH", retained_lock),
+                mock.patch.object(receipt.os, "geteuid", return_value=0),
+                self.assertRaisesRegex(receipt.ReceiptError, "active_release_verification_expected_identity_invalid"),
+            ):
+                receipt.verify_active_release(
+                    app_dir=app, source_sha=SOURCE_SHA, release_slug=RELEASE_SLUG,
+                    release_json_sha256="4" * 64, archive_sha256=ARCHIVE_SHA,
+                    candidate_receipt_sha256="5" * 64, baseline_source_sha="9" * 40,
+                    baseline_release_slug="gha-789-1-" + "9" * 12,
+                    baseline_release_json_sha256="4" * 64, baseline_archive_sha256="8" * 64,
+                    baseline_receipt_sha256="7" * 64,
+                    baseline_compatibility_receipt_sha256="6" * 64,
+                    run_id="123", run_attempt="3", classifier_run_id="789", classifier_run_attempt="1",
+                )
+
+    def _active_release_reconciliation_projects_retained_receipts(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/root") as temporary:
+            root = Path(temporary)
+            app = root / "platform"
+            shared = app / "shared"
+            candidate_slug = RELEASE_SLUG
+            baseline_sha = "9" * 40
+            baseline_slug = "gha-789-1-" + baseline_sha[:12]
+            candidate_path = app / "releases" / candidate_slug
+            baseline_path = app / "releases" / baseline_slug
+            candidate_path.mkdir(parents=True)
+            baseline_path.mkdir(parents=True)
+            (shared / "candidate-acceptance" / candidate_slug).mkdir(parents=True, mode=0o700)
+            (shared / "candidate-acceptance" / baseline_slug).mkdir(parents=True, mode=0o700)
+            candidate_manifest = _bytes({"source_git_commit": SOURCE_SHA, "release_slug": candidate_slug})
+            baseline_manifest = _bytes({"source_git_commit": baseline_sha, "release_slug": baseline_slug})
+            for path, raw in (
+                (candidate_path / "RELEASE.json", candidate_manifest),
+                (baseline_path / "RELEASE.json", baseline_manifest),
+            ):
+                path.write_bytes(raw)
+                path.chmod(0o644)
+            (app / "current").symlink_to(candidate_path)
+            (app / "previous").symlink_to(baseline_path)
+
+            candidate_raw = _bytes(_candidate_receipt())
+            candidate_digest = hashlib.sha256(candidate_raw).hexdigest()
+            candidate_receipt_path = shared / "candidate-acceptance" / candidate_slug / f"{candidate_digest}.json"
+            candidate_receipt_path.write_bytes(candidate_raw)
+            candidate_receipt_path.chmod(0o600)
+            baseline_value = {
+                **_candidate_receipt(),
+                "source_sha": baseline_sha,
+                "release_slug": baseline_slug,
+                "artifact_sha256": "8" * 64,
+                "workflow_run_id": "789",
+                "workflow_run_attempt": "1",
+                "classifier_run_id": "789",
+                "classifier_run_attempt": "1",
+            }
+            baseline_raw = _bytes(baseline_value)
+            baseline_digest = hashlib.sha256(baseline_raw).hexdigest()
+            baseline_receipt_path = shared / "candidate-acceptance" / baseline_slug / f"{baseline_digest}.json"
+            baseline_receipt_path.write_bytes(baseline_raw)
+            baseline_receipt_path.chmod(0o600)
+            compatibility_digest = "6" * 64
+            gate_path = shared / ".release-public-gate.json"
+            gate_path.write_bytes(_bytes({
+                "state": "opened",
+                "candidate_source_sha": SOURCE_SHA,
+                "candidate_release": str(candidate_path),
+                "candidate_artifact_sha256": ARCHIVE_SHA,
+                "candidate_ci_receipt_sha256": candidate_digest,
+                "baseline_ci_receipt_sha256": baseline_digest,
+                "baseline_compatibility_receipt_sha256": compatibility_digest,
+            }))
+            gate_path.chmod(0o600)
+
+            release_lock = root / "release.lock"
+            retained_lock = root / "retained-load.lock"
+            for lock_path in (release_lock, retained_lock):
+                lock_path.write_bytes(b"")
+                lock_path.chmod(0o600)
+            before = {
+                path: path.read_bytes()
+                for path in (gate_path, candidate_path / "RELEASE.json", baseline_path / "RELEASE.json",
+                             candidate_receipt_path, baseline_receipt_path)
+            }
+            expected_projection = {
+                "app_dir": app,
+                "source_sha": SOURCE_SHA,
+                "release_slug": candidate_slug,
+                "release_json_sha256": hashlib.sha256(candidate_manifest).hexdigest(),
+                "archive_sha256": ARCHIVE_SHA,
+                "candidate_receipt_sha256": candidate_digest,
+                "baseline_source_sha": baseline_sha,
+                "baseline_release_slug": baseline_slug,
+                "baseline_release_json_sha256": hashlib.sha256(baseline_manifest).hexdigest(),
+                "baseline_archive_sha256": "8" * 64,
+                "baseline_receipt_sha256": baseline_digest,
+                "baseline_compatibility_receipt_sha256": compatibility_digest,
+                "run_id": "123",
+                "run_attempt": "2",
+                "classifier_run_id": "789",
+                "classifier_run_attempt": "1",
+            }
+            core_result = {
+                "schema": 1,
+                "status": "opened_release_verified",
+                "source_sha": SOURCE_SHA,
+                "release_slug": candidate_slug,
+                "operation_id": "a" * 32,
+                "opened_receipt_sha256": "b" * 64,
+                "host_proof_sha256": "c" * 64,
+                "write_performed": False,
+            }
+            with (
+                mock.patch.object(receipt, "APP_DIR", app),
+                mock.patch.object(receipt, "RELEASE_LOCK_PATH", release_lock),
+                mock.patch.object(receipt, "RETAINED_LOAD_LOCK_PATH", retained_lock),
+                mock.patch.object(receipt.os, "geteuid", return_value=0),
+                mock.patch.object(receipt, "_verify_active_release_under_lock", return_value=core_result) as verify,
+            ):
+                result = receipt.verify_active_release_from_receipts(
+                    app_dir=app, source_sha=SOURCE_SHA, release_slug=candidate_slug,
+                    run_id="123", run_attempt="2",
+                )
+                self.assertEqual(verify.call_args.kwargs, expected_projection)
+                self.assertIs(result["workflow_conclusion_attested"], False)
+                self.assertEqual(result["status"], "opened_release_verified")
+                self.assertEqual({path: path.read_bytes() for path in before}, before)
+                cli_output = io.StringIO()
+                with (
+                    mock.patch.object(receipt, "verify_active_release_from_receipts", return_value=result),
+                    redirect_stdout(cli_output),
+                ):
+                    cli_status = receipt.main([
+                        "verify-active-release-from-receipts",
+                        "--app-dir", str(app),
+                        "--expected-source-sha", SOURCE_SHA,
+                        "--expected-release-slug", candidate_slug,
+                        "--expected-run-id", "123",
+                        "--expected-run-attempt", "2",
+                    ])
+                self.assertEqual(cli_status, 0)
+                self.assertEqual(json.loads(cli_output.getvalue()), result)
+                verify.reset_mock()
+                with self.assertRaisesRegex(receipt.ReceiptError, "active_release_verification_expected_identity_invalid"):
+                    receipt.verify_active_release_from_receipts(
+                        app_dir=app, source_sha=SOURCE_SHA, release_slug=candidate_slug,
+                        run_id="123", run_attempt="3",
+                    )
+                verify.assert_not_called()
 
     def test_baseline_compatibility_proof_is_private_content_addressed_and_bound_to_both_archives(self) -> None:
         baseline_archive = {

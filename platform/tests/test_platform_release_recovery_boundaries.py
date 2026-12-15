@@ -7645,7 +7645,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         deploy.write_text(
             deploy.read_text(encoding="utf-8").replace(
                 "SYSTEMD_OPERATION_TIMEOUT_SECONDS=120",
-                "SYSTEMD_OPERATION_TIMEOUT_SECONDS=2",
+                "SYSTEMD_OPERATION_TIMEOUT_SECONDS=10",
                 1,
             ),
             encoding="utf-8",
@@ -7659,14 +7659,14 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             str(self.app_dir),
             env={
                 **self.runtime_env(label="first-install-systemd-shell-budget"),
-                "PLATFORM_TEST_SYSTEMCTL_SLEEP_SECONDS": "10",
+                "PLATFORM_TEST_SYSTEMCTL_SLEEP_SECONDS": "60",
                 "PLATFORM_TEST_SYSTEMCTL_SLEEP_ACTION": "enable",
             },
             check=False,
         )
         elapsed = time.monotonic() - started
         self.assertNotEqual(result.returncode, 0)
-        self.assertLess(elapsed, 12.0, result.stderr)
+        self.assertLess(elapsed, 30.0, result.stderr)
         self.assertTrue((self.shared / STATE_NAME).exists())
         self.assertTrue(candidate.exists())
         self.assertEqual(self.state_phase(), "systemd-activation-pending")
@@ -7796,7 +7796,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
                 log_path = self.root / f"readiness-{target_phase}.log"
                 curl = self.write_hanging_curl(mode_path, log_path)
                 mode_path.write_text("hang\n", encoding="ascii")
-                timeout_seconds = 2 if target_phase == "activation-pending" else 10
+                timeout_seconds = 10
                 deploy = self.copy_deploy_script_with_curl(
                     f"deploy-first-install-readiness-{target_phase}.sh",
                     systemctl,
@@ -11644,6 +11644,7 @@ stage_fields = {
     'candidate_static_sha256': '5' * 64,
     'public_listener_inventory_sha256': '6' * 64,
     'candidate_unit_config_sha256': '7' * 64,
+    'candidate_unit_config_policy': 'stable-config-v1',
 }
 if command == 'close':
     candidate = Path(options['--candidate-release']).resolve()
@@ -11767,7 +11768,7 @@ elif command == 'stage-candidate-public':
             or gate.get('candidate_ci_receipt_sha256') != target_ci):
         raise SystemExit('candidate stage requires the exact closed target receipt')
     value = {
-        'schema_version': 1, 'kind': 'platform-public-gate-stage',
+        'schema_version': 2, 'kind': 'platform-public-gate-stage',
         'operation_id': gate['operation_id'],
         'closed_receipt_sha256': hashlib.sha256(receipt_path.read_bytes()).hexdigest(),
         'candidate_release': target_release,
@@ -12097,7 +12098,8 @@ if (gate.get('state') != 'closed'
         or stage.get('candidate_source_sha') != target_source
         or stage.get('candidate_artifact_sha256') != target_artifact
         or stage.get('candidate_ci_receipt_sha256') != target_ci
-        or any(not isinstance(stage.get(field), str) or len(stage[field]) != 64 for field in digest_fields)):
+        or any(not isinstance(stage.get(field), str) or len(stage[field]) != 64 for field in digest_fields)
+        or stage.get('candidate_unit_config_policy') != 'stable-config-v1'):
     raise SystemExit('candidate host proof inputs are not bound')
 preopen_check_ids = (
     'release_current', 'release_previous', 'shared_env', 'release_metadata',
@@ -12158,7 +12160,7 @@ preopen_raw = (
     json.dumps(preopen, sort_keys=True, separators=(',', ':')) + '\\n'
 ).encode('utf-8')
 proof = {
-    'schema_version': 2,
+    'schema_version': 3,
     'kind': 'platform-candidate-host-gate',
     'status': 'passed',
     'operation_id': gate['operation_id'],
@@ -12176,6 +12178,7 @@ proof = {
     'baseline_compatibility_receipt_sha256': state['baseline_compatibility_receipt_sha256'],
     'baseline_ci_receipt_sha256': state['baseline_ci_receipt_sha256'],
     **{field: stage[field] for field in digest_fields},
+    'candidate_unit_config_policy': stage['candidate_unit_config_policy'],
 }
 raw = (json.dumps(proof, sort_keys=True, separators=(',', ':')) + '\\n').encode('ascii')
 output.write_bytes(raw)

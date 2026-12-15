@@ -2497,14 +2497,15 @@ def record_candidate_public_stage(state: Path, *, stage_path: Path, gate_path: P
         "candidate_source_sha", "candidate_artifact_sha256", "candidate_ci_receipt_sha256", "candidate_vhost_sha256",
         "candidate_source_vhost_sha256", "candidate_renderer_sha256",
         "candidate_nginx_dependencies_sha256", "candidate_static_sha256", "public_listener_inventory_sha256",
-        "candidate_unit_config_sha256",
+        "candidate_unit_config_sha256", "candidate_unit_config_policy",
     }
     candidate = record.get("candidate_release") if record.get("operation") == "install" else record.get("public_gate_target_release")
     target_source = record.get("candidate_source_sha") if record.get("operation") == "install" else record.get("public_gate_target_source_sha")
     target_artifact = record.get("candidate_artifact_sha256") if record.get("operation") == "install" else record.get("public_gate_target_artifact_sha256")
     target_ci = record.get("candidate_ci_receipt_sha256") if record.get("operation") == "install" else record.get("public_gate_target_ci_receipt_sha256")
-    if (set(stage) != required or stage.get("schema_version") != 1
+    if (set(stage) != required or stage.get("schema_version") != 2
             or stage.get("kind") != "platform-public-gate-stage"
+            or stage.get("candidate_unit_config_policy") != "stable-config-v1"
             or stage.get("operation_id") != record.get("public_gate_operation_id")
             or stage.get("closed_receipt_sha256") != gate_digest
             or gate.get("state") != "closed"
@@ -2583,6 +2584,11 @@ def record_candidate_host_pass(state: Path, *, proof_path: Path, stage_path: Pat
     unit_digest = proof.get("candidate_unit_config_sha256")
     if not isinstance(unit_digest, str) or re.fullmatch(r"[0-9a-f]{64}", unit_digest) is None:
         raise TransactionError("candidate service configuration digest is invalid")
+    if (
+        proof.get("candidate_unit_config_policy") != "stable-config-v1"
+        or proof.get("candidate_unit_config_policy") != stage.get("candidate_unit_config_policy")
+    ):
+        raise TransactionError("candidate unit configuration policy is unsupported")
     if record.get("candidate_host_receipt_sha256") not in {None, proof_digest}:
         raise TransactionError("candidate host proof digest changed")
     record["candidate_host_receipt_sha256"] = proof_digest
