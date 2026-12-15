@@ -2710,7 +2710,9 @@ class PlatformVerificationContractTests(unittest.TestCase):
         """The documented locked CI venv reaches the canonical shell runner."""
 
         source_platform_root = Path(__file__).resolve().parents[1]
-        with tempfile.TemporaryDirectory(prefix="platform-ci-venv-runner-") as directory:
+        with tempfile.TemporaryDirectory(
+            prefix="platform-ci-venv-runner-", dir="/tmp"
+        ) as directory:
             temp_root = Path(directory)
             platform_root = temp_root / "platform"
             tools_root = platform_root / "tools"
