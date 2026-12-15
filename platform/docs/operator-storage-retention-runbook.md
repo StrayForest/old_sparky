@@ -50,8 +50,15 @@ The implementation allowlist contains only:
   than 24 hours old.
 - Git-registered, root-owned, attached linked worktrees under
   `/root/old_sparky-*`, `/root/oldsparky-worktrees/`,
-  `/root/.codex/worktrees/` and `/dev/shm/oldsparky-*`. The canonical
-  checkout subtree is excluded from worktree discovery.
+  `/root/.codex/worktrees/`, `/dev/shm/oldsparky-*`, and the exact temporary
+  candidate names `/tmp/oldsparky-c-candidate`,
+  `/tmp/oldsparky-p-candidate`, `/tmp/oldsparky-p-candidate-c6` and
+  `/tmp/oldsparky-p-candidate-c9`. No additional suffix shape is accepted.
+  Discovery never treats an unregistered directory as a worktree candidate.
+  The canonical checkout subtree is excluded from worktree discovery, and
+  `/tmp/oldsparky-p-candidate-c29` is always protected as the production
+  host-tools provisioning source, including resolved-path and root-inode
+  aliases.
 
 The primary `/root/old_sparky` checkout is never eligible. A linked worktree
 is eligible only when unlocked, inactive, attached to a local branch, and
@@ -59,11 +66,27 @@ clean except for these exact ignored generated paths:
 `platform/.venv_platform`, `platform/.cache/platform-ci-venv`,
 `platform/apps/platform_web/node_modules`, `platform/apps/platform_web/.next`,
 `platform/apps/platform_web/test-results` and
-`platform/apps/platform_web/playwright-report`. A collapsed ignored
-`platform/.cache/` entry is accepted only when its sole child is
-`platform-ci-venv`. These paths are disposable generated dependencies or test
-outputs in a closed temporary worktree; matching names elsewhere are not
-eligible. The canonical checkout and its ignored data are never scanned.
+`platform/apps/platform_web/playwright-report`, `platform/.ruff_cache`, any
+`__pycache__` subtree under `platform/`, and regular `*.tsbuildinfo` files
+under `platform/`. A collapsed ignored `platform/.cache/` entry is accepted
+only when its sole child is `platform-ci-venv`. These paths are disposable
+generated dependencies, caches or test outputs in a closed temporary
+worktree; matching names elsewhere are not eligible. The candidate tree must
+also contain no nested Git metadata, `.env*` paths, unsafe external symlinks,
+special files or mount crossings. Mount-point checks use `/proc/self/mountinfo`
+and reject same-filesystem bind mounts. Symlinks inside an exact disposable
+generated root (such as a venv interpreter link) are inventoried and unlinked
+without following their targets; external symlinks in source paths are
+rejected. Apply rechecks the generated roots against their preview inventories
+before removing them. The canonical checkout and its ignored data are never
+scanned.
+
+Before a linked worktree is eligible, its attached branch must point at the
+same commit as the worktree `HEAD`, and that commit must be an ancestor of the
+locally available `refs/remotes/origin/dev`. The timer does not fetch. A
+missing target ref or unpublished branch is skipped and reported as
+`unintegrated_worktrees`; refresh refs only through the documented Git
+workflow. The source branch ref is preserved when the worktree is removed.
 The tool removes an eligible closed worktree without force and preserves its
 branch ref. Dirty, untracked, unknown ignored data, detached worktrees and
 Git-locked worktrees are skipped. Task owners lock active temporary worktrees

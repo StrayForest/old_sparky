@@ -34,6 +34,24 @@ required evidence, review, safety checks and release gates.
   `git worktree prune`. Preserve unrelated user files and untracked
   inputs; do not generalize permission to discard one task's superseded work
   into permission to remove other unowned work.
+- For closed P/C candidate worktrees under `/tmp`, use the exact linked
+  worktree closeout above after the branch commit is integrated into the
+  locally available `refs/remotes/origin/dev`. If that ref is absent or the
+  ancestry check fails, keep the worktree and report it for owner review.
+  `/tmp/oldsparky-p-candidate-c29` is a protected host-tools provisioning
+  source and must never be removed through task cleanup. The daily operator
+  retention timer also handles only registered, unlocked, inactive,
+  integrated candidates containing the runbook's exact generated outputs;
+  unknown ignored files remain for owner review.
+  For manual closeout, first confirm the exact branch/path is registered,
+  inactive and clean under the runbook's generated-path rules, then require
+  `git -C /root/old_sparky merge-base --is-ancestor refs/heads/<exact-branch> refs/remotes/origin/dev`.
+  If the exact worktree is locked, unlock it with
+  `git -C /root/old_sparky worktree unlock <exact-path>`, then remove only
+  that path with
+  `git -C /root/old_sparky worktree remove <exact-path>`; confirm the branch
+  remains with
+  `git -C /root/old_sparky show-ref --verify refs/heads/<exact-branch>`.
 - Set reasoning effort to `low` for bounded research or mechanical work,
   `medium` for related multi-file changes or behavioral reasoning, and `high`
   for security, data integrity, release/recovery or broad cross-module work.
