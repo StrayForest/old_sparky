@@ -9670,17 +9670,28 @@ def _platform_test_cache_purge_trace(
                 'PUBLIC_GATE_SNIPPET_PATH = Path("/etc/nginx/snippets/oldsparky-public-gate.conf")',
                 f'PUBLIC_GATE_SNIPPET_PATH = Path({str(self.root / "nginx/snippets/oldsparky-public-gate.conf")!r})',
             ),
-            (
-                'def _candidate_unit_config_digest(app_dir: Path) -> str:\n'
-                '    module = runpy.run_path(str(SYSTEMD_STATE_HELPER_PATH))\n'
-                '    return module["candidate_unit_config_digest"](app_dir)',
-                'def _candidate_unit_config_digest(app_dir: Path) -> str:\n'
-                '    return "9" * 64',
-            ),
         )
         for source, replacement in replacements:
             self.assertEqual(validator_source.count(source), 1)
             validator_source = validator_source.replace(source, replacement, 1)
+        unit_config_helper = (
+            'def _candidate_unit_config_digest(app_dir: Path, *, trusted_tools_dir: Path | None = None) -> str:\n'
+            '    module = runpy.run_path(str(SYSTEMD_STATE_HELPER_PATH))\n'
+            '    if trusted_tools_dir is not None and trusted_tools_dir != INCIDENT_C968_TOOLS_DIR:\n'
+            '        _stop("candidate_gate_unit_config_tools_identity_invalid")\n'
+            '    return module["candidate_unit_config_digest"](app_dir, trusted_tools_dir=trusted_tools_dir)'
+        )
+        self.assertEqual(
+            validator_source.count(unit_config_helper),
+            1,
+            "candidate unit-config test hook changed",
+        )
+        validator_source = validator_source.replace(
+            unit_config_helper,
+            'def _candidate_unit_config_digest(app_dir: Path, *, trusted_tools_dir: Path | None = None) -> str:\n'
+            '    return "9" * 64',
+            1,
+        )
         compile(validator_source, str(validator), "exec")
         validator.write_text(validator_source, encoding="utf-8")
 

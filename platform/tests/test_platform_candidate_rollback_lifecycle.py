@@ -647,7 +647,8 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
                                 "gate_snippet_current_identity", "nginx_generation_stop_proof"},
                             "opened": {"closed_unix_ns", "maintenance_vhost_identity", "closed_receipt_sha256",
                                 "gate_snippet_current_identity", "nginx_generation_stop_proof", "opened_unix_ns",
-                                "candidate_vhost_identity", "gate_snippet_open_identity", "candidate_host_proof_sha256"},
+                                "candidate_vhost_identity", "gate_snippet_open_identity", "candidate_host_proof_sha256",
+                                "closing_intent_sha256"},
                         }
                         state = value.get("state")
                         missing = sorted(required - set(value))
@@ -661,8 +662,9 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
             fixture_snippet = shared / ".fixture-nginx-snippet"
             fixture_vhost.write_text("fixture maintenance vhost\\n", encoding="ascii")
             fixture_vhost.chmod(0o644)
-            fixture_snippet.write_bytes(gate_module.PUBLIC_GATE_CLOSED_BYTES)
-            fixture_snippet.chmod(0o644)
+            if not fixture_snippet.exists():
+                fixture_snippet.write_bytes(gate_module.PUBLIC_GATE_CLOSED_BYTES)
+                fixture_snippet.chmod(0o644)
             gate_module.VHOST_AVAILABLE = fixture_vhost
             gate_module.PUBLIC_GATE_SNIPPET = fixture_snippet
             state_path = Path(opts.get("--transaction-state", shared / ".release-operation.json"))
@@ -829,12 +831,29 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
                     if not marker.exists():
                         marker.write_text("failed once", encoding="ascii")
                         raise SystemExit(1)
-                gate = json.loads(receipt_path.read_bytes())
-                fixture_snippet.write_bytes(gate_module.PUBLIC_GATE_OPEN_BYTES)
+                gate_raw = receipt_path.read_bytes()
+                gate = load_gate_receipt(receipt_path)
                 host_proof_digest = tx.get("candidate_host_receipt_sha256")
                 if not isinstance(host_proof_digest, str): raise SystemExit(1)
+                if gate.get("state") == "opened":
+                    if (
+                        fixture_snippet.read_bytes() != gate_module.PUBLIC_GATE_OPEN_BYTES
+                        or gate.get("operation_id") != tx.get("public_gate_operation_id")
+                        or gate.get("candidate_release") != tx.get("public_gate_target_release")
+                        or gate.get("candidate_source_sha") != tx.get("public_gate_target_source_sha")
+                        or gate.get("candidate_artifact_sha256") != tx.get("public_gate_target_artifact_sha256")
+                        or gate.get("candidate_ci_receipt_sha256") != tx.get("public_gate_target_ci_receipt_sha256")
+                        or gate.get("candidate_host_proof_sha256") != host_proof_digest
+                        or not gate_module._is_hex(gate.get("closing_intent_sha256"), (64,))
+                        or not gate_module._is_hex(gate.get("closed_receipt_sha256"), (64,))
+                    ):
+                        raise SystemExit(1)
+                    raise SystemExit(0)
+                if gate.get("state") != "closed": raise SystemExit(1)
+                closed_receipt_digest = hashlib.sha256(gate_raw).hexdigest()
+                fixture_snippet.write_bytes(gate_module.PUBLIC_GATE_OPEN_BYTES)
                 gate_module._record_opened(
-                    receipt_path, gate, gate["closed_receipt_sha256"], host_proof_digest,
+                    receipt_path, gate, closed_receipt_digest, host_proof_digest,
                 )
             elif command == "stage-baseline-current":
                 pass
