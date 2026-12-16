@@ -8212,11 +8212,125 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         report = function_slice("report_candidate_gate_failure", "\nwhile [[ $# -gt 0 ]]")
         ensure = function_slice("ensure_public_gate_closed", "\nverify_quiesce_receipt() {")
         quiesce = function_slice("quiesce_runtime_writers", "\noriginal_current_from_transaction() {")
+        no_restart = function_slice(
+            "abort_unchanged_preclose_quiesce_without_restart",
+            "\nrecover_failure_quiesce_only() {",
+        )
+        disk_check = function_slice(
+            "verify_unchanged_preclose_disk_state",
+            "\nabort_unchanged_preclose_quiesce_without_restart() {",
+        )
         self.assertIn(
             "ensure_public_gate_closed || {\n    public_status failed candidate_gate >&2\n    return 1\n  }",
             quiesce,
         )
+        self.assertIn('vhost_path, "candidate_vhost_identity", None', disk_check)
+        self.assertIn('snippet_path, "gate_snippet_open_identity", b"# Public-origin maintenance gate open.', disk_check)
+        self.assertIn('gate.get(field) != identity', disk_check)
+        self.assertIn('content != expected_bytes', disk_check)
+        self.assertIn('.release-transaction.json', no_restart)
+        self.assertIn('.migration-state.json', no_restart)
+        self.assertIn('PUBLIC_GATE_CLOSE_NO_MUTATION" -eq 1', source)
+        self.assertIn('QUIESCE_CREATED_THIS_RUN=1', source)
+        no_restart_fixture = no_restart.replace(
+            "verify_unchanged_preclose_disk_state || return 1",
+            "verify_unchanged_opened_gate_on_disk || return 1",
+        )
+        self.assertEqual(no_restart.count("verify_unchanged_preclose_disk_state || return 1"), 2)
+        abort_call = (
+            '  /usr/bin/python3 -I "$TRANSACTION_TOOL" abort-quiesce \\\n'
+            '    --state "$QUIESCE_STATE" >/dev/null 2>/dev/null'
+        )
+        self.assertIn(abort_call, no_restart_fixture)
+        no_restart_fixture = no_restart_fixture.replace(abort_call, "  abort_quiesce_stub")
+        recovery_root = self.root / "preclose-recovery"
+        app = recovery_root / "app"
+        releases = app / "releases"
+        shared = app / "shared"
+        current = releases / "current-release"
+        previous = releases / "previous-release"
+        shared.mkdir(parents=True)
+        current.mkdir(parents=True)
+        previous.mkdir()
+        (app / "current").symlink_to(current)
+        (app / "previous").symlink_to(previous)
+        recovery_script = recovery_root / "recovery.sh"
+        recovery_script.write_text(
+            "set +e\n" + no_restart_fixture
+            + "\nquiesce_receipt_exists() { return 0; }\n"
+            + "verify_quiesce_receipt() { return 0; }\n"
+            + f"original_current_from_quiesce() {{ printf '%s\\n' {shlex.quote(str(current))}; }}\n"
+            + f"quiesce_json() {{ printf '%s\\n' {shlex.quote(json.dumps({'previous_before': str(previous)}, separators=(',', ':')))}; }}\n"
+            + f"json_field() {{ printf '%s\\n' {shlex.quote(str(previous))}; }}\n"
+            + f"public_gate_receipt_snapshot() {{ printf '%s\\n' {shlex.quote('opened:' + 'a' * 64)}; }}\n"
+            + "verify_unchanged_opened_gate_on_disk() { printf 'disk-proof\\n' >> \"$TEST_ACTIONS\"; }\n"
+            + "run_systemctl() { [ \"$1\" = list-jobs ] && return 0; return 3; }\n"
+            + "load_quiesce_service_state() { DEADLOCK_API_STATE=active; DEADLOCK_WORKER_STATE=active; DEADLOCK_WEB_STATE=active; CLOUDFLARE_TIMER_STATE=active; DEADLOCK_API_ENABLED=enabled; DEADLOCK_WORKER_ENABLED=enabled; DEADLOCK_WEB_ENABLED=enabled; CLOUDFLARE_TIMER_ENABLED=enabled; }\n"
+            + "read_unit_state() { if [ \"$TEST_RUNTIME_MISMATCH\" = 1 ] && [ \"$1\" = deadlock-api ]; then printf inactive; else printf active; fi; }\n"
+            + "read_unit_enabled() { printf enabled; }\n"
+            + "abort_quiesce_stub() { printf 'abort-quiesce\\n' >> \"$TEST_ACTIONS\"; }\n"
+            + "APP_DIR=\"$TEST_APP\"; SHARED_DIR=\"$TEST_SHARED\"; QUIESCE_STATE=\"$TEST_SHARED/.release-operation.json\"; TRANSACTION_TOOL=/fixed/trusted-helper; VHOST_AVAILABLE=/fixture/vhost; PUBLIC_GATE_SNIPPET=/fixture/snippet\n"
+            + "PUBLIC_GATE_CLOSE_NO_MUTATION=1; PUBLIC_GATE_CLOSE_UNCHANGED_RECEIPT=opened:"
+            + "a" * 64 + "; QUIESCE_CREATED_THIS_RUN=1; WRITERS_QUIESCED=0; CLOSE_GATE_RECOVERY_HOLD=0\n"
+            + "abort_unchanged_preclose_quiesce_without_restart; result=$?; printf 'RESULT=%s\\n' \"$result\"; exit 0\n",
+            encoding="utf-8",
+        )
+        recovery_script.chmod(0o700)
 
+        def run_preclose_recovery(
+            *, mismatch: bool = False, new_quiesce: bool = True, pending_marker: str | None = None,
+        ) -> subprocess.CompletedProcess[str]:
+            actions = recovery_root / "actions"
+            actions.unlink(missing_ok=True)
+            marker_path = shared / pending_marker if pending_marker is not None else None
+            if marker_path is not None:
+                marker_path.touch()
+            script_text = recovery_script.read_text(encoding="utf-8").replace(
+                "QUIESCE_CREATED_THIS_RUN=1; WRITERS_QUIESCED=0; CLOSE_GATE_RECOVERY_HOLD=0",
+                f"QUIESCE_CREATED_THIS_RUN={1 if new_quiesce else 0}; WRITERS_QUIESCED=0; CLOSE_GATE_RECOVERY_HOLD=0",
+            )
+            recovery_script.write_text(script_text, encoding="utf-8")
+            environment = os.environ.copy()
+            environment.update({
+                "TEST_ACTIONS": str(actions), "TEST_APP": str(app), "TEST_SHARED": str(shared),
+                "TEST_RUNTIME_MISMATCH": "1" if mismatch else "0",
+            })
+            try:
+                return subprocess.run(
+                    ["/bin/bash", str(recovery_script)], cwd=recovery_root,
+                    env=environment, text=True, capture_output=True, timeout=5, check=False,
+                )
+            finally:
+                recovery_script.write_text(
+                    script_text.replace(
+                        f"QUIESCE_CREATED_THIS_RUN={1 if new_quiesce else 0}; WRITERS_QUIESCED=0; CLOSE_GATE_RECOVERY_HOLD=0",
+                        "QUIESCE_CREATED_THIS_RUN=1; WRITERS_QUIESCED=0; CLOSE_GATE_RECOVERY_HOLD=0",
+                    ),
+                    encoding="utf-8",
+                )
+                if marker_path is not None:
+                    marker_path.unlink(missing_ok=True)
+
+        unchanged_preclose = run_preclose_recovery()
+        self.assertEqual(unchanged_preclose.returncode, 0, unchanged_preclose.stderr)
+        self.assertIn("RESULT=0", unchanged_preclose.stdout)
+        self.assertEqual((recovery_root / "actions").read_text(encoding="ascii").splitlines(), ["disk-proof", "disk-proof", "abort-quiesce"])
+        changed_runtime = run_preclose_recovery(mismatch=True)
+        self.assertEqual(changed_runtime.returncode, 0, changed_runtime.stderr)
+        self.assertIn("RESULT=2", changed_runtime.stdout)
+        self.assertEqual((recovery_root / "actions").read_text(encoding="ascii").splitlines(), ["disk-proof"])
+        resumed_record = run_preclose_recovery(new_quiesce=False)
+        self.assertEqual(resumed_record.returncode, 0, resumed_record.stderr)
+        self.assertIn("RESULT=1", resumed_record.stdout)
+        self.assertFalse((recovery_root / "actions").exists())
+        legacy_marker = run_preclose_recovery(pending_marker=".release-transaction.json")
+        self.assertEqual(legacy_marker.returncode, 0, legacy_marker.stderr)
+        self.assertIn("RESULT=1", legacy_marker.stdout)
+        self.assertFalse((recovery_root / "actions").exists())
+        migration_marker = run_preclose_recovery(pending_marker=".migration-state.json")
+        self.assertEqual(migration_marker.returncode, 0, migration_marker.stderr)
+        self.assertIn("RESULT=1", migration_marker.stdout)
+        self.assertFalse((recovery_root / "actions").exists())
         shared = self.root / "shared"
         shared.mkdir()
         state_path = shared / ".release-operation.json"

@@ -23,6 +23,7 @@ from tools import platform_candidate_acceptance_receipt as receipt
 from tools import platform_candidate_host_smoke as host_smoke
 from tools import platform_nginx_public_gate as public_gate
 from tools import platform_release_systemd_state as systemd_state
+from tools import platform_release_transaction as release_transaction
 from tools import platform_workflow_input_guard as input_guard
 from tools import platform_workflow_remote_dispatch as dispatcher
 
@@ -596,14 +597,45 @@ class CandidateAcceptanceReceiptTests(unittest.TestCase):
             with tempfile.TemporaryDirectory(dir="/root") as temporary:
                 app = Path(temporary) / "platform"
                 shared = app / "shared"
+                releases = app / "releases"
+                current = releases / receipt.INCIDENT_P_RELEASE_SLUG
+                previous = releases / receipt.INCIDENT_E_RELEASE_SLUG
+                candidate = releases / "gha-123-1-123456789abc"
                 shared.mkdir(parents=True, mode=0o700)
-                record = {
-                    "app_dir": str(app), "operation": "install", "phase": "quiesce-pending",
-                    "operation_id": "a" * 32,
-                    "current_before": str(app / "releases" / receipt.INCIDENT_P_RELEASE_SLUG),
-                    "previous_before": str(app / "releases" / receipt.INCIDENT_E_RELEASE_SLUG),
-                    "candidate_release": str(app / "releases" / "gha-123-1-123456789abc"),
-                }
+                current.mkdir(parents=True, mode=0o700)
+                previous.mkdir(mode=0o700)
+                (app / "current").symlink_to(current)
+                (app / "previous").symlink_to(previous)
+                captured: list[dict[str, object]] = []
+
+                def capture_quiesce(_path: Path, record: dict[str, object], *, creating: bool) -> None:
+                    self.assertTrue(creating)
+                    captured.append(dict(record))
+
+                state_path = shared / ".release-operation.json"
+                with (
+                    mock.patch.object(release_transaction.os, "geteuid", return_value=0),
+                    mock.patch.object(release_transaction, "_safe_directory", side_effect=lambda path, *, label: path.lstat()),
+                    mock.patch.object(release_transaction, "_write_record", side_effect=capture_quiesce),
+                ):
+                    release_transaction.prepare_quiesce(
+                        state_path,
+                        app_dir=app,
+                        candidate_release=candidate,
+                        service_states=["deadlock-api=active", "deadlock-worker=active", "deadlock-web=active"],
+                        timer_active_before="active",
+                        service_enabled=["deadlock-api=enabled", "deadlock-worker=enabled", "deadlock-web=enabled"],
+                        timer_enabled_before="enabled",
+                        candidate_may_exist=False,
+                        candidate_source_sha="a" * 40,
+                        candidate_artifact_sha256="b" * 64,
+                        candidate_ci_receipt_sha256="c" * 64,
+                        baseline_ci_receipt_sha256="d" * 64,
+                        baseline_compatibility_receipt_sha256="e" * 64,
+                    )
+                self.assertEqual(len(captured), 1)
+                record = captured[0]
+                self.assertNotIn("operation_id", record)
                 transaction_path = shared / ".release-operation.json"
                 transaction_raw = _bytes(record)
                 transaction_path.write_bytes(transaction_raw)
@@ -612,12 +644,20 @@ class CandidateAcceptanceReceiptTests(unittest.TestCase):
                 with mock.patch.object(receipt, "APP_DIR", app):
                     verified = receipt._validate_historical_prior_open_transaction(shared, digest)
                     self.assertEqual(verified, record)
-                    record["phase"] = "prepared"
-                    invalid_raw = _bytes(record)
+                    malformed = {**record, "operation_id": "a" * 32}
+                    invalid_raw = _bytes(malformed)
                     transaction_path.write_bytes(invalid_raw)
                     with self.assertRaises(receipt.ReceiptError):
                         receipt._validate_historical_prior_open_transaction(
                             shared, hashlib.sha256(invalid_raw).hexdigest(),
+                        )
+                    transaction_path.write_bytes(transaction_raw)
+                    rollback = {**record, "operation": "rollback", "phase": "prepared"}
+                    rollback_raw = _bytes(rollback)
+                    transaction_path.write_bytes(rollback_raw)
+                    with self.assertRaises(receipt.ReceiptError):
+                        receipt._validate_historical_prior_open_transaction(
+                            shared, hashlib.sha256(rollback_raw).hexdigest(),
                         )
                     transaction_path.write_bytes(transaction_raw)
                     legacy_path = shared / ".release-transaction.json"

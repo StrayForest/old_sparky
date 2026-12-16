@@ -218,6 +218,8 @@ For a failed candidate gate, inspect only `/var/tmp/oldsparky-release-diagnostic
 
 When a new install begins with the prior release's `opened` or `baseline-restored` gate receipt, the guarded state machine revalidates that receipt and closes the gate for the current transaction before binding the close to `.release-operation.json`. A matching `closing` receipt resumes that close; a `closed` receipt proceeds to exact transaction binding and verification. Unknown receipt states fail closed. Do not manually edit the receipt or gate snippet.
 
+If that close refuses before changing the opened receipt, the current process may discard only its newly created `quiesce-pending` record after it revalidates the open receipt, snippet and vhost identities, unchanged pointers, empty systemd job queue, and the captured active/enabled service and timer snapshot. This path does not restart services. A resumed record, changed gate, marker, pointer, job queue or runtime snapshot uses ordinary retained-state recovery; preserve its receipts and follow the recovery procedure below.
+
 Archives may carry `deploy/python-venv-policy.json` with `require_proven_reuse`
 or explicit `require_fresh_venv`. Reuse proof/space refusal aborts before
 replacement; fresh venv is only for a reviewed dependency change, with bounded

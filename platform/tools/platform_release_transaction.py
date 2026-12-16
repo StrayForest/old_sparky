@@ -1466,10 +1466,8 @@ def _validate_record(
     return validated
 
 
-def _validate_quiesce_record(
-    state: Path,
-    record: dict[str, object],
-) -> dict[str, object]:
+def _validate_quiesce_record_schema(record: dict[str, object]) -> dict[str, object]:
+    """Validate and normalize the closed pre-quiesce record schema."""
     version = record.get("version")
     if version == QUIESCE_STATE_VERSION:
         accepted_keys = {frozenset(QUIESCE_RECORD_KEYS), frozenset(QUIESCE_RECORD_KEYS - {"baseline_ci_receipt_sha256"})}
@@ -1499,6 +1497,16 @@ def _validate_quiesce_record(
     app_value = record.get("app_dir")
     if not isinstance(app_value, str):
         raise TransactionError("pre-quiesce receipt application path is invalid")
+    return record
+
+
+def _validate_quiesce_record(
+    state: Path,
+    record: dict[str, object],
+) -> dict[str, object]:
+    record = _validate_quiesce_record_schema(record)
+    version = record["version"]
+    app_value = record["app_dir"]
     app = Path(app_value)
     _safe_directory(app, label="application directory")
     releases = app / "releases"

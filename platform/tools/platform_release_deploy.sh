@@ -13,6 +13,9 @@ RESUME=0
 ABORT_RETAINED=0
 ABORT_GATE_GUARD_REFUSED=0
 CLOSE_GATE_RECOVERY_HOLD=0
+PUBLIC_GATE_CLOSE_NO_MUTATION=0
+PUBLIC_GATE_CLOSE_UNCHANGED_RECEIPT=""
+QUIESCE_CREATED_THIS_RUN=0
 CONFIRM_MIGRATION_NOT_REVERSED=0
 PUBLIC_RELEASE_SLUG="unavailable"
 PUBLIC_SOURCE_SHA="unavailable"
@@ -175,7 +178,13 @@ retain_after_public_gate_failure() {
     return 0
   fi
   case "$before" in
-    absent|opened:*) ;;
+    absent) ;;
+    opened:*)
+      if [[ "$QUIESCE_CREATED_THIS_RUN" -eq 1 && "$WRITERS_QUIESCED" -eq 0 ]]; then
+        PUBLIC_GATE_CLOSE_NO_MUTATION=1
+        PUBLIC_GATE_CLOSE_UNCHANGED_RECEIPT="$before"
+      fi
+      ;;
     *) CLOSE_GATE_RECOVERY_HOLD=1 ;;
   esac
 }
@@ -1440,7 +1449,8 @@ prepare_quiesce_receipt() {
     --service-enabled "deadlock-api=$DEADLOCK_API_ENABLED" \
     --service-enabled "deadlock-worker=$DEADLOCK_WORKER_ENABLED" \
     --service-enabled "deadlock-web=$DEADLOCK_WEB_ENABLED" \
-    --timer-enabled-before "$CLOUDFLARE_TIMER_ENABLED" >/dev/null 2>/dev/null
+    --timer-enabled-before "$CLOUDFLARE_TIMER_ENABLED" >/dev/null 2>/dev/null || return 1
+  QUIESCE_CREATED_THIS_RUN=1
 }
 
 verify_candidate_acceptance_binding() {
@@ -2019,6 +2029,132 @@ recover_failure_uncertain_transaction() {
   return 0
 }
 
+verify_unchanged_preclose_disk_state() {
+  /usr/bin/python3 -I -B - \
+    "$SHARED_DIR/.release-public-gate.json" "$VHOST_AVAILABLE" "$PUBLIC_GATE_SNIPPET" <<'PY'
+import hashlib
+import json
+import os
+import stat
+import sys
+
+def closed_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate key")
+        result[key] = value
+    return result
+
+def stable_bytes(path, *, mode):
+    before = os.lstat(path)
+    if (not stat.S_ISREG(before.st_mode) or before.st_uid != 0 or before.st_gid != 0
+            or stat.S_IMODE(before.st_mode) != mode or before.st_nlink != 1):
+        raise ValueError("unsafe file")
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+    try:
+        opened = os.fstat(fd)
+        if (opened.st_dev, opened.st_ino, opened.st_uid, opened.st_gid, opened.st_mode, opened.st_nlink) != (
+            before.st_dev, before.st_ino, before.st_uid, before.st_gid, before.st_mode, before.st_nlink
+        ):
+            raise ValueError("file changed")
+        chunks = []
+        total = 0
+        while chunk := os.read(fd, 65536):
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > 2 * 1024 * 1024:
+                raise ValueError("file too large")
+        after = os.fstat(fd)
+        final = os.lstat(path)
+        identity = (opened.st_dev, opened.st_ino, opened.st_uid, opened.st_gid,
+                    opened.st_mode, opened.st_nlink, opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns)
+        if identity != (after.st_dev, after.st_ino, after.st_uid, after.st_gid,
+                        after.st_mode, after.st_nlink, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+            raise ValueError("file changed while reading")
+        if identity != (final.st_dev, final.st_ino, final.st_uid, final.st_gid,
+                        final.st_mode, final.st_nlink, final.st_size, final.st_mtime_ns, final.st_ctime_ns):
+            raise ValueError("path changed while reading")
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+receipt_path, vhost_path, snippet_path = sys.argv[1:]
+raw = stable_bytes(receipt_path, mode=0o600)
+gate = json.loads(raw, object_pairs_hook=closed_object)
+if not isinstance(gate, dict) or gate.get("state") != "opened" or gate.get("operation") != "install":
+    raise SystemExit(1)
+for path, field, expected_bytes in (
+    (vhost_path, "candidate_vhost_identity", None),
+    (snippet_path, "gate_snippet_open_identity", b"# Public-origin maintenance gate open.\n"),
+):
+    content = stable_bytes(path, mode=0o644)
+    identity = {"sha256": hashlib.sha256(content).hexdigest(), "mode": 0o644, "owner": 0}
+    if gate.get(field) != identity or (expected_bytes is not None and content != expected_bytes):
+        raise SystemExit(1)
+PY
+}
+
+abort_unchanged_preclose_quiesce_without_restart() {
+  [[ "$PUBLIC_GATE_CLOSE_NO_MUTATION" -eq 1 \
+    && "$PUBLIC_GATE_CLOSE_UNCHANGED_RECEIPT" =~ ^opened:[0-9a-f]{64}$ \
+    && "$QUIESCE_CREATED_THIS_RUN" -eq 1 \
+    && "$WRITERS_QUIESCED" -eq 0 \
+    && "$CLOSE_GATE_RECOVERY_HOLD" -eq 0 ]] || return 1
+  quiesce_receipt_exists || return 1
+  verify_quiesce_receipt || return 1
+  [[ ! -e "$SHARED_DIR/.release-systemd-state.json" \
+    && ! -L "$SHARED_DIR/.release-systemd-state.json" \
+    && ! -e "$SHARED_DIR/.release-transaction.json" \
+    && ! -L "$SHARED_DIR/.release-transaction.json" \
+    && ! -e "$SHARED_DIR/.release-public-gate-reclose.json" \
+    && ! -L "$SHARED_DIR/.release-public-gate-reclose.json" \
+    && ! -e "$SHARED_DIR/.migration-pending.json" \
+    && ! -L "$SHARED_DIR/.migration-pending.json" \
+    && ! -e "$SHARED_DIR/.migration-state.json" \
+    && ! -L "$SHARED_DIR/.migration-state.json" ]] || return 1
+
+  local current_before previous_before actual_current actual_previous gate_now jobs
+  current_before="$(original_current_from_quiesce)" || return 1
+  previous_before="$(quiesce_json | json_field previous_before)" || return 1
+  actual_current="$(readlink -f "$APP_DIR/current" 2>/dev/null || true)"
+  actual_previous="$(readlink -f "$APP_DIR/previous" 2>/dev/null || true)"
+  [[ -n "$current_before" && "$actual_current" == "$current_before" \
+    && "$actual_previous" == "$previous_before" ]] || return 1
+
+  gate_now="$(public_gate_receipt_snapshot "$SHARED_DIR/.release-public-gate.json")" || return 1
+  [[ "$gate_now" == "$PUBLIC_GATE_CLOSE_UNCHANGED_RECEIPT" ]] || return 1
+  verify_unchanged_preclose_disk_state || return 1
+
+  jobs="$(run_systemctl list-jobs --no-legend --no-pager 2>/dev/null)" || return 1
+  [[ -z "$jobs" ]] || return 1
+  load_quiesce_service_state || return 1
+  local service expected enabled observed_state observed_enabled
+  for service in deadlock-api deadlock-worker deadlock-web; do
+    case "$service" in
+      deadlock-api) expected="$DEADLOCK_API_STATE"; enabled="$DEADLOCK_API_ENABLED" ;;
+      deadlock-worker) expected="$DEADLOCK_WORKER_STATE"; enabled="$DEADLOCK_WORKER_ENABLED" ;;
+      deadlock-web) expected="$DEADLOCK_WEB_STATE"; enabled="$DEADLOCK_WEB_ENABLED" ;;
+    esac
+    observed_state="$(read_unit_state "$service")" || return 1
+    observed_enabled="$(read_unit_enabled "$service")" || return 1
+    [[ "$observed_state" == "$expected" && "$observed_enabled" == "$enabled" ]] || return 2
+  done
+  observed_state="$(read_unit_state deadlock-cloudflare-ips.timer)" || return 1
+  observed_enabled="$(read_unit_enabled deadlock-cloudflare-ips.timer)" || return 1
+  [[ "$observed_state" == "$CLOUDFLARE_TIMER_STATE" \
+    && "$observed_enabled" == "$CLOUDFLARE_TIMER_ENABLED" ]] || return 2
+
+  verify_unchanged_preclose_disk_state || return 1
+  gate_now="$(public_gate_receipt_snapshot "$SHARED_DIR/.release-public-gate.json")" || return 1
+  [[ "$gate_now" == "$PUBLIC_GATE_CLOSE_UNCHANGED_RECEIPT" ]] || {
+    CLOSE_GATE_RECOVERY_HOLD=1
+    return 1
+  }
+  /usr/bin/python3 -I "$TRANSACTION_TOOL" abort-quiesce \
+    --state "$QUIESCE_STATE" >/dev/null 2>/dev/null
+}
+
 recover_failure_quiesce_only() {
   load_quiesce_service_state || return 1
   verify_quiesce_receipt || return 1
@@ -2089,6 +2225,21 @@ on_exit() {
       # Preserve both for the documented recovery workflow; do not restore or
       # clear state while the Nginx generation boundary is unproved.
       recovery_status=1
+    elif [[ "$PUBLIC_GATE_CLOSE_NO_MUTATION" -eq 1 \
+      && "$QUIESCE_CREATED_THIS_RUN" -eq 1 \
+      && "$WRITERS_QUIESCED" -eq 0 ]]; then
+      # This process created the quiesce record but failed before the gate
+      # changed and before any writer was stopped. Validate the unchanged
+      # opened gate and runtime snapshot, then discard only that new record;
+      # never restart services that this invocation did not stop.
+      local preclose_status=0
+      abort_unchanged_preclose_quiesce_without_restart || preclose_status="$?"
+      if [[ "$preclose_status" -eq 2 ]]; then
+        recover_after_failure
+        recovery_status="$?"
+      elif [[ "$preclose_status" -ne 0 ]]; then
+        recovery_status=1
+      fi
     else
       recover_after_failure
       recovery_status="$?"

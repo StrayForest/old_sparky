@@ -1594,14 +1594,33 @@ def _validate_historical_prior_open_transaction(shared: Path, expected_sha256: s
         record.get("app_dir") != str(APP_DIR)
         or record.get("current_before") != expected_current
         or record.get("previous_before") != expected_previous
-        or not (
-            (operation == "install" and phase == "quiesce-pending")
-            or (operation == "rollback" and phase == "prepared")
-        )
-        or not isinstance(record.get("operation_id"), str)
-        or re.fullmatch(r"[0-9a-f]{32}", record["operation_id"]) is None
+        or (operation, phase) not in {
+            ("install", "quiesce-pending"),
+            ("rollback", "prepared"),
+        }
     ):
         _stop("candidate_gate_historical_transaction_binding_invalid")
+    # Reuse the trusted transaction module's canonical schema validator rather
+    # than inventing a second key list. Quiesce records intentionally have no
+    # operation_id; prepared rollback records use the full transaction schema
+    # and require one.
+    transaction_path = Path(__file__).resolve().with_name("platform_release_transaction.py")
+    try:
+        transaction_helpers = runpy.run_path(str(transaction_path))
+        if operation == "install":
+            validator = transaction_helpers.get("_validate_quiesce_record_schema")
+            if not callable(validator):
+                _stop("candidate_gate_historical_transaction_schema_unavailable")
+            record = validator(record)
+        else:
+            validator = transaction_helpers.get("_validate_record")
+            if not callable(validator):
+                _stop("candidate_gate_historical_transaction_schema_unavailable")
+            record = validator(shared / ".release-operation.json", record)
+    except ReceiptError:
+        raise
+    except Exception as exc:
+        raise ReceiptError("candidate_gate_historical_transaction_binding_invalid") from exc
     return record
 
 
