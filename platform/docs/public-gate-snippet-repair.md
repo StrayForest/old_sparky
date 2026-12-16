@@ -76,7 +76,7 @@ if (
     receipt.get("schema") != 1 or receipt.get("status") != "passed"
     or receipt.get("target_sha") != target or receipt.get("host_tools_sha") != host
     or receipt.get("bundle_source_sha") != host or receipt.get("self_test") != "passed"
-    or receipt.get("preflight_run_id") != int(preflight_id)
+    or receipt.get("preflight_run_id") != preflight_id
     or receipt.get("preflight_run_attempt") != int(preflight_attempt)
     or receipt.get("bundle_producer_run_id") != int(preflight_id)
     or receipt.get("bundle_producer_run_attempt") != int(preflight_attempt)

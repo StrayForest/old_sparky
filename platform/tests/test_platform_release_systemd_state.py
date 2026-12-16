@@ -3,9 +3,11 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 from tools import platform_release_systemd_state
 
@@ -96,6 +98,208 @@ class PlatformReleaseSystemdStateTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.temp_dir.cleanup()
+
+    def _assert_stable_config_v2_keeps_effective_argv_but_ignores_exec_status_metadata(self) -> None:
+        def exec_start(*, start: str, stop: str, pid: str, argv: str) -> str:
+            return (
+                "{ path=/usr/bin/python3 ; argv[]=" + argv
+                + " ; ignore_errors=no ; start_time=[" + start + "] ; stop_time=[" + stop
+                + "] ; pid=" + pid + " ; code=exited ; status=0 }"
+            )
+
+        first = exec_start(
+            start="Mon 2026-12-14 10:00:00 EET", stop="Mon 2026-12-14 10:00:01 EET",
+            pid="123", argv="/usr/bin/python3 -I -B /opt/oldsparky/platform/current/tools/run.py",
+        )
+        restarted = exec_start(
+            start="Tue 2026-12-15 11:00:00 EET", stop="Tue 2026-12-15 11:00:01 EET",
+            pid="456", argv="/usr/bin/python3 -I -B /opt/oldsparky/platform/current/tools/run.py",
+        )
+        changed_command = exec_start(
+            start="Tue 2026-12-15 11:00:00 EET", stop="Tue 2026-12-15 11:00:01 EET",
+            pid="456", argv="/usr/bin/python3 -I -B /tmp/unexpected.py",
+        )
+        first_command = platform_release_systemd_state._canonical_unit_exec_start(first)
+        restarted_command = platform_release_systemd_state._canonical_unit_exec_start(restarted)
+        changed = platform_release_systemd_state._canonical_unit_exec_start(changed_command)
+        self.assertEqual(first_command, restarted_command)
+        self.assertNotEqual(first_command, changed)
+
+        first_row = platform_release_systemd_state._unit_config_digest_row(
+            "deadlock-api.service", {"ExecStart": first_command, "Environment": "A=B"},
+            "a" * 64, stable_v2=True,
+        )
+        restarted_row = platform_release_systemd_state._unit_config_digest_row(
+            "deadlock-api.service", {"ExecStart": restarted_command, "Environment": "A=B"},
+            "a" * 64, stable_v2=True,
+        )
+        changed_row = platform_release_systemd_state._unit_config_digest_row(
+            "deadlock-api.service", {"ExecStart": changed, "Environment": "A=B"},
+            "a" * 64, stable_v2=True,
+        )
+        source_drift_row = platform_release_systemd_state._unit_config_digest_row(
+            "deadlock-api.service", {"ExecStart": first_command, "Environment": "A=B"},
+            "b" * 64, stable_v2=True,
+        )
+        self.assertEqual(first_row, restarted_row)
+        self.assertNotEqual(first_row, changed_row)
+        self.assertNotEqual(first_row, source_drift_row)
+        source = (
+            b"[Service]\nUser=oldsparky-api\nGroup=oldsparky-api\n"
+            b"WorkingDirectory=/opt/oldsparky/platform/current\n"
+            b"Environment=PLATFORM_RUNTIME_SERVICE=api\n"
+            b"ExecStart=/opt/oldsparky/platform/current/tools/platform_run_api.sh\n"
+        )
+        source_projection = platform_release_systemd_state._stable_v2_source_properties(
+            "deadlock-api.service", source,
+            expected_path="/etc/systemd/system/deadlock-api.service",
+            unit_file_state="enabled", timer_target=None,
+        )
+        self.assertEqual(source_projection["Environment"], ["PLATFORM_RUNTIME_SERVICE=api"])
+        self.assertEqual(
+            source_projection["ExecStart"],
+            [{
+                "path": "/opt/oldsparky/platform/current/tools/platform_run_api.sh",
+                "argv": ["/opt/oldsparky/platform/current/tools/platform_run_api.sh"],
+                "ignore_errors": "no",
+            }],
+        )
+        with self.assertRaises(platform_release_systemd_state.StateError):
+            platform_release_systemd_state._stable_v2_source_properties(
+                "deadlock-api.service", source.replace(b"ExecStart=", b"ExecStart=-", 1),
+                expected_path="/etc/systemd/system/deadlock-api.service",
+                unit_file_state="enabled", timer_target=None,
+            )
+        with self.assertRaises(platform_release_systemd_state.StateError):
+            platform_release_systemd_state._canonical_unit_exec_start("{ path=/usr/bin/python3 }")
+
+    def _assert_stable_config_v2_digest_uses_release_source_and_is_restart_stable(self) -> None:
+        app = self.root / "v2-app"
+        releases = app / "releases"
+        release = releases / "gha-123-1-aaaaaaaaaaaa"
+        source_root = release / "deploy" / "systemd"
+        installed_root = self.root / "v2-installed-systemd"
+        source_root.mkdir(parents=True)
+        installed_root.mkdir()
+        unit_states = {
+            "deadlock-api.service": "enabled",
+            "deadlock-web.service": "enabled",
+            "deadlock-worker.service": "enabled",
+            "deadlock-cloudflare-ips.service": "static",
+            "deadlock-maintenance.service": "static",
+            "deadlock-logrotate.service": "static",
+            "deadlock-offsite-backup.service": "static",
+            "deadlock-health-monitor.service": "static",
+            "deadlock-operator-storage-retention.service": "static",
+            "deadlock-cloudflare-ips.timer": "enabled",
+            "deadlock-maintenance.timer": "enabled",
+            "deadlock-logrotate.timer": "enabled",
+            "deadlock-health-monitor.timer": "enabled",
+            "deadlock-operator-storage-retention.timer": "enabled",
+            "deadlock-offsite-backup.timer": "disabled",
+        }
+        timer_targets = {
+            "deadlock-cloudflare-ips.timer": "deadlock-cloudflare-ips.service",
+            "deadlock-maintenance.timer": "deadlock-maintenance.service",
+            "deadlock-logrotate.timer": "deadlock-logrotate.service",
+            "deadlock-health-monitor.timer": "deadlock-health-monitor.service",
+            "deadlock-operator-storage-retention.timer": "deadlock-operator-storage-retention.service",
+            "deadlock-offsite-backup.timer": "deadlock-offsite-backup.service",
+        }
+        service_units = {unit for unit in unit_states if unit.endswith(".service")}
+        for unit in unit_states:
+            if unit == platform_release_systemd_state.CLOUDFLARE_UNIT:
+                source_bytes = platform_release_systemd_state.render_trusted_cloudflare_service(app)
+            elif unit in service_units:
+                source_bytes = (
+                    b"[Service]\nUser=root\nGroup=root\nWorkingDirectory=/\n"
+                    b"Environment=PLATFORM_TEST_MODE=isolated\nExecStart=/usr/bin/true\n"
+                )
+            else:
+                source_bytes = f"[Timer]\nUnit={timer_targets[unit]}\n".encode("ascii")
+            source_path = source_root / unit
+            source_path.write_bytes(source_bytes)
+            source_path.chmod(0o644)
+            installed_path = installed_root / unit
+            installed_path.write_bytes(source_bytes)
+            installed_path.chmod(0o644)
+
+        phase = {"restart": 0, "wrong_command": False}
+
+        def fake_show(unit: str, properties: tuple[str, ...]) -> dict[str, str]:
+            expected_path = installed_root / unit
+            result = {
+                "Id": unit,
+                "FragmentPath": str(expected_path),
+                "DropInPaths": "",
+                "NeedDaemonReload": "no",
+                "LoadState": "loaded",
+                "UnitFileState": unit_states[unit],
+            }
+            if unit.endswith(".timer"):
+                result["Unit"] = timer_targets[unit]
+            else:
+                raw = expected_path.read_bytes()
+                expected = platform_release_systemd_state._stable_v2_source_properties(
+                    unit, raw, expected_path=str(expected_path),
+                    unit_file_state=unit_states[unit], timer_target=None,
+                )
+                result.update({
+                    key: str(expected[key])
+                    for key in ("User", "Group", "WorkingDirectory")
+                })
+                result["Environment"] = " ".join(
+                    shlex.quote(value) for value in expected["Environment"]
+                )
+                result["EnvironmentFiles"] = ""
+                command = expected["ExecStart"][0]
+                path = str(command["path"])
+                argv = list(command["argv"])
+                if phase["wrong_command"] and unit == "deadlock-api.service":
+                    path = "/usr/bin/false"
+                    argv[0] = path
+                start = (
+                    "Mon 2026-12-14 10:00:00 EET"
+                    if phase["restart"] == 0 else "Tue 2026-12-15 11:00:00 EET"
+                )
+                pid = "123" if phase["restart"] == 0 else "456"
+                result["ExecStart"] = (
+                    "{ path=" + path + " ; argv[]="
+                    + " ".join(shlex.quote(value) for value in argv)
+                    + " ; ignore_errors=no ; start_time=[" + start + "] ; stop_time=[n/a]"
+                    + " ; pid=" + pid + " ; code=(null) ; status=0/0 }"
+                )
+            return {key: result.get(key, "") for key in properties}
+
+        with (
+            mock.patch.object(platform_release_systemd_state, "SYSTEMD_UNIT_DIR", installed_root),
+            mock.patch.object(platform_release_systemd_state, "_fixed_show", side_effect=fake_show),
+        ):
+            first = platform_release_systemd_state.candidate_unit_config_digest(
+                app, stable_policy="stable-config-v2", expected_release=release,
+            )
+            phase["restart"] = 1
+            restarted = platform_release_systemd_state.candidate_unit_config_digest(
+                app, stable_policy="stable-config-v2", expected_release=release,
+            )
+            self.assertEqual(first, restarted)
+            phase["wrong_command"] = True
+            with self.assertRaisesRegex(
+                platform_release_systemd_state.StateError,
+                "Effective service properties differ from immutable release source",
+            ):
+                platform_release_systemd_state.candidate_unit_config_digest(
+                    app, stable_policy="stable-config-v2", expected_release=release,
+                )
+            phase["wrong_command"] = False
+            (installed_root / "deadlock-api.service").write_bytes(b"[Service]\nExecStart=/usr/bin/false\n")
+            with self.assertRaisesRegex(
+                platform_release_systemd_state.StateError,
+                "Installed service unit differs from immutable release source",
+            ):
+                platform_release_systemd_state.candidate_unit_config_digest(
+                    app, stable_policy="stable-config-v2", expected_release=release,
+                )
 
     def _write_fake_systemctl(self) -> None:
         active = {unit: "inactive" for unit in UNITS}
@@ -643,6 +847,9 @@ class PlatformReleaseSystemdStateTests(unittest.TestCase):
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(self.receipt.exists())
+
+        self._assert_stable_config_v2_keeps_effective_argv_but_ignores_exec_status_metadata()
+        self._assert_stable_config_v2_digest_uses_release_source_and_is_restart_stable()
 
     def test_systemctl_active_and_enabled_rc_pairs_are_closed(self) -> None:
         for index, (needle, replacement) in enumerate(
