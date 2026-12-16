@@ -3481,6 +3481,7 @@ jobs:
       always() && !cancelled() &&
       needs.validate-dispatch.result == 'success' &&
       needs.validate-classifier.result == 'success' &&
+      needs.host-capability-preflight.result == 'success' &&
       github.event_name == 'workflow_dispatch' &&
       (
         (

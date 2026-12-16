@@ -3284,6 +3284,7 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
 
     def test_original_baseline_artifact_is_authenticated_before_candidate_execution(self) -> None:
         target = _job_block(self.source, "target-candidate-acceptance")
+        self.assertIn("needs.host-capability-preflight.result == 'success'", target)
         self.assertIn("ACTIVE_BASELINE_JSON", target)
         self.assertIn(
             "BASELINE_PREDECESSOR_PROOF_JSON: ${{ needs.host-capability-preflight.outputs.predecessor_proof_json }}",
