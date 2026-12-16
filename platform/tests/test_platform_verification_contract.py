@@ -2561,7 +2561,7 @@ class PlatformVerificationContractTests(unittest.TestCase):
                 f"marker = Path({str(marker)!r})\n"
                 "real_import = builtins.__import__\n"
                 "def record_import(name, *args, **kwargs):\n"
-                "    if name == 'tests' or name.startswith('tests.') or name.split('.')[0] in {'sqlalchemy', 'redis', 'asyncpg', 'psycopg'}:\n"
+                "    if name == 'tests' or name.startswith('tests.') or name.split('.')[0] in {'sqlalchemy', 'redis', 'asyncpg', 'psycopg', 'platform_verify'}:\n"
                 "        marker.write_text(name, encoding='utf-8')\n"
                 "    return real_import(name, *args, **kwargs)\n"
                 "builtins.__import__ = record_import\n"

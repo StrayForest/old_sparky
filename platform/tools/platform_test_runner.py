@@ -77,12 +77,6 @@ except ModuleNotFoundError:  # Import as tools.platform_test_runner in tests.
         verification_resource_lock,
     )
 
-try:  # Script execution from platform/tools.
-    from platform_verify import RELEASE_RUNTIME_TEST_IDS
-except ModuleNotFoundError:  # Import as tools.platform_test_runner in tests.
-    from tools.platform_verify import RELEASE_RUNTIME_TEST_IDS  # type: ignore[no-redef]
-
-
 TEST_ENV_CONTOURS = frozenset((BACKEND_AGGREGATE, *BACKEND_CONTOURS))
 TEST_RESOURCE_CONTOURS = frozenset(
     (BACKEND_AGGREGATE, "backend-integration", "backend-privileged")
@@ -112,6 +106,20 @@ _INTEGRATION_SETUP_HINT = (
 
 class TestResourceConfigurationError(ValueError):
     """Raised when a deterministic contour cannot prove its local target."""
+
+
+def _release_runtime_test_ids() -> tuple[str, ...]:
+    """Load the pinned runtime-owned IDs only when a privileged caller needs them.
+
+    Keep this import out of module initialization so an unprivileged caller can
+    be rejected before importing the verification contract or test resources.
+    """
+
+    try:  # Script execution from platform/tools.
+        from platform_verify import RELEASE_RUNTIME_TEST_IDS
+    except ModuleNotFoundError:  # Import as tools.platform_test_runner in tests.
+        from tools.platform_verify import RELEASE_RUNTIME_TEST_IDS  # type: ignore[no-redef]
+    return RELEASE_RUNTIME_TEST_IDS
 
 
 @dataclass(frozen=True, slots=True)
@@ -902,8 +910,9 @@ def _select_cases(
     )
     if _runtime_duplicate_owner(contour, shard):
         owned_ids = {case.test_id for case in owned}
-        runtime_ids = set(RELEASE_RUNTIME_TEST_IDS)
-        if len(runtime_ids) != len(RELEASE_RUNTIME_TEST_IDS) or not runtime_ids <= owned_ids:
+        expected_runtime_ids = _release_runtime_test_ids()
+        runtime_ids = set(expected_runtime_ids)
+        if len(runtime_ids) != len(expected_runtime_ids) or not runtime_ids <= owned_ids:
             raise SystemExit(
                 "CATALOG CONTRACT FAIL: release-runtime IDs are not uniquely owned by remaining shard"
             )
@@ -1229,18 +1238,19 @@ def verify_backend_components(
     component_ids: dict[str, set[str]] = {}
     component_summaries: dict[str, dict[str, object]] = {}
     all_cases_by_id = {case.test_id: case for case in all_cases}
-    runtime_id_set = set(RELEASE_RUNTIME_TEST_IDS)
-    if len(runtime_id_set) != len(RELEASE_RUNTIME_TEST_IDS):
+    expected_runtime_ids = _release_runtime_test_ids()
+    runtime_id_set = set(expected_runtime_ids)
+    if len(runtime_id_set) != len(expected_runtime_ids):
         raise ValueError("release-runtime test IDs are not unique")
     for component_key in expected_component_keys:
         if component_key == "release-runtime":
             contour, shard = "backend-privileged", None
             selected_cases = tuple(
                 all_cases_by_id[test_id]
-                for test_id in RELEASE_RUNTIME_TEST_IDS
+                for test_id in expected_runtime_ids
                 if test_id in all_cases_by_id
             )
-            if tuple(case.test_id for case in selected_cases) != RELEASE_RUNTIME_TEST_IDS:
+            if tuple(case.test_id for case in selected_cases) != expected_runtime_ids:
                 raise ValueError("release-runtime IDs are absent from the backend catalog")
             expected_component_id = "release-runtime"
         else:
@@ -1531,9 +1541,8 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
     if args.component_id is not None and (
         args.contour != "backend-privileged"
         or args.shard is not None
-        or tuple(args.focused or args.selectors) != RELEASE_RUNTIME_TEST_IDS
     ):
-        parser.error("--component-id release-runtime requires its exact focused ID list")
+        parser.error("--component-id release-runtime requires the backend-privileged contour")
     if args.runtime_required and (
         args.contour != BACKEND_AGGREGATE or args.component_dir is None
     ):
@@ -1745,6 +1754,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     # or any cleanup path can touch shared resources.
     if _requires_root_before_resources(args):
         _require_root_identity(args.contour)
+    if (
+        args.component_id is not None
+        and tuple(args.focused or args.selectors) != _release_runtime_test_ids()
+    ):
+        raise SystemExit(
+            "--component-id release-runtime requires its exact focused ID list"
+        )
     if args.component_dir is None and not args.list_ids:
         selected_cases = _select_cases(
             args.contour,
