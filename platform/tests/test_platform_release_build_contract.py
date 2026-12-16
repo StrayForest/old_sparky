@@ -8724,6 +8724,9 @@ cleanup
         freshness_stage = self._workflow_step_run(
             workflow, "Stage exact-source dev freshness guard"
         )
+        freshness_preflight = self._workflow_step_run(
+            workflow, "Require exact freshness guard before production credentials"
+        )
         freshness_cleanup = self._workflow_step_run(
             workflow, "Remove private release timing files"
         )
@@ -8758,6 +8761,8 @@ cleanup
         self.assertIn('git -C "$trusted_root" rev-parse HEAD', freshness_stage)
         self.assertIn('trusted_root="$GITHUB_WORKSPACE/host-tools-source"', freshness_stage)
         self.assertIn('install -m 0600 -- "$source_guard" "$guard_path"', freshness_stage)
+        self.assertIn('guard_owner="$guard_dir/.owner"', freshness_stage)
+        self.assertIn('source_sha=%s\\n', freshness_stage)
         self.assertIn("guard_sha256=%s\\n", freshness_stage)
         prod_start = workflow.index("  production:\n")
         production_job_source = workflow[prod_start:]
@@ -8766,7 +8771,19 @@ cleanup
             production_job_source.index("      - name: Stage exact-source dev freshness guard"),
             production_job_source.index("      - name: Remove trusted classifier validator"),
         )
-        self.assertIn('"$FRESHNESS_GUARD_PATH" == "$guard_dir/platform_autodeploy_freshness_guard.py"', freshness_cleanup)
+        self.assertLess(
+            production_job_source.index("      - name: Require exact freshness guard before production credentials"),
+            production_job_source.index("      - name: Validate deployment secrets"),
+        )
+        self.assertLess(
+            production_job_source.index("      - name: Stage exact-source dev freshness guard"),
+            production_job_source.index("      - name: Require exact freshness guard before production credentials"),
+        )
+        self.assertIn("Production credentials withheld: exact-source dev freshness guard is unavailable.", freshness_preflight)
+        self.assertIn('FRESHNESS_GUARD_READY:-false', freshness_preflight)
+        self.assertIn('guard_entries=("$guard_dir"/*)', freshness_cleanup)
+        self.assertIn('"$guard_owner"', freshness_cleanup)
+        self.assertIn('expected_guard_owner="$(printf', freshness_cleanup)
         self.assertNotIn(
             '$GITHUB_WORKSPACE/platform/tools/platform_autodeploy_freshness_guard.py',
             workflow,
@@ -8796,7 +8813,33 @@ cleanup
         self.assertIn("current dev ref could not be verified", upload)
         self.assertIn("dev moved from $TARGET_SHA to a different commit", upload)
         self.assertIn("emit_pre_ssh_diagnostic dev_head_probe_failed", activation)
+        self.assertIn("emit_pre_ssh_diagnostic freshness_guard_unavailable", activation)
         self.assertIn('exit 1', activation)
+        with tempfile.TemporaryDirectory(prefix="freshness-precredential-") as temporary:
+            missing_guard = subprocess.run(
+                ["/bin/bash", "-c", freshness_preflight],
+                env={
+                    **os.environ,
+                    "RUNNER_TEMP": temporary,
+                    "GITHUB_RUN_ID": "123456789",
+                    "GITHUB_RUN_ATTEMPT": "1",
+                    "HOST_TOOLS_SHA": "c" * 40,
+                    "FRESHNESS_GUARD_READY": "false",
+                    "FRESHNESS_GUARD_PATH": "",
+                    "FRESHNESS_GUARD_SHA256": "",
+                    "FRESHNESS_GUARD_SOURCE_SHA": "",
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+            )
+        self.assertEqual(missing_guard.returncode, 1)
+        self.assertEqual(missing_guard.stdout, "")
+        self.assertEqual(
+            missing_guard.stderr,
+            "Production credentials withheld: exact-source dev freshness guard is unavailable.\n",
+        )
 
         first_api_read = upload.index('"${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/git/ref/heads/dev"')
         first_remote_dispatch = upload.index(
@@ -8812,7 +8855,12 @@ cleanup
         self.assertNotIn("$RUNTIME_PROFILE'", upload)
 
         activation_api_read = activation.index("dev_ref=")
+        activation_guard_check = activation.index("emit_pre_ssh_diagnostic freshness_guard_unavailable")
+        activation_curl = activation.index('if curl --fail-with-body')
         activation_ssh = activation.index("ssh -")
+        self.assertLess(activation_guard_check, activation_curl)
+        self.assertLess(activation_guard_check, activation_api_read)
+        self.assertLess(activation_api_read, activation_curl)
         self.assertLess(activation_api_read, activation_ssh)
         self.assertIn("stage=pre_ssh_dev_head ssh_rc=unavailable", activation)
         self.assertIn('production-deploy < "$input_path"', activation)
@@ -8991,6 +9039,9 @@ cleanup
         activation = self._workflow_step_run(
             workflow, "Run production preflight or deployment"
         )
+        freshness_cleanup = self._workflow_step_run(
+            workflow, "Remove private release timing files"
+        )
         preflight = self._workflow_step_run(workflow, "Run production preflight")
         self.assertIn("remote_diagnostic_pattern=", activation)
         self.assertNotIn("remote_diagnostic_pattern=", preflight)
@@ -9068,9 +9119,18 @@ cleanup
             (runner_temp / "deploy-input/platform-production-deploy-input.json").write_text(
                 "{}\n", encoding="utf-8"
             )
+            guard_source_sha = "c" * 40
+            guard_dir = runner_temp / "platform-dev-freshness-123456789-1"
+            guard_dir.mkdir(mode=0o700)
+            guard_source = REPO_ROOT / "platform/tools/platform_autodeploy_freshness_guard.py"
+            guard_path = guard_dir / guard_source.name
+            shutil.copyfile(guard_source, guard_path)
+            guard_path.chmod(0o600)
+            guard_sha256 = hashlib.sha256(guard_path.read_bytes()).hexdigest()
             curl = fake_bin / "curl"
             curl.write_text(
                 "#!/bin/sh\n"
+                "touch \"$TEST_CURL_CALLED\"\n"
                 "if [ \"$TEST_CURL_STATUS\" != 0 ]; then "
                 "printf '%s\\n' 'private curl sentinel' >&2; exit \"$TEST_CURL_STATUS\"; fi\n"
                 "output=''\n"
@@ -9095,6 +9155,7 @@ cleanup
 
             private_stdout = root / "remote.stdout"
             private_stderr = root / "remote.stderr"
+            curl_called = root / "curl-called"
             private_stdout.write_text("private stdout payload\n", encoding="utf-8")
             private_stderr.write_text("private stderr payload\n", encoding="utf-8")
             environment = {
@@ -9109,6 +9170,11 @@ cleanup
                 "GITHUB_RUN_ATTEMPT": "1",
                 "WORKFLOW_MODE": "deploy",
                 "TRUSTED_SOURCE_SHA": sha,
+                "HOST_TOOLS_SHA": guard_source_sha,
+                "FRESHNESS_GUARD_READY": "true",
+                "FRESHNESS_GUARD_PATH": str(guard_path),
+                "FRESHNESS_GUARD_SHA256": guard_sha256,
+                "FRESHNESS_GUARD_SOURCE_SHA": guard_source_sha,
                 "AVAILABILITY_HELPER_READY": "false",
                 "AVAILABILITY_HELPER_PATH": "",
                 "AVAILABILITY_HELPER_SHA256": "",
@@ -9123,6 +9189,7 @@ cleanup
                 "TEST_REMOTE_STDERR": str(private_stderr),
                 "TEST_REMOTE_STATUS": "255",
                 "TEST_SSH_CALLED": str(root / "ssh-called"),
+                "TEST_CURL_CALLED": str(curl_called),
                 "TEST_CURL_STATUS": "0",
                 "TEST_BRANCH_SHA": sha,
             }
@@ -9130,6 +9197,7 @@ cleanup
             def run_pre_ssh(*, curl_status: str, branch_sha: str) -> subprocess.CompletedProcess[str]:
                 called = Path(environment["TEST_SSH_CALLED"])
                 called.unlink(missing_ok=True)
+                curl_called.unlink(missing_ok=True)
                 return subprocess.run(
                     ["/bin/bash", "-c", activation],
                     env={
@@ -9158,7 +9226,36 @@ cleanup
                         f"reason={reason} stdout_bytes=0 stderr_bytes=0\n",
                     )
                     self.assertFalse(Path(environment["TEST_SSH_CALLED"]).exists())
+                    self.assertTrue(curl_called.exists())
                     self.assertNotIn("private", result.stdout + result.stderr)
+
+            Path(environment["TEST_SSH_CALLED"]).unlink(missing_ok=True)
+            curl_called.unlink(missing_ok=True)
+            missing_guard_environment = dict(environment)
+            for name in (
+                "FRESHNESS_GUARD_READY",
+                "FRESHNESS_GUARD_PATH",
+                "FRESHNESS_GUARD_SHA256",
+                "FRESHNESS_GUARD_SOURCE_SHA",
+            ):
+                missing_guard_environment.pop(name, None)
+            missing_guard = subprocess.run(
+                ["/bin/bash", "-c", activation],
+                env=missing_guard_environment,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+            )
+            self.assertEqual(missing_guard.returncode, 1, missing_guard.stderr)
+            self.assertEqual(
+                missing_guard.stdout,
+                "RELEASE_REMOTE_DIAGNOSTIC schema=1 status=failed "
+                "stage=pre_ssh_dev_head ssh_rc=unavailable "
+                "reason=freshness_guard_unavailable stdout_bytes=0 stderr_bytes=0\n",
+            )
+            self.assertFalse(curl_called.exists())
+            self.assertFalse(Path(environment["TEST_SSH_CALLED"]).exists())
 
             fallback = subprocess.run(
                 ["/bin/bash", "-c", activation],
@@ -9176,6 +9273,48 @@ cleanup
                 "stdout_bytes=23 stderr_bytes=23\n",
             )
             self.assertNotIn("private", fallback.stdout + fallback.stderr)
+
+            cleanup_environment = {
+                **os.environ,
+                "RUNNER_TEMP": str(runner_temp),
+                "GITHUB_RUN_ID": "987654321",
+                "GITHUB_RUN_ATTEMPT": "1",
+                "HOST_TOOLS_SHA": guard_source_sha,
+                "AVAILABILITY_HELPER_READY": "false",
+                "AVAILABILITY_HELPER_PATH": "",
+                "FRESHNESS_GUARD_READY": "false",
+                "FRESHNESS_GUARD_PATH": "",
+            }
+            guard_dir = runner_temp / "platform-dev-freshness-987654321-1"
+            guard_dir.mkdir(mode=0o700)
+            partial_cleanup = subprocess.run(
+                ["/bin/bash", "-c", freshness_cleanup],
+                env=cleanup_environment,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+            )
+            self.assertEqual(partial_cleanup.returncode, 0, partial_cleanup.stderr)
+            self.assertFalse(guard_dir.exists())
+
+            guard_dir.mkdir(mode=0o700)
+            (guard_dir / ".owner").write_text(
+                "schema=1\nrun_id=987654321\nrun_attempt=1\n"
+                f"source_sha={guard_source_sha}\n",
+                encoding="ascii",
+            )
+            (guard_dir / ".owner").chmod(0o600)
+            partial_cleanup = subprocess.run(
+                ["/bin/bash", "-c", freshness_cleanup],
+                env=cleanup_environment,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+            )
+            self.assertEqual(partial_cleanup.returncode, 0, partial_cleanup.stderr)
+            self.assertFalse(guard_dir.exists())
 
             def run_outer_consumer(
                 marker: str,

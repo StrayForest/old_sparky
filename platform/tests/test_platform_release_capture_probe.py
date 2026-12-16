@@ -2705,6 +2705,9 @@ class ReleaseCaptureProbeTests(unittest.TestCase):
                     "RUNNER_TEMP": str(runner_temp),
                     "GITHUB_RUN_ID": run_id,
                     "GITHUB_RUN_ATTEMPT": run_attempt,
+                    "HOST_TOOLS_SHA": trusted_sha,
+                    "FRESHNESS_GUARD_READY": "false",
+                    "FRESHNESS_GUARD_PATH": "",
                 },
             )
             self.assertEqual(cleaned_timing.returncode, 0, cleaned_timing.stderr)
@@ -2752,6 +2755,9 @@ class ReleaseCaptureProbeTests(unittest.TestCase):
                     "GITHUB_RUN_ATTEMPT": "1",
                     "TRUSTED_SOURCE_SHA": mode_trusted_sha,
                     "WORKFLOW_MODE": mode,
+                    "HOST_TOOLS_SHA": mode_trusted_sha,
+                    "FRESHNESS_GUARD_READY": "false",
+                    "FRESHNESS_GUARD_PATH": "",
                 }
                 mode_stage = run_shell(stage_script, mode_env)
                 self.assertEqual(mode_stage.returncode, 0, mode_stage.stderr)

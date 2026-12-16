@@ -5422,12 +5422,18 @@ jobs:
               if [[ ! -e "$guard_dir" && ! -L "$guard_dir" ]] \
                 && mkdir -m 0700 -- "$guard_dir" 2>/dev/null; then
                 guard_created=true
-                if install -m 0600 -- "$source_guard" "$guard_path" 2>/dev/null \
+                guard_owner="$guard_dir/.owner"
+                if printf 'schema=1\nrun_id=%s\nrun_attempt=%s\nsource_sha=%s\n' \
+                    "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GUARD_SOURCE_SHA" \
+                    > "$guard_owner" 2>/dev/null \
+                  && chmod 0600 -- "$guard_owner" 2>/dev/null \
+                  && install -m 0600 -- "$source_guard" "$guard_path" 2>/dev/null \
                   && [[ "$(sha256sum "$guard_path" 2>/dev/null | awk '{print $1}')" == "$source_sha256" ]]; then
                   guard_ready=true
                   guard_reason=none
                 else
-                  rm -rf -- "$guard_dir" 2>/dev/null || true
+                  rm -f -- "$guard_path" "$guard_owner" 2>/dev/null || true
+                  rmdir -- "$guard_dir" 2>/dev/null || true
                   guard_created=false
                 fi
               fi
@@ -5449,8 +5455,34 @@ jobs:
             printf 'guard_reason=%s\n' "$guard_reason"
           } >> "$GITHUB_OUTPUT" 2>/dev/null; then
             if [[ "$guard_created" == true ]]; then
-              rm -rf -- "$guard_dir" 2>/dev/null || true
+              rm -f -- "$guard_path" "$guard_dir/.owner" 2>/dev/null || true
+              rmdir -- "$guard_dir" 2>/dev/null || true
             fi
+            echo "Freshness guard staging outputs could not be recorded." >&2
+            exit 1
+          fi
+
+      - name: Require exact freshness guard before production credentials
+        shell: bash
+        env:
+          HOST_TOOLS_SHA: ${{ env.HOST_TOOLS_SHA }}
+          FRESHNESS_GUARD_READY: ${{ steps.stage_dev_freshness_guard.outputs.guard_ready }}
+          FRESHNESS_GUARD_PATH: ${{ steps.stage_dev_freshness_guard.outputs.guard_path }}
+          FRESHNESS_GUARD_SHA256: ${{ steps.stage_dev_freshness_guard.outputs.guard_sha256 }}
+          FRESHNESS_GUARD_SOURCE_SHA: ${{ steps.stage_dev_freshness_guard.outputs.guard_source_sha }}
+        run: |
+          set -euo pipefail
+          expected_guard_path="$RUNNER_TEMP/platform-dev-freshness-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/platform_autodeploy_freshness_guard.py"
+          guard_path="${FRESHNESS_GUARD_PATH:-}"
+          if [[ "${FRESHNESS_GUARD_READY:-false}" != true \
+              || "${FRESHNESS_GUARD_SOURCE_SHA:-}" != "$HOST_TOOLS_SHA" \
+              || "$guard_path" != "$expected_guard_path" \
+              || ! -f "$guard_path" || -L "$guard_path" \
+              || "$(stat -c '%u:%a:%h' "$guard_path" 2>/dev/null || true)" != "$(id -u):600:1" \
+              || "$(sha256sum "$guard_path" 2>/dev/null | awk '{print $1}')" != "${FRESHNESS_GUARD_SHA256:-}" \
+              || ! "${FRESHNESS_GUARD_SHA256:-}" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "Production credentials withheld: exact-source dev freshness guard is unavailable." >&2
+            exit 1
           fi
 
       - name: Remove trusted classifier validator
@@ -6362,23 +6394,22 @@ jobs:
           FRESHNESS_GUARD_SOURCE_SHA: ${{ steps.stage_dev_freshness_guard.outputs.guard_source_sha }}
         run: |
           set -euo pipefail
+          guard_path="${FRESHNESS_GUARD_PATH:-}"
+          expected_guard_path="$RUNNER_TEMP/platform-dev-freshness-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/platform_autodeploy_freshness_guard.py"
+          if [[ "${FRESHNESS_GUARD_READY:-false}" != true \
+              || "${FRESHNESS_GUARD_SOURCE_SHA:-}" != "$HOST_TOOLS_SHA" \
+              || "$guard_path" != "$expected_guard_path" \
+              || ! -f "$guard_path" || -L "$guard_path" \
+              || "$(stat -c '%u:%a:%h' "$guard_path" 2>/dev/null || true)" != "$(id -u):600:1" \
+              || "$(sha256sum "$guard_path" 2>/dev/null | awk '{print $1}')" != "${FRESHNESS_GUARD_SHA256:-}" \
+              || ! "${FRESHNESS_GUARD_SHA256:-}" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "Refusing production side effects: exact-source dev freshness guard is unavailable." >&2
+            exit 1
+          fi
           input_path="$RUNNER_TEMP/deploy-input/platform-production-deploy-input.json"
           test -s "$input_path"
           require_current_dev_head() {
             local dev_ref
-            local guard_path expected_guard_path
-            guard_path="$FRESHNESS_GUARD_PATH"
-            expected_guard_path="$RUNNER_TEMP/platform-dev-freshness-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/platform_autodeploy_freshness_guard.py"
-            if [[ "$FRESHNESS_GUARD_READY" != true \
-              || "$FRESHNESS_GUARD_SOURCE_SHA" != "$HOST_TOOLS_SHA" \
-              || "$guard_path" != "$expected_guard_path" \
-              || ! -f "$guard_path" || -L "$guard_path" \
-              || "$(stat -c '%a' "$guard_path")" != 600 \
-              || "$(sha256sum "$guard_path" | awk '{print $1}')" != "$FRESHNESS_GUARD_SHA256" \
-              || ! "$FRESHNESS_GUARD_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
-              echo "Refusing production side effects: exact-source dev freshness guard is unavailable." >&2
-              exit 1
-            fi
             dev_ref="$RUNNER_TEMP/platform-dev-ref-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.json"
             curl --fail-with-body --silent --show-error --max-filesize 65536 \
               --header "Authorization: Bearer $GH_TOKEN" \
@@ -6448,6 +6479,18 @@ jobs:
           emit_pre_ssh_diagnostic() {
             printf 'RELEASE_REMOTE_DIAGNOSTIC schema=1 status=failed stage=pre_ssh_dev_head ssh_rc=unavailable reason=%s stdout_bytes=0 stderr_bytes=0\n' "$1"
           }
+          expected_guard_path="$RUNNER_TEMP/platform-dev-freshness-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/platform_autodeploy_freshness_guard.py"
+          trusted_guard="${FRESHNESS_GUARD_PATH:-}"
+          if [[ "${FRESHNESS_GUARD_READY:-false}" != true \
+              || "${FRESHNESS_GUARD_SOURCE_SHA:-}" != "$HOST_TOOLS_SHA" \
+              || "$trusted_guard" != "$expected_guard_path" \
+              || ! -f "$trusted_guard" || -L "$trusted_guard" \
+              || "$(stat -c '%u:%a:%h' "$trusted_guard" 2>/dev/null || true)" != "$(id -u):600:1" \
+              || "$(sha256sum "$trusted_guard" 2>/dev/null | awk '{print $1}')" != "${FRESHNESS_GUARD_SHA256:-}" \
+              || ! "${FRESHNESS_GUARD_SHA256:-}" =~ ^[0-9a-f]{64}$ ]]; then
+            emit_pre_ssh_diagnostic freshness_guard_unavailable
+            exit 1
+          fi
           dev_ref="$RUNNER_TEMP/platform-dev-ref-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.json"
           if curl --fail-with-body --silent --show-error --max-filesize 65536 \
             --header "Authorization: Bearer $GH_TOKEN" \
@@ -6462,14 +6505,12 @@ jobs:
             emit_pre_ssh_diagnostic dev_head_probe_failed
             exit "$pre_ssh_status"
           fi
-          expected_guard_path="$RUNNER_TEMP/platform-dev-freshness-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/platform_autodeploy_freshness_guard.py"
-          trusted_guard="$FRESHNESS_GUARD_PATH"
-          if [[ "$FRESHNESS_GUARD_READY" == true \
-              && "$FRESHNESS_GUARD_SOURCE_SHA" == "$HOST_TOOLS_SHA" \
+          if [[ "${FRESHNESS_GUARD_READY:-false}" == true \
+              && "${FRESHNESS_GUARD_SOURCE_SHA:-}" == "$HOST_TOOLS_SHA" \
               && "$trusted_guard" == "$expected_guard_path" \
               && -f "$trusted_guard" && ! -L "$trusted_guard" \
-              && "$(stat -c '%a' "$trusted_guard")" == 600 \
-              && "$FRESHNESS_GUARD_SHA256" =~ ^[0-9a-f]{64}$ \
+              && "$(stat -c '%u:%a:%h' "$trusted_guard")" == "$(id -u):600:1" \
+              && "${FRESHNESS_GUARD_SHA256:-}" =~ ^[0-9a-f]{64}$ \
               && "$(sha256sum "$trusted_guard" | awk '{print $1}')" == "$FRESHNESS_GUARD_SHA256" ]] \
             && /usr/bin/python3 -I -B "$trusted_guard" \
             --response "$dev_ref" --response-kind git-ref --expected-sha "$TARGET_SHA" 2>/dev/null; then
@@ -6793,6 +6834,7 @@ jobs:
         env:
           AVAILABILITY_HELPER_READY: ${{ steps.stage_release_timing_helper.outputs.helper_ready }}
           AVAILABILITY_HELPER_PATH: ${{ steps.stage_release_timing_helper.outputs.helper_path }}
+          HOST_TOOLS_SHA: ${{ env.HOST_TOOLS_SHA }}
           FRESHNESS_GUARD_READY: ${{ steps.stage_dev_freshness_guard.outputs.guard_ready }}
           FRESHNESS_GUARD_PATH: ${{ steps.stage_dev_freshness_guard.outputs.guard_path }}
         run: |
@@ -6808,9 +6850,44 @@ jobs:
             rm -rf -- "$helper_dir"
           fi
           guard_dir="$RUNNER_TEMP/platform-dev-freshness-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          if [[ "$FRESHNESS_GUARD_READY" == true \
-            && "$FRESHNESS_GUARD_PATH" == "$guard_dir/platform_autodeploy_freshness_guard.py" ]]; then
-            rm -rf -- "$guard_dir"
+          guard_path="$guard_dir/platform_autodeploy_freshness_guard.py"
+          guard_owner="$guard_dir/.owner"
+          expected_guard_owner="$(printf 'schema=1\nrun_id=%s\nrun_attempt=%s\nsource_sha=%s' \
+            "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$HOST_TOOLS_SHA")"
+          if [[ -e "$guard_dir" || -L "$guard_dir" ]]; then
+            if [[ ! -d "$guard_dir" || -L "$guard_dir" ]]; then
+              echo "Freshness guard cleanup refused: owned directory is not a real directory." >&2
+              exit 1
+            fi
+            if [[ "$(stat -c '%u:%a' "$guard_dir" 2>/dev/null || true)" != "$(id -u):700" ]]; then
+              echo "Freshness guard cleanup refused: owned directory metadata changed." >&2
+              exit 1
+            fi
+            shopt -s dotglob nullglob
+            guard_entries=("$guard_dir"/*)
+            shopt -u dotglob nullglob
+            if (( ${#guard_entries[@]} == 0 )); then
+              rmdir -- "$guard_dir"
+            elif [[ -f "$guard_owner" && ! -L "$guard_owner" \
+              && "$(stat -c '%u:%a:%h' "$guard_owner" 2>/dev/null || true)" == "$(id -u):600:1" \
+              && "$(cat "$guard_owner" 2>/dev/null || true)" == "$expected_guard_owner" ]]; then
+              for guard_entry in "${guard_entries[@]}"; do
+                if [[ "$guard_entry" != "$guard_owner" && "$guard_entry" != "$guard_path" ]]; then
+                  echo "Freshness guard cleanup refused: unexpected owned-directory entry." >&2
+                  exit 1
+                fi
+                if [[ ! -f "$guard_entry" || -L "$guard_entry" \
+                  || "$(stat -c '%u:%h' "$guard_entry" 2>/dev/null || true)" != "$(id -u):1" ]]; then
+                  echo "Freshness guard cleanup refused: owned file metadata changed." >&2
+                  exit 1
+                fi
+              done
+              rm -f -- "$guard_path" "$guard_owner"
+              rmdir -- "$guard_dir"
+            else
+              echo "Freshness guard cleanup refused: owner marker is unavailable or invalid." >&2
+              exit 1
+            fi
           fi
 
       - name: Remove production SSH material
