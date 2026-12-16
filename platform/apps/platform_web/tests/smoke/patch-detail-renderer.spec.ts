@@ -381,6 +381,15 @@ test("four parsed patch DTOs render correct hero and ability ownership at mobile
       : fixture;
     await route.fulfill({ status: 200, contentType: "application/json", json: renderedFixture });
   });
+  // Parsed patch fixtures contain production CDN URLs, but this renderer
+  // contract checks layout and image fallback behavior, not CDN availability.
+  // Serve the known image host from one checked-in valid image so this suite
+  // remains hermetic; the explicit missing/alternate routes below still own
+  // the fallback regression.
+  await page.route("https://assets-bucket.deadlock-api.com/**", async (route) => {
+    expect(route.request().resourceType()).toBe("image");
+    await route.fulfill({ status: 200, contentType: "image/png", body: alternateImageBytes });
+  });
   await page.route(missingNurseImage, async (route) => {
     missingNurseImageRequests += 1;
     await route.fulfill({ status: 404, contentType: "text/plain", body: "missing primary image" });
