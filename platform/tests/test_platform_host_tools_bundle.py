@@ -6839,6 +6839,106 @@ raise SystemExit(module.main(["host-capabilities"]))
         self.assertIn("platform_unlisted_local.py", mutated_discovered - names)
         self.assertNotEqual(mutated_discovered - names - boundary_allowlist, set())
 
+        # Exercise the new local-only dispatcher operation against a complete
+        # v5 pin/generation fixture.  It must authenticate both the immutable
+        # release source and the installed bytes before returning its marker.
+        source_sha = "a" * 40
+        release_slug = "gha-123-1-aaaaaaaaaaaa"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            runtime_root = root / "platform"
+            releases_root = runtime_root / "releases"
+            release = releases_root / release_slug
+            contracts = release / "contracts"
+            source_tools = release / "tools"
+            generation_root = runtime_root / "shared" / "host-tools"
+            generation = generation_root / source_sha
+            for directory in (releases_root, release, contracts, source_tools,
+                              runtime_root / "shared", generation_root, generation):
+                directory.mkdir(parents=True, exist_ok=True)
+                directory.chmod(0o755)
+
+            closure = []
+            installed_records = []
+            for name in bundle.HOST_TOOL_FILES:
+                source_mode = stat.S_IMODE((TOOLS_ROOT / name).stat().st_mode)
+                content = f"fixture source for {name}\n".encode("ascii")
+                (source_tools / name).write_bytes(content)
+                (source_tools / name).chmod(source_mode)
+                installed = generation / name
+                installed.write_bytes(content)
+                installed.chmod(0o555)
+                digest = hashlib.sha256(content).hexdigest()
+                closure.append({
+                    "path": f"platform/tools/{name}", "sha256": digest, "mode": source_mode,
+                })
+                installed_records.append({"path": name, "sha256": digest, "mode": 0o555})
+            layout = next(
+                item for item in bundle.SUPPORTED_LAYOUTS
+                if item["toolset_version"] == "production-host-tools-v5"
+            )
+            capabilities = bundle._capabilities_text(source_sha, layout)
+            (generation / "capabilities.txt").write_bytes(capabilities)
+            (generation / "capabilities.txt").chmod(0o444)
+            installed_records.append({
+                "path": "capabilities.txt",
+                "sha256": hashlib.sha256(capabilities).hexdigest(),
+                "mode": 0o444,
+            })
+            manifest = bundle._manifest(source_sha, installed_records, layout)
+            manifest_bytes = json.dumps(
+                manifest, sort_keys=True, separators=(",", ":"),
+            ).encode("ascii")
+            (generation / "manifest.json").write_bytes(manifest_bytes)
+            (generation / "manifest.json").chmod(0o444)
+            pin_payload = {
+                "schema": 1,
+                "repository": "StrayForest/old_sparky",
+                "host_tools_sha": source_sha,
+                "closure": closure,
+            }
+            (contracts / "host_tools_pin.json").write_text(
+                json.dumps(pin_payload, sort_keys=True, separators=(",", ":")), encoding="ascii",
+            )
+            (contracts / "host_tools_pin.json").chmod(0o644)
+            generation.chmod(0o555)
+            with (
+                patch.object(dispatcher, "RUNTIME_ROOT", runtime_root),
+                patch.object(dispatcher, "HOST_TOOLS_ROOT", generation_root),
+            ):
+                self.assertEqual(
+                    dispatcher._verify_pinned_release_generation(
+                        release_slug, expected_uid=os.getuid(), expected_gid=os.getgid(),
+                    ),
+                    (source_sha, "production-host-tools-v5"),
+                )
+                if os.getuid() != 0 or os.getgid() != 0:
+                    self.assertIsNone(dispatcher._verify_pinned_release_generation(release_slug))
+                output = StringIO()
+                with redirect_stdout(output):
+                    result = dispatcher.main(["host-verify-release-pin", release_slug])
+                if os.getuid() == 0 and os.getgid() == 0:
+                    self.assertEqual(result, 0)
+                    expected_marker = (
+                        "HOST_RELEASE_PIN status=verified "
+                        f"release_slug={release_slug} host_tools_sha={source_sha} "
+                        "toolset_version=production-host-tools-v5\n"
+                    )
+                else:
+                    self.assertNotEqual(result, 0)
+                    expected_marker = ""
+                self.assertEqual(
+                    output.getvalue(),
+                    expected_marker,
+                )
+                tampered = generation / bundle.HOST_TOOL_FILES[0]
+                tampered.chmod(0o755)
+                tampered.write_text("tampered\n", encoding="ascii")
+                tampered.chmod(0o555)
+                self.assertIsNone(dispatcher._verify_pinned_release_generation(
+                    release_slug, expected_uid=os.getuid(), expected_gid=os.getgid(),
+                ))
+
     def test_deploy_and_coordinator_use_shared_host_generation_verifier(self) -> None:
         deploy = (REPO_ROOT / ".github/workflows/platform-production-deploy.yml").read_text(encoding="utf-8")
         coordinator = (REPO_ROOT / ".github/workflows/platform-production-autodeploy.yml").read_text(encoding="utf-8")

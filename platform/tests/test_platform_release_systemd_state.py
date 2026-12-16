@@ -179,6 +179,46 @@ class PlatformReleaseSystemdStateTests(unittest.TestCase):
         release = releases / "gha-123-1-aaaaaaaaaaaa"
         source_root = release / "deploy" / "systemd"
         installed_root = self.root / "v2-installed-systemd"
+        trusted_tools_dir = self.root / "v2-trusted-tools"
+        release_pin = release / "contracts" / "host_tools_pin.json"
+        release_pin.parent.mkdir(parents=True)
+        pin = {
+            "schema": 1, "repository": "StrayForest/old_sparky",
+            "host_tools_sha": "a" * 40, "closure": [],
+        }
+        pin_raw = json.dumps(pin, separators=(",", ":")).encode("ascii")
+        release_pin.write_bytes(pin_raw)
+        release_pin.chmod(0o444)
+        trusted_tools_dir.mkdir(parents=True)
+        helper_source = trusted_tools_dir / "platform_release_systemd_state.py"
+        helper_source.write_text("# fixture\n", encoding="ascii")
+        dispatcher_source = trusted_tools_dir / "platform_workflow_remote_dispatch.py"
+        dispatcher_source.write_text("# fixture\n", encoding="ascii")
+        dispatcher_source.chmod(0o555)
+        expected_stdout = (
+            "HOST_RELEASE_PIN status=verified "
+            f"release_slug={release.name} host_tools_sha={'a' * 40} "
+            "toolset_version=production-host-tools-v5\n"
+        )
+        with (
+            mock.patch.object(platform_release_systemd_state, "__file__", str(helper_source)),
+            mock.patch.object(
+                platform_release_systemd_state.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess(
+                    args=[], returncode=0, stdout=expected_stdout, stderr="",
+                ),
+            ) as run_dispatcher,
+        ):
+            resolved_tools = platform_release_systemd_state._release_pinned_host_tools_dir(app, release)
+        self.assertEqual(resolved_tools, app / "shared" / "host-tools" / ("a" * 40))
+        self.assertEqual(
+            run_dispatcher.call_args.args[0],
+            [
+                "/usr/bin/python3", "-I", "-B", str(dispatcher_source),
+                "host-verify-release-pin", release.name,
+            ],
+        )
         source_root.mkdir(parents=True)
         installed_root.mkdir()
         unit_states = {
@@ -209,7 +249,9 @@ class PlatformReleaseSystemdStateTests(unittest.TestCase):
         service_units = {unit for unit in unit_states if unit.endswith(".service")}
         for unit in unit_states:
             if unit == platform_release_systemd_state.CLOUDFLARE_UNIT:
-                source_bytes = platform_release_systemd_state.render_trusted_cloudflare_service(app)
+                source_bytes = platform_release_systemd_state.render_trusted_cloudflare_service(
+                    app, trusted_tools_dir,
+                )
             elif unit in service_units:
                 source_bytes = (
                     b"[Service]\nUser=root\nGroup=root\nWorkingDirectory=/\n"
@@ -273,6 +315,10 @@ class PlatformReleaseSystemdStateTests(unittest.TestCase):
 
         with (
             mock.patch.object(platform_release_systemd_state, "SYSTEMD_UNIT_DIR", installed_root),
+            mock.patch.object(
+                platform_release_systemd_state, "_release_pinned_host_tools_dir",
+                return_value=trusted_tools_dir,
+            ) as resolve_tools,
             mock.patch.object(platform_release_systemd_state, "_fixed_show", side_effect=fake_show),
         ):
             first = platform_release_systemd_state.candidate_unit_config_digest(
@@ -283,6 +329,7 @@ class PlatformReleaseSystemdStateTests(unittest.TestCase):
                 app, stable_policy="stable-config-v2", expected_release=release,
             )
             self.assertEqual(first, restarted)
+            self.assertEqual(resolve_tools.call_count, 2)
             phase["wrong_command"] = True
             with self.assertRaisesRegex(
                 platform_release_systemd_state.StateError,

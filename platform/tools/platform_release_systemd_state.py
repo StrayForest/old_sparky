@@ -19,7 +19,6 @@ import json
 import os
 from pathlib import Path
 import re
-import runpy
 import selectors
 import shlex
 import stat
@@ -1441,65 +1440,45 @@ def _release_pinned_host_tools_dir(app_dir: Path, expected_release: Path) -> Pat
     ):
         raise StateError("immutable release host-tools pin identity is malformed")
     source_sha = pin["host_tools_sha"]
-    try:
-        pin_validator = runpy.run_path(str(Path(__file__).resolve().with_name("platform_host_tools_pin.py")))
-        verified_pin = pin_validator["validate_release_pin"](
-            expected_release, expected_host_tools_sha=source_sha,
-        )
-        if verified_pin != pin:
-            raise StateError("immutable release host-tools pin changed during verification")
-        bundle = runpy.run_path(str(Path(__file__).resolve().with_name("platform_host_tools_bundle.py")))
-        generation = app_dir / "shared" / "host-tools" / source_sha
-        versions = {
-            layout["toolset_version"]
-            for layout in bundle["SUPPORTED_LAYOUTS"]
-            if isinstance(layout, dict) and isinstance(layout.get("toolset_version"), str)
-        }
-        verified_versions = []
-        for version in versions:
-            try:
-                result = bundle["verify_installed_generation"](
-                    generation,
-                    expected_source_sha=source_sha,
-                    expected_toolset_version=version,
-                )
-            except Exception:
-                continue
-            if result.get("source_sha") == source_sha:
-                verified_versions.append(version)
-    except StateError:
-        raise
-    except Exception as exc:
-        raise StateError("release-pinned host-tools generation is invalid") from exc
-    if len(verified_versions) != 1:
-        raise StateError("release-pinned host-tools generation is not uniquely verified")
-    manifest_raw = _read_cloudflare_source_file(
-        generation / "manifest.json", maximum=128 * 1024,
-        label="release-pinned host-tools manifest",
-    )
-    try:
-        manifest = json.loads(manifest_raw.decode("ascii"))
-        installed_records = manifest["files"]
-        pinned_records = pin["closure"]
-        expected_members = {
-            str(record["path"]).removeprefix("platform/tools/"): (
-                record["sha256"], (int(record["mode"]) | 0o111) & ~0o222,
-            )
-            for record in pinned_records
-        }
-        actual_members = {
-            record["path"]: (record["sha256"], record["mode"])
-            for record in installed_records
-            if isinstance(record, dict) and record.get("path") != "capabilities.txt"
-        }
-    except (KeyError, TypeError, ValueError, UnicodeError, json.JSONDecodeError) as exc:
-        raise StateError("release-pinned host-tools manifest is malformed") from exc
+    release_slug = expected_release.name
     if (
-        manifest.get("source_sha") != source_sha
-        or manifest.get("generation") != source_sha
-        or actual_members != expected_members
+        expected_release != app_dir / "releases" / release_slug
+        or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,179}", release_slug) is None
     ):
-        raise StateError("release-pinned host-tools manifest differs from the release closure")
+        raise StateError("immutable release path is invalid")
+    dispatcher_path = Path(__file__).resolve().with_name("platform_workflow_remote_dispatch.py")
+    try:
+        dispatcher_meta = dispatcher_path.lstat()
+        completed = subprocess.run(
+            ["/usr/bin/python3", "-I", "-B", str(dispatcher_path), "host-verify-release-pin", release_slug],
+            capture_output=True,
+            text=True,
+            check=False,
+            close_fds=True,
+            timeout=20,
+            cwd="/",
+            env={"HOME": "/root", "LANG": "C", "PATH": "/usr/bin:/bin"},
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise StateError("release-pinned host-tools generation is unavailable") from exc
+    expected_output = re.compile(
+        rf"HOST_RELEASE_PIN status=verified release_slug={re.escape(release_slug)} "
+        rf"host_tools_sha={source_sha} toolset_version=production-host-tools-v[345]\n"
+    )
+    if (
+        not stat.S_ISREG(dispatcher_meta.st_mode)
+        or dispatcher_meta.st_uid != 0
+        or dispatcher_meta.st_gid != 0
+        or dispatcher_meta.st_nlink != 1
+        or stat.S_IMODE(dispatcher_meta.st_mode) != 0o555
+        or dispatcher_path.parent != Path(__file__).resolve().parent
+        or completed.returncode != 0
+        or completed.stderr
+        or len(completed.stdout) > 256
+        or expected_output.fullmatch(completed.stdout) is None
+    ):
+        raise StateError("release-pinned host-tools generation is invalid")
+    generation = app_dir / "shared" / "host-tools" / source_sha
     if _read_cloudflare_source_file(
         pin_path, maximum=256 * 1024, label="immutable release host-tools pin",
     ) != raw_pin:

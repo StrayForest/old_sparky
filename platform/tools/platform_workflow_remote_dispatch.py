@@ -3918,7 +3918,10 @@ def _trusted_data(path: Path) -> bool:
     )
 
 
-def _stable_host_file(path: Path, *, mode: int, maximum: int = 512 * 1024) -> bytes | None:
+def _stable_host_file(
+    path: Path, *, mode: int, maximum: int = 512 * 1024,
+    expected_uid: int = 0, expected_gid: int = 0,
+) -> bytes | None:
     """Read one immutable generation member through a stable descriptor."""
 
     try:
@@ -3926,8 +3929,8 @@ def _stable_host_file(path: Path, *, mode: int, maximum: int = 512 * 1024) -> by
         if (
             not stat.S_ISREG(before.st_mode)
             or stat.S_ISLNK(before.st_mode)
-            or before.st_uid != 0
-            or before.st_gid != 0
+            or before.st_uid != expected_uid
+            or before.st_gid != expected_gid
             or before.st_nlink != 1
             or stat.S_IMODE(before.st_mode) != mode
             or before.st_size > maximum
@@ -4342,7 +4345,8 @@ def _run_id_path(prefix: str, run_id: str, leaf: str) -> Path:
 
 
 def _pin_closure_matches_generation(
-    pin: dict[str, object], manifest: dict[str, object]
+    pin: dict[str, object], manifest: dict[str, object], *,
+    expected_files: tuple[str, ...] = HOST_TOOL_FILES,
 ) -> bool:
     """Match source-pin records to the installed generation by exact path.
 
@@ -4353,8 +4357,8 @@ def _pin_closure_matches_generation(
     not a trust boundary; exact unique path sets and per-path digests are.
     """
 
-    expected_paths = {f"platform/tools/{name}" for name in HOST_TOOL_FILES}
-    expected_manifest_paths = set(HOST_TOOL_FILES) | {"capabilities.txt"}
+    expected_paths = {f"platform/tools/{name}" for name in expected_files}
+    expected_manifest_paths = set(expected_files) | {"capabilities.txt"}
     pin_records = pin.get("closure")
     manifest_records = manifest.get("files")
     if (
@@ -4412,8 +4416,283 @@ def _pin_closure_matches_generation(
     return all(
         pin_by_path[f"platform/tools/{name}"]["sha256"]
         == manifest_by_path[name]["sha256"]
-        for name in HOST_TOOL_FILES
+        for name in expected_files
     )
+
+
+def _read_pinned_release_file(
+    path: Path, *, mode: int, maximum: int,
+    expected_uid: int = 0, expected_gid: int = 0,
+) -> bytes | None:
+    """Read a bounded root-owned release file with its expected immutable mode."""
+
+    try:
+        before = path.lstat()
+    except OSError:
+        return None
+    if (
+        not stat.S_ISREG(before.st_mode)
+        or stat.S_ISLNK(before.st_mode)
+        or before.st_uid != expected_uid
+        or before.st_gid != expected_gid
+        or before.st_nlink != 1
+        or stat.S_IMODE(before.st_mode) != mode
+        or before.st_size > maximum
+    ):
+        return None
+    return _stable_host_file(
+        path, mode=mode, maximum=maximum,
+        expected_uid=expected_uid, expected_gid=expected_gid,
+    )
+
+
+def _verify_pinned_release_generation(
+    release_slug: str, *, expected_uid: int = 0, expected_gid: int = 0,
+) -> tuple[str, str] | None:
+    """Verify one immutable release pin against its exact installed generation."""
+
+    if RELEASE_SLUG_RE.fullmatch(release_slug) is None:
+        return None
+    release = RUNTIME_ROOT / "releases" / release_slug
+    try:
+        metadata = release.lstat()
+        if (
+            not stat.S_ISDIR(metadata.st_mode)
+            or stat.S_ISLNK(metadata.st_mode)
+            or metadata.st_uid != expected_uid
+            or metadata.st_gid != expected_gid
+            or stat.S_IMODE(metadata.st_mode) & 0o022
+            or release.resolve(strict=True) != release
+        ):
+            return None
+    except OSError:
+        return None
+    contracts = release / "contracts"
+    try:
+        contracts_meta = contracts.lstat()
+    except OSError:
+        return None
+    if (
+        not stat.S_ISDIR(contracts_meta.st_mode)
+        or stat.S_ISLNK(contracts_meta.st_mode)
+        or contracts_meta.st_uid != expected_uid
+        or contracts_meta.st_gid != expected_gid
+        or stat.S_IMODE(contracts_meta.st_mode) & 0o022
+    ):
+        return None
+    pin_bytes = _read_pinned_release_file(
+        contracts / "host_tools_pin.json", mode=0o644, maximum=256 * 1024,
+        expected_uid=expected_uid, expected_gid=expected_gid,
+    )
+    if pin_bytes is None:
+        return None
+    try:
+        pin = json.loads(pin_bytes.decode("ascii"), object_pairs_hook=_strict_object_pairs)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
+        return None
+    if (
+        not isinstance(pin, dict)
+        or set(pin) != {"schema", "repository", "host_tools_sha", "closure"}
+        or type(pin.get("schema")) is not int
+        or pin.get("schema") != 1
+        or pin.get("repository") != "StrayForest/old_sparky"
+        or not isinstance(pin.get("host_tools_sha"), str)
+        or HOST_GENERATION_RE.fullmatch(pin["host_tools_sha"]) is None
+    ):
+        return None
+    generation_sha = pin["host_tools_sha"]
+    generation = HOST_TOOLS_ROOT / generation_sha
+    try:
+        generation_meta = generation.lstat()
+    except OSError:
+        return None
+    if (
+        not stat.S_ISDIR(generation_meta.st_mode)
+        or stat.S_ISLNK(generation_meta.st_mode)
+        or generation_meta.st_uid != expected_uid
+        or generation_meta.st_gid != expected_gid
+        or generation_meta.st_nlink != 2
+        or stat.S_IMODE(generation_meta.st_mode) != 0o555
+    ):
+        return None
+    manifest_bytes = _read_pinned_release_file(
+        generation / "manifest.json", mode=0o444, maximum=128 * 1024,
+        expected_uid=expected_uid, expected_gid=expected_gid,
+    )
+    capabilities_bytes = _read_pinned_release_file(
+        generation / "capabilities.txt", mode=0o444, maximum=16 * 1024,
+        expected_uid=expected_uid, expected_gid=expected_gid,
+    )
+    if manifest_bytes is None or capabilities_bytes is None:
+        return None
+    try:
+        manifest = json.loads(manifest_bytes.decode("ascii"), object_pairs_hook=_strict_object_pairs)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
+        return None
+    version = manifest.get("toolset_version") if isinstance(manifest, dict) else None
+    supported_capabilities = {
+        "production-host-tools-v3": {
+            "artifact_prepare", "input_guard", "production_dispatcher", "production_supervisor",
+            "production_deploy_control", "release_baseline", "retained_load_export_cleanup",
+            "retained_load_source_binding", "python_isolated", "python_bytecode_disabled",
+        },
+        "production-host-tools-v4": {
+            "artifact_prepare", "input_guard", "production_dispatcher", "production_supervisor",
+            "production_deploy_control", "release_baseline", "retained_load_export_cleanup",
+            "retained_load_source_binding", "python_isolated", "python_bytecode_disabled",
+            "cpu_diagnostic_plan_control",
+        },
+        "production-host-tools-v5": {
+            "artifact_prepare", "input_guard", "production_dispatcher", "production_supervisor",
+            "production_deploy_control", "release_baseline", "retained_load_export_cleanup",
+            "retained_load_source_binding", "python_isolated", "python_bytecode_disabled",
+            "cpu_diagnostic_plan_control", "candidate_acceptance_receipt", "candidate_public_gate",
+            "trusted_release_control",
+        },
+    }
+    expected_files = (
+        HOST_TOOL_FILES[:14] if version == "production-host-tools-v3"
+        else HOST_TOOL_FILES[:15] if version == "production-host-tools-v4"
+        else HOST_TOOL_FILES
+    )
+    capability_order = {
+        "production-host-tools-v3": (
+            "artifact_prepare", "input_guard", "production_dispatcher", "production_supervisor",
+            "production_deploy_control", "release_baseline", "retained_load_export_cleanup",
+            "retained_load_source_binding", "python_isolated", "python_bytecode_disabled",
+        ),
+        "production-host-tools-v4": (
+            "artifact_prepare", "input_guard", "production_dispatcher", "production_supervisor",
+            "production_deploy_control", "release_baseline", "retained_load_export_cleanup",
+            "retained_load_source_binding", "python_isolated", "python_bytecode_disabled",
+            "cpu_diagnostic_plan_control",
+        ),
+        "production-host-tools-v5": (
+            "artifact_prepare", "input_guard", "production_dispatcher", "production_supervisor",
+            "production_deploy_control", "release_baseline", "retained_load_export_cleanup",
+            "retained_load_source_binding", "python_isolated", "python_bytecode_disabled",
+            "cpu_diagnostic_plan_control", "candidate_acceptance_receipt", "candidate_public_gate",
+            "trusted_release_control",
+        ),
+    }
+    all_names = HOST_TOOL_FILES[:len(expected_files)]
+    component_files: dict[str, list[str]] = {
+        "prepare_artifact": list(all_names[:3]),
+        "production_deploy_control": [*all_names[4:11], all_names[12], all_names[11], all_names[13]],
+        "retained_load_artifact_cleanup": [all_names[3]],
+    }
+    if version in {"production-host-tools-v4", "production-host-tools-v5"}:
+        component_files["cpu_diagnostic_control"] = [all_names[14]]
+    if version == "production-host-tools-v5":
+        component_files["candidate_release_control"] = list(all_names[15:])
+    expected_inventory = frozenset((*expected_files, "manifest.json", "capabilities.txt"))
+    try:
+        if {entry.name for entry in generation.iterdir()} != expected_inventory:
+            return None
+    except OSError:
+        return None
+    if (
+        not isinstance(manifest, dict)
+        or manifest.get("schema") != 1
+        or manifest.get("source_sha") != generation_sha
+        or manifest.get("generation") != generation_sha
+        or version not in supported_capabilities
+        or manifest.get("capabilities") != list(capability_order[version])
+        or manifest.get("components") != component_files
+        or manifest.get("limits") != {
+            "max_bundle_bytes": 4 * 1024 * 1024,
+            "max_file_bytes": 512 * 1024,
+            "max_file_count": len(expected_files) if version == "production-host-tools-v5" else 32,
+        }
+        or not _pin_closure_matches_generation(pin, manifest, expected_files=expected_files)
+    ):
+        return None
+    installed_by_path = {
+        record["path"]: record["sha256"]
+        for record in manifest["files"]
+        if isinstance(record, dict) and isinstance(record.get("path"), str)
+    }
+    for member in expected_files:
+        installed = _stable_host_file(
+            generation / member, mode=0o555,
+            expected_uid=expected_uid, expected_gid=expected_gid,
+        )
+        if (
+            installed is None
+            or hashlib.sha256(installed).hexdigest() != installed_by_path.get(member)
+        ):
+            return None
+    if hashlib.sha256(capabilities_bytes).hexdigest() != installed_by_path.get("capabilities.txt"):
+        return None
+    expected_capabilities = [
+        "schema=1", f"toolset_version={version}", f"source_sha={generation_sha}",
+        *(f"capability={capability}" for capability in capability_order[version]),
+        *(f"component={component}" for component in component_files),
+        *(
+            f"component_file={component}:{name}"
+            for component, names in component_files.items()
+            for name in names
+        ),
+    ]
+    if capabilities_bytes != ("\n".join(expected_capabilities) + "\n").encode("ascii"):
+        return None
+    source_tools = release / "tools"
+    try:
+        source_tools_meta = source_tools.lstat()
+    except OSError:
+        return None
+    if (
+        not stat.S_ISDIR(source_tools_meta.st_mode)
+        or stat.S_ISLNK(source_tools_meta.st_mode)
+        or source_tools_meta.st_uid != expected_uid
+        or source_tools_meta.st_gid != expected_gid
+        or stat.S_IMODE(source_tools_meta.st_mode) & 0o022
+    ):
+        return None
+    records = pin.get("closure")
+    if not isinstance(records, list):
+        return None
+    total_bytes = 0
+    for record in records:
+        if not isinstance(record, dict):
+            return None
+        path = record.get("path")
+        mode = record.get("mode")
+        digest = record.get("sha256")
+        if (
+            not isinstance(path, str)
+            or not path.startswith("platform/tools/")
+            or path.removeprefix("platform/tools/") not in expected_files
+            or type(mode) is not int
+            or mode not in {0o644, 0o755}
+            or not isinstance(digest, str)
+            or HEX_DIGEST_RE.fullmatch(digest) is None
+        ):
+            return None
+        source = _read_pinned_release_file(
+            source_tools / path.removeprefix("platform/tools/"), mode=mode, maximum=512 * 1024,
+            expected_uid=expected_uid, expected_gid=expected_gid,
+        )
+        if source is None:
+            return None
+        total_bytes += len(source)
+        if total_bytes > 4 * 1024 * 1024 or hashlib.sha256(source).hexdigest() != digest:
+            return None
+    try:
+        if (
+            release.lstat() != metadata
+            or contracts.lstat() != contracts_meta
+            or generation.lstat() != generation_meta
+            or source_tools.lstat() != source_tools_meta
+            or _read_pinned_release_file(
+                contracts / "host_tools_pin.json", mode=0o644, maximum=256 * 1024,
+                expected_uid=expected_uid, expected_gid=expected_gid,
+            ) != pin_bytes
+        ):
+            return None
+    except OSError:
+        return None
+    return generation_sha, version
 
 
 def _current_pin_matches_host_generation(
@@ -4757,6 +5036,17 @@ def _prepare_deployment(payload: dict[str, str]) -> int:
 def main(argv: list[str] | None = None) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
     external_fixture_identity: tuple[str, str] | None = None
+    if len(arguments) == 2 and arguments[0] == "host-verify-release-pin":
+        verified = _verify_pinned_release_generation(arguments[1])
+        if verified is None:
+            return _fail()
+        generation_sha, toolset_version = verified
+        print(
+            "HOST_RELEASE_PIN status=verified "
+            f"release_slug={arguments[1]} host_tools_sha={generation_sha} "
+            f"toolset_version={toolset_version}"
+        )
+        return 0
     reconciliation_identity: tuple[str, str] | None = None
     if len(arguments) == 4 and arguments[0] == "host-contract":
         generation_sha, manifest_sha, capabilities_sha = arguments[1:]
