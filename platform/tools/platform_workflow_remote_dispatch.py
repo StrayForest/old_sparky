@@ -4446,6 +4446,18 @@ def _read_pinned_release_file(
     )
 
 
+def _same_stable_directory_metadata(
+    before: os.stat_result, after: os.stat_result,
+) -> bool:
+    """Compare directory identity and mutable metadata without access time."""
+
+    fields = (
+        "st_dev", "st_ino", "st_mode", "st_uid", "st_gid", "st_nlink",
+        "st_size", "st_mtime_ns", "st_ctime_ns",
+    )
+    return all(getattr(before, field) == getattr(after, field) for field in fields)
+
+
 def _verify_pinned_release_generation(
     release_slug: str, *, expected_uid: int = 0, expected_gid: int = 0,
 ) -> tuple[str, str] | None:
@@ -4680,10 +4692,10 @@ def _verify_pinned_release_generation(
             return None
     try:
         if (
-            release.lstat() != metadata
-            or contracts.lstat() != contracts_meta
-            or generation.lstat() != generation_meta
-            or source_tools.lstat() != source_tools_meta
+            not _same_stable_directory_metadata(metadata, release.lstat())
+            or not _same_stable_directory_metadata(contracts_meta, contracts.lstat())
+            or not _same_stable_directory_metadata(generation_meta, generation.lstat())
+            or not _same_stable_directory_metadata(source_tools_meta, source_tools.lstat())
             or _read_pinned_release_file(
                 contracts / "host_tools_pin.json", mode=0o644, maximum=256 * 1024,
                 expected_uid=expected_uid, expected_gid=expected_gid,

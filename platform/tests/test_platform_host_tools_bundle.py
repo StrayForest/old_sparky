@@ -6902,22 +6902,27 @@ raise SystemExit(module.main(["host-capabilities"]))
             )
             (contracts / "host_tools_pin.json").chmod(0o644)
             generation.chmod(0o555)
+            generation_now_ns = time.time_ns()
+            os.utime(
+                generation,
+                ns=(generation_now_ns - 48 * 60 * 60 * 1_000_000_000, generation_now_ns),
+            )
             with (
                 patch.object(dispatcher, "RUNTIME_ROOT", runtime_root),
                 patch.object(dispatcher, "HOST_TOOLS_ROOT", generation_root),
             ):
                 self.assertEqual(
                     dispatcher._verify_pinned_release_generation(
-                        release_slug, expected_uid=os.getuid(), expected_gid=os.getgid(),
+                        release_slug, expected_uid=os.geteuid(), expected_gid=os.getegid(),
                     ),
                     (source_sha, "production-host-tools-v5"),
                 )
-                if os.getuid() != 0 or os.getgid() != 0:
+                if os.geteuid() != 0 or os.getegid() != 0:
                     self.assertIsNone(dispatcher._verify_pinned_release_generation(release_slug))
                 output = StringIO()
                 with redirect_stdout(output):
                     result = dispatcher.main(["host-verify-release-pin", release_slug])
-                if os.getuid() == 0 and os.getgid() == 0:
+                if os.geteuid() == 0 and os.getegid() == 0:
                     self.assertEqual(result, 0)
                     expected_marker = (
                         "HOST_RELEASE_PIN status=verified "
@@ -6936,7 +6941,7 @@ raise SystemExit(module.main(["host-capabilities"]))
                 tampered.write_text("tampered\n", encoding="ascii")
                 tampered.chmod(0o555)
                 self.assertIsNone(dispatcher._verify_pinned_release_generation(
-                    release_slug, expected_uid=os.getuid(), expected_gid=os.getgid(),
+                    release_slug, expected_uid=os.geteuid(), expected_gid=os.getegid(),
                 ))
 
     def test_deploy_and_coordinator_use_shared_host_generation_verifier(self) -> None:
