@@ -8,6 +8,7 @@ from io import BytesIO
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import stat
 import signal
@@ -2489,6 +2490,96 @@ class ReleaseCaptureProbeTests(unittest.TestCase):
                 next_step = len(workflow)
             return textwrap.dedent(workflow[run_start:next_step])
 
+        production_match = re.search(
+            r"^  production:\n(?P<body>.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)",
+            workflow,
+            re.MULTILINE | re.DOTALL,
+        )
+        self.assertIsNotNone(production_match)
+        production_job = production_match.group("body")
+        job_env_match = re.search(
+            r"^    env:\n(?P<env>(?:      [A-Z][A-Z0-9_]*:.*\n)+)",
+            production_job,
+            re.MULTILINE,
+        )
+        job_env = set(
+            re.findall(r"^      ([A-Z][A-Z0-9_]*):", job_env_match.group("env"), re.MULTILINE)
+        ) if job_env_match else set()
+        runner_environment = {
+            "BASH_REMATCH", "CI", "EPOCHSECONDS", "HOME", "IFS", "OPTIND",
+            "PATH", "PWD", "SECONDS", "SHELL", "TEMP", "TMP", "TMPDIR", "USER",
+        }
+        github_environment = set()
+        for match in re.finditer(
+            r"^      - name: (?P<name>[^\n]+)\n(?P<body>.*?)(?=^      - name: |\Z)",
+            production_job,
+            re.MULTILINE | re.DOTALL,
+        ):
+            step_name = match.group("name")
+            step_body = match.group("body")
+            run_match = re.search(
+                r"^        run: \|\n(?P<run>(?:          .*\n|\n)*)",
+                step_body,
+                re.MULTILINE,
+            )
+            if run_match is None:
+                continue
+            shell = textwrap.dedent(run_match.group("run"))
+            step_env_match = re.search(
+                r"^        env:\n(?P<env>(?:          [A-Z][A-Z0-9_]*:.*\n)+)",
+                step_body,
+                re.MULTILINE,
+            )
+            step_env = set(
+                re.findall(
+                    r"^          ([A-Z][A-Z0-9_]*):",
+                    step_env_match.group("env"),
+                    re.MULTILINE,
+                )
+            ) if step_env_match else set()
+            shell_for_scan = re.sub(
+                r"<<'(?P<tag>[A-Za-z_][A-Za-z0-9_]*)'\n.*?^\s*(?P=tag)\s*$",
+                "",
+                shell,
+                flags=re.MULTILINE | re.DOTALL,
+            )
+            assigned = set(
+                re.findall(
+                    r"^\s*(?:export\s+|readonly\s+|local\s+|declare\s+)?"
+                    r"([A-Z][A-Z0-9_]*)=",
+                    shell_for_scan,
+                    re.MULTILINE,
+                )
+            )
+            assigned.update(
+                re.findall(r"^\s*read(?:\s+-[A-Za-z]+)*\s+([A-Z][A-Z0-9_]*)", shell_for_scan, re.MULTILINE)
+            )
+            references = {
+                variable
+                for brace, plain in re.findall(
+                    r"\$(?:\{([A-Z][A-Z0-9_]*)|([A-Z][A-Z0-9_]*))",
+                    shell_for_scan,
+                )
+                for variable in (brace or plain,)
+            }
+            available = job_env | step_env | github_environment | runner_environment | assigned
+            unresolved = sorted(
+                variable
+                for variable in references
+                if variable not in available
+                and not variable.startswith(("GITHUB_", "RUNNER_"))
+            )
+            self.assertEqual(unresolved, [], f"unbound shell variables in {step_name}")
+            if "$GITHUB_ENV" in shell:
+                for line in shell.splitlines():
+                    if "printf" in line or "echo" in line:
+                        github_environment.update(re.findall(r"['\"]([A-Z][A-Z0-9_]*)=", line))
+            for tool_ref in re.findall(
+                r"(?:\$GITHUB_WORKSPACE/)?(platform/tools/[A-Za-z0-9_.-]+)",
+                shell,
+            ):
+                self.assertTrue((repo_root / tool_ref).is_file(), f"missing {tool_ref} in {step_name}")
+
         stage_script = step_script("Stage exact-source release timing helper")
         trusted_cleanup_script = step_script("Remove trusted classifier validator")
         deploy_script = step_script("Run production preflight or deployment")
@@ -2521,6 +2612,24 @@ class ReleaseCaptureProbeTests(unittest.TestCase):
         self.assertIn(
             "AVAILABILITY_HELPER_SHA256: ${{ steps.stage_release_timing_helper.outputs.helper_sha256 }}",
             workflow,
+        )
+        activation_step_start = workflow.rindex(
+            "      - name: Run production preflight or deployment\n"
+        )
+        activation_env_start = workflow.index("        env:\n", activation_step_start) + len(
+            "        env:\n"
+        )
+        activation_run_start = workflow.index("        run: |\n", activation_env_start)
+        activation_env = dict(
+            re.findall(
+                r"^          ([A-Z][A-Z0-9_]*): (.+)$",
+                workflow[activation_env_start:activation_run_start],
+                re.MULTILINE,
+            )
+        )
+        self.assertEqual(
+            activation_env["TRUSTED_SOURCE_SHA"],
+            "${{ steps.trusted_classifier_default.outputs.sha }}",
         )
 
         with tempfile.TemporaryDirectory() as directory:
@@ -2637,13 +2746,38 @@ class ReleaseCaptureProbeTests(unittest.TestCase):
             self.assertFalse(trusted_root.exists())
             self.assertTrue(helper_path.is_file())
 
+            expression_values = {
+                "${{ steps.trusted_classifier_default.outputs.sha }}": trusted_sha,
+                "${{ steps.stage_release_timing_helper.outputs.helper_ready }}": stage_outputs[
+                    "helper_ready"
+                ],
+                "${{ steps.stage_release_timing_helper.outputs.helper_path }}": stage_outputs[
+                    "helper_path"
+                ],
+                "${{ steps.stage_release_timing_helper.outputs.helper_sha256 }}": stage_outputs[
+                    "helper_sha256"
+                ],
+                "${{ steps.stage_release_timing_helper.outputs.helper_source_sha }}": stage_outputs[
+                    "helper_source_sha"
+                ],
+            }
             consumer_env = {
                 **stage_env,
-                "AVAILABILITY_HELPER_READY": stage_outputs["helper_ready"],
-                "AVAILABILITY_HELPER_PATH": stage_outputs["helper_path"],
-                "AVAILABILITY_HELPER_SHA256": stage_outputs["helper_sha256"],
-                "AVAILABILITY_HELPER_SOURCE_SHA": stage_outputs["helper_source_sha"],
+                **{
+                    key: expression_values[value]
+                    for key, value in activation_env.items()
+                    if value in expression_values
+                },
             }
+            self.assertTrue(
+                {
+                    "TRUSTED_SOURCE_SHA",
+                    "AVAILABILITY_HELPER_READY",
+                    "AVAILABILITY_HELPER_PATH",
+                    "AVAILABILITY_HELPER_SHA256",
+                    "AVAILABILITY_HELPER_SOURCE_SHA",
+                }.issubset(consumer_env)
+            )
             consumed = run_shell(consumer_script, consumer_env)
             self.assertEqual(consumed.returncode, 0, consumed.stderr)
             self.assertEqual(consumed.stdout, "consumer_guard=passed\n")

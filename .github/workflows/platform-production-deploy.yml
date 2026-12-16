@@ -1012,8 +1012,6 @@ jobs:
                   shutil.rmtree(staging)
               raise
           PY
-          bundle_path="$RUNNER_TEMP/host-tools-download/platform-host-tools-bundle.zip"
-
       - name: Validate host-tools artifact envelope and bundle
         shell: bash
         run: |
@@ -6445,6 +6443,7 @@ jobs:
           PROD_SSH_USER: ${{ secrets.PROD_SSH_USER }}
           WORKFLOW_MODE: ${{ inputs.mode }}
           HOST_TOOLS_SHA: ${{ env.HOST_TOOLS_SHA }}
+          TRUSTED_SOURCE_SHA: ${{ steps.trusted_classifier_default.outputs.sha }}
           FRESHNESS_GUARD_READY: ${{ steps.stage_dev_freshness_guard.outputs.guard_ready }}
           FRESHNESS_GUARD_PATH: ${{ steps.stage_dev_freshness_guard.outputs.guard_path }}
           FRESHNESS_GUARD_SHA256: ${{ steps.stage_dev_freshness_guard.outputs.guard_sha256 }}
