@@ -1101,7 +1101,6 @@ class SourceBindingDispatchTests(unittest.TestCase):
         source_sha = "b" * 40
         tested_merge_sha = "c" * 40
         tested_tree_sha = "d" * 40
-        merged_sha = "e" * 40
         context = SimpleNamespace(
             original_base_sha=base_sha,
             original_source_head_sha=source_sha,
@@ -1138,7 +1137,6 @@ class SourceBindingDispatchTests(unittest.TestCase):
             return compatibility
         candidate = ModuleType("candidate-test-double")
         provenance = ModuleType("provenance-test-double")
-        put = Mock(return_value=json.dumps({"sha": merged_sha, "merged": True}).encode())
         get = Mock()
         with patch.object(premerge_release, "_capture_current_state", return_value=state) as capture:
             read_only = premerge_release.run_premerge(
@@ -1146,91 +1144,52 @@ class SourceBindingDispatchTests(unittest.TestCase):
                 candidate_sha=source_sha,
                 compatibility_probe=probe,
                 github_get=get,
-                github_put=put,
                 candidate=candidate,
                 provenance=provenance,
                 parse_dev_ref=lambda _raw: base_sha,
             )
         self.assertIs(read_only["github_write_performed"], False)
         self.assertEqual(capture.call_count, 1)
-        put.assert_not_called()
         get.assert_not_called()
 
-        post_pr = {
-            "state": "closed",
-            "merged": True,
-            "merge_commit_sha": merged_sha,
-            "head": {"sha": source_sha},
-            "base": {"ref": "dev", "repo": {"full_name": premerge_release.REPOSITORY}},
-        }
-        post_commit = {
-            "sha": merged_sha,
-            "commit": {"tree": {"sha": tested_tree_sha}},
-            "parents": [{"sha": base_sha}, {"sha": source_sha}],
-        }
-        get.side_effect = lambda path, _limit=None: json.dumps(
-            post_pr if path.endswith("/pulls/17") else post_commit
-        ).encode()
-        with patch.object(premerge_release, "_capture_current_state", side_effect=[state, state]) as capture:
-            merged = premerge_release.run_premerge(
-                pull_request=17,
-                candidate_sha=source_sha,
-                merge=True,
-                compatibility_probe=probe,
-                github_get=get,
-                github_put=put,
-                candidate=candidate,
-                provenance=provenance,
-                parse_dev_ref=lambda _raw: base_sha,
-            )
-        self.assertEqual(capture.call_count, 2)
-        put.assert_called_once_with(17, source_sha)
-        self.assertEqual(merged["status"], "merged")
-        self.assertEqual(merged["tested_merge_sha"], tested_merge_sha)
-        self.assertEqual(merged["merge_commit_sha"], merged_sha)
-
-    def test_premerge_merge_aborts_without_put_when_final_context_moves(self) -> None:
-        base_sha = "a" * 40
-        source_sha = "b" * 40
-        merge_sha = "c" * 40
-        context = SimpleNamespace(
-            original_base_sha=base_sha,
-            original_source_head_sha=source_sha,
-            tested_merge_sha=merge_sha,
-            tested_tree_sha="d" * 40,
-            original_head_ref="feature/release-guard",
-            run_id="123456",
-            run_attempt="2",
-        )
-        compatibility = {
-            "status": "ready", "mode": "pull_request", "pull_request_number": 17,
-            "candidate_sha": source_sha, "expected_base_sha": base_sha,
-            "observed_dev_sha": base_sha, "mutations_authorized": False,
-            "installed_host_tools": {"source_sha": "f" * 40, "toolset_version": "production-host-tools-v4", "manifest_sha256": "1" * 64},
-        }
-        state = (
-            {"tested_merge": {"sha": merge_sha}},
-            context,
-            {"summary": {"tested_sha": merge_sha}, "route_class": "full", "manifest_digest": "f" * 64},
-            "not_triggered",
-            {"id": 123},
-        )
-        moved = ({"tested_merge": {"sha": "e" * 40}}, context, state[2], "not_triggered", state[4])
-        put = Mock()
-        with patch.object(premerge_release, "_capture_current_state", side_effect=[state, moved]):
-            with self.assertRaisesRegex(premerge_release.PremergeError, "premerge_context_changed_before_write"):
+        probe = Mock(return_value=compatibility)
+        with patch.object(premerge_release, "_capture_current_state", side_effect=AssertionError("merge must refuse before reads")):
+            with self.assertRaisesRegex(
+                premerge_release.PremergeError,
+                "atomic_base_precondition_unavailable",
+            ):
                 premerge_release.run_premerge(
                     pull_request=17,
                     candidate_sha=source_sha,
                     merge=True,
-                    compatibility_probe=lambda **_kwargs: compatibility,
+                    compatibility_probe=probe,
+                    github_get=get,
+                    candidate=candidate,
+                    provenance=provenance,
+                    parse_dev_ref=lambda _raw: base_sha,
+                )
+        probe.assert_not_called()
+        get.assert_not_called()
+
+    def test_premerge_merge_aborts_without_put_when_final_context_moves(self) -> None:
+        base_sha = "a" * 40
+        source_sha = "b" * 40
+        with patch.object(premerge_release, "_capture_current_state") as capture:
+            with self.assertRaisesRegex(
+                premerge_release.PremergeError,
+                "atomic_base_precondition_unavailable",
+            ):
+                premerge_release.run_premerge(
+                    pull_request=17,
+                    candidate_sha=source_sha,
+                    merge=True,
+                    compatibility_probe=Mock(),
                     github_get=lambda *_args: b"{}",
-                    github_put=put,
                     candidate=ModuleType("candidate-test-double"),
                     provenance=ModuleType("provenance-test-double"),
                     parse_dev_ref=lambda _raw: base_sha,
                 )
-        put.assert_not_called()
+        self.assertEqual(capture.call_count, 0)
 
     def test_codex_companion_pending_is_permitted_and_failed_is_not(self) -> None:
         source_sha = "b" * 40

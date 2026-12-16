@@ -358,27 +358,6 @@ def _github_get_factory(compatibility: ModuleType) -> Callable[[str, int | None]
     return get
 
 
-def _github_put_factory(compatibility: ModuleType) -> Callable[[int, str], bytes]:
-    def merge(pull_request: int, expected_head_sha: str) -> bytes:
-        if type(pull_request) is not int or pull_request <= 0 or SHA_RE.fullmatch(expected_head_sha) is None:
-            raise PremergeError("merge_request_binding_invalid")
-        path = f"repos/{REPOSITORY}/pulls/{pull_request}/merge"
-        args = [
-            "api", "--hostname", "github.com", "--method", "PUT",
-            "--header", "Accept: application/vnd.github+json",
-            "--header", "X-GitHub-Api-Version: 2022-11-28",
-            "--header", "Cache-Control: no-cache",
-            path,
-            "--field", f"sha={expected_head_sha}",
-            "--field", "merge_method=merge",
-        ]
-        try:
-            return compatibility._run_bounded_gh(args, limit=16 * 1024)
-        except (OSError, subprocess.SubprocessError, compatibility.CompatibilityError) as exc:
-            raise PremergeError("merge_api_request_failed_ambiguous") from exc
-    return merge
-
-
 def _get_json(github_get: Callable[..., bytes], path: str, *, maximum: int | None = None) -> Any:
     bound, binary = _validate_api_path(path)
     if binary:
@@ -1044,17 +1023,18 @@ def run_premerge(
     merge: bool = False,
     compatibility_probe: Callable[..., Mapping[str, Any]],
     github_get: Callable[..., bytes],
-    github_put: Callable[[int, str], bytes],
     candidate: ModuleType,
     provenance: ModuleType,
     parse_dev_ref: Callable[[bytes], str],
 ) -> dict[str, Any]:
-    """Validate the immutable PR/security context and optionally request merge."""
+    """Validate the immutable PR/security context using read-only API calls."""
     if type(pull_request) is not int or pull_request <= 0:
         raise PremergeError("pull_request_number_invalid")
     candidate_sha = _sha(candidate_sha, "candidate_sha")
     if type(merge) is not bool:
         raise PremergeError("merge_mode_invalid")
+    if merge:
+        raise PremergeError("atomic_base_precondition_unavailable")
     try:
         compatibility = compatibility_probe(
             candidate_sha=candidate_sha,
@@ -1106,100 +1086,6 @@ def run_premerge(
             "merge_requested": merge,
             "github_write_performed": False,
         }
-        if not merge:
-            return result
-
-        # Re-read the authoritative branch, PR, synthetic merge graph, latest
-        # run attempt and current status directly before the write.
-        try:
-            latest_compatibility = compatibility_probe(
-                candidate_sha=candidate_sha,
-                pull_request=pull_request,
-                github_get=lambda path, limit: github_get(path, limit),
-            )
-        except Exception as exc:
-            raise PremergeError("production_compatibility_recheck_failed") from exc
-        latest_base = _validate_compatibility_evidence(
-            latest_compatibility,
-            pull_request=pull_request,
-            candidate_sha=candidate_sha,
-        )
-        if (
-            latest_base != base_sha
-            or latest_compatibility.get("installed_host_tools")
-            != compatibility.get("installed_host_tools")
-        ):
-            raise PremergeError("production_compatibility_changed_before_write")
-        final_temp = temp_root / "final"
-        final_temp.mkdir(mode=0o700)
-        second_context_payload, second_context, _second_evidence, second_codex_state, second_marker = _capture_current_state(
-            candidate,
-            provenance,
-            parse_dev_ref,
-            github_get,
-            number=pull_request,
-            candidate_sha=candidate_sha,
-            expected_base_sha=base_sha,
-            temp_root=final_temp,
-            verify_artifacts=False,
-        )
-        if (
-            second_context_payload != first_context_payload
-            or second_context.tested_merge_sha != context.tested_merge_sha
-            or second_codex_state != codex_state
-            or second_marker.get("id") != marker.get("id")
-        ):
-            raise PremergeError("premerge_context_changed_before_write")
-        try:
-            put_raw = github_put(pull_request, candidate_sha)
-        except Exception as exc:
-            raise PremergeError("merge_api_request_failed_ambiguous") from exc
-        put_result = _decode_json(put_raw, maximum=16 * 1024)
-        merged_sha = _sha(put_result.get("sha"), "merged_sha")
-        if put_result.get("merged") is not True:
-            raise PremergeError("merge_api_did_not_confirm_merge")
-        post_pr = _get_json(
-            github_get,
-            f"repos/{REPOSITORY}/pulls/{pull_request}",
-            maximum=PR_LIMIT,
-        )
-        if (
-            post_pr.get("state") != "closed"
-            or post_pr.get("merged") is not True
-            or post_pr.get("merge_commit_sha") != merged_sha
-            or not isinstance(post_pr.get("head"), Mapping)
-            or post_pr["head"].get("sha") != candidate_sha
-            or not isinstance(post_pr.get("base"), Mapping)
-            or post_pr["base"].get("ref") != DEFAULT_BRANCH
-            or not isinstance(post_pr["base"].get("repo"), Mapping)
-            or post_pr["base"]["repo"].get("full_name") != REPOSITORY
-        ):
-            raise PremergeError("merge_applied_but_pull_request_identity_invalid")
-        merged_commit = _get_json(
-            github_get,
-            f"repos/{REPOSITORY}/commits/{merged_sha}",
-            maximum=JSON_LIMIT,
-        )
-        try:
-            parent_rows = merged_commit.get("parents")
-            tree_row = merged_commit.get("commit", {}).get("tree")
-            actual_parents = tuple(row["sha"] for row in parent_rows)
-            actual_tree = tree_row["sha"]
-        except (AttributeError, KeyError, TypeError) as exc:
-            raise PremergeError("merge_applied_but_commit_identity_invalid") from exc
-        if (
-            merged_commit.get("sha") != merged_sha
-            or actual_parents != (context.original_base_sha, context.original_source_head_sha)
-            or actual_tree != context.tested_tree_sha
-        ):
-            raise PremergeError("merge_applied_but_commit_identity_invalid")
-        result.update(
-            {
-                "status": "merged",
-                "github_write_performed": True,
-                "merge_commit_sha": merged_sha,
-            }
-        )
         return result
 
 
@@ -1232,7 +1118,7 @@ def _arguments(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--merge",
         action="store_true",
-        help="request GitHub merge after a fresh successful check; default is read-only",
+        help="refuse: GitHub's merge API cannot atomically bind the reviewed base SHA",
     )
     args = parser.parse_args(argv)
     if PR_RE.fullmatch(args.pull_request) is None:
@@ -1255,14 +1141,12 @@ def main(argv: list[str] | None = None) -> int:
         candidate, provenance = _load_trusted_candidate(COMMON_ROOT)
         github_get = _github_get_factory(compatibility)
         _gh_auth(compatibility)
-        github_put = _github_put_factory(compatibility)
         result = run_premerge(
             pull_request=args.pull_request,
             candidate_sha=args.candidate_sha,
             merge=args.merge,
             compatibility_probe=compatibility.run_probe,
             github_get=github_get,
-            github_put=github_put,
             candidate=candidate,
             provenance=provenance,
             parse_dev_ref=compatibility.parse_dev_ref,
