@@ -2,7 +2,7 @@
 
 - Status: Required hosted auth and production live QA gates passed
 - Owner: Web and platform maintainers
-- Last reviewed: 2026-11-29
+- Last reviewed: 2026-12-17
 
 The `web-hermetic` gate runs `npm run test:auth-lifecycle-e2e` after the
 standalone web build and before separate browser contours. It uses the real
@@ -108,9 +108,11 @@ the exact acknowledged sequence run in a parent-owned authorization artifact.
 The sequencer waits for the whole parent workflow to succeed and revalidates
 that authorization before public QA; authenticated UserQA runs only after
 public success and performs exact fixture cleanup and absence proof. A failed
-handoff does not fail the app installation and cannot receive QA pass credit;
-only the exact parent-issued authorization artifact, not a job summary or job
-conclusion, authorizes the sequencer. Sequencer identity is bound to its exact
+dispatch or artifact-upload step leaves the parent handoff unconfirmed without
+failing the app installation; the child sequencer independently validates any
+received authorization artifact before proceeding. Only the exact parent-issued
+authorization artifact, not a job summary or job conclusion, authorizes the
+sequencer. Sequencer identity is bound to its exact
 workflow ID/path, dispatch source/ref/attempt and parent-derived display title;
 the run's dynamic API name is not used as workflow identity.
 Human Chrome and real Turnstile interaction are optional diagnostics; they

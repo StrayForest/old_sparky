@@ -3946,8 +3946,15 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
             production,
         )
 
-    def test_automatic_postpublish_public_userqa_dispatch_is_removed(self) -> None:
-        self.assertNotIn("postdeploy-handoff:", self.source)
+    def test_candidate_acceptance_precedes_separate_postdeploy_qa(self) -> None:
+        production = _job_block(self.source, "production")
+        handoff = _job_block(self.source, "postdeploy-handoff")
+
+        # Candidate acceptance remains a prerequisite for production, while
+        # post-deploy QA runs afterward and cannot authorize publication.
+        self.assertIn("needs.candidate-acceptance.result == 'success'", production)
+        self.assertNotIn("postdeploy-handoff", production)
+        self.assertIn("needs:\n      - production", handoff)
 
 
 if __name__ == "__main__":

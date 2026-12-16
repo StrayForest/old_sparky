@@ -7151,6 +7151,6 @@ jobs:
           if [[ "$DISPATCH_OUTCOME" == success && "$AUTHORIZATION_OUTCOME" == success ]]; then
             printf '%s\n' 'Automatic post-deploy QA handoff: dispatched and authorized.' >> "$GITHUB_STEP_SUMMARY"
           else
-            printf '%s\n' '::warning::Automatic post-deploy QA handoff unavailable; production QA receives no pass credit.'
-            printf '%s\n' 'Automatic post-deploy QA handoff: unavailable; production QA receives no pass credit.' >> "$GITHUB_STEP_SUMMARY"
+            printf '%s\n' '::warning::Automatic post-deploy QA handoff not confirmed; rely on exact sequencer receipts for QA status.'
+            printf '%s\n' 'Automatic post-deploy QA handoff: not confirmed; rely on exact sequencer receipts for QA status.' >> "$GITHUB_STEP_SUMMARY"
           fi

@@ -308,6 +308,7 @@ class HostToolsBundleTests(unittest.TestCase):
             "Exact target artifact acceptance",
             "Exact baseline journeys and migration compatibility",
             "Candidate acceptance required gate",
+            "Dispatch automatic post-deploy live QA",
         ]
         return [
             {"id": 1, "name": "Validate deployment dispatch", "status": "completed", "conclusion": "success"},
@@ -1151,7 +1152,7 @@ class HostToolsBundleTests(unittest.TestCase):
         workflow_display_names = {
             job.get("name", job_id) for job_id, job in workflow_jobs.items()
         }
-        self.assertEqual(len(workflow_jobs), 17)
+        self.assertEqual(len(workflow_jobs), 18)
         self.assertEqual(workflow_display_names, operator_provisioner.PREFLIGHT_EXPECTED_JOB_NAMES)
         self.assertEqual({row["name"] for row in jobs}, workflow_display_names)
         self.assertEqual(
@@ -1284,11 +1285,17 @@ class HostToolsBundleTests(unittest.TestCase):
         with self.assertRaisesRegex(operator_provisioner.ProvisionError, "preflight_job_graph_mismatch"):
             operator_provisioner.verify_preflight_job_set(jobs, mode="preflight")
 
-        unexpected_success = self._preflight_jobs_fixture()
-        downstream = next(row for row in unexpected_success if row["name"] == "Candidate acceptance required gate")
-        downstream["conclusion"] = "success"
-        with self.assertRaisesRegex(operator_provisioner.ProvisionError, "preflight_skipped_job_set_mismatch"):
-            operator_provisioner.verify_preflight_job_set(unexpected_success, mode="preflight")
+        for job_name in (
+            "Candidate acceptance required gate",
+            "Dispatch automatic post-deploy live QA",
+        ):
+            unexpected_success = self._preflight_jobs_fixture()
+            downstream = next(row for row in unexpected_success if row["name"] == job_name)
+            downstream["conclusion"] = "success"
+            with self.subTest(unexpected_success=job_name), self.assertRaisesRegex(
+                operator_provisioner.ProvisionError, "preflight_skipped_job_set_mismatch",
+            ):
+                operator_provisioner.verify_preflight_job_set(unexpected_success, mode="preflight")
 
     def test_operator_provisioning_uses_exact_artifact_and_builder_provenance(self) -> None:
         self.assertFalse(hasattr(operator_provisioner, "verify_attestation"))

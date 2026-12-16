@@ -19,6 +19,8 @@ import uuid
 import zipfile
 import warnings
 
+import yaml
+
 
 PLATFORM_ROOT = Path(__file__).resolve().parents[1]
 REPO_ROOT = PLATFORM_ROOT.parent
@@ -1105,8 +1107,22 @@ class AutomaticLiveQASequenceContractTests(unittest.TestCase):
         self.assertIn("platform-postdeploy-live-qa-authorization-${{ github.run_id }}-${{ github.run_attempt }}", handoff_job)
         self.assertIn("${{ steps.authorize_sequence.outputs.receipt_path }}", handoff_job)
         self.assertIn("Record bounded QA handoff outcome", handoff_job)
-        self.assertIn("::warning::Automatic post-deploy QA handoff unavailable", handoff_job)
-        self.assertIn("production QA receives no pass credit", handoff_job)
+        self.assertIn("::warning::Automatic post-deploy QA handoff not confirmed", handoff_job)
+        workflow_definition = yaml.safe_load(production)
+        handoff_definition = workflow_definition["jobs"]["postdeploy-handoff"]
+        self.assertEqual(
+            handoff_definition["permissions"],
+            {"actions": "write", "contents": "read"},
+        )
+        self.assertEqual(
+            handoff_definition["env"],
+            {
+                "GH_TOKEN": "${{ github.token }}",
+                "GITHUB_REPOSITORY": "${{ github.repository }}",
+                "GITHUB_API_URL": "${{ github.api_url }}",
+                "WORKFLOW_MODE": "${{ inputs.mode }}",
+            },
+        )
 
         deploy_job = _job_block(production, "production")
         deploy_step = deploy_job[
