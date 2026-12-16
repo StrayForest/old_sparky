@@ -889,6 +889,7 @@ jobs:
         if: ${{ success() && steps.synthetic_restore_first.outcome != 'failure' }}
         env:
           PLATFORM_SCRATCH_BACKEND: ${{ github.event_name == 'workflow_dispatch' && inputs.proof_mode == 'standard' && github.ref != 'refs/heads/dev' && inputs.scratch_backend == 'disk_ext4_image_v1' && 'disk_ext4_image_v1' || 'tmpfs_v1' }}
+          PLATFORM_RUNTIME_DUPLICATE_OWNER: ${{ matrix.shard == 'remaining' && (needs.classifier.outputs.runtime_sensitive == 'true' || needs.classifier.outputs.fallback == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/dev' && needs.classifier.outputs.class == 'full' && needs.classifier.outputs.deployable == 'true')) && 'release-runtime' || '' }}
         run: |
           set -euo pipefail
           PLATFORM_NODE_BIN="$(command -v node)"
@@ -897,8 +898,9 @@ jobs:
             PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
             HOME=/root LANG=C.UTF-8 XDG_RUNTIME_DIR= PYTHONDONTWRITEBYTECODE=1 \
             PLATFORM_NODE_BIN="$PLATFORM_NODE_BIN" \
-            GITHUB_ACTIONS="$GITHUB_ACTIONS" GITHUB_SHA="$GITHUB_SHA" RUNNER_OS="$RUNNER_OS" \
+            GITHUB_ACTIONS="$GITHUB_ACTIONS" GITHUB_SHA="$GITHUB_SHA" GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" GITHUB_REF="$GITHUB_REF" RUNNER_OS="$RUNNER_OS" \
             RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+            PLATFORM_RUNTIME_DUPLICATE_OWNER="$PLATFORM_RUNTIME_DUPLICATE_OWNER" \
             PLATFORM_SCRATCH_BACKEND="$PLATFORM_SCRATCH_BACKEND" \
             PLATFORM_ENVIRONMENT="$PLATFORM_ENVIRONMENT" PLATFORM_DB_SCHEMA="$PLATFORM_DB_SCHEMA" \
             PLATFORM_DATABASE_URL="${PLATFORM_DATABASE_URL}" PLATFORM_SECRET_KEY="${PLATFORM_SECRET_KEY}" \
@@ -923,7 +925,7 @@ jobs:
           retention-days: 14
   backend:
     name: Backend aggregate
-    needs: [classifier, baseline-runtime-guard, backend-static, backend-integration, backend-privileged]
+    needs: [classifier, baseline-runtime-guard, backend-static, backend-integration, backend-privileged, release-runtime]
     if: ${{ always() && needs.classifier.result == 'success' && (github.event_name != 'workflow_dispatch' || inputs.proof_mode != 'baseline-runtime') && contains(fromJSON(needs.classifier.outputs.expected_gates), 'backend') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -936,6 +938,8 @@ jobs:
       BACKEND_STATIC_RESULT: ${{ needs.backend-static.result }}
       BACKEND_INTEGRATION_RESULT: ${{ needs.backend-integration.result }}
       BACKEND_PRIVILEGED_RESULT: ${{ needs.backend-privileged.result }}
+      BACKEND_RUNTIME_RESULT: ${{ needs.release-runtime.result }}
+      BACKEND_RUNTIME_REQUIRED: ${{ needs.classifier.outputs.runtime_sensitive == 'true' || needs.classifier.outputs.fallback == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/dev' && needs.classifier.outputs.class == 'full' && needs.classifier.outputs.deployable == 'true') }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -947,6 +951,12 @@ jobs:
           pattern: platform-backend-*-${{ github.run_id }}-${{ github.run_attempt }}
           path: backend-components
           merge-multiple: true
+      - name: Download required release runtime component proof
+        if: ${{ always() && env.BACKEND_RUNTIME_REQUIRED == 'true' }}
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+        with:
+          name: platform-release-runtime-proof-${{ github.run_id }}-${{ github.run_attempt }}
+          path: backend-components/release-runtime
       - name: Verify every backend component result and catalog union
         run: |
           set -euo pipefail
@@ -956,9 +966,17 @@ jobs:
               exit 1
             }
           done
-          python3 platform/tools/platform_verify.py backend \
+          aggregate_args=(backend \
             --component-dir "$GITHUB_WORKSPACE/backend-components" \
-            --summary "$GITHUB_WORKSPACE/backend-aggregate-summary.json"
+            --summary "$GITHUB_WORKSPACE/backend-aggregate-summary.json")
+          if [[ "$BACKEND_RUNTIME_REQUIRED" == true ]]; then
+            test "$BACKEND_RUNTIME_RESULT" = success || {
+              echo "Required release-runtime component did not succeed: $BACKEND_RUNTIME_RESULT" >&2
+              exit 1
+            }
+            aggregate_args+=(--runtime-required)
+          fi
+          python3 platform/tools/platform_verify.py "${aggregate_args[@]}"
       - name: Upload backend aggregate summary
         if: ${{ always() }}
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
@@ -1672,6 +1690,16 @@ jobs:
           PLATFORM_CELERY_RESULT_BACKEND="$PLATFORM_CELERY_RESULT_BACKEND"
           "$GITHUB_WORKSPACE/platform/.venv_platform/bin/python"
           "${GITHUB_WORKSPACE}"/platform/tools/platform_verify.py release-runtime
+          --manifest ci-backend/release-runtime/manifest.json
+          --summary ci-backend/release-runtime/summary.json
+      - name: Upload canonical release runtime component proof
+        if: ${{ always() }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: platform-release-runtime-proof-${{ github.run_id }}-${{ github.run_attempt }}
+          path: platform/ci-backend/release-runtime
+          if-no-files-found: warn
+          retention-days: 14
 
   release-runtime-real:
     name: Trusted dev immutable release runtime

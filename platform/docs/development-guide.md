@@ -2,7 +2,7 @@
 
 - Status: Active how-to
 - Owner: Platform maintainers
-- Last reviewed: 2026-12-15
+- Last reviewed: 2026-12-16
 
 ## Scope boundary
 
@@ -304,8 +304,11 @@ A local-only commit is not a completed GitHub handoff.
 ## Verification commands
 
 GitHub Actions owns the release gate. For local feedback, inspect the impact
-plan, run focused tests, then run each affected owner gate. Keep local checks
-isolated from production resources. For example:
+plan and run focused checks when they provide distinct evidence for changed
+inputs or a failure diagnosis. Keep local checks isolated from production
+resources. For a production-bound candidate, do not run the full local `ci`
+suite merely to repeat the exact-SHA `Platform security and build` suite that
+must run before deployment. For example:
 
 ```bash
 cd /root/old_sparky/platform
@@ -317,13 +320,14 @@ cd /root/old_sparky/platform
 ```
 
 Replace the example impact path and focused selector with the changed files
-and tests for the current work. Run the full gates named by the impact plan for
-all affected owners; `backend-unit --focused` is DB-free, while `backend`
-requires its DB, Redis and privileged prerequisites. Raw underlying commands
-are reserved for debugging the canonical runner or isolating a CI failure.
-Run `tools/platform_verify.py ci` only when a complete local deterministic pass
-is explicitly needed; it does not run production smoke, live QA or load testing.
-Its order is `docs`, `python-quality`, `security`,
+and tests for the current work. `backend-unit --focused` is DB-free, while
+`backend` requires its DB, Redis and privileged prerequisites. Raw underlying
+commands are reserved for debugging the canonical runner or isolating a CI
+failure. Run `tools/platform_verify.py ci` only when a complete local
+deterministic pass is separately required; it does not run production smoke,
+live QA or load testing. Do not rerun the same full suite after exact-SHA CI
+has passed unless its inputs changed or the gate failed and needs repair. Its
+order is `docs`, `python-quality`, `security`,
 `verification-contract`, `migration`, backend database preparation, `backend`,
 `web-quality` and `web-hermetic`. The first four gates need no test database;
 each gate runs once and stops the aggregate on its first failure. Do not rerun a
@@ -409,123 +413,69 @@ repository and remove it after local verification. Never substitute
 `platformdb` or shared data. A refused target or failed recovery leaves the
 DB-backed gate blocked; do not fall back to direct Alembic or psql commands.
 
-### Release pre-push verification
+### Release pre-push publication
 
-For a reviewed release-sensitive commit, install the trusted hook once from a
-clean worktree whose `HEAD` is the exact reviewed SHA. The installer copies
-only that commit's guard, hook, compatibility probe, merge wrapper and closed
-validator dependency set into the Git common directory; it refuses an existing
-hook, a configured `core.hooksPath`, a dirty source tree or a different
-installation. To update an existing copy after reviewing a new guard source,
-repeat the installer command with `--replace-installed`; it verifies the
-current manifest and launcher, stages the new closed payload, swaps the
-common-directory copy, and restores the prior copy if verification fails. The
-common-directory copy survives removal of a linked worktree.
+The root-owned pre-push installation protects release-sensitive publication;
+it checks the installed file manifest, exact candidate and base, Git
+configuration, and a bounded read-only compatibility probe against production.
+It does not import or execute candidate files and does not run tests. Install it
+once from a clean checkout at the reviewed source SHA. The installer refuses an
+existing hook or `core.hooksPath`; replace an installation only after reviewing
+the new source and use `--replace-installed`.
 
 ```bash
 repo_root="$(git rev-parse --show-toplevel)"
 candidate_sha="$(git rev-parse HEAD)"
-/usr/bin/python3.12 -I -B "$repo_root/platform/tools/platform_release_test_pre_push_install.py" \
+sudo -n /usr/bin/python3.12 -I -B "$repo_root/platform/tools/platform_release_test_pre_push_install.py" \
   --repo-root "$repo_root" --candidate-sha "$candidate_sha"
 common_dir="$(git rev-parse --path-format=absolute --git-common-dir)"
-/usr/bin/python3.12 -I -B "$common_dir/oldsparky-release-prepush/platform_release_test_pre_push_guard.py" \
-  --repo-root "$repo_root" --candidate-sha "$candidate_sha" --register-reviewed
 ```
 
-The pre-push hook then requires a clean exact-HEAD worktree and a root-owned
-registration for that SHA. Registrations and local pass receipts live in the
-separate root-owned common-dir `oldsparky-release-prepush-evidence` directory,
-so replacing the closed executable payload does not overwrite or trust mutable
-evidence. The installed guard stages a depth-one checkout of that exact commit,
-the single host-tools commit pinned by its source contract, and one fixed
-ancestor commit needed by the historical web-lock fixture. It removes the source
-remote and fetched-head metadata before entering the jail. P must pin the
-latest approved C source when C changes the host-tools closure; regenerate the
-pin's member paths, modes and hashes from that exact C commit before validating
-the combined P. The jail runs
-the catalog and tests only inside a dedicated chroot
-in private mount, PID and network namespaces. Its trusted PID 1 verifies the
-private mount namespace, chroots before mounting procfs, and checks
-`/proc/1/root` resolves to the jail root before candidate code starts. No
-unchrooted process is visible through the candidate's procfs. A read-only
-rootfs marker binds the original namespace identities and exact jail inode;
-the trusted PID 1 checks its chroot before it starts candidate code, then binds
-its namespace and jail identity into a read-only marker on the private `/run`
-tmpfs. The child checks that marker against its own namespace and rootfs before
-loading the candidate catalog. For cross-UID fixtures, PID 1 removes the exact
-temporary root with the installed scratch helper after it has reaped the test
-children. The
-candidate checkout, trusted venv and pinned actionlint binary are read-only; `/etc` is a synthetic
-read-only view with a fixed minimal loopback-only `/etc/nginx/nginx.conf`, the
-`/etc/alternatives/awk` link to `/usr/bin/gawk`, an empty
-`/etc/ssl/openssl.cnf` and an empty certificate directory. `/tmp` is
-a root-owned sticky directory inside the task-owned disk-backed rootfs, so
-filesystem capacity checks use genuine free space without exposing host files;
-`/run` and `/var` are private tmpfs mounts. The fixture includes only empty
-Nginx log, body-temp and snippet directories. `/dev/fd` points only to
-the jailed `/proc/self/fd`. The private
-`/dev` tmpfs contains only root-created `null`, `zero`, `random` and `urandom`
-devices; it permits those explicit device nodes and has no `CAP_MKNOD` in the
-candidate capability set. No host home, production path,
-service socket or credential file is mounted. The privileged fixture runner
-retains only the fixture capabilities needed for ownership and UID tests; it
-has no `CAP_SYS_ADMIN`, `CAP_SYS_CHROOT`, external network or new privileges.
-The trusted jail PID 1 starts the verification runner as a separate child,
-forwards termination signals, continuously reaps adopted fixture children, and
-preserves the runner's exit status. After the runner exits, PID 1 terminates and
-reaps any remaining descendants before the jail can return a result.
-The guard brings up loopback before dropping network administration, then runs
-the canonical verification runner with disposable Redis DB 15 and inert test
-environment. Redis listens only on port `6379` inside the private network
-namespace; cleanup uses only the `Popen` returned for that child (`SIGTERM`,
-wait, then `kill` on timeout). Never shut down Redis by port, use
-`redis-cli shutdown`, search for a process with `pgrep`, or use `nsenter`.
-Before backend gates start, the guard provisions the fixed verification lock
-under the jail's private `/run` tmpfs; it never creates or removes the host
-verification lock.
-The guard runs every cataloged local batch plus `python-quality`,
-`release-runtime`, `verification-contract` and docs before reporting failures;
-any failure blocks the push and writes no pass receipt. Missing namespace/chroot support,
-unsafe Git configuration or unavailable test dependencies also blocks the
-push; there is no host-root or reduced-suite fallback. Ruff uses a task-owned
-cache directory because the candidate checkout is read-only in the jail.
-
-For diagnosis only, an already registered clean candidate may run at most
-eight complete catalog-owned test modules or the complete `python-quality`,
-`release-runtime`, `verification-contract` and `docs` contours in the same
-jail. Use the installed
-guard with exact source refs, for example:
+For a release-sensitive push to `dev`, set the base to the authoritative old
+remote tip immediately before publication. The command creates a root-owned,
+short-lived single-use ticket bound to repository, branch, candidate, base and
+ref, then performs one non-force push. Git's pre-push hook checks the ticket
+against the remote's actual old SHA, verifies fast-forward ancestry and source
+binding, then runs the installed read-only compatibility probe. A moved ref,
+stale base, dirty or mismatched candidate, invalid ticket, or failed probe
+blocks publication; review the new state and start again rather than retrying
+with the old tuple.
 
 ```bash
-/usr/bin/python3.12 -I -B "$common_dir/oldsparky-release-prepush/platform_release_test_pre_push_guard.py" \
-  --repo-root "$repo_root" --base-sha "$base_sha" --candidate-sha "$candidate_sha" \
-  --local-ref "$local_ref" --remote-ref "$remote_ref" --diagnose \
-  --diagnostic-module test_platform_nginx_public_gate \
-  --diagnostic-contour release-runtime
+expected_base_sha="$(git ls-remote origin refs/heads/dev | awk 'NR == 1 {print $1}')"
+sudo -n /usr/bin/python3.12 -I -B \
+  "$common_dir/oldsparky-release-prepush/platform_release_test_pre_push_guard.py" \
+  --repo-root "$repo_root" --candidate-sha "$candidate_sha" \
+  --expected-base-sha "$expected_base_sha" --remote-ref refs/heads/dev --publish
 ```
 
-Repeat `--diagnostic-module` only for complete catalog module names; choose
-contours only from the fixed list above. The diagnostic result is marked
-`diagnostic_only_passed`, never writes a pass receipt and is rejected by the
-pre-push hook. Run the ordinary hook for the complete registered suite before
-publishing.
+For a release-sensitive topic branch, refresh `origin/dev`, use its exact SHA
+as `--expected-base-sha`, and set `--remote-ref` to the intended branch. The
+candidate must contain that exact `dev` base:
 
-The plan and result bind the complete release module set, local test IDs and
-hosted-only IDs from `platform/tools/platform_test_catalog.py`. The outer
-root-owned process imports no candidate catalog or test code. It stages the
-outer scratch with the pinned common-directory helper, uses Git with global
-and system configuration disabled, refuses executable local Git extensions,
-and checks the original worktree is still clean at the same SHA after the
-tests. The long release-recovery boundary module runs in consecutive batches
-of at most 24 IDs; the plan and final receipt still cover every local ID once.
-It reports hosted-required test IDs without impersonating GitHub;
-exact-SHA `Platform security and build` remains mandatory before production
-deployment and PR merge. The hook checks the authoritative GitHub `dev` ref
-after local tests, so a moving base requires a new plan and run. For a `dev`
-push, the base is the remote ref's old SHA. For other branches, release impact
-is measured from local `origin/dev`; unrelated topic pushes are not gated, and
-a release-sensitive topic push is refused until its candidate includes that
-base.
+```bash
+git fetch --no-tags origin refs/heads/dev:refs/remotes/origin/dev
+expected_base_sha="$(git rev-parse refs/remotes/origin/dev)"
+remote_ref="refs/heads/<branch>"
+sudo -n /usr/bin/python3.12 -I -B \
+  "$common_dir/oldsparky-release-prepush/platform_release_test_pre_push_guard.py" \
+  --repo-root "$repo_root" --candidate-sha "$candidate_sha" \
+  --expected-base-sha "$expected_base_sha" --remote-ref "$remote_ref" --publish
+```
+
+Unrelated topic pushes are not gated. Direct `git push` of release-sensitive
+changes is refused without the single-use publication ticket; ordinary
+non-release pushes remain available.
+The hook and pre-merge checker make bounded read-only GitHub/production
+compatibility reads; they do not write GitHub state or attest CI.
+
+The exact-SHA `Platform security and build` workflow is the complete test suite
+authority for production-bound source and the result consumed by AUTO. Require
+it once for the exact target. Do not duplicate the full suite locally or rerun
+an already successful exact-SHA gate without changed input or a failed gate
+that needs repair. Run focused local checks only for a distinct debugging need.
+See the [deployment runbook](deployment-runbook.md) for the read-only PR check
+and the automatic deployment chain.
 
 For a production-bound `dev` change, final verification is the GitHub chain for the same tested execution SHA:
 

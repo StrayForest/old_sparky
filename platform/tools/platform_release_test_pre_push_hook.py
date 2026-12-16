@@ -23,7 +23,6 @@ PREMERGE_NAME = "platform_release_premerge.py"
 MANIFEST_NAME = "manifest.json"
 SCHEMA_VERSION = 1
 TRUSTED_DEPENDENCIES = (
-    "trusted/platform/tools/platform_task_scratch.py",
     "trusted/platform/tools/platform_host_tools_candidate.py",
     "trusted/platform/tools/platform_host_tools_bundle.py",
     "trusted/platform/tools/platform_ci_classifier.py",
@@ -249,6 +248,7 @@ def _push_helper(
     candidate_sha: str,
     local_ref: str,
     remote_ref: str,
+    ticket_id: str,
 ) -> tuple[int, bytes, bytes]:
     command = [
         "/usr/bin/python3.12",
@@ -257,14 +257,17 @@ def _push_helper(
         str(install_dir / GUARD_NAME),
         "--repo-root",
         str(repo_root),
-        "--base-sha",
+        "--expected-base-sha",
         base_sha,
         "--candidate-sha",
         candidate_sha,
+        "--check",
         "--local-ref",
         local_ref,
         "--remote-ref",
         remote_ref,
+        "--ticket-id",
+        ticket_id,
     ]
     result = subprocess.run(
         command,
@@ -302,6 +305,43 @@ def _probe(
         env=_environment(),
     )
     return result.returncode, result.stdout, result.stderr
+
+
+def _validate_probe_output(raw: bytes, *, base_sha: str, candidate_sha: str) -> dict[str, object]:
+    if not raw or len(raw) > 65536 or not raw.endswith(b"\n"):
+        raise HookError("compatibility probe output is not bounded canonical JSON")
+    try:
+        result = json.loads(raw.decode("ascii"))
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise HookError("compatibility probe output is malformed") from exc
+    expected_keys = {
+        "schema", "status", "mode", "repository", "ref", "expected_base_sha",
+        "observed_dev_sha", "candidate_sha", "dev_ref_response_limit_bytes",
+        "dev_ref_shape", "authenticated_get_only", "installed_host_tools",
+        "mutations_authorized",
+    }
+    if (
+        not isinstance(result, dict)
+        or json.dumps(result, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("ascii") + b"\n" != raw
+        or set(result) != expected_keys
+        or type(result.get("schema")) is not int
+        or result.get("schema") != 1
+        or result.get("status") != "ready"
+        or result.get("mode") != "push"
+        or result.get("repository") != "StrayForest/old_sparky"
+        or result.get("ref") != "refs/heads/dev"
+        or result.get("expected_base_sha") != base_sha
+        or result.get("observed_dev_sha") != base_sha
+        or result.get("candidate_sha") != candidate_sha
+        or type(result.get("dev_ref_response_limit_bytes")) is not int
+        or result.get("dev_ref_response_limit_bytes") != 65536
+        or result.get("dev_ref_shape") != "compact_git_ref_commit"
+        or result.get("authenticated_get_only") is not True
+        or not isinstance(result.get("installed_host_tools"), dict)
+        or result.get("mutations_authorized") is not False
+    ):
+        raise HookError("compatibility probe did not attest the exact read-only source binding")
+    return result
 
 
 def _update_rows(lines: Sequence[str]) -> tuple[tuple[str, str, str, str], ...]:
@@ -356,6 +396,7 @@ def main(argv: Sequence[str] | None = None, *, stdin_lines: Sequence[str] | None
                 candidate_sha=local_sha,
                 local_ref=local_ref,
                 remote_ref=remote_ref,
+                ticket_id=os.environ.get("PLATFORM_RELEASE_PREPUSH_TICKET", ""),
             )
             if stdout:
                 sys.stdout.buffer.write(stdout)
@@ -373,21 +414,32 @@ def main(argv: Sequence[str] | None = None, *, stdin_lines: Sequence[str] | None
                 raise HookError("release pre-push result is not bound to the pushed SHA")
             if result.get("status") == "not_required":
                 continue
-            if result.get("status") not in {"local_passed", "cached_local_pass"}:
-                raise HookError("release pre-push local test set did not pass")
+            if (
+                result.get("status") != "ready"
+                or result.get("expected_base_sha") != base_sha
+                or result.get("remote_ref") != remote_ref
+                or result.get("local_candidate_execution") is not False
+                or result.get("github_write_performed") is not False
+                or result.get("hosted_security_required") is not True
+            ):
+                raise HookError("release pre-push source binding was not ready")
             status, stdout, stderr = _probe(
                 install_dir,
                 base_sha=base_sha,
                 candidate_sha=local_sha,
             )
-            if stdout:
-                sys.stdout.buffer.write(stdout)
-                sys.stdout.buffer.flush()
             if stderr:
                 sys.stderr.buffer.write(stderr)
                 sys.stderr.buffer.flush()
             if status != 0:
                 return status
+            _validate_probe_output(
+                stdout,
+                base_sha=base_sha,
+                candidate_sha=local_sha,
+            )
+            sys.stdout.buffer.write(stdout)
+            sys.stdout.buffer.flush()
         return 0
     except HookError as exc:
         print(

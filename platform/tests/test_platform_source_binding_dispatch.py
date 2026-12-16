@@ -44,6 +44,7 @@ from tools import platform_release_premerge_compatibility as premerge_compatibil
 from tools import platform_release_premerge as premerge_release  # noqa: E402
 from tools import platform_host_tools_candidate as host_tools_candidate  # noqa: E402
 from tools import platform_release_test_pre_push_guard as pre_push_guard  # noqa: E402
+from tools import platform_release_test_pre_push_hook as pre_push_hook  # noqa: E402
 
 
 RUNNER_SHA = "a" * 40
@@ -750,143 +751,180 @@ class SourceBindingDispatchTests(unittest.TestCase):
         self.assertEqual(api_args[-1], premerge_compatibility.REF_PATH)
         self.assertNotIn("Authorization", api_args)
 
-        with tempfile.TemporaryDirectory(prefix="pre-push-helper-source-") as temporary:
-            source_root = Path(temporary)
-            fake_guard = source_root / "platform_release_test_pre_push_guard.py"
-            trusted_helper = (
-                source_root / "trusted/platform/tools/platform_task_scratch.py"
+        candidate_sha = "d" * 40
+        base_sha = "a" * 40
+        compatibility_result = {
+            "schema": 1,
+            "status": "ready",
+            "mode": "push",
+            "repository": "StrayForest/old_sparky",
+            "ref": "refs/heads/dev",
+            "expected_base_sha": base_sha,
+            "observed_dev_sha": base_sha,
+            "candidate_sha": candidate_sha,
+            "dev_ref_response_limit_bytes": 65536,
+            "dev_ref_shape": "compact_git_ref_commit",
+            "authenticated_get_only": True,
+            "installed_host_tools": {},
+            "mutations_authorized": False,
+        }
+        compatibility_raw = json.dumps(
+            compatibility_result,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("ascii") + b"\n"
+        self.assertEqual(
+            pre_push_hook._validate_probe_output(
+                compatibility_raw,
+                base_sha=base_sha,
+                candidate_sha=candidate_sha,
+            ),
+            compatibility_result,
+        )
+        with self.assertRaisesRegex(pre_push_hook.HookError, "exact read-only source binding"):
+            pre_push_hook._validate_probe_output(
+                compatibility_raw,
+                base_sha="b" * 40,
+                candidate_sha=candidate_sha,
             )
-            trusted_helper.parent.mkdir(parents=True)
-            trusted_helper.write_text("trusted helper fixture\n", encoding="ascii")
-            trusted_helper.chmod(0o444)
-            with patch.object(pre_push_guard, "__file__", str(fake_guard)), patch.dict(
-                os.environ, {"PLATFORM_RELEASE_PREPUSH_JAIL": "1"}
-            ):
-                self.assertEqual(pre_push_guard._trusted_task_scratch(), trusted_helper)
-                with patch.object(
+
+        canonical_remote = "https://github.com/StrayForest/old_sparky.git"
+        with tempfile.TemporaryDirectory() as temporary:
+            repo = Path(temporary)
+            with (
+                patch.object(
                     pre_push_guard,
-                    "_verify_pid1_jail_helper_context",
-                    side_effect=pre_push_guard.GuardError("unverified jail context"),
-                ) as verify_jail:
-                    with self.assertRaisesRegex(
-                        pre_push_guard.GuardError, "unverified jail context"
-                    ):
-                        pre_push_guard._trusted_task_scratch(jail_pid1=True)
-                    verify_jail.assert_called_once_with()
+                    "_text",
+                    side_effect=[str(repo), canonical_remote, canonical_remote],
+                ) as git_text,
+                patch.object(pre_push_guard, "_common_dir", return_value=Path("/common")),
+            ):
+                pre_push_guard._repo_identity(repo)
+            self.assertEqual(
+                git_text.call_args_list[2].args[1:],
+                ("remote", "get-url", "--push", "--all", "origin"),
+            )
+            with (
+                patch.object(
+                    pre_push_guard,
+                    "_text",
+                    side_effect=[str(repo), canonical_remote, "https://example.invalid/fork.git"],
+                ),
+                patch.object(pre_push_guard, "_common_dir", return_value=Path("/common")),
+            ):
+                with self.assertRaisesRegex(
+                    pre_push_guard.GuardError,
+                    "origin is not the canonical repository",
+                ):
+                    pre_push_guard._repo_identity(repo)
+
+        branch = "refs/heads/codex/release-guard"
+        ticket = {
+            "schema": 1,
+            "repository": pre_push_guard.REPOSITORY,
+            "repo_root": "/candidate",
+            "branch": branch,
+            "candidate_sha": candidate_sha,
+            "expected_base_sha": base_sha,
+            "remote_ref": "refs/heads/dev",
+            "created_epoch": int(pre_push_guard.time.time()),
+        }
+        with (
+            patch.object(pre_push_guard, "_repo_identity", return_value=(Path("/candidate"), Path("/common"), "https://github.com/StrayForest/old_sparky.git")),
+            patch.object(pre_push_guard, "_validate_remote_ref"),
+            patch.object(pre_push_guard, "_paths", return_value=("platform/tools/release.py",)),
+            patch.object(pre_push_guard, "_worktree", return_value=branch),
+            patch.object(pre_push_guard, "_ticket_directory", return_value=Path("/tickets")),
+            patch.object(pre_push_guard, "_read_ticket", return_value=ticket),
+            patch.object(pre_push_guard, "_text", return_value=""),
+        ):
+            result = pre_push_guard.execute_check(
+                Path("/candidate"),
+                base_sha=base_sha,
+                candidate_sha=candidate_sha,
+                local_ref=branch,
+                remote_ref="refs/heads/dev",
+                ticket_id="f" * 32,
+            )
+        self.assertEqual(result["status"], "ready")
+        self.assertEqual(result["candidate_sha"], candidate_sha)
+        self.assertIs(result["local_candidate_execution"], False)
+        self.assertIs(result["github_write_performed"], False)
+        self.assertIs(result["hosted_security_required"], True)
 
         with (
-            patch.object(
-                pre_push_guard,
-                "_gate_env",
-                return_value={"PLATFORM_ENVIRONMENT": "test"},
-            ),
-            patch.object(
-                pre_push_guard.subprocess,
-                "run",
-                return_value=SimpleNamespace(returncode=0),
-            ) as run_gate,
+            patch.object(pre_push_guard, "_repo_identity", return_value=(Path("/candidate"), Path("/common"), "https://github.com/StrayForest/old_sparky.git")),
+            patch.object(pre_push_guard, "_validate_remote_ref"),
+            patch.object(pre_push_guard, "_paths", return_value=("README.md",)),
+            patch.object(pre_push_guard, "_worktree", side_effect=AssertionError("unrelated push must not be gated")),
+        ):
+            unrelated = pre_push_guard.execute_check(
+                Path("/candidate"),
+                base_sha=base_sha,
+                candidate_sha=candidate_sha,
+                local_ref=branch,
+                remote_ref="refs/heads/docs-only",
+                ticket_id="",
+            )
+        self.assertEqual(unrelated["status"], "not_required")
+
+        with (
+            patch.object(pre_push_guard.os, "geteuid", return_value=0),
+            patch.object(pre_push_guard, "_repo_identity", return_value=(Path("/candidate"), Path("/common"), "https://github.com/StrayForest/old_sparky.git")),
+            patch.object(pre_push_guard, "_assert_installed_guard", return_value=candidate_sha),
+            patch.object(pre_push_guard, "_validate_remote_ref"),
+            patch.object(pre_push_guard, "_worktree", return_value=branch),
+            patch.object(pre_push_guard, "_paths", return_value=("platform/tools/release.py",)),
+            patch.object(pre_push_guard, "_ticket_directory", return_value=Path("/tickets")),
+            patch.object(pre_push_guard, "_cleanup_stale_tickets"),
+            patch.object(pre_push_guard, "_write_ticket", return_value=("f" * 32, Path("/tickets/ticket.json"), (1, 2))),
+            patch.object(pre_push_guard, "_remove_ticket") as cleanup,
+            patch.object(pre_push_guard.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as push,
+            patch.dict(pre_push_guard.os.environ, {}, clear=True),
         ):
             self.assertEqual(
-                pre_push_guard._run_gate(
-                    Path("/jail"),
-                    python=Path("/jail/platform/.venv_platform/bin/python"),
-                    env_file=Path("/tmp/platform.env"),
-                    contour="python-quality",
-                    cross_uid_tmp_dir=Path("/tmp/cross-uid"),
+                pre_push_guard.publish(
+                    Path("/candidate"),
+                    candidate_sha=candidate_sha,
+                    expected_base_sha=base_sha,
+                    remote_ref="refs/heads/dev",
                 ),
                 0,
             )
         self.assertEqual(
-            run_gate.call_args.args[0][-3:],
+            push.call_args.args[0],
             [
-                str(Path("/jail/platform/.venv_platform/bin/python")),
-                "tools/platform_verify.py",
-                "python-quality",
+                "/usr/bin/git", "-C", "/candidate", "-c",
+                "core.hooksPath=/common/hooks", "-c",
+                "credential.helper=!/usr/bin/gh auth git-credential", "push", "origin",
+                f"{candidate_sha}:refs/heads/dev",
             ],
         )
-        self.assertIn("python-quality", pre_push_guard.DIAGNOSTIC_CONTOURS)
+        self.assertNotIn("--force", push.call_args.args[0])
+        push_environment = push.call_args.kwargs["env"]
+        self.assertEqual(push_environment["PLATFORM_RELEASE_PREPUSH_TICKET"], "f" * 32)
+        self.assertEqual(push_environment["GIT_CONFIG_NOSYSTEM"], "1")
+        self.assertEqual(push_environment["GIT_CONFIG_GLOBAL"], os.devnull)
+        self.assertEqual(push.call_args.args[0][3:5], ["-c", "core.hooksPath=/common/hooks"])
+        cleanup.assert_called_once_with(Path("/tickets/ticket.json"), (1, 2))
 
-        with tempfile.TemporaryDirectory(
-            prefix="release-ruff-cache-env-", dir="/tmp"
-        ) as temporary:
-            actionlint = Path(temporary) / "actionlint"
-            actionlint.write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
-            actionlint.chmod(0o755)
-            with patch.dict(
-                os.environ, {"ACTIONLINT_BIN": str(actionlint)}, clear=True
-            ):
-                gate_env = pre_push_guard._gate_env(
-                    Path("/jail/platform"),
-                    Path("/task/platform.env"),
-                    cross_uid_tmp_dir=Path(temporary) / "cross-uid",
-                )
-        self.assertEqual(
-            gate_env["RUFF_CACHE_DIR"],
-            str(Path(temporary) / "cross-uid" / "ruff-cache"),
-        )
-        self.assertNotEqual(
-            gate_env["RUFF_CACHE_DIR"], "/jail/platform/.ruff_cache"
-        )
-        self.assertEqual(
-            pre_push_guard._diagnostic_failure_lines(
-                b"error: cannot write cache\nplatform/tools/example.py:2:3: F841 unused\n"
-            ),
-            [
-                "error: cannot write cache",
-                "platform/tools/example.py:2:3: F841 unused",
-            ],
-        )
-
-        candidate_sha = "d" * 40
-        base_sha = "a" * 40
-        plan = {
-            "modules": ("test_platform_source_binding_dispatch",),
-            "local_count": 1,
-            "local_test_id_digest": "b" * 64,
-            "local_by_contour": {"verification-contract": ("case",)},
-            "hosted_required_count": 0,
-            "hosted_ids": (),
-            "hosted_test_id_digest": "c" * 64,
-            "hosted_requirement": "exact-SHA hosted checks",
-            "suite_digest": "e" * 64,
-        }
         with (
-            patch.object(pre_push_guard, "_validate_git_configuration"),
-            patch.object(
-                pre_push_guard,
-                "_verify_source",
-                return_value=(Path("/common"), ("platform/tools/release.py",)),
-            ),
-            patch.object(pre_push_guard, "_is_release_sensitive", return_value=True),
-            patch.object(
-                pre_push_guard,
-                "_verify_candidate_worktree",
-                return_value=(Path("/common"), "codex/release-guard"),
-            ),
-            patch.object(pre_push_guard, "_sandbox_plan", return_value=plan),
-            patch.object(pre_push_guard, "_verify_registered_worktree"),
-            patch.object(pre_push_guard, "_prepare_receipt_dir", return_value=Path("/receipts")),
-            patch.object(pre_push_guard, "_build_receipt", return_value={"schema": 1}),
-            patch.object(pre_push_guard, "_receipt_path", return_value=Path("/receipts/cached.json")),
-            patch.object(pre_push_guard, "_read_receipt", return_value=True),
+            patch.object(pre_push_guard.os, "geteuid", return_value=0),
+            patch.object(pre_push_guard, "_repo_identity", return_value=(Path("/candidate"), Path("/common"), "https://github.com/StrayForest/old_sparky.git")),
+            patch.object(pre_push_guard, "_assert_installed_guard", return_value="e" * 40),
+            patch.object(pre_push_guard.subprocess, "run") as blocked_push,
         ):
-            stdout = io.StringIO()
-            stderr = io.StringIO()
-            with redirect_stdout(stdout), redirect_stderr(stderr):
-                self.assertEqual(
-                    pre_push_guard.execute(
-                        Path("/candidate"),
-                        base_sha=base_sha,
-                        candidate_sha=candidate_sha,
-                        local_ref="refs/heads/codex/release-guard",
-                        remote_ref="refs/heads/dev",
-                    ),
-                    0,
+            with self.assertRaisesRegex(
+                pre_push_guard.GuardError,
+                "installed publication helper is not pinned to the exact candidate SHA",
+            ):
+                pre_push_guard.publish(
+                    Path("/candidate"),
+                    candidate_sha=candidate_sha,
+                    expected_base_sha=base_sha,
+                    remote_ref="refs/heads/dev",
                 )
-        result = json.loads(stdout.getvalue())
-        self.assertEqual(result["status"], "cached_local_pass")
-        self.assertEqual(result["candidate_sha"], candidate_sha)
-        self.assertEqual(stderr.getvalue().count('"status":"local_tests_pending"'), 1)
+        blocked_push.assert_not_called()
 
     def test_premerge_manifest_requires_the_exact_trusted_common_payload(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

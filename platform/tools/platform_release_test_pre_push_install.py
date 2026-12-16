@@ -20,6 +20,8 @@ REPOSITORY = "StrayForest/old_sparky"
 INSTALL_NAME = "oldsparky-release-prepush"
 SCHEMA_VERSION = 1
 SHA_RE = re.compile(r"[0-9a-f]{40}\Z")
+LEGACY_TEST_GUARD_SHA = "ab6cad54b5e537dcc2908c3934ed2dae562212b0"
+LEGACY_RECEIPT_RE = re.compile(r"[0-9a-f]{40}-[0-9a-f]{40}-[0-9a-f]{64}\.json\Z")
 PYTHON_FILES = (
     "platform_release_test_pre_push_guard.py",
     "platform_release_test_pre_push_hook.py",
@@ -27,12 +29,12 @@ PYTHON_FILES = (
     "platform_release_premerge_compatibility.py",
 )
 TRUSTED_DEPENDENCIES = (
-    "platform_task_scratch.py",
     "platform_host_tools_candidate.py",
     "platform_host_tools_bundle.py",
     "platform_ci_classifier.py",
     "platform_workflow_provenance.py",
 )
+LEGACY_TRUSTED_DEPENDENCIES = ("platform_task_scratch.py", *TRUSTED_DEPENDENCIES)
 
 
 class InstallError(RuntimeError):
@@ -169,6 +171,19 @@ def _payload_paths() -> dict[str, str]:
     return result
 
 
+def _legacy_payload_paths() -> dict[str, str]:
+    result = {name: f"platform/tools/{name}" for name in PYTHON_FILES}
+    for name in LEGACY_TRUSTED_DEPENDENCIES:
+        result[f"trusted/platform/tools/{name}"] = f"platform/tools/{name}"
+    return result
+
+
+def _manifest_payload_paths(manifest: dict[str, object]) -> dict[str, str]:
+    if manifest.get("source_sha") == LEGACY_TEST_GUARD_SHA:
+        return _legacy_payload_paths()
+    return _payload_paths()
+
+
 def _cleanup_stage(
     stage: Path,
     *,
@@ -270,7 +285,7 @@ def _verify_existing(
         or not isinstance(manifest.get("files"), dict)
     ):
         raise InstallError("existing release pre-push installation is pinned differently")
-    expected_names = set(_payload_paths()) | {"pre-push"}
+    expected_names = set(_manifest_payload_paths(manifest)) | {"pre-push"}
     if set(manifest["files"]) != expected_names:
         raise InstallError("existing release pre-push inventory is not closed")
     for relative in ("trusted", "trusted/platform", "trusted/platform/tools"):
@@ -316,7 +331,10 @@ def _verify_existing(
             or record.get("sha256") != hashlib.sha256(body).hexdigest()
         ):
             raise InstallError("existing release pre-push file differs from its manifest")
-    _verify_closed_inventory(install_dir, set(_payload_paths()) | {"manifest.json"})
+    _verify_closed_inventory(
+        install_dir,
+        set(_manifest_payload_paths(manifest)) | {"manifest.json"},
+    )
     return True
 
 
@@ -348,6 +366,70 @@ def _remove_verified_tree(path: Path) -> None:
             item.rmdir()
     path.chmod(0o700)
     path.rmdir()
+
+
+def _cleanup_legacy_test_evidence(common_dir: Path) -> None:
+    evidence = common_dir / "oldsparky-release-prepush-evidence"
+    try:
+        evidence_info = evidence.lstat()
+    except FileNotFoundError:
+        return
+    if (
+        stat.S_ISLNK(evidence_info.st_mode)
+        or not stat.S_ISDIR(evidence_info.st_mode)
+        or evidence_info.st_uid != 0
+        or evidence_info.st_gid != 0
+        or stat.S_IMODE(evidence_info.st_mode) != 0o700
+    ):
+        raise InstallError("legacy release-test evidence directory metadata is unsafe")
+    legacy_directories = {"receipts", "trusted-worktrees"}
+    allowed_directories = legacy_directories | {"publish-tickets"}
+    actual = {entry.name for entry in evidence.iterdir()}
+    if not actual <= allowed_directories:
+        raise InstallError("legacy release-test evidence inventory is not exact")
+    ticket_directory = evidence / "publish-tickets"
+    if "publish-tickets" in actual:
+        _safe_dir(ticket_directory, mode=0o700)
+        if any(ticket_directory.iterdir()):
+            raise InstallError("publication ticket is active; installation is refused")
+    pending_files: list[Path] = []
+    for name in sorted(actual & legacy_directories):
+        directory = evidence / name
+        info = directory.lstat()
+        if (
+            stat.S_ISLNK(info.st_mode)
+            or not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != 0
+            or info.st_gid != 0
+            or stat.S_IMODE(info.st_mode) != 0o700
+        ):
+            raise InstallError("legacy release-test evidence subdirectory is unsafe")
+        for item in directory.iterdir():
+            file_info = item.lstat()
+            valid_name = (
+                SHA_RE.fullmatch(item.stem) is not None and item.suffix == ".json"
+                if name == "trusted-worktrees"
+                else LEGACY_RECEIPT_RE.fullmatch(item.name) is not None
+            )
+            if (
+                not valid_name
+                or stat.S_ISLNK(file_info.st_mode)
+                or not stat.S_ISREG(file_info.st_mode)
+                or file_info.st_uid != 0
+                or file_info.st_gid != 0
+                or file_info.st_nlink != 1
+                or stat.S_IMODE(file_info.st_mode) != 0o600
+                or file_info.st_size > 256 * 1024
+            ):
+                raise InstallError("legacy release-test evidence entry is unsafe")
+            pending_files.append(item)
+    for item in pending_files:
+        item.unlink()
+    for name in sorted(actual & legacy_directories):
+        directory = evidence / name
+        directory.rmdir()
+    if "publish-tickets" not in actual:
+        evidence.rmdir()
 
 
 def _publish_hook(hook_path: Path, hook_body: bytes) -> None:
@@ -433,6 +515,7 @@ def install(
     hook_path = hook_dir / "pre-push"
     install_dir = common_dir / INSTALL_NAME
     previous_dir = common_dir / f".{INSTALL_NAME}.previous"
+    cleanup_legacy_evidence = False
     if previous_dir.exists() or previous_dir.is_symlink():
         if install_dir.exists() or install_dir.is_symlink():
             if not _verify_existing(
@@ -457,9 +540,12 @@ def install(
         current_manifest = json.loads((install_dir / "manifest.json").read_text(encoding="ascii"))
         if current_manifest["source_sha"] == candidate_sha:
             _publish_hook(hook_path, _hook_bytes(common_dir))
+            _cleanup_legacy_test_evidence(common_dir)
             return {"status": "already_installed", "source_sha": candidate_sha}
         if not replace_installed:
             raise InstallError("another verified release guard is installed; use --replace-installed")
+        if current_manifest["source_sha"] == LEGACY_TEST_GUARD_SHA:
+            cleanup_legacy_evidence = True
     elif hook_path.exists() or hook_path.is_symlink():
         raise InstallError("pre-push hook already exists; refusing to replace it")
 
@@ -548,6 +634,8 @@ def install(
             ):
                 raise InstallError("new release pre-push installation did not verify")
             _publish_hook(hook_path, hook_body)
+            if cleanup_legacy_evidence:
+                _cleanup_legacy_test_evidence(common_dir)
         except Exception:
             if replacing:
                 failed_dir = common_dir / f".{INSTALL_NAME}.failed.{os.getpid()}"

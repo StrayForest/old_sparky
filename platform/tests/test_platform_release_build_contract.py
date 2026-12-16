@@ -8910,7 +8910,8 @@ cleanup
         ).read_text(encoding="utf-8")
         self.assertIn(
             "if: ${{ success() && steps.cleanup_ssh.outcome == 'success' "
-            "&& steps.production_deploy.outputs.deployed_source_sha != '' }}",
+            "&& (inputs.mode == 'deploy' "
+            "|| steps.production_deploy.outputs.deployed_source_sha != '') }}",
             workflow,
         )
         self.assertIn(
@@ -9267,7 +9268,8 @@ cleanup
                         self.assertEqual(
                             Path(environment["GITHUB_OUTPUT"]).read_text(encoding="ascii"),
                             f"deployed_release_slug={slug}\n"
-                            f"deployed_source_sha={sha}\n",
+                            f"deployed_source_sha={sha}\n"
+                            "deployment_outcome=remote_marker\n",
                         )
                     else:
                         self.assertNotEqual(result.returncode, 0)

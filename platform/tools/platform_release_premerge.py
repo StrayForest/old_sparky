@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only pre-merge release check with an explicit, guarded merge mode.
+"""Read-only pre-merge release check for exact PR and production evidence.
 
 This program is installed from reviewed source in the root-owned Git common
 directory. GitHub responses and artifacts are data only. The pull request
@@ -59,7 +59,6 @@ MANIFEST_FILES = {
     "trusted/platform/tools/platform_host_tools_bundle.py": 0o444,
     "trusted/platform/tools/platform_ci_classifier.py": 0o444,
     "trusted/platform/tools/platform_workflow_provenance.py": 0o444,
-    "trusted/platform/tools/platform_task_scratch.py": 0o444,
 }
 
 

@@ -42,40 +42,6 @@ VERIFICATION_CONTOUR = "verification-contract"
 BACKEND_PRIVILEGED_SHARDS: tuple[str, ...] = ("recovery-boundaries", "remaining")
 BACKEND_PRIVILEGED_RECOVERY_MODULE = "test_platform_release_recovery_boundaries"
 
-# Complete release-sensitive module set required before a trusted local push
-# to dev.  The guard selects every catalog-owned case in these modules; tests
-# explicitly requiring a GitHub-hosted runner are reported as hosted-required
-# and remain mandatory in exact-SHA Security CI.
-RELEASE_PRE_PUSH_MODULES = frozenset(
-    {
-        "test_platform_backup_probe_workflow_contract",
-        "test_platform_backup_success_guard",
-        "test_platform_candidate_acceptance_receipt",
-        "test_platform_candidate_deploy_lifecycle",
-        "test_platform_candidate_nginx_rendered_integration",
-        "test_platform_candidate_release_gate_transaction",
-        "test_platform_candidate_rollback_lifecycle",
-        "test_platform_candidate_workflow_contract",
-        "test_platform_ci_classifier",
-        "test_platform_host_tools_bundle",
-        "test_platform_install_nginx",
-        "test_platform_nginx_public_gate",
-        "test_platform_recovery_bootstrap",
-        "test_platform_release_audit_hardening",
-        "test_platform_release_build_contract",
-        "test_platform_release_build_diagnostics",
-        "test_platform_release_recovery_boundaries",
-        "test_platform_release_retention",
-        "test_platform_release_systemd_state",
-        "test_platform_release_venv_rollback",
-        "test_platform_remote_workflow_guards",
-        "test_platform_source_binding_dispatch",
-        "test_platform_validate_release_artifact",
-        "test_platform_verification_contract",
-        "test_platform_workflow_provenance",
-    }
-)
-
 # A small number of privileged contracts deliberately mutate real host-owned
 # resources and are executable only on the designated GitHub-hosted runner.
 # Keep this policy attached to exact catalog IDs so local dispatchers can fail
@@ -905,7 +871,6 @@ def discover_test_cases(tests_root: Path = TESTS_ROOT) -> tuple[TestCase, ...]:
                 tuple(sorted(PRIVILEGED_MODULES)),
                 tuple(sorted(TOOL_MODULES)),
                 tuple(sorted(UNIT_MODULES)),
-                tuple(sorted(RELEASE_PRE_PUSH_MODULES)),
                 tuple(sorted(KNOWN_TEST_MODULES)),
             )
         ).encode("utf-8")
@@ -1086,41 +1051,6 @@ def cases_for_contour(
     if contour in (*BACKEND_CONTOURS, VERIFICATION_CONTOUR):
         return tuple(case for case in selected if case.contour == contour)
     raise ValueError(f"unknown backend contour: {contour}")
-
-
-def release_pre_push_cases(
-    cases: Iterable[TestCase] | None = None,
-) -> tuple[TestCase, ...]:
-    """Return every owned case in the closed release-pre-push module set."""
-
-    selected = discover_test_cases() if cases is None else tuple(cases)
-    by_module = {case.module for case in selected}
-    missing = RELEASE_PRE_PUSH_MODULES - by_module
-    if missing:
-        raise ValueError(
-            "release pre-push modules have no catalog cases: "
-            + ", ".join(sorted(missing))
-        )
-    return tuple(
-        sorted(
-            (case for case in selected if case.module in RELEASE_PRE_PUSH_MODULES),
-            key=lambda case: case.test_id,
-        )
-    )
-
-
-def partition_release_pre_push_cases(
-    cases: Iterable[TestCase] | None = None,
-) -> tuple[tuple[TestCase, ...], tuple[TestCase, ...]]:
-    """Partition release cases by declared environment and execution requirements."""
-
-    selected = release_pre_push_cases(cases)
-    hosted_ids = set(TEST_ENVIRONMENT_REQUIREMENTS) | set(
-        TEST_NONROOT_PID_NAMESPACE_REQUIREMENTS
-    )
-    hosted = tuple(case for case in selected if case.test_id in hosted_ids)
-    local = tuple(case for case in selected if case.test_id not in hosted_ids)
-    return local, hosted
 
 
 def cases_for_backend_privileged_shard(

@@ -2,7 +2,7 @@
 
 - Status: Active how-to
 - Owner: Production operator
-- Last reviewed: 2026-12-15
+- Last reviewed: 2026-12-16
 
 Use this document for the normal immutable release path. CSP mode changes and production browser/live-user evidence are intentionally isolated in [`csp-live-qa-runbook.md`](csp-live-qa-runbook.md); do not load that document for routine releases.
 
@@ -12,7 +12,7 @@ Use this document for the normal immutable release path. CSP mode changes and pr
    from the Git common directory against its exact head:
 
    ```bash
-   /usr/bin/python3.12 -I -B \
+   sudo -n /usr/bin/python3.12 -I -B \
      /root/old_sparky/.git/oldsparky-release-prepush/platform_release_premerge.py \
      --pull-request '<PR_NUMBER>' --candidate-sha '<PR_HEAD_SHA>'
    ```
@@ -21,14 +21,25 @@ Use this document for the normal immutable release path. CSP mode changes and pr
    the installed pin/validator, current `dev`, open PR, exact **E**/**B**/**M**
    graph, successful Security attempt/status, classifier, route, gates and
    jobs. PR code stays data-only. Require `status=ready`, exact **E**/**M**,
-   successful Security and `github_write_performed=false`. The post-guard
-   `pre-push` check binds remote `dev` as base and pushed SHA as candidate; a
-   matching archive-retention companion may be absent/pending, but ambiguity
-   refuses. Keep this probe read-only; `--merge` refuses because the merge API
-   cannot atomically bind the reviewed base SHA. Use the guarded exact-base
-   fast-forward after review; never retry ambiguous merges or use an admin bypass.
+   successful Security and `github_write_performed=false`. The pre-push hook
+   binds the ticket's `dev` base to the remote's actual old SHA and the pushed
+   candidate, then runs the bounded compatibility probe; a matching
+   archive-retention companion may be absent/pending, but ambiguity refuses.
+   Keep this probe read-only; `--merge` refuses because the merge API cannot
+   atomically bind the reviewed base SHA. Use the guarded exact-base fast-forward
+   after review; never retry ambiguous merges or use an admin bypass.
+   Pre-merge and pre-push check metadata and bounded host compatibility only;
+   neither executes candidate code or tests. The exact-SHA `Platform security
+   and build` result is the full-suite authority consumed by AUTO. Require it
+   once for the target; do not duplicate it locally or rerun it without changed
+   inputs.
 2. Start from a clean reviewed commit; release metadata records its exact GitHub target SHA.
-3. Push to `dev`; require exact-SHA Security and a full deployable, non-fallback
+3. For release-sensitive source, publish to `dev` with the root-owned
+   `--publish` command in the [release pre-push procedure](development-guide.md#release-pre-push-publication).
+   Supply the current remote `dev` SHA as the expected base; the hook compares
+   it with the remote's actual old SHA during the push. A stale base or
+   compatibility refusal blocks publication; review the new state before
+   trying again. Require exact-SHA Security and a full deployable, non-fallback
    classifier for ordinary app releases. Follow the documented recovery,
    bootstrap, candidate or docs route for those changes.
 4. For host-tools changes, finish C full CI, pin in reviewed P, then pass
@@ -557,23 +568,13 @@ Draft publication and public convergence are separate checks: a successful Worke
 
 ## Smoke
 
-Require a schema-2 host proof and schema-1 pre-open receipt with 33 ordered true checks for
-identity/settings, DB `SELECT 1`, private-TLS API/web, headers/CSP and closed-gate state.
-Bind `https://old-sparky.com:8443` to `127.0.0.1`, its certificate and readiness digest.
-Read requested systemd fields with `show --all`; missing fields fail closed. Match `PLATFORM_ENV_FILE`,
-`PLATFORM_SHARED_DIR` and `PLATFORM_RUNTIME_SERVICE` in unit/process env (web also `NODE_ENV=production`); allow no env-file directives or drop-ins.
-API/worker cwd at candidate root and web cwd at candidate `.next/standalone/server.js`'s directory. Any `DropInPaths` is drift: abort; correct it only with unchanged effective `MemoryMax=1G` before and after.
-The renderer accepts one exact 18-directive source block and changes only `satisfy any` to `satisfy all`; the gate rejects extras/server-level `auth_request` and leaves source vhost bytes unchanged.
-The receipt binds API live/ready/fixed-root, bounded web/static, worker readiness, final config and timers.
+Require a schema-2 host proof and schema-1 pre-open receipt with 33 ordered true checks for identity/settings, DB `SELECT 1`, private-TLS API/web, headers/CSP and closed-gate state.
+Bind `https://old-sparky.com:8443` to `127.0.0.1`, its certificate and readiness digest. Read requested systemd fields with `show --all`; missing fields fail closed.
+Match `PLATFORM_ENV_FILE`, `PLATFORM_SHARED_DIR` and `PLATFORM_RUNTIME_SERVICE` in unit/process env (web also `NODE_ENV=production`); allow no env-file directives/drop-ins. API/worker cwd must be candidate root and web cwd candidate `.next/standalone/server.js`'s directory. Any `DropInPaths` is drift: abort; correct only with unchanged effective `MemoryMax=1G` before/after.
+The renderer accepts one exact 18-directive source block and changes only `satisfy any` to `satisfy all`; the gate rejects extras/server-level `auth_request`, leaves source vhost bytes unchanged, and binds API live/ready/fixed-root, bounded web/static, worker readiness, final config and timers in the receipt.
 
-After open, public-edge GETs and worker drains are monitors; they do not replace
-pre-open proof or prove completion. Cloudflare may serve old bytes during cache
-convergence; drain is cleanup and replay cannot claim completion. Rollback
-checks belong to [production rollback](production-rollback-runbook.md#preflight-and-smoke).
-Require the exact final marker only after host proof, gate opening and commit:
-`RELEASE_DEPLOY schema=1 status=passed
-class=candidate-gated-deployment release_slug=<exact-slug>
-source_sha=<exact-full-SHA>`.
+After open, public-edge GETs and worker drains are monitors; they do not replace pre-open proof or prove completion. Cloudflare may serve old bytes during cache convergence; drain is cleanup and replay cannot claim completion. Rollback checks belong to [production rollback](production-rollback-runbook.md#preflight-and-smoke).
+Require the exact final marker only after host proof, gate opening and commit: `RELEASE_DEPLOY schema=1 status=passed class=candidate-gated-deployment release_slug=<exact-slug> source_sha=<exact-full-SHA>`.
 
 ## Nginx-only changes
 
@@ -581,20 +582,14 @@ Nginx routing belongs to fixed C. Before stopping, C binds the dedicated no-drop
 
 ## Rollback
 
-Use the [production rollback runbook](production-rollback-runbook.md) for the
-local-first host check, database compatibility review, guarded dry run and
-apply, interrupted-transaction recovery, post-rollback smoke, and separate
-source-control revert. Rollback changes application pointers only; it does not
-downgrade Alembic. Never bypass a missing or mismatched rollback receipt,
-dependency-freeze proof, lock or target identity.
+Use the [production rollback runbook](production-rollback-runbook.md) for the local-first host check, database compatibility review, guarded dry run/apply, interrupted-transaction recovery, post-rollback smoke and source-control revert. Rollback changes application pointers only; it does not downgrade Alembic. Never bypass a missing or mismatched rollback receipt, dependency-freeze proof, lock or target identity.
 
 Only a successful exact-SHA Security run for current `dev` deploys automatically; stale successes are ignored, and failed or missing gates stop before production effects.
 
 ## Special release contours (open only when applicable)
 
-- CSP candidate/enforcement changes, candidate browser suite, explicit production browser/UserQA diagnostics, optional Turnstile diagnostics, AppArmor Chromium sandbox and post-open CSP observation: [`csp-live-qa-runbook.md`](csp-live-qa-runbook.md).
-- Live public browser workflows follow [`test-suite-governance.md`](test-suite-governance.md). Use the dedicated server wrapper over SSH; never run production Playwright on GitHub.
-  CI hermetic and live-QA builders share pinned browser archives; update mirrors only after exact size/SHA-256 match, preserving redirect/hash checks.
+- CSP candidate/enforcement, candidate browser suite, production browser/UserQA, Turnstile, AppArmor Chromium sandbox and post-open CSP observation: [`csp-live-qa-runbook.md`](csp-live-qa-runbook.md).
+- Live public browser workflows follow [`test-suite-governance.md`](test-suite-governance.md). Use the dedicated server wrapper over SSH; never run production Playwright on GitHub. CI and live-QA builders share pinned browser archives; update mirrors only after exact size/SHA-256 match and preserve redirect/hash checks.
 - Backup/restore: [`backup-restore-runbook.md`](backup-restore-runbook.md).
 - Security policy and CSP ownership: [`security-runbook.md`](security-runbook.md).
 - Incident response: [`incident-response.md`](incident-response.md).

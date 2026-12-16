@@ -1350,23 +1350,52 @@ def _dispatch_deterministic(gate_id: str, arguments: Sequence[str]) -> int:
             timeout_seconds=_backend_catalog_module().CONTOUR_TIMEOUT_SECONDS[gate_id],
         )
     if gate_id == "release-runtime":
-        if arguments:
-            raise VerificationError("release-runtime does not accept extra arguments.")
+        output_paths: dict[str, str] = {}
+        index = 0
+        while index < len(arguments):
+            option = arguments[index]
+            if option not in {"--manifest", "--summary"} or index + 1 >= len(arguments):
+                raise VerificationError(
+                    "release-runtime accepts only --manifest and --summary output paths."
+                )
+            if option in output_paths:
+                raise VerificationError(f"release-runtime received duplicate {option}.")
+            value = arguments[index + 1]
+            expected_name = "manifest.json" if option == "--manifest" else "summary.json"
+            if Path(value).as_posix() != f"ci-backend/release-runtime/{expected_name}":
+                raise VerificationError(
+                    f"release-runtime {option} must target its canonical component artifact path."
+                )
+            output_paths[option] = value
+            index += 2
+        if output_paths and set(output_paths) != {"--manifest", "--summary"}:
+            raise VerificationError(
+                "release-runtime requires both --manifest and --summary output paths."
+            )
         _require_backend_privileged_root()
         child_env, resource_settings = _validated_privileged_environment()
 
         def timeout_cleanup() -> None:
             _cleanup_timed_out_backend_privileged_resources(resource_settings)
 
+        runner_arguments = [
+            "--contour",
+            "backend-privileged",
+            "--component-id",
+            "release-runtime",
+            "--focused",
+            *RELEASE_RUNTIME_TEST_IDS,
+        ]
+        if output_paths:
+            runner_arguments.extend(
+                ("--manifest", output_paths["--manifest"], "--summary", output_paths["--summary"])
+            )
         return _run(
             gate_id,
             [
                 _privileged_runner_python(child_env),
                 _tool("platform_test_runner.py"),
-                "--contour",
-                "backend-privileged",
-                "--focused",
-                *RELEASE_RUNTIME_TEST_IDS,
+                *runner_arguments,
             ],
             env=child_env,
             timeout_seconds=600,

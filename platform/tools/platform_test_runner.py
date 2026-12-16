@@ -77,6 +77,11 @@ except ModuleNotFoundError:  # Import as tools.platform_test_runner in tests.
         verification_resource_lock,
     )
 
+try:  # Script execution from platform/tools.
+    from platform_verify import RELEASE_RUNTIME_TEST_IDS
+except ModuleNotFoundError:  # Import as tools.platform_test_runner in tests.
+    from tools.platform_verify import RELEASE_RUNTIME_TEST_IDS  # type: ignore[no-redef]
+
 
 TEST_ENV_CONTOURS = frozenset((BACKEND_AGGREGATE, *BACKEND_CONTOURS))
 TEST_RESOURCE_CONTOURS = frozenset(
@@ -855,6 +860,30 @@ def _selector_matches(test_id: str, selector: str) -> bool:
     return test_id == selector or test_id.startswith(selector + ".")
 
 
+def _runtime_duplicate_owner(contour: str, shard: str | None) -> bool:
+    """Recognize the workflow-only split that is paired with release-runtime."""
+
+    owner = os.environ.get("PLATFORM_RUNTIME_DUPLICATE_OWNER", "")
+    if not owner:
+        return False
+    if owner != "release-runtime":
+        raise SystemExit("LOCAL GATE BLOCKED: invalid runtime duplicate owner")
+    source_sha = os.environ.get("GITHUB_SHA", "")
+    if (
+        os.environ.get("GITHUB_ACTIONS") != "true"
+        or not os.environ.get("GITHUB_EVENT_NAME")
+        or not os.environ.get("GITHUB_REF")
+        or os.environ.get("RUNNER_OS") != "Linux"
+        or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"
+        or len(source_sha) != 40
+        or any(character not in "0123456789abcdef" for character in source_sha.lower())
+    ):
+        raise SystemExit("LOCAL GATE BLOCKED: runtime duplicate ownership is not workflow-bound")
+    if contour != "backend-privileged" or shard != "remaining":
+        raise SystemExit("LOCAL GATE BLOCKED: runtime duplicate ownership is valid only for remaining shard")
+    return True
+
+
 def _select_cases(
     contour: str,
     selectors: Sequence[str],
@@ -871,6 +900,14 @@ def _select_cases(
         if shard is not None
         else cases_for_contour(contour, all_cases)
     )
+    if _runtime_duplicate_owner(contour, shard):
+        owned_ids = {case.test_id for case in owned}
+        runtime_ids = set(RELEASE_RUNTIME_TEST_IDS)
+        if len(runtime_ids) != len(RELEASE_RUNTIME_TEST_IDS) or not runtime_ids <= owned_ids:
+            raise SystemExit(
+                "CATALOG CONTRACT FAIL: release-runtime IDs are not uniquely owned by remaining shard"
+            )
+        owned = tuple(case for case in owned if case.test_id not in runtime_ids)
     if not selectors:
         return owned
     selected: list[TestCase] = []
@@ -1014,13 +1051,22 @@ def _write_progress_json(path: Path, payload: dict[str, object]) -> None:
 
 
 def _manifest(
-    cases: Sequence[TestCase], contour: str, shard: str | None = None
+    cases: Sequence[TestCase],
+    contour: str,
+    shard: str | None = None,
+    component_id: str | None = None,
 ) -> dict[str, object]:
     ordered_cases = sorted(cases, key=lambda case: case.test_id)
     return {
         "schema": 1,
         "contour": contour,
         **({"shard": shard} if shard is not None else {}),
+        **({"component": component_id} if component_id is not None else {}),
+        **(
+            {"source_sha": os.environ.get("GITHUB_SHA", "")}
+            if component_id == "release-runtime"
+            else {}
+        ),
         "aggregate": contour == BACKEND_AGGREGATE,
         "serial": contour in {BACKEND_AGGREGATE, "backend-integration", "backend-privileged"},
         "tests": [
@@ -1046,6 +1092,7 @@ def _summary(
     elapsed_ms: float,
     status: str,
     shard: str | None = None,
+    component_id: str | None = None,
 ) -> dict[str, object]:
     timings = [] if result is None else [asdict(item) for item in result.timings]
     skipped = [] if result is None else sorted(result.skipped_ids)
@@ -1069,6 +1116,12 @@ def _summary(
         "schema": 1,
         "contour": contour,
         **({"shard": shard} if shard is not None else {}),
+        **({"component": component_id} if component_id is not None else {}),
+        **(
+            {"source_sha": os.environ.get("GITHUB_SHA", "")}
+            if component_id == "release-runtime"
+            else {}
+        ),
         "status": status,
         "tests_selected": len(cases),
         "tests_run": 0 if result is None else result.testsRun,
@@ -1120,7 +1173,9 @@ def _is_finite_nonnegative_number(value: object) -> bool:
         return False
 
 
-def verify_backend_components(component_dir: Path) -> dict[str, object]:
+def verify_backend_components(
+    component_dir: Path, *, runtime_required: bool = False
+) -> dict[str, object]:
     """Verify successful, exactly-once manifests for the backend DAG.
 
     This is deliberately a read-only aggregate operation.  It does not import
@@ -1149,12 +1204,19 @@ def verify_backend_components(component_dir: Path) -> dict[str, object]:
         f"{contour}:{shard}" if shard is not None else contour
         for contour, shard in expected_components
     )
+    if runtime_required:
+        expected_component_keys += ("release-runtime",)
     manifests_by_component: dict[str, tuple[Path, dict[str, object]]] = {}
     for path in manifest_paths:
         payload = _read_component_json(path)
         contour = payload.get("contour")
         shard = payload.get("shard")
-        key = f"{contour}:{shard}" if shard is not None else contour
+        component_id = payload.get("component")
+        key = (
+            component_id
+            if component_id is not None
+            else f"{contour}:{shard}" if shard is not None else contour
+        )
         if key not in expected_component_keys:
             raise ValueError(f"unexpected backend component manifest contour: {contour!r}")
         if key in manifests_by_component:
@@ -1166,18 +1228,57 @@ def verify_backend_components(component_dir: Path) -> dict[str, object]:
 
     component_ids: dict[str, set[str]] = {}
     component_summaries: dict[str, dict[str, object]] = {}
-    for contour, shard in expected_components:
-        component_key = f"{contour}:{shard}" if shard is not None else contour
+    all_cases_by_id = {case.test_id: case for case in all_cases}
+    runtime_id_set = set(RELEASE_RUNTIME_TEST_IDS)
+    if len(runtime_id_set) != len(RELEASE_RUNTIME_TEST_IDS):
+        raise ValueError("release-runtime test IDs are not unique")
+    for component_key in expected_component_keys:
+        if component_key == "release-runtime":
+            contour, shard = "backend-privileged", None
+            selected_cases = tuple(
+                all_cases_by_id[test_id]
+                for test_id in RELEASE_RUNTIME_TEST_IDS
+                if test_id in all_cases_by_id
+            )
+            if tuple(case.test_id for case in selected_cases) != RELEASE_RUNTIME_TEST_IDS:
+                raise ValueError("release-runtime IDs are absent from the backend catalog")
+            expected_component_id = "release-runtime"
+        else:
+            contour, shard = (
+                tuple(component_key.split(":", 1))
+                if ":" in component_key
+                else (component_key, None)
+            )
+            selected_cases = (
+                cases_for_backend_privileged_shard(shard, all_cases)
+                if shard is not None
+                else cases_for_contour(contour, all_cases)
+            )
+            if runtime_required and component_key == "backend-privileged:remaining":
+                selected_cases = tuple(
+                    case for case in selected_cases if case.test_id not in runtime_id_set
+                )
+                if not runtime_id_set <= {
+                    case.test_id
+                    for case in cases_for_backend_privileged_shard(shard, all_cases)
+                }:
+                    raise ValueError("release-runtime IDs are not owned by the remaining shard")
+            expected_component_id = None
         manifest_path, manifest = manifests_by_component[component_key]
-        selected_cases = (
-            cases_for_backend_privileged_shard(shard, all_cases)
-            if shard is not None
-            else cases_for_contour(contour, all_cases)
-        )
         if manifest.get("schema") != 1 or manifest.get("aggregate") is not False:
             raise ValueError(f"invalid non-aggregate manifest for {component_key}")
+        if manifest.get("contour") != contour:
+            raise ValueError(f"manifest contour identity is inconsistent: {component_key}")
         if manifest.get("shard") != shard:
             raise ValueError(f"manifest shard identity is inconsistent: {component_key}")
+        if manifest.get("component") != expected_component_id:
+            raise ValueError(f"manifest component identity is inconsistent: {component_key}")
+        if component_key == "release-runtime":
+            source_sha = os.environ.get("GITHUB_SHA", "")
+            if len(source_sha) != 40 or manifest.get("source_sha") != source_sha:
+                raise ValueError(
+                    "release-runtime manifest source SHA does not match this workflow run"
+                )
         entries = manifest.get("tests")
         if not isinstance(entries, list):
             raise ValueError(f"manifest tests are missing for {contour}")
@@ -1201,8 +1302,11 @@ def verify_backend_components(component_dir: Path) -> dict[str, object]:
             summary.get("schema") != 1
             or summary.get("contour") != contour
             or summary.get("shard") != shard
+            or summary.get("component") != expected_component_id
         ):
             raise ValueError(f"invalid summary for {component_key}")
+        if component_key == "release-runtime" and summary.get("source_sha") != os.environ.get("GITHUB_SHA"):
+            raise ValueError("release-runtime summary source SHA does not match this workflow run")
         if summary.get("status") != "passed":
             raise ValueError(f"backend component did not pass: {contour}")
         for count_field in (
@@ -1409,6 +1513,8 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
         type=Path,
         help="verify backend component manifests without executing tests",
     )
+    parser.add_argument("--component-id", choices=("release-runtime",))
+    parser.add_argument("--runtime-required", action="store_true")
     parser.add_argument("--quiet", action="store_true")
     parser.add_argument("selectors", nargs="*")
     args = parser.parse_args(argv)
@@ -1422,6 +1528,14 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
         parser.error("--progress is valid only for executing the backend-privileged contour")
     if args.shard is not None and args.contour != "backend-privileged":
         parser.error("--shard is valid only for the backend-privileged contour")
+    if args.component_id is not None and (
+        args.contour != "backend-privileged"
+        or args.shard is not None
+        or tuple(args.focused or args.selectors) != RELEASE_RUNTIME_TEST_IDS
+    ):
+        parser.error("--component-id release-runtime requires its exact focused ID list")
+    if args.runtime_required and args.contour != BACKEND_AGGREGATE:
+        parser.error("--runtime-required is valid only for the backend aggregate")
     return args
 
 
@@ -1438,7 +1552,9 @@ def _run_contour(args: argparse.Namespace) -> int:
     if args.component_dir is not None:
         try:
             with _contour_deadline(args.contour):
-                aggregate = verify_backend_components(args.component_dir)
+                aggregate = verify_backend_components(
+                    args.component_dir, runtime_required=args.runtime_required
+                )
         except (ContourTimeout, ValueError) as exc:
             elapsed_ms = (time.perf_counter() - started) * 1000
             status = "timeout" if isinstance(exc, ContourTimeout) else "failed"
@@ -1494,7 +1610,10 @@ def _run_contour(args: argparse.Namespace) -> int:
             if args.list_ids:
                 for case in cases:
                     print(case.test_id)
-                _write_json(args.manifest, _manifest(cases, args.contour, args.shard))
+                _write_json(
+                    args.manifest,
+                    _manifest(cases, args.contour, args.shard, args.component_id),
+                )
                 return 0
             _privileged_preflight(
                 cases
@@ -1578,6 +1697,7 @@ def _run_contour(args: argparse.Namespace) -> int:
         elapsed_ms=elapsed_ms,
         status=status,
         shard=args.shard,
+        component_id=args.component_id,
     )
     payload["unexpected_skips"] = unexpected_skips
     if not payload["execution_complete"] and timeout_message is None:
@@ -1590,7 +1710,10 @@ def _run_contour(args: argparse.Namespace) -> int:
         payload["timeout_message"] = timeout_message
     if cleanup_error is not None:
         payload["cleanup_error"] = cleanup_error
-    _write_json(args.manifest, _manifest(cases, args.contour, args.shard))
+    _write_json(
+        args.manifest,
+        _manifest(cases, args.contour, args.shard, args.component_id),
+    )
     _write_json(args.summary, payload)
     print(
         "[TEST SUMMARY] "
