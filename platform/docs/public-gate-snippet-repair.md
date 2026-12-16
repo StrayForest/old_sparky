@@ -1,18 +1,18 @@
 # Fixed P1 public-gate snippet repair
 
-- Status: Operator procedure, available after audited C11 host-tools provisioning
+- Status: Operator procedure, available after audited C13 host-tools provisioning
 - Owner: Platform release operators
 - Last reviewed: 2026-12-16
 
 Use only for release `gha-49409072065-1-1b3b150bd0b6` when the exact root-owned
 mode-0644 closed snippet is the sole disk drift. The provisioning receipt's
 `target_sha` is the deployable P source authenticated by its successful Security
-run; `host_tools_sha` is the separate reviewed C11 source installed as the
+run; `host_tools_sha` is the separate reviewed C13 source installed as the
 generation. This action does not replay a deployment or alter release receipts.
 
 ## Preconditions
 
-1. Complete ordinary C11 host-tools provisioning and retain its successful
+1. Complete ordinary C13 host-tools provisioning and retain its successful
    `HOST_TOOLS_PROVISION` marker, exact `host_tools_sha`, receipt path, and
    `receipt_sha256`. The receipt is root-owned mode 0600 under
    `/root/.oldsparky/host-tools-provision-<preflight-run-id>-<attempt>/`.
@@ -74,6 +74,7 @@ if len(receipt_raw) > 1_000_000 or hashlib.sha256(receipt_raw).hexdigest() != di
 receipt = json.loads(receipt_raw)
 if (
     receipt.get("schema") != 1 or receipt.get("status") != "passed"
+    or host != "a632b30381542e3bc6519754fe5f262b1257f8dc"
     or receipt.get("target_sha") != target or receipt.get("host_tools_sha") != host
     or receipt.get("bundle_source_sha") != host or receipt.get("self_test") != "passed"
     or receipt.get("preflight_run_id") != preflight_id
@@ -304,20 +305,60 @@ snippet, supply alternate inputs, or retry outside the fixed precheck.
 After the repair command succeeds, run the already-installed Cloudflare
 maintenance unit through systemd. Its `ExecStart` is pinned by P1's immutable
 host-tools pin; do not invoke the updater script directly, reset its failure
-state, or reload Nginx by hand:
+state, or reload Nginx by hand. Run the following in the same shell session as
+the provisioning validation block above; it refuses if that validated C13
+identity is unavailable or changed:
 
 ```bash
+set -eu
+: "${HOST_TOOLS_DIR:?Run the provisioning validation block in this shell first}"
+: "${HOST_TOOLS_SHA:?Run the provisioning validation block in this shell first}"
+: "${MANIFEST_SHA256:?Run the provisioning validation block in this shell first}"
+: "${CAPABILITIES_SHA256:?Run the provisioning validation block in this shell first}"
+test "$HOST_TOOLS_SHA" = "a632b30381542e3bc6519754fe5f262b1257f8dc"
+test "$HOST_TOOLS_DIR" = "/opt/oldsparky/platform/shared/host-tools/$HOST_TOOLS_SHA"
+HOST_TOOLS_CONTRACT="$(/usr/bin/python3.12 -I -B "$HOST_TOOLS_DIR/platform_workflow_remote_dispatch.py" host-contract "$HOST_TOOLS_SHA" "$MANIFEST_SHA256" "$CAPABILITIES_SHA256")"
+test "$HOST_TOOLS_CONTRACT" = "HOST_TOOLS_CONTRACT source_sha=$HOST_TOOLS_SHA generation=$HOST_TOOLS_SHA manifest_sha256=$MANIFEST_SHA256 capabilities_sha256=$CAPABILITIES_SHA256"
 sudo -n /usr/bin/systemctl start deadlock-cloudflare-ips.service
 sudo -n /usr/bin/systemctl show deadlock-cloudflare-ips.service \
   --property=Result --property=ExecMainCode --property=ExecMainStatus \
   --property=ActiveState --property=SubState --property=MainPID \
   --property=ControlPID --property=ControlGroup
+sudo -n /usr/bin/systemctl list-jobs --no-legend --no-pager
+sudo -n /usr/sbin/nginx -t
+sudo -n /usr/bin/python3.12 -I -B - "$HOST_TOOLS_DIR/platform_nginx_public_gate.py" <<'PY'
+import json
+import runpy
+import sys
+
+helper = runpy.run_path(sys.argv[1])
+certificate_reader = helper["_origin_certificate_der"]
+request = helper["_https_response"]
+certificate = certificate_reader()
+root_status, _, _ = request("127.0.0.1", "/", certificate)
+live_status, live_body, _ = request(
+    "127.0.0.1", "/api/v1/health/live", certificate,
+)
+try:
+    live = json.loads(live_body.decode("utf-8"))
+except (UnicodeError, json.JSONDecodeError) as exc:
+    raise SystemExit("origin API health response is invalid") from exc
+if (
+    root_status != 200 or live_status != 200
+    or not isinstance(live, dict) or live.get("status") != "ok"
+    or live.get("service") != "deadlock-platform-api"
+):
+    raise SystemExit("public origin health check failed")
+print("P1 origin health: ok")
+PY
 ```
 
 Continue only when the service reports `Result=success`, `ExecMainCode=1`,
 `ExecMainStatus=0`, `ActiveState=inactive`, `SubState=dead`, zero `MainPID` and
-`ControlPID`, and an empty `ControlGroup`; also require an empty systemd job
-queue, `nginx -t` success, and the public origin remains healthy. These checks
+`ControlPID`, and an empty `ControlGroup`; require no rows from
+`systemctl list-jobs --no-legend --no-pager`, successful `nginx -t`, and the exact loopback origin/API health
+result above. The Python check loads only the manifest-verified C13 generation
+and pins the served certificate before requesting the local vhost. These checks
 establish a successful run of the pinned updater before the next release's
 strict runtime proof. If start or any check fails, stop and retain the repair
 output and unit status for the release operator. Do not retry, reset failure
