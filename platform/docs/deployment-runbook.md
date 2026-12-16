@@ -2,25 +2,56 @@
 
 - Status: Active how-to
 - Owner: Production operator
-- Last reviewed: 2026-12-11
+- Last reviewed: 2026-12-15
 
 Use this document for the normal immutable release path. CSP mode changes and production browser/live-user evidence are intentionally isolated in [`csp-live-qa-runbook.md`](csp-live-qa-runbook.md); do not load that document for routine releases.
 
 ## Preconditions
 
-1. Start from a clean, reviewed commit; release metadata records its exact GitHub target SHA.
-2. Push it to `dev`; record the exact Security run ID/attempt/SHA and verify its classifier is full, deployable and
-   non-fallback for this normal app release. Global-guidance routes do not qualify; documented recovery, bootstrap,
-   candidate and docs routes use their own procedures.
-3. For a host-tools closure change, finish C full CI, then pin C in reviewed P. Run exact-P Security and the separate read-only `mode=preflight` before AUTO. Provisioning is authorized only after the original AUTO has terminally refused solely for missing C; see the exact sequence below. If host-tools are unchanged, retain and verify the installed pin.
-4. For an app release, the operator owns exactly one `operation=create` dispatch; AUTO never creates the backup. After exact Security PASS and any required P preflight, inspect for a successful receipt or active producer bound to the same Security run/attempt/SHA: reuse it or wait. Otherwise, with `dev` unchanged and the shared slot unowned, dispatch once using the [backup procedure](backup-restore-runbook.md#local-verified-backup). AUTO requires that exact restore-verified receipt before child dispatch. Strict docs-only reconciliation uses its separate no-backup proof path.
-   Narrow exception: if the original AUTO is already waiting on exact missing-**C** readiness, one source-bound create may run during that bounded wait only with the backup runtime already installed and all Security/current-`dev`/slot/helper checks passing. Let AUTO reach the authenticated terminal refusal before provisioning; follow the [host-tools ADR retry](adr/production-host-tools-provisioning.md#pre-child-fallback). This does not authorize provisioning from a live waiter or its artifact.
-5. Confirm disk and protected pointers; the child proves E-to-P compatibility before mutation. The production supervisor waits up to 120 seconds for the canonical release lock before its single callback; a timeout fails closed. A `release_supervise` lock marker with status 73 does not distinguish acquisition failure from callback status, so do not infer contention or retry that child. Local tests do not replace that exact-source proof; never manually deploy.
+1. Before merging a PR to `dev`, run the root-owned trusted pre-merge command
+   from the Git common directory against its exact head:
 
-For an operator-cancelled child before production deployment, retain the exact terminal attempt inventory proving no `Deploy production` job started or succeeded and host-verifier cleanup passed. Revalidate that the same target SHA is still `dev` and the active baseline is unchanged, then rerun the entire Security run with `gh run rerun <RUN_ID>` (never `--failed`). After the new attempt passes, create one fresh restore-verified backup bound to that Security run/attempt/SHA; let the automatic `workflow_run` AUTO verify it and dispatch its normal child. Never rerun AUTO or the child, partially rerun Security, or manually deploy. If cancellation, cleanup, source, baseline or absence of production writes is uncertain, stop and follow the [backup recovery procedure](backup-restore-runbook.md#local-verified-backup). For a separate AUTO terminal failure during its source-bound backup API proof, treat that Security/AUTO binding as spent. Its fixed diagnostic may include only a validated `api_http_status` number (or `unavailable`) or one of `api_transport=timeout|url_error|os_error`; the request URL, headers, token, body and exception text stay private. Preserve the exact terminal AUTO/job inventory. Before any new release attempt, verify the same `dev` SHA and active baseline, prove that child dispatch and production preflight/deploy did not run, and confirm there is no matching backup producer, receipt ambiguity or active shared-slot owner. Do not create a backup for the expired AUTO wait, rerun AUTO, rebind an old receipt, or dispatch a child. Correct the diagnosed API/environment cause, then use a reviewed meaningful `dev` commit to start a fresh full exact-SHA Security run. After that Security PASS, bind one new restore-verified backup to its exact run/attempt/SHA within the fresh AUTO proof wait; verify its receipt and let AUTO dispatch the normal child. If source, baseline, child/production absence or slot ownership cannot be proven, stop and use the [backup recovery procedure](backup-restore-runbook.md#local-verified-backup).
+   ```bash
+   /usr/bin/python3.12 -I -B \
+     /root/old_sparky/.git/oldsparky-release-prepush/platform_release_premerge.py \
+     --pull-request '<PR_NUMBER>' --candidate-sha '<PR_HEAD_SHA>'
+   ```
 
-GitHub's active `Protect dev` ruleset requires no PR approval, but prevents branch deletion/force-push; exact-SHA
-security/build and the automatic production chain remain mandatory release gates.
+   Read-only mode uses installed `/usr/bin/gh` for bounded API reads. It checks
+   the installed pin/validator, current `dev`, open PR, exact **E**/**B**/**M**
+   graph, successful Security attempt/status, classifier, route, gates and
+   jobs. PR code stays data-only. Require `status=ready`, exact **E**/**M**,
+   successful Security and `github_write_performed=false`. The post-guard
+   `pre-push` check binds remote `dev` as base and pushed SHA as candidate; a
+   matching archive-retention companion may be absent/pending, but ambiguity
+   refuses. After review, use `--merge`: it rechecks the latest tuple and merges
+   only the exact head, then verifies parents/tree. Keep branch protection;
+   don't retry ambiguous merges or use an administrative bypass.
+2. Start from a clean reviewed commit; release metadata records its exact GitHub target SHA.
+3. Push to `dev`; require exact-SHA Security and a full deployable, non-fallback
+   classifier for ordinary app releases. Follow the documented recovery,
+   bootstrap, candidate or docs route for those changes.
+4. For host-tools changes, finish C full CI, pin in reviewed P, then pass
+   exact-P Security and read-only `mode=preflight` before AUTO. Provision only
+   after authenticated missing-C refusal; otherwise verify the installed pin.
+5. The operator owns one attempt-bound `operation=create` backup; AUTO never
+   creates it. Reuse a matching receipt/producer or dispatch once after exact
+   Security/preflight, with unchanged `dev` and a free slot ([backup procedure](backup-restore-runbook.md#local-verified-backup)).
+   AUTO requires the restore-verified receipt; only strict docs-only no-op may
+   skip it. During AUTO's bounded missing-C wait, a source-bound create is
+   allowed only with backup runtime and all tuple/slot/helper checks; provision
+   only after terminal refusal ([host-tools retry](adr/production-host-tools-provisioning.md#pre-child-fallback)).
+6. Confirm disk/pointers; the child proves E-to-P compatibility before
+   mutation. The supervisor waits 120 seconds for the canonical lock. A
+   status-73 `release_supervise` marker is ambiguous; do not infer contention,
+   retry or deploy manually.
+
+For a cancelled pre-deploy child, prove no production job started and cleanup
+passed, verify `dev`/baseline, then rerun full Security (`gh run rerun <RUN_ID>`,
+never `--failed`) and bind a fresh backup. Never rerun AUTO/child. Uncertain
+writes or ownership require [backup recovery](backup-restore-runbook.md#local-verified-backup).
+An AUTO backup-API failure spends its binding: retain terminal evidence, prove
+no child/write/slot owner, fix the cause and start a fresh reviewed sequence.
 
 ## Normal production deploy through GitHub Actions
 
@@ -133,110 +164,40 @@ to `dev`. The chain is:
 
 ### Recovery-bootstrap baseline reconciliation
 
-This automatic-only path authenticates exact source/caller/parent attempts, the pinned host baseline and its deployment proof, plus first-parent ancestry to `dev`. Classification follows event ownership (the bundled live-QA installer stays full/runtime). Bootstrap-only is a verified no-op; deployable routes require canonical gates and exact-target runtime proof when sensitive. When reconciliation needs `baseline-runtime`, Auto dispatches it on the exact target; the guard verifies every canonical source Security gate, then the proof reuses them and must pass both runtime gates before its distinct status and receipt complete. Operators never dispatch this proof manually.
-When the internal proof run skips the privileged matrix at the job condition, GitHub reports one skipped job with the literal matrix expression in its name; the proof validator requires that single row. The source Security run remains bound to both expanded shard jobs and must pass both.
-The finalizer preserves push context. The exact root `AGENTS.md` is a non-artifact companion only when the remaining paths already form a recognized route; the manifest still binds the guide. Route selection preserves that underlying route, so recovery-bootstrap, candidate-packaging, storage and out-of-scope no-op rules remain intact. Candidate-packaging is a no-op only when the authenticated cumulative range is itself the closed packaging family; an app-bearing cumulative route follows the deployable release path. Unknown additional paths still trigger the fail-closed full fallback.
-
-Only marker-bound temporary ingress and lock files may precede comparison.
-Under both locks, the immutable supervisor checks tuple match, no pending
-transaction and unchanged `dev` before app artifact validation/extraction,
-candidate execution or protected writes. Cleanup removes only bound ingress.
-See the [baseline-reconcile ADR](adr/recovery-bootstrap-retained-abort.md#authenticated-baseline-reconciliation-for-bootstrap-only-source-ranges)
-and [host-tools provisioning ADR](adr/production-host-tools-provisioning.md).
+This automatic-only route binds exact source/caller attempts, pinned baseline
+and first-parent `dev` ancestry. Bootstrap-only is a no-op; deployable routes
+require canonical gates and any target runtime proof. The locked supervisor
+rechecks identity, pending state and `dev` before work or writes. Never dispatch
+its proof manually; see the [baseline-reconcile ADR](adr/recovery-bootstrap-retained-abort.md#authenticated-baseline-reconciliation-for-bootstrap-only-source-ranges)
+for route and finalizer rules.
 
 ### Non-deployable pull-request host-tools candidate
 
-The default-branch `Platform host-tools candidate` workflow is evidence-only.
-It starts from a completed successful `Platform security and build`
-`workflow_run` for one open, non-draft same-repository pull request targeting
-`dev`; it is not a manual install or deployment entrypoint.  The workflow
-checks out validators from an immutable trusted `dev` commit **T**, reads the
-pull-request head **E** only as data, resolves the pinned host-tools
-generation **C** from **E**, and requires the current base to be a strict
-ancestor of **E** while `C ∈ reachable(E) \ reachable(base)`. This accepts a
-merge-sync of current `dev` before a PR introduces **C**, but rejects a
-generation already reachable from current `dev`; the exact pinned closure is
-also required. Candidate source is never executed, imported or compiled.
+The trusted `Platform host-tools candidate` workflow is evidence-only for an
+open, non-draft same-repository PR targeting `dev`. It runs validators from
+trusted `dev`, treats PR head **E** only as data, and emits a closed,
+non-deployable artifact only for a novel pinned generation **C**. Production
+does not consume its artifact prefix. Never use it to dispatch, provision or
+deploy; see the [trusted PR candidate contract](adr/production-host-tools-provisioning.md#trusted-pull-request-candidate-handoff)
+for the exact source, ancestry, artifact and refusal rules.
 
-Before attestation and again before upload it revalidates the exact security
-run/attempt, PR number, head SHA/ref, base SHA/ref and canonical repository.
-It attests only the deterministic inner bundle and read-backs both the
-candidate and evidence artifact envelopes with bounded digest, size and
-closed-member checks.  The evidence receipt is explicitly non-deployable;
-production workflows do not consume either `platform-host-tools-candidate-*`
-artifact prefix.  If this workflow fails, do not retry with a manual dispatch,
-host access or production release; investigate the exact run and PR state.
+The trusted finalizer sets status only for the exact attempt. If absent, inspect
+that run after five minutes; an authorized maintainer may post failure only.
+Never post success manually.
 
-The security workflow also has a separate `workflow_run` status finalizer. It
-uses only `statuses: write`, no checkout or secrets, and always overwrites the
-`platform-security-build` context for the completed run's exact `head_sha` and
-`/attempts/<run_attempt>` URL. Only a `success` conclusion publishes the fixed
-description `Platform security and build passed`; every other conclusion is a
-failure with the fixed description `Platform security or build failed`.
-Because the write is idempotent and does not inspect older statuses, repeated
-or superseded attempts cannot preserve a stale result. GitHub may suppress the
-`workflow_run` event during an outage or force-cancel; the bounded operator
-recovery is to wait five minutes, then inspect the exact run and commit status.
-If the status is still pending, an authorized repository maintainer may post a
-failure status for that exact SHA with `gh api
-repos/StrayForest/old_sparky/statuses/<sha> -f state=failure -f
-context=platform-security-build`; never post success manually.
+The internal `baseline-runtime` proof binds status to the latest attempt; never
+post it manually ([baseline-reconcile ADR](adr/recovery-bootstrap-retained-abort.md#authenticated-baseline-reconciliation-for-bootstrap-only-source-ranges)).
 
-The internal `baseline-runtime` proof uses the authenticated `workflow_dispatch`
-finalizer. After exact run/attempt/SHA identity is established, any terminal
-validation error posts failure only after rechecking that attempt is still
-latest. The proof waiter selects statuses only for that attempt URL. Matching
-failure ends the proof; pre-authentication errors or an unsafe/unavailable
-status write leave the marker absent and hit the bounded 10-minute fail-closed
-wait. Never post this status manually.
+The dispatch guard validates closed inputs before host access and SSH handoff;
+unknown or leftover exports fail closed.
 
-The bounded ASCII input guard validates dispatch mode/profile, target SHA,
-artifact directory, exact `gha-<run_id>-<run_attempt>-<first 12 lowercase
-target-SHA characters>` slug, positive decimal classifier IDs/attempts and
-`web_compression=enabled|disabled` before host access or secret setup. The
-builder adds no timestamp; filename, archive metadata and supervisor retain the
-slug. SSH carries it only in a mode-600 JSON handoff revalidated by the fixed
-dispatcher. Cleanup evidence uses a closed public schema; unknown, symlinked,
-special or leftover export entries fail the workflow.
+Production SSH requires pinned host keys; fresh scans and `known_hosts` share
+a fail-closed parser with no TOFU fallback. See the [security runbook](security-runbook.md).
 
-On `ubuntu-latest`, the candidate builder uses setup-python 3.12 from a
-validated private root-owned copy for its venv and canonical build, not runner
-system Python.
-
-Every production SSH boundary validates fresh scanner output and pre-existing
-`known_hosts` files with the same parser. Fresh scans get two visible attempts;
-each attempt is a fresh mode-600 file, bounded by an outer
-four-second timeout and `ssh-keyscan -T 3`, and accepts exactly one nonblank,
-noncomment record with the exact host token, `ssh-ed25519` type and pinned
-SHA-256 fingerprint. OpenSSH 10.2 emits its version banner as a stdout comment (9.6 emitted it on stderr);
-parsing ignores only blank/comment lines. Malformed, multiple or mismatched key records fail closed.
-The 0.5-second backoff keeps the total acquisition budget at most 8.5 seconds. On failure,
-diagnostics report only the scanner status, line/record counts and validation
-booleans; they never print the host token or key material. Strict host-key
-checking remains enabled and no TOFU or fallback path is permitted.
-
-Do not manually dispatch the deploy workflow for a normal `dev` push. Observe
-the automatic chain and wait for the exact target SHA to finish:
+Do not manually dispatch normal deployment. Monitor the exact target SHA:
 
 ```bash
-gh run list \
-  --repo StrayForest/old_sparky \
-  --workflow platform-security.yml \
-  --branch dev \
-  --limit 5
-
-gh run list \
-  --repo StrayForest/old_sparky \
-  --workflow platform-production-autodeploy.yml \
-  --branch dev \
-  --limit 5
-
-gh run list \
-  --repo StrayForest/old_sparky \
-  --workflow platform-production-deploy.yml \
-  --branch dev \
-  --limit 5
-
+gh run list --repo StrayForest/old_sparky --branch dev --limit 10
 gh run watch <run-id> --repo StrayForest/old_sparky --exit-status
 ```
 
@@ -244,40 +205,29 @@ The deploy workflow checks out the exact commit, builds the release and wheelhou
 
 For a failed candidate gate, inspect only `/var/tmp/oldsparky-release-diagnostics/<run-id>-<attempt>/candidate.json` and `candidate.stderr`. Bind the metadata to the exact child run/attempt/source/slug and require `capture_state=complete`, `stderr_truncated=false`, and at most 65,536 stored stderr bytes before interpreting it. The closed `RELEASE_DEPLOY_DIAG` stages are `archive_checksum`, `acceptance_binding`, `quiet_preflight`, and `public_gate_close`. The last has phases `tool_missing_or_unsafe`, `transaction_parse`, `gate_receipt_parse`, `close`, `bind`, or `verify`; the opt-in `RELEASE_GATE_DIAG` phase further identifies the helper boundary (`close_precondition`, `transaction_precondition`, `close_receipt_parse`, `close_transaction_binding`, `active_vhost_validation`, `nginx_generation_inventory`, `close_intent_write`, `snippet_write`, `maintenance_vhost_write`, `nginx_config_test`, `maintenance_dump_check`, `nginx_generation_replace`, `closed_generation_verify`, `closed_receipt_write`, `verify_closed_precondition`, or `verify_closed_generation`). These markers identify where the check failed, not whether partial gate changes occurred. `RELEASE_GATE_PRIVATE_DETAIL` contains a bounded base64 detail captured only in the root-owned, mode-0600 host diagnostic file; decode it only from that exact private capture and never copy it to a public job log or report. Missing, duplicate, malformed or truncated diagnostics remain unknown; preserve host-local files privately and do not infer mutation state from a missing marker. Do not replay `close` or `verify-closed` manually; follow the transaction recovery procedure for the recorded phase and verify current gate/systemd state using its read-only checks. Candidate-stage phases are `stage_candidate_precondition`, `stage_candidate_binding`, `stage_candidate_acceptance`, `stage_candidate_config`, `stage_nginx_config_test`, `stage_nginx_effective_dump`, `stage_nginx_reload`, `stage_nginx_worker_drain`, `stage_closed_origin_probe`, `stage_private_origin_probe`, and `stage_receipt_write`; they appear only in the bound root-owned capture. Missing phase means unknown: preserve the transaction and do not replay `stage-candidate-public` or `verify-closed`. Rollback `prepared` accepts a candidate vhost only after exact forward receipt/journal, P acceptance/release, rendered/installed Nginx files and closed gate revalidate; otherwise maintenance checks remain.
 
-Archives may carry `deploy/python-venv-policy.json` (`schema: 1`) with `transition: require_proven_reuse` or explicit `require_fresh_venv`.
-`require_proven_reuse` keeps strict shared-venv proof, rejects dependency-skip requests and requires `max(5 GiB, ceil(10% of filesystem)) + 128 MiB` free; proof or space failure aborts before replacement or pointer changes. The source-bound normal release updates the reviewed systemd templates with the candidate; the exact-SHA Security gate and automatic deployment chain remain required. Do not pass one-off threshold overrides or install the unit outside that chain.
-`require_fresh_venv` is explicit for a reviewed dependency upgrade only and never follows a failed reuse proof. It requires `RELEASE.json.python_venv_install_evidence` with `schema=1`, `builder_allocated_bytes` (1 byte–1 GiB), `wheelhouse_expanded_bytes` (1 byte–4 GiB), `host_overhead_bytes=134217728` and a 64-character lowercase `inputs_sha256`.
-The dnspython security update to 2.9.2 changes the locked runtime freeze, so its candidate uses this explicit transition instead of attempting to prove reuse of the prior dependency set. The canonical release build must produce the measured evidence for the exact updated lock and wheelhouse; the installer does not fall back to reuse if fresh-install preconditions fail. Restore `require_proven_reuse` in a later reviewed release after this dependency transition is complete.
-The input digest binds exact requirements, lock, freeze and wheelhouse manifest bytes; expanded wheelhouse size is the sum of ZIP member sizes. After extraction, a `require_fresh_venv` release must retain the base floor plus measured builder allocation, expanded wheels and the additional 128 MiB; `f_bavail` already includes the outer artifact, bootstrap candidate and old venv. Bootstrap admission checks before quiescence even when the browser provider is reused: `f_bavail * f_frsize >= _provider_disk_floor(f_blocks * f_frsize) + projected_provider_copy_bytes + _artifact_stage_reserve(artifact, release) + HOST_FREE_SPACE_LEAD_BYTES`. `_provider_disk_floor` is `max(5 GiB, ceil(10% of total))` plus the existing free-space lead. `_artifact_stage_reserve` always counts block-rounded archive expansion and adds the source-bound builder allocation, expanded wheelhouse and declared host overhead from `RELEASE.json` only for `require_fresh_venv`; `require_proven_reuse` does not reserve a new venv. The provider-copy projection is zero for a reused browser provider and included once only when a candidate-owned provider copy is needed. Bootstrap preflight requires the exact canonical install-policy schema and fails closed on a missing or unknown policy. Both reserve terms report through `runtime_preflight_capacity`, so the marker alone cannot identify which capacity term failed; recompute from the exact child's authenticated artifact and `RELEASE.json`, and do not infer bytes from the marker or retry the release. Collect host evidence with `gh workflow run platform-production-storage-diagnostics.yml --repo StrayForest/old_sparky --ref dev -f expected_sha=<exact-active-source-sha>` and review the exact `run-retention-preview` plan in the [operations runbook](operations-runbook.md#retention-and-disk-safety). Cleanup must follow its reviewed storage-maintenance procedure after the failed transaction is reconciled, with current/previous releases, backups and installed pins protected. Preserve evidence and never remove paths manually to make the check pass.
+Archives may carry `deploy/python-venv-policy.json` with `require_proven_reuse`
+or explicit `require_fresh_venv`. Reuse proof/space refusal aborts before
+replacement; fresh venv is only for a reviewed dependency change, with bounded
+builder/wheelhouse evidence and no reuse fallback. Preserve the base free-space
+floor plus measured allocations; never override thresholds or prune manually.
+For a capacity refusal, use the exact-target storage diagnostics and reviewed
+cleanup procedure in the [operations runbook](operations-runbook.md#retention-and-disk-safety).
 Fresh install disables pip cache, puts `TMPDIR` inside the new venv, caps actual venv allocation at builder allocation plus 128 MiB and rechecks the base floor before transaction exchange. The old venv and rollback snapshot remain protected through activation.
 Missing policy retains legacy behavior only for historical artifacts; neither explicit policy falls back after proof or capacity failure. Strict reuse follows a bounded, cycle-checked unchanged-release chain when no origin receipt exists, then writes an exclusive root-owned mode-`0600` receipt binding releases, shared-venv device/inode, freeze, wheelhouse and activation digests; later unchanged releases validate it without retaining the origin.
 
-The production Alembic wrapper keeps the exact `upgrade head` allowlist. Its
-candidate-bound read-only revision check runs under quiesced locks before
-catalog recovery, per the [migration guard ADR](adr/candidate-forward-migration-guard.md).
-Before quiescence or gate close, the controller validates the authenticated target archive against its expected source and requires the candidate migration guard and recovery helper plus the six systemd/logging source files as nonempty regular mode-`0644` members. The no-database Alembic-controller preflight validates flat trusted-C helper paths, shared runtime and exact candidate path. Migration helpers remain candidate-bound and are checked again after staging and transaction identity binding before services stop or database work begins. The systemd installer receives both `$CANDIDATE/deploy/systemd` and `$CANDIDATE/deploy`; its flat host-tools directory is never a release-source fallback. A failed archive or controller preflight aborts before quiescence; an installer failure emits only the existing bounded `class=layout stage=runtime_prepare` marker. Do not stage or retry it manually.
-The helper acts only when `alembic_version` is `20260901_0050` and the
-historical 0051 table exists. It validates table/constraints, backfills the
-projection idempotently and repairs only invalid concurrent indexes before
-stamping 0051. Wrong definitions/tables or incompatible schema fail closed.
-Revision `20260913_0053` applies the same repair forward for databases at
-0051/0052; no downgrade or automatic reversal occurs.
+The production Alembic wrapper allows only `upgrade head`; its candidate-bound
+revision check and repair path are read-only until their receipt-bound phase.
+The migration guard validates authenticated candidate helpers and source files
+before quiescence. It repairs only the reviewed partial-0051 states and never
+downgrades. See the [migration guard ADR](adr/candidate-forward-migration-guard.md).
 
-The migration wrapper has a bounded 300-second outer operation deadline that
-covers preflight, partial-0051 repair and the final `upgrade head` command. The
-checked-in Alembic environment applies 30-second asyncpg connect and command
-bounds plus PostgreSQL `statement_timeout` and `lock_timeout` to each
-`current`, `heads` and `upgrade` command; recovery and preflight engines use
-the same settings. Strict environment overrides may only remain within this
-bounded contract; these are defense-in-depth within the same operation boundary. A timeout exits
-nonzero (124 from `timeout(1)`) while retaining the durable
-`migration-pending` receipt; operators must inspect the database and resume or
-abort through the release state machine rather than retrying or downgrading.
+Migration is bounded to 300 seconds overall, with 30-second database command,
+connect, statement and lock limits. A timeout retains `migration-pending`;
+inspect and resume or abort through the release state machine, never retry or
+downgrade.
 
-The read-only health gate budgets four 10-second service probes, one 5-second
-loopback readiness probe and one 10-second certificate probe (55 seconds),
-with a 35-second margin in the systemd unit (`TimeoutStartSec=90s`). A timeout
-is a failed health result, never a successful readiness signal.
+The read-only health gate has a 55-second probe budget inside
+`TimeoutStartSec=90s`; timeout is failure, never readiness.
 
 ### Manual workflow fallback
 
@@ -324,13 +274,10 @@ checks stay strict. It never writes. Installer regenerates envs; post-smoke stay
 
 ### Service preflight recovery
 
-Use the existing web-only recovery if `deadlock-web` is inactive/unhealthy, or
-measured post-QA web memory pressure tripped the unchanged 1 GiB backup guard.
-Do not weaken the guard or invoke the release installer. The operator-only
-workflow takes the canonical release lock, refuses a pending transaction,
-restarts only web and verifies HTTP 200; follow the [service recovery
-runbook](service-recovery-runbook.md) for no-activity, exact-identity and
-pre/post memory/readiness checks:
+Use this only if `deadlock-web` is unhealthy or exceeded the unchanged 1 GiB
+post-QA memory guard. The locked workflow refuses pending work, restarts only
+web and verifies HTTP 200. Do not weaken the guard or run an installer; follow
+the [service recovery runbook](service-recovery-runbook.md) for proof details.
 
 ```bash
 gh workflow run platform-production-service-recovery.yml \
@@ -339,9 +286,8 @@ gh workflow run platform-production-service-recovery.yml \
   -f confirmation=RECOVER-DEADLOCK-WEB
 ```
 
-After the recovery workflow passes, repeat the production deploy for the same
-reviewed `dev` HEAD using the explicit operator fallback, with the reason that
-the automatic deploy was stopped by the service preflight:
+After recovery, deploy the same reviewed `dev` SHA with this explicit fallback
+and its exact successful Security run/attempt:
 
 ```bash
 gh workflow run platform-production-deploy.yml \
@@ -353,14 +299,11 @@ gh workflow run platform-production-deploy.yml \
   -f classifier_run_attempt=<SECURITY_RUN_ATTEMPT>
 ```
 
-Use the `run_id` and `run_attempt` from the exact completed successful
-`Platform security and build` push run for the same `dev` SHA. The deploy
-workflow queries that run's workflow identity, event, branch, SHA, completion
-and conclusion, then requires the `platform-security-build` status to point to
-the same run URL; a missing, stale or mixed-attempt pair is rejected.
-
-The web mode above does not change the active release, database, Redis, Nginx configuration or application data. Failures emit only a closed `RECOVERY_FAILURE` stage and optional fixed class; raw remote stdout/stderr are deleted by the runner.
-Use that bounded marker with the retained transaction receipt and systemd journal; do not retry or weaken preflight until the exact failure stage is verified. For API/worker-only recovery on the current immutable release, follow the [service recovery runbook](service-recovery-runbook.md). For exact, source-bound bytecode-only drift in the active LiveQA payload, use the [payload repair runbook](liveqa-payload-repair-runbook.md). Every new release still needs the automatic chain, source-bound backup and candidate acceptance; explicit Public/UserQA diagnostics do not substitute for those gates.
+The workflow rechecks run identity and commit status. Web recovery does not
+change the active release, data or Nginx; use its bounded failure marker with
+the receipt/journal. For API/worker recovery, follow the [service recovery runbook](service-recovery-runbook.md);
+for LiveQA bytecode drift, use [payload repair](liveqa-payload-repair-runbook.md).
+New releases still need automatic deployment, backup and candidate acceptance.
 
 ## Release state, activation and recovery
 
@@ -415,6 +358,64 @@ If no complete `RELEASE_DEPLOY` marker is accepted, it emits
 `dev_head_probe_failed`, `dev_head_mismatch`, `remote_failed_without_marker` or `marker_missing_or_invalid`.
 It includes only stdout/stderr byte counts. `ssh_rc` is the local timeout/SSH
 status or `unavailable` before SSH; valid deployment markers remain authoritative.
+
+For `mode=deploy` only, the workflow may follow a missing remote marker with
+the read-only `host-verify-opened-release` check. It is eligible only when the
+remote dispatcher emitted exactly one canonical `RELEASE_REMOTE_DIAGNOSTIC`
+for `missing_marker` with zero observed child bytes, no stderr and a matching
+nonzero dispatcher/SSH exit, or when SSH returned `255` with zero stdout and
+no remote diagnostic. A bounded nonempty stderr on the latter transport case
+stays only in the mode-0600 job-local temporary file and does not authorize or
+prevent the check. The workflow never repeats `production-deploy`.
+
+The host check must independently verify the exact current deploy run and
+attempt, release source/slug/`RELEASE.json` digest, candidate artifact and
+acceptance receipt, classifier run and attempt, baseline release and receipt
+tuple, and baseline compatibility digest. It holds nonblocking shared locks
+for both the release and retained-load locks while checking the current and
+previous pointers, all pending transaction markers, the opened gate and host
+proof, systemd configuration and runtime state, and bounded API/live, API/ready
+and web-root health responses. The pointers and pending markers are rechecked
+before it returns. Only its exact bounded success line, bound to this run,
+attempt, slug and source, is accepted; the workflow then records a separate
+`reconciled` outcome and uploads the actual-deployment receipt and
+reconciliation evidence when the remaining cleanup step succeeds.
+
+This path does not accept an explicit `RELEASE_DEPLOY status=failed` marker,
+an invalid or duplicate marker, a malformed/oversized proof packet, a failed
+host check, or arbitrary opaque stdout. For example, SSH exit `1` with `122`
+unclassified stdout bytes does not qualify, even if a later live query appears
+healthy. On those cases the deployment remains failed; do not retry the child,
+manually call an installer, infer success from the current pointer or publish a
+success receipt. Preserve the exact workflow attempt and use the
+[read-only active-release verification procedure](read-only-production-readiness.md#post-deployment-active-release-verification)
+only with its supported authenticated inputs.
+
+The historical P deployment `49409072065/1` for source
+`1b3b150bd0b6ff2f68b5a78e05b15715ed9ab91c`, release
+`gha-49409072065-1-1b3b150bd0b6`, with baseline E
+`e587696c3e320ae32484d5b3ba826b94745af5ec`, is a separate fixed incident: its
+SSH exit `1` and 122 opaque stdout bytes do not meet the automatic recovery
+allowlist, and its GitHub conclusion remains failed. The exact
+`host-active-predecessor-proof` attests only that the fixed P release is the
+committed host predecessor with the reviewed retained evidence; it does not
+reconstruct the missing closed-receipt preimage or change that failed
+conclusion. Follow the [committed predecessor attestation](deployment-runbook-predecessor-attestation.md)
+only for that exact P tuple.
+
+On every exit, the workflow removes the transient deploy input, remote stdout
+and stderr logs, reconciliation logs and SSH material. Successful bounded
+reconciliation uploads the closed actual-deployment receipt and separate
+reconciliation evidence; raw failed or invalid proof bytes are not uploaded or
+copied into a public log.
+
+### Operator read-only active-release verification
+
+For exact inputs, commands, success fields and stop conditions, use
+[post-deployment active-release verification](read-only-production-readiness.md#post-deployment-active-release-verification).
+The operator query never changes the deployment conclusion or authorizes a
+retry. The fixed P incident remains on its separate
+[predecessor attestation](deployment-runbook-predecessor-attestation.md).
 
 Use `release-state-machine.md` for phase-specific recovery. An ERR/TERM/INT
 after the snapshot may restore the old runtime and only services that were
@@ -587,8 +588,7 @@ source-control revert. Rollback changes application pointers only; it does not
 downgrade Alembic. Never bypass a missing or mismatched rollback receipt,
 dependency-freeze proof, lock or target identity.
 
-A successful `Platform security and build` run for a push to the current `dev` HEAD continues automatically into production deployment; ignore stale successes.
-Failed or missing gates stop the chain before production side effects.
+Only a successful exact-SHA Security run for current `dev` deploys automatically; stale successes are ignored, and failed or missing gates stop before production effects.
 
 ## Special release contours (open only when applicable)
 

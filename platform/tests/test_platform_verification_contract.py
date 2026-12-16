@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import io
 import asyncio
+import hashlib
 import importlib
 import os
 import re
@@ -30,6 +31,7 @@ from tools.platform_test_catalog import (
     CONTOUR_TIMEOUT_SECONDS,
     EXPECTED_SNAPSHOT,
     INTENTIONAL_SKIP_IDS,
+    RELEASE_PRE_PUSH_MODULES,
     TEST_ENVIRONMENT_REQUIREMENTS,
     TEST_NONROOT_PID_NAMESPACE_REQUIREMENTS,
     TestCase as CatalogTestCase,
@@ -37,6 +39,8 @@ from tools.platform_test_catalog import (
     cases_for_contour,
     cases_for_backend_privileged_shard,
     discover_test_cases,
+    partition_release_pre_push_cases,
+    release_pre_push_cases,
     test_id_digest,
     test_environment_requirement_issues,
     test_executable_requirement_issues,
@@ -95,6 +99,10 @@ from tools.platform_test_runner import (
     validate_test_resource_configuration,
     verify_backend_components,
 )
+from tools.platform_release_test_pre_push_guard import release_test_plan
+from tools import platform_release_test_pre_push_guard as release_pre_push_guard
+from tools import platform_release_test_pre_push_hook as release_pre_push_hook
+from tools import platform_release_test_pre_push_install as release_pre_push_install
 from tools.platform_verification_lock import (
     LOCK_FILE_MODE,
     LOCK_PATH,
@@ -3421,6 +3429,812 @@ except lock.VerificationLockError as exc:
         self.assertFalse(GATES_BY_ID["draft-edge"].ci_required)
 
     def test_impact_planner_routes_liveqa_producers_consumers_and_unknown_paths_broadly(self) -> None:
+        release_cases = release_pre_push_cases()
+        release_local_cases, release_hosted_cases = partition_release_pre_push_cases(
+            release_cases
+        )
+        release_plan = release_test_plan(Path(__file__).resolve().parents[1])
+        self.assertEqual(release_pre_push_guard._validate_sandbox_plan(release_plan), release_plan)
+        self.assertTrue(release_pre_push_guard._sha256(release_plan["suite_digest"]))
+        self.assertFalse(release_pre_push_guard._sha(release_plan["suite_digest"]))
+        diagnostic_failure_lines = release_pre_push_guard._diagnostic_failure_lines(
+            (
+                b"test_example (tests.test_platform_release_contract.Case.test_example) ... FAIL\n"
+                b"AssertionError: expected exact marker\n"
+                b"/root/private/source.py:1: confidential context\n"
+            )
+        )
+        self.assertEqual(
+            diagnostic_failure_lines,
+            [
+                "test_example (tests.test_platform_release_contract.Case.test_example) ... FAIL",
+                "AssertionError: expected exact marker",
+            ],
+        )
+        self.assertLessEqual(
+            len(
+                release_pre_push_guard._diagnostic_failure_lines(
+                    b"\n".join([b"AssertionError: bounded"] * 100)
+                )
+            ),
+            release_pre_push_guard.DIAGNOSTIC_SUMMARY_MAX_LINES,
+        )
+        malformed_release_plan_digest = {**release_plan, "suite_digest": "a" * 40}
+        with self.assertRaises(release_pre_push_guard.GuardError):
+            release_pre_push_guard._validate_sandbox_plan(malformed_release_plan_digest)
+        with patch.object(
+            release_pre_push_guard,
+            "_run_sandbox_operation",
+            return_value=SimpleNamespace(stdout=release_plan),
+        ) as sandbox_operation:
+            self.assertEqual(
+                release_pre_push_guard._sandbox_plan(
+                    Path(__file__).resolve().parents[1],
+                    candidate_sha="a" * 40,
+                    local_branch="codex/test-plan",
+                ),
+                release_plan,
+            )
+        sandbox_operation.assert_called_once_with(
+            Path(__file__).resolve().parents[1],
+            candidate_sha="a" * 40,
+            local_branch="codex/test-plan",
+            operation="plan",
+        )
+        with tempfile.TemporaryDirectory(
+            prefix="trusted-task-scratch-loader-", dir="/tmp"
+        ) as directory:
+            helper = Path(directory) / "platform_task_scratch.py"
+            helper.write_text(
+                "def cleanup_task_root(root, identity):\n"
+                "    return ('trusted', str(root), identity)\n",
+                encoding="utf-8",
+            )
+            helper.chmod(0o444)
+            with patch.object(
+                release_pre_push_guard, "_trusted_task_scratch", return_value=helper
+            ):
+                cleanup_task_root = release_pre_push_guard._trusted_task_scratch_cleanup()
+            self.assertEqual(
+                cleanup_task_root(Path("/tmp/example"), (1, 2, 0, 0o700)),
+                ("trusted", "/tmp/example", (1, 2, 0, 0o700)),
+            )
+        guard_source = Path(release_pre_push_guard.__file__).read_text(encoding="utf-8")
+        self.assertIn("def _trusted_task_scratch(*, jail_pid1: bool = False)", guard_source)
+        self.assertIn("_verify_pid1_jail_helper_context()", guard_source)
+        self.assertIn("_trusted_task_scratch_cleanup(jail_pid1=True)(scratch, identity)", guard_source)
+        self.assertLess(
+            guard_source.index('if diagnostic_selection is None or "python-quality"'),
+            guard_source.index("for contour, all_test_ids in sorted(plan[\"local_by_contour\"].items())"),
+        )
+        self.assertNotIn("from platform_task_scratch import cleanup_task_root", guard_source)
+        self.assertIn('jail / "opt/trusted/platform/tools/platform_task_scratch.py"', guard_source)
+        self.assertEqual(release_pre_push_guard.JAIL_POLICY["root_directory"], "/root/old_sparky")
+        self.assertEqual(release_pre_push_guard.JAIL_POLICY["rootfs_relative_directory"], "release-sandbox/rootfs")
+        self.assertTrue(release_pre_push_guard.JAIL_POLICY["candidate_read_only"])
+        self.assertTrue(release_pre_push_guard.JAIL_POLICY["trusted_venv_read_only"])
+        self.assertTrue(release_pre_push_guard.JAIL_POLICY["procfs_mounted_after_chroot"])
+        self.assertTrue(release_pre_push_guard.JAIL_POLICY["pid1_chrooted_before_candidate_code"])
+        self.assertTrue(release_pre_push_guard.JAIL_POLICY["pid1_root_checked_before_candidate_code"])
+        self.assertEqual(
+            release_pre_push_guard.JAIL_POLICY["pid1_readonly_proof_file"],
+            "/run/platform-release-sandbox-init.json",
+        )
+        self.assertEqual(
+            release_pre_push_guard.JAIL_POLICY["trusted_task_scratch"],
+            "/opt/trusted/platform/tools/platform_task_scratch.py",
+        )
+        self.assertEqual(
+            release_pre_push_guard.JAIL_POLICY["cross_uid_scratch_cleanup"],
+            "trusted-pid1-after-child-reap",
+        )
+        self.assertEqual(
+            release_pre_push_guard.JAIL_POLICY["suite_task_scratch_cleanup"],
+            "trusted-pid1-after-child-reap",
+        )
+        self.assertTrue(release_pre_push_guard.JAIL_POLICY["pid1_reaps_orphaned_test_children"])
+        self.assertNotIn("sys_admin", release_pre_push_guard.JAIL_POLICY["capabilities"])
+        self.assertNotIn("mknod", release_pre_push_guard.JAIL_POLICY["capabilities"])
+        self.assertEqual(
+            release_pre_push_guard.JAIL_POLICY["device_nodes"],
+            ["null", "zero", "random", "urandom"],
+        )
+        self.assertEqual(
+            release_pre_push_guard.JAIL_POLICY["device_links"],
+            {"/dev/fd": "/proc/self/fd"},
+        )
+        self.assertEqual(
+            release_pre_push_guard.JAIL_POLICY["fixed_command_links"],
+            {"/etc/alternatives/awk": "/usr/bin/gawk"},
+        )
+        self.assertEqual(
+            release_pre_push_guard.JAIL_POLICY["fixed_config_files"],
+            {
+                "/etc/nginx/nginx.conf": "a869a02aa9f15f51bffb43ab7837a61825b99bc8ab89c0c9e7ae57b45d1988a3",
+                "/etc/ssl/openssl.cnf": hashlib.sha256(b"").hexdigest(),
+            },
+        )
+        self.assertEqual(
+            release_pre_push_guard.JAIL_POLICY["verification_lock"],
+            "private-run-tmpfs",
+        )
+        self.assertEqual(
+            release_pre_push_guard.JAIL_POLICY["temporary_directory"],
+            "task-owned-disk-backed-rootfs",
+        )
+        self.assertEqual(release_pre_push_guard.REDIS_PORT, 6379)
+        self.assertEqual(
+            release_pre_push_guard.JAIL_POLICY["git_history"],
+            "candidate, exact candidate-pinned host-tools commit, and one fixed "
+            "ancestor commit for the C19 web-lock fixture",
+        )
+        self.assertEqual(
+            release_pre_push_guard.SANDBOX_GIT_HISTORY_COMMITS,
+            (
+                "f426674892f69c34bfe4670b3c3d473af754cd9c",
+            ),
+        )
+        self.assertEqual(
+            release_pre_push_guard.JAIL_POLICY["release_modules"],
+            sorted(release_pre_push_guard.RELEASE_PRE_PUSH_MODULES),
+        )
+        diagnostic_selection = release_pre_push_guard._validate_diagnostic_selection(
+            release_plan,
+            {"modules": ["test_platform_release_build_contract"], "contours": []},
+        )
+        self.assertEqual(
+            diagnostic_selection,
+            {"modules": ["test_platform_release_build_contract"], "contours": []},
+        )
+        with self.assertRaises(release_pre_push_guard.GuardError):
+            release_pre_push_guard._validate_diagnostic_selection(
+                release_plan,
+                {"modules": ["test_platform_release_build_contract;touch /tmp/no"], "contours": []},
+            )
+        with self.assertRaises(release_pre_push_guard.GuardError):
+            release_pre_push_guard._decode_diagnostic_selection(
+                '{ "contours":[], "modules":["test_platform_release_build_contract"]}'
+            )
+        self.assertEqual(
+            set(RELEASE_PRE_PUSH_MODULES),
+            set(release_pre_push_guard.RELEASE_PRE_PUSH_MODULES),
+        )
+        self.assertEqual(release_pre_push_guard.SANDBOX_RUN_LOCK_MODE, 0o1777)
+
+        with tempfile.TemporaryDirectory(prefix="release-pin-ancestor-") as temporary_directory:
+            git_root = Path(temporary_directory)
+            isolated_git_env = {
+                "PATH": "/usr/bin:/bin", "HOME": temporary_directory,
+                "LANG": "C", "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": os.devnull, "GIT_ATTR_NOSYSTEM": "1",
+            }
+            subprocess.run(
+                ["/usr/bin/git", "init", "--quiet", str(git_root)],
+                check=True, close_fds=True, env=isolated_git_env,
+            )
+            subprocess.run(
+                ["/usr/bin/git", "-C", str(git_root), "checkout", "-b", "codex/release-pin-fixture"],
+                check=True, close_fds=True, env=isolated_git_env,
+            )
+            for key, value in (("user.name", "Release Test"), ("user.email", "release-test@example.invalid")):
+                subprocess.run(
+                    ["/usr/bin/git", "-C", str(git_root), "config", key, value],
+                    check=True, close_fds=True, env=isolated_git_env,
+                )
+            (git_root / "sentinel").write_text("pin ancestor\n", encoding="ascii")
+            pinned_fixture = git_root / "platform/tools/pinned_fixture.py"
+            pinned_fixture.parent.mkdir(parents=True)
+            pinned_fixture.write_text("PINNED_FIXTURE = True\n", encoding="ascii")
+            subprocess.run(
+                ["/usr/bin/git", "-C", str(git_root), "add", "sentinel", "platform/tools/pinned_fixture.py"],
+                check=True, close_fds=True, env=isolated_git_env,
+            )
+            subprocess.run(
+                ["/usr/bin/git", "-C", str(git_root), "commit", "--quiet", "-m", "pin ancestor"],
+                check=True, close_fds=True, env=isolated_git_env,
+            )
+            pin_sha = subprocess.run(
+                ["/usr/bin/git", "-C", str(git_root), "rev-parse", "HEAD"],
+                check=True, capture_output=True, close_fds=True, env=isolated_git_env,
+            ).stdout.decode("ascii").strip()
+            pin_file = git_root / "platform/contracts/host_tools_pin.json"
+            pin_file.parent.mkdir(parents=True)
+            pin_file.write_text(
+                json.dumps({
+                    "schema": 1, "repository": "StrayForest/old_sparky",
+                    "host_tools_sha": pin_sha, "closure": [{"path": "platform/tools/pinned_fixture.py"}],
+                }),
+                encoding="ascii",
+            )
+            subprocess.run(
+                ["/usr/bin/git", "-C", str(git_root), "add", "platform/contracts/host_tools_pin.json"],
+                check=True, close_fds=True, env=isolated_git_env,
+            )
+            subprocess.run(
+                ["/usr/bin/git", "-C", str(git_root), "commit", "--quiet", "-m", "pin source"],
+                check=True, close_fds=True, env=isolated_git_env,
+            )
+            candidate_pin_test_sha = subprocess.run(
+                ["/usr/bin/git", "-C", str(git_root), "rev-parse", "HEAD"],
+                check=True, capture_output=True, close_fds=True, env=isolated_git_env,
+            ).stdout.decode("ascii").strip()
+            self.assertEqual(
+                release_pre_push_guard._candidate_host_tools_source_sha(
+                    git_root, candidate_pin_test_sha,
+                ),
+                pin_sha,
+            )
+            sandbox_task_root = git_root / "task-scratch"
+            sandbox_task_root.mkdir(mode=0o700)
+            with patch.object(release_pre_push_guard, "SANDBOX_GIT_HISTORY_COMMITS", ()):
+                sandbox_checkout = release_pre_push_guard._create_sandbox_checkout(
+                    git_root,
+                    candidate_sha=candidate_pin_test_sha,
+                    local_branch="refs/heads/codex/release-pin-fixture",
+                    task_root=sandbox_task_root,
+                )
+            self.assertEqual(
+                subprocess.run(
+                    ["/usr/bin/git", "-C", str(sandbox_checkout), "show", f"{pin_sha}:platform/tools/pinned_fixture.py"],
+                    check=True, capture_output=True, close_fds=True, env=isolated_git_env,
+                ).stdout,
+                b"PINNED_FIXTURE = True\n",
+            )
+            self.assertEqual(
+                subprocess.run(
+                    ["/usr/bin/git", "-C", str(sandbox_checkout), "remote"],
+                    check=True, capture_output=True, close_fds=True, env=isolated_git_env,
+                ).stdout,
+                b"",
+            )
+            self.assertFalse((sandbox_checkout / ".git/FETCH_HEAD").exists())
+            pin_file.write_text(
+                json.dumps({
+                    "schema": 1, "repository": "StrayForest/old_sparky",
+                    "host_tools_sha": "f" * 40, "closure": [{"path": "platform/tools/pinned_fixture.py"}],
+                }),
+                encoding="ascii",
+            )
+            subprocess.run(
+                ["/usr/bin/git", "-C", str(git_root), "add", "platform/contracts/host_tools_pin.json"],
+                check=True, close_fds=True, env=isolated_git_env,
+            )
+            subprocess.run(
+                ["/usr/bin/git", "-C", str(git_root), "commit", "--quiet", "-m", "invalid pin"],
+                check=True, close_fds=True, env=isolated_git_env,
+            )
+            invalid_candidate_sha = subprocess.run(
+                ["/usr/bin/git", "-C", str(git_root), "rev-parse", "HEAD"],
+                check=True, capture_output=True, close_fds=True, env=isolated_git_env,
+            ).stdout.decode("ascii").strip()
+            with self.assertRaisesRegex(release_pre_push_guard.GuardError, "ancestor"):
+                release_pre_push_guard._candidate_host_tools_source_sha(
+                    git_root, invalid_candidate_sha,
+                )
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            run_lock_anchor = Path(temporary_directory) / "run" / "lock"
+            run_lock_anchor.parent.mkdir()
+            original_umask = os.umask(0o077)
+            try:
+                release_pre_push_guard._create_private_run_lock_anchor(
+                    run_lock_anchor
+                )
+            finally:
+                os.umask(original_umask)
+            self.assertEqual(
+                stat.S_IMODE(run_lock_anchor.stat().st_mode),
+                release_pre_push_guard.SANDBOX_RUN_LOCK_MODE,
+            )
+        self.assertEqual(
+            release_pre_push_guard.SANDBOX_DEV_TMPFS_OPTIONS,
+            ("mode=0755", "nosuid", "dev"),
+        )
+        self.assertNotIn("nodev", release_pre_push_guard.SANDBOX_DEV_TMPFS_OPTIONS)
+        suite_argv = release_pre_push_guard._jail_execution_argv("suite", "a" * 64)
+        self.assertEqual(suite_argv.count("/usr/bin/setpriv"), 1)
+        self.assertIn("/root/old_sparky/platform/.venv_platform/bin/python", suite_argv)
+        self.assertIn("/opt/platform_release_test_pre_push_guard.py", suite_argv)
+        self.assertNotIn("platform_task_scratch.py", suite_argv)
+        self.assertEqual(
+            release_pre_push_guard._jail_execution_argv("preflight", None).count(
+                "/usr/bin/setpriv"
+            ),
+            1,
+        )
+        init_waits = iter(((3, 0), (0, 0), (2, 7 << 8), (0, 0)))
+        init_events: list[object] = []
+        init_handlers: dict[int, object] = {}
+        init_wait_calls: list[tuple[int, int]] = []
+
+        def register_init_signal(signum: int, handler: object) -> object:
+            init_events.append(("signal", signum, callable(handler)))
+            if callable(handler):
+                init_handlers[signum] = handler
+            return signal.SIG_DFL
+
+        def wait_for_init_child(pid: int, options: int) -> tuple[int, int]:
+            init_events.append(("waitpid", pid, options))
+            init_wait_calls.append((pid, options))
+            if len(init_wait_calls) == 1:
+                callback = init_handlers.get(signal.SIGTERM)
+                self.assertTrue(callable(callback))
+                callback(signal.SIGTERM, None)
+            return next(init_waits)
+
+        with (
+            patch.dict(os.environ, {"PLATFORM_RELEASE_PREPUSH_JAIL": "1"}),
+            patch.object(release_pre_push_guard.os, "getpid", return_value=1),
+            patch.object(release_pre_push_guard.os, "geteuid", return_value=0),
+            patch.object(
+                release_pre_push_guard.os,
+                "fork",
+                side_effect=lambda: (init_events.append(("fork",)) or 2),
+            ),
+            patch.object(
+                release_pre_push_guard.os,
+                "waitpid",
+                side_effect=wait_for_init_child,
+            ),
+            patch.object(release_pre_push_guard.os, "listdir", return_value=["1"]),
+            patch.object(release_pre_push_guard.os, "killpg", side_effect=lambda *args: init_events.append(("killpg", *args))),
+            patch.object(release_pre_push_guard.signal, "signal", side_effect=register_init_signal),
+            patch.object(release_pre_push_guard.time, "sleep"),
+            patch.object(
+                release_pre_push_guard,
+                "_cleanup_pid1_cross_uid_scratch",
+                side_effect=lambda *args: init_events.append(("scratch_cleanup", *args)),
+            ),
+            patch.object(
+                release_pre_push_guard,
+                "_cleanup_pid1_task_scratch",
+                side_effect=lambda *args: init_events.append(("task_cleanup", *args)),
+            ),
+        ):
+            init_status = release_pre_push_guard._run_as_jail_init(
+                ["/usr/bin/setpriv", "--", "/usr/bin/python3.12"],
+                {"PATH": "/usr/bin:/bin"},
+                task_tmp_dir=Path("/tmp/owned-task-scratch"),
+                task_identity=(1, 3, 0, 0o700),
+                cross_uid_tmp_dir=Path("/tmp/owned-scratch"),
+                cross_uid_identity=(1, 2, 0, 0o700),
+            )
+        self.assertEqual(init_status, 7)
+        self.assertEqual(
+            init_wait_calls,
+            [(-1, os.WNOHANG)] * 4,
+            "trusted jail PID 1 must reap orphaned children while the test runner remains alive",
+        )
+        self.assertLess(
+            next(index for index, event in enumerate(init_events) if event[0] == "signal" and event[2]),
+            next(index for index, event in enumerate(init_events) if event[0] == "fork"),
+            "PID 1 must install signal forwarding before it forks the candidate runner",
+        )
+        self.assertIn(("killpg", 2, signal.SIGTERM), init_events)
+        self.assertGreater(
+            next(index for index, event in enumerate(init_events) if event[0] == "scratch_cleanup"),
+            max(index for index, event in enumerate(init_events) if event[0] == "waitpid"),
+            "PID 1 must clean cross-UID scratch only after all child processes are reaped",
+        )
+        self.assertGreater(
+            next(index for index, event in enumerate(init_events) if event[0] == "task_cleanup"),
+            max(index for index, event in enumerate(init_events) if event[0] == "waitpid"),
+            "PID 1 must clean suite task scratch only after all child processes are reaped",
+        )
+        recovery_ids = sorted(
+            case.test_id
+            for case in release_local_cases
+            if case.module == "test_platform_release_recovery_boundaries"
+        )
+        recovery_batches = release_pre_push_guard._module_test_batches(
+            "test_platform_release_recovery_boundaries", recovery_ids
+        )
+        self.assertEqual(tuple(item for batch in recovery_batches for item in batch), tuple(recovery_ids))
+        self.assertTrue(all(len(batch) <= 24 for batch in recovery_batches))
+        self.assertEqual(len(recovery_batches), (len(recovery_ids) + 23) // 24)
+        with tempfile.TemporaryDirectory() as common_dir_name:
+            common_dir = Path(common_dir_name)
+            install_dir = common_dir / release_pre_push_guard.GIT_METADATA_DIRNAME
+            install_dir.mkdir(mode=0o700)
+            registrations_dir = release_pre_push_guard._prepare_registration_dir(common_dir)
+            receipts_dir = release_pre_push_guard._prepare_receipt_dir(common_dir)
+            self.assertEqual(
+                registrations_dir,
+                common_dir / release_pre_push_guard.EVIDENCE_DIRNAME / "trusted-worktrees",
+            )
+            self.assertEqual(
+                receipts_dir,
+                common_dir / release_pre_push_guard.EVIDENCE_DIRNAME / "receipts",
+            )
+            self.assertEqual(list(install_dir.iterdir()), [])
+        self.assertTrue(
+            release_pre_push_guard._mountinfo_has_private_propagation(
+                "36 25 0:1 / / rw,relatime - ext4 /dev/root rw\n"
+            )
+        )
+        self.assertFalse(
+            release_pre_push_guard._mountinfo_has_private_propagation(
+                "36 25 0:1 / / rw,relatime shared:1 - ext4 /dev/root rw\n"
+            )
+        )
+        self.assertFalse(
+            release_pre_push_guard._mountinfo_has_private_propagation(
+                "36 25 0:1 / / rw,relatime master:1 - ext4 /dev/root rw\n"
+            )
+        )
+        self.assertEqual(release_pre_push_guard.REDIS_PORT, 6379)
+        owned_process_events: list[object] = []
+        owned_process = SimpleNamespace(
+            poll=lambda: None,
+            send_signal=lambda sig: owned_process_events.append(("signal", sig)),
+            wait=lambda timeout=None: owned_process_events.append(("wait", timeout)),
+            kill=lambda: owned_process_events.append(("kill",)),
+        )
+        release_pre_push_guard._stop_owned_process(owned_process)
+        self.assertEqual(
+            owned_process_events,
+            [("signal", signal.SIGTERM), ("wait", 3)],
+        )
+        timeout_events: list[object] = []
+        timeout_waits = iter((subprocess.TimeoutExpired("owned redis child", 3), 0))
+
+        def wait_until_stopped(timeout=None):
+            timeout_events.append(("wait", timeout))
+            outcome = next(timeout_waits)
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
+
+        timed_out_process = SimpleNamespace(
+            poll=lambda: None,
+            send_signal=lambda sig: timeout_events.append(("signal", sig)),
+            wait=wait_until_stopped,
+            kill=lambda: timeout_events.append(("kill",)),
+        )
+        release_pre_push_guard._stop_owned_process(timed_out_process)
+        self.assertEqual(
+            timeout_events,
+            [("signal", signal.SIGTERM), ("wait", 3), ("kill",), ("wait", None)],
+        )
+        private_mountinfo = "36 25 0:1 / / rw,relatime - ext4 /dev/root rw\n"
+        release_pre_push_guard._assert_outer_namespace_contract(
+            current_netns="20",
+            current_pidns="10",
+            current_mountns="30",
+            original_netns="10",
+            original_pidns="10",
+            original_mountns="10",
+            kernel_pid1_netns="10",
+            kernel_pid1_pidns="10",
+            kernel_pid1_mountns="10",
+            mountinfo=private_mountinfo,
+        )
+        with self.assertRaises(release_pre_push_guard.GuardError):
+            release_pre_push_guard._assert_outer_namespace_contract(
+                current_netns="10",
+                current_pidns="10",
+                current_mountns="10",
+                original_netns="10",
+                original_pidns="10",
+                original_mountns="10",
+                kernel_pid1_netns="10",
+                kernel_pid1_pidns="10",
+                kernel_pid1_mountns="10",
+                mountinfo=private_mountinfo,
+            )
+        release_pre_push_guard._assert_inner_namespace_contract(
+            current_pidns="11",
+            current_mountns="31",
+            outer_pidns="10",
+            outer_mountns="30",
+            original_pidns="10",
+            original_mountns="10",
+            kernel_parent_pidns="10",
+            kernel_parent_mountns="10",
+            mountinfo=private_mountinfo,
+        )
+        with self.assertRaises(release_pre_push_guard.GuardError):
+            release_pre_push_guard._assert_inner_namespace_contract(
+                current_pidns="11",
+                current_mountns="10",
+                outer_pidns="10",
+                outer_mountns="30",
+                original_pidns="10",
+                original_mountns="10",
+                kernel_parent_pidns="10",
+                kernel_parent_mountns="10",
+                mountinfo=private_mountinfo,
+            )
+        malformed_release_plan = {**release_plan, "unexpected": True}
+        with self.assertRaises(release_pre_push_guard.GuardError):
+            release_pre_push_guard._validate_sandbox_plan(malformed_release_plan)
+        self.assertEqual(
+            {case.module for case in release_cases},
+            set(RELEASE_PRE_PUSH_MODULES),
+        )
+        self.assertFalse(
+            {case.test_id for case in release_local_cases}
+            & {case.test_id for case in release_hosted_cases}
+        )
+        self.assertEqual(
+            {case.test_id for case in release_local_cases + release_hosted_cases},
+            {case.test_id for case in release_cases},
+        )
+        self.assertEqual(
+            {case.test_id for case in release_hosted_cases},
+            {case.test_id for case in release_cases}
+            & (set(TEST_ENVIRONMENT_REQUIREMENTS) | set(TEST_NONROOT_PID_NAMESPACE_REQUIREMENTS)),
+        )
+        self.assertEqual(release_plan["modules"], sorted(RELEASE_PRE_PUSH_MODULES))
+        self.assertEqual(release_plan["local_count"], len(release_local_cases))
+        self.assertEqual(release_plan["hosted_required_count"], len(release_hosted_cases))
+        self.assertEqual(
+            release_plan["hosted_requirement"],
+            "exact-SHA Platform security and build before site deployment or PR merge",
+        )
+        self.assertEqual(
+            release_plan["local_test_id_digest"],
+            hashlib.sha256(
+                ("\n".join(sorted(case.test_id for case in release_local_cases)) + "\n").encode()
+            ).hexdigest(),
+        )
+        self.assertEqual(
+            release_plan["hosted_test_id_digest"],
+            hashlib.sha256(
+                ("\n".join(sorted(case.test_id for case in release_hosted_cases)) + "\n").encode()
+            ).hexdigest(),
+        )
+        self.assertEqual(
+            sorted(release_plan["local_by_contour"]),
+            sorted({case.contour for case in release_local_cases}),
+        )
+        self.assertTrue(
+            release_pre_push_guard._is_release_sensitive(
+                [".github/actions/platform-release-build/build.sh"]
+            )
+        )
+        self.assertFalse(
+            release_pre_push_guard._is_release_sensitive(["README.md"])
+        )
+        self.assertTrue(release_pre_push_hook._canonical_remote(
+            "origin", "https://github.com/StrayForest/old_sparky.git"
+        ))
+        self.assertTrue(release_pre_push_hook._canonical_remote(
+            "upstream", "https://github.com/StrayForest/old_sparky.git"
+        ))
+        self.assertFalse(release_pre_push_hook._canonical_remote(
+            "origin", "https://github.com/someone/old_sparky.git"
+        ))
+        self.assertEqual(
+            release_pre_push_hook._update_rows(
+                [f"refs/heads/topic {'a' * 40} refs/heads/topic {'b' * 40}"]
+            ),
+            (("refs/heads/topic", "a" * 40, "refs/heads/topic", "b" * 40),),
+        )
+        with patch.object(
+            release_pre_push_hook, "_git", return_value="c" * 40
+        ) as resolve_topic_base:
+            self.assertEqual(
+                release_pre_push_hook._base_for_update(
+                    Path("/tmp/release-worktree"), "refs/heads/topic", "b" * 40
+                ),
+                "c" * 40,
+            )
+        resolve_topic_base.assert_called_once_with(
+            Path("/tmp/release-worktree"), "rev-parse", "refs/remotes/origin/dev"
+        )
+        self.assertEqual(
+            release_pre_push_hook._base_for_update(
+                Path("/tmp/release-worktree"), "refs/heads/dev", "b" * 40
+            ),
+            "b" * 40,
+        )
+        with patch.object(
+            release_pre_push_guard,
+            "_verify_jail_contract",
+            side_effect=release_pre_push_guard.GuardError("outside jail"),
+        ), self.assertRaises(release_pre_push_guard.GuardError):
+            release_pre_push_guard._provision_jail_verification_lock(
+                Path("/root/old_sparky")
+            )
+
+        # A selected-owner diagnostic never creates durable local-pass evidence.
+        diagnostic_output = io.StringIO()
+        candidate_sha = "a" * 40
+        with (
+            patch.object(release_pre_push_guard, "_validate_git_configuration"),
+            patch.object(
+                release_pre_push_guard,
+                "_verify_source",
+                return_value=(Path("/tmp/common"), ["platform/tools/platform_release_test_pre_push_guard.py"]),
+            ),
+            patch.object(release_pre_push_guard, "_is_release_sensitive", return_value=True),
+            patch.object(
+                release_pre_push_guard,
+                "_verify_candidate_worktree",
+                return_value=(Path("/tmp/common"), "refs/heads/topic"),
+            ),
+            patch.object(release_pre_push_guard, "_sandbox_plan", return_value=release_plan),
+            patch.object(release_pre_push_guard, "_verify_registered_worktree"),
+            patch.object(release_pre_push_guard, "_run_sandbox_operation") as run_diagnostic,
+            patch.object(release_pre_push_guard, "_git", side_effect=[candidate_sha.encode(), b""]),
+            patch.object(release_pre_push_guard, "_write_receipt") as write_receipt,
+            patch("os.geteuid", return_value=0),
+            patch("sys.stdout", diagnostic_output),
+        ):
+            self.assertEqual(
+                release_pre_push_guard.diagnose(
+                    Path("/tmp/candidate"),
+                    base_sha="b" * 40,
+                    candidate_sha=candidate_sha,
+                    local_ref="refs/heads/topic",
+                    remote_ref="refs/heads/topic",
+                    modules=["test_platform_release_build_contract"],
+                    contours=[],
+                ),
+                0,
+            )
+        run_diagnostic.assert_called_once()
+        self.assertEqual(run_diagnostic.call_args.kwargs["operation"], "diagnostic")
+        write_receipt.assert_not_called()
+        diagnostic_result = json.loads(diagnostic_output.getvalue())
+        self.assertEqual(diagnostic_result["status"], "diagnostic_only_passed")
+        self.assertIs(diagnostic_result["receipt_written"], False)
+
+        # A failed local gate must stop the hook before its credentialed,
+        # read-only GitHub compatibility probe is invoked.
+        candidate_sha = "a" * 40
+        update = f"refs/heads/topic {candidate_sha} refs/heads/topic {'b' * 40}"
+        captured = io.BytesIO()
+        stream = SimpleNamespace(buffer=captured, flush=lambda: None, write=lambda _text: None)
+        with (
+            patch.object(release_pre_push_hook, "_git", return_value="/tmp/repo"),
+            patch.object(release_pre_push_hook, "_common_dir", return_value=Path("/tmp/common")),
+            patch.object(release_pre_push_hook, "_verify_install", return_value=Path("/tmp/install")),
+            patch.object(release_pre_push_hook, "_base_for_update", return_value="b" * 40),
+            patch.object(release_pre_push_hook, "_push_helper", return_value=(1, b"", b"blocked")),
+            patch.object(release_pre_push_hook, "_probe") as probe,
+            patch("sys.stdout", stream),
+            patch("sys.stderr", stream),
+        ):
+            result = release_pre_push_hook.main(
+                ["origin", "https://github.com/StrayForest/old_sparky.git"],
+                stdin_lines=[update],
+            )
+        self.assertEqual(result, 1)
+        probe.assert_not_called()
+
+        diagnostic_output = json.dumps(
+            {"status": "diagnostic_only_passed", "candidate_sha": candidate_sha}
+        ) + "\n"
+        with (
+            patch.object(release_pre_push_hook, "_git", return_value="/tmp/repo"),
+            patch.object(release_pre_push_hook, "_common_dir", return_value=Path("/tmp/common")),
+            patch.object(release_pre_push_hook, "_verify_install", return_value=Path("/tmp/install")),
+            patch.object(release_pre_push_hook, "_base_for_update", return_value="b" * 40),
+            patch.object(
+                release_pre_push_hook,
+                "_push_helper",
+                return_value=(0, diagnostic_output.encode(), b""),
+            ),
+            patch.object(release_pre_push_hook, "_probe") as diagnostic_probe,
+            patch("sys.stdout", stream),
+            patch("sys.stderr", stream),
+        ):
+            self.assertEqual(
+                release_pre_push_hook.main(
+                    ["origin", "https://github.com/StrayForest/old_sparky.git"],
+                    stdin_lines=[update],
+                ),
+                1,
+            )
+        diagnostic_probe.assert_not_called()
+
+        events: list[str] = []
+        captured = io.BytesIO()
+        stream = SimpleNamespace(buffer=captured, flush=lambda: None, write=lambda _text: None)
+
+        def pass_local(*_args, **_kwargs):
+            events.append("local")
+            return (0, (json.dumps({"status": "local_passed", "candidate_sha": candidate_sha}) + "\n").encode(), b"")
+
+        def pass_probe(*_args, **_kwargs):
+            events.append("probe")
+            return (0, b'{"status":"compatible"}\n', b"")
+
+        with (
+            patch.object(release_pre_push_hook, "_git", return_value="/tmp/repo"),
+            patch.object(release_pre_push_hook, "_common_dir", return_value=Path("/tmp/common")),
+            patch.object(release_pre_push_hook, "_verify_install", return_value=Path("/tmp/install")),
+            patch.object(release_pre_push_hook, "_base_for_update", return_value="b" * 40),
+            patch.object(release_pre_push_hook, "_push_helper", side_effect=pass_local),
+            patch.object(release_pre_push_hook, "_probe", side_effect=pass_probe),
+            patch("sys.stdout", stream),
+            patch("sys.stderr", stream),
+        ):
+            result = release_pre_push_hook.main(
+                ["origin", "https://github.com/StrayForest/old_sparky.git"],
+                stdin_lines=[update],
+            )
+        self.assertEqual(result, 0)
+        self.assertEqual(events, ["local", "probe"])
+
+        payload_paths = release_pre_push_install._payload_paths()
+        self.assertEqual(
+            set(payload_paths),
+            {
+                "platform_release_test_pre_push_guard.py",
+                "platform_release_test_pre_push_hook.py",
+                "platform_release_premerge.py",
+                "platform_release_premerge_compatibility.py",
+                "trusted/platform/tools/platform_task_scratch.py",
+                "trusted/platform/tools/platform_host_tools_candidate.py",
+                "trusted/platform/tools/platform_host_tools_bundle.py",
+                "trusted/platform/tools/platform_ci_classifier.py",
+                "trusted/platform/tools/platform_workflow_provenance.py",
+            },
+        )
+        installer_git_env = release_pre_push_install._environment()
+        self.assertEqual(installer_git_env["GIT_CONFIG_NOSYSTEM"], "1")
+        self.assertEqual(installer_git_env["GIT_CONFIG_GLOBAL"], os.devnull)
+        self.assertEqual(installer_git_env["GIT_ATTR_NOSYSTEM"], "1")
+
+        with tempfile.TemporaryDirectory(prefix="release-prepush-installer-") as temp_root:
+            temporary_root = Path(temp_root)
+            git_repo = temporary_root / "git-config"
+            git_repo.mkdir()
+            subprocess.run(
+                ["/usr/bin/git", "init", "--quiet", str(git_repo)],
+                check=True,
+                close_fds=True,
+                env={"PATH": "/usr/bin:/bin", "HOME": "/root", "LANG": "C", "LC_ALL": "C"},
+            )
+            subprocess.run(
+                ["/usr/bin/git", "-C", str(git_repo), "config", "filter.release-test.clean", "touch /tmp/unsafe-filter"],
+                check=True,
+                close_fds=True,
+                env={"PATH": "/usr/bin:/bin", "HOME": "/root", "LANG": "C", "LC_ALL": "C"},
+            )
+            with self.assertRaises(release_pre_push_install.InstallError):
+                release_pre_push_install._validate_local_git_configuration(git_repo)
+            subprocess.run(
+                ["/usr/bin/git", "-C", str(git_repo), "config", "--unset", "filter.release-test.clean"],
+                check=True,
+                close_fds=True,
+                env={"PATH": "/usr/bin:/bin", "HOME": "/root", "LANG": "C", "LC_ALL": "C"},
+            )
+            subprocess.run(
+                ["/usr/bin/git", "-C", str(git_repo), "config", "core.hooksPath", "/tmp/hooks"],
+                check=True,
+                close_fds=True,
+                env={"PATH": "/usr/bin:/bin", "HOME": "/root", "LANG": "C", "LC_ALL": "C"},
+            )
+            self.assertTrue(release_pre_push_install._effective_hooks_path(git_repo))
+
+            closed_tree = temporary_root / "closed"
+            (closed_tree / "trusted/platform/tools").mkdir(parents=True)
+            (closed_tree / "manifest.json").write_text("{}\n", encoding="ascii")
+            (closed_tree / "trusted/extra-link").symlink_to("/etc/passwd")
+            with self.assertRaises(release_pre_push_install.InstallError):
+                release_pre_push_install._verify_closed_inventory(
+                    closed_tree, {"manifest.json"}
+                )
+
+            collision_stage = temporary_root / ".stage.1234"
+            collision_stage.mkdir(mode=0o700)
+            collision_marker = collision_stage / "unowned-by-invocation"
+            collision_marker.write_text("retain\n", encoding="ascii")
+            release_pre_push_install._cleanup_stage(
+                collision_stage, created_by_invocation=False
+            )
+            self.assertEqual(collision_marker.read_text(encoding="ascii"), "retain\n")
+            collision_info = collision_stage.lstat()
+            release_pre_push_install._cleanup_stage(
+                collision_stage,
+                created_by_invocation=True,
+                identity=(collision_info.st_dev, collision_info.st_ino, collision_info.st_uid),
+            )
+            self.assertFalse(collision_stage.exists())
+
         live_qa = impact_plan(["platform/tools/platform_live_qa_runtime_install.py"])
         self.assertEqual(live_qa["status"], "routed")
         self.assertEqual(
@@ -4359,6 +5173,57 @@ except lock.VerificationLockError as exc:
                 any(
                     "production step must propagate failure: Run production preflight or deployment" in issue
                     for issue in _production_secret_scope_issues(workflow_with_optional_deploy)
+                )
+            )
+        receipt_optional_expression = "continue-on-error: ${{ inputs.mode != 'deploy' }}"
+        for receipt_name in (
+            "Create exact actual-deployment mode receipt",
+            "Upload exact actual-deployment mode receipt",
+        ):
+            receipt_start = production_text.index(f"      - name: {receipt_name}\n")
+            receipt_end = production_text.index("\n      - name:", receipt_start + 1)
+            receipt_step = production_text[receipt_start:receipt_end]
+            invalid_receipt_step = receipt_step.replace(receipt_optional_expression, "continue-on-error: true", 1)
+            altered = production_text.replace(receipt_step, invalid_receipt_step, 1)
+            with self.subTest(actual_deployment_receipt=receipt_name):
+                self.assertTrue(
+                    any(
+                        f"{receipt_name} must be required for deploy and best-effort only outside deploy mode" in issue
+                        for issue in _production_secret_scope_issues(altered)
+                    )
+                )
+        reconciliation_start = production_text.index(
+            "      - name: Upload opened-release reconciliation evidence\n"
+        )
+        reconciliation_end = production_text.index("\n      - name:", reconciliation_start + 1)
+        reconciliation_step = production_text[reconciliation_start:reconciliation_end]
+        reconciliation_best_effort = reconciliation_step.replace(
+            "      - name: Upload opened-release reconciliation evidence\n",
+            "      - name: Upload opened-release reconciliation evidence\n        continue-on-error: true\n",
+            1,
+        )
+        with self.subTest(reconciliation_evidence="upload failure must fail deploy"):
+            self.assertTrue(
+                any(
+                    "production step must propagate failure: Upload opened-release reconciliation evidence" in issue
+                    for issue in _production_secret_scope_issues(
+                        production_text.replace(reconciliation_step, reconciliation_best_effort, 1)
+                    )
+                )
+            )
+        successful_status_start = production_text.index("      - name: Mark production deployment successful\n")
+        successful_status_end = production_text.index("\n      - name:", successful_status_start + 1)
+        successful_status_step = production_text[successful_status_start:successful_status_end]
+        early_success = production_text.replace(successful_status_step, "", 1).replace(
+            "      - name: Create exact actual-deployment mode receipt\n",
+            successful_status_step + "\n      - name: Create exact actual-deployment mode receipt\n",
+            1,
+        )
+        with self.subTest(reconciliation_evidence="success status follows durable evidence"):
+            self.assertTrue(
+                any(
+                    "production success status must follow receipt uploads and private receipt cleanup" in issue
+                    for issue in _production_secret_scope_issues(early_success)
                 )
             )
         timing_upload = "      - name: Upload private release timing evidence\n        if: ${{ always() }}\n        continue-on-error: true\n"

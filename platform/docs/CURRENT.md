@@ -111,6 +111,8 @@ belong in the linked owner documents below.
 - Release, recovery and retained-load procedures: [deployment runbook](deployment-runbook.md),
   [service recovery](service-recovery-runbook.md), and
   [retained-load cleanup](retained-load-and-web-verification.md).
+- Failed-deploy host-state reconciliation:
+  [read-only active-release verification](read-only-production-readiness.md#post-deployment-active-release-verification).
 - Storage and backup policy: [operations](operations-runbook.md),
   [backup and restore](backup-restore-runbook.md), and
   [test-suite governance](test-suite-governance.md).

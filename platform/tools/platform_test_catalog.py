@@ -42,6 +42,40 @@ VERIFICATION_CONTOUR = "verification-contract"
 BACKEND_PRIVILEGED_SHARDS: tuple[str, ...] = ("recovery-boundaries", "remaining")
 BACKEND_PRIVILEGED_RECOVERY_MODULE = "test_platform_release_recovery_boundaries"
 
+# Complete release-sensitive module set required before a trusted local push
+# to dev.  The guard selects every catalog-owned case in these modules; tests
+# explicitly requiring a GitHub-hosted runner are reported as hosted-required
+# and remain mandatory in exact-SHA Security CI.
+RELEASE_PRE_PUSH_MODULES = frozenset(
+    {
+        "test_platform_backup_probe_workflow_contract",
+        "test_platform_backup_success_guard",
+        "test_platform_candidate_acceptance_receipt",
+        "test_platform_candidate_deploy_lifecycle",
+        "test_platform_candidate_nginx_rendered_integration",
+        "test_platform_candidate_release_gate_transaction",
+        "test_platform_candidate_rollback_lifecycle",
+        "test_platform_candidate_workflow_contract",
+        "test_platform_ci_classifier",
+        "test_platform_host_tools_bundle",
+        "test_platform_install_nginx",
+        "test_platform_nginx_public_gate",
+        "test_platform_recovery_bootstrap",
+        "test_platform_release_audit_hardening",
+        "test_platform_release_build_contract",
+        "test_platform_release_build_diagnostics",
+        "test_platform_release_recovery_boundaries",
+        "test_platform_release_retention",
+        "test_platform_release_systemd_state",
+        "test_platform_release_venv_rollback",
+        "test_platform_remote_workflow_guards",
+        "test_platform_source_binding_dispatch",
+        "test_platform_validate_release_artifact",
+        "test_platform_verification_contract",
+        "test_platform_workflow_provenance",
+    }
+)
+
 # A small number of privileged contracts deliberately mutate real host-owned
 # resources and are executable only on the designated GitHub-hosted runner.
 # Keep this policy attached to exact catalog IDs so local dispatchers can fail
@@ -758,10 +792,10 @@ TEST_CONTOUR_OVERRIDES: Mapping[tuple[str, str, str], str] = {
 EXPECTED_SNAPSHOT: Mapping[str, object] = {
     "module_count": 189,
     "module_digest": "122f0de95f051b006ebed0ad03299d695fbe5aae2dea81b39fbfa637fa93963d",
-    "test_count": 2749,
-    "test_id_digest": "5dea84e3db2e958b222032553dbdc09019b24570671c2d8134c2686598a32db5",
-    "backend_test_count": 2664,
-    "backend_test_id_digest": "a10bb43eb1e2c113adf4690e379a77e0287757a7de0c1e94ae64cfd699d31408",
+    "test_count": 2761,
+    "test_id_digest": "e14b21c7749e951a8ac31993711cd94a895111d22553ac92b3ec7ca3166674a4",
+    "backend_test_count": 2676,
+    "backend_test_id_digest": "ad8ce0d3f593c4fb0373de8d5a630572228ab022480a23c72633e6b9d7b42685",
     "verification_test_count": 85,
     "verification_test_id_digest": "2915ea5c1daf7bb80336a206d66972e2cf015a7b66b325463d8da2e65eba2e0e",
     "verification_classifier_test_count": 46,
@@ -791,8 +825,8 @@ EXPECTED_CONTOUR_SNAPSHOT: Mapping[str, Mapping[str, object]] = {
     "backend-tool-contract": {
         "module_count": 60,
         "module_digest": "ff2dae413f2bcf44d1bd229946394267ea3c41281866fcec051da8f890f3000d",
-        "test_count": 804,
-        "test_id_digest": "74b7cf282eb055d127b6131d25bb3ccd2426e35809f2a540bf079d3eac84f9f9",
+        "test_count": 816,
+        "test_id_digest": "4b44c054d1b4e7c31c385095fe1405ff54e86e3000816c13ec0b382708ba6669",
     },
     "backend-integration": {
         "module_count": 43,
@@ -871,6 +905,7 @@ def discover_test_cases(tests_root: Path = TESTS_ROOT) -> tuple[TestCase, ...]:
                 tuple(sorted(PRIVILEGED_MODULES)),
                 tuple(sorted(TOOL_MODULES)),
                 tuple(sorted(UNIT_MODULES)),
+                tuple(sorted(RELEASE_PRE_PUSH_MODULES)),
                 tuple(sorted(KNOWN_TEST_MODULES)),
             )
         ).encode("utf-8")
@@ -1051,6 +1086,41 @@ def cases_for_contour(
     if contour in (*BACKEND_CONTOURS, VERIFICATION_CONTOUR):
         return tuple(case for case in selected if case.contour == contour)
     raise ValueError(f"unknown backend contour: {contour}")
+
+
+def release_pre_push_cases(
+    cases: Iterable[TestCase] | None = None,
+) -> tuple[TestCase, ...]:
+    """Return every owned case in the closed release-pre-push module set."""
+
+    selected = discover_test_cases() if cases is None else tuple(cases)
+    by_module = {case.module for case in selected}
+    missing = RELEASE_PRE_PUSH_MODULES - by_module
+    if missing:
+        raise ValueError(
+            "release pre-push modules have no catalog cases: "
+            + ", ".join(sorted(missing))
+        )
+    return tuple(
+        sorted(
+            (case for case in selected if case.module in RELEASE_PRE_PUSH_MODULES),
+            key=lambda case: case.test_id,
+        )
+    )
+
+
+def partition_release_pre_push_cases(
+    cases: Iterable[TestCase] | None = None,
+) -> tuple[tuple[TestCase, ...], tuple[TestCase, ...]]:
+    """Partition release cases by declared environment and execution requirements."""
+
+    selected = release_pre_push_cases(cases)
+    hosted_ids = set(TEST_ENVIRONMENT_REQUIREMENTS) | set(
+        TEST_NONROOT_PID_NAMESPACE_REQUIREMENTS
+    )
+    hosted = tuple(case for case in selected if case.test_id in hosted_ids)
+    local = tuple(case for case in selected if case.test_id not in hosted_ids)
+    return local, hosted
 
 
 def cases_for_backend_privileged_shard(

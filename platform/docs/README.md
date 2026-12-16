@@ -49,7 +49,7 @@ deeper references only when the task needs them.
 | Release transaction and recovery | [Release state machine](release-state-machine.md) |
 | Production application rollback | [Production rollback runbook](production-rollback-runbook.md) |
 | Production web/API/worker service recovery | [Service recovery](service-recovery-runbook.md) |
-| Read-only production readiness and private verifier staging | [Read-only production readiness](read-only-production-readiness.md) |
+| Read-only production readiness, private verifier staging and post-deploy active-release verification | [Read-only production readiness](read-only-production-readiness.md#post-deployment-active-release-verification) |
 | Backup or restore | [Backup and restore](backup-restore-runbook.md) |
 | Keep-one verified backup retention | [Backup retention](backup-retention-protection.md) |
 | Services, storage, media and performance | [Operations runbook](operations-runbook.md) |

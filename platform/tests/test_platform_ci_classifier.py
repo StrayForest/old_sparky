@@ -1314,7 +1314,9 @@ class PlatformCiClassifierTests(unittest.TestCase):
             self.assertEqual(merge_parents[1:], [base_sha, head_sha])
             changed = fixture_git("diff", "--name-only", base_sha, head_sha).decode("utf-8").splitlines()
             self.assertEqual(set(changed), PR117_CHANGED_FILES)
-            self.assertEqual(fixture_git("diff", "--name-only", head_sha, merge_sha), b"")
+            self.assertEqual(
+                fixture_git("diff", "--name-only", head_sha, merge_sha), b""
+            )
 
             push_manifest = self._run_classifier_fixture(
                 event="push",

@@ -1,12 +1,13 @@
-# Read-only production readiness
+# Read-only production readiness and release reconciliation
 
 - Status: Operator procedure
 - Owner: Production operator
-- Last reviewed: 2026-11-02
+- Last reviewed: 2026-12-15
 
-Use this procedure only to establish bounded read-only readiness evidence.
-It cannot authorize deployment, runtime changes, fixture creation, load
-execution or cleanup.
+Use this procedure only to establish bounded read-only readiness evidence or
+verify an active release after an unsuccessful deployment workflow. It cannot
+authorize deployment, runtime changes, fixture creation, load execution or
+cleanup.
 
 If the installed collector cannot complete because its own validation path is
 the failing component, a separately reviewed read-only verifier may be staged
@@ -192,3 +193,83 @@ receipt for that claim.
 The collector rechecks release pointers, service identities, locks, plans and
 maintenance state immediately before returning `status=ready`; these checks
 form a bounded observation, not an atomic snapshot.
+
+## Post-deployment active-release verification
+
+Use this once when automatic deployment reconciliation was ineligible or
+refused. It records read-only host state for the exact failed deploy attempt;
+it cannot change the workflow conclusion, publish deployment status or
+authorize another deploy. An explicit failed `RELEASE_DEPLOY` marker remains a
+failure even if the target is open and healthy.
+
+Use authenticated GitHub API reads to bind the failed run and attempt to the
+exact `Platform production deploy` workflow on `dev`, its repository and
+`workflow_dispatch` event, and confirm the `Deploy production` job failed.
+Take run ID/attempt from that workflow identity. Read the target SHA and slug
+from its closed `platform-production-deploy-input-<RUN_ID>-<ATTEMPT>` artifact;
+read host-tools SHA, manifest digest and capabilities digest from the matching
+`platform-host-tools-handoff-<RUN_ID>-<ATTEMPT>` artifact. Verify each artifact's
+API identity, digest and closed schema against the exact run/attempt before
+using fields. Require the slug `gha-<RUN_ID>-<RUN_ATTEMPT>-<first-12-lowercase-SHA>`.
+
+In the approved root operator shell on the production host, use only those
+authenticated values and the exact installed host-tools generation. Do not use
+`current`, a worktree copy, a deployment packet or another attempt's values:
+
+```bash
+set -euo pipefail
+HOST_TOOLS_SHA='<exact-host-tools-sha>'
+HOST_TOOLS_MANIFEST_SHA256='<exact-manifest-sha256>'
+HOST_TOOLS_CAPABILITIES_SHA256='<exact-capabilities-sha256>'
+SOURCE_SHA='<exact-target-sha>'
+DEPLOY_RUN_ID='<exact-deploy-run-id>'
+DEPLOY_RUN_ATTEMPT='<exact-deploy-run-attempt>'
+RELEASE_SLUG='<exact-release-slug-from-deploy-input>'
+HOST_TOOLS_DIR="/opt/oldsparky/platform/shared/host-tools/${HOST_TOOLS_SHA}"
+
+[[ "$HOST_TOOLS_SHA" =~ ^[0-9a-f]{40}$ ]]
+[[ "$HOST_TOOLS_MANIFEST_SHA256" =~ ^[0-9a-f]{64}$ ]]
+[[ "$HOST_TOOLS_CAPABILITIES_SHA256" =~ ^[0-9a-f]{64}$ ]]
+[[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+[[ "$DEPLOY_RUN_ID" =~ ^[1-9][0-9]{0,31}$ ]]
+[[ "$DEPLOY_RUN_ATTEMPT" =~ ^[1-9][0-9]{0,31}$ ]]
+[[ "$RELEASE_SLUG" == "gha-${DEPLOY_RUN_ID}-${DEPLOY_RUN_ATTEMPT}-${SOURCE_SHA:0:12}" ]]
+test -d "$HOST_TOOLS_DIR" && test ! -L "$HOST_TOOLS_DIR"
+
+host_tools_contract="$(sudo -n /usr/bin/python3.12 -I -B \
+  "$HOST_TOOLS_DIR/platform_workflow_remote_dispatch.py" host-contract \
+  "$HOST_TOOLS_SHA" "$HOST_TOOLS_MANIFEST_SHA256" "$HOST_TOOLS_CAPABILITIES_SHA256")"
+expected_host_tools_contract="HOST_TOOLS_CONTRACT source_sha=${HOST_TOOLS_SHA} generation=${HOST_TOOLS_SHA} manifest_sha256=${HOST_TOOLS_MANIFEST_SHA256} capabilities_sha256=${HOST_TOOLS_CAPABILITIES_SHA256}"
+[[ "$host_tools_contract" == "$expected_host_tools_contract" ]]
+printf '%s\n' "$host_tools_contract"
+
+sudo -n /usr/bin/python3.12 -I -B \
+  "$HOST_TOOLS_DIR/platform_candidate_acceptance_receipt.py" \
+  verify-active-release-from-receipts \
+  --app-dir /opt/oldsparky/platform \
+  --expected-source-sha "$SOURCE_SHA" \
+  --expected-release-slug "$RELEASE_SLUG" \
+  --expected-run-id "$DEPLOY_RUN_ID" \
+  --expected-run-attempt "$DEPLOY_RUN_ATTEMPT"
+```
+
+Require the exact host-tools contract marker before running the verifier.
+Accept only its single closed JSON result with `status=opened_release_verified`,
+the exact source, slug, `workflow_run_id` and `workflow_run_attempt`,
+`transaction_pending=false`, `workflow_conclusion_attested=false`,
+`write_performed=false`, `systemd_runtime_policy_validated=true` and
+`http_health_validated=true`. Retain its operation ID and release, candidate,
+host-proof, baseline and configuration digests in the private incident record.
+The helper derives all other inputs from root-owned manifests and receipts,
+holds the canonical shared locks, and repeats pointer, pending-state, gate,
+host-proof, systemd and health checks without creating host files or making
+GitHub requests or writes.
+
+Stop if either artifact is missing or ambiguous, the host-tools contract or
+result is invalid, a lock is busy, any pointer or receipt differs, a transaction
+is pending, or health/configuration checks fail. Do not rerun deployment,
+retry this verifier automatically, post a success status or turn its result
+into a workflow receipt. The fixed P incident cannot use this generic command;
+only the exact [committed predecessor attestation](deployment-runbook-predecessor-attestation.md)
+can verify that host predecessor, and it does not change P's failed workflow
+conclusion.

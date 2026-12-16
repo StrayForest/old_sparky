@@ -1225,22 +1225,24 @@ def _production_secret_scope_issues(production_text: str) -> list[str]:
         or "continue-on-error" in production_deploy_step
     ):
         issues.append("production candidate/build jobs must propagate failures")
-    optional_receipts = {
+    conditionally_optional_receipts = {
         "Create exact actual-deployment mode receipt",
         "Upload exact actual-deployment mode receipt",
     }
+    optional_receipt_expression = "continue-on-error: ${{ inputs.mode != 'deploy' }}"
     optional_timing_diagnostics = {
         "Assemble source-bound release timing evidence",
         "Upload private release timing evidence",
     }
-    for step in _workflow_step_blocks(production):
+    production_steps = _workflow_step_blocks(production)
+    for step in production_steps:
         name_match = re.search(r"^      - name:\s*(.*?)\s*$", step, re.MULTILINE)
         if name_match is None:
             continue
         name = name_match.group(1)
-        if name in optional_receipts:
-            if "continue-on-error: true" not in step:
-                issues.append(f"{name} must remain best-effort after a successful deploy")
+        if name in conditionally_optional_receipts:
+            if optional_receipt_expression not in step:
+                issues.append(f"{name} must be required for deploy and best-effort only outside deploy mode")
         elif name in optional_timing_diagnostics:
             if "continue-on-error: true" not in step:
                 issues.append(f"{name} must remain diagnostic and best-effort")
@@ -1248,6 +1250,27 @@ def _production_secret_scope_issues(production_text: str) -> list[str]:
                 issues.append(f"{name} must run after every actual install mode")
         elif "continue-on-error" in step:
             issues.append(f"production step must propagate failure: {name}")
+
+    ordered_receipt_steps = (
+        "Create exact actual-deployment mode receipt",
+        "Upload exact actual-deployment mode receipt",
+        "Upload opened-release reconciliation evidence",
+        "Remove private deployment receipts",
+        "Mark production deployment successful",
+    )
+    receipt_positions = {
+        name: next(
+            (index for index, step in enumerate(production_steps) if re.search(
+                rf"^      - name:\s*{re.escape(name)}\s*$", step, re.MULTILINE,
+            )),
+            None,
+        )
+        for name in ordered_receipt_steps
+    }
+    if any(position is None for position in receipt_positions.values()) or list(receipt_positions.values()) != sorted(
+        position for position in receipt_positions.values() if position is not None
+    ):
+        issues.append("production success status must follow receipt uploads and private receipt cleanup")
 
     exact_artifact_name = "platform-release-artifact-${{ github.run_id }}-${{ github.run_attempt }}"
     if exact_artifact_name not in production:

@@ -101,6 +101,21 @@
   level release installers directly. Follow
   [`platform/docs/deployment-runbook.md`](platform/docs/deployment-runbook.md)
   for the exceptional recovery/fallback paths.
+- Before pushing a reviewed release-sensitive commit, install and use the
+  root-owned common-Git-directory pre-push guard described in
+  [`platform/docs/development-guide.md`](platform/docs/development-guide.md#release-pre-push-verification).
+  Register only the exact reviewed clean `HEAD`; the hook runs the complete
+  locally runnable catalog-owned release test set and blocks on failures or
+  missing safe dependencies inside its private chroot and mount/PID/network
+  namespaces. Its trusted PID 1 verifies private propagation, chroots before
+  mounting procfs, and checks PID 1's root before candidate code runs. Never
+  run candidate catalog or test code as host root. Keep
+  disposable Redis bound to the private jail loopback and stop only the exact
+  `Popen` created by that run; never use `redis-cli shutdown`, port-based
+  process searches, `pgrep`, or `nsenter` for cleanup.
+  hosted-only tests visible as `HOSTED REQUIRED`;
+  never fake hosted identity or treat the local guard as a
+  replacement for exact-SHA GitHub Security/build and production gates.
 - Substantive work is complete only after applicable checks, stale-artifact
   cleanup, a coherent commit, push to the matching branch, and a post-push
   fetch proving local `HEAD == origin/<branch>`. Never force-push automatically.

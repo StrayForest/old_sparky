@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import base64
 import copy
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
+import hashlib
 import io
 import json
+import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock, patch
 
 
 PLATFORM_ROOT = Path(__file__).resolve().parents[1]
@@ -36,6 +40,10 @@ from tools.platform_autodeploy_freshness_guard import (  # noqa: E402
     validate_dev_response,
     validate_dev_ref_response,
 )
+from tools import platform_release_premerge_compatibility as premerge_compatibility  # noqa: E402
+from tools import platform_release_premerge as premerge_release  # noqa: E402
+from tools import platform_host_tools_candidate as host_tools_candidate  # noqa: E402
+from tools import platform_release_test_pre_push_guard as pre_push_guard  # noqa: E402
 
 
 RUNNER_SHA = "a" * 40
@@ -478,6 +486,795 @@ class SourceBindingDispatchTests(unittest.TestCase):
                     ]),
                     3,
                 )
+
+    def test_premerge_probe_accepts_only_compact_authenticated_dev_ref_shape(self) -> None:
+        tested_sha = "a" * 40
+        exact = json.dumps(
+            {
+                "ref": "refs/heads/dev",
+                "node_id": "REF_kwDOExample",
+                "url": "https://api.github.com/repos/StrayForest/old_sparky/git/refs/heads/dev",
+                "object": {
+                    "type": "commit",
+                    "sha": tested_sha,
+                    "url": f"https://api.github.com/repos/StrayForest/old_sparky/git/commits/{tested_sha}",
+                },
+            },
+            separators=(",", ":"),
+        ).encode("ascii")
+        self.assertEqual(premerge_compatibility.parse_dev_ref(exact), tested_sha)
+        for invalid in (
+            json.dumps({"ref": "refs/heads/dev", "object": {"type": "commit", "sha": tested_sha}}).encode(),
+            exact[:-1] + b',"large_or_unreviewed_shape":true}',
+            exact + b" " * premerge_compatibility.REF_RESPONSE_LIMIT,
+            b'{"ref":"refs/heads/dev","ref":"refs/heads/dev"}',
+        ):
+            with self.subTest(invalid_size=len(invalid)):
+                with self.assertRaises(premerge_compatibility.CompatibilityError):
+                    premerge_compatibility.parse_dev_ref(invalid)
+
+    def test_premerge_probe_binds_push_candidate_separately_from_remote_base(self) -> None:
+        base_sha = "a" * 40
+        candidate_sha = "b" * 40
+        ref = json.dumps(
+            {
+                "ref": "refs/heads/dev",
+                "node_id": "REF_kwDOExample",
+                "url": "https://api.github.com/repos/StrayForest/old_sparky/git/refs/heads/dev",
+                "object": {
+                    "type": "commit",
+                    "sha": base_sha,
+                    "url": f"https://api.github.com/repos/StrayForest/old_sparky/git/commits/{base_sha}",
+                },
+            },
+            separators=(",", ":"),
+        ).encode("ascii")
+        calls: list[tuple[str, int]] = []
+
+        def github_get(path: str, *, limit: int) -> bytes:
+            calls.append((path, limit))
+            return ref
+
+        host_tools = {
+            "source_sha": "c" * 40,
+            "toolset_version": "production-host-tools-v5",
+            "manifest_sha256": "d" * 64,
+            "members_verified": 45,
+            "supported_toolset_versions": sorted(premerge_compatibility.SUPPORTED_INSTALLED_TOOLSETS),
+            "locked_generation_probe": "passed",
+        }
+        result = premerge_compatibility.run_probe(
+            candidate_sha=candidate_sha,
+            expected_base_sha=base_sha,
+            github_get=github_get,
+            installed_probe=lambda: host_tools,
+        )
+        self.assertEqual(result["expected_base_sha"], base_sha)
+        self.assertEqual(result["observed_dev_sha"], base_sha)
+        self.assertEqual(result["candidate_sha"], candidate_sha)
+        self.assertEqual(result["status"], "ready")
+        self.assertIs(result["authenticated_get_only"], True)
+        self.assertIs(result["mutations_authorized"], False)
+        self.assertEqual(
+            calls,
+            [(premerge_compatibility.REF_PATH, premerge_compatibility.REF_RESPONSE_LIMIT)],
+        )
+        with self.assertRaisesRegex(premerge_compatibility.CompatibilityError, "authoritative_dev_base_changed"):
+            premerge_compatibility.run_probe(
+                candidate_sha=candidate_sha,
+                expected_base_sha="e" * 40,
+                github_get=github_get,
+                installed_probe=lambda: host_tools,
+            )
+
+    def test_premerge_probe_binds_pull_request_head_to_current_dev_base(self) -> None:
+        base_sha = "a" * 40
+        candidate_sha = "b" * 40
+        ref = json.dumps(
+            {
+                "ref": "refs/heads/dev",
+                "node_id": "REF_kwDOExample",
+                "url": "https://api.github.com/repos/StrayForest/old_sparky/git/refs/heads/dev",
+                "object": {
+                    "type": "commit",
+                    "sha": base_sha,
+                    "url": f"https://api.github.com/repos/StrayForest/old_sparky/git/commits/{base_sha}",
+                },
+            },
+            separators=(",", ":"),
+        ).encode("ascii")
+        pull = {
+            "number": 17,
+            "state": "open",
+            "draft": False,
+            "base": {
+                "ref": "dev",
+                "sha": base_sha,
+                "repo": {"full_name": premerge_compatibility.REPOSITORY},
+            },
+            "head": {
+                "sha": candidate_sha,
+                "repo": {"full_name": "contributor/old_sparky"},
+            },
+            "body": "This field is ignored and never included in the result.",
+        }
+        pull_raw = json.dumps(pull, separators=(",", ":")).encode("utf-8")
+        calls: list[tuple[str, int]] = []
+
+        def github_get(path: str, *, limit: int) -> bytes:
+            calls.append((path, limit))
+            return ref if path == premerge_compatibility.REF_PATH else pull_raw
+
+        host_tools = {
+            "source_sha": "c" * 40,
+            "toolset_version": "production-host-tools-v4",
+            "manifest_sha256": "d" * 64,
+            "members_verified": 17,
+            "supported_toolset_versions": sorted(premerge_compatibility.SUPPORTED_INSTALLED_TOOLSETS),
+            "locked_generation_probe": "passed",
+        }
+        result = premerge_compatibility.run_probe(
+            candidate_sha=candidate_sha,
+            pull_request=17,
+            github_get=github_get,
+            installed_probe=lambda: host_tools,
+        )
+        self.assertEqual(result["mode"], "pull_request")
+        self.assertEqual(result["pull_request_number"], 17)
+        self.assertEqual(result["expected_base_sha"], base_sha)
+        self.assertEqual(result["candidate_sha"], candidate_sha)
+        self.assertNotIn("body", result)
+        self.assertEqual(
+            calls,
+            [
+                (premerge_compatibility.REF_PATH, premerge_compatibility.REF_RESPONSE_LIMIT),
+                (f"{premerge_compatibility.PULL_PATH_PREFIX}17", premerge_compatibility.PULL_RESPONSE_LIMIT),
+            ],
+        )
+        for field, value in (
+            ("head", {"sha": "f" * 40, "repo": {"full_name": "contributor/old_sparky"}}),
+            ("base", {**pull["base"], "sha": "e" * 40}),
+            ("base", {**pull["base"], "ref": "main"}),
+        ):
+            bad = {**pull, field: value}
+            with self.subTest(field=field, value=value):
+                with self.assertRaises(premerge_compatibility.CompatibilityError):
+                    premerge_compatibility.validate_pull_request(
+                        json.dumps(bad).encode(),
+                        pull_request=17,
+                        candidate_sha=candidate_sha,
+                        current_dev_sha=base_sha,
+                    )
+
+    def test_premerge_probe_evidence_requires_locked_v4_or_v5_validation(self) -> None:
+        for version, count in (
+            ("production-host-tools-v4", 17),
+            ("production-host-tools-v5", 45),
+        ):
+            with self.subTest(version=version):
+                self.assertEqual(
+                    premerge_compatibility.validate_installed_bootstrap_evidence(
+                        {
+                            "source_sha": "c" * 40,
+                            "toolset_version": version,
+                            "manifest_sha256": "d" * 64,
+                            "members_verified": count,
+                            "supported_toolset_versions": sorted(premerge_compatibility.SUPPORTED_INSTALLED_TOOLSETS),
+                            "locked_generation_probe": "passed",
+                        }
+                    )["toolset_version"],
+                    version,
+                )
+        with self.assertRaises(premerge_compatibility.CompatibilityError):
+            premerge_compatibility.validate_installed_bootstrap_evidence(
+                {
+                    "source_sha": "c" * 40,
+                    "toolset_version": "production-host-tools-v3",
+                    "manifest_sha256": "d" * 64,
+                    "members_verified": 16,
+                    "supported_toolset_versions": sorted(premerge_compatibility.SUPPORTED_INSTALLED_TOOLSETS),
+                    "locked_generation_probe": "passed",
+                }
+            )
+
+    def test_premerge_current_release_directory_uses_active_root_owned_mode_policy(self) -> None:
+        def metadata(
+            mode: int,
+            *,
+            kind: int = stat.S_IFDIR,
+            owner: int | None = None,
+            group: int | None = None,
+        ) -> SimpleNamespace:
+            return SimpleNamespace(
+                st_mode=kind | mode,
+                st_uid=os.geteuid() if owner is None else owner,
+                st_gid=os.getegid() if group is None else group,
+            )
+
+        self.assertTrue(
+            premerge_compatibility._trusted_directory_metadata(
+                metadata(0o755), owner=os.geteuid(), group=os.getegid()
+            )
+        )
+        self.assertTrue(
+            premerge_compatibility._trusted_directory_metadata(
+                metadata(0o555), owner=os.geteuid(), group=os.getegid()
+            )
+        )
+        self.assertTrue(
+            premerge_compatibility._trusted_directory_metadata(
+                metadata(0o755),
+                owner=os.geteuid(),
+                group=os.getegid(),
+                expected_mode=0o755,
+            )
+        )
+        self.assertFalse(
+            premerge_compatibility._trusted_directory_metadata(
+                metadata(0o555),
+                owner=os.geteuid(),
+                group=os.getegid(),
+                expected_mode=0o755,
+            )
+        )
+        for unsafe in (
+            metadata(0o775),
+            metadata(0o2755),
+            metadata(0o755, kind=stat.S_IFREG),
+            metadata(0o777, kind=stat.S_IFLNK),
+            metadata(0o755, owner=os.geteuid() + 1),
+            metadata(0o755, group=os.getegid() + 1),
+        ):
+            with self.subTest(mode=oct(unsafe.st_mode)):
+                self.assertFalse(
+                    premerge_compatibility._trusted_directory_metadata(
+                        unsafe, owner=os.geteuid(), group=os.getegid()
+                    )
+                )
+
+    def test_premerge_probe_uses_only_authenticated_get_api_calls(self) -> None:
+        with (
+            patch.object(premerge_compatibility, "_validate_gh_cli", return_value=Path("/usr/bin/gh")),
+            patch.object(premerge_compatibility.subprocess, "run", return_value=type("Result", (), {"returncode": 0})()) as auth,
+            patch.object(premerge_compatibility, "_run_bounded_gh", return_value=b"response") as request,
+        ):
+            self.assertEqual(
+                premerge_compatibility._github_get(premerge_compatibility.REF_PATH, limit=123),
+                b"response",
+            )
+        auth_args = auth.call_args.args[0]
+        self.assertEqual(auth_args[1:4], ["auth", "status", "--hostname"])
+        api_args = request.call_args.args[0]
+        self.assertEqual(api_args[api_args.index("--method") + 1], "GET")
+        self.assertIn("Cache-Control: no-cache", api_args)
+        self.assertEqual(api_args[-1], premerge_compatibility.REF_PATH)
+        self.assertNotIn("Authorization", api_args)
+
+        with tempfile.TemporaryDirectory(prefix="pre-push-helper-source-") as temporary:
+            source_root = Path(temporary)
+            fake_guard = source_root / "platform_release_test_pre_push_guard.py"
+            trusted_helper = (
+                source_root / "trusted/platform/tools/platform_task_scratch.py"
+            )
+            trusted_helper.parent.mkdir(parents=True)
+            trusted_helper.write_text("trusted helper fixture\n", encoding="ascii")
+            trusted_helper.chmod(0o444)
+            with patch.object(pre_push_guard, "__file__", str(fake_guard)), patch.dict(
+                os.environ, {"PLATFORM_RELEASE_PREPUSH_JAIL": "1"}
+            ):
+                self.assertEqual(pre_push_guard._trusted_task_scratch(), trusted_helper)
+                with patch.object(
+                    pre_push_guard,
+                    "_verify_pid1_jail_helper_context",
+                    side_effect=pre_push_guard.GuardError("unverified jail context"),
+                ) as verify_jail:
+                    with self.assertRaisesRegex(
+                        pre_push_guard.GuardError, "unverified jail context"
+                    ):
+                        pre_push_guard._trusted_task_scratch(jail_pid1=True)
+                    verify_jail.assert_called_once_with()
+
+        with (
+            patch.object(
+                pre_push_guard,
+                "_gate_env",
+                return_value={"PLATFORM_ENVIRONMENT": "test"},
+            ),
+            patch.object(
+                pre_push_guard.subprocess,
+                "run",
+                return_value=SimpleNamespace(returncode=0),
+            ) as run_gate,
+        ):
+            self.assertEqual(
+                pre_push_guard._run_gate(
+                    Path("/jail"),
+                    python=Path("/jail/platform/.venv_platform/bin/python"),
+                    env_file=Path("/tmp/platform.env"),
+                    contour="python-quality",
+                    cross_uid_tmp_dir=Path("/tmp/cross-uid"),
+                ),
+                0,
+            )
+        self.assertEqual(
+            run_gate.call_args.args[0][-3:],
+            [
+                str(Path("/jail/platform/.venv_platform/bin/python")),
+                "tools/platform_verify.py",
+                "python-quality",
+            ],
+        )
+        self.assertIn("python-quality", pre_push_guard.DIAGNOSTIC_CONTOURS)
+
+        with tempfile.TemporaryDirectory(
+            prefix="release-ruff-cache-env-", dir="/tmp"
+        ) as temporary:
+            actionlint = Path(temporary) / "actionlint"
+            actionlint.write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
+            actionlint.chmod(0o755)
+            with patch.dict(
+                os.environ, {"ACTIONLINT_BIN": str(actionlint)}, clear=True
+            ):
+                gate_env = pre_push_guard._gate_env(
+                    Path("/jail/platform"),
+                    Path("/task/platform.env"),
+                    cross_uid_tmp_dir=Path(temporary) / "cross-uid",
+                )
+        self.assertEqual(
+            gate_env["RUFF_CACHE_DIR"],
+            str(Path(temporary) / "cross-uid" / "ruff-cache"),
+        )
+        self.assertNotEqual(
+            gate_env["RUFF_CACHE_DIR"], "/jail/platform/.ruff_cache"
+        )
+        self.assertEqual(
+            pre_push_guard._diagnostic_failure_lines(
+                b"error: cannot write cache\nplatform/tools/example.py:2:3: F841 unused\n"
+            ),
+            [
+                "error: cannot write cache",
+                "platform/tools/example.py:2:3: F841 unused",
+            ],
+        )
+
+        candidate_sha = "d" * 40
+        base_sha = "a" * 40
+        plan = {
+            "modules": ("test_platform_source_binding_dispatch",),
+            "local_count": 1,
+            "local_test_id_digest": "b" * 64,
+            "local_by_contour": {"verification-contract": ("case",)},
+            "hosted_required_count": 0,
+            "hosted_ids": (),
+            "hosted_test_id_digest": "c" * 64,
+            "hosted_requirement": "exact-SHA hosted checks",
+            "suite_digest": "e" * 64,
+        }
+        with (
+            patch.object(pre_push_guard, "_validate_git_configuration"),
+            patch.object(
+                pre_push_guard,
+                "_verify_source",
+                return_value=(Path("/common"), ("platform/tools/release.py",)),
+            ),
+            patch.object(pre_push_guard, "_is_release_sensitive", return_value=True),
+            patch.object(
+                pre_push_guard,
+                "_verify_candidate_worktree",
+                return_value=(Path("/common"), "codex/release-guard"),
+            ),
+            patch.object(pre_push_guard, "_sandbox_plan", return_value=plan),
+            patch.object(pre_push_guard, "_verify_registered_worktree"),
+            patch.object(pre_push_guard, "_prepare_receipt_dir", return_value=Path("/receipts")),
+            patch.object(pre_push_guard, "_build_receipt", return_value={"schema": 1}),
+            patch.object(pre_push_guard, "_receipt_path", return_value=Path("/receipts/cached.json")),
+            patch.object(pre_push_guard, "_read_receipt", return_value=True),
+        ):
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                self.assertEqual(
+                    pre_push_guard.execute(
+                        Path("/candidate"),
+                        base_sha=base_sha,
+                        candidate_sha=candidate_sha,
+                        local_ref="refs/heads/codex/release-guard",
+                        remote_ref="refs/heads/dev",
+                    ),
+                    0,
+                )
+        result = json.loads(stdout.getvalue())
+        self.assertEqual(result["status"], "cached_local_pass")
+        self.assertEqual(result["candidate_sha"], candidate_sha)
+        self.assertEqual(stderr.getvalue().count('"status":"local_tests_pending"'), 1)
+
+    def test_premerge_manifest_requires_the_exact_trusted_common_payload(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            common_dir = Path(temporary)
+            common_dir.chmod(0o755)
+            common = common_dir / "oldsparky-release-prepush"
+            common.mkdir(mode=0o700)
+            hooks = common_dir / "hooks"
+            hooks.mkdir(mode=0o755)
+            tools = common / "trusted/platform/tools"
+            tools.mkdir(parents=True, mode=0o700)
+            expected_modes = premerge_release.MANIFEST_FILES
+            manifest_files: dict[str, dict[str, object]] = {}
+            for relative, mode in expected_modes.items():
+                path = hooks / "pre-push" if relative == "pre-push" else common / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                payload = f"reviewed:{relative}".encode("ascii")
+                path.write_bytes(payload)
+                path.chmod(mode)
+                manifest_files[relative] = {
+                    "sha256": hashlib.sha256(payload).hexdigest(),
+                    "mode": mode,
+                }
+            (common / "trusted").chmod(0o555)
+            (common / "trusted/platform").chmod(0o555)
+            tools.chmod(0o555)
+            manifest = {
+                "schema": 1,
+                "source_sha": "a" * 40,
+                "files": manifest_files,
+            }
+            manifest_path = common / "manifest.json"
+            manifest_path.write_bytes(
+                json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("ascii") + b"\n"
+            )
+            manifest_path.chmod(0o600)
+            verified = premerge_release.verify_install_manifest(
+                common,
+                owner=os.geteuid(),
+                group=os.getegid(),
+            )
+            self.assertEqual(verified["source_sha"], "a" * 40)
+            hook = hooks / "pre-push"
+            hook.chmod(0o644)
+            with self.assertRaisesRegex(
+                premerge_release.PremergeError,
+                "trusted_payload_mode_invalid",
+            ):
+                premerge_release.verify_install_manifest(
+                    common,
+                    owner=os.geteuid(),
+                    group=os.getegid(),
+                )
+            hook.chmod(0o755)
+            hook.unlink()
+            hooks.rmdir()
+            hooks.symlink_to(common, target_is_directory=True)
+            with self.assertRaisesRegex(
+                premerge_release.PremergeError,
+                "trusted_hook_directory_invalid",
+            ):
+                premerge_release.verify_install_manifest(
+                    common,
+                    owner=os.geteuid(),
+                    group=os.getegid(),
+                )
+            hooks.unlink()
+            hooks.mkdir(mode=0o755)
+            hook = hooks / "pre-push"
+            hook.write_bytes(b"reviewed:pre-push")
+            hook.chmod(0o755)
+            tampered = common / "trusted/platform/tools/platform_host_tools_candidate.py"
+            tools.chmod(0o755)
+            tampered.chmod(0o644)
+            tampered.write_bytes(b"not the reviewed source")
+            tools.chmod(0o555)
+            with self.assertRaisesRegex(premerge_release.PremergeError, "trusted_payload_mode_invalid|trusted_payload_digest_invalid"):
+                premerge_release.verify_install_manifest(
+                    common,
+                    owner=os.geteuid(),
+                    group=os.getegid(),
+                )
+
+    def test_premerge_security_run_binds_source_head_e_separately_from_tested_merge_m(self) -> None:
+        base_sha = "a" * 40
+        source_sha = "b" * 40
+        merge_sha = "c" * 40
+        head_ref = "feature/release-guard"
+        row = {
+            "id": 123456,
+            "run_attempt": 2,
+            "workflow_id": premerge_release.SECURITY_WORKFLOW_ID,
+            "path": premerge_release.SECURITY_WORKFLOW_PATH,
+            "name": premerge_release.SECURITY_WORKFLOW_NAME,
+            "event": "pull_request",
+            "head_sha": source_sha,
+            "head_branch": head_ref,
+            "repository": {"full_name": premerge_release.REPOSITORY},
+            "head_repository": {"full_name": premerge_release.REPOSITORY},
+            "pull_requests": [
+                {
+                    "number": 17,
+                    "base": {"ref": "dev", "sha": base_sha},
+                    "head": {"ref": head_ref, "sha": source_sha},
+                }
+            ],
+        }
+        matches = premerge_release._matching_run_rows(
+            [row],
+            number=17,
+            base_sha=base_sha,
+            candidate_sha=source_sha,
+            head_ref=head_ref,
+            workflow_name=premerge_release.SECURITY_WORKFLOW_NAME,
+            workflow_path=premerge_release.SECURITY_WORKFLOW_PATH,
+            workflow_id=premerge_release.SECURITY_WORKFLOW_ID,
+        )
+        self.assertEqual(matches, [row])
+        self.assertNotEqual(row["head_sha"], merge_sha)
+        self.assertNotEqual(row["head_sha"], base_sha)
+        changed = {**row, "head_sha": merge_sha}
+        with self.assertRaisesRegex(premerge_release.PremergeError, "security_workflow_run_filter_invalid"):
+            premerge_release._matching_run_rows(
+                [changed],
+                number=17,
+                base_sha=base_sha,
+                candidate_sha=source_sha,
+                head_ref=head_ref,
+                workflow_name=premerge_release.SECURITY_WORKFLOW_NAME,
+                workflow_path=premerge_release.SECURITY_WORKFLOW_PATH,
+                workflow_id=premerge_release.SECURITY_WORKFLOW_ID,
+            )
+
+    def test_premerge_summary_accepts_canonical_web_only_pr_route_with_e_distinct_from_m(self) -> None:
+        base_sha = "a" * 40
+        source_sha = "b" * 40
+        merge_sha = "c" * 40
+        tree_sha = "d" * 40
+        classifier = host_tools_candidate.classifier
+        manifest = classifier.classify(
+            ["platform/apps/platform_web/src/premerge-contract.ts"],
+            event="pull_request",
+            branch="feature/web-contract",
+            target_sha=merge_sha,
+            repository_ready=True,
+            same_repository_dev_pr=True,
+        )
+        self.assertEqual(manifest["class"], "web-pr-only")
+        context = SimpleNamespace(
+            original_source_head_sha=source_sha,
+            original_base_sha=base_sha,
+            tested_tree_sha=tree_sha,
+            tested_parents=(base_sha, source_sha),
+            tested_merge_sha=merge_sha,
+            original_base_ref="dev",
+            repository=premerge_release.REPOSITORY,
+            original_base_repository=premerge_release.REPOSITORY,
+            original_head_repository=premerge_release.REPOSITORY,
+            run_id="123456",
+            run_attempt="2",
+        )
+        expected = set(manifest["expected_gates"])
+        summary = {
+            "schema": 1,
+            "tested_sha": merge_sha,
+            "event": "pull_request",
+            "route_event": "pull_request",
+            "class": manifest["class"],
+            "reason": manifest["reason"],
+            "deployable": False,
+            "fallback": manifest["fallback"],
+            "manifest_digest": manifest["digest"],
+            "expected_gates": manifest["expected_gates"],
+            "gate_results": {
+                gate: ("success" if gate in expected else "skipped")
+                for gate in classifier.FULL_GATE_IDS
+            },
+            "conditional_gate_results": {
+                "release-runtime": "skipped",
+                "release-runtime-real": "skipped",
+            },
+            "runtime_sensitive": manifest["runtime_sensitive"],
+            "requires_release_runtime": False,
+            "requires_real_release_runtime": False,
+            "missing_or_failed": [],
+            "route_errors": [],
+            "status_start_result": "skipped",
+            "passed": True,
+            "source_head_sha": source_sha,
+            "base_sha": base_sha,
+            "tested_tree_sha": tree_sha,
+            "tested_parents": [base_sha, source_sha],
+        }
+        premerge_release._validate_summary_payload(
+            host_tools_candidate,
+            summary,
+            manifest,
+            context,
+        )
+        self.assertNotEqual(summary["tested_sha"], summary["source_head_sha"])
+        bad = {**summary, "tested_sha": source_sha}
+        with self.assertRaisesRegex(premerge_release.PremergeError, "security_summary_route_or_gates_invalid"):
+            premerge_release._validate_summary_payload(
+                host_tools_candidate,
+                bad,
+                manifest,
+                context,
+            )
+
+    def test_premerge_merge_is_opt_in_and_rechecks_before_head_bound_put(self) -> None:
+        base_sha = "a" * 40
+        source_sha = "b" * 40
+        tested_merge_sha = "c" * 40
+        tested_tree_sha = "d" * 40
+        merged_sha = "e" * 40
+        context = SimpleNamespace(
+            original_base_sha=base_sha,
+            original_source_head_sha=source_sha,
+            tested_merge_sha=tested_merge_sha,
+            tested_tree_sha=tested_tree_sha,
+            original_head_ref="feature/release-guard",
+            run_id="123456",
+            run_attempt="2",
+        )
+        context_payload = {"tested_merge": {"sha": tested_merge_sha}}
+        evidence = {
+            "summary": {"tested_sha": tested_merge_sha},
+            "route_class": "full",
+            "manifest_digest": "f" * 64,
+        }
+        marker = {"id": 998877, "state": "success"}
+        state = (context_payload, context, evidence, "pending_allowed", marker)
+        compatibility = {
+            "schema": 1,
+            "status": "ready",
+            "mode": "pull_request",
+            "pull_request_number": 17,
+            "candidate_sha": source_sha,
+            "expected_base_sha": base_sha,
+            "observed_dev_sha": base_sha,
+            "mutations_authorized": False,
+            "installed_host_tools": {
+                "source_sha": "f" * 40,
+                "toolset_version": "production-host-tools-v5",
+                "manifest_sha256": "1" * 64,
+            },
+        }
+        def probe(**_kwargs: object) -> dict[str, object]:
+            return compatibility
+        candidate = ModuleType("candidate-test-double")
+        provenance = ModuleType("provenance-test-double")
+        put = Mock(return_value=json.dumps({"sha": merged_sha, "merged": True}).encode())
+        get = Mock()
+        with patch.object(premerge_release, "_capture_current_state", return_value=state) as capture:
+            read_only = premerge_release.run_premerge(
+                pull_request=17,
+                candidate_sha=source_sha,
+                compatibility_probe=probe,
+                github_get=get,
+                github_put=put,
+                candidate=candidate,
+                provenance=provenance,
+                parse_dev_ref=lambda _raw: base_sha,
+            )
+        self.assertIs(read_only["github_write_performed"], False)
+        self.assertEqual(capture.call_count, 1)
+        put.assert_not_called()
+        get.assert_not_called()
+
+        post_pr = {
+            "state": "closed",
+            "merged": True,
+            "merge_commit_sha": merged_sha,
+            "head": {"sha": source_sha},
+            "base": {"ref": "dev", "repo": {"full_name": premerge_release.REPOSITORY}},
+        }
+        post_commit = {
+            "sha": merged_sha,
+            "commit": {"tree": {"sha": tested_tree_sha}},
+            "parents": [{"sha": base_sha}, {"sha": source_sha}],
+        }
+        get.side_effect = lambda path, _limit=None: json.dumps(
+            post_pr if path.endswith("/pulls/17") else post_commit
+        ).encode()
+        with patch.object(premerge_release, "_capture_current_state", side_effect=[state, state]) as capture:
+            merged = premerge_release.run_premerge(
+                pull_request=17,
+                candidate_sha=source_sha,
+                merge=True,
+                compatibility_probe=probe,
+                github_get=get,
+                github_put=put,
+                candidate=candidate,
+                provenance=provenance,
+                parse_dev_ref=lambda _raw: base_sha,
+            )
+        self.assertEqual(capture.call_count, 2)
+        put.assert_called_once_with(17, source_sha)
+        self.assertEqual(merged["status"], "merged")
+        self.assertEqual(merged["tested_merge_sha"], tested_merge_sha)
+        self.assertEqual(merged["merge_commit_sha"], merged_sha)
+
+    def test_premerge_merge_aborts_without_put_when_final_context_moves(self) -> None:
+        base_sha = "a" * 40
+        source_sha = "b" * 40
+        merge_sha = "c" * 40
+        context = SimpleNamespace(
+            original_base_sha=base_sha,
+            original_source_head_sha=source_sha,
+            tested_merge_sha=merge_sha,
+            tested_tree_sha="d" * 40,
+            original_head_ref="feature/release-guard",
+            run_id="123456",
+            run_attempt="2",
+        )
+        compatibility = {
+            "status": "ready", "mode": "pull_request", "pull_request_number": 17,
+            "candidate_sha": source_sha, "expected_base_sha": base_sha,
+            "observed_dev_sha": base_sha, "mutations_authorized": False,
+            "installed_host_tools": {"source_sha": "f" * 40, "toolset_version": "production-host-tools-v4", "manifest_sha256": "1" * 64},
+        }
+        state = (
+            {"tested_merge": {"sha": merge_sha}},
+            context,
+            {"summary": {"tested_sha": merge_sha}, "route_class": "full", "manifest_digest": "f" * 64},
+            "not_triggered",
+            {"id": 123},
+        )
+        moved = ({"tested_merge": {"sha": "e" * 40}}, context, state[2], "not_triggered", state[4])
+        put = Mock()
+        with patch.object(premerge_release, "_capture_current_state", side_effect=[state, moved]):
+            with self.assertRaisesRegex(premerge_release.PremergeError, "premerge_context_changed_before_write"):
+                premerge_release.run_premerge(
+                    pull_request=17,
+                    candidate_sha=source_sha,
+                    merge=True,
+                    compatibility_probe=lambda **_kwargs: compatibility,
+                    github_get=lambda *_args: b"{}",
+                    github_put=put,
+                    candidate=ModuleType("candidate-test-double"),
+                    provenance=ModuleType("provenance-test-double"),
+                    parse_dev_ref=lambda _raw: base_sha,
+                )
+        put.assert_not_called()
+
+    def test_codex_companion_pending_is_permitted_and_failed_is_not(self) -> None:
+        source_sha = "b" * 40
+        base_sha = "a" * 40
+        row = {
+            "path": premerge_release.CODEX_WORKFLOW_PATH,
+            "name": premerge_release.CODEX_WORKFLOW_NAME,
+            "event": "pull_request",
+            "head_sha": source_sha,
+            "head_branch": "feature/codex-companion",
+            "repository": {"full_name": premerge_release.REPOSITORY},
+            "head_repository": {"full_name": premerge_release.REPOSITORY},
+            "pull_requests": [{
+                "number": 17,
+                "base": {"ref": "dev", "sha": base_sha},
+                "head": {"ref": "feature/codex-companion", "sha": source_sha},
+            }],
+            "status": "in_progress",
+            "conclusion": None,
+        }
+        provenance = ModuleType("pagination-test-double")
+        provenance.collect_github_api_pages = lambda _fetch, **_kwargs: [row]
+        self.assertEqual(
+            premerge_release._codex_companion_state(
+                provenance,
+                lambda *_args: b"{}",
+                number=17,
+                base_sha=base_sha,
+                candidate_sha=source_sha,
+                head_ref="feature/codex-companion",
+            ),
+            "pending_allowed",
+        )
+        failed = {**row, "status": "completed", "conclusion": "failure"}
+        provenance.collect_github_api_pages = lambda _fetch, **_kwargs: [failed]
+        with self.assertRaisesRegex(premerge_release.PremergeError, "codex_companion_failed_or_invalid"):
+            premerge_release._codex_companion_state(
+                provenance,
+                lambda *_args: b"{}",
+                number=17,
+                base_sha=base_sha,
+                candidate_sha=source_sha,
+                head_ref="feature/codex-companion",
+            )
 
     def test_schema_two_is_closed_across_load_cleanup_and_live_inputs(self) -> None:
         external = validate_external_payload(_external_payload())

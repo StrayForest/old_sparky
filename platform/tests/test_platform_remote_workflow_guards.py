@@ -6,6 +6,7 @@ import json
 import hashlib
 import contextlib
 import io
+import os
 import re
 from pathlib import Path
 import sys
@@ -1079,6 +1080,184 @@ class AutomaticLiveQASequenceContractTests(unittest.TestCase):
         self.assertLess(baseline_receipt, release_transfer)
         self.assertNotIn("postdeploy-handoff", production)
 
+        deploy_job = _job_block(production, "production")
+        deploy_step = deploy_job[
+            deploy_job.index("      - name: Run production preflight or deployment") :
+            deploy_job.index("      - name: Assemble source-bound release timing evidence")
+        ]
+        self.assertIn('"$WORKFLOW_MODE" == deploy && "$diagnostic_reason" == missing_marker', deploy_step)
+        self.assertIn('"$ssh_rc" == 255 && "$stdout_bytes" == 0', deploy_step)
+        self.assertIn('"$remote_diagnostic_count" == 0', deploy_step)
+        self.assertIn("for reconciliation_try in 1 2", deploy_step)
+        self.assertIn('"$reconciliation_rc" != 255', deploy_step)
+        self.assertIn("reconciliation_stdout_bytes > 2048", deploy_step)
+        self.assertIn("host-verify-opened-release", deploy_step)
+        self.assertIn("--run-id \"$GITHUB_RUN_ID\" --run-attempt \"$GITHUB_RUN_ATTEMPT\"", deploy_step)
+        self.assertIn("HOST_RELEASE_RECONCILIATION schema=1 status=passed", deploy_step)
+        self.assertIn('"reconciled"', deploy_step)
+        self.assertIn('"deployment_outcome=remote_marker\\n"', deploy_step)
+        self.assertIn("platform-actual-deployment-reconciliation-", production)
+        self.assertIn('"actual_deployment_receipt": receipt', production)
+        self.assertIn("actual_deployment_receipt_sha256", production)
+        self.assertIn("/usr/bin/python3.12 -I -B \"$HOST_TOOLS_DISPATCHER\" host-verify-opened-release", deploy_step)
+
+        run_start = deploy_step.index("        run: |\n") + len("        run: |\n")
+        run_source = textwrap.dedent(deploy_step[run_start:])
+        target_sha = "a" * 40
+        release_slug = f"gha-123-1-{target_sha[:12]}"
+        reconciliation_line = (
+            "HOST_RELEASE_RECONCILIATION schema=1 status=passed "
+            f"release_slug={release_slug} source_sha={target_sha} run_id=123 run_attempt=1 "
+            f"operation_id={'5' * 32} candidate_receipt_sha256={'b' * 64} "
+            f"candidate_unit_config_sha256={'c' * 64} opened_receipt_sha256={'d' * 64} "
+            f"host_proof_sha256={'e' * 64}"
+        )
+
+        def run_deploy_step(scenario: str, proof: str = reconciliation_line) -> subprocess.CompletedProcess[str]:
+            with tempfile.TemporaryDirectory(prefix="workflow-reconcile-") as temporary:
+                root = Path(temporary)
+                bin_dir = root / "bin"
+                bin_dir.mkdir()
+                runner_temp = root / "runner"
+                (runner_temp / "deploy-input").mkdir(parents=True)
+                (runner_temp / "deploy-input/platform-production-deploy-input.json").write_bytes(b"{}\n")
+                ssh_dir = root / "ssh"
+                ssh_dir.mkdir()
+                call_log = root / "ssh-calls"
+                curl = bin_dir / "curl"
+                curl.write_text(textwrap.dedent("""\
+                    #!/usr/bin/python3
+                    import json, os, sys
+                    args = sys.argv[1:]
+                    output = args[args.index("--output") + 1]
+                    value = {"ref": "refs/heads/dev", "object": {"type": "commit", "sha": os.environ["TARGET_SHA"]}}
+                    with open(output, "w", encoding="ascii") as stream:
+                        json.dump(value, stream, sort_keys=True, separators=(",", ":"))
+                        stream.write("\\n")
+                """), encoding="ascii")
+                curl.chmod(0o755)
+                ssh = bin_dir / "ssh"
+                ssh.write_text(textwrap.dedent("""\
+                    #!/usr/bin/python3
+                    import os, sys
+                    args = sys.argv[1:]
+                    with open(os.environ["SSH_CALL_LOG"], "a", encoding="ascii") as stream:
+                        if "host-verify-opened-release" in args:
+                            stream.write("host-verify-opened-release\\n")
+                            if os.environ["SCENARIO"] == "refused":
+                                raise SystemExit(1)
+                            print(os.environ["HOST_PROOF"])
+                            raise SystemExit(0)
+                        if "production-deploy" not in args:
+                            raise SystemExit(90)
+                        stream.write("production-deploy\\n")
+                    scenario = os.environ["SCENARIO"]
+                    if scenario == "explicit-failure":
+                        print("RELEASE_DEPLOY schema=1 status=failed class=deployment release_slug=" + os.environ["RELEASE_SLUG"] + " source_sha=" + os.environ["TARGET_SHA"])
+                        raise SystemExit(1)
+                    if scenario == "normal-success":
+                        print("RELEASE_DEPLOY schema=1 status=passed class=deployment release_slug=" + os.environ["RELEASE_SLUG"] + " source_sha=" + os.environ["TARGET_SHA"])
+                        raise SystemExit(0)
+                    if scenario == "invalid-marker":
+                        print("RELEASE_REMOTE_DIAGNOSTIC schema=1 status=failed reason=invalid_marker child_exit=1 observed_bytes=3 dispatcher_exit=1")
+                        raise SystemExit(1)
+                    if scenario == "transport":
+                        raise SystemExit(255)
+                    print("RELEASE_REMOTE_DIAGNOSTIC schema=1 status=failed reason=missing_marker child_exit=0 observed_bytes=0 dispatcher_exit=2")
+                    raise SystemExit(2)
+                """), encoding="ascii")
+                ssh.chmod(0o755)
+                output_path = root / "github-output"
+                output_path.write_text("", encoding="ascii")
+                environment = {
+                    **os.environ,
+                    "PATH": f"{bin_dir}:/usr/bin:/bin",
+                    "RUNNER_TEMP": str(runner_temp), "GITHUB_RUN_ID": "123",
+                    "GITHUB_RUN_ATTEMPT": "1", "TARGET_SHA": target_sha,
+                    "GITHUB_OUTPUT": str(output_path), "GITHUB_API_URL": "https://api.github.com",
+                    "GITHUB_REPOSITORY": "StrayForest/old_sparky", "GITHUB_WORKSPACE": str(REPO_ROOT),
+                    "GH_TOKEN": "fixture", "PROD_SSH_HOST": "production.invalid",
+                    "PROD_SSH_USER": "deploy", "WORKFLOW_MODE": "deploy",
+                    "TRUSTED_SOURCE_SHA": target_sha, "AVAILABILITY_HELPER_READY": "false",
+                    "AVAILABILITY_HELPER_PATH": "", "AVAILABILITY_HELPER_SHA256": "",
+                    "AVAILABILITY_HELPER_SOURCE_SHA": "", "HOST_TOOLS_DISPATCHER": str(REPO_ROOT / "platform/tools/platform_workflow_remote_dispatch.py"),
+                    "SSH_DIR": str(ssh_dir), "SSH_CALL_LOG": str(call_log),
+                    "SCENARIO": scenario, "HOST_PROOF": proof, "RELEASE_SLUG": release_slug,
+                }
+                result = subprocess.run(
+                    ["bash", "-euo", "pipefail", "-c", run_source], cwd=REPO_ROOT,
+                    env=environment, text=True, capture_output=True, timeout=30, check=False,
+                )
+                result.output_file = output_path.read_text(encoding="ascii")
+                result.call_log = call_log.read_text(encoding="ascii") if call_log.exists() else ""
+                return result
+
+        recovered = run_deploy_step("missing-marker")
+        self.assertEqual(recovered.returncode, 0, recovered.stderr)
+        self.assertIn(f"deployed_release_slug={release_slug}\n", recovered.output_file)
+        self.assertIn(f"deployed_source_sha={target_sha}\n", recovered.output_file)
+        self.assertIn("deployment_outcome=reconciled\n", recovered.output_file)
+        self.assertEqual(recovered.call_log, "production-deploy\nhost-verify-opened-release\n")
+        normal_success = run_deploy_step("normal-success")
+        self.assertEqual(normal_success.returncode, 0, normal_success.stderr)
+        self.assertIn(f"deployed_release_slug={release_slug}\n", normal_success.output_file)
+        self.assertIn("deployment_outcome=remote_marker\n", normal_success.output_file)
+        self.assertEqual(normal_success.call_log, "production-deploy\n")
+        transported = run_deploy_step("transport")
+        self.assertEqual(transported.returncode, 0, transported.stderr)
+        self.assertEqual(transported.call_log, "production-deploy\nhost-verify-opened-release\n")
+        explicit_failure = run_deploy_step("explicit-failure")
+        self.assertNotEqual(explicit_failure.returncode, 0)
+        self.assertEqual(explicit_failure.call_log, "production-deploy\n")
+        self.assertEqual(explicit_failure.output_file, "")
+        invalid_marker = run_deploy_step("invalid-marker")
+        self.assertNotEqual(invalid_marker.returncode, 0)
+        self.assertEqual(invalid_marker.call_log, "production-deploy\n")
+        refused = run_deploy_step("refused")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertEqual(refused.call_log, "production-deploy\nhost-verify-opened-release\n")
+        self.assertEqual(refused.output_file, "")
+        bad_proof = run_deploy_step("missing-marker", reconciliation_line.replace("source_sha=" + target_sha, "source_sha=" + "9" * 40))
+        self.assertNotEqual(bad_proof.returncode, 0)
+        self.assertEqual(bad_proof.output_file, "")
+        malformed_digest = run_deploy_step("missing-marker", reconciliation_line.replace("host_proof_sha256=" + "e" * 64, "host_proof_sha256=invalid"))
+        self.assertNotEqual(malformed_digest.returncode, 0)
+        self.assertEqual(malformed_digest.output_file, "")
+
+        receipt_start = production_job.index("      - name: Create exact actual-deployment mode receipt")
+        receipt_run_start = production_job.index("        run: |\n", receipt_start) + len("        run: |\n")
+        receipt_end = production_job.index("\n      - name: Upload exact actual-deployment mode receipt", receipt_run_start)
+        receipt_script = textwrap.dedent(production_job[receipt_run_start:receipt_end])
+        with tempfile.TemporaryDirectory(prefix="workflow-reconciliation-receipt-") as temporary:
+            receipt_root = Path(temporary)
+            receipt_env = {
+                **os.environ,
+                "RUNNER_TEMP": str(receipt_root), "GITHUB_REPOSITORY": "StrayForest/old_sparky",
+                "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_SHA": target_sha,
+                "WORKFLOW_MODE": "deploy", "DEPLOYED_SOURCE_SHA": target_sha,
+                "DEPLOYED_RELEASE_SLUG": release_slug, "DEPLOYMENT_OUTCOME": "reconciled",
+                "RECONCILIATION_OPERATION_ID": "5" * 32,
+                "RECONCILIATION_CANDIDATE_RECEIPT_SHA256": "b" * 64,
+                "RECONCILIATION_UNIT_CONFIG_SHA256": "c" * 64,
+                "RECONCILIATION_OPENED_RECEIPT_SHA256": "d" * 64,
+                "RECONCILIATION_HOST_PROOF_SHA256": "e" * 64,
+            }
+            receipt_result = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", receipt_script], cwd=REPO_ROOT,
+                env=receipt_env, text=True, capture_output=True, timeout=10, check=False,
+            )
+            self.assertEqual(receipt_result.returncode, 0, receipt_result.stderr)
+            regular_raw = (receipt_root / "actual-deployment-receipt.json").read_bytes()
+            regular_receipt = json.loads(regular_raw)
+            sidecar = json.loads((receipt_root / "actual-deployment-reconciliation.json").read_bytes())
+            self.assertEqual(set(regular_receipt), {
+                "schema", "kind", "repository", "workflow_path", "run_id", "run_attempt",
+                "runner_sha", "mode", "source_sha", "release_slug",
+            })
+            self.assertEqual(sidecar["actual_deployment_receipt"], regular_receipt)
+            self.assertEqual(sidecar["actual_deployment_receipt_sha256"], hashlib.sha256(regular_raw).hexdigest())
+            self.assertEqual(sidecar["release_slug"], release_slug)
+            self.assertEqual(sidecar["opened_receipt_sha256"], "d" * 64)
         dispatcher = platform_workflow_remote_dispatch
         source_sha = "a" * 40
         run_id = "123"
