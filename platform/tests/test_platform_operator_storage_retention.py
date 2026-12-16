@@ -138,7 +138,7 @@ class OperatorStorageRetentionTests(unittest.TestCase):
                     for name in (
                         "st_mode", "st_ino", "st_dev", "st_nlink", "st_uid", "st_gid",
                         "st_size", "st_atime", "st_mtime", "st_ctime", "st_atime_ns",
-                        "st_mtime_ns", "st_ctime_ns",
+                        "st_mtime_ns", "st_ctime_ns", "st_blocks",
                     )
                 }
                 fields["st_uid"] = self.owner_uid
@@ -157,6 +157,32 @@ class OperatorStorageRetentionTests(unittest.TestCase):
              mock.patch.object(retention.os, "lstat", side_effect=fixture_os_lstat), \
              mock.patch.object(Path, "lstat", fixture_path_lstat):
             self.assertTrue(retention._upload_orphan_valid(upload, now))
+
+            marker_path = upload / retention.UPLOAD_OWNER_MARKER
+            expected_marker = marker_path.read_text()
+            marker_path.write_text(expected_marker.replace(f"ino={upload.stat().st_ino}", "ino=1"))
+            os.chmod(marker_path, 0o600)
+            os.utime(marker_path, (old_upload, old_upload))
+            self.assertFalse(retention._upload_orphan_valid(upload, now))
+            marker_path.write_text(expected_marker)
+            os.chmod(marker_path, 0o600)
+            os.utime(marker_path, (old_upload, old_upload))
+
+            # Planning and apply-time revalidation both refuse a referenced upload.
+            with mock.patch.object(retention, "_worktree_records", return_value=[]), \
+                 mock.patch.object(retention, "process_references", return_value=False):
+                candidate = retention._candidate("failed_upload_artifact", upload)
+            self.assertIsNotNone(candidate)
+            with mock.patch.object(retention, "_worktree_records", return_value=[]), \
+                 mock.patch.object(
+                     retention, "process_references", side_effect=lambda path, names=None: path == upload
+                 ):
+                candidates, _, _ = retention.build_plan(now)
+            self.assertNotIn(upload, {item.path for item in candidates})
+            with mock.patch.object(retention, "process_references", return_value=True):
+                with self.assertRaisesRegex(retention.RetentionError, "candidate became busy"):
+                    retention._remove_candidate(candidate)
+            self.assertTrue(upload.exists())
 
             # The deployed SCP producer leaves payload members mode 0644.
             sidecar = upload / (archive_name + ".sha256")
