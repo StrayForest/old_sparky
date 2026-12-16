@@ -1178,6 +1178,13 @@ def _run(
 
 
 def _backend_command(arguments: Sequence[str]) -> list[str]:
+    runtime_required = os.environ.get("PLATFORM_BACKEND_RUNTIME_REQUIRED", "")
+    if runtime_required not in {"", "true", "false"}:
+        raise VerificationError("PLATFORM_BACKEND_RUNTIME_REQUIRED must be a workflow boolean.")
+    if runtime_required == "true" and "--component-dir" not in arguments:
+        raise VerificationError(
+            "runtime ownership proof is valid only for backend component aggregation."
+        )
     if not arguments:
         return [_tool("platform_run_tests.sh"), "--contour", "backend"]
     if arguments[0] == "--":
@@ -1202,6 +1209,8 @@ def _backend_command(arguments: Sequence[str]) -> list[str]:
             "backend accepts no arguments, --focused <selector> [...], "
             "or --list/--manifest/--summary."
         )
+    if runtime_required == "true":
+        runner_arguments.append("--runtime-required")
     return [
         _tool("platform_run_tests.sh"),
         "--contour",

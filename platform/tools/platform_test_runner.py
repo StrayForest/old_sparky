@@ -1534,8 +1534,10 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
         or tuple(args.focused or args.selectors) != RELEASE_RUNTIME_TEST_IDS
     ):
         parser.error("--component-id release-runtime requires its exact focused ID list")
-    if args.runtime_required and args.contour != BACKEND_AGGREGATE:
-        parser.error("--runtime-required is valid only for the backend aggregate")
+    if args.runtime_required and (
+        args.contour != BACKEND_AGGREGATE or args.component_dir is None
+    ):
+        parser.error("--runtime-required is valid only for backend component aggregation")
     return args
 
 

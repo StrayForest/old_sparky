@@ -939,7 +939,7 @@ jobs:
       BACKEND_INTEGRATION_RESULT: ${{ needs.backend-integration.result }}
       BACKEND_PRIVILEGED_RESULT: ${{ needs.backend-privileged.result }}
       BACKEND_RUNTIME_RESULT: ${{ needs.release-runtime.result }}
-      BACKEND_RUNTIME_REQUIRED: ${{ needs.classifier.outputs.runtime_sensitive == 'true' || needs.classifier.outputs.fallback == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/dev' && needs.classifier.outputs.class == 'full' && needs.classifier.outputs.deployable == 'true') }}
+      PLATFORM_BACKEND_RUNTIME_REQUIRED: ${{ needs.classifier.outputs.runtime_sensitive == 'true' || needs.classifier.outputs.fallback == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/dev' && needs.classifier.outputs.class == 'full' && needs.classifier.outputs.deployable == 'true') }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -952,7 +952,7 @@ jobs:
           path: backend-components
           merge-multiple: true
       - name: Download required release runtime component proof
-        if: ${{ always() && env.BACKEND_RUNTIME_REQUIRED == 'true' }}
+        if: ${{ always() && env.PLATFORM_BACKEND_RUNTIME_REQUIRED == 'true' }}
         uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
         with:
           name: platform-release-runtime-proof-${{ github.run_id }}-${{ github.run_attempt }}
@@ -966,17 +966,16 @@ jobs:
               exit 1
             }
           done
-          aggregate_args=(backend \
-            --component-dir "$GITHUB_WORKSPACE/backend-components" \
-            --summary "$GITHUB_WORKSPACE/backend-aggregate-summary.json")
-          if [[ "$BACKEND_RUNTIME_REQUIRED" == true ]]; then
+          if [[ "$PLATFORM_BACKEND_RUNTIME_REQUIRED" == true ]]; then
             test "$BACKEND_RUNTIME_RESULT" = success || {
               echo "Required release-runtime component did not succeed: $BACKEND_RUNTIME_RESULT" >&2
               exit 1
             }
-            aggregate_args+=(--runtime-required)
           fi
-          python3 platform/tools/platform_verify.py "${aggregate_args[@]}"
+          PLATFORM_BACKEND_RUNTIME_REQUIRED="$PLATFORM_BACKEND_RUNTIME_REQUIRED" \
+            python3 platform/tools/platform_verify.py backend \
+              --component-dir "$GITHUB_WORKSPACE/backend-components" \
+              --summary "$GITHUB_WORKSPACE/backend-aggregate-summary.json"
       - name: Upload backend aggregate summary
         if: ${{ always() }}
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0

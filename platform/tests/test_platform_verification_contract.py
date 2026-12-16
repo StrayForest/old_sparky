@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import io
 import asyncio
-import hashlib
 import importlib
 import os
 import re
@@ -4859,7 +4858,7 @@ except lock.VerificationLockError as exc:
             if step.get("name") == "Run serial privileged catalog shard exactly once as root"
         )
         owner_predicate = shard_env["PLATFORM_RUNTIME_DUPLICATE_OWNER"]
-        required_predicate = workflow["jobs"]["backend"]["env"]["BACKEND_RUNTIME_REQUIRED"]
+        required_predicate = workflow["jobs"]["backend"]["env"]["PLATFORM_BACKEND_RUNTIME_REQUIRED"]
         for expression in (
             "needs.classifier.outputs.runtime_sensitive == 'true'",
             "needs.classifier.outputs.fallback == 'true'",
@@ -4871,7 +4870,9 @@ except lock.VerificationLockError as exc:
             self.assertIn(expression, owner_predicate)
             self.assertIn(expression, required_predicate)
         self.assertIn("release-runtime", workflow["jobs"]["backend"]["needs"])
-        self.assertIn("--runtime-required", workflow["jobs"]["backend"]["steps"][3]["run"])
+        backend_aggregate_run = workflow["jobs"]["backend"]["steps"][3]["run"]
+        self.assertIn("platform_verify.py backend", backend_aggregate_run)
+        self.assertNotIn("${aggregate_args[@]}", backend_aggregate_run)
         self.assertIn("--manifest ci-backend/release-runtime/manifest.json", SECURITY_WORKFLOW.read_text(encoding="utf-8"))
 
         source_sha = "b" * 40

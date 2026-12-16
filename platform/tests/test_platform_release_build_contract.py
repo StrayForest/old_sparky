@@ -9322,14 +9322,30 @@ cleanup
                     result = run_outer_consumer(
                         diagnostic, status=remote_status, remote_stderr=""
                     )
-                    self.assertEqual(result.returncode, remote_status, result.stderr)
-                    self.assertEqual(
-                        result.stdout,
+                    remote_dispatch_line = (
                         "RELEASE_REMOTE_DIAGNOSTIC schema=1 status=failed "
                         f"stage=remote_dispatch ssh_rc={remote_status} "
                         "reason=remote_failed_without_marker "
-                        f"stdout_bytes={len((diagnostic + chr(10)).encode())} stderr_bytes=0\n",
+                        f"stdout_bytes={len((diagnostic + chr(10)).encode())} stderr_bytes=0\n"
                     )
+                    if reason == "missing_marker":
+                        # Deploy mode makes one read-only reconciliation attempt
+                        # after this valid diagnostic. With no proof response,
+                        # the workflow must fail closed instead of returning
+                        # the original dispatcher status as if reconciliation
+                        # had not been attempted.
+                        self.assertEqual(result.returncode, 1, result.stderr)
+                        self.assertEqual(
+                            result.stdout,
+                            remote_dispatch_line
+                            + "RELEASE_REMOTE_DIAGNOSTIC schema=1 status=failed "
+                            "stage=reconciliation ssh_rc=7 reason=proof_unavailable "
+                            f"stdout_bytes={len((diagnostic + chr(10)).encode())} stderr_bytes=0\n",
+                        )
+                        self.assertFalse(Path(environment["GITHUB_OUTPUT"]).exists())
+                    else:
+                        self.assertEqual(result.returncode, remote_status, result.stderr)
+                        self.assertEqual(result.stdout, remote_dispatch_line)
                     self.assertNotIn("child_exit", result.stdout)
                     self.assertNotIn("observed_bytes", result.stdout)
                     self.assertNotIn("dispatcher_exit", result.stdout)

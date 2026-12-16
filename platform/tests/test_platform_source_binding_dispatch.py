@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import base64
 import copy
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import redirect_stdout
 import hashlib
 import io
 import json
