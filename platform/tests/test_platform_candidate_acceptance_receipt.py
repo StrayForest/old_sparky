@@ -14,7 +14,7 @@ import tempfile
 import textwrap
 import unittest
 from collections.abc import Callable
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -544,6 +544,55 @@ class CandidateAcceptanceReceiptTests(unittest.TestCase):
             self.assertEqual(set(result), {"path", "sha256", "source_sha", "release_slug", "artifact_sha256"})
             self.assertEqual(result["sha256"], hashlib.sha256(raw).hexdigest())
             self.assertEqual(Path(result["path"]).read_bytes(), raw)
+            parsed = receipt._parse_args(["verify-incident-gate-repair-precheck"])
+            self.assertEqual(parsed.command, "verify-incident-gate-repair-precheck")
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                receipt._parse_args(["verify-incident-gate-repair-precheck", "--app-dir", "/tmp/x"])
+            incident = mock.Mock(return_value={"status": "committed_host_predecessor"})
+            with mock.patch.object(receipt, "verify_historical_opened_gate_incident", incident):
+                result = receipt.verify_incident_gate_repair_precheck()
+            incident.assert_called_once_with(_allow_exact_closed_snippet=True)
+            self.assertTrue(result["repair_precheck"])
+            closed = public_gate.PUBLIC_GATE_CLOSED_BYTES
+            opened_identity = {"sha256": "a8e87d6b47e842d6451a63624ce715fdd1a65935244d486e89bb7e58843b904b", "mode": 0o644, "owner": 0}
+            file_info = os.stat_result((stat.S_IFREG | 0o644, 2, 1, 1, 0, 0, len(closed), 0, 0, 0))
+            self.assertTrue(receipt._incident_closed_snippet_matches(closed, file_info, opened_identity))
+            for raw, info, identity in (
+                (closed.replace(b"\n", b"\r\n"), file_info, opened_identity),
+                (closed, os.stat_result((stat.S_IFREG | 0o640, 2, 1, 1, 0, 0, len(closed), 0, 0, 0)), opened_identity),
+                (closed, os.stat_result((stat.S_IFREG | 0o644, 2, 1, 1, 5, 0, len(closed), 0, 0, 0)), opened_identity),
+                (closed, os.stat_result((stat.S_IFREG | 0o644, 2, 1, 2, 0, 0, len(closed), 0, 0, 0)), opened_identity),
+                (closed, file_info, {**opened_identity, "sha256": "35859d7866f306bdafd4c29ccb0758da66871e2f765c4856650cdedd9d8b21de"}),
+            ):
+                self.assertFalse(receipt._incident_closed_snippet_matches(raw, info, identity))
+            runtime = {}
+            for unit in ("deadlock-api.service", "deadlock-web.service", "deadlock-worker.service"):
+                runtime[unit] = {"Id": unit, "ActiveState": "active", "SubState": "running", "UnitFileState": "enabled"}
+            for unit in ("deadlock-maintenance.service", "deadlock-logrotate.service", "deadlock-offsite-backup.service", "deadlock-health-monitor.service", "deadlock-operator-storage-retention.service"):
+                runtime[unit] = {"Id": unit, "ActiveState": "inactive", "SubState": "dead", "UnitFileState": "static", "Result": "success", "ExecMainCode": "0", "ExecMainStatus": "0"}
+            for unit in ("deadlock-cloudflare-ips.timer", "deadlock-maintenance.timer", "deadlock-logrotate.timer", "deadlock-health-monitor.timer", "deadlock-operator-storage-retention.timer"):
+                runtime[unit] = {"Id": unit, "ActiveState": "active", "SubState": "waiting", "UnitFileState": "enabled"}
+            runtime["deadlock-offsite-backup.timer"] = {"Id": "deadlock-offsite-backup.timer", "ActiveState": "inactive", "SubState": "dead", "UnitFileState": "disabled"}
+            runtime["deadlock-cloudflare-ips.service"] = {
+                "Id": "deadlock-cloudflare-ips.service", "ActiveState": "failed", "SubState": "failed",
+                "UnitFileState": "static", "Result": "exit-code", "ExecMainCode": "1",
+                "ExecMainStatus": "1", "MainPID": "0", "ControlPID": "0",
+                "ControlGroup": "", "TasksCurrent": "[not set]",
+            }
+            with tempfile.TemporaryDirectory(dir="/root") as temporary:
+                cgroup = Path(temporary) / "system.slice" / "deadlock-cloudflare-ips.service"
+                cgroup.mkdir(parents=True)
+                (cgroup / "cgroup.events").write_text("populated 0\nfrozen 0\n")
+                (cgroup / "cgroup.procs").write_text("")
+                module = {"_fixed_show": lambda unit, fields: runtime[unit], "_fixed_jobs": lambda: []}
+                with mock.patch.object(receipt, "CGROUP_ROOT", Path(temporary)):
+                    receipt._validate_incident_runtime_with_quiescent_cf_failure(module)
+                    runtime["deadlock-cloudflare-ips.service"]["ControlGroup"] = "/system.slice/deadlock-cloudflare-ips.service"
+                    runtime["deadlock-cloudflare-ips.service"]["TasksCurrent"] = "0"
+                    receipt._validate_incident_runtime_with_quiescent_cf_failure(module)
+                    (cgroup / "cgroup.procs").write_text("4321\n")
+                    with self.assertRaises(receipt.ReceiptError):
+                        receipt._validate_incident_runtime_with_quiescent_cf_failure(module)
 
     def test_readonly_opened_gate_verifier_binds_gate_host_proof_and_ci_receipt(self) -> None:
         with tempfile.TemporaryDirectory(dir="/root") as temporary:
@@ -704,6 +753,85 @@ class CandidateAcceptanceReceiptTests(unittest.TestCase):
                 )
             self.assertEqual(stable_result["state"], "opened")
             validate_runtime.assert_called_once_with()
+
+            stable_v2_stage = copy.deepcopy(stage)
+            stable_v2_stage.update({
+                "schema_version": 2,
+                "candidate_unit_config_policy": "stable-config-v2",
+            })
+            stable_v2_stage_raw = _bytes(stable_v2_stage)
+            stable_v2_proof = copy.deepcopy(proof)
+            stable_v2_proof.update({
+                "schema_version": 3,
+                "candidate_unit_config_policy": "stable-config-v2",
+                "public_gate_stage_receipt_sha256": hashlib.sha256(stable_v2_stage_raw).hexdigest(),
+            })
+            stable_v2_proof_raw = _bytes(stable_v2_proof)
+            stable_v2_digest = hashlib.sha256(stable_v2_proof_raw).hexdigest()
+            stable_v2_evidence = shared / "candidate-host-evidence" / f"{stable_v2_digest}.json"
+            host_smoke._write_content_addressed(stable_v2_evidence, stable_v2_proof_raw)
+            stable_v2_opened = copy.deepcopy(opened)
+            stable_v2_opened["candidate_host_proof_sha256"] = stable_v2_digest
+            stage_path.write_bytes(stable_v2_stage_raw)
+            stage_path.chmod(0o600)
+            gate_path.write_bytes(_bytes(stable_v2_opened))
+            gate_path.chmod(0o600)
+            candidate_unit = mock.Mock(return_value="9" * 64)
+            with (
+                mock.patch.object(receipt, "APP_DIR", app),
+                mock.patch.object(receipt, "PUBLIC_VHOST_PATH", vhost_path),
+                mock.patch.object(receipt, "PUBLIC_GATE_SNIPPET_PATH", gate_snippet_path),
+                mock.patch.object(receipt, "_candidate_unit_stable_config_v2_digest", candidate_unit),
+                mock.patch.object(receipt, "_validate_candidate_unit_runtime_state") as validate_v2_runtime,
+            ):
+                stable_v2_result = receipt.verify_opened_gate(
+                    app_dir=app, source_sha=SOURCE_SHA, release_slug=RELEASE_SLUG,
+                    archive_sha256=ARCHIVE_SHA, candidate_receipt_sha256=candidate_receipt_sha,
+                    baseline_source_sha=baseline_source_sha, baseline_release_slug=baseline_release_slug,
+                    baseline_archive_sha256=baseline_archive_sha, baseline_receipt_sha256=baseline_receipt_sha,
+                    baseline_compatibility_receipt_sha256=compatibility_sha,
+                )
+            self.assertEqual(stable_v2_result["candidate_unit_config_policy"], "stable-config-v2")
+            candidate_unit.assert_called_once_with(app, candidate)
+            validate_v2_runtime.assert_called_once_with()
+
+            stage_path.write_bytes(stable_stage_raw)
+            stage_path.chmod(0o600)
+            gate_path.write_bytes(_bytes(stable_opened))
+            gate_path.chmod(0o600)
+            stable_v2_evidence.unlink()
+            incident_runtime = mock.Mock()
+            incident_digest = mock.Mock(return_value="8" * 64)
+            incident_module = {
+                "validate_candidate_unit_runtime_state": incident_runtime,
+                "candidate_unit_config_digest": incident_digest,
+            }
+            incident_release = app / "releases" / receipt.INCIDENT_P_RELEASE_SLUG
+            self.assertEqual(
+                receipt._incident_current_unit_config_digest(incident_module, app, incident_release),
+                "8" * 64,
+            )
+            incident_runtime.assert_called_once_with()
+            incident_digest.assert_called_once_with(
+                app,
+                trusted_tools_dir=receipt.INCIDENT_C968_TOOLS_DIR,
+                stable_policy="stable-config-v2",
+                expected_release=incident_release,
+            )
+            rejected_runtime = mock.Mock(side_effect=systemd_state.StateError("unsupported"))
+            rejected_digest = mock.Mock(return_value="8" * 64)
+            with self.assertRaisesRegex(
+                receipt.ReceiptError, "candidate_gate_incident_runtime_state_invalid",
+            ):
+                receipt._incident_current_unit_config_digest(
+                    {
+                        "validate_candidate_unit_runtime_state": rejected_runtime,
+                        "candidate_unit_config_digest": rejected_digest,
+                    },
+                    app,
+                    incident_release,
+                )
+            rejected_digest.assert_not_called()
             gate_path.write_bytes(opened_raw)
             gate_path.chmod(0o600)
             stage_path.write_bytes(stage_raw)

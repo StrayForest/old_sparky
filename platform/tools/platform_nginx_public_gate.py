@@ -42,6 +42,8 @@ NGINX_MAIN_CONFIG = Path("/etc/nginx/nginx.conf")
 NGINX_SECURITY_SNIPPET = Path("/etc/nginx/snippets/deadlock-platform-security-headers.conf")
 TLS_CERTIFICATE = Path("/opt/oldsparky/platform/shared/tls/old-sparky.com-origin.pem")
 TLS_PRIVATE_KEY = Path("/opt/oldsparky/platform/shared/tls/old-sparky.com-origin.key")
+INCIDENT_APP_DIR = Path("/opt/oldsparky/platform")
+INCIDENT_P_RELEASE_SLUG = "gha-49409072065-1-1b3b150bd0b6"
 PROCESS_ROOT = Path("/proc")
 CGROUP_ROOT = Path("/sys/fs/cgroup")
 MAX_DRAIN_TIMEOUT = 600
@@ -82,7 +84,8 @@ GATE_DIAGNOSTIC_PHASE = "unknown"
 RECEIPT_SCHEMA = 2
 HOST_PROOF_NAME = ".candidate-host-gate.json"
 HOST_PROOF_SCHEMA = 3
-UNIT_CONFIG_POLICY = "stable-config-v1"
+UNIT_CONFIG_POLICY = "stable-config-v2"
+SUPPORTED_UNIT_CONFIG_POLICIES = frozenset({"stable-config-v1", "stable-config-v2"})
 PREOPEN_DEPLOY_SMOKE_SCHEMA = 1
 PREOPEN_DEPLOY_SMOKE_CHECK_SET_VERSION = 1
 STAGE_RECEIPT_NAME = ".release-public-gate-stage.json"
@@ -604,7 +607,7 @@ def _load_stage_receipt(path: Path, app_dir: Path) -> dict[str, Any]:
         or type(value.get("schema_version")) is not int
         or value.get("schema_version") != (2 if "candidate_unit_config_policy" in value else 1)
         or value.get("kind") != "platform-public-gate-stage"
-        or ("candidate_unit_config_policy" in value and value.get("candidate_unit_config_policy") != UNIT_CONFIG_POLICY)
+        or ("candidate_unit_config_policy" in value and value.get("candidate_unit_config_policy") not in SUPPORTED_UNIT_CONFIG_POLICIES)
     ):
         raise GateError("Stage receipt schema is unsupported")
     for field in set(value) - {"schema_version", "kind", "operation_id", "candidate_release", "candidate_source_sha", "candidate_unit_config_policy"}:
@@ -2167,8 +2170,11 @@ def _verify_prior_open_rollback_for_new_install(
         _validate_preopen_deploy_smoke_binding(preopen, receipt, current, rendered)
     if proof.get("candidate_static_sha256") != _static_tree_digest(current):
         raise GateError("Prior rollback host proof static identity drifted")
+    unit_policy = proof.get("candidate_unit_config_policy")
     if proof.get("candidate_unit_config_sha256") != _candidate_unit_config_sha(
-        app, stable_policy=proof.get("candidate_unit_config_policy") == UNIT_CONFIG_POLICY,
+        app,
+        stable_policy=_unit_config_policy_argument(unit_policy),
+        expected_release=Path(str(proof.get("candidate_release"))) if unit_policy == "stable-config-v2" else None,
     ):
         raise GateError("Prior rollback host proof service configuration drifted")
     return _archive_prior_open_gate(app, raw)
@@ -2513,7 +2519,7 @@ def _candidate_stage_digests(
         "candidate_static_sha256": _static_tree_digest(candidate),
         "public_listener_inventory_sha256": _sha256(_json_bytes({"servers": inventory})),
         "candidate_unit_config_sha256": _candidate_unit_config_sha(
-            candidate.parent.parent, stable_policy=True,
+            candidate.parent.parent, stable_policy=UNIT_CONFIG_POLICY, expected_release=candidate,
         ),
         "candidate_unit_config_policy": UNIT_CONFIG_POLICY,
     }
@@ -3184,9 +3190,25 @@ def _read_bound_host_proof(
         raise GateError("Exact archived host proof is unavailable or invalid") from exc
 
 
-def _candidate_unit_config_sha(app_dir: Path, *, stable_policy: bool = False) -> str:
+def _candidate_unit_config_sha(
+    app_dir: Path, *, stable_policy: bool | str = False,
+    expected_release: Path | None = None,
+) -> str:
     systemd_state = runpy.run_path(str(Path(__file__).resolve().with_name("platform_release_systemd_state.py")))
-    return systemd_state["candidate_unit_config_digest"](app_dir, stable_policy=stable_policy)
+    return systemd_state["candidate_unit_config_digest"](
+        app_dir, stable_policy=stable_policy, expected_release=expected_release,
+    )
+
+
+def _unit_config_policy_argument(policy: object) -> bool | str:
+    """Keep v1's bool API while allowing the explicit v2 source projection."""
+    if policy is None:
+        return False
+    if policy == "stable-config-v1":
+        return True
+    if policy == "stable-config-v2":
+        return policy
+    raise GateError("Candidate unit configuration policy is unsupported")
 
 
 def _validate_candidate_host_proof_contract(
@@ -3221,7 +3243,7 @@ def _validate_candidate_host_proof_contract(
         raise GateError("Candidate host proof contains missing or unexpected fields")
     if set(checks) != set(REQUIRED_HOST_CHECKS) or any(value is not True for value in checks.values()):
         raise GateError("Candidate host proof check set is incomplete, unknown or failed")
-    if proof_fields is HOST_PROOF_V3_FIELDS and proof.get("candidate_unit_config_policy") != UNIT_CONFIG_POLICY:
+    if proof_fields is HOST_PROOF_V3_FIELDS and proof.get("candidate_unit_config_policy") not in SUPPORTED_UNIT_CONFIG_POLICIES:
         raise GateError("Candidate host proof unit configuration policy is unsupported")
 
     preopen = proof.get("preopen_deploy_smoke")
@@ -3352,12 +3374,16 @@ def _validate_host_proof(
     unit_config_digest = proof.get("candidate_unit_config_sha256")
     if not _is_hex(unit_config_digest, (64,)):
         raise GateError("Candidate host proof service configuration digest is malformed")
-    stable_policy = proof.get("candidate_unit_config_policy") == UNIT_CONFIG_POLICY
-    if stable_policy != (stage.get("candidate_unit_config_policy") == UNIT_CONFIG_POLICY):
+    unit_policy = proof.get("candidate_unit_config_policy")
+    stable_policy = unit_policy in SUPPORTED_UNIT_CONFIG_POLICIES
+    if stable_policy != (stage.get("candidate_unit_config_policy") in SUPPORTED_UNIT_CONFIG_POLICIES) or (
+        stable_policy and stage.get("candidate_unit_config_policy") != unit_policy
+    ):
         raise GateError("Candidate host proof unit configuration policy differs from its stage")
     try:
         current_unit_config_digest = _candidate_unit_config_sha(
-            Path(str(state["app_dir"])), stable_policy=stable_policy,
+            Path(str(state["app_dir"])), stable_policy=_unit_config_policy_argument(unit_policy),
+            expected_release=candidate if unit_policy == "stable-config-v2" else None,
         )
         if stable_policy:
             systemd_state = runpy.run_path(
@@ -4092,7 +4118,9 @@ def open_baseline_current(
                 or timer.get("ActiveState") != proof.get("baseline_timer_active")
                 or timer.get("UnitFileState") != proof.get("baseline_timer_enabled")
                 or proof.get("candidate_unit_config_sha256") != _candidate_unit_config_sha(
-                    app, stable_policy=proof.get("candidate_unit_config_policy") == UNIT_CONFIG_POLICY,
+                    app,
+                    stable_policy=_unit_config_policy_argument(proof.get("candidate_unit_config_policy")),
+                    expected_release=current if proof.get("candidate_unit_config_policy") == "stable-config-v2" else None,
                 )):
             raise GateError("Baseline-current service identities changed after host proof")
     except GateError:
@@ -4218,7 +4246,142 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     stage_baseline.add_argument("--transaction-state", type=Path, required=True)
     stage_baseline.add_argument("--receipt", type=Path, required=True)
     stage_baseline.add_argument("--drain-timeout-seconds", type=int, default=120)
+    commands.add_parser("repair-incident-open-gate")
     return parser.parse_args(argv)
+
+
+def repair_incident_open_gate() -> dict[str, Any]:
+    """Restore only the exact P1 gate snippet after the fixed incident precheck."""
+    if os.geteuid() != 0:
+        raise GateError("incident gate repair requires root")
+    helpers = runpy.run_path(str(Path(__file__).resolve().with_name("platform_candidate_acceptance_receipt.py")))
+    try:
+        with helpers["_active_release_read_locks"](exclusive=True):
+            precheck = helpers["verify_historical_opened_gate_incident"](
+                _allow_exact_closed_snippet=True, _locks_held=True,
+            )
+            if precheck.get("status") != "committed_host_predecessor":
+                raise GateError("incident gate repair proof is incomplete")
+            _validate_incident_repair_runtime()
+            before_raw, before = _read_regular(PUBLIC_GATE_SNIPPET, expected_owner=0)
+            if before_raw not in {PUBLIC_GATE_OPEN_BYTES, PUBLIC_GATE_CLOSED_BYTES}:
+                raise GateError("incident gate snippet is outside the exact repair precondition")
+            if (
+                stat.S_IMODE(before.st_mode) != 0o644 or before.st_uid != 0
+                or before.st_gid != 0 or before.st_nlink != 1
+            ):
+                raise GateError("incident gate snippet metadata is unsafe")
+            candidate = INCIDENT_APP_DIR / "releases" / INCIDENT_P_RELEASE_SLUG
+            expected_config = _validate_incident_repair_effective_config(
+                precheck, candidate, maintenance=before_raw == PUBLIC_GATE_CLOSED_BYTES,
+            )
+            if before_raw == PUBLIC_GATE_OPEN_BYTES:
+                return {
+                    "schema": 1, "status": "already_open",
+                    "release_slug": "gha-49409072065-1-1b3b150bd0b6",
+                    "before_sha256": _sha256(before_raw), "after_sha256": _sha256(before_raw),
+                    **expected_config,
+                    "mode": 0o644, "nginx_reload": False,
+                    "opened_receipt_sha256": precheck["opened_receipt_sha256"],
+                    "stage_receipt_sha256": precheck["stage_receipt_sha256"],
+                    "host_proof_sha256": precheck["host_proof_sha256"],
+                    "candidate_receipt_sha256": precheck["candidate_receipt_sha256"],
+                    "operation_id": precheck["operation_id"],
+                }
+            written = _atomic_write_root_file(PUBLIC_GATE_SNIPPET, PUBLIC_GATE_OPEN_BYTES, mode=0o644)
+            _run([NGINX_BIN, "-t"], timeout=30)
+            repaired_config = _validate_incident_repair_effective_config(
+                precheck, candidate, maintenance=False,
+            )
+            if repaired_config != expected_config:
+                raise GateError("incident Nginx projection changed during snippet repair")
+            after_raw, after = _read_regular(PUBLIC_GATE_SNIPPET, expected_owner=0)
+            if (
+                after_raw != PUBLIC_GATE_OPEN_BYTES or stat.S_IMODE(after.st_mode) != 0o644
+                or after.st_uid != 0 or after.st_gid != 0 or after.st_nlink != 1
+                or written.get("sha256") != _sha256(PUBLIC_GATE_OPEN_BYTES)
+            ):
+                raise GateError("incident gate snippet identity differs after repair")
+            return {
+                "schema": 1, "status": "repaired",
+                "release_slug": "gha-49409072065-1-1b3b150bd0b6",
+                "before_sha256": _sha256(before_raw), "after_sha256": _sha256(after_raw),
+                **repaired_config,
+                "mode": 0o644, "nginx_reload": False,
+                "opened_receipt_sha256": precheck["opened_receipt_sha256"],
+                "stage_receipt_sha256": precheck["stage_receipt_sha256"],
+                "host_proof_sha256": precheck["host_proof_sha256"],
+                "candidate_receipt_sha256": precheck["candidate_receipt_sha256"],
+                "operation_id": precheck["operation_id"],
+            }
+    except (OSError, KeyError) as exc:
+        raise GateError("incident gate repair precondition failed") from exc
+
+
+def _validate_incident_repair_runtime() -> None:
+    _run([NGINX_BIN, "-t"], timeout=30)
+    status = _run([
+        SYSTEMCTL_BIN, "show", "nginx.service", "-p", "ActiveState", "-p", "SubState", "--value",
+    ], timeout=10).splitlines()
+    if status != ["active", "running"]:
+        raise GateError("Nginx service is not active and running")
+    certificate = _origin_certificate_der()
+    root_status, _, _ = _https_response("127.0.0.1", "/", certificate)
+    live_status, live_body, _ = _https_response("127.0.0.1", "/api/v1/health/live", certificate)
+    try:
+        live_payload = json.loads(live_body.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise GateError("origin API readiness response is invalid") from exc
+    if (
+        root_status != 200 or live_status != 200 or not isinstance(live_payload, dict)
+        or live_payload.get("status") != "ok"
+        or live_payload.get("service") != "deadlock-platform-api"
+    ):
+        raise GateError("origin is not serving the committed site and API")
+
+
+def _validate_incident_repair_effective_config(
+    precheck: dict[str, Any], candidate: Path, *, maintenance: bool,
+) -> dict[str, str]:
+    """Prove the fixed P release is the only Nginx disk drift before repair."""
+    expected_source = "1b3b150bd0b6ff2f68b5a78e05b15715ed9ab91c"
+    if (
+        candidate != INCIDENT_APP_DIR / "releases" / INCIDENT_P_RELEASE_SLUG
+        or precheck.get("source_sha") != expected_source
+        or precheck.get("release_slug") != candidate.name
+    ):
+        raise GateError("incident Nginx candidate identity is invalid")
+    stage_path = INCIDENT_APP_DIR / "shared" / STAGE_RECEIPT_NAME
+    stage = _load_stage_receipt(stage_path, INCIDENT_APP_DIR)
+    if (
+        _stage_receipt_digest(stage_path) != precheck.get("stage_receipt_sha256")
+        or stage.get("candidate_release") != str(candidate)
+        or stage.get("candidate_source_sha") != expected_source
+    ):
+        raise GateError("incident Nginx stage identity is invalid")
+    effective_sha256, inventory = _check_config_dump(
+        maintenance=maintenance, candidate=True,
+    )
+    _vhost_sha256, _dependencies_sha256, rendered_vhost, _source_sha, _renderer_sha = (
+        _candidate_config_inputs(candidate, effective_dump_sha256=effective_sha256)
+    )
+    _verify_candidate_configs_installed(candidate, rendered_vhost)
+    expected_digests = _candidate_stage_digests(
+        candidate, effective_dump_sha256=effective_sha256, inventory=inventory,
+    )
+    nginx_stage_fields = (
+        "candidate_vhost_sha256", "candidate_source_vhost_sha256",
+        "candidate_renderer_sha256", "candidate_nginx_dependencies_sha256",
+        "candidate_static_sha256", "public_listener_inventory_sha256",
+    )
+    if any(stage.get(name) != expected_digests.get(name) for name in nginx_stage_fields):
+        raise GateError("incident Nginx effective configuration differs from P stage")
+    return {
+        "effective_config_sha256": effective_sha256,
+        "candidate_nginx_dependencies_sha256": expected_digests[
+            "candidate_nginx_dependencies_sha256"
+        ],
+    }
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -4229,6 +4392,10 @@ def main(argv: list[str] | None = None) -> int:
         args = parse_args(argv)
         GATE_DIAGNOSTIC_ENABLED = bool(getattr(args, "diagnostic", False))
         GATE_DIAGNOSTIC_PHASE = "unknown"
+        if args.command == "repair-incident-open-gate":
+            result = repair_incident_open_gate()
+            print(json.dumps(result, sort_keys=True))
+            return 0
         if args.command == "close":
             result = close_gate(
                 app_dir=args.app_dir,

@@ -31,11 +31,14 @@ RETAINED_LOAD_LOCK_PATH = Path("/run/lock/oldsparky-retained-load-matrix.lock")
 PUBLIC_VHOST_PATH = Path("/etc/nginx/sites-available/deadlock-platform")
 PUBLIC_GATE_SNIPPET_PATH = Path("/etc/nginx/snippets/oldsparky-public-gate.conf")
 SYSTEMD_STATE_HELPER_PATH = Path(__file__).resolve().with_name("platform_release_systemd_state.py")
+CGROUP_ROOT = Path("/sys/fs/cgroup")
 INCIDENT_C968_TOOLS_DIR = Path(
     "/opt/oldsparky/platform/shared/host-tools/968017b49ddbd8b7acef64ab3cb6a94fc18b2c98"
 )
+INCIDENT_P_RELEASE_SLUG = "gha-49409072065-1-1b3b150bd0b6"
 INCIDENT_P_RECORDED_UNIT_CONFIG_SHA256 = "60340eaf8b124be7e071251bc54b2b97955db1a5cb55dbba7d96a5dc937b6299"
-INCIDENT_P_CURRENT_UNIT_CONFIG_SHA256 = "a35a6bc156f6f3f380b95ec076e312059c740ebb42a52e7d98ff3694786bb226"
+INCIDENT_P_CURRENT_STABLE_UNIT_CONFIG_POLICY = "stable-config-v2"
+INCIDENT_P_CURRENT_STABLE_UNIT_CONFIG_SHA256 = "d9f28bafd37c4a5abbf8e74fdb4aa00159a41c072450cb8f86f88c3eeb4b1c69"
 MAX_RECEIPT_BYTES = 1_000_000
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 HEX_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -616,15 +619,50 @@ def _candidate_unit_stable_config_digest(app_dir: Path) -> str:
     return module["candidate_unit_config_digest"](app_dir, stable_policy=True)
 
 
+def _candidate_unit_stable_config_v2_digest(app_dir: Path, expected_release: Path) -> str:
+    module = runpy.run_path(str(SYSTEMD_STATE_HELPER_PATH))
+    return module["candidate_unit_config_digest"](
+        app_dir, stable_policy="stable-config-v2", expected_release=expected_release,
+    )
+
+
+def _incident_current_unit_config_digest(
+    current_module: dict[str, Any], app_dir: Path, expected_release: Path,
+    *, validate_runtime: bool = True,
+) -> str:
+    """Check live runtime policy separately from the stable incident config hash."""
+    if validate_runtime:
+        try:
+            current_module["validate_candidate_unit_runtime_state"]()
+        except Exception:
+            _stop("candidate_gate_incident_runtime_state_invalid")
+    try:
+        digest = current_module["candidate_unit_config_digest"](
+            app_dir,
+            trusted_tools_dir=INCIDENT_C968_TOOLS_DIR,
+            stable_policy=INCIDENT_P_CURRENT_STABLE_UNIT_CONFIG_POLICY,
+            expected_release=expected_release,
+        )
+    except Exception:
+        _stop("candidate_gate_unit_config_live_rows_invalid")
+    if not isinstance(digest, str) or not HEX_RE.fullmatch(digest):
+        _stop("candidate_gate_unit_config_live_rows_invalid")
+    return digest
+
+
 def _validate_candidate_unit_runtime_state() -> None:
     module = runpy.run_path(str(SYSTEMD_STATE_HELPER_PATH))
     module["validate_candidate_unit_runtime_state"]()
 
 
-def _validated_incident_current_unit_config_digest(app_dir: Path) -> str:
+def _validated_incident_current_unit_config_digest(
+    app_dir: Path, expected_release: Path, *, repair_precheck: bool = False,
+) -> str:
     """Validate the live P/C968 unit rows against reviewed immutable inputs."""
     if app_dir != APP_DIR or INCIDENT_C968_TOOLS_DIR.name != "968017b49ddbd8b7acef64ab3cb6a94fc18b2c98":
         _stop("candidate_gate_unit_config_tools_identity_invalid")
+    if expected_release != app_dir / "releases" / INCIDENT_P_RELEASE_SLUG:
+        _stop("candidate_gate_incident_release_source_invalid")
     for path, expected_mode in (
         (INCIDENT_C968_TOOLS_DIR.parent, 0o755),
         (INCIDENT_C968_TOOLS_DIR, 0o555),
@@ -686,13 +724,84 @@ def _validated_incident_current_unit_config_digest(app_dir: Path) -> str:
         _stop("candidate_gate_unit_config_pinned_source_invalid")
     if live_cloudflare_raw != pinned_render or current_render != pinned_render:
         _stop("candidate_gate_unit_config_cloudflare_template_invalid")
+    if repair_precheck:
+        _validate_incident_runtime_with_quiescent_cf_failure(current_module)
+    return _incident_current_unit_config_digest(
+        current_module, app_dir, expected_release, validate_runtime=not repair_precheck,
+    )
+
+
+def _validate_incident_runtime_with_quiescent_cf_failure(current_module: dict[str, Any]) -> None:
+    """Keep every P runtime invariant strict while admitting its exact idle CF failure."""
+    show = current_module["_fixed_show"]
+    simple = ("deadlock-api.service", "deadlock-web.service", "deadlock-worker.service")
+    for unit in simple:
+        value = show(unit, ("Id", "ActiveState", "SubState", "UnitFileState"))
+        if value != {"Id": unit, "ActiveState": "active", "SubState": "running", "UnitFileState": "enabled"}:
+            _stop("candidate_gate_incident_runtime_state_invalid")
+    oneshots = (
+        "deadlock-maintenance.service", "deadlock-logrotate.service",
+        "deadlock-offsite-backup.service", "deadlock-health-monitor.service",
+        "deadlock-operator-storage-retention.service",
+    )
+    for unit in oneshots:
+        value = show(unit, ("Id", "ActiveState", "SubState", "UnitFileState", "Result", "ExecMainCode", "ExecMainStatus"))
+        inactive = value.get("ActiveState") == "inactive" and value.get("SubState") == "dead"
+        complete = value.get("ActiveState") == "active" and value.get("SubState") == "exited" and value.get("Result") == "success" and value.get("ExecMainCode") == "1" and value.get("ExecMainStatus") == "0"
+        if value.get("Id") != unit or value.get("UnitFileState") != "static" or not (inactive or complete):
+            _stop("candidate_gate_incident_runtime_state_invalid")
+    for unit in ("deadlock-cloudflare-ips.timer", "deadlock-maintenance.timer", "deadlock-logrotate.timer", "deadlock-health-monitor.timer", "deadlock-operator-storage-retention.timer"):
+        value = show(unit, ("Id", "ActiveState", "SubState", "UnitFileState"))
+        if value != {"Id": unit, "ActiveState": "active", "SubState": "waiting", "UnitFileState": "enabled"}:
+            _stop("candidate_gate_incident_runtime_state_invalid")
+    backup_timer = show("deadlock-offsite-backup.timer", ("Id", "ActiveState", "SubState", "UnitFileState"))
+    if backup_timer != {"Id": "deadlock-offsite-backup.timer", "ActiveState": "inactive", "SubState": "dead", "UnitFileState": "disabled"}:
+        _stop("candidate_gate_incident_runtime_state_invalid")
+    cf = show("deadlock-cloudflare-ips.service", ("Id", "ActiveState", "SubState", "UnitFileState", "Result", "ExecMainCode", "ExecMainStatus", "MainPID", "ControlPID", "ControlGroup", "TasksCurrent"))
+    if (
+        cf.get("Id") != "deadlock-cloudflare-ips.service" or cf.get("ActiveState") != "failed"
+        or cf.get("SubState") != "failed" or cf.get("UnitFileState") != "static"
+        or cf.get("Result") != "exit-code" or cf.get("ExecMainCode") != "1"
+        or cf.get("ExecMainStatus") != "1" or cf.get("MainPID") != "0"
+        or cf.get("ControlPID") != "0"
+        or cf.get("ControlGroup") not in {"", "/system.slice/deadlock-cloudflare-ips.service"}
+        or cf.get("TasksCurrent") not in {"0", "[not set]"}
+    ):
+        _stop("candidate_gate_incident_cf_failure_state_invalid")
     try:
-        digest = current_module["candidate_unit_config_digest"](
-            app_dir, trusted_tools_dir=INCIDENT_C968_TOOLS_DIR,
-        )
+        jobs = current_module["_fixed_jobs"]()
+        if cf["ControlGroup"]:
+            cgroup = CGROUP_ROOT / "system.slice/deadlock-cloudflare-ips.service"
+            events = (cgroup / "cgroup.events").read_text(encoding="ascii")
+            pids = (cgroup / "cgroup.procs").read_text(encoding="ascii")
+        else:
+            events, pids = "populated 0", ""
     except Exception:
-        _stop("candidate_gate_unit_config_live_rows_invalid")
-    return digest
+        _stop("candidate_gate_incident_cf_quiescence_unavailable")
+    if jobs:
+        _stop("candidate_gate_incident_cf_job_pending")
+    if "populated 0" not in events.splitlines() or pids.strip():
+        _stop("candidate_gate_incident_cf_cgroup_not_empty")
+
+
+def _incident_closed_snippet_matches(
+    raw: bytes, metadata: os.stat_result, opened_identity: object,
+) -> bool:
+    return (
+        raw == (
+            b"# Managed by platform_nginx_public_gate.py.\n"
+            b'add_header Cache-Control "no-store" always;\n'
+            b'add_header Retry-After "60" always;\n'
+            b'return 503 "platform-origin-maintenance";\n'
+        )
+        and isinstance(opened_identity, dict)
+        and set(opened_identity) == {"sha256", "mode", "owner"}
+        and opened_identity.get("sha256") == "a8e87d6b47e842d6451a63624ce715fdd1a65935244d486e89bb7e58843b904b"
+        and opened_identity.get("mode") == 0o644 and opened_identity.get("owner") == 0
+        and hashlib.sha256(raw).hexdigest() == "35859d7866f306bdafd4c29ccb0758da66871e2f765c4856650cdedd9d8b21de"
+        and stat.S_IMODE(metadata.st_mode) == 0o644 and metadata.st_uid == 0
+        and metadata.st_gid == 0 and metadata.st_nlink == 1
+    )
 
 
 def verify_opened_gate(*, app_dir: Path, source_sha: str, release_slug: str,
@@ -701,7 +810,8 @@ def verify_opened_gate(*, app_dir: Path, source_sha: str, release_slug: str,
                        baseline_archive_sha256: str, baseline_receipt_sha256: str,
                        baseline_compatibility_receipt_sha256: str,
                        _allow_anchored_historical_closed_digest: bool = False,
-                       _historical_unit_config_tools_dir: Path | None = None) -> dict[str, str]:
+                       _historical_unit_config_tools_dir: Path | None = None,
+                       _allow_exact_incident_closed_snippet: bool = False) -> dict[str, str]:
     """Independently verify the durable opened gate after transaction cleanup."""
     if os.geteuid() != 0:
         _stop("candidate_gate_root_required")
@@ -713,6 +823,12 @@ def verify_opened_gate(*, app_dir: Path, source_sha: str, release_slug: str,
         or _historical_unit_config_tools_dir != INCIDENT_C968_TOOLS_DIR
     ):
         _stop("candidate_gate_historical_digest_exception_identity_invalid")
+    if _allow_exact_incident_closed_snippet and (
+        not _allow_anchored_historical_closed_digest
+        or source_sha != "1b3b150bd0b6ff2f68b5a78e05b15715ed9ab91c"
+        or release_slug != "gha-49409072065-1-1b3b150bd0b6"
+    ):
+        _stop("candidate_gate_incident_snippet_exception_identity_invalid")
     slug_match = SLUG_RE.fullmatch(release_slug)
     if slug_match is None or slug_match.group(3) != source_sha[:12]:
         _stop("candidate_gate_expected_identity_invalid")
@@ -901,12 +1017,18 @@ def verify_opened_gate(*, app_dir: Path, source_sha: str, release_slug: str,
             if (
                 not _allow_anchored_historical_closed_digest
                 or unit_config_sha != INCIDENT_P_RECORDED_UNIT_CONFIG_SHA256
-                or _validated_incident_current_unit_config_digest(app_dir)
-                != INCIDENT_P_CURRENT_UNIT_CONFIG_SHA256
+                or _validated_incident_current_unit_config_digest(
+                    app_dir, candidate_path, repair_precheck=_allow_exact_incident_closed_snippet,
+                )
+                != INCIDENT_P_CURRENT_STABLE_UNIT_CONFIG_SHA256
             ):
                 _stop("candidate_gate_historical_unit_config_unverifiable")
         elif proof.get("candidate_unit_config_policy") == "stable-config-v1":
             if _candidate_unit_stable_config_digest(app_dir) != unit_config_sha:
+                _stop("candidate_host_proof_service_config_changed")
+            _validate_candidate_unit_runtime_state()
+        elif proof.get("candidate_unit_config_policy") == "stable-config-v2":
+            if _candidate_unit_stable_config_v2_digest(app_dir, candidate_path) != unit_config_sha:
                 _stop("candidate_host_proof_service_config_changed")
             _validate_candidate_unit_runtime_state()
         elif proof.get("candidate_unit_config_policy") is None:
@@ -929,21 +1051,22 @@ def verify_opened_gate(*, app_dir: Path, source_sha: str, release_slug: str,
         "candidate_nginx_dependencies_sha256", "candidate_static_sha256", "public_listener_inventory_sha256",
         "candidate_unit_config_sha256",
     }
-    stable_policy = proof.get("candidate_unit_config_policy") == "stable-config-v1"
+    unit_config_policy = proof.get("candidate_unit_config_policy")
+    stable_policy = unit_config_policy in {"stable-config-v1", "stable-config-v2"}
     if stable_policy:
         stage_keys.add("candidate_unit_config_policy")
     if (
         set(stage) != stage_keys or type(stage.get("schema_version")) is not int
         or stage.get("schema_version") != (2 if stable_policy else 1)
         or stage.get("kind") != "platform-public-gate-stage"
-        or (stable_policy and stage.get("candidate_unit_config_policy") != "stable-config-v1")
+        or (stable_policy and stage.get("candidate_unit_config_policy") != unit_config_policy)
         or stage.get("operation_id") != gate["operation_id"]
         or stage.get("closed_receipt_sha256") != gate["closed_receipt_sha256"]
         or stage.get("candidate_release") != str(candidate_path)
         or stage.get("candidate_source_sha") != source_sha
         or stage.get("candidate_artifact_sha256") != archive_sha256
         or stage.get("candidate_ci_receipt_sha256") != candidate_receipt_sha256
-        or (stable_policy and stage.get("candidate_unit_config_policy") != proof.get("candidate_unit_config_policy"))
+        or (stable_policy and stage.get("candidate_unit_config_policy") != unit_config_policy)
         or stage.get("candidate_vhost_sha256") != gate["candidate_vhost_identity"]["sha256"]
         or hashlib.sha256(stage_raw).hexdigest() != proof.get("public_gate_stage_receipt_sha256")
         or any(stage.get(field) != proof.get(field) for field in (
@@ -960,11 +1083,16 @@ def verify_opened_gate(*, app_dir: Path, source_sha: str, release_slug: str,
         actual_raw = _read_root_private(actual_path, limit=8 * 1024 * 1024, mode=None)
         actual_stat = actual_path.stat(follow_symlinks=False)
         identity = gate[identity_key]
+        exact_closed_incident_snippet = (
+            _allow_exact_incident_closed_snippet
+            and actual_path == PUBLIC_GATE_SNIPPET_PATH
+            and _incident_closed_snippet_matches(actual_raw, actual_stat, identity)
+        )
         if (
             hashlib.sha256(actual_raw).hexdigest() != identity["sha256"]
             or stat.S_IMODE(actual_stat.st_mode) != identity["mode"]
             or actual_stat.st_uid != identity["owner"]
-        ):
+        ) and not exact_closed_incident_snippet:
             _stop("candidate_gate_active_configuration_changed")
 
     store_path = shared / "candidate-acceptance" / release_slug / f"{candidate_receipt_sha256}.json"
@@ -1038,6 +1166,7 @@ def verify_opened_gate(*, app_dir: Path, source_sha: str, release_slug: str,
             "artifact_sha256": archive_sha256, "candidate_receipt_sha256": candidate_receipt_sha256,
             "operation_id": gate["operation_id"], "closed_receipt_sha256": gate["closed_receipt_sha256"],
             "candidate_unit_config_sha256": unit_config_sha,
+            "candidate_unit_config_policy": unit_config_policy,
             "baseline_compatibility_receipt_sha256": baseline_compatibility_receipt_sha256,
             "baseline_ci_receipt_sha256": baseline_receipt_sha256}
 
@@ -1064,8 +1193,8 @@ def _stable_release_pointer(path: Path, expected: Path, stage: str) -> tuple[int
 
 
 @contextmanager
-def _active_release_read_locks():
-    """Hold canonical shared locks while reading the committed release proof."""
+def _active_release_read_locks(*, exclusive: bool = False):
+    """Hold canonical locks in production order while reading the release proof."""
     lock_root = RELEASE_LOCK_PATH.parent
     descriptors: list[int] = []
     identities: list[tuple[Path, tuple[int, ...], int]] = []
@@ -1105,7 +1234,10 @@ def _active_release_read_locks():
                 if identity(opened) != identity(before):
                     _stop("active_release_lock_file_changed")
                 try:
-                    fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    fcntl.flock(
+                        descriptor,
+                        (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB,
+                    )
                 except OSError:
                     _stop("active_release_lock_busy")
                 after = path.lstat()
@@ -1210,12 +1342,21 @@ def _verify_active_release_under_lock(*, app_dir: Path, source_sha: str, release
     if status != 200 or len(body) > 1024 * 1024 or "text/html" not in headers.get("content-type", "").lower():
         _stop("active_release_web_health_invalid")
     systemd_state = runpy.run_path(str(Path(__file__).resolve().with_name("platform_release_systemd_state.py")))
-    if (
-        systemd_state["candidate_unit_config_digest"](app_dir, stable_policy=True)
-        != verified.get("candidate_unit_config_sha256")
-    ):
+    verified_policy = verified.get("candidate_unit_config_policy")
+    if verified_policy == "stable-config-v2":
+        active_unit_digest = systemd_state["candidate_unit_config_digest"](
+            app_dir, stable_policy="stable-config-v2", expected_release=current_path,
+        )
+    elif verified_policy == "stable-config-v1":
+        active_unit_digest = systemd_state["candidate_unit_config_digest"](app_dir, stable_policy=True)
+    elif verified_policy is None:
+        active_unit_digest = systemd_state["candidate_unit_config_digest"](app_dir)
+    else:
+        _stop("active_release_unit_config_policy_invalid")
+    if active_unit_digest != verified.get("candidate_unit_config_sha256"):
         _stop("active_release_systemd_config_changed_during_verification")
-    systemd_state["validate_candidate_unit_runtime_state"]()
+    if verified_policy in {"stable-config-v1", "stable-config-v2"}:
+        systemd_state["validate_candidate_unit_runtime_state"]()
 
     if (
         _stable_release_pointer(APP_DIR / "current", current_path, "active_release_current_pointer_changed")
@@ -1434,7 +1575,9 @@ def verify_active_release_from_receipts(*, app_dir: Path, source_sha: str,
     return {**result, "workflow_conclusion_attested": False}
 
 
-def verify_historical_opened_gate_incident() -> dict[str, Any]:
+def verify_historical_opened_gate_incident(
+    *, _allow_exact_closed_snippet: bool = False, _locks_held: bool = False,
+) -> dict[str, Any]:
     """Verify the one retained P incident from authenticated host artifacts.
 
     Its finalized closed receipt preimage was not retained. The immutable
@@ -1442,6 +1585,12 @@ def verify_historical_opened_gate_incident() -> dict[str, Any]:
     narrowly fixed verifier reports that limitation explicitly and never
     promotes the failed GitHub deployment job to success.
     """
+    if not _locks_held:
+        with _active_release_read_locks(exclusive=True):
+            return verify_historical_opened_gate_incident(
+                _allow_exact_closed_snippet=_allow_exact_closed_snippet,
+                _locks_held=True,
+            )
     if os.geteuid() != 0:
         _stop("candidate_gate_root_required")
     source_sha = "1b3b150bd0b6ff2f68b5a78e05b15715ed9ab91c"
@@ -1488,7 +1637,13 @@ def verify_historical_opened_gate_incident() -> dict[str, Any]:
 
         verify_pointer(current, APP_DIR / "releases" / release_slug, "candidate_gate_incident_current_pointer_invalid")
         verify_pointer(previous, APP_DIR / "releases" / baseline_release_slug, "candidate_gate_incident_previous_pointer_invalid")
-        for marker in (shared / ".release-operation.json", shared / ".release-systemd-state.json"):
+        for marker in (
+            shared / ".release-operation.json",
+            shared / ".release-systemd-state.json",
+            shared / ".release-transaction.json",
+            shared / ".release-public-gate-reclose.json",
+            shared / ".migration-pending.json",
+        ):
             if os.path.lexists(marker):
                 _stop("candidate_gate_incident_transaction_pending")
         release_raw = _read_root_private(current.resolve(strict=True) / "RELEASE.json", limit=64_000, mode=None)
@@ -1550,6 +1705,7 @@ def verify_historical_opened_gate_incident() -> dict[str, Any]:
             baseline_compatibility_receipt_sha256=compatibility_sha256,
             _allow_anchored_historical_closed_digest=True,
             _historical_unit_config_tools_dir=INCIDENT_C968_TOOLS_DIR,
+            _allow_exact_incident_closed_snippet=_allow_exact_closed_snippet,
         )
         if verified.get("operation_id") != expected_operation_id:
             _stop("candidate_gate_incident_graph_binding_invalid")
@@ -1594,9 +1750,20 @@ def verify_historical_opened_gate_incident() -> dict[str, Any]:
         "historical_closed_receipt_preimage_available": False,
         "historical_candidate_unit_config_sha256": INCIDENT_P_RECORDED_UNIT_CONFIG_SHA256,
         "historical_candidate_unit_config_reproducible": False,
-        "current_candidate_unit_config_sha256": INCIDENT_P_CURRENT_UNIT_CONFIG_SHA256,
+        "current_candidate_unit_config_sha256": INCIDENT_P_CURRENT_STABLE_UNIT_CONFIG_SHA256,
         "current_candidate_unit_config_validated": True,
+        "current_candidate_unit_config_policy": INCIDENT_P_CURRENT_STABLE_UNIT_CONFIG_POLICY,
         "current_candidate_unit_config_host_tools_sha": INCIDENT_C968_TOOLS_DIR.name,
+    }
+
+
+def verify_incident_gate_repair_precheck() -> dict[str, Any]:
+    """Fixed, exclusive-lock proof check for the single closed-snippet repair."""
+    result = verify_historical_opened_gate_incident(_allow_exact_closed_snippet=True)
+    return {
+        **result,
+        "repair_precheck": True,
+        "snippet_sha256": "35859d7866f306bdafd4c29ccb0758da66871e2f765c4856650cdedd9d8b21de",
     }
 
 
@@ -1634,6 +1801,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     compatibility_command.add_argument("--expected-baseline-b64", required=True)
     compatibility_command.add_argument("--expected-candidate-b64", required=True)
     compatibility_command.add_argument("--expected-receipt-sha256", required=True)
+    commands.add_parser("verify-incident-gate-repair-precheck")
     for command in (file_command, stdin_command):
         command.add_argument("--app-dir", required=True)
         command.add_argument("--expected-source-sha", required=True)
@@ -1673,6 +1841,8 @@ def main(argv: list[str] | None = None) -> int:
                 receipt_sha256=arguments.expected_receipt_sha256,
                 baseline=baseline, candidate=candidate,
             )
+        elif arguments.command == "verify-incident-gate-repair-precheck":
+            result = verify_incident_gate_repair_precheck()
         elif arguments.command == "verify-opened":
             result = verify_opened_gate(
                 app_dir=Path(arguments.app_dir),

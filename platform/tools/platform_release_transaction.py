@@ -2505,7 +2505,7 @@ def record_candidate_public_stage(state: Path, *, stage_path: Path, gate_path: P
     target_ci = record.get("candidate_ci_receipt_sha256") if record.get("operation") == "install" else record.get("public_gate_target_ci_receipt_sha256")
     if (set(stage) != required or stage.get("schema_version") != 2
             or stage.get("kind") != "platform-public-gate-stage"
-            or stage.get("candidate_unit_config_policy") != "stable-config-v1"
+            or stage.get("candidate_unit_config_policy") not in {"stable-config-v1", "stable-config-v2"}
             or stage.get("operation_id") != record.get("public_gate_operation_id")
             or stage.get("closed_receipt_sha256") != gate_digest
             or gate.get("state") != "closed"
@@ -2585,7 +2585,7 @@ def record_candidate_host_pass(state: Path, *, proof_path: Path, stage_path: Pat
     if not isinstance(unit_digest, str) or re.fullmatch(r"[0-9a-f]{64}", unit_digest) is None:
         raise TransactionError("candidate service configuration digest is invalid")
     if (
-        proof.get("candidate_unit_config_policy") != "stable-config-v1"
+        proof.get("candidate_unit_config_policy") not in {"stable-config-v1", "stable-config-v2"}
         or proof.get("candidate_unit_config_policy") != stage.get("candidate_unit_config_policy")
     ):
         raise TransactionError("candidate unit configuration policy is unsupported")

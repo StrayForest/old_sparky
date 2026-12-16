@@ -819,6 +819,7 @@ INCIDENT_PREDECESSOR_PROOF_KEYS = frozenset({
     "historical_candidate_unit_config_sha256",
     "historical_candidate_unit_config_reproducible",
     "current_candidate_unit_config_sha256", "current_candidate_unit_config_validated",
+    "current_candidate_unit_config_policy",
     "current_candidate_unit_config_host_tools_sha",
     "deploy_workflow_conclusion_attested", "historical_closed_receipt_preimage_available",
 })
@@ -1094,7 +1095,8 @@ def _committed_predecessor_proof() -> int:
             != "60340eaf8b124be7e071251bc54b2b97955db1a5cb55dbba7d96a5dc937b6299"
             or proof.get("historical_candidate_unit_config_reproducible") is not False
             or proof.get("current_candidate_unit_config_sha256")
-            != "a35a6bc156f6f3f380b95ec076e312059c740ebb42a52e7d98ff3694786bb226"
+            != "d9f28bafd37c4a5abbf8e74fdb4aa00159a41c072450cb8f86f88c3eeb4b1c69"
+            or proof.get("current_candidate_unit_config_policy") != "stable-config-v2"
             or proof.get("current_candidate_unit_config_validated") is not True
             or proof.get("current_candidate_unit_config_host_tools_sha")
             != "968017b49ddbd8b7acef64ab3cb6a94fc18b2c98"

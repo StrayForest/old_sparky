@@ -2684,6 +2684,7 @@ class HostToolsBundleTests(unittest.TestCase):
             "transaction_pending": False,
             "historical_candidate_unit_config_reproducible": False,
             "current_candidate_unit_config_validated": True,
+            "current_candidate_unit_config_policy": "stable-config-v2",
             "deploy_workflow_conclusion_attested": False,
             "historical_closed_receipt_preimage_available": False,
             "host_checks_passed": 14,
@@ -2701,7 +2702,7 @@ class HostToolsBundleTests(unittest.TestCase):
             "60340eaf8b124be7e071251bc54b2b97955db1a5cb55dbba7d96a5dc937b6299"
         )
         expected["current_candidate_unit_config_sha256"] = (
-            "a35a6bc156f6f3f380b95ec076e312059c740ebb42a52e7d98ff3694786bb226"
+            "d9f28bafd37c4a5abbf8e74fdb4aa00159a41c072450cb8f86f88c3eeb4b1c69"
         )
         expected.update({
             "outer_artifact_id": "123",

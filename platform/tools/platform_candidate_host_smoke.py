@@ -595,7 +595,7 @@ def run(app_dir: Path, candidate: Path, transaction_path: Path, gate_path: Path,
     worker_ready = _worker_ping(candidate)
     systemd_state_module = runpy.run_path(str(Path(__file__).resolve().with_name("platform_release_systemd_state.py")))
     unit_config_digest = systemd_state_module["candidate_unit_config_digest"](
-        APP_DIR, stable_policy=True,
+        APP_DIR, stable_policy="stable-config-v2", expected_release=candidate,
     )
     if not SHA256_RE.fullmatch(unit_config_digest) or unit_config_digest != stage["candidate_unit_config_sha256"]:
         raise HostSmokeError("final service configuration digest is invalid")

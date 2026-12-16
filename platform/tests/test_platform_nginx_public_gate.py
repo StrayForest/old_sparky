@@ -1054,6 +1054,11 @@ http {
                 MODULE._load_receipt(Path("/private/receipt"))
 
     def test_open_requires_exact_persisted_host_proof_and_every_true_check(self) -> None:
+        self.assertIs(MODULE._unit_config_policy_argument(None), False)
+        self.assertIs(MODULE._unit_config_policy_argument("stable-config-v1"), True)
+        self.assertEqual(MODULE._unit_config_policy_argument("stable-config-v2"), "stable-config-v2")
+        with self.assertRaisesRegex(MODULE.GateError, "policy is unsupported"):
+            MODULE._unit_config_policy_argument("stable-config-v3")
         candidate = Path("/opt/oldsparky/platform/releases/candidate")
         rendered_vhost = b"""http {
     satisfy any;
@@ -2775,6 +2780,13 @@ server {
             self.assertEqual(compatibility_calls[0]["candidate"]["release_slug"], p_release.name)
 
     def test_cli_requires_exact_private_gate_and_transaction_inputs(self) -> None:
+        incident_precheck = {
+            "status": "committed_host_predecessor", "opened_receipt_sha256": "1" * 64,
+            "stage_receipt_sha256": "2" * 64, "host_proof_sha256": "3" * 64,
+            "candidate_receipt_sha256": "4" * 64, "operation_id": "5" * 32,
+            "source_sha": "1b3b150bd0b6ff2f68b5a78e05b15715ed9ab91c",
+            "release_slug": "gha-49409072065-1-1b3b150bd0b6",
+        }
         args = MODULE.parse_args(
             [
                 "open",
@@ -2811,6 +2823,109 @@ server {
             ]
         )
         self.assertEqual(stage_args.command, "stage-candidate-public")
+        repair_args = MODULE.parse_args(["repair-incident-open-gate"])
+        self.assertEqual(repair_args.command, "repair-incident-open-gate")
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            MODULE.parse_args(["repair-incident-open-gate", "--app-dir", "/tmp/app"])
+
+        before = MODULE.PUBLIC_GATE_CLOSED_BYTES
+        after = MODULE.PUBLIC_GATE_OPEN_BYTES
+        before_stat = os.stat_result((stat.S_IFREG | 0o644, 1, 1, 1, 0, 0, len(before), 0, 0, 0))
+        after_stat = os.stat_result((stat.S_IFREG | 0o644, 2, 1, 1, 0, 0, len(after), 0, 0, 0))
+        candidate = MODULE.INCIDENT_APP_DIR / "releases" / incident_precheck["release_slug"]
+        stage = {
+            "candidate_release": str(candidate),
+            "candidate_source_sha": incident_precheck["source_sha"],
+            "candidate_vhost_sha256": "1" * 64,
+            "candidate_source_vhost_sha256": "2" * 64,
+            "candidate_renderer_sha256": "3" * 64,
+            "candidate_nginx_dependencies_sha256": "f" * 64,
+            "candidate_static_sha256": "4" * 64,
+            "public_listener_inventory_sha256": "5" * 64,
+            "candidate_unit_config_sha256": "6" * 64,
+            "candidate_unit_config_policy": "stable-config-v1",
+        }
+        stage_digests = {
+            "candidate_vhost_sha256": "1" * 64,
+            "candidate_source_vhost_sha256": "2" * 64,
+            "candidate_renderer_sha256": "3" * 64,
+            "candidate_nginx_dependencies_sha256": "f" * 64,
+            "candidate_static_sha256": "4" * 64,
+            "public_listener_inventory_sha256": "5" * 64,
+            "candidate_unit_config_sha256": "7" * 64,
+            "candidate_unit_config_policy": "stable-config-v2",
+        }
+        with (
+            mock.patch.object(MODULE, "_load_stage_receipt", return_value=stage),
+            mock.patch.object(MODULE, "_stage_receipt_digest", return_value=incident_precheck["stage_receipt_sha256"]),
+            mock.patch.object(MODULE, "_check_config_dump", return_value=("a" * 64, [{"listener": 443}] )) as check_dump,
+            mock.patch.object(MODULE, "_candidate_config_inputs", return_value=("b" * 64, "f" * 64, b"rendered", "c" * 64, "d" * 64)),
+            mock.patch.object(MODULE, "_verify_candidate_configs_installed") as verify_installed,
+            mock.patch.object(MODULE, "_candidate_stage_digests", return_value=stage_digests),
+        ):
+            projection = MODULE._validate_incident_repair_effective_config(
+                incident_precheck, candidate, maintenance=True,
+            )
+        self.assertEqual(projection["effective_config_sha256"], "a" * 64)
+        check_dump.assert_called_once_with(maintenance=True, candidate=True)
+        verify_installed.assert_called_once_with(candidate, b"rendered")
+        with (
+            mock.patch.object(MODULE, "_load_stage_receipt", return_value=stage),
+            mock.patch.object(MODULE, "_stage_receipt_digest", return_value=incident_precheck["stage_receipt_sha256"]),
+            mock.patch.object(MODULE, "_check_config_dump", return_value=("a" * 64, [])),
+            mock.patch.object(MODULE, "_candidate_config_inputs", return_value=("b" * 64, "f" * 64, b"rendered", "c" * 64, "d" * 64)),
+            mock.patch.object(MODULE, "_verify_candidate_configs_installed"),
+            mock.patch.object(MODULE, "_candidate_stage_digests", return_value={"candidate_nginx_dependencies_sha256": "e" * 64}),
+            self.assertRaisesRegex(MODULE.GateError, "differs from P stage"),
+        ):
+            MODULE._validate_incident_repair_effective_config(
+                incident_precheck, candidate, maintenance=True,
+            )
+        with mock.patch.object(MODULE.os, "geteuid", return_value=0), \
+             mock.patch.object(MODULE.runpy, "run_path", return_value={
+                 "_active_release_read_locks": lambda **_: contextlib.nullcontext(),
+                 "verify_historical_opened_gate_incident": lambda **_: incident_precheck,
+             }), \
+             mock.patch.object(MODULE, "_validate_incident_repair_runtime"), \
+             mock.patch.object(MODULE, "_validate_incident_repair_effective_config", return_value=projection) as validate_projection, \
+             mock.patch.object(MODULE, "_read_regular", side_effect=[(before, before_stat), (after, after_stat)]), \
+             mock.patch.object(MODULE, "_atomic_write_root_file", return_value={"sha256": MODULE._sha256(after)}), \
+             mock.patch.object(MODULE, "_run", side_effect=[""]) as run:
+            result = MODULE.repair_incident_open_gate()
+        self.assertEqual(result["status"], "repaired")
+        self.assertFalse(result["nginx_reload"])
+        self.assertEqual([call.args[0] for call in run.call_args_list], [[MODULE.NGINX_BIN, "-t"]])
+        self.assertEqual(
+            [call.kwargs["maintenance"] for call in validate_projection.call_args_list],
+            [True, False],
+        )
+        with mock.patch.object(MODULE.os, "geteuid", return_value=0), \
+             mock.patch.object(MODULE.runpy, "run_path", return_value={
+                 "_active_release_read_locks": lambda **_: contextlib.nullcontext(),
+                 "verify_historical_opened_gate_incident": lambda **_: {"status": "invalid"},
+             }), \
+             mock.patch.object(MODULE, "_atomic_write_root_file") as write:
+            with self.assertRaises(MODULE.GateError):
+                MODULE.repair_incident_open_gate()
+        write.assert_not_called()
+        opened_stat = os.stat_result((stat.S_IFREG | 0o644, 3, 1, 1, 0, 0, len(after), 0, 0, 0))
+        with mock.patch.object(MODULE.os, "geteuid", return_value=0), \
+             mock.patch.object(MODULE.runpy, "run_path", return_value={
+                 "_active_release_read_locks": lambda **_: contextlib.nullcontext(),
+                 "verify_historical_opened_gate_incident": lambda **_: incident_precheck,
+             }), \
+             mock.patch.object(MODULE, "_validate_incident_repair_runtime"), \
+             mock.patch.object(MODULE, "_validate_incident_repair_effective_config", return_value=projection) as validate_projection, \
+             mock.patch.object(MODULE, "_read_regular", return_value=(after, opened_stat)), \
+             mock.patch.object(MODULE, "_atomic_write_root_file") as write, \
+             mock.patch.object(MODULE, "_run") as run:
+            already_open = MODULE.repair_incident_open_gate()
+        self.assertEqual(already_open["status"], "already_open")
+        write.assert_not_called()
+        run.assert_not_called()
+        validate_projection.assert_called_once_with(
+            incident_precheck, candidate, maintenance=False,
+        )
 
     def test_real_nginx_closed_gate_overrides_candidate_locations_and_stays_nocache(self) -> None:
         if shutil.which("nginx") is None:

@@ -576,6 +576,8 @@ The renderer accepts one exact 18-directive source block and changes only `satis
 After open, public-edge GETs and worker drains are monitors; they do not replace pre-open proof or prove completion. Cloudflare may serve old bytes during cache convergence; drain is cleanup and replay cannot claim completion. Rollback checks belong to [production rollback](production-rollback-runbook.md#preflight-and-smoke).
 Require the exact final marker only after host proof, gate opening and commit: `RELEASE_DEPLOY schema=1 status=passed class=candidate-gated-deployment release_slug=<exact-slug> source_sha=<exact-full-SHA>`.
 
+See the [fixed P1 public-gate snippet repair procedure](public-gate-snippet-repair.md).
+
 ## Nginx-only changes
 
 Nginx routing belongs to fixed C. Before stopping, C binds the dedicated no-drop-in unit, cgroup-v2 root and slice/group inodes, and complete master/worker PID-start-time set; unsupported or changing identity aborts. After stop, empty `ControlGroup` is accepted only against that snapshot, with the old group absent or same-inode and empty, recorded processes gone, and 80/443/8443 listeners absent. C repeats these checks before closed config and 503 probes. Resume requires matching transaction/quiesce receipts; legacy receipts cannot prove an inactive unit, so retain them and use signed recovery. Never infer identity, edit Nginx files, remove receipts, or run the archive installer. Candidate config opens after exact host proof; use the automatic release chain and [rollback runbook](production-rollback-runbook.md).

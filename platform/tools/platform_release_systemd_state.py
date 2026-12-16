@@ -42,7 +42,8 @@ PENDING_GUARD_CURRENT_SOURCE_SHA: Final = "9ceaf09ab7ba4bf5c5e636865106910eaa034
 PENDING_GUARD_PREVIOUS_SOURCE_SHA: Final = "f1154c7dba4f57bf52f7d7544e97d924c732be94"
 CLOUDFLARE_UNIT: Final = "deadlock-cloudflare-ips.service"
 CLOUDFLARE_TIMER: Final = "deadlock-cloudflare-ips.timer"
-CLOUDFLARE_FRAGMENT: Final = "/etc/systemd/system/deadlock-cloudflare-ips.service"
+SYSTEMD_UNIT_DIR: Final = Path("/etc/systemd/system")
+CLOUDFLARE_FRAGMENT: Final = str(SYSTEMD_UNIT_DIR / "deadlock-cloudflare-ips.service")
 CLOUDFLARE_EXEC_START_FIELDS: Final = (
     "path", "argv[]", "ignore_errors", "start_time", "stop_time", "pid", "code", "status",
 )
@@ -1452,6 +1453,42 @@ def _cloudflare_exec_start(value: str, app_dir: Path) -> tuple[str, ...]:
     return argv
 
 
+def _canonical_unit_exec_start(value: str) -> list[dict[str, object]]:
+    """Keep effective unit commands while discarding only invocation status."""
+    if not value.startswith("{ ") or not value.endswith(" }") or len(value) > 64_000:
+        raise StateError("systemd ExecStart projection is malformed")
+    command_groups = value[2:-2].split(" } ; { ")
+    if not command_groups or len(command_groups) > 8:
+        raise StateError("systemd ExecStart command count is unsupported")
+    canonical: list[dict[str, object]] = []
+    for group in command_groups:
+        fields: dict[str, str] = {}
+        for item in group.split(" ; "):
+            key, separator, field_value = item.partition("=")
+            if not separator or key not in CLOUDFLARE_EXEC_START_FIELDS or key in fields:
+                raise StateError("systemd ExecStart projection is malformed")
+            fields[key] = field_value
+        if tuple(fields) != CLOUDFLARE_EXEC_START_FIELDS:
+            raise StateError("systemd ExecStart projection is malformed")
+        if fields["ignore_errors"] not in {"yes", "no"}:
+            raise StateError("systemd ExecStart ignore_errors is malformed")
+        if not fields["path"].startswith("/") or "\x00" in fields["path"]:
+            raise StateError("systemd ExecStart executable path is malformed")
+        try:
+            argv = tuple(shlex.split(fields["argv[]"], posix=True))
+        except ValueError as exc:
+            raise StateError("systemd ExecStart argv is malformed") from exc
+        if not argv or argv[0] != fields["path"] or any("\x00" in arg for arg in argv):
+            raise StateError("systemd ExecStart argv differs from its executable path")
+        _validate_cloudflare_exec_runtime(fields)
+        canonical.append({
+            "path": fields["path"],
+            "argv": list(argv),
+            "ignore_errors": fields["ignore_errors"],
+        })
+    return canonical
+
+
 def _canonical_cloudflare_exec_start(
     value: str, app_dir: Path, tools_dir: Path | None = None,
 ) -> tuple[tuple[str, ...], str]:
@@ -1526,16 +1563,44 @@ def _source_cloudflare_exec_start(release: Path) -> tuple[tuple[str, ...], str]:
 
 def candidate_unit_config_digest(
     app_dir: Path, *, trusted_tools_dir: Path | None = None,
-    stable_policy: bool = False,
+    stable_policy: bool | str = False,
+    expected_release: Path | None = None,
 ) -> str:
     """Hash installed release-service files plus the loaded systemd config.
 
     Every path/property set is closed. File bytes and effective systemd
     properties are jointly bound so a stale daemon-reload or drop-in cannot
     pass the final host gate. The default retains the historical status-bound
-    digest. New opened-gate proofs use ``stable_policy=True`` and bind only
-    configuration plus UnitFileState; live state is checked separately.
+    digest. ``stable_policy=True`` is the unchanged v1 policy. V2 additionally
+    binds every installed unit file to the exact immutable release source and
+    omits systemd's volatile ExecStart projection; runtime state is checked
+    separately.
     """
+    if not (
+        (type(stable_policy) is bool)
+        or (type(stable_policy) is str and stable_policy == "stable-config-v2")
+    ):
+        raise StateError("systemd config digest policy is unsupported")
+    stable_v2 = stable_policy == "stable-config-v2"
+    expected_root: Path | None = None
+    if stable_v2:
+        if expected_release is None:
+            raise StateError("stable-config-v2 requires an exact release source")
+        expected_root = expected_release / "deploy" / "systemd"
+        releases_root = app_dir / "releases"
+        try:
+            release_meta = expected_release.lstat()
+            if (
+                not expected_release.is_absolute()
+                or not stat.S_ISDIR(release_meta.st_mode)
+                or release_meta.st_uid != 0 or release_meta.st_gid != 0
+                or stat.S_IMODE(release_meta.st_mode) & 0o022
+                or expected_release.parent != releases_root
+                or expected_release.resolve(strict=True) != expected_release
+            ):
+                raise StateError("stable-config-v2 release source identity is invalid")
+        except OSError as exc:
+            raise StateError("stable-config-v2 release source is unavailable") from exc
     service_properties = (
         "Id", "FragmentPath", "DropInPaths", "NeedDaemonReload", "LoadState", "User", "Group",
         "WorkingDirectory", "ExecStart", "Environment", "EnvironmentFiles",
@@ -1548,6 +1613,14 @@ def candidate_unit_config_digest(
         "Id", "FragmentPath", "DropInPaths", "NeedDaemonReload", "LoadState", "ActiveState", "SubState",
         "Unit", "UnitFileState",
     )
+    timer_targets = {
+        "deadlock-cloudflare-ips.timer": "deadlock-cloudflare-ips.service",
+        "deadlock-maintenance.timer": "deadlock-maintenance.service",
+        "deadlock-logrotate.timer": "deadlock-logrotate.service",
+        "deadlock-health-monitor.timer": "deadlock-health-monitor.service",
+        "deadlock-operator-storage-retention.timer": "deadlock-operator-storage-retention.service",
+        "deadlock-offsite-backup.timer": "deadlock-offsite-backup.service",
+    }
     units: dict[str, tuple[str, ...]] = {
         "deadlock-api.service": runtime_service_properties,
         "deadlock-web.service": runtime_service_properties,
@@ -1567,7 +1640,7 @@ def candidate_unit_config_digest(
         "deadlock-operator-storage-retention.timer": timer_properties,
         "deadlock-offsite-backup.timer": timer_properties,
     }
-    if stable_policy:
+    if stable_policy is True:
         stable_service_properties = service_properties + ("UnitFileState",)
         stable_runtime_service_properties = (
             "Id", "FragmentPath", "DropInPaths", "NeedDaemonReload", "LoadState",
@@ -1598,23 +1671,36 @@ def candidate_unit_config_digest(
             "deadlock-operator-storage-retention.timer": stable_timer_properties,
             "deadlock-offsite-backup.timer": stable_timer_properties,
         }
-    timer_targets = {
-        "deadlock-cloudflare-ips.timer": "deadlock-cloudflare-ips.service",
-        "deadlock-maintenance.timer": "deadlock-maintenance.service",
-        "deadlock-logrotate.timer": "deadlock-logrotate.service",
-        "deadlock-health-monitor.timer": "deadlock-health-monitor.service",
-        "deadlock-operator-storage-retention.timer": "deadlock-operator-storage-retention.service",
-        "deadlock-offsite-backup.timer": "deadlock-offsite-backup.service",
-    }
+    elif stable_v2:
+        stable_service_properties = (
+            "Id", "FragmentPath", "DropInPaths", "NeedDaemonReload", "LoadState",
+            "User", "Group", "WorkingDirectory", "ExecStart", "Environment", "EnvironmentFiles", "UnitFileState",
+        )
+        stable_cloudflare_properties = (
+            "Id", "FragmentPath", "DropInPaths", "NeedDaemonReload", "LoadState",
+            "User", "Group", "WorkingDirectory", "ExecStart", "Environment", "EnvironmentFiles", "UnitFileState",
+        )
+        stable_timer_properties = (
+            "Id", "FragmentPath", "DropInPaths", "NeedDaemonReload", "LoadState",
+            "UnitFileState",
+        )
+        units = {unit: stable_service_properties for unit in units}
+        units[CLOUDFLARE_UNIT] = stable_cloudflare_properties
+        for unit in timer_targets:
+            units[unit] = stable_timer_properties + ("Unit",)
+        for unit in ("deadlock-api.service", "deadlock-web.service", "deadlock-worker.service"):
+            units[unit] = stable_service_properties
     rows: list[dict[str, object]] = []
     for unit, properties in units.items():
         observed = _fixed_show(unit, properties)
-        expected_path = Path("/etc/systemd/system") / unit
+        expected_path = SYSTEMD_UNIT_DIR / unit
         if (observed.get("Id") != unit or observed.get("FragmentPath") != str(expected_path)
                 or observed.get("DropInPaths") not in {"", "-", "[]"}
                 or observed.get("NeedDaemonReload", "no") != "no"
                 or (unit in timer_targets and observed.get("Unit") != timer_targets[unit])):
             raise StateError("Installed service unit path or drop-in inventory is unexpected")
+        if stable_v2 and observed.get("LoadState") != "loaded":
+            raise StateError("Installed service unit is not loaded")
         if unit in {"deadlock-api.service", "deadlock-web.service", "deadlock-worker.service"}:
             _require_no_environment_files(observed)
         raw = _read_cloudflare_source_file(expected_path, maximum=128 * 1024, label="installed service unit")
@@ -1622,7 +1708,7 @@ def candidate_unit_config_digest(
         if stat.S_IMODE(info.st_mode) != 0o644:
             raise StateError("Installed service unit mode is unsafe")
         if unit == CLOUDFLARE_UNIT:
-            argv, observed["ExecStart"] = _canonical_cloudflare_exec_start(
+            argv, canonical_exec_start = _canonical_cloudflare_exec_start(
                 observed.get("ExecStart", ""), app_dir, trusted_tools_dir,
             )
             if (
@@ -1630,13 +1716,176 @@ def candidate_unit_config_digest(
                 or raw != render_trusted_cloudflare_service(app_dir, trusted_tools_dir)
             ):
                 raise StateError("Installed Cloudflare service differs from immutable C template")
-        rows.append({
-            "unit": unit,
-            "properties": observed,
-            "fragment_sha256": hashlib.sha256(raw).hexdigest(),
-        })
+            if not stable_v2:
+                observed["ExecStart"] = canonical_exec_start
+        digest_properties = dict(observed)
+        if stable_v2:
+            if expected_root is None or expected_release is None:
+                raise StateError("stable-config-v2 release source is unavailable")
+            for directory in (expected_release / "deploy", expected_root):
+                try:
+                    directory_meta = directory.lstat()
+                except OSError as exc:
+                    raise StateError("stable-config-v2 release unit directory is unavailable") from exc
+                if (
+                    not stat.S_ISDIR(directory_meta.st_mode)
+                    or directory_meta.st_uid != 0 or directory_meta.st_gid != 0
+                    or stat.S_IMODE(directory_meta.st_mode) & 0o022
+                    or directory.is_symlink()
+                ):
+                    raise StateError("stable-config-v2 release unit directory is unsafe")
+            if unit == CLOUDFLARE_UNIT:
+                expected_raw = render_trusted_cloudflare_service(app_dir, trusted_tools_dir)
+            else:
+                source_path = expected_root / unit
+                expected_raw = _read_cloudflare_source_file(
+                    source_path, maximum=128 * 1024, label="immutable release service unit",
+                )
+            if raw != expected_raw:
+                raise StateError("Installed service unit differs from immutable release source")
+            expected_properties = _stable_v2_source_properties(
+                unit, expected_raw, expected_path=str(expected_path),
+                unit_file_state=observed.get("UnitFileState", ""),
+                timer_target=timer_targets.get(unit),
+            )
+            actual_effective = {
+                "User": observed.get("User", "") or "root",
+                "Group": observed.get("Group", "") or "root",
+                "WorkingDirectory": observed.get("WorkingDirectory", "") or "/",
+                "Environment": _canonical_environment(observed.get("Environment", "")),
+                "EnvironmentFiles": "",
+            }
+            if unit.endswith(".service"):
+                _require_no_environment_files(observed)
+            if unit.endswith(".service"):
+                actual_effective["ExecStart"] = _canonical_unit_exec_start(observed.get("ExecStart", ""))
+            if unit in timer_targets:
+                actual_effective["Unit"] = observed.get("Unit", "")
+            for key, actual_value in actual_effective.items():
+                if key in expected_properties and actual_value != expected_properties[key]:
+                    raise StateError("Effective service properties differ from immutable release source")
+            if unit in timer_targets:
+                expected_unit_state = "disabled" if unit == "deadlock-offsite-backup.timer" else "enabled"
+                if observed.get("UnitFileState") != expected_unit_state:
+                    raise StateError("Installed timer enablement differs from fixed release policy")
+            elif unit in {"deadlock-api.service", "deadlock-web.service", "deadlock-worker.service"}:
+                if observed.get("UnitFileState") != "enabled":
+                    raise StateError("Installed service enablement differs from fixed release policy")
+            elif observed.get("UnitFileState") != "static":
+                raise StateError("Installed service unit file state differs from fixed release policy")
+            digest_properties = expected_properties
+        rows.append(_unit_config_digest_row(
+            unit, digest_properties, hashlib.sha256(raw).hexdigest(), stable_v2=stable_v2,
+        ))
     canonical = json.dumps(rows, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("ascii")
     return hashlib.sha256(canonical).hexdigest()
+
+
+def _unit_config_digest_row(
+    unit: str, properties: dict[str, str | list[dict[str, object]]],
+    fragment_sha256: str, *, stable_v2: bool,
+) -> dict[str, object]:
+    row: dict[str, object] = {
+        "unit": unit, "properties": properties, "fragment_sha256": fragment_sha256,
+    }
+    if stable_v2:
+        row["policy"] = "stable-config-v2"
+    return row
+
+
+def _stable_v2_source_properties(
+    unit: str, raw: bytes, *, expected_path: str, unit_file_state: str,
+    timer_target: str | None,
+) -> dict[str, object]:
+    """Build a reproducible projection from the exact installed release file."""
+    try:
+        text = raw.decode("ascii", errors="strict")
+    except UnicodeError as exc:
+        raise StateError("stable-config-v2 unit source is not ASCII") from exc
+    section = ""
+    values: dict[str, list[str]] = {}
+    for line in text.splitlines():
+        if len(line) > 16_384 or "\x00" in line or line.endswith("\\"):
+            raise StateError("stable-config-v2 unit source syntax is unsupported")
+        stripped = line.strip()
+        if not stripped or stripped.startswith(("#", ";")):
+            continue
+        if stripped.startswith("[") and stripped.endswith("]"):
+            section = stripped[1:-1]
+            if not section or any(character in section for character in "[]\x00"):
+                raise StateError("stable-config-v2 unit source section is malformed")
+            continue
+        key, separator, value = stripped.partition("=")
+        if not separator or not section:
+            raise StateError("stable-config-v2 unit source directive is malformed")
+        if section == "Service" and key in {
+            "User", "Group", "WorkingDirectory", "ExecStart", "Environment", "EnvironmentFile",
+        }:
+            values.setdefault(key, []).append(value)
+        elif section == "Timer" and key == "Unit":
+            values.setdefault(key, []).append(value)
+    for key in ("User", "Group", "WorkingDirectory", "ExecStart", "EnvironmentFile", "Unit"):
+        if len(values.get(key, [])) > 1:
+            raise StateError("stable-config-v2 unit source repeats a singleton directive")
+    if values.get("EnvironmentFile"):
+        raise StateError("stable-config-v2 unit source uses an unbound environment file")
+
+    projection: dict[str, object] = {
+        "Id": unit,
+        "FragmentPath": expected_path,
+        "DropInPaths": "",
+        "NeedDaemonReload": "no",
+        "LoadState": "loaded",
+        "UnitFileState": unit_file_state,
+    }
+    if unit.endswith(".service"):
+        commands = values.get("ExecStart", [])
+        if len(commands) != 1:
+            raise StateError("stable-config-v2 unit source must define one ExecStart")
+        argv = tuple(shlex.split(commands[0], posix=True))
+        if not argv or not argv[0].startswith("/") or any("\x00" in arg for arg in argv):
+            raise StateError("stable-config-v2 source ExecStart is malformed")
+        environment: list[str] = []
+        for expression in values.get("Environment", []):
+            environment.extend(shlex.split(expression, posix=True))
+        environment_keys: set[str] = set()
+        for entry in environment:
+            key, separator, _value = entry.partition("=")
+            if not separator or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) or key in environment_keys:
+                raise StateError("stable-config-v2 source Environment is malformed")
+            environment_keys.add(key)
+        projection.update({
+            "User": values.get("User", ["root"])[0] or "root",
+            "Group": values.get("Group", ["root"])[0] or "root",
+            "WorkingDirectory": values.get("WorkingDirectory", ["/"])[0] or "/",
+            "ExecStart": [{"path": argv[0], "argv": list(argv), "ignore_errors": "no"}],
+            "Environment": sorted(environment),
+            "EnvironmentFiles": "",
+        })
+    elif timer_target is not None:
+        targets = values.get("Unit", [])
+        if targets != [timer_target]:
+            raise StateError("stable-config-v2 timer source target is unsupported")
+        projection["Unit"] = timer_target
+    else:
+        raise StateError("stable-config-v2 unit kind is unsupported")
+    return projection
+
+
+def _canonical_environment(value: str) -> list[str]:
+    if not value:
+        return []
+    try:
+        entries = shlex.split(value, posix=True)
+    except ValueError as exc:
+        raise StateError("systemd Environment projection is malformed") from exc
+    seen: set[str] = set()
+    for entry in entries:
+        key, separator, _value = entry.partition("=")
+        if not separator or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) or key in seen:
+            raise StateError("systemd Environment projection is malformed")
+        seen.add(key)
+    return sorted(entries)
 
 
 def validate_candidate_unit_runtime_state() -> None:
