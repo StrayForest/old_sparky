@@ -2373,12 +2373,40 @@ server {
             ):
                 digest = MODULE._verify_prior_open_for_new_install(
                     app, state, receipt, receipt_raw, current=current, previous=previous,
+                    transaction_state_sha256="f" * 64,
                 )
             self.assertEqual(digest, hashlib.sha256(receipt_raw).hexdigest())
             self.assertNotEqual(receipt["candidate_ci_receipt_sha256"], state["baseline_ci_receipt_sha256"])
             self.assertNotEqual(prior_compat_digest, new_compat_digest)
             self.assertEqual(verifier_calls[0]["candidate_receipt_sha256"], receipt["candidate_ci_receipt_sha256"])
             self.assertEqual(verifier_calls[0]["baseline_receipt_sha256"], receipt["baseline_ci_receipt_sha256"])
+            historical_calls: list[dict[str, object]] = []
+            historical_namespace = {
+                "verify_and_store_baseline_compatibility": lambda **values: None,
+                "verify_opened_gate": lambda **values: self.fail("generic verifier used for fixed P1"),
+                "verify_historical_opened_gate_incident": lambda **values: (
+                    historical_calls.append(values)
+                    or {"opened_receipt_sha256": hashlib.sha256(receipt_raw).hexdigest()}
+                ),
+            }
+            with (
+                mock.patch.object(MODULE, "INCIDENT_PRIOR_P1_RELEASE", current),
+                mock.patch.object(MODULE, "INCIDENT_PRIOR_E_RELEASE", previous),
+                mock.patch.object(MODULE, "INCIDENT_PRIOR_P1_SOURCE_SHA", old_candidate["source_sha"]),
+                mock.patch.object(MODULE, "_saved_install_baseline", return_value=(new_baseline, {}, {})),
+                mock.patch.object(MODULE, "_pointer_target", side_effect=lambda _app, name: current if name == "current" else previous),
+                mock.patch.object(MODULE, "_file_identity", side_effect=[receipt["candidate_vhost_identity"], receipt["gate_snippet_open_identity"]]),
+                mock.patch.object(MODULE, "_read_regular", side_effect=read_regular),
+                mock.patch.object(MODULE, "_archive_prior_open_gate", return_value=hashlib.sha256(receipt_raw).hexdigest()),
+                mock.patch.object(MODULE.runpy, "run_path", return_value=historical_namespace),
+            ):
+                MODULE._verify_prior_open_for_new_install(
+                    app, state, receipt, receipt_raw, current=current, previous=previous,
+                    transaction_state_sha256="f" * 64,
+                )
+            self.assertEqual(historical_calls, [{
+                "_locks_held": True, "_prior_open_transaction_sha256": "f" * 64,
+            }])
 
     def test_new_install_supersedes_baseline_restored_e_with_independent_ci_identity(self) -> None:
         with tempfile.TemporaryDirectory(dir="/root") as raw_root:
@@ -2845,15 +2873,13 @@ server {
             "candidate_unit_config_sha256": "6" * 64,
             "candidate_unit_config_policy": "stable-config-v1",
         }
-        stage_digests = {
+        nginx_stage_digests = {
             "candidate_vhost_sha256": "1" * 64,
             "candidate_source_vhost_sha256": "2" * 64,
             "candidate_renderer_sha256": "3" * 64,
             "candidate_nginx_dependencies_sha256": "f" * 64,
             "candidate_static_sha256": "4" * 64,
             "public_listener_inventory_sha256": "5" * 64,
-            "candidate_unit_config_sha256": "7" * 64,
-            "candidate_unit_config_policy": "stable-config-v2",
         }
         with (
             mock.patch.object(MODULE, "_load_stage_receipt", return_value=stage),
@@ -2861,7 +2887,8 @@ server {
             mock.patch.object(MODULE, "_check_config_dump", return_value=("a" * 64, [{"listener": 443}] )) as check_dump,
             mock.patch.object(MODULE, "_candidate_config_inputs", return_value=("b" * 64, "f" * 64, b"rendered", "c" * 64, "d" * 64)),
             mock.patch.object(MODULE, "_verify_candidate_configs_installed") as verify_installed,
-            mock.patch.object(MODULE, "_candidate_stage_digests", return_value=stage_digests),
+            mock.patch.object(MODULE, "_candidate_nginx_stage_digests", return_value=nginx_stage_digests) as nginx_projection,
+            mock.patch.object(MODULE, "_candidate_stage_digests", side_effect=AssertionError("repair must not recompute unit config")),
         ):
             projection = MODULE._validate_incident_repair_effective_config(
                 incident_precheck, candidate, maintenance=True,
@@ -2869,18 +2896,35 @@ server {
         self.assertEqual(projection["effective_config_sha256"], "a" * 64)
         check_dump.assert_called_once_with(maintenance=True, candidate=True)
         verify_installed.assert_called_once_with(candidate, b"rendered")
+        nginx_projection.assert_called_once_with(
+            candidate, effective_dump_sha256="a" * 64, inventory=[{"listener": 443}],
+        )
         with (
             mock.patch.object(MODULE, "_load_stage_receipt", return_value=stage),
             mock.patch.object(MODULE, "_stage_receipt_digest", return_value=incident_precheck["stage_receipt_sha256"]),
             mock.patch.object(MODULE, "_check_config_dump", return_value=("a" * 64, [])),
             mock.patch.object(MODULE, "_candidate_config_inputs", return_value=("b" * 64, "f" * 64, b"rendered", "c" * 64, "d" * 64)),
             mock.patch.object(MODULE, "_verify_candidate_configs_installed"),
-            mock.patch.object(MODULE, "_candidate_stage_digests", return_value={"candidate_nginx_dependencies_sha256": "e" * 64}),
+            mock.patch.object(MODULE, "_candidate_nginx_stage_digests", return_value={"candidate_nginx_dependencies_sha256": "e" * 64}),
             self.assertRaisesRegex(MODULE.GateError, "differs from P stage"),
         ):
             MODULE._validate_incident_repair_effective_config(
                 incident_precheck, candidate, maintenance=True,
             )
+        with (
+            mock.patch.object(MODULE, "_candidate_nginx_stage_digests", return_value=nginx_stage_digests),
+            mock.patch.object(MODULE, "_candidate_unit_config_sha", return_value="7" * 64) as unit_config_digest,
+        ):
+            full_stage_digests = MODULE._candidate_stage_digests(
+                candidate, effective_dump_sha256="a" * 64, inventory=[{"listener": 443}],
+            )
+        self.assertEqual(full_stage_digests["candidate_unit_config_sha256"], "7" * 64)
+        self.assertEqual(full_stage_digests["candidate_unit_config_policy"], MODULE.UNIT_CONFIG_POLICY)
+        unit_config_digest.assert_called_once_with(
+            candidate.parent.parent,
+            stable_policy=MODULE.UNIT_CONFIG_POLICY,
+            expected_release=candidate,
+        )
         with mock.patch.object(MODULE.os, "geteuid", return_value=0), \
              mock.patch.object(MODULE.runpy, "run_path", return_value={
                  "_active_release_read_locks": lambda **_: contextlib.nullcontext(),

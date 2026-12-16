@@ -19,6 +19,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import selectors
 import shlex
 import stat
@@ -1420,6 +1421,92 @@ def _trusted_cloudflare_exec_start(app_dir: Path, tools_dir: Path | None = None)
     )
 
 
+def _release_pinned_host_tools_dir(app_dir: Path, expected_release: Path) -> Path:
+    """Resolve and verify the host-tools generation pinned by this release."""
+    pin_path = expected_release / "contracts" / "host_tools_pin.json"
+    raw_pin = _read_cloudflare_source_file(
+        pin_path, maximum=256 * 1024, label="immutable release host-tools pin",
+    )
+    try:
+        pin = json.loads(raw_pin.decode("ascii"))
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise StateError("immutable release host-tools pin is malformed") from exc
+    if (
+        not isinstance(pin, dict)
+        or set(pin) != {"schema", "repository", "host_tools_sha", "closure"}
+        or type(pin.get("schema")) is not int or pin.get("schema") != 1
+        or pin.get("repository") != "StrayForest/old_sparky"
+        or not isinstance(pin.get("host_tools_sha"), str)
+        or re.fullmatch(r"[0-9a-f]{40}", pin["host_tools_sha"]) is None
+    ):
+        raise StateError("immutable release host-tools pin identity is malformed")
+    source_sha = pin["host_tools_sha"]
+    try:
+        pin_validator = runpy.run_path(str(Path(__file__).resolve().with_name("platform_host_tools_pin.py")))
+        verified_pin = pin_validator["validate_release_pin"](
+            expected_release, expected_host_tools_sha=source_sha,
+        )
+        if verified_pin != pin:
+            raise StateError("immutable release host-tools pin changed during verification")
+        bundle = runpy.run_path(str(Path(__file__).resolve().with_name("platform_host_tools_bundle.py")))
+        generation = app_dir / "shared" / "host-tools" / source_sha
+        versions = {
+            layout["toolset_version"]
+            for layout in bundle["SUPPORTED_LAYOUTS"]
+            if isinstance(layout, dict) and isinstance(layout.get("toolset_version"), str)
+        }
+        verified_versions = []
+        for version in versions:
+            try:
+                result = bundle["verify_installed_generation"](
+                    generation,
+                    expected_source_sha=source_sha,
+                    expected_toolset_version=version,
+                )
+            except Exception:
+                continue
+            if result.get("source_sha") == source_sha:
+                verified_versions.append(version)
+    except StateError:
+        raise
+    except Exception as exc:
+        raise StateError("release-pinned host-tools generation is invalid") from exc
+    if len(verified_versions) != 1:
+        raise StateError("release-pinned host-tools generation is not uniquely verified")
+    manifest_raw = _read_cloudflare_source_file(
+        generation / "manifest.json", maximum=128 * 1024,
+        label="release-pinned host-tools manifest",
+    )
+    try:
+        manifest = json.loads(manifest_raw.decode("ascii"))
+        installed_records = manifest["files"]
+        pinned_records = pin["closure"]
+        expected_members = {
+            str(record["path"]).removeprefix("platform/tools/"): (
+                record["sha256"], (int(record["mode"]) | 0o111) & ~0o222,
+            )
+            for record in pinned_records
+        }
+        actual_members = {
+            record["path"]: (record["sha256"], record["mode"])
+            for record in installed_records
+            if isinstance(record, dict) and record.get("path") != "capabilities.txt"
+        }
+    except (KeyError, TypeError, ValueError, UnicodeError, json.JSONDecodeError) as exc:
+        raise StateError("release-pinned host-tools manifest is malformed") from exc
+    if (
+        manifest.get("source_sha") != source_sha
+        or manifest.get("generation") != source_sha
+        or actual_members != expected_members
+    ):
+        raise StateError("release-pinned host-tools manifest differs from the release closure")
+    if _read_cloudflare_source_file(
+        pin_path, maximum=256 * 1024, label="immutable release host-tools pin",
+    ) != raw_pin:
+        raise StateError("immutable release host-tools pin changed during verification")
+    return generation
+
+
 def render_trusted_cloudflare_service(app_dir: Path, tools_dir: Path | None = None) -> bytes:
     tools_dir = Path(__file__).resolve().parent if tools_dir is None else tools_dir
     text = f"""[Unit]
@@ -1601,6 +1688,10 @@ def candidate_unit_config_digest(
                 raise StateError("stable-config-v2 release source identity is invalid")
         except OSError as exc:
             raise StateError("stable-config-v2 release source is unavailable") from exc
+        release_tools_dir = _release_pinned_host_tools_dir(app_dir, expected_release)
+        if trusted_tools_dir is not None and trusted_tools_dir != release_tools_dir:
+            raise StateError("stable-config-v2 host-tools path differs from the release pin")
+        trusted_tools_dir = release_tools_dir
     service_properties = (
         "Id", "FragmentPath", "DropInPaths", "NeedDaemonReload", "LoadState", "User", "Group",
         "WorkingDirectory", "ExecStart", "Environment", "EnvironmentFiles",

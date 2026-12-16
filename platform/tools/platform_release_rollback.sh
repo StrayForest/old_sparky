@@ -126,7 +126,29 @@ if ! platform_release_lock_open; then
   public_status failed lock >&2
   exit 3
 fi
-trap platform_release_lock_close EXIT
+close_release_locks() {
+  local close_status=0
+  platform_retained_load_lock_close || close_status=1
+  platform_release_lock_close || close_status=1
+  return "$close_status"
+}
+trap close_release_locks EXIT
+platform_retained_load_lock_supervise "${ORIGINAL_ARGS[@]}" || {
+  lock_status=$?
+  if [[ "$lock_status" -eq "$PLATFORM_RELEASE_LOCK_CONFLICT_EXIT_CODE" ]]; then
+    public_status failed lock >&2
+    exit 3
+  fi
+  exit "$lock_status"
+}
+if [[ "${PLATFORM_RETAINED_LOAD_LOCK_SUPERVISED:-}" != "1" ]]; then
+  exit 0
+fi
+if ! platform_retained_load_lock_open; then
+  public_status failed lock >&2
+  exit 3
+fi
+trap close_release_locks EXIT
 if [[ ! -d "$APP_DIR" || -L "$APP_DIR" ]]; then
   public_status failed layout >&2
   exit 1
@@ -1196,7 +1218,7 @@ cleanup_failed_rollback() {
     fi
     fi
   fi
-  if ! platform_release_lock_close; then
+  if ! close_release_locks; then
     cleanup_rc=1
   fi
   if [[ "$cleanup_rc" -ne 0 ]]; then
@@ -1241,7 +1263,7 @@ if [[ "$PENDING_INSTALL" -eq 1 ]]; then
       >/dev/null 2>/dev/null || { public_status failed candidate_gate >&2; exit 1; }
     finish_baseline_current_restore || { public_status failed candidate_gate >&2; exit 1; }
     ROLLBACK_COMPLETE=1
-    platform_release_lock_close
+    close_release_locks
     trap - HUP INT TERM
     trap - EXIT
     public_status passed recovery
@@ -1389,7 +1411,7 @@ else
   exit 2
 fi
   ROLLBACK_COMPLETE=1
-platform_release_lock_close
+close_release_locks
 trap - HUP INT TERM
 trap - EXIT
 

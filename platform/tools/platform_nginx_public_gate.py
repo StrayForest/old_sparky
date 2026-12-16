@@ -86,6 +86,9 @@ HOST_PROOF_NAME = ".candidate-host-gate.json"
 HOST_PROOF_SCHEMA = 3
 UNIT_CONFIG_POLICY = "stable-config-v2"
 SUPPORTED_UNIT_CONFIG_POLICIES = frozenset({"stable-config-v1", "stable-config-v2"})
+INCIDENT_PRIOR_P1_RELEASE = Path("/opt/oldsparky/platform/releases/gha-49409072065-1-1b3b150bd0b6")
+INCIDENT_PRIOR_E_RELEASE = Path("/opt/oldsparky/platform/releases/gha-46333083805-1-e587696c3e32")
+INCIDENT_PRIOR_P1_SOURCE_SHA = "1b3b150bd0b6ff2f68b5a78e05b15715ed9ab91c"
 PREOPEN_DEPLOY_SMOKE_SCHEMA = 1
 PREOPEN_DEPLOY_SMOKE_CHECK_SET_VERSION = 1
 STAGE_RECEIPT_NAME = ".release-public-gate-stage.json"
@@ -1875,7 +1878,7 @@ def _archive_prior_open_gate(app: Path, raw: bytes) -> str:
 
 def _verify_prior_open_install(
     app: Path, state: dict[str, Any], receipt: dict[str, Any], raw: bytes,
-    *, current: Path, previous: Path,
+    *, current: Path, previous: Path, transaction_state_sha256: str,
 ) -> str:
     if (
         receipt.get("state") != "opened" or receipt.get("operation") != "install"
@@ -1905,18 +1908,30 @@ def _verify_prior_open_install(
         verifier = namespace.get("verify_opened_gate")
         if not callable(verifier):
             raise GateError("Prior opened gate verifier is unavailable")
-        verifier(
-            app_dir=app,
-            source_sha=str(state.get("candidate_source_sha")),
-            release_slug=current.name,
-            archive_sha256=str(state.get("candidate_artifact_sha256")),
-            candidate_receipt_sha256=str(state.get("candidate_ci_receipt_sha256")),
-            baseline_source_sha=str(state.get("public_gate_target_source_sha")),
-            baseline_release_slug=previous.name,
-            baseline_archive_sha256=str(state.get("public_gate_target_artifact_sha256")),
-            baseline_receipt_sha256=str(state.get("public_gate_target_ci_receipt_sha256")),
-            baseline_compatibility_receipt_sha256=str(state.get("baseline_compatibility_receipt_sha256")),
-        )
+        if (
+            current == INCIDENT_PRIOR_P1_RELEASE
+            and previous == INCIDENT_PRIOR_E_RELEASE
+            and receipt.get("candidate_source_sha") == INCIDENT_PRIOR_P1_SOURCE_SHA
+        ):
+            incident = namespace["verify_historical_opened_gate_incident"](
+                _locks_held=True,
+                _prior_open_transaction_sha256=transaction_state_sha256,
+            )
+            if incident.get("opened_receipt_sha256") != _sha256(raw):
+                raise GateError("Historical P1 opened receipt differs from the fixed incident graph")
+        else:
+            verifier(
+                app_dir=app,
+                source_sha=str(state.get("candidate_source_sha")),
+                release_slug=current.name,
+                archive_sha256=str(state.get("candidate_artifact_sha256")),
+                candidate_receipt_sha256=str(state.get("candidate_ci_receipt_sha256")),
+                baseline_source_sha=str(state.get("public_gate_target_source_sha")),
+                baseline_release_slug=previous.name,
+                baseline_archive_sha256=str(state.get("public_gate_target_artifact_sha256")),
+                baseline_receipt_sha256=str(state.get("public_gate_target_ci_receipt_sha256")),
+                baseline_compatibility_receipt_sha256=str(state.get("baseline_compatibility_receipt_sha256")),
+            )
     except Exception as exc:
         raise GateError("Prior opened P acceptance and compatibility proof is invalid") from exc
     return _archive_prior_open_gate(app, raw)
@@ -1941,7 +1956,7 @@ def _saved_install_baseline(state: dict[str, Any], app: Path) -> tuple[dict[str,
 
 def _verify_prior_open_for_new_install(
     app: Path, state: dict[str, Any], receipt: dict[str, Any], raw: bytes,
-    *, current: Path, previous: Path,
+    *, current: Path, previous: Path, transaction_state_sha256: str,
 ) -> str:
     """Verify an opened P independently from the new install's P baseline receipt."""
     if (receipt.get("state") != "opened" or receipt.get("operation") != "install"
@@ -1989,18 +2004,30 @@ def _verify_prior_open_for_new_install(
         opened_verifier = receipt_helpers.get("verify_opened_gate")
         if not callable(opened_verifier):
             raise GateError("Prior opened-gate verifier is unavailable")
-        opened_verifier(
-            app_dir=app,
-            source_sha=str(receipt.get("candidate_source_sha")),
-            release_slug=current.name,
-            archive_sha256=str(receipt.get("candidate_artifact_sha256")),
-            candidate_receipt_sha256=str(receipt.get("candidate_ci_receipt_sha256")),
-            baseline_source_sha=str(old_baseline.get("source_sha")),
-            baseline_release_slug=previous.name,
-            baseline_archive_sha256=str(old_baseline.get("artifact_sha256")),
-            baseline_receipt_sha256=prior_baseline_receipt,
-            baseline_compatibility_receipt_sha256=prior_compatibility_digest,
-        )
+        if (
+            current == INCIDENT_PRIOR_P1_RELEASE
+            and previous == INCIDENT_PRIOR_E_RELEASE
+            and receipt.get("candidate_source_sha") == INCIDENT_PRIOR_P1_SOURCE_SHA
+        ):
+            incident = receipt_helpers["verify_historical_opened_gate_incident"](
+                _locks_held=True,
+                _prior_open_transaction_sha256=transaction_state_sha256,
+            )
+            if incident.get("opened_receipt_sha256") != _sha256(raw):
+                raise GateError("Historical P1 opened receipt differs from the fixed incident graph")
+        else:
+            opened_verifier(
+                app_dir=app,
+                source_sha=str(receipt.get("candidate_source_sha")),
+                release_slug=current.name,
+                archive_sha256=str(receipt.get("candidate_artifact_sha256")),
+                candidate_receipt_sha256=str(receipt.get("candidate_ci_receipt_sha256")),
+                baseline_source_sha=str(old_baseline.get("source_sha")),
+                baseline_release_slug=previous.name,
+                baseline_archive_sha256=str(old_baseline.get("artifact_sha256")),
+                baseline_receipt_sha256=prior_baseline_receipt,
+                baseline_compatibility_receipt_sha256=prior_compatibility_digest,
+            )
     except GateError:
         raise
     except Exception as exc:
@@ -2507,6 +2534,25 @@ def _candidate_stage_digests(
     effective_dump_sha256: str,
     inventory: list[dict[str, Any]],
 ) -> dict[str, str]:
+    digests = _candidate_nginx_stage_digests(
+        candidate, effective_dump_sha256=effective_dump_sha256, inventory=inventory,
+    )
+    digests.update({
+        "candidate_unit_config_sha256": _candidate_unit_config_sha(
+            candidate.parent.parent, stable_policy=UNIT_CONFIG_POLICY, expected_release=candidate,
+        ),
+        "candidate_unit_config_policy": UNIT_CONFIG_POLICY,
+    })
+    return digests
+
+
+def _candidate_nginx_stage_digests(
+    candidate: Path,
+    *,
+    effective_dump_sha256: str,
+    inventory: list[dict[str, Any]],
+) -> dict[str, str]:
+    """Project only the Nginx/static/listener stage fields, without systemd."""
     vhost_sha, dependencies_sha, _, source_sha, renderer_sha = _candidate_config_inputs(
         candidate,
         effective_dump_sha256=effective_dump_sha256,
@@ -2518,10 +2564,6 @@ def _candidate_stage_digests(
         "candidate_nginx_dependencies_sha256": dependencies_sha,
         "candidate_static_sha256": _static_tree_digest(candidate),
         "public_listener_inventory_sha256": _sha256(_json_bytes({"servers": inventory})),
-        "candidate_unit_config_sha256": _candidate_unit_config_sha(
-            candidate.parent.parent, stable_policy=UNIT_CONFIG_POLICY, expected_release=candidate,
-        ),
-        "candidate_unit_config_policy": UNIT_CONFIG_POLICY,
     }
 
 
@@ -2822,7 +2864,8 @@ def close_gate(
                 raise GateError("A new install cannot supersede an opened receipt without both release pointers")
             if existing.get("operation") == "install":
                 prior_open_digest = _verify_prior_open_for_new_install(
-                    app, state, existing, prior_raw, current=old_root, previous=previous_root
+                    app, state, existing, prior_raw, current=old_root, previous=previous_root,
+                    transaction_state_sha256=_sha256(state_raw),
                 )
             elif existing.get("operation") == "rollback":
                 prior_open_digest = _verify_prior_open_rollback_for_new_install(
@@ -2836,7 +2879,8 @@ def close_gate(
             )
         elif operation == "rollback" and existing.get("state") == "opened":
             prior_open_digest = _verify_prior_open_install(
-                app, state, existing, prior_raw, current=old_root, previous=previous_root
+                    app, state, existing, prior_raw, current=old_root, previous=previous_root,
+                    transaction_state_sha256=_sha256(state_raw),
             )
         elif (operation == "rollback" and existing.get("state") == "closed"
               and existing.get("operation") == "install"):
@@ -4366,7 +4410,7 @@ def _validate_incident_repair_effective_config(
         _candidate_config_inputs(candidate, effective_dump_sha256=effective_sha256)
     )
     _verify_candidate_configs_installed(candidate, rendered_vhost)
-    expected_digests = _candidate_stage_digests(
+    expected_digests = _candidate_nginx_stage_digests(
         candidate, effective_dump_sha256=effective_sha256, inventory=inventory,
     )
     nginx_stage_fields = (

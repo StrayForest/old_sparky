@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import runpy
 import shutil
+import shlex
 import subprocess
 import tempfile
 import unittest
@@ -987,10 +988,16 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
         """).replace("GATE_TOOLS_PATH", str(TOOLS_ROOT / "platform_nginx_public_gate.py"))
         host_source = host_source.replace("PID_GENERATION_PATH", str(systemctl_generation))
         host_smoke.write_text(host_source, encoding="ascii")
+        lock_log = self.root / "rollback-lock-log"
+        self.rollback_lock_log = lock_log
+        lock_log_arg = shlex.quote(str(lock_log))
         (self.tools / "platform_release_lock.sh").write_text(
-            "platform_release_lock_supervise() { PLATFORM_RELEASE_LOCK_SUPERVISED=1; export PLATFORM_RELEASE_LOCK_SUPERVISED; }\n"
-            "platform_release_lock_open() { return 0; }\n"
-            "platform_release_lock_close() { return 0; }\n",
+            "platform_release_lock_supervise() { printf 'release-supervise\\n' >> " + lock_log_arg + "; PLATFORM_RELEASE_LOCK_SUPERVISED=1; export PLATFORM_RELEASE_LOCK_SUPERVISED; }\n"
+            "platform_release_lock_open() { printf 'release-open\\n' >> " + lock_log_arg + "; return 0; }\n"
+            "platform_release_lock_close() { printf 'release-close\\n' >> " + lock_log_arg + "; return 0; }\n"
+            "platform_retained_load_lock_supervise() { printf 'retained-supervise\\n' >> " + lock_log_arg + "; PLATFORM_RETAINED_LOAD_LOCK_SUPERVISED=1; export PLATFORM_RETAINED_LOAD_LOCK_SUPERVISED; }\n"
+            "platform_retained_load_lock_open() { printf 'retained-open\\n' >> " + lock_log_arg + "; return 0; }\n"
+            "platform_retained_load_lock_close() { printf 'retained-close\\n' >> " + lock_log_arg + "; return 0; }\n",
             encoding="ascii",
         )
 
@@ -1417,6 +1424,11 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
         self.assertEqual((self.app / "previous").resolve(), self.p_release)
         self.assertFalse(self.state.exists())
         self.assertIn("is-active deadlock-api", systemctl_log.read_text(encoding="ascii"))
+        self.assertEqual(
+            self.rollback_lock_log.read_text(encoding="ascii").splitlines(),
+            ["release-supervise", "release-open", "retained-supervise", "retained-open",
+             "retained-close", "release-close"],
+        )
 
     def test_actual_rollback_shell_replays_already_authorized_install(self) -> None:
         rollback, _systemctl_log = self._prepare_actual_rollback_shell()

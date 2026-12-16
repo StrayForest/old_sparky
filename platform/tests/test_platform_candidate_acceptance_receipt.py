@@ -593,6 +593,38 @@ class CandidateAcceptanceReceiptTests(unittest.TestCase):
                     (cgroup / "cgroup.procs").write_text("4321\n")
                     with self.assertRaises(receipt.ReceiptError):
                         receipt._validate_incident_runtime_with_quiescent_cf_failure(module)
+            with tempfile.TemporaryDirectory(dir="/root") as temporary:
+                app = Path(temporary) / "platform"
+                shared = app / "shared"
+                shared.mkdir(parents=True, mode=0o700)
+                record = {
+                    "app_dir": str(app), "operation": "install", "phase": "quiesce-pending",
+                    "operation_id": "a" * 32,
+                    "current_before": str(app / "releases" / receipt.INCIDENT_P_RELEASE_SLUG),
+                    "previous_before": str(app / "releases" / receipt.INCIDENT_E_RELEASE_SLUG),
+                    "candidate_release": str(app / "releases" / "gha-123-1-123456789abc"),
+                }
+                transaction_path = shared / ".release-operation.json"
+                transaction_raw = _bytes(record)
+                transaction_path.write_bytes(transaction_raw)
+                transaction_path.chmod(0o600)
+                digest = hashlib.sha256(transaction_raw).hexdigest()
+                with mock.patch.object(receipt, "APP_DIR", app):
+                    verified = receipt._validate_historical_prior_open_transaction(shared, digest)
+                    self.assertEqual(verified, record)
+                    record["phase"] = "prepared"
+                    invalid_raw = _bytes(record)
+                    transaction_path.write_bytes(invalid_raw)
+                    with self.assertRaises(receipt.ReceiptError):
+                        receipt._validate_historical_prior_open_transaction(
+                            shared, hashlib.sha256(invalid_raw).hexdigest(),
+                        )
+                    transaction_path.write_bytes(transaction_raw)
+                    legacy_path = shared / ".release-transaction.json"
+                    legacy_path.write_bytes(transaction_raw)
+                    legacy_path.chmod(0o600)
+                    with self.assertRaises(receipt.ReceiptError):
+                        receipt._validate_historical_prior_open_transaction(shared, digest)
 
     def test_readonly_opened_gate_verifier_binds_gate_host_proof_and_ci_receipt(self) -> None:
         with tempfile.TemporaryDirectory(dir="/root") as temporary:

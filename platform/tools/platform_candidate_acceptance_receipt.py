@@ -22,7 +22,7 @@ import re
 import runpy
 import stat
 import sys
-from typing import Any
+from typing import Any, cast
 
 
 APP_DIR = Path("/opt/oldsparky/platform")
@@ -36,6 +36,8 @@ INCIDENT_C968_TOOLS_DIR = Path(
     "/opt/oldsparky/platform/shared/host-tools/968017b49ddbd8b7acef64ab3cb6a94fc18b2c98"
 )
 INCIDENT_P_RELEASE_SLUG = "gha-49409072065-1-1b3b150bd0b6"
+INCIDENT_E_RELEASE_SLUG = "gha-46333083805-1-e587696c3e32"
+INCIDENT_P_SOURCE_SHA = "1b3b150bd0b6ff2f68b5a78e05b15715ed9ab91c"
 INCIDENT_P_RECORDED_UNIT_CONFIG_SHA256 = "60340eaf8b124be7e071251bc54b2b97955db1a5cb55dbba7d96a5dc937b6299"
 INCIDENT_P_CURRENT_STABLE_UNIT_CONFIG_POLICY = "stable-config-v2"
 INCIDENT_P_CURRENT_STABLE_UNIT_CONFIG_SHA256 = "d9f28bafd37c4a5abbf8e74fdb4aa00159a41c072450cb8f86f88c3eeb4b1c69"
@@ -1575,8 +1577,37 @@ def verify_active_release_from_receipts(*, app_dir: Path, source_sha: str,
     return {**result, "workflow_conclusion_attested": False}
 
 
+def _validate_historical_prior_open_transaction(shared: Path, expected_sha256: str) -> dict[str, Any]:
+    if not HEX_RE.fullmatch(expected_sha256):
+        _stop("candidate_gate_historical_transaction_binding_invalid")
+    if os.path.lexists(shared / ".release-transaction.json"):
+        _stop("candidate_gate_historical_transaction_binding_invalid")
+    raw = _read_root_private(shared / ".release-operation.json", limit=64_000)
+    if hashlib.sha256(raw).hexdigest() != expected_sha256:
+        _stop("candidate_gate_historical_transaction_binding_invalid")
+    record = _strict_json(raw, "candidate_gate_historical_transaction_invalid")
+    operation = record.get("operation")
+    phase = record.get("phase")
+    expected_current = str(APP_DIR / "releases" / INCIDENT_P_RELEASE_SLUG)
+    expected_previous = str(APP_DIR / "releases" / INCIDENT_E_RELEASE_SLUG)
+    if (
+        record.get("app_dir") != str(APP_DIR)
+        or record.get("current_before") != expected_current
+        or record.get("previous_before") != expected_previous
+        or not (
+            (operation == "install" and phase == "quiesce-pending")
+            or (operation == "rollback" and phase == "prepared")
+        )
+        or not isinstance(record.get("operation_id"), str)
+        or re.fullmatch(r"[0-9a-f]{32}", record["operation_id"]) is None
+    ):
+        _stop("candidate_gate_historical_transaction_binding_invalid")
+    return record
+
+
 def verify_historical_opened_gate_incident(
     *, _allow_exact_closed_snippet: bool = False, _locks_held: bool = False,
+    _prior_open_transaction_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Verify the one retained P incident from authenticated host artifacts.
 
@@ -1585,11 +1616,16 @@ def verify_historical_opened_gate_incident(
     narrowly fixed verifier reports that limitation explicitly and never
     promotes the failed GitHub deployment job to success.
     """
+    if _prior_open_transaction_sha256 is not None and not _locks_held:
+        _stop("candidate_gate_historical_transaction_lock_required")
+    if _prior_open_transaction_sha256 is not None and _allow_exact_closed_snippet:
+        _stop("candidate_gate_historical_transaction_binding_invalid")
     if not _locks_held:
         with _active_release_read_locks(exclusive=True):
             return verify_historical_opened_gate_incident(
                 _allow_exact_closed_snippet=_allow_exact_closed_snippet,
                 _locks_held=True,
+                _prior_open_transaction_sha256=_prior_open_transaction_sha256,
             )
     if os.geteuid() != 0:
         _stop("candidate_gate_root_required")
@@ -1637,15 +1673,22 @@ def verify_historical_opened_gate_incident(
 
         verify_pointer(current, APP_DIR / "releases" / release_slug, "candidate_gate_incident_current_pointer_invalid")
         verify_pointer(previous, APP_DIR / "releases" / baseline_release_slug, "candidate_gate_incident_previous_pointer_invalid")
+        allowed_transaction = _prior_open_transaction_sha256 is not None
         for marker in (
-            shared / ".release-operation.json",
             shared / ".release-systemd-state.json",
-            shared / ".release-transaction.json",
             shared / ".release-public-gate-reclose.json",
             shared / ".migration-pending.json",
         ):
             if os.path.lexists(marker):
                 _stop("candidate_gate_incident_transaction_pending")
+        operation_path = shared / ".release-operation.json"
+        legacy_transaction_path = shared / ".release-transaction.json"
+        if allowed_transaction:
+            if os.path.lexists(legacy_transaction_path):
+                _stop("candidate_gate_incident_transaction_pending")
+            _validate_historical_prior_open_transaction(shared, cast(str, _prior_open_transaction_sha256))
+        elif os.path.lexists(operation_path) or os.path.lexists(legacy_transaction_path):
+            _stop("candidate_gate_incident_transaction_pending")
         release_raw = _read_root_private(current.resolve(strict=True) / "RELEASE.json", limit=64_000, mode=None)
         if hashlib.sha256(release_raw).hexdigest() != release_json_sha256:
             _stop("candidate_gate_incident_release_digest_invalid")

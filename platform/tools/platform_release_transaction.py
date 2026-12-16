@@ -1981,22 +1981,50 @@ def _verify_forward_install_authority(
     if require_opened and gate.get("state") != "opened":
         raise TransactionError("prior P install has no durable opened gate proof")
     if gate.get("state") == "opened":
-        verifier = cast(object, helpers.get("verify_opened_gate"))
-        if not callable(verifier):
-            raise TransactionError("opened candidate gate verifier is unavailable")
+        incident_p1 = (
+            current_release == app / "releases" / "gha-49409072065-1-1b3b150bd0b6"
+            and baseline_release == app / "releases" / "gha-46333083805-1-e587696c3e32"
+            and candidate.get("source_sha") == "1b3b150bd0b6ff2f68b5a78e05b15715ed9ab91c"
+        )
         try:
-            verifier(
-                app_dir=app,
-                source_sha=str(candidate["source_sha"]),
-                release_slug=current_release.name,
-                archive_sha256=str(candidate["artifact_sha256"]),
-                candidate_receipt_sha256=candidate_ci_digest,
-                baseline_source_sha=str(baseline["source_sha"]),
-                baseline_release_slug=baseline_release.name,
-                baseline_archive_sha256=str(baseline["artifact_sha256"]),
-                baseline_receipt_sha256=baseline_ci_digest,
-                baseline_compatibility_receipt_sha256=compatibility_digest,
-            )
+            if incident_p1:
+                verifier = helpers.get("verify_historical_opened_gate_incident")
+                if not callable(verifier):
+                    raise TransactionError("fixed historical P1 verifier is unavailable")
+                incident = verifier(_locks_held=True)
+                expected_incident = {
+                    "status": "committed_host_predecessor",
+                    "source_sha": candidate.get("source_sha"),
+                    "release_slug": current_release.name,
+                    "archive_sha256": candidate.get("artifact_sha256"),
+                    "candidate_receipt_sha256": candidate_ci_digest,
+                    "baseline_source_sha": baseline.get("source_sha"),
+                    "baseline_release_slug": baseline_release.name,
+                    "baseline_archive_sha256": baseline.get("artifact_sha256"),
+                    "baseline_receipt_sha256": baseline_ci_digest,
+                    "baseline_compatibility_receipt_sha256": compatibility_digest,
+                    "opened_receipt_sha256": gate_digest,
+                }
+                if not isinstance(incident, dict) or any(
+                    incident.get(field) != value for field, value in expected_incident.items()
+                ):
+                    raise TransactionError("fixed historical P1 proof differs from the active baseline")
+            else:
+                verifier = cast(object, helpers.get("verify_opened_gate"))
+                if not callable(verifier):
+                    raise TransactionError("opened candidate gate verifier is unavailable")
+                verifier(
+                    app_dir=app,
+                    source_sha=str(candidate["source_sha"]),
+                    release_slug=current_release.name,
+                    archive_sha256=str(candidate["artifact_sha256"]),
+                    candidate_receipt_sha256=candidate_ci_digest,
+                    baseline_source_sha=str(baseline["source_sha"]),
+                    baseline_release_slug=baseline_release.name,
+                    baseline_archive_sha256=str(baseline["artifact_sha256"]),
+                    baseline_receipt_sha256=baseline_ci_digest,
+                    baseline_compatibility_receipt_sha256=compatibility_digest,
+                )
         except Exception as exc:
             raise TransactionError("prior opened P gate evidence is invalid") from exc
     elif not require_opened:

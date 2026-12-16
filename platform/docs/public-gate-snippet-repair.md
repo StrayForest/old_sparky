@@ -298,3 +298,27 @@ receipt/stage/host-proof/candidate-receipt hashes, operation ID and
 `nginx_reload=false`; retain that output with the authenticated operator record.
 On any refusal, stop and use the owning recovery procedure. Do not edit the
 snippet, supply alternate inputs, or retry outside the fixed precheck.
+
+## Verify the pinned updater before another release
+
+After the repair command succeeds, run the already-installed Cloudflare
+maintenance unit through systemd. Its `ExecStart` is pinned by P1's immutable
+host-tools pin; do not invoke the updater script directly, reset its failure
+state, or reload Nginx by hand:
+
+```bash
+sudo -n /usr/bin/systemctl start deadlock-cloudflare-ips.service
+sudo -n /usr/bin/systemctl show deadlock-cloudflare-ips.service \
+  --property=Result --property=ExecMainCode --property=ExecMainStatus \
+  --property=ActiveState --property=SubState --property=MainPID \
+  --property=ControlPID --property=ControlGroup
+```
+
+Continue only when the service reports `Result=success`, `ExecMainCode=1`,
+`ExecMainStatus=0`, `ActiveState=inactive`, `SubState=dead`, zero `MainPID` and
+`ControlPID`, and an empty `ControlGroup`; also require an empty systemd job
+queue, `nginx -t` success, and the public origin remains healthy. These checks
+establish a successful run of the pinned updater before the next release's
+strict runtime proof. If start or any check fails, stop and retain the repair
+output and unit status for the release operator. Do not retry, reset failure
+state, or continue to deployment without a newly reviewed procedure.
