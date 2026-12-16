@@ -8721,6 +8721,12 @@ cleanup
             workflow,
             "Run production preflight or deployment",
         )
+        freshness_stage = self._workflow_step_run(
+            workflow, "Stage exact-source dev freshness guard"
+        )
+        freshness_cleanup = self._workflow_step_run(
+            workflow, "Remove private release timing files"
+        )
         # A separate YAML step is not a sufficient boundary: the first host
         # write must stay in the same shell body as the authoritative recheck.
         self.assertNotIn(
@@ -8737,6 +8743,54 @@ cleanup
             self.assertIn('Authorization: Bearer $GH_TOKEN', body)
             self.assertIn("--response-kind git-ref", body)
             self.assertIn("--expected-sha \"$TARGET_SHA\"", body)
+            self.assertIn("FRESHNESS_GUARD_SOURCE_SHA", body)
+            self.assertIn("HOST_TOOLS_SHA", body)
+            self.assertIn("TARGET_SHA", body)
+            self.assertIn('"$(sha256sum "$', body)
+            self.assertIn("/usr/bin/python3 -I -B \"$", body)
+            self.assertNotIn(
+                '$GITHUB_WORKSPACE/platform/tools/platform_autodeploy_freshness_guard.py',
+                body,
+            )
+        self.assertIn('"$GUARD_SOURCE_SHA" == "$HOST_TOOLS_SHA"', freshness_stage)
+        self.assertIn('guard_rel="platform/tools/platform_autodeploy_freshness_guard.py"', freshness_stage)
+        self.assertIn('git -C "$trusted_root" show "$GUARD_SOURCE_SHA:$guard_rel"', freshness_stage)
+        self.assertIn('git -C "$trusted_root" rev-parse HEAD', freshness_stage)
+        self.assertIn('trusted_root="$GITHUB_WORKSPACE/host-tools-source"', freshness_stage)
+        self.assertIn('install -m 0600 -- "$source_guard" "$guard_path"', freshness_stage)
+        self.assertIn("guard_sha256=%s\\n", freshness_stage)
+        prod_start = workflow.index("  production:\n")
+        production_job_source = workflow[prod_start:]
+        production_job = production_job_source
+        self.assertLess(
+            production_job_source.index("      - name: Stage exact-source dev freshness guard"),
+            production_job_source.index("      - name: Remove trusted classifier validator"),
+        )
+        self.assertIn('"$FRESHNESS_GUARD_PATH" == "$guard_dir/platform_autodeploy_freshness_guard.py"', freshness_cleanup)
+        self.assertNotIn(
+            '$GITHUB_WORKSPACE/platform/tools/platform_autodeploy_freshness_guard.py',
+            workflow,
+        )
+        auto_caller = self._workflow_step_run(
+            workflow, "Authenticate automatic reconciliation caller"
+        )
+        self.assertIn('trusted_guard="$trusted_root/platform/tools/platform_autodeploy_freshness_guard.py"', auto_caller)
+        self.assertIn('/usr/bin/python3 -I -B "$trusted_guard"', auto_caller)
+        baseline_runtime = workflow.split("  dispatch-baseline-runtime:\n", 1)[1].split(
+            "\n  candidate-acceptance:", 1
+        )[0]
+        self.assertIn("name: Checkout exact trusted freshness guard source", baseline_runtime)
+        self.assertIn("ref: ${{ needs.validate-classifier.outputs.trusted_classifier_sha }}", baseline_runtime)
+        self.assertIn("persist-credentials: false", baseline_runtime)
+        self.assertIn('test "$(git -C "$GITHUB_WORKSPACE/trusted-classifier" rev-parse HEAD)" = "$TRUSTED_SOURCE_SHA"', baseline_runtime)
+        self.assertIn('/usr/bin/python3 -I -B "$trusted_guard"', baseline_runtime)
+        self.assertIn("steps.actual_deploy_receipt.outcome == 'success'", production_job)
+        receipt_step = self._workflow_step_run(
+            workflow, "Create exact actual-deployment mode receipt"
+        )
+        self.assertIn('/usr/bin/python3 -I -B - "$RUNNER_TEMP/actual-deployment-receipt.json"', receipt_step)
+        self.assertNotIn("platform_autodeploy_freshness_guard.py", receipt_step)
+        self.assertIn('python3.12 -I -B "$HOST_TOOLS_DISPATCHER" host-verify-opened-release', production_job)
         self.assertNotIn("branches/dev", upload)
         self.assertNotIn("branches/dev", activation)
         self.assertIn("current dev ref could not be verified", upload)
@@ -8846,6 +8900,7 @@ cleanup
         # API that returns B while the pinned target remains A.  The first
         # remote command must not be reached.
         target_sha = "a" * 40
+        guard_source_sha = "c" * 40
         current_dev_sha = "b" * 40
         self.assertNotEqual(target_sha, current_dev_sha)
         with tempfile.TemporaryDirectory() as directory:
@@ -8856,6 +8911,13 @@ cleanup
             (runner_temp / "platform-production-deploy-input.json").write_text(
                 '{"schema":"1"}\n', encoding="utf-8"
             )
+            guard_dir = runner_temp / "platform-dev-freshness-123-1"
+            guard_dir.mkdir(mode=0o700)
+            guard_source = REPO_ROOT / "platform/tools/platform_autodeploy_freshness_guard.py"
+            guard_path = guard_dir / guard_source.name
+            shutil.copyfile(guard_source, guard_path)
+            guard_path.chmod(0o600)
+            guard_sha256 = hashlib.sha256(guard_path.read_bytes()).hexdigest()
             fake_curl = fake_bin / "curl"
             dev_ref = json.dumps(
                 {
@@ -8890,6 +8952,13 @@ cleanup
                     "GITHUB_REPOSITORY": "StrayForest/old_sparky",
                     "GH_TOKEN": "contract-test-token",
                     "TARGET_SHA": target_sha,
+                    "HOST_TOOLS_SHA": guard_source_sha,
+                    "FRESHNESS_GUARD_READY": "true",
+                    "FRESHNESS_GUARD_PATH": str(guard_path),
+                    "FRESHNESS_GUARD_SHA256": guard_sha256,
+                    "FRESHNESS_GUARD_SOURCE_SHA": guard_source_sha,
+                    "GITHUB_RUN_ID": "123",
+                    "GITHUB_RUN_ATTEMPT": "1",
                     "RUNNER_TEMP": str(runner_temp),
                     "SSH_CALLED": str(ssh_called),
                 }

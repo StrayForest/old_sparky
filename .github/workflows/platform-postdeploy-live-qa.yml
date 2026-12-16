@@ -60,14 +60,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          /usr/bin/python3 platform/tools/platform_live_qa_sequence.py dispatch-public
+          /usr/bin/python3 -I -B platform/tools/platform_live_qa_sequence.py dispatch-public
       - name: Create exact public child receipt
         shell: bash
         env:
           CHILD_RUN_ID: ${{ steps.dispatch_public.outputs.run_id }}
         run: |
           set -euo pipefail
-          /usr/bin/python3 platform/tools/platform_live_qa_sequence.py write-receipt public
+          /usr/bin/python3 -I -B platform/tools/platform_live_qa_sequence.py write-receipt public
       - name: Upload exact public child receipt
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
@@ -82,7 +82,7 @@ jobs:
           PUBLIC_CHILD_RUN_ID: ${{ steps.dispatch_public.outputs.run_id }}
         run: |
           set -euo pipefail
-          /usr/bin/python3 platform/tools/platform_live_qa_sequence.py finish-public
+          /usr/bin/python3 -I -B platform/tools/platform_live_qa_sequence.py finish-public
       - name: Create exact UserQA child receipt
         shell: bash
         env:
@@ -90,7 +90,7 @@ jobs:
           PUBLIC_CHILD_RUN_ID: ${{ steps.dispatch_userqa.outputs.public_run_id }}
         run: |
           set -euo pipefail
-          /usr/bin/python3 platform/tools/platform_live_qa_sequence.py write-receipt user-qa
+          /usr/bin/python3 -I -B platform/tools/platform_live_qa_sequence.py write-receipt user-qa
       - name: Upload exact UserQA child receipt
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
@@ -104,4 +104,4 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          /usr/bin/python3 platform/tools/platform_live_qa_sequence.py wait-userqa
+          /usr/bin/python3 -I -B platform/tools/platform_live_qa_sequence.py wait-userqa

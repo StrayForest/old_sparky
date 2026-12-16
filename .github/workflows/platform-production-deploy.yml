@@ -538,7 +538,10 @@ jobs:
             --header "Cache-Control: no-cache" \
             "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/git/ref/heads/dev" \
             --output "$dev_ref"
-          /usr/bin/python3 "$GITHUB_WORKSPACE/platform/tools/platform_autodeploy_freshness_guard.py" \
+          trusted_guard="$trusted_root/platform/tools/platform_autodeploy_freshness_guard.py"
+          test "$(git -C "$trusted_root" rev-parse HEAD)" = "${{ steps.trusted_classifier_default.outputs.sha }}"
+          test -f "$trusted_guard" && test ! -L "$trusted_guard"
+          /usr/bin/python3 -I -B "$trusted_guard" \
             --response "$dev_ref" --response-kind git-ref --expected-sha "$TARGET_SHA" || {
             echo "dev changed while authenticating the automatic caller; refusing reconciliation." >&2
             exit 1
@@ -2740,11 +2743,19 @@ jobs:
       contents: read
     env:
       TARGET_SHA: ${{ github.sha }}
+      TRUSTED_SOURCE_SHA: ${{ needs.validate-classifier.outputs.trusted_classifier_sha }}
       SOURCE_SECURITY_RUN_ID: ${{ inputs.classifier_run_id }}
       SOURCE_SECURITY_RUN_ATTEMPT: ${{ inputs.classifier_run_attempt }}
       AUTODEPLOY_RUN_ID: ${{ inputs.autodeploy_run_id }}
       AUTODEPLOY_RUN_ATTEMPT: ${{ inputs.autodeploy_run_attempt }}
     steps:
+      - name: Checkout exact trusted freshness guard source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.validate-classifier.outputs.trusted_classifier_sha }}
+          path: trusted-classifier
+          fetch-depth: 1
+          persist-credentials: false
       - name: Dispatch exact-target baseline runtime proof
         shell: bash
         env:
@@ -2768,7 +2779,11 @@ jobs:
             --header "Cache-Control: no-cache" \
             "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/git/ref/heads/dev" \
             --output "$dev_ref"
-          /usr/bin/python3 "$GITHUB_WORKSPACE/platform/tools/platform_autodeploy_freshness_guard.py" \
+          trusted_guard="$GITHUB_WORKSPACE/trusted-classifier/platform/tools/platform_autodeploy_freshness_guard.py"
+          test "$TRUSTED_SOURCE_SHA" = "${{ needs.validate-classifier.outputs.trusted_classifier_sha }}"
+          test "$(git -C "$GITHUB_WORKSPACE/trusted-classifier" rev-parse HEAD)" = "$TRUSTED_SOURCE_SHA"
+          test -f "$trusted_guard" && test ! -L "$trusted_guard"
+          /usr/bin/python3 -I -B "$trusted_guard" \
             --response "$dev_ref" --response-kind git-ref --expected-sha "$TARGET_SHA" || {
               echo "dev changed before runtime proof dispatch" >&2
               exit 1
@@ -5379,6 +5394,65 @@ jobs:
             fi
           fi
 
+      - name: Stage exact-source dev freshness guard
+        id: stage_dev_freshness_guard
+        shell: bash
+        env:
+          GUARD_SOURCE_SHA: ${{ env.HOST_TOOLS_SHA }}
+        run: |
+          set -euo pipefail
+          guard_ready=false
+          guard_created=false
+          guard_reason=source_unavailable
+          trusted_root="$GITHUB_WORKSPACE/host-tools-source"
+          guard_rel="platform/tools/platform_autodeploy_freshness_guard.py"
+          source_guard="$trusted_root/$guard_rel"
+          guard_dir="$RUNNER_TEMP/platform-dev-freshness-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          guard_path="$guard_dir/platform_autodeploy_freshness_guard.py"
+          source_sha256=""
+          if [[ "$GUARD_SOURCE_SHA" =~ ^[0-9a-f]{40}$ \
+            && "$GUARD_SOURCE_SHA" == "$HOST_TOOLS_SHA" \
+            && "$(git -C "$trusted_root" rev-parse HEAD 2>/dev/null || true)" == "$GUARD_SOURCE_SHA" \
+            && -f "$source_guard" && ! -L "$source_guard" ]]; then
+            checkout_sha256=""
+            if source_sha256="$(git -C "$trusted_root" show "$GUARD_SOURCE_SHA:$guard_rel" 2>/dev/null | sha256sum | awk '{print $1}')" \
+              && checkout_sha256="$(sha256sum "$source_guard" 2>/dev/null | awk '{print $1}')" \
+              && [[ "$source_sha256" =~ ^[0-9a-f]{64}$ && "$checkout_sha256" == "$source_sha256" ]]; then
+              guard_reason=staging_failed
+              if [[ ! -e "$guard_dir" && ! -L "$guard_dir" ]] \
+                && mkdir -m 0700 -- "$guard_dir" 2>/dev/null; then
+                guard_created=true
+                if install -m 0600 -- "$source_guard" "$guard_path" 2>/dev/null \
+                  && [[ "$(sha256sum "$guard_path" 2>/dev/null | awk '{print $1}')" == "$source_sha256" ]]; then
+                  guard_ready=true
+                  guard_reason=none
+                else
+                  rm -rf -- "$guard_dir" 2>/dev/null || true
+                  guard_created=false
+                fi
+              fi
+            else
+              guard_reason=source_mismatch
+            fi
+          fi
+          guard_path_output=""
+          guard_sha256_output=""
+          if [[ "$guard_ready" == true ]]; then
+            guard_path_output="$guard_path"
+            guard_sha256_output="$source_sha256"
+          fi
+          if ! {
+            printf 'guard_ready=%s\n' "$guard_ready"
+            printf 'guard_path=%s\n' "$guard_path_output"
+            printf 'guard_sha256=%s\n' "$guard_sha256_output"
+            printf 'guard_source_sha=%s\n' "$GUARD_SOURCE_SHA"
+            printf 'guard_reason=%s\n' "$guard_reason"
+          } >> "$GITHUB_OUTPUT" 2>/dev/null; then
+            if [[ "$guard_created" == true ]]; then
+              rm -rf -- "$guard_dir" 2>/dev/null || true
+            fi
+          fi
+
       - name: Remove trusted classifier validator
         if: ${{ always() }}
         shell: bash
@@ -6281,12 +6355,30 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PROD_SSH_HOST: ${{ secrets.PROD_SSH_HOST }}
           PROD_SSH_USER: ${{ secrets.PROD_SSH_USER }}
+          HOST_TOOLS_SHA: ${{ env.HOST_TOOLS_SHA }}
+          FRESHNESS_GUARD_READY: ${{ steps.stage_dev_freshness_guard.outputs.guard_ready }}
+          FRESHNESS_GUARD_PATH: ${{ steps.stage_dev_freshness_guard.outputs.guard_path }}
+          FRESHNESS_GUARD_SHA256: ${{ steps.stage_dev_freshness_guard.outputs.guard_sha256 }}
+          FRESHNESS_GUARD_SOURCE_SHA: ${{ steps.stage_dev_freshness_guard.outputs.guard_source_sha }}
         run: |
           set -euo pipefail
           input_path="$RUNNER_TEMP/deploy-input/platform-production-deploy-input.json"
           test -s "$input_path"
           require_current_dev_head() {
             local dev_ref
+            local guard_path expected_guard_path
+            guard_path="$FRESHNESS_GUARD_PATH"
+            expected_guard_path="$RUNNER_TEMP/platform-dev-freshness-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/platform_autodeploy_freshness_guard.py"
+            if [[ "$FRESHNESS_GUARD_READY" != true \
+              || "$FRESHNESS_GUARD_SOURCE_SHA" != "$HOST_TOOLS_SHA" \
+              || "$guard_path" != "$expected_guard_path" \
+              || ! -f "$guard_path" || -L "$guard_path" \
+              || "$(stat -c '%a' "$guard_path")" != 600 \
+              || "$(sha256sum "$guard_path" | awk '{print $1}')" != "$FRESHNESS_GUARD_SHA256" \
+              || ! "$FRESHNESS_GUARD_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "Refusing production side effects: exact-source dev freshness guard is unavailable." >&2
+              exit 1
+            fi
             dev_ref="$RUNNER_TEMP/platform-dev-ref-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.json"
             curl --fail-with-body --silent --show-error --max-filesize 65536 \
               --header "Authorization: Bearer $GH_TOKEN" \
@@ -6295,7 +6387,7 @@ jobs:
               --header "Cache-Control: no-cache" \
               "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/git/ref/heads/dev" \
               --output "$dev_ref"
-            /usr/bin/python3 "$GITHUB_WORKSPACE/platform/tools/platform_autodeploy_freshness_guard.py" \
+            /usr/bin/python3 -I -B "$guard_path" \
               --response "$dev_ref" --response-kind git-ref --expected-sha "$TARGET_SHA" || {
                 dev_ref_status="$?"
                 if [[ "$dev_ref_status" == 3 ]]; then
@@ -6321,7 +6413,11 @@ jobs:
           PROD_SSH_HOST: ${{ secrets.PROD_SSH_HOST }}
           PROD_SSH_USER: ${{ secrets.PROD_SSH_USER }}
           WORKFLOW_MODE: ${{ inputs.mode }}
-          TRUSTED_SOURCE_SHA: ${{ steps.trusted_classifier_default.outputs.sha }}
+          HOST_TOOLS_SHA: ${{ env.HOST_TOOLS_SHA }}
+          FRESHNESS_GUARD_READY: ${{ steps.stage_dev_freshness_guard.outputs.guard_ready }}
+          FRESHNESS_GUARD_PATH: ${{ steps.stage_dev_freshness_guard.outputs.guard_path }}
+          FRESHNESS_GUARD_SHA256: ${{ steps.stage_dev_freshness_guard.outputs.guard_sha256 }}
+          FRESHNESS_GUARD_SOURCE_SHA: ${{ steps.stage_dev_freshness_guard.outputs.guard_source_sha }}
           AVAILABILITY_HELPER_READY: ${{ steps.stage_release_timing_helper.outputs.helper_ready }}
           AVAILABILITY_HELPER_PATH: ${{ steps.stage_release_timing_helper.outputs.helper_path }}
           AVAILABILITY_HELPER_SHA256: ${{ steps.stage_release_timing_helper.outputs.helper_sha256 }}
@@ -6366,7 +6462,16 @@ jobs:
             emit_pre_ssh_diagnostic dev_head_probe_failed
             exit "$pre_ssh_status"
           fi
-          if /usr/bin/python3 "$GITHUB_WORKSPACE/platform/tools/platform_autodeploy_freshness_guard.py" \
+          expected_guard_path="$RUNNER_TEMP/platform-dev-freshness-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/platform_autodeploy_freshness_guard.py"
+          trusted_guard="$FRESHNESS_GUARD_PATH"
+          if [[ "$FRESHNESS_GUARD_READY" == true \
+              && "$FRESHNESS_GUARD_SOURCE_SHA" == "$HOST_TOOLS_SHA" \
+              && "$trusted_guard" == "$expected_guard_path" \
+              && -f "$trusted_guard" && ! -L "$trusted_guard" \
+              && "$(stat -c '%a' "$trusted_guard")" == 600 \
+              && "$FRESHNESS_GUARD_SHA256" =~ ^[0-9a-f]{64}$ \
+              && "$(sha256sum "$trusted_guard" | awk '{print $1}')" == "$FRESHNESS_GUARD_SHA256" ]] \
+            && /usr/bin/python3 -I -B "$trusted_guard" \
             --response "$dev_ref" --response-kind git-ref --expected-sha "$TARGET_SHA" 2>/dev/null; then
             :
           else
@@ -6688,6 +6793,8 @@ jobs:
         env:
           AVAILABILITY_HELPER_READY: ${{ steps.stage_release_timing_helper.outputs.helper_ready }}
           AVAILABILITY_HELPER_PATH: ${{ steps.stage_release_timing_helper.outputs.helper_path }}
+          FRESHNESS_GUARD_READY: ${{ steps.stage_dev_freshness_guard.outputs.guard_ready }}
+          FRESHNESS_GUARD_PATH: ${{ steps.stage_dev_freshness_guard.outputs.guard_path }}
         run: |
           set -euo pipefail
           rm -f -- \
@@ -6699,6 +6806,11 @@ jobs:
           if [[ "$AVAILABILITY_HELPER_READY" == true \
             && "$AVAILABILITY_HELPER_PATH" == "$helper_dir/platform_release_availability_probe.py" ]]; then
             rm -rf -- "$helper_dir"
+          fi
+          guard_dir="$RUNNER_TEMP/platform-dev-freshness-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          if [[ "$FRESHNESS_GUARD_READY" == true \
+            && "$FRESHNESS_GUARD_PATH" == "$guard_dir/platform_autodeploy_freshness_guard.py" ]]; then
+            rm -rf -- "$guard_dir"
           fi
 
       - name: Remove production SSH material
@@ -6773,7 +6885,7 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
-          /usr/bin/python3 - "$RUNNER_TEMP/actual-deployment-receipt.json" \
+          /usr/bin/python3 -I -B - "$RUNNER_TEMP/actual-deployment-receipt.json" \
             "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" \
             "$GITHUB_SHA" "$WORKFLOW_MODE" "$DEPLOYED_SOURCE_SHA" "$DEPLOYED_RELEASE_SLUG" <<'PY'
           import hashlib

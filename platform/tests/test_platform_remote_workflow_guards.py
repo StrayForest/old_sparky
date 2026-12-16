@@ -1066,6 +1066,15 @@ class AutomaticLiveQASequenceContractTests(unittest.TestCase):
         self.assertEqual(successor.count("queue:"), 1)
         self.assertIn("platform-postdeploy-live-qa-child-public-", successor)
         self.assertIn("platform-postdeploy-live-qa-child-user-qa-", successor)
+        self.assertIn("ref: ${{ github.sha }}", successor)
+        self.assertIn('test "$(git rev-parse HEAD)" = "$GITHUB_SHA"', successor)
+        self.assertEqual(
+            successor.count("/usr/bin/python3 -I -B platform/tools/platform_live_qa_sequence.py"),
+            5,
+        )
+        self.assertNotIn(
+            "/usr/bin/python3 platform/tools/platform_live_qa_sequence.py", successor
+        )
         production_job = _job_block(production, "production")
         self.assertIn("      - candidate-acceptance", production_job)
         self.assertIn("needs.candidate-acceptance.result == 'success'", production_job)
@@ -1121,6 +1130,13 @@ class AutomaticLiveQASequenceContractTests(unittest.TestCase):
                 runner_temp = root / "runner"
                 (runner_temp / "deploy-input").mkdir(parents=True)
                 (runner_temp / "deploy-input/platform-production-deploy-input.json").write_bytes(b"{}\n")
+                freshness_dir = runner_temp / "platform-dev-freshness-123-1"
+                freshness_dir.mkdir(mode=0o700)
+                freshness_source = REPO_ROOT / "platform/tools/platform_autodeploy_freshness_guard.py"
+                freshness_path = freshness_dir / freshness_source.name
+                freshness_path.write_bytes(freshness_source.read_bytes())
+                freshness_path.chmod(0o600)
+                freshness_sha256 = hashlib.sha256(freshness_path.read_bytes()).hexdigest()
                 ssh_dir = root / "ssh"
                 ssh_dir.mkdir()
                 call_log = root / "ssh-calls"
@@ -1169,6 +1185,7 @@ class AutomaticLiveQASequenceContractTests(unittest.TestCase):
                 ssh.chmod(0o755)
                 output_path = root / "github-output"
                 output_path.write_text("", encoding="ascii")
+                guard_source_sha = "c" * 40
                 environment = {
                     **os.environ,
                     "PATH": f"{bin_dir}:/usr/bin:/bin",
@@ -1179,8 +1196,11 @@ class AutomaticLiveQASequenceContractTests(unittest.TestCase):
                     "GH_TOKEN": "fixture", "PROD_SSH_HOST": "production.invalid",
                     "PROD_SSH_USER": "deploy", "WORKFLOW_MODE": "deploy",
                     "TRUSTED_SOURCE_SHA": target_sha, "AVAILABILITY_HELPER_READY": "false",
+                    "HOST_TOOLS_SHA": guard_source_sha,
                     "AVAILABILITY_HELPER_PATH": "", "AVAILABILITY_HELPER_SHA256": "",
                     "AVAILABILITY_HELPER_SOURCE_SHA": "", "HOST_TOOLS_DISPATCHER": str(REPO_ROOT / "platform/tools/platform_workflow_remote_dispatch.py"),
+                    "FRESHNESS_GUARD_READY": "true", "FRESHNESS_GUARD_PATH": str(freshness_path),
+                    "FRESHNESS_GUARD_SHA256": freshness_sha256, "FRESHNESS_GUARD_SOURCE_SHA": guard_source_sha,
                     "SSH_DIR": str(ssh_dir), "SSH_CALL_LOG": str(call_log),
                     "SCENARIO": scenario, "HOST_PROOF": proof, "RELEASE_SLUG": release_slug,
                 }
