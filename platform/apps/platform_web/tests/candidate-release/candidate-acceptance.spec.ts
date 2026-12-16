@@ -417,6 +417,7 @@ type CandidatePolicyPageErrorName =
   | "url_mismatch_error"
   | "version_error"
   | "wrong_document_error"
+  | "webkit_network_error"
   | "unhandled_rejection"
   | "other"
   | "unavailable";
@@ -840,6 +841,7 @@ function candidatePolicyPageErrorName(error: unknown): CandidatePolicyPageErrorN
     case "URLMismatchError": return "url_mismatch_error";
     case "VersionError": return "version_error";
     case "WrongDocumentError": return "wrong_document_error";
+    case "WebKitNetworkError": return "webkit_network_error";
     case "Unhandled Promise Rejection":
     case "UnhandledRejection":
     case "UnhandledPromiseRejection":
@@ -2362,6 +2364,7 @@ async function expectDecodedCandidateImage(image: ReturnType<Page["locator"]>): 
 }
 
 async function expectRenderedPublicPatch(page: Page, patch: PublicPatch): Promise<void> {
+  await settleCandidatePendingRscFetchesBeforeNavigation(page);
   await withCandidatePageDeparture(page, "navigation", () => page.goto(`/patches/${patch.id}`));
   await expect(page.locator(".patch-article")).toBeVisible();
   await expect(page.locator(".hero-title")).toHaveText(`${formatPatchTitle(patch.title)} - ${formatPatchDate(patch.published_at)}`);
@@ -3823,6 +3826,7 @@ test("candidate:public-content-rendering", async ({ page }, testInfo) => {
     state.failure = "not_requested";
     state.source_match = "unavailable";
   }
+  await settleCandidatePendingRscFetchesBeforeNavigation(page);
   const patchDocumentResponse = await withCandidatePageDeparture(
     page,
     "navigation",

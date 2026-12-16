@@ -2115,6 +2115,26 @@ for (const error_name of standardDomExceptionNames) {
   assert.equal(domExceptionReport.status, "failed");
   assert.ok(reporterOutput.includes(`page_error_details=${error_name}:none:none:home:unknown:unavailable:unavailable:unavailable:1`));
 }
+const webkitNetworkErrorReport = policyStateFailureReport(policyStateTitle, "failed", [policyStateEvent(policyStatePayload({
+  page_error_count: 1,
+  page_errors: [{ error_class: "other", count: 1 }],
+  page_error_details: [{
+    error_name: "webkit_network_error",
+    react_error_code: "none",
+    navigation_checkpoint: "none",
+    route_family: "patch_detail",
+    source_family: "next_static",
+    source_line: 1,
+    source_column: 32511,
+    source_asset_sha256: "d020c3c73a16644ca9b5c5112d182814795d570fb36e4813358f7b80448e736d",
+    count: 1,
+  }],
+}))]);
+assert.equal(webkitNetworkErrorReport.status, "failed");
+assert.ok(reporterOutput.includes(
+  "page_error_details=webkit_network_error:none:none:patch_detail:next_static:1:32511:"
+  + "d020c3c73a16644ca9b5c5112d182814795d570fb36e4813358f7b80448e736d:1",
+));
 const policyStateOtherProjectTitle = "candidate:public-content-rendering@iphone-13-webkit";
 const policyStateOtherProject = policyStateFailureReport(policyStateOtherProjectTitle, "timedOut", [
   policyStateEvent(policyStatePayload({

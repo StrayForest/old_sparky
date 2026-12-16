@@ -433,6 +433,7 @@ const POLICY_STATE_PAGE_ERROR_NAMES = new Set([
   "unknown_error",
   "url_mismatch_error",
   "version_error",
+  "webkit_network_error",
   "wrong_document_error",
   "unhandled_rejection",
   "other",

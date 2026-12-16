@@ -1512,6 +1512,18 @@ class CandidateWorkflowContractTests(unittest.TestCase):
             'test("candidate:public-content-rendering"', 1
         )[1].split('test("candidate:user-workflow"', 1)[0]
         self.assertIn("await assertPolicy(page.context());", public_content)
+        self.assertIn("for (const detail of details) await expectRenderedPublicPatch(page, detail);", public_content)
+        self.assertLess(
+            public_content.index("await settleCandidatePendingRscFetchesBeforeNavigation(page);"),
+            public_content.index("const patchDocumentResponse = await withCandidatePageDeparture("),
+        )
+        public_patch_renderer = candidate_spec.split(
+            "async function expectRenderedPublicPatch(", 1
+        )[1].split("\n}\n", 1)[0]
+        self.assertLess(
+            public_patch_renderer.index("await settleCandidatePendingRscFetchesBeforeNavigation(page);"),
+            public_patch_renderer.index('withCandidatePageDeparture(page, "navigation"'),
+        )
         self.assertNotIn("const failedLocal = new Set<string>()", public_content)
         self.assertNotIn("failedLocal.add(", public_content)
         candidate_policy_listener = candidate_spec.split("async function attachPolicy(", 1)[1].split("\n}\n", 1)[0]
@@ -1891,6 +1903,7 @@ class CandidateWorkflowContractTests(unittest.TestCase):
             "function candidatePolicyPageErrorDetailKey(", 1
         )[0]
         self.assertIn('case "Unhandled Promise Rejection":', page_error_names)
+        self.assertIn('case "WebKitNetworkError": return "webkit_network_error";', page_error_names)
         self.assertIn('if (constructor?.name === "DOMException") return "dom_exception";', page_error_names)
         for name in (
             "AbortError",
