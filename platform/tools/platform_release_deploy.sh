@@ -1594,7 +1594,8 @@ PY
       report_candidate_gate_failure public_gate_close gate_receipt_parse
       return 1
     }
-    if [[ "$gate_state" == closing ]]; then
+    if [[ "$gate_state" == closing || "$gate_state" == opened \
+        || "$gate_state" == baseline-restored ]]; then
       /usr/bin/python3 -I -B "$PUBLIC_GATE_TOOL" close --diagnostic \
         --app-dir "$APP_DIR" --expected-current "$expected_current" \
         --expected-previous "$expected_previous" --candidate-release "$CANDIDATE_HINT" \
@@ -1607,6 +1608,10 @@ PY
           report_candidate_gate_failure public_gate_close close
           return 1
         }
+    elif [[ "$gate_state" != closed ]]; then
+      CLOSE_GATE_RECOVERY_HOLD=1
+      report_candidate_gate_failure public_gate_close gate_receipt_parse
+      return 1
     fi
     /usr/bin/python3 -I "$TRANSACTION_TOOL" bind-public-gate-close \
       --state "$TRANSACTION_STATE" --gate-receipt "$gate_receipt" >/dev/null || {

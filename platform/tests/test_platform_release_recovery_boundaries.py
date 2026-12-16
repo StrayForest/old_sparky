@@ -8246,8 +8246,14 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             "#!/usr/bin/env python3\n"
             "import os, sys\n"
             "command=sys.argv[1]\n"
+            "args=sys.argv[2:]\n"
+            "options=dict(zip(args[::2], args[1::2]))\n"
             "with open(os.environ['TEST_GATE_CALL_LOG'], 'a', encoding='ascii') as f: f.write(command+'\\n')\n"
-            "if command == 'bind-public-gate-close' and os.environ.get('TEST_GATE_FAILURE') == 'bind': raise SystemExit(23)\n",
+            "if command == 'bind-public-gate-close':\n"
+            "    import json\n"
+            "    with open(options['--gate-receipt'], encoding='ascii') as f: receipt=json.load(f)\n"
+            "    if receipt.get('state') != 'closed': raise SystemExit(24)\n"
+            "    if os.environ.get('TEST_GATE_FAILURE') == 'bind': raise SystemExit(23)\n",
             encoding="ascii",
         )
         transaction_tool.chmod(0o755)
@@ -8329,6 +8335,44 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         self.assertEqual(call_log.read_text(encoding="ascii").splitlines(), [
             "close", "bind-public-gate-close", "verify-closed",
         ])
+
+        resumed_from_open = run_case(gate_bytes=b'{"state":"opened"}\n')
+        self.assertEqual(resumed_from_open.returncode, 0, resumed_from_open.stderr)
+        self.assertIn("CALLER_EXIT=0", resumed_from_open.stdout)
+        self.assertEqual(call_log.read_text(encoding="ascii").splitlines(), [
+            "close", "bind-public-gate-close", "verify-closed",
+        ])
+
+        resumed_closing = run_case(gate_bytes=b'{"state":"closing"}\n')
+        self.assertEqual(resumed_closing.returncode, 0, resumed_closing.stderr)
+        self.assertEqual(call_log.read_text(encoding="ascii").splitlines(), [
+            "close", "bind-public-gate-close", "verify-closed",
+        ])
+
+        already_closed = run_case(gate_bytes=b'{"state":"closed"}\n')
+        self.assertEqual(already_closed.returncode, 0, already_closed.stderr)
+        self.assertEqual(call_log.read_text(encoding="ascii").splitlines(), [
+            "bind-public-gate-close", "verify-closed",
+        ])
+
+        resumed_baseline_restored = run_case(
+            gate_bytes=b'{"state":"baseline-restored"}\n'
+        )
+        self.assertEqual(
+            resumed_baseline_restored.returncode, 0, resumed_baseline_restored.stderr
+        )
+        self.assertEqual(call_log.read_text(encoding="ascii").splitlines(), [
+            "close", "bind-public-gate-close", "verify-closed",
+        ])
+
+        unexpected_state = run_case(gate_bytes=b'{"state":"open-ish"}\n')
+        self.assertEqual(unexpected_state.returncode, 0, unexpected_state.stderr)
+        self.assertIn("CALLER_EXIT=1", unexpected_state.stdout)
+        self.assertIn(
+            "RELEASE_DEPLOY_DIAG schema=1 status=failed stage=public_gate_close phase=gate_receipt_parse",
+            unexpected_state.stderr,
+        )
+        self.assertFalse(call_log.exists())
 
     def test_killed_release_body_cannot_leave_a_background_child_holding_lock(
         self,
