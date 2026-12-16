@@ -130,7 +130,7 @@ open database or Redis connections.
 
 ```bash
 # Run from the active task checkout root.
-python3 platform/tools/platform_task_scratch.py -- sh -c '
+python3 platform/tools/platform_task_scratch.py -- bash -c '
   set -euo pipefail
   cd platform
   if [[ ! -e .cache/platform-ci-venv && ! -L .cache/platform-ci-venv ]]; then
@@ -345,7 +345,7 @@ resource names as CI:
 
 ```bash
 # Run from the active task checkout root.
-python3 platform/tools/platform_task_scratch.py -- sh -c '
+python3 platform/tools/platform_task_scratch.py -- bash -c '
 set -euo pipefail
 cd platform
 umask 077

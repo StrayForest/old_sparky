@@ -23,6 +23,7 @@ import os
 from pathlib import Path
 import signal
 import shutil
+import stat
 import sys
 import tempfile
 import time
@@ -106,6 +107,43 @@ _INTEGRATION_SETUP_HINT = (
 
 class TestResourceConfigurationError(ValueError):
     """Raised when a deterministic contour cannot prove its local target."""
+
+
+def _production_host_marker_issues(
+    *,
+    current_path: Path = Path("/opt/oldsparky/platform/current"),
+    unit_directory: Path = Path("/etc/systemd/system"),
+) -> list[str]:
+    """Detect the canonical installed production release without reading secrets."""
+
+    try:
+        try:
+            current_is_link = stat.S_ISLNK(current_path.lstat().st_mode)
+        except FileNotFoundError:
+            current_is_link = False
+        unit_present = False
+        for name in (
+            "deadlock-api.service",
+            "deadlock-worker.service",
+            "deadlock-web.service",
+        ):
+            try:
+                (unit_directory / name).stat()
+            except FileNotFoundError:
+                continue
+            unit_present = True
+            break
+    except OSError:
+        return ["cannot inspect canonical production-host markers"]
+    if current_is_link and unit_present:
+        return ["local destructive tests are blocked on the installed production host"]
+    return []
+
+
+def _require_nonproduction_test_host() -> None:
+    issues = _production_host_marker_issues()
+    if issues:
+        raise TestResourceConfigurationError("; ".join(issues))
 
 
 def _release_runtime_test_ids() -> tuple[str, ...]:
@@ -427,6 +465,7 @@ def _teardown_test_resources() -> None:
 
     # Cleanup is a resource operation too.  Revalidate immediately before it,
     # even when the test body was already validated at process entry.
+    _require_nonproduction_test_host()
     try:
         configuration = validate_test_resource_configuration()
     except TestResourceConfigurationError as exc:
@@ -501,6 +540,7 @@ def _teardown_privileged_redis_resource(
     """
 
     try:
+        _require_nonproduction_test_host()
         configuration = validate_test_resource_configuration(settings)
     except TestResourceConfigurationError as exc:
         raise RuntimeError(f"refusing unsafe privileged Redis teardown: {exc}") from exc
@@ -1754,6 +1794,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     # or any cleanup path can touch shared resources.
     if _requires_root_before_resources(args):
         _require_root_identity(args.contour)
+    if (
+        args.contour in TEST_RESOURCE_CONTOURS
+        and args.component_dir is None
+        and not args.list_ids
+    ):
+        try:
+            _require_nonproduction_test_host()
+        except TestResourceConfigurationError as exc:
+            raise SystemExit(f"LOCAL GATE BLOCKED: {exc}") from exc
     if (
         args.component_id is not None
         and tuple(args.focused or args.selectors) != _release_runtime_test_ids()

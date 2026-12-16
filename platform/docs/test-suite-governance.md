@@ -17,6 +17,9 @@ The planner maps changed sources to complete owners; unknown or malformed paths 
 
 Run focused local tests and obtain independent review. Exact-SHA Security/build is the one full-suite authority for production-bound source; do not repeat it locally or rerun without changed inputs or a failure to repair. Never change CI routes, gates or selection. Same-repository `dev` PRs confined to `platform/apps/platform_web/` run `python-quality`, `security`, `docs`, `web-quality`, `web-hermetic` and `verification-contract`; backend/migration skip. Fork, mixed, unknown, sensitive, `merge_group` and `dev` push routes retain full CI on the exact merged source.
 
+Outside scratch, never change host mount propagation, enter/create host namespaces, restart host services, or issue Redis shutdown/flush.
+Resource-bearing backend contours require validated test DB/Redis and refuse tests/cleanup when `current` plus a platform systemd unit mark production.
+
 ## Verification layers
 
 | Gate ID | Layer and owner | Environment | Normal trigger |
@@ -71,7 +74,10 @@ emit only the closed `phase=fetch-public stage=... reason=...` fields; keep raw 
 of logs. Candidate preparation preserves its explicit refusal reasons. An unexpected exception emits only its fixed
 prepare stage and allowlisted exception family; rollback failures use the rollback stage, while successful rollback
 keeps the original failing stage. Class names, exception text, SQL, service addresses and fixture contents stay out of logs.
-Public/UserQA remain explicit diagnostics; see the separate [auth E2E](auth-lifecycle-e2e.md).
+Public/UserQA also run automatically after a successful normal deploy through
+the post-deploy sequencer; operator-started reruns remain diagnostics and neither
+route is a prepublication gate. See the [auth E2E](auth-lifecycle-e2e.md) for its
+separate hosted-only ownership.
 
 ## Backend catalog and contours
 

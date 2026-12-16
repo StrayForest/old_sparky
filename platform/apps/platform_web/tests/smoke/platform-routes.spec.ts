@@ -4234,7 +4234,26 @@ test("password reset uses one Turnstile challenge before code entry", async ({ p
   const actions: string[] = [];
   const requestBodies: Array<Record<string, unknown>> = [];
   let resetAttempts = 0;
+  let firstResetResponseStatus: number | null = null;
+  let sdkRequestCount = 0;
+  let releaseSdkResponse!: () => void;
+  const sdkResponseGate = new Promise<void>((resolve) => {
+    releaseSdkResponse = resolve;
+  });
   const csrfTokenRequests = await trackCsrfTokenRequests(page);
+
+  await page.addInitScript(() => {
+    const probeWindow = window as Window & {
+      __resetTurnstileProbe?: {
+        scriptStubExecuted: boolean;
+        renderActions: string[];
+      };
+    };
+    probeWindow.__resetTurnstileProbe = {
+      scriptStubExecuted: false,
+      renderActions: []
+    };
+  });
 
   await page.route("**/api/v1/auth/security-config", async (route) => {
     await route.fulfill({
@@ -4249,11 +4268,19 @@ test("password reset uses one Turnstile challenge before code entry", async ({ p
     });
   });
   await page.route("**/turnstile/v0/api.js*", async (route) => {
+    sdkRequestCount += 1;
+    await sdkResponseGate;
     await route.fulfill({
       status: 200,
       contentType: "application/javascript",
-      body: `window.turnstile = {
+      body: `if (window.__resetTurnstileProbe) {
+        window.__resetTurnstileProbe.scriptStubExecuted = true;
+      }
+      window.turnstile = {
         render(container, options) {
+          if (window.__resetTurnstileProbe) {
+            window.__resetTurnstileProbe.renderActions.push(options.action);
+          }
           container.dataset.turnstileAction = options.action;
           setTimeout(() => options.callback("token-" + options.action), 250);
           return options.action;
@@ -4273,6 +4300,7 @@ test("password reset uses one Turnstile challenge before code entry", async ({ p
         contentType: "application/json",
         body: JSON.stringify({ detail: "Human verification is required." })
       });
+      firstResetResponseStatus = 403;
       return;
     }
     await route.fulfill({ status: 202, contentType: "application/json", body: JSON.stringify({ accepted: true }) });
@@ -4286,8 +4314,20 @@ test("password reset uses one Turnstile challenge before code entry", async ({ p
   await expect(page.locator(".auth-turnstile")).toHaveCount(0);
   await page.getByLabel("Email").fill("unknown@example.test");
   await page.getByRole("button", { name: "Отправить код" }).click();
+  await expect.poll(() => firstResetResponseStatus).toBe(403);
+  await expect.poll(() => sdkRequestCount).toBe(1);
+  releaseSdkResponse();
   await expect(page.locator(".auth-turnstile-frame")).toHaveAttribute("data-turnstile-action", "reset_request");
   actions.push(await page.locator(".auth-turnstile-frame").getAttribute("data-turnstile-action") ?? "");
+  await expect.poll(() => page.evaluate(() => {
+    const probeWindow = window as Window & {
+      __resetTurnstileProbe?: {
+        scriptStubExecuted: boolean;
+        renderActions: string[];
+      };
+    };
+    return probeWindow.__resetTurnstileProbe;
+  })).toEqual({ scriptStubExecuted: true, renderActions: ["reset_request"] });
   await page.getByRole("button", { name: "Отправить код" }).click();
   await expect(page.locator(".auth-turnstile")).toHaveCount(0);
   await page.getByLabel("Код подтверждения").fill("123456");

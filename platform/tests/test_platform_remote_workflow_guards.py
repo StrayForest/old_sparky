@@ -1087,7 +1087,26 @@ class AutomaticLiveQASequenceContractTests(unittest.TestCase):
         release_transfer = production_job.index("- name: Upload verified CI artifact")
         self.assertLess(target_receipt, release_transfer)
         self.assertLess(baseline_receipt, release_transfer)
-        self.assertNotIn("postdeploy-handoff", production)
+        handoff_job = _job_block(production, "postdeploy-handoff")
+        self.assertIn("needs:\n      - production", handoff_job)
+        self.assertIn(
+            "!cancelled() && needs.production.result == 'success' && inputs.mode == 'deploy'",
+            handoff_job,
+        )
+        self.assertIn("continue-on-error: true", handoff_job)
+        self.assertIn("actions: write", handoff_job)
+        self.assertIn("contents: read", handoff_job)
+        self.assertNotIn("statuses: write", handoff_job)
+        self.assertNotIn("environment: production", handoff_job)
+        self.assertNotIn("secrets.", handoff_job)
+        self.assertIn("ref: ${{ github.sha }}", handoff_job)
+        self.assertIn('test "$(git rev-parse HEAD)" = "$GITHUB_SHA"', handoff_job)
+        self.assertIn("platform_live_qa_sequence.py dispatch-handoff", handoff_job)
+        self.assertIn("platform-postdeploy-live-qa-authorization-${{ github.run_id }}-${{ github.run_attempt }}", handoff_job)
+        self.assertIn("${{ steps.authorize_sequence.outputs.receipt_path }}", handoff_job)
+        self.assertIn("Record bounded QA handoff outcome", handoff_job)
+        self.assertIn("::warning::Automatic post-deploy QA handoff unavailable", handoff_job)
+        self.assertIn("production QA receives no pass credit", handoff_job)
 
         deploy_job = _job_block(production, "production")
         deploy_step = deploy_job[

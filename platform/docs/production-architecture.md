@@ -296,10 +296,11 @@ does not downgrade Alembic. See the
 After opening, public edge and availability checks are read-only monitors.
 Cloudflare can return previously cached old bytes; candidate bytes are not
 seeded before required evidence passes. The public CDN route cannot be proven
-before the gate opens, so it is not prepublication evidence. Public and
-authenticated UserQA workflows remain explicit diagnostics and do not
-automatically follow passing candidate acceptance. See the
-[`CSP/live-QA runbook`](csp-live-qa-runbook.md).
+before the gate opens, so it is not prepublication evidence. After a successful
+normal deploy, the separate post-deploy handoff automatically starts the
+sequenced Public and authenticated UserQA checks; they remain post-deployment QA,
+not pre-open evidence. Operator-started diagnostic reruns are also available.
+See the [`CSP/live-QA runbook`](csp-live-qa-runbook.md).
 
 Candidate acceptance has ten exact browser IDs: artifact identity, anonymous
 public routes and public content rendering on desktop Chromium, Pixel 5

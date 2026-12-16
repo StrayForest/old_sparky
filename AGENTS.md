@@ -20,6 +20,13 @@
   when the harness requires cross-UID access. For an exact published worktree
   that no longer needs local state, use the task-worktree closeout procedure;
   it preserves the branch and does not wait for PR merge.
+- Local validation instructions also apply to ad-hoc shell commands outside
+  task scratch. Never change host mount propagation, enter or create host
+  namespaces, shut down or flush host Redis, or start, stop, restart or reload
+  host services for a local test. Run resource-bearing tests only through the
+  canonical `platform_verify.py` gates; their disposable DB/Redis cleanup is
+  blocked when the canonical installed production host is detected. Scratch
+  isolation does not make host-wide commands safe.
 - The primary agent coordinates only: delegate repository inspection, edits,
   checks and operational work to `gpt-6-luna`, selecting reasoning effort by
   task complexity. It assigns scope and reports results; it does not inspect or

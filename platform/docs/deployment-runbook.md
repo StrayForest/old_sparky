@@ -367,11 +367,11 @@ Production takes release before retained-load; storage follows the same order. R
 
 If candidate activation fails, the workflow retains the receipt and records
 read-only filesystem, inode, mount and API sandbox facts, a sanitized systemd snapshot, and the last three minutes of API, worker and web journals.
-If no complete `RELEASE_DEPLOY` marker is accepted, it emits
-`RELEASE_REMOTE_DIAGNOSTIC` with stage `pre_ssh_dev_head`, `remote_dispatch` or `marker_validation`, and reason
-`dev_head_probe_failed`, `dev_head_mismatch`, `remote_failed_without_marker` or `marker_missing_or_invalid`.
-It includes only stdout/stderr byte counts. `ssh_rc` is the local timeout/SSH
-status or `unavailable` before SSH; valid deployment markers remain authoritative.
+If no complete `RELEASE_DEPLOY` marker is accepted, the workflow emits `RELEASE_REMOTE_DIAGNOSTIC` for stages `pre_ssh_dev_head`,
+`remote_dispatch` or `marker_validation`. One exact dispatcher diagnostic preserves its closed reason (`missing_marker`, `invalid_marker` or
+`oversized_marker`), child/dispatcher exits, observed bytes (513 means at least 513) and runner stdout/stderr counts.
+Malformed/duplicate diagnostics map to `remote_failed_without_marker` or `marker_missing_or_invalid`; freshness errors map to
+`dev_head_probe_failed` or `dev_head_mismatch`. Child output/stderr stays private; `ssh_rc` is local SSH/timeout status or `unavailable` before SSH. Valid deployment markers remain authoritative.
 
 For `mode=deploy` only, the workflow may follow a missing remote marker with
 the read-only `host-verify-opened-release` check. It is eligible only when the

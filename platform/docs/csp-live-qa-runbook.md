@@ -85,8 +85,9 @@ post-open monitor because edge cache state cannot be proven before opening.
 2. Require exact-SHA Security/classifier success and the exact target plus
    baseline E candidate receipts before production mutation. The acceptance
    suite requires all ten exact browser IDs to pass, with no skip or flake and
-   proven fixture cleanup. Public and UserQA workflows below are explicit
-   diagnostics, not publication gates.
+   proven fixture cleanup. Public and UserQA are post-deployment QA, not
+   prepublication gates; successful normal deploys start their sequenced run
+   through the exact automatic handoff below.
 3. After the fixed gate opens, observe the enforced release. There must be no
    unexplained first-party CSP report, missing/duplicate/wrong-mode header,
    nonce/cache failure, new 5xx/service warning, queue/DB pressure or accepted
@@ -100,15 +101,18 @@ AdSense style-attribute exception are intentional parts of the documented
 policy; do not add unrelated sources to silence a report. The exact policy,
 ownership and report limiter are in the [security runbook](security-runbook.md).
 
-## Explicit live diagnostics
+## Automatic post-deployment QA and explicit diagnostics
 
-Public browser and authenticated UserQA workflows remain available for
-operator-requested diagnostics. They do not run automatically after candidate
-acceptance or public-gate opening and do not determine whether a release may
-be published. Use their exact cleanup and absence procedures below whenever
-an operator explicitly starts a destructive workflow. Public QA does not
-exercise auth or Turnstile. The candidate browser acceptance and its exact
-suite are owned by [test-suite governance](test-suite-governance.md).
+After a successful normal production deploy, the separate post-deploy handoff
+authorizes the sequencer to run Public QA, authenticated UserQA and cleanup
+against the exact deployment. A failed or missing handoff earns no QA credit;
+it does not change the successful production install result. Preflight,
+recovery-deploy and baseline-reconcile skip this automatic handoff. Public and
+UserQA can also be started through their documented operator procedures for
+diagnostics; these runs are not publication gates and must use the exact
+cleanup and absence procedures below. Public QA does not exercise auth or
+Turnstile. Candidate browser acceptance and its exact suite are owned by
+[test-suite governance](test-suite-governance.md).
 
 The trusted `platform_live_browser_qa.sh public` stdout is a fixed three-line protocol (counts, child diagnostic, teardown); success text is stderr-only, and extra/missing lines fail closed before Public failure cleanup.
 
@@ -179,7 +183,7 @@ never refresh it from a checkout. The dispatcher checks the fixed
 before invoking the trusted supervisor. Never bypass that check or copy a
 helper from an unrelated checkout.
 
-A failed or missing automatic handoff earns no QA credit. Recovery, baseline-reconcile and preflight-only runs skip it; an app-bearing baseline-reconcile still requires standalone Public QA, UserQA and cleanup. Follow the [baseline-reconcile LiveQA handoff](liveqa-baseline-reconcile-handoff.md); do not manually dispatch the normal sequencer. The [standalone public rerun procedure](csp-live-qa-failed-provision-recovery.md) applies only after fixture-provision failure. For a fresh roster, use this runbook's reviewed provisioning wrapper after exact-state checks. A `provision=true` replacement with a new marker may proceed once its locked replacement check proves the prior exact roster and all marker-owned rows absent; no four-hour wait applies after that proof. Use [stale-bundle recovery](liveqa-stale-bundle-recovery.md) only for an ambiguous or interrupted operation when the bundle is older than four hours and its exact 13-account roster remains. Never reuse a cleaned or unknown roster. A no-op creates no release or QA obligation; a skipped handoff earns no credit. Normal deploy's automatic handoff requires `!cancelled()`, production success and `mode=deploy`; its secret-free handoff validates the exact production job and deployment receipt, then authorizes a sequencer that revalidates the receipt after full parent-workflow success.
+A failed or missing automatic handoff earns no QA credit. Recovery, baseline-reconcile and preflight-only runs skip it; an app-bearing baseline-reconcile still requires standalone Public QA, UserQA and cleanup. Follow the [baseline-reconcile LiveQA handoff](liveqa-baseline-reconcile-handoff.md); do not manually dispatch the normal sequencer. The [standalone public rerun procedure](csp-live-qa-failed-provision-recovery.md) applies only after fixture-provision failure. For a fresh roster, use this runbook's reviewed provisioning wrapper after exact-state checks. A `provision=true` replacement with a new marker may proceed once its locked replacement check proves the prior exact roster and all marker-owned rows absent; no four-hour wait applies after that proof. Use [stale-bundle recovery](liveqa-stale-bundle-recovery.md) only for an ambiguous or interrupted operation when the bundle is older than four hours and its exact 13-account roster remains. Never reuse a cleaned or unknown roster. A no-op creates no release or QA obligation; a skipped handoff earns no credit. Normal deploy runs the handoff only after the production job succeeds, with `!cancelled()` and `mode=deploy`. The secret-free handoff validates the exact production job and deployment receipt, then authorizes a sequencer that revalidates the receipt after full parent-workflow success. Handoff failures emit a bounded warning and do not change the successful production install result; missing authorization still earns no QA credit.
 
 For a direct rerun, `expected_target_sha` is the current `dev` commit that the
 workflow runner will check out. The workflow separately authenticates the

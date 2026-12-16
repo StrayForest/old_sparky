@@ -88,6 +88,7 @@ from tools.platform_test_runner import (
     _integration_preflight_error,
     _require_integration_resources_ready,
     _require_redis_db15_ready,
+    _production_host_marker_issues,
     _teardown_privileged_redis_resource,
     _write_progress_json,
     main as test_runner_main,
@@ -361,6 +362,71 @@ def _lock_holder(command: list[str], *, cwd: Path, env: dict[str, str] | None = 
 
 
 class PlatformVerificationContractTests(unittest.TestCase):
+    def test_destructive_local_test_runner_blocks_canonical_production_host(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_dir:
+            root = Path(temporary_dir)
+            current = root / "current"
+            releases = root / "releases" / "release-a"
+            releases.mkdir(parents=True)
+            current.symlink_to(releases, target_is_directory=True)
+            units = root / "systemd"
+            units.mkdir()
+            (units / "deadlock-api.service").write_text("[Service]\n", encoding="utf-8")
+
+            self.assertEqual(
+                _production_host_marker_issues(
+                    current_path=current,
+                    unit_directory=units,
+                ),
+                ["local destructive tests are blocked on the installed production host"],
+            )
+            current.unlink()
+            self.assertEqual(
+                _production_host_marker_issues(
+                    current_path=current,
+                    unit_directory=units,
+                ),
+                [],
+            )
+
+    def test_privileged_redis_cleanup_refuses_production_marker_before_client(self) -> None:
+        with (
+            patch(
+                "tools.platform_test_runner._production_host_marker_issues",
+                return_value=["local destructive tests are blocked on the installed production host"],
+            ),
+            patch("redis.asyncio.from_url") as from_url,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "production host"):
+                _teardown_privileged_redis_resource(
+                    {
+                        "platform_environment": "test",
+                        "platform_database_url": "postgresql+asyncpg://u:p@127.0.0.1:5432/platformdb_test",
+                        "platform_db_schema": "platform",
+                        "platform_redis_url": "redis://127.0.0.1:6379/15",
+                    }
+                )
+        from_url.assert_not_called()
+
+    @contextmanager
+    def synthetic_nonproduction_host(self):
+        """Keep fake-resource tests on the real guard with controlled marker paths."""
+
+        with tempfile.TemporaryDirectory(prefix="platform-test-host-marker-") as temporary_dir:
+            root = Path(temporary_dir)
+            current_path = root / "current"
+            unit_directory = root / "systemd"
+            unit_directory.mkdir()
+            real_probe = _production_host_marker_issues
+            with patch(
+                "tools.platform_test_runner._production_host_marker_issues",
+                side_effect=lambda: real_probe(
+                    current_path=current_path,
+                    unit_directory=unit_directory,
+                ),
+            ):
+                yield
+
     def test_hosted_test_environment_blocks_before_privileged_resources(self) -> None:
         test_id = next(iter(TEST_ENVIRONMENT_REQUIREMENTS))
         required_environment = dict(TEST_ENVIRONMENT_REQUIREMENTS[test_id])
@@ -495,6 +561,7 @@ class PlatformVerificationContractTests(unittest.TestCase):
                 run.assert_not_called()
 
             with (
+                self.synthetic_nonproduction_host(),
                 patch("tools.platform_test_runner._require_root_identity") as root,
                 patch("tools.platform_test_runner._require_test_environment") as env,
                 patch("tools.platform_test_runner.verification_resource_lock") as lock,
@@ -993,6 +1060,7 @@ class PlatformVerificationContractTests(unittest.TestCase):
                     raise RuntimeError("synthetic cleanup failure")
 
             with (
+                self.synthetic_nonproduction_host(),
                 patch.dict(os.environ, runner_environment, clear=True),
                 patch("tools.platform_test_runner._require_root_identity"),
                 patch("tools.platform_test_runner._privileged_preflight"),
@@ -1845,6 +1913,7 @@ class PlatformVerificationContractTests(unittest.TestCase):
 
         fake_redis = FakeRedis()
         with (
+            self.synthetic_nonproduction_host(),
             patch.dict(os.environ, safe_environment, clear=True),
             patch(
                 "redis.asyncio.from_url",
@@ -1869,6 +1938,7 @@ class PlatformVerificationContractTests(unittest.TestCase):
         }
         imported.clear()
         with (
+            self.synthetic_nonproduction_host(),
             patch.dict(os.environ, invalid_redis_environment, clear=True),
             patch("builtins.__import__", side_effect=recording_import),
         ):
@@ -2378,6 +2448,7 @@ class PlatformVerificationContractTests(unittest.TestCase):
         }
         imported.clear()
         with (
+            self.synthetic_nonproduction_host(),
             patch.dict(os.environ, safe_environment, clear=True),
             patch("builtins.__import__", side_effect=recording_import),
         ):
@@ -2436,6 +2507,7 @@ class PlatformVerificationContractTests(unittest.TestCase):
         self.assertFalse(any(name.startswith("redis") for name in imported))
 
         with (
+            self.synthetic_nonproduction_host(),
             patch.dict(os.environ, safe_environment, clear=True),
             patch(
                 "tools.platform_test_runner.verification_resource_lock",

@@ -9736,7 +9736,8 @@ cleanup
                     remote_dispatch_line = (
                         "RELEASE_REMOTE_DIAGNOSTIC schema=1 status=failed "
                         f"stage=remote_dispatch ssh_rc={remote_status} "
-                        "reason=remote_failed_without_marker "
+                        f"reason={reason} child_exit={child_exit} "
+                        f"observed_bytes={observed_bytes} dispatcher_exit={dispatcher_exit} "
                         f"stdout_bytes={len((diagnostic + chr(10)).encode())} stderr_bytes=0\n"
                     )
                     if reason == "missing_marker":
@@ -9757,9 +9758,6 @@ cleanup
                     else:
                         self.assertEqual(result.returncode, remote_status, result.stderr)
                         self.assertEqual(result.stdout, remote_dispatch_line)
-                    self.assertNotIn("child_exit", result.stdout)
-                    self.assertNotIn("observed_bytes", result.stdout)
-                    self.assertNotIn("dispatcher_exit", result.stdout)
                     self.assertEqual(result.stderr, "")
 
             rejected_diagnostics = (

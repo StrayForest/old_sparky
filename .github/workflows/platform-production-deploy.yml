@@ -6598,8 +6598,9 @@ jobs:
                   if [[ "$WORKFLOW_MODE" == deploy && "$diagnostic_reason" == missing_marker ]]; then
                     reconcile_allowed=1
                   fi
-                  printf 'RELEASE_REMOTE_DIAGNOSTIC schema=1 status=failed stage=remote_dispatch ssh_rc=%s reason=remote_failed_without_marker stdout_bytes=%s stderr_bytes=%s\n' \
-                    "$ssh_rc" "$stdout_bytes" "$stderr_bytes"
+                  printf 'RELEASE_REMOTE_DIAGNOSTIC schema=1 status=failed stage=remote_dispatch ssh_rc=%s reason=%s child_exit=%s observed_bytes=%s dispatcher_exit=%s stdout_bytes=%s stderr_bytes=%s\n' \
+                    "$ssh_rc" "$diagnostic_reason" "$child_exit" "$observed_bytes" \
+                    "$dispatcher_exit" "$stdout_bytes" "$stderr_bytes"
                   if [[ "${reconcile_allowed:-0}" != 1 ]]; then
                     exit "$ssh_rc"
                   fi
@@ -7085,3 +7086,71 @@ jobs:
           run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}"
           curl --fail-with-body --silent --show-error --request POST --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --header "X-GitHub-Api-Version: 2022-11-28" \
             "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/statuses/${TARGET_SHA}" --data "{\"state\":\"failure\",\"context\":\"platform-production-deploy\",\"description\":\"Production deployment failed\",\"target_url\":\"${run_url}\"}"
+
+  postdeploy-handoff:
+    name: Dispatch automatic post-deploy live QA
+    needs:
+      - production
+    if: ${{ !cancelled() && needs.production.result == 'success' && inputs.mode == 'deploy' }}
+    # QA handoff failure never changes the successful app-install outcome.
+    # Missing authorization earns no QA credit; the sequencer fails closed.
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write
+      contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GITHUB_REPOSITORY: ${{ github.repository }}
+      GITHUB_API_URL: ${{ github.api_url }}
+      WORKFLOW_MODE: ${{ inputs.mode }}
+    steps:
+      - name: Check out exact deployed source for handoff validation
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Require exact reviewed dev source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/dev
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+
+      - name: Dispatch sequencer and bind its exact run ID
+        id: authorize_sequence
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 -I -B platform/tools/platform_live_qa_sequence.py dispatch-handoff
+
+      - name: Upload parent-issued exact-child authorization
+        id: upload_authorization
+        if: ${{ steps.authorize_sequence.outcome == 'success' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: platform-postdeploy-live-qa-authorization-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.authorize_sequence.outputs.receipt_path }}
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Record bounded QA handoff outcome
+        if: ${{ always() }}
+        continue-on-error: true
+        shell: bash
+        env:
+          DISPATCH_OUTCOME: ${{ steps.authorize_sequence.outcome }}
+          AUTHORIZATION_OUTCOME: ${{ steps.upload_authorization.outcome }}
+        run: |
+          set -euo pipefail
+          if [[ "$DISPATCH_OUTCOME" == success && "$AUTHORIZATION_OUTCOME" == success ]]; then
+            printf '%s\n' 'Automatic post-deploy QA handoff: dispatched and authorized.' >> "$GITHUB_STEP_SUMMARY"
+          else
+            printf '%s\n' '::warning::Automatic post-deploy QA handoff unavailable; production QA receives no pass credit.'
+            printf '%s\n' 'Automatic post-deploy QA handoff: unavailable; production QA receives no pass credit.' >> "$GITHUB_STEP_SUMMARY"
+          fi
