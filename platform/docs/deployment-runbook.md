@@ -24,12 +24,9 @@ Use this document for the normal immutable release path. CSP mode changes and pr
    successful Security and `github_write_performed=false`. The post-guard
    `pre-push` check binds remote `dev` as base and pushed SHA as candidate; a
    matching archive-retention companion may be absent/pending, but ambiguity
-   refuses. This command is read-only. Do not pass `--merge`: GitHub's merge API
-   cannot atomically bind the reviewed base SHA, so the wrapper refuses that
-   option. After review, merge through the repository's guarded fast-forward
-   route, which checks the exact remote base and candidate immediately before
-   publication. Do not retry an ambiguous merge or use an administrative
-   bypass.
+   refuses. Keep this probe read-only; `--merge` refuses because the merge API
+   cannot atomically bind the reviewed base SHA. Use the guarded exact-base
+   fast-forward after review; never retry ambiguous merges or use an admin bypass.
 2. Start from a clean reviewed commit; release metadata records its exact GitHub target SHA.
 3. Push to `dev`; require exact-SHA Security and a full deployable, non-fallback
    classifier for ordinary app releases. Follow the documented recovery,
