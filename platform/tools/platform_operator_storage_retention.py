@@ -34,6 +34,13 @@ TRACKED_ENV_TEMPLATE_MAX_BYTES = 64 * 1024
 CODEX_ARTIFACT_RE = re.compile(r"^codex-performance-(\d{8})$")
 VSCODE_SERVER_RE = re.compile(r"^(?:Stable|Insiders)-[0-9a-f]{40}$")
 TMP_BUILD_RE = re.compile(r"^oldsparky-web-hermetic\.[A-Za-z0-9_-]+$")
+UPLOAD_ORPHAN_RE = re.compile(r"^old-sparky-platform-artifact-([1-9][0-9]{0,31})-([1-9][0-9]{0,31})$")
+UPLOAD_OWNER_MARKER = ".old-sparky-platform-artifact-owner"
+UPLOAD_ORPHAN_MIN_AGE = timedelta(hours=24)
+UPLOAD_ARCHIVE_MAX_BYTES = 2 * 1024 * 1024 * 1024
+UPLOAD_SIDECAR_MAX_BYTES = 256
+UPLOAD_PROVENANCE_MAX_BYTES = 16 * 1024
+UPLOAD_MARKER_MAX_BYTES = 256
 TMP_WORKTREE_NAMES = {
     "oldsparky-c-candidate",
     "oldsparky-p-candidate",
@@ -256,6 +263,93 @@ def _identity(path: Path) -> tuple[int, int, int, int]:
     return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
 
 
+def _read_stable_regular(path: Path, expected: os.stat_result, maximum: int) -> bytes:
+    """Read one expected regular file without following links or unbounded reads."""
+    if expected.st_size < 0 or expected.st_size > maximum:
+        raise ValueError("retention file exceeds its limit")
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(path, flags)
+    try:
+        before = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(before.st_mode)
+            or (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+            != (expected.st_dev, expected.st_ino, expected.st_size, expected.st_mtime_ns, expected.st_ctime_ns)
+        ):
+            raise ValueError("retention file changed before read")
+        chunks: list[bytes] = []
+        remaining = maximum + 1
+        while remaining:
+            chunk = os.read(descriptor, min(1024 * 1024, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        data = b"".join(chunks)
+        after = os.fstat(descriptor)
+        current = path.lstat()
+        after_identity = (
+            after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns
+        )
+        before_identity = (
+            before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns
+        )
+        current_identity = (
+            current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns, current.st_ctime_ns
+        )
+        if (
+            len(data) > maximum
+            or after_identity != before_identity
+            or current_identity != before_identity
+        ):
+            raise ValueError("retention file changed during read")
+        return data
+    finally:
+        os.close(descriptor)
+
+
+def _hash_stable_regular(path: Path, expected: os.stat_result, maximum: int) -> str:
+    """Hash a large archive incrementally while binding its descriptor identity."""
+    if expected.st_size < 0 or expected.st_size > maximum:
+        raise ValueError("retention archive exceeds its limit")
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(path, flags)
+    try:
+        before = os.fstat(descriptor)
+        expected_identity = (
+            expected.st_dev, expected.st_ino, expected.st_size, expected.st_mtime_ns, expected.st_ctime_ns
+        )
+        if (
+            not stat.S_ISREG(before.st_mode)
+            or (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+            != expected_identity
+        ):
+            raise ValueError("retention archive changed before read")
+        digest = hashlib.sha256()
+        total = 0
+        while True:
+            chunk = os.read(descriptor, 1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > maximum:
+                raise ValueError("retention archive exceeds its limit")
+            digest.update(chunk)
+        after = os.fstat(descriptor)
+        current = path.lstat()
+        after_identity = (
+            after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns
+        )
+        current_identity = (
+            current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns, current.st_ctime_ns
+        )
+        if total != expected.st_size or after_identity != expected_identity or current_identity != expected_identity:
+            raise ValueError("retention archive changed during read")
+        return digest.hexdigest()
+    finally:
+        os.close(descriptor)
+
+
 def _candidate(category: str, path: Path) -> Candidate | None:
     try:
         info = path.lstat()
@@ -265,6 +359,92 @@ def _candidate(category: str, path: Path) -> Candidate | None:
         return None
     allocated = _tree_allocated_bytes(path)
     return Candidate(category, path, _identity(path), allocated)
+
+
+def _upload_orphan_valid(path: Path, now: datetime) -> bool:
+    """Accept only the closed release-upload layout emitted by the dispatcher."""
+    match = UPLOAD_ORPHAN_RE.fullmatch(path.name)
+    if match is None or path.parent != TMP_ROOT:
+        return False
+    run_id, attempt = match.groups()
+    root = os.lstat("/")
+    parent = os.lstat(TMP_ROOT)
+    info = path.lstat()
+    cutoff = now.timestamp() - UPLOAD_ORPHAN_MIN_AGE.total_seconds()
+    if (not stat.S_ISDIR(root.st_mode) or root.st_uid != EXPECTED_OWNER_UID or root.st_gid != 0
+            or not stat.S_ISDIR(parent.st_mode) or parent.st_uid != EXPECTED_OWNER_UID or parent.st_gid != 0
+            or stat.S_IMODE(parent.st_mode) != 0o1777
+            or not stat.S_ISDIR(info.st_mode) or info.st_uid != EXPECTED_OWNER_UID or info.st_gid != 0
+            or stat.S_IMODE(info.st_mode) != 0o700 or info.st_nlink < 2
+            or info.st_dev != parent.st_dev or info.st_mtime > cutoff or info.st_ctime > cutoff
+            or str(path) in _mount_points()):
+        return False
+    slug_prefix = f"gha-{run_id}-{attempt}-"
+    names = {child.name for child in path.iterdir()}
+    if len(names) != 4 or UPLOAD_OWNER_MARKER not in names or "RELEASE.provenance.json" not in names:
+        return False
+    archives = [name for name in names if name.startswith(slug_prefix) and name.endswith(".tar.gz")]
+    if len(archives) != 1:
+        return False
+    archive_name = archives[0]
+    if not re.fullmatch(re.escape(slug_prefix) + r"[0-9a-f]{12}\.tar\.gz", archive_name):
+        return False
+    if names != {UPLOAD_OWNER_MARKER, "RELEASE.provenance.json", archive_name, archive_name + ".sha256"}:
+        return False
+    expected_marker = f"platform_prepare_artifact_dir schema=1 dev={info.st_dev} ino={info.st_ino}\n".encode("ascii")
+    marker = path / UPLOAD_OWNER_MARKER
+    try:
+        marker_info = marker.lstat()
+        if (not stat.S_ISREG(marker_info.st_mode) or marker_info.st_uid != EXPECTED_OWNER_UID or marker_info.st_gid != 0
+                or marker_info.st_nlink != 1 or stat.S_IMODE(marker_info.st_mode) != 0o600
+                or marker_info.st_size > UPLOAD_MARKER_MAX_BYTES or marker_info.st_mtime > cutoff
+                or marker_info.st_ctime > cutoff
+                or _read_stable_regular(marker, marker_info, UPLOAD_MARKER_MAX_BYTES) != expected_marker):
+            return False
+        child_infos: dict[str, os.stat_result] = {}
+        for name in names - {UPLOAD_OWNER_MARKER}:
+            child = path / name
+            child_info = child.lstat()
+            maximum = (
+                UPLOAD_ARCHIVE_MAX_BYTES if name == archive_name
+                else UPLOAD_SIDECAR_MAX_BYTES if name == archive_name + ".sha256"
+                else UPLOAD_PROVENANCE_MAX_BYTES
+            )
+            if (not stat.S_ISREG(child_info.st_mode) or child_info.st_uid != EXPECTED_OWNER_UID
+                    or child_info.st_gid != 0 or stat.S_IMODE(child_info.st_mode) != 0o644
+                    or child_info.st_nlink != 1 or child_info.st_dev != info.st_dev
+                    or child_info.st_size > maximum or child_info.st_mtime > cutoff
+                    or child_info.st_ctime > cutoff):
+                return False
+            child_infos[name] = child_info
+        if child_infos[archive_name].st_size <= 0:
+            return False
+        sha = _hash_stable_regular(
+            path / archive_name, child_infos[archive_name], UPLOAD_ARCHIVE_MAX_BYTES
+        )
+        checksum = _read_stable_regular(
+            path / (archive_name + ".sha256"),
+            child_infos[archive_name + ".sha256"],
+            UPLOAD_SIDECAR_MAX_BYTES,
+        )
+        if checksum != f"{sha}  {archive_name}\n".encode("ascii"):
+            return False
+        raw_provenance = _read_stable_regular(
+            path / "RELEASE.provenance.json",
+            child_infos["RELEASE.provenance.json"],
+            UPLOAD_PROVENANCE_MAX_BYTES,
+        )
+        provenance = json.loads(raw_provenance.decode("ascii"))
+    except (OSError, UnicodeError, ValueError, json.JSONDecodeError):
+        return False
+    return (type(provenance) is dict
+            and set(provenance) == {"schema", "artifact_file", "artifact_sha256", "source_git_commit"}
+            and type(provenance["schema"]) is int and provenance["schema"] == 1
+            and provenance["artifact_file"] == archive_name
+            and provenance["artifact_sha256"] == sha
+            and isinstance(provenance["source_git_commit"], str)
+            and re.fullmatch(r"[0-9a-f]{40}", provenance["source_git_commit"]) is not None
+            and archive_name.endswith("-" + provenance["source_git_commit"][:12] + ".tar.gz"))
 
 
 def _managed_worktree(path: Path) -> bool:
@@ -909,6 +1089,19 @@ def build_plan(
     tmp_cutoff = now.timestamp() - 24 * 60 * 60
     if TMP_ROOT.is_dir():
         for path in TMP_ROOT.iterdir():
+            if UPLOAD_ORPHAN_RE.fullmatch(path.name):
+                try:
+                    if _upload_orphan_valid(path, now) and not process_references(path):
+                        candidate = _candidate("failed_upload_artifact", path)
+                        if candidate is not None:
+                            candidates.append(candidate)
+                        else:
+                            skipped["unsafe"] += 1
+                    else:
+                        skipped["unsafe"] += 1
+                except (OSError, ValueError, json.JSONDecodeError, RetentionError):
+                    skipped["unsafe"] += 1
+                continue
             if not TMP_BUILD_RE.fullmatch(path.name) or path.is_symlink() or not path.is_dir():
                 continue
             try:
@@ -1017,6 +1210,10 @@ def _revalidate(candidate: Candidate) -> None:
         process_names = CACHE_BUSY_PROCESS_NAMES.get(candidate.path.name)
     if process_references(candidate.path, process_names):
         raise RetentionError("candidate became busy")
+    if candidate.category == "failed_upload_artifact" and not _upload_orphan_valid(
+        candidate.path, datetime.now(timezone.utc)
+    ):
+        raise RetentionError("upload artifact changed before removal")
 
 
 def _remove_candidate(candidate: Candidate) -> int:

@@ -1,10 +1,13 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
 import os
 from pathlib import Path
 import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -94,6 +97,95 @@ class OperatorStorageRetentionTests(unittest.TestCase):
         self.assertNotIn(self.cache_root / "oldsparky", paths)
         self.assertEqual(skipped["unsafe"], 0)
         self.assertEqual(worktrees["registered_extra"], 0)
+
+        os.chmod(self.tmp_root, 0o1777)
+        run_id, attempt, source = "49778755729", "1", "610342297037" + "a" * 28
+        slug = f"gha-{run_id}-{attempt}-{source[:12]}"
+        upload = self.tmp_root / f"old-sparky-platform-artifact-{run_id}-{attempt}"
+        upload.mkdir(mode=0o700)
+        (upload / retention.UPLOAD_OWNER_MARKER).write_text(
+            f"platform_prepare_artifact_dir schema=1 dev={upload.stat().st_dev} ino={upload.stat().st_ino}\n"
+        )
+        os.chmod(upload / retention.UPLOAD_OWNER_MARKER, 0o600)
+        archive_name = f"{slug}.tar.gz"
+        archive_bytes = b"isolated fixture"
+        digest = hashlib.sha256(archive_bytes).hexdigest()
+        archive_path = upload / archive_name
+        archive_path.write_bytes(archive_bytes)
+        (upload / (archive_name + ".sha256")).write_text(f"{digest}  {archive_name}\n")
+        (upload / "RELEASE.provenance.json").write_text(json.dumps({
+            "schema": 1, "artifact_file": archive_name,
+            "artifact_sha256": digest, "source_git_commit": source,
+        }))
+        os.chmod(archive_path, 0o644)
+        os.chmod(upload / (archive_name + ".sha256"), 0o644)
+        os.chmod(upload / "RELEASE.provenance.json", 0o644)
+        now = datetime.now(timezone.utc) + timedelta(days=2)
+        old_upload = now.timestamp() - 2 * 86400
+        for child in upload.iterdir():
+            os.utime(child, (old_upload, old_upload))
+        os.utime(upload, (old_upload, old_upload))
+        real_lstat = os.lstat
+
+        def fixture_root_owned_metadata(path: os.PathLike[str] | str) -> os.stat_result | SimpleNamespace:
+            result = real_lstat(path)
+            resolved_path = Path(path)
+            if resolved_path == Path("/") or resolved_path == self.tmp_root or resolved_path == upload or resolved_path.parent == upload:
+                fields = {
+                    name: getattr(result, name)
+                    for name in (
+                        "st_mode", "st_ino", "st_dev", "st_nlink", "st_uid", "st_gid",
+                        "st_size", "st_atime", "st_mtime", "st_ctime", "st_atime_ns",
+                        "st_mtime_ns", "st_ctime_ns",
+                    )
+                }
+                fields["st_uid"] = self.owner_uid
+                fields["st_gid"] = 0
+                return SimpleNamespace(**fields)
+            return result
+
+        with mock.patch.object(retention, "EXPECTED_OWNER_UID", self.owner_uid), \
+             mock.patch.object(retention, "_mount_points", return_value=set()), \
+             mock.patch.object(retention.os, "lstat", side_effect=fixture_root_owned_metadata):
+            self.assertTrue(retention._upload_orphan_valid(upload, now))
+
+            # The deployed SCP producer leaves payload members mode 0644.
+            sidecar = upload / (archive_name + ".sha256")
+            os.chmod(sidecar, 0o600)
+            self.assertFalse(retention._upload_orphan_valid(upload, now))
+            os.chmod(sidecar, 0o644)
+            os.utime(sidecar, (old_upload, old_upload))
+
+            # Per-file age matters even if the directory itself is old.
+            recent = now.timestamp() - retention.UPLOAD_ORPHAN_MIN_AGE.total_seconds() / 2
+            os.utime(sidecar, (recent, recent))
+            self.assertFalse(retention._upload_orphan_valid(upload, now))
+            os.utime(sidecar, (old_upload, old_upload))
+
+            # Bound both the small metadata reads and the archive hash pass.
+            sidecar.write_bytes(b"x" * (retention.UPLOAD_SIDECAR_MAX_BYTES + 1))
+            os.utime(sidecar, (old_upload, old_upload))
+            self.assertFalse(retention._upload_orphan_valid(upload, now))
+            sidecar.write_text(f"{digest}  {archive_name}\n")
+            os.chmod(sidecar, 0o644)
+            os.utime(sidecar, (old_upload, old_upload))
+
+            provenance = upload / "RELEASE.provenance.json"
+            with archive_path.open("r+b") as stream:
+                stream.truncate(retention.UPLOAD_ARCHIVE_MAX_BYTES + 1)
+            os.utime(archive_path, (old_upload, old_upload))
+            self.assertFalse(retention._upload_orphan_valid(upload, now))
+            archive_path.write_bytes(archive_bytes)
+            os.chmod(archive_path, 0o644)
+            os.utime(archive_path, (old_upload, old_upload))
+            provenance.write_bytes(b"x" * (retention.UPLOAD_PROVENANCE_MAX_BYTES + 1))
+            os.chmod(provenance, 0o644)
+            os.utime(provenance, (old_upload, old_upload))
+            self.assertFalse(retention._upload_orphan_valid(upload, now))
+
+            # Unknown entries never become owned by the retention policy.
+            (upload / "unexpected").write_text("unknown")
+            self.assertFalse(retention._upload_orphan_valid(upload, now))
 
     def test_busy_cache_is_skipped_and_unknown_cache_never_matches(self) -> None:
         self.configure_roots()

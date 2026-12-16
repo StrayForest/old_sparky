@@ -30,6 +30,25 @@ reclaimable bytes and a closed status/reason. Output never includes paths,
 basenames, process details, arguments, environment values or report contents.
 The preview is a category-level capacity check, not a per-file deletion plan.
 
+The daily apply may also remove a stale failed release upload under `/tmp`,
+but only when its canonical run/attempt directory has the exact dispatcher
+owner marker and exact four-entry layout: marker, `gha-<run>-<attempt>-<12
+hex>.tar.gz`, matching `.sha256`, and `RELEASE.provenance.json`. Provenance
+must be schema 1 and bind the archive digest, filename and full 40-character
+source commit; the slug suffix must match that commit. The directory must be
+root-owned mode 0700 on the root-owned sticky `/tmp` filesystem. The ownership
+marker is root-owned mode 0600; the archive, checksum sidecar and provenance
+are root-owned regular mode 0644, same-device and single-link, matching the
+SCP producer. The archive is capped at 2 GiB, the checksum at 256 bytes and
+provenance at 16 KiB; each read is bounded and bound to a stable no-follow
+file identity. The directory and every member's modification and change times
+must be at least 24 hours old; this prevents refreshing or backdating only the
+directory timestamp to make a recent payload eligible. The tree must be
+unmounted and not referenced by a process at preview and again immediately
+before removal. Unknown files or invalid markers are skipped and never
+adopted. This policy applies only to release-upload directories; it does not
+authorize cleanup of arbitrary `/tmp` paths.
+
 ## Task-owned worktree closeout
 
 This daily retention job is a backstop for eligible inactive worktrees; it is
