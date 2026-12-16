@@ -1190,7 +1190,7 @@ with open(os.environ['PLATFORM_TEST_EVENT_LOG'],'a') as out: out.write(event+'\\
                 "import json, os, sys\n"
                 "args = dict(zip(sys.argv[2::2], sys.argv[3::2]))\n"
                 "with open(os.environ['PLATFORM_TEST_CONTROLLER_EVENTS'], 'a', encoding='ascii') as stream: stream.write('verify-opened\\n')\n"
-                "print(json.dumps({'state':'opened','source_sha':args['--expected-source-sha'],'release_slug':args['--expected-release-slug'],'artifact_sha256':args['--expected-archive-sha256'],'candidate_receipt_sha256':args['--expected-candidate-receipt-sha256'],'baseline_ci_receipt_sha256':args['--expected-baseline-receipt-sha256'],'baseline_compatibility_receipt_sha256':args['--expected-baseline-compatibility-receipt-sha256'],'operation_id':'a'*32,'closed_receipt_sha256':'b'*64}, separators=(',',':')))\n",
+                "print(json.dumps({'state':'opened','source_sha':args['--expected-source-sha'],'release_slug':args['--expected-release-slug'],'artifact_sha256':args['--expected-archive-sha256'],'candidate_receipt_sha256':args['--expected-candidate-receipt-sha256'],'baseline_ci_receipt_sha256':args['--expected-baseline-receipt-sha256'],'baseline_compatibility_receipt_sha256':args['--expected-baseline-compatibility-receipt-sha256'],'candidate_unit_config_sha256':'5'*64,'candidate_unit_config_policy':'stable-config-v1','operation_id':'a'*32,'closed_receipt_sha256':'b'*64}, separators=(',',':')))\n",
                 encoding="ascii",
             )
             verifier.chmod(0o555)
