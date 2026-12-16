@@ -126,9 +126,11 @@ class OperatorStorageRetentionTests(unittest.TestCase):
             os.utime(child, (old_upload, old_upload))
         os.utime(upload, (old_upload, old_upload))
         real_lstat = os.lstat
+        real_path_lstat = Path.lstat
 
-        def fixture_root_owned_metadata(path: os.PathLike[str] | str) -> os.stat_result | SimpleNamespace:
-            result = real_lstat(path)
+        def fixture_root_owned_metadata(
+            path: os.PathLike[str] | str, result: os.stat_result
+        ) -> os.stat_result | SimpleNamespace:
             resolved_path = Path(path)
             if resolved_path == Path("/") or resolved_path == self.tmp_root or resolved_path == upload or resolved_path.parent == upload:
                 fields = {
@@ -144,9 +146,16 @@ class OperatorStorageRetentionTests(unittest.TestCase):
                 return SimpleNamespace(**fields)
             return result
 
+        def fixture_os_lstat(path: os.PathLike[str] | str) -> os.stat_result | SimpleNamespace:
+            return fixture_root_owned_metadata(path, real_lstat(path))
+
+        def fixture_path_lstat(path: Path) -> os.stat_result | SimpleNamespace:
+            return fixture_root_owned_metadata(path, real_path_lstat(path))
+
         with mock.patch.object(retention, "EXPECTED_OWNER_UID", self.owner_uid), \
              mock.patch.object(retention, "_mount_points", return_value=set()), \
-             mock.patch.object(retention.os, "lstat", side_effect=fixture_root_owned_metadata):
+             mock.patch.object(retention.os, "lstat", side_effect=fixture_os_lstat), \
+             mock.patch.object(Path, "lstat", fixture_path_lstat):
             self.assertTrue(retention._upload_orphan_valid(upload, now))
 
             # The deployed SCP producer leaves payload members mode 0644.
