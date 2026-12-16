@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 import hashlib
+from io import StringIO
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 from types import SimpleNamespace
@@ -146,8 +149,10 @@ class OperatorStorageRetentionTests(unittest.TestCase):
                 return SimpleNamespace(**fields)
             return result
 
-        def fixture_os_lstat(path: os.PathLike[str] | str) -> os.stat_result | SimpleNamespace:
-            return fixture_root_owned_metadata(path, real_lstat(path))
+        def fixture_os_lstat(
+            path: os.PathLike[str] | str, *args: object, **kwargs: object,
+        ) -> os.stat_result | SimpleNamespace:
+            return fixture_root_owned_metadata(path, real_lstat(path, *args, **kwargs))
 
         def fixture_path_lstat(path: Path) -> os.stat_result | SimpleNamespace:
             return fixture_root_owned_metadata(path, real_path_lstat(path))
@@ -221,6 +226,60 @@ class OperatorStorageRetentionTests(unittest.TestCase):
             # Unknown entries never become owned by the retention policy.
             (upload / "unexpected").write_text("unknown")
             self.assertFalse(retention._upload_orphan_valid(upload, now))
+            (upload / "unexpected").unlink()
+            provenance.write_text(json.dumps({
+                "schema": 1,
+                "artifact_file": archive_name,
+                "artifact_sha256": digest,
+                "source_git_commit": source,
+            }))
+            os.chmod(provenance, 0o644)
+            os.utime(provenance, (old_upload, old_upload))
+            os.utime(upload, (old_upload, old_upload))
+
+            # A complete inactive upload is removed through the guarded apply
+            # path, while a nonmatching sibling stays untouched.
+            nonmatching = self.tmp_root / "old-sparky-platform-artifact-0-0"
+            nonmatching.mkdir(mode=0o700)
+            untouched = nonmatching / "keep.txt"
+            untouched.write_text("not an authorized upload")
+            lock_path = self.root / "retention.lock"
+            lock_path.touch(mode=0o600)
+            lock_path.chmod(0o600)
+            empty_roots = {
+                name: self.root / f"apply-{name.lower()}"
+                for name in ("GIT_DIR", "NPM_ROOT", "CACHE_ROOT", "VSCODE_SERVERS")
+            }
+            for path in empty_roots.values():
+                path.mkdir()
+            shutil.rmtree(temp_old)
+            shutil.rmtree(temp_recent)
+
+            class FutureDateTime(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return now if tz is not None else now.replace(tzinfo=None)
+
+            output = StringIO()
+            with redirect_stdout(output), \
+                 mock.patch.object(retention.os, "geteuid", return_value=0), \
+                 mock.patch.object(retention, "LOCK_PATH", lock_path), \
+                 mock.patch.object(retention, "datetime", FutureDateTime), \
+                 mock.patch.object(retention, "GIT_DIR", empty_roots["GIT_DIR"]), \
+                 mock.patch.object(retention, "NPM_ROOT", empty_roots["NPM_ROOT"]), \
+                 mock.patch.object(retention, "CACHE_ROOT", empty_roots["CACHE_ROOT"]), \
+                 mock.patch.object(retention, "VSCODE_SERVERS", empty_roots["VSCODE_SERVERS"]), \
+                 mock.patch.object(retention, "_worktree_records", return_value=[]), \
+                 mock.patch.object(retention, "process_references", return_value=False):
+                result = retention.main(["--apply"])
+            self.assertEqual(result, 0)
+            report = json.loads(output.getvalue())
+            self.assertEqual(report["status"], "passed")
+            self.assertEqual(report["candidate_counts"], {"failed_upload_artifact": 1})
+            self.assertEqual(report["removed_counts"], {"failed_upload_artifact": 1})
+            self.assertGreater(report["removed_bytes"], 0)
+            self.assertFalse(upload.exists())
+            self.assertEqual(untouched.read_text(), "not an authorized upload")
 
     def test_busy_cache_is_skipped_and_unknown_cache_never_matches(self) -> None:
         self.configure_roots()
