@@ -746,7 +746,12 @@ RELEASE_FAILURE_REASONS = {
         {"candidate_missing", "activation_failed", "lock_lost"}
     ),
     ("deployment", "readiness"): frozenset(
-        {"runtime_profile_identity", "runtime_profile_failed", "runtime_profile_restored"}
+        {
+            "activation_failed",
+            "runtime_profile_identity",
+            "runtime_profile_failed",
+            "runtime_profile_restored",
+        }
     ),
 }
 RUN_ID_RE = re.compile(r"^[1-9][0-9]{0,31}$")

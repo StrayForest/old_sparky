@@ -1905,11 +1905,24 @@ expected = {
     "candidate_receipt_sha256": os.environ["EXPECTED_CANDIDATE_RECEIPT_SHA256"],
     "baseline_ci_receipt_sha256": os.environ["EXPECTED_BASELINE_CI_RECEIPT_SHA256"],
     "baseline_compatibility_receipt_sha256": os.environ["EXPECTED_BASELINE_COMPATIBILITY_RECEIPT_SHA256"],
+    # verify-opened already binds these values to the opened receipt, host
+    # proof, candidate stage and current unit files. Keep the supervisor's
+    # projection closed while accepting the explicitly supported legacy and
+    # stable unit-config policies.
+    "candidate_unit_config_sha256": value.get("candidate_unit_config_sha256")
+        if isinstance(value, dict) else None,
+    "candidate_unit_config_policy": value.get("candidate_unit_config_policy")
+        if isinstance(value, dict) else None,
 }
+unit_config_sha = expected["candidate_unit_config_sha256"]
+unit_config_policy = expected["candidate_unit_config_policy"]
 if (
     not isinstance(value, dict)
     or set(value) != set(expected) | {"operation_id", "closed_receipt_sha256"}
     or any(value.get(key) != wanted for key, wanted in expected.items())
+    or not isinstance(unit_config_sha, str)
+    or re.fullmatch(r"[0-9a-f]{64}", unit_config_sha) is None
+    or unit_config_policy not in (None, "stable-config-v1", "stable-config-v2")
     or not isinstance(value.get("operation_id"), str)
     or re.fullmatch(r"[0-9a-f]{32}", value["operation_id"]) is None
     or not isinstance(value.get("closed_receipt_sha256"), str)
@@ -1920,6 +1933,20 @@ PY
   set_failure_context deployment readiness activation_failed
   fail "candidate opened-gate proof did not match the verified release identity"
 }
+# The candidate controller's timing record is private and source-bound. Read
+# it through the same bounded validator as the other successful release path,
+# remove its exact attempt-owned file, and only then return the success marker.
+candidate_timing_marker=""
+if [[ -n "$TIMING_MARKER_PATH" ]]; then
+  candidate_timing_marker="$(emit_timing_marker)"
+  if ! rm -f -- "$TIMING_MARKER_PATH"; then
+    set_failure_context deployment readiness activation_failed
+    fail "candidate timing evidence cleanup failed"
+  fi
+  rmdir -- "${TIMING_MARKER_PATH%/*}" 2>/dev/null || true
+  TIMING_MARKER_PATH=""
+fi
+[[ -z "$candidate_timing_marker" ]] || printf '%s\n' "$candidate_timing_marker"
 printf 'RELEASE_DEPLOY schema=1 status=passed class=deployment release_slug=%s source_sha=%s\n' \
   "$release_slug" "$target_sha"
 exit 0

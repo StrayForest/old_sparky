@@ -4198,6 +4198,7 @@ class PlatformReleaseBuildContractTests(unittest.TestCase):
         self.assertIn("profile_switch_recoverable=1", supervisor)
         self.assertIn('failure_reason="runtime_profile_restored"', profile_function)
         self.assertIn("runtime_profile_restored", platform_workflow_remote_dispatch.RELEASE_FAILURE_REASONS[("deployment", "readiness")])
+        self.assertIn("activation_failed", platform_workflow_remote_dispatch.RELEASE_FAILURE_REASONS[("deployment", "readiness")])
         self.assertIn('set_failure_context deployment readiness runtime_profile_identity', profile_function)
         self.assertIn("runtime_profile_identity", platform_workflow_remote_dispatch.RELEASE_FAILURE_REASONS[("deployment", "readiness")])
         self.assertIn("runtime_profile_identity", workflow)
@@ -5351,6 +5352,186 @@ fail 'private stderr must not cross the public channel'
             workflow,
         )
 
+    def _assert_supervisor_opened_gate_proof_accepts_bound_unit_config_contract(self) -> None:
+        supervisor = DEPLOY_SUPERVISOR.read_text(encoding="utf-8")
+        proof_start = supervisor.index('OPENED_GATE_PROOF="$opened_gate_proof"')
+        python_start = supervisor.index(
+            "/usr/bin/python3.12 -I -B - <<'PY' || {", proof_start
+        )
+        body_start = supervisor.index("\n", python_start) + 1
+        body_end = supervisor.index(
+            "\nPY\n  set_failure_context deployment readiness activation_failed",
+            body_start,
+        )
+        validator = supervisor[body_start:body_end]
+
+        sha = "a" * 40
+        slug = f"gha-123456789-1-{sha[:12]}"
+        proof = {
+            "state": "opened",
+            "source_sha": sha,
+            "release_slug": slug,
+            "artifact_sha256": "b" * 64,
+            "candidate_receipt_sha256": "c" * 64,
+            "baseline_ci_receipt_sha256": "d" * 64,
+            "baseline_compatibility_receipt_sha256": "e" * 64,
+            "operation_id": "f" * 32,
+            "closed_receipt_sha256": "1" * 64,
+            "candidate_unit_config_sha256": "2" * 64,
+            "candidate_unit_config_policy": None,
+        }
+        expected_environment = {
+            "EXPECTED_TARGET_SHA": sha,
+            "EXPECTED_RELEASE_SLUG": slug,
+            "EXPECTED_ARCHIVE_SHA256": proof["artifact_sha256"],
+            "EXPECTED_CANDIDATE_RECEIPT_SHA256": proof["candidate_receipt_sha256"],
+            "EXPECTED_BASELINE_CI_RECEIPT_SHA256": proof["baseline_ci_receipt_sha256"],
+            "EXPECTED_BASELINE_COMPATIBILITY_RECEIPT_SHA256": proof[
+                "baseline_compatibility_receipt_sha256"
+            ],
+        }
+
+        def verify(value: dict[str, object]) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [sys.executable, "-I", "-B", "-c", validator],
+                env={
+                    **os.environ,
+                    **expected_environment,
+                    "OPENED_GATE_PROOF": json.dumps(value, separators=(",", ":")),
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=5,
+            )
+
+        for policy in (None, "stable-config-v1", "stable-config-v2"):
+            with self.subTest(policy=policy):
+                result = verify({**proof, "candidate_unit_config_policy": policy})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(result.stderr, "")
+
+        rejected = (
+            {**proof, "candidate_unit_config_sha256": "2" * 63},
+            {**proof, "candidate_unit_config_sha256": "G" * 64},
+            {**proof, "candidate_unit_config_sha256": 2},
+            {**proof, "candidate_unit_config_policy": "stable-config-v3"},
+            {**proof, "candidate_unit_config_policy": True},
+            {key: value for key, value in proof.items() if key != "candidate_unit_config_policy"},
+            {**proof, "unexpected": "rejected"},
+            {**proof, "source_sha": "b" * 40},
+        )
+        for value in rejected:
+            with self.subTest(rejected=value):
+                result = verify(value)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(result.stderr, "")
+
+    def _assert_candidate_gated_success_forwards_validated_timing_marker(self) -> None:
+        supervisor = DEPLOY_SUPERVISOR.read_text(encoding="utf-8")
+        success_start = supervisor.index('OPENED_GATE_PROOF="$opened_gate_proof"')
+        success_end = supervisor.index(
+            "\nset_failure_context deployment readiness runtime_profile_failed",
+            success_start,
+        )
+        success_branch = supervisor[success_start:success_end].replace(
+            "/usr/bin/python3.12 -I -B - <<'PY'",
+            f"{shlex.quote(sys.executable)} -I -B - <<'PY'",
+            1,
+        )
+
+        sha = "a" * 40
+        slug = f"gha-123456789-1-{sha[:12]}"
+        proof = {
+            "state": "opened",
+            "source_sha": sha,
+            "release_slug": slug,
+            "artifact_sha256": "b" * 64,
+            "candidate_receipt_sha256": "c" * 64,
+            "baseline_ci_receipt_sha256": "d" * 64,
+            "baseline_compatibility_receipt_sha256": "e" * 64,
+            "operation_id": "f" * 32,
+            "closed_receipt_sha256": "1" * 64,
+            "candidate_unit_config_sha256": "2" * 64,
+            "candidate_unit_config_policy": "stable-config-v2",
+        }
+        timing_payload = {
+            "schema": 1,
+            "run_id": "123456789",
+            "run_attempt": "1",
+            "source_sha": sha,
+            "release_slug": slug,
+            "operation_id": "f" * 32,
+            "outcome": "passed",
+            "phase_status": "complete",
+            "phases": {
+                "commit": {
+                    "start_at": "2026-12-16T00:00:00+00:00",
+                    "end_at": "2026-12-16T00:00:01+00:00",
+                    "elapsed_ms": 1000,
+                }
+            },
+        }
+        timing_marker = (
+            "RELEASE_PHASE_TIMING schema=1 payload_b64="
+            + base64.b64encode(
+                json.dumps(timing_payload, sort_keys=True, separators=(",", ":")).encode("ascii")
+            ).decode("ascii")
+        )
+        expected_environment = {
+            "EXPECTED_TARGET_SHA": sha,
+            "EXPECTED_RELEASE_SLUG": slug,
+            "EXPECTED_ARCHIVE_SHA256": proof["artifact_sha256"],
+            "EXPECTED_CANDIDATE_RECEIPT_SHA256": proof["candidate_receipt_sha256"],
+            "EXPECTED_BASELINE_CI_RECEIPT_SHA256": proof["baseline_ci_receipt_sha256"],
+            "EXPECTED_BASELINE_COMPATIBILITY_RECEIPT_SHA256": proof[
+                "baseline_compatibility_receipt_sha256"
+            ],
+        }
+
+        with tempfile.TemporaryDirectory(prefix="candidate-success-timing-") as temporary:
+            timing_directory = Path(temporary) / "timing"
+            timing_directory.mkdir(mode=0o700)
+            timing_file = timing_directory / "timing.marker"
+            timing_file.write_text("private test fixture\n", encoding="ascii")
+            fixture = f"""set -euo pipefail
+target_sha={shlex.quote(sha)}
+release_slug={shlex.quote(slug)}
+opened_gate_proof="$TEST_OPENED_GATE_PROOF"
+candidate_archive_sha256={shlex.quote(proof["artifact_sha256"])}
+candidate_gate_receipt_sha256={shlex.quote(proof["candidate_receipt_sha256"])}
+baseline_gate_receipt_sha256={shlex.quote(proof["baseline_ci_receipt_sha256"])}
+baseline_compatibility_receipt_sha256={shlex.quote(proof["baseline_compatibility_receipt_sha256"])}
+TIMING_MARKER_PATH={shlex.quote(str(timing_file))}
+emit_timing_marker() {{ printf '%s\\n' "$TEST_TIMING_MARKER"; }}
+set_failure_context() {{ :; }}
+fail() {{ printf '%s\\n' 'ERROR: deployment failed' >&2; exit 1; }}
+{success_branch}
+"""
+            run_environment = {
+                **os.environ,
+                **expected_environment,
+                "TEST_OPENED_GATE_PROOF": json.dumps(proof, separators=(",", ":")),
+                "TEST_TIMING_MARKER": timing_marker,
+            }
+            forwarded = io.StringIO()
+            with patch.dict(os.environ, run_environment), redirect_stdout(forwarded):
+                status = platform_workflow_remote_dispatch._run_bounded_child(
+                    ["/bin/bash", "-c", fixture],
+                    timeout_seconds=5,
+                    expected_release_marker=("deploy", slug, sha),
+                )
+            self.assertEqual(status, 0)
+            self.assertEqual(
+                forwarded.getvalue(),
+                f"RELEASE_DEPLOY schema=1 status=passed class=deployment release_slug={slug} source_sha={sha}\n"
+                f"{timing_marker}\n",
+            )
+            self.assertFalse(timing_file.exists())
+            self.assertFalse(timing_directory.exists())
+
     def test_supervisor_lock_marker_reports_only_closed_boundary_and_clears_stage(self) -> None:
         supervisor = DEPLOY_SUPERVISOR.read_text(encoding="utf-8")
         marker_start = supervisor.index('failure_class="preflight"')
@@ -6090,6 +6271,24 @@ fail 'private lock detail must not cross the public channel'
         self.assertEqual(output, valid.decode("ascii") + timing_unavailable)
         self.assertNotIn("PRIVATE", output)
 
+        opened_gate_failure = (
+            "RELEASE_DEPLOY schema=1 status=failed class=deployment "
+            "phase=readiness reason=activation_failed "
+            f"release_slug={slug} source_sha={sha}\n"
+        ).encode("ascii")
+        status, output = run_child(opened_gate_failure, 1)
+        self.assertEqual(status, 1)
+        self.assertEqual(
+            output,
+            opened_gate_failure.decode("ascii") + timing_unavailable,
+        )
+        self.assertNotIn("PRIVATE", output)
+
+        wrong_phase_failure = (
+            "RELEASE_DEPLOY schema=1 status=failed class=preflight "
+            "phase=readiness reason=activation_failed "
+            f"release_slug={slug} source_sha={sha}\n"
+        ).encode("ascii")
         rejected = (
             (b"", 7, "missing_marker", 0, 7),
             (
@@ -6099,6 +6298,7 @@ fail 'private lock detail must not cross the public channel'
                 len(valid),
                 1,
             ),
+            (wrong_phase_failure, 1, "invalid_marker", len(wrong_phase_failure), 1),
             (b"malformed PRIVATE child output\n", 3, "invalid_marker", 31, 3),
             (valid + valid, 4, "invalid_marker", len(valid) * 2, 4),
             (
@@ -6129,6 +6329,9 @@ fail 'private lock detail must not cross the public channel'
                 )
                 self.assertNotIn("PRIVATE", output)
                 self.assertNotIn("malformed", output)
+
+        self._assert_supervisor_opened_gate_proof_accepts_bound_unit_config_contract()
+        self._assert_candidate_gated_success_forwards_validated_timing_marker()
 
     def test_cloudflare_failed_oneshot_is_quiescent_only_with_empty_cgroup_contract(
         self,
