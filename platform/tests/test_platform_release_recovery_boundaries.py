@@ -8263,7 +8263,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             + f"quiesce_json() {{ printf '%s\\n' {shlex.quote(json.dumps({'previous_before': str(previous)}, separators=(',', ':')))}; }}\n"
             + f"json_field() {{ printf '%s\\n' {shlex.quote(str(previous))}; }}\n"
             + f"public_gate_receipt_snapshot() {{ printf '%s\\n' {shlex.quote('opened:' + 'a' * 64)}; }}\n"
-            + "verify_unchanged_opened_gate_on_disk() { printf 'disk-proof\\n' >> \"$TEST_ACTIONS\"; }\n"
+            + "DISK_PROOF_COUNT=0; verify_unchanged_opened_gate_on_disk() { DISK_PROOF_COUNT=$((DISK_PROOF_COUNT + 1)); printf 'disk-proof\\n' >> \"$TEST_ACTIONS\"; if [ \"${TEST_DISK_MISMATCH:-0}\" = 1 ] && [ \"$DISK_PROOF_COUNT\" -eq 2 ]; then return 1; fi; }\n"
             + "run_systemctl() { [ \"$1\" = list-jobs ] && return 0; return 3; }\n"
             + "load_quiesce_service_state() { DEADLOCK_API_STATE=active; DEADLOCK_WORKER_STATE=active; DEADLOCK_WEB_STATE=active; CLOUDFLARE_TIMER_STATE=active; DEADLOCK_API_ENABLED=enabled; DEADLOCK_WORKER_ENABLED=enabled; DEADLOCK_WEB_ENABLED=enabled; CLOUDFLARE_TIMER_ENABLED=enabled; }\n"
             + "read_unit_state() { if [ \"$TEST_RUNTIME_MISMATCH\" = 1 ] && [ \"$1\" = deadlock-api ]; then printf inactive; else printf active; fi; }\n"
@@ -8279,6 +8279,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
 
         def run_preclose_recovery(
             *, mismatch: bool = False, new_quiesce: bool = True, pending_marker: str | None = None,
+            disk_mismatch: bool = False,
         ) -> subprocess.CompletedProcess[str]:
             actions = recovery_root / "actions"
             actions.unlink(missing_ok=True)
@@ -8294,6 +8295,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             environment.update({
                 "TEST_ACTIONS": str(actions), "TEST_APP": str(app), "TEST_SHARED": str(shared),
                 "TEST_RUNTIME_MISMATCH": "1" if mismatch else "0",
+                "TEST_DISK_MISMATCH": "1" if disk_mismatch else "0",
             })
             try:
                 return subprocess.run(
@@ -8319,6 +8321,10 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         self.assertEqual(changed_runtime.returncode, 0, changed_runtime.stderr)
         self.assertIn("RESULT=2", changed_runtime.stdout)
         self.assertEqual((recovery_root / "actions").read_text(encoding="ascii").splitlines(), ["disk-proof"])
+        changed_disk = run_preclose_recovery(disk_mismatch=True)
+        self.assertEqual(changed_disk.returncode, 0, changed_disk.stderr)
+        self.assertIn("RESULT=1", changed_disk.stdout)
+        self.assertEqual((recovery_root / "actions").read_text(encoding="ascii").splitlines(), ["disk-proof", "disk-proof"])
         resumed_record = run_preclose_recovery(new_quiesce=False)
         self.assertEqual(resumed_record.returncode, 0, resumed_record.stderr)
         self.assertIn("RESULT=1", resumed_record.stdout)
