@@ -388,9 +388,9 @@ def _verified_installed_candidate_receipt_for_owner(app: Path, *, owner_uid: int
         actual_names = {p.name for p in generation.iterdir()}
         if actual_names != set(expected) | {"manifest.json", "capabilities.txt"}:
             _fail("opened_gate_validation")
-        for name, (source_mode, digest) in expected.items():
+        for name, (_, digest) in expected.items():
             _read_pinned(generation / name, digest=digest, limit=4 * 1024 * 1024,
-                         mode=0o555 if source_mode == 0o755 else 0o444,
+                         mode=0o555,
                          owner_uid=owner_uid, owner_gid=owner_gid)
         _read_pinned(generation / "manifest.json", digest=None, limit=128 * 1024, mode=0o444,
                      owner_uid=owner_uid, owner_gid=owner_gid)
