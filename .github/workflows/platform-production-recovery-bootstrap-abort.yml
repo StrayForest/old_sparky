@@ -866,7 +866,7 @@ jobs:
             *) exit 1 ;;
           esac
           if ! remote_stage="$(
-            timeout --foreground 300s ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=2 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$SSH_DIR/known_hosts" -i "$SSH_DIR/id_ed25519" "$PROD_SSH_USER@$PROD_SSH_HOST" "bash -s" <<'REMOTE'
+            timeout --foreground 300s ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=2 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$SSH_DIR/known_hosts" -i "$SSH_DIR/id_ed25519" "$PROD_SSH_USER@$PROD_SSH_HOST" "bash -s" 2>"$RUNNER_TEMP/maintenance-action.stderr" <<'REMOTE'
           set -Eeuo pipefail
           umask 077
           test "$(id -u)" -eq 0
@@ -890,11 +890,8 @@ jobs:
           PY
           printf '%s\n' "$stage"
           REMOTE
-          )" 2>"$RUNNER_TEMP/maintenance-action.stderr"; then
+          )"; then
             emit_reset_diagnostic ssh_stage_create remote_stage_unavailable unknown false false
-            if [[ "$ACTION" != reset_maintenance_failed ]]; then
-              cat "$RUNNER_TEMP/maintenance-action.stderr" >&2 || true
-            fi
             exit 1
           fi
           if [[ ! "$remote_stage" =~ ^/tmp/oldsparky-recovery-bootstrap\.[A-Za-z0-9]{6}$ ]]; then
@@ -960,7 +957,7 @@ jobs:
           }
           trap cleanup_remote_stage EXIT
 
-          timeout --foreground 300s ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=2 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$SSH_DIR/known_hosts" -i "$SSH_DIR/id_ed25519" "$PROD_SSH_USER@$PROD_SSH_HOST" "bash -s -- '$remote_stage'" <<'REMOTE'
+          if ! timeout --foreground 300s ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=2 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$SSH_DIR/known_hosts" -i "$SSH_DIR/id_ed25519" "$PROD_SSH_USER@$PROD_SSH_HOST" "bash -s -- '$remote_stage'" 2>"$RUNNER_TEMP/maintenance-action.stderr" <<'REMOTE'
           set -Eeuo pipefail
           umask 077
           stage="$1"
@@ -989,11 +986,12 @@ jobs:
           os.close(fd)
           PY
           REMOTE
+          then
+            emit_reset_diagnostic bundle_destination remote_stage_unavailable unknown false false
+            exit 1
+          fi
           if ! timeout --foreground 300s scp -F /dev/null -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=2 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$SSH_DIR/known_hosts" -i "$SSH_DIR/id_ed25519" "$BUNDLE" "$PROD_SSH_USER@$PROD_SSH_HOST:$remote_bundle" 2>"$RUNNER_TEMP/maintenance-action.stderr"; then
             emit_reset_diagnostic bundle_transfer bundle_transfer_failed unknown false false
-            if [[ "$ACTION" != reset_maintenance_failed ]]; then
-              cat "$RUNNER_TEMP/maintenance-action.stderr" >&2 || true
-            fi
             exit 1
           fi
           set +e

@@ -266,6 +266,128 @@ class P12SidecarDispositionTests(unittest.TestCase):
                 ],
             )
 
+    def _assert_runner_early_failure_stderr_is_private(self):
+        workflow = (
+            Path(__file__).parents[2]
+            / ".github/workflows/platform-production-recovery-bootstrap-abort.yml"
+        ).read_text(encoding="utf-8")
+        lines = workflow.splitlines()
+        step_start = next(
+            index for index, line in enumerate(lines)
+            if line.strip() == "- name: Execute one exact signed recovery capability"
+        )
+        run_start = next(
+            index for index in range(step_start, len(lines))
+            if lines[index].strip() == "run: |"
+        )
+        step_end = next(
+            index for index in range(run_start + 1, len(lines))
+            if lines[index].startswith("      - name:")
+        )
+        runner_script = textwrap.dedent("\n".join(lines[run_start + 1:step_end]))
+        with tempfile.TemporaryDirectory(prefix="p12-reset-runner-stderr-") as temporary:
+            root = Path(temporary)
+            runner_temp = root / "runner-temp"
+            runner_temp.mkdir()
+            ssh_dir = root / "ssh"
+            ssh_dir.mkdir()
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            counter = root / "timeout-count"
+            timeout_stub = fake_bin / "timeout"
+            timeout_stub.write_text(
+                "#!/bin/sh\n"
+                "set -eu\n"
+                "shift 2\n"
+                "command_name=\"$1\"\n"
+                "if [ \"$command_name\" = ssh ]; then\n"
+                "  count=0\n"
+                "  if [ -f \"$TIMEOUT_COUNT\" ]; then read -r count < \"$TIMEOUT_COUNT\"; fi\n"
+                "  count=$((count + 1))\n"
+                "  printf '%s\\n' \"$count\" > \"$TIMEOUT_COUNT\"\n"
+                "  if [ \"$count\" -eq 1 ] && [ \"$FAIL_STAGE\" = ssh_stage ]; then\n"
+                "    printf 'SENTINEL_PRIVATE_SSH_ERROR\\n' >&2\n"
+                "    exit 255\n"
+                "  fi\n"
+                "  if [ \"$count\" -eq 2 ] && [ \"$FAIL_STAGE\" = bundle_destination ]; then\n"
+                "    printf 'SENTINEL_PRIVATE_SSH_ERROR\\n' >&2\n"
+                "    exit 255\n"
+                "  fi\n"
+                "  if [ \"$count\" -eq 1 ]; then printf '/tmp/oldsparky-recovery-bootstrap.ABC123\\n'; fi\n"
+                "  exit 0\n"
+                "fi\n"
+                "if [ \"$command_name\" = scp ]; then\n"
+                "  printf 'SENTINEL_PRIVATE_SCP_ERROR\\n' >&2\n"
+                "  exit 1\n"
+                "fi\n"
+                "exit 97\n",
+                encoding="ascii",
+            )
+            timeout_stub.chmod(0o700)
+            base_environment = {
+                "PATH": f"{fake_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                "RUNNER_TEMP": str(runner_temp),
+                "SSH_DIR": str(ssh_dir),
+                "PROD_SSH_HOST": "synthetic.invalid",
+                "PROD_SSH_USER": "synthetic",
+                "BUNDLE": str(root / "synthetic-bundle.zip"),
+                "BUNDLE_SHA": "a" * 64,
+                "SOURCE_SHA": "b" * 40,
+                "SECURITY_RUN_ID": "101",
+                "SECURITY_RUN_ATTEMPT": "1",
+                "RECOVERY_RUN_ID": "102",
+                "RECOVERY_RUN_ATTEMPT": "1",
+                "RECOVERY_JOB_ID": "103",
+                "RECOVERY_WORKFLOW_SHA": "c" * 40,
+                "ROUTE_DIGEST": "d" * 64,
+                "ACTION": "reset_maintenance_failed",
+                "ACTION_CONFIRMATION": "ACKNOWLEDGE-MAINTENANCE-CURRENT-STATE",
+                "EVIDENCE_SHA256": "e" * 64,
+                "CAPTURE_TRANSACTION_STATE": "p12_sidecar_only",
+                "CAPTURE_SIDECAR_SHA256": "7592bf30f522dd5ad0cdcc8dba0a99a73c16f4e31e16aa924dda307a93f11487",
+                "CAPTURE_TIMER_CATCHUP_GUARD": "passed",
+                "CAPTURE_RECEIPT_DIR": str(root / "capture-receipt"),
+                "CAPTURE_RUN_ID": "104",
+                "CAPTURE_RUN_ATTEMPT": "1",
+                "ACTION_RUN_ID": "105",
+                "ACTION_RUN_ATTEMPT": "1",
+                "TIMEOUT_COUNT": str(counter),
+            }
+            expected_by_stage = {
+                "ssh_stage": (
+                    "MAINTENANCE_RESET schema=1 status=diagnostic stage=ssh_stage_create "
+                    "error_code=remote_stage_unavailable acknowledgement_may_exist=unknown "
+                    "acknowledgement_write_started=false reset_command_started=false private=true"
+                ),
+                "bundle_destination": (
+                    "MAINTENANCE_RESET schema=1 status=diagnostic stage=bundle_destination "
+                    "error_code=remote_stage_unavailable acknowledgement_may_exist=unknown "
+                    "acknowledgement_write_started=false reset_command_started=false private=true"
+                ),
+                "bundle_transfer": (
+                    "MAINTENANCE_RESET schema=1 status=diagnostic stage=bundle_transfer "
+                    "error_code=bundle_transfer_failed acknowledgement_may_exist=unknown "
+                    "acknowledgement_write_started=false reset_command_started=false private=true"
+                ),
+            }
+            for fail_stage, expected_marker in expected_by_stage.items():
+                counter.unlink(missing_ok=True)
+                environment = {
+                    **base_environment,
+                    "FAIL_STAGE": fail_stage,
+                }
+                result = subprocess.run(
+                    ["/bin/bash", "-euo", "pipefail", "-c", runner_script],
+                    env=environment,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                    timeout=5,
+                )
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertEqual(result.stderr.strip(), expected_marker)
+                self.assertNotIn("SENTINEL_PRIVATE", result.stderr)
+
     def _assert_p12_execstart_contract(self):
         from tools import platform_maintenance_failure_evidence as maintenance
 
@@ -346,6 +468,7 @@ class P12SidecarDispositionTests(unittest.TestCase):
         from tools import platform_production_classifier_artifact as artifact_classifier
         self._assert_reset_failure_diagnostic()
         self._assert_reset_workflow_diagnostics_and_fixed_argv()
+        self._assert_runner_early_failure_stderr_is_private()
         self._assert_p12_execstart_contract()
 
         for name, count, digest in (
