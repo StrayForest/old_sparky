@@ -71,6 +71,8 @@ RECOVERY_BOOTSTRAP_PATCH_FILES = frozenset(
         "platform/tests/test_platform_host_tools_bundle.py",
         "platform/tests/test_platform_db.py",
         "platform/tests/test_platform_recovery_bootstrap.py",
+        "platform/tests/test_platform_p12_installed_tools.py",
+        "platform/tests/test_platform_p12_sidecar_disposition.py",
         "platform/tests/test_platform_recovery_workflow_caller.py",
         "platform/tests/test_platform_secret_artifact_boundary.py",
         "platform/tests/test_platform_release_audit_hardening.py",
@@ -97,6 +99,8 @@ RECOVERY_BOOTSTRAP_PATCH_FILES = frozenset(
         "platform/tools/platform_production_classifier_artifact.py",
         "platform/tools/platform_recovery_bootstrap.py",
         "platform/tools/platform_maintenance_failure_evidence.py",
+        "platform/tools/platform_p12_predecessor_attestation.py",
+        "platform/tools/platform_p12_sidecar_disposition.py",
         "platform/tools/platform_decrypt_maintenance_evidence.py",
         "platform/tools/platform_release_retention.py",
         "platform/tools/platform_ssr_capacity_diagnostic.py",
@@ -121,9 +125,9 @@ RECOVERY_BOOTSTRAP_PATCH_FILES = frozenset(
         "platform/python_packages/platform_infra/db.py",
     }
 )
-RECOVERY_BOOTSTRAP_PATCH_FILE_COUNT = 75
+RECOVERY_BOOTSTRAP_PATCH_FILE_COUNT = 79
 RECOVERY_BOOTSTRAP_PATCH_FILE_DIGEST = (
-    "ba5063ed93ef7a120af8207b1b2cd02588d5e61b7cb07d91f58fae5afe3fb8e5"
+    "f5be0f9518cdbedcb66067dcc362ed4e95a8cece93f22bdfc1bc672ca97a8e73"
 )
 
 # These paths are deliberately present in the recovery route allowlist but are
@@ -7438,11 +7442,12 @@ class MaintenanceFailureEvidenceTests(unittest.TestCase):
             output = self._evidence_path(app, source_sha="b" * 40)
             unit = self._properties(maintenance_evidence.UNIT)
             unit.update({
-                "Result": "exit-code", "ExecMainCode": "1", "ExecMainStatus": "1",
+                "ActiveState": "failed", "SubState": "failed", "Result": "exit-code",
+                "ExecMainCode": "1", "ExecMainStatus": "1", "MainPID": "0",
                 "UnitFileState": "static",
             })
             timer = self._properties(maintenance_evidence.TIMER)
-            timer.update({"ActiveState": "active", "UnitFileState": "enabled"})
+            timer.update({"ActiveState": "active", "SubState": "waiting", "UnitFileState": "enabled"})
             current_unit = dict(unit)
             current_timer = dict(timer)
             commands: list[list[str]] = []

@@ -3,7 +3,6 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
-import shutil
 import subprocess
 import tempfile
 import unittest
@@ -47,6 +46,9 @@ class P12SidecarDispositionTests(unittest.TestCase):
         next_step = next(i for i in range(start + 1, len(lines)) if lines[i].startswith("      - name:"))
         env_lines = lines[start:next_step]
         self.assertIn("          RECOVERY_SOURCE_SHA: ${{ github.sha }}", env_lines)
+        workflow_text = "\n".join(lines)
+        self.assertNotIn("actions/checkout@", workflow_text)
+        self.assertNotIn("GITHUB_WORKSPACE/recovery-source", workflow_text)
         run = next(index for index in range(start, len(lines)) if lines[index] == "        run: |")
         script_lines = []
         for line in lines[run + 1:]:
@@ -59,13 +61,11 @@ class P12SidecarDispositionTests(unittest.TestCase):
             runner_temp = root / "runner"
             runner_temp.mkdir()
             workspace = root / "workspace"
-            helper = workspace / "recovery-source/platform/tools/platform_p12_sidecar_disposition.py"
-            helper.parent.mkdir(parents=True)
-            shutil.copyfile(TOOL, helper)
+            workspace.mkdir()
             (runner_temp / "platform-p12-sidecar-marker.txt").write_text(marker(), encoding="ascii")
-            env = os.environ.copy()
+            env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
             env.update({
-                "RUNNER_TEMP": str(runner_temp), "GITHUB_WORKSPACE": str(workspace),
+                "RUNNER_TEMP": str(runner_temp),
                 "GITHUB_RUN_ID": "7001", "GITHUB_RUN_ATTEMPT": "1",
                 "RECOVERY_SOURCE_SHA": "c" * 40, "SECURITY_RUN_ID": "7002", "SECURITY_RUN_ATTEMPT": "1",
                 "RECOVERY_BUILD_RUN_ID": "7003", "RECOVERY_BUILD_RUN_ATTEMPT": "2", "RECOVERY_BUILD_JOB_ID": "7004",
@@ -81,6 +81,18 @@ class P12SidecarDispositionTests(unittest.TestCase):
             receipt_path = runner_temp / "platform-p12-sidecar-receipt/public-open-receipt.json"
             receipt = json.loads(receipt_path.read_text(encoding="ascii"))
             self.assertEqual(set(receipt), set(MODULE.FIELDS))
+            expected_provenance = provenance()
+            expected_provenance.update({
+                "recovery_source_sha": "c" * 40,
+                "security_run_id": "7002", "security_run_attempt": "1",
+                "recovery_build_run_id": "7003", "recovery_build_run_attempt": "2", "recovery_build_job_id": "7004",
+                "publisher_run_id": "7005", "publisher_run_attempt": "1", "publisher_job_id": "7006",
+                "publisher_bundle_artifact_id": "7007", "publisher_bundle_artifact_sha256": "d" * 64,
+                "bundle_name": "bundle.zip", "bundle_artifact_sha256": "e" * 64,
+                "baseline_evidence_artifact_id": "7008", "baseline_evidence_artifact_sha256": "f" * 64,
+                "baseline_evidence_artifact_name": "platform-p12-baseline-evidence-7001-1",
+            })
+            self.assertEqual(receipt, MODULE.build_receipt(marker(), expected_provenance))
             self.assertEqual(receipt["recovery_source_sha"], "c" * 40)
             self.assertEqual(receipt["recovery_build_run_id"], "7003")
             self.assertEqual(receipt["baseline_evidence_artifact_name"], "platform-p12-baseline-evidence-7001-1")

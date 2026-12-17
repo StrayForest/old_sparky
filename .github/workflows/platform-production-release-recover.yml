@@ -762,14 +762,6 @@ jobs:
             echo "publisher_run_id=$PUBLISHER_RUN_ID"
             echo "publisher_run_attempt=$PUBLISHER_RUN_ATTEMPT"
           } >> "$GITHUB_OUTPUT"
-      - name: Check out the exact reviewed recovery workflow source
-        if: ${{ inputs.recovery_action == 'retire_committed_systemd_sidecar' }}
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          ref: ${{ github.sha }}
-          path: recovery-source
-          fetch-depth: 1
-          persist-credentials: false
       - name: Validate optional pinned private-failure recipient before production access
         id: runtime_failure_recipient
         if: ${{ inputs.recovery_action == 'recover_pending' && inputs.recipient_certificate_b64 != '' }}
@@ -2144,9 +2136,98 @@ jobs:
               json.dump(values, stream, sort_keys=True, separators=(",", ":"))
               stream.write("\n")
           PY
-          /usr/bin/python3 -I -B "$GITHUB_WORKSPACE/recovery-source/platform/tools/platform_p12_sidecar_disposition.py" \
-            "$RUNNER_TEMP/platform-p12-sidecar-marker.txt" \
-            "$receipt_dir/provenance.json" "$receipt_dir/public-open-receipt.json"
+          # Keep this closed serializer in the trusted workflow so the SSH-secret job never checks out or imports candidate code.
+          /usr/bin/python3 -I -B - "$RUNNER_TEMP/platform-p12-sidecar-marker.txt" \
+            "$receipt_dir/provenance.json" "$receipt_dir/public-open-receipt.json" <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          p12 = {
+              "source_sha": "58834e2eb0c37330e61b5fdab78aac9f7a1d539e",
+              "deploy_run_id": "49951423152",
+              "deploy_run_attempt": "1",
+              "release_slug": "gha-49951423152-1-58834e2eb0c3",
+              "install_operation_id": "4dd02fa0361349498db4239059a2a7c6",
+              "gate_operation_id": "bb80a1d6b8b925d5d1f9454991e9e392",
+              "observed_pre_resume_transaction_sha256": "ca7017db7ef1b055b8a22709cc067af360e025f75f325ad16d9ae397f1bf9b35",
+              "sidecar_sha256": "7592bf30f522dd5ad0cdcc8dba0a99a73c16f4e31e16aa924dda307a93f11487",
+          }
+          receipt_fields = (
+              "schema kind status write_performed reason action source_sha deploy_run_id deploy_run_attempt release_slug "
+              "install_operation_id gate_operation_id observed_pre_resume_transaction_sha256 sidecar_sha256 disposition_sha256 "
+              "recovery_source_sha recovery_run_id recovery_run_attempt confirmation security_run_id security_run_attempt recovery_build_run_id "
+              "recovery_build_run_attempt recovery_build_job_id publisher_run_id publisher_run_attempt publisher_job_id "
+              "publisher_bundle_artifact_id publisher_bundle_artifact_sha256 bundle_name bundle_artifact_sha256 "
+              "baseline_evidence_artifact_id baseline_evidence_artifact_sha256 baseline_evidence_artifact_name workflow_conclusion_attested"
+          ).split()
+          marker_pattern = re.compile(
+              r"^RELEASE_SYSTEMD_SIDECAR schema=1 status=(archived|already_archived) write_performed=(true|false) "
+              r"reason=committed_p12_resume source_sha=([0-9a-f]{40}) run_id=([1-9][0-9]*) run_attempt=([1-9][0-9]*) "
+              r"release_slug=([A-Za-z0-9][A-Za-z0-9._-]{0,179}) recovery_run_id=([1-9][0-9]*) "
+              r"recovery_run_attempt=([1-9][0-9]*) install_operation_id=([0-9a-f]{32}) gate_operation_id=([0-9a-f]{32}) "
+              r"observed_pre_resume_transaction_sha256=([0-9a-f]{64}) sidecar_sha256=([0-9a-f]{64}) disposition_sha256=([0-9a-f]{64})$"
+          )
+          marker_text = Path(sys.argv[1]).read_text(encoding="ascii")
+          marker_lines = [line for line in marker_text.splitlines() if line.startswith("RELEASE_SYSTEMD_SIDECAR ")]
+          if len(marker_lines) != 1:
+              raise SystemExit("expected exactly one sidecar disposition marker")
+          match = marker_pattern.fullmatch(marker_lines[0])
+          if match is None:
+              raise SystemExit("sidecar disposition marker is invalid")
+          status, write, source, run_id, attempt, slug, recovery_id, recovery_attempt, install, gate, tx, sidecar, disposition_sha = match.groups()
+          if (status, write) not in (("archived", "true"), ("already_archived", "false")):
+              raise SystemExit("sidecar disposition status/write pair is invalid")
+          observed = dict(zip(
+              ("source_sha", "deploy_run_id", "deploy_run_attempt", "release_slug", "install_operation_id", "gate_operation_id", "observed_pre_resume_transaction_sha256", "sidecar_sha256"),
+              (source, run_id, attempt, slug, install, gate, tx, sidecar),
+          ))
+          if observed != p12:
+              raise SystemExit("sidecar disposition does not match fixed P12 identity")
+          provenance = json.loads(Path(sys.argv[2]).read_text(encoding="ascii"))
+          if (not isinstance(provenance, dict)
+                  or any(not isinstance(key, str) or not isinstance(value, str) for key, value in provenance.items())
+                  or set(provenance) != set(receipt_fields) - set(p12) - {"schema", "kind", "status", "write_performed", "reason", "disposition_sha256"}):
+              raise SystemExit("receipt provenance fields are not closed")
+          if provenance.get("recovery_run_id") != recovery_id or provenance.get("recovery_run_attempt") != recovery_attempt:
+              raise SystemExit("recovery run identity does not match marker")
+          if re.fullmatch(r"[0-9a-f]{40}", provenance.get("recovery_source_sha", "")) is None:
+              raise SystemExit("recovery workflow source identity is invalid")
+          if (provenance.get("action") != "retire_committed_systemd_sidecar"
+                  or provenance.get("confirmation") != "RETIRE-P12-COMMITTED-SYSTEMD-SIDECAR"
+                  or provenance.get("workflow_conclusion_attested") != "false"):
+              raise SystemExit("recovery action, confirmation, or conclusion field is invalid")
+          if (re.fullmatch(r"[1-9][0-9]{0,31}", provenance.get("baseline_evidence_artifact_id", "")) is None
+                  or re.fullmatch(r"[0-9a-f]{64}", provenance.get("baseline_evidence_artifact_sha256", "")) is None
+                  or provenance.get("baseline_evidence_artifact_name") != f"platform-p12-baseline-evidence-{recovery_id}-{recovery_attempt}"):
+              raise SystemExit("baseline evidence artifact identity is invalid")
+          if re.fullmatch(r"[0-9a-f]{64}", disposition_sha) is None:
+              raise SystemExit("disposition digest is invalid")
+          receipt = {
+              "schema": 1,
+              "kind": "platform-p12-sidecar-disposition",
+              "status": status,
+              "write_performed": write == "true",
+              "reason": "committed_p12_resume",
+              "action": "retire_committed_systemd_sidecar",
+              **p12,
+              "disposition_sha256": disposition_sha,
+              **provenance,
+          }
+          if set(receipt) != set(receipt_fields):
+              raise SystemExit("receipt schema is not closed")
+          if any(key not in {"schema", "write_performed"} and (not isinstance(value, str) or not value) for key, value in receipt.items()):
+              raise SystemExit("receipt contains an empty or non-text value")
+          data = (json.dumps(receipt, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n").encode("ascii")
+          target = Path(sys.argv[3])
+          fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+          with os.fdopen(fd, "wb") as stream:
+              stream.write(data)
+              stream.flush()
+              os.fsync(stream.fileno())
+          PY
 
       - name: Upload P12 sidecar disposition receipt
         if: ${{ success() && inputs.recovery_action == 'retire_committed_systemd_sidecar' }}
