@@ -4,9 +4,11 @@ import hashlib
 import importlib.util
 import json
 import os
+import shlex
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 TOOL = Path(__file__).parents[1] / "tools" / "platform_p12_sidecar_disposition.py"
@@ -40,10 +42,85 @@ def provenance():
 
 
 class P12SidecarDispositionTests(unittest.TestCase):
+    def _assert_p12_execstart_contract(self):
+        from tools import platform_maintenance_failure_evidence as maintenance
+
+        timer_values = {
+            "Id": maintenance.TIMER,
+            "FragmentPath": str(maintenance.P12_TIMER_FRAGMENT),
+            "DropInPaths": "",
+            "NeedDaemonReload": "no",
+            "LoadState": "loaded",
+            "ActiveState": "active",
+            "SubState": "waiting",
+            "Unit": maintenance.UNIT,
+            "UnitFileState": "enabled",
+            "Persistent": "yes",
+            "RandomizedDelayUSec": "30min",
+            "AccuracyUSec": "1min",
+            "TimersCalendar": "{ OnCalendar=*-*-* 04:15:00 ; next_elapse=Fri 2026-12-18 04:21:35 EET }",
+            "NextElapseUSecMonotonic": "0",
+        }
+        service_values = {
+            "Id": maintenance.UNIT,
+            "FragmentPath": str(maintenance.P12_SERVICE_FRAGMENT),
+            "DropInPaths": "",
+            "NeedDaemonReload": "no",
+            "LoadState": "loaded",
+            "UnitFileState": "static",
+        }
+        service_values["ExecStart"] = (
+            f"{{ path={maintenance.P12_SERVICE_EXEC_ARGV[0]} ; argv[]="
+            f"{shlex.join(maintenance.P12_SERVICE_EXEC_ARGV)} ; ignore_errors=no ; "
+            "start_time=[Thu 2026-12-17 00:00:00 EET] ; "
+            "stop_time=[Thu 2026-12-17 00:00:01 EET] ; pid=12345 ; "
+            "code=exited ; status=1 }"
+        )
+
+        def property_result(values, names):
+            stdout = "".join(
+                f"{name}={values[name]}\n" for name in names if name in values
+            ).encode("utf-8")
+            return subprocess.CompletedProcess(
+                args=["systemctl", "show"], returncode=0, stdout=stdout, stderr=b"",
+            )
+
+        timer_result = property_result(timer_values, maintenance.P12_TIMER_CONFIG_PROPERTIES)
+
+        def assert_contract(service):
+            service_result = property_result(service, maintenance.P12_SERVICE_CONFIG_PROPERTIES)
+            with mock.patch.object(maintenance, "_run", side_effect=[timer_result, service_result]), \
+                    mock.patch.object(maintenance, "_p12_unit_fragment_sha256"):
+                maintenance._require_p12_timer_contract()
+
+        # This matches the sampled ` ; ` systemd delimiters; dynamic values
+        # are sanitized while the exact command and tuple shape stay fixed.
+        assert_contract(service_values)
+        self.assertTrue(maintenance._p12_exec_start_contract_valid(service_values["ExecStart"]))
+
+        invalid_cases = {
+            "altered command argv": {
+                **service_values,
+                "ExecStart": service_values["ExecStart"].replace("--backup-keep 1", "--backup-keep 2"),
+            },
+            "altered service unit path": {
+                **service_values,
+                "FragmentPath": "/etc/systemd/system/unexpected-maintenance.service",
+            },
+            "missing canonical delimiter": {
+                **service_values,
+                "ExecStart": service_values["ExecStart"].replace("] ; stop_time=", "] stop_time="),
+            },
+        }
+        for label, service in invalid_cases.items():
+            with self.subTest(execstart_case=label), self.assertRaises(maintenance.EvidenceError):
+                assert_contract(service)
+
     def test_p12_recovery_route_stays_signed_non_deployable_and_cumulative_noop(self):
         from tools import platform_ci_classifier as classifier
         from tools import platform_deploy_baseline as baseline
         from tools import platform_production_classifier_artifact as artifact_classifier
+        self._assert_p12_execstart_contract()
 
         for name, count, digest in (
             (
@@ -120,6 +197,26 @@ class P12SidecarDispositionTests(unittest.TestCase):
         )
         self.assertEqual(
             baseline.validate_cumulative_reconcile_route(p12_cumulative),
+            {"no_op": True, "runtime_required": False},
+        )
+
+        # Exact follow-up range for the systemd serialization correction.
+        p12_execstart_paths = [
+            "platform/tools/platform_maintenance_failure_evidence.py",
+            "platform/tests/test_platform_recovery_bootstrap.py",
+            "platform/tests/test_platform_p12_sidecar_disposition.py",
+        ]
+        p12_execstart_route = classifier.classify(
+            p12_execstart_paths, event="push", target_sha="f" * 40, branch="dev"
+        )
+        self.assertEqual(p12_execstart_route["reason"], classifier.RECOVERY_BOOTSTRAP_REASON)
+        self.assertFalse(p12_execstart_route["deployable"])
+        self.assertFalse(p12_execstart_route["fallback"])
+        p12_execstart_cumulative = baseline.classify_cumulative_baseline(
+            p12_execstart_route, p12_execstart_paths, expected_target_sha="f" * 40
+        )
+        self.assertEqual(
+            baseline.validate_cumulative_reconcile_route(p12_execstart_cumulative),
             {"no_op": True, "runtime_required": False},
         )
 

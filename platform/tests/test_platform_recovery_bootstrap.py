@@ -7301,10 +7301,25 @@ class MaintenanceFailureEvidenceTests(unittest.TestCase):
                 "ExecStart": (
                     f"{{ path={maintenance_evidence.P12_SERVICE_EXEC_ARGV[0]} ; argv[]="
                     f"{shlex.join(maintenance_evidence.P12_SERVICE_EXEC_ARGV)} ; ignore_errors=no ; "
-                    "start_time=[Thu 2026-12-17 04:27:48 EET] "
-                    "stop_time=[Thu 2026-12-17 04:27:49 EET] pid=2623291 code=exited status=1 }"
+                    "start_time=[Tue 2026-01-06 01:02:03 UTC] ; "
+                    "stop_time=[Tue 2026-01-06 01:02:04 UTC] ; pid=1234 ; "
+                    "code=exited ; status=1 }"
                 ),
             }
+            self.assertTrue(
+                maintenance_evidence._p12_exec_start_contract_valid(
+                    service_properties["ExecStart"]
+                )
+            )
+            reset_exec_start = service_properties["ExecStart"].replace(
+                "status=1 }", "status=0 }",
+            )
+            self.assertTrue(maintenance_evidence._p12_exec_start_contract_valid(reset_exec_start))
+            self.assertFalse(
+                maintenance_evidence._p12_exec_start_contract_valid(
+                    service_properties["ExecStart"].replace(" ; pid=", " pid=")
+                )
+            )
 
             def result(properties: dict[str, str], argv: list[str]) -> subprocess.CompletedProcess[bytes]:
                 raw = "".join(f"{key}={value}\n" for key, value in properties.items()).encode("utf-8")

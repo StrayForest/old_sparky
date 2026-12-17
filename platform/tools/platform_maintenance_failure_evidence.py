@@ -545,6 +545,22 @@ def _p12_unit_fragment_sha256(path: Path, expected_digest: str) -> None:
         raise EvidenceError("fixed P12 systemd fragment is unavailable") from exc
 
 
+def _p12_exec_start_contract_valid(exec_start: str) -> bool:
+    """Validate the exact P12 ExecStart argv and systemd's closed status tuple."""
+    expected_exec = (
+        f"{{ path={P12_SERVICE_EXEC_ARGV[0]} ; argv[]="
+        f"{shlex.join(P12_SERVICE_EXEC_ARGV)} ; ignore_errors=no ; "
+    )
+    if not exec_start.startswith(expected_exec):
+        return False
+    dynamic_exec_state = exec_start[len(expected_exec):]
+    return re.fullmatch(
+        r"start_time=\[[^\]\r\n]{1,128}\] ; stop_time=\[[^\]\r\n]{1,128}\] ; "
+        r"pid=[0-9]+ ; code=[A-Za-z_-]{1,32} ; status=-?[0-9]+ \}",
+        dynamic_exec_state,
+    ) is not None
+
+
 def _require_p12_timer_contract() -> None:
     """Bind the persistent timer and its target to the reviewed P12 units."""
     timer_result = _run(
@@ -591,20 +607,10 @@ def _require_p12_timer_contract() -> None:
         "NextElapseUSecMonotonic": "0",
     }:
         raise EvidenceError("fixed P12 maintenance timer properties are unsupported")
-    expected_exec = (
-        f"{{ path={P12_SERVICE_EXEC_ARGV[0]} ; argv[]="
-        f"{shlex.join(P12_SERVICE_EXEC_ARGV)} ; ignore_errors=no ; "
-    )
-    exec_start = service["ExecStart"]
-    dynamic_exec_state = exec_start[len(expected_exec):] if exec_start.startswith(expected_exec) else ""
     if (service["Id"] != UNIT or service["FragmentPath"] != str(P12_SERVICE_FRAGMENT)
             or service["DropInPaths"] != "" or service["NeedDaemonReload"] != "no"
             or service["LoadState"] != "loaded" or service["UnitFileState"] != "static"
-            or re.fullmatch(
-                r"start_time=\[[^\]\r\n]{1,128}\] stop_time=\[[^\]\r\n]{1,128}\] "
-                r"pid=[0-9]+ code=[A-Za-z_-]{1,32} status=-?[0-9]+ \}",
-                dynamic_exec_state,
-            ) is None):
+            or not _p12_exec_start_contract_valid(service["ExecStart"])):
         raise EvidenceError("fixed P12 maintenance service properties are unsupported")
     _p12_unit_fragment_sha256(P12_TIMER_FRAGMENT, P12_TIMER_FRAGMENT_SHA256)
     _p12_unit_fragment_sha256(P12_SERVICE_FRAGMENT, P12_SERVICE_FRAGMENT_SHA256)
