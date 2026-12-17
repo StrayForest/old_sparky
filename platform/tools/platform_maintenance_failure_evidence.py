@@ -126,6 +126,128 @@ DIAGNOSTIC_CODES = {
     "capture_guard": "capture_guard_failed",
 }
 
+RESET_DIAGNOSTIC_STAGES = {
+    "helper_input",
+    "evidence_validation",
+    "release_validation",
+    "timer_validation",
+    "acknowledgement_validation",
+    "acknowledgement_prepare",
+    "reset_precondition",
+    "acknowledgement_pending",
+    "reset_command",
+    "reset_postcondition",
+    "acknowledgement_update",
+    "timer_restore",
+    "acknowledgement_complete",
+}
+RESET_DIAGNOSTIC_CODES = {
+    "root_required",
+    "evidence_path_invalid",
+    "evidence_invalid",
+    "release_state_changed",
+    "receipt_state_changed",
+    "transaction_state_changed",
+    "candidate_identity_changed",
+    "timer_state_changed",
+    "timer_deadline_changed",
+    "acknowledgement_invalid",
+    "preconditions_changed",
+    "unit_state_changed",
+    "reset_outcome_uncertain",
+    "reset_command_failed",
+    "reset_postcondition_failed",
+    "timer_restore_failed",
+    "systemd_properties_unavailable",
+    "systemd_jobs_unavailable",
+    "cgroup_unavailable",
+    "host_identity_unavailable",
+    "io_error",
+    "guard_failed",
+}
+RESET_STAGE_DEFAULT_CODES = {
+    "helper_input": "evidence_path_invalid",
+    "evidence_validation": "evidence_invalid",
+    "release_validation": "release_state_changed",
+    "timer_validation": "timer_state_changed",
+    "acknowledgement_validation": "acknowledgement_invalid",
+    "acknowledgement_prepare": "preconditions_changed",
+    "reset_precondition": "preconditions_changed",
+    "acknowledgement_pending": "acknowledgement_invalid",
+    "reset_command": "reset_command_failed",
+    "reset_postcondition": "reset_postcondition_failed",
+    "acknowledgement_update": "acknowledgement_invalid",
+    "timer_restore": "timer_restore_failed",
+    "acknowledgement_complete": "acknowledgement_invalid",
+}
+
+
+def _reset_diagnostic_code(error: BaseException, stage: str) -> str:
+    if isinstance(error, OSError):
+        return "io_error"
+    message = str(error)
+    prefixes = (
+        ("maintenance reset requires root", "root_required"),
+        ("maintenance evidence path", "evidence_path_invalid"),
+        ("maintenance evidence", "evidence_invalid"),
+        ("fixed P12 maintenance evidence", "evidence_invalid"),
+        ("ordinary maintenance evidence", "evidence_invalid"),
+        ("release pointers", "release_state_changed"),
+        ("release receipts", "receipt_state_changed"),
+        ("release transaction", "transaction_state_changed"),
+        ("fixed P12 release identity", "candidate_identity_changed"),
+        ("release candidate source", "candidate_identity_changed"),
+        ("fixed P12 maintenance timer deadline", "timer_deadline_changed"),
+        ("fixed P12 maintenance timer", "timer_state_changed"),
+        ("maintenance timer", "timer_state_changed"),
+        ("maintenance acknowledgement", "acknowledgement_invalid"),
+        ("completed maintenance acknowledgement", "acknowledgement_invalid"),
+        ("maintenance reset preconditions", "preconditions_changed"),
+        ("maintenance reset outcome", "reset_outcome_uncertain"),
+        ("maintenance post-reset", "reset_postcondition_failed"),
+        ("maintenance failed invocation", "unit_state_changed"),
+        ("fixed maintenance reset", "reset_command_failed"),
+        ("maintenance reset", "reset_postcondition_failed"),
+        ("systemd properties", "systemd_properties_unavailable"),
+        ("systemd jobs", "systemd_jobs_unavailable"),
+        ("maintenance cgroup", "cgroup_unavailable"),
+        ("production host", "host_identity_unavailable"),
+    )
+    for prefix, code in prefixes:
+        if message.startswith(prefix):
+            return code
+    return RESET_STAGE_DEFAULT_CODES.get(stage, "guard_failed")
+
+
+def _reset_diagnostic_marker(progress: dict[str, Any], error: BaseException) -> str:
+    stage = progress.get("stage")
+    if not isinstance(stage, str) or stage not in RESET_DIAGNOSTIC_STAGES:
+        stage = "helper_input"
+    code = _reset_diagnostic_code(error, stage)
+    if code not in RESET_DIAGNOSTIC_CODES:
+        code = "guard_failed"
+    acknowledgement_may_exist = progress.get("acknowledgement_may_exist", "unknown")
+    acknowledgement_write_started = progress.get("acknowledgement_write_started")
+    reset_command_started = progress.get("reset_command_started")
+    if type(acknowledgement_may_exist) is not bool and acknowledgement_may_exist != "unknown":
+        acknowledgement_may_exist = "unknown"
+    for name, value in (
+        ("acknowledgement_write_started", acknowledgement_write_started),
+        ("reset_command_started", reset_command_started),
+    ):
+        if type(value) is not bool and value != "unknown":
+            if name == "acknowledgement_write_started":
+                acknowledgement_write_started = "unknown"
+            else:
+                reset_command_started = "unknown"
+    return (
+        "MAINTENANCE_RESET schema=1 status=diagnostic "
+        f"stage={stage} error_code={code} "
+        f"acknowledgement_may_exist={str(acknowledgement_may_exist).lower()} "
+        f"acknowledgement_write_started={str(acknowledgement_write_started).lower()} "
+        f"reset_command_started={str(reset_command_started).lower()} private=true"
+    )
+
 
 def _diagnostic_class(error: BaseException) -> tuple[str, str]:
     message = str(error)
@@ -1547,7 +1669,13 @@ def reset_failed(
     *, app_dir: Path, source_sha: str, bundle_sha: str, evidence: Path, evidence_sha: str,
     capture_run_id: str, capture_run_attempt: str,
     security_run_id: str, security_run_attempt: str,
+    diagnostic_progress: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    progress = diagnostic_progress if diagnostic_progress is not None else {}
+    progress.setdefault("acknowledgement_may_exist", "unknown")
+    progress.setdefault("acknowledgement_write_started", False)
+    progress.setdefault("reset_command_started", False)
+    progress["stage"] = "helper_input"
     if os.geteuid() != 0:
         raise EvidenceError("maintenance reset requires root")
     expected_evidence = _durable_evidence_path(
@@ -1555,12 +1683,14 @@ def reset_failed(
     )
     if evidence != expected_evidence:
         raise EvidenceError("maintenance evidence path is not source/run bound")
+    progress["stage"] = "evidence_validation"
     evidence_value = _validate_evidence(
         expected_evidence, evidence_sha, source_sha=source_sha, bundle_sha=bundle_sha,
         capture_run_id=capture_run_id, capture_run_attempt=capture_run_attempt,
         security_run_id=security_run_id, security_run_attempt=security_run_attempt,
     )
     app_dir = app_dir.resolve(strict=True)
+    progress["stage"] = "release_validation"
     if _pointer(app_dir, "current") != evidence_value["pointers"].get("current") or _pointer(app_dir, "previous") != evidence_value["pointers"].get("previous"):
         raise EvidenceError("release pointers changed after evidence capture")
     current_operation, current_operation_sha = _read_receipt(app_dir / "shared/.release-operation.json")
@@ -1599,6 +1729,7 @@ def reset_failed(
         )
     if candidate_source_sha != receipts.get("candidate_source_sha"):
         raise EvidenceError("release candidate source changed after evidence capture")
+    progress["stage"] = "timer_validation"
     timer_expected = evidence_value["timer"]
     p12_timer_guard = receipts.get("transaction_state") == "p12_sidecar_only"
     timer_next_elapse = evidence_value.get("timer_next_elapse") if p12_timer_guard else None
@@ -1614,10 +1745,13 @@ def reset_failed(
     if not ((timer_was_active and timer_was_enabled) or timer_unchanged_stopped):
         raise EvidenceError("maintenance timer state is not eligible for acknowledgement")
     host_id = Path("/etc/machine-id").read_text(encoding="ascii").strip()
+    progress["stage"] = "acknowledgement_validation"
     acknowledgement_path = _acknowledgement_path(
         app_dir, source_sha, capture_run_id, capture_run_attempt, create=True,
     )
-    if acknowledgement_path.exists() or acknowledgement_path.is_symlink():
+    acknowledgement_present = acknowledgement_path.exists() or acknowledgement_path.is_symlink()
+    progress["acknowledgement_may_exist"] = acknowledgement_present
+    if acknowledgement_present:
         acknowledgement = _read_acknowledgement(acknowledgement_path)
         if not _ack_matches_evidence(
             acknowledgement, evidence_value, source_sha=source_sha, bundle_sha=bundle_sha,
@@ -1627,6 +1761,7 @@ def reset_failed(
         ) or acknowledgement.get("timer_was_active") is not timer_was_active or acknowledgement.get("timer_was_enabled") is not timer_was_enabled:
             raise EvidenceError("maintenance acknowledgement binding changed")
     else:
+        progress["stage"] = "acknowledgement_prepare"
         unit = _systemd_properties(UNIT)
         timer = _systemd_properties(TIMER)
         jobs = _queued_jobs()
@@ -1653,9 +1788,12 @@ def reset_failed(
             "timer_was_enabled": timer_was_enabled,
             "post_reset_unit": None,
         }
+        progress["acknowledgement_may_exist"] = True
+        progress["acknowledgement_write_started"] = True
         _write_acknowledgement(acknowledgement_path, acknowledgement, create=True)
 
     if acknowledgement["phase"] == "complete":
+        progress["stage"] = "acknowledgement_complete"
         unit = _systemd_properties(UNIT)
         timer = _systemd_properties(TIMER)
         if p12_timer_guard:
@@ -1671,6 +1809,7 @@ def reset_failed(
         return evidence_value
 
     try:
+        progress["stage"] = "reset_precondition"
         unit = _systemd_properties(UNIT)
         timer = _systemd_properties(TIMER)
         jobs = _queued_jobs()
@@ -1682,8 +1821,11 @@ def reset_failed(
         if acknowledgement["phase"] == "reset_pending" and _reset_postcondition(unit, acknowledgement["unit"]):
             acknowledgement["phase"] = "unit_reset"
             acknowledgement["post_reset_unit"] = unit
+            progress["stage"] = "acknowledgement_update"
+            progress["acknowledgement_write_started"] = True
             _write_acknowledgement(acknowledgement_path, acknowledgement, create=False)
         elif acknowledgement["phase"] == "reset_pending":
+            progress["stage"] = "reset_precondition"
             raise EvidenceError("maintenance reset outcome is unconfirmed; capture fresh evidence before another attempt")
         elif acknowledgement["phase"] == "unit_reset":
             if unit != acknowledgement["post_reset_unit"] or not _reset_postcondition(unit, acknowledgement["unit"]):
@@ -1726,8 +1868,13 @@ def reset_failed(
             ):
                 raise EvidenceError("maintenance reset preconditions changed")
             acknowledgement["phase"] = "reset_pending"
+            progress["stage"] = "acknowledgement_pending"
+            progress["acknowledgement_write_started"] = True
             _write_acknowledgement(acknowledgement_path, acknowledgement, create=False)
+            progress["stage"] = "reset_command"
+            progress["reset_command_started"] = True
             reset_result = _run([SYSTEMCTL, "reset-failed", UNIT], maximum=4096)
+            progress["stage"] = "reset_postcondition"
             if p12_timer_guard:
                 _require_p12_timer_contract()
             unit_after = _systemd_properties(UNIT)
@@ -1739,9 +1886,14 @@ def reset_failed(
                 raise EvidenceError("maintenance reset postcondition failed")
             acknowledgement["phase"] = "unit_reset"
             acknowledgement["post_reset_unit"] = unit_after
+            progress["stage"] = "acknowledgement_update"
+            progress["acknowledgement_write_started"] = True
             _write_acknowledgement(acknowledgement_path, acknowledgement, create=False)
     finally:
+        prior_stage = progress.get("stage")
+        prior_exception_active = sys.exc_info()[0] is not None
         if timer_was_active and not p12_timer_guard:
+            progress["stage"] = "timer_restore"
             timer_now = _systemd_properties(TIMER)
             if _timer_snapshot_matches(timer_now, timer_expected, active=False):
                 restore = _run([SYSTEMCTL, "start", TIMER], maximum=4096)
@@ -1751,12 +1903,16 @@ def reset_failed(
             elif not _timer_snapshot_matches(timer_now, timer_expected, active=True):
                 raise EvidenceError("maintenance timer restoration state is unsafe")
         elif p12_timer_guard:
+            progress["stage"] = "timer_restore"
             _require_p12_timer_contract()
             timer_now = _systemd_properties(TIMER)
             if (not _timer_snapshot_matches(timer_now, timer_expected, active=True)
                     or _timer_next_elapse() != timer_next_elapse):
                 raise EvidenceError("fixed P12 maintenance timer changed during acknowledgement")
+        if prior_exception_active:
+            progress["stage"] = prior_stage
 
+    progress["stage"] = "acknowledgement_complete"
     if p12_timer_guard:
         _require_p12_timer_contract()
         if (_systemd_properties(TIMER) != timer_expected
@@ -1769,6 +1925,7 @@ def reset_failed(
     elif not timer_was_active and _systemd_properties(TIMER) != timer_expected:
         raise EvidenceError("maintenance timer state changed")
     acknowledgement["phase"] = "complete"
+    progress["acknowledgement_write_started"] = True
     _write_acknowledgement(acknowledgement_path, acknowledgement, create=False)
     return evidence_value
 
@@ -1798,6 +1955,12 @@ def _parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args: argparse.Namespace | None = None
     output: Path | None = None
+    reset_progress: dict[str, Any] = {
+        "stage": "helper_input",
+        "acknowledgement_may_exist": "unknown",
+        "acknowledgement_write_started": False,
+        "reset_command_started": False,
+    }
     try:
         args = _parser().parse_args(argv)
         if args.action == "capture_maintenance_failure":
@@ -1829,16 +1992,19 @@ def main(argv: list[str] | None = None) -> int:
                 )
             print(marker)
             return 0
+        reset_progress["stage"] = "helper_input"
+        evidence_path = _durable_evidence_path(
+            args.app_dir, args.source_sha, args.capture_run_id,
+            args.capture_run_attempt, create=False,
+        )
         reset_evidence = reset_failed(
             app_dir=args.app_dir, source_sha=args.source_sha, bundle_sha=args.bundle_sha,
-            evidence=_durable_evidence_path(
-                args.app_dir, args.source_sha, args.capture_run_id,
-                args.capture_run_attempt, create=False,
-            ), evidence_sha=args.evidence_sha256,
+            evidence=evidence_path, evidence_sha=args.evidence_sha256,
             capture_run_id=args.capture_run_id,
             capture_run_attempt=args.capture_run_attempt,
             security_run_id=args.security_run_id,
             security_run_attempt=args.security_run_attempt,
+            diagnostic_progress=reset_progress,
         )
         marker = "MAINTENANCE_RESET schema=1 status=complete mode=current_state_acknowledgement unit=deadlock-maintenance.service"
         if reset_evidence["receipts"]["transaction_state"] == "p12_sidecar_only":
@@ -1861,6 +2027,8 @@ def main(argv: list[str] | None = None) -> int:
         if diagnostic_written:
             stage, code = _diagnostic_class(exc)
             print(f"MAINTENANCE_EVIDENCE schema=1 status=diagnostic stage={stage} error_code={code} private=true", file=sys.stderr)
+        elif args is not None and args.action == "reset_maintenance_failed":
+            print(_reset_diagnostic_marker(reset_progress, exc), file=sys.stderr)
         else:
             print("MAINTENANCE_EVIDENCE schema=1 status=failed error_code=capture_guard_failed", file=sys.stderr)
         return 1

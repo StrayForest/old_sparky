@@ -847,13 +847,25 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
+          reset_completed=false
+          emit_reset_diagnostic() {
+            if [[ "$ACTION" == reset_maintenance_failed ]]; then
+              printf 'MAINTENANCE_RESET schema=1 status=diagnostic stage=%s error_code=%s acknowledgement_may_exist=%s acknowledgement_write_started=%s reset_command_started=%s private=true\n' \
+                "$1" "$2" "$3" "$4" "$5" >&2
+            fi
+          }
           case "$ACTION" in
             abort_retained_only) test "$ACTION_CONFIRMATION" = "ABORT-RECOVERY-BOOTSTRAP-RETAINED-ONLY" ;;
             capture_maintenance_failure) test "$ACTION_CONFIRMATION" = "CAPTURE-MAINTENANCE-FAILURE" ;;
-            reset_maintenance_failed) test "$ACTION_CONFIRMATION" = "ACKNOWLEDGE-MAINTENANCE-CURRENT-STATE" ;;
+            reset_maintenance_failed)
+              if ! test "$ACTION_CONFIRMATION" = "ACKNOWLEDGE-MAINTENANCE-CURRENT-STATE"; then
+                emit_reset_diagnostic runner_validation input_validation_failed unknown false false
+                exit 1
+              fi
+              ;;
             *) exit 1 ;;
           esac
-          remote_stage="$(
+          if ! remote_stage="$(
             timeout --foreground 300s ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=2 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$SSH_DIR/known_hosts" -i "$SSH_DIR/id_ed25519" "$PROD_SSH_USER@$PROD_SSH_HOST" "bash -s" <<'REMOTE'
           set -Eeuo pipefail
           umask 077
@@ -878,8 +890,17 @@ jobs:
           PY
           printf '%s\n' "$stage"
           REMOTE
-          )"
-          [[ "$remote_stage" =~ ^/tmp/oldsparky-recovery-bootstrap\.[A-Za-z0-9]{6}$ ]]
+          )" 2>"$RUNNER_TEMP/maintenance-action.stderr"; then
+            emit_reset_diagnostic ssh_stage_create remote_stage_unavailable unknown false false
+            if [[ "$ACTION" != reset_maintenance_failed ]]; then
+              cat "$RUNNER_TEMP/maintenance-action.stderr" >&2 || true
+            fi
+            exit 1
+          fi
+          if [[ ! "$remote_stage" =~ ^/tmp/oldsparky-recovery-bootstrap\.[A-Za-z0-9]{6}$ ]]; then
+            emit_reset_diagnostic runner_validation input_validation_failed unknown false false
+            exit 1
+          fi
           remote_bundle="$remote_stage/bundle.zip"
 
           cleanup_remote_stage() {
@@ -916,11 +937,23 @@ jobs:
           REMOTE
             local cleanup_status="$?"
             if (( status == 0 && cleanup_status != 0 )); then
-              printf 'Remote recovery staging cleanup failed primary_status=%s cleanup_status=%s\n' "$status" "$cleanup_status" >&2
+              if [[ "$ACTION" == reset_maintenance_failed ]]; then
+                if [[ "$reset_completed" == true ]]; then
+                  emit_reset_diagnostic runner_cleanup cleanup_failed true true true
+                else
+                  emit_reset_diagnostic runner_cleanup cleanup_failed unknown unknown unknown
+                fi
+              else
+                printf 'Remote recovery staging cleanup failed primary_status=%s cleanup_status=%s\n' "$status" "$cleanup_status" >&2
+              fi
               exit "$cleanup_status"
             fi
             if (( status != 0 && cleanup_status != 0 )); then
-              printf 'Remote recovery staging cleanup failed primary_status=%s cleanup_status=%s\n' "$status" "$cleanup_status" >&2
+              if [[ "$ACTION" == reset_maintenance_failed ]]; then
+                printf 'MAINTENANCE_RESET_CLEANUP schema=1 status=diagnostic stage=runner_cleanup error_code=cleanup_failed private=true\n' >&2
+              else
+                printf 'Remote recovery staging cleanup failed primary_status=%s cleanup_status=%s\n' "$status" "$cleanup_status" >&2
+              fi
               exit 1
             fi
             exit "$status"
@@ -956,14 +989,66 @@ jobs:
           os.close(fd)
           PY
           REMOTE
-          timeout --foreground 300s scp -F /dev/null -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=2 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$SSH_DIR/known_hosts" -i "$SSH_DIR/id_ed25519" "$BUNDLE" "$PROD_SSH_USER@$PROD_SSH_HOST:$remote_bundle"
+          if ! timeout --foreground 300s scp -F /dev/null -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=2 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$SSH_DIR/known_hosts" -i "$SSH_DIR/id_ed25519" "$BUNDLE" "$PROD_SSH_USER@$PROD_SSH_HOST:$remote_bundle" 2>"$RUNNER_TEMP/maintenance-action.stderr"; then
+            emit_reset_diagnostic bundle_transfer bundle_transfer_failed unknown false false
+            if [[ "$ACTION" != reset_maintenance_failed ]]; then
+              cat "$RUNNER_TEMP/maintenance-action.stderr" >&2 || true
+            fi
+            exit 1
+          fi
           set +e
           timeout --foreground 300s ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=2 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$SSH_DIR/known_hosts" -i "$SSH_DIR/id_ed25519" "$PROD_SSH_USER@$PROD_SSH_HOST" "bash -s -- '$remote_stage' '$BUNDLE_SHA' '$SOURCE_SHA' '$SECURITY_RUN_ID' '$SECURITY_RUN_ATTEMPT' '$RECOVERY_RUN_ID' '$RECOVERY_RUN_ATTEMPT' '$RECOVERY_JOB_ID' '$RECOVERY_WORKFLOW_SHA' '$ROUTE_DIGEST' '$ACTION' '$EVIDENCE_SHA256' '$CAPTURE_RUN_ID' '$CAPTURE_RUN_ATTEMPT' '$ACTION_RUN_ID' '$ACTION_RUN_ATTEMPT' '$ACTION_CONFIRMATION'" > "$RUNNER_TEMP/maintenance-action.stdout" 2> "$RUNNER_TEMP/maintenance-action.stderr" <<'REMOTE'
           set -Eeuo pipefail
           umask 077
+          stage=""
+          action="${11:-}"
+          remote_diagnostic_stage=remote_arguments
+          remote_helper_attempted=false
+          remote_helper_completed=false
+          remote_diagnostic_emitted=false
+          remote_pending_reset_diagnostic=""
+          emit_remote_reset_diagnostic() {
+            local diagnostic_stage="$1" diagnostic_code="$2" acknowledgement_may_exist="$3" acknowledgement_write="$4" reset_started="$5"
+            if [[ "$action" == reset_maintenance_failed && "$remote_diagnostic_emitted" != true ]]; then
+              printf 'MAINTENANCE_RESET schema=1 status=diagnostic stage=%s error_code=%s acknowledgement_may_exist=%s acknowledgement_write_started=%s reset_command_started=%s private=true\n' \
+                "$diagnostic_stage" "$diagnostic_code" "$acknowledgement_may_exist" "$acknowledgement_write" "$reset_started" >&2
+              remote_diagnostic_emitted=true
+            fi
+          }
+          remote_diagnostic_for_status() {
+            local remote_status="$1"
+            if (( remote_status != 0 )) && [[ "$action" == reset_maintenance_failed && "$remote_diagnostic_emitted" != true ]]; then
+              if [[ -n "$remote_pending_reset_diagnostic" ]]; then
+                printf '%s\n' "$remote_pending_reset_diagnostic" >&2
+                remote_diagnostic_emitted=true
+              elif [[ "$remote_helper_completed" == true ]]; then
+                emit_remote_reset_diagnostic remote_cleanup cleanup_failed true true true
+              elif [[ "$remote_helper_attempted" == true ]]; then
+                emit_remote_reset_diagnostic helper_dispatch helper_diagnostic_unavailable unknown unknown unknown
+              else
+                case "$remote_diagnostic_stage" in
+                  remote_arguments) emit_remote_reset_diagnostic remote_arguments argument_validation_failed unknown false false ;;
+                  remote_root_validation) emit_remote_reset_diagnostic remote_root_validation root_required unknown false false ;;
+                  remote_stage_validation) emit_remote_reset_diagnostic remote_stage_validation stage_validation_failed unknown false false ;;
+                  remote_bundle_validation) emit_remote_reset_diagnostic remote_bundle_validation bundle_validation_failed unknown false false ;;
+                  remote_bootstrap_install) emit_remote_reset_diagnostic remote_bootstrap_install bootstrap_install_failed unknown false false ;;
+                  *) emit_remote_reset_diagnostic remote_stage_validation stage_validation_failed unknown false false ;;
+                esac
+              fi
+            fi
+          }
+          remote_exit_diagnostic() {
+            local remote_status="$?"
+            trap - EXIT
+            remote_diagnostic_for_status "$remote_status"
+            exit "$remote_status"
+          }
+          trap remote_exit_diagnostic EXIT
+          remote_diagnostic_stage=remote_arguments
           stage="$1"; expected_sha="$2"; source_sha="$3"; security_run_id="$4"; security_run_attempt="$5"; recovery_run_id="$6"; recovery_run_attempt="$7"; recovery_job_id="$8"; recovery_workflow_sha="$9"; route_digest="${10}"; action="${11}"; evidence_sha="${12}"; capture_run_id="${13}"; capture_run_attempt="${14}"; action_run_id="${15}"; action_run_attempt="${16}"; action_confirmation="${17}"; bundle="$stage/bundle.zip"; app_dir=/opt/oldsparky/platform
           test "$#" -eq 17
           [[ "$stage" =~ ^/tmp/oldsparky-recovery-bootstrap\.[A-Za-z0-9]{6}$ ]]
+          remote_diagnostic_stage=remote_arguments
           [[ "$expected_sha" =~ ^[0-9a-f]{64}$ ]]
           [[ "$source_sha" =~ ^[0-9a-f]{40,64}$ ]]
           [[ "$security_run_id" =~ ^[1-9][0-9]{0,31}$ ]]
@@ -979,7 +1064,9 @@ jobs:
             reset_maintenance_failed) test "$action_confirmation" = "ACKNOWLEDGE-MAINTENANCE-CURRENT-STATE"; [[ "$evidence_sha" =~ ^[0-9a-f]{64}$ ]]; [[ "$capture_run_id" =~ ^[1-9][0-9]{0,31}$ ]]; [[ "$capture_run_attempt" =~ ^[1-9][0-9]{0,31}$ ]] ;;
             *) exit 1 ;;
           esac
+          remote_diagnostic_stage=remote_root_validation
           test "$(id -u)" -eq 0
+          remote_diagnostic_stage=remote_stage_validation
           validate_stage_dir() {
             /usr/bin/python3 -I -B - "$1" <<'PY'
           import os
@@ -1033,8 +1120,22 @@ jobs:
             if [[ -e "$stage" || -L "$stage" ]]; then
               cleanup_status=1
             fi
+            if (( cleanup_status != 0 )) && [[ "$action" == reset_maintenance_failed ]]; then
+              if [[ "$remote_helper_completed" == true ]]; then
+                emit_remote_reset_diagnostic remote_cleanup cleanup_failed true true true
+              elif (( status != 0 )); then
+                remote_diagnostic_for_status "$status"
+                printf 'MAINTENANCE_RESET_CLEANUP schema=1 status=diagnostic stage=remote_cleanup error_code=cleanup_failed private=true\n' >&2
+              else
+                emit_remote_reset_diagnostic remote_cleanup cleanup_failed unknown false false
+              fi
+            else
+              remote_diagnostic_for_status "$status"
+            fi
             if (( cleanup_status != 0 )); then
-              printf 'Recovery staging cleanup failed primary_status=%s cleanup_status=%s\n' "$status" "$cleanup_status" >&2
+              if [[ "$action" != reset_maintenance_failed ]]; then
+                printf 'Recovery staging cleanup failed primary_status=%s cleanup_status=%s\n' "$status" "$cleanup_status" >&2
+              fi
             fi
             if (( status != 0 )); then
               (( cleanup_status == 0 )) && exit "$status"
@@ -1045,6 +1146,7 @@ jobs:
           trap cleanup_stage EXIT
           validate_stage_dir "$stage"
           validate_stage_file "$bundle" 600
+          remote_diagnostic_stage=remote_bundle_validation
           test "$(sha256sum "$bundle" | awk '{print $1}')" = "$expected_sha"
           payload="$(mktemp -d "$stage/payload.XXXXXX")"
           validate_stage_dir "$payload"
@@ -1175,6 +1277,7 @@ jobs:
               stream.flush()
               os.fsync(stream.fileno())
           PY
+          remote_diagnostic_stage=remote_bootstrap_install
           "$payload/platform_release_lock.sh" --run /usr/bin/python3 -I -B "$payload/platform_recovery_bootstrap.py" install --bundle "$bundle" --app-dir "$app_dir" --expected-bundle-sha "$expected_sha" --source-sha "$source_sha" --provenance "$provenance_path" --capability "$action" >/dev/null
           generation="$app_dir/shared/.release-recovery/generations/$expected_sha"
           if [[ "$action" == abort_retained_only ]]; then
@@ -1183,16 +1286,172 @@ jobs:
           fi
           test -f "$generation/platform_maintenance_failure_evidence.py"
           if [[ "$action" == capture_maintenance_failure ]]; then
+            remote_diagnostic_stage=helper_dispatch
+            remote_helper_attempted=true
             "$payload/platform_release_lock.sh" --run /usr/bin/python3 -I -B "$generation/platform_maintenance_failure_evidence.py" capture_maintenance_failure --app-dir "$app_dir" --source-sha "$source_sha" --bundle-sha "$expected_sha" --capture-run-id "$action_run_id" --capture-run-attempt "$action_run_attempt" --security-run-id "$security_run_id" --security-run-attempt "$security_run_attempt"
           else
-            "$payload/platform_release_lock.sh" --run /usr/bin/python3 -I -B "$generation/platform_maintenance_failure_evidence.py" reset_maintenance_failed --app-dir "$app_dir" --source-sha "$source_sha" --bundle-sha "$expected_sha" --evidence-sha256 "$evidence_sha" --capture-run-id "$capture_run_id" --capture-run-attempt "$capture_run_attempt" --security-run-id "$security_run_id" --security-run-attempt "$security_run_attempt"
+            remote_diagnostic_stage=helper_dispatch
+            remote_helper_attempted=true
+            helper_stdout="$stage/helper.stdout"
+            helper_stderr="$stage/helper.stderr"
+            set +e
+            "$payload/platform_release_lock.sh" --run /usr/bin/python3 -I -B "$generation/platform_maintenance_failure_evidence.py" reset_maintenance_failed --app-dir "$app_dir" --source-sha "$source_sha" --bundle-sha "$expected_sha" --evidence-sha256 "$evidence_sha" --capture-run-id "$capture_run_id" --capture-run-attempt "$capture_run_attempt" --security-run-id "$security_run_id" --security-run-attempt "$security_run_attempt" >"$helper_stdout" 2>"$helper_stderr"
+            helper_status="$?"
+            set -e
+            if (( helper_status != 0 )); then
+              helper_diagnostic="$(/usr/bin/python3 -I -B - "$helper_stderr" <<'PY_HELPER_DIAGNOSTIC'
+          from pathlib import Path
+          import re
+          import sys
+
+          fallback = (
+              "MAINTENANCE_RESET schema=1 status=diagnostic stage=helper_dispatch "
+              "error_code=helper_diagnostic_unavailable acknowledgement_may_exist=unknown "
+              "acknowledgement_write_started=unknown "
+              "reset_command_started=unknown private=true"
+          )
+          stages = {
+              "helper_input", "evidence_validation", "release_validation", "timer_validation",
+              "acknowledgement_validation", "acknowledgement_prepare", "reset_precondition",
+              "acknowledgement_pending", "reset_command", "reset_postcondition",
+              "acknowledgement_update", "timer_restore", "acknowledgement_complete",
+          }
+          codes = {
+              "root_required", "evidence_path_invalid", "evidence_invalid", "release_state_changed",
+              "receipt_state_changed", "transaction_state_changed", "candidate_identity_changed",
+              "timer_state_changed", "timer_deadline_changed", "acknowledgement_invalid",
+              "preconditions_changed", "unit_state_changed", "reset_outcome_uncertain",
+              "reset_command_failed", "reset_postcondition_failed", "timer_restore_failed",
+              "systemd_properties_unavailable", "systemd_jobs_unavailable", "cgroup_unavailable",
+              "host_identity_unavailable", "io_error", "guard_failed",
+          }
+          pattern = re.compile(
+              r"MAINTENANCE_RESET schema=1 status=diagnostic stage=([a-z_]+) "
+              r"error_code=([a-z_]+) acknowledgement_may_exist=(true|false|unknown) "
+              r"acknowledgement_write_started=(true|false) "
+              r"reset_command_started=(true|false) private=true"
+          )
+          try:
+              with Path(sys.argv[1]).open("rb") as source:
+                  raw = source.read(4097)
+              if len(raw) > 4096:
+                  raise ValueError
+              lines = raw.decode("ascii").splitlines()
+              if len(lines) > 64:
+                  raise ValueError
+              candidates = [line for line in lines if line.startswith("MAINTENANCE_RESET ")]
+              if len(candidates) != 1:
+                  raise ValueError
+              match = pattern.fullmatch(candidates[0])
+              if match is None or match.group(1) not in stages or match.group(2) not in codes:
+                  raise ValueError
+              if match.group(5) == "true" and (match.group(4) != "true" or match.group(3) != "true"):
+                  raise ValueError
+              if match.group(4) == "true" and match.group(3) != "true":
+                  raise ValueError
+              print(candidates[0])
+          except (IndexError, OSError, UnicodeError, ValueError):
+              print(fallback)
+          PY_HELPER_DIAGNOSTIC
+              )" || helper_diagnostic='MAINTENANCE_RESET schema=1 status=diagnostic stage=helper_dispatch error_code=helper_diagnostic_unavailable acknowledgement_may_exist=unknown acknowledgement_write_started=unknown reset_command_started=unknown private=true'
+              remote_pending_reset_diagnostic="$helper_diagnostic"
+              exit "$helper_status"
+            fi
+            remote_helper_completed=true
+            remote_diagnostic_stage=remote_output
+            cat "$helper_stdout"
           fi
           REMOTE
           capture_remote_status="$?"
           set -e
           if [[ "$ACTION" != capture_maintenance_failure ]]; then
             if (( capture_remote_status != 0 )); then
-              printf 'Signed recovery capability failed error_class=remote\n' >&2
+              diagnostic_marker="$(/usr/bin/python3 -I -B - "$RUNNER_TEMP/maintenance-action.stderr" <<'PY_RESET_DIAGNOSTIC'
+          from pathlib import Path
+          import re
+          import sys
+
+          unavailable = (
+              "MAINTENANCE_RESET schema=1 status=diagnostic stage=remote_transport "
+              "error_code=diagnostic_unavailable acknowledgement_may_exist=unknown "
+              "acknowledgement_write_started=unknown "
+              "reset_command_started=unknown private=true"
+          )
+          helper_stages = {
+              "helper_input", "evidence_validation", "release_validation", "timer_validation",
+              "acknowledgement_validation", "acknowledgement_prepare", "reset_precondition",
+              "acknowledgement_pending", "reset_command", "reset_postcondition",
+              "acknowledgement_update", "timer_restore", "acknowledgement_complete",
+          }
+          helper_codes = {
+              "root_required", "evidence_path_invalid", "evidence_invalid", "release_state_changed",
+              "receipt_state_changed", "transaction_state_changed", "candidate_identity_changed",
+              "timer_state_changed", "timer_deadline_changed", "acknowledgement_invalid",
+              "preconditions_changed", "unit_state_changed", "reset_outcome_uncertain",
+              "reset_command_failed", "reset_postcondition_failed", "timer_restore_failed",
+              "systemd_properties_unavailable", "systemd_jobs_unavailable", "cgroup_unavailable",
+              "host_identity_unavailable", "io_error", "guard_failed",
+          }
+          remote_codes = {
+              "remote_arguments": "argument_validation_failed",
+              "remote_root_validation": "root_required",
+              "remote_stage_validation": "stage_validation_failed",
+              "remote_bundle_validation": "bundle_validation_failed",
+              "remote_bootstrap_install": "bootstrap_install_failed",
+              "helper_dispatch": "helper_diagnostic_unavailable",
+              "remote_cleanup": "cleanup_failed",
+              "runner_cleanup": "cleanup_failed",
+              "runner_validation": "input_validation_failed",
+              "runner_receipt_validation": "receipt_invalid",
+              "ssh_stage_create": "remote_stage_unavailable",
+              "bundle_transfer": "bundle_transfer_failed",
+              "remote_transport": "diagnostic_unavailable",
+          }
+          pattern = re.compile(
+              r"MAINTENANCE_RESET schema=1 status=diagnostic stage=([a-z_]+) "
+              r"error_code=([a-z_]+) acknowledgement_may_exist=(true|false|unknown) "
+              r"acknowledgement_write_started=(true|false|unknown) "
+              r"reset_command_started=(true|false|unknown) private=true"
+          )
+          try:
+              with Path(sys.argv[1]).open("rb") as source:
+                  raw = source.read(4097)
+              if len(raw) > 4096:
+                  raise ValueError
+              lines = raw.decode("ascii").splitlines()
+              if len(lines) > 64:
+                  raise ValueError
+              candidates = [line for line in lines if line.startswith("MAINTENANCE_RESET ")]
+              if len(candidates) != 1:
+                  raise ValueError
+              line = candidates[0]
+              match = pattern.fullmatch(line)
+              if match is None:
+                  raise ValueError
+              stage, code, acknowledgement_may_exist, acknowledgement, reset = match.groups()
+              if stage in helper_stages:
+                  if (
+                      code not in helper_codes
+                      or reset == "true" and (acknowledgement != "true" or acknowledgement_may_exist != "true")
+                      or acknowledgement == "true" and acknowledgement_may_exist != "true"
+                  ):
+                      raise ValueError
+              elif remote_codes.get(stage) != code:
+                  raise ValueError
+              elif stage in {"remote_arguments", "remote_root_validation", "remote_stage_validation", "remote_bundle_validation", "remote_bootstrap_install", "runner_validation", "ssh_stage_create", "bundle_transfer"} and (acknowledgement_may_exist, acknowledgement, reset) != ("unknown", "false", "false"):
+                  raise ValueError
+              elif stage in {"helper_dispatch", "remote_transport"} and (acknowledgement_may_exist, acknowledgement, reset) != ("unknown", "unknown", "unknown"):
+                  raise ValueError
+              elif stage == "runner_receipt_validation" and (acknowledgement_may_exist, acknowledgement, reset) != ("unknown", "unknown", "unknown"):
+                  raise ValueError
+              elif stage in {"remote_cleanup", "runner_cleanup"} and (acknowledgement_may_exist, acknowledgement, reset) not in {("true", "true", "true"), ("unknown", "false", "false"), ("unknown", "unknown", "unknown")}:
+                  raise ValueError
+              print(line)
+          except (IndexError, OSError, UnicodeError, ValueError):
+              print(unavailable)
+          PY_RESET_DIAGNOSTIC
+              )" || diagnostic_marker='MAINTENANCE_RESET schema=1 status=diagnostic stage=remote_transport error_code=diagnostic_unavailable acknowledgement_may_exist=unknown acknowledgement_write_started=unknown reset_command_started=unknown private=true'
+              printf '%s\n' "$diagnostic_marker" >&2
               exit "$capture_remote_status"
             fi
             reset_line="$(cat "$RUNNER_TEMP/maintenance-action.stdout")"
@@ -1200,18 +1459,19 @@ jobs:
               if [[ "$CAPTURE_SIDECAR_SHA256" != 7592bf30f522dd5ad0cdcc8dba0a99a73c16f4e31e16aa924dda307a93f11487 \
                     || "$CAPTURE_TIMER_CATCHUP_GUARD" != passed \
                     || ! "$reset_line" =~ ^MAINTENANCE_RESET\ schema=1\ status=complete\ mode=current_state_acknowledgement\ unit=deadlock-maintenance.service\ transaction_state=p12_sidecar_only\ sidecar_sha256=7592bf30f522dd5ad0cdcc8dba0a99a73c16f4e31e16aa924dda307a93f11487\ timer_catchup_guard=passed$ ]]; then
-                printf 'MAINTENANCE_RESET status=failed error_class=receipt_invalid\n' >&2
+                printf 'MAINTENANCE_RESET schema=1 status=diagnostic stage=runner_receipt_validation error_code=receipt_invalid acknowledgement_may_exist=unknown acknowledgement_write_started=unknown reset_command_started=unknown private=true\n' >&2
                 exit 1
               fi
               printf 'MAINTENANCE_RESET status=complete transaction_state=p12_sidecar_only timer_catchup_guard=passed historical_cause=unknown\n'
             else
               if [[ -n "$CAPTURE_TRANSACTION_STATE" || -n "$CAPTURE_SIDECAR_SHA256" || -n "$CAPTURE_TIMER_CATCHUP_GUARD" \
                     || "$reset_line" != 'MAINTENANCE_RESET schema=1 status=complete mode=current_state_acknowledgement unit=deadlock-maintenance.service' ]]; then
-                printf 'MAINTENANCE_RESET status=failed error_class=receipt_invalid\n' >&2
+                printf 'MAINTENANCE_RESET schema=1 status=diagnostic stage=runner_receipt_validation error_code=receipt_invalid acknowledgement_may_exist=unknown acknowledgement_write_started=unknown reset_command_started=unknown private=true\n' >&2
                 exit 1
               fi
               printf 'MAINTENANCE_RESET status=complete mode=current_state_acknowledgement unit=deadlock-maintenance.service\n'
             fi
+            reset_completed=true
           fi
           if [[ "$ACTION" == capture_maintenance_failure ]]; then
             if (( capture_remote_status != 0 )); then

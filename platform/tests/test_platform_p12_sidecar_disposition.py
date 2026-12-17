@@ -1,13 +1,19 @@
 from __future__ import annotations
 
+import ast
 import hashlib
 import importlib.util
+import io
 import json
 import os
+import re
 import shlex
 import subprocess
+import sys
 import tempfile
+import textwrap
 import unittest
+from contextlib import redirect_stderr
 from unittest import mock
 from pathlib import Path
 
@@ -42,6 +48,224 @@ def provenance():
 
 
 class P12SidecarDispositionTests(unittest.TestCase):
+    def _assert_reset_failure_diagnostic(self):
+        from tools import platform_maintenance_failure_evidence as maintenance
+
+        def fail_before_reset(**kwargs):
+            kwargs["diagnostic_progress"].update(
+                stage="acknowledgement_prepare",
+                acknowledgement_may_exist=True,
+                acknowledgement_write_started=True,
+                reset_command_started=False,
+            )
+            raise maintenance.EvidenceError("maintenance reset preconditions changed")
+
+        stderr = io.StringIO()
+        reset_args = [
+            "reset_maintenance_failed", "--app-dir", "/tmp/synthetic-app",
+            "--source-sha", "a" * 40, "--bundle-sha", "b" * 64,
+            "--evidence-sha256", "c" * 64, "--capture-run-id", "101",
+            "--capture-run-attempt", "1", "--security-run-id", "102",
+            "--security-run-attempt", "1",
+        ]
+        with (
+            mock.patch.object(maintenance, "_durable_evidence_path", return_value=Path("/unused")),
+            mock.patch.object(maintenance, "reset_failed", side_effect=fail_before_reset),
+            redirect_stderr(stderr),
+        ):
+            status = maintenance.main(reset_args)
+        self.assertEqual(status, 1)
+        self.assertEqual(
+            stderr.getvalue().strip(),
+            "MAINTENANCE_RESET schema=1 status=diagnostic stage=acknowledgement_prepare "
+            "error_code=preconditions_changed acknowledgement_may_exist=true "
+            "acknowledgement_write_started=true "
+            "reset_command_started=false private=true",
+        )
+        self.assertNotIn("maintenance reset preconditions changed", stderr.getvalue())
+        self.assertNotIn("/tmp/synthetic-app", stderr.getvalue())
+
+    def _assert_reset_workflow_diagnostics_and_fixed_argv(self):
+        workflow = (
+            Path(__file__).parents[2]
+            / ".github/workflows/platform-production-recovery-bootstrap-abort.yml"
+        ).read_text(encoding="utf-8")
+        helper_parser = re.search(
+            r"<<'PY_HELPER_DIAGNOSTIC'\n(.*?)\n          PY_HELPER_DIAGNOSTIC\n",
+            workflow, re.DOTALL,
+        )
+        workflow_parser = re.search(
+            r"<<'PY_RESET_DIAGNOSTIC'\n(.*?)\n          PY_RESET_DIAGNOSTIC\n",
+            workflow, re.DOTALL,
+        )
+        self.assertIsNotNone(helper_parser)
+        self.assertIsNotNone(workflow_parser)
+        from tools import platform_maintenance_failure_evidence as maintenance
+
+        def assigned_literal(script, name):
+            tree = ast.parse(textwrap.dedent(script))
+            for node in tree.body:
+                if isinstance(node, ast.Assign) and any(
+                    isinstance(target, ast.Name) and target.id == name
+                    for target in node.targets
+                ):
+                    return ast.literal_eval(node.value)
+            raise AssertionError(f"missing closed parser assignment: {name}")
+
+        self.assertEqual(assigned_literal(helper_parser.group(1), "stages"), maintenance.RESET_DIAGNOSTIC_STAGES)
+        self.assertEqual(assigned_literal(helper_parser.group(1), "codes"), maintenance.RESET_DIAGNOSTIC_CODES)
+        self.assertEqual(assigned_literal(workflow_parser.group(1), "helper_stages"), maintenance.RESET_DIAGNOSTIC_STAGES)
+        self.assertEqual(assigned_literal(workflow_parser.group(1), "helper_codes"), maintenance.RESET_DIAGNOSTIC_CODES)
+        self.assertIn("source.read(4097)", helper_parser.group(1))
+        self.assertIn("source.read(4097)", workflow_parser.group(1))
+        self.assertIn(
+            "MAINTENANCE_RESET_CLEANUP schema=1 status=diagnostic stage=runner_cleanup error_code=cleanup_failed private=true",
+            workflow,
+        )
+        self.assertIn(
+            "MAINTENANCE_RESET_CLEANUP schema=1 status=diagnostic stage=remote_cleanup error_code=cleanup_failed private=true",
+            workflow,
+        )
+        fallback = (
+            "MAINTENANCE_RESET schema=1 status=diagnostic stage=remote_transport "
+            "error_code=diagnostic_unavailable acknowledgement_may_exist=unknown "
+            "acknowledgement_write_started=unknown "
+            "reset_command_started=unknown private=true"
+        )
+        valid = (
+            "MAINTENANCE_RESET schema=1 status=diagnostic stage=acknowledgement_prepare "
+            "error_code=preconditions_changed acknowledgement_may_exist=true "
+            "acknowledgement_write_started=true "
+            "reset_command_started=false private=true"
+        )
+        remote = (
+            "MAINTENANCE_RESET schema=1 status=diagnostic stage=remote_bundle_validation "
+            "error_code=bundle_validation_failed acknowledgement_may_exist=unknown "
+            "acknowledgement_write_started=false "
+            "reset_command_started=false private=true"
+        )
+        with tempfile.TemporaryDirectory(prefix="p12-reset-diagnostic-") as temporary:
+            root = Path(temporary)
+            stderr_path = root / "remote.stderr"
+
+            def project(source, raw):
+                stderr_path.write_bytes(raw)
+                return subprocess.run(
+                    [sys.executable, "-I", "-B", "-", str(stderr_path)],
+                    input=textwrap.dedent(source), text=True, capture_output=True,
+                    check=False, timeout=5,
+                )
+
+            for parser_source, rejected_output in (
+                (helper_parser.group(1), "MAINTENANCE_RESET schema=1 status=diagnostic stage=helper_dispatch error_code=helper_diagnostic_unavailable acknowledgement_may_exist=unknown acknowledgement_write_started=unknown reset_command_started=unknown private=true"),
+                (workflow_parser.group(1), fallback),
+            ):
+                accepted = project(parser_source, ("transport noise\n" + valid + "\n").encode("ascii"))
+                self.assertEqual(accepted.returncode, 0, accepted.stderr)
+                self.assertEqual(accepted.stdout.strip(), valid)
+                rejected = project(
+                    parser_source,
+                    ("SECRET_SENTINEL private traceback\n" + valid + "\n" + remote + "\n").encode("ascii"),
+                )
+                self.assertEqual(rejected.returncode, 0, rejected.stderr)
+                self.assertEqual(rejected.stdout.strip(), rejected_output)
+                self.assertNotIn("SECRET_SENTINEL", rejected.stdout)
+                oversized = project(parser_source, b"x" * 4097)
+                self.assertEqual(oversized.returncode, 0, oversized.stderr)
+                self.assertEqual(oversized.stdout.strip(), rejected_output)
+
+            workflow_lines = workflow.splitlines()
+            ssh_command = next(
+                index for index, line in enumerate(workflow_lines)
+                if "ACTION_CONFIRMATION" in line and "maintenance-action.stdout" in line
+                and "<<'REMOTE'" in line
+            )
+            remote_end = next(
+                index for index in range(ssh_command + 1, len(workflow_lines))
+                if workflow_lines[index] == "          REMOTE"
+            )
+            remote_script = textwrap.dedent("\n".join(workflow_lines[ssh_command + 1:remote_end]))
+            self.assertIn('generation="$app_dir/shared/.release-recovery/generations/$expected_sha"', remote_script)
+            self.assertIn('"$payload/platform_release_lock.sh" --run /usr/bin/python3 -I -B', remote_script)
+            self.assertIn('2>"$helper_stderr"', remote_script)
+            self.assertIn('if [[ -n "$remote_pending_reset_diagnostic" ]]', remote_script)
+            cleanup_stage = re.search(r"cleanup_stage\(\) \{(.*?)\n\s*\}", remote_script, re.DOTALL)
+            self.assertIsNotNone(cleanup_stage)
+            self.assertLess(
+                cleanup_stage.group(1).find('remote_diagnostic_for_status "$status"'),
+                cleanup_stage.group(1).find("MAINTENANCE_RESET_CLEANUP"),
+            )
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            fake_id = fake_bin / "id"
+            fake_id.write_text("#!/bin/sh\nprintf '1000\\n'\n", encoding="ascii")
+            fake_id.chmod(0o700)
+            remote_args = [
+                "/tmp/oldsparky-recovery-bootstrap.ABC123", "d" * 64, "e" * 40,
+                "301", "1", "302", "2", "303", "f" * 40, "a" * 64,
+                "reset_maintenance_failed", "b" * 64, "304", "1", "305", "1",
+                "ACKNOWLEDGE-MAINTENANCE-CURRENT-STATE",
+            ]
+            remote_result = subprocess.run(
+                ["/bin/bash", "-s", "--", *remote_args], input=remote_script,
+                env={"PATH": str(fake_bin)}, text=True, capture_output=True,
+                check=False, timeout=5,
+            )
+            self.assertEqual(remote_result.returncode, 1)
+            self.assertEqual(remote_result.stdout, "")
+            self.assertEqual(
+                remote_result.stderr.strip(),
+                "MAINTENANCE_RESET schema=1 status=diagnostic stage=remote_root_validation "
+                "error_code=root_required acknowledgement_may_exist=unknown "
+                "acknowledgement_write_started=false reset_command_started=false private=true",
+            )
+
+            command = next(
+                line.strip()
+                for line in workflow_lines
+                if line.strip().startswith('"$payload/platform_release_lock.sh" --run /usr/bin/python3 -I -B')
+                and " reset_maintenance_failed " in line
+            )
+            payload = root / "payload"
+            generation = root / "generation"
+            payload.mkdir()
+            generation.mkdir()
+            lock = payload / "platform_release_lock.sh"
+            lock.write_text('#!/bin/sh\n[ "$1" = --run ] || exit 91\nshift\nexec "$@"\n', encoding="ascii")
+            lock.chmod(0o700)
+            capture_path = root / "argv.json"
+            (generation / "platform_maintenance_failure_evidence.py").write_text(
+                "import json, os, sys\nfrom pathlib import Path\n"
+                "Path(os.environ['ARG_CAPTURE_PATH']).write_text(json.dumps(sys.argv[1:]))\n",
+                encoding="ascii",
+            )
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "ARG_CAPTURE_PATH": str(capture_path), "payload": str(payload),
+                "generation": str(generation), "app_dir": str(root / "app"),
+                "helper_stdout": str(root / "helper.stdout"),
+                "helper_stderr": str(root / "helper.stderr"),
+                "expected_sha": "d" * 64, "source_sha": "e" * 40,
+                "evidence_sha": "f" * 64, "capture_run_id": "201",
+                "capture_run_attempt": "1", "security_run_id": "202",
+                "security_run_attempt": "2",
+            }
+            invoked = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", command], env=env,
+                text=True, capture_output=True, check=False, timeout=5,
+            )
+            self.assertEqual(invoked.returncode, 0, invoked.stderr)
+            self.assertEqual(
+                json.loads(capture_path.read_text(encoding="ascii")),
+                [
+                    "reset_maintenance_failed", "--app-dir", str(root / "app"),
+                    "--source-sha", "e" * 40, "--bundle-sha", "d" * 64,
+                    "--evidence-sha256", "f" * 64, "--capture-run-id", "201",
+                    "--capture-run-attempt", "1", "--security-run-id", "202",
+                    "--security-run-attempt", "2",
+                ],
+            )
+
     def _assert_p12_execstart_contract(self):
         from tools import platform_maintenance_failure_evidence as maintenance
 
@@ -120,6 +344,8 @@ class P12SidecarDispositionTests(unittest.TestCase):
         from tools import platform_ci_classifier as classifier
         from tools import platform_deploy_baseline as baseline
         from tools import platform_production_classifier_artifact as artifact_classifier
+        self._assert_reset_failure_diagnostic()
+        self._assert_reset_workflow_diagnostics_and_fixed_argv()
         self._assert_p12_execstart_contract()
 
         for name, count, digest in (
@@ -217,6 +443,31 @@ class P12SidecarDispositionTests(unittest.TestCase):
         )
         self.assertEqual(
             baseline.validate_cumulative_reconcile_route(p12_execstart_cumulative),
+            {"no_op": True, "runtime_required": False},
+        )
+
+        reset_diagnostic_paths = [
+            ".github/workflows/platform-production-recovery-bootstrap-abort.yml",
+            "platform/docs/deployment-runbook.md",
+            "platform/tests/test_platform_p12_sidecar_disposition.py",
+            "platform/tools/platform_maintenance_failure_evidence.py",
+        ]
+        reset_diagnostic_route = classifier.classify(
+            reset_diagnostic_paths, event="push", target_sha="9" * 40, branch="dev"
+        )
+        self.assertEqual(
+            reset_diagnostic_route["reason"], classifier.RECOVERY_BOOTSTRAP_REASON
+        )
+        self.assertFalse(reset_diagnostic_route["deployable"])
+        self.assertFalse(reset_diagnostic_route["fallback"])
+        self.assertFalse(reset_diagnostic_route["runtime_sensitive"])
+        reset_diagnostic_cumulative = baseline.classify_cumulative_baseline(
+            reset_diagnostic_route,
+            reset_diagnostic_paths,
+            expected_target_sha="9" * 40,
+        )
+        self.assertEqual(
+            baseline.validate_cumulative_reconcile_route(reset_diagnostic_cumulative),
             {"no_op": True, "runtime_required": False},
         )
 
