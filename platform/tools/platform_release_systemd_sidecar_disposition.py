@@ -50,6 +50,7 @@ PENDING_DISPOSITION_NAME = ".disposition.json.pending"
 MAX_SIDECAR_BYTES = 64 * 1024
 MAX_RECEIPT_BYTES = 32 * 1024
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
+HEX40 = re.compile(r"^[0-9a-f]{40}$")
 DECIMAL = re.compile(r"^[1-9][0-9]{0,31}$")
 SIDECAR_KEYS = frozenset({
     "schema", "operation", "operation_id", "app_dir", "current_before",
@@ -79,6 +80,60 @@ FAILURE_REASONS = frozenset({
     "sidecar_json", "sidecar_not_retired", "sidecar_release_identity", "sidecar_schema",
     "sidecar_size", "sidecar_transaction_binding", "sidecar_units", "state_unavailable",
 })
+HISTORICAL_ORPHANED_OPERATION_KEYS = frozenset({
+    "app_dir", "baseline_ci_receipt_sha256", "baseline_compatibility_receipt_sha256",
+    "candidate_artifact_sha256", "candidate_ci_receipt_sha256", "candidate_host_receipt_sha256",
+    "candidate_identity", "candidate_release", "candidate_source_sha", "current_before",
+    "current_before_identity", "forward_install_journal_sha256", "operation", "operation_id",
+    "peer", "peer_before", "phase", "previous_before", "previous_before_identity",
+    "profile_access_cache_purge_proof", "public_gate_operation_id",
+    "public_gate_prior_open_receipt_sha256", "public_gate_quiesce_sha256",
+    "public_gate_receipt_sha256", "public_gate_stage_receipt_sha256",
+    "public_gate_target_artifact_sha256", "public_gate_target_ci_receipt_path",
+    "public_gate_target_ci_receipt_sha256", "public_gate_target_release",
+    "public_gate_target_source_sha", "quiesced_services", "recovery_authorized_from_phase",
+    "remove_env_on_recovery", "service_enabled_before", "service_state_before", "shared_before",
+    "shared_venv", "snapshot", "systemd_state_before", "timer_active_before",
+    "timer_enabled_before", "transition", "version",
+})
+# These are retained historical transaction files, not signed receipts. Only
+# these exact immutable records may be ignored as inert; the files stay in
+# place, and every other operation marker continues to block recovery.
+HISTORICAL_ORPHANED_OPERATIONS = {
+    ".release-operation.orphaned-recovery-restored-49204972135-1.json": {
+        "sha256": "2f0b0eac994080cb57129d414f75f493c4f795e17f41dd445f5899583a942682",
+        "size": 2714, "run_id": "49204972135", "run_attempt": "1",
+        "operation_id": "fedcd945df114ab890cd093972141c0e",
+        "phase": "recovery-restored", "recovery_authorized_from_phase": "migration-failed",
+        "candidate_release": "/opt/oldsparky/platform/releases/gha-49204972135-1-746e46048332",
+        "candidate_source_sha": "746e46048332478aae2050dcfe21ecf9ce815621",
+        "candidate_identity": {"dev": 2049, "ino": 2057726},
+    },
+    ".release-operation.orphaned-recovery-restored-49258565748-1.json": {
+        "sha256": "e06dd18c785defb61d96584173a8773a603cb4909594068d7c8fa20854763558",
+        "size": 2716, "run_id": "49258565748", "run_attempt": "1",
+        "operation_id": "eaef18cbd4eb495e898b46bf5b197e05",
+        "phase": "recovery-restored", "recovery_authorized_from_phase": "activation-pending",
+        "candidate_release": "/opt/oldsparky/platform/releases/gha-49258565748-1-9eff2ad90050",
+        "candidate_source_sha": "9eff2ad90050888577625555c95440a3f310eed9",
+        "candidate_identity": {"dev": 2049, "ino": 2072016},
+    },
+    ".release-operation.orphaned-staged-49182526112-1.json": {
+        "sha256": "b2d9a75ba62d6fe41aeebf2e3992ff3901bd0576e9bce56e0f02eec296deb65a",
+        "size": 2457, "run_id": "49182526112", "run_attempt": "1",
+        "operation_id": "94dcb964bca0403db1f5dad37463c079",
+        "phase": "staged", "recovery_authorized_from_phase": None,
+        "candidate_release": "/opt/oldsparky/platform/releases/gha-49182526112-1-80faa7b07a3e",
+        "candidate_source_sha": "80faa7b07a3ee2dce2fec6ea6185b57d2eb0e491",
+        "candidate_identity": {"dev": 2049, "ino": 2054166},
+    },
+}
+HISTORICAL_RELEASE_PAIR = {
+    "current_before": "/opt/oldsparky/platform/releases/gha-46333083805-1-e587696c3e32",
+    "current_before_identity": {"dev": 2049, "ino": 2043905},
+    "previous_before": "/opt/oldsparky/platform/releases/gha-46328727166-1-a5886cd6c238",
+    "previous_before_identity": {"dev": 2049, "ino": 2068422},
+}
 
 
 class DispositionError(ValueError):
@@ -334,6 +389,101 @@ def _default_host_probe(app: Path) -> dict[str, bool]:
     return {"healthy": True, "public_healthy": True}
 
 
+def _validate_historical_orphaned_operation(path: Path, app: Path) -> dict[str, Any]:
+    spec = HISTORICAL_ORPHANED_OPERATIONS.get(path.name)
+    if spec is None:
+        _fail("competing_operation")
+    raw, metadata = _read_pinned(
+        path, digest=spec["sha256"], limit=spec["size"], mode=0o600,
+    )
+    if metadata.st_size != spec["size"]:
+        _fail("competing_operation")
+    record = _json(raw, "competing_operation")
+    if set(record) != HISTORICAL_ORPHANED_OPERATION_KEYS:
+        _fail("competing_operation")
+    if (type(record.get("version")) is not int or record["version"] != 3
+            or record.get("operation") != "install" or record.get("transition") != "exchange"
+            or record.get("app_dir") != str(app)
+            or record.get("operation_id") != spec["operation_id"]
+            or record.get("operation_id") == INSTALL_OPERATION_ID
+            or record.get("phase") != spec["phase"]
+            or record.get("recovery_authorized_from_phase") != spec["recovery_authorized_from_phase"]
+            or record.get("candidate_source_sha") != spec["candidate_source_sha"]):
+        _fail("competing_operation")
+    expected_filename = (
+        f".release-operation.orphaned-{spec['phase']}-{spec['run_id']}-{spec['run_attempt']}.json"
+    )
+    if path.name != expected_filename:
+        _fail("competing_operation")
+    source_sha = record["candidate_source_sha"]
+    if not isinstance(source_sha, str) or HEX40.fullmatch(source_sha) is None:
+        _fail("competing_operation")
+    expected_name = (
+        f"gha-{spec['run_id']}-{spec['run_attempt']}-{source_sha[:12]}"
+    )
+    candidate = record.get("candidate_release")
+    if (candidate != spec["candidate_release"] or not isinstance(candidate, str)
+            or Path(candidate).name != expected_name):
+        _fail("competing_operation")
+    for key, expected_value in HISTORICAL_RELEASE_PAIR.items():
+        if record.get(key) != expected_value:
+            _fail("competing_operation")
+    shared_venv = record.get("shared_venv")
+    peer_value = record.get("peer")
+    snapshot_value = record.get("snapshot")
+    candidate_path = Path(candidate)
+    peer_prefix = f".venv-install-{candidate_path.name}."
+    if (shared_venv != str(app / "shared" / "venv")
+            or not isinstance(peer_value, str) or not Path(peer_value).is_absolute()
+            or Path(peer_value).parent != app / "shared"
+            or not Path(peer_value).name.startswith(peer_prefix)
+            or os.path.lexists(Path(peer_value))
+            or snapshot_value != str(candidate_path / ".rollback/shared-venv-before-install")
+            or os.path.lexists(Path(snapshot_value))):
+        _fail("competing_operation")
+    expected_identities = {
+        "candidate_identity": spec["candidate_identity"],
+        "current_before_identity": HISTORICAL_RELEASE_PAIR["current_before_identity"],
+        "previous_before_identity": HISTORICAL_RELEASE_PAIR["previous_before_identity"],
+    }
+    for key, expected_value in expected_identities.items():
+        identity = record.get(key)
+        if (not isinstance(identity, dict) or set(identity) != {"dev", "ino"}
+                or type(identity.get("dev")) is not int or type(identity.get("ino")) is not int
+                or identity != expected_value):
+            _fail("competing_operation")
+    if any(record.get(key) is not None for key in (
+        "public_gate_target_release", "public_gate_target_source_sha",
+        "public_gate_target_artifact_sha256", "public_gate_target_ci_receipt_sha256",
+        "public_gate_target_ci_receipt_path",
+    )):
+        _fail("competing_operation")
+    release_paths = (record["current_before"], record["previous_before"], candidate)
+    for value in release_paths:
+        release_path = Path(value)
+        if (not release_path.is_absolute() or release_path.parent != app / "releases"
+                or os.path.lexists(release_path)):
+            _fail("competing_operation")
+    return record
+
+
+def _validate_historical_release_separation(records: list[dict[str, Any]], current: Path,
+                                            previous: Path) -> None:
+    live_paths = {current, previous}
+    live_identities = {
+        (path.stat().st_dev, path.stat().st_ino) for path in live_paths
+    }
+    for record in records:
+        for key in ("current_before", "previous_before", "candidate_release"):
+            path = Path(record[key])
+            if path in live_paths or os.path.lexists(path):
+                _fail("competing_operation")
+        for key in ("current_before_identity", "previous_before_identity", "candidate_identity"):
+            identity = record[key]
+            if (identity["dev"], identity["ino"]) in live_identities:
+                _fail("competing_operation")
+
+
 def _fixed_state(app: Path, expected: dict[str, str], *, host_probe: Callable[[Path], dict[str, bool]],
                  evidence_probe: Callable[[Path], dict[str, Any]],
                  sidecar_validator: Callable[[bytes, Path], dict[str, Any]],
@@ -358,8 +508,12 @@ def _fixed_state(app: Path, expected: dict[str, str], *, host_probe: Callable[[P
         for marker in (shared / ".migration-pending.json", shared / ".migration-state.json"):
             if os.path.lexists(marker):
                 _fail("migration_pending")
+        historical_operations: list[dict[str, Any]] = []
         for item in shared.iterdir():
-            if item.name.startswith((".release-operation.", ".release-transaction.", ".release-quiesce.",
+            if item.name.startswith(".release-operation."):
+                historical_operations.append(_validate_historical_orphaned_operation(item, app))
+                continue
+            if item.name.startswith((".release-transaction.", ".release-quiesce.",
                                      ".release-recovery-pending", ".release-public-gate-reclose.")):
                 _fail("competing_operation")
             if item.name.startswith((".migration-pending.", ".migration-state.")):
@@ -370,6 +524,7 @@ def _fixed_state(app: Path, expected: dict[str, str], *, host_probe: Callable[[P
         p9 = app / "releases" / BASELINE_RELEASE_SLUG
         if current != p12.resolve(strict=True) or previous != p9.resolve(strict=True):
             _fail("release_pair")
+        _validate_historical_release_separation(historical_operations, current, previous)
         evidence = evidence_probe(app)
         probe = host_probe(app)
         if probe.get("healthy") is not True or probe.get("public_healthy", True) is not True:

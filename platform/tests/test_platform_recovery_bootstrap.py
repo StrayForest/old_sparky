@@ -5609,12 +5609,241 @@ class RecoveryBootstrapContractTests(unittest.TestCase):
                     self.assertFalse(crash_pending.exists())
                     self.assertTrue(crash_receipt.is_file())
 
+    def _assert_historical_orphaned_operation_contract(self) -> None:
+        expected_pins = {
+            ".release-operation.orphaned-recovery-restored-49204972135-1.json": (
+                "2f0b0eac994080cb57129d414f75f493c4f795e17f41dd445f5899583a942682",
+                2714, "fedcd945df114ab890cd093972141c0e", "recovery-restored", "migration-failed",
+                "746e46048332478aae2050dcfe21ecf9ce815621", "gha-49204972135-1-746e46048332", 2057726,
+            ),
+            ".release-operation.orphaned-recovery-restored-49258565748-1.json": (
+                "e06dd18c785defb61d96584173a8773a603cb4909594068d7c8fa20854763558",
+                2716, "eaef18cbd4eb495e898b46bf5b197e05", "recovery-restored", "activation-pending",
+                "9eff2ad90050888577625555c95440a3f310eed9", "gha-49258565748-1-9eff2ad90050", 2072016,
+            ),
+            ".release-operation.orphaned-staged-49182526112-1.json": (
+                "b2d9a75ba62d6fe41aeebf2e3992ff3901bd0576e9bce56e0f02eec296deb65a",
+                2457, "94dcb964bca0403db1f5dad37463c079", "staged", None,
+                "80faa7b07a3ee2dce2fec6ea6185b57d2eb0e491", "gha-49182526112-1-80faa7b07a3e", 2054166,
+            ),
+        }
+        self.assertEqual(set(sidecar_disposition.HISTORICAL_ORPHANED_OPERATIONS), set(expected_pins))
+        self.assertEqual(sidecar_disposition.HISTORICAL_RELEASE_PAIR, {
+            "current_before": "/opt/oldsparky/platform/releases/gha-46333083805-1-e587696c3e32",
+            "current_before_identity": {"dev": 2049, "ino": 2043905},
+            "previous_before": "/opt/oldsparky/platform/releases/gha-46328727166-1-a5886cd6c238",
+            "previous_before_identity": {"dev": 2049, "ino": 2068422},
+        })
+        for name, (digest, size, operation_id, phase, authorized_from, candidate_sha, candidate_slug, candidate_ino) in expected_pins.items():
+            pin = sidecar_disposition.HISTORICAL_ORPHANED_OPERATIONS[name]
+            self.assertEqual(
+                (pin["sha256"], pin["size"], pin["operation_id"], pin["phase"],
+                 pin["recovery_authorized_from_phase"], pin["candidate_source_sha"]),
+                (digest, size, operation_id, phase, authorized_from, candidate_sha),
+            )
+            self.assertEqual(pin["candidate_release"], f"/opt/oldsparky/platform/releases/{candidate_slug}")
+            self.assertEqual(pin["candidate_identity"], {"dev": 2049, "ino": candidate_ino})
+
+        def fake_validator(raw: bytes, app: Path) -> dict[str, object]:
+            value = sidecar_disposition._validate_sidecar(raw, app)
+            for field, path_key in (("current_before_identity", "current_before"),
+                                    ("previous_before_identity", "previous_before")):
+                info = Path(value[path_key]).stat()
+                value[field] = {"dev": info.st_dev, "ino": info.st_ino}
+            return value
+
+        def fake_runpy(_path: str) -> dict[str, object]:
+            return {"_helper_digests": lambda _release: {"fixture-helper": "a" * 64}}
+
+        def build_record(app: Path, *, name: str | None = None) -> tuple[dict[str, object], dict[str, object], dict[str, object], str]:
+            run_id, run_attempt = "900003", "1"
+            source_sha = "e" * 40
+            candidate = app / "releases" / f"gha-{run_id}-{run_attempt}-{source_sha[:12]}"
+            current_before = app / "releases" / "gha-900004-1-aaaaaaaaaaaa"
+            previous_before = app / "releases" / "gha-900005-1-bbbbbbbbbbbb"
+            operation_id = "d" * 32
+            record: dict[str, object] = {
+                key: None for key in sidecar_disposition.HISTORICAL_ORPHANED_OPERATION_KEYS
+            }
+            record.update({
+                "version": 3, "operation": "install", "transition": "exchange",
+                "phase": "recovery-restored", "recovery_authorized_from_phase": "migration-failed",
+                "app_dir": str(app), "operation_id": operation_id,
+                "candidate_release": str(candidate), "candidate_source_sha": source_sha,
+                "candidate_identity": {"dev": 999, "ino": 103},
+                "current_before": str(current_before),
+                "current_before_identity": {"dev": 999, "ino": 101},
+                "previous_before": str(previous_before),
+                "previous_before_identity": {"dev": 999, "ino": 102},
+                "shared_venv": str(app / "shared" / "venv"),
+                "peer": str(app / "shared" / f".venv-install-{candidate.name}.ABC123"),
+                "snapshot": str(candidate / ".rollback/shared-venv-before-install"),
+            })
+            record_name = name or f".release-operation.orphaned-recovery-restored-{run_id}-{run_attempt}.json"
+            pair = {
+                "current_before": str(current_before),
+                "current_before_identity": {"dev": 999, "ino": 101},
+                "previous_before": str(previous_before),
+                "previous_before_identity": {"dev": 999, "ino": 102},
+            }
+            raw = sidecar_disposition._canonical(record)
+            spec: dict[str, object] = {
+                "sha256": hashlib.sha256(raw).hexdigest(), "size": len(raw),
+                "run_id": run_id, "run_attempt": run_attempt,
+                "operation_id": operation_id, "phase": "recovery-restored",
+                "recovery_authorized_from_phase": "migration-failed",
+                "candidate_release": str(candidate), "candidate_source_sha": source_sha,
+                "candidate_identity": {"dev": 999, "ino": 103},
+            }
+            return record, spec, pair, record_name
+
+        def write_history(app: Path, record: dict[str, object], name: str) -> tuple[Path, bytes]:
+            path = app / "shared" / name
+            raw = sidecar_disposition._canonical(record)
+            path.write_bytes(raw)
+            os.chmod(path, 0o600)
+            os.chown(path, 0, 0)
+            return path, raw
+
+        def snapshot(root: Path) -> dict[Path, tuple[object, ...]]:
+            values: dict[Path, tuple[object, ...]] = {}
+            for path in root.rglob("*"):
+                info = path.lstat()
+                payload = os.readlink(path) if path.is_symlink() else path.read_bytes() if path.is_file() else None
+                values[path.relative_to(root)] = (
+                    info.st_mode, info.st_uid, info.st_gid, info.st_dev, info.st_ino,
+                    info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns, payload,
+                )
+            return values
+
+        def run_case(label: str, mutation, *, accepted: bool = False, name_override: str | None = None) -> None:
+            with self.subTest(historical_operation=label), tempfile.TemporaryDirectory() as temp_dir:
+                app, _sidecar_raw, expected, _helpers = self._p12_sidecar_fixture(Path(temp_dir))
+                record, spec, release_pair, name = build_record(app)
+                mutation(app, record, spec, release_pair)
+                if name_override is not None:
+                    name = name_override
+                path, raw = write_history(app, record, name)
+                spec["sha256"] = hashlib.sha256(raw).hexdigest()
+                spec["size"] = len(raw)
+                pinned = {path.name: spec} if label != "unknown_prefix" else {}
+                before = snapshot(app)
+                with (
+                    mock.patch.object(sidecar_disposition, "HISTORICAL_ORPHANED_OPERATIONS", pinned),
+                    mock.patch.object(sidecar_disposition, "HISTORICAL_RELEASE_PAIR", release_pair),
+                    mock.patch.object(sidecar_disposition, "SIDECAR_SHA256", expected["sidecar_sha256"]),
+                    mock.patch("runpy.run_path", side_effect=fake_runpy),
+                ):
+                    if accepted:
+                        checked = sidecar_disposition.inspect_p12_sidecar(
+                            app, "900001", "2", host_probe=lambda _app: {"healthy": True},
+                            evidence_probe=lambda _app: {"status": "opened"},
+                            sidecar_validator=fake_validator, expected=expected,
+                        )
+                        self.assertEqual(checked["status"], "checked")
+                    else:
+                        with self.assertRaises(sidecar_disposition.DispositionError):
+                            sidecar_disposition.inspect_p12_sidecar(
+                                app, "900001", "2", host_probe=lambda _app: {"healthy": True},
+                                evidence_probe=lambda _app: {"status": "opened"},
+                                sidecar_validator=fake_validator, expected=expected,
+                            )
+                self.assertEqual(snapshot(app), before)
+
+        def unchanged(_app: Path, _record: dict[str, object], _spec: dict[str, object], _pair: dict[str, object]) -> None:
+            return
+
+        run_case("exact_pinned_record", unchanged, accepted=True)
+        # Keep the original fixed digest while changing one byte.
+        with tempfile.TemporaryDirectory() as temp_dir:
+            app, _sidecar_raw, expected, _helpers = self._p12_sidecar_fixture(Path(temp_dir))
+            record, spec, pair, name = build_record(app)
+            path, raw = write_history(app, record, name)
+            path.write_bytes(raw[:-1] + (b" " if raw[-1:] != b" " else b"\n"))
+            os.chmod(path, 0o600)
+            os.chown(path, 0, 0)
+            before = snapshot(app)
+            with (
+                mock.patch.object(sidecar_disposition, "HISTORICAL_ORPHANED_OPERATIONS", {path.name: spec}),
+                mock.patch.object(sidecar_disposition, "HISTORICAL_RELEASE_PAIR", pair),
+                mock.patch.object(sidecar_disposition, "SIDECAR_SHA256", expected["sidecar_sha256"]),
+                mock.patch("runpy.run_path", side_effect=fake_runpy),
+                self.assertRaises(sidecar_disposition.DispositionError),
+            ):
+                sidecar_disposition.inspect_p12_sidecar(
+                    app, "900001", "2", host_probe=lambda _app: {"healthy": True},
+                    evidence_probe=lambda _app: {"status": "opened"},
+                    sidecar_validator=fake_validator, expected=expected,
+                )
+            self.assertEqual(snapshot(app), before)
+
+        def wrong_phase(_app: Path, record: dict[str, object], _spec: dict[str, object], _pair: dict[str, object]) -> None:
+            record["phase"] = "staged"
+
+        run_case("wrong_phase_matching_digest", wrong_phase)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            app, _sidecar_raw, expected, _helpers = self._p12_sidecar_fixture(Path(temp_dir))
+            record, _spec, pair, _name = build_record(app)
+            unknown_name = ".release-operation.orphaned-unknown-900003-1.json"
+            path, _raw = write_history(app, record, unknown_name)
+            before = snapshot(app)
+            with (
+                mock.patch.object(sidecar_disposition, "HISTORICAL_ORPHANED_OPERATIONS", {}),
+                mock.patch.object(sidecar_disposition, "HISTORICAL_RELEASE_PAIR", pair),
+                mock.patch.object(sidecar_disposition, "SIDECAR_SHA256", expected["sidecar_sha256"]),
+                mock.patch("runpy.run_path", side_effect=fake_runpy),
+                self.assertRaises(sidecar_disposition.DispositionError),
+            ):
+                sidecar_disposition.inspect_p12_sidecar(
+                    app, "900001", "2", host_probe=lambda _app: {"healthy": True},
+                    evidence_probe=lambda _app: {"status": "opened"},
+                    sidecar_validator=fake_validator, expected=expected,
+                )
+            self.assertEqual(snapshot(app), before)
+
+        def point_candidate_at_live(app: Path, record: dict[str, object], spec: dict[str, object], _pair: dict[str, object]) -> None:
+            record["candidate_source_sha"] = sidecar_disposition.SOURCE_SHA
+            record["candidate_release"] = str(app / "releases" / sidecar_disposition.RELEASE_SLUG)
+            spec["run_id"] = sidecar_disposition.DEPLOY_RUN_ID
+            spec["run_attempt"] = sidecar_disposition.DEPLOY_RUN_ATTEMPT
+            spec["candidate_source_sha"] = sidecar_disposition.SOURCE_SHA
+            spec["candidate_release"] = record["candidate_release"]
+
+        run_case(
+            "candidate_points_to_live_p12", point_candidate_at_live,
+            name_override=(
+                ".release-operation.orphaned-recovery-restored-"
+                f"{sidecar_disposition.DEPLOY_RUN_ID}-{sidecar_disposition.DEPLOY_RUN_ATTEMPT}.json"
+            ),
+        )
+
+        def point_former_at_live(app: Path, record: dict[str, object], _spec: dict[str, object], pair: dict[str, object]) -> None:
+            target = app / "releases" / sidecar_disposition.BASELINE_RELEASE_SLUG
+            record["current_before"] = str(target)
+            record["current_before_identity"] = {"dev": target.stat().st_dev, "ino": target.stat().st_ino}
+            pair["current_before"] = str(target)
+            pair["current_before_identity"] = record["current_before_identity"]
+
+        run_case("former_path_points_to_live_p9", point_former_at_live)
+
+        def point_shared_venv_elsewhere(_app: Path, record: dict[str, object], _spec: dict[str, object], _pair: dict[str, object]) -> None:
+            record["shared_venv"] = "/opt/oldsparky/platform/shared/venv-replaced"
+
+        run_case("shared_venv_path_mismatch", point_shared_venv_elsewhere)
+
+        def create_peer(app: Path, record: dict[str, object], _spec: dict[str, object], _pair: dict[str, object]) -> None:
+            Path(str(record["peer"])).mkdir()
+
+        run_case("historical_peer_still_exists", create_peer)
+
     def test_recovery_bootstrap_route_is_non_deployable_and_mixed_runtime_is_deployable(self) -> None:
         sys.path.insert(0, str(TOOLS))
         from tools import platform_ci_classifier as classifier
         from tools import platform_deploy_baseline as baseline
 
         self._assert_p12_sidecar_disposition_contract()
+        self._assert_historical_orphaned_operation_contract()
         bootstrap_source = (TOOLS / "platform_recovery_bootstrap.py").read_text(encoding="utf-8")
         wrapper_source = (TOOLS / "platform_recover_pending.sh").read_text(encoding="utf-8")
         sidecar_source = (TOOLS / "platform_release_systemd_sidecar_disposition.py").read_text(encoding="utf-8")
