@@ -449,8 +449,6 @@ RECOVERY_BOOTSTRAP_FILES = frozenset(
         "platform/tests/test_platform_live_qa_wrappers.py",
         "platform/tests/test_platform_ssh_host_key_scan.py",
         "platform/tests/test_platform_release_build_diagnostics.py",
-        "platform/tests/test_platform_ci_classifier.py",
-        "platform/tools/platform_ci_classifier.py",
         "platform/tools/platform_production_classifier_artifact.py",
         "platform/tools/platform_deploy_baseline.py",
         "platform/tools/platform_baseline_runtime_proof.py",

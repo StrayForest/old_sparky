@@ -1235,7 +1235,8 @@ class RecoveryBootstrapContractTests(unittest.TestCase):
                     self.assertNotIn("retire-p12-orphaned", source)
                     inputs = source.split("    inputs:\n", 1)[1].split("\npermissions:", 1)[0]
                     self.assertNotIn("retire_committed_systemd_sidecar:", inputs)
-                    self.assertIn('RECOVERY_ACTION="abort_retained_only"', source)
+                    self.assertIn("ACTION: ${{ inputs.action }}", source)
+                    self.assertIn("default: abort_retained_only", inputs)
                 self.assertIn("set(payload) !=", source)
                 self.assertIn('payload.get("deployable") is not False', source)
 
@@ -2170,7 +2171,8 @@ class RecoveryBootstrapContractTests(unittest.TestCase):
             "platform-recovery-bootstrap/platform_candidate_acceptance_receipt.py",
         ):
             self.assertIn(retirement_only, expected)
-        self.assertIn('RECOVERY_ACTION="abort_retained_only"', workflow)
+        self.assertIn("ACTION: ${{ inputs.action }}", workflow)
+        self.assertIn("default: abort_retained_only", workflow)
         self.assertNotIn('RECOVERY_ACTION="retire_committed_systemd_sidecar"', workflow)
         loop = next(
             line.strip()
@@ -2390,7 +2392,7 @@ class RecoveryBootstrapContractTests(unittest.TestCase):
         )
 
         self.assertIn(
-            'if [[ "$RECOVERY_ACTION" == "quarantine_populated_quiesce" || "$RECOVERY_ACTION" == "prune_quarantined_candidate" ]]; then',
+            'if [[ "$RECOVERY_ACTION" == "quarantine_populated_quiesce" || "$RECOVERY_ACTION" == "prune_quarantined_candidate" || "$RECOVERY_ACTION" == "retire_committed_systemd_sidecar" ]]; then',
             workflow,
         )
         self.assertIn(
@@ -5519,6 +5521,94 @@ class RecoveryBootstrapContractTests(unittest.TestCase):
                     self.assertEqual(interrupted_archive.read_bytes(), interrupted_raw)
                     self.assertTrue(interrupted_receipt.is_file())
 
+            with tempfile.TemporaryDirectory() as write_error_dir:
+                error_app, error_raw, error_expected, _error_helpers = self._p12_sidecar_fixture(
+                    Path(write_error_dir)
+                )
+                original_write = os.write
+                write_calls = [0]
+
+                def partial_then_error(fd: int, data: memoryview) -> int:
+                    if write_calls[0] == 0:
+                        write_calls[0] += 1
+                        return original_write(fd, data[:1])
+                    raise OSError("synthetic disposition write failure")
+
+                with context(error_app, error_expected)[0], context(error_app, error_expected)[1]:
+                    with mock.patch.object(
+                        sidecar_disposition.os, "write",
+                        side_effect=partial_then_error,
+                    ):
+                        with self.assertRaises(sidecar_disposition.DispositionError) as failure:
+                            sidecar_disposition.retire_p12_sidecar(
+                                error_app, recovery_run_id, recovery_attempt, host_probe=healthy,
+                                evidence_probe=open_evidence, sidecar_validator=fake_validator,
+                                expected=error_expected,
+                            )
+                    self.assertEqual(failure.exception.reason, "disposition_write")
+                    self.assertEqual(failure.exception.write_performed, "true")
+                    error_archive = (
+                        error_app / sidecar_disposition.ARCHIVE_ROOT
+                        / sidecar_disposition.INSTALL_OPERATION_ID / "systemd-state.json"
+                    )
+                    self.assertEqual(error_archive.read_bytes(), error_raw)
+                    error_receipt = error_archive.with_name("disposition.json")
+                    error_pending = error_archive.with_name(sidecar_disposition.PENDING_DISPOSITION_NAME)
+                    self.assertFalse(error_receipt.exists())
+                    self.assertFalse(error_pending.exists())
+                    recovered = sidecar_disposition.retire_p12_sidecar(
+                        error_app, recovery_run_id, recovery_attempt, host_probe=healthy,
+                        evidence_probe=open_evidence, sidecar_validator=fake_validator,
+                        expected=error_expected,
+                    )
+                    self.assertEqual(recovered["status"], "archived")
+                    self.assertEqual(recovered["write_performed"], "true")
+                    self.assertTrue(error_receipt.is_file())
+
+            with tempfile.TemporaryDirectory() as crash_dir:
+                crash_app, crash_raw, crash_expected, _crash_helpers = self._p12_sidecar_fixture(
+                    Path(crash_dir)
+                )
+
+                def leave_empty_pending(path: Path, _raw: bytes) -> None:
+                    pending = path.with_name(sidecar_disposition.PENDING_DISPOSITION_NAME)
+                    fd = os.open(
+                        pending,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                        0o600,
+                    )
+                    os.close(fd)
+                    raise KeyboardInterrupt
+
+                with context(crash_app, crash_expected)[0], context(crash_app, crash_expected)[1]:
+                    with mock.patch.object(
+                        sidecar_disposition, "_write_durable", side_effect=leave_empty_pending
+                    ):
+                        with self.assertRaises(KeyboardInterrupt):
+                            sidecar_disposition.retire_p12_sidecar(
+                                crash_app, recovery_run_id, recovery_attempt, host_probe=healthy,
+                                evidence_probe=open_evidence, sidecar_validator=fake_validator,
+                                expected=crash_expected,
+                            )
+                    crash_archive = (
+                        crash_app / sidecar_disposition.ARCHIVE_ROOT
+                        / sidecar_disposition.INSTALL_OPERATION_ID / "systemd-state.json"
+                    )
+                    crash_receipt = crash_archive.with_name("disposition.json")
+                    crash_pending = crash_archive.with_name(sidecar_disposition.PENDING_DISPOSITION_NAME)
+                    self.assertEqual(crash_archive.read_bytes(), crash_raw)
+                    self.assertFalse(crash_receipt.exists())
+                    self.assertEqual(crash_pending.read_bytes(), b"")
+                    recovered = sidecar_disposition.retire_p12_sidecar(
+                        crash_app, recovery_run_id, recovery_attempt, host_probe=healthy,
+                        evidence_probe=open_evidence, sidecar_validator=fake_validator,
+                        expected=crash_expected,
+                    )
+                    self.assertEqual(recovered["status"], "archived")
+                    self.assertEqual(recovered["write_performed"], "true")
+                    self.assertFalse(crash_pending.exists())
+                    self.assertTrue(crash_receipt.is_file())
+
     def test_recovery_bootstrap_route_is_non_deployable_and_mixed_runtime_is_deployable(self) -> None:
         sys.path.insert(0, str(TOOLS))
         from tools import platform_ci_classifier as classifier
@@ -5638,7 +5728,7 @@ class RecoveryBootstrapContractTests(unittest.TestCase):
             wrapper_source,
         )
         self.assertIn('"$TOOLS_DIR/platform_release_systemd_sidecar_disposition.py"', wrapper_source)
-        self.assertIn('RECOVERY_TRUSTED_GENERATION="$TOOLS_DIR" /usr/bin/python3 -I -B', wrapper_action)
+        self.assertIn('RECOVERY_TRUSTED_GENERATION="$TOOLS_DIR" /usr/bin/python3 -I -B', wrapper_source)
         self.assertIn('Path(trusted_generation) != Path(__file__).resolve().parent', sidecar_source)
         self.assertIn('stat.S_IMODE(generation_meta.st_mode) != 0o555', sidecar_source)
         self.assertIn('os.environ.get("PLATFORM_RELEASE_LOCK_SUPERVISED") != "1"', sidecar_source)
@@ -5778,6 +5868,11 @@ class RecoveryBootstrapContractTests(unittest.TestCase):
         derived_patch_files = (
             canonical - RECOVERY_BOOTSTRAP_ALLOWLIST_ONLY_FILES
         ) | RECOVERY_BOOTSTRAP_PATCH_DOCS | {
+            # These classifier files were part of the reviewed historical
+            # range, but are companions now so a classifier-only change does
+            # not independently trigger recovery-bootstrap publication.
+            "platform/tools/platform_ci_classifier.py",
+            "platform/tests/test_platform_ci_classifier.py",
             "platform/tools/platform_live_qa_guard.py",
             "platform/tools/platform_build_live_qa_runtime.py",
             "platform/tools/platform_production_deploy_supervisor.sh",

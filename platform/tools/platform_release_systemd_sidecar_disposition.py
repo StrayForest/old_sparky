@@ -46,6 +46,7 @@ BASELINE_CI_RECEIPT_SHA256 = "02559a8d74ebebf8097e8e7e42d6bea85f7f731dc3ef81ff99
 BASELINE_COMPATIBILITY_SHA256 = "27645ef4c96705cd6feb688e7720d1e0caef972c6f6548cceaa395b135191984"
 CANDIDATE_ARTIFACT_SHA256 = "23bb7dba1fe2d6d6dce5c39798e92dbe1d45e121423ed15f022596ac0151562f"
 ARCHIVE_ROOT = Path("shared/recovery-dispositions/systemd-sidecars")
+PENDING_DISPOSITION_NAME = ".disposition.json.pending"
 MAX_SIDECAR_BYTES = 64 * 1024
 MAX_RECEIPT_BYTES = 32 * 1024
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
@@ -113,12 +114,14 @@ def _canonical(value: dict[str, Any]) -> bytes:
     return (json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n").encode("ascii")
 
 
-def _read_pinned(path: Path, *, digest: str | None, limit: int, mode: int = 0o600) -> tuple[bytes, os.stat_result]:
+def _read_pinned(path: Path, *, digest: str | None, limit: int, mode: int = 0o600,
+                 allow_empty: bool = False) -> tuple[bytes, os.stat_result]:
     try:
         before = path.lstat()
         if (not stat.S_ISREG(before.st_mode) or stat.S_IMODE(before.st_mode) != mode
                 or before.st_uid != 0 or before.st_gid != 0 or before.st_nlink != 1
-                or before.st_size <= 0 or before.st_size > limit):
+                or before.st_size < 0 or (before.st_size == 0 and not allow_empty)
+                or before.st_size > limit):
             _fail("file_metadata")
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0))
         try:
@@ -150,7 +153,8 @@ def _read_pinned(path: Path, *, digest: str | None, limit: int, mode: int = 0o60
                 final.st_dev, final.st_ino, final.st_uid, final.st_gid, final.st_mode,
                 final.st_nlink, final.st_size, final.st_mtime_ns, final.st_ctime_ns):
             _fail("file_changed")
-        if not raw or len(raw) != before.st_size or (digest and hashlib.sha256(raw).hexdigest() != digest):
+        if ((not raw and not allow_empty) or len(raw) != before.st_size
+                or (digest and hashlib.sha256(raw).hexdigest() != digest)):
             _fail("file_digest")
         return raw, before
     except DispositionError:
@@ -333,7 +337,8 @@ def _default_host_probe(app: Path) -> dict[str, bool]:
 def _fixed_state(app: Path, expected: dict[str, str], *, host_probe: Callable[[Path], dict[str, bool]],
                  evidence_probe: Callable[[Path], dict[str, Any]],
                  sidecar_validator: Callable[[bytes, Path], dict[str, Any]],
-                 require_sidecar: bool) -> tuple[dict[str, Any], os.stat_result | None, bytes | None]:
+                 require_sidecar: bool,
+                 allow_pending_disposition: bool = False) -> tuple[dict[str, Any], os.stat_result | None, bytes | None]:
     if app != APP_DIR:
         # Library callers may supply a fixture path. The CLI remains pinned to APP_DIR.
         if not app.is_absolute():
@@ -373,6 +378,9 @@ def _fixed_state(app: Path, expected: dict[str, str], *, host_probe: Callable[[P
         archive_dir = app / ARCHIVE_ROOT / INSTALL_OPERATION_ID
         archive_path = archive_dir / "systemd-state.json"
         disposition_path = archive_dir / "disposition.json"
+        pending_disposition_path = archive_dir / PENDING_DISPOSITION_NAME
+        if os.path.lexists(pending_disposition_path) and not allow_pending_disposition:
+            _fail("disposition_write")
         _validate_archive_layout(app)
         if require_sidecar:
             raw, metadata = _read_pinned(sidecar_path, digest=SIDECAR_SHA256, limit=MAX_SIDECAR_BYTES)
@@ -470,7 +478,9 @@ def inspect_p12_sidecar(app_dir: Path, recovery_run_id: str, recovery_run_attemp
                    write_performed="false")
 
 
-def _rename_noreplace(source: Path, target: Path) -> None:
+def _rename_noreplace(source: Path, target: Path, *,
+                      collision_reason: str = "archive_exists",
+                      failure_reason: str = "archive_move_failed") -> None:
     libc = ctypes.CDLL(None, use_errno=True)
     renameat2 = getattr(libc, "renameat2", None)
     if renameat2 is None:
@@ -480,28 +490,84 @@ def _rename_noreplace(source: Path, target: Path) -> None:
     result = renameat2(-100, os.fsencode(source), -100, os.fsencode(target), 1)  # RENAME_NOREPLACE
     if result != 0:
         err = ctypes.get_errno()
-        _fail("archive_exists" if err == 17 else "archive_move_failed")
+        _fail(collision_reason if err == 17 else failure_reason)
 
 
 def _write_durable(path: Path, raw: bytes) -> None:
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    pending_path = path.with_name(PENDING_DISPOSITION_NAME)
+    fd: int | None = None
+    created = False
+    created_identity: tuple[int, int] | None = None
     try:
-        view = memoryview(raw)
-        while view:
-            written = os.write(fd, view)
-            if written <= 0:
-                _fail("disposition_write")
-            view = view[written:]
-        os.fchown(fd, 0, 0)
-        os.fchmod(fd, 0o600)
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    dfd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
+        fd = os.open(pending_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        created = True
+        info = os.fstat(fd)
+        created_identity = (info.st_dev, info.st_ino)
+        try:
+            view = memoryview(raw)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    _fail("disposition_write")
+                view = view[written:]
+            os.fchown(fd, 0, 0)
+            os.fchmod(fd, 0o600)
+            os.fsync(fd)
+        finally:
+            closing_fd = fd
+            fd = None
+            os.close(closing_fd)
+        _rename_noreplace(
+            pending_path, path,
+            collision_reason="disposition_write",
+            failure_reason="disposition_write",
+        )
+        dfd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except DispositionError as exc:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if created:
+            _discard_incomplete_pending(pending_path, created_identity)
+            exc.write_performed = "true"
+        raise
+    except OSError as exc:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if created:
+            _discard_incomplete_pending(pending_path, created_identity)
+        raise DispositionError("disposition_write", write_performed="true" if created else "false") from exc
+
+
+def _discard_incomplete_pending(path: Path, identity: tuple[int, int] | None) -> None:
+    """Remove only this call's incomplete private temp, leaving retry safe."""
+    if identity is None:
+        return
     try:
-        os.fsync(dfd)
-    finally:
-        os.close(dfd)
+        current = path.lstat()
+        if (not stat.S_ISREG(current.st_mode) or current.st_uid != 0 or current.st_gid != 0
+                or stat.S_IMODE(current.st_mode) != 0o600 or current.st_nlink != 1
+                or (current.st_dev, current.st_ino) != identity):
+            return
+        os.unlink(path)
+        dfd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        # A failed cleanup stays visible as a conflicting path and cannot be
+        # mistaken for a valid receipt by the next invocation.
+        return
 
 
 def _read_existing_disposition(path: Path, archive_path: Path, *, recovery_run_id: str,
@@ -585,8 +651,38 @@ def _validate_archive_layout(app_dir: Path) -> None:
             names = {path.name for path in incident_dir.iterdir()}
         except OSError:
             _fail("archive_directory")
-        if not names.issubset({"systemd-state.json", "disposition.json"}):
+        if not names.issubset({"systemd-state.json", "disposition.json", PENDING_DISPOSITION_NAME}):
             _fail("archive_identity")
+        pending = incident_dir / PENDING_DISPOSITION_NAME
+        if os.path.lexists(pending):
+            try:
+                _read_pinned(pending, digest=None, limit=MAX_RECEIPT_BYTES, allow_empty=True)
+            except DispositionError:
+                _fail("disposition_write")
+
+
+def _discard_stale_pending_disposition(path: Path, writes: _WriteOutcome) -> None:
+    raw, observed = _read_pinned(path, digest=None, limit=MAX_RECEIPT_BYTES, allow_empty=True)
+    del raw
+    current = path.lstat()
+    if (current.st_dev, current.st_ino, current.st_uid, current.st_gid,
+            stat.S_IMODE(current.st_mode), current.st_nlink, current.st_size,
+            current.st_mtime_ns, current.st_ctime_ns) != (
+                observed.st_dev, observed.st_ino, observed.st_uid, observed.st_gid,
+                stat.S_IMODE(observed.st_mode), observed.st_nlink, observed.st_size,
+                observed.st_mtime_ns, observed.st_ctime_ns):
+        _fail("file_changed")
+    writes.begin()
+    try:
+        os.unlink(path)
+        writes.completed()
+        dfd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        _fail("disposition_write")
 
 
 def retire_p12_sidecar(app_dir: Path, recovery_run_id: str, recovery_run_attempt: str, *,
@@ -602,6 +698,8 @@ def retire_p12_sidecar(app_dir: Path, recovery_run_id: str, recovery_run_attempt
                                    sidecar_validator=sidecar_validator, expected=expected,
                                    writes=writes)
     except DispositionError as exc:
+        if exc.write_performed == "true":
+            writes.completed()
         exc.write_performed = writes.value
         raise
     except Exception as exc:
@@ -645,14 +743,28 @@ def _retire_p12_sidecar(app_dir: Path, recovery_run_id: str, recovery_run_attemp
     sidecar_path = app_dir / "shared" / ".release-systemd-state.json"
     archive_path = app_dir / ARCHIVE_ROOT / INSTALL_OPERATION_ID / "systemd-state.json"
     disposition_path = app_dir / ARCHIVE_ROOT / INSTALL_OPERATION_ID / "disposition.json"
+    pending_path = app_dir / ARCHIVE_ROOT / INSTALL_OPERATION_ID / PENDING_DISPOSITION_NAME
     source_exists = os.path.lexists(sidecar_path)
     archive_exists = os.path.lexists(archive_path)
     disposition_exists = os.path.lexists(disposition_path)
+    pending_exists = os.path.lexists(pending_path)
     _validate_archive_layout(app_dir)
-    if source_exists and (archive_exists or disposition_exists):
+    if source_exists and (archive_exists or disposition_exists or pending_exists):
         _fail("archive_exists")
-    if not source_exists and not archive_exists and disposition_exists:
+    if not source_exists and not archive_exists and (disposition_exists or pending_exists):
         _fail("disposition_binding")
+    if not source_exists and archive_exists and disposition_exists and pending_exists:
+        _fail("archive_exists")
+    if not source_exists and archive_exists and pending_exists and not disposition_exists:
+        _state, _meta, archived_raw = _fixed_state(
+            app_dir, expected, host_probe=host_probe, evidence_probe=evidence_probe,
+            sidecar_validator=sidecar_validator, require_sidecar=False,
+            allow_pending_disposition=True,
+        )
+        if archived_raw is None:
+            _fail("archive_identity")
+        _discard_stale_pending_disposition(pending_path, writes)
+        pending_exists = False
     if not source_exists and archive_exists and disposition_exists:
         _state, _meta, _raw = _fixed_state(app_dir, expected, host_probe=host_probe,
                                            evidence_probe=evidence_probe, sidecar_validator=sidecar_validator,
@@ -664,7 +776,7 @@ def _retire_p12_sidecar(app_dir: Path, recovery_run_id: str, recovery_run_attemp
         )
         return _marker("already_archived", "committed_p12_resume", recovery_run_id,
                        recovery_run_attempt, receipt_sha, write_performed="false")
-    if not source_exists and archive_exists and not disposition_exists:
+    if not source_exists and archive_exists and not disposition_exists and not pending_exists:
         _state, _meta, archived_raw = _fixed_state(
             app_dir, expected, host_probe=host_probe, evidence_probe=evidence_probe,
             sidecar_validator=sidecar_validator, require_sidecar=False,

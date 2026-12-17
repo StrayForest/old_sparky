@@ -164,8 +164,6 @@ RECOVERY_BOOTSTRAP_FILES = frozenset(
         "platform/tests/test_platform_live_qa_wrappers.py",
         "platform/tests/test_platform_ssh_host_key_scan.py",
         "platform/tests/test_platform_release_build_diagnostics.py",
-        "platform/tests/test_platform_ci_classifier.py",
-        "platform/tools/platform_ci_classifier.py",
         "platform/tools/platform_production_classifier_artifact.py",
         "platform/tools/platform_deploy_baseline.py",
         "platform/tools/platform_baseline_runtime_proof.py",
@@ -189,6 +187,13 @@ RECOVERY_BOOTSTRAP_FILES = frozenset(
 )
 RECOVERY_BOOTSTRAP_COMPANION_FILES = frozenset(
     {
+        # Keep the artifact validator's companion boundary identical to the
+        # source classifier. These files may accompany a concrete recovery
+        # action, but none creates the recovery-bootstrap route by itself.
+        "platform/tools/platform_ci_classifier.py",
+        "platform/tests/test_platform_ci_classifier.py",
+        "platform/tools/platform_candidate_acceptance_receipt.py",
+        "platform/tools/platform_nginx_public_gate.py",
         # The storage-retention skill may accompany a recovery route, while a
         # skill-only edit remains in the storage-operations route.
         ".agents/skills/platform-storage-retention/SKILL.md",

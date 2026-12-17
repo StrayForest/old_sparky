@@ -36,6 +36,7 @@ from tools.platform_ci_classifier import (
     PROJECT_GUIDANCE_REASON,
     PROJECT_GUIDANCE_RUNTIME_REASON,
     RECOVERY_BOOTSTRAP_FILES,
+    RECOVERY_BOOTSTRAP_COMPANION_FILES,
     RECOVERY_BOOTSTRAP_REASON,
     RUNTIME_SENSITIVE_FILES,
     STORAGE_OPERATIONS_FILES,
@@ -1421,7 +1422,10 @@ class PlatformCiClassifierTests(unittest.TestCase):
             "platform/tests/test_platform_evidence_privacy.py",
             "platform/tests/test_platform_workflow_provenance.py",
         ]
-        self.assertTrue(set(retained_abort_paths) <= RECOVERY_BOOTSTRAP_FILES)
+        self.assertTrue(
+            set(retained_abort_paths)
+            <= RECOVERY_BOOTSTRAP_FILES | RECOVERY_BOOTSTRAP_COMPANION_FILES
+        )
         retained_abort_route = classify(
             retained_abort_paths,
             event="push",
