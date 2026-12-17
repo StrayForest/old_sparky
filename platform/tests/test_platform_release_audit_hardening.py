@@ -357,6 +357,7 @@ class ReleaseHardeningContractTests(unittest.TestCase):
         self.assertIn('--capability "$recovery_capability"', recover_workflow)
         self.assertIn(
             '[[ "$recovery_action" == recover_pending || '
+            '"$recovery_action" == retire_committed_systemd_sidecar || '
             '"$recovery_action" == quarantine_populated_quiesce || '
             '"$recovery_action" == prune_task_releases || '
             '"$recovery_action" == prune_quarantined_candidate ]]',

@@ -1905,13 +1905,13 @@ jobs:
             fi
             if [[ "$RECOVERY_ACTION" == retire_committed_systemd_sidecar ]]; then
               sidecar_reason_re='app_dir|archive_directory|archive_exists|archive_identity|archive_move_failed|baseline_receipt_binding|candidate_receipt_binding|competing_operation|directory_metadata|disposition_archive_identity|disposition_binding|disposition_json|disposition_postcondition|disposition_write|file_changed|file_digest|file_metadata|file_size|file_unavailable|gate_evidence_digest|gate_proof_binding|incident_binding|loopback_health|migration_pending|nginx_config_probe|noreplace_unavailable|opened_gate_identity|opened_gate_json|opened_gate_validation|production_context|public_health|recovery_run_identity|release_pair|release_pointer|root_required|runtime_health|service_probe|sidecar_helper_binding|sidecar_helper_manifest|sidecar_identity_schema|sidecar_not_retired|sidecar_release_identity|sidecar_schema|sidecar_size|sidecar_transaction_binding|sidecar_units|sidecar_json|state_unavailable'
-              sidecar_failure_re="^RELEASE_SYSTEMD_SIDECAR schema=1 status=failed reason=(${sidecar_reason_re}) source_sha=${ORPHANED_DEPLOY_SOURCE_SHA} run_id=${ORPHANED_DEPLOY_RUN_ID} run_attempt=${ORPHANED_DEPLOY_RUN_ATTEMPT} release_slug=${ORPHANED_DEPLOY_SLUG} recovery_run_id=${GITHUB_RUN_ID} recovery_run_attempt=${GITHUB_RUN_ATTEMPT} install_operation_id=${ORPHANED_INSTALL_OPERATION_ID} gate_operation_id=${ORPHANED_GATE_OPERATION_ID} observed_pre_resume_transaction_sha256=${ORPHANED_TRANSACTION_SHA256} sidecar_sha256=${ORPHANED_SIDECAR_SHA256} disposition_sha256=unavailable$"
+              sidecar_failure_re="^RELEASE_SYSTEMD_SIDECAR schema=1 status=failed write_performed=(false|true|unknown) reason=(${sidecar_reason_re}) source_sha=${ORPHANED_DEPLOY_SOURCE_SHA} run_id=${ORPHANED_DEPLOY_RUN_ID} run_attempt=${ORPHANED_DEPLOY_RUN_ATTEMPT} release_slug=${ORPHANED_DEPLOY_SLUG} recovery_run_id=${GITHUB_RUN_ID} recovery_run_attempt=${GITHUB_RUN_ATTEMPT} install_operation_id=${ORPHANED_INSTALL_OPERATION_ID} gate_operation_id=${ORPHANED_GATE_OPERATION_ID} observed_pre_resume_transaction_sha256=${ORPHANED_TRANSACTION_SHA256} sidecar_sha256=${ORPHANED_SIDECAR_SHA256} disposition_sha256=unavailable$"
               sidecar_lines="$(grep -Ec '^RELEASE_SYSTEMD_SIDECAR ' "$remote_log" || true)"
               sidecar_failure_count="$(grep -Ec "$sidecar_failure_re" "$remote_log" || true)"
               if [[ "$sidecar_lines" == 1 && "$sidecar_failure_count" == 1 ]]; then
                 sidecar_failure_line="$(grep -E "$sidecar_failure_re" "$remote_log")"
                 printf '%s\n' "$sidecar_failure_line"
-                sidecar_failure_reason="$(sed -E 's/^RELEASE_SYSTEMD_SIDECAR schema=1 status=failed reason=([^ ]+).*/\1/' <<<"$sidecar_failure_line")"
+                sidecar_failure_reason="$(sed -E 's/^RELEASE_SYSTEMD_SIDECAR schema=1 status=failed write_performed=(false|true|unknown) reason=([^ ]+).*/\2/' <<<"$sidecar_failure_line")"
                 safe_stage=systemd_sidecar_disposition
                 safe_class=recovery
                 safe_check="sidecar_${sidecar_failure_reason}"
@@ -1954,7 +1954,7 @@ jobs:
           fi
           if [[ "$RECOVERY_ACTION" == retire_committed_systemd_sidecar ]]; then
             sidecar_reason_re='committed_p12_resume'
-            sidecar_success_re="^RELEASE_SYSTEMD_SIDECAR schema=1 status=(archived|already_archived) reason=(${sidecar_reason_re}) source_sha=${ORPHANED_DEPLOY_SOURCE_SHA} run_id=${ORPHANED_DEPLOY_RUN_ID} run_attempt=${ORPHANED_DEPLOY_RUN_ATTEMPT} release_slug=${ORPHANED_DEPLOY_SLUG} recovery_run_id=${GITHUB_RUN_ID} recovery_run_attempt=${GITHUB_RUN_ATTEMPT} install_operation_id=${ORPHANED_INSTALL_OPERATION_ID} gate_operation_id=${ORPHANED_GATE_OPERATION_ID} observed_pre_resume_transaction_sha256=${ORPHANED_TRANSACTION_SHA256} sidecar_sha256=${ORPHANED_SIDECAR_SHA256} disposition_sha256=[0-9a-f]{64}$"
+            sidecar_success_re="^RELEASE_SYSTEMD_SIDECAR schema=1 status=(archived write_performed=true|already_archived write_performed=false) reason=(${sidecar_reason_re}) source_sha=${ORPHANED_DEPLOY_SOURCE_SHA} run_id=${ORPHANED_DEPLOY_RUN_ID} run_attempt=${ORPHANED_DEPLOY_RUN_ATTEMPT} release_slug=${ORPHANED_DEPLOY_SLUG} recovery_run_id=${GITHUB_RUN_ID} recovery_run_attempt=${GITHUB_RUN_ATTEMPT} install_operation_id=${ORPHANED_INSTALL_OPERATION_ID} gate_operation_id=${ORPHANED_GATE_OPERATION_ID} observed_pre_resume_transaction_sha256=${ORPHANED_TRANSACTION_SHA256} sidecar_sha256=${ORPHANED_SIDECAR_SHA256} disposition_sha256=[0-9a-f]{64}$"
             sidecar_lines="$(grep -Ec '^RELEASE_SYSTEMD_SIDECAR ' "$remote_log" || true)"
             sidecar_success_count="$(grep -Ec "$sidecar_success_re" "$remote_log" || true)"
             if [[ "$sidecar_lines" != 1 || "$sidecar_success_count" != 1 ]]; then

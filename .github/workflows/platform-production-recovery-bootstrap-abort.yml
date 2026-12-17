@@ -484,7 +484,7 @@ jobs:
           evidence = one(root / "evidence.zip", evidence_name)
           bundle = one(root / "bundle.zip", bundle_name)
           payload = json.loads(evidence.read_text(encoding="ascii"))
-          if set(payload) != {"schema", "capability", "capabilities", "deployable", "bundle_name", "bundle_sha256", "bundle_artifact_sha256", "recovery_run_id", "recovery_run_attempt", "recovery_job_id", "provenance", "publisher_workflow_sha", "publisher_run_id", "publisher_run_attempt", "publisher_job_id", "publisher_bundle_name", "publisher_bundle_artifact_id", "publisher_bundle_artifact_sha256"} or payload.get("schema") != 3 or payload.get("capability") != "recovery_bootstrap" or payload.get("capabilities") != ["abort_retained_only", "recover_pending", "quarantine_populated_quiesce", "prune_task_releases", "prune_quarantined_candidate", "capture_maintenance_failure", "reset_maintenance_failed"] or payload.get("deployable") is not False:
+          if set(payload) != {"schema", "capability", "capabilities", "deployable", "bundle_name", "bundle_sha256", "bundle_artifact_sha256", "recovery_run_id", "recovery_run_attempt", "recovery_job_id", "provenance", "publisher_workflow_sha", "publisher_run_id", "publisher_run_attempt", "publisher_job_id", "publisher_bundle_name", "publisher_bundle_artifact_id", "publisher_bundle_artifact_sha256"} or payload.get("schema") != 3 or payload.get("capability") != "recovery_bootstrap" or payload.get("capabilities") != ["abort_retained_only", "recover_pending", "quarantine_populated_quiesce", "prune_task_releases", "prune_quarantined_candidate", "capture_maintenance_failure", "reset_maintenance_failed", "retire_committed_systemd_sidecar"] or payload.get("deployable") is not False:
               raise SystemExit("recovery evidence schema is not closed")
           if not isinstance(payload.get("bundle_name"), str) or payload["bundle_name"] != bundle.name or payload.get("publisher_bundle_name") != os.environ["PUBLISHER_BUNDLE_NAME"] or payload.get("publisher_bundle_artifact_id") != os.environ["PUBLISHER_BUNDLE_ARTIFACT_ID"] or not re.fullmatch(r"[0-9a-f]{64}", str(payload.get("bundle_sha256"))) or not re.fullmatch(r"[0-9a-f]{64}", str(payload.get("bundle_artifact_sha256"))) or payload.get("publisher_bundle_artifact_sha256") != os.environ["PUBLISHER_BUNDLE_ARTIFACT_SHA256"]:
               raise SystemExit("recovery evidence bundle identity is invalid")
@@ -1066,6 +1066,9 @@ jobs:
               "platform-recovery-bootstrap/platform_deploy_smoke.py",
               "platform-recovery-bootstrap/platform_deploy_smoke_impl.py",
               "platform-recovery-bootstrap/platform_safe_env_exec.py",
+              "platform-recovery-bootstrap/platform_nginx_public_gate.py",
+              "platform-recovery-bootstrap/platform_release_systemd_sidecar_disposition.py",
+              "platform-recovery-bootstrap/platform_candidate_acceptance_receipt.py",
           }
           with zipfile.ZipFile(bundle) as source:
               infos = source.infolist()
@@ -1122,7 +1125,7 @@ jobs:
                           pass
                       raise
           PY
-          for name in manifest.json platform_abort_retained_only.sh platform_live_qa_guard.py platform_live_qa_runtime_install.py platform_recovery_bootstrap.py platform_release_retention.py platform_release_lock.sh platform_release_restore_runtime.sh platform_release_systemd_state.py platform_release_transaction.py platform_recover_pending.sh platform_maintenance_failure_evidence.py platform_release_capture_probe.py platform_release_active_artifact_proof.py platform_install_systemd_units.sh platform_install_nginx.py platform_install_logging.sh platform_prepare_service_user.sh platform_render_service_envs.py platform_release_lock_exec.sh platform_update_cloudflare_ips.py platform_deploy_smoke.py platform_deploy_smoke_impl.py platform_safe_env_exec.py; do
+          for name in manifest.json platform_abort_retained_only.sh platform_live_qa_guard.py platform_live_qa_runtime_install.py platform_recovery_bootstrap.py platform_release_retention.py platform_release_lock.sh platform_release_restore_runtime.sh platform_release_systemd_state.py platform_release_transaction.py platform_recover_pending.sh platform_maintenance_failure_evidence.py platform_release_capture_probe.py platform_release_active_artifact_proof.py platform_install_systemd_units.sh platform_install_nginx.py platform_install_logging.sh platform_prepare_service_user.sh platform_render_service_envs.py platform_release_lock_exec.sh platform_update_cloudflare_ips.py platform_deploy_smoke.py platform_deploy_smoke_impl.py platform_safe_env_exec.py platform_nginx_public_gate.py platform_release_systemd_sidecar_disposition.py platform_candidate_acceptance_receipt.py; do
             if [[ "$name" == *.sh ]]; then
               validate_stage_file "$payload/$name" 555
             else

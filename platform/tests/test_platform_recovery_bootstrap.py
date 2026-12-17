@@ -303,6 +303,7 @@ class RecoveryBootstrapBundleTests(unittest.TestCase):
                 "prune_quarantined_candidate",
                 "capture_maintenance_failure",
                 "reset_maintenance_failed",
+                "retire_committed_systemd_sidecar",
             ],
         )
 
@@ -1230,6 +1231,11 @@ class RecoveryBootstrapContractTests(unittest.TestCase):
                     json.loads(literal) == recovery.RECOVERY_CAPABILITIES
                     for literal in literals
                 ))
+                if path.name == "platform-production-recovery-bootstrap-abort.yml":
+                    self.assertNotIn("retire-p12-orphaned", source)
+                    inputs = source.split("    inputs:\n", 1)[1].split("\npermissions:", 1)[0]
+                    self.assertNotIn("retire_committed_systemd_sidecar:", inputs)
+                    self.assertIn('RECOVERY_ACTION="abort_retained_only"', source)
                 self.assertIn("set(payload) !=", source)
                 self.assertIn('payload.get("deployable") is not False', source)
 
@@ -1421,8 +1427,8 @@ class RecoveryBootstrapContractTests(unittest.TestCase):
         self.assertNotIn("$runtime/current/tools", release_recover)
         failed_deploy_binding = (
             '"$api/actions/workflows/platform-production-deploy.yml"',
-            '"$api/actions/runs/$FAILED_DEPLOY_RUN_ID/attempts/$FAILED_DEPLOY_RUN_ATTEMPT"',
-            '"$api/actions/runs/$FAILED_DEPLOY_RUN_ID/attempts/$FAILED_DEPLOY_RUN_ATTEMPT/jobs?per_page=100&page=1"',
+            '"$api/actions/runs/$failed_deploy_run_id/attempts/$failed_deploy_run_attempt"',
+            '"$api/actions/runs/$failed_deploy_run_id/attempts/$failed_deploy_run_attempt/jobs?per_page=100&page=1"',
             'deploy_workflow.get("name") != "Platform production deploy"',
             'deploy_workflow.get("path") != ".github/workflows/platform-production-deploy.yml"',
             'failed.get("workflow_id") != deploy_workflow_id',
@@ -1448,6 +1454,14 @@ class RecoveryBootstrapContractTests(unittest.TestCase):
         for predicate in failed_deploy_binding:
             with self.subTest(failed_deploy_predicate=predicate):
                 self.assertIn(predicate, release_recover)
+        self.assertIn('failed_deploy_run_id="$ORPHANED_DEPLOY_RUN_ID"', release_recover)
+        self.assertIn('failed_deploy_run_attempt="$ORPHANED_DEPLOY_RUN_ATTEMPT"', release_recover)
+        self.assertIn(
+            '"$api/actions/runs/$failed_deploy_run_id/artifacts?per_page=100&page=1"',
+            release_recover,
+        )
+        self.assertIn('failed_id = int(os.environ["ORPHANED_DEPLOY_RUN_ID"])', release_recover)
+        self.assertIn('failed.get("conclusion") != "failure"', release_recover)
         self.assertNotIn('failed.get("name") != "Platform production deploy"', release_recover)
         self.assertNotIn('failed.get("head_sha") != source', release_recover)
         self.assertNotIn('failed_deploy_source_sha" == "$source_sha"', release_recover)
@@ -2150,6 +2164,14 @@ class RecoveryBootstrapContractTests(unittest.TestCase):
             for name in ("manifest.json", *recovery.RECOVERY_FILES)
         )
         self.assertEqual(expected, self._workflow_bundle_set(workflow))
+        for retirement_only in (
+            "platform-recovery-bootstrap/platform_nginx_public_gate.py",
+            "platform-recovery-bootstrap/platform_release_systemd_sidecar_disposition.py",
+            "platform-recovery-bootstrap/platform_candidate_acceptance_receipt.py",
+        ):
+            self.assertIn(retirement_only, expected)
+        self.assertIn('RECOVERY_ACTION="abort_retained_only"', workflow)
+        self.assertNotIn('RECOVERY_ACTION="retire_committed_systemd_sidecar"', workflow)
         loop = next(
             line.strip()
             for line in workflow.splitlines()
@@ -2160,7 +2182,7 @@ class RecoveryBootstrapContractTests(unittest.TestCase):
         )
         self.assertEqual(
             loop_names,
-            frozenset(("manifest.json", *recovery.RECOVERY_FILES)),
+            frozenset(Path(name).name for name in expected),
         )
         self.assertNotIn("platform_build_live_qa_runtime.py", workflow)
 
@@ -2372,7 +2394,11 @@ class RecoveryBootstrapContractTests(unittest.TestCase):
             workflow,
         )
         self.assertIn(
-            'if os.environ["RECOVERY_ACTION"] in {"quarantine_populated_quiesce", "prune_quarantined_candidate"}:',
+            'if [[ "$RECOVERY_ACTION" == "quarantine_populated_quiesce" || "$RECOVERY_ACTION" == "prune_quarantined_candidate" || "$RECOVERY_ACTION" == "retire_committed_systemd_sidecar" ]]; then',
+            workflow,
+        )
+        self.assertIn(
+            'if recovery_action in {"quarantine_populated_quiesce", "prune_quarantined_candidate", "retire_committed_systemd_sidecar"}:',
             workflow,
         )
         self.assertIn('failed_deploy_values = (failed_id, failed_attempt, failed_source)', workflow)
@@ -5298,8 +5324,13 @@ class RecoveryBootstrapContractTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as temp_dir:
             app, raw, expected, _helpers = self._p12_sidecar_fixture(Path(temp_dir))
-            healthy = lambda _app: {"healthy": True}
-            open_evidence = lambda _app: {"status": "opened"}
+
+            def healthy(_app: Path) -> dict[str, bool]:
+                return {"healthy": True}
+
+            def open_evidence(_app: Path) -> dict[str, str]:
+                return {"status": "opened"}
+
             with context(app, expected)[0], context(app, expected)[1]:
                 checked = sidecar_disposition.inspect_p12_sidecar(
                     app, recovery_run_id, recovery_attempt, host_probe=healthy,
@@ -5307,12 +5338,14 @@ class RecoveryBootstrapContractTests(unittest.TestCase):
                     expected=expected,
                 )
                 self.assertEqual(checked["status"], "checked")
+                self.assertEqual(checked["write_performed"], "false")
                 archived = sidecar_disposition.retire_p12_sidecar(
                     app, recovery_run_id, recovery_attempt, host_probe=healthy,
                     evidence_probe=open_evidence, sidecar_validator=fake_validator,
                     expected=expected,
                 )
                 self.assertEqual(archived["status"], "archived")
+                self.assertEqual(archived["write_performed"], "true")
                 archive = app / sidecar_disposition.ARCHIVE_ROOT / sidecar_disposition.INSTALL_OPERATION_ID / "systemd-state.json"
                 disposition = archive.with_name("disposition.json")
                 self.assertEqual(archive.read_bytes(), raw)
@@ -5328,6 +5361,7 @@ class RecoveryBootstrapContractTests(unittest.TestCase):
                     expected=expected,
                 )
                 self.assertEqual(replay["status"], "already_archived")
+                self.assertEqual(replay["write_performed"], "false")
                 self.assertEqual(replay["disposition_sha256"], archived["disposition_sha256"])
                 with self.assertRaises(sidecar_disposition.DispositionError):
                     sidecar_disposition.retire_p12_sidecar(
@@ -5457,23 +5491,31 @@ class RecoveryBootstrapContractTests(unittest.TestCase):
                     Path(interrupted_dir)
                 )
                 with context(interrupted_app, interrupted_expected)[0], context(interrupted_app, interrupted_expected)[1]:
-                    sidecar_disposition.retire_p12_sidecar(
-                        interrupted_app, recovery_run_id, recovery_attempt, host_probe=healthy,
-                        evidence_probe=open_evidence, sidecar_validator=fake_validator,
-                        expected=interrupted_expected,
-                    )
+                    with mock.patch.object(
+                        sidecar_disposition, "_write_durable",
+                        side_effect=sidecar_disposition.DispositionError("synthetic receipt-write interruption"),
+                    ):
+                        with self.assertRaises(sidecar_disposition.DispositionError) as failure:
+                            sidecar_disposition.retire_p12_sidecar(
+                                interrupted_app, recovery_run_id, recovery_attempt, host_probe=healthy,
+                                evidence_probe=open_evidence, sidecar_validator=fake_validator,
+                                expected=interrupted_expected,
+                            )
+                    self.assertEqual(failure.exception.write_performed, "true")
                     interrupted_archive = (
                         interrupted_app / sidecar_disposition.ARCHIVE_ROOT
                         / sidecar_disposition.INSTALL_OPERATION_ID / "systemd-state.json"
                     )
                     interrupted_receipt = interrupted_archive.with_name("disposition.json")
-                    interrupted_receipt.unlink()
+                    self.assertEqual(interrupted_archive.read_bytes(), interrupted_raw)
+                    self.assertFalse(interrupted_receipt.exists())
                     resumed = sidecar_disposition.retire_p12_sidecar(
                         interrupted_app, recovery_run_id, recovery_attempt, host_probe=healthy,
                         evidence_probe=open_evidence, sidecar_validator=fake_validator,
                         expected=interrupted_expected,
                     )
                     self.assertEqual(resumed["status"], "archived")
+                    self.assertEqual(resumed["write_performed"], "true")
                     self.assertEqual(interrupted_archive.read_bytes(), interrupted_raw)
                     self.assertTrue(interrupted_receipt.is_file())
 
@@ -5557,6 +5599,23 @@ class RecoveryBootstrapContractTests(unittest.TestCase):
         reason_match = re.search(r"sidecar_reason_re='([^']+)'", workflow_source)
         self.assertIsNotNone(reason_match)
         self.assertEqual(set(reason_match.group(1).split("|")), sidecar_disposition.FAILURE_REASONS)
+        reason_parser_line = next(
+            line for line in workflow_source.splitlines()
+            if "sidecar_failure_reason=\"$(sed -E " in line
+        )
+        reason_parser_match = re.search(r"sed -E '([^']+)'", reason_parser_line)
+        self.assertIsNotNone(reason_parser_match)
+        parsed_reason = subprocess.run(
+            ["sed", "-E", reason_parser_match.group(1)],
+            input=(
+                "RELEASE_SYSTEMD_SIDECAR schema=1 status=failed "
+                "write_performed=unknown reason=archive_move_failed source_sha=\n"
+            ),
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(parsed_reason.stdout, "archive_move_failed\n")
         workflow_sidecar_sha = re.search(
             r"ORPHANED_SIDECAR_SHA256: '([0-9a-f]{64})'", workflow_source
         )
@@ -5573,7 +5632,12 @@ class RecoveryBootstrapContractTests(unittest.TestCase):
             "  *) public_status failed argument", 1
         )[0]
         self.assertIn('RECOVERY_CAPABILITY="retire_committed_systemd_sidecar"', wrapper_action)
-        self.assertIn("platform_release_systemd_sidecar_disposition.py", wrapper_action)
+        self.assertIn("platform_release_systemd_sidecar_disposition.py", wrapper_source)
+        self.assertIn(
+            "validate_generation_helper platform_release_systemd_sidecar_disposition.py 444",
+            wrapper_source,
+        )
+        self.assertIn('"$TOOLS_DIR/platform_release_systemd_sidecar_disposition.py"', wrapper_source)
         self.assertIn('RECOVERY_TRUSTED_GENERATION="$TOOLS_DIR" /usr/bin/python3 -I -B', wrapper_action)
         self.assertIn('Path(trusted_generation) != Path(__file__).resolve().parent', sidecar_source)
         self.assertIn('stat.S_IMODE(generation_meta.st_mode) != 0o555', sidecar_source)

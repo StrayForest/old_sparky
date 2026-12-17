@@ -5034,7 +5034,7 @@ verify_active_profile_switch_identity
         failed_branch = next(
             node for node in tree.body
             if isinstance(node, ast.If)
-            and "RECOVERY_ACTION" in ast.get_source_segment(validator, node.test)
+            and "recovery_action" in ast.get_source_segment(validator, node.test)
             and "quarantine_populated_quiesce" in ast.get_source_segment(validator, node.test)
         )
         initial_binding = next(
@@ -5043,8 +5043,14 @@ verify_active_profile_switch_identity
             and any(isinstance(target, ast.Name) and target.id == "failed_deploy_values"
                     for target in node.targets)
         )
+        action_binding = next(
+            node for node in tree.body
+            if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "recovery_action"
+                    for target in node.targets)
+        )
         executable = compile(
-            ast.Module(body=[initial_binding, failed_branch], type_ignores=[]),
+            ast.Module(body=[initial_binding, action_binding, failed_branch], type_ignores=[]),
             "<recovery failed-deploy binding>",
             "exec",
         )

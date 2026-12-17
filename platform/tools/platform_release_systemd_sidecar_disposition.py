@@ -2,10 +2,10 @@
 """Retire the exact committed P12 recovery sidecar through signed recovery.
 
 This tool has one narrowly pinned incident contract.  It never restores or
-changes systemd, the database, release pointers, or public-gate state.  Its only
-write is a no-replace archive of the retained private systemd snapshot and a
-durable disposition receipt after the signed recovery controller has acquired
-the canonical release locks.
+changes systemd, the database, release pointers, or public-gate state.  After
+the signed controller acquires canonical release locks, it creates only the
+fixed private archive directories, moves the retained systemd snapshot with
+no-replace semantics, and writes a durable disposition receipt.
 """
 
 from __future__ import annotations
@@ -81,8 +81,9 @@ FAILURE_REASONS = frozenset({
 
 
 class DispositionError(ValueError):
-    def __init__(self, reason: str):
+    def __init__(self, reason: str, *, write_performed: str = "false"):
         self.reason = reason
+        self.write_performed = write_performed
         super().__init__(reason)
 
 
@@ -404,7 +405,9 @@ def _fixed_state(app: Path, expected: dict[str, str], *, host_probe: Callable[[P
 
 
 def _marker(status: str, reason: str, recovery_run_id: str, recovery_run_attempt: str,
-            disposition_sha256: str | None) -> dict[str, Any]:
+            disposition_sha256: str | None, *, write_performed: str = "unknown") -> dict[str, Any]:
+    if status not in {"checked", "archived", "already_archived", "failed"}:
+        status = "failed"
     if status == "failed":
         safe_reason = reason if isinstance(reason, str) and reason in FAILURE_REASONS else "state_unavailable"
     elif (status, reason) in {
@@ -415,6 +418,16 @@ def _marker(status: str, reason: str, recovery_run_id: str, recovery_run_attempt
         safe_reason = reason
     else:
         safe_reason = "state_unavailable"
+    if status == "checked":
+        safe_write_performed = "false"
+    elif status == "archived":
+        safe_write_performed = "true"
+    elif status == "already_archived":
+        safe_write_performed = "false"
+    else:
+        safe_write_performed = (
+            write_performed if write_performed in {"false", "true", "unknown"} else "unknown"
+        )
     safe_recovery_run_id = (
         recovery_run_id
         if isinstance(recovery_run_id, str) and DECIMAL.fullmatch(recovery_run_id)
@@ -426,7 +439,8 @@ def _marker(status: str, reason: str, recovery_run_id: str, recovery_run_attempt
         else "unavailable"
     )
     return {
-        "schema": 1, "status": status, "reason": safe_reason,
+        "schema": 1, "status": status, "write_performed": safe_write_performed,
+        "reason": safe_reason,
         "source_sha": SOURCE_SHA, "run_id": DEPLOY_RUN_ID, "run_attempt": DEPLOY_RUN_ATTEMPT,
         "release_slug": RELEASE_SLUG, "recovery_run_id": safe_recovery_run_id,
         "recovery_run_attempt": safe_recovery_run_attempt,
@@ -452,7 +466,8 @@ def inspect_p12_sidecar(app_dir: Path, recovery_run_id: str, recovery_run_attemp
     state, _meta, _raw = _fixed_state(app_dir, expected, host_probe=host_probe,
                                       evidence_probe=evidence_probe, sidecar_validator=sidecar_validator,
                                       require_sidecar=True)
-    return _marker("checked", "eligible", recovery_run_id, recovery_run_attempt, None)
+    return _marker("checked", "eligible", recovery_run_id, recovery_run_attempt, None,
+                   write_performed="false")
 
 
 def _rename_noreplace(source: Path, target: Path) -> None:
@@ -580,6 +595,46 @@ def retire_p12_sidecar(app_dir: Path, recovery_run_id: str, recovery_run_attempt
                        sidecar_validator: Callable[[bytes, Path], dict[str, Any]] = _validate_sidecar,
                        expected: dict[str, str] | None = None) -> dict[str, Any]:
     """Archive the exact sidecar once; enclosing signed controller owns locks."""
+    writes = _WriteOutcome()
+    try:
+        return _retire_p12_sidecar(app_dir, recovery_run_id, recovery_run_attempt,
+                                   host_probe=host_probe, evidence_probe=evidence_probe,
+                                   sidecar_validator=sidecar_validator, expected=expected,
+                                   writes=writes)
+    except DispositionError as exc:
+        exc.write_performed = writes.value
+        raise
+    except Exception as exc:
+        raise DispositionError("state_unavailable", write_performed=writes.value) from exc
+
+
+class _WriteOutcome:
+    """Track observed writes and distinguish them from interrupted syscalls."""
+
+    def __init__(self) -> None:
+        self.value = "false"
+        self.observed = False
+
+    def begin(self) -> None:
+        if not self.observed:
+            self.value = "unknown"
+
+    def completed(self) -> None:
+        self.observed = True
+        self.value = "true"
+
+    def definitely_not_written(self) -> None:
+        if not self.observed:
+            self.value = "false"
+
+
+def _retire_p12_sidecar(app_dir: Path, recovery_run_id: str, recovery_run_attempt: str, *,
+                        host_probe: Callable[[Path], dict[str, bool]],
+                        evidence_probe: Callable[[Path], dict[str, Any]],
+                        sidecar_validator: Callable[[bytes, Path], dict[str, Any]],
+                        expected: dict[str, str] | None,
+                        writes: _WriteOutcome) -> dict[str, Any]:
+    """Implementation split lets the public wrapper report partial-write state."""
     expected = expected or {
         "source_sha": SOURCE_SHA, "run_id": DEPLOY_RUN_ID, "run_attempt": DEPLOY_RUN_ATTEMPT,
         "slug": RELEASE_SLUG, "install_operation_id": INSTALL_OPERATION_ID,
@@ -608,7 +663,7 @@ def retire_p12_sidecar(app_dir: Path, recovery_run_id: str, recovery_run_attempt
             sidecar_validator=sidecar_validator,
         )
         return _marker("already_archived", "committed_p12_resume", recovery_run_id,
-                       recovery_run_attempt, receipt_sha)
+                       recovery_run_attempt, receipt_sha, write_performed="false")
     if not source_exists and archive_exists and not disposition_exists:
         _state, _meta, archived_raw = _fixed_state(
             app_dir, expected, host_probe=host_probe, evidence_probe=evidence_probe,
@@ -618,13 +673,15 @@ def retire_p12_sidecar(app_dir: Path, recovery_run_id: str, recovery_run_attempt
             _fail("archive_identity")
         archive_meta = archive_path.lstat()
         disposition_raw = _build_disposition(recovery_run_id, recovery_run_attempt, archive_meta)
+        writes.begin()
         _write_durable(disposition_path, disposition_raw)
+        writes.completed()
         _fixed_state(app_dir, expected, host_probe=host_probe, evidence_probe=evidence_probe,
                      sidecar_validator=sidecar_validator, require_sidecar=False)
         digest = hashlib.sha256(disposition_raw).hexdigest()
         _read_pinned(disposition_path, digest=digest, limit=MAX_RECEIPT_BYTES)
         return _marker("archived", "committed_p12_resume", recovery_run_id,
-                       recovery_run_attempt, digest)
+                       recovery_run_attempt, digest, write_performed=writes.value)
     state, metadata, raw = _fixed_state(app_dir, expected, host_probe=host_probe,
                                         evidence_probe=evidence_probe, sidecar_validator=sidecar_validator,
                                         require_sidecar=True)
@@ -639,7 +696,13 @@ def retire_p12_sidecar(app_dir: Path, recovery_run_id: str, recovery_run_attempt
     for directory in (root / "recovery-dispositions", root / "recovery-dispositions" / "systemd-sidecars", archive_dir):
         try:
             if not directory.exists():
-                os.mkdir(directory, 0o700)
+                writes.begin()
+                try:
+                    os.mkdir(directory, 0o700)
+                except FileExistsError:
+                    writes.definitely_not_written()
+                else:
+                    writes.completed()
                 parent_fd = os.open(directory.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
                 try:
                     os.fsync(parent_fd)
@@ -651,7 +714,13 @@ def retire_p12_sidecar(app_dir: Path, recovery_run_id: str, recovery_run_attempt
                 _fail("archive_directory")
         except OSError:
             _fail("archive_directory")
-    _rename_noreplace(source, archive_path)
+    writes.begin()
+    try:
+        _rename_noreplace(source, archive_path)
+    except DispositionError:
+        writes.definitely_not_written()
+        raise
+    writes.completed()
     for directory in (source.parent, archive_dir):
         dfd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
         try:
@@ -662,7 +731,9 @@ def retire_p12_sidecar(app_dir: Path, recovery_run_id: str, recovery_run_attempt
     if (moved_raw != raw or (moved_meta.st_dev, moved_meta.st_ino) != (metadata.st_dev, metadata.st_ino)):
         _fail("archive_identity")
     disposition_raw = _build_disposition(recovery_run_id, recovery_run_attempt, moved_meta)
+    writes.begin()
     _write_durable(disposition_path, disposition_raw)
+    writes.completed()
     # Revalidate every live binding after the move; permit only the exact
     # archived bytes and matching durable record now that the source is gone.
     _fixed_state(app_dir, expected, host_probe=host_probe, evidence_probe=evidence_probe,
@@ -672,7 +743,7 @@ def retire_p12_sidecar(app_dir: Path, recovery_run_id: str, recovery_run_attempt
     if receipt_raw != disposition_raw:
         _fail("disposition_postcondition")
     return _marker("archived", "committed_p12_resume", recovery_run_id, recovery_run_attempt,
-                   hashlib.sha256(disposition_raw).hexdigest())
+                   hashlib.sha256(disposition_raw).hexdigest(), write_performed=writes.value)
 
 
 def _build_disposition(recovery_run_id: str, recovery_run_attempt: str,
@@ -752,12 +823,14 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     except DispositionError as exc:
         marker = _marker("failed", exc.reason, getattr(args, "recovery_run_id", "0"),
-                         getattr(args, "recovery_run_attempt", "0"), None)
+                         getattr(args, "recovery_run_attempt", "0"), None,
+                         write_performed=exc.write_performed)
         print("RELEASE_SYSTEMD_SIDECAR " + " ".join(f"{key}={value if value is not None else 'unavailable'}" for key, value in marker.items()))
         return 1
     except Exception:
         marker = _marker("failed", "state_unavailable", getattr(args, "recovery_run_id", "0"),
-                         getattr(args, "recovery_run_attempt", "0"), None)
+                         getattr(args, "recovery_run_attempt", "0"), None,
+                         write_performed="unknown")
         print("RELEASE_SYSTEMD_SIDECAR " + " ".join(f"{key}={value if value is not None else 'unavailable'}" for key, value in marker.items()))
         return 1
 
