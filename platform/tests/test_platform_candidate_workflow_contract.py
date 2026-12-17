@@ -22,6 +22,7 @@ from urllib.parse import urlsplit
 
 from tools import platform_candidate_acceptance as candidate_acceptance
 from tools import platform_host_tools_bundle as host_tools
+from tools import platform_p9_predecessor_attestation as p9_attestation
 from tools import platform_playwright_apt_scope as playwright_apt_scope
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
@@ -171,6 +172,100 @@ class CandidateWorkflowContractTests(unittest.TestCase):
             check=False,
         )
         return result
+
+    @staticmethod
+    def _p9_current_identity() -> dict[str, object]:
+        return {
+            "schema": 1,
+            "source_sha": p9_attestation.P9_SOURCE_SHA,
+            "release_slug": p9_attestation.P9_RELEASE_SLUG,
+            "release_json_sha256": p9_attestation.P9_RELEASE_JSON_SHA256,
+            "current_link_dev": 21,
+            "current_link_ino": 31,
+            "release_dev": 21,
+            "release_ino": 41,
+            "pending_operation": False,
+        }
+
+    @staticmethod
+    def _p9_producer_fixtures() -> tuple[dict[str, object], dict[str, object], dict[str, object], dict[str, object]]:
+        run = {
+            "id": int(p9_attestation.P9_RUN_ID),
+            "run_attempt": int(p9_attestation.P9_RUN_ATTEMPT),
+            "head_sha": p9_attestation.P9_SOURCE_SHA,
+            "head_branch": "dev",
+            "event": "workflow_dispatch",
+            "status": "completed",
+            "conclusion": "failure",
+            "workflow_id": 991,
+        }
+        workflow = {
+            "id": 991,
+            "path": ".github/workflows/platform-production-deploy.yml",
+        }
+        jobs: list[dict[str, object]] = [
+            {
+                "id": job_id,
+                "name": name,
+                "run_id": int(p9_attestation.P9_RUN_ID),
+                "run_attempt": int(p9_attestation.P9_RUN_ATTEMPT),
+                "head_sha": p9_attestation.P9_SOURCE_SHA,
+                "head_branch": "dev",
+                "status": "completed",
+                "conclusion": "success",
+            }
+            for job_id, name in p9_attestation.P9_SUCCESSFUL_JOBS.items()
+        ]
+        jobs.append(
+            {
+                "id": p9_attestation.P9_FAILED_DEPLOY_JOB_ID,
+                "name": p9_attestation.P9_FAILED_DEPLOY_JOB_NAME,
+                "run_id": int(p9_attestation.P9_RUN_ID),
+                "run_attempt": int(p9_attestation.P9_RUN_ATTEMPT),
+                "head_sha": p9_attestation.P9_SOURCE_SHA,
+                "head_branch": "dev",
+                "status": "completed",
+                "conclusion": "failure",
+                "steps": [
+                    {
+                        "name": p9_attestation.P9_FAILED_DEPLOY_STEP,
+                        "status": "completed",
+                        "conclusion": "failure",
+                    }
+                ],
+            }
+        )
+        jobs.append(
+            {
+                "id": 153639508825,
+                "name": "Production preflight",
+                "run_id": int(p9_attestation.P9_RUN_ID),
+                "run_attempt": int(p9_attestation.P9_RUN_ATTEMPT),
+                "head_sha": p9_attestation.P9_SOURCE_SHA,
+                "head_branch": "dev",
+                "status": "completed",
+                "conclusion": "skipped",
+            }
+        )
+        artifacts = [
+            {
+                "id": expected["id"],
+                "name": name,
+                "digest": expected["digest"],
+                "size_in_bytes": expected["size"],
+                "expired": False,
+                "workflow_run": {
+                    "id": int(p9_attestation.P9_RUN_ID),
+                    "head_sha": p9_attestation.P9_SOURCE_SHA,
+                    "head_branch": "dev",
+                    "run_attempt": int(p9_attestation.P9_RUN_ATTEMPT),
+                },
+            }
+            for name, expected in p9_attestation.P9_ARTIFACTS.items()
+        ]
+        return run, workflow, {"total_count": len(jobs), "jobs": jobs}, {
+            "total_count": len(artifacts), "artifacts": artifacts
+        }
 
     def test_candidate_browser_process_group_is_owned_and_reaped(self) -> None:
         state = {"process_group_empty": True}
@@ -3296,6 +3391,153 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
         self.assertLess(identity_offset, write_offset)
 
     def test_original_baseline_artifact_is_authenticated_before_candidate_execution(self) -> None:
+        # These are synthetic API shapes for the pure P1/P9 evidence validator.
+        live_identity = self._p9_current_identity()
+        p9_attestation.validate_live_identity(live_identity)
+        p9_class = p9_attestation.classify_predecessor_identity(live_identity)
+        self.assertEqual(p9_class, "p9")
+
+        p1_identity = dict(
+            live_identity,
+            source_sha=p9_attestation.P1_SOURCE_SHA,
+            release_slug=p9_attestation.P1_RELEASE_SLUG,
+            release_json_sha256=p9_attestation.P1_RELEASE_JSON_SHA256,
+        )
+        self.assertEqual(p9_attestation.classify_predecessor_identity(p1_identity), "p1")
+        ordinary_source = "a" * 40
+        ordinary_identity = dict(
+            live_identity,
+            source_sha=ordinary_source,
+            release_slug=f"gha-555555-1-{ordinary_source[:12]}",
+            release_json_sha256="c" * 64,
+        )
+        self.assertEqual(p9_attestation.classify_predecessor_identity(ordinary_identity), "ordinary")
+        with self.assertRaises(ValueError):
+            p9_attestation.classify_predecessor_identity(
+                dict(
+                    p1_identity,
+                    release_slug=f"gha-494090720651-1-{p9_attestation.P1_SOURCE_SHA[:12]}",
+                )
+            )
+        with self.assertRaises(ValueError):
+            p9_attestation.classify_predecessor_identity(
+                dict(
+                    live_identity,
+                    release_slug=f"gha-{p9_attestation.P9_RUN_ID}-2-{p9_attestation.P9_SOURCE_SHA[:12]}",
+                )
+            )
+
+        proof = p9_attestation.build_predecessor_proof(live_identity)
+        proof_json = p9_attestation.canonical_json(proof)
+        p9_attestation.validate_predecessor_proof(proof_json, live_identity)
+        for key, wrong_value in (
+            ("status", "deployment_succeeded"),
+            ("release_json_sha256", "0" * 64),
+            ("run_id", "49858464651"),
+            ("run_attempt", "2"),
+        ):
+            with self.subTest(proof_field=key):
+                changed_proof = json.loads(proof_json)
+                changed_proof[key] = wrong_value
+                with self.assertRaises(ValueError):
+                    p9_attestation.validate_predecessor_proof(
+                        p9_attestation.canonical_json(changed_proof), live_identity
+                    )
+        with self.assertRaises(ValueError):
+            p9_attestation.validate_live_identity(dict(live_identity, pending_operation=True))
+        with self.assertRaises(ValueError):
+            p9_attestation.validate_predecessor_proof(
+                proof_json, dict(live_identity, release_dev=live_identity["release_dev"] + 1)
+            )
+
+        run, workflow, jobs_payload, artifacts_payload = self._p9_producer_fixtures()
+        p9_attestation.validate_github_producer(run, workflow, jobs_payload, artifacts_payload)
+        ordinary_run = dict(
+            run,
+            id=555555,
+            head_sha=ordinary_source,
+        )
+        with self.assertRaises(ValueError):
+            p9_attestation.validate_github_producer(
+                ordinary_run, workflow, jobs_payload, artifacts_payload
+            )
+        for field, wrong_value in (("id", int(p9_attestation.P9_RUN_ID) + 1), ("run_attempt", 2)):
+            with self.subTest(run_field=field):
+                changed_run = dict(run, **{field: wrong_value})
+                with self.assertRaises(ValueError):
+                    p9_attestation.validate_github_producer(
+                        changed_run, workflow, jobs_payload, artifacts_payload
+                    )
+        changed_jobs = json.loads(json.dumps(jobs_payload))
+        failed_deploy = next(
+            job for job in changed_jobs["jobs"]
+            if job["id"] == p9_attestation.P9_FAILED_DEPLOY_JOB_ID
+        )
+        failed_deploy["steps"].append(
+            {"name": "Unexpected extra failure", "status": "completed", "conclusion": "failure"}
+        )
+        with self.assertRaises(ValueError):
+            p9_attestation.validate_github_producer(
+                run, workflow, changed_jobs, artifacts_payload
+            )
+        missing_job_payload = json.loads(json.dumps(jobs_payload))
+        missing_job_payload["jobs"] = [
+            job for job in missing_job_payload["jobs"]
+            if job["id"] != next(iter(p9_attestation.P9_SUCCESSFUL_JOBS))
+        ]
+        missing_job_payload["total_count"] = len(missing_job_payload["jobs"])
+        with self.assertRaises(ValueError):
+            p9_attestation.validate_github_producer(
+                run, workflow, missing_job_payload, artifacts_payload
+            )
+        for bad_status, bad_conclusion in (
+            ("completed", "failure"),
+            ("completed", "cancelled"),
+            ("in_progress", None),
+        ):
+            with self.subTest(unexpected_job_status=(bad_status, bad_conclusion)):
+                unexpected_job_payload = json.loads(json.dumps(jobs_payload))
+                unexpected_job_payload["jobs"].append(
+                    {
+                        "id": 777777,
+                        "name": "Unexpected extra job",
+                        "run_id": int(p9_attestation.P9_RUN_ID),
+                        "run_attempt": int(p9_attestation.P9_RUN_ATTEMPT),
+                        "head_sha": p9_attestation.P9_SOURCE_SHA,
+                        "head_branch": "dev",
+                        "status": bad_status,
+                        "conclusion": bad_conclusion,
+                    }
+                )
+                unexpected_job_payload["total_count"] = len(unexpected_job_payload["jobs"])
+                with self.assertRaises(ValueError):
+                    p9_attestation.validate_github_producer(
+                        run, workflow, unexpected_job_payload, artifacts_payload
+                    )
+        changed_artifacts = json.loads(json.dumps(artifacts_payload))
+        artifact = next(
+            item for item in changed_artifacts["artifacts"]
+            if item["name"] == "platform-release-artifact-49858464650-1"
+        )
+        artifact["digest"] = "sha256:" + "0" * 64
+        with self.assertRaises(ValueError):
+            p9_attestation.validate_github_producer(
+                run, workflow, jobs_payload, changed_artifacts
+            )
+        succeeded_run = dict(run, conclusion="success")
+        with self.assertRaises(ValueError):
+            p9_attestation.validate_github_producer(
+                succeeded_run, workflow, jobs_payload, artifacts_payload
+            )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            fake_candidate = Path(temp_dir) / "candidate.zip"
+            fake_baseline = Path(temp_dir) / "baseline.zip"
+            fake_candidate.write_bytes(b"synthetic wrong candidate receipt archive")
+            fake_baseline.write_bytes(b"synthetic wrong baseline receipt archive")
+            with self.assertRaises(ValueError):
+                p9_attestation.validate_receipt_artifact_archives(fake_candidate, fake_baseline)
+
         target = _job_block(self.source, "target-candidate-acceptance")
         self.assertIn("needs.host-capability-preflight.result == 'success'", target)
         self.assertIn("ACTIVE_BASELINE_JSON", target)
@@ -3304,7 +3546,7 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
             target,
         )
         self.assertIn("/actions/runs/${baseline_run_id}/attempts/${baseline_attempt}", target)
-        self.assertIn('if run.get("conclusion") == "success":', target)
+        self.assertIn('elif run.get("conclusion") == "success":', target)
         self.assertIn('elif incident and run.get("conclusion") == "failure":', target)
         self.assertIn("/actions/runs/${baseline_run_id}/artifacts?per_page=100", target)
         self.assertIn("original active baseline release artifact is missing or ambiguous", target)
@@ -3343,7 +3585,12 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
         ):
             self.assertIn(incident_binding, target)
         host_capability = _job_block(self.source, "host-capability-preflight")
-        self.assertIn("predecessor_proof_json: ${{ steps.predecessor-proof.outputs.proof_json }}", host_capability)
+        self.assertIn(
+            "predecessor_proof_json: ${{ steps.predecessor-proof.outputs.proof_json || steps.p9-predecessor-proof.outputs.proof_json }}",
+            host_capability,
+        )
+        self.assertIn("Bind exact C17 P9 proof to current C19 baseline", host_capability)
+        self.assertIn("from tools.platform_p9_predecessor_attestation import (", host_capability)
         self.assertIn("Read exact committed P host-predecessor proof", host_capability)
         self.assertIn("host-active-predecessor-proof", host_capability)
         self.assertIn("raw.count(b\"\\n\") != 1", host_capability)

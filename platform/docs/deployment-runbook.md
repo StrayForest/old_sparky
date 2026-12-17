@@ -102,7 +102,7 @@ to `dev`. The chain is:
    reports `platform-production-deploy=success` only when the matching
    successful deploy attempt has its exact bot-authored marker.
    Before child dispatch, the guard revalidates the exact Security run/attempt/source and requires complete, terminal, source-bound pages from that attempt's [workflow-jobs endpoint](https://docs.github.com/en/rest/actions/workflow-jobs), with valid start/completion times. The backup run must have the exact Security ID/attempt/SHA title, start after that Security run began, and preserve its own creation→workflow→job timestamp order. The backup workflow independently waits for Security success and rechecks current `dev` before staging or SSH; it then proves the successful restore-verified receipt. Missing, malformed or incomplete Security or backup jobs abort. `updated_at` remains only a consistency upper bound; event `workflow_run.completed_at` is never a fallback.
-   After exact-source routing and host-tools artifact checks, AUTO runs the source-bound backup proof and installed host-tools readiness in parallel. The existing approved probe-gated `operation=create` backup may complete during that wait, before new host-tools provisioning, only through the [backup and restore runbook](backup-restore-runbook.md) source, lock, health and restore checks; it uses the installed generation and grants no provisioning authority. Dispatch still requires both proofs, then revalidates current `dev`, exact Security run/attempt/SHA and backup. Only the authenticated closed docs-only no-op route skips backup proof; AUTO and the child validate that route, and a required failed or skipped proof aborts.
+   After exact-source routing and host-tools artifact checks, AUTO runs the source-bound backup proof and installed host-tools readiness in parallel. The existing approved probe-gated `operation=create` backup may complete during that wait, before new host-tools provisioning, only through the [backup and restore runbook](backup-restore-runbook.md) source, lock, health and restore checks; it uses the installed generation and grants no provisioning authority. Dispatch still requires both proofs, then revalidates current `dev`, exact Security run/attempt/SHA and backup. Only the authenticated closed docs-only no-op route skips backup proof; AUTO and the child validate that route, and a required failed or skipped proof aborts. Immediately after exact-SHA Security completes, the backup owner checks for a successful restore-verified receipt or active create producer bound to that exact Security run, attempt and SHA. If neither exists and no failed, cancelled, duplicate or ambiguous producer exists, dispatch exactly one `operation=create` for that tuple; do not wait for AUTO to report missing proof. Follow the [production backup procedure](backup-restore-runbook.md#production-backup-for-a-normal-release) for exact inputs, command and receipt checks. Never create a second backup while a matching producer is active or after a matching receipt succeeds; resolve failed or uncertain producers before dispatching another.
 4. The automatic chain dispatches `mode=deploy` for deployable full routes and `mode=baseline-reconcile`
    for validated candidate-packaging, recovery-bootstrap-only, or docs-only incremental routes; never
    dispatch either mode manually. Auto may skip backup only for a closed, non-fallback docs-only route
@@ -365,57 +365,49 @@ Failed-open recovery persists root-owned `shared/.release-public-gate-reclose.js
 
 Production takes release before retained-load; storage follows the same order. Rollback and recovery hold release through restoration/readiness. Unit installation does not start services or timers; first-install activation remains receipt-bound. Never print service environments or secrets.
 
-If candidate activation fails, the workflow retains the receipt and records
-read-only filesystem, inode, mount and API sandbox facts, a sanitized systemd snapshot, and the last three minutes of API, worker and web journals.
-If no complete `RELEASE_DEPLOY` marker is accepted, the workflow emits `RELEASE_REMOTE_DIAGNOSTIC` for stages `pre_ssh_dev_head`,
-`remote_dispatch` or `marker_validation`. One exact dispatcher diagnostic preserves its closed reason (`missing_marker`, `invalid_marker` or
-`oversized_marker`), child/dispatcher exits, observed bytes (513 means at least 513) and runner stdout/stderr counts.
-Malformed/duplicate diagnostics map to `remote_failed_without_marker` or `marker_missing_or_invalid`; freshness errors map to
-`dev_head_probe_failed` or `dev_head_mismatch`. Child output/stderr stays private; `ssh_rc` is local SSH/timeout status or `unavailable` before SSH. Valid deployment markers remain authoritative.
+If candidate activation fails, the workflow retains the receipt and records read-only filesystem, inode, mount and API sandbox facts, a sanitized systemd snapshot, and the last three minutes of API, worker and web journals.
+If no complete `RELEASE_DEPLOY` marker is accepted, it emits `RELEASE_REMOTE_DIAGNOSTIC` for `pre_ssh_dev_head`, `remote_dispatch` or `marker_validation`. One exact diagnostic preserves its closed reason (`missing_marker`, `invalid_marker` or `oversized_marker`), child/dispatcher exits, observed bytes (513 means at least 513), and runner stdout/stderr counts. Malformed/duplicate diagnostics map to `remote_failed_without_marker` or `marker_missing_or_invalid`; freshness errors map to `dev_head_probe_failed` or `dev_head_mismatch`. Child output/stderr stays private; `ssh_rc` is local SSH/timeout status or `unavailable` before SSH. Valid deployment markers remain authoritative.
 
-For `mode=deploy` only, the workflow may follow a missing remote marker with
-the read-only `host-verify-opened-release` check. It is eligible only when the
-remote dispatcher emitted exactly one canonical `RELEASE_REMOTE_DIAGNOSTIC`
-for `missing_marker` with zero observed child bytes, no stderr and a matching
-nonzero dispatcher/SSH exit, or when SSH returned `255` with zero stdout and
-no remote diagnostic. A bounded nonempty stderr on the latter transport case
-stays only in the mode-0600 job-local temporary file and does not authorize or
-prevent the check. The workflow never repeats `production-deploy`.
+For `mode=deploy` only, a missing remote marker may trigger the read-only `host-verify-opened-release` check when the dispatcher emitted exactly one canonical `RELEASE_REMOTE_DIAGNOSTIC` for `missing_marker` with zero observed child bytes, no stderr and a matching nonzero dispatcher/SSH exit, or SSH returned `255` with zero stdout and no remote diagnostic. In the latter transport case, bounded nonempty stderr stays only in the mode-0600 job-local temporary file and does not authorize or prevent the check. The workflow never repeats `production-deploy`.
 
-The host check must independently verify the exact current deploy run and
-attempt, release source/slug/`RELEASE.json` digest, candidate artifact and
-acceptance receipt, classifier run and attempt, baseline release and receipt
-tuple, and baseline compatibility digest. It holds nonblocking shared locks
-for both the release and retained-load locks while checking the current and
-previous pointers, all pending transaction markers, the opened gate and host
-proof, systemd configuration and runtime state, and bounded API/live, API/ready
-and web-root health responses. The pointers and pending markers are rechecked
-before it returns. Only its exact bounded success line, bound to this run,
-attempt, slug and source, is accepted; the workflow then records a separate
-`reconciled` outcome and uploads the actual-deployment receipt and
-reconciliation evidence when the remaining cleanup step succeeds.
+The host check independently verifies the exact current deploy run/attempt, release source/slug/
+`RELEASE.json` digest, candidate artifact and acceptance receipt, classifier run/attempt, baseline
+release and receipt tuple, and compatibility digest. It holds nonblocking shared release and
+retained-load locks while checking current/previous pointers, pending markers, opened gate and host
+proof, systemd configuration/runtime state, and bounded API/live, API/ready and web-root health. It
+rechecks pointers and pending markers before returning. Only its exact bounded success line bound to
+this run/attempt/slug/source is accepted; the workflow records `reconciled` and uploads the actual-
+deployment receipt and reconciliation evidence if cleanup succeeds.
 
-This path does not accept an explicit `RELEASE_DEPLOY status=failed` marker,
-an invalid or duplicate marker, a malformed/oversized proof packet, a failed
-host check, or arbitrary opaque stdout. For example, SSH exit `1` with `122`
-unclassified stdout bytes does not qualify, even if a later live query appears
-healthy. On those cases the deployment remains failed; do not retry the child,
-manually call an installer, infer success from the current pointer or publish a
-success receipt. Preserve the exact workflow attempt and use the
-[read-only active-release verification procedure](read-only-production-readiness.md#post-deployment-active-release-verification)
-only with its supported authenticated inputs.
+This path rejects explicit `RELEASE_DEPLOY status=failed`, invalid/duplicate markers, malformed/oversized proof, failed host checks and arbitrary opaque stdout. SSH exit `1` with `122` unclassified stdout bytes does not qualify even if a later live query appears healthy. The deployment remains failed: do not retry the child, call an installer, infer success from the current pointer or publish a success receipt. Preserve the exact workflow attempt; use [read-only active-release verification](read-only-production-readiness.md#post-deployment-active-release-verification) only with its supported authenticated inputs.
 
-The historical P deployment `49409072065/1` for source
-`1b3b150bd0b6ff2f68b5a78e05b15715ed9ab91c`, release
-`gha-49409072065-1-1b3b150bd0b6`, with baseline E
-`e587696c3e320ae32484d5b3ba826b94745af5ec`, is a separate fixed incident: its
-SSH exit `1` and 122 opaque stdout bytes do not meet the automatic recovery
-allowlist, and its GitHub conclusion remains failed. The exact
-`host-active-predecessor-proof` attests only that the fixed P release is the
-committed host predecessor with the reviewed retained evidence; it does not
-reconstruct the missing closed-receipt preimage or change that failed
-conclusion. Follow the [committed predecessor attestation](deployment-runbook-predecessor-attestation.md)
-only for that exact P tuple.
+The historical P deployment `49409072065/1` (source `1b3b150bd0b6ff2f68b5a78e05b15715ed9ab91c`,
+release `gha-49409072065-1-1b3b150bd0b6`, baseline E `e587696c3e320ae32484d5b3ba826b94745af5ec`) is
+a separate fixed incident: SSH exit `1` and 122 opaque stdout bytes fail the automatic recovery
+allowlist, and its GitHub conclusion remains failed. Its exact `host-active-predecessor-proof` attests
+only that the fixed P release is the committed host predecessor with reviewed retained evidence; it
+does not reconstruct the missing closed-receipt preimage or change that conclusion. Follow the
+[committed predecessor attestation](deployment-runbook-predecessor-attestation.md) only for that P tuple.
+
+### P9 predecessor-only baseline materialization
+
+Only the P12 workflow may materialize baseline evidence for exact failed P9 run `49858464650/1`,
+source `7e8168244bda2cbe713f047c9b6273a0f47d8a8c`, release `gha-49858464650-1-7e8168244bda`, its
+exact `RELEASE.json` digest, and `Deploy production` job `153646334832` with sole failed step `Run
+production preflight or deployment`. Require the exact P9 release artifact `17028336865`, deploy-input
+bootstrap `17028182894`, C17 host-tools bundle and handoff `17025984752`/`17029655204`, candidate
+receipt `17030025837`, and baseline receipt/compatibility artifact `17028747946`, with each fixed name,
+API digest, size, source, run and attempt binding. Authenticate candidate-acceptance-inputs artifact
+`17030030827` by exact API metadata only; do not download its 148 MB archive. Require the reviewed
+C17 P9 no-write proof bindings and an independent authenticated current C19 `host-release-baseline`
+check for exact source, slug, `RELEASE.json` identity, link/release identity, active pointers/manifest,
+and `pending=false`.
+The C17 proof attests only its exact read-only check; C19 proves current host state. P9 remains failed:
+this grants baseline materialization only, with no deploy-success status, actual-deployment receipt,
+deployment or host write. Later candidates still need normal exact Security, source-bound backup, host
+preflight, acceptance and install proofs. P1 remains bound to its exact tuple; a partial P1 match is
+not P9. Any missing/duplicate/mismatched producer, job, artifact, digest or proof fails closed. Never
+invoke the workflow-only verifier directly or infer deployment success from either read-only result.
 
 On every exit, the workflow removes the transient deploy input, remote stdout
 and stderr logs, reconciliation logs and SSH material. Successful bounded
