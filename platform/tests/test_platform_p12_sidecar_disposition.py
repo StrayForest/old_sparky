@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -39,6 +40,111 @@ def provenance():
 
 
 class P12SidecarDispositionTests(unittest.TestCase):
+    def test_p12_recovery_route_stays_signed_non_deployable_and_cumulative_noop(self):
+        from tools import platform_ci_classifier as classifier
+        from tools import platform_deploy_baseline as baseline
+        from tools import platform_production_classifier_artifact as artifact_classifier
+
+        for name, count, digest in (
+            (
+                "RECOVERY_BOOTSTRAP_FILES",
+                83,
+                "600d0a31e0b23752e722fee061c4e20381317cefe0986f2f2f9dbf66d8b2c15a",
+            ),
+            (
+                "RECOVERY_BOOTSTRAP_COMPANION_FILES",
+                9,
+                "ef588e4613d68ebb0b95d23ff9d5b340a060bf4eea0603d1584e7c71871ac828",
+            ),
+        ):
+            source_paths = frozenset(getattr(classifier, name))
+            artifact_paths = frozenset(getattr(artifact_classifier, name))
+            self.assertEqual(source_paths, artifact_paths)
+            self.assertEqual(len(source_paths), count)
+            self.assertEqual(
+                hashlib.sha256("\n".join(sorted(source_paths)).encode("ascii")).hexdigest(),
+                digest,
+            )
+        self.assertTrue(
+            classifier.RECOVERY_BOOTSTRAP_FILES.isdisjoint(
+                classifier.RECOVERY_BOOTSTRAP_COMPANION_FILES
+            )
+        )
+        self.assertFalse(
+            classifier._is_recovery_bootstrap_only(
+                sorted(classifier.RECOVERY_BOOTSTRAP_COMPANION_FILES)
+            )
+        )
+
+        sidecar_path = "platform/tools/platform_release_systemd_sidecar_disposition.py"
+        sidecar_route = classifier.classify(
+            [sidecar_path], event="push", target_sha="b" * 40, branch="dev"
+        )
+        self.assertEqual(sidecar_route["reason"], classifier.RECOVERY_BOOTSTRAP_REASON)
+        self.assertFalse(sidecar_route["deployable"])
+        self.assertFalse(sidecar_route["fallback"])
+        sidecar_cumulative = baseline.classify_cumulative_baseline(
+            sidecar_route, [sidecar_path], expected_target_sha="b" * 40
+        )
+        self.assertEqual(
+            baseline.validate_cumulative_reconcile_route(sidecar_cumulative),
+            {"no_op": True, "runtime_required": False},
+        )
+
+        # This is the exact changed-path shape for the P12 recovery follow-up.
+        # It includes a real recovery-owned test/helper path plus CI-only
+        # companions, so it selects signed recovery publication and cannot
+        # fall through the host-tools candidate-packaging route.
+        p12_recovery_paths = [
+            "platform/docs/test-suite-governance.md",
+            "platform/tests/test_platform_recovery_bootstrap.py",
+            "platform/tests/test_platform_p12_sidecar_disposition.py",
+            "platform/tests/test_platform_ci_classifier.py",
+            "platform/tests/test_platform_verification_contract.py",
+            "platform/tools/platform_ci_classifier.py",
+            "platform/tools/platform_maintenance_failure_evidence.py",
+            "platform/tools/platform_production_classifier_artifact.py",
+            "platform/tools/platform_test_catalog.py",
+            "platform/tools/platform_verify.py",
+        ]
+        p12_recovery_route = classifier.classify(
+            p12_recovery_paths, event="push", target_sha="d" * 40, branch="dev"
+        )
+        self.assertEqual(p12_recovery_route["reason"], classifier.RECOVERY_BOOTSTRAP_REASON)
+        self.assertFalse(p12_recovery_route["deployable"])
+        self.assertFalse(p12_recovery_route["fallback"])
+        self.assertTrue(p12_recovery_route["runtime_sensitive"])
+        self.assertFalse(classifier._is_host_tools_c_bootstrap_only(p12_recovery_paths))
+        p12_cumulative = baseline.classify_cumulative_baseline(
+            p12_recovery_route, p12_recovery_paths, expected_target_sha="d" * 40
+        )
+        self.assertEqual(
+            baseline.validate_cumulative_reconcile_route(p12_cumulative),
+            {"no_op": True, "runtime_required": False},
+        )
+
+        verifier_path = "platform/tools/platform_verify.py"
+        self.assertNotIn(verifier_path, classifier.RECOVERY_BOOTSTRAP_FILES)
+        self.assertIn(verifier_path, classifier.RECOVERY_BOOTSTRAP_COMPANION_FILES)
+        verifier_only = classifier.classify(
+            [verifier_path], event="push", target_sha="e" * 40, branch="dev"
+        )
+        self.assertEqual(verifier_only["reason"], classifier.CANDIDATE_PACKAGING_REASON)
+        self.assertFalse(verifier_only["deployable"])
+        self.assertFalse(verifier_only["fallback"])
+
+        mixed_cumulative = baseline.classify_cumulative_baseline(
+            p12_recovery_route,
+            p12_recovery_paths + ["platform/apps/platform_api/app/main.py"],
+            expected_target_sha="d" * 40,
+        )
+        self.assertTrue(mixed_cumulative["manifest"]["deployable"])
+        self.assertTrue(mixed_cumulative["manifest"]["runtime_sensitive"])
+        self.assertEqual(
+            baseline.validate_cumulative_reconcile_route(mixed_cumulative),
+            {"no_op": False, "runtime_required": True},
+        )
+
     def test_workflow_receipt_step_runs_with_closed_synthetic_inputs(self):
         workflow = Path(__file__).parents[2] / ".github/workflows/platform-production-release-recover.yml"
         lines = workflow.read_text(encoding="utf-8").splitlines()

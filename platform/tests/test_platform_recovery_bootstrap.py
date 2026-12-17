@@ -5882,9 +5882,6 @@ class RecoveryBootstrapContractTests(unittest.TestCase):
         sys.path.insert(0, str(TOOLS))
         from tools import platform_ci_classifier as classifier
         from tools import platform_deploy_baseline as baseline
-
-        self._assert_p12_sidecar_disposition_contract()
-        self._assert_historical_orphaned_operation_contract()
         bootstrap_source = (TOOLS / "platform_recovery_bootstrap.py").read_text(encoding="utf-8")
         wrapper_source = (TOOLS / "platform_recover_pending.sh").read_text(encoding="utf-8")
         sidecar_source = (TOOLS / "platform_release_systemd_sidecar_disposition.py").read_text(encoding="utf-8")
@@ -5899,44 +5896,6 @@ class RecoveryBootstrapContractTests(unittest.TestCase):
         self.assertIn(
             "platform/tools/platform_release_systemd_sidecar_disposition.py",
             classifier.RECOVERY_BOOTSTRAP_FILES,
-        )
-        sidecar_path = "platform/tools/platform_release_systemd_sidecar_disposition.py"
-        sidecar_route = classifier.classify(
-            [sidecar_path], event="push", target_sha="b" * 40, branch="dev"
-        )
-        self.assertEqual(sidecar_route["reason"], classifier.RECOVERY_BOOTSTRAP_REASON)
-        self.assertFalse(sidecar_route["deployable"])
-        self.assertFalse(sidecar_route["fallback"])
-        sidecar_cumulative = baseline.classify_cumulative_baseline(
-            sidecar_route, [sidecar_path], expected_target_sha="b" * 40
-        )
-        self.assertEqual(
-            baseline.validate_cumulative_reconcile_route(sidecar_cumulative),
-            {"no_op": True, "runtime_required": False},
-        )
-        p12_recovery_paths = [
-            ".github/workflows/platform-production-release-recover.yml",
-            "platform/docs/deployment-runbook.md",
-            "platform/tests/test_platform_recovery_bootstrap.py",
-            "platform/tools/platform_ci_classifier.py",
-            "platform/tools/platform_production_classifier_artifact.py",
-            "platform/tools/platform_recover_pending.sh",
-            "platform/tools/platform_recovery_bootstrap.py",
-            sidecar_path,
-        ]
-        p12_recovery_route = classifier.classify(
-            p12_recovery_paths, event="push", target_sha="d" * 40, branch="dev"
-        )
-        self.assertEqual(p12_recovery_route["reason"], classifier.RECOVERY_BOOTSTRAP_REASON)
-        self.assertFalse(p12_recovery_route["deployable"])
-        self.assertFalse(p12_recovery_route["fallback"])
-        self.assertTrue(p12_recovery_route["runtime_sensitive"])
-        p12_cumulative = baseline.classify_cumulative_baseline(
-            p12_recovery_route, p12_recovery_paths, expected_target_sha="d" * 40
-        )
-        self.assertEqual(
-            baseline.validate_cumulative_reconcile_route(p12_cumulative),
-            {"no_op": True, "runtime_required": False},
         )
         for dependency in (
             "platform/tools/platform_candidate_acceptance_receipt.py",
@@ -6143,6 +6102,7 @@ class RecoveryBootstrapContractTests(unittest.TestCase):
             # not independently trigger recovery-bootstrap publication.
             "platform/tools/platform_ci_classifier.py",
             "platform/tests/test_platform_ci_classifier.py",
+            "platform/tools/platform_production_classifier_artifact.py",
             "platform/tools/platform_live_qa_guard.py",
             "platform/tools/platform_build_live_qa_runtime.py",
             "platform/tools/platform_production_deploy_supervisor.sh",
@@ -6563,6 +6523,10 @@ class RecoveryBootstrapContractTests(unittest.TestCase):
             self.assertIn(
                 "platform/tools/platform_recovery_bootstrap.py", representation
             )
+
+    def test_p12_sidecar_and_historical_orphan_contracts_require_root_owned_fixtures(self) -> None:
+        self._assert_p12_sidecar_disposition_contract()
+        self._assert_historical_orphaned_operation_contract()
 
 
 class MaintenanceFailureEvidenceTests(unittest.TestCase):

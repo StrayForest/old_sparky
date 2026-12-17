@@ -168,8 +168,6 @@ RECOVERY_BOOTSTRAP_FILES = frozenset(
         "platform/tests/test_platform_live_qa_wrappers.py",
         "platform/tests/test_platform_ssh_host_key_scan.py",
         "platform/tests/test_platform_release_build_diagnostics.py",
-        "platform/tools/platform_production_classifier_artifact.py",
-        "platform/tools/platform_deploy_baseline.py",
         "platform/tools/platform_baseline_runtime_proof.py",
         "platform/tools/platform_workflow_provenance.py",
         "platform/tools/platform_verify_contract.py",
@@ -203,6 +201,10 @@ RECOVERY_BOOTSTRAP_COMPANION_FILES = frozenset(
         "platform/tools/platform_deploy_baseline.py",
         "platform/tools/platform_production_classifier_artifact.py",
         "platform/tests/test_platform_candidate_workflow_contract.py",
+        # Impact output adds focused guidance for the signed P12 recovery
+        # workflow; this CI-only advisory accompanies recovery changes but
+        # cannot trigger a recovery bundle by itself.
+        "platform/tools/platform_verify.py",
         # The storage-retention skill may accompany a recovery route, while a
         # skill-only edit remains in the storage-operations route.
         ".agents/skills/platform-storage-retention/SKILL.md",

@@ -1312,7 +1312,10 @@ def capture(
         "app_dir": str(app_dir),
         "pointers": {"current": current, "previous": previous},
         "receipts": {
-            "transaction_state": "idle" if operation is None else "recovery_restored",
+            "transaction_state": (
+                "p12_sidecar_only" if p12_state is not None
+                else "idle" if operation is None else "recovery_restored"
+            ),
             "operation_sha256": operation_sha,
             "systemd_sha256": systemd_sha,
             "operation_id": (

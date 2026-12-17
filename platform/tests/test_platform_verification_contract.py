@@ -3578,6 +3578,38 @@ except lock.VerificationLockError as exc:
         )
         self.assertFalse(deployment_runbook_plan["skip_authority"])
 
+        p12_recovery_workflow = ".github/workflows/platform-production-release-recover.yml"
+        p12_recovery_advisory = impact_plan([p12_recovery_workflow])
+        self.assertEqual(p12_recovery_advisory["status"], "broad_ci_required")
+        self.assertEqual(p12_recovery_advisory["required_gates"], list(CI_GATE_IDS))
+        self.assertEqual(len(p12_recovery_advisory["advisories"]), 1)
+        advisory = p12_recovery_advisory["advisories"][0]
+        self.assertEqual(advisory["path"], p12_recovery_workflow)
+        self.assertEqual(advisory["contour"], "backend-tool-contract")
+        self.assertEqual(
+            set(advisory["selectors"]),
+            {
+                "tests.test_platform_secret_artifact_boundary.SecretArtifactBoundaryTests.test_owned_secret_jobs_are_fresh_and_do_not_load_candidate_code",
+                "tests.test_platform_p12_sidecar_disposition.P12SidecarDispositionTests",
+                "tests.test_platform_p12_sidecar_disposition.P12SidecarDispositionTests.test_p12_recovery_route_stays_signed_non_deployable_and_cumulative_noop",
+            },
+        )
+        self.assertIn("Advisory only", advisory["note"])
+        self.assertIn("never reduce canonical CI", advisory["note"])
+        self.assertIn("backend-privileged hosted coverage", advisory["note"])
+        self.assertFalse(p12_recovery_advisory["skip_authority"])
+        mixed_p12_recovery = impact_plan(
+            [p12_recovery_workflow, "platform/tools/platform_verify.py"]
+        )
+        self.assertEqual(len(mixed_p12_recovery["advisories"]), 1)
+        unknown_mixed_p12 = impact_plan(
+            [p12_recovery_workflow, "platform/tools/new_unmapped_consumer.py"]
+        )
+        self.assertEqual(unknown_mixed_p12["status"], "broad_ci_required")
+        self.assertEqual(unknown_mixed_p12["required_gates"], list(CI_GATE_IDS))
+        self.assertEqual(len(unknown_mixed_p12["advisories"]), 1)
+        self.assertFalse(unknown_mixed_p12["skip_authority"])
+
         test_owner = impact_plan(["platform/tests/test_platform_live_qa_wrappers.py"])
         self.assertEqual(test_owner["owner_contours"], ["backend-privileged"])
         self.assertIn("backend", test_owner["required_gates"])

@@ -1058,7 +1058,13 @@ class PlatformCiClassifierTests(unittest.TestCase):
                     target_sha=self.TARGET_SHA,
                     branch="dev",
                 )
-                self.assertTrue(_is_recovery_bootstrap_only(overlap_paths))
+                # The runner-side baseline consumer is a recovery companion,
+                # not a bundle trigger; only its paired recovery provenance
+                # contract supplies a recovery primary path.
+                self.assertEqual(
+                    _is_recovery_bootstrap_only(overlap_paths),
+                    "platform/tests/test_platform_workflow_provenance.py" in overlap_paths,
+                )
                 self.assertTrue(_is_host_tools_provisioning_only(overlap_paths))
                 self.assertTrue(_is_host_tools_c_bootstrap_only(overlap_paths))
                 self.assertEqual(overlap["reason"], CANDIDATE_PACKAGING_REASON)

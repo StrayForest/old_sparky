@@ -705,6 +705,29 @@ _IMPACT_SOURCE_ROUTES: tuple[tuple[str, tuple[str, ...]], ...] = (
     (".github/workflows/platform-production-external-load.yml", ("backend-tool-contract", "performance-contract")),
 )
 
+_P12_RECOVERY_WORKFLOW = ".github/workflows/platform-production-release-recover.yml"
+_P12_RECOVERY_ADVISORY: dict[str, object] = {
+    "path": _P12_RECOVERY_WORKFLOW,
+    "contour": "backend-tool-contract",
+    "selectors": [
+        "tests.test_platform_secret_artifact_boundary.SecretArtifactBoundaryTests.test_owned_secret_jobs_are_fresh_and_do_not_load_candidate_code",
+        "tests.test_platform_p12_sidecar_disposition.P12SidecarDispositionTests",
+        "tests.test_platform_p12_sidecar_disposition.P12SidecarDispositionTests.test_p12_recovery_route_stays_signed_non_deployable_and_cumulative_noop",
+    ],
+    "note": (
+        "Advisory only: these focused selectors supplement the required impact gates; "
+        "they never reduce canonical CI. P12 maintenance evidence capture/reset remains "
+        "backend-privileged hosted coverage and is not a local focused command."
+    ),
+}
+
+
+def _impact_advisories(paths: Sequence[str]) -> list[dict[str, object]]:
+    """Return exact-path focused hints without changing authoritative gate routing."""
+    if any(path.strip() == _P12_RECOVERY_WORKFLOW for path in paths):
+        return [dict(_P12_RECOVERY_ADVISORY)]
+    return []
+
 
 def impact_plan(changed_paths: Sequence[str]) -> dict[str, object]:
     """Route changed paths to complete owner contours; this never authorizes skips."""
@@ -723,6 +746,7 @@ def impact_plan(changed_paths: Sequence[str]) -> dict[str, object]:
                 "schema": 1,
                 "status": "broad_ci_required",
                 "changed_paths": list(changed_paths),
+                "advisories": _impact_advisories(changed_paths),
                 "required_gates": list(CI_GATE_IDS),
                 "owner_contours": list(catalog.BACKEND_CONTOURS),
                 "owner_modules": [],
@@ -827,6 +851,7 @@ def impact_plan(changed_paths: Sequence[str]) -> dict[str, object]:
             "schema": 1,
             "status": "broad_ci_required",
             "changed_paths": normalized,
+            "advisories": _impact_advisories(normalized),
             "unmapped_paths": sorted(unmapped),
             "required_gates": list(CI_GATE_IDS),
             "owner_contours": list(catalog.BACKEND_CONTOURS),
@@ -847,6 +872,7 @@ def impact_plan(changed_paths: Sequence[str]) -> dict[str, object]:
         "schema": 1,
         "status": "routed",
         "changed_paths": normalized,
+        "advisories": _impact_advisories(normalized),
         "required_gates": required_gates,
         "owner_contours": sorted(selected_contours),
         "owner_modules": sorted(contour_modules),

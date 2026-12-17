@@ -762,10 +762,10 @@ TEST_CONTOUR_OVERRIDES: Mapping[tuple[str, str, str], str] = {
 EXPECTED_SNAPSHOT: Mapping[str, object] = {
     "module_count": 191,
     "module_digest": "e35c317c3f2135e1f40b2360b3483052f89b21232cdd6cdb0805e417b61cd36a",
-    "test_count": 2771,
-    "test_id_digest": "e44d633513d29004c6d2ccecad0c1ac67ec13aaf79787d41201a2cd76f9b6716",
-    "backend_test_count": 2684,
-    "backend_test_id_digest": "1e6253a5526a65b695e18f46092d3fdca8f45a8fddce3f0866a6abd932fcfad5",
+    "test_count": 2773,
+    "test_id_digest": "dddfe870796a7fd2c53e372a39bd23cb42c23d7f4231025af1654d9dd51ea1a6",
+    "backend_test_count": 2686,
+    "backend_test_id_digest": "d5da6b0dd17ee7ee321876ae95357f94063eadb0311d537b59d812f594666c57",
     "verification_test_count": 87,
     "verification_test_id_digest": "47c41a025e2e7ba98841f485f0953bd478310cf37b5cf9b687e12742c232314f",
     "verification_classifier_test_count": 46,
@@ -779,7 +779,7 @@ EXPECTED_SNAPSHOT: Mapping[str, object] = {
 # registry so a future owner change must explain itself in the same change.
 CONTOUR_RATIONALE: Mapping[str, str] = {
     "backend-unit": "pure unit/domain/backend behavior without external operator resources",
-    "backend-tool-contract": "hermetic repository tools, backup restore diagnostics, source-bound artifact proofs and read-only release-capture diagnostics without root-owned host state",
+    "backend-tool-contract": "hermetic repository tools, backup restore diagnostics, source-bound artifact proofs, read-only release-capture diagnostics and source-only recovery route contracts without root-owned host state",
     "backend-integration": "PostgreSQL/Redis workflows and concurrency behavior",
     "backend-privileged": "root/service-identity, release/install/systemd, artifact ownership, privileged wrappers, candidate transaction ordering, root-owned candidate acceptance receipts, isolated Nginx public-gate and C-rendered application-vhost integration with fail-closed Nginx/OpenSSL prerequisites, verified ephemeral scratch PostgreSQL diagnostics, root-owned API plan-directory permission fixtures, API/worker service-recovery fixtures and exact candidate service identity checks",
     "performance-contract": "deterministic load, observer and acceptance contracts",
@@ -795,8 +795,8 @@ EXPECTED_CONTOUR_SNAPSHOT: Mapping[str, Mapping[str, object]] = {
     "backend-tool-contract": {
         "module_count": 62,
         "module_digest": "8d327b5b8c9d52a0ac96a174839bdbd789966145ac4ab01ce7ba22fc7fc09bc4",
-        "test_count": 822,
-        "test_id_digest": "0677a3035b3b7da933c8d70bbf880f4db6866953e75a5244aeb68267a2c233fe",
+        "test_count": 823,
+        "test_id_digest": "a3d6a6ab1267dd514941c1502466becfc3a3518071d4cf314445fd41d29afd17",
     },
     "backend-integration": {
         "module_count": 43,
@@ -807,8 +807,8 @@ EXPECTED_CONTOUR_SNAPSHOT: Mapping[str, Mapping[str, object]] = {
     "backend-privileged": {
         "module_count": 35,
         "module_digest": "f2f29e4f33abadb314ec5d8d4b4b7ec274acf84526994d694d05282330e6d742",
-        "test_count": 892,
-        "test_id_digest": "fe969699377089642b87be96cd73ed40982b5cd91cea1402f142801bda40303f",
+        "test_count": 893,
+        "test_id_digest": "34aeb57c6002b92d0f8de297cf8b28810ab807927116910f864a8aa8598f9b5e",
     },
     "performance-contract": {
         "module_count": 13,
