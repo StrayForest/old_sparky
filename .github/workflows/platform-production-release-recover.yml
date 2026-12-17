@@ -9,6 +9,7 @@ on:
         type: choice
         options:
           - recover_pending
+          - retire_committed_systemd_sidecar
           - quarantine_populated_quiesce
           - prune_task_releases
           - prune_quarantined_candidate
@@ -54,7 +55,7 @@ on:
         required: true
         type: string
       confirmation:
-        description: "Type RECOVER-PENDING-RELEASE after reviewing the retained receipt"
+        description: "Enter the exact action-specific confirmation token after reviewing the runbook"
         required: true
         type: string
       recipient_certificate_b64:
@@ -93,6 +94,14 @@ jobs:
       RECOVERY_CONFIRMATION: ${{ inputs.confirmation }}
       RECIPIENT_CERTIFICATE_SHA256: 28d857f5fc6ff987444ca920a2bb5072081dbf2e41ef158d362b60e45e3f67a3
       RECOVERY_ACTION: ${{ inputs.recovery_action }}
+      ORPHANED_DEPLOY_RUN_ID: '49951423152'
+      ORPHANED_DEPLOY_RUN_ATTEMPT: '1'
+      ORPHANED_DEPLOY_SOURCE_SHA: '58834e2eb0c37330e61b5fdab78aac9f7a1d539e'
+      ORPHANED_DEPLOY_SLUG: 'gha-49951423152-1-58834e2eb0c3'
+      ORPHANED_INSTALL_OPERATION_ID: '4dd02fa0361349498db4239059a2a7c6'
+      ORPHANED_TRANSACTION_SHA256: 'ca7017db7ef1b055b8a22709cc067af360e025f75f325ad16d9ae397f1bf9b35'
+      ORPHANED_SIDECAR_SHA256: '7592bf30f522dd5ad0cdcc8dba0a99a73c16f4e31e16aa924dda307a93f11487'
+      ORPHANED_GATE_OPERATION_ID: 'bb80a1d6b8b925d5d1f9454991e9e392'
       FAILED_DEPLOY_RUN_ID: ${{ inputs.failed_deploy_run_id }}
       FAILED_DEPLOY_RUN_ATTEMPT: ${{ inputs.failed_deploy_run_attempt }}
       EXPECTED_CANDIDATES_JSON: ${{ inputs.expected_candidates_json }}
@@ -160,6 +169,12 @@ jobs:
               test "$SOURCE_BOUND_LIVEQA_REUSE" = false \
                 || { echo "Source-bound LiveQA reuse is only supported for recover_pending" >&2; exit 1; }
               ;;
+            retire_committed_systemd_sidecar:RETIRE-P12-COMMITTED-SYSTEMD-SIDECAR)
+              test -z "$FAILED_DEPLOY_RUN_ID$FAILED_DEPLOY_RUN_ATTEMPT$EXPECTED_CANDIDATES_JSON$PROTECTED_RELEASES_JSON$RECIPIENT_CERTIFICATE_B64" \
+                || { echo "Unexpected action-specific inputs" >&2; exit 1; }
+              test "$SOURCE_BOUND_LIVEQA_REUSE" = false \
+                || { echo "Source-bound LiveQA reuse is not supported for sidecar disposition" >&2; exit 1; }
+              ;;
             *) echo "Refusing recovery without exact action confirmation" >&2; exit 1 ;;
           esac
 
@@ -189,10 +204,19 @@ jobs:
           PY
           )"
           curl --fail-with-body --silent --show-error --connect-timeout 10 --max-time 30 --retry 2 --retry-delay 1 --retry-all-errors "${gh_header[@]}" "$api/actions/runs/$RECOVERY_RUN_ID/attempts/$RECOVERY_RUN_ATTEMPT" --output "$metadata/recovery-run.json"
-          if [[ "$RECOVERY_ACTION" == "quarantine_populated_quiesce" || "$RECOVERY_ACTION" == "prune_quarantined_candidate" ]]; then
+          if [[ "$RECOVERY_ACTION" == "quarantine_populated_quiesce" || "$RECOVERY_ACTION" == "prune_quarantined_candidate" || "$RECOVERY_ACTION" == "retire_committed_systemd_sidecar" ]]; then
+            failed_deploy_run_id="$FAILED_DEPLOY_RUN_ID"
+            failed_deploy_run_attempt="$FAILED_DEPLOY_RUN_ATTEMPT"
+            if [[ "$RECOVERY_ACTION" == "retire_committed_systemd_sidecar" ]]; then
+              failed_deploy_run_id="$ORPHANED_DEPLOY_RUN_ID"
+              failed_deploy_run_attempt="$ORPHANED_DEPLOY_RUN_ATTEMPT"
+            fi
             curl --fail-with-body --silent --show-error --connect-timeout 10 --max-time 30 --retry 2 --retry-delay 1 --retry-all-errors "${gh_header[@]}" "$api/actions/workflows/platform-production-deploy.yml" --output "$metadata/failed-deploy-workflow.json"
-            curl --fail-with-body --silent --show-error --connect-timeout 10 --max-time 30 --retry 2 --retry-delay 1 --retry-all-errors "${gh_header[@]}" "$api/actions/runs/$FAILED_DEPLOY_RUN_ID/attempts/$FAILED_DEPLOY_RUN_ATTEMPT" --output "$metadata/failed-deploy-run.json"
-            curl --fail-with-body --silent --show-error --connect-timeout 10 --max-time 30 --retry 2 --retry-delay 1 --retry-all-errors "${gh_header[@]}" "$api/actions/runs/$FAILED_DEPLOY_RUN_ID/attempts/$FAILED_DEPLOY_RUN_ATTEMPT/jobs?per_page=100&page=1" --output "$metadata/failed-deploy-jobs.json"
+            curl --fail-with-body --silent --show-error --connect-timeout 10 --max-time 30 --retry 2 --retry-delay 1 --retry-all-errors "${gh_header[@]}" "$api/actions/runs/$failed_deploy_run_id/attempts/$failed_deploy_run_attempt" --output "$metadata/failed-deploy-run.json"
+            curl --fail-with-body --silent --show-error --connect-timeout 10 --max-time 30 --retry 2 --retry-delay 1 --retry-all-errors "${gh_header[@]}" "$api/actions/runs/$failed_deploy_run_id/attempts/$failed_deploy_run_attempt/jobs?per_page=100&page=1" --output "$metadata/failed-deploy-jobs.json"
+            if [[ "$RECOVERY_ACTION" == "retire_committed_systemd_sidecar" ]]; then
+              curl --fail-with-body --silent --show-error --connect-timeout 10 --max-time 30 --retry 2 --retry-delay 1 --retry-all-errors "${gh_header[@]}" "$api/actions/runs/$failed_deploy_run_id/artifacts?per_page=100&page=1" --output "$metadata/failed-deploy-artifacts.json"
+            fi
           fi
           /usr/bin/python3 -I -B - "$metadata" "$GITHUB_OUTPUT" <<'PY'
           import json
@@ -262,9 +286,15 @@ jobs:
           ):
               raise SystemExit("exact recovery-bootstrap producer run is missing or invalid")
           failed_deploy_values = None
-          if os.environ["RECOVERY_ACTION"] in {"quarantine_populated_quiesce", "prune_quarantined_candidate"}:
-              failed_id = int(os.environ["FAILED_DEPLOY_RUN_ID"])
-              failed_attempt = int(os.environ["FAILED_DEPLOY_RUN_ATTEMPT"])
+          recovery_action = os.environ["RECOVERY_ACTION"]
+          if recovery_action in {"quarantine_populated_quiesce", "prune_quarantined_candidate", "retire_committed_systemd_sidecar"}:
+              incident_p12 = recovery_action == "retire_committed_systemd_sidecar"
+              if incident_p12:
+                  failed_id = int(os.environ["ORPHANED_DEPLOY_RUN_ID"])
+                  failed_attempt = int(os.environ["ORPHANED_DEPLOY_RUN_ATTEMPT"])
+              else:
+                  failed_id = int(os.environ["FAILED_DEPLOY_RUN_ID"])
+                  failed_attempt = int(os.environ["FAILED_DEPLOY_RUN_ATTEMPT"])
               deploy_workflow = json.loads((root / "failed-deploy-workflow.json").read_text(encoding="utf-8"))
               failed = json.loads((root / "failed-deploy-run.json").read_text(encoding="utf-8"))
               failed_jobs_payload = json.loads((root / "failed-deploy-jobs.json").read_text(encoding="utf-8"))
@@ -305,6 +335,110 @@ jobs:
               ]
               if len(failed_job_matches) != 1:
                   raise SystemExit("exact failed production deploy job is missing")
+              if incident_p12:
+                  expected_source = os.environ["ORPHANED_DEPLOY_SOURCE_SHA"]
+                  if (
+                      failed.get("head_sha") != expected_source
+                      or failed.get("head_branch") != "dev"
+                      or failed.get("event") != "workflow_dispatch"
+                      or any(
+                          not isinstance(row, dict)
+                          or row.get("run_id") != failed_id
+                          or row.get("run_attempt") != failed_attempt
+                          or row.get("head_sha") != expected_source
+                          or row.get("status") != "completed"
+                          or (
+                              row.get("name") == "Deploy production"
+                              and row.get("conclusion") != "failure"
+                          )
+                          or (
+                              row.get("name") != "Deploy production"
+                              and row.get("conclusion") not in {"success", "skipped"}
+                          )
+                          for row in failed_jobs
+                      )
+                  ):
+                      raise SystemExit("P12 deployment run identity or complete job outcomes are invalid")
+                  deploy_job = failed_job_matches[0]
+                  steps = deploy_job.get("steps")
+                  if not isinstance(steps, list) or not steps:
+                      raise SystemExit("P12 production job step inventory is incomplete")
+                  failed_steps = [
+                      step for step in steps
+                      if isinstance(step, dict) and step.get("conclusion") == "failure"
+                  ]
+                  if (
+                      len(failed_steps) != 1
+                      or failed_steps[0].get("name") != "Run production preflight or deployment"
+                      or any(
+                          not isinstance(step, dict)
+                          or step.get("status") != "completed"
+                          or (
+                              step.get("name") == "Run production preflight or deployment"
+                              and step.get("conclusion") != "failure"
+                          )
+                          or (
+                              step.get("name") != "Run production preflight or deployment"
+                              and step.get("conclusion") not in {"success", "skipped"}
+                          )
+                          for step in steps
+                      )
+                  ):
+                      raise SystemExit("P12 production job did not fail only at the accepted step")
+                  artifacts_payload = json.loads((root / "failed-deploy-artifacts.json").read_text(encoding="utf-8"))
+                  artifacts = artifacts_payload.get("artifacts") if isinstance(artifacts_payload, dict) else None
+                  if (
+                      not isinstance(artifacts, list)
+                      or type(artifacts_payload.get("total_count")) is not int
+                      or not 1 <= artifacts_payload["total_count"] <= 100
+                      or artifacts_payload["total_count"] != len(artifacts)
+                      or any(not isinstance(row, dict) for row in artifacts)
+                  ):
+                      raise SystemExit("P12 artifact inventory is incomplete")
+                  suffix = f"{failed_id}-{failed_attempt}"
+                  expected_artifacts = {
+                      f"platform-production-deploy-input-{suffix}": (17069409324, 421, "e518603e0584f5a275c58fea382da4301bc621ca213126713829a4c17af74de7"),
+                      f"platform-host-tools-handoff-{suffix}": (17070511198, 743, "63b42e52fc243c21274777b8fac61af24f9b9a4f4065a438861ae73f27e112f6"),
+                      f"platform-host-tools-bundle-{suffix}": (17069177269, 507466, "40af3d875998ee9b01155ffb3d4aa8fd3abedd14ad645d2a915f187c0e003dfd"),
+                      f"platform-candidate-acceptance-{suffix}": (17070800983, 1023, "d75abd715e22e3a0e7950d49725c86fff61ab274e6b51e6f0e0d6e34ba5c994f"),
+                      f"platform-baseline-candidate-acceptance-{suffix}": (17069608159, 1847, "3f0a698a0ee15cb086f3752a1eba27ec473fcc68cc2d1329125396b42d0e8ba3"),
+                      f"platform-release-timing-{suffix}": (17070062792, 920, "491686276079c8760f5c7111798508f7de7d4732b512acf603aa8c718ca3e885"),
+                      f"platform-release-artifact-{suffix}": (17070540502, 74287132, "fa6bfc3b5fb18993c4db6d0e9dce06bb3b1e0842d82395012858dddd1dc515bc"),
+                      f"platform-candidate-acceptance-inputs-{suffix}": (17071145223, 148566819, None),
+                  }
+                  rows_by_name = {
+                      row.get("name"): row
+                      for row in artifacts
+                      if isinstance(row, dict) and isinstance(row.get("name"), str)
+                  }
+                  if len(rows_by_name) != len([row for row in artifacts if isinstance(row, dict)]):
+                      raise SystemExit("P12 artifact names are ambiguous")
+                  if any(name.startswith((f"platform-actual-deployment-{suffix}", f"platform-actual-deployment-reconciliation-{suffix}")) for name in rows_by_name):
+                      raise SystemExit("P12 unexpectedly has an actual-deployment receipt")
+                  for name, (artifact_id, size, pinned_digest) in expected_artifacts.items():
+                      row = rows_by_name.get(name)
+                      workflow_run = row.get("workflow_run") if isinstance(row, dict) else None
+                      digest = row.get("digest") if isinstance(row, dict) else None
+                      if (
+                          row is None
+                          or row.get("id") != artifact_id
+                          or row.get("size_in_bytes") != size
+                          or row.get("expired") is not False
+                          or not isinstance(digest, str)
+                          or re.fullmatch(r"sha256:[0-9a-f]{64}", digest) is None
+                          or (pinned_digest is not None and digest != f"sha256:{pinned_digest}")
+                          or not isinstance(workflow_run, dict)
+                          or workflow_run.get("id") != failed_id
+                          or workflow_run.get("head_sha") != expected_source
+                          or (
+                              workflow_run.get("run_attempt") is not None
+                              and (
+                                  type(workflow_run.get("run_attempt")) is not int
+                                  or workflow_run.get("run_attempt") != failed_attempt
+                              )
+                          )
+                      ):
+                          raise SystemExit("P12 artifact identity or digest is invalid")
               failed_deploy_values = (failed_id, failed_attempt, failed_source)
           elif os.environ["RECOVERY_ACTION"] == "prune_task_releases":
               slug_re = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,179}\Z")
@@ -509,7 +643,7 @@ jobs:
           if (
               set(payload) != {"schema", "capability", "capabilities", "deployable", "bundle_name", "bundle_sha256", "bundle_artifact_sha256", "recovery_run_id", "recovery_run_attempt", "recovery_job_id", "provenance", "publisher_workflow_sha", "publisher_run_id", "publisher_run_attempt", "publisher_job_id", "publisher_bundle_name", "publisher_bundle_artifact_id", "publisher_bundle_artifact_sha256"}
               or payload.get("schema") != 3 or payload.get("capability") != "recovery_bootstrap"
-              or payload.get("capabilities") != ["abort_retained_only", "recover_pending", "quarantine_populated_quiesce", "prune_task_releases", "prune_quarantined_candidate", "capture_maintenance_failure", "reset_maintenance_failed"]
+              or payload.get("capabilities") != ["abort_retained_only", "recover_pending", "quarantine_populated_quiesce", "prune_task_releases", "prune_quarantined_candidate", "capture_maintenance_failure", "reset_maintenance_failed", "retire_committed_systemd_sidecar"]
               or payload.get("deployable") is not False
           ):
               raise SystemExit("recovery evidence schema is not closed")
@@ -560,6 +694,9 @@ jobs:
           failed_deploy_run_attempt="$(awk -F= '$1 == "failed_deploy_run_attempt" {print $2}' "$GITHUB_OUTPUT")"
           failed_deploy_source_sha="$(awk -F= '$1 == "failed_deploy_source_sha" {print $2}' "$GITHUB_OUTPUT")"
           candidate_slug="$(awk -F= '$1 == "candidate_slug" {print $2}' "$GITHUB_OUTPUT")"
+          if [[ "$RECOVERY_ACTION" == retire_committed_systemd_sidecar ]]; then
+            [[ "$candidate_slug" == "$ORPHANED_DEPLOY_SLUG" ]]
+          fi
           [[ "$recovery_workflow_sha" =~ ^[0-9a-f]{40,64}$ ]] || { echo "Exact recovery workflow SHA is missing or invalid" >&2; exit 1; }
           bundle_stat_before="$(stat -c '%d:%i:%h:%s:%u:%g:%a' "$bundle_path")"
           bundle_digest_before="$(sha256sum "$bundle_path" | awk '{print $1}')"
@@ -1434,7 +1571,7 @@ jobs:
           recovery_stage=route_digest
           [[ "$route_digest" =~ ^[0-9a-f]{64}$ ]]
           recovery_stage=recovery_action
-          [[ "$recovery_action" == recover_pending || "$recovery_action" == quarantine_populated_quiesce || "$recovery_action" == prune_task_releases || "$recovery_action" == prune_quarantined_candidate ]]
+          [[ "$recovery_action" == recover_pending || "$recovery_action" == retire_committed_systemd_sidecar || "$recovery_action" == quarantine_populated_quiesce || "$recovery_action" == prune_task_releases || "$recovery_action" == prune_quarantined_candidate ]]
           recovery_stage=source_bound_liveqa
           [[ "$source_bound_liveqa_enabled" == 0 || "$source_bound_liveqa_enabled" == 1 ]]
           if [[ "$source_bound_liveqa_enabled" == 1 ]]; then
@@ -1480,6 +1617,13 @@ jobs:
               [[ -z "${protected_seen[$slug]:-}" && -z "${candidate_seen[$slug]:-}" ]]
               protected_seen["$slug"]=1
             done
+          elif [[ "$recovery_action" == retire_committed_systemd_sidecar ]]; then
+            expected_candidate_slug="gha-${failed_deploy_run_id}-${failed_deploy_run_attempt}-${failed_deploy_source_sha:0:12}"
+            [[ "$failed_deploy_run_id" == 49951423152 \
+              && "$failed_deploy_run_attempt" == 1 \
+              && "$failed_deploy_source_sha" == 58834e2eb0c37330e61b5fdab78aac9f7a1d539e \
+              && "$expected_candidate_slug" == gha-49951423152-1-58834e2eb0c3 \
+              && -z "$expected_candidates_csv$protected_releases_csv$expected_candidate_count" ]]
           else
             [[ -z "$failed_deploy_run_id" && -z "$failed_deploy_run_attempt" && -z "$failed_deploy_source_sha" ]]
             [[ -z "$expected_candidates_csv$protected_releases_csv$expected_candidate_count" ]]
@@ -1587,7 +1731,7 @@ jobs:
               manifest = json.loads(manifest_raw.decode("ascii"), object_pairs_hook=unique_object)
               if (not isinstance(manifest, dict) or manifest.get("schema") != 1
                       or manifest.get("source_sha") != expected_source_sha
-                      or manifest.get("capabilities") != ["abort_retained_only", "recover_pending", "quarantine_populated_quiesce", "prune_task_releases", "prune_quarantined_candidate", "capture_maintenance_failure", "reset_maintenance_failed"]):
+                      or manifest.get("capabilities") != ["abort_retained_only", "recover_pending", "quarantine_populated_quiesce", "prune_task_releases", "prune_quarantined_candidate", "capture_maintenance_failure", "reset_maintenance_failed", "retire_committed_systemd_sidecar"]):
                   raise SystemExit("immutable recovery manifest source is invalid")
               records = manifest.get("files")
               if not isinstance(records, list):
@@ -1658,6 +1802,9 @@ jobs:
             "platform_release_lock.sh:555" \
             "platform_release_restore_runtime.sh:555" \
             "platform_release_systemd_state.py:444" \
+            "platform_release_systemd_sidecar_disposition.py:444" \
+            "platform_candidate_acceptance_receipt.py:444" \
+            "platform_nginx_public_gate.py:444" \
             "platform_release_transaction.py:444" \
             "platform_release_retention.py:444" \
             "platform_release_capture_probe.py:444" \
@@ -1714,6 +1861,13 @@ jobs:
             for slug in "${expected_candidates[@]}"; do args+=(--expected-candidate "$slug"); done
             for slug in "${protected_releases[@]}"; do args+=(--protected-release "$slug"); done
             "$trusted_generation/platform_recover_pending.sh" "${args[@]}"
+          elif [[ "$recovery_action" == retire_committed_systemd_sidecar ]]; then
+            recovery_stage=systemd_sidecar_disposition
+            "$trusted_generation/platform_recover_pending.sh" \
+              --action retire-p12-orphaned \
+              --recovery-run-id "$recovery_action_run_id" \
+              --recovery-run-attempt "$recovery_action_run_attempt" \
+              --app-dir "$runtime" --systemctl /usr/bin/systemctl
           else
             recovery_args=(--app-dir "$runtime" --systemctl /usr/bin/systemctl)
             if [[ "$source_bound_liveqa_enabled" == 1 ]]; then
@@ -1733,11 +1887,37 @@ jobs:
                 printf '%s\n' 'RECOVERY_PRIVATE_FAILURE status=unavailable' >&2
               fi
             fi
-            safe_stage="$(grep -E '^RECOVERY_STAGE schema=1 status=failed stage=(remote_identity|argument_count|bundle_sha|source_sha|security_run_id|security_run_attempt|recovery_run_id|recovery_run_attempt|recovery_job_id|recovery_workflow_sha|publisher_run_id|publisher_run_attempt|publisher_workflow_sha|publisher_job_id|route_digest|bundle_input|staging|provenance|bootstrap_extract|generation_install|generation_validate|install_stage_cleanup|source_bound_liveqa|quiesce_recovery)$' "$remote_error" | tail -n 1 | sed -E 's/^RECOVERY_STAGE schema=1 status=failed stage=//' || true)"
+            safe_stage="$(grep -E '^RECOVERY_STAGE schema=1 status=failed stage=(remote_identity|argument_count|bundle_sha|source_sha|security_run_id|security_run_attempt|recovery_run_id|recovery_run_attempt|recovery_job_id|recovery_workflow_sha|publisher_run_id|publisher_run_attempt|publisher_workflow_sha|publisher_job_id|route_digest|bundle_input|staging|provenance|bootstrap_extract|generation_install|generation_validate|install_stage_cleanup|source_bound_liveqa|quiesce_recovery|systemd_sidecar_disposition)$' "$remote_error" | tail -n 1 | sed -E 's/^RECOVERY_STAGE schema=1 status=failed stage=//' || true)"
             if [[ -z "$safe_stage" ]]; then safe_stage=transport_or_unclassified; fi
             safe_class=unavailable
             safe_check=""
             helper_marker=none
+            if [[ "$RECOVERY_ACTION" == recover_pending ]] \
+              && grep -Fqx 'RECOVERY_GUARD schema=1 action=recover_pending status=refused reason=ambiguous_open_boundary phase=host-smoke-passed' "$remote_error"; then
+              guard_line_count="$(grep -Ec '^RECOVERY_GUARD ' "$remote_error" || true)"
+              if [[ "$guard_line_count" == 1 ]]; then
+                printf '%s\n' 'RECOVERY_GUARD schema=1 action=recover_pending status=refused reason=ambiguous_open_boundary phase=host-smoke-passed'
+                safe_stage=quiesce_recovery
+                safe_class=transaction
+                safe_check=ambiguous_open_boundary
+                helper_marker=recovery_guard
+              fi
+            fi
+            if [[ "$RECOVERY_ACTION" == retire_committed_systemd_sidecar ]]; then
+              sidecar_reason_re='app_dir|archive_directory|archive_exists|archive_identity|archive_move_failed|baseline_receipt_binding|candidate_receipt_binding|competing_operation|directory_metadata|disposition_archive_identity|disposition_binding|disposition_json|disposition_postcondition|disposition_write|file_changed|file_digest|file_metadata|file_size|file_unavailable|gate_evidence_digest|gate_proof_binding|incident_binding|loopback_health|migration_pending|nginx_config_probe|noreplace_unavailable|opened_gate_identity|opened_gate_json|opened_gate_validation|production_context|public_health|recovery_run_identity|release_pair|release_pointer|root_required|runtime_health|service_probe|sidecar_helper_binding|sidecar_helper_manifest|sidecar_identity_schema|sidecar_not_retired|sidecar_release_identity|sidecar_schema|sidecar_size|sidecar_transaction_binding|sidecar_units|sidecar_json|state_unavailable'
+              sidecar_failure_re="^RELEASE_SYSTEMD_SIDECAR schema=1 status=failed reason=(${sidecar_reason_re}) source_sha=${ORPHANED_DEPLOY_SOURCE_SHA} run_id=${ORPHANED_DEPLOY_RUN_ID} run_attempt=${ORPHANED_DEPLOY_RUN_ATTEMPT} release_slug=${ORPHANED_DEPLOY_SLUG} recovery_run_id=${GITHUB_RUN_ID} recovery_run_attempt=${GITHUB_RUN_ATTEMPT} install_operation_id=${ORPHANED_INSTALL_OPERATION_ID} gate_operation_id=${ORPHANED_GATE_OPERATION_ID} observed_pre_resume_transaction_sha256=${ORPHANED_TRANSACTION_SHA256} sidecar_sha256=${ORPHANED_SIDECAR_SHA256} disposition_sha256=unavailable$"
+              sidecar_lines="$(grep -Ec '^RELEASE_SYSTEMD_SIDECAR ' "$remote_log" || true)"
+              sidecar_failure_count="$(grep -Ec "$sidecar_failure_re" "$remote_log" || true)"
+              if [[ "$sidecar_lines" == 1 && "$sidecar_failure_count" == 1 ]]; then
+                sidecar_failure_line="$(grep -E "$sidecar_failure_re" "$remote_log")"
+                printf '%s\n' "$sidecar_failure_line"
+                sidecar_failure_reason="$(sed -E 's/^RELEASE_SYSTEMD_SIDECAR schema=1 status=failed reason=([^ ]+).*/\1/' <<<"$sidecar_failure_line")"
+                safe_stage=systemd_sidecar_disposition
+                safe_class=recovery
+                safe_check="sidecar_${sidecar_failure_reason}"
+                helper_marker=sidecar_disposition
+              fi
+            fi
             if grep -Fqx 'RECOVERY_BOOTSTRAP schema=1 status=failed capability=abort_retained_only deployable=false' "$remote_error"; then
               helper_marker=bootstrap_failed
             fi
@@ -1771,6 +1951,18 @@ jobs:
             fi
             printf '%s\n' 'RELEASE_RUNTIME schema=1 status=failed class=remote_or_transport release_slug=unavailable source_sha=unavailable'
             exit 1
+          fi
+          if [[ "$RECOVERY_ACTION" == retire_committed_systemd_sidecar ]]; then
+            sidecar_reason_re='committed_p12_resume'
+            sidecar_success_re="^RELEASE_SYSTEMD_SIDECAR schema=1 status=(archived|already_archived) reason=(${sidecar_reason_re}) source_sha=${ORPHANED_DEPLOY_SOURCE_SHA} run_id=${ORPHANED_DEPLOY_RUN_ID} run_attempt=${ORPHANED_DEPLOY_RUN_ATTEMPT} release_slug=${ORPHANED_DEPLOY_SLUG} recovery_run_id=${GITHUB_RUN_ID} recovery_run_attempt=${GITHUB_RUN_ATTEMPT} install_operation_id=${ORPHANED_INSTALL_OPERATION_ID} gate_operation_id=${ORPHANED_GATE_OPERATION_ID} observed_pre_resume_transaction_sha256=${ORPHANED_TRANSACTION_SHA256} sidecar_sha256=${ORPHANED_SIDECAR_SHA256} disposition_sha256=[0-9a-f]{64}$"
+            sidecar_lines="$(grep -Ec '^RELEASE_SYSTEMD_SIDECAR ' "$remote_log" || true)"
+            sidecar_success_count="$(grep -Ec "$sidecar_success_re" "$remote_log" || true)"
+            if [[ "$sidecar_lines" != 1 || "$sidecar_success_count" != 1 ]]; then
+              printf '%s\n' 'RECOVERY_FAILURE schema=1 stage=systemd_sidecar_disposition class=recovery check=sidecar_marker helper=unavailable ssh_rc=0'
+              exit 1
+            fi
+            grep -E "$sidecar_success_re" "$remote_log"
+            exit 0
           fi
           public_line="$(grep -E '^RELEASE_RUNTIME schema=1 status=passed class=recovery release_slug=[A-Za-z0-9][A-Za-z0-9._-]{0,179} source_sha=(unavailable|[0-9a-f]{40,64})$' "$remote_log" | tail -n 1 || true)"
           if [[ -z "$public_line" ]]; then

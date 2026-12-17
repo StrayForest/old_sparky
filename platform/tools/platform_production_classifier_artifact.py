@@ -140,6 +140,7 @@ RECOVERY_BOOTSTRAP_FILES = frozenset(
         "platform/tools/platform_release_rollback.sh",
         "platform/tools/platform_release_systemd_state.py",
         "platform/tools/platform_recover_pending.sh",
+        "platform/tools/platform_release_systemd_sidecar_disposition.py",
         "platform/tools/platform_release_retention.py",
         "platform/tools/platform_release_transaction.py",
         "platform/tools/platform_run_alembic.sh",

@@ -23,6 +23,7 @@ from unittest import mock
 from tools import platform_recovery_bootstrap as recovery
 from tools import platform_maintenance_failure_evidence as maintenance_evidence
 from tools import platform_decrypt_maintenance_evidence as maintenance_decrypt
+from tools import platform_release_systemd_sidecar_disposition as sidecar_disposition
 
 
 PLATFORM_ROOT = Path(__file__).resolve().parents[1]
@@ -145,6 +146,7 @@ RECOVERY_BOOTSTRAP_ALLOWLIST_ONLY_FILES = frozenset(
         "platform/tools/platform_release_active_artifact_proof.py",
         "platform/tools/platform_release_capture_probe.py",
         "platform/tools/platform_validate_release_artifact.py",
+        "platform/tools/platform_release_systemd_sidecar_disposition.py",
         "platform/tools/platform_workflow_provenance.py",
         "platform/tools/platform_cpu_diagnostic_pair.py",
     }
@@ -759,6 +761,59 @@ class RecoveryLegacyReadinessTests(unittest.TestCase):
 
 
 class RecoveryBootstrapContractTests(unittest.TestCase):
+    @staticmethod
+    def _p12_sidecar_fixture(root: Path, *, bad_operation_id: bool = False) -> tuple[Path, bytes, dict[str, str], dict[str, str]]:
+        app = root / "app"
+        shared = app / "shared"
+        releases = app / "releases"
+        p12 = releases / sidecar_disposition.RELEASE_SLUG
+        p9 = releases / sidecar_disposition.BASELINE_RELEASE_SLUG
+        prior = releases / "gha-900002-1-eeeeeeeeeeee"
+        for directory in (shared, p12, p9, prior):
+            directory.mkdir(parents=True, exist_ok=True)
+        (app / "current").symlink_to(Path("releases") / sidecar_disposition.RELEASE_SLUG)
+        (app / "previous").symlink_to(Path("releases") / sidecar_disposition.BASELINE_RELEASE_SLUG)
+
+        def identity(path: Path) -> dict[str, int]:
+            info = path.stat()
+            return {"dev": info.st_dev, "ino": info.st_ino}
+
+        helper_digests = {"fixture-helper": "a" * 64}
+        sidecar = {
+            "schema": 1,
+            "operation": "rollback",
+            "operation_id": "0" * 32 if bad_operation_id else sidecar_disposition.INSTALL_OPERATION_ID,
+            "app_dir": str(app),
+            "current_before": str(p9),
+            "previous_before": str(prior),
+            "current_before_identity": identity(p9),
+            "previous_before_identity": identity(prior),
+            "helper_digests": {"current_before": helper_digests},
+            "units": [
+                {"name": name, "active": "active", "enabled": "enabled"}
+                for name in sidecar_disposition.OWNED_UNITS
+            ],
+        }
+        raw = (json.dumps(sidecar, ensure_ascii=True, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+        if len(raw) > 2821:
+            raise AssertionError("synthetic sidecar exceeds fixed fixture size")
+        raw += b" " * (2821 - len(raw))
+        path = shared / ".release-systemd-state.json"
+        path.write_bytes(raw)
+        os.chmod(path, 0o600)
+        os.chown(path, 0, 0)
+        expected = {
+            "source_sha": sidecar_disposition.SOURCE_SHA,
+            "run_id": sidecar_disposition.DEPLOY_RUN_ID,
+            "run_attempt": sidecar_disposition.DEPLOY_RUN_ATTEMPT,
+            "slug": sidecar_disposition.RELEASE_SLUG,
+            "install_operation_id": sidecar_disposition.INSTALL_OPERATION_ID,
+            "transaction_sha256": sidecar_disposition.OBSERVED_PRE_RESUME_TRANSACTION_SHA256,
+            "sidecar_sha256": __import__("hashlib").sha256(raw).hexdigest(),
+            "gate_operation_id": sidecar_disposition.GATE_OPERATION_ID,
+        }
+        return app, raw, expected, helper_digests
+
     @staticmethod
     def _set_assignment(source: str, name: str) -> frozenset[str]:
         tree = ast.parse(source)
@@ -3463,6 +3518,36 @@ class RecoveryBootstrapContractTests(unittest.TestCase):
         verify_recovery.assert_not_called()
         verify_original.assert_not_called()
 
+        wrapper = (TOOLS / "platform_recover_pending.sh").read_text(encoding="utf-8")
+        guard_start = wrapper.index("# The public-gate-open boundary is ambiguous")
+        guard_end = wrapper.index('\n[[ "$operation_id"', guard_start)
+        guard = wrapper[guard_start:guard_end]
+        with tempfile.TemporaryDirectory() as temp_dir:
+            sidecar_path = Path(temp_dir) / "shared" / ".release-systemd-state.json"
+            sidecar_path.parent.mkdir()
+            script = "\n".join(
+                (
+                    "set -euo pipefail",
+                    'RECOVERY_ACTION="recover_pending"',
+                    'pending_operation="install"',
+                    'transaction_phase="host-smoke-passed"',
+                    f"SYSTEMD_STATE={shlex.quote(str(sidecar_path))}",
+                    "public_status() { :; }",
+                    'capture_transaction() { printf "captured\\n" > "$SYSTEMD_STATE"; }',
+                    guard,
+                    "capture_transaction",
+                )
+            )
+            result = subprocess.run(
+                ["bash", "-c", script], capture_output=True, text=True, check=False
+            )
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn(
+                "RECOVERY_GUARD schema=1 action=recover_pending status=refused reason=ambiguous_open_boundary phase=host-smoke-passed",
+                result.stderr,
+            )
+            self.assertFalse(sidecar_path.exists())
+
     def test_attestation_policy_rejects_source_run_attempt_job_and_digest_drift(self) -> None:
         workflow = (
             REPO_ROOT
@@ -5170,10 +5255,333 @@ class RecoveryBootstrapContractTests(unittest.TestCase):
             self.assertEqual(rerun_result["producer_run_id"], "201")
             self.assertEqual(rerun_result["producer_run_attempt"], "4")
 
+    def _assert_p12_sidecar_disposition_contract(self) -> None:
+        def fake_validator(raw: bytes, app: Path) -> dict[str, object]:
+            value = sidecar_disposition._validate_sidecar(raw, app)
+            for field, path_key in (("current_before_identity", "current_before"),
+                                    ("previous_before_identity", "previous_before")):
+                info = Path(value[path_key]).stat()
+                value[field] = {"dev": info.st_dev, "ino": info.st_ino}
+            return value
+
+        def fake_runpy(_path: str) -> dict[str, object]:
+            return {"_helper_digests": lambda _release: {"fixture-helper": "a" * 64}}
+
+        recovery_run_id, recovery_attempt = "900001", "2"
+        failed_marker = sidecar_disposition._marker(
+            "failed", "recovery_run_identity", "bad\nrun id", "1 trailing", None
+        )
+        self.assertEqual(failed_marker["recovery_run_id"], "unavailable")
+        self.assertEqual(failed_marker["recovery_run_attempt"], "unavailable")
+        self.assertEqual(
+            sidecar_disposition._marker("failed", "raw failure text", "900001", "1", None)["reason"],
+            "state_unavailable",
+        )
+
+        def context(app: Path, expected: dict[str, str]):
+            digest = expected["sidecar_sha256"]
+            return (
+                mock.patch.object(sidecar_disposition, "SIDECAR_SHA256", digest),
+                mock.patch("runpy.run_path", side_effect=fake_runpy),
+            )
+
+        def tree_snapshot(root: Path) -> dict[Path, tuple[object, ...]]:
+            snapshot: dict[Path, tuple[object, ...]] = {}
+            for path in root.rglob("*"):
+                info = path.lstat()
+                payload = os.readlink(path) if path.is_symlink() else path.read_bytes() if path.is_file() else None
+                snapshot[path.relative_to(root)] = (
+                    info.st_mode, info.st_uid, info.st_gid, info.st_dev, info.st_ino,
+                    info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns, payload,
+                )
+            return snapshot
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            app, raw, expected, _helpers = self._p12_sidecar_fixture(Path(temp_dir))
+            healthy = lambda _app: {"healthy": True}
+            open_evidence = lambda _app: {"status": "opened"}
+            with context(app, expected)[0], context(app, expected)[1]:
+                checked = sidecar_disposition.inspect_p12_sidecar(
+                    app, recovery_run_id, recovery_attempt, host_probe=healthy,
+                    evidence_probe=open_evidence, sidecar_validator=fake_validator,
+                    expected=expected,
+                )
+                self.assertEqual(checked["status"], "checked")
+                archived = sidecar_disposition.retire_p12_sidecar(
+                    app, recovery_run_id, recovery_attempt, host_probe=healthy,
+                    evidence_probe=open_evidence, sidecar_validator=fake_validator,
+                    expected=expected,
+                )
+                self.assertEqual(archived["status"], "archived")
+                archive = app / sidecar_disposition.ARCHIVE_ROOT / sidecar_disposition.INSTALL_OPERATION_ID / "systemd-state.json"
+                disposition = archive.with_name("disposition.json")
+                self.assertEqual(archive.read_bytes(), raw)
+                self.assertEqual(stat.S_IMODE(archive.stat().st_mode), 0o600)
+                record = json.loads(disposition.read_bytes())
+                self.assertEqual(record["sidecar_sha256"], expected["sidecar_sha256"])
+                self.assertEqual(record["install_operation_id"], sidecar_disposition.INSTALL_OPERATION_ID)
+                self.assertEqual(record["gate_operation_id"], sidecar_disposition.GATE_OPERATION_ID)
+                self.assertFalse((app / "shared" / ".release-systemd-state.json").exists())
+                replay = sidecar_disposition.retire_p12_sidecar(
+                    app, recovery_run_id, recovery_attempt, host_probe=healthy,
+                    evidence_probe=open_evidence, sidecar_validator=fake_validator,
+                    expected=expected,
+                )
+                self.assertEqual(replay["status"], "already_archived")
+                self.assertEqual(replay["disposition_sha256"], archived["disposition_sha256"])
+                with self.assertRaises(sidecar_disposition.DispositionError):
+                    sidecar_disposition.retire_p12_sidecar(
+                        app, "900002", recovery_attempt, host_probe=healthy,
+                        evidence_probe=open_evidence, sidecar_validator=fake_validator,
+                        expected=expected,
+                    )
+                with self.assertRaises(sidecar_disposition.DispositionError):
+                    sidecar_disposition.retire_p12_sidecar(
+                        app, recovery_run_id, "1", host_probe=healthy,
+                        evidence_probe=open_evidence, sidecar_validator=fake_validator,
+                        expected=expected,
+                    )
+                archive.rename(archive.with_name("saved-original-inode.json"))
+                archive.write_bytes(raw)
+                os.chmod(archive, 0o600)
+                os.chown(archive, 0, 0)
+                with self.assertRaises(sidecar_disposition.DispositionError):
+                    sidecar_disposition.retire_p12_sidecar(
+                        app, recovery_run_id, recovery_attempt, host_probe=healthy,
+                        evidence_probe=open_evidence, sidecar_validator=fake_validator,
+                        expected=expected,
+                    )
+                disposition.write_bytes(b"changed disposition")
+                with self.assertRaises(sidecar_disposition.DispositionError):
+                    sidecar_disposition.retire_p12_sidecar(
+                        app, recovery_run_id, recovery_attempt, host_probe=healthy,
+                        evidence_probe=open_evidence, sidecar_validator=fake_validator,
+                        expected=expected,
+                    )
+
+            def no_write_case(label: str, mutate, *, health=healthy, evidence=open_evidence) -> None:
+                with self.subTest(p12_disposition_rejection=label), tempfile.TemporaryDirectory() as case_dir:
+                    case_app, _case_raw, case_expected, _case_helpers = self._p12_sidecar_fixture(Path(case_dir))
+                    with context(case_app, case_expected)[0], context(case_app, case_expected)[1]:
+                        mutate(case_app, case_expected)
+                        before = tree_snapshot(case_app)
+                        with self.assertRaises(sidecar_disposition.DispositionError):
+                            sidecar_disposition.retire_p12_sidecar(
+                                case_app, recovery_run_id, recovery_attempt, host_probe=health,
+                                evidence_probe=evidence, sidecar_validator=fake_validator,
+                                expected=case_expected,
+                            )
+                        after = tree_snapshot(case_app)
+                        self.assertEqual(after, before)
+
+            no_write_case("sidecar_digest", lambda app, _expected: (app / "shared" / ".release-systemd-state.json").write_bytes(b"changed"))
+            no_write_case("sidecar_mode", lambda app, _expected: os.chmod(app / "shared" / ".release-systemd-state.json", 0o640))
+            def replace_with_symlink(app: Path, _expected: dict[str, str]) -> None:
+                path = app / "shared" / ".release-systemd-state.json"
+                target = app / "shared" / "saved-sidecar.json"
+                path.rename(target)
+                path.symlink_to(target.name)
+            no_write_case("sidecar_symlink", replace_with_symlink)
+            no_write_case(
+                "sidecar_hardlink",
+                lambda app, _expected: os.link(
+                    app / "shared" / ".release-systemd-state.json",
+                    app / "shared" / "second-link.json",
+                ),
+            )
+            no_write_case("wrong_current", lambda app, _expected: ((app / "current").unlink(), (app / "current").symlink_to(Path("releases") / sidecar_disposition.BASELINE_RELEASE_SLUG)))
+            no_write_case("active_operation", lambda app, _expected: (app / "shared" / ".release-operation.json").write_text("{}"))
+            no_write_case("active_quiesce", lambda app, _expected: (app / "shared" / ".release-quiesce.json").write_text("{}"))
+            no_write_case("legacy_transaction", lambda app, _expected: (app / "shared" / ".release-transaction.json").write_text("{}"))
+            no_write_case("active_migration_state", lambda app, _expected: (app / "shared" / ".migration-state.json").write_text("{}"))
+            no_write_case("active_gate_reclose", lambda app, _expected: (app / "shared" / ".release-public-gate-reclose.json").write_text("{}"))
+            no_write_case("migration_pending", lambda app, _expected: (app / "shared" / ".migration-pending.json").write_text("{}"))
+            no_write_case("health_failure", lambda _app, _expected: None, health=lambda _app: {"healthy": False})
+            no_write_case(
+                "proof_failure", lambda _app, _expected: None,
+                evidence=lambda _app: (_ for _ in ()).throw(sidecar_disposition.DispositionError("proof")),
+            )
+            no_write_case(
+                "wrong_install_id", lambda _app, expected: expected.update(install_operation_id="0" * 32)
+            )
+            def archive_collision(app: Path, _expected: dict[str, str]) -> None:
+                archive_dir = app / sidecar_disposition.ARCHIVE_ROOT / sidecar_disposition.INSTALL_OPERATION_ID
+                for directory in (
+                    app / "shared" / "recovery-dispositions",
+                    app / "shared" / "recovery-dispositions" / "systemd-sidecars",
+                    archive_dir,
+                ):
+                    directory.mkdir(mode=0o700, exist_ok=True)
+                    os.chmod(directory, 0o700)
+                    os.chown(directory, 0, 0)
+                archive = archive_dir / "systemd-state.json"
+                archive.write_bytes(b"foreign archive")
+                os.chmod(archive, 0o600)
+                os.chown(archive, 0, 0)
+            no_write_case("archive_collision", archive_collision)
+
+            def disposition_collision(app: Path, _expected: dict[str, str]) -> None:
+                archive_dir = app / sidecar_disposition.ARCHIVE_ROOT / sidecar_disposition.INSTALL_OPERATION_ID
+                archive_dir.mkdir(mode=0o700, parents=True)
+                os.chmod(archive_dir, 0o700)
+                os.chown(archive_dir, 0, 0)
+                record = archive_dir / "disposition.json"
+                record.write_bytes(b"foreign disposition")
+                os.chmod(record, 0o600)
+                os.chown(record, 0, 0)
+            no_write_case("disposition_collision", disposition_collision)
+
+            def unsafe_archive_parent(app: Path, _expected: dict[str, str]) -> None:
+                parent = app / "shared" / "recovery-dispositions"
+                parent.mkdir(mode=0o700)
+                os.chmod(parent, 0o750)
+                os.chown(parent, 0, 0)
+            no_write_case("unsafe_archive_parent", unsafe_archive_parent)
+
+            with tempfile.TemporaryDirectory() as bad_id_dir:
+                bad_app, _bad_raw, bad_expected, _helpers = self._p12_sidecar_fixture(
+                    Path(bad_id_dir), bad_operation_id=True
+                )
+                with context(bad_app, bad_expected)[0], context(bad_app, bad_expected)[1]:
+                    before = (bad_app / "shared" / ".release-systemd-state.json").read_bytes()
+                    with self.assertRaises(sidecar_disposition.DispositionError):
+                        sidecar_disposition.inspect_p12_sidecar(
+                            bad_app, recovery_run_id, recovery_attempt, host_probe=healthy,
+                            evidence_probe=open_evidence, sidecar_validator=fake_validator,
+                            expected=bad_expected,
+                        )
+                    self.assertEqual((bad_app / "shared" / ".release-systemd-state.json").read_bytes(), before)
+
+            with tempfile.TemporaryDirectory() as interrupted_dir:
+                interrupted_app, interrupted_raw, interrupted_expected, _helpers = self._p12_sidecar_fixture(
+                    Path(interrupted_dir)
+                )
+                with context(interrupted_app, interrupted_expected)[0], context(interrupted_app, interrupted_expected)[1]:
+                    sidecar_disposition.retire_p12_sidecar(
+                        interrupted_app, recovery_run_id, recovery_attempt, host_probe=healthy,
+                        evidence_probe=open_evidence, sidecar_validator=fake_validator,
+                        expected=interrupted_expected,
+                    )
+                    interrupted_archive = (
+                        interrupted_app / sidecar_disposition.ARCHIVE_ROOT
+                        / sidecar_disposition.INSTALL_OPERATION_ID / "systemd-state.json"
+                    )
+                    interrupted_receipt = interrupted_archive.with_name("disposition.json")
+                    interrupted_receipt.unlink()
+                    resumed = sidecar_disposition.retire_p12_sidecar(
+                        interrupted_app, recovery_run_id, recovery_attempt, host_probe=healthy,
+                        evidence_probe=open_evidence, sidecar_validator=fake_validator,
+                        expected=interrupted_expected,
+                    )
+                    self.assertEqual(resumed["status"], "archived")
+                    self.assertEqual(interrupted_archive.read_bytes(), interrupted_raw)
+                    self.assertTrue(interrupted_receipt.is_file())
+
     def test_recovery_bootstrap_route_is_non_deployable_and_mixed_runtime_is_deployable(self) -> None:
         sys.path.insert(0, str(TOOLS))
         from tools import platform_ci_classifier as classifier
         from tools import platform_deploy_baseline as baseline
+
+        self._assert_p12_sidecar_disposition_contract()
+        bootstrap_source = (TOOLS / "platform_recovery_bootstrap.py").read_text(encoding="utf-8")
+        wrapper_source = (TOOLS / "platform_recover_pending.sh").read_text(encoding="utf-8")
+        sidecar_source = (TOOLS / "platform_release_systemd_sidecar_disposition.py").read_text(encoding="utf-8")
+        workflow_source = (
+            REPO_ROOT / ".github/workflows/platform-production-release-recover.yml"
+        ).read_text(encoding="utf-8")
+        self.assertIn(
+            'RETIRE_COMMITTED_SYSTEMD_SIDECAR_CAPABILITY = "retire_committed_systemd_sidecar"',
+            bootstrap_source,
+        )
+        self.assertIn('"platform_release_systemd_sidecar_disposition.py"', bootstrap_source)
+        self.assertIn(
+            "platform/tools/platform_release_systemd_sidecar_disposition.py",
+            classifier.RECOVERY_BOOTSTRAP_FILES,
+        )
+        sidecar_path = "platform/tools/platform_release_systemd_sidecar_disposition.py"
+        sidecar_route = classifier.classify(
+            [sidecar_path], event="push", target_sha="b" * 40, branch="dev"
+        )
+        self.assertEqual(sidecar_route["reason"], classifier.RECOVERY_BOOTSTRAP_REASON)
+        self.assertFalse(sidecar_route["deployable"])
+        self.assertFalse(sidecar_route["fallback"])
+        sidecar_cumulative = baseline.classify_cumulative_baseline(
+            sidecar_route, [sidecar_path], expected_target_sha="b" * 40
+        )
+        self.assertEqual(
+            baseline.validate_cumulative_reconcile_route(sidecar_cumulative),
+            {"no_op": True, "runtime_required": False},
+        )
+        p12_recovery_paths = [
+            ".github/workflows/platform-production-release-recover.yml",
+            "platform/docs/deployment-runbook.md",
+            "platform/tests/test_platform_recovery_bootstrap.py",
+            "platform/tools/platform_ci_classifier.py",
+            "platform/tools/platform_production_classifier_artifact.py",
+            "platform/tools/platform_recover_pending.sh",
+            "platform/tools/platform_recovery_bootstrap.py",
+            sidecar_path,
+        ]
+        p12_recovery_route = classifier.classify(
+            p12_recovery_paths, event="push", target_sha="d" * 40, branch="dev"
+        )
+        self.assertEqual(p12_recovery_route["reason"], classifier.RECOVERY_BOOTSTRAP_REASON)
+        self.assertFalse(p12_recovery_route["deployable"])
+        self.assertFalse(p12_recovery_route["fallback"])
+        self.assertTrue(p12_recovery_route["runtime_sensitive"])
+        p12_cumulative = baseline.classify_cumulative_baseline(
+            p12_recovery_route, p12_recovery_paths, expected_target_sha="d" * 40
+        )
+        self.assertEqual(
+            baseline.validate_cumulative_reconcile_route(p12_cumulative),
+            {"no_op": True, "runtime_required": False},
+        )
+        for dependency in (
+            "platform/tools/platform_candidate_acceptance_receipt.py",
+            "platform/tools/platform_nginx_public_gate.py",
+        ):
+            dependency_route = classifier.classify(
+                [dependency], event="push", target_sha="c" * 40, branch="dev"
+            )
+            self.assertEqual(dependency_route["reason"], classifier.CANDIDATE_PACKAGING_REASON)
+            self.assertFalse(dependency_route["deployable"])
+        self.assertIn("- retire_committed_systemd_sidecar", workflow_source)
+        self.assertIn("retire_committed_systemd_sidecar:RETIRE-P12-COMMITTED-SYSTEMD-SIDECAR)", workflow_source)
+        self.assertIn(
+            '[[ "$candidate_slug" == "$ORPHANED_DEPLOY_SLUG" ]]', workflow_source
+        )
+        self.assertIn(
+            'expected_candidate_slug="gha-${failed_deploy_run_id}-${failed_deploy_run_attempt}-${failed_deploy_source_sha:0:12}"',
+            workflow_source,
+        )
+        reason_match = re.search(r"sidecar_reason_re='([^']+)'", workflow_source)
+        self.assertIsNotNone(reason_match)
+        self.assertEqual(set(reason_match.group(1).split("|")), sidecar_disposition.FAILURE_REASONS)
+        workflow_sidecar_sha = re.search(
+            r"ORPHANED_SIDECAR_SHA256: '([0-9a-f]{64})'", workflow_source
+        )
+        wrapper_sidecar_sha = re.search(
+            r"--expected-sidecar-sha256 ([0-9a-f]{64})", wrapper_source
+        )
+        self.assertEqual(workflow_sidecar_sha.group(1), sidecar_disposition.SIDECAR_SHA256)
+        self.assertEqual(wrapper_sidecar_sha.group(1), sidecar_disposition.SIDECAR_SHA256)
+        workflow_slug = re.search(r"ORPHANED_DEPLOY_SLUG: '([^']+)'", workflow_source)
+        wrapper_slugs = re.findall(r'PUBLIC_RELEASE_SLUG="([^"]+)"', wrapper_source)
+        self.assertEqual(workflow_slug.group(1), sidecar_disposition.RELEASE_SLUG)
+        self.assertIn(sidecar_disposition.RELEASE_SLUG, wrapper_slugs)
+        wrapper_action = wrapper_source.split("  retire-p12-orphaned)", 1)[1].split(
+            "  *) public_status failed argument", 1
+        )[0]
+        self.assertIn('RECOVERY_CAPABILITY="retire_committed_systemd_sidecar"', wrapper_action)
+        self.assertIn("platform_release_systemd_sidecar_disposition.py", wrapper_action)
+        self.assertIn('RECOVERY_TRUSTED_GENERATION="$TOOLS_DIR" /usr/bin/python3 -I -B', wrapper_action)
+        self.assertIn('Path(trusted_generation) != Path(__file__).resolve().parent', sidecar_source)
+        self.assertIn('stat.S_IMODE(generation_meta.st_mode) != 0o555', sidecar_source)
+        self.assertIn('os.environ.get("PLATFORM_RELEASE_LOCK_SUPERVISED") != "1"', sidecar_source)
+        self.assertIn('os.environ.get("PLATFORM_RETAINED_LOAD_LOCK_SUPERVISED") != "1"', sidecar_source)
+        self.assertNotIn("--sidecar-path", sidecar_source)
+        for forbidden_action in ("platform_release_deploy.sh", "RELEASE_DEPLOY", "UserQA", "PublicQA"):
+            self.assertNotIn(forbidden_action, wrapper_action)
 
         patch_file_digest = hashlib.sha256(
             "\n".join(sorted(RECOVERY_BOOTSTRAP_PATCH_FILES)).encode()

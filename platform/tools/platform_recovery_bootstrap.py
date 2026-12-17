@@ -62,6 +62,7 @@ PRUNE_TASK_RELEASES_CAPABILITY = "prune_task_releases"
 PRUNE_QUARANTINED_CANDIDATE_CAPABILITY = "prune_quarantined_candidate"
 CAPTURE_MAINTENANCE_FAILURE_CAPABILITY = "capture_maintenance_failure"
 RESET_MAINTENANCE_FAILED_CAPABILITY = "reset_maintenance_failed"
+RETIRE_COMMITTED_SYSTEMD_SIDECAR_CAPABILITY = "retire_committed_systemd_sidecar"
 RECOVERY_CAPABILITIES = [
     CAPABILITY,
     RECOVER_PENDING_CAPABILITY,
@@ -70,6 +71,7 @@ RECOVERY_CAPABILITIES = [
     PRUNE_QUARANTINED_CANDIDATE_CAPABILITY,
     CAPTURE_MAINTENANCE_FAILURE_CAPABILITY,
     RESET_MAINTENANCE_FAILED_CAPABILITY,
+    RETIRE_COMMITTED_SYSTEMD_SIDECAR_CAPABILITY,
 ]
 ENTRYPOINT = "platform_abort_retained_only.sh"
 MEMBER_ROOT = "platform-recovery-bootstrap"
@@ -140,6 +142,9 @@ RECOVERY_FILES = (
     "platform_live_qa_guard.py",
     "platform_live_qa_runtime_install.py",
     "platform_recover_pending.sh",
+    "platform_release_systemd_sidecar_disposition.py",
+    "platform_candidate_acceptance_receipt.py",
+    "platform_nginx_public_gate.py",
     "platform_release_retention.py",
     "platform_maintenance_failure_evidence.py",
     "platform_release_capture_probe.py",

@@ -543,21 +543,29 @@ it never adopts an unknown backup or clears an unsafe record.
 For an interrupted first install with no `current`, select only the exact
 root-owned immutable recovery generation bound to the supplied security and
 recovery evidence; never resolve helpers from a missing current release. A
-staged receipt requires the complete transaction-bound `systemd_state_before`
-snapshot. Before the gate opens, restore that baseline only when the
-transaction-bound closed receipt proves the gate is closed; stale, missing or
-incomplete receipts remain retained without systemd mutation. At
-`host-smoke-passed`, a matching opened receipt must bind the operation,
-candidate and persisted host proof before recovery advances to
-`nginx-applied`. If open state is ambiguous, retain the transaction and
-candidate without runtime restoration. After authenticated opening,
-`nginx-applied`, `smoke-passed` and `activation-committed` resume forward
-through activation and receipt cleanup; they never restore the initial
-baseline or rewind. Use the same transaction's resume path, not a separate
-install. The operation-less v1/v2 bridge remains a systemd-free no-op for its
-all-inactive first-install snapshot. Current-only recovery requires a complete
-pre-quiesce snapshot and retries from `filesystem-restored-services-pending`;
-partial snapshots remain retained before any systemd call.
+staged receipt requires the complete transaction-bound `systemd_state_before` snapshot.
+Before gate opening, restore that baseline only when the transaction-bound closed receipt
+proves the gate is closed; stale, missing or incomplete receipts remain retained without
+systemd mutation. At `host-smoke-passed`, resume only with a matching opened receipt
+binding operation, candidate and persisted host proof; ambiguity retains transaction/candidate
+without runtime restoration. `nginx-applied`, `smoke-passed` and `activation-committed` resume
+forward through activation/receipt cleanup only; never restore baseline or rewind. Use the
+same transaction, not a separate install or generic `recover_pending` at or after
+`host-smoke-passed`. Direct Python helpers use `/usr/bin/python3.12 -I -B`;
+direct `--resume` inherits `PYTHONDONTWRITEBYTECODE=1` for the shared-venv edge monitor's dynamic imports:
+
+```bash
+sudo -n /usr/bin/env PYTHONDONTWRITEBYTECODE=1 \
+  /opt/oldsparky/platform/releases/<candidate-slug>/tools/platform_release_deploy.sh --resume --app-dir /opt/oldsparky/platform
+```
+
+The signed production supervisor already exports `PYTHONDONTWRITEBYTECODE=1`. The operation-less v1/v2 bridge remains a systemd-free no-op for its all-inactive first-install snapshot. Current-only recovery needs a complete pre-quiesce snapshot and retries from `filesystem-restored-services-pending`; partial snapshots remain retained before any systemd call.
+
+For fixed P12 run `49951423152/1` at source `58834e2eb0c37330e61b5fdab78aac9f7a1d539e` only,
+after same-operation high-level `--resume` completes activation/receipt cleanup and proves committed active P12/P9 pointers, use signed action
+`retire_committed_systemd_sidecar` with confirmation `RETIRE-P12-COMMITTED-SYSTEMD-SIDECAR`. It rechecks the exact failed producer/job/artifacts, absence of an actual-deployment artifact and successful source-bound Security/recovery/publisher chain under both locks, then archives only the authenticated orphan
+`.release-systemd-state.json`. It changes no services, database or gate state and creates no deploy-success
+status/receipt, workflow-status rewrite or QA result. Never invoke the helper or its CLI directly.
 
 Draft publication and public convergence are separate checks: a successful Worker publish does not prove that every edge serves the new asset. The build job passes the upload actions' artifact IDs and binds the bundle manifest to the target SHA and build run/attempt; the release job consumes those IDs instead of reconstructing names from its own attempt, which can differ after a rerun. Smoke polls a bounded number of times for HTTP 200 and the exact expected body hash, recording response-specific cache/edge headers on mismatch; a `HIT` header alone does not establish stale content. If artifact lookup fails before any Cloudflare write, verify the source and absence of an active run, then use one canonical fresh dispatch to rebuild and publish; do not rerun failed jobs against attempt-derived names or substitute artifacts.
 

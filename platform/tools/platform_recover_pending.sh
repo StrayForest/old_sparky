@@ -152,6 +152,17 @@ case "$RECOVERY_ACTION" in
       && ${#PROTECTED_RELEASES[@]} -ge 11 && ${#PROTECTED_RELEASES[@]} -le 32 ]] \
       || { public_status failed argument >&2; exit 1; }
     ;;
+  retire-p12-orphaned)
+    RECOVERY_CAPABILITY="retire_committed_systemd_sidecar"
+    [[ "$APP_DIR" == "/opt/oldsparky/platform" \
+      && "$RECOVERY_RUN_ID" =~ ^[1-9][0-9]{0,31}$ \
+      && "$RECOVERY_RUN_ATTEMPT" =~ ^[1-9][0-9]{0,31}$ \
+      && -z "$FAILED_DEPLOY_RUN_ID$FAILED_DEPLOY_RUN_ATTEMPT$FAILED_DEPLOY_SOURCE_SHA$CLEANUP_RUN_ID$CLEANUP_RUN_ATTEMPT$CLEANUP_SOURCE_SHA" \
+      && ${#EXPECTED_CANDIDATES[@]} -eq 0 \
+      && ${#PROTECTED_RELEASES[@]} -eq 0 \
+      && "$SOURCE_BOUND_LIVEQA_REUSE" -eq 0 ]] \
+      || { public_status failed argument >&2; exit 1; }
+    ;;
   *) public_status failed argument >&2; exit 1 ;;
 esac
 
@@ -349,7 +360,7 @@ fi
 platform_release_lock_open || { public_status failed lock >&2; exit 3; }
 trap platform_release_lock_close EXIT
 
-if [[ "$RECOVERY_ACTION" == "prune-quarantined-candidate" ]]; then
+if [[ "$RECOVERY_ACTION" == "prune-quarantined-candidate" || "$RECOVERY_ACTION" == "retire-p12-orphaned" ]]; then
   [[ "$APP_DIR" == "/opt/oldsparky/platform" ]] \
     || { public_status failed argument >&2; exit 1; }
   platform_retained_load_lock_supervise "${ORIGINAL_ARGS[@]}" || {
@@ -366,6 +377,29 @@ if [[ "$RECOVERY_ACTION" == "prune-quarantined-candidate" ]]; then
   platform_retained_load_lock_open \
     || { public_status failed lock >&2; exit 3; }
   trap 'platform_retained_load_lock_close; platform_release_lock_close' EXIT
+
+  if [[ "$RECOVERY_ACTION" == "retire-p12-orphaned" ]]; then
+    validate_generation_helper platform_release_systemd_sidecar_disposition.py 444
+    validate_generation_helper platform_candidate_acceptance_receipt.py 444
+    validate_generation_helper platform_nginx_public_gate.py 444
+    PUBLIC_RELEASE_SLUG="gha-49951423152-1-58834e2eb0c3"
+    PUBLIC_SOURCE_SHA="58834e2eb0c37330e61b5fdab78aac9f7a1d539e"
+    RECOVERY_TRUSTED_GENERATION="$TOOLS_DIR" /usr/bin/python3 -I -B \
+      "$TOOLS_DIR/platform_release_systemd_sidecar_disposition.py" \
+      retire-p12-orphaned \
+      --app-dir "$APP_DIR" \
+      --expected-source-sha 58834e2eb0c37330e61b5fdab78aac9f7a1d539e \
+      --expected-run-id 49951423152 \
+      --expected-run-attempt 1 \
+      --expected-slug gha-49951423152-1-58834e2eb0c3 \
+      --expected-install-operation-id 4dd02fa0361349498db4239059a2a7c6 \
+      --expected-transaction-sha256 ca7017db7ef1b055b8a22709cc067af360e025f75f325ad16d9ae397f1bf9b35 \
+      --expected-sidecar-sha256 7592bf30f522dd5ad0cdcc8dba0a99a73c16f4e31e16aa924dda307a93f11487 \
+      --expected-gate-operation-id bb80a1d6b8b925d5d1f9454991e9e392 \
+      --recovery-run-id "$RECOVERY_RUN_ID" \
+      --recovery-run-attempt "$RECOVERY_RUN_ATTEMPT"
+    exit $?
+  fi
 
   PUBLIC_RELEASE_SLUG="gha-${FAILED_DEPLOY_RUN_ID}-${FAILED_DEPLOY_RUN_ATTEMPT}-${FAILED_DEPLOY_SOURCE_SHA:0:12}"
   PUBLIC_SOURCE_SHA="$FAILED_DEPLOY_SOURCE_SHA"
@@ -814,6 +848,18 @@ operation_id="${transaction_fields[0]:-}"
 transaction_phase="${transaction_fields[1]:-}"
 original_current="${transaction_fields[2]:-}"
 original_previous="${transaction_fields[3]:-}"
+
+# The public-gate-open boundary is ambiguous for an install that stopped at
+# host-smoke-passed. Generic recovery cannot safely infer whether to continue
+# or unwind that operation. Refuse before the later capture-transaction path
+# can create a systemd sidecar that the transaction recovery will not consume.
+if [[ "$RECOVERY_ACTION" == "recover_pending" \
+  && "$pending_operation" == "install" \
+  && "$transaction_phase" == "host-smoke-passed" ]]; then
+  printf 'RECOVERY_GUARD schema=1 action=recover_pending status=refused reason=ambiguous_open_boundary phase=host-smoke-passed\n' >&2
+  public_status failed recovery >&2
+  exit 1
+fi
 
 [[ "$operation_id" =~ ^[0-9a-f]{32}$ ]] || {
   if [[ -z "$operation_id" && "$pending_operation" == "install" && "$transaction_phase" == "quiesce-pending" ]]; then

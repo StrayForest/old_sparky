@@ -425,6 +425,7 @@ RECOVERY_BOOTSTRAP_FILES = frozenset(
         "platform/tools/platform_release_rollback.sh",
         "platform/tools/platform_release_systemd_state.py",
         "platform/tools/platform_recover_pending.sh",
+        "platform/tools/platform_release_systemd_sidecar_disposition.py",
         "platform/tools/platform_release_retention.py",
         "platform/tools/platform_release_transaction.py",
         "platform/tools/platform_run_alembic.sh",
@@ -473,6 +474,16 @@ RECOVERY_BOOTSTRAP_FILES = frozenset(
 )
 RECOVERY_BOOTSTRAP_COMPANION_FILES = frozenset(
     {
+        # The canonical route policy and its contract test accompany a concrete
+        # recovery-bootstrap trigger, but neither file triggers this route by
+        # itself. A classifier-only edit keeps its existing packaging route.
+        "platform/tools/platform_ci_classifier.py",
+        "platform/tests/test_platform_ci_classifier.py",
+        # These immutable receipt/gate verifiers are packed as recovery
+        # dependencies for the P12 incident action; changes to them alone
+        # retain their existing candidate-packaging route.
+        "platform/tools/platform_candidate_acceptance_receipt.py",
+        "platform/tools/platform_nginx_public_gate.py",
         # A storage-retention skill edit can accompany recovery changes, but a
         # skill-only edit remains owned by the storage-operations route.
         ".agents/skills/platform-storage-retention/SKILL.md",
