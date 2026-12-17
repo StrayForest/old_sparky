@@ -64,6 +64,11 @@ from tools.platform_workflow_provenance import (
     validate_workflow_run,
     _validate_job_rows,
 )
+from tools.platform_p12_predecessor_attestation import (
+    classify_predecessor_identity as classify_p12_predecessor,
+    validate_p12_deployment_marker,
+    validate_predecessor_proof as validate_p12_predecessor_proof,
+)
 
 
 BASELINE_KEYS = frozenset(
@@ -1113,6 +1118,8 @@ def validate_active_baseline(
     statuses_complete: bool,
     jobs_complete: bool,
     latest_run: Mapping[str, Any] | None = None,
+    p12_predecessor_proof_raw: str | None = None,
+    p12_recovery_binding: Mapping[str, Any] | None = None,
     now: datetime | None = None,
 ) -> dict[str, object]:
     """Authenticate the active release SHA and its ancestry to the target.
@@ -1172,6 +1179,14 @@ def validate_active_baseline(
         now=now,
         max_age=None,
     )
+    predecessor_kind = "ordinary"
+    slug_match = re.fullmatch(r"gha-([1-9][0-9]{0,31})-[1-9][0-9]{0,31}-[0-9a-f]{12}", str(baseline_row.get("release_slug", "")))
+    if (
+        baseline_row.get("source_sha") == "58834e2eb0c37330e61b5fdab78aac9f7a1d539e"
+        or baseline_row.get("release_slug") == "gha-49951423152-1-58834e2eb0c3"
+        or (slug_match is not None and slug_match.group(1) == "49951423152")
+    ):
+        predecessor_kind = classify_p12_predecessor(baseline_row)
     run_id, attempt, is_legacy_bare_url = active_deployment_status_identity(
         marker.get("target_url"), baseline_row["release_slug"]
     )
@@ -1201,6 +1216,34 @@ def validate_active_baseline(
             raise ProvenanceError("legacy deployment marker identity is ambiguous")
     else:
         attempt_url = f"{GITHUB_SERVER_URL}/StrayForest/old_sparky/actions/runs/{run_id}/attempts/{attempt}"
+    if predecessor_kind == "p12":
+        if is_legacy_bare_url:
+            raise ProvenanceError("P12 deployment status must identify its exact workflow attempt")
+        attempt_url = validate_p12_deployment_marker(
+            workflow,
+            run,
+            {"total_count": len(jobs), "jobs": list(jobs)},
+            marker_statuses,
+        )
+        try:
+            proof = validate_p12_predecessor_proof(
+                p12_predecessor_proof_raw or "",
+                baseline_row,
+                target_sha=expected_target_sha,
+                first_parent_shas=first_parent_shas,
+                expected_recovery_binding=p12_recovery_binding or {},
+            )
+        except (TypeError, ValueError) as exc:
+            raise ProvenanceError("exact P12 recovered-baseline proof is missing or invalid") from exc
+        if proof.get("deploy_attempt_url") != attempt_url:
+            raise ProvenanceError("P12 recovered-baseline proof does not bind the failed deployment attempt")
+        return {
+            "baseline": dict(baseline_row),
+            "deployment_attempt_url": attempt_url,
+            "target_sha": expected_target_sha,
+            "predecessor_kind": "p12-recovered",
+            "deployment_workflow_conclusion": "failure",
+        }
     run_url = f"{GITHUB_SERVER_URL}/StrayForest/old_sparky/actions/runs/{run_id}"
     attempt_url = validate_deployment_marker(
         workflow,

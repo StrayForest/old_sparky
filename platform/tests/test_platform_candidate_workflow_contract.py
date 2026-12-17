@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import builtins
+import hashlib
 import importlib.util
 import io
 import json
@@ -11,6 +12,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import tarfile
 import textwrap
 import types
 import zipfile
@@ -23,6 +25,8 @@ from urllib.parse import urlsplit
 from tools import platform_candidate_acceptance as candidate_acceptance
 from tools import platform_host_tools_bundle as host_tools
 from tools import platform_p9_predecessor_attestation as p9_attestation
+from tools import platform_p12_predecessor_attestation as p12_attestation
+from tools import platform_p12_sidecar_disposition as p12_disposition
 from tools import platform_playwright_apt_scope as playwright_apt_scope
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
@@ -3586,7 +3590,7 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
             self.assertIn(incident_binding, target)
         host_capability = _job_block(self.source, "host-capability-preflight")
         self.assertIn(
-            "predecessor_proof_json: ${{ steps.predecessor-proof.outputs.proof_json || steps.p9-predecessor-proof.outputs.proof_json }}",
+            "predecessor_proof_json: ${{ steps.predecessor-proof.outputs.proof_json || steps.p9-predecessor-proof.outputs.proof_json || steps.p12-predecessor-proof.outputs.proof_json }}",
             host_capability,
         )
         self.assertIn("Bind exact C17 P9 proof to current C19 baseline", host_capability)
@@ -3680,6 +3684,343 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
                         self.assertEqual(command[command.index("--checksum") + 1], str(checksum))
                     self.assertEqual(calls[-2], ["sudo", "-n", "chown", "1234:1234", str(root)])
                     self.assertEqual(calls[-1], ["sudo", "-n", "chown", "-R", "1234:1234", str(app)])
+
+        # P12 was a failed deploy attempt. Its predecessor eligibility comes
+        # only from exact failed-attempt artifacts plus the signed retirement
+        # receipt and three-member evidence copy.
+        p12 = p12_attestation
+        active = dict(
+            live_identity,
+            source_sha=p12.P12_SOURCE_SHA,
+            release_slug=p12.P12_RELEASE_SLUG,
+            release_json_sha256=p12.P12_RELEASE_JSON_SHA256,
+            release_dev=p12.P12_RELEASE_DIR_DEV,
+            release_ino=p12.P12_RELEASE_DIR_INO,
+        )
+        self.assertEqual(p12.classify_predecessor_identity(active), "p12")
+        p12.validate_live_identity(active)
+        partial = dict(active, release_slug=p12.P12_RELEASE_SLUG + "x")
+        with self.assertRaises(ValueError):
+            p12.classify_predecessor_identity(partial)
+
+        workflow = {"id": p12.P12_DEPLOY_WORKFLOW_ID, "name": "Platform production deploy",
+                    "path": ".github/workflows/platform-production-deploy.yml"}
+        run = {
+            "id": int(p12.P12_RUN_ID), "run_attempt": int(p12.P12_RUN_ATTEMPT),
+            "workflow_id": p12.P12_DEPLOY_WORKFLOW_ID, "path": workflow["path"],
+            "name": "Platform production deploy", "display_title": "Platform production deploy",
+            "head_sha": p12.P12_SOURCE_SHA, "head_branch": "dev", "event": "workflow_dispatch",
+            "status": "completed", "conclusion": "failure",
+            "html_url": f"https://github.com/StrayForest/old_sparky/actions/runs/{p12.P12_RUN_ID}",
+            "repository": {"full_name": "StrayForest/old_sparky", "name": "old_sparky",
+                           "owner": {"login": "StrayForest"}},
+        }
+        jobs = []
+        for job_id, (job_name, conclusion) in p12.P12_DEPLOY_JOBS.items():
+            row = {"id": job_id, "name": job_name, "run_id": int(p12.P12_RUN_ID),
+                   "run_attempt": int(p12.P12_RUN_ATTEMPT), "head_sha": p12.P12_SOURCE_SHA,
+                   "status": "completed", "conclusion": conclusion}
+            if job_id == p12.P12_FAILED_DEPLOY_JOB_ID:
+                row["steps"] = [{"name": p12.P12_FAILED_DEPLOY_STEP, "status": "completed", "conclusion": "failure"}]
+            jobs.append(row)
+        jobs_payload = {"total_count": len(jobs), "jobs": jobs}
+        attempt_url = f"https://github.com/StrayForest/old_sparky/actions/runs/{p12.P12_RUN_ID}/attempts/1"
+        statuses = [{
+            "context": "platform-production-deploy", "state": "failure", "target_url": attempt_url,
+            "description": "Production deployment failed",
+            "created_at": "2026-12-17T02:12:00Z", "updated_at": "2026-12-17T02:12:00Z",
+            "creator": {"login": "github-actions[bot]", "type": "Bot", "id": 41898282},
+        }]
+        artifacts = [{
+            "id": spec["id"], "name": name, "digest": spec["digest"],
+            "size_in_bytes": spec["size"], "expired": False,
+            "workflow_run": {"id": int(p12.P12_RUN_ID), "head_sha": p12.P12_SOURCE_SHA,
+                             "head_branch": "dev", "run_attempt": 1},
+        } for name, spec in p12.P12_ARTIFACTS.items()]
+        artifacts_payload = {"total_count": len(artifacts), "artifacts": artifacts}
+        producer = p12.validate_p12_deployment_producer(
+            workflow, run, jobs_payload, statuses, artifacts_payload
+        )
+        self.assertEqual(producer["status"], "failure")
+        self.assertIs(producer["workflow_conclusion_attested"], False)
+        for bad in (
+            dict(run, conclusion="success"),
+            dict(run, run_attempt=2),
+        ):
+            with self.assertRaises(ValueError):
+                p12.validate_p12_deployment_producer(workflow, bad, jobs_payload, statuses, artifacts_payload)
+        bad_jobs = json.loads(json.dumps(jobs_payload))
+        next(job for job in bad_jobs["jobs"] if job["id"] == p12.P12_FAILED_DEPLOY_JOB_ID)["steps"].append(
+            {"name": "unexpected failure", "status": "completed", "conclusion": "failure"}
+        )
+        with self.assertRaises(ValueError):
+            p12.validate_p12_deployment_producer(workflow, run, bad_jobs, statuses, artifacts_payload)
+        bad_artifacts = json.loads(json.dumps(artifacts_payload))
+        bad_artifacts["artifacts"][0]["digest"] = "sha256:" + "0" * 64
+        with self.assertRaises(ValueError):
+            p12.validate_p12_deployment_producer(workflow, run, jobs_payload, statuses, bad_artifacts)
+        actual_deployment = json.loads(json.dumps(artifacts_payload))
+        actual_deployment["artifacts"].append({
+            "id": 99009, "name": f"platform-actual-deployment-{p12.P12_RUN_ID}-{p12.P12_RUN_ATTEMPT}",
+            "digest": "sha256:" + "9" * 64, "size_in_bytes": 1, "expired": False,
+            "workflow_run": {"id": int(p12.P12_RUN_ID), "head_sha": p12.P12_SOURCE_SHA,
+                             "head_branch": "dev", "run_attempt": 1},
+        })
+        actual_deployment["total_count"] = len(actual_deployment["artifacts"])
+        with self.assertRaises(ValueError):
+            p12.validate_p12_deployment_producer(workflow, run, jobs_payload, statuses, actual_deployment)
+
+        def zip_members(values: dict[str, bytes]) -> bytes:
+            output = io.BytesIO()
+            with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_STORED) as archive:
+                for name, payload in values.items():
+                    info = zipfile.ZipInfo(name)
+                    info.create_system = 3
+                    info.external_attr = (stat.S_IFREG | 0o600) << 16
+                    archive.writestr(info, payload)
+            return output.getvalue()
+
+        manifest_raw = json.dumps({
+            "source_git_commit": p12.P12_SOURCE_SHA,
+            "release_slug": p12.P12_RELEASE_SLUG,
+        }, sort_keys=True, separators=(",", ":")).encode("ascii")
+        manifest_sha = hashlib.sha256(manifest_raw).hexdigest()
+        tar_buffer = io.BytesIO()
+        with tarfile.open(fileobj=tar_buffer, mode="w:gz") as archive:
+            info = tarfile.TarInfo(f"{p12.P12_RELEASE_SLUG}/RELEASE.json")
+            info.size = len(manifest_raw)
+            info.mode = 0o644
+            archive.addfile(info, io.BytesIO(manifest_raw))
+        release_tar = tar_buffer.getvalue()
+        release_sha = hashlib.sha256(release_tar).hexdigest()
+        archive_name = f"{p12.P12_RELEASE_SLUG}.tar.gz"
+        release_artifact = zip_members({
+            archive_name: release_tar,
+            f"{archive_name}.sha256": f"{release_sha}  {archive_name}\n".encode("ascii"),
+            "RELEASE.provenance.json": json.dumps({
+                "schema": 1, "artifact_file": archive_name,
+                "artifact_sha256": release_sha, "source_git_commit": p12.P12_SOURCE_SHA,
+            }, sort_keys=True, separators=(",", ":")).encode("ascii"),
+        })
+        candidate_gate = b"synthetic candidate receipt"
+        baseline_gate = b"synthetic baseline receipt"
+        compatibility = b"synthetic compatibility receipt"
+        candidate_artifact = zip_members({"gate-receipt.json": candidate_gate})
+        baseline_artifact = zip_members({
+            "gate-receipt.json": baseline_gate,
+            "compatibility-receipt.json": compatibility,
+        })
+        source_zips = {
+            f"platform-release-artifact-{p12.P12_RUN_ID}-{p12.P12_RUN_ATTEMPT}.zip": release_artifact,
+            f"platform-candidate-acceptance-{p12.P12_RUN_ID}-{p12.P12_RUN_ATTEMPT}.zip": candidate_artifact,
+            f"platform-baseline-candidate-acceptance-{p12.P12_RUN_ID}-{p12.P12_RUN_ATTEMPT}.zip": baseline_artifact,
+        }
+        patched_artifacts = {
+            name.removesuffix(".zip"): {
+                "id": index + 9000,
+                "digest": "sha256:" + hashlib.sha256(payload).hexdigest(),
+                "size": len(payload),
+            }
+            for index, (name, payload) in enumerate(source_zips.items())
+        }
+        with (
+            mock.patch.object(p12, "P12_ARTIFACTS", patched_artifacts),
+            mock.patch.object(p12, "P12_ARCHIVE_SHA256", release_sha),
+            mock.patch.object(p12, "P12_RELEASE_JSON_SHA256", manifest_sha),
+            mock.patch.object(p12, "P12_CANDIDATE_RECEIPT_SHA256", hashlib.sha256(candidate_gate).hexdigest()),
+            mock.patch.object(p12, "P12_BASELINE_RECEIPT_SHA256", hashlib.sha256(baseline_gate).hexdigest()),
+            mock.patch.object(p12, "P12_COMPATIBILITY_RECEIPT_SHA256", hashlib.sha256(compatibility).hexdigest()),
+        ):
+            evidence_zip = zip_members(source_zips)
+            with tempfile.TemporaryDirectory() as temp_dir:
+                evidence_path = Path(temp_dir) / "evidence.zip"
+                evidence_path.write_bytes(evidence_zip)
+                unpacked = p12.validate_p12_evidence_archive(evidence_path)
+                self.assertEqual(unpacked, source_zips)
+                evidence_archive_sha = hashlib.sha256(evidence_zip).hexdigest()
+                with self.assertRaises(ValueError):
+                    p12.validate_p12_evidence_archive(
+                        evidence_path.with_name("missing.zip")
+                    )
+                bad_path = evidence_path.with_name("extra.zip")
+                bad_path.write_bytes(zip_members({**source_zips, "unexpected.zip": b"extra"}))
+                with self.assertRaises(ValueError):
+                    p12.validate_p12_evidence_archive(bad_path)
+
+        # A failed deployment's receipt artifact and status cannot substitute
+        # for the separate signed retirement attempt and its exact evidence copy.
+        recovery_id, recovery_attempt = "700100", "2"
+        evidence_name = f"platform-p12-baseline-evidence-{recovery_id}-{recovery_attempt}"
+        receipt_provenance = {
+            key: "1" for key in p12_disposition.FIELDS
+            if key not in set(p12_disposition.P12) | {
+                "schema", "kind", "status", "write_performed", "reason", "action", "disposition_sha256"
+            }
+        }
+        receipt_provenance.update(
+            recovery_source_sha="c" * 40, recovery_run_id=recovery_id,
+            recovery_run_attempt=recovery_attempt, action=p12.P12_DISPOSITION_ACTION,
+            confirmation="RETIRE-P12-COMMITTED-SYSTEMD-SIDECAR", workflow_conclusion_attested="false",
+            publisher_bundle_artifact_sha256="d" * 64, bundle_artifact_sha256="e" * 64,
+            bundle_name=f"platform-recovery-bootstrap-{'c' * 40}-1-1-1-1.zip",
+            baseline_evidence_artifact_id="7008", baseline_evidence_artifact_sha256=evidence_archive_sha,
+            baseline_evidence_artifact_name=evidence_name,
+        )
+        marker = (
+            "RELEASE_SYSTEMD_SIDECAR schema=1 status=archived write_performed=true reason=committed_p12_resume "
+            f"source_sha={p12.P12_SOURCE_SHA} run_id={p12.P12_RUN_ID} run_attempt={p12.P12_RUN_ATTEMPT} "
+            f"release_slug={p12.P12_RELEASE_SLUG} recovery_run_id={recovery_id} recovery_run_attempt={recovery_attempt} "
+            f"install_operation_id={p12_disposition.P12['install_operation_id']} gate_operation_id={p12_disposition.P12['gate_operation_id']} "
+            f"observed_pre_resume_transaction_sha256={p12_disposition.P12['observed_pre_resume_transaction_sha256']} "
+            f"sidecar_sha256={p12_disposition.P12['sidecar_sha256']} disposition_sha256={'a' * 64}\n"
+        )
+        receipt = p12_disposition.build_receipt(marker, receipt_provenance)
+        receipt_raw = (p12.canonical_json(receipt) + "\n").encode("ascii")
+        validated_receipt = p12.validate_p12_disposition_receipt(
+            receipt_raw, active, expected_recovery_run_id=recovery_id,
+            expected_recovery_attempt=recovery_attempt,
+        )
+        receipt_buffer = io.BytesIO()
+        with zipfile.ZipFile(receipt_buffer, "w", compression=zipfile.ZIP_STORED) as archive:
+            info = zipfile.ZipInfo("public-open-receipt.json")
+            info.create_system = 3
+            info.external_attr = (stat.S_IFREG | 0o600) << 16
+            archive.writestr(info, receipt_raw)
+        disposition_zip = receipt_buffer.getvalue()
+        disposition_zip_sha = __import__("hashlib").sha256(disposition_zip).hexdigest()
+        disposition_metadata = {"id": 8008, "digest": "sha256:" + disposition_zip_sha,
+                                "size_in_bytes": len(disposition_zip)}
+        evidence_metadata = {"id": 7008, "digest": "sha256:" + evidence_archive_sha,
+                             "size_in_bytes": len(evidence_zip)}
+        recovery_workflow = {"id": 99001, "name": p12.P12_DISPOSITION_WORKFLOW_NAME,
+                             "path": p12.P12_DISPOSITION_WORKFLOW_PATH}
+        recovery_run = {
+            "id": int(recovery_id), "run_attempt": int(recovery_attempt), "workflow_id": 99001,
+            "path": p12.P12_DISPOSITION_WORKFLOW_PATH, "name": p12.P12_DISPOSITION_WORKFLOW_NAME,
+            "head_sha": "c" * 40, "head_branch": "dev", "event": "workflow_dispatch",
+            "status": "completed", "conclusion": "success",
+            "html_url": f"https://github.com/StrayForest/old_sparky/actions/runs/{recovery_id}",
+            "repository": {"full_name": "StrayForest/old_sparky", "name": "old_sparky",
+                           "owner": {"login": "StrayForest"}},
+        }
+        recovery_steps = [{"name": step, "status": "completed", "conclusion": "success"} for step in (
+            p12.P12_DISPOSITION_PROVENANCE_STEP, p12.P12_EVIDENCE_STEP,
+            p12.P12_DISPOSITION_ACTION_STEP, p12.P12_DISPOSITION_RECEIPT_STEP,
+        )]
+        action_step = next(step for step in recovery_steps if step["name"] == p12.P12_DISPOSITION_ACTION_STEP)
+        action_step.update({"started_at": "2026-12-17T02:10:00Z", "completed_at": "2026-12-17T02:11:00Z"})
+        recovery_job = {"id": 99002, "name": p12.P12_DISPOSITION_JOB_NAME,
+                        "run_id": int(recovery_id), "run_attempt": int(recovery_attempt),
+                        "head_sha": "c" * 40, "status": "completed", "conclusion": "success",
+                        "steps": recovery_steps}
+        evidence_artifact_name = evidence_name
+        disposition_artifact_name = f"platform-p12-sidecar-disposition-{recovery_id}-{recovery_attempt}"
+        artifact_rows = [
+            {"id": evidence_metadata["id"], "name": evidence_artifact_name,
+             "digest": evidence_metadata["digest"], "size_in_bytes": evidence_metadata["size_in_bytes"],
+             "expired": False, "workflow_run": {"id": int(recovery_id), "head_sha": "c" * 40,
+                                                   "head_branch": "dev", "run_attempt": int(recovery_attempt)}},
+            {"id": disposition_metadata["id"], "name": disposition_artifact_name,
+             "digest": disposition_metadata["digest"], "size_in_bytes": disposition_metadata["size_in_bytes"],
+             "expired": False, "workflow_run": {"id": int(recovery_id), "head_sha": "c" * 40,
+                                                   "head_branch": "dev", "run_attempt": int(recovery_attempt)}},
+        ]
+        recovery_binding = p12.validate_recovery_attempt(
+            validated_receipt, recovery_workflow, recovery_run,
+            {"total_count": 1, "jobs": [recovery_job]},
+            {"total_count": len(artifact_rows), "artifacts": artifact_rows},
+            disposition_metadata, disposition_zip, evidence_metadata, evidence_zip,
+        )
+        self.assertEqual(recovery_binding["run_attempt"], recovery_attempt)
+        self.assertEqual(recovery_binding["host_evidence_scope"], p12.P12_HOST_EVIDENCE_SCOPE)
+        self.assertEqual(recovery_binding["host_evidence_passes"], 2)
+        self.assertEqual(recovery_binding["host_evidence_started_at"], "2026-12-17T02:10:00Z")
+        self.assertEqual(recovery_binding["host_evidence_completed_at"], "2026-12-17T02:11:00Z")
+        target_sha = "d" * 40
+        first_parent_shas = [target_sha, "e" * 40, p12.P12_SOURCE_SHA, "c" * 40]
+        proof = p12.build_predecessor_proof(
+            active, receipt, evidence_archive_sha,
+            current_dev_sha=target_sha, first_parent_shas=first_parent_shas,
+            deployment_producer=producer, recovery_binding=recovery_binding,
+        )
+        proof_raw = p12.canonical_json(proof)
+        p12.validate_predecessor_proof(
+            proof_raw, active, target_sha=target_sha, first_parent_shas=first_parent_shas,
+            expected_recovery_binding=recovery_binding,
+        )
+        altered_binding = json.loads(proof_raw)
+        altered_binding["recovery_binding"]["disposition_artifact_id"] = "999999"
+        with self.assertRaises(ValueError):
+            p12.validate_predecessor_proof(
+                p12.canonical_json(altered_binding), active,
+                target_sha=target_sha, first_parent_shas=first_parent_shas,
+                expected_recovery_binding=recovery_binding,
+            )
+        omitted_binding = json.loads(proof_raw)
+        del omitted_binding["recovery_binding"]["disposition_artifact_sha256"]
+        with self.assertRaises(ValueError):
+            p12.validate_predecessor_proof(
+                p12.canonical_json(omitted_binding), active,
+                target_sha=target_sha, first_parent_shas=first_parent_shas,
+                expected_recovery_binding=recovery_binding,
+            )
+        with self.assertRaises(ValueError):
+            p12.validate_predecessor_proof(
+                proof_raw, active, target_sha=target_sha, first_parent_shas=[target_sha, "e" * 40],
+                expected_recovery_binding=recovery_binding,
+            )
+        bad_recovery_job = dict(recovery_job, conclusion="failure")
+        with self.assertRaises(ValueError):
+            p12.validate_recovery_attempt(
+                validated_receipt, recovery_workflow, recovery_run,
+                {"total_count": 1, "jobs": [bad_recovery_job]},
+                {"total_count": len(artifact_rows), "artifacts": artifact_rows},
+                disposition_metadata, disposition_zip, evidence_metadata, evidence_zip,
+            )
+        bad_host_interval_job = json.loads(json.dumps(recovery_job))
+        bad_action_step = next(
+            step for step in bad_host_interval_job["steps"]
+            if step["name"] == p12.P12_DISPOSITION_ACTION_STEP
+        )
+        bad_action_step["completed_at"] = "2026-12-17T02:09:59Z"
+        with self.assertRaises(ValueError):
+            p12.validate_recovery_attempt(
+                validated_receipt, recovery_workflow, recovery_run,
+                {"total_count": 1, "jobs": [bad_host_interval_job]},
+                {"total_count": len(artifact_rows), "artifacts": artifact_rows},
+                disposition_metadata, disposition_zip, evidence_metadata, evidence_zip,
+            )
+        bad_recovery_rows = json.loads(json.dumps(artifact_rows))
+        bad_recovery_rows[0]["workflow_run"]["id"] += 1
+        with self.assertRaises(ValueError):
+            p12.validate_recovery_attempt(
+                validated_receipt, recovery_workflow, recovery_run,
+                {"total_count": 1, "jobs": [recovery_job]},
+                {"total_count": len(bad_recovery_rows), "artifacts": bad_recovery_rows},
+                disposition_metadata, disposition_zip, evidence_metadata, evidence_zip,
+            )
+        unexpected_recovery_artifacts = json.loads(json.dumps(artifact_rows))
+        unexpected_recovery_artifacts.append({
+            "id": 99010, "name": "unexpected-p12-recovery-upload", "digest": "sha256:" + "8" * 64,
+            "size_in_bytes": 1, "expired": False,
+            "workflow_run": {"id": int(recovery_id), "head_sha": "c" * 40,
+                             "head_branch": "dev", "run_attempt": int(recovery_attempt)},
+        })
+        with self.assertRaises(ValueError):
+            p12.validate_recovery_attempt(
+                validated_receipt, recovery_workflow, recovery_run,
+                {"total_count": 1, "jobs": [recovery_job]},
+                {"total_count": len(unexpected_recovery_artifacts), "artifacts": unexpected_recovery_artifacts},
+                disposition_metadata, disposition_zip, evidence_metadata, evidence_zip,
+            )
+        tampered_evidence_zip = evidence_zip[:-1] + bytes([evidence_zip[-1] ^ 1])
+        with self.assertRaises(ValueError):
+            p12.validate_recovery_attempt(
+                validated_receipt, recovery_workflow, recovery_run,
+                {"total_count": 1, "jobs": [recovery_job]},
+                {"total_count": len(artifact_rows), "artifacts": artifact_rows},
+                disposition_metadata, disposition_zip, evidence_metadata, tampered_evidence_zip,
+            )
 
     def test_baseline_compatibility_and_acceptance_share_one_verified_artifact(self) -> None:
         baseline = _job_block(self.source, "baseline-candidate-acceptance")

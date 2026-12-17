@@ -426,10 +426,14 @@ RECOVERY_BOOTSTRAP_FILES = frozenset(
         "platform/tools/platform_release_systemd_state.py",
         "platform/tools/platform_recover_pending.sh",
         "platform/tools/platform_release_systemd_sidecar_disposition.py",
+        "platform/tools/platform_p12_sidecar_disposition.py",
+        "platform/tools/platform_p12_predecessor_attestation.py",
         "platform/tools/platform_release_retention.py",
         "platform/tools/platform_release_transaction.py",
         "platform/tools/platform_run_alembic.sh",
         "platform/tests/test_platform_recovery_bootstrap.py",
+        "platform/tests/test_platform_p12_sidecar_disposition.py",
+        "platform/tests/test_platform_p12_installed_tools.py",
         "platform/tests/test_platform_cpu_profile.py",
         "platform/tests/test_platform_backup_probe_workflow_contract.py",
         "platform/tests/test_platform_verification_contract.py",
@@ -482,6 +486,11 @@ RECOVERY_BOOTSTRAP_COMPANION_FILES = frozenset(
         # retain their existing candidate-packaging route.
         "platform/tools/platform_candidate_acceptance_receipt.py",
         "platform/tools/platform_nginx_public_gate.py",
+        # Baseline reconciliation consumes the P12 recovered-predecessor
+        # proof on the runner; it is not installed into the recovery bundle.
+        "platform/tools/platform_deploy_baseline.py",
+        "platform/tools/platform_production_classifier_artifact.py",
+        "platform/tests/test_platform_candidate_workflow_contract.py",
         # A storage-retention skill edit can accompany recovery changes, but a
         # skill-only edit remains owned by the storage-operations route.
         ".agents/skills/platform-storage-retention/SKILL.md",

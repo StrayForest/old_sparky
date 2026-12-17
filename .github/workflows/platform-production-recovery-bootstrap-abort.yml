@@ -700,7 +700,10 @@ jobs:
               return value
           receipt = json.loads(receipt_raw.decode("ascii"), object_pairs_hook=unique_object)
           required = {"schema", "kind", "repository", "workflow_path", "capture_run_id", "capture_run_attempt", "source_sha", "bundle_sha256", "security_run_id", "security_run_attempt", "recovery_run_id", "recovery_run_attempt", "publisher_run_id", "publisher_run_attempt", "evidence_sha256", "service_state", "invocation_bound", "timer_active", "timer_enabled", "queued_job_count", "cgroup_member_count", "host_bound", "historical_cause"}
-          if (set(receipt) != required or receipt.get("schema") != 1 or receipt.get("kind") != "maintenance_failure_receipt"
+          p12_fields = {"transaction_state", "sidecar_sha256", "timer_catchup_guard"}
+          p12 = type(receipt.get("schema")) is int and receipt.get("schema") == 2
+          expected = required | p12_fields if p12 else required
+          if (set(receipt) != expected or type(receipt.get("schema")) is not int or receipt.get("schema") not in {1, 2} or receipt.get("kind") != "maintenance_failure_receipt"
               or receipt.get("repository") != "StrayForest/old_sparky" or receipt.get("workflow_path") != ".github/workflows/platform-production-recovery-bootstrap-abort.yml"
               or receipt.get("capture_run_id") != env["CAPTURE_RUN_ID"] or receipt.get("capture_run_attempt") != env["CAPTURE_RUN_ATTEMPT"]
               or receipt.get("source_sha") != env["SOURCE_SHA"] or receipt.get("bundle_sha256") != env["BUNDLE_SHA"]
@@ -712,7 +715,12 @@ jobs:
               or type(receipt.get("timer_active")) is not bool or type(receipt.get("timer_enabled")) is not bool
               or type(receipt.get("queued_job_count")) is not int or not 0 <= receipt["queued_job_count"] <= 256
               or type(receipt.get("cgroup_member_count")) is not int or not 0 <= receipt["cgroup_member_count"] <= 256
-              or receipt.get("host_bound") is not True or receipt.get("historical_cause") != "unknown"):
+              or receipt.get("host_bound") is not True or receipt.get("historical_cause") != "unknown"
+              or (p12 and (receipt.get("transaction_state") != "p12_sidecar_only"
+                  or receipt.get("sidecar_sha256") != "7592bf30f522dd5ad0cdcc8dba0a99a73c16f4e31e16aa924dda307a93f11487"
+                  or receipt.get("timer_catchup_guard") != "passed"
+                  or receipt.get("timer_active") is not True or receipt.get("timer_enabled") is not True
+                  or receipt.get("queued_job_count") != 0 or receipt.get("cgroup_member_count") != 0))):
               raise SystemExit("maintenance receipt provenance is invalid")
           with output.open("a", encoding="ascii") as stream:
               stream.write(
@@ -724,6 +732,12 @@ jobs:
                   f"queued_job_count={receipt['queued_job_count']}\n"
                   f"cgroup_member_count={receipt['cgroup_member_count']}\n"
               )
+              if p12:
+                  stream.write(
+                      "transaction_state=p12_sidecar_only\n"
+                      f"sidecar_sha256={receipt['sidecar_sha256']}\n"
+                      "timer_catchup_guard=passed\n"
+                  )
           with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="ascii") as stream:
               stream.write(
                   "Maintenance state acknowledgement receipt validated. "
@@ -822,6 +836,9 @@ jobs:
           ACTION: ${{ inputs.action }}
           ACTION_CONFIRMATION: ${{ inputs.confirmation }}
           EVIDENCE_SHA256: ${{ steps.capture_receipt.outputs.evidence_sha256 }}
+          CAPTURE_TRANSACTION_STATE: ${{ steps.capture_receipt.outputs.transaction_state }}
+          CAPTURE_SIDECAR_SHA256: ${{ steps.capture_receipt.outputs.sidecar_sha256 }}
+          CAPTURE_TIMER_CATCHUP_GUARD: ${{ steps.capture_receipt.outputs.timer_catchup_guard }}
           CAPTURE_RECEIPT_DIR: ${{ runner.temp }}/platform-maintenance-capture-artifact
           CAPTURE_RUN_ID: ${{ inputs.capture_run_id }}
           CAPTURE_RUN_ATTEMPT: ${{ inputs.capture_run_attempt }}
@@ -1174,7 +1191,27 @@ jobs:
           capture_remote_status="$?"
           set -e
           if [[ "$ACTION" != capture_maintenance_failure ]]; then
-            cat "$RUNNER_TEMP/maintenance-action.stdout"
+            if (( capture_remote_status != 0 )); then
+              printf 'Signed recovery capability failed error_class=remote\n' >&2
+              exit "$capture_remote_status"
+            fi
+            reset_line="$(cat "$RUNNER_TEMP/maintenance-action.stdout")"
+            if [[ "$CAPTURE_TRANSACTION_STATE" == p12_sidecar_only ]]; then
+              if [[ "$CAPTURE_SIDECAR_SHA256" != 7592bf30f522dd5ad0cdcc8dba0a99a73c16f4e31e16aa924dda307a93f11487 \
+                    || "$CAPTURE_TIMER_CATCHUP_GUARD" != passed \
+                    || ! "$reset_line" =~ ^MAINTENANCE_RESET\ schema=1\ status=complete\ mode=current_state_acknowledgement\ unit=deadlock-maintenance.service\ transaction_state=p12_sidecar_only\ sidecar_sha256=7592bf30f522dd5ad0cdcc8dba0a99a73c16f4e31e16aa924dda307a93f11487\ timer_catchup_guard=passed$ ]]; then
+                printf 'MAINTENANCE_RESET status=failed error_class=receipt_invalid\n' >&2
+                exit 1
+              fi
+              printf 'MAINTENANCE_RESET status=complete transaction_state=p12_sidecar_only timer_catchup_guard=passed historical_cause=unknown\n'
+            else
+              if [[ -n "$CAPTURE_TRANSACTION_STATE" || -n "$CAPTURE_SIDECAR_SHA256" || -n "$CAPTURE_TIMER_CATCHUP_GUARD" \
+                    || "$reset_line" != 'MAINTENANCE_RESET schema=1 status=complete mode=current_state_acknowledgement unit=deadlock-maintenance.service' ]]; then
+                printf 'MAINTENANCE_RESET status=failed error_class=receipt_invalid\n' >&2
+                exit 1
+              fi
+              printf 'MAINTENANCE_RESET status=complete mode=current_state_acknowledgement unit=deadlock-maintenance.service\n'
+            fi
           fi
           if [[ "$ACTION" == capture_maintenance_failure ]]; then
             if (( capture_remote_status != 0 )); then
@@ -1235,19 +1272,37 @@ jobs:
               exit "$capture_remote_status"
             fi
             receipt_line="$(cat "$RUNNER_TEMP/maintenance-action.stdout")"
-            if [[ ! "$receipt_line" =~ ^MAINTENANCE_EVIDENCE\ schema=1\ status=captured\ evidence_sha256=([0-9a-f]{64})\ service_state=failed\ invocation_bound=true\ timer_active=(true|false)\ timer_enabled=(true|false)\ queued_job_count=([0-9]{1,3})\ cgroup_member_count=([0-9]{1,3})\ host_bound=true\ historical_cause=unknown$ ]]; then
+            if [[ "$receipt_line" =~ ^MAINTENANCE_EVIDENCE\ schema=1\ status=captured\ evidence_sha256=([0-9a-f]{64})\ service_state=failed\ invocation_bound=true\ timer_active=(true|false)\ timer_enabled=(true|false)\ queued_job_count=([0-9]{1,3})\ cgroup_member_count=([0-9]{1,3})\ host_bound=true\ historical_cause=unknown$ ]]; then
+              evidence_sha256="${BASH_REMATCH[1]}"
+              timer_active="${BASH_REMATCH[2]}"; timer_enabled="${BASH_REMATCH[3]}"
+              queued_job_count="${BASH_REMATCH[4]}"; cgroup_member_count="${BASH_REMATCH[5]}"
+              transaction_state=""; sidecar_sha256=""; timer_catchup_guard=""
+            elif [[ "$receipt_line" =~ ^MAINTENANCE_EVIDENCE\ schema=1\ status=captured\ evidence_sha256=([0-9a-f]{64})\ service_state=failed\ invocation_bound=true\ timer_active=true\ timer_enabled=true\ queued_job_count=0\ cgroup_member_count=0\ host_bound=true\ historical_cause=unknown\ transaction_state=p12_sidecar_only\ sidecar_sha256=([0-9a-f]{64})\ timer_catchup_guard=passed$ ]]; then
+              evidence_sha256="${BASH_REMATCH[1]}"
+              sidecar_sha256="${BASH_REMATCH[2]}"
+              if [[ "$sidecar_sha256" != "7592bf30f522dd5ad0cdcc8dba0a99a73c16f4e31e16aa924dda307a93f11487" ]]; then
+                printf 'MAINTENANCE_EVIDENCE status=failed error_class=receipt_invalid\n' >&2
+                exit 1
+              fi
+              timer_active=true; timer_enabled=true; queued_job_count=0; cgroup_member_count=0
+              transaction_state=p12_sidecar_only; timer_catchup_guard=passed
+            else
               printf 'MAINTENANCE_EVIDENCE status=failed error_class=receipt_invalid\n' >&2
               exit 1
             fi
-            printf 'evidence_sha256=%s\n' "${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
-            printf 'evidence_sha256=%s\n' "${BASH_REMATCH[1]}" >> "$GITHUB_STEP_SUMMARY"
+            printf 'evidence_sha256=%s\n' "$evidence_sha256" >> "$GITHUB_OUTPUT"
+            printf 'evidence_sha256=%s\n' "$evidence_sha256" >> "$GITHUB_STEP_SUMMARY"
             printf 'service_state=failed\ninvocation_bound=true\ntimer_active=%s\ntimer_enabled=%s\nqueued_job_count=%s\ncgroup_member_count=%s\n' \
-              "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "${BASH_REMATCH[4]}" "${BASH_REMATCH[5]}" >> "$GITHUB_OUTPUT"
-            printf 'MAINTENANCE_EVIDENCE status=captured service_state=failed invocation_bound=true timer_active=%s timer_enabled=%s queued_job_count=%s cgroup_member_count=%s host_bound=true historical_cause=unknown\n' \
-              "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "${BASH_REMATCH[4]}" "${BASH_REMATCH[5]}"
-          elif (( capture_remote_status != 0 )); then
-            printf 'Signed recovery capability failed error_class=remote\n' >&2
-            exit "$capture_remote_status"
+              "$timer_active" "$timer_enabled" "$queued_job_count" "$cgroup_member_count" >> "$GITHUB_OUTPUT"
+            if [[ -n "$transaction_state" ]]; then
+              printf 'transaction_state=%s\nsidecar_sha256=%s\ntimer_catchup_guard=%s\n' \
+                "$transaction_state" "$sidecar_sha256" "$timer_catchup_guard" >> "$GITHUB_OUTPUT"
+              printf 'MAINTENANCE_EVIDENCE status=captured service_state=failed invocation_bound=true timer_active=true timer_enabled=true queued_job_count=0 cgroup_member_count=0 host_bound=true historical_cause=unknown transaction_state=p12_sidecar_only sidecar_sha256=%s timer_catchup_guard=passed\n' \
+                "$sidecar_sha256"
+            else
+              printf 'MAINTENANCE_EVIDENCE status=captured service_state=failed invocation_bound=true timer_active=%s timer_enabled=%s queued_job_count=%s cgroup_member_count=%s host_bound=true historical_cause=unknown\n' \
+                "$timer_active" "$timer_enabled" "$queued_job_count" "$cgroup_member_count"
+            fi
           fi
 
       - name: Validate closed maintenance receipt staging
@@ -1261,6 +1316,9 @@ jobs:
           TIMER_ENABLED: ${{ steps.maintenance_action.outputs.timer_enabled }}
           QUEUED_JOB_COUNT: ${{ steps.maintenance_action.outputs.queued_job_count }}
           CGROUP_MEMBER_COUNT: ${{ steps.maintenance_action.outputs.cgroup_member_count }}
+          TRANSACTION_STATE: ${{ steps.maintenance_action.outputs.transaction_state }}
+          SIDECAR_SHA256: ${{ steps.maintenance_action.outputs.sidecar_sha256 }}
+          TIMER_CATCHUP_GUARD: ${{ steps.maintenance_action.outputs.timer_catchup_guard }}
           CAPTURE_RECEIPT_DIR: ${{ runner.temp }}/platform-maintenance-capture-artifact
           SOURCE_SHA: ${{ steps.evidence.outputs.source_sha }}
           BUNDLE_SHA: ${{ steps.bundle.outputs.bundle_sha }}
@@ -1294,8 +1352,17 @@ jobs:
               or not re.fullmatch(r"(?:0|[1-9][0-9]{0,2})", env["CGROUP_MEMBER_COUNT"])
               or int(env["CGROUP_MEMBER_COUNT"]) > 256):
               raise SystemExit("maintenance receipt state summary is invalid")
+          p12 = env["TRANSACTION_STATE"] == "p12_sidecar_only"
+          if p12:
+              if (env["SIDECAR_SHA256"] != "7592bf30f522dd5ad0cdcc8dba0a99a73c16f4e31e16aa924dda307a93f11487"
+                  or env["TIMER_CATCHUP_GUARD"] != "passed"
+                  or env["TIMER_ACTIVE"] != "true" or env["TIMER_ENABLED"] != "true"
+                  or env["QUEUED_JOB_COUNT"] != "0" or env["CGROUP_MEMBER_COUNT"] != "0"):
+                  raise SystemExit("fixed P12 maintenance receipt state is invalid")
+          elif any(env[key] for key in ("TRANSACTION_STATE", "SIDECAR_SHA256", "TIMER_CATCHUP_GUARD")):
+              raise SystemExit("ordinary maintenance receipt contains P12-only fields")
           payload = {
-              "schema": 1,
+              "schema": 2 if p12 else 1,
               "kind": "maintenance_failure_receipt",
               "repository": "StrayForest/old_sparky",
               "workflow_path": ".github/workflows/platform-production-recovery-bootstrap-abort.yml",
@@ -1319,6 +1386,12 @@ jobs:
               "host_bound": True,
               "historical_cause": "unknown",
           }
+          if p12:
+              payload.update({
+                  "transaction_state": "p12_sidecar_only",
+                  "sidecar_sha256": env["SIDECAR_SHA256"],
+                  "timer_catchup_guard": "passed",
+              })
           raw = (json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
           fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
           with os.fdopen(fd, "wb") as stream:

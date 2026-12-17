@@ -813,12 +813,14 @@ jobs:
       host_tools_producer_job_id: ${{ steps.host-tools-handoff.outputs.producer_job_id }}
       baseline_identity: ${{ steps.active-baseline.outputs.identity }}
       baseline_source_sha: ${{ steps.active-baseline.outputs.source_sha }}
-      predecessor_proof_json: ${{ steps.predecessor-proof.outputs.proof_json || steps.p9-predecessor-proof.outputs.proof_json }}
+      predecessor_proof_json: ${{ steps.predecessor-proof.outputs.proof_json || steps.p9-predecessor-proof.outputs.proof_json || steps.p12-predecessor-proof.outputs.proof_json }}
+      p12_recovery_binding_json: ${{ steps.p12-predecessor-proof.outputs.recovery_binding_json }}
       host_tools_handoff_artifact_id: ${{ steps.publish-host-tools-handoff.outputs.artifact-id }}
       host_tools_handoff_artifact_digest: ${{ steps.publish-host-tools-handoff.outputs.artifact-digest }}
     permissions:
       actions: read
       contents: read
+      statuses: read
     env:
       TARGET_SHA: ${{ github.sha }}
       HOST_TOOLS_SHA: ${{ needs.build-host-tools.outputs.host_tools_sha }}
@@ -832,7 +834,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ env.TARGET_SHA }}
-          fetch-depth: 1
+          fetch-depth: 0
           path: target-source
           persist-credentials: false
 
@@ -1669,6 +1671,237 @@ jobs:
               output.write(f"proof_json={canonical_json(proof)}\n")
           PY
 
+      - name: Bind exact failed P12 release to signed sidecar disposition
+        id: p12-predecessor-proof
+        if: ${{ steps.active-baseline.outputs.source_sha == '58834e2eb0c37330e61b5fdab78aac9f7a1d539e' || steps.active-baseline.outputs.release_slug == 'gha-49951423152-1-58834e2eb0c3' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTIVE_BASELINE_JSON: ${{ steps.active-baseline.outputs.identity }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$GITHUB_REPOSITORY" = "StrayForest/old_sparky"
+          test "$GITHUB_SERVER_URL" = "https://github.com"
+          test "$GITHUB_REF" = "refs/heads/dev"
+          root="$RUNNER_TEMP/platform-p12-predecessor"
+          test ! -e "$root" && test ! -L "$root"
+          install -d -m 700 "$root"
+          /usr/bin/python3 -I -B - "$ACTIVE_BASELINE_JSON" "$TARGET_SHA" "$root" "$GITHUB_OUTPUT" <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+          import sys
+
+          repo, server = os.environ.get("GITHUB_REPOSITORY"), os.environ.get("GITHUB_SERVER_URL")
+          if repo != "StrayForest/old_sparky" or server != "https://github.com":
+              raise SystemExit("P12 predecessor GitHub authority is invalid")
+          sys.path.insert(0, str(Path.cwd() / "target-source/platform"))
+          from tools import platform_p12_predecessor_attestation as p12
+
+          active_raw, target_sha, root_raw, output_raw = sys.argv[1:]
+          try:
+              active_value = json.loads(active_raw, object_pairs_hook=p12._unique_object)
+              active = p12.validate_live_identity(active_value)
+          except (TypeError, ValueError, json.JSONDecodeError):
+              raise SystemExit("P12 active release identity is invalid") from None
+          if target_sha != os.environ.get("TARGET_SHA"):
+              raise SystemExit("P12 target SHA changed")
+          root = Path(root_raw)
+          root_stat = root.lstat()
+          if not root.is_dir() or root.is_symlink() or root_stat.st_uid != os.getuid() or root_stat.st_mode & 0o777 != 0o700:
+              raise SystemExit("P12 private evidence directory is unsafe")
+
+          def gh_api_json(endpoint: str, *, fields: tuple[tuple[str, str], ...] = (), limit: int = 16 * 1024 * 1024):
+              command = ["gh", "api", f"repos/{repo}/{endpoint.lstrip('/')}"]
+              if fields:
+                  command.extend(("--method", "GET"))
+              for key, value in fields:
+                  command.extend(("-f", f"{key}={value}"))
+              result = subprocess.run(command, capture_output=True, check=False)
+              if result.returncode != 0 or len(result.stdout) > limit:
+                  raise ValueError("GitHub API request failed")
+              try:
+                  return json.loads(result.stdout.decode("utf-8"), object_pairs_hook=p12._unique_object)
+              except (UnicodeError, json.JSONDecodeError, ValueError):
+                  raise ValueError("GitHub API response is malformed") from None
+
+          def gh_api_bytes(endpoint: str, *, limit: int) -> bytes:
+              result = subprocess.run(["gh", "api", endpoint], capture_output=True, check=False)
+              if result.returncode != 0 or not result.stdout or len(result.stdout) > limit:
+                  raise ValueError("GitHub artifact download failed")
+              return result.stdout
+
+          def write_private(path: Path, raw: bytes) -> None:
+              fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+              with os.fdopen(fd, "wb") as stream:
+                  stream.write(raw)
+                  stream.flush()
+                  os.fsync(stream.fileno())
+
+          try:
+              ancestry_result = subprocess.run(
+                  ["git", "-C", str(Path.cwd() / "target-source"), "rev-list", "--first-parent", "--max-count=8193", target_sha],
+                  capture_output=True, check=False, text=True, encoding="ascii",
+              )
+              if ancestry_result.returncode != 0:
+                  raise ValueError("target ancestry query failed")
+              first_parent = ancestry_result.stdout.splitlines()
+              if len(first_parent) > 8192:
+                  raise ValueError("target ancestry exceeds its bound")
+              p12._validate_target_ancestry(target_sha, first_parent)
+
+              p12_workflow = gh_api_json("actions/workflows/platform-production-deploy.yml")
+              p12_run = gh_api_json(f"actions/runs/{p12.P12_RUN_ID}/attempts/{p12.P12_RUN_ATTEMPT}")
+              p12_jobs = gh_api_json(
+                  f"actions/runs/{p12.P12_RUN_ID}/attempts/{p12.P12_RUN_ATTEMPT}/jobs?per_page=100&page=1"
+              )
+              p12_statuses = gh_api_json(
+                  f"commits/{p12.P12_SOURCE_SHA}/statuses?per_page=100&page=1"
+              )
+              if not isinstance(p12_statuses, list) or len(p12_statuses) >= 100:
+                  raise ValueError("P12 deployment status snapshot is incomplete")
+              p12_artifacts = gh_api_json(
+                  f"actions/runs/{p12.P12_RUN_ID}/artifacts?per_page=100&page=1"
+              )
+              deployment_producer = p12.validate_p12_deployment_producer(
+                  p12_workflow, p12_run, p12_jobs, p12_statuses, p12_artifacts
+              )
+
+              recovery_workflow = gh_api_json("actions/workflows/platform-production-release-recover.yml")
+              if (
+                  not isinstance(recovery_workflow, dict)
+                  or recovery_workflow.get("name") != p12.P12_DISPOSITION_WORKFLOW_NAME
+                  or recovery_workflow.get("path") != p12.P12_DISPOSITION_WORKFLOW_PATH
+                  or type(recovery_workflow.get("id")) is not int
+                  or recovery_workflow["id"] <= 0
+              ):
+                  raise ValueError("P12 signed recovery workflow identity changed")
+
+              recovery_rows = []
+              expected_total = None
+              page = 1
+              while page <= 20:
+                  runs_page = gh_api_json(
+                      f"actions/workflows/{recovery_workflow['id']}/runs",
+                      fields=(("branch", "dev"), ("event", "workflow_dispatch"),
+                              ("created", ">=2026-12-17"), ("per_page", "100"), ("page", str(page))),
+                  )
+                  rows = runs_page.get("workflow_runs") if isinstance(runs_page, dict) else None
+                  total = runs_page.get("total_count") if isinstance(runs_page, dict) else None
+                  if (not isinstance(rows, list) or type(total) is not int or total < 0 or total > 2000
+                          or len(rows) > 100 or (expected_total is not None and total != expected_total)):
+                      raise ValueError("P12 signed recovery run inventory is incomplete")
+                  expected_total = total
+                  recovery_rows.extend(rows)
+                  if len(recovery_rows) >= total:
+                      break
+                  if len(rows) != 100:
+                      raise ValueError("P12 signed recovery run pagination is incomplete")
+                  page += 1
+              if expected_total is None or len(recovery_rows) != expected_total:
+                  raise ValueError("P12 signed recovery run inventory exceeds its bound")
+
+              candidate_runs = []
+              seen_run_ids = set()
+              for row in recovery_rows:
+                  if not isinstance(row, dict):
+                      raise ValueError("P12 recovery workflow row is malformed")
+                  run_id = row.get("id")
+                  attempt = row.get("run_attempt")
+                  if type(run_id) is not int or run_id <= 0 or run_id in seen_run_ids:
+                      raise ValueError("P12 recovery run identity is duplicated or invalid")
+                  seen_run_ids.add(run_id)
+                  if (row.get("workflow_id") != recovery_workflow["id"]
+                          or row.get("head_branch") != "dev"
+                          or row.get("event") != "workflow_dispatch"
+                          or row.get("head_sha") not in first_parent
+                          or row.get("status") != "completed"
+                          or row.get("conclusion") != "success"
+                          or type(attempt) is not int or attempt <= 0):
+                      continue
+                  artifacts_for_run = gh_api_json(f"actions/runs/{run_id}/artifacts?per_page=100&page=1")
+                  artifact_rows = artifacts_for_run.get("artifacts") if isinstance(artifacts_for_run, dict) else None
+                  artifact_total = artifacts_for_run.get("total_count") if isinstance(artifacts_for_run, dict) else None
+                  if (not isinstance(artifact_rows, list) or type(artifact_total) is not int
+                          or artifact_total != len(artifact_rows) or len(artifact_rows) > 100):
+                      raise ValueError("P12 recovery artifact inventory is incomplete")
+                  disposition_name = f"platform-p12-sidecar-disposition-{run_id}-{attempt}"
+                  evidence_name = f"platform-p12-baseline-evidence-{run_id}-{attempt}"
+                  names = {item.get("name") for item in artifact_rows if isinstance(item, dict)}
+                  if disposition_name in names:
+                      if evidence_name not in names:
+                          raise ValueError("P12 disposition receipt has no paired retained evidence")
+                      candidate_runs.append((row, artifacts_for_run))
+              if len(candidate_runs) != 1:
+                  raise ValueError("P12 signed sidecar disposition is missing or ambiguous")
+
+              recovery_row, recovery_artifacts = candidate_runs[0]
+              recovery_run_id = str(recovery_row["id"])
+              recovery_attempt = str(recovery_row["run_attempt"])
+              recovery_run = gh_api_json(
+                  f"actions/runs/{recovery_run_id}/attempts/{recovery_attempt}"
+              )
+              recovery_jobs = gh_api_json(
+                  f"actions/runs/{recovery_run_id}/attempts/{recovery_attempt}/jobs?per_page=100&page=1"
+              )
+              rows = recovery_artifacts.get("artifacts", [])
+              expected_disposition_name = f"platform-p12-sidecar-disposition-{recovery_run_id}-{recovery_attempt}"
+              expected_evidence_name = f"platform-p12-baseline-evidence-{recovery_run_id}-{recovery_attempt}"
+              by_name = {item["name"]: item for item in rows if isinstance(item, dict)}
+              disposition_row = by_name[expected_disposition_name]
+              evidence_row = by_name[expected_evidence_name]
+              disposition_metadata = gh_api_json(f"actions/artifacts/{disposition_row['id']}")
+              evidence_metadata = gh_api_json(f"actions/artifacts/{evidence_row['id']}")
+              disposition_zip = gh_api_bytes(
+                  f"repos/{repo}/actions/artifacts/{disposition_row['id']}/zip", limit=1_000_000
+              )
+              evidence_zip = gh_api_bytes(
+                  f"repos/{repo}/actions/artifacts/{evidence_row['id']}/zip",
+                  limit=p12.MAX_EVIDENCE_ARCHIVE_BYTES,
+              )
+              receipt = p12.validate_p12_disposition_archive(
+                  disposition_zip, active,
+                  expected_recovery_run_id=recovery_run_id,
+                  expected_recovery_attempt=recovery_attempt,
+              )
+              evidence_path = root / "baseline-evidence.zip"
+              write_private(evidence_path, evidence_zip)
+              p12.validate_p12_evidence_archive(evidence_path)
+              recovery_binding = p12.validate_recovery_attempt(
+                  receipt, recovery_workflow, recovery_run, recovery_jobs, recovery_artifacts,
+                  disposition_metadata, disposition_zip, evidence_metadata, evidence_zip,
+              )
+              proof = p12.build_predecessor_proof(
+                  active,
+                  receipt,
+                  recovery_binding["evidence_artifact_sha256"],
+                  current_dev_sha=target_sha,
+                  first_parent_shas=first_parent,
+                  deployment_producer=deployment_producer,
+                  recovery_binding=recovery_binding,
+              )
+              proof_json = p12.canonical_json(proof)
+              p12.validate_predecessor_proof(
+                  proof_json,
+                  active,
+                  target_sha=target_sha,
+                  first_parent_shas=first_parent,
+                  expected_recovery_binding=recovery_binding,
+              )
+              output = Path(output_raw)
+              with output.open("a", encoding="ascii") as stream:
+                  stream.write(f"proof_json={proof_json}\n")
+                  stream.write(f"recovery_binding_json={p12.canonical_json(recovery_binding)}\n")
+          except SystemExit:
+              raise
+          except Exception:
+              raise SystemExit("P12 deployment and signed recovery evidence could not be authenticated") from None
+          PY
+
       - name: Remove host capability verifier material
         if: ${{ always() }}
         shell: bash
@@ -1682,6 +1915,7 @@ jobs:
           rm -f -- "$RUNNER_TEMP/host-tools-remote-entries.b64" "$RUNNER_TEMP/host-tools-remote-entries" \
             "$RUNNER_TEMP/platform-host-tools-expected-members" "$RUNNER_TEMP/platform-host-tools-actual-members"
           rm -rf -- "$RUNNER_TEMP/host-tools-download" "$RUNNER_TEMP/platform-host-tools-inner" "$GITHUB_WORKSPACE/target-source"
+          rm -rf -- "$RUNNER_TEMP/platform-p12-predecessor"
           ssh_dir="$RUNNER_TEMP/platform-host-capability-ssh"
           if [[ -d "$ssh_dir" && ! -L "$ssh_dir" ]]; then
             rm -f -- "$ssh_dir/id_ed25519" "$ssh_dir/known_hosts" "$ssh_dir/known_hosts.scan" "$ssh_dir/known_hosts.scan.1" "$ssh_dir/known_hosts.scan.2" "$ssh_dir/config" "$ssh_dir/control.sock" "$ssh_dir/control-master" "$ssh_dir/control-master.sock"
@@ -1719,6 +1953,8 @@ jobs:
     env:
       TARGET_SHA: ${{ github.sha }}
       ACTIVE_BASELINE_JSON: ${{ needs.host-capability-preflight.outputs.baseline_identity }}
+      P12_PREDECESSOR_PROOF_JSON: ${{ needs.host-capability-preflight.outputs.predecessor_proof_json }}
+      P12_PREDECESSOR_RECOVERY_BINDING_JSON: ${{ needs.host-capability-preflight.outputs.p12_recovery_binding_json }}
       INCREMENTAL_MANIFEST_B64: ${{ needs.validate-classifier.outputs.incremental_manifest_b64 }}
       SOURCE_SECURITY_RUN_ID: ${{ inputs.classifier_run_id }}
       SOURCE_SECURITY_RUN_ATTEMPT: ${{ inputs.classifier_run_attempt }}
@@ -1934,6 +2170,11 @@ jobs:
           )
           run = fetch_json(f"/actions/runs/{deployment_id}/attempts/{deployment_attempt}")
           jobs, jobs_complete = fetch_jobs(deployment_id, deployment_attempt)
+          p12_recovery_binding_raw = os.environ.get("P12_PREDECESSOR_RECOVERY_BINDING_JSON", "")
+          try:
+              p12_recovery_binding = json.loads(p12_recovery_binding_raw) if p12_recovery_binding_raw else None
+          except (TypeError, ValueError):
+              raise SystemExit("P12 recovery binding handoff is malformed") from None
           validate_active_baseline(
               baseline,
               workflow,
@@ -1946,6 +2187,8 @@ jobs:
               statuses_complete=statuses_complete,
               jobs_complete=jobs_complete,
               latest_run=latest_run,
+              p12_predecessor_proof_raw=os.environ.get("P12_PREDECESSOR_PROOF_JSON"),
+              p12_recovery_binding=p12_recovery_binding,
           )
 
           # Authenticate the original exact push CI marker and its successful
@@ -3606,6 +3849,7 @@ jobs:
       BASELINE_RUNTIME_REQUIRED: ${{ needs.validate-active-baseline.outputs.runtime_required }}
       BASELINE_IDENTITY_JSON: ${{ needs.host-capability-preflight.outputs.baseline_identity }}
       BASELINE_PREDECESSOR_PROOF_JSON: ${{ needs.host-capability-preflight.outputs.predecessor_proof_json }}
+      P12_PREDECESSOR_RECOVERY_BINDING_JSON: ${{ needs.host-capability-preflight.outputs.p12_recovery_binding_json }}
       CANDIDATE_DATABASE_URL: postgresql+asyncpg://platform_candidate:candidate-ci-only-password@127.0.0.1:5432/platformdb_test
       CANDIDATE_REDIS_URL: redis://127.0.0.1:6379/15
     steps:
@@ -3614,7 +3858,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           path: target-source
-          fetch-depth: 1
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Set up exact candidate runtimes
@@ -3767,6 +4011,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           ACTIVE_BASELINE_JSON: ${{ needs.host-capability-preflight.outputs.baseline_identity }}
           BASELINE_PREDECESSOR_PROOF_JSON: ${{ needs.host-capability-preflight.outputs.predecessor_proof_json }}
+          P12_PREDECESSOR_RECOVERY_BINDING_JSON: ${{ needs.host-capability-preflight.outputs.p12_recovery_binding_json }}
         run: |
           set -euo pipefail
           umask 077
@@ -3776,11 +4021,16 @@ jobs:
           install -d -m 700 "$root"
           /usr/bin/python3 - "$ACTIVE_BASELINE_JSON" "$GITHUB_OUTPUT" <<'PY'
           import json, os, re, sys
+          import subprocess
           from pathlib import Path
           sys.path.insert(0, str(Path.cwd() / "target-source/platform"))
           from tools.platform_p9_predecessor_attestation import (
               classify_predecessor_identity,
               validate_predecessor_proof,
+          )
+          from tools.platform_p12_predecessor_attestation import (
+              classify_predecessor_identity as classify_p12_predecessor,
+              validate_predecessor_proof as validate_p12_predecessor_proof,
           )
           value = json.loads(sys.argv[1])
           expected = {"schema", "source_sha", "release_slug", "release_json_sha256",
@@ -3796,9 +4046,10 @@ jobs:
                                str(value.get("release_slug", "")))
           if match is None or match.group(3) != value["source_sha"][:12]:
               raise SystemExit("active baseline release origin is malformed")
-          predecessor = classify_predecessor_identity(value)
+          predecessor = classify_p12_predecessor(value)
           is_incident = predecessor == "p1"
           is_p9 = predecessor == "p9"
+          is_p12 = predecessor == "p12"
           proof_raw = os.environ.get("BASELINE_PREDECESSOR_PROOF_JSON", "")
           if is_incident:
               incident_source = "1b3b150bd0b6ff2f68b5a78e05b15715ed9ab91c"
@@ -3878,6 +4129,24 @@ jobs:
                   validate_predecessor_proof(proof_raw, value)
               except (TypeError, ValueError):
                   raise SystemExit("exact P9 C17/C19 host predecessor proof is missing or invalid") from None
+          elif is_p12:
+              try:
+                  recovery_binding = json.loads(
+                      os.environ.get("P12_PREDECESSOR_RECOVERY_BINDING_JSON", "")
+                  )
+                  ancestry = subprocess.run(
+                      ["git", "-C", str(Path.cwd() / "target-source"), "rev-list",
+                       "--first-parent", "--max-count=8193", os.environ["TARGET_SHA"]],
+                      check=True, capture_output=True, text=True, encoding="ascii",
+                  ).stdout.splitlines()
+                  validate_p12_predecessor_proof(
+                      proof_raw, value,
+                      target_sha=os.environ["TARGET_SHA"],
+                      first_parent_shas=ancestry,
+                      expected_recovery_binding=recovery_binding,
+                  )
+              except (KeyError, OSError, subprocess.CalledProcessError, TypeError, ValueError):
+                  raise SystemExit("exact P12 failed-deploy and signed-recovery proof is missing or invalid") from None
           elif proof_raw:
               raise SystemExit("host-predecessor proof is not allowed for an ordinary baseline")
           with Path(sys.argv[2]).open("a", encoding="utf-8") as output:
@@ -3886,7 +4155,8 @@ jobs:
                                 ("release_json_sha256", value["release_json_sha256"]),
                                 ("run_id", match.group(1)), ("run_attempt", match.group(2)),
                                 ("incident_predecessor", "true" if is_incident else "false"),
-                                ("p9_predecessor", "true" if is_p9 else "false")):
+                                ("p9_predecessor", "true" if is_p9 else "false"),
+                                ("p12_predecessor", "true" if is_p12 else "false")):
                   output.write(f"{key}={item}\n")
           PY
           baseline_run_id="$(sed -n 's/^run_id=//p' "$GITHUB_OUTPUT" | tail -n 1)"
@@ -3895,7 +4165,18 @@ jobs:
           baseline_slug="$(sed -n 's/^release_slug=//p' "$GITHUB_OUTPUT" | tail -n 1)"
           baseline_incident="$(sed -n 's/^incident_predecessor=//p' "$GITHUB_OUTPUT" | tail -n 1)"
           baseline_p9="$(sed -n 's/^p9_predecessor=//p' "$GITHUB_OUTPUT" | tail -n 1)"
-          [[ "$baseline_incident" =~ ^(true|false)$ && "$baseline_p9" =~ ^(true|false)$ ]]
+          baseline_p12="$(sed -n 's/^p12_predecessor=//p' "$GITHUB_OUTPUT" | tail -n 1)"
+          [[ "$baseline_incident" =~ ^(true|false)$ && "$baseline_p9" =~ ^(true|false)$ && "$baseline_p12" =~ ^(true|false)$ ]]
+          if [[ "$baseline_p12" == true ]]; then
+            artifact_id="$(/usr/bin/python3 -I -B - <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, str(Path.cwd() / "target-source/platform"))
+          from tools.platform_p12_predecessor_attestation import P12_ARTIFACTS, P12_RUN_ATTEMPT, P12_RUN_ID
+          print(P12_ARTIFACTS[f"platform-release-artifact-{P12_RUN_ID}-{P12_RUN_ATTEMPT}"]["id"])
+          PY
+          )"
+          else
           run_meta="$root/original-run.json"
           workflow_meta="$root/deploy-workflow.json"
           artifact_list="$root/artifacts.json"
@@ -4005,6 +4286,7 @@ jobs:
           print(item["id"])
           PY
           )"
+          fi
           if [[ "$baseline_p9" == true ]]; then
             p9_root="$root/p9-history"
             install -d -m 700 "$p9_root"
@@ -4028,13 +4310,107 @@ jobs:
           validate_receipt_artifact_archives(candidate_receipts, baseline_receipts)
           PY
           fi
+          outer="$root/release-artifact.zip"
+          if [[ "$baseline_p12" == true ]]; then
+            p12_tuple="$(/usr/bin/python3 -I -B - "$ACTIVE_BASELINE_JSON" "$BASELINE_PREDECESSOR_PROOF_JSON" \
+              "$P12_PREDECESSOR_RECOVERY_BINDING_JSON" "$TARGET_SHA" "$root" <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+          import sys
+
+          sys.path.insert(0, str(Path.cwd() / "target-source/platform"))
+          from tools import platform_p12_predecessor_attestation as p12
+
+          active_raw, proof_raw, binding_raw, target_sha, root_raw = sys.argv[1:]
+          try:
+              active = json.loads(active_raw, object_pairs_hook=p12._unique_object)
+              binding = json.loads(binding_raw, object_pairs_hook=p12._unique_object)
+              ancestry_result = subprocess.run(
+                  ["git", "-C", str(Path.cwd() / "target-source"), "rev-list", "--first-parent",
+                   "--max-count=8193", target_sha], check=True, capture_output=True,
+                  text=True, encoding="ascii",
+              )
+              ancestry = ancestry_result.stdout.splitlines()
+              proof = p12.validate_predecessor_proof(
+                  proof_raw, active, target_sha=target_sha,
+                  first_parent_shas=ancestry, expected_recovery_binding=binding,
+              )
+          except (KeyError, OSError, subprocess.CalledProcessError, TypeError, ValueError):
+              raise SystemExit("P12 recovered predecessor proof is invalid") from None
+
+          receipt = proof["disposition_receipt"]
+          artifact_id = receipt["baseline_evidence_artifact_id"]
+          artifact_name = receipt["baseline_evidence_artifact_name"]
+          command = ["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/artifacts/{artifact_id}"]
+          metadata_result = subprocess.run(command, capture_output=True, check=False)
+          if metadata_result.returncode != 0 or len(metadata_result.stdout) > 256 * 1024:
+              raise SystemExit("P12 retained evidence artifact metadata is unavailable")
+          try:
+              metadata = json.loads(metadata_result.stdout.decode("utf-8"), object_pairs_hook=p12._unique_object)
+          except (UnicodeError, json.JSONDecodeError, ValueError):
+              raise SystemExit("P12 retained evidence metadata is malformed") from None
+          if not isinstance(metadata, dict):
+              raise SystemExit("P12 retained evidence metadata has the wrong shape")
+          linked = metadata.get("workflow_run") if isinstance(metadata, dict) else None
+          digest = metadata.get("digest") if isinstance(metadata, dict) else None
+          size = metadata.get("size_in_bytes") if isinstance(metadata, dict) else None
+          if (
+              metadata.get("id") != int(artifact_id)
+              or metadata.get("name") != artifact_name
+              or metadata.get("expired") is not False
+              or type(size) is not int or size <= 0 or size > p12.MAX_EVIDENCE_ARCHIVE_BYTES
+              or digest != "sha256:" + receipt["baseline_evidence_artifact_sha256"]
+              or not isinstance(linked, dict)
+              or linked.get("id") != int(receipt["recovery_run_id"])
+              or linked.get("head_sha") != receipt["recovery_source_sha"]
+              or linked.get("head_branch") != "dev"
+              or ("run_attempt" in linked and linked["run_attempt"] != int(receipt["recovery_run_attempt"]))
+          ):
+              raise SystemExit("P12 retained evidence metadata does not bind the signed recovery")
+          zip_result = subprocess.run(
+              ["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/artifacts/{artifact_id}/zip"],
+              capture_output=True, check=False,
+          )
+          evidence_zip = zip_result.stdout
+          if (zip_result.returncode != 0 or len(evidence_zip) != size
+                  or hashlib.sha256(evidence_zip).hexdigest() != receipt["baseline_evidence_artifact_sha256"]):
+              raise SystemExit("P12 retained evidence ZIP does not match authenticated API metadata")
+          root = Path(root_raw)
+          evidence_path = root / "p12-retained-evidence.zip"
+          fd = os.open(evidence_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+          with os.fdopen(fd, "wb") as stream:
+              stream.write(evidence_zip)
+              stream.flush()
+              os.fsync(stream.fileno())
+          members = p12.validate_p12_evidence_archive(evidence_path)
+          release_name = f"platform-release-artifact-{p12.P12_RUN_ID}-{p12.P12_RUN_ATTEMPT}"
+          release_metadata = p12.P12_ARTIFACTS[release_name]
+          release_zip = members[release_name + ".zip"]
+          expected_digest = release_metadata["digest"].removeprefix("sha256:")
+          if len(release_zip) != release_metadata["size"] or hashlib.sha256(release_zip).hexdigest() != expected_digest:
+              raise SystemExit("P12 retained release artifact differs from its fixed producer metadata")
+          outer = root / "release-artifact.zip"
+          fd = os.open(outer, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+          with os.fdopen(fd, "wb") as stream:
+              stream.write(release_zip)
+              stream.flush()
+              os.fsync(stream.fileno())
+          print(f"{release_metadata['id']}|{expected_digest}|{len(release_zip)}")
+          PY
+            )"
+            IFS='|' read -r artifact_id outer_digest expected_size <<< "$p12_tuple"
+            [[ "$artifact_id" =~ ^[1-9][0-9]*$ && "$outer_digest" =~ ^[0-9a-f]{64}$ && "$expected_size" =~ ^[1-9][0-9]*$ ]]
+          else
           if [[ "$artifact_id" == fallback-* ]]; then
             /usr/bin/python3 "$GITHUB_WORKSPACE/target-source/platform/tools/platform_baseline_artifact_expiry_fallback.py" \
               --root "$root/expired-E-fallback" --active-json "$ACTIVE_BASELINE_JSON" --github-output "$GITHUB_OUTPUT"
             exit 0
           fi
           artifact_meta="$root/artifact-metadata.json"
-          outer="$root/release-artifact.zip"
           if ! gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${artifact_id}" > "$artifact_meta"; then
             if [[ "$baseline_p9" == true ]]; then
               echo "Exact P9 baseline artifact metadata became unavailable." >&2
@@ -4095,11 +4471,12 @@ jobs:
           gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${artifact_id}/zip" > "$outer"
           test "$(stat -c '%s' -- "$outer")" = "$expected_size"
           printf '%s  %s\n' "$outer_digest" "$outer" | sha256sum -c - >/dev/null 2>&1
-          /usr/bin/python3 - "$outer" "$root" "$baseline_slug" "$baseline_sha" "$(sed -n 's/^release_json_sha256=//p' "$GITHUB_OUTPUT" | tail -n 1)" "$artifact_id" "$outer_digest" "$baseline_run_id" "$baseline_attempt" "$GITHUB_OUTPUT" "$baseline_incident" "$baseline_p9" <<'PY'
+          fi
+          /usr/bin/python3 - "$outer" "$root" "$baseline_slug" "$baseline_sha" "$(sed -n 's/^release_json_sha256=//p' "$GITHUB_OUTPUT" | tail -n 1)" "$artifact_id" "$outer_digest" "$baseline_run_id" "$baseline_attempt" "$GITHUB_OUTPUT" "$baseline_incident" "$baseline_p9" "$baseline_p12" <<'PY'
           import hashlib, json, os, re, stat, sys, zipfile
           from pathlib import Path
           import tarfile
-          outer, root, slug, source, release_json_sha, artifact_id, digest, run_id, attempt, output, incident_text, p9_text = sys.argv[1:]
+          outer, root, slug, source, release_json_sha, artifact_id, digest, run_id, attempt, output, incident_text, p9_text, p12_text = sys.argv[1:]
           members = [f"{slug}.tar.gz", f"{slug}.tar.gz.sha256", "RELEASE.provenance.json"]
           destination = Path(root)
           with zipfile.ZipFile(outer, allowZip64=False) as bundle:
@@ -4121,6 +4498,24 @@ jobs:
               from tools.platform_p9_predecessor_attestation import P9_ARCHIVE_SHA256
               if archive_sha != P9_ARCHIVE_SHA256:
                   raise SystemExit("P9 release archive differs from the C17 read-only attestation")
+          if p12_text == "true":
+              sys.path.insert(0, str(Path.cwd() / "target-source/platform"))
+              from tools.platform_p12_predecessor_attestation import (
+                  P12_ARCHIVE_SHA256, P12_ARTIFACTS, P12_RELEASE_JSON_SHA256,
+              )
+              expected_p12 = P12_ARTIFACTS[f"platform-release-artifact-{run_id}-{attempt}"]
+              if (artifact_id != str(expected_p12["id"])
+                      or f"sha256:{digest}" != expected_p12["digest"]
+                      or archive_sha != P12_ARCHIVE_SHA256
+                      or release_json_sha != P12_RELEASE_JSON_SHA256):
+                  raise SystemExit("P12 release artifact differs from its fixed retained evidence proof")
+              proof = json.loads(os.environ.get("BASELINE_PREDECESSOR_PROOF_JSON", ""))
+              if (proof.get("archive_sha256") != archive_sha
+                      or proof.get("release_json_sha256") != release_json_sha
+                      or proof.get("source_sha") != source or proof.get("release_slug") != slug
+                      or proof.get("deploy_run_conclusion") != "failure"
+                      or proof.get("deployment_workflow_conclusion_attested") is not False):
+                  raise SystemExit("P12 retained predecessor proof does not bind the failed release artifact")
           if incident_text == "true":
               proof = json.loads(os.environ.get("BASELINE_PREDECESSOR_PROOF_JSON", ""))
               if (proof.get("archive_sha256") != archive_sha

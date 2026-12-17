@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import base64
 from contextlib import ExitStack
+from datetime import datetime, timedelta
 import hashlib
 import io
 import json
@@ -1003,6 +1004,42 @@ class RecoveryBootstrapContractTests(unittest.TestCase):
             output_text = github_output.read_text(encoding="ascii")
             if reference != "bundle.outputs.bundle_sha" or "artifact_id=901\n" not in output_text or f"artifact_digest={archive_digest}\n" not in output_text or f"evidence_sha256={evidence_sha}\n" not in output_text:
                 raise AssertionError("reset fetch did not bind the exact receipt, archive and host evidence digest")
+            receipt = dict(receipt)
+            receipt.update({
+                "schema": 2,
+                "transaction_state": "p12_sidecar_only",
+                "sidecar_sha256": maintenance_evidence.P12_SIDECAR_SHA256,
+                "timer_catchup_guard": "passed",
+            })
+            with zipfile.ZipFile(archive_path, "w") as archive:
+                member = zipfile.ZipInfo("receipt.json")
+                member.create_system = 3
+                member.external_attr = (stat.S_IFREG | 0o600) << 16
+                archive.writestr(member, json.dumps(receipt, separators=(",", ":")).encode("ascii"))
+            archive_digest = hashlib.sha256(archive_path.read_bytes()).hexdigest()
+            artifact_listing["artifacts"][0]["digest"] = f"sha256:{archive_digest}"
+            artifact_listing["artifacts"][0]["size_in_bytes"] = archive_path.stat().st_size
+            (fixtures / "artifacts.json").write_text(json.dumps(artifact_listing), encoding="utf-8")
+            p12_output = root / "github-output-p12"
+            p12_output.touch(mode=0o600)
+            p12_environment = dict(environment, GITHUB_OUTPUT=str(p12_output))
+            p12_result = subprocess.run(
+                ["/bin/bash", "--noprofile", "--norc", "-e", "-u", "-o", "pipefail", "-c", script],
+                env=p12_environment, cwd=root, capture_output=True, check=False, text=True,
+            )
+            if p12_result.returncode != 0:
+                raise AssertionError(
+                    "reset fetch rejected exact P12 receipt: "
+                    f"stdout={p12_result.stdout!r} stderr={p12_result.stderr!r}"
+                )
+            p12_text = p12_output.read_text(encoding="ascii")
+            for binding in (
+                "transaction_state=p12_sidecar_only\n",
+                f"sidecar_sha256={maintenance_evidence.P12_SIDECAR_SHA256}\n",
+                "timer_catchup_guard=passed\n",
+            ):
+                if binding not in p12_text:
+                    raise AssertionError("reset fetch omitted a P12-only receipt binding")
             for index, mutation in enumerate(("unexpected_private_field", "wrong_source", "wrong_capture_run", "wrong_archive_digest")):
                 changed = dict(receipt)
                 if mutation == "unexpected_private_field":
@@ -6941,6 +6978,7 @@ class MaintenanceFailureEvidenceTests(unittest.TestCase):
                 self.assertEqual(evidence_value["schema"], 2)
                 self.assertEqual(evidence_value["pointers"], pointers)
                 self.assertEqual(evidence_value["receipts"]["transaction_state"], "idle")
+                self.assertNotIn("peer_identity", evidence_value["receipts"])
                 self.assertIsNone(evidence_value["receipts"]["operation_sha256"])
                 self.assertIsNone(evidence_value["receipts"]["systemd_sha256"])
                 self.assertIsNone(evidence_value["receipts"]["candidate_source_sha"])
@@ -7257,6 +7295,259 @@ class MaintenanceFailureEvidenceTests(unittest.TestCase):
                                 security_run_attempt="2",
                             )
                     run.assert_not_called()
+
+    def test_p12_timer_contract_binds_loaded_units_and_excludes_monotonic_triggers(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            timer_path = root / "deadlock-maintenance.timer"
+            service_path = root / "deadlock-maintenance.service"
+            timer_bytes = b"fixed P12 timer source\n"
+            service_bytes = b"fixed P12 service source\n"
+            timer_path.write_bytes(timer_bytes)
+            service_path.write_bytes(service_bytes)
+            timer_path.chmod(0o644)
+            service_path.chmod(0o644)
+            timer_properties = {
+                "Id": maintenance_evidence.TIMER,
+                "FragmentPath": str(timer_path),
+                "DropInPaths": "",
+                "NeedDaemonReload": "no",
+                "LoadState": "loaded",
+                "ActiveState": "active",
+                "SubState": "waiting",
+                "Unit": maintenance_evidence.UNIT,
+                "UnitFileState": "enabled",
+                "Persistent": "yes",
+                "RandomizedDelayUSec": "30min",
+                "AccuracyUSec": "1min",
+                "TimersCalendar": "{ OnCalendar=*-*-* 04:15:00 ; next_elapse=Fri 2026-12-18 04:15:00 EET }",
+                "NextElapseUSecMonotonic": "0",
+            }
+            service_properties = {
+                "Id": maintenance_evidence.UNIT,
+                "FragmentPath": str(service_path),
+                "DropInPaths": "",
+                "NeedDaemonReload": "no",
+                "LoadState": "loaded",
+                "UnitFileState": "static",
+                "ExecStart": (
+                    f"{{ path={maintenance_evidence.P12_SERVICE_EXEC_ARGV[0]} ; argv[]="
+                    f"{shlex.join(maintenance_evidence.P12_SERVICE_EXEC_ARGV)} ; ignore_errors=no ; "
+                    "start_time=[Thu 2026-12-17 04:27:48 EET] "
+                    "stop_time=[Thu 2026-12-17 04:27:49 EET] pid=2623291 code=exited status=1 }"
+                ),
+            }
+
+            def result(properties: dict[str, str], argv: list[str]) -> subprocess.CompletedProcess[bytes]:
+                raw = "".join(f"{key}={value}\n" for key, value in properties.items()).encode("utf-8")
+                return subprocess.CompletedProcess(argv, 0, raw, b"")
+
+            def systemctl(properties: dict[str, str]):
+                def run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+                    selected = timer_properties if argv[2] == maintenance_evidence.TIMER else properties
+                    return result(selected, argv)
+                return run
+
+            with (
+                mock.patch.object(maintenance_evidence, "P12_TIMER_FRAGMENT", timer_path),
+                mock.patch.object(maintenance_evidence, "P12_TIMER_FRAGMENT_SHA256", hashlib.sha256(timer_bytes).hexdigest()),
+                mock.patch.object(maintenance_evidence, "P12_SERVICE_FRAGMENT", service_path),
+                mock.patch.object(maintenance_evidence, "P12_SERVICE_FRAGMENT_SHA256", hashlib.sha256(service_bytes).hexdigest()),
+                mock.patch.object(maintenance_evidence, "P12_UNIT_OWNER_UID", os.geteuid()),
+                mock.patch.object(maintenance_evidence, "P12_UNIT_OWNER_GID", os.getegid()),
+                mock.patch.object(maintenance_evidence, "_run", side_effect=systemctl(service_properties)),
+            ):
+                maintenance_evidence._require_p12_timer_contract()
+
+                for field, rejected in (
+                    ("TimersMonotonic", "0"),
+                    ("TimersMonotonic", "[]"),
+                    ("DropInPaths", "/etc/systemd/system/deadlock-maintenance.timer.d/override.conf"),
+                ):
+                    previous = timer_properties.get(field)
+                    timer_properties[field] = rejected
+                    with self.assertRaises(maintenance_evidence.EvidenceError):
+                        maintenance_evidence._require_p12_timer_contract()
+                    if previous is None:
+                        timer_properties.pop(field)
+                    else:
+                        timer_properties[field] = previous
+
+                original_exec = service_properties["ExecStart"]
+                service_properties["ExecStart"] = original_exec.replace(" --apply ", " --version ")
+                with self.assertRaises(maintenance_evidence.EvidenceError):
+                    maintenance_evidence._require_p12_timer_contract()
+                service_properties["ExecStart"] = original_exec
+
+                service_path.write_bytes(service_bytes + b"tampered\n")
+                with self.assertRaises(maintenance_evidence.EvidenceError):
+                    maintenance_evidence._require_p12_timer_contract()
+
+    def test_p12_sidecar_only_capture_and_reset_are_exact_and_ack_only(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            app = root / "app"
+            releases = app / "releases"
+            shared = app / "shared"
+            releases.mkdir(parents=True)
+            shared.mkdir()
+            os.chmod(app, 0o755)
+            os.chmod(releases, 0o755)
+            os.chmod(shared, 0o755)
+            paths = {
+                maintenance_evidence.P12_RELEASE_SLUG: maintenance_evidence.P12_SOURCE_SHA,
+                maintenance_evidence.P9_RELEASE_SLUG: maintenance_evidence.P9_SOURCE_SHA,
+                "gha-49900000000-1-aaaaaaaaaaaa": "a" * 40,
+            }
+            identities: dict[str, dict[str, int]] = {}
+            for slug, source in paths.items():
+                release = releases / slug
+                release.mkdir()
+                (release / "RELEASE.json").write_text(
+                    json.dumps({"source_git_commit": source}) + "\n", encoding="ascii",
+                )
+                (release / "RELEASE.json").chmod(0o444)
+                metadata = release.stat()
+                identities[slug] = {"dev": metadata.st_dev, "ino": metadata.st_ino}
+            (app / "current").symlink_to(f"releases/{maintenance_evidence.P12_RELEASE_SLUG}")
+            (app / "previous").symlink_to(f"releases/{maintenance_evidence.P9_RELEASE_SLUG}")
+            helper_digests = {
+                relative: hashlib.sha256(relative.encode("ascii")).hexdigest()
+                for relative in maintenance_evidence._SYSTEMD_RECEIPT_VALIDATOR["HELPER_RELATIVE_PATHS"]
+            }
+            sidecar = {
+                "schema": 1,
+                "operation": "rollback",
+                "operation_id": maintenance_evidence.P12_INSTALL_OPERATION_ID,
+                "app_dir": str(app),
+                "current_before": str(releases / maintenance_evidence.P9_RELEASE_SLUG),
+                "previous_before": str(releases / "gha-49900000000-1-aaaaaaaaaaaa"),
+                "current_before_identity": identities[maintenance_evidence.P9_RELEASE_SLUG],
+                "previous_before_identity": identities["gha-49900000000-1-aaaaaaaaaaaa"],
+                "helper_digests": {"current_before": helper_digests},
+                "units": [
+                    {"name": name, "active": "active", "enabled": "static"}
+                    for name in sidecar_disposition.OWNED_UNITS
+                ],
+            }
+            sidecar_raw = (json.dumps(sidecar, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+            sidecar_sha = hashlib.sha256(sidecar_raw).hexdigest()
+            sidecar_path = shared / ".release-systemd-state.json"
+            sidecar_path.write_bytes(sidecar_raw)
+            sidecar_path.chmod(0o600)
+            output = self._evidence_path(app, source_sha="b" * 40)
+            unit = self._properties(maintenance_evidence.UNIT)
+            unit.update({
+                "Result": "exit-code", "ExecMainCode": "1", "ExecMainStatus": "1",
+                "UnitFileState": "static",
+            })
+            timer = self._properties(maintenance_evidence.TIMER)
+            timer.update({"ActiveState": "active", "UnitFileState": "enabled"})
+            current_unit = dict(unit)
+            current_timer = dict(timer)
+            commands: list[list[str]] = []
+            timer_deadline = (datetime.now().astimezone() + timedelta(hours=2)).strftime(
+                "%a %Y-%m-%d %H:%M:%S %Z",
+            )
+
+            def properties(name: str) -> dict[str, str]:
+                return current_unit if name == maintenance_evidence.UNIT else current_timer
+
+            def run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+                commands.append(command)
+                if command[1:3] == ["stop", maintenance_evidence.TIMER]:
+                    current_timer["ActiveState"] = "inactive"
+                elif command[1:3] == ["start", maintenance_evidence.TIMER]:
+                    current_timer["ActiveState"] = "active"
+                elif command[1:3] == ["reset-failed", maintenance_evidence.UNIT]:
+                    current_unit.update({
+                        "ActiveState": "inactive", "SubState": "dead", "Result": "success",
+                    })
+                return subprocess.CompletedProcess(command, 0, b"", b"")
+
+            def read_receipt(path: Path) -> tuple[dict[str, object] | None, str | None]:
+                if path.name == ".release-operation.json":
+                    return None, None
+                if path.name == ".release-systemd-state.json":
+                    return sidecar, hashlib.sha256(path.read_bytes()).hexdigest()
+                raise AssertionError("unexpected receipt path")
+
+            with (
+                mock.patch.object(maintenance_evidence, "PRODUCTION_APP_DIR", str(app)),
+                mock.patch.object(maintenance_evidence, "P12_SIDECAR_SHA256", sidecar_sha),
+                mock.patch.object(maintenance_evidence, "P12_SIDECAR_SIZE", len(sidecar_raw)),
+                mock.patch.object(maintenance_evidence, "_read_receipt", side_effect=read_receipt),
+                mock.patch.dict(maintenance_evidence._SYSTEMD_RECEIPT_VALIDATOR, {
+                    "_read_receipt": lambda _path: sidecar,
+                    "_helper_digests": lambda _release: helper_digests,
+                }),
+                mock.patch.object(maintenance_evidence, "_systemd_properties", side_effect=properties),
+                mock.patch.object(maintenance_evidence, "_require_p12_timer_contract"),
+                mock.patch.object(maintenance_evidence, "_timer_next_elapse", return_value=timer_deadline),
+                mock.patch.object(maintenance_evidence, "_queued_jobs", return_value=[]),
+                mock.patch.object(maintenance_evidence, "_cgroup_members", return_value=[]),
+                mock.patch.object(maintenance_evidence, "_journal", return_value=[]),
+                mock.patch.object(maintenance_evidence, "_run", side_effect=run),
+            ):
+                digest, captured = maintenance_evidence.capture(
+                    app_dir=app, source_sha="b" * 40, bundle_sha="c" * 64,
+                    output=output, capture_run_id="12345", capture_run_attempt="1",
+                    security_run_id="12340", security_run_attempt="2",
+                )
+                self.assertEqual(captured["schema"], 3)
+                self.assertEqual(captured["receipts"]["transaction_state"], "p12_sidecar_only")
+                self.assertEqual(captured["receipts"]["systemd_sha256"], sidecar_sha)
+                self.assertEqual(captured["receipts"]["candidate_source_sha"], maintenance_evidence.P12_SOURCE_SHA)
+                self.assertEqual(captured["receipts"]["candidate_identity"], identities[maintenance_evidence.P12_RELEASE_SLUG])
+                self.assertEqual(captured["receipts"]["peer_identity"], identities[maintenance_evidence.P9_RELEASE_SLUG])
+                validated = maintenance_evidence._validate_evidence(
+                    output, digest, source_sha="b" * 40, bundle_sha="c" * 64,
+                    capture_run_id="12345", capture_run_attempt="1",
+                    security_run_id="12340", security_run_attempt="2",
+                )
+                self.assertEqual(validated["receipts"]["transaction_state"], "p12_sidecar_only")
+                reset = maintenance_evidence.reset_failed(
+                    app_dir=app, source_sha="b" * 40, bundle_sha="c" * 64,
+                    evidence=output, evidence_sha=digest, capture_run_id="12345",
+                    capture_run_attempt="1", security_run_id="12340",
+                    security_run_attempt="2",
+                )
+            self.assertEqual(reset["receipts"]["transaction_state"], "p12_sidecar_only")
+            self.assertEqual(
+                [command[1:3] for command in commands],
+                [["reset-failed", maintenance_evidence.UNIT]],
+            )
+            self.assertEqual(current_timer["ActiveState"], "active")
+            self.assertEqual(current_timer["UnitFileState"], "enabled")
+            self.assertEqual(current_unit["ActiveState"], "inactive")
+            self.assertTrue(sidecar_path.exists())
+            self.assertFalse(any(command[1:2] == ["start"] and command[2:3] == [maintenance_evidence.UNIT] for command in commands))
+            commands.clear()
+            sidecar_path.write_bytes(sidecar_raw + b" ")
+            with (
+                mock.patch.object(maintenance_evidence, "PRODUCTION_APP_DIR", str(app)),
+                mock.patch.object(maintenance_evidence, "P12_SIDECAR_SHA256", sidecar_sha),
+                mock.patch.object(maintenance_evidence, "P12_SIDECAR_SIZE", len(sidecar_raw)),
+                mock.patch.object(maintenance_evidence, "_read_receipt", side_effect=read_receipt),
+                mock.patch.dict(maintenance_evidence._SYSTEMD_RECEIPT_VALIDATOR, {
+                        "_read_receipt": lambda _path: sidecar,
+                        "_helper_digests": lambda _release: helper_digests,
+                }),
+                mock.patch.object(maintenance_evidence, "_systemd_properties", side_effect=properties),
+                mock.patch.object(maintenance_evidence, "_require_p12_timer_contract"),
+                mock.patch.object(maintenance_evidence, "_timer_next_elapse", return_value=timer_deadline),
+                mock.patch.object(maintenance_evidence, "_queued_jobs", return_value=[]),
+                mock.patch.object(maintenance_evidence, "_cgroup_members", return_value=[]),
+                mock.patch.object(maintenance_evidence, "_run", side_effect=run),
+            ):
+                with self.assertRaises(maintenance_evidence.EvidenceError):
+                    maintenance_evidence.reset_failed(
+                        app_dir=app, source_sha="b" * 40, bundle_sha="c" * 64,
+                        evidence=output, evidence_sha=digest, capture_run_id="12345",
+                        capture_run_attempt="1", security_run_id="12340",
+                        security_run_attempt="2",
+                    )
+            self.assertEqual(commands, [])
 
 
 if __name__ == "__main__":

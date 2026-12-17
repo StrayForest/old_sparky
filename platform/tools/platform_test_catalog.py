@@ -297,6 +297,8 @@ KNOWN_TEST_MODULES = frozenset(
     test_platform_candidate_release_gate_transaction
     test_platform_candidate_rollback_lifecycle
     test_platform_candidate_workflow_contract
+    test_platform_p12_installed_tools
+    test_platform_p12_sidecar_disposition
     test_platform_cdn_check
     test_platform_ci_classifier
     test_platform_cleanup_live_user_qa
@@ -546,6 +548,8 @@ TOOL_MODULES = frozenset(
         "test_platform_backup_restore_drill",
         "test_platform_backup_success_guard",
         "test_platform_backend_test_catalog",
+        "test_platform_p12_installed_tools",
+        "test_platform_p12_sidecar_disposition",
         "test_platform_candidate_baseline",
         "test_platform_candidate_workflow_contract",
         "test_platform_cdn_check",
@@ -756,12 +760,12 @@ TEST_CONTOUR_OVERRIDES: Mapping[tuple[str, str, str], str] = {
 # the sorted current IDs to these digests; a new test therefore needs an
 # explicit catalog update instead of silently inheriting a module default.
 EXPECTED_SNAPSHOT: Mapping[str, object] = {
-    "module_count": 189,
-    "module_digest": "122f0de95f051b006ebed0ad03299d695fbe5aae2dea81b39fbfa637fa93963d",
-    "test_count": 2763,
-    "test_id_digest": "4e63c8b99429bf6aa5971f7da1055cbedd316f81fc8bafb381eae45d709b6475",
-    "backend_test_count": 2676,
-    "backend_test_id_digest": "9d3d6575f98627fff225f9222e4f1e8c53bf8385f4f52bbc69f06d6b184eea23",
+    "module_count": 191,
+    "module_digest": "e35c317c3f2135e1f40b2360b3483052f89b21232cdd6cdb0805e417b61cd36a",
+    "test_count": 2771,
+    "test_id_digest": "e44d633513d29004c6d2ccecad0c1ac67ec13aaf79787d41201a2cd76f9b6716",
+    "backend_test_count": 2684,
+    "backend_test_id_digest": "1e6253a5526a65b695e18f46092d3fdca8f45a8fddce3f0866a6abd932fcfad5",
     "verification_test_count": 87,
     "verification_test_id_digest": "47c41a025e2e7ba98841f485f0953bd478310cf37b5cf9b687e12742c232314f",
     "verification_classifier_test_count": 46,
@@ -789,10 +793,10 @@ EXPECTED_CONTOUR_SNAPSHOT: Mapping[str, Mapping[str, object]] = {
         "test_id_digest": "a27b5493471bbd599cce8425b1270c87f602966695b5e474cb95bdd29d8d0ab9",
     },
     "backend-tool-contract": {
-        "module_count": 60,
-        "module_digest": "ff2dae413f2bcf44d1bd229946394267ea3c41281866fcec051da8f890f3000d",
-        "test_count": 816,
-        "test_id_digest": "fc05382c6da115e517aa2b2c426ab07bba4dded813c9e8d1827a74430bf9585e",
+        "module_count": 62,
+        "module_digest": "8d327b5b8c9d52a0ac96a174839bdbd789966145ac4ab01ce7ba22fc7fc09bc4",
+        "test_count": 822,
+        "test_id_digest": "0677a3035b3b7da933c8d70bbf880f4db6866953e75a5244aeb68267a2c233fe",
     },
     "backend-integration": {
         "module_count": 43,
@@ -803,8 +807,8 @@ EXPECTED_CONTOUR_SNAPSHOT: Mapping[str, Mapping[str, object]] = {
     "backend-privileged": {
         "module_count": 35,
         "module_digest": "f2f29e4f33abadb314ec5d8d4b4b7ec274acf84526994d694d05282330e6d742",
-        "test_count": 890,
-        "test_id_digest": "f6ddd42a84ae242f5895a9ccda1e54c6e5c20a43ec98865deff0483ac39879cd",
+        "test_count": 892,
+        "test_id_digest": "fe969699377089642b87be96cd73ed40982b5cd91cea1402f142801bda40303f",
     },
     "performance-contract": {
         "module_count": 13,

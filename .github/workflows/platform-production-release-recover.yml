@@ -242,6 +242,7 @@ jobs:
               and security.get("path") == os.environ["SECURITY_WORKFLOW_PATH"]
               and (security.get("repository") or {}).get("full_name") == repo
               and isinstance(source, str) and re.fullmatch(r"[0-9a-f]{40}", source)
+              and source == os.environ.get("GITHUB_SHA")
           ):
               raise SystemExit("security run provenance is not exact")
           security_jobs_payload = json.loads((root / "security-jobs.json").read_text(encoding="utf-8"))
@@ -761,6 +762,14 @@ jobs:
             echo "publisher_run_id=$PUBLISHER_RUN_ID"
             echo "publisher_run_attempt=$PUBLISHER_RUN_ATTEMPT"
           } >> "$GITHUB_OUTPUT"
+      - name: Check out the exact reviewed recovery workflow source
+        if: ${{ inputs.recovery_action == 'retire_committed_systemd_sidecar' }}
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.sha }}
+          path: recovery-source
+          fetch-depth: 1
+          persist-credentials: false
       - name: Validate optional pinned private-failure recipient before production access
         id: runtime_failure_recipient
         if: ${{ inputs.recovery_action == 'recover_pending' && inputs.recipient_certificate_b64 != '' }}
@@ -1008,6 +1017,61 @@ jobs:
           printf 'enabled=1\nartifact_tar_path=%s\nchecksum_path=%s\nattestation_receipt_path=%s\nartifact_tar_sha256=%s\nartifact_zip_sha256=%s\nattestation_receipt_sha256=%s\n' \
             "$tar_path" "$checksum_path" "$receipt_path" "$tar_sha" "$archive_sha" "$(sha256sum "$receipt_path" | awk '{print $1}')" \
             >> "$GITHUB_OUTPUT"
+
+      - name: Validate production SSH inputs
+        if: ${{ inputs.recovery_action == 'retire_committed_systemd_sidecar' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/platform-p12-baseline-release"
+          test ! -e "$stage" && test ! -L "$stage"
+          install -d -m 700 "$stage"
+          while IFS='|' read -r artifact_id artifact_name expected_size expected_digest member_name; do
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact_id" \
+              > "$stage/$artifact_id.metadata.json"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact_id/zip" \
+              > "$stage/$member_name"
+            /usr/bin/python3 -I -B - "$stage/$artifact_id.metadata.json" "$stage/$member_name" \
+              "$artifact_id" "$artifact_name" "$expected_size" "$expected_digest" <<'PY'
+          import hashlib, json, os, stat, sys
+          from pathlib import Path
+          metadata = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          path = Path(sys.argv[2])
+          st = path.lstat()
+          artifact_id, name, size, expected = int(sys.argv[3]), sys.argv[4], int(sys.argv[5]), sys.argv[6]
+          run = metadata.get("workflow_run") or {}
+          if (metadata.get("id") != artifact_id or metadata.get("name") != name
+              or metadata.get("size_in_bytes") != size or metadata.get("expired") is not False
+              or run.get("id") != 49951423152 or run.get("head_sha") != "58834e2eb0c37330e61b5fdab78aac9f7a1d539e"
+              or run.get("head_branch") != "dev"
+              or ("run_attempt" in run and (type(run.get("run_attempt")) is not int or run["run_attempt"] != 1))
+              or metadata.get("digest") != "sha256:" + expected
+              or not stat.S_ISREG(st.st_mode) or st.st_size != size):
+              raise SystemExit("P12 baseline evidence artifact metadata or size is invalid")
+          digest_state = hashlib.sha256()
+          with path.open("rb") as stream:
+              for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                  digest_state.update(chunk)
+          if digest_state.hexdigest() != expected:
+              raise SystemExit("P12 baseline evidence artifact digest mismatch")
+          PY
+          done <<'ARTIFACTS'
+          17070540502|platform-release-artifact-49951423152-1|74287132|fa6bfc3b5fb18993c4db6d0e9dce06bb3b1e0842d82395012858dddd1dc515bc|platform-release-artifact-49951423152-1.zip
+          17070800983|platform-candidate-acceptance-49951423152-1|1023|d75abd715e22e3a0e7950d49725c86fff61ab274e6b51e6f0e0d6e34ba5c994f|platform-candidate-acceptance-49951423152-1.zip
+          17069608159|platform-baseline-candidate-acceptance-49951423152-1|1847|3f0a698a0ee15cb086f3752a1eba27ec473fcc68cc2d1329125396b42d0e8ba3|platform-baseline-candidate-acceptance-49951423152-1.zip
+          ARTIFACTS
+
+      - name: Upload exact P12 baseline evidence before host action
+        id: p12_baseline_evidence
+        if: ${{ success() && inputs.recovery_action == 'retire_committed_systemd_sidecar' }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: platform-p12-baseline-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/platform-p12-baseline-release/*.zip
+          if-no-files-found: error
+          retention-days: 90
 
       - name: Validate production SSH inputs
         shell: bash
@@ -1904,7 +1968,7 @@ jobs:
               fi
             fi
             if [[ "$RECOVERY_ACTION" == retire_committed_systemd_sidecar ]]; then
-              sidecar_reason_re='app_dir|archive_directory|archive_exists|archive_identity|archive_move_failed|baseline_receipt_binding|candidate_receipt_binding|competing_operation|directory_metadata|disposition_archive_identity|disposition_binding|disposition_json|disposition_postcondition|disposition_write|file_changed|file_digest|file_metadata|file_size|file_unavailable|gate_evidence_digest|gate_proof_binding|incident_binding|loopback_health|migration_pending|nginx_config_probe|noreplace_unavailable|opened_gate_identity|opened_gate_json|opened_gate_validation|production_context|public_health|recovery_run_identity|release_pair|release_pointer|root_required|runtime_health|service_probe|sidecar_helper_binding|sidecar_helper_manifest|sidecar_identity_schema|sidecar_not_retired|sidecar_release_identity|sidecar_schema|sidecar_size|sidecar_transaction_binding|sidecar_units|sidecar_json|state_unavailable'
+              sidecar_reason_re='app_dir|archive_directory|archive_exists|archive_identity|archive_move_failed|baseline_receipt_binding|candidate_host_proof_service_config_unavailable|candidate_receipt_binding|competing_operation|directory_metadata|disposition_archive_identity|disposition_binding|disposition_json|disposition_postcondition|disposition_write|file_changed|file_digest|file_metadata|file_size|file_unavailable|gate_evidence_digest|gate_proof_binding|incident_binding|loopback_health|migration_pending|nginx_config_probe|noreplace_unavailable|opened_gate_identity|opened_gate_json|opened_gate_validation|production_context|public_health|recovery_run_identity|release_pair|release_pointer|root_required|runtime_health|service_probe|sidecar_helper_binding|sidecar_helper_manifest|sidecar_identity_schema|sidecar_not_retired|sidecar_release_identity|sidecar_schema|sidecar_size|sidecar_transaction_binding|sidecar_units|sidecar_json|state_unavailable'
               sidecar_failure_re="^RELEASE_SYSTEMD_SIDECAR schema=1 status=failed write_performed=(false|true|unknown) reason=(${sidecar_reason_re}) source_sha=${ORPHANED_DEPLOY_SOURCE_SHA} run_id=${ORPHANED_DEPLOY_RUN_ID} run_attempt=${ORPHANED_DEPLOY_RUN_ATTEMPT} release_slug=${ORPHANED_DEPLOY_SLUG} recovery_run_id=${GITHUB_RUN_ID} recovery_run_attempt=${GITHUB_RUN_ATTEMPT} install_operation_id=${ORPHANED_INSTALL_OPERATION_ID} gate_operation_id=${ORPHANED_GATE_OPERATION_ID} observed_pre_resume_transaction_sha256=${ORPHANED_TRANSACTION_SHA256} sidecar_sha256=${ORPHANED_SIDECAR_SHA256} disposition_sha256=unavailable$"
               sidecar_lines="$(grep -Ec '^RELEASE_SYSTEMD_SIDECAR ' "$remote_log" || true)"
               sidecar_failure_count="$(grep -Ec "$sidecar_failure_re" "$remote_log" || true)"
@@ -1961,7 +2025,9 @@ jobs:
               printf '%s\n' 'RECOVERY_FAILURE schema=1 stage=systemd_sidecar_disposition class=recovery check=sidecar_marker helper=unavailable ssh_rc=0'
               exit 1
             fi
+            sidecar_marker="$(grep -E "$sidecar_success_re" "$remote_log")"
             grep -E "$sidecar_success_re" "$remote_log"
+            printf '%s\n' "$sidecar_marker" >"$RUNNER_TEMP/platform-p12-sidecar-marker.txt"
             exit 0
           fi
           public_line="$(grep -E '^RELEASE_RUNTIME schema=1 status=passed class=recovery release_slug=[A-Za-z0-9][A-Za-z0-9._-]{0,179} source_sha=(unavailable|[0-9a-f]{40,64})$' "$remote_log" | tail -n 1 || true)"
@@ -1997,6 +2063,146 @@ jobs:
           path: ${{ runner.temp }}/platform-release-runtime-failure/*
           if-no-files-found: error
           retention-days: 1
+
+      - name: Prepare closed P12 sidecar disposition receipt
+        if: ${{ success() && inputs.recovery_action == 'retire_committed_systemd_sidecar' }}
+        shell: bash
+        env:
+          RECOVERY_SOURCE_SHA: ${{ github.sha }}
+          SECURITY_RUN_ID: ${{ steps.provenance.outputs.security_run_id }}
+          SECURITY_RUN_ATTEMPT: ${{ steps.provenance.outputs.security_run_attempt }}
+          RECOVERY_BUILD_RUN_ID: ${{ steps.provenance.outputs.recovery_run_id }}
+          RECOVERY_BUILD_RUN_ATTEMPT: ${{ steps.provenance.outputs.recovery_run_attempt }}
+          RECOVERY_BUILD_JOB_ID: ${{ steps.provenance.outputs.recovery_job_id }}
+          PUBLISHER_RUN_ID: ${{ steps.provenance.outputs.publisher_run_id }}
+          PUBLISHER_RUN_ATTEMPT: ${{ steps.provenance.outputs.publisher_run_attempt }}
+          PUBLISHER_JOB_ID: ${{ steps.provenance.outputs.publisher_job_id }}
+          PUBLISHER_BUNDLE_ARTIFACT_ID: ${{ steps.provenance.outputs.publisher_bundle_artifact_id }}
+          PUBLISHER_BUNDLE_ARTIFACT_SHA256: ${{ steps.provenance.outputs.publisher_bundle_artifact_sha256 }}
+          RECOVERY_BUNDLE_NAME: ${{ steps.provenance.outputs.bundle_name }}
+          RECOVERY_BUNDLE_ARTIFACT_SHA256: ${{ steps.provenance.outputs.bundle_artifact_sha256 }}
+          BASELINE_EVIDENCE_ARTIFACT_ID: ${{ steps.p12_baseline_evidence.outputs.artifact-id }}
+          BASELINE_EVIDENCE_ARTIFACT_SHA256: ${{ steps.p12_baseline_evidence.outputs.artifact-digest }}
+          BASELINE_EVIDENCE_ARTIFACT_NAME: platform-p12-baseline-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          receipt_dir="$RUNNER_TEMP/platform-p12-sidecar-receipt"
+          install -d -m 700 "$receipt_dir"
+          test -f "$RUNNER_TEMP/platform-p12-sidecar-marker.txt"
+          /usr/bin/python3 -I -B - "$receipt_dir/provenance.json" <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import sys
+
+          fields = {
+              "recovery_source_sha": "RECOVERY_SOURCE_SHA",
+              "security_run_id": "SECURITY_RUN_ID",
+              "security_run_attempt": "SECURITY_RUN_ATTEMPT",
+              "recovery_build_run_id": "RECOVERY_BUILD_RUN_ID",
+              "recovery_build_run_attempt": "RECOVERY_BUILD_RUN_ATTEMPT",
+              "recovery_build_job_id": "RECOVERY_BUILD_JOB_ID",
+              "publisher_run_id": "PUBLISHER_RUN_ID",
+              "publisher_run_attempt": "PUBLISHER_RUN_ATTEMPT",
+              "publisher_job_id": "PUBLISHER_JOB_ID",
+              "publisher_bundle_artifact_id": "PUBLISHER_BUNDLE_ARTIFACT_ID",
+              "publisher_bundle_artifact_sha256": "PUBLISHER_BUNDLE_ARTIFACT_SHA256",
+              "bundle_name": "RECOVERY_BUNDLE_NAME",
+              "bundle_artifact_sha256": "RECOVERY_BUNDLE_ARTIFACT_SHA256",
+              "baseline_evidence_artifact_id": "BASELINE_EVIDENCE_ARTIFACT_ID",
+              "baseline_evidence_artifact_sha256": "BASELINE_EVIDENCE_ARTIFACT_SHA256",
+              "baseline_evidence_artifact_name": "BASELINE_EVIDENCE_ARTIFACT_NAME",
+          }
+          values = {key: os.environ.get(source, "") for key, source in fields.items()}
+          values.update(
+              recovery_run_id=os.environ.get("GITHUB_RUN_ID", ""),
+              recovery_run_attempt=os.environ.get("GITHUB_RUN_ATTEMPT", ""),
+              action="retire_committed_systemd_sidecar",
+              confirmation="RETIRE-P12-COMMITTED-SYSTEMD-SIDECAR",
+              workflow_conclusion_attested="false",
+          )
+          if (not re.fullmatch(r"[0-9a-f]{40}", values["recovery_source_sha"])
+                  or any(not re.fullmatch(r"[1-9][0-9]{0,31}", values[key]) for key in (
+                      "recovery_run_id", "recovery_run_attempt", "security_run_id",
+                      "security_run_attempt", "recovery_build_run_id",
+                      "recovery_build_run_attempt", "recovery_build_job_id", "publisher_run_id",
+                      "publisher_run_attempt", "publisher_job_id", "publisher_bundle_artifact_id",
+                      "baseline_evidence_artifact_id",
+                  ))
+                  or any(not re.fullmatch(r"[0-9a-f]{64}", values[key]) for key in (
+                      "publisher_bundle_artifact_sha256", "bundle_artifact_sha256",
+                      "baseline_evidence_artifact_sha256",
+                  ))
+                  or values["baseline_evidence_artifact_name"] != (
+                      f"platform-p12-baseline-evidence-{values['recovery_run_id']}-{values['recovery_run_attempt']}"
+                  )):
+              raise SystemExit("closed P12 provenance output is malformed")
+          target = Path(sys.argv[1])
+          fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+          with os.fdopen(fd, "w", encoding="ascii") as stream:
+              json.dump(values, stream, sort_keys=True, separators=(",", ":"))
+              stream.write("\n")
+          PY
+          /usr/bin/python3 -I -B "$GITHUB_WORKSPACE/recovery-source/platform/tools/platform_p12_sidecar_disposition.py" \
+            "$RUNNER_TEMP/platform-p12-sidecar-marker.txt" \
+            "$receipt_dir/provenance.json" "$receipt_dir/public-open-receipt.json"
+
+      - name: Upload P12 sidecar disposition receipt
+        if: ${{ success() && inputs.recovery_action == 'retire_committed_systemd_sidecar' }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: platform-p12-sidecar-disposition-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/platform-p12-sidecar-receipt/public-open-receipt.json
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Remove P12 artifact staging
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 -I - "$RUNNER_TEMP" <<'PY'
+          import os, stat, sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          known = {
+              "platform-p12-baseline-release": {
+                  "17070540502.metadata.json", "17070800983.metadata.json", "17069608159.metadata.json",
+                  "platform-release-artifact-49951423152-1.zip",
+                  "platform-candidate-acceptance-49951423152-1.zip",
+                  "platform-baseline-candidate-acceptance-49951423152-1.zip",
+              },
+              "platform-p12-sidecar-receipt": {"provenance.json", "public-open-receipt.json"},
+          }
+          for name, members in known.items():
+              directory = root / name
+              try:
+                  metadata = directory.lstat()
+              except FileNotFoundError:
+                  continue
+              if (not stat.S_ISDIR(metadata.st_mode) or stat.S_ISLNK(metadata.st_mode)
+                      or metadata.st_uid != os.getuid() or stat.S_IMODE(metadata.st_mode) != 0o700):
+                  raise SystemExit("P12 staging directory identity is unsafe")
+              actual = {entry.name for entry in directory.iterdir()}
+              if not actual.issubset(members):
+                  raise SystemExit("P12 staging inventory is unexpected")
+              for entry in directory.iterdir():
+                  item = entry.lstat()
+                  if not stat.S_ISREG(item.st_mode) or stat.S_ISLNK(item.st_mode) or item.st_nlink != 1:
+                      raise SystemExit("P12 staging member identity is unsafe")
+                  entry.unlink()
+              directory.rmdir()
+          marker = root / "platform-p12-sidecar-marker.txt"
+          try:
+              info = marker.lstat()
+          except FileNotFoundError:
+              pass
+          else:
+              if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode) or info.st_nlink != 1:
+                  raise SystemExit("P12 marker staging identity is unsafe")
+              marker.unlink()
+          PY
 
       - name: Remove encrypted recovery runtime failure staging
         if: ${{ always() }}

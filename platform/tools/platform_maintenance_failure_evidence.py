@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import argparse
 import base64
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -18,15 +18,58 @@ from pathlib import Path
 import re
 import runpy
 import secrets
+import shlex
 import stat
 import subprocess
 import sys
+import time
 from typing import Any
 
 
 UNIT = "deadlock-maintenance.service"
 TIMER = "deadlock-maintenance.timer"
 PRODUCTION_APP_DIR = "/opt/oldsparky/platform"
+P12_SOURCE_SHA = "58834e2eb0c37330e61b5fdab78aac9f7a1d539e"
+P12_RELEASE_SLUG = "gha-49951423152-1-58834e2eb0c3"
+P9_SOURCE_SHA = "7e8168244bda2cbe713f047c9b6273a0f47d8a8c"
+P9_RELEASE_SLUG = "gha-49858464650-1-7e8168244bda"
+P12_INSTALL_OPERATION_ID = "4dd02fa0361349498db4239059a2a7c6"
+P12_SIDECAR_SHA256 = "7592bf30f522dd5ad0cdcc8dba0a99a73c16f4e31e16aa924dda307a93f11487"
+P12_SIDECAR_SIZE = 2821
+P12_TIMER_HEADROOM_SECONDS = 600
+P12_TIMER_FRAGMENT = Path("/etc/systemd/system/deadlock-maintenance.timer")
+P12_TIMER_FRAGMENT_SHA256 = "defcfd78bfa93d4e56b0f60d3519b38916db08cba2ec99fb9ab277ab5c3a02f4"
+P12_SERVICE_FRAGMENT = Path("/etc/systemd/system/deadlock-maintenance.service")
+P12_SERVICE_FRAGMENT_SHA256 = "439559d2c504ef24f54965c6a1fec7a87bd2bc9c0f7a4bc7cbd8132cd9173d4b"
+P12_UNIT_OWNER_UID = 0
+P12_UNIT_OWNER_GID = 0
+P12_TIMER_CONFIG_PROPERTIES = (
+    "Id", "FragmentPath", "DropInPaths", "NeedDaemonReload", "LoadState", "ActiveState",
+    "SubState", "Unit", "UnitFileState", "Persistent", "RandomizedDelayUSec", "AccuracyUSec",
+    "TimersCalendar", "TimersMonotonic", "NextElapseUSecMonotonic",
+)
+P12_SERVICE_CONFIG_PROPERTIES = (
+    "Id", "FragmentPath", "DropInPaths", "NeedDaemonReload", "LoadState",
+    "UnitFileState", "ExecStart",
+)
+P12_SERVICE_EXEC_ARGV = (
+    "/opt/oldsparky/platform/shared/venv/bin/python",
+    "/opt/oldsparky/platform/current/tools/platform_storage_maintenance.py",
+    "--apply", "--private-backup-diagnostics", "--scratch-backend", "disk_ext4_image_v1",
+    "--protected-backup-manifest", "/opt/oldsparky/platform/shared/backup-retention/protected-dump-files.json",
+    "--backup-keep", "1",
+    "--protected-release", "gha-38000614899-1-7e5769ba3f85",
+    "--protected-release", "gha-37760797674-1-80e457e57081",
+    "--protected-release", "gha-38182702358-1-f1154c7dba4f",
+    "--release-keep", "2", "--test-artifact-max-age-days", "7",
+    "--screenshot-max-age-days", "30", "--failed-build-max-age-days", "1",
+    "--minimum-free-gib", "5", "--maximum-used-percent", "90",
+)
+P12_FAILED_UNIT = {
+    "ActiveState": "failed", "SubState": "failed", "Result": "exit-code",
+    "ExecMainCode": "1", "ExecMainStatus": "1", "MainPID": "0",
+    "UnitFileState": "static",
+}
 SYSTEMCTL = "/usr/bin/systemctl"
 JOURNALCTL = "/usr/bin/journalctl"
 SERVICE_PROPERTIES = (
@@ -216,6 +259,8 @@ def _argv_identity(argv: list[str]) -> tuple[str, str, str]:
         return "systemctl_show", "systemd_properties", "service" if argv[2] == UNIT else "timer"
     if argv == [SYSTEMCTL, "list-jobs", "--no-pager", "--all"]:
         return "systemctl_list_jobs", "systemd_jobs", "none"
+    if argv == [SYSTEMCTL, "show", TIMER, "--no-pager", "--property=NextElapseUSecRealtime"]:
+        return "systemctl_timer_schedule", "timer_schedule", "timer"
     if argv == [JOURNALCTL, "--unit", UNIT, "--lines=100", "--output=json", "--no-pager", "--quiet", "--since=-24 hours"]:
         return "journalctl_unit", "journal", "service"
     if argv in ([SYSTEMCTL, "stop", TIMER], [SYSTEMCTL, "start", TIMER]):
@@ -246,6 +291,7 @@ def _run(
             "systemctl_show": "systemd properties command failed",
             "systemctl_list_jobs": "systemd jobs command failed",
             "journalctl_unit": "maintenance journal command failed",
+            "systemctl_timer_schedule": "maintenance timer schedule command failed",
         }.get(command, "fixed evidence command failed")
         cause = _private_cause(
             command=command, getter=getter, unit=command_unit,
@@ -259,6 +305,7 @@ def _run(
             "systemctl_show": "systemd properties output exceeded its bound",
             "systemctl_list_jobs": "systemd jobs output exceeded its bound",
             "journalctl_unit": "maintenance journal output exceeded its bound",
+            "systemctl_timer_schedule": "maintenance timer schedule output exceeded its bound",
         }.get(command, "fixed evidence command output exceeded its bound")
         cause = _private_cause(
             command=command, getter=getter, unit=command_unit,
@@ -408,6 +455,191 @@ def _systemd_properties(unit: str) -> dict[str, str]:
     return values
 
 
+def _timer_next_elapse() -> str:
+    result = _run(
+        [SYSTEMCTL, "show", TIMER, "--no-pager", "--property=NextElapseUSecRealtime"],
+        maximum=1024,
+    )
+    if result.returncode != 0:
+        raise EvidenceError(
+            "maintenance timer schedule could not be read",
+            private_cause=_command_cause(
+                command="systemctl_timer_schedule", getter="timer_schedule",
+                reason="nonzero_exit", message="maintenance timer schedule could not be read",
+                result=result, unit="timer",
+            ),
+        )
+    try:
+        lines = result.stdout.decode("ascii", "strict").splitlines()
+    except UnicodeDecodeError as exc:
+        raise EvidenceError("maintenance timer schedule is malformed") from exc
+    if len(lines) != 1:
+        raise EvidenceError("maintenance timer schedule is malformed")
+    key, separator, value = lines[0].partition("=")
+    if key != "NextElapseUSecRealtime" or not separator or not value or len(value) > 128:
+        raise EvidenceError("maintenance timer schedule is malformed")
+    return value
+
+
+def _parse_systemd_properties(
+    raw: bytes, *, required: tuple[str, ...], optional: tuple[str, ...] = (),
+) -> dict[str, str]:
+    try:
+        lines = raw.decode("utf-8", "strict").splitlines()
+    except UnicodeDecodeError as exc:
+        raise EvidenceError("systemd properties are malformed") from exc
+    values: dict[str, str] = {}
+    for line in lines:
+        key, separator, value = line.partition("=")
+        if (not separator or key not in {*required, *optional} or key in values or "\x00" in value
+                or len(value) > 2048):
+            raise EvidenceError("systemd properties are malformed")
+        values[key] = value
+    if not set(required).issubset(values) or set(values) - set(required) - set(optional):
+        raise EvidenceError("systemd properties are incomplete")
+    return values
+
+
+def _p12_unit_fragment_sha256(path: Path, expected_digest: str) -> None:
+    try:
+        before = path.lstat()
+        if (not stat.S_ISREG(before.st_mode) or stat.S_ISLNK(before.st_mode)
+                or before.st_uid != P12_UNIT_OWNER_UID or before.st_gid != P12_UNIT_OWNER_GID
+                or before.st_nlink != 1
+                or stat.S_IMODE(before.st_mode) != 0o644 or before.st_size > 64 * 1024):
+            raise EvidenceError("fixed P12 systemd fragment metadata is unsafe")
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            opened = os.fstat(fd)
+            identity = (before.st_dev, before.st_ino, before.st_mode, before.st_uid, before.st_gid,
+                        before.st_nlink, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+            if identity != (opened.st_dev, opened.st_ino, opened.st_mode, opened.st_uid, opened.st_gid,
+                            opened.st_nlink, opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns):
+                raise EvidenceError("fixed P12 systemd fragment changed")
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = os.read(fd, 8192)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > 64 * 1024:
+                    raise EvidenceError("fixed P12 systemd fragment is too large")
+                chunks.append(chunk)
+            after = os.fstat(fd)
+            after_identity = (after.st_dev, after.st_ino, after.st_mode, after.st_uid, after.st_gid,
+                              after.st_nlink, after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+            current = path.lstat()
+            current_identity = (current.st_dev, current.st_ino, current.st_mode, current.st_uid,
+                                current.st_gid, current.st_nlink, current.st_size,
+                                current.st_mtime_ns, current.st_ctime_ns)
+            if after_identity != identity or current_identity != identity:
+                raise EvidenceError("fixed P12 systemd fragment changed")
+            if hashlib.sha256(b"".join(chunks)).hexdigest() != expected_digest:
+                raise EvidenceError("fixed P12 systemd fragment digest changed")
+        finally:
+            os.close(fd)
+    except EvidenceError:
+        raise
+    except OSError as exc:
+        raise EvidenceError("fixed P12 systemd fragment is unavailable") from exc
+
+
+def _require_p12_timer_contract() -> None:
+    """Bind the persistent timer and its target to the reviewed P12 units."""
+    timer_result = _run(
+        [SYSTEMCTL, "show", TIMER, "--no-pager",
+         *(f"--property={field}" for field in P12_TIMER_CONFIG_PROPERTIES)],
+        maximum=16 * 1024,
+    )
+    service_result = _run(
+        [SYSTEMCTL, "show", UNIT, "--no-pager",
+         *(f"--property={field}" for field in P12_SERVICE_CONFIG_PROPERTIES)],
+        maximum=16 * 1024,
+    )
+    if timer_result.returncode != 0 or service_result.returncode != 0:
+        raise EvidenceError("systemd properties could not be read")
+    timer_required = tuple(field for field in P12_TIMER_CONFIG_PROPERTIES if field != "TimersMonotonic")
+    timer = _parse_systemd_properties(
+        timer_result.stdout, required=timer_required, optional=("TimersMonotonic",),
+    )
+    service = _parse_systemd_properties(service_result.stdout, required=P12_SERVICE_CONFIG_PROPERTIES)
+    if "TimersMonotonic" in timer:
+        raise EvidenceError("fixed P12 maintenance timer monotonic property is not empty")
+    calendar = timer["TimersCalendar"]
+    if re.fullmatch(
+        r"\{\s+OnCalendar=\*-\*-\* 04:15:00 ; next_elapse="
+        r"(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) [0-9]{4}-[0-9]{2}-[0-9]{2} "
+        r"[0-9]{2}:[0-9]{2}:[0-9]{2} [A-Za-z0-9_+-]{1,16}\s+\}",
+        calendar,
+    ) is None:
+        raise EvidenceError("fixed P12 maintenance timer schedule is unsupported")
+    if timer != {
+        "Id": TIMER,
+        "FragmentPath": str(P12_TIMER_FRAGMENT),
+        "DropInPaths": "",
+        "NeedDaemonReload": "no",
+        "LoadState": "loaded",
+        "ActiveState": "active",
+        "SubState": "waiting",
+        "Unit": UNIT,
+        "UnitFileState": "enabled",
+        "Persistent": "yes",
+        "RandomizedDelayUSec": "30min",
+        "AccuracyUSec": "1min",
+        "TimersCalendar": calendar,
+        "NextElapseUSecMonotonic": "0",
+    }:
+        raise EvidenceError("fixed P12 maintenance timer properties are unsupported")
+    expected_exec = (
+        f"{{ path={P12_SERVICE_EXEC_ARGV[0]} ; argv[]="
+        f"{shlex.join(P12_SERVICE_EXEC_ARGV)} ; ignore_errors=no ; "
+    )
+    exec_start = service["ExecStart"]
+    dynamic_exec_state = exec_start[len(expected_exec):] if exec_start.startswith(expected_exec) else ""
+    if (service["Id"] != UNIT or service["FragmentPath"] != str(P12_SERVICE_FRAGMENT)
+            or service["DropInPaths"] != "" or service["NeedDaemonReload"] != "no"
+            or service["LoadState"] != "loaded" or service["UnitFileState"] != "static"
+            or re.fullmatch(
+                r"start_time=\[[^\]\r\n]{1,128}\] stop_time=\[[^\]\r\n]{1,128}\] "
+                r"pid=[0-9]+ code=[A-Za-z_-]{1,32} status=-?[0-9]+ \}",
+                dynamic_exec_state,
+            ) is None):
+        raise EvidenceError("fixed P12 maintenance service properties are unsupported")
+    _p12_unit_fragment_sha256(P12_TIMER_FRAGMENT, P12_TIMER_FRAGMENT_SHA256)
+    _p12_unit_fragment_sha256(P12_SERVICE_FRAGMENT, P12_SERVICE_FRAGMENT_SHA256)
+
+
+def _timer_next_elapse_utc(value: str) -> datetime:
+    match = re.fullmatch(
+        r"(Mon|Tue|Wed|Thu|Fri|Sat|Sun) ([0-9]{4}-[0-9]{2}-[0-9]{2}) "
+        r"([0-9]{2}:[0-9]{2}:[0-9]{2}) ([A-Za-z0-9_+-]{1,16})",
+        value,
+    )
+    if match is None or match.group(4) not in {*time.tzname, "UTC", "GMT"}:
+        raise EvidenceError("maintenance timer deadline is unsupported")
+    try:
+        local_value = datetime.strptime(
+            f"{match.group(2)} {match.group(3)}", "%Y-%m-%d %H:%M:%S",
+        )
+        if local_value.strftime("%a") != match.group(1):
+            raise EvidenceError("maintenance timer weekday is invalid")
+        timestamp = time.mktime(local_value.timetuple())
+        result = datetime.fromtimestamp(timestamp, timezone.utc)
+        local_zone = datetime.fromtimestamp(timestamp).astimezone().tzname()
+    except (OverflowError, OSError, ValueError) as exc:
+        raise EvidenceError("maintenance timer deadline is invalid") from exc
+    if local_zone != match.group(4):
+        raise EvidenceError("maintenance timer timezone changed")
+    return result
+
+
+def _require_p12_timer_headroom(value: str) -> None:
+    deadline = _timer_next_elapse_utc(value)
+    if deadline - datetime.now(timezone.utc) <= timedelta(seconds=P12_TIMER_HEADROOM_SECONDS):
+        raise EvidenceError("fixed P12 maintenance timer has insufficient catch-up headroom")
+
+
 def _queued_jobs() -> list[dict[str, str]]:
     result = _run([SYSTEMCTL, "list-jobs", "--no-pager", "--all"], maximum=32 * 1024)
     if result.returncode != 0:
@@ -545,6 +777,123 @@ def _validate_transaction_context(
     if not isinstance(candidate_source_sha, str) or re.fullmatch(r"[0-9a-f]{40}", candidate_source_sha) is None:
         raise EvidenceError("release candidate source identity is invalid")
     return candidate_source_sha
+
+
+def _validate_p12_sidecar_only_context(
+    app_dir: Path,
+    current: str | None,
+    previous: str | None,
+    operation: dict[str, Any] | None,
+    systemd: dict[str, Any] | None,
+    systemd_sha: str | None,
+) -> dict[str, Any]:
+    """Validate the one committed P12 state with its retained systemd sidecar.
+
+    This is deliberately separate from the ordinary transaction validator:
+    the P12 install operation receipt was consumed by successful same-op
+    resume, while the exact companion remains until its signed disposition.
+    """
+    expected_app = Path(PRODUCTION_APP_DIR)
+    if app_dir != expected_app or operation is not None:
+        raise EvidenceError("release transaction receipt pair is incomplete")
+    if current != P12_RELEASE_SLUG or previous != P9_RELEASE_SLUG:
+        raise EvidenceError("release transaction pointers do not match the fixed P12 state")
+    if systemd is None or systemd_sha != P12_SIDECAR_SHA256:
+        raise EvidenceError("release systemd sidecar does not match the fixed P12 state")
+
+    shared = app_dir / "shared"
+    for name in (
+        ".release-operation.json", ".release-transaction.json", ".release-quiesce.json",
+        ".release-public-gate-reclose.json", ".migration-pending.json", ".migration-state.json",
+    ):
+        if os.path.lexists(shared / name):
+            raise EvidenceError("release transaction marker is present")
+
+    historical: list[dict[str, Any]] = []
+    try:
+        sidecar_helpers = runpy.run_path(
+            str(Path(__file__).resolve().with_name("platform_release_systemd_sidecar_disposition.py"))
+        )
+        validate_historical = sidecar_helpers["_validate_historical_orphaned_operation"]
+        validate_separation = sidecar_helpers["_validate_historical_release_separation"]
+        for item in shared.iterdir():
+            if item.name.startswith(".release-operation.orphaned-"):
+                historical.append(validate_historical(item, app_dir))
+            elif item.name != ".release-systemd-state.json" and item.name.startswith((
+                ".release-operation.", ".release-transaction.", ".release-quiesce.",
+                ".release-recovery-pending", ".release-public-gate-reclose.",
+                ".release-systemd-state.",
+            )):
+                raise EvidenceError("release transaction marker is present")
+            elif item.name.startswith((".migration-pending.", ".migration-state.")):
+                raise EvidenceError("migration state marker is present")
+        p12_path = app_dir / "releases" / P12_RELEASE_SLUG
+        p9_path = app_dir / "releases" / P9_RELEASE_SLUG
+        current_identity = _TRANSACTION_VALIDATOR["_quarantine_release_identity"](p12_path)
+        previous_identity = _TRANSACTION_VALIDATOR["_quarantine_release_identity"](p9_path)
+        if (current_identity is None or current_identity.get("source_sha") != P12_SOURCE_SHA
+                or current_identity.get("slug") != P12_RELEASE_SLUG
+                or previous_identity is None or previous_identity.get("source_sha") != P9_SOURCE_SHA
+                or previous_identity.get("slug") != P9_RELEASE_SLUG):
+            raise EvidenceError("release pointer target identity does not match the fixed P12 state")
+        validate_separation(historical, p12_path, p9_path)
+
+        sidecar_path = shared / ".release-systemd-state.json"
+        sidecar_meta = sidecar_path.lstat()
+        if (
+            not stat.S_ISREG(sidecar_meta.st_mode)
+            or stat.S_ISLNK(sidecar_meta.st_mode)
+            or sidecar_meta.st_uid != 0
+            or sidecar_meta.st_gid != 0
+            or sidecar_meta.st_nlink != 1
+            or stat.S_IMODE(sidecar_meta.st_mode) != 0o600
+            or sidecar_meta.st_size != P12_SIDECAR_SIZE
+        ):
+            raise EvidenceError("release systemd sidecar metadata is unsafe")
+        validated_sidecar, validated_sidecar_sha = _read_receipt(sidecar_path)
+        canonical_sidecar = _SYSTEMD_RECEIPT_VALIDATOR["_read_receipt"](sidecar_path)
+        after = sidecar_path.lstat()
+        if ((sidecar_meta.st_dev, sidecar_meta.st_ino, sidecar_meta.st_size, sidecar_meta.st_mtime_ns)
+                != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)):
+            raise EvidenceError("release systemd sidecar changed during validation")
+        if (validated_sidecar_sha != P12_SIDECAR_SHA256
+                or validated_sidecar != systemd or canonical_sidecar != systemd):
+            raise EvidenceError("release systemd sidecar content changed")
+        if (
+            systemd.get("operation") != "rollback"
+            or systemd.get("operation_id") != P12_INSTALL_OPERATION_ID
+            or systemd.get("app_dir") != str(app_dir)
+            or systemd.get("current_before") != str(p9_path)
+            or systemd.get("current_before_identity") != {
+                "dev": previous_identity["dev"], "ino": previous_identity["ino"],
+            }
+        ):
+            raise EvidenceError("release systemd sidecar binding does not match P12")
+        previous_before = systemd.get("previous_before")
+        if (not isinstance(previous_before, str) or not Path(previous_before).is_absolute()
+                or Path(previous_before).parent != app_dir / "releases"):
+            raise EvidenceError("release systemd sidecar predecessor binding is invalid")
+        historical_previous = _TRANSACTION_VALIDATOR["_quarantine_release_identity"](Path(previous_before))
+        if (historical_previous is None or Path(previous_before).name in {P12_RELEASE_SLUG, P9_RELEASE_SLUG}
+                or systemd.get("previous_before_identity") != {
+                    "dev": historical_previous["dev"], "ino": historical_previous["ino"],
+                }):
+            raise EvidenceError("release systemd sidecar predecessor identity changed")
+        expected_helpers = _SYSTEMD_RECEIPT_VALIDATOR["_helper_digests"](p9_path)
+        if systemd.get("helper_digests") != {"current_before": expected_helpers}:
+            raise EvidenceError("release systemd sidecar helper binding changed")
+    except EvidenceError:
+        raise
+    except Exception as exc:
+        raise EvidenceError("fixed P12 systemd sidecar state is unavailable") from exc
+
+    return {
+        "candidate_release": str(p12_path),
+        "candidate_identity": {"dev": current_identity["dev"], "ino": current_identity["ino"]},
+        "candidate_source_sha": P12_SOURCE_SHA,
+        "peer": P9_RELEASE_SLUG,
+        "peer_identity": {"dev": previous_identity["dev"], "ino": previous_identity["ino"]},
+    }
 
 
 def _cgroup_members(control_group: str) -> list[int]:
@@ -912,7 +1261,14 @@ def capture(
     previous = _pointer(app_dir, "previous")
     operation, operation_sha = _read_receipt(app_dir / "shared/.release-operation.json")
     systemd, systemd_sha = _read_receipt(app_dir / "shared/.release-systemd-state.json")
-    candidate_source_sha = _validate_transaction_context(app_dir, current, previous, operation, systemd)
+    p12_state: dict[str, Any] | None = None
+    if operation is None and systemd is not None:
+        p12_state = _validate_p12_sidecar_only_context(
+            app_dir, current, previous, operation, systemd, systemd_sha,
+        )
+        candidate_source_sha = P12_SOURCE_SHA
+    else:
+        candidate_source_sha = _validate_transaction_context(app_dir, current, previous, operation, systemd)
     try:
         host_id = Path("/etc/machine-id").read_text(encoding="ascii").strip()
     except OSError as exc:
@@ -924,12 +1280,26 @@ def capture(
     jobs = _queued_jobs()
     pids = _cgroup_members(unit["ControlGroup"])
     journal = _journal()
+    timer_next_elapse = None
     if unit["ActiveState"] != "failed":
         raise EvidenceError("maintenance service is not in the observed failed state")
     if not INVOCATION_ID.fullmatch(unit["InvocationID"]) or unit["InvocationID"] == "0" * 32:
         raise EvidenceError("maintenance service invocation identity is unavailable")
+    if p12_state is not None:
+        _require_p12_timer_contract()
+        timer_next_elapse = _timer_next_elapse()
+        _require_p12_timer_headroom(timer_next_elapse)
+        if (
+            any(unit.get(key) != value for key, value in P12_FAILED_UNIT.items())
+            or timer.get("ActiveState") != "active"
+            or timer.get("SubState") != "waiting"
+            or timer.get("UnitFileState") != "enabled"
+            or jobs
+            or pids
+        ):
+            raise EvidenceError("fixed P12 maintenance failure state is not idle and eligible")
     payload = {
-        "schema": 2,
+        "schema": 3 if p12_state is not None else 2,
         "kind": "maintenance_failure_evidence",
         "source_sha": source_sha,
         "bundle_sha256": bundle_sha,
@@ -945,13 +1315,19 @@ def capture(
             "transaction_state": "idle" if operation is None else "recovery_restored",
             "operation_sha256": operation_sha,
             "systemd_sha256": systemd_sha,
-            "operation_id": operation.get("operation_id") if operation else None,
-            "operation": operation.get("operation") if operation else None,
-            "phase": operation.get("phase") if operation else None,
-            "candidate_release": operation.get("candidate_release") if operation else None,
-            "candidate_identity": operation.get("candidate_identity") if operation else None,
+            "operation_id": (
+                P12_INSTALL_OPERATION_ID if p12_state else operation.get("operation_id") if operation else None
+            ),
+            "operation": "p12_sidecar_only" if p12_state else operation.get("operation") if operation else None,
+            "phase": "committed-resume" if p12_state else operation.get("phase") if operation else None,
+            "candidate_release": (
+                p12_state["candidate_release"] if p12_state else operation.get("candidate_release") if operation else None
+            ),
+            "candidate_identity": (
+                p12_state["candidate_identity"] if p12_state else operation.get("candidate_identity") if operation else None
+            ),
             "candidate_source_sha": candidate_source_sha,
-            "peer": operation.get("peer") if operation else None,
+            "peer": p12_state["peer"] if p12_state else operation.get("peer") if operation else None,
             "companion_present": systemd is not None,
         },
         "unit": unit,
@@ -960,6 +1336,9 @@ def capture(
         "cgroup_pids": pids,
         "journal": journal,
     }
+    if p12_state is not None:
+        payload["receipts"]["peer_identity"] = p12_state["peer_identity"]
+        payload["timer_next_elapse"] = timer_next_elapse
     raw = (json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
     expected_output = _durable_evidence_path(
         app_dir, source_sha, capture_run_id, capture_run_attempt, create=True,
@@ -973,11 +1352,14 @@ def capture(
 def _receipt_evidence_is_valid(receipts: object, app_dir: object) -> bool:
     if not isinstance(receipts, dict) or not isinstance(app_dir, str):
         return False
-    if set(receipts) != {
+    common_keys = {
         "transaction_state", "operation_sha256", "systemd_sha256", "operation_id",
         "operation", "phase", "candidate_release", "candidate_identity",
         "candidate_source_sha", "peer", "companion_present",
-    }:
+    }
+    state = receipts.get("transaction_state")
+    expected_keys = common_keys | ({"peer_identity"} if state == "p12_sidecar_only" else set())
+    if set(receipts) != expected_keys:
         return False
     if receipts.get("transaction_state") == "idle":
         return all(
@@ -988,6 +1370,33 @@ def _receipt_evidence_is_valid(receipts: object, app_dir: object) -> bool:
                 "candidate_source_sha", "peer",
             )
         ) and receipts.get("companion_present") is False
+    if receipts.get("transaction_state") == "p12_sidecar_only":
+        candidate_identity = receipts.get("candidate_identity")
+        peer_identity = receipts.get("peer_identity")
+        return (
+            app_dir == PRODUCTION_APP_DIR
+            and receipts.get("operation_sha256") is None
+            and receipts.get("systemd_sha256") == P12_SIDECAR_SHA256
+            and receipts.get("operation_id") == P12_INSTALL_OPERATION_ID
+            and receipts.get("operation") == "p12_sidecar_only"
+            and receipts.get("phase") == "committed-resume"
+            and receipts.get("candidate_release") == str(Path(app_dir) / "releases" / P12_RELEASE_SLUG)
+            and receipts.get("candidate_source_sha") == P12_SOURCE_SHA
+            and receipts.get("peer") == P9_RELEASE_SLUG
+            and receipts.get("companion_present") is True
+            and isinstance(candidate_identity, dict)
+            and set(candidate_identity) == {"dev", "ino"}
+            and type(candidate_identity.get("dev")) is int
+            and candidate_identity["dev"] >= 0
+            and type(candidate_identity.get("ino")) is int
+            and candidate_identity["ino"] > 0
+            and isinstance(peer_identity, dict)
+            and set(peer_identity) == {"dev", "ino"}
+            and type(peer_identity.get("dev")) is int
+            and peer_identity["dev"] >= 0
+            and type(peer_identity.get("ino")) is int
+            and peer_identity["ino"] > 0
+        )
     if receipts.get("transaction_state") != "recovery_restored":
         return False
     candidate_identity = receipts.get("candidate_identity")
@@ -1044,12 +1453,13 @@ def _validate_evidence(
     if hashlib.sha256(raw).hexdigest() != expected_sha:
         raise EvidenceError("maintenance evidence digest does not match")
     value = _strict_json(raw, label="maintenance evidence")
-    expected_keys = {
+    base_keys = {
         "schema", "kind", "source_sha", "bundle_sha256", "capture_run_id",
         "capture_run_attempt", "security_run_id", "security_run_attempt",
         "host_id_sha256", "captured_at_utc", "app_dir", "pointers", "receipts",
         "unit", "timer", "queued_jobs", "cgroup_pids", "journal",
     }
+    expected_keys = base_keys | ({"timer_next_elapse"} if value.get("schema") == 3 else set())
     run_id_pattern = re.compile(r"^[1-9][0-9]{0,31}$")
     try:
         host_id = Path("/etc/machine-id").read_text(encoding="ascii").strip()
@@ -1057,7 +1467,8 @@ def _validate_evidence(
         raise EvidenceError("production host identity is unavailable") from exc
     if (
         set(value) != expected_keys
-        or value.get("schema") != 2
+        or type(value.get("schema")) is not int
+        or value.get("schema") not in {2, 3}
         or value.get("kind") != "maintenance_failure_evidence"
         or value.get("source_sha") != source_sha
         or value.get("bundle_sha256") != bundle_sha
@@ -1078,12 +1489,6 @@ def _validate_evidence(
         or not isinstance(value.get("pointers"), dict)
         or set(value["pointers"]) != {"current", "previous"}
         or not isinstance(value.get("receipts"), dict)
-        or set(value["receipts"]) != {
-            "transaction_state",
-            "operation_sha256", "systemd_sha256", "operation_id", "operation", "phase",
-            "candidate_release", "candidate_identity", "candidate_source_sha", "peer",
-            "companion_present",
-        }
         or not _receipt_evidence_is_valid(value.get("receipts"), value.get("app_dir"))
         or not isinstance(value.get("unit"), dict)
         or not isinstance(value.get("timer"), dict)
@@ -1107,6 +1512,25 @@ def _validate_evidence(
         or any(type(pid) is not int or pid < 0 for pid in value["cgroup_pids"])
     ):
         raise EvidenceError("maintenance evidence does not authorize reset")
+    if value["receipts"].get("transaction_state") == "p12_sidecar_only":
+        if (
+            value.get("schema") != 3
+            or value["pointers"] != {"current": P12_RELEASE_SLUG, "previous": P9_RELEASE_SLUG}
+            or any(value["unit"].get(key) != expected for key, expected in P12_FAILED_UNIT.items())
+            or value["timer"].get("ActiveState") != "active"
+            or value["timer"].get("SubState") != "waiting"
+            or value["timer"].get("UnitFileState") != "enabled"
+            or value["queued_jobs"]
+            or value["cgroup_pids"]
+        ):
+            raise EvidenceError("fixed P12 maintenance evidence does not authorize reset")
+        _require_p12_timer_contract()
+        timer_next_elapse = value.get("timer_next_elapse")
+        if not isinstance(timer_next_elapse, str):
+            raise EvidenceError("fixed P12 maintenance timer deadline is unavailable")
+        _require_p12_timer_headroom(timer_next_elapse)
+    elif value.get("schema") != 2:
+        raise EvidenceError("ordinary maintenance evidence schema is invalid")
     return value
 
 
@@ -1114,7 +1538,7 @@ def reset_failed(
     *, app_dir: Path, source_sha: str, bundle_sha: str, evidence: Path, evidence_sha: str,
     capture_run_id: str, capture_run_attempt: str,
     security_run_id: str, security_run_attempt: str,
-) -> None:
+) -> dict[str, Any]:
     if os.geteuid() != 0:
         raise EvidenceError("maintenance reset requires root")
     expected_evidence = _durable_evidence_path(
@@ -1135,18 +1559,46 @@ def reset_failed(
     receipts = evidence_value["receipts"]
     if current_operation_sha != receipts.get("operation_sha256") or current_systemd_sha != receipts.get("systemd_sha256"):
         raise EvidenceError("release receipts changed after evidence capture")
-    if receipts.get("transaction_state") == "idle":
+    if receipts.get("transaction_state") == "p12_sidecar_only":
+        p12_state = _validate_p12_sidecar_only_context(
+            app_dir, evidence_value["pointers"].get("current"),
+            evidence_value["pointers"].get("previous"), current_operation,
+            current_systemd, current_systemd_sha,
+        )
+        if (
+            p12_state["candidate_release"] != receipts.get("candidate_release")
+            or p12_state["candidate_identity"] != receipts.get("candidate_identity")
+            or p12_state["candidate_source_sha"] != receipts.get("candidate_source_sha")
+            or p12_state["peer"] != receipts.get("peer")
+            or p12_state["peer_identity"] != receipts.get("peer_identity")
+        ):
+            raise EvidenceError("fixed P12 release identity changed after evidence capture")
+        candidate_source_sha = P12_SOURCE_SHA
+    elif receipts.get("transaction_state") == "idle":
         if current_operation is not None or current_systemd is not None:
             raise EvidenceError("release transaction receipt presence changed")
+        candidate_source_sha = _validate_transaction_context(
+            app_dir, evidence_value["pointers"].get("current"),
+            evidence_value["pointers"].get("previous"), current_operation, current_systemd,
+        )
     elif current_operation is None or (current_systemd is not None) != receipts.get("companion_present"):
         raise EvidenceError("release transaction receipt presence changed")
-    candidate_source_sha = _validate_transaction_context(
-        app_dir, evidence_value["pointers"].get("current"),
-        evidence_value["pointers"].get("previous"), current_operation, current_systemd,
-    )
+    else:
+        candidate_source_sha = _validate_transaction_context(
+            app_dir, evidence_value["pointers"].get("current"),
+            evidence_value["pointers"].get("previous"), current_operation, current_systemd,
+        )
     if candidate_source_sha != receipts.get("candidate_source_sha"):
         raise EvidenceError("release candidate source changed after evidence capture")
     timer_expected = evidence_value["timer"]
+    p12_timer_guard = receipts.get("transaction_state") == "p12_sidecar_only"
+    timer_next_elapse = evidence_value.get("timer_next_elapse") if p12_timer_guard else None
+    if p12_timer_guard:
+        _require_p12_timer_contract()
+        if (not isinstance(timer_next_elapse, str)
+                or _timer_next_elapse() != timer_next_elapse):
+            raise EvidenceError("fixed P12 maintenance timer deadline changed after capture")
+        _require_p12_timer_headroom(timer_next_elapse)
     timer_was_active = timer_expected["ActiveState"] == "active"
     timer_was_enabled = timer_expected["UnitFileState"] == "enabled"
     timer_unchanged_stopped = not timer_was_active and timer_expected["ActiveState"] == "inactive" and timer_expected["UnitFileState"] in {"disabled", "masked"}
@@ -1197,21 +1649,26 @@ def reset_failed(
     if acknowledgement["phase"] == "complete":
         unit = _systemd_properties(UNIT)
         timer = _systemd_properties(TIMER)
+        if p12_timer_guard:
+            _require_p12_timer_contract()
         if (
             unit != acknowledgement["post_reset_unit"]
             or not _reset_postcondition(unit, acknowledgement["unit"])
             or (timer_was_active and not _timer_snapshot_matches(timer, timer_expected, active=True))
             or (not timer_was_active and timer != timer_expected)
+            or (p12_timer_guard and _timer_next_elapse() != timer_next_elapse)
         ):
             raise EvidenceError("completed maintenance acknowledgement state changed")
-        return
+        return evidence_value
 
     try:
         unit = _systemd_properties(UNIT)
         timer = _systemd_properties(TIMER)
         jobs = _queued_jobs()
         pids = _cgroup_members(unit["ControlGroup"])
-        if jobs or pids:
+        if jobs or pids or (p12_timer_guard and (
+            timer != timer_expected or _timer_next_elapse() != timer_next_elapse
+        )):
             raise EvidenceError("maintenance reset preconditions changed")
         if acknowledgement["phase"] == "reset_pending" and _reset_postcondition(unit, acknowledgement["unit"]):
             acknowledgement["phase"] = "unit_reset"
@@ -1226,8 +1683,10 @@ def reset_failed(
             raise EvidenceError("maintenance failed invocation changed before acknowledgement")
 
         if acknowledgement["phase"] == "prepared":
+            if p12_timer_guard:
+                _require_p12_timer_contract()
             timer = _systemd_properties(TIMER)
-            if timer_was_active:
+            if timer_was_active and not p12_timer_guard:
                 if _timer_snapshot_matches(timer, timer_expected, active=True):
                     result = _run([SYSTEMCTL, "stop", TIMER], maximum=4096)
                     if result.returncode != 0:
@@ -1249,13 +1708,19 @@ def reset_failed(
                 or unit["MainPID"] != "0"
                 or jobs
                 or pids
-                or (timer_was_active and not _timer_snapshot_matches(timer, timer_expected, active=False))
+                or (p12_timer_guard and (
+                    timer != timer_expected or _timer_next_elapse() != timer_next_elapse
+                ))
+                or (timer_was_active and not p12_timer_guard
+                    and not _timer_snapshot_matches(timer, timer_expected, active=False))
                 or (not timer_was_active and timer != timer_expected)
             ):
                 raise EvidenceError("maintenance reset preconditions changed")
             acknowledgement["phase"] = "reset_pending"
             _write_acknowledgement(acknowledgement_path, acknowledgement, create=False)
             reset_result = _run([SYSTEMCTL, "reset-failed", UNIT], maximum=4096)
+            if p12_timer_guard:
+                _require_p12_timer_contract()
             unit_after = _systemd_properties(UNIT)
             jobs_after = _queued_jobs()
             pids_after = _cgroup_members(unit_after["ControlGroup"])
@@ -1267,7 +1732,7 @@ def reset_failed(
             acknowledgement["post_reset_unit"] = unit_after
             _write_acknowledgement(acknowledgement_path, acknowledgement, create=False)
     finally:
-        if timer_was_active:
+        if timer_was_active and not p12_timer_guard:
             timer_now = _systemd_properties(TIMER)
             if _timer_snapshot_matches(timer_now, timer_expected, active=False):
                 restore = _run([SYSTEMCTL, "start", TIMER], maximum=4096)
@@ -1276,8 +1741,19 @@ def reset_failed(
                     raise EvidenceError("maintenance timer restoration failed")
             elif not _timer_snapshot_matches(timer_now, timer_expected, active=True):
                 raise EvidenceError("maintenance timer restoration state is unsafe")
+        elif p12_timer_guard:
+            _require_p12_timer_contract()
+            timer_now = _systemd_properties(TIMER)
+            if (not _timer_snapshot_matches(timer_now, timer_expected, active=True)
+                    or _timer_next_elapse() != timer_next_elapse):
+                raise EvidenceError("fixed P12 maintenance timer changed during acknowledgement")
 
-    if acknowledgement["phase"] == "unit_reset" and timer_was_active:
+    if p12_timer_guard:
+        _require_p12_timer_contract()
+        if (_systemd_properties(TIMER) != timer_expected
+                or _timer_next_elapse() != timer_next_elapse):
+            raise EvidenceError("fixed P12 maintenance timer changed after acknowledgement")
+    elif acknowledgement["phase"] == "unit_reset" and timer_was_active:
         timer = _systemd_properties(TIMER)
         if not _timer_snapshot_matches(timer, timer_expected, active=True):
             raise EvidenceError("maintenance timer restoration is incomplete")
@@ -1285,6 +1761,7 @@ def reset_failed(
         raise EvidenceError("maintenance timer state changed")
     acknowledgement["phase"] = "complete"
     _write_acknowledgement(acknowledgement_path, acknowledgement, create=False)
+    return evidence_value
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -1327,7 +1804,7 @@ def main(argv: list[str] | None = None) -> int:
                 security_run_id=args.security_run_id,
                 security_run_attempt=args.security_run_attempt,
             )
-            print(
+            marker = (
                 "MAINTENANCE_EVIDENCE schema=1 status=captured "
                 f"evidence_sha256={digest} service_state=failed invocation_bound=true "
                 f"timer_active={str(payload['timer']['ActiveState'] == 'active').lower()} "
@@ -1336,8 +1813,14 @@ def main(argv: list[str] | None = None) -> int:
                 f"cgroup_member_count={len(payload['cgroup_pids'])} "
                 "host_bound=true historical_cause=unknown"
             )
+            if payload["receipts"]["transaction_state"] == "p12_sidecar_only":
+                marker += (
+                    f" transaction_state=p12_sidecar_only sidecar_sha256={P12_SIDECAR_SHA256}"
+                    " timer_catchup_guard=passed"
+                )
+            print(marker)
             return 0
-        reset_failed(
+        reset_evidence = reset_failed(
             app_dir=args.app_dir, source_sha=args.source_sha, bundle_sha=args.bundle_sha,
             evidence=_durable_evidence_path(
                 args.app_dir, args.source_sha, args.capture_run_id,
@@ -1348,7 +1831,13 @@ def main(argv: list[str] | None = None) -> int:
             security_run_id=args.security_run_id,
             security_run_attempt=args.security_run_attempt,
         )
-        print("MAINTENANCE_RESET schema=1 status=complete mode=current_state_acknowledgement unit=deadlock-maintenance.service")
+        marker = "MAINTENANCE_RESET schema=1 status=complete mode=current_state_acknowledgement unit=deadlock-maintenance.service"
+        if reset_evidence["receipts"]["transaction_state"] == "p12_sidecar_only":
+            marker += (
+                f" transaction_state=p12_sidecar_only sidecar_sha256={P12_SIDECAR_SHA256}"
+                " timer_catchup_guard=passed"
+            )
+        print(marker)
         return 0
     except Exception as exc:
         diagnostic_written = False

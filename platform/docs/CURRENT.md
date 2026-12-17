@@ -2,7 +2,7 @@
 
 - Status: Active source of current production state
 - Owner: Platform maintainers
-- Last reviewed: 2026-12-15
+- Last reviewed: 2026-12-17
 
 Read this page for live pins, pending release work, open QA gates and hard
 operational limits. Product contracts, procedures and detailed run evidence
@@ -10,21 +10,19 @@ belong in the linked owner documents below.
 
 ## Live and pending state
 
-- Production serves source `1b3b150bd0b6ff2f68b5a78e05b15715ed9ab91c` in
-  release `gha-49409072065-1-1b3b150bd0b6`. Exact-SHA Security
-  `49398653773/1`, backup `49405373632`, AUTO `49401014228/2`, and preflight
-  `49407023708` passed. The deploy child `49409072065/1` ended with
-  `remote_failed_without_marker`, so GitHub recorded no successful deploy
-  receipt. Independently verified host evidence shows this P opened and
-  committed: the public gate opened at `2026-12-14 22:49:49 UTC` after close
-  at `22:47:27 UTC`; all 14 host checks and 33 pre-open checks passed, `current`
-  resolves to P, `previous` is e587, services are active, `GET /` returns 200,
-  and no release transaction remains; the run's candidate diagnostic sidecars
-  are absent. The workflow marker cause remains
-  unresolved. Do not replay deployment, open/close the gate, or roll back this
-  committed release. No production recovery is pending. Before a later release,
-  the release owner should resolve the workflow marker discrepancy from any
-  retained source-bound evidence; do not infer a cause from the live state.
+- Production `current` is P12 source
+  `58834e2eb0c37330e61b5fdab78aac9f7a1d539e`, release
+  `gha-49951423152-1-58834e2eb0c3`; `previous` is P9 source
+  `7e816824bda2cbe713f047c9b6273a0f47d8a8c`, release
+  `gha-49858464650-1-7e8168244bda`. P12 became current through the documented
+  same-operation high-level resume after the deployment child
+  `49951423152/1` failed during activation. That original GitHub deployment
+  conclusion remains failed: it has no successful deployment receipt, and its
+  automatic post-deploy QA handoff was skipped. Do not treat the resume as a
+  repaired workflow conclusion or as deployment/QA credit. Before any further
+  production action, follow the runbook's read-only transaction, pointer,
+  receipt and health checks; do not assume recovery markers or pending state
+  are absent. See the [deployment runbook](deployment-runbook.md#release-state-activation-and-recovery).
 - The separately installed shared host-tools generation is
   `968017b49ddbd8b7acef64ab3cb6a94fc18b2c98` (C968). P pins its exact
   43-member closure; the pin file SHA-256 is
@@ -61,11 +59,11 @@ belong in the linked owner documents below.
 
 ## QA and cleanup gates
 
-- For active P, CI passed all 10 target journeys, the E suite and compatibility
-  checks. Host acceptance passed all 14 checks and the 33-check pre-open smoke;
-  post-open host verification proves P serves with the public gate opened. The
-  missing GitHub deploy receipt remains unresolved separately from this live
-  host state.
+- For P12, the original CI deployment run failed and automatic post-deploy QA
+  did not run. The same-operation resume established the P12/P9 live pointer
+  pair, but does not supply the missing deployment receipt or QA evidence.
+  Follow the signed recovery and active-release verification procedures before
+  assigning any further release or QA credit.
 - After successful roster provisioning, the deployed release includes
   automatic exact cleanup for a confirmed terminal Public failure and
   preserves the fixed browser-output protocol.

@@ -49,6 +49,7 @@ ARCHIVE_ROOT = Path("shared/recovery-dispositions/systemd-sidecars")
 PENDING_DISPOSITION_NAME = ".disposition.json.pending"
 MAX_SIDECAR_BYTES = 64 * 1024
 MAX_RECEIPT_BYTES = 32 * 1024
+PINNED_HOST_TOOLS_SHA = "5bb288d96229b04415ebce99ecc2f91b137e5fb8"
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
 DECIMAL = re.compile(r"^[1-9][0-9]{0,31}$")
@@ -74,6 +75,7 @@ FAILURE_REASONS = frozenset({
     "file_unavailable", "gate_evidence_digest", "gate_proof_binding", "incident_binding",
     "loopback_health", "migration_pending", "nginx_config_probe", "noreplace_unavailable",
     "opened_gate_identity", "opened_gate_json", "opened_gate_validation",
+    "candidate_host_proof_service_config_unavailable",
     "production_context", "public_health", "recovery_run_identity", "release_pair",
     "release_pointer", "root_required", "runtime_health", "service_probe",
     "sidecar_helper_binding", "sidecar_helper_manifest", "sidecar_identity_schema",
@@ -170,11 +172,11 @@ def _canonical(value: dict[str, Any]) -> bytes:
 
 
 def _read_pinned(path: Path, *, digest: str | None, limit: int, mode: int = 0o600,
-                 allow_empty: bool = False) -> tuple[bytes, os.stat_result]:
+                 allow_empty: bool = False, owner_uid: int = 0, owner_gid: int = 0) -> tuple[bytes, os.stat_result]:
     try:
         before = path.lstat()
         if (not stat.S_ISREG(before.st_mode) or stat.S_IMODE(before.st_mode) != mode
-                or before.st_uid != 0 or before.st_gid != 0 or before.st_nlink != 1
+                or before.st_uid != owner_uid or before.st_gid != owner_gid or before.st_nlink != 1
                 or before.st_size < 0 or (before.st_size == 0 and not allow_empty)
                 or before.st_size > limit):
             _fail("file_metadata")
@@ -315,22 +317,27 @@ def _verify_gate(app: Path) -> dict[str, Any]:
         candidate_sha = gate.get("candidate_ci_receipt_sha256")
         if candidate_sha != CANDIDATE_CI_RECEIPT_SHA256:
             _fail("candidate_receipt_binding")
-        module_path = Path(__file__).resolve().with_name("platform_candidate_acceptance_receipt.py")
+        module_path = _verified_installed_candidate_receipt(app)
         import runpy
         verify = runpy.run_path(str(module_path))["verify_opened_gate"]
         baseline_source_sha = baseline.get("source_sha")
         if (not isinstance(baseline_source_sha, str) or len(baseline_source_sha) != 40
                 or not baseline_source_sha.startswith(BASELINE_RELEASE_SLUG.rsplit("-", 1)[1])):
             _fail("baseline_receipt_binding")
-        result = verify(
-            app_dir=app, source_sha=SOURCE_SHA, release_slug=RELEASE_SLUG,
-            archive_sha256=CANDIDATE_ARTIFACT_SHA256,
-            candidate_receipt_sha256=CANDIDATE_CI_RECEIPT_SHA256,
-            baseline_source_sha=baseline_source_sha, baseline_release_slug=BASELINE_RELEASE_SLUG,
-            baseline_archive_sha256=baseline.get("artifact_sha256"),
-            baseline_receipt_sha256=BASELINE_CI_RECEIPT_SHA256,
-            baseline_compatibility_receipt_sha256=BASELINE_COMPATIBILITY_SHA256,
-        )
+        try:
+            result = verify(
+                app_dir=app, source_sha=SOURCE_SHA, release_slug=RELEASE_SLUG,
+                archive_sha256=CANDIDATE_ARTIFACT_SHA256,
+                candidate_receipt_sha256=CANDIDATE_CI_RECEIPT_SHA256,
+                baseline_source_sha=baseline_source_sha, baseline_release_slug=BASELINE_RELEASE_SLUG,
+                baseline_archive_sha256=baseline.get("artifact_sha256"),
+                baseline_receipt_sha256=BASELINE_CI_RECEIPT_SHA256,
+                baseline_compatibility_receipt_sha256=BASELINE_COMPATIBILITY_SHA256,
+            )
+        except DispositionError:
+            raise
+        except Exception:
+            _fail("candidate_host_proof_service_config_unavailable")
     except DispositionError:
         raise
     except Exception:
@@ -338,6 +345,62 @@ def _verify_gate(app: Path) -> dict[str, Any]:
     if result.get("operation_id") != GATE_OPERATION_ID or result.get("state") != "opened":
         _fail("opened_gate_validation")
     return {"gate": gate, "stage_sha256": STAGE_SHA256, "host_proof_sha256": HOST_PROOF_SHA256}
+
+
+def _verified_installed_candidate_receipt(app: Path) -> Path:
+    """Resolve C19's pinned receipt verifier after verifying its whole closure."""
+    return _verified_installed_candidate_receipt_for_owner(app, owner_uid=0, owner_gid=0)
+
+
+def _verified_installed_candidate_receipt_for_owner(app: Path, *, owner_uid: int, owner_gid: int) -> Path:
+    """Test seam for a synthetic, nonprivileged installed-generation fixture."""
+    release = app / "releases" / RELEASE_SLUG
+    pin_path = release / "contracts" / "host_tools_pin.json"
+    try:
+        pin_raw, _ = _read_pinned(pin_path, digest=None, limit=256 * 1024, mode=0o644,
+                                  owner_uid=owner_uid, owner_gid=owner_gid)
+        pin = _json(pin_raw, "opened_gate_validation")
+        if (set(pin) != {"schema", "repository", "host_tools_sha", "closure"}
+                or pin.get("schema") != 1 or pin.get("repository") != "StrayForest/old_sparky"
+                or pin.get("host_tools_sha") != PINNED_HOST_TOOLS_SHA
+                or not isinstance(pin.get("closure"), list) or len(pin["closure"]) != 43):
+            _fail("opened_gate_validation")
+        generation = app / "shared" / "host-tools" / PINNED_HOST_TOOLS_SHA
+        gm = generation.lstat()
+        if (not stat.S_ISDIR(gm.st_mode) or stat.S_ISLNK(gm.st_mode)
+                or gm.st_uid != owner_uid or gm.st_gid != owner_gid or gm.st_nlink != 2
+                or stat.S_IMODE(gm.st_mode) != 0o555):
+            _fail("opened_gate_validation")
+        expected: dict[str, tuple[int, str]] = {}
+        expected_paths: set[str] = set()
+        for item in pin["closure"]:
+            if (not isinstance(item, dict) or set(item) != {"mode", "path", "sha256"}
+                    or item["mode"] not in {0o644, 0o755}
+                    or not isinstance(item["path"], str)
+                    or not re.fullmatch(r"platform/tools/platform_[A-Za-z0-9_.-]+\.(?:py|sh)", item["path"])
+                    or not isinstance(item["sha256"], str) or not HEX64.fullmatch(item["sha256"])
+                    or item["path"] in expected_paths):
+                _fail("opened_gate_validation")
+            expected_paths.add(item["path"])
+            expected[Path(item["path"]).name] = (item["mode"], item["sha256"])
+        if "platform_candidate_acceptance_receipt.py" not in expected or "platform_workflow_remote_dispatch.py" not in expected:
+            _fail("opened_gate_validation")
+        actual_names = {p.name for p in generation.iterdir()}
+        if actual_names != set(expected) | {"manifest.json", "capabilities.txt"}:
+            _fail("opened_gate_validation")
+        for name, (source_mode, digest) in expected.items():
+            _read_pinned(generation / name, digest=digest, limit=4 * 1024 * 1024,
+                         mode=0o555 if source_mode == 0o755 else 0o444,
+                         owner_uid=owner_uid, owner_gid=owner_gid)
+        _read_pinned(generation / "manifest.json", digest=None, limit=128 * 1024, mode=0o444,
+                     owner_uid=owner_uid, owner_gid=owner_gid)
+        _read_pinned(generation / "capabilities.txt", digest=None, limit=16 * 1024, mode=0o444,
+                     owner_uid=owner_uid, owner_gid=owner_gid)
+        return generation / "platform_candidate_acceptance_receipt.py"
+    except DispositionError:
+        raise
+    except Exception:
+        _fail("opened_gate_validation")
 
 
 def _default_host_probe(app: Path) -> dict[str, bool]:
