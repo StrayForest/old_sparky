@@ -2364,7 +2364,7 @@ async function expectDecodedCandidateImage(image: ReturnType<Page["locator"]>): 
 }
 
 async function expectRenderedPublicPatch(page: Page, patch: PublicPatch): Promise<void> {
-  await settleCandidatePendingRscFetchesBeforeNavigation(page);
+  await settleCandidatePendingRscFetchesBeforeNavigation(page, true);
   await withCandidatePageDeparture(page, "navigation", () => page.goto(`/patches/${patch.id}`));
   await expect(page.locator(".patch-article")).toBeVisible();
   await expect(page.locator(".hero-title")).toHaveText(`${formatPatchTitle(patch.title)} - ${formatPatchDate(patch.published_at)}`);
@@ -2991,28 +2991,52 @@ function isCandidateSameOriginRscFetch(request: Request): boolean {
   }
 }
 
-async function settleCandidatePendingRscFetchesBeforeNavigation(page: Page): Promise<void> {
+async function settleCandidatePendingRscFetchesBeforeNavigation(
+  page: Page,
+  waitForStableBrowserFrames = false,
+): Promise<void> {
   const evidence = evidenceByContext.get(page.context());
   if (!evidence) throw new Error("Candidate browser policy was not installed.");
   const failuresBefore = evidence.policyRequestFailureCount;
   const deadline = Date.now() + 10_000;
+  let stableEmptyFrames = 0;
   while (true) {
     if (evidence.policyRequestFailureCount > failuresBefore) {
       throw new Error("Candidate route request failed before navigation.");
     }
     const pending = [...(evidence.inFlightRequestsByPage.get(page) ?? [])]
       .filter((request) => isCandidateSameOriginRscFetch(request));
-    if (pending.length === 0) return;
+    if (pending.length > 0) {
+      stableEmptyFrames = 0;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new Error("Candidate route RSC request did not settle before navigation.");
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          Promise.all(pending.map(async (request) => {
+            const response = await request.response();
+            if (!response || await response.finished() || request.failure()) {
+              throw new Error("Candidate route RSC request failed before navigation.");
+            }
+          })),
+          new Promise<never>((_resolve, reject) => {
+            timer = setTimeout(() => reject(new Error("Candidate route RSC request did not settle before navigation.")), remaining);
+          }),
+        ]);
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+      continue;
+    }
+
+    if (!waitForStableBrowserFrames) return;
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw new Error("Candidate route RSC request did not settle before navigation.");
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([
-        Promise.all(pending.map(async (request) => {
-          const response = await request.response();
-          if (!response || await response.finished() || request.failure()) {
-            throw new Error("Candidate route RSC request failed before navigation.");
-          }
+        page.evaluate(() => new Promise<void>((resolve) => {
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
         })),
         new Promise<never>((_resolve, reject) => {
           timer = setTimeout(() => reject(new Error("Candidate route RSC request did not settle before navigation.")), remaining);
@@ -3021,6 +3045,17 @@ async function settleCandidatePendingRscFetchesBeforeNavigation(page: Page): Pro
     } finally {
       if (timer !== undefined) clearTimeout(timer);
     }
+    if (evidence.policyRequestFailureCount > failuresBefore) {
+      throw new Error("Candidate route request failed before navigation.");
+    }
+    const pendingAfterFrames = [...(evidence.inFlightRequestsByPage.get(page) ?? [])]
+      .filter((request) => isCandidateSameOriginRscFetch(request));
+    if (pendingAfterFrames.length > 0) {
+      stableEmptyFrames = 0;
+      continue;
+    }
+    stableEmptyFrames += 1;
+    if (stableEmptyFrames >= 2) return;
   }
 }
 
@@ -3826,7 +3861,7 @@ test("candidate:public-content-rendering", async ({ page }, testInfo) => {
     state.failure = "not_requested";
     state.source_match = "unavailable";
   }
-  await settleCandidatePendingRscFetchesBeforeNavigation(page);
+  await settleCandidatePendingRscFetchesBeforeNavigation(page, true);
   const patchDocumentResponse = await withCandidatePageDeparture(
     page,
     "navigation",

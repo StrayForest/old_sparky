@@ -93,6 +93,8 @@ assert.match(rscFetchHelperSource, /await request\.response\(\)/u);
 assert.match(rscFetchHelperSource, /await response\.finished\(\)/u);
 assert.match(rscFetchHelperSource, /policyRequestFailureCount > failuresBefore/u);
 assert.match(rscFetchHelperSource, /Candidate route RSC request failed before navigation/u);
+assert.match(rscFetchHelperSource, /waitForStableBrowserFrames/u);
+assert.match(rscFetchHelperSource, /stableEmptyFrames >= 2/u);
 assert.match(candidateAcceptanceSource, /header\.site-header nav a\[href="\/tournaments"\]/u);
 assert.match(candidateAcceptanceSource, /tournamentNavigationLink\.click\(\)/u);
 assert.match(candidateAcceptanceSource, /settleCandidateRouteRscFetchBeforeNavigation\(page, tournamentNavigationLink, "\/tournaments"\)/u);
@@ -3339,6 +3341,65 @@ const createCandidateRequestCancellationTracker = Reporter.createCandidateReques
 assert.equal(typeof createCandidateRequestCancellationTracker, "function");
 
 const candidateOrigin = "https://candidate.local.test:8443";
+async function lateRscArrivalDuringBrowserFlushContract() {
+  const context = Object.freeze({ id: "late-rsc-context" });
+  let browserFlushes = 0;
+  const page = {
+    context: () => context,
+    evaluate: async (callback) => {
+      assert.match(String(callback), /requestAnimationFrame\(\(\) => requestAnimationFrame/u);
+      browserFlushes += 1;
+      if (browserFlushes === 1) inFlight.add(lateRequest);
+    },
+  };
+  const inFlight = new Set();
+  const evidence = {
+    policyRequestFailureCount: 0,
+    inFlightRequestsByPage: new Map([[page, inFlight]]),
+  };
+  let responseReads = 0;
+  let lateRequest;
+  lateRequest = {
+    url: () => `${candidateOrigin}/patches/fixed?_rsc=synthetic`,
+    method: () => "GET",
+    resourceType: () => "fetch",
+    headers: () => ({ rsc: "1" }),
+    response: async () => {
+      responseReads += 1;
+      return {
+        finished: async () => {
+          inFlight.delete(lateRequest);
+          return null;
+        },
+      };
+    },
+    failure: () => null,
+  };
+  const start = candidateAcceptanceSource.indexOf("function isCandidateRouteRscFetch(");
+  const end = candidateAcceptanceSource.indexOf("\nasync function settleCandidateRouteRscFetchBeforeNavigation", start);
+  assert.ok(start >= 0 && end > start, "candidate RSC drain source is present");
+  const compiled = typescript.transpileModule(candidateAcceptanceSource.slice(start, end), {
+    compilerOptions: { target: typescript.ScriptTarget.ES2022 },
+  }).outputText;
+  const createDrain = new Function(
+    "origin",
+    "evidenceByContext",
+    `${compiled}; return settleCandidatePendingRscFetchesBeforeNavigation;`,
+  );
+  const drain = createDrain(candidateOrigin, new Map([[context, evidence]]));
+
+  await drain(page, true);
+
+  assert.equal(browserFlushes, 3, "a late request is drained before two empty post-flush observations");
+  assert.equal(responseReads, 1, "the late RSC request reaches the existing response completion check");
+  assert.equal(inFlight.size, 0, "the ledger is empty when navigation may begin");
+  assert.equal(evidence.policyRequestFailureCount, 0, "the strict request failure counter is unchanged");
+
+  browserFlushes = 0;
+  await drain(page, false);
+  assert.equal(browserFlushes, 0, "the existing non-patch route drain keeps its prior no-layout-wait behavior");
+}
+
 const cancellationTracker = createCandidateRequestCancellationTracker(candidateOrigin);
 assert.equal(cancellationTracker.isRecognizedCancellation("chromium", "net::ERR_ABORTED"), true);
 assert.equal(cancellationTracker.isRecognizedCancellation("chromium", "ERR_ABORTED"), false);
@@ -3797,7 +3858,11 @@ async function candidateInviteFlightWaiterContract() {
   }), 5), false);
 }
 
-Promise.all([lifecycleCleanupHelperContract(), candidateInviteFlightWaiterContract()]).then(() => {
+Promise.all([
+  lifecycleCleanupHelperContract(),
+  candidateInviteFlightWaiterContract(),
+  lateRscArrivalDuringBrowserFlushContract(),
+]).then(() => {
   process.stdout.write("candidate-qa-reporter-contract: PASS\n");
 }).catch((error) => {
   process.stderr.write(`${error?.stack ?? error}\n`);
