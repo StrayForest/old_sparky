@@ -812,6 +812,9 @@ const requestLedgerHelperStart = candidateAcceptanceSource.indexOf("function sig
 const requestLedgerHelperEnd = candidateAcceptanceSource.indexOf("\nfunction candidateRequestTargetRelation", requestLedgerHelperStart);
 assert.ok(requestLedgerHelperStart >= 0 && requestLedgerHelperEnd > requestLedgerHelperStart);
 const requestLedgerHelperSource = candidateAcceptanceSource.slice(requestLedgerHelperStart, requestLedgerHelperEnd);
+const requestLedgerSignalEnd = candidateAcceptanceSource.indexOf("\nfunction waitForCandidateRequestLedgerChange", requestLedgerHelperStart);
+assert.ok(requestLedgerSignalEnd > requestLedgerHelperStart);
+const requestLedgerSignalSource = candidateAcceptanceSource.slice(requestLedgerHelperStart, requestLedgerSignalEnd);
 assert.match(rscFetchHelperSource, /requestUrl\.origin === new URL\(origin\)\.origin/u);
 assert.match(rscFetchHelperSource, /requestUrl\.pathname === pathname/u);
 assert.match(rscFetchHelperSource, /request\.method\(\) === "GET"/u);
@@ -825,7 +828,12 @@ assert.match(rscFetchHelperSource, /const deadline = startedAt \+ 10_000/u);
 assert.match(rscFetchHelperSource, /contextClosed/u);
 assert.doesNotMatch(pendingRscDrainSource, /request\.response\(\)|response\.finished\(\)/u);
 assert.match(requestLedgerHelperSource, /waiters\.add\(onChange\)/u);
-assert.match(requestLedgerHelperSource, /if \(!hasPending\(\)\) finish\(true\)/u);
+assert.match(requestLedgerHelperSource, /if \(!shouldWait\(\)\) finish\(true\)/u);
+const ledgerOnChangeSource = requestLedgerHelperSource.split("const onChange = (): void => {", 2)[1]?.split("\n    };", 1)[0] ?? "";
+assert.match(ledgerOnChangeSource, /if \(!shouldWait\(\)\) finish\(true\)/u,
+  "ledger signals only release a wait after the captured batch or a fatal guard changes");
+assert.match(requestLedgerHelperSource, /for \(const resolve of \[\.\.\.waiters\]\) resolve\(\)/u);
+assert.doesNotMatch(requestLedgerSignalSource, /requestLedgerWaitersByPage\.delete\(page\)/u);
 assert.match(requestLedgerHelperSource, /signalCandidateRequestLedgerChange\(evidence, page\)/u);
 const requestFinishedStart = candidateAcceptanceSource.indexOf('context.on("requestfinished", (request) => {');
 const requestFinishedEnd = candidateAcceptanceSource.indexOf('\n  context.on("requestfailed"', requestFinishedStart);
@@ -839,15 +847,21 @@ const requestFailedStart = candidateAcceptanceSource.indexOf('context.on("reques
 const requestFailedEnd = candidateAcceptanceSource.indexOf('\n  context.on("close"', requestFailedStart);
 assert.ok(requestFailedStart >= 0 && requestFailedEnd > requestFailedStart);
 const requestFailedSource = candidateAcceptanceSource.slice(requestFailedStart, requestFailedEnd);
-assert.ok(requestFailedSource.indexOf("evidence.rscRequestFailureCount =") < requestFailedSource.indexOf("if (expectedCancellation)"),
-  "RSC request failures remain fatal before the optional-cancellation policy branch");
+assert.ok(requestFailedSource.indexOf("recordCandidateRscDrainRequestFailure(evidence, request)")
+  < requestFailedSource.indexOf("isExpectedCancellation("),
+"the old same-page pending-snapshot failure rule runs before optional-cancellation return");
+assert.doesNotMatch(requestFailedSource, /rscRequestFailureCount|rscRequestFailureCounterOverflow/u,
+  "there is no context-global RSC failure counter that bypasses the cancellation classifier");
 const requestTrackingStart = candidateAcceptanceSource.indexOf("function trackCandidateRequestDiagnosticStart(");
 const requestTrackingEnd = candidateAcceptanceSource.indexOf("\nfunction finishCandidateRequestDiagnostic", requestTrackingStart);
 assert.ok(requestTrackingStart >= 0 && requestTrackingEnd > requestTrackingStart);
 const requestTrackingSource = candidateAcceptanceSource.slice(requestTrackingStart, requestTrackingEnd);
 assert.match(requestTrackingSource, /else if \(metadata\.sameOriginRscFetch\) \{\n\s+evidence\.rscRequestLedgerOverflowByPage\.add\(page\)/u);
-assert.match(requestFailedSource, /if \(evidence\.rscRequestFailureCount >= Number\.MAX_SAFE_INTEGER\)[\s\S]*rscRequestFailureCounterOverflow = true/u);
-assert.doesNotMatch(requestFailedSource, /Math\.min\(255, evidence\.rscRequestFailureCount/u);
+assert.doesNotMatch(requestTrackingSource, /pendingSnapshotRequests\.add/u,
+  "new starts cannot be retroactively added to an already captured pending batch");
+assert.match(candidateAcceptanceSource, /activeDrain\?\.pendingSnapshotRequests\.has\(request\)/u);
+assert.match(pendingRscDrainSource, /observation\.pendingSnapshotRequests\.add\(request\)/u);
+assert.match(pendingRscDrainSource, /pending\.some\(\(request\) => evidence\.inFlightRequestsByPage\.get\(page\)\?\.has\(request\)\)/u);
 assert.match(rscFetchHelperSource, /policyRequestFailureCount > failuresBefore/u);
 assert.match(rscFetchHelperSource, /Candidate route RSC request failed before navigation/u);
 assert.match(rscFetchHelperSource, /waitForStableBrowserFrames/u);
@@ -1218,6 +1232,7 @@ const rscDrainPayload = (overrides = {}) => ({
   journey: "candidate:anonymous-public-routes",
   checkpoint: "tournament_list_navigation",
   phase: "request_ledger",
+  abort_kind: "timeout",
   timeout_ms: 10_000,
   elapsed_ms: 10_000,
   initial_pending_count: 1,
@@ -1228,6 +1243,9 @@ const rscDrainPayload = (overrides = {}) => ({
   prefetch_hint_count: 1,
   terminal_event_count: 0,
   request_failure_count: 0,
+  policy_failure_count: 0,
+  policy_failures_truncated: false,
+  ledger_overflow: false,
   stable_empty_frames: 0,
   ...overrides,
 });
@@ -1253,6 +1271,11 @@ const invalidRscDrainEvents = [
   { title: rscDrainTitle, chunk: rscDrainLine(rscDrainPayload({ journey: "candidate:user-workflow" })) },
   { title: rscDrainTitle, chunk: rscDrainLine(rscDrainPayload({ checkpoint: "private-checkpoint" })) },
   { title: rscDrainTitle, chunk: rscDrainLine(rscDrainPayload({ phase: "private-phase" })) },
+  { title: rscDrainTitle, chunk: rscDrainLine(rscDrainPayload({ abort_kind: "private-abort" })) },
+  { title: rscDrainTitle, chunk: rscDrainLine(rscDrainPayload({ abort_kind: "request_failure", request_failure_count: 0 })) },
+  { title: rscDrainTitle, chunk: rscDrainLine(rscDrainPayload({ abort_kind: "policy_failure", policy_failure_count: 0 })) },
+  { title: rscDrainTitle, chunk: rscDrainLine(rscDrainPayload({ abort_kind: "policy_failure", policy_failures_truncated: "yes" })) },
+  { title: rscDrainTitle, chunk: rscDrainLine(rscDrainPayload({ abort_kind: "ledger_overflow", ledger_overflow: false })) },
   { title: rscDrainTitle, chunk: rscDrainLine(rscDrainPayload({ timeout_ms: 10_001 })) },
   { title: rscDrainTitle, chunk: rscDrainLine(rscDrainPayload({ current_pending_count: 2 })) },
   { title: rscDrainTitle, chunk: rscDrainLine(rscDrainPayload({ body_pending_count: 2 })) },
@@ -1278,11 +1301,55 @@ assert.equal(rscDrainReport.status, "failed");
 const safeRscDrainLines = reporterOutput.split("\n")
   .filter((line) => line.startsWith("[candidate-rsc-drain-diagnostic-safe]"));
 assert.deepEqual(safeRscDrainLines, [
-  "[candidate-rsc-drain-diagnostic-safe] journey=candidate:anonymous-public-routes@desktop-chromium project=desktop-chromium browser=chromium checkpoint=tournament_list_navigation phase=request_ledger elapsed_ms=10000 timeout_ms=10000 pending_start=1 pending_current=1 observed=1 response_headers=1 body_pending=1 prefetch_hint=1 terminal_events=0 request_failures=0 stable_empty_frames=0",
-  "[candidate-rsc-drain-diagnostic-safe] journey=candidate:anonymous-public-routes@desktop-chromium project=desktop-chromium browser=chromium checkpoint=tournament_list_navigation phase=browser_frames elapsed_ms=10000 timeout_ms=10000 pending_start=1 pending_current=0 observed=1 response_headers=1 body_pending=0 prefetch_hint=0 terminal_events=1 request_failures=0 stable_empty_frames=1",
+  "[candidate-rsc-drain-diagnostic-safe] journey=candidate:anonymous-public-routes@desktop-chromium project=desktop-chromium browser=chromium checkpoint=tournament_list_navigation phase=request_ledger abort=timeout elapsed_ms=10000 timeout_ms=10000 pending_start=1 pending_current=1 observed=1 response_headers=1 body_pending=1 prefetch_hint=1 terminal_events=0 request_failures=0 policy_failures=0 policy_failures_truncated=false ledger_overflow=false stable_empty_frames=0",
+  "[candidate-rsc-drain-diagnostic-safe] journey=candidate:anonymous-public-routes@desktop-chromium project=desktop-chromium browser=chromium checkpoint=tournament_list_navigation phase=browser_frames abort=timeout elapsed_ms=10000 timeout_ms=10000 pending_start=1 pending_current=0 observed=1 response_headers=1 body_pending=0 prefetch_hint=0 terminal_events=1 request_failures=0 policy_failures=0 policy_failures_truncated=false ledger_overflow=false stable_empty_frames=1",
 ]);
 assert.doesNotMatch(reporterOutput, /candidate-rsc-drain-diagnostic\] |private\.invalid|secret=token|PRIVATE_RSC_MARKER|private-checkpoint|private-phase/u);
 assert.doesNotMatch(JSON.stringify(rscDrainReport), /candidate-rsc-drain-diagnostic|private\.invalid|secret=token|PRIVATE_RSC_MARKER/u);
+
+const earlyRscDrainReport = captureReport(rscDrainFailures, "failed", [
+  { title: rscDrainTitle, chunk: rscDrainLine(rscDrainPayload({
+    abort_kind: "request_failure",
+    request_failure_count: 1,
+  })) },
+  { title: rscDrainTitle, chunk: rscDrainLine(rscDrainPayload({
+    phase: "browser_frames",
+    abort_kind: "policy_failure",
+    current_pending_count: 0,
+    policy_failure_count: 1,
+    body_pending_count: 0,
+    prefetch_hint_count: 0,
+    terminal_event_count: 1,
+  })) },
+  { title: rscDrainTitle, chunk: rscDrainLine(rscDrainPayload({
+    abort_kind: "ledger_overflow",
+    ledger_overflow: true,
+  })) },
+]);
+assert.equal(earlyRscDrainReport.status, "failed");
+const safeEarlyRscDrainLines = reporterOutput.split("\n")
+  .filter((line) => line.startsWith("[candidate-rsc-drain-diagnostic-safe]"));
+assert.deepEqual(safeEarlyRscDrainLines, [
+  "[candidate-rsc-drain-diagnostic-safe] journey=candidate:anonymous-public-routes@desktop-chromium project=desktop-chromium browser=chromium checkpoint=tournament_list_navigation phase=request_ledger abort=request_failure elapsed_ms=10000 timeout_ms=10000 pending_start=1 pending_current=1 observed=1 response_headers=1 body_pending=1 prefetch_hint=1 terminal_events=0 request_failures=1 policy_failures=0 policy_failures_truncated=false ledger_overflow=false stable_empty_frames=0",
+  "[candidate-rsc-drain-diagnostic-safe] journey=candidate:anonymous-public-routes@desktop-chromium project=desktop-chromium browser=chromium checkpoint=tournament_list_navigation phase=browser_frames abort=policy_failure elapsed_ms=10000 timeout_ms=10000 pending_start=1 pending_current=0 observed=1 response_headers=1 body_pending=0 prefetch_hint=0 terminal_events=1 request_failures=0 policy_failures=1 policy_failures_truncated=false ledger_overflow=false stable_empty_frames=0",
+]);
+assert.doesNotMatch(reporterOutput, /candidate-rsc-drain-diagnostic\] |private\.invalid|secret=token|PRIVATE_RSC_MARKER/u);
+assert.doesNotMatch(JSON.stringify(earlyRscDrainReport), /candidate-rsc-drain-diagnostic|private\.invalid|secret=token|PRIVATE_RSC_MARKER/u);
+
+const overflowRscDrainReport = captureReport(rscDrainFailures, "failed", [{
+  title: rscDrainTitle,
+  chunk: rscDrainLine(rscDrainPayload({
+    abort_kind: "ledger_overflow",
+    ledger_overflow: true,
+  })),
+}]);
+assert.equal(overflowRscDrainReport.status, "failed");
+assert.deepEqual(reporterOutput.split("\n")
+  .filter((line) => line.startsWith("[candidate-rsc-drain-diagnostic-safe]")), [
+  "[candidate-rsc-drain-diagnostic-safe] journey=candidate:anonymous-public-routes@desktop-chromium project=desktop-chromium browser=chromium checkpoint=tournament_list_navigation phase=request_ledger abort=ledger_overflow elapsed_ms=10000 timeout_ms=10000 pending_start=1 pending_current=1 observed=1 response_headers=1 body_pending=1 prefetch_hint=1 terminal_events=0 request_failures=0 policy_failures=0 policy_failures_truncated=false ledger_overflow=true stable_empty_frames=0",
+]);
+assert.doesNotMatch(reporterOutput, /candidate-rsc-drain-diagnostic\] |private\.invalid|secret=token|PRIVATE_RSC_MARKER/u);
+assert.doesNotMatch(JSON.stringify(overflowRscDrainReport), /candidate-rsc-drain-diagnostic|private\.invalid|secret=token|PRIVATE_RSC_MARKER/u);
 
 const primaryLifecycleReport = captureReport(allPassed, "passed", [{
   title: lifecycleTestTitle,
@@ -4188,8 +4255,7 @@ async function lateRscArrivalDuringBrowserFlushContract() {
   const evidence = {
     contextClosed: false,
     policyRequestFailureCount: 0,
-    rscRequestFailureCount: 0,
-    rscRequestFailureCounterOverflow: false,
+    policyRequestFailuresTruncated: false,
     inFlightRequestsByPage: new Map([[page, inFlight]]),
     rscRequestLedgerOverflowByPage: new Set(),
     requestLedgerWaitersByPage: new Map(),
@@ -4289,6 +4355,8 @@ async function strictRscDrainEventContracts() {
       `${compiled}; return {
         drain: settleCandidatePendingRscFetchesBeforeNavigation,
         finish: finishCandidateRequestDiagnostic,
+        recordFailure: recordCandidateRscDrainRequestFailure,
+        signal: signalCandidateRequestLedgerChange,
       };`,
     );
     return factory(
@@ -4305,8 +4373,7 @@ async function strictRscDrainEventContracts() {
   const makeEvidence = (inFlight) => ({
     contextClosed: false,
     policyRequestFailureCount: 0,
-    rscRequestFailureCount: 0,
-    rscRequestFailureCounterOverflow: false,
+    policyRequestFailuresTruncated: false,
     inFlightRequestsByPage: new Map([[page, inFlight]]),
     rscRequestLedgerOverflowByPage: new Set(),
     requestLedgerWaitersByPage: new Map(),
@@ -4333,8 +4400,7 @@ async function strictRscDrainEventContracts() {
     prefetchHint: true,
   });
   const expectedCancellationTracker = createCandidateRequestCancellationTracker(candidateOrigin);
-  const expectedCancellationRequest = Object.freeze({ id: "expected-rsc-cancel" });
-  assert.equal(expectedCancellationTracker.requestStarted(page, expectedCancellationRequest, {
+  assert.equal(expectedCancellationTracker.requestStarted(page, request, {
     url: `${candidateOrigin}/tournaments?_rsc=synthetic`,
     isNavigation: false,
     method: "GET",
@@ -4344,24 +4410,215 @@ async function strictRscDrainEventContracts() {
     hasSegmentPrefetch: true,
     hasStateTree: false,
   }), true);
-  const expectedCancellationScope = expectedCancellationTracker.beginOwnedAction(page, "navigation");
-  assert.equal(expectedCancellationTracker.isExpectedCancellation(
-    expectedCancellationRequest,
-    "chromium",
-    "net::ERR_ABORTED",
-  ), true, "fixture models the existing exact eligible Next prefetch cancellation");
-  const failedTools = compileDrain(failedEvidence);
+  const failedDiagnostics = [];
+  const failedTools = compileDrain(failedEvidence, {
+    console: { info: (prefix, payload) => failedDiagnostics.push([prefix, JSON.parse(payload)]) },
+  });
   const failedDrain = failedTools.drain(page, false, "tournament_list_navigation");
   setTimeout(() => {
-    // The global policy counter suppresses this exact cancellation; the RSC drain's
-    // stricter failure counter still preserves the previous response failure rule.
-    failedEvidence.rscRequestFailureCount += 1;
+    // A failed request in this page's old-style pending snapshot stays fatal,
+    // even when the exact cancellation classifier would otherwise allow it.
+    failedTools.recordFailure(failedEvidence, request);
+    assert.equal(expectedCancellationTracker.isExpectedCancellation(
+      request,
+      "chromium",
+      "net::ERR_ABORTED",
+    ), true, "fixture models the existing exact eligible Next prefetch cancellation");
     failedTools.finish(failedEvidence, request);
   }, 0);
   await assert.rejects(failedDrain, /Candidate route request failed before navigation/u);
-  assert.equal(expectedCancellationTracker.endOwnedAction(expectedCancellationScope), true);
   assert.equal(failedEvidence.policyRequestFailureCount, 0);
   assert.equal(failedInFlight.size, 0);
+  assert.equal(failedDiagnostics.length, 1, "an immediate request failure emits one closed diagnostic");
+  assert.equal(failedDiagnostics[0][0], "[candidate-rsc-drain-diagnostic] ");
+  assert.deepEqual({
+    abort_kind: failedDiagnostics[0][1].abort_kind,
+    request_failure_count: failedDiagnostics[0][1].request_failure_count,
+    policy_failure_count: failedDiagnostics[0][1].policy_failure_count,
+    ledger_overflow: failedDiagnostics[0][1].ledger_overflow,
+  }, {
+    abort_kind: "request_failure",
+    request_failure_count: 1,
+    policy_failure_count: 0,
+    ledger_overflow: false,
+  });
+  assert.doesNotMatch(JSON.stringify(failedDiagnostics), /candidate\.local\.test|_rsc=synthetic|net::ERR_ABORTED/u,
+    "diagnostics never include request URLs or browser error text");
+
+  const samePageHeldRequest = {
+    url: () => `${candidateOrigin}/tournaments?_rsc=held`,
+    method: () => "GET",
+    resourceType: () => "fetch",
+    headers: () => ({ rsc: "1" }),
+  };
+  const transientPrefetch = {
+    url: () => `${candidateOrigin}/tournaments?_rsc=transient-prefetch`,
+    method: () => "GET",
+    resourceType: () => "fetch",
+    headers: () => ({ rsc: "1", "next-router-prefetch": "1" }),
+  };
+  const samePageInFlight = new Set([samePageHeldRequest]);
+  const samePageEvidence = makeEvidence(samePageInFlight);
+  samePageEvidence.requestDiagnosticMetadata.set(samePageHeldRequest, {
+    requestPage: page,
+    sameOriginRscFetch: true,
+    prefetchHint: false,
+  });
+  const samePageTracker = createCandidateRequestCancellationTracker(candidateOrigin);
+  assert.equal(samePageTracker.requestStarted(page, transientPrefetch, {
+    url: transientPrefetch.url(),
+    isNavigation: false,
+    method: "GET",
+    resourceType: "fetch",
+    rscHeader: "1",
+    prefetchTier: "1",
+    hasSegmentPrefetch: true,
+    hasStateTree: false,
+  }), true);
+  const samePageTools = compileDrain(samePageEvidence);
+  const samePageDrain = samePageTools.drain(page, false, "tournament_list_navigation");
+  setTimeout(async () => {
+    samePageInFlight.add(transientPrefetch);
+    samePageEvidence.requestDiagnosticMetadata.set(transientPrefetch, {
+      requestPage: page,
+      sameOriginRscFetch: true,
+      prefetchHint: true,
+    });
+    samePageTools.signal(samePageEvidence, page);
+    await Promise.resolve();
+    samePageTools.recordFailure(samePageEvidence, transientPrefetch);
+    assert.equal(samePageTracker.isExpectedCancellation(transientPrefetch, "chromium", "net::ERR_ABORTED"), true);
+    samePageTools.finish(samePageEvidence, transientPrefetch);
+    samePageTracker.requestFinished(transientPrefetch);
+    samePageTools.finish(samePageEvidence, samePageHeldRequest);
+  }, 0);
+  await samePageDrain;
+  assert.equal(samePageEvidence.policyRequestFailureCount, 0,
+    "an exact same-page optional prefetch cancelled between snapshots remains eligible");
+
+  const invalidCancelRequest = {
+    url: () => `${candidateOrigin}/tournaments?_rsc=ordinary`,
+    method: () => "GET",
+    resourceType: () => "fetch",
+    headers: () => ({ rsc: "1" }),
+  };
+  const invalidHeldRequest = {
+    url: () => `${candidateOrigin}/tournaments?_rsc=invalid-held`,
+    method: () => "GET",
+    resourceType: () => "fetch",
+    headers: () => ({ rsc: "1" }),
+  };
+  const invalidInFlight = new Set([invalidHeldRequest]);
+  const invalidEvidence = makeEvidence(invalidInFlight);
+  invalidEvidence.requestDiagnosticMetadata.set(invalidHeldRequest, {
+    requestPage: page,
+    sameOriginRscFetch: true,
+    prefetchHint: false,
+  });
+  const invalidTracker = createCandidateRequestCancellationTracker(candidateOrigin);
+  assert.equal(invalidTracker.requestStarted(page, invalidCancelRequest, {
+    url: invalidCancelRequest.url(),
+    isNavigation: false,
+    method: "GET",
+    resourceType: "fetch",
+    rscHeader: "1",
+    prefetchTier: null,
+    hasSegmentPrefetch: false,
+    hasStateTree: false,
+  }), true);
+  const invalidDiagnostics = [];
+  const invalidTools = compileDrain(invalidEvidence, {
+    console: { info: (prefix, payload) => invalidDiagnostics.push([prefix, JSON.parse(payload)]) },
+  });
+  const invalidDrain = invalidTools.drain(page, false, "tournament_list_navigation");
+  setTimeout(() => {
+    invalidInFlight.add(invalidCancelRequest);
+    invalidEvidence.requestDiagnosticMetadata.set(invalidCancelRequest, {
+      requestPage: page,
+      sameOriginRscFetch: true,
+      prefetchHint: false,
+    });
+    invalidTools.recordFailure(invalidEvidence, invalidCancelRequest);
+    assert.equal(invalidTracker.isExpectedCancellation(invalidCancelRequest, "chromium", "net::ERR_ABORTED"), false,
+      "an unmarked ordinary RSC request does not gain the optional-prefetch exception");
+    invalidEvidence.policyRequestFailureCount += 1;
+    invalidTools.finish(invalidEvidence, invalidCancelRequest);
+    invalidTracker.requestFinished(invalidCancelRequest);
+    invalidTools.finish(invalidEvidence, invalidHeldRequest);
+  }, 0);
+  await assert.rejects(invalidDrain, /Candidate route request failed before navigation/u);
+  assert.deepEqual({
+    abort_kind: invalidDiagnostics[0]?.[1]?.abort_kind,
+    request_failure_count: invalidDiagnostics[0]?.[1]?.request_failure_count,
+    policy_failure_count: invalidDiagnostics[0]?.[1]?.policy_failure_count,
+  }, { abort_kind: "policy_failure", request_failure_count: 0, policy_failure_count: 1 });
+
+  const saturatedEvidence = makeEvidence(new Set());
+  saturatedEvidence.policyRequestFailureCount = 255;
+  saturatedEvidence.policyRequestFailuresTruncated = true;
+  const saturatedDiagnostics = [];
+  const saturatedTools = compileDrain(saturatedEvidence, {
+    console: { info: (prefix, payload) => saturatedDiagnostics.push([prefix, JSON.parse(payload)]) },
+  });
+  await assert.rejects(
+    saturatedTools.drain(page, false, "tournament_list_navigation"),
+    /Candidate route request failed before navigation/u,
+  );
+  assert.deepEqual({
+    abort_kind: saturatedDiagnostics[0]?.[1]?.abort_kind,
+    policy_failure_count: saturatedDiagnostics[0]?.[1]?.policy_failure_count,
+    policy_failures_truncated: saturatedDiagnostics[0]?.[1]?.policy_failures_truncated,
+  }, { abort_kind: "policy_failure", policy_failure_count: 0, policy_failures_truncated: true });
+
+  const otherPage = { context: () => context };
+  const heldRequest = {
+    url: () => `${candidateOrigin}/tournaments?_rsc=held`,
+    method: () => "GET",
+    resourceType: () => "fetch",
+    headers: () => ({ rsc: "1" }),
+  };
+  const otherRequest = {
+    url: () => `${candidateOrigin}/tournaments?_rsc=other-prefetch`,
+    method: () => "GET",
+    resourceType: () => "fetch",
+    headers: () => ({ rsc: "1", "next-router-prefetch": "1" }),
+  };
+  const otherPageEvidence = makeEvidence(new Set([heldRequest]));
+  otherPageEvidence.inFlightRequestsByPage.set(otherPage, new Set([otherRequest]));
+  otherPageEvidence.requestDiagnosticMetadata.set(heldRequest, {
+    requestPage: page,
+    sameOriginRscFetch: true,
+    prefetchHint: false,
+  });
+  otherPageEvidence.requestDiagnosticMetadata.set(otherRequest, {
+    requestPage: otherPage,
+    sameOriginRscFetch: true,
+    prefetchHint: true,
+  });
+  const otherPageTracker = createCandidateRequestCancellationTracker(candidateOrigin);
+  assert.equal(otherPageTracker.requestStarted(otherPage, otherRequest, {
+    url: otherRequest.url(),
+    isNavigation: false,
+    method: "GET",
+    resourceType: "fetch",
+    rscHeader: "1",
+    prefetchTier: "1",
+    hasSegmentPrefetch: true,
+    hasStateTree: false,
+  }), true);
+  const otherPageTools = compileDrain(otherPageEvidence);
+  const otherPageDrain = otherPageTools.drain(page, false, "tournament_list_navigation");
+  setTimeout(() => {
+    assert.equal(otherPageTracker.isExpectedCancellation(otherRequest, "chromium", "net::ERR_ABORTED"), true);
+    otherPageTools.recordFailure(otherPageEvidence, otherRequest);
+    otherPageTools.finish(otherPageEvidence, otherRequest);
+    otherPageTracker.requestFinished(otherRequest);
+    otherPageTools.finish(otherPageEvidence, heldRequest);
+  }, 0);
+  await otherPageDrain;
+  assert.equal(otherPageEvidence.policyRequestFailureCount, 0,
+    "an exact optional prefetch cancellation on another page does not poison this page's drain");
+  assert.equal(otherPageEvidence.activeRscDrainByPage.has(page), false);
 
   const overflowEvidence = makeEvidence(new Set());
   overflowEvidence.rscRequestLedgerOverflowByPage.add(page);

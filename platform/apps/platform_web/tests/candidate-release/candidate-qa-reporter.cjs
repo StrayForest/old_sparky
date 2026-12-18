@@ -29,6 +29,7 @@ const RSC_DRAIN_DIAGNOSTIC_KEYS = new Set([
   "journey",
   "checkpoint",
   "phase",
+  "abort_kind",
   "timeout_ms",
   "elapsed_ms",
   "initial_pending_count",
@@ -39,6 +40,9 @@ const RSC_DRAIN_DIAGNOSTIC_KEYS = new Set([
   "prefetch_hint_count",
   "terminal_event_count",
   "request_failure_count",
+  "policy_failure_count",
+  "policy_failures_truncated",
+  "ledger_overflow",
   "stable_empty_frames",
 ]);
 const RSC_DRAIN_CHECKPOINTS = new Set([
@@ -49,6 +53,14 @@ const RSC_DRAIN_CHECKPOINTS = new Set([
   "public_content_detail_navigation",
 ]);
 const RSC_DRAIN_PHASES = new Set(["request_ledger", "browser_frames"]);
+const RSC_DRAIN_ABORT_KINDS = new Set([
+  "request_failure",
+  "policy_failure",
+  "ledger_overflow",
+  "context_closed",
+  "timeout",
+  "frame_error",
+]);
 const RSC_DRAIN_JOURNEYS = new Set([
   "candidate:anonymous-public-routes",
   "candidate:public-content-rendering",
@@ -1631,6 +1643,7 @@ function safeRscDrainDiagnostic(line, identity) {
     || payload.browser !== (payload.project === "iphone-13-webkit" ? "webkit" : "chromium")
     || !RSC_DRAIN_CHECKPOINTS.has(payload.checkpoint)
     || !RSC_DRAIN_PHASES.has(payload.phase)
+    || !RSC_DRAIN_ABORT_KINDS.has(payload.abort_kind)
     || payload.timeout_ms !== 10_000
     || !boundedCount(payload.elapsed_ms, 10_000)
     || !boundedCount(payload.initial_pending_count, 512)
@@ -1640,8 +1653,15 @@ function safeRscDrainDiagnostic(line, identity) {
     || !boundedCount(payload.body_pending_count, 512)
     || !boundedCount(payload.prefetch_hint_count, 512)
     || !boundedCount(payload.terminal_event_count, 512)
-    || !boundedCount(payload.request_failure_count)
+    || !boundedCount(payload.request_failure_count, 512)
+    || !boundedCount(payload.policy_failure_count)
+    || typeof payload.policy_failures_truncated !== "boolean"
+    || typeof payload.ledger_overflow !== "boolean"
     || !boundedCount(payload.stable_empty_frames, 2)) return false;
+  if ((payload.abort_kind === "request_failure" && payload.request_failure_count < 1)
+    || (payload.abort_kind === "policy_failure"
+      && payload.policy_failure_count < 1 && payload.policy_failures_truncated !== true)
+    || (payload.abort_kind === "ledger_overflow" && payload.ledger_overflow !== true)) return false;
   if (payload.initial_pending_count > payload.observed_request_count
     || payload.current_pending_count > payload.observed_request_count
     || payload.response_headers_received_count > payload.observed_request_count
@@ -1652,7 +1672,7 @@ function safeRscDrainDiagnostic(line, identity) {
   process.stdout.write(
     `[candidate-rsc-drain-diagnostic-safe] journey=${identity.id}`
     + ` project=${payload.project} browser=${payload.browser}`
-    + ` checkpoint=${payload.checkpoint} phase=${payload.phase}`
+    + ` checkpoint=${payload.checkpoint} phase=${payload.phase} abort=${payload.abort_kind}`
     + ` elapsed_ms=${payload.elapsed_ms} timeout_ms=${payload.timeout_ms}`
     + ` pending_start=${payload.initial_pending_count}`
     + ` pending_current=${payload.current_pending_count}`
@@ -1662,6 +1682,9 @@ function safeRscDrainDiagnostic(line, identity) {
     + ` prefetch_hint=${payload.prefetch_hint_count}`
     + ` terminal_events=${payload.terminal_event_count}`
     + ` request_failures=${payload.request_failure_count}`
+    + ` policy_failures=${payload.policy_failure_count}`
+    + ` policy_failures_truncated=${payload.policy_failures_truncated}`
+    + ` ledger_overflow=${payload.ledger_overflow}`
     + ` stable_empty_frames=${payload.stable_empty_frames}\n`,
   );
   return true;

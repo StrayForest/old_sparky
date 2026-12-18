@@ -1605,7 +1605,11 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         self.assertIn("await waitForCandidateRequestLedgerChange(", pending_rsc_drain)
         self.assertIn("evidence.contextClosed", pending_rsc_drain)
         self.assertIn("evidence.rscRequestLedgerOverflowByPage.has(page)", pending_rsc_drain)
-        self.assertIn("evidence.rscRequestFailureCount > rscFailuresBefore", pending_rsc_drain)
+        self.assertIn("evidence.policyRequestFailuresTruncated", pending_rsc_drain)
+        self.assertIn("observation.pendingSnapshotRequests.add(request)", pending_rsc_drain)
+        self.assertIn("observation.requestFailureCount > 0", pending_rsc_drain)
+        self.assertIn("pending.some((request) => evidence.inFlightRequestsByPage.get(page)?.has(request))", pending_rsc_drain)
+        self.assertIn("evidence.policyRequestFailureCount > failuresBefore", pending_rsc_drain)
         self.assertNotIn("request.response()", pending_rsc_drain)
         self.assertNotIn("response.finished()", pending_rsc_drain)
         self.assertNotIn("waitForTimeout", pending_rsc_drain)
@@ -1628,6 +1632,10 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         self.assertIn("hasStateTree: typeof stateTree === \"string\" && stateTree.length > 0", candidate_policy_listener)
         self.assertIn('context.on("requestfinished"', candidate_policy_listener)
         self.assertIn("isExpectedCancellation(\n      request,", candidate_policy_listener)
+        self.assertLess(
+            candidate_policy_listener.index("recordCandidateRscDrainRequestFailure(evidence, request)"),
+            candidate_policy_listener.index("isExpectedCancellation(\n      request,"),
+        )
         self.assertIn("requestFinished(request)", candidate_policy_listener)
         self.assertIn("failureOwnership(request)", candidate_policy_listener)
         self.assertIn('context.on("close", () => {', candidate_policy_listener)
@@ -1639,6 +1647,21 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         )[0]
         self.assertIn("failureOwnership: (requestKey: object) => CandidateRequestOwnership", cancellation_tracker_type)
         self.assertIn("clearContext: () => void", cancellation_tracker_type)
+        rsc_drain_failure_recorder = candidate_spec.split(
+            "function recordCandidateRscDrainRequestFailure(", 1
+        )[1].split("\n}", 1)[0]
+        self.assertIn("metadata.requestPage", rsc_drain_failure_recorder)
+        self.assertIn("activeDrain?.pendingSnapshotRequests.has(request)", rsc_drain_failure_recorder)
+        self.assertIn("activeDrain.requestFailureCount = Math.min(512", rsc_drain_failure_recorder)
+        self.assertNotIn("rscRequestFailureCount", candidate_spec)
+        self.assertNotIn("rscRequestFailureCounterOverflow", candidate_spec)
+        rsc_drain_diagnostic = candidate_spec.split(
+            "function emitCandidateRscDrainDiagnostic(", 1
+        )[1].split("\n}", 1)[0]
+        self.assertIn("abort_kind: abortKind", rsc_drain_diagnostic)
+        self.assertIn("policy_failure_count:", rsc_drain_diagnostic)
+        self.assertIn("policy_failures_truncated:", rsc_drain_diagnostic)
+        self.assertIn("ledger_overflow:", rsc_drain_diagnostic)
         request_diagnostic_metadata = candidate_spec.split(
             "function candidateRequestDiagnosticMetadata(", 1
         )[1].split("\n}", 1)[0]
