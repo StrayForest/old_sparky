@@ -86,6 +86,7 @@ MANIFEST_KEYS = frozenset(
 DIAGNOSTIC_REASONS = frozenset(
     {
         "archive-empty",
+        "archive-member-path",
         "archive-member-size",
         "archive-member-unavailable",
         "archive-read",
@@ -104,6 +105,8 @@ DIAGNOSTIC_REASONS = frozenset(
         "manifest-input-digests",
         "manifest-input-fingerprints",
         "manifest-input-mismatch",
+        "pax-linkpath-member-mismatch",
+        "pax-path-member-mismatch",
         "release-identity",
         "release-manifest-changed",
         "release-manifest-invalid",
@@ -723,6 +726,63 @@ def _archive_expanded_size(artifact: Path) -> int:
     return total
 
 
+def _normalized_member_relative_path(
+    member: tarfile.TarInfo,
+    *,
+    release_slug: str,
+    release_ref: str,
+) -> str:
+    """Return a canonical member path relative to the exact release root."""
+
+    try:
+        validated_path = artifact_validator._safe_member_path(
+            member.name,
+            release_slug=release_slug,
+        )
+    except artifact_validator.ArtifactError as exc:
+        raise _fail("archive-member-path") from exc
+    member_name = str(validated_path)
+    if member_name == release_slug:
+        return ""
+    prefix = f"{release_slug}/"
+    if not member_name.startswith(prefix):
+        raise _fail("archive-root")
+    relative = member_name[len(prefix) :]
+    if release_slug in relative or release_ref in relative:
+        raise _fail("runtime-slug-path-reference")
+    return relative
+
+
+def _normalized_member_pax_headers(
+    member: tarfile.TarInfo,
+    *,
+    release_slug: str,
+    release_ref: str,
+) -> tuple[tuple[str, str], ...]:
+    """Normalize only the redundant PAX path encoding for a member name.
+
+    The member name is already validated and included in the normalized
+    inventory. GNU tar may encode that same path in a PAX ``path`` header for
+    one release slug length but not another, so its presence is not payload
+    metadata. All other PAX fields remain part of the equivalence proof.
+    """
+
+    normalized: list[tuple[str, str]] = []
+    for key, value in member.pax_headers.items():
+        if release_slug in key or release_ref in key:
+            raise _fail("runtime-slug-pax-reference")
+        if key == "path":
+            if value != member.name:
+                raise _fail("pax-path-member-mismatch")
+            continue
+        if key == "linkpath" and value != member.linkname:
+            raise _fail("pax-linkpath-member-mismatch")
+        if release_slug in value or release_ref in value:
+            raise _fail("runtime-slug-pax-reference")
+        normalized.append((key, value))
+    return tuple(sorted(normalized))
+
+
 def _write_json_exclusive(path: Path, payload: dict[str, Any], *, mode: int) -> None:
     raw = (json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n").encode("ascii")
     if len(raw) > MANIFEST_MAX_BYTES:
@@ -765,9 +825,11 @@ def _inventory(
                     raise _fail("runtime-slug-global-pax-reference")
                 archive_pax.append((key, value))
             for member in archive:
-                relative = "" if member.name == release_slug else member.name[len(release_slug) + 1 :]
-                if any(value in relative for value in (release_slug, release_ref)):
-                    raise _fail("runtime-slug-path-reference")
+                relative = _normalized_member_relative_path(
+                    member,
+                    release_slug=release_slug,
+                    release_ref=release_ref,
+                )
                 if any(value in member.linkname for value in (release_slug, release_ref)):
                     raise _fail("runtime-slug-link-reference")
                 if any(
@@ -776,21 +838,11 @@ def _inventory(
                     for value in (release_slug, release_ref)
                 ):
                     raise _fail("runtime-slug-owner-reference")
-                prefix = f"{release_slug}/"
-                normalized_pax: list[tuple[str, str]] = []
-                for key, value in member.pax_headers.items():
-                    if release_slug in key or release_ref in key:
-                        raise _fail("runtime-slug-pax-reference")
-                    if key == "path" and (value == release_slug or value.startswith(prefix)):
-                        if any(
-                            needle.decode("ascii") in value[len(prefix):]
-                            for needle in needles
-                        ):
-                            raise _fail("runtime-slug-pax-reference")
-                        value = "<release-slug>" + value[len(release_slug):]
-                    elif any(needle.decode("ascii") in value for needle in needles):
-                        raise _fail("runtime-slug-pax-reference")
-                    normalized_pax.append((key, value))
+                normalized_pax = _normalized_member_pax_headers(
+                    member,
+                    release_slug=release_slug,
+                    release_ref=release_ref,
+                )
                 kind = "dir" if member.isdir() else "file" if member.isfile() else "symlink" if member.issym() else "other"
                 if kind == "other":
                     raise _fail("archive-member-type")
@@ -859,7 +911,7 @@ def _inventory(
                     member.mtime,
                     member.devmajor,
                     member.devminor,
-                    tuple(sorted(normalized_pax)),
+                    normalized_pax,
                     member.size,
                     content_digest,
                 )

@@ -1637,10 +1637,13 @@ class AutomaticLiveQASequenceContractTests(unittest.TestCase):
         receipt_script = textwrap.dedent(production_job[receipt_run_start:receipt_end])
         with tempfile.TemporaryDirectory(prefix="workflow-reconciliation-receipt-") as temporary:
             receipt_root = Path(temporary)
+            github_output = receipt_root / "github-output"
+            github_output.write_text("", encoding="ascii")
             receipt_env = {
                 **os.environ,
                 "RUNNER_TEMP": str(receipt_root), "GITHUB_REPOSITORY": "StrayForest/old_sparky",
                 "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_SHA": target_sha,
+                "GITHUB_OUTPUT": str(github_output),
                 "WORKFLOW_MODE": "deploy", "DEPLOYED_SOURCE_SHA": target_sha,
                 "DEPLOYED_RELEASE_SLUG": release_slug, "DEPLOYMENT_OUTCOME": "reconciled",
                 "RECONCILIATION_OPERATION_ID": "5" * 32,
@@ -1656,6 +1659,15 @@ class AutomaticLiveQASequenceContractTests(unittest.TestCase):
             self.assertEqual(receipt_result.returncode, 0, receipt_result.stderr)
             regular_raw = (receipt_root / "actual-deployment-receipt.json").read_bytes()
             regular_receipt = json.loads(regular_raw)
+            self.assertEqual(
+                github_output.read_text(encoding="ascii").splitlines(),
+                [
+                    f"receipt_sha256={hashlib.sha256(regular_raw).hexdigest()}",
+                    "mode=deploy",
+                    f"source_sha={target_sha}",
+                    f"release_slug={release_slug}",
+                ],
+            )
             sidecar = json.loads((receipt_root / "actual-deployment-reconciliation.json").read_bytes())
             self.assertEqual(set(regular_receipt), {
                 "schema", "kind", "repository", "workflow_path", "run_id", "run_attempt",

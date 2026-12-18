@@ -8512,9 +8512,22 @@ fail 'private lock detail must not cross the public channel'
             self.assertNotEqual(runner_probe.returncode, 0)
             projection_dir = temp_root / "setup"
             projection_dir.mkdir(mode=0o700)
+            # The extracted body starts after the workflow's shell-local
+            # runner_temp assignment; give it explicit synthetic step inputs.
+            runner_temp = temp_root / "runner-temp"
+            runner_temp.mkdir(mode=0o700)
+            github_output = temp_root / "setup-output"
+            github_output.touch(mode=0o600)
             setup_result = subprocess.run(
                 ["bash", "-c", "set -euo pipefail\n" + placeholder_setup],
-                env={**os.environ, "public_projection_dir": str(projection_dir)},
+                env={
+                    **os.environ,
+                    "public_projection_dir": str(projection_dir),
+                    "runner_temp": str(runner_temp),
+                    "GITHUB_RUN_ID": "123",
+                    "GITHUB_RUN_ATTEMPT": "1",
+                    "GITHUB_OUTPUT": str(github_output),
+                },
                 capture_output=True,
                 text=True,
                 check=False,
@@ -8527,6 +8540,26 @@ fail 'private lock detail must not cross the public channel'
                     ["stat", "-c", "%F", "--", str(placeholder)], text=True
                 ).strip(),
                 "regular empty file",
+            )
+            reuse_dir = runner_temp / "platform-release-reuse-123-1"
+            self.assertTrue(reuse_dir.is_dir())
+            reuse_metadata = subprocess.check_output(
+                ["stat", "-c", "%u:%g:%a:%h:%F", "--", str(reuse_dir)],
+                text=True,
+            ).strip()
+            self.assertEqual(
+                reuse_metadata,
+                f"{os.geteuid()}:{os.getegid()}:700:2:directory",
+            )
+            reuse_dir_id = subprocess.check_output(
+                ["stat", "-c", "%d:%i", "--", str(reuse_dir)], text=True
+            ).strip()
+            self.assertEqual(
+                github_output.read_text(encoding="utf-8").splitlines(),
+                [
+                    f"reuse_artifact_dir={reuse_dir}",
+                    f"reuse_artifact_dir_id={reuse_dir_id}",
+                ],
             )
 
             cleanup_body = self._workflow_step_run(
@@ -11480,7 +11513,10 @@ cleanup
         self.assertIn("create_staging_tree", script)
         self.assertIn('STAGING_ID="$(path_identity "$STAGING_DIR")"', script)
         self.assertIn("stat -c '%u:%a:%F'", script)
-        self.assertEqual(script.count("  create_staging_tree\n"), 2)
+        self.assertEqual(
+            len(re.findall(r"(?m)^[ \t]*create_staging_tree[ \t]*$", script)),
+            2,
+        )
         self.assertIn('$(path_identity "$STAGING_DIR")" == "$STAGING_ID"', script)
         self.assertIn("REUSE_RELEASE_SLUG%-*", script)
         self.assertIn(
@@ -12105,6 +12141,145 @@ cleanup
             )
             target_archive = root / f"{target_slug}.tar.gz"
             pack_canonical_tree(root, target_slug, source_epoch, target_archive)
+            pax_relative = (
+                "liveqa-runtime/browsers/chromium-1228/"
+                "chrome-linux64/chrome_sandbox"
+            )
+            with (
+                tarfile.open(Path(fetched["archive_path"]), mode="r:gz") as source_tar,
+                tarfile.open(target_archive, mode="r:gz") as target_tar,
+            ):
+                source_member = source_tar.getmember(f"{source_slug}/{pax_relative}")
+                target_member = target_tar.getmember(f"{target_slug}/{pax_relative}")
+                self.assertNotEqual(
+                    source_member.pax_headers.get("path"),
+                    target_member.pax_headers.get("path"),
+                )
+                self.assertEqual(
+                    platform_release_reuse._normalized_member_pax_headers(
+                        source_member,
+                        release_slug=source_slug,
+                        release_ref=source_ref,
+                    ),
+                    platform_release_reuse._normalized_member_pax_headers(
+                        target_member,
+                        release_slug=target_slug,
+                        release_ref=target_slug,
+                    ),
+                )
+            nonpath_pax_source = tarfile.TarInfo(f"{source_slug}/{pax_relative}")
+            nonpath_pax_source.pax_headers = {"comment": "source"}
+            nonpath_pax_target = tarfile.TarInfo(f"{target_slug}/{pax_relative}")
+            nonpath_pax_target.pax_headers = {"comment": "target"}
+            self.assertNotEqual(
+                platform_release_reuse._normalized_member_pax_headers(
+                    nonpath_pax_source,
+                    release_slug=source_slug,
+                    release_ref=source_ref,
+                ),
+                platform_release_reuse._normalized_member_pax_headers(
+                    nonpath_pax_target,
+                    release_slug=target_slug,
+                    release_ref=target_slug,
+                ),
+            )
+            self.assertGreater(
+                len(f"{source_slug}/{pax_relative}".encode("utf-8")),
+                100,
+            )
+            self.assertLess(
+                len(f"{target_slug}/{pax_relative}".encode("utf-8")),
+                100,
+            )
+            tampered_path_member = tarfile.TarInfo(f"{source_slug}/{pax_relative}")
+            tampered_path_member.pax_headers = {
+                "path": f"{source_slug}/{pax_relative}.tampered"
+            }
+            with self.assertRaisesRegex(
+                platform_release_reuse.ReuseError,
+                "pax-path-member-mismatch",
+            ):
+                platform_release_reuse._normalized_member_pax_headers(
+                    tampered_path_member,
+                    release_slug=source_slug,
+                    release_ref=source_ref,
+                )
+            unicode_path_member = tarfile.TarInfo(
+                f"{source_slug}/apps/platform_web/épreuve.js"
+            )
+            unicode_path_member.pax_headers = {"path": unicode_path_member.name}
+            self.assertEqual(
+                platform_release_reuse._normalized_member_pax_headers(
+                    unicode_path_member,
+                    release_slug=source_slug,
+                    release_ref=source_ref,
+                ),
+                (),
+            )
+            self.assertEqual(
+                platform_release_reuse._normalized_member_relative_path(
+                    unicode_path_member,
+                    release_slug=source_slug,
+                    release_ref=source_ref,
+                ),
+                "apps/platform_web/épreuve.js",
+            )
+            trailing_slash_member = tarfile.TarInfo(
+                f"{source_slug}/apps/platform_web/directory/"
+            )
+            with self.assertRaisesRegex(
+                platform_release_reuse.ReuseError,
+                "archive-member-path",
+            ):
+                platform_release_reuse._normalized_member_relative_path(
+                    trailing_slash_member,
+                    release_slug=source_slug,
+                    release_ref=source_ref,
+                )
+            source_link_member = tarfile.TarInfo(f"{source_slug}/links/current")
+            source_link_member.type = tarfile.SYMTYPE
+            source_link_member.linkname = "releases/current"
+            source_link_member.pax_headers = {"linkpath": "releases/current"}
+            target_link_member = tarfile.TarInfo(f"{target_slug}/links/current")
+            target_link_member.type = tarfile.SYMTYPE
+            target_link_member.linkname = "releases/current"
+            target_link_member.pax_headers = {"linkpath": "releases/current"}
+            self.assertEqual(
+                platform_release_reuse._normalized_member_pax_headers(
+                    source_link_member,
+                    release_slug=source_slug,
+                    release_ref=source_ref,
+                ),
+                platform_release_reuse._normalized_member_pax_headers(
+                    target_link_member,
+                    release_slug=target_slug,
+                    release_ref=target_slug,
+                ),
+            )
+            target_link_member.pax_headers = {"linkpath": "releases/forged"}
+            with self.assertRaisesRegex(
+                platform_release_reuse.ReuseError,
+                "pax-linkpath-member-mismatch",
+            ):
+                platform_release_reuse._normalized_member_pax_headers(
+                    target_link_member,
+                    release_slug=target_slug,
+                    release_ref=target_slug,
+                )
+            target_link_member.linkname = "releases/other"
+            target_link_member.pax_headers = {"linkpath": "releases/other"}
+            self.assertNotEqual(
+                platform_release_reuse._normalized_member_pax_headers(
+                    source_link_member,
+                    release_slug=source_slug,
+                    release_ref=source_ref,
+                ),
+                platform_release_reuse._normalized_member_pax_headers(
+                    target_link_member,
+                    release_slug=target_slug,
+                    release_ref=target_slug,
+                ),
+            )
             compared = platform_release_reuse.compare_archives(
                 source_archive=Path(fetched["archive_path"]),
                 source_slug=source_slug,
@@ -12137,6 +12312,70 @@ cleanup
             )
             self.assertEqual(cli_compare.returncode, 0, cli_compare.stderr)
             self.assertIn("RELEASE_REUSE_EQUIVALENCE schema=1", cli_compare.stdout)
+
+            long_target_slug = f"gha-{'9' * 32}-{'8' * 32}-{source_sha[:12]}"
+            long_target_tree = root / long_target_slug
+            platform_release_reuse.prepare_reuse_tree(
+                repository_root=REPO_ROOT,
+                artifact=Path(fetched["archive_path"]),
+                checksum=Path(fetched["checksum_path"]),
+                manifest_path=Path(fetched["manifest_path"]),
+                output_tree=long_target_tree,
+                metadata_output=root / "long-target-reuse-metadata.json",
+                source_release_slug=source_slug,
+                target_release_slug=long_target_slug,
+                repository="StrayForest/old_sparky",
+                source_sha=source_sha,
+                security_run_id=run_id,
+                security_run_attempt=attempt,
+            )
+            long_target_archive = root / f"{long_target_slug}.tar.gz"
+            pack_canonical_tree(root, long_target_slug, source_epoch, long_target_archive)
+            reverse_pax_relative = "apps/platform_web/package-lock.json"
+            self.assertLess(
+                len(f"{source_slug}/{reverse_pax_relative}".encode("utf-8")),
+                100,
+            )
+            self.assertGreater(
+                len(f"{long_target_slug}/{reverse_pax_relative}".encode("utf-8")),
+                100,
+            )
+            with (
+                tarfile.open(Path(fetched["archive_path"]), mode="r:gz") as source_tar,
+                tarfile.open(long_target_archive, mode="r:gz") as target_tar,
+            ):
+                source_member = source_tar.getmember(
+                    f"{source_slug}/{reverse_pax_relative}"
+                )
+                target_member = target_tar.getmember(
+                    f"{long_target_slug}/{reverse_pax_relative}"
+                )
+                self.assertNotEqual(
+                    source_member.pax_headers.get("path"),
+                    target_member.pax_headers.get("path"),
+                )
+                self.assertEqual(
+                    platform_release_reuse._normalized_member_pax_headers(
+                        source_member,
+                        release_slug=source_slug,
+                        release_ref=source_ref,
+                    ),
+                    platform_release_reuse._normalized_member_pax_headers(
+                        target_member,
+                        release_slug=long_target_slug,
+                        release_ref=long_target_slug,
+                    ),
+                )
+            self.assertGreater(
+                platform_release_reuse.compare_archives(
+                    source_archive=Path(fetched["archive_path"]),
+                    source_slug=source_slug,
+                    target_archive=long_target_archive,
+                    target_slug=long_target_slug,
+                    expected_source_sha=source_sha,
+                ),
+                1,
+            )
 
             changed_path = target_tree / "requirements-platform.txt"
             self.assertTrue(changed_path.is_file())
@@ -12310,13 +12549,13 @@ cleanup
         )
         self.assertNotIn('"recovery-deploy"', reuse_predicate)
         self.assertIn('if [[ "$REUSE_REQUIRED" == true ]]; then', action)
-        self.assertIn("platform_security_release_reuse.py fetch", action)
+        self.assertIn('platform_security_release_reuse.py" fetch', action)
         self.assertIn("--reuse-artifact", action)
-        fetch_index = action.index("platform_security_release_reuse.py fetch")
-        fetch_args_end = action.index("reuse_builder_args+=(", fetch_index)
+        fetch_index = action.index('platform_security_release_reuse.py" fetch')
+        fetch_command_end = action.index('--github-output "$GITHUB_OUTPUT"', fetch_index)
         self.assertIn(
             '--repository-root "$GITHUB_WORKSPACE/target-source"',
-            action[fetch_index:fetch_args_end],
+            action[fetch_index:fetch_command_end],
         )
         self.assertLess(fetch_index, action.index('sudo install -d -o root -g root -m 0700 "$reuse_input"'))
         self.assertIn("source_archive_sha256", action)
@@ -12325,7 +12564,7 @@ cleanup
         self.assertIn('sudo sha256sum -- "$root_file"', action)
         self.assertIn('platform_release_reuse.py" prepare', builder)
         self.assertIn("set -euo pipefail", action[:100])
-        self.assertNotIn("||", action[fetch_index:fetch_args_end])
+        self.assertNotIn("||", action[fetch_index:fetch_command_end])
         self.assertIn('CURRENT_PHASE="archive-reuse"', builder)
         self.assertIn('if (( reuse_argument_count == 6 )); then', builder)
         self.assertIn('platform_release_reuse.py" prepare', builder)
