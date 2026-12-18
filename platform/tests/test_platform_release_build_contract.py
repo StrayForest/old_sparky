@@ -12469,6 +12469,7 @@ cleanup
 
             long_target_slug = f"gha-{'9' * 32}-{'8' * 32}-{source_sha[:12]}"
             long_target_tree = root / long_target_slug
+            long_target_tree.mkdir(mode=0o755)
             platform_release_reuse.prepare_reuse_tree(
                 repository_root=REPO_ROOT,
                 artifact=Path(fetched["archive_path"]),
@@ -12534,8 +12535,10 @@ cleanup
             changed_path = target_tree / "requirements-platform.txt"
             self.assertTrue(changed_path.is_file())
             original_bytes = changed_path.read_bytes()
-            changed_path.chmod(stat.S_IMODE(changed_path.stat().st_mode) | stat.S_IWUSR)
+            original_mode = stat.S_IMODE(changed_path.stat().st_mode)
+            changed_path.chmod(original_mode | stat.S_IWUSR)
             changed_path.write_bytes(original_bytes + b"tampered")
+            changed_path.chmod(original_mode)
             tampered_target_archive = root / "tampered-target.tar.gz"
             pack_canonical_tree(root, target_slug, source_epoch, tampered_target_archive)
             with self.assertRaisesRegex(
@@ -12549,10 +12552,13 @@ cleanup
                     target_slug=target_slug,
                     expected_source_sha=source_sha,
                 )
+            changed_path.chmod(original_mode | stat.S_IWUSR)
             changed_path.write_bytes(original_bytes)
+            changed_path.chmod(original_mode)
 
             target_release_path = target_tree / "RELEASE.json"
             original_release_bytes = target_release_path.read_bytes()
+            original_release_mode = stat.S_IMODE(target_release_path.stat().st_mode)
             target_release = json.loads(original_release_bytes.decode("ascii"))
             target_release["web_build_id"] = "different-build-id_123"
             changed_release_bytes = (
@@ -12564,10 +12570,9 @@ cleanup
                 )
                 + "\n"
             ).encode("ascii")
-            target_release_path.chmod(
-                stat.S_IMODE(target_release_path.stat().st_mode) | stat.S_IWUSR
-            )
+            target_release_path.chmod(original_release_mode | stat.S_IWUSR)
             target_release_path.write_bytes(changed_release_bytes)
+            target_release_path.chmod(original_release_mode)
             tampered_identity_archive = root / "tampered-identity.tar.gz"
             pack_canonical_tree(root, target_slug, source_epoch, tampered_identity_archive)
             with self.assertRaisesRegex(
@@ -12581,7 +12586,9 @@ cleanup
                     target_slug=target_slug,
                     expected_source_sha=source_sha,
                 )
+            target_release_path.chmod(original_release_mode | stat.S_IWUSR)
             target_release_path.write_bytes(original_release_bytes)
+            target_release_path.chmod(original_release_mode)
 
             reordered_job = {
                 **job,
