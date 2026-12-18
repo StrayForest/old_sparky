@@ -18,6 +18,8 @@ from unittest import mock
 import zipfile
 
 from tools import platform_backup_restore_drill
+from tools import platform_autodeploy_deployment_guard as deployment_guard
+from tools import platform_workflow_provenance as workflow_provenance
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -762,6 +764,55 @@ class BackupProbeWorkflowContractTests(unittest.TestCase):
         )
         return accepted, dispatched
 
+    def test_auto_backup_create_is_exact_and_precedes_the_host_slot(self) -> None:
+        auto_workflow = REPO_ROOT / ".github/workflows/platform-production-autodeploy.yml"
+        auto_source = auto_workflow.read_text(encoding="utf-8")
+        auto_step_start = auto_source.index(
+            "- name: Start or reuse the exact source-bound backup create"
+        )
+        auto_step_end = auto_source.index("\n      - name:", auto_step_start)
+        auto_step = auto_source[auto_step_start:auto_step_end]
+        self.assertIn("steps.gate.outputs.deploy == 'true'", auto_step)
+        self.assertIn("steps.gate.outputs.backup_required == 'true'", auto_step)
+        self.assertIn("GH_TOKEN: ${{ github.token }}", auto_step)
+        self.assertIn("SOURCE_SECURITY_RUN_ID: ${{ github.event.workflow_run.id }}", auto_step)
+        self.assertIn(
+            "SOURCE_SECURITY_RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}",
+            auto_step,
+        )
+        self.assertIn("TARGET_SHA: ${{ github.event.workflow_run.head_sha }}", auto_step)
+        self.assertIn('"$BACKUP_GUARD_TOOL" ensure-create', auto_step)
+        self.assertNotIn("environment:", auto_step)
+        self.assertLess(
+            auto_source.index("- name: Verify exact completed security workflow run"),
+            auto_step_start,
+        )
+        self.assertLess(
+            auto_step_start,
+            auto_source.index("- name: Resolve host-tools pin for exact tested source"),
+        )
+        self.assertIn("actions: write", auto_source)
+
+        guard_start = self.source.index(
+            "- name: Require the sole exact create producer before host effects"
+        )
+        guard_end = self.source.index("\n      - name:", guard_start)
+        guard_step = self.source[guard_start:guard_end]
+        self.assertIn("if: ${{ inputs.operation == 'create' }}", guard_step)
+        self.assertIn("GH_TOKEN: ${{ github.token }}", guard_step)
+        self.assertIn("BACKUP_RUN_ID: ${{ github.run_id }}", guard_step)
+        self.assertIn("BACKUP_RUN_ATTEMPT: ${{ github.run_attempt }}", guard_step)
+        self.assertIn("assert-single-create", guard_step)
+        self.assertNotIn("secrets.PROD_SSH_", guard_step)
+        self.assertLess(
+            self.source.index("- name: Download and verify exact-source backup helper bundle"),
+            guard_start,
+        )
+        self.assertLess(guard_start, self.source.index("- name: Validate production SSH inputs"))
+        self.assertLess(guard_start, self.source.index("- name: Configure SSH"))
+        self.assertIn("environment: production", self.source)
+        self.assertIn("group: platform-production-deploy\n  cancel-in-progress: false", self.source)
+
     def test_probe_is_opt_in_and_uses_exact_source_helper_gates(self) -> None:
         operation_shell = _workflow_run_scalar(self.source, "Create/verify backup or run authorization probe")
         shell_sources = [operation_shell, *_heredocs(operation_shell, "REMOTE")]
@@ -1281,9 +1332,7 @@ class BackupProbeWorkflowContractTests(unittest.TestCase):
         dispatch_script = _workflow_run_scalar(
             autodeploy, "Dispatch production deployment or baseline reconciliation"
         )
-        validation_script = dispatch_script.split(
-            'curl --fail-with-body --silent --show-error', 1
-        )[0]
+        validation_script = dispatch_script.split("umask 077", 1)[0]
         self.assertNotIn("curl", validation_script)
         dispatch_cases = (
             ("ordinary deploy", "deploy", "full", "true", "false", "false", "false", "false", "false", "true", "false", True),
@@ -1306,6 +1355,7 @@ class BackupProbeWorkflowContractTests(unittest.TestCase):
                 environment.update(
                     {
                         "HOST_TOOLS_SHA": "a" * 40,
+                        "GITHUB_WORKSPACE": str(REPO_ROOT),
                         "DISPATCH_MODE": mode,
                         "ROUTE_CLASS": route_class,
                         "ROUTE_DEPLOYABLE": deployable,
@@ -1323,15 +1373,19 @@ class BackupProbeWorkflowContractTests(unittest.TestCase):
                 if backup_required != "missing":
                     environment["BACKUP_REQUIRED"] = backup_required
                 environment["NO_BACKUP_NOOP_ONLY"] = no_op_only
-                result = subprocess.run(
-                    ["/bin/bash", "-c", validation_script],
-                    env=environment,
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                    timeout=5,
-                )
-                self.assertEqual(result.returncode == 0, accepted, result.stderr)
+                with tempfile.TemporaryDirectory() as temporary:
+                    guard_tool = Path(temporary) / "deployment-guard.py"
+                    guard_tool.write_text('print("none")\n', encoding="utf-8")
+                    environment["DEPLOYMENT_GUARD_TOOL"] = str(guard_tool)
+                    result = subprocess.run(
+                        ["/bin/bash", "-c", validation_script],
+                        env=environment,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                        timeout=5,
+                    )
+                    self.assertEqual(result.returncode == 0, accepted, result.stderr)
 
         fallback_environment = os.environ.copy()
         fallback_environment.update(
@@ -1389,6 +1443,373 @@ class BackupProbeWorkflowContractTests(unittest.TestCase):
             timeout=5,
         )
         self.assertNotEqual(missing_backup.returncode, 0)
+
+    def test_exact_deployment_guard_scans_active_runs_across_pages_before_final_dispatch(self) -> None:
+        from datetime import datetime, timezone
+
+        auto_workflow = REPO_ROOT / ".github/workflows/platform-production-autodeploy.yml"
+        auto_source = auto_workflow.read_text(encoding="utf-8")
+        workflow = {
+            "id": 77,
+            "path": ".github/workflows/platform-production-deploy.yml",
+            "name": "Platform production deploy",
+        }
+
+        def exact_run(
+            run_id: int,
+            *,
+            status: str = "completed",
+            conclusion: str | None = "failure",
+            source_sha: str = SOURCE_SHA,
+        ) -> dict[str, object]:
+            return {
+                "id": run_id,
+                "workflow_id": 77,
+                "name": "Platform production deploy",
+                "display_title": "Platform production deploy",
+                "path": ".github/workflows/platform-production-deploy.yml",
+                "run_attempt": 1,
+                "event": "workflow_dispatch",
+                "head_branch": "dev",
+                "head_sha": source_sha,
+                "status": status,
+                "conclusion": conclusion,
+                "html_url": f"https://github.com/StrayForest/old_sparky/actions/runs/{run_id}",
+                "repository": {
+                    "full_name": "StrayForest/old_sparky",
+                    "name": "old_sparky",
+                    "owner": {"login": "StrayForest"},
+                },
+            }
+
+        class FakeApi:
+            def __init__(
+                self,
+                rows: list[dict[str, object]],
+                runs: dict[int, dict[str, object]],
+                *,
+                listings: list[list[dict[str, object]]] | None = None,
+                jobs: list[dict[str, object]] | None = None,
+                statuses: list[dict[str, object]] | None = None,
+            ) -> None:
+                self.rows = rows
+                self.runs = runs
+                self.listings = listings or [rows]
+                self.jobs = jobs or []
+                self.statuses = statuses or []
+                self.listing_number = 0
+                self.calls: list[tuple[str, dict[str, str] | None]] = []
+
+            def get_json(self, path: str, *, query: object = None) -> object:
+                params = query if isinstance(query, dict) else None
+                self.calls.append((path, params))
+                if path.endswith("/actions/workflows/platform-production-deploy.yml"):
+                    return workflow
+                if path.endswith("/actions/workflows/platform-production-deploy.yml/runs"):
+                    assert params is not None
+                    page = int(params["page"])
+                    if page == 1:
+                        self.listing_number += 1
+                    selected = self.listings[min(self.listing_number - 1, len(self.listings) - 1)]
+                    start = (page - 1) * 100
+                    return {
+                        "total_count": len(selected),
+                        "workflow_runs": selected[start : start + 100],
+                    }
+                match = re.search(r"/actions/runs/([0-9]+)/attempts/([0-9]+)$", path)
+                if match:
+                    return self.runs[int(match.group(1))]
+                match = re.search(r"/actions/runs/([0-9]+)$", path)
+                if match:
+                    return self.runs[int(match.group(1))]
+                if path.endswith("/jobs"):
+                    return {"total_count": len(self.jobs), "jobs": self.jobs}
+                if "/statuses" in path:
+                    return self.statuses
+                raise AssertionError(f"unexpected API request path: {path}")
+
+        earlier_failures = [exact_run(20_000 + index) for index in range(100)]
+        active = exact_run(30_001, status="in_progress", conclusion=None)
+        active_rows = earlier_failures + [active]
+        active_api = FakeApi(
+            active_rows,
+            {int(row["id"]): row for row in active_rows},
+        )
+        self.assertEqual(
+            deployment_guard.exact_deployment_disposition(active_api, target_sha=SOURCE_SHA),
+            "active",
+        )
+        page_two_reads = [
+            params
+            for path, params in active_api.calls
+            if path.endswith("/actions/workflows/platform-production-deploy.yml/runs")
+            and params is not None
+            and params.get("page") == "2"
+        ]
+        self.assertEqual(len(page_two_reads), 2)
+        self.assertFalse(any(path.endswith("/jobs") or "/statuses" in path for path, _ in active_api.calls))
+
+        successful = exact_run(40_001, status="completed", conclusion="success")
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        timestamp = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+        success_api = FakeApi(
+            [successful],
+            {40_001: successful},
+            jobs=[{"id": 9001, "name": "Deploy production", "status": "completed", "conclusion": "success"}],
+            statuses=[
+                {
+                    "id": 9002,
+                    "context": workflow_provenance.DEPLOY_STATUS_CONTEXT,
+                    "state": "success",
+                    "description": "Production deployment and live smoke passed",
+                    "target_url": f"{successful['html_url']}/attempts/1",
+                    "created_at": timestamp,
+                    "updated_at": timestamp,
+                    "creator": {"login": "github-actions[bot]", "type": "Bot", "id": 41898282},
+                }
+            ],
+        )
+        self.assertEqual(
+            deployment_guard.exact_deployment_disposition(success_api, target_sha=SOURCE_SHA, now=now),
+            "success",
+        )
+
+        changed_listing = FakeApi(
+            [active],
+            {30_001: active},
+            listings=[[active], []],
+        )
+        with self.assertRaises(deployment_guard.DeploymentGuardError):
+            deployment_guard.exact_deployment_disposition(changed_listing, target_sha=SOURCE_SHA)
+
+        bad_active = exact_run(50_001, status="in_progress", conclusion=None, source_sha="b" * 40)
+        mismatched_api = FakeApi([active], {30_001: bad_active})
+        with self.assertRaises(deployment_guard.DeploymentGuardError):
+            deployment_guard.exact_deployment_disposition(mismatched_api, target_sha=SOURCE_SHA)
+
+        dispatched = exact_run(60_001, status="queued", conclusion=None)
+        dispatch_response = {
+            "workflow_run_id": 60_001,
+            "run_url": "https://api.github.com/repos/StrayForest/old_sparky/actions/runs/60001",
+            "html_url": "https://github.com/StrayForest/old_sparky/actions/runs/60001",
+        }
+        visibility_api = FakeApi(
+            [dispatched],
+            {60_001: dispatched},
+            listings=[[], [dispatched]],
+        )
+        fake_time = [0.0]
+        self.assertEqual(
+            deployment_guard.confirm_dispatched_run_visibility(
+                visibility_api,
+                dispatch_response,
+                target_sha=SOURCE_SHA,
+                monotonic=lambda: fake_time[0],
+                sleep=lambda delay: fake_time.__setitem__(0, fake_time[0] + delay),
+                timeout_seconds=3,
+                poll_interval_seconds=1,
+            ),
+            "https://github.com/StrayForest/old_sparky/actions/runs/60001/attempts/1",
+        )
+        list_reads = [
+            (path, params)
+            for path, params in visibility_api.calls
+            if path.endswith("/actions/workflows/platform-production-deploy.yml/runs")
+        ]
+        self.assertEqual(len(list_reads), 2)
+        self.assertTrue(all(params and params["page"] == "1" for _, params in list_reads))
+        self.assertEqual(
+            sum(path.endswith("/actions/runs/60001") for path, _ in visibility_api.calls),
+            1,
+        )
+        timeout_api = FakeApi([], {}, listings=[[]])
+        with self.assertRaises(deployment_guard.DeploymentGuardError):
+            deployment_guard.confirm_dispatched_run_visibility(
+                timeout_api,
+                dispatch_response,
+                target_sha=SOURCE_SHA,
+                monotonic=lambda: 0.0,
+                sleep=lambda _delay: None,
+                timeout_seconds=0,
+                poll_interval_seconds=1,
+            )
+        self.assertEqual(
+            sum(path.endswith("/actions/workflows/platform-production-deploy.yml/runs") for path, _ in timeout_api.calls),
+            1,
+        )
+
+        final_job = auto_source.split("  dispatch-production:", 1)[1]
+        self.assertIn(
+            "group: platform-production-autodeploy-final-${{ github.event.workflow_run.head_sha }}",
+            final_job,
+        )
+        self.assertIn("platform_autodeploy_deployment_guard.py", final_job)
+        self.assertIn('id: dispatch-child', final_job)
+        final_dispatch = _workflow_run_scalar(
+            auto_source,
+            "Dispatch production deployment or baseline reconciliation",
+        )
+        dispatch_shell_syntax = subprocess.run(
+            ["/bin/bash", "-n"],
+            input=final_dispatch,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        self.assertEqual(dispatch_shell_syntax.returncode, 0, dispatch_shell_syntax.stderr)
+        self.assertLess(
+            final_dispatch.index('python3 -I -B "$DEPLOYMENT_GUARD_TOOL"'),
+            final_dispatch.index("--request POST"),
+        )
+        self.assertIn('echo "dispatched=true" >> "$GITHUB_OUTPUT"', final_dispatch)
+        self.assertIn('echo "dispatched=false" >> "$GITHUB_OUTPUT"', final_dispatch)
+        self.assertIn("deployment-active", auto_source)
+        self.assertIn('"return_run_details": True', final_dispatch)
+        self.assertIn("--write-out '%{http_code}'", final_dispatch)
+        self.assertIn('[[ "$dispatch_http_status" == "200" ]]', final_dispatch)
+        self.assertIn("--confirm-dispatch-response \"$dispatch_response\"", final_dispatch)
+        self.assertIn("--return-dispatch-id \"$dispatch_response\"", final_dispatch)
+        self.assertIn(
+            'echo "dispatched_child_run_id=$dispatch_child_id" >> "$GITHUB_OUTPUT"',
+            final_dispatch,
+        )
+        self.assertNotIn("--retry", final_dispatch)
+        self.assertLess(
+            final_dispatch.index("--request POST"),
+            final_dispatch.index("--return-dispatch-id \"$dispatch_response\""),
+        )
+        self.assertLess(
+            final_dispatch.index("--return-dispatch-id \"$dispatch_response\""),
+            final_dispatch.index("--confirm-dispatch-response \"$dispatch_response\""),
+        )
+        self.assertLess(
+            final_dispatch.index("--confirm-dispatch-response \"$dispatch_response\""),
+            final_dispatch.index('echo "dispatched=true" >> "$GITHUB_OUTPUT"'),
+        )
+        self.assertIn(
+            "CHILD_RUN_ID: ${{ steps.dispatch-child.outputs.dispatched_child_run_id }}",
+            auto_source,
+        )
+        self.assertIn("Reconcile this exact run before any retry.", auto_source)
+
+        helper_path = REPO_ROOT / "platform/tools/platform_autodeploy_deployment_guard.py"
+        helper_environment = {
+            "PATH": "/usr/bin:/bin",
+            "GITHUB_WORKSPACE": str(REPO_ROOT),
+            "GITHUB_REPOSITORY": "wrong/repository",
+            "GITHUB_API_URL": "https://api.github.com",
+            "GH_TOKEN": "synthetic-token",
+            "TARGET_SHA": SOURCE_SHA,
+        }
+        isolated_helper = subprocess.run(
+            [
+                "/usr/bin/env",
+                "-u",
+                "PYTHONPATH",
+                "-u",
+                "PYTHONHOME",
+                "/usr/bin/python3",
+                "-I",
+                "-B",
+                str(helper_path),
+                "--trusted-tools-dir",
+                str(REPO_ROOT / "platform/tools"),
+            ],
+            env=helper_environment,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        self.assertEqual(isolated_helper.returncode, 1)
+        self.assertEqual(
+            isolated_helper.stderr,
+            "exact-SHA production deployment guard failed closed\n",
+        )
+        self.assertNotIn("ModuleNotFoundError", isolated_helper.stderr)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            response_path = Path(temporary) / "dispatch-response.json"
+            response_path.write_text(json.dumps(dispatch_response), encoding="utf-8")
+            response_path.chmod(0o600)
+            valid_helper_environment = {
+                **helper_environment,
+                "GITHUB_REPOSITORY": "StrayForest/old_sparky",
+            }
+            extracted_run_id = subprocess.run(
+                [
+                    "/usr/bin/env",
+                    "-u",
+                    "PYTHONPATH",
+                    "-u",
+                    "PYTHONHOME",
+                    "/usr/bin/python3",
+                    "-I",
+                    "-B",
+                    str(helper_path),
+                    "--trusted-tools-dir",
+                    str(REPO_ROOT / "platform/tools"),
+                    "--return-dispatch-id",
+                    str(response_path),
+                ],
+                env=valid_helper_environment,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=5,
+            )
+        self.assertEqual(extracted_run_id.returncode, 0, extracted_run_id.stderr)
+        self.assertEqual(extracted_run_id.stdout, "60001\n")
+
+        dispatch_script = _workflow_run_scalar(
+            auto_source,
+            "Dispatch production deployment or baseline reconciliation",
+        )
+        validation_script = dispatch_script.split("umask 077", 1)[0]
+        for disposition in ("active", "success"):
+            with self.subTest(final_deploy_guard=disposition):
+                with tempfile.TemporaryDirectory() as temporary:
+                    guard_tool = Path(temporary) / "deployment-guard.py"
+                    guard_tool.write_text(
+                        f'print("{disposition}")\n', encoding="utf-8"
+                    )
+                    output_path = Path(temporary) / "github-output"
+                    environment = os.environ.copy()
+                    environment.update(
+                        {
+                            "HOST_TOOLS_SHA": "a" * 40,
+                            "GITHUB_WORKSPACE": str(REPO_ROOT),
+                            "DISPATCH_MODE": "deploy",
+                            "ROUTE_CLASS": "full",
+                            "ROUTE_DEPLOYABLE": "true",
+                            "ROUTE_RECOVERY_BOOTSTRAP_ONLY": "false",
+                            "ROUTE_CANDIDATE_PACKAGING_ONLY": "false",
+                            "ROUTE_DOCS_ONLY": "false",
+                            "ROUTE_STORAGE_OPERATIONS_ONLY": "false",
+                            "ROUTE_OUT_OF_SCOPE_ONLY": "false",
+                            "ROUTE_FALLBACK": "false",
+                            "BACKUP_REQUIRED": "true",
+                            "NO_BACKUP_NOOP_ONLY": "false",
+                            "AUTODEPLOY_RUN_ID": "12345",
+                            "AUTODEPLOY_RUN_ATTEMPT": "1",
+                            "DEPLOYMENT_GUARD_TOOL": str(guard_tool),
+                            "GITHUB_OUTPUT": str(output_path),
+                        }
+                    )
+                    result = subprocess.run(
+                        ["/bin/bash", "-c", validation_script],
+                        env=environment,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                        timeout=5,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(
+                        output_path.read_text(encoding="utf-8"),
+                        "dispatched=false\n",
+                    )
 
     def test_backup_helper_member_limits_reject_bombs_before_archive_reads(self) -> None:
         consumer = _heredoc_after(

@@ -648,6 +648,24 @@ jobs:
               )
           PY
 
+      - name: Require the sole exact create producer before host effects
+        if: ${{ inputs.operation == 'create' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          SOURCE_SECURITY_RUN_ID: ${{ inputs.security_run_id }}
+          SOURCE_SECURITY_RUN_ATTEMPT: ${{ inputs.security_run_attempt }}
+          TARGET_SHA: ${{ inputs.source_sha }}
+          BACKUP_RUN_ID: ${{ github.run_id }}
+          BACKUP_RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 -I -B \
+            "$GITHUB_WORKSPACE/source/platform/tools/platform_backup_success_guard.py" \
+            assert-single-create
+
       - name: Validate production SSH inputs
         shell: bash
         env:

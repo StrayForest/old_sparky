@@ -70,7 +70,7 @@ deeper references only when the task needs them.
 | --- | --- |
 | Security operations / CSP policy | [Security runbook](security-runbook.md) |
 | CSP rollout / production browser and live-user QA | [CSP and live QA](csp-live-qa-runbook.md) |
-| Standalone LiveQA after app-bearing baseline-reconcile | [Baseline-reconcile LiveQA handoff](liveqa-baseline-reconcile-handoff.md) |
+| Historical LiveQA recovery after app-bearing baseline-reconcile | [Legacy baseline-reconcile LiveQA handoff](liveqa-baseline-reconcile-handoff.md) |
 | Incident handling | [Incident response](incident-response.md) |
 | Security findings and evidence | [Application security audit](application-security-audit.md) |
 | Public QA recovery after pre-roster provisioning refusal | [Public QA recovery](csp-live-qa-failed-provision-recovery.md) |

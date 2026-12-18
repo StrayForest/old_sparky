@@ -42,6 +42,8 @@ MAX_RECEIPT_BYTES = 4_096
 POLL_INTERVAL_SECONDS = 15.0
 POLL_DEADLINE_SECONDS = 9_000.0
 ATTEMPT_JOB_SETTLE_DEADLINE_SECONDS = 900.0
+CREATE_DISPATCH_CONFIRM_DEADLINE_SECONDS = 30.0
+CREATE_DISPATCH_CONFIRM_DELAYS_SECONDS = (2.0, 4.0, 8.0, 15.0)
 ATTEMPT_JOB_PENDING_STATUSES = frozenset(
     {"queued", "in_progress", "requested", "waiting", "pending"}
 )
@@ -52,6 +54,9 @@ _SHA_RE = re.compile(r"[0-9a-f]{40}\Z")
 _DIGEST_RE = re.compile(r"[0-9a-f]{64}\Z")
 _API_DIGEST_RE = re.compile(r"sha256:([0-9a-f]{64})\Z")
 _ARCHIVE_NAME_RE = re.compile(r"platformdb-([0-9]{8}T[0-9]{6}Z)\.dump\Z")
+_PENDING_BACKUP_RUN_STATUSES = frozenset(
+    {"queued", "in_progress", "waiting", "pending", "requested"}
+)
 
 _RECEIPT_KEYS = frozenset(
     {
@@ -124,6 +129,12 @@ class BackupProofApi(Protocol):
     def download_artifact(self, run_id: str, artifact_id: int, max_bytes: int) -> bytes: ...
 
     def current_dev_sha(self) -> str: ...
+
+
+class BackupCreateApi(BackupProofApi, Protocol):
+    """The AUTO-only API capability used to start one exact create producer."""
+
+    def dispatch_backup_create(self, expected: BackupBinding) -> None: ...
 
 
 def _fail_if(condition: bool, reason: str) -> None:
@@ -424,7 +435,9 @@ def _validate_attempt_jobs(
     return latest_completion
 
 
-def _validate_candidate_identity(run: Any, workflow_id: int, expected: BackupBinding) -> tuple[str, str, datetime, datetime]:
+def _validate_candidate_identity(
+    run: Any, workflow_id: int, expected: BackupBinding
+) -> tuple[str, str, datetime, datetime | None]:
     if not isinstance(run, dict):
         raise BackupProofError("backup run response is malformed")
     if (
@@ -433,7 +446,7 @@ def _validate_candidate_identity(run: Any, workflow_id: int, expected: BackupBin
         or type(run.get("workflow_id")) is not int
         or run["workflow_id"] != workflow_id
         or type(run.get("run_attempt")) is not int
-        or run["run_attempt"] <= 0
+        or run["run_attempt"] != 1
         or run.get("path") != BACKUP_WORKFLOW_PATH
         or run.get("event") != "workflow_dispatch"
         or run.get("head_branch") != "dev"
@@ -444,8 +457,109 @@ def _validate_candidate_identity(run: Any, workflow_id: int, expected: BackupBin
     run_id = str(run["id"])
     attempt = str(run["run_attempt"])
     created = _parse_time(run.get("created_at"), "backup run creation")
-    started = _parse_time(run.get("run_started_at"), "backup workflow start")
+    if "run_started_at" not in run:
+        raise BackupProofError("backup workflow start field is missing")
+    run_started = run.get("run_started_at")
+    if run_started is None and run.get("status") in _PENDING_BACKUP_RUN_STATUSES:
+        started = None
+    else:
+        started = _parse_time(run_started, "backup workflow start")
     return run_id, attempt, created, started
+
+
+def _wait_for_security_attempt(
+    api: BackupProofApi,
+    expected: BackupBinding,
+    *,
+    deadline: float,
+    clock,
+    sleep,
+) -> tuple[datetime, datetime]:
+    """Require the exact completed Security attempt and a stable terminal job set."""
+
+    _check_deadline(deadline, clock)
+    security_run = api.security_run(expected.source_security_run_id)
+    security_started, security_updated = _validate_security_run(security_run, expected)
+    security_jobs = api.security_jobs(
+        expected.source_security_run_id, expected.source_security_run_attempt
+    )
+    _check_deadline(deadline, clock)
+    last_job_completed_at = _validate_attempt_jobs(
+        security_jobs,
+        run_id=expected.source_security_run_id,
+        run_attempt=expected.source_security_run_attempt,
+        source_sha=expected.source_sha,
+        source_event=security_run["event"],
+        run_started=security_started,
+        run_updated=security_updated,
+        allow_nonterminal=True,
+    )
+    security_job_ids = frozenset(row["id"] for row in security_jobs)
+    attempt_jobs_deadline = min(
+        deadline, clock() + ATTEMPT_JOB_SETTLE_DEADLINE_SECONDS
+    )
+    if last_job_completed_at is None and hasattr(api, "set_deadline"):
+        api.set_deadline(attempt_jobs_deadline, clock)
+    pending_polls = 0
+    while last_job_completed_at is None:
+        if clock() >= attempt_jobs_deadline:
+            raise BackupProofError(
+                "exact Security attempt jobs remained nonterminal until the bounded settle deadline"
+            )
+        sleep(min(POLL_INTERVAL_SECONDS, max(0.0, attempt_jobs_deadline - clock())))
+        if clock() >= attempt_jobs_deadline:
+            raise BackupProofError(
+                "exact Security attempt jobs remained nonterminal until the bounded settle deadline"
+            )
+        refreshed_run = api.security_run(expected.source_security_run_id)
+        if clock() >= attempt_jobs_deadline:
+            raise BackupProofError(
+                "exact Security attempt jobs remained nonterminal until the bounded settle deadline"
+            )
+        refreshed_started, refreshed_updated = _validate_security_run(
+            refreshed_run, expected
+        )
+        if (
+            refreshed_started != security_started
+            or refreshed_updated < security_updated
+        ):
+            raise BackupProofError(
+                "exact security run identity changed during attempt-job polling"
+            )
+        security_updated = refreshed_updated
+        security_jobs = api.security_jobs(
+            expected.source_security_run_id, expected.source_security_run_attempt
+        )
+        if clock() >= attempt_jobs_deadline:
+            raise BackupProofError(
+                "exact Security attempt jobs remained nonterminal until the bounded settle deadline"
+            )
+        last_job_completed_at = _validate_attempt_jobs(
+            security_jobs,
+            run_id=expected.source_security_run_id,
+            run_attempt=expected.source_security_run_attempt,
+            source_sha=expected.source_sha,
+            source_event=refreshed_run["event"],
+            run_started=security_started,
+            run_updated=security_updated,
+            allow_nonterminal=True,
+        )
+        refreshed_job_ids = frozenset(row["id"] for row in security_jobs)
+        if refreshed_job_ids != security_job_ids:
+            raise BackupProofError(
+                "exact security attempt job set changed during polling"
+            )
+        pending_polls += 1
+        if last_job_completed_at is None and (
+            pending_polls == 1 or pending_polls % 20 == 0
+        ):
+            print(
+                "Exact Security attempt jobs remain nonterminal; waiting within the bounded settle window."
+            )
+    if hasattr(api, "set_deadline"):
+        api.set_deadline(deadline, clock)
+    _check_deadline(deadline, clock)
+    return security_started, security_updated
 
 
 def _validate_artifact_metadata(
@@ -500,65 +614,13 @@ def wait_for_backup_success(
     deadline = clock() + float(deadline_seconds)
     if hasattr(api, "set_deadline"):
         api.set_deadline(deadline, clock)
-    _check_deadline(deadline, clock)
-    security_run = api.security_run(expected.source_security_run_id)
-    security_started, security_updated = _validate_security_run(security_run, expected)
-    security_jobs = api.security_jobs(
-        expected.source_security_run_id, expected.source_security_run_attempt
+    security_started, _security_updated = _wait_for_security_attempt(
+        api,
+        expected,
+        deadline=deadline,
+        clock=clock,
+        sleep=sleep,
     )
-    _check_deadline(deadline, clock)
-    last_job_completed_at = _validate_attempt_jobs(
-        security_jobs,
-        run_id=expected.source_security_run_id,
-        run_attempt=expected.source_security_run_attempt,
-        source_sha=expected.source_sha,
-        source_event=security_run["event"],
-        run_started=security_started,
-        run_updated=security_updated,
-        allow_nonterminal=True,
-    )
-    security_job_ids = frozenset(row["id"] for row in security_jobs)
-    attempt_jobs_deadline = min(deadline, clock() + ATTEMPT_JOB_SETTLE_DEADLINE_SECONDS)
-    if last_job_completed_at is None and hasattr(api, "set_deadline"):
-        api.set_deadline(attempt_jobs_deadline, clock)
-    pending_polls = 0
-    while last_job_completed_at is None:
-        if clock() >= attempt_jobs_deadline:
-            raise BackupProofError("exact Security attempt jobs remained nonterminal until the bounded settle deadline")
-        sleep(min(POLL_INTERVAL_SECONDS, max(0.0, attempt_jobs_deadline - clock())))
-        if clock() >= attempt_jobs_deadline:
-            raise BackupProofError("exact Security attempt jobs remained nonterminal until the bounded settle deadline")
-        refreshed_run = api.security_run(expected.source_security_run_id)
-        if clock() >= attempt_jobs_deadline:
-            raise BackupProofError("exact Security attempt jobs remained nonterminal until the bounded settle deadline")
-        refreshed_started, refreshed_updated = _validate_security_run(refreshed_run, expected)
-        if refreshed_started != security_started or refreshed_updated < security_updated:
-            raise BackupProofError("exact security run identity changed during attempt-job polling")
-        security_updated = refreshed_updated
-        security_jobs = api.security_jobs(
-            expected.source_security_run_id, expected.source_security_run_attempt
-        )
-        if clock() >= attempt_jobs_deadline:
-            raise BackupProofError("exact Security attempt jobs remained nonterminal until the bounded settle deadline")
-        last_job_completed_at = _validate_attempt_jobs(
-            security_jobs,
-            run_id=expected.source_security_run_id,
-            run_attempt=expected.source_security_run_attempt,
-            source_sha=expected.source_sha,
-            source_event=refreshed_run["event"],
-            run_started=security_started,
-            run_updated=security_updated,
-            allow_nonterminal=True,
-        )
-        refreshed_job_ids = frozenset(row["id"] for row in security_jobs)
-        if refreshed_job_ids != security_job_ids:
-            raise BackupProofError("exact security attempt job set changed during polling")
-        pending_polls += 1
-        if last_job_completed_at is None and (pending_polls == 1 or pending_polls % 20 == 0):
-            print("Exact Security attempt jobs remain nonterminal; waiting within the bounded settle window.")
-    if hasattr(api, "set_deadline"):
-        api.set_deadline(deadline, clock)
-    _check_deadline(deadline, clock)
     workflow = api.backup_workflow(BACKUP_WORKFLOW_PATH)
     _check_deadline(deadline, clock)
     if (
@@ -599,21 +661,25 @@ def wait_for_backup_success(
         run_id, attempt, created_at, workflow_started = _validate_candidate_identity(
             candidate, workflow_id, expected
         )
-        if not security_started <= created_at <= workflow_started:
-            raise BackupProofError("backup run timestamps are not ordered after the exact Security start")
+        if not security_started <= created_at:
+            raise BackupProofError(
+                "backup run timestamps are not ordered after the exact Security start"
+            )
         status = candidate.get("status")
-        if isinstance(status, str) and status in {
-            "queued",
-            "in_progress",
-            "waiting",
-            "pending",
-            "requested",
-        }:
+        if isinstance(status, str) and status in _PENDING_BACKUP_RUN_STATUSES:
+            if workflow_started is not None and not created_at <= workflow_started:
+                raise BackupProofError(
+                    "backup run timestamps are not ordered after the exact Security start"
+                )
             sleep(min(POLL_INTERVAL_SECONDS, max(0.0, deadline - clock())))
             _check_deadline(deadline, clock)
             continue
         if status != "completed" or candidate.get("conclusion") != "success":
             raise BackupProofError("exact source-bound backup workflow did not complete successfully")
+        if workflow_started is None or not created_at <= workflow_started:
+            raise BackupProofError(
+                "backup run timestamps are not ordered after the exact Security start"
+            )
 
         jobs = api.backup_jobs(run_id, attempt)
         _check_deadline(deadline, clock)
@@ -692,6 +758,233 @@ def wait_for_backup_success(
             raise BackupProofError("dev moved away from the exact source SHA")
         _check_deadline(deadline, clock)
         return receipt
+
+
+@dataclass(frozen=True)
+class BackupCreateDecision:
+    disposition: str
+    backup_run_id: str
+    backup_run_attempt: str
+
+
+def _backup_workflow_id(api: BackupProofApi, deadline: float, clock) -> int:
+    workflow = api.backup_workflow(BACKUP_WORKFLOW_PATH)
+    _check_deadline(deadline, clock)
+    if (
+        not isinstance(workflow, dict)
+        or workflow.get("path") != BACKUP_WORKFLOW_PATH
+        or type(workflow.get("id")) is not int
+        or workflow["id"] <= 0
+    ):
+        raise BackupProofError("backup workflow identity is unavailable")
+    return workflow["id"]
+
+
+def _exact_backup_candidates(
+    api: BackupProofApi,
+    workflow_id: int,
+    expected: BackupBinding,
+    *,
+    deadline: float,
+    clock,
+) -> list[dict[str, Any]]:
+    if api.current_dev_sha() != expected.source_sha:
+        raise BackupProofError("dev moved away from the exact source SHA")
+    _check_deadline(deadline, clock)
+    runs = api.backup_runs(
+        workflow_id,
+        "dev",
+        "workflow_dispatch",
+        expected.source_sha,
+    )
+    _check_deadline(deadline, clock)
+    if not isinstance(runs, list) or len(runs) > 10_000:
+        raise BackupProofError("backup workflow run list is malformed or excessive")
+    candidates = [
+        row
+        for row in runs
+        if isinstance(row, dict) and row.get("display_title") == _expected_title(expected)
+    ]
+    if len(candidates) > 1:
+        raise BackupProofError("multiple exact source-bound backup runs are ambiguous")
+    return candidates
+
+
+def _existing_create_disposition(
+    candidate: dict[str, Any],
+    workflow_id: int,
+    expected: BackupBinding,
+    *,
+    security_started: datetime,
+) -> BackupCreateDecision:
+    run_id, attempt, created, started = _validate_candidate_identity(
+        candidate, workflow_id, expected
+    )
+    if created < security_started:
+        raise BackupProofError(
+            "backup run creation is not ordered after the exact Security start"
+        )
+    status = candidate.get("status")
+    if status in _PENDING_BACKUP_RUN_STATUSES:
+        if started is not None and not created <= started:
+            raise BackupProofError("backup run timestamps are inconsistent with its exact run")
+        return BackupCreateDecision("existing_active", run_id, attempt)
+    if status == "completed" and candidate.get("conclusion") == "success":
+        if started is None or not created <= started:
+            raise BackupProofError("backup run timestamps are inconsistent with its exact run")
+        return BackupCreateDecision("existing_success", run_id, attempt)
+    raise BackupProofError(
+        "exact source-bound backup producer failed, was cancelled, or has an invalid state"
+    )
+
+
+def ensure_backup_create(
+    api: BackupCreateApi,
+    expected: BackupBinding,
+    *,
+    deadline_seconds: float = ATTEMPT_JOB_SETTLE_DEADLINE_SECONDS
+    + CREATE_DISPATCH_CONFIRM_DEADLINE_SECONDS,
+    clock=time.monotonic,
+    sleep=time.sleep,
+) -> BackupCreateDecision:
+    """Start one exact create only when no matching producer already exists.
+
+    The operation makes at most one POST. If its result is uncertain, callers
+    must stop; a later AUTO attempt first rediscovers the exact producer.
+    """
+
+    expected.validate()
+    if (
+        not isinstance(deadline_seconds, (int, float))
+        or isinstance(deadline_seconds, bool)
+        or deadline_seconds <= 0
+    ):
+        raise BackupProofError("backup create deadline is invalid")
+    deadline = clock() + float(deadline_seconds)
+    if hasattr(api, "set_deadline"):
+        api.set_deadline(deadline, clock)
+    security_started, security_updated = _wait_for_security_attempt(
+        api,
+        expected,
+        deadline=deadline,
+        clock=clock,
+        sleep=sleep,
+    )
+    workflow_id = _backup_workflow_id(api, deadline, clock)
+    candidates = _exact_backup_candidates(
+        api, workflow_id, expected, deadline=deadline, clock=clock
+    )
+    if candidates:
+        return _existing_create_disposition(
+            candidates[0], workflow_id, expected, security_started=security_started
+        )
+
+    # Revalidate the exact source immediately before the single dispatch. The
+    # backup workflow independently checks both the source SHA and current dev
+    # before helper staging or SSH, closing the ref-update race after this read.
+    security_run_again = api.security_run(expected.source_security_run_id)
+    security_started_again, security_updated_again = _validate_security_run(
+        security_run_again, expected
+    )
+    if (
+        security_started_again != security_started
+        or security_updated_again < security_updated
+    ):
+        raise BackupProofError("exact Security identity changed before create dispatch")
+    if api.current_dev_sha() != expected.source_sha:
+        raise BackupProofError("dev moved away from the exact source SHA")
+    _check_deadline(deadline, clock)
+    api.dispatch_backup_create(expected)
+
+    confirmation_deadline = min(
+        deadline, clock() + CREATE_DISPATCH_CONFIRM_DEADLINE_SECONDS
+    )
+    for delay in CREATE_DISPATCH_CONFIRM_DELAYS_SECONDS:
+        if clock() >= confirmation_deadline:
+            break
+        sleep(min(delay, max(0.0, confirmation_deadline - clock())))
+        if clock() >= confirmation_deadline:
+            break
+        candidates = _exact_backup_candidates(
+            api, workflow_id, expected, deadline=deadline, clock=clock
+        )
+        if candidates:
+            decision = _existing_create_disposition(
+                candidates[0], workflow_id, expected, security_started=security_started
+            )
+            created = _parse_time(
+                candidates[0].get("created_at"), "backup run creation"
+            )
+            if created < security_updated:
+                raise BackupProofError(
+                    "automatically dispatched backup did not start after exact Security completion"
+                )
+            return BackupCreateDecision(
+                "dispatched", decision.backup_run_id, decision.backup_run_attempt
+            )
+    raise BackupProofError(
+        "backup create dispatch was not confirmed; do not dispatch a second create"
+    )
+
+
+def assert_single_create_producer(
+    api: BackupProofApi,
+    expected: BackupBinding,
+    *,
+    current_run_id: str,
+    current_run_attempt: str,
+    deadline_seconds: float = CREATE_DISPATCH_CONFIRM_DEADLINE_SECONDS,
+    clock=time.monotonic,
+    sleep=time.sleep,
+) -> BackupCreateDecision:
+    """Require this first-attempt create run to be the sole exact producer."""
+
+    expected.validate()
+    if (
+        _ID_RE.fullmatch(current_run_id) is None
+        or current_run_attempt != "1"
+    ):
+        raise BackupProofError("backup create run attempt is not the first attempt")
+    if (
+        not isinstance(deadline_seconds, (int, float))
+        or isinstance(deadline_seconds, bool)
+        or deadline_seconds <= 0
+    ):
+        raise BackupProofError("backup producer guard deadline is invalid")
+    deadline = clock() + float(deadline_seconds)
+    if hasattr(api, "set_deadline"):
+        api.set_deadline(deadline, clock)
+    security_run = api.security_run(expected.source_security_run_id)
+    security_started, _security_updated = _validate_security_run(
+        security_run, expected
+    )
+    workflow_id = _backup_workflow_id(api, deadline, clock)
+    while True:
+        candidates = _exact_backup_candidates(
+            api, workflow_id, expected, deadline=deadline, clock=clock
+        )
+        if candidates:
+            run_id, attempt, created, started = _validate_candidate_identity(
+                candidates[0], workflow_id, expected
+            )
+            if (
+                run_id != current_run_id
+                or attempt != current_run_attempt
+                or created < security_started
+                or (
+                    started is not None
+                    and not created <= started
+                )
+                or candidates[0].get("status") not in _PENDING_BACKUP_RUN_STATUSES
+            ):
+                raise BackupProofError(
+                    "current backup run is not the sole active exact create producer"
+                )
+            return BackupCreateDecision("producer_verified", run_id, attempt)
+        if clock() >= deadline:
+            break
+        sleep(min(1.0, max(0.0, deadline - clock())))
+    raise BackupProofError("exact create producer was not visible before the bounded deadline")
 
 
 class GitHubBackupProofApi:
@@ -799,6 +1092,82 @@ class GitHubBackupProofApi:
         if path != BACKUP_WORKFLOW_PATH:
             raise BackupProofError("backup workflow path is invalid")
         return self._json("/actions/workflows/platform-production-backup.yml")
+
+    def dispatch_backup_create(self, expected: BackupBinding) -> None:
+        expected.validate()
+        payload = json.dumps(
+            {
+                "ref": "dev",
+                "inputs": {
+                    "operation": "create",
+                    "authorization_probe_before_create": "false",
+                    "scratch_backend": "tmpfs_v1",
+                    "security_run_id": expected.source_security_run_id,
+                    "security_run_attempt": expected.source_security_run_attempt,
+                    "source_sha": expected.source_sha,
+                    "evict_build_node_cache": "false",
+                    "compact_fallback_runtime_cache": "false",
+                    "resume_fallback_cache_compaction": "false",
+                    "resume_compaction_run_id": "",
+                    "resume_compaction_run_attempt": "",
+                    "resume_compaction_bundle_sha256": "",
+                },
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("ascii")
+        request = Request(
+            f"{self.base}/actions/workflows/platform-production-backup.yml/dispatches",
+            data=payload,
+            headers={
+                "Authorization": f"Bearer {self.token}",
+                "Accept": "application/vnd.github+json",
+                "Content-Type": "application/json",
+                "X-GitHub-Api-Version": "2022-11-28",
+                "User-Agent": "OldSparky-source-bound-backup-guard",
+            },
+            method="POST",
+        )
+        try:
+            opener = build_opener(_RejectRedirect())
+            with opener.open(request, timeout=self._remaining_timeout(15)) as response:
+                if getattr(response, "status", None) != 204:
+                    raise BackupProofError(
+                        "GitHub backup create dispatch was not accepted"
+                    )
+                if self._read_bounded(response, 0):
+                    raise BackupProofError(
+                        "GitHub backup create dispatch returned an unexpected body"
+                    )
+        except BackupProofError:
+            raise
+        except HTTPError as exc:
+            status = getattr(exc, "code", None)
+            safe_status = (
+                str(status)
+                if type(status) is int and 100 <= status <= 599
+                else "unavailable"
+            )
+            raise BackupProofError(
+                f"GitHub backup create dispatch failed [api_http_status={safe_status}]"
+            ) from exc
+        except URLError as exc:
+            transport = (
+                "timeout"
+                if isinstance(getattr(exc, "reason", None), TimeoutError)
+                else "url_error"
+            )
+            raise BackupProofError(
+                f"GitHub backup create dispatch failed [api_transport={transport}]"
+            ) from exc
+        except TimeoutError as exc:
+            raise BackupProofError(
+                "GitHub backup create dispatch failed [api_transport=timeout]"
+            ) from exc
+        except OSError as exc:
+            raise BackupProofError(
+                "GitHub backup create dispatch failed [api_transport=os_error]"
+            ) from exc
 
     def backup_runs(
         self, workflow_id: int, branch: str, event: str, head_sha: str
@@ -981,7 +1350,8 @@ class _RejectRedirect(HTTPRedirectHandler):
         raise BackupProofError("authenticated GitHub API redirects are not accepted")
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    arguments = list(sys.argv[1:] if argv is None else argv)
     repository = os.environ.get("GITHUB_REPOSITORY", "")
     api_url = os.environ.get("GITHUB_API_URL", "")
     token = os.environ.get("GH_TOKEN", "")
@@ -996,10 +1366,34 @@ def main() -> int:
         source_sha=source_sha,
     )
     try:
-        proof = wait_for_backup_success(GitHubBackupProofApi(repository, api_url, token), binding)
+        api = GitHubBackupProofApi(repository, api_url, token)
         output_path = os.environ.get("GITHUB_OUTPUT", "")
         if not output_path:
             raise BackupProofError("GitHub output path is missing")
+        if arguments == ["ensure-create"]:
+            decision = ensure_backup_create(api, binding)
+            with open(output_path, "a", encoding="utf-8") as output:
+                output.write(f"disposition={decision.disposition}\n")
+                output.write(f"backup_run_id={decision.backup_run_id}\n")
+                output.write(f"backup_run_attempt={decision.backup_run_attempt}\n")
+            print(f"Exact source-bound create disposition: {decision.disposition}.")
+            return 0
+        if arguments == ["assert-single-create"]:
+            decision = assert_single_create_producer(
+                api,
+                binding,
+                current_run_id=os.environ.get("BACKUP_RUN_ID", ""),
+                current_run_attempt=os.environ.get("BACKUP_RUN_ATTEMPT", ""),
+            )
+            with open(output_path, "a", encoding="utf-8") as output:
+                output.write("producer_verified=true\n")
+                output.write(f"backup_run_id={decision.backup_run_id}\n")
+                output.write(f"backup_run_attempt={decision.backup_run_attempt}\n")
+            print("Exact source-bound create is the sole active producer.")
+            return 0
+        if arguments not in ([], ["verify"]):
+            raise BackupProofError("backup guard command is invalid")
+        proof = wait_for_backup_success(api, binding)
         with open(output_path, "a", encoding="utf-8") as output:
             output.write("verified=true\n")
             output.write(f"backup_run_id={proof['backup_run_id']}\n")

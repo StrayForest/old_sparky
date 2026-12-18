@@ -63,6 +63,316 @@ const required = [
 ];
 const candidateSourceFile = path.resolve(__dirname, "candidate-acceptance.spec.ts");
 const candidateAcceptanceSource = fs.readFileSync(candidateSourceFile, "utf8");
+function candidateNavigationDrainContractFailure(source) {
+  const parsed = typescript.createSourceFile(
+    "candidate-acceptance.spec.ts",
+    source,
+    typescript.ScriptTarget.Latest,
+    true,
+    typescript.ScriptKind.TS,
+  );
+  if (parsed.parseDiagnostics.length > 0) return "source_parse_error";
+  const isIdentifier = (node, name) => typescript.isIdentifier(node) && node.text === name;
+  const unwrap = (node) => {
+    let current = node;
+    while (typescript.isParenthesizedExpression(current)) current = current.expression;
+    return current;
+  };
+  const callNamed = (node, name) => {
+    const current = unwrap(node);
+    return typescript.isCallExpression(current)
+      && isIdentifier(unwrap(current.expression), name)
+      ? current
+      : null;
+  };
+  const awaitedCall = (statement, name) => {
+    if (!typescript.isExpressionStatement(statement)) return null;
+    const expression = unwrap(statement.expression);
+    return typescript.isAwaitExpression(expression) ? callNamed(expression.expression, name) : null;
+  };
+  const directCalls = (statements, name) => statements.flatMap((statement, index) => {
+    const calls = [];
+    const expressionCall = awaitedCall(statement, name);
+    if (expressionCall) calls.push(expressionCall);
+    if (typescript.isVariableStatement(statement)) {
+      for (const declaration of statement.declarationList.declarations) {
+        const initializer = declaration.initializer && unwrap(declaration.initializer);
+        const call = initializer && typescript.isAwaitExpression(initializer)
+          ? callNamed(initializer.expression, name)
+          : null;
+        if (call) calls.push(call);
+      }
+    }
+    return calls.map((call) => ({ index, call, statement }));
+  });
+  const exitsBefore = (statement) => (
+    typescript.isReturnStatement(statement)
+    || typescript.isThrowStatement(statement)
+    || (
+      typescript.isIfStatement(statement)
+      && (
+        (statement.expression.kind === typescript.SyntaxKind.TrueKeyword && exitsBefore(statement.thenStatement))
+        || (
+          statement.expression.kind === typescript.SyntaxKind.FalseKeyword
+          && statement.elseStatement
+          && exitsBefore(statement.elseStatement)
+        )
+      )
+    )
+    || (
+      typescript.isBlock(statement)
+      && statement.statements.length > 0
+      && exitsBefore(statement.statements[0])
+    )
+  );
+  const hasPriorTermination = (statements, beforeIndex) => statements
+    .slice(0, beforeIndex)
+    .some(exitsBefore);
+  const isPageTrue = (call) => call.arguments.length === 2
+    && isIdentifier(unwrap(call.arguments[0]), "page")
+    && unwrap(call.arguments[1]).kind === typescript.SyntaxKind.TrueKeyword;
+  const isPageNavigation = (call) => call.arguments.length >= 2
+    && isIdentifier(unwrap(call.arguments[0]), "page")
+    && typescript.isStringLiteral(unwrap(call.arguments[1]))
+    && unwrap(call.arguments[1]).text === "navigation";
+  const navigationCalls = (root) => {
+    const calls = [];
+    const visit = (node) => {
+      if (
+        typescript.isCallExpression(node)
+        && typescript.isPropertyAccessExpression(unwrap(node.expression))
+        && ["goto", "reload"].includes(unwrap(node.expression).name.text)
+      ) calls.push(node);
+      typescript.forEachChild(node, visit);
+    };
+    for (const node of Array.isArray(root) ? root : [root]) visit(node);
+    return calls;
+  };
+  const isDescendantOf = (node, ancestor) => {
+    for (let current = node.parent; current; current = current.parent) {
+      if (current === ancestor) return true;
+    }
+    return false;
+  };
+  const navigationScopeFailure = (statements, scope) => {
+    const wrappers = [];
+    const visit = (node) => {
+      if (typescript.isCallExpression(node)) {
+        const pageDeparture = callNamed(node, "withCandidatePageDeparture");
+        const publicDeparture = callNamed(node, "withCandidatePublicPageNavigation");
+        if (
+          pageDeparture
+          && node.arguments.length >= 3
+          && typescript.isStringLiteral(unwrap(node.arguments[1]))
+          && unwrap(node.arguments[1]).text === "navigation"
+        ) {
+          wrappers.push({ call: node, callback: node.arguments[2] });
+        } else if (publicDeparture) {
+          wrappers.push({ call: node, callback: node.arguments[2] });
+        }
+      }
+      typescript.forEachChild(node, visit);
+    };
+    for (const statement of statements) visit(statement);
+    for (const { call, callback } of wrappers) {
+      if (
+        !callback
+        || !call.parent
+        || !typescript.isAwaitExpression(call.parent)
+        || call.parent.expression !== call
+        || navigationCalls(callback).length === 0
+      ) return `${scope}_navigation_callback_missing`;
+    }
+    if (navigationCalls(statements).some((navigation) => (
+      !wrappers.some(({ callback }) => callback && isDescendantOf(navigation, callback))
+    ))) return `${scope}_navigation_unwrapped`;
+    return null;
+  };
+
+  const helper = parsed.statements.find((statement) => (
+    typescript.isFunctionDeclaration(statement)
+    && statement.name
+    && statement.name.text === "expectRenderedPublicPatch"
+  ));
+  if (!helper || !helper.body) return "helper_missing";
+  const helperDrain = directCalls(helper.body.statements, "settleCandidatePendingRscFetchesBeforeNavigation");
+  const helperDeparture = directCalls(helper.body.statements, "withCandidatePageDeparture");
+  if (helperDrain.length !== 1) return "helper_drain_missing_or_ambiguous";
+  if (!isPageTrue(helperDrain[0].call)) return "helper_drain_arguments";
+  if (helperDeparture.length !== 1 || !isPageNavigation(helperDeparture[0].call)) {
+    return "helper_navigation_missing_or_ambiguous";
+  }
+  if (
+    helperDrain[0].index >= helperDeparture[0].index
+    || hasPriorTermination(helper.body.statements, helperDrain[0].index)
+  ) return "helper_drain_order";
+  const helperNavigationFailure = navigationScopeFailure(helper.body.statements, "helper");
+  if (helperNavigationFailure) return helperNavigationFailure;
+
+  const publicTest = parsed.statements.flatMap((statement) => {
+    if (!typescript.isExpressionStatement(statement)) return [];
+    const call = callNamed(statement.expression, "test");
+    if (
+      !call
+      || call.arguments.length < 2
+      || !typescript.isStringLiteral(call.arguments[0])
+      || call.arguments[0].text !== "candidate:public-content-rendering"
+      || !typescript.isArrowFunction(call.arguments[1])
+      || !typescript.isBlock(call.arguments[1].body)
+    ) return [];
+    return [call.arguments[1].body];
+  });
+  if (publicTest.length !== 1) return "public_test_missing_or_ambiguous";
+  const testStatements = publicTest[0].statements;
+  const testDrain = directCalls(testStatements, "settleCandidatePendingRscFetchesBeforeNavigation");
+  if (testDrain.length !== 1) return "public_test_drain_missing_or_ambiguous";
+  if (!isPageTrue(testDrain[0].call)) return "public_test_drain_arguments";
+
+  const firstNavigation = directCalls(testStatements, "withCandidatePageDeparture")
+    .find(({ call }) => isPageNavigation(call));
+  if (!firstNavigation) return "public_test_navigation_missing";
+  if (
+    testDrain[0].index >= firstNavigation.index
+    || hasPriorTermination(testStatements, testDrain[0].index)
+  ) return "public_test_drain_order";
+  const publicNavigationFailure = navigationScopeFailure(testStatements, "public_test");
+  if (publicNavigationFailure) return publicNavigationFailure;
+
+  const detailsLoop = testStatements.find((statement) => {
+    if (!typescript.isForOfStatement(statement)) return false;
+    const initializer = statement.initializer;
+    if (!typescript.isVariableDeclarationList(initializer) || initializer.declarations.length !== 1) {
+      return false;
+    }
+    const detailName = initializer.declarations[0].name;
+    if (!typescript.isIdentifier(detailName) || !isIdentifier(unwrap(statement.expression), "details")) {
+      return false;
+    }
+    const bodyStatements = typescript.isBlock(statement.statement)
+      ? statement.statement.statements
+      : [statement.statement];
+    const renderedCalls = bodyStatements.flatMap((bodyStatement) => {
+      const call = awaitedCall(bodyStatement, "expectRenderedPublicPatch");
+      return call ? [call] : [];
+    });
+    return renderedCalls.length === 1
+      && renderedCalls[0].arguments.length === 2
+      && isIdentifier(unwrap(renderedCalls[0].arguments[0]), "page")
+      && isIdentifier(unwrap(renderedCalls[0].arguments[1]), detailName.text);
+  });
+  if (!detailsLoop || testStatements.indexOf(detailsLoop) >= firstNavigation.index) {
+    return "public_test_details_loop";
+  }
+  return null;
+}
+
+const navigationDrainFixture = `
+async function expectRenderedPublicPatch(page: Page, patch: PublicPatch): Promise<void> {
+  await settleCandidatePendingRscFetchesBeforeNavigation(page, true);
+  await withCandidatePageDeparture(page, "navigation", () => page.goto("/patches/fixed"));
+}
+test("candidate:public-content-rendering", async ({ page }) => {
+  for (const detail of details) {
+    await expectRenderedPublicPatch(page, detail);
+  }
+  await settleCandidatePendingRscFetchesBeforeNavigation(page, true);
+  const patchDocumentResponse = await withCandidatePageDeparture(page, "navigation", () => page.goto("/public"));
+});
+`;
+const replacePublicTestBody = (source, before, after) => {
+  const marker = 'test("candidate:public-content-rendering"';
+  const testStart = source.indexOf(marker);
+  const target = source.indexOf(before, testStart);
+  assert.ok(testStart >= 0 && target >= 0, "public navigation fixture mutation target exists");
+  return `${source.slice(0, target)}${after}${source.slice(target + before.length)}`;
+};
+assert.equal(candidateNavigationDrainContractFailure(navigationDrainFixture), null);
+assert.equal(
+  candidateNavigationDrainContractFailure(navigationDrainFixture.replace(
+    "await settleCandidatePendingRscFetchesBeforeNavigation(page, true);\n  await withCandidatePageDeparture(page, \"navigation\"",
+    "await withCandidatePageDeparture(page, \"navigation\"",
+  )),
+  "helper_drain_missing_or_ambiguous",
+);
+assert.equal(
+  candidateNavigationDrainContractFailure(navigationDrainFixture.replace(
+    "await settleCandidatePendingRscFetchesBeforeNavigation(page, true);",
+    "await settleCandidatePendingRscFetchesBeforeNavigation(page, false);",
+  )),
+  "helper_drain_arguments",
+);
+const helperDrainAfterNavigation = navigationDrainFixture.replace(
+  "await settleCandidatePendingRscFetchesBeforeNavigation(page, true);\n  await withCandidatePageDeparture(page, \"navigation\", () => page.goto(\"/patches/fixed\"));",
+  "await withCandidatePageDeparture(page, \"navigation\", () => page.goto(\"/patches/fixed\"));\n  await settleCandidatePendingRscFetchesBeforeNavigation(page, true);",
+);
+assert.equal(candidateNavigationDrainContractFailure(helperDrainAfterNavigation), "helper_drain_order");
+const helperNoopNavigation = navigationDrainFixture.replace(
+  '() => page.goto("/patches/fixed")',
+  "() => Promise.resolve()",
+);
+assert.equal(
+  candidateNavigationDrainContractFailure(helperNoopNavigation),
+  "helper_navigation_callback_missing",
+);
+const publicNavigationNoop = replacePublicTestBody(
+  navigationDrainFixture,
+  'const patchDocumentResponse = await withCandidatePageDeparture(page, "navigation", () => page.goto("/public"));',
+  'const patchDocumentResponse = await withCandidatePageDeparture(page, "navigation", () => Promise.resolve());',
+);
+assert.equal(
+  candidateNavigationDrainContractFailure(publicNavigationNoop),
+  "public_test_navigation_callback_missing",
+);
+const publicNavigationUnwrapped = replacePublicTestBody(
+  navigationDrainFixture,
+  "await settleCandidatePendingRscFetchesBeforeNavigation(page, true);\n  const patchDocumentResponse",
+  'await settleCandidatePendingRscFetchesBeforeNavigation(page, true);\n  await page.goto("/unwrapped");\n  const patchDocumentResponse',
+);
+assert.equal(
+  candidateNavigationDrainContractFailure(publicNavigationUnwrapped),
+  "public_test_navigation_unwrapped",
+);
+assert.equal(
+  candidateNavigationDrainContractFailure(replacePublicTestBody(
+    navigationDrainFixture,
+    "await settleCandidatePendingRscFetchesBeforeNavigation(page, true);\n  const patchDocumentResponse",
+    "await settleCandidatePendingRscFetchesBeforeNavigation(page, false);\n  const patchDocumentResponse",
+  )),
+  "public_test_drain_arguments",
+);
+assert.equal(
+  candidateNavigationDrainContractFailure(replacePublicTestBody(
+    navigationDrainFixture,
+    "await settleCandidatePendingRscFetchesBeforeNavigation(page, true);\n  const patchDocumentResponse = await withCandidatePageDeparture(page, \"navigation\", () => page.goto(\"/public\"));",
+    "const patchDocumentResponse = await withCandidatePageDeparture(page, \"navigation\", () => page.goto(\"/public\"));\n  await settleCandidatePendingRscFetchesBeforeNavigation(page, true);",
+  )),
+  "public_test_drain_order",
+);
+for (const invalidFixture of [
+  navigationDrainFixture.replace("await settleCandidatePendingRscFetchesBeforeNavigation(page, true);", "// await settleCandidatePendingRscFetchesBeforeNavigation(page, true);"),
+  navigationDrainFixture.replace("await settleCandidatePendingRscFetchesBeforeNavigation(page, true);", 'const claim = "await settleCandidatePendingRscFetchesBeforeNavigation(page, true);";'),
+  navigationDrainFixture.replace(
+    "  await settleCandidatePendingRscFetchesBeforeNavigation(page, true);\n  const patchDocumentResponse",
+    "  function nested() { await settleCandidatePendingRscFetchesBeforeNavigation(page, true); }\n  const patchDocumentResponse",
+  ),
+  navigationDrainFixture.replace("settleCandidatePendingRscFetchesBeforeNavigation(page, true)", "settleCandidatePendingRscFetchesBeforeNavigation(page, false)"),
+  navigationDrainFixture.replace('test("candidate:public-content-rendering"', 'test("candidate:another-test"'),
+  navigationDrainFixture.replace(
+    "  await settleCandidatePendingRscFetchesBeforeNavigation(page, true);\n  const patchDocumentResponse",
+    "  return;\n  await settleCandidatePendingRscFetchesBeforeNavigation(page, true);\n  const patchDocumentResponse",
+  ),
+  navigationDrainFixture.replace(
+    "  await settleCandidatePendingRscFetchesBeforeNavigation(page, true);\n  const patchDocumentResponse",
+    "  if (false) { await settleCandidatePendingRscFetchesBeforeNavigation(page, true); }\n  const patchDocumentResponse",
+  ),
+]) {
+  assert.notEqual(candidateNavigationDrainContractFailure(invalidFixture), null);
+}
+assert.equal(
+  candidateNavigationDrainContractFailure(candidateAcceptanceSource),
+  null,
+  "candidate navigation drain call sites retain their ordered, in-scope contract",
+);
 function loadCandidateAcceptanceFunction(name, nextFunctionName) {
   const start = candidateAcceptanceSource.indexOf(`function ${name}(`);
   const end = candidateAcceptanceSource.indexOf(`\nfunction ${nextFunctionName}(`, start);

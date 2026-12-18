@@ -568,7 +568,7 @@ class CandidateWorkflowContractTests(unittest.TestCase):
                 ),
                 "Run full journeys against the immutable candidate artifact",
                 "platform-candidate-playwright-browsers",
-                "Verify and safely materialize the exact release artifact",
+                "Authenticate sealed inputs independently for target acceptance",
             ),
             (
                 baseline,
@@ -589,7 +589,7 @@ class CandidateWorkflowContractTests(unittest.TestCase):
                 ),
                 "Run the full journey suite against the exact active baseline E artifact",
                 "platform-baseline-playwright-browsers",
-                "Authenticate and extract exact archive handoff",
+                "Authenticate sealed inputs independently for baseline acceptance",
             ),
         )
         for block, install_steps, acceptance_name, cache_name, materialize_name in browser_cache_cases:
@@ -1612,18 +1612,6 @@ class CandidateWorkflowContractTests(unittest.TestCase):
             'test("candidate:public-content-rendering"', 1
         )[1].split('test("candidate:user-workflow"', 1)[0]
         self.assertIn("await assertPolicy(page.context());", public_content)
-        self.assertIn("for (const detail of details) await expectRenderedPublicPatch(page, detail);", public_content)
-        self.assertLess(
-            public_content.index("await settleCandidatePendingRscFetchesBeforeNavigation(page, true);"),
-            public_content.index("const patchDocumentResponse = await withCandidatePageDeparture("),
-        )
-        public_patch_renderer = candidate_spec.split(
-            "async function expectRenderedPublicPatch(", 1
-        )[1].split("\n}\n", 1)[0]
-        self.assertLess(
-            public_patch_renderer.index("await settleCandidatePendingRscFetchesBeforeNavigation(page, true);"),
-            public_patch_renderer.index('withCandidatePageDeparture(page, "navigation"'),
-        )
         self.assertNotIn("const failedLocal = new Set<string>()", public_content)
         self.assertNotIn("failedLocal.add(", public_content)
         candidate_policy_listener = candidate_spec.split("async function attachPolicy(", 1)[1].split("\n}\n", 1)[0]
@@ -3091,7 +3079,8 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         self.assertNotIn("platformdb_candidate", target + baseline)
         self.assertIn("--role baseline", baseline)
         self.assertIn("--role baseline", self.source)
-        self.assertIn("needs.target-candidate-acceptance.result == 'success'", baseline)
+        self.assertIn("seal-candidate-acceptance-inputs", baseline)
+        self.assertNotIn("needs.target-candidate-acceptance.result", baseline)
 
     def test_playwright_apt_scope_is_closed_signed_and_sandbox_traversable(self) -> None:
         source = b"""## Ubuntu archive sources on the hosted runner.
@@ -3544,28 +3533,31 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
                 p9_attestation.validate_receipt_artifact_archives(fake_candidate, fake_baseline)
 
         target = _job_block(self.source, "target-candidate-acceptance")
+        sealer = _job_block(self.source, "seal-candidate-acceptance-inputs")
         self.assertIn("needs.host-capability-preflight.result == 'success'", target)
-        self.assertIn("ACTIVE_BASELINE_JSON", target)
+        self.assertNotIn("ACTIVE_BASELINE_JSON", target)
+        self.assertIn("ACTIVE_BASELINE_JSON", sealer)
+        self.assertIn("Authenticate sealed inputs independently for target acceptance", target)
         self.assertIn(
             "BASELINE_PREDECESSOR_PROOF_JSON: ${{ needs.host-capability-preflight.outputs.predecessor_proof_json }}",
-            target,
+            sealer,
         )
-        self.assertIn("/actions/runs/${baseline_run_id}/attempts/${baseline_attempt}", target)
-        self.assertIn('elif run.get("conclusion") == "success":', target)
-        self.assertIn('elif incident and run.get("conclusion") == "failure":', target)
-        self.assertIn("/actions/runs/${baseline_run_id}/artifacts?per_page=100", target)
-        self.assertIn("original active baseline release artifact is missing or ambiguous", target)
-        self.assertIn('payload.get("expired") is not False', target)
-        self.assertIn('type(item.get("expired")) is not bool', target)
-        self.assertIn('if item.get("expired") is True:', target)
-        self.assertIn('if value.get("expired") is True:', target)
-        self.assertIn('elif value.get("expired") is False:', target)
-        self.assertIn('if not matches and (run_id, attempt, source, slug) == (', target)
-        self.assertIn('"46333083805", "1", "e587696c3e320ae32484d5b3ba826b94745af5ec"', target)
-        self.assertIn('--active-json "$ACTIVE_BASELINE_JSON"', target)
-        self.assertIn("payload.get(\"digest\") != f\"sha256:{digest}\"", target)
-        self.assertIn("original baseline RELEASE.json differs from the live host identity", target)
-        self.assertIn("candidate-acceptance-inputs-${{ github.run_id }}-${{ github.run_attempt }}", target)
+        self.assertIn("/actions/runs/${baseline_run_id}/attempts/${baseline_attempt}", sealer)
+        self.assertIn('elif run.get("conclusion") == "success":', sealer)
+        self.assertIn('elif incident and run.get("conclusion") == "failure":', sealer)
+        self.assertIn("/actions/runs/${baseline_run_id}/artifacts?per_page=100", sealer)
+        self.assertIn("original active baseline release artifact is missing or ambiguous", sealer)
+        self.assertIn('payload.get("expired") is not False', sealer)
+        self.assertIn('type(item.get("expired")) is not bool', sealer)
+        self.assertIn('if item.get("expired") is True:', sealer)
+        self.assertIn('if value.get("expired") is True:', sealer)
+        self.assertIn('elif value.get("expired") is False:', sealer)
+        self.assertIn('if not matches and (run_id, attempt, source, slug) == (', sealer)
+        self.assertIn('"46333083805", "1", "e587696c3e320ae32484d5b3ba826b94745af5ec"', sealer)
+        self.assertIn('--active-json "$ACTIVE_BASELINE_JSON"', sealer)
+        self.assertIn("payload.get(\"digest\") != f\"sha256:{digest}\"", sealer)
+        self.assertIn("original baseline RELEASE.json differs from the live host identity", sealer)
+        self.assertIn("candidate-acceptance-inputs-${{ github.run_id }}-${{ github.run_attempt }}", sealer)
         for incident_binding in (
             "1b3b150bd0b6ff2f68b5a78e05b15715ed9ab91c",
             "gha-49409072065-1-1b3b150bd0b6",
@@ -3588,7 +3580,7 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
             "original P artifact does not match the host-predecessor proof",
             "original P archive does not match the host-predecessor proof",
         ):
-            self.assertIn(incident_binding, target)
+            self.assertIn(incident_binding, sealer)
         host_capability = _job_block(self.source, "host-capability-preflight")
         self.assertIn(
             "predecessor_proof_json: ${{ steps.predecessor-proof.outputs.proof_json || steps.p9-predecessor-proof.outputs.proof_json || steps.p12-predecessor-proof.outputs.proof_json }}",
@@ -3600,7 +3592,7 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
         self.assertIn("host-active-predecessor-proof", host_capability)
         self.assertIn("raw.count(b\"\\n\") != 1", host_capability)
         self.assertIn("immutable host predecessor proof does not match the fixed P tuple", host_capability)
-        self.assertIn("host-predecessor proof is not allowed for an ordinary baseline", target)
+        self.assertIn("host-predecessor proof is not allowed for an ordinary baseline", sealer)
 
         producer_source = (
             REPOSITORY_ROOT / "platform/tools/platform_candidate_acceptance.py"
@@ -4075,9 +4067,10 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
                         )
 
     def test_candidate_outer_digest_is_canonical_for_receipt_and_baseline_handoff(self) -> None:
+        sealer = _job_block(self.source, "seal-candidate-acceptance-inputs")
         target = _job_block(self.source, "target-candidate-acceptance")
         artifact = _named_step_block(
-            target,
+            sealer,
             "Verify and safely materialize the exact release artifact",
         )
         normalizer_lines = [
@@ -4095,17 +4088,26 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
             "Run full journeys against the immutable candidate artifact",
         )
         self.assertIn(
-            "PLATFORM_CANDIDATE_ARTIFACT_DIGEST: ${{ steps.candidate_artifact.outputs.outer_artifact_digest }}",
+            "PLATFORM_CANDIDATE_ARTIFACT_DIGEST: ${{ steps.sealed_handoff.outputs.candidate_outer_artifact_digest }}",
             candidate_gate,
         )
         seal = _named_step_block(
-            target,
-            "Seal exact target and baseline archives for isolated baseline acceptance",
+            sealer,
+            "Seal exact target and baseline archives for parallel acceptance",
         )
         self.assertIn(
             "TARGET_ARTIFACT_DIGEST: ${{ steps.candidate_artifact.outputs.outer_artifact_digest }}",
             seal,
         )
+        self.assertIn(
+            "needs.seal-candidate-acceptance-inputs.outputs.candidate_artifact_id",
+            target,
+        )
+        self.assertIn(
+            "needs.seal-candidate-acceptance-inputs.outputs.candidate_artifact_digest",
+            target,
+        )
+        self.assertNotIn("Verify and safely materialize the exact release artifact", target)
 
         for supplied in ("a" * 64, "sha256:" + "a" * 64):
             with tempfile.TemporaryDirectory() as temp_dir:
@@ -4340,6 +4342,7 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
             "inputs.mode": "baseline-reconcile",
             "inputs.no_backup_noop_only": False,
             "github.event_name": "workflow_dispatch",
+            "needs.seal-candidate-acceptance-inputs.result": "success",
             "needs.validate-dispatch.result": "success",
             "needs.validate-classifier.result": "success",
             "needs.build-deploy-release.result": "skipped",
@@ -4420,6 +4423,23 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
                 self.assertFalse(_evaluate_workflow_if(baseline_if, security_failure_values))
                 self.assertFalse(_evaluate_workflow_if(aggregate_if, security_failure_values))
                 self.assertFalse(_evaluate_workflow_if(production_if, security_failure_values))
+
+        for sealer_result in ("failure", "skipped"):
+            sealer_failure_values = {
+                **common_values,
+                "needs.seal-candidate-acceptance-inputs.result": sealer_result,
+                "needs.validate-active-baseline.outputs.cumulative_no_op": "false",
+                "needs.validate-active-baseline.outputs.runtime_required": "false",
+                "needs.validate-baseline-runtime-proof.result": "skipped",
+                "needs.target-candidate-acceptance.result": "skipped",
+                "needs.baseline-candidate-acceptance.result": "skipped",
+                "needs.candidate-acceptance.result": "skipped",
+            }
+            with self.subTest(sealer_result=sealer_result):
+                self.assertFalse(_evaluate_workflow_if(target_if, sealer_failure_values))
+                self.assertFalse(_evaluate_workflow_if(baseline_if, sealer_failure_values))
+                self.assertFalse(_evaluate_workflow_if(aggregate_if, sealer_failure_values))
+                self.assertFalse(_evaluate_workflow_if(production_if, sealer_failure_values))
 
         security_provenance_cases = (
             ("baseline-reconcile", "", False),

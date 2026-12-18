@@ -775,6 +775,33 @@ jobs:
               --header "X-GitHub-Api-Version: 2022-11-28" \
               "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/runs/${deployment_run_id}" \
               --output "$deployment_dir/run.json"
+            deployment_status="$(/usr/bin/python3 - "$deployment_dir/run.json" <<'PY'
+          import json
+          from pathlib import Path
+          import sys
+
+          run = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          if not isinstance(run, dict) or not isinstance(run.get("status"), str):
+              raise SystemExit("production run lifecycle state is malformed")
+          print(run["status"])
+          PY
+            )"
+            case "$deployment_status" in
+              queued|in_progress|waiting|pending|requested)
+                env -u GH_TOKEN -u GITHUB_TOKEN /usr/bin/python3 "$PROVENANCE_TOOL" deployment-active \
+                  --workflow "$deployment_dir/workflow.json" \
+                  --run "$deployment_dir/run.json" \
+                  --expected-run-id "$deployment_run_id" \
+                  --expected-attempt "$deployment_attempt" \
+                  --expected-target-sha "$TARGET_SHA" \
+                  > "$deployment_dir/active-marker.json"
+                echo "An authenticated production workflow for this exact SHA is active; AUTO will not queue a backup or child."
+                echo "deploy=false" >> "$GITHUB_OUTPUT"
+                exit 0
+                ;;
+              completed) ;;
+              *) echo "Production run lifecycle state is not recognized." >&2; exit 1 ;;
+            esac
             fetch_deployment_jobs "$deployment_run_id" "$deployment_attempt" "$deployment_dir/jobs.json"
             fetch_statuses "$deployment_dir/statuses-$deployment_run_id-$deployment_attempt.json"
             if env -u GH_TOKEN -u GITHUB_TOKEN /usr/bin/python3 "$PROVENANCE_TOOL" deployment \
@@ -814,6 +841,24 @@ jobs:
           fi
           echo "backup_required=$backup_required" >> "$GITHUB_OUTPUT"
           echo "no_backup_noop_only=$no_backup_noop_only" >> "$GITHUB_OUTPUT"
+
+      - name: Start or reuse the exact source-bound backup create
+        id: ensure-backup-create
+        if: >-
+          steps.gate.outputs.deploy == 'true' &&
+          steps.gate.outputs.backup_required == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          SOURCE_SECURITY_RUN_ID: ${{ github.event.workflow_run.id }}
+          SOURCE_SECURITY_RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          TARGET_SHA: ${{ github.event.workflow_run.head_sha }}
+          BACKUP_GUARD_TOOL: ${{ github.workspace }}/platform/tools/platform_backup_success_guard.py
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 -I -B "$BACKUP_GUARD_TOOL" ensure-create
 
       - name: Resolve host-tools pin for exact tested source
         id: host-tools-pin
@@ -919,6 +964,7 @@ jobs:
         env:
           SHOULD_DEPLOY: ${{ steps.gate.outputs.deploy }}
           BACKUP_REQUIRED: ${{ steps.gate.outputs.backup_required }}
+          BACKUP_CREATE_DISPOSITION: ${{ steps.ensure-backup-create.outputs.disposition }}
           SOURCE_RUN_URL: ${{ github.event.workflow_run.html_url }}
           ROUTE_CLASS: ${{ steps.route.outputs.route_class }}
           ROUTE_REASON: ${{ steps.route.outputs.route_reason }}
@@ -932,7 +978,13 @@ jobs:
             echo "- Classifier route: \`$ROUTE_CLASS\` ($ROUTE_REASON)"
             if [[ "$SHOULD_DEPLOY" == "true" ]]; then
               if [[ "$BACKUP_REQUIRED" == "true" ]]; then
-                echo "- Result: exact host-tools artifact built; source-bound backup proof and host readiness can proceed in parallel."
+                [[ "$BACKUP_CREATE_DISPOSITION" == dispatched \
+                  || "$BACKUP_CREATE_DISPOSITION" == existing_active \
+                  || "$BACKUP_CREATE_DISPOSITION" == existing_success ]] || {
+                  echo "- Result: exact backup-create producer was not confirmed." >&2
+                  exit 1
+                }
+                echo "- Result: exact backup-create producer confirmed (\`$BACKUP_CREATE_DISPOSITION\`); source-bound backup proof and host readiness can proceed in parallel."
               elif [[ "$BACKUP_REQUIRED" == "false" && "$NO_BACKUP_NOOP_ONLY" == "true" ]]; then
                 echo "- Result: bounded no-backup reconcile selected; the child must authenticate cumulative no-op before any release build or source receipt."
               else
@@ -1186,6 +1238,11 @@ jobs:
       needs.dispatch.outputs.deploy == 'true' &&
       needs.backup-proof.result == 'success' &&
       needs.host-readiness.result == 'success'
+    # Serialize final checks, one POST, and returned-run visibility; this job
+    # starts after backup/readiness and does not acquire the production group.
+    concurrency:
+      group: platform-production-autodeploy-final-${{ github.event.workflow_run.head_sha }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -1198,6 +1255,7 @@ jobs:
       SOURCE_RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
       SOURCE_RUN_URL: ${{ github.event.workflow_run.html_url }}
       PROVENANCE_TOOL: ${{ github.workspace }}/platform/tools/platform_workflow_provenance.py
+      DEPLOYMENT_GUARD_TOOL: ${{ github.workspace }}/platform/tools/platform_autodeploy_deployment_guard.py
     steps:
       - name: Checkout exact source for final provenance revalidation
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -1298,6 +1356,7 @@ jobs:
           /usr/bin/python3 -I "$BACKUP_GUARD_TOOL"
 
       - name: Dispatch production deployment or baseline reconciliation
+        id: dispatch-child
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1363,7 +1422,24 @@ jobs:
             && "$AUTODEPLOY_RUN_ATTEMPT" =~ ^[1-9][0-9]{0,31}$ ]] || {
             echo "Refusing malformed auto-deploy run identity." >&2; exit 1;
           }
-          curl --fail-with-body --silent --show-error \
+          deployment_disposition="$(env -u PYTHONPATH -u PYTHONHOME \
+            /usr/bin/python3 -I -B "$DEPLOYMENT_GUARD_TOOL" \
+              --trusted-tools-dir "$GITHUB_WORKSPACE/platform/tools")"
+          case "$deployment_disposition" in
+            none) ;;
+            active|success)
+              echo "Exact-SHA production guard suppressed child dispatch ($deployment_disposition)."
+              echo "dispatched=false" >> "$GITHUB_OUTPUT"
+              exit 0
+              ;;
+            *) echo "Exact-SHA production guard returned an invalid disposition." >&2; exit 1 ;;
+          esac
+          umask 077
+          dispatch_response="$(mktemp "$RUNNER_TEMP/platform-dispatch-response.XXXXXX")"
+          trap 'rm -f -- "$dispatch_response"' EXIT
+          dispatch_http_status="$(curl --fail-with-body --silent --show-error \
+            --output "$dispatch_response" \
+            --write-out '%{http_code}' \
             --request POST \
             --header "Authorization: Bearer $GH_TOKEN" \
             --header "Accept: application/vnd.github+json" \
@@ -1374,6 +1450,7 @@ jobs:
           import sys
           print(json.dumps({
               "ref": "dev",
+              "return_run_details": True,
               "inputs": {
                   "mode": sys.argv[3],
                   "runtime_profile": "authenticated-read-admission-24x8",
@@ -1386,7 +1463,29 @@ jobs:
               },
           }))
           PY
-            )"
+            )")"
+          [[ "$dispatch_http_status" == "200" ]] || {
+            echo "Production dispatch response did not contain exact run details; POST will not be retried." >&2
+            exit 1
+          }
+          dispatch_child_id="$(env -u PYTHONPATH -u PYTHONHOME \
+            /usr/bin/python3 -I -B "$DEPLOYMENT_GUARD_TOOL" \
+              --trusted-tools-dir "$GITHUB_WORKSPACE/platform/tools" \
+              --return-dispatch-id "$dispatch_response")"
+          [[ "$dispatch_child_id" =~ ^[1-9][0-9]{0,31}$ ]] || {
+            echo "Production dispatch returned no safe child run ID; POST will not be retried." >&2
+            exit 1
+          }
+          echo "dispatched_child_run_id=$dispatch_child_id" >> "$GITHUB_OUTPUT"
+          dispatch_visibility="$(env -u PYTHONPATH -u PYTHONHOME \
+            /usr/bin/python3 -I -B "$DEPLOYMENT_GUARD_TOOL" \
+              --trusted-tools-dir "$GITHUB_WORKSPACE/platform/tools" \
+              --confirm-dispatch-response "$dispatch_response")"
+          [[ "$dispatch_visibility" == "visible" ]] || {
+            echo "Dispatched production run was not confirmed visible; POST will not be retried." >&2
+            exit 1
+          }
+          echo "dispatched=true" >> "$GITHUB_OUTPUT"
 
       - name: Auto-deploy dispatch summary
         if: ${{ always() }}
@@ -1397,6 +1496,8 @@ jobs:
           BACKUP_REQUIRED: ${{ needs.dispatch.outputs.backup_required }}
           NO_BACKUP_NOOP_ONLY: ${{ needs.dispatch.outputs.no_backup_noop_only }}
           ROUTE_CLASS: ${{ needs.dispatch.outputs.route_class }}
+          CHILD_DISPATCHED: ${{ steps.dispatch-child.outputs.dispatched }}
+          CHILD_RUN_ID: ${{ steps.dispatch-child.outputs.dispatched_child_run_id }}
         run: |
           {
             echo "### Platform production auto-deploy dispatch"
@@ -1404,15 +1505,25 @@ jobs:
             echo "- Security/build run: $SOURCE_RUN_URL"
             echo "- Mode: \`$DISPATCH_MODE\`"
             if [[ "${{ job.status }}" == "success" ]]; then
-              if [[ "$DISPATCH_MODE" == "baseline-reconcile" ]]; then
-                echo "- Result: baseline-reconcile child dispatched (backup_required=$BACKUP_REQUIRED, no_backup_noop_only=$NO_BACKUP_NOOP_ONLY); it authenticates the cumulative route before any release build or source receipt."
+              if [[ "$CHILD_DISPATCHED" == "false" ]]; then
+                echo "- Result: exact-SHA production run is active or already succeeded; no child was dispatched."
+              elif [[ "$CHILD_DISPATCHED" != "true" ]]; then
+                echo "- Result: child-dispatch disposition is missing." >&2
+                exit 1
+              elif [[ "$DISPATCH_MODE" == "baseline-reconcile" ]]; then
+                echo "- Result: baseline-reconcile child $CHILD_RUN_ID dispatched (backup_required=$BACKUP_REQUIRED, no_backup_noop_only=$NO_BACKUP_NOOP_ONLY); it authenticates the cumulative route before any release build or source receipt."
               elif [[ "$BACKUP_REQUIRED" == "true" ]]; then
-                echo "- Result: normal production child dispatched after source, backup, and host readiness proofs."
+                echo "- Result: normal production child $CHILD_RUN_ID dispatched after source, backup, and host readiness proofs."
               else
                 echo "- Result: backup requirement is unresolved." >&2
                 exit 1
               fi
             else
-              echo "- Result: deployment child was not dispatched."
+              echo "- Result: final source, backup, host readiness or dispatch confirmation failed; no success is implied." >&2
+              if [[ "$CHILD_RUN_ID" =~ ^[1-9][0-9]{0,31}$ ]]; then
+                echo "- Returned production child run ID: $CHILD_RUN_ID. Reconcile this exact run before any retry."
+              else
+                echo "- Dispatch outcome may be uncertain. Reconcile the exact-SHA workflow-run list before any retry."
+              fi
             fi
           } >> "$GITHUB_STEP_SUMMARY"

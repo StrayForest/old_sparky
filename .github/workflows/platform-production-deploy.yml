@@ -255,6 +255,7 @@ jobs:
     name: Validate exact classifier artifact before build
     outputs:
       incremental_manifest_b64: ${{ steps.validate_manifest.outputs.manifest_b64 }}
+      reuse_required: ${{ steps.validate_manifest.outputs.reuse_required }}
       trusted_classifier_sha: ${{ steps.trusted_classifier_default.outputs.sha }}
     needs: validate-dispatch
     if: >-
@@ -276,6 +277,8 @@ jobs:
       RECOVERY_DEPLOY_MODE: ${{ inputs.mode == 'recovery-deploy' && 'true' || 'false' }}
       CLASSIFIER_RUN_ID: ${{ inputs.classifier_run_id || github.run_id }}
       CLASSIFIER_RUN_ATTEMPT: ${{ inputs.classifier_run_attempt || github.run_attempt }}
+      PRODUCTION_MODE: ${{ inputs.mode }}
+      WEB_COMPRESSION: ${{ inputs.web_compression }}
       AUTODEPLOY_RUN_ID: ${{ inputs.autodeploy_run_id }}
       AUTODEPLOY_RUN_ATTEMPT: ${{ inputs.autodeploy_run_attempt }}
       NO_BACKUP_NOOP_ONLY: ${{ inputs.no_backup_noop_only }}
@@ -635,6 +638,42 @@ jobs:
           (( ${#manifest_b64} > 0 && ${#manifest_b64} <= 350000 ))
           [[ "$manifest_b64" =~ ^[A-Za-z0-9+/]+={0,2}$ ]]
           printf 'manifest_b64=%s\n' "$manifest_b64" >> "$GITHUB_OUTPUT"
+          reuse_required="$(/usr/bin/python3 -I - "$manifest_b64" "$TARGET_SHA" "$PRODUCTION_MODE" "$WEB_COMPRESSION" <<'PY'
+          import base64
+          import json
+          import re
+          import sys
+
+          encoded, target_sha, mode, compression = sys.argv[1:]
+          try:
+              manifest = json.loads(base64.b64decode(encoded, validate=True).decode("utf-8"))
+          except (ValueError, UnicodeError, json.JSONDecodeError):
+              raise SystemExit("validated classifier handoff could not be decoded") from None
+          expected = {"schema", "version", "target_sha", "event", "class", "expected_gates",
+                      "runtime_sensitive", "deployable", "fallback", "reason", "files", "digest"}
+          if (not isinstance(manifest, dict) or set(manifest) != expected
+                  or type(manifest.get("schema")) is not int or manifest["schema"] != 1
+                  or type(manifest.get("version")) is not int or manifest["version"] != 1
+                  or manifest.get("target_sha") != target_sha
+                  or manifest.get("event") != "push"
+                  or type(manifest.get("runtime_sensitive")) is not bool
+                  or type(manifest.get("deployable")) is not bool
+                  or type(manifest.get("fallback")) is not bool
+                  or mode not in {"deploy", "baseline-reconcile", "recovery-deploy"}
+                  or compression not in {"enabled", "disabled"}):
+              raise SystemExit("validated classifier handoff has an invalid reuse route")
+          required = bool(
+              mode in {"deploy", "baseline-reconcile"}
+              and compression == "enabled"
+              and manifest["class"] == "full"
+              and manifest["deployable"] is True
+              and (manifest["runtime_sensitive"] is True or manifest["fallback"] is True)
+          )
+          print(str(required).lower())
+          PY
+          )"
+          [[ "$reuse_required" == true || "$reuse_required" == false ]]
+          printf 'reuse_required=%s\n' "$reuse_required" >> "$GITHUB_OUTPUT"
       - name: Remove trusted classifier validator
         if: ${{ always() }}
         shell: bash
@@ -3222,6 +3261,8 @@ jobs:
           classifier-run-id: ${{ env.CLASSIFIER_RUN_ID }}
           classifier-run-attempt: ${{ env.CLASSIFIER_RUN_ATTEMPT }}
           platform-web-next-compression: ${{ env.PLATFORM_WEB_NEXT_COMPRESSION }}
+          workflow-mode: ${{ inputs.mode }}
+          reuse-required: ${{ needs.validate-classifier.outputs.reuse_required }}
 
   build-deploy-release:
     name: Build deploy-only immutable release artifact in CI
@@ -3271,6 +3312,8 @@ jobs:
           classifier-run-id: ${{ env.CLASSIFIER_RUN_ID }}
           classifier-run-attempt: ${{ env.CLASSIFIER_RUN_ATTEMPT }}
           platform-web-next-compression: ${{ env.PLATFORM_WEB_NEXT_COMPRESSION }}
+          workflow-mode: ${{ inputs.mode }}
+          reuse-required: ${{ needs.validate-classifier.outputs.reuse_required }}
 
   validate-security-provenance:
     name: Validate exact security provenance
@@ -3749,8 +3792,8 @@ jobs:
           test ! -e "$ssh_dir" && test ! -L "$ssh_dir"
           printf '%s\n' 'PREFLIGHT_SSH_DIR=' >> "$GITHUB_ENV"
 
-  target-candidate-acceptance:
-    name: Exact target artifact acceptance
+  seal-candidate-acceptance-inputs:
+    name: Verify and seal exact target and baseline archives
     needs:
       - validate-dispatch
       - validate-classifier
@@ -3802,41 +3845,12 @@ jobs:
     permissions:
       actions: read
       contents: read
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_DB: platformdb_test
-          POSTGRES_USER: platform_candidate
-          POSTGRES_PASSWORD: candidate-ci-only-password
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd="pg_isready -U platform_candidate -d platformdb_test"
-          --health-interval=5s
-          --health-timeout=5s
-          --health-retries=10
-      redis:
-        image: redis:7
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd="redis-cli ping"
-          --health-interval=5s
-          --health-timeout=5s
-          --health-retries=10
     outputs:
-      receipt_sha256: ${{ steps.candidate_gate.outputs.receipt_sha256 }}
-      receipt_artifact_id: ${{ steps.publish_candidate_receipt.outputs.artifact-id }}
-      receipt_artifact_digest: ${{ steps.publish_candidate_receipt.outputs.artifact-digest }}
-      release_archive_path: ${{ steps.candidate_artifact.outputs.archive_path }}
-      release_archive_sha256: ${{ steps.candidate_artifact.outputs.archive_sha256 }}
-      release_slug: ${{ steps.candidate_artifact.outputs.release_slug }}
       handoff_artifact_id: ${{ steps.publish_acceptance_inputs.outputs.artifact-id }}
       handoff_artifact_digest: ${{ steps.publish_acceptance_inputs.outputs.artifact-digest }}
       archive_origins_json: ${{ steps.seal_acceptance_inputs.outputs.archive_origins_json }}
-      artifact_id: ${{ steps.candidate_gate.outputs.artifact_id }}
-      artifact_digest: ${{ steps.candidate_gate.outputs.artifact_digest }}
+      candidate_artifact_id: ${{ inputs.mode == 'deploy' && needs.build-deploy-release.outputs.artifact_id || needs.build-release.outputs.artifact_id }}
+      candidate_artifact_digest: ${{ inputs.mode == 'deploy' && needs.build-deploy-release.outputs.artifact_digest || needs.build-release.outputs.artifact_digest }}
     env:
       TARGET_SHA: ${{ github.sha }}
       WORKFLOW_MODE: ${{ inputs.mode }}
@@ -3850,57 +3864,14 @@ jobs:
       BASELINE_IDENTITY_JSON: ${{ needs.host-capability-preflight.outputs.baseline_identity }}
       BASELINE_PREDECESSOR_PROOF_JSON: ${{ needs.host-capability-preflight.outputs.predecessor_proof_json }}
       P12_PREDECESSOR_RECOVERY_BINDING_JSON: ${{ needs.host-capability-preflight.outputs.p12_recovery_binding_json }}
-      CANDIDATE_DATABASE_URL: postgresql+asyncpg://platform_candidate:candidate-ci-only-password@127.0.0.1:5432/platformdb_test
-      CANDIDATE_REDIS_URL: redis://127.0.0.1:6379/15
     steps:
-      - name: Check out exact candidate source
+      - name: Check out exact candidate source for the trusted sealer
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ github.sha }}
           path: target-source
           fetch-depth: 0
           persist-credentials: false
-
-      - name: Set up exact candidate runtimes
-        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
-        with:
-          python-version: "3.12.12"
-
-      - name: Set up locked browser runtime
-        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
-        with:
-          node-version: "26.3.1"
-          cache: npm
-          cache-dependency-path: target-source/platform/apps/platform_web/package-lock.json
-
-      - name: Install candidate Node dependencies
-        timeout-minutes: 10
-        working-directory: target-source/platform/apps/platform_web
-        run: |
-          set -euo pipefail
-          printf 'CANDIDATE_PREP role=target phase=npm_ci event=start utc=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          npm ci
-          printf 'CANDIDATE_PREP role=target phase=npm_ci event=finish utc=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-
-      - name: Install candidate Playwright browsers and OS dependencies
-        timeout-minutes: 20
-        working-directory: target-source/platform/apps/platform_web
-        env:
-          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/platform-candidate-playwright-browsers
-        run: |
-          set -euo pipefail
-          printf 'CANDIDATE_PREP role=target phase=playwright_install event=start utc=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          python3 "$GITHUB_WORKSPACE/target-source/platform/tools/platform_playwright_apt_scope.py" -- ./node_modules/.bin/playwright install --with-deps chromium webkit
-          printf 'CANDIDATE_PREP role=target phase=playwright_install event=finish utc=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-
-      - name: Install candidate NSS tools
-        timeout-minutes: 5
-        working-directory: target-source/platform/apps/platform_web
-        run: |
-          set -euo pipefail
-          printf 'CANDIDATE_PREP role=target phase=nss_tools event=start utc=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          python3 "$GITHUB_WORKSPACE/target-source/platform/tools/platform_playwright_apt_scope.py" -- --install-ubuntu-packages libnss3-tools
-          printf 'CANDIDATE_PREP role=target phase=nss_tools event=finish utc=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
       - name: Verify and safely materialize the exact release artifact
         id: candidate_artifact
@@ -4545,20 +4516,319 @@ jobs:
                   stream.write(f"{key}={value}\n")
           PY
 
+      - name: Seal exact target and baseline archives for parallel acceptance
+        id: seal_acceptance_inputs
+        shell: bash
+        env:
+          BASELINE_ARCHIVE: ${{ steps.baseline_artifact.outputs.baseline_archive_path }}
+          BASELINE_ARCHIVE_SHA256: ${{ steps.baseline_artifact.outputs.baseline_archive_sha256 }}
+          BASELINE_ARTIFACT_ID: ${{ steps.baseline_artifact.outputs.baseline_outer_artifact_id }}
+          BASELINE_ARTIFACT_DIGEST: ${{ steps.baseline_artifact.outputs.baseline_outer_artifact_digest }}
+          BASELINE_RUN_ID: ${{ steps.baseline_artifact.outputs.baseline_run_id }}
+          BASELINE_RUN_ATTEMPT: ${{ steps.baseline_artifact.outputs.baseline_run_attempt }}
+          BASELINE_SOURCE_SHA: ${{ steps.baseline_artifact.outputs.source_sha }}
+          BASELINE_RELEASE_SLUG: ${{ steps.baseline_artifact.outputs.release_slug }}
+          BASELINE_RELEASE_JSON_SHA256: ${{ steps.baseline_artifact.outputs.release_json_sha256 }}
+          TARGET_ARCHIVE: ${{ steps.candidate_artifact.outputs.archive_path }}
+          TARGET_ARCHIVE_SHA256: ${{ steps.candidate_artifact.outputs.archive_sha256 }}
+          TARGET_ARTIFACT_ID: ${{ env.CANDIDATE_ARTIFACT_ID }}
+          TARGET_ARTIFACT_DIGEST: ${{ steps.candidate_artifact.outputs.outer_artifact_digest }}
+          TARGET_RELEASE_SLUG: ${{ steps.candidate_artifact.outputs.release_slug }}
+          TARGET_SHA: ${{ env.TARGET_SHA }}
+        run: |
+          set -euo pipefail
+          umask 077
+          root="$RUNNER_TEMP/platform-candidate-acceptance"
+          inputs="$root/acceptance-inputs"
+          install -d -m 700 "$inputs"
+          /usr/bin/python3 - "$BASELINE_ARCHIVE" "$TARGET_ARCHIVE" "$inputs/origins.json" "$GITHUB_OUTPUT" \
+            "$BASELINE_ARCHIVE_SHA256" "$BASELINE_ARTIFACT_ID" "$BASELINE_ARTIFACT_DIGEST" \
+            "$BASELINE_RUN_ID" "$BASELINE_RUN_ATTEMPT" "$BASELINE_SOURCE_SHA" "$BASELINE_RELEASE_SLUG" \
+            "$BASELINE_RELEASE_JSON_SHA256" "$TARGET_ARCHIVE_SHA256" "$TARGET_ARTIFACT_ID" \
+            "$TARGET_ARTIFACT_DIGEST" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$TARGET_SHA" "$TARGET_RELEASE_SLUG" <<'PY'
+          import hashlib, json, re, shutil, sys, tarfile
+          from pathlib import Path
+          baseline_path, target_path, output = map(Path, sys.argv[1:4])
+          github_output = Path(sys.argv[4])
+          (b_sha, b_id, b_digest, b_run, b_attempt, b_source, b_slug, b_release_json,
+           p_sha, p_id, p_digest, p_run, p_attempt, p_source, p_slug) = sys.argv[5:]
+          def sha256_file(path):
+              digest = hashlib.sha256()
+              with path.open("rb") as stream:
+                  for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                      digest.update(chunk)
+              return digest.hexdigest()
+          def copy_verified(source, name, expected):
+              if sha256_file(source) != expected:
+                  raise SystemExit("acceptance input archive digest changed")
+              shutil.copyfile(source, output.parent / name)
+          copy_verified(baseline_path, f"{b_slug}.tar.gz", b_sha)
+          copy_verified(target_path, f"{p_slug}.tar.gz", p_sha)
+          target_release_json = hashlib.sha256()
+          with tarfile.open(target_path, "r:gz") as archive:
+              member = archive.extractfile(f"{p_slug}/RELEASE.json")
+              if member is None:
+                  raise SystemExit("target archive lacks RELEASE.json")
+              target_release_json.update(member.read(65537))
+          if not re.fullmatch(r"[0-9a-f]{64}", target_release_json.hexdigest()):
+              raise SystemExit("target release manifest digest is invalid")
+          payload = {
+              "schema_version": 1,
+              "baseline": {"source_sha": b_source, "release_slug": b_slug,
+                           "artifact_sha256": b_sha, "release_json_sha256": b_release_json,
+                           "outer_artifact_id": b_id, "outer_artifact_digest": b_digest,
+                           "run_id": b_run, "run_attempt": b_attempt},
+              "candidate": {"source_sha": p_source, "release_slug": p_slug,
+                            "artifact_sha256": p_sha, "release_json_sha256": target_release_json.hexdigest(),
+                            "outer_artifact_id": p_id, "outer_artifact_digest": p_digest,
+                            "run_id": p_run, "run_attempt": p_attempt},
+          }
+          if p_source != p_slug.split("-")[-1] and not p_source.startswith(p_slug.split("-")[-1]):
+              raise SystemExit("target archive source does not match release slug")
+          raw = (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+          baseline_archive_size = (output.parent / f"{b_slug}.tar.gz").stat().st_size
+          candidate_archive_size = (output.parent / f"{p_slug}.tar.gz").stat().st_size
+          bundle_inputs_size = baseline_archive_size + candidate_archive_size + len(raw)
+          if (baseline_archive_size > 2_000_000_000
+                  or candidate_archive_size > 2_000_000_000
+                  or len(raw) > 32_768
+                  or bundle_inputs_size > 4_000_000_000 + 32_768):
+              raise SystemExit("sealed E/P inputs exceed the authenticated per-archive size budget")
+          fd = __import__("os").open(output, __import__("os").O_WRONLY | __import__("os").O_CREAT | __import__("os").O_EXCL | __import__("os").O_NOFOLLOW, 0o600)
+          with __import__("os").fdopen(fd, "wb") as stream:
+              stream.write(raw)
+          with github_output.open("a", encoding="utf-8") as stream:
+              stream.write(f"archive_origins_json={json.dumps(payload, sort_keys=True, separators=(',', ':'))}\n")
+          PY
+
+      - name: Upload authenticated E/P archive handoff
+        id: publish_acceptance_inputs
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: platform-candidate-acceptance-inputs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/platform-candidate-acceptance/acceptance-inputs/*.tar.gz
+            ${{ runner.temp }}/platform-candidate-acceptance/acceptance-inputs/origins.json
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Remove temporary candidate sealer material
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          candidate_root="$RUNNER_TEMP/platform-candidate-acceptance"
+          if [[ -d "$candidate_root" && ! -L "$candidate_root" ]]; then
+            rm -f -- "$candidate_root/session-state.json" "$candidate_root/fixture-cleanup.json" \
+              "$candidate_root/journeys.json" "$candidate_root/artifact-metadata.json" \
+              "$candidate_root/sealed-inputs-metadata.json" "$candidate_root/sealed-inputs.zip" \
+              "$candidate_root/release-artifact.zip" "$candidate_root"/*.tar.gz \
+              "$candidate_root"/*.tar.gz.sha256 "$candidate_root/RELEASE.provenance.json" \
+              "$candidate_root/gate-receipt.json"
+            find "$candidate_root" -mindepth 1 -maxdepth 1 -type d -exec rm -rf -- {} +
+            rmdir -- "$candidate_root"
+          fi
+          test ! -e "$candidate_root" && test ! -L "$candidate_root"
+
+
+  target-candidate-acceptance:
+    name: Exact target artifact acceptance
+    needs:
+      - seal-candidate-acceptance-inputs
+      - validate-dispatch
+      - validate-classifier
+      - build-release
+      - build-deploy-release
+      - validate-security-provenance
+      - validate-recovery-baseline
+      - validate-active-baseline
+      - validate-baseline-runtime-proof
+      - host-capability-preflight
+    if: >-
+      always() && !cancelled() &&
+      needs.seal-candidate-acceptance-inputs.result == 'success' &&
+      needs.validate-dispatch.result == 'success' &&
+      needs.validate-classifier.result == 'success' &&
+      needs.host-capability-preflight.result == 'success' &&
+      github.event_name == 'workflow_dispatch' &&
+      (
+        (
+          inputs.mode == 'deploy' &&
+          needs.build-deploy-release.result == 'success' &&
+          needs.validate-security-provenance.result == 'success'
+        ) ||
+        (
+          inputs.mode == 'recovery-deploy' &&
+          needs.build-release.result == 'success' &&
+          needs.validate-recovery-baseline.result == 'success' &&
+          needs.validate-recovery-baseline.outputs.cumulative_no_op == 'true' &&
+          needs.validate-recovery-baseline.outputs.runtime_required == 'true' &&
+          needs.validate-security-provenance.result == 'success'
+        ) ||
+        (
+          inputs.mode == 'baseline-reconcile' &&
+          inputs.no_backup_noop_only != true &&
+          needs.build-release.result == 'success' &&
+          needs.validate-active-baseline.result == 'success' &&
+          needs.validate-active-baseline.outputs.cumulative_no_op == 'false' &&
+          needs.validate-security-provenance.result == 'success' &&
+          (
+            needs.validate-active-baseline.outputs.runtime_required == 'false' ||
+            (
+              needs.validate-active-baseline.outputs.runtime_required == 'true' &&
+              needs.validate-baseline-runtime-proof.result == 'success'
+            )
+          )
+        )
+      )
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    permissions:
+      actions: read
+      contents: read
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: platformdb_test
+          POSTGRES_USER: platform_candidate
+          POSTGRES_PASSWORD: candidate-ci-only-password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U platform_candidate -d platformdb_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    outputs:
+      receipt_sha256: ${{ steps.candidate_gate.outputs.receipt_sha256 }}
+      receipt_artifact_id: ${{ steps.publish_candidate_receipt.outputs.artifact-id }}
+      receipt_artifact_digest: ${{ steps.publish_candidate_receipt.outputs.artifact-digest }}
+      release_archive_path: ${{ steps.sealed_handoff.outputs.candidate_archive_path }}
+      release_archive_sha256: ${{ steps.sealed_handoff.outputs.candidate_archive_sha256 }}
+      release_slug: ${{ steps.sealed_handoff.outputs.candidate_release_slug }}
+      handoff_artifact_id: ${{ needs.seal-candidate-acceptance-inputs.outputs.handoff_artifact_id }}
+      handoff_artifact_digest: ${{ needs.seal-candidate-acceptance-inputs.outputs.handoff_artifact_digest }}
+      archive_origins_json: ${{ steps.sealed_handoff.outputs.origins_json }}
+      artifact_id: ${{ steps.candidate_gate.outputs.artifact_id }}
+      artifact_digest: ${{ steps.candidate_gate.outputs.artifact_digest }}
+    env:
+      TARGET_SHA: ${{ github.sha }}
+      WORKFLOW_MODE: ${{ inputs.mode }}
+      CANDIDATE_ARTIFACT_ID: ${{ needs.seal-candidate-acceptance-inputs.outputs.candidate_artifact_id }}
+      CANDIDATE_ARTIFACT_DIGEST: ${{ needs.seal-candidate-acceptance-inputs.outputs.candidate_artifact_digest }}
+      CLASSIFIER_RUN_ID: ${{ inputs.classifier_run_id || github.run_id }}
+      CLASSIFIER_RUN_ATTEMPT: ${{ inputs.classifier_run_attempt || github.run_attempt }}
+      SECURITY_PROVENANCE_DIGEST: ${{ needs.validate-security-provenance.outputs.security_digest }}
+      BASELINE_RUNTIME_PROOF_DIGEST: ${{ needs.validate-baseline-runtime-proof.outputs.proof_receipt_digest }}
+      BASELINE_RUNTIME_REQUIRED: ${{ needs.validate-active-baseline.outputs.runtime_required }}
+      CANDIDATE_DATABASE_URL: postgresql+asyncpg://platform_candidate:candidate-ci-only-password@127.0.0.1:5432/platformdb_test
+      CANDIDATE_REDIS_URL: redis://127.0.0.1:6379/15
+    steps:
+      - name: Check out exact candidate source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.sha }}
+          path: target-source
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up exact candidate runtimes
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12.12"
+
+      - name: Set up locked browser runtime
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "26.3.1"
+          cache: npm
+          cache-dependency-path: target-source/platform/apps/platform_web/package-lock.json
+
+      - name: Install candidate Node dependencies
+        timeout-minutes: 10
+        working-directory: target-source/platform/apps/platform_web
+        run: |
+          set -euo pipefail
+          printf 'CANDIDATE_PREP role=target phase=npm_ci event=start utc=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          npm ci
+          printf 'CANDIDATE_PREP role=target phase=npm_ci event=finish utc=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+      - name: Install candidate Playwright browsers and OS dependencies
+        timeout-minutes: 20
+        working-directory: target-source/platform/apps/platform_web
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/platform-candidate-playwright-browsers
+        run: |
+          set -euo pipefail
+          printf 'CANDIDATE_PREP role=target phase=playwright_install event=start utc=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          python3 "$GITHUB_WORKSPACE/target-source/platform/tools/platform_playwright_apt_scope.py" -- ./node_modules/.bin/playwright install --with-deps chromium webkit
+          printf 'CANDIDATE_PREP role=target phase=playwright_install event=finish utc=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+      - name: Install candidate NSS tools
+        timeout-minutes: 5
+        working-directory: target-source/platform/apps/platform_web
+        run: |
+          set -euo pipefail
+          printf 'CANDIDATE_PREP role=target phase=nss_tools event=start utc=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          python3 "$GITHUB_WORKSPACE/target-source/platform/tools/platform_playwright_apt_scope.py" -- --install-ubuntu-packages libnss3-tools
+          printf 'CANDIDATE_PREP role=target phase=nss_tools event=finish utc=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+      - name: Authenticate sealed inputs independently for target acceptance
+        id: sealed_handoff
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_ARTIFACT_ID: ${{ needs.seal-candidate-acceptance-inputs.outputs.handoff_artifact_id }}
+          INPUT_ARTIFACT_DIGEST: ${{ needs.seal-candidate-acceptance-inputs.outputs.handoff_artifact_digest }}
+          EXPECTED_ARCHIVE_ORIGINS_JSON: ${{ needs.seal-candidate-acceptance-inputs.outputs.archive_origins_json }}
+        run: |
+          set -euo pipefail
+          umask 077
+          root="$RUNNER_TEMP/platform-candidate-acceptance"
+          install -d -m 700 "$root"
+          metadata="$root/sealed-inputs-metadata.json"
+          zip_path="$root/sealed-inputs.zip"
+          gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${INPUT_ARTIFACT_ID}" > "$metadata"
+          gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${INPUT_ARTIFACT_ID}/zip" > "$zip_path"
+          /usr/bin/python3 -I -B "$GITHUB_WORKSPACE/target-source/platform/tools/platform_candidate_acceptance_handoff.py" verify \
+            --artifact-id "$INPUT_ARTIFACT_ID" \
+            --artifact-digest "$INPUT_ARTIFACT_DIGEST" \
+            --metadata "$metadata" \
+            --zip "$zip_path" \
+            --destination "$root/sealed-inputs" \
+            --github-output "$GITHUB_OUTPUT" \
+            --run-id "$GITHUB_RUN_ID" \
+            --attempt "$GITHUB_RUN_ATTEMPT" \
+            --target-sha "$TARGET_SHA" \
+            --candidate-artifact-id "$CANDIDATE_ARTIFACT_ID" \
+            --candidate-artifact-digest "$CANDIDATE_ARTIFACT_DIGEST" \
+            --expected-origins "$EXPECTED_ARCHIVE_ORIGINS_JSON"
+
       - name: Run full journeys against the immutable candidate artifact
         id: candidate_gate
         shell: bash
         env:
           PLATFORM_CANDIDATE_ARTIFACT_ID: ${{ env.CANDIDATE_ARTIFACT_ID }}
-          PLATFORM_CANDIDATE_ARTIFACT_DIGEST: ${{ steps.candidate_artifact.outputs.outer_artifact_digest }}
+          PLATFORM_CANDIDATE_ARTIFACT_DIGEST: ${{ steps.sealed_handoff.outputs.candidate_outer_artifact_digest }}
           PLATFORM_CANDIDATE_SOURCE_SHA: ${{ env.TARGET_SHA }}
-          PLATFORM_CANDIDATE_RELEASE_SLUG: ${{ steps.candidate_artifact.outputs.release_slug }}
+          PLATFORM_CANDIDATE_RELEASE_SLUG: ${{ steps.sealed_handoff.outputs.candidate_release_slug }}
           PLATFORM_CANDIDATE_CLASSIFIER_RUN_ID: ${{ env.CLASSIFIER_RUN_ID }}
           PLATFORM_CANDIDATE_CLASSIFIER_RUN_ATTEMPT: ${{ env.CLASSIFIER_RUN_ATTEMPT }}
           PLATFORM_CANDIDATE_SECURITY_PROVENANCE_DIGEST: ${{ env.SECURITY_PROVENANCE_DIGEST }}
           PLATFORM_CANDIDATE_BASELINE_RUNTIME_PROOF_DIGEST: ${{ env.BASELINE_RUNTIME_PROOF_DIGEST }}
-          PLATFORM_CANDIDATE_ARCHIVE_PATH: ${{ steps.candidate_artifact.outputs.archive_path }}
-          PLATFORM_CANDIDATE_ARCHIVE_SHA256: ${{ steps.candidate_artifact.outputs.archive_sha256 }}
+          PLATFORM_CANDIDATE_ARCHIVE_PATH: ${{ steps.sealed_handoff.outputs.candidate_archive_path }}
+          PLATFORM_CANDIDATE_ARCHIVE_SHA256: ${{ steps.sealed_handoff.outputs.candidate_archive_sha256 }}
           PLATFORM_CANDIDATE_DATABASE_URL: ${{ env.CANDIDATE_DATABASE_URL }}
           PLATFORM_CANDIDATE_REDIS_URL: ${{ env.CANDIDATE_REDIS_URL }}
           PLATFORM_CANDIDATE_POSTGRES_SERVICE_ID: ${{ job.services.postgres.id }}
@@ -4611,88 +4881,6 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Seal exact target and baseline archives for isolated baseline acceptance
-        id: seal_acceptance_inputs
-        shell: bash
-        env:
-          BASELINE_ARCHIVE: ${{ steps.baseline_artifact.outputs.baseline_archive_path }}
-          BASELINE_ARCHIVE_SHA256: ${{ steps.baseline_artifact.outputs.baseline_archive_sha256 }}
-          BASELINE_ARTIFACT_ID: ${{ steps.baseline_artifact.outputs.baseline_outer_artifact_id }}
-          BASELINE_ARTIFACT_DIGEST: ${{ steps.baseline_artifact.outputs.baseline_outer_artifact_digest }}
-          BASELINE_RUN_ID: ${{ steps.baseline_artifact.outputs.baseline_run_id }}
-          BASELINE_RUN_ATTEMPT: ${{ steps.baseline_artifact.outputs.baseline_run_attempt }}
-          BASELINE_SOURCE_SHA: ${{ steps.baseline_artifact.outputs.source_sha }}
-          BASELINE_RELEASE_SLUG: ${{ steps.baseline_artifact.outputs.release_slug }}
-          BASELINE_RELEASE_JSON_SHA256: ${{ steps.baseline_artifact.outputs.release_json_sha256 }}
-          TARGET_ARCHIVE: ${{ steps.candidate_artifact.outputs.archive_path }}
-          TARGET_ARCHIVE_SHA256: ${{ steps.candidate_artifact.outputs.archive_sha256 }}
-          TARGET_ARTIFACT_ID: ${{ env.CANDIDATE_ARTIFACT_ID }}
-          TARGET_ARTIFACT_DIGEST: ${{ steps.candidate_artifact.outputs.outer_artifact_digest }}
-          TARGET_RELEASE_SLUG: ${{ steps.candidate_artifact.outputs.release_slug }}
-          TARGET_SHA: ${{ env.TARGET_SHA }}
-        run: |
-          set -euo pipefail
-          umask 077
-          root="$RUNNER_TEMP/platform-candidate-acceptance"
-          inputs="$root/acceptance-inputs"
-          install -d -m 700 "$inputs"
-          /usr/bin/python3 - "$BASELINE_ARCHIVE" "$TARGET_ARCHIVE" "$inputs/origins.json" "$GITHUB_OUTPUT" \
-            "$BASELINE_ARCHIVE_SHA256" "$BASELINE_ARTIFACT_ID" "$BASELINE_ARTIFACT_DIGEST" \
-            "$BASELINE_RUN_ID" "$BASELINE_RUN_ATTEMPT" "$BASELINE_SOURCE_SHA" "$BASELINE_RELEASE_SLUG" \
-            "$BASELINE_RELEASE_JSON_SHA256" "$TARGET_ARCHIVE_SHA256" "$TARGET_ARTIFACT_ID" \
-            "$TARGET_ARTIFACT_DIGEST" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$TARGET_SHA" "$TARGET_RELEASE_SLUG" <<'PY'
-          import hashlib, json, re, shutil, sys, tarfile
-          from pathlib import Path
-          baseline_path, target_path, output = map(Path, sys.argv[1:4])
-          github_output = Path(sys.argv[4])
-          (b_sha, b_id, b_digest, b_run, b_attempt, b_source, b_slug, b_release_json,
-           p_sha, p_id, p_digest, p_run, p_attempt, p_source, p_slug) = sys.argv[5:]
-          def copy_verified(source, name, expected):
-              if hashlib.sha256(source.read_bytes()).hexdigest() != expected:
-                  raise SystemExit("acceptance input archive digest changed")
-              shutil.copyfile(source, output.parent / name)
-          copy_verified(baseline_path, f"{b_slug}.tar.gz", b_sha)
-          copy_verified(target_path, f"{p_slug}.tar.gz", p_sha)
-          target_release_json = hashlib.sha256()
-          with tarfile.open(target_path, "r:gz") as archive:
-              member = archive.extractfile(f"{p_slug}/RELEASE.json")
-              if member is None:
-                  raise SystemExit("target archive lacks RELEASE.json")
-              target_release_json.update(member.read(65537))
-          if not re.fullmatch(r"[0-9a-f]{64}", target_release_json.hexdigest()):
-              raise SystemExit("target release manifest digest is invalid")
-          payload = {
-              "schema_version": 1,
-              "baseline": {"source_sha": b_source, "release_slug": b_slug,
-                           "artifact_sha256": b_sha, "release_json_sha256": b_release_json,
-                           "outer_artifact_id": b_id, "outer_artifact_digest": b_digest,
-                           "run_id": b_run, "run_attempt": b_attempt},
-              "candidate": {"source_sha": p_source, "release_slug": p_slug,
-                            "artifact_sha256": p_sha, "release_json_sha256": target_release_json.hexdigest(),
-                            "outer_artifact_id": p_id, "outer_artifact_digest": p_digest,
-                            "run_id": p_run, "run_attempt": p_attempt},
-          }
-          if p_source != p_slug.split("-")[-1] and not p_source.startswith(p_slug.split("-")[-1]):
-              raise SystemExit("target archive source does not match release slug")
-          raw = (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
-          fd = __import__("os").open(output, __import__("os").O_WRONLY | __import__("os").O_CREAT | __import__("os").O_EXCL | __import__("os").O_NOFOLLOW, 0o600)
-          with __import__("os").fdopen(fd, "wb") as stream:
-              stream.write(raw)
-          with github_output.open("a", encoding="utf-8") as stream:
-              stream.write(f"archive_origins_json={json.dumps(payload, sort_keys=True, separators=(',', ':'))}\n")
-          PY
-
-      - name: Upload authenticated archive handoff for baseline acceptance
-        id: publish_acceptance_inputs
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
-        with:
-          name: platform-candidate-acceptance-inputs-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/platform-candidate-acceptance/acceptance-inputs/*.tar.gz
-            ${{ runner.temp }}/platform-candidate-acceptance/acceptance-inputs/origins.json
-          if-no-files-found: error
-          retention-days: 1
-
       - name: Remove candidate test state and private session material
         if: ${{ always() }}
         shell: bash
@@ -4702,6 +4890,7 @@ jobs:
           if [[ -d "$candidate_root" && ! -L "$candidate_root" ]]; then
             rm -f -- "$candidate_root/session-state.json" "$candidate_root/fixture-cleanup.json" \
               "$candidate_root/journeys.json" "$candidate_root/artifact-metadata.json" \
+              "$candidate_root/sealed-inputs-metadata.json" "$candidate_root/sealed-inputs.zip" \
               "$candidate_root/release-artifact.zip" "$candidate_root"/*.tar.gz \
               "$candidate_root"/*.tar.gz.sha256 "$candidate_root/RELEASE.provenance.json" \
               "$candidate_root/gate-receipt.json"
@@ -4713,12 +4902,12 @@ jobs:
   baseline-candidate-acceptance:
     name: Exact baseline journeys and migration compatibility
     needs:
-      - target-candidate-acceptance
+      - seal-candidate-acceptance-inputs
       - validate-security-provenance
       - validate-baseline-runtime-proof
       - validate-active-baseline
     if: >-
-      always() && !cancelled() && needs.target-candidate-acceptance.result == 'success' &&
+      always() && !cancelled() && needs.seal-candidate-acceptance-inputs.result == 'success' &&
       github.event_name == 'workflow_dispatch' &&
       (inputs.mode == 'deploy' || inputs.mode == 'recovery-deploy' ||
        (inputs.mode == 'baseline-reconcile' && inputs.no_backup_noop_only != true &&
@@ -4764,8 +4953,11 @@ jobs:
     env:
       TARGET_SHA: ${{ github.sha }}
       WORKFLOW_MODE: ${{ inputs.mode }}
-      INPUT_ARTIFACT_ID: ${{ needs.target-candidate-acceptance.outputs.handoff_artifact_id }}
-      INPUT_ARTIFACT_DIGEST: ${{ needs.target-candidate-acceptance.outputs.handoff_artifact_digest }}
+      INPUT_ARTIFACT_ID: ${{ needs.seal-candidate-acceptance-inputs.outputs.handoff_artifact_id }}
+      INPUT_ARTIFACT_DIGEST: ${{ needs.seal-candidate-acceptance-inputs.outputs.handoff_artifact_digest }}
+      EXPECTED_ARCHIVE_ORIGINS_JSON: ${{ needs.seal-candidate-acceptance-inputs.outputs.archive_origins_json }}
+      CANDIDATE_ARTIFACT_ID: ${{ needs.seal-candidate-acceptance-inputs.outputs.candidate_artifact_id }}
+      CANDIDATE_ARTIFACT_DIGEST: ${{ needs.seal-candidate-acceptance-inputs.outputs.candidate_artifact_digest }}
       CLASSIFIER_RUN_ID: ${{ inputs.classifier_run_id || github.run_id }}
       CLASSIFIER_RUN_ATTEMPT: ${{ inputs.classifier_run_attempt || github.run_attempt }}
       SECURITY_PROVENANCE_DIGEST: ${{ needs.validate-security-provenance.outputs.security_digest }}
@@ -4821,7 +5013,7 @@ jobs:
           python3 "$GITHUB_WORKSPACE/target-source/platform/tools/platform_playwright_apt_scope.py" -- --install-ubuntu-packages libnss3-tools
           printf 'CANDIDATE_PREP role=baseline phase=nss_tools event=finish utc=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
-      - name: Authenticate and extract exact archive handoff
+      - name: Authenticate sealed inputs independently for baseline acceptance
         id: handoff
         shell: bash
         env:
@@ -4829,85 +5021,32 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
-          [[ "$INPUT_ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
-          outer_digest="${INPUT_ARTIFACT_DIGEST#sha256:}"
-          [[ "$outer_digest" =~ ^[0-9a-f]{64}$ ]]
           root="$RUNNER_TEMP/platform-baseline-candidate-acceptance"
           install -d -m 700 "$root"
           metadata="$root/handoff-metadata.json"
           zip_path="$root/handoff.zip"
           gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${INPUT_ARTIFACT_ID}" > "$metadata"
-          size="$(/usr/bin/python3 - "$metadata" "$INPUT_ARTIFACT_ID" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$TARGET_SHA" "$outer_digest" <<'PY'
-          import json, sys
-          from pathlib import Path
-          path, artifact_id, run_id, attempt, source, digest = sys.argv[1:]
-          value = json.loads(Path(path).read_text(encoding="utf-8"))
-          run = value.get("workflow_run")
-          size = value.get("size_in_bytes")
-          if (value.get("id") != int(artifact_id)
-                  or value.get("name") != f"platform-candidate-acceptance-inputs-{run_id}-{attempt}"
-                  or value.get("expired") is not False or value.get("digest") != f"sha256:{digest}"
-                  or not isinstance(size, int) or isinstance(size, bool) or not 1 <= size <= 2_000_000_000
-                  or not isinstance(run, dict) or run.get("id") != int(run_id)
-                  or run.get("head_sha") != source or run.get("head_branch") != "dev"
-                  or (run.get("run_attempt") is not None and run.get("run_attempt") != int(attempt))):
-              raise SystemExit("candidate archive handoff metadata is invalid")
-          print(size)
-          PY
-          )"
           gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${INPUT_ARTIFACT_ID}/zip" > "$zip_path"
-          test "$(stat -c '%s' -- "$zip_path")" = "$size"
-          printf '%s  %s\n' "$outer_digest" "$zip_path" | sha256sum -c - >/dev/null 2>&1
-          origins="$(/usr/bin/python3 - "$zip_path" "$root" "$TARGET_SHA" <<'PY'
-          import hashlib, json, os, re, stat, sys, zipfile
-          from pathlib import Path
-          archive, root, target_sha = sys.argv[1:]
-          destination = Path(root)
-          with zipfile.ZipFile(archive, allowZip64=False) as bundle:
-              infos = bundle.infolist()
-              if len(infos) != 3 or len({item.filename for item in infos}) != 3:
-                  raise SystemExit("candidate archive handoff member set is not closed")
-              if "origins.json" not in {item.filename for item in infos} or sum(i.filename.endswith(".tar.gz") for i in infos) != 2:
-                  raise SystemExit("candidate archive handoff members are invalid")
-              for item in infos:
-                  kind = (item.external_attr >> 16) & 0o170000
-                  if item.is_dir() or kind not in (0, stat.S_IFREG) or item.file_size > 2_000_000_000 or item.flag_bits & 1:
-                      raise SystemExit("candidate archive handoff contains an unsafe member")
-                  fd = os.open(destination / item.filename, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-                  with os.fdopen(fd, "wb") as output, bundle.open(item) as source:
-                      for chunk in iter(lambda: source.read(1024 * 1024), b""):
-                          output.write(chunk)
-          origins = json.loads((destination / "origins.json").read_text(encoding="ascii"))
-          if set(origins) != {"schema_version", "baseline", "candidate"} or origins["schema_version"] != 1:
-              raise SystemExit("candidate archive origin descriptor is invalid")
-          fields = {"source_sha", "release_slug", "artifact_sha256", "release_json_sha256", "outer_artifact_id",
-                    "outer_artifact_digest", "run_id", "run_attempt"}
-          for role in ("baseline", "candidate"):
-              row = origins[role]
-              if not isinstance(row, dict) or set(row) != fields:
-                  raise SystemExit("candidate archive origin is not closed")
-              if not re.fullmatch(r"[0-9a-f]{40}", row["source_sha"]) or not row["source_sha"].startswith(row["release_slug"][-12:]):
-                  raise SystemExit("candidate archive source identity is invalid")
-              path = destination / f"{row['release_slug']}.tar.gz"
-              if hashlib.sha256(path.read_bytes()).hexdigest() != row["artifact_sha256"]:
-                  raise SystemExit("candidate archive handoff digest mismatch")
-          if origins["candidate"]["source_sha"] != target_sha:
-              raise SystemExit("target archive handoff does not match exact SHA")
-          print(json.dumps(origins, sort_keys=True, separators=(",", ":")))
-          PY
-          )"
-          {
-            printf 'origins_json=%s\n' "$origins"
-            printf 'baseline_archive=%s/%s.tar.gz\n' "$root" "$(/usr/bin/python3 -c 'import json,sys; print(json.loads(sys.argv[1])["baseline"]["release_slug"])' "$origins")"
-            printf 'candidate_archive=%s/%s.tar.gz\n' "$root" "$(/usr/bin/python3 -c 'import json,sys; print(json.loads(sys.argv[1])["candidate"]["release_slug"])' "$origins")"
-          } >> "$GITHUB_OUTPUT"
+          /usr/bin/python3 -I -B "$GITHUB_WORKSPACE/target-source/platform/tools/platform_candidate_acceptance_handoff.py" verify \
+            --artifact-id "$INPUT_ARTIFACT_ID" \
+            --artifact-digest "$INPUT_ARTIFACT_DIGEST" \
+            --metadata "$metadata" \
+            --zip "$zip_path" \
+            --destination "$root/sealed-inputs" \
+            --github-output "$GITHUB_OUTPUT" \
+            --run-id "$GITHUB_RUN_ID" \
+            --attempt "$GITHUB_RUN_ATTEMPT" \
+            --target-sha "$TARGET_SHA" \
+            --candidate-artifact-id "$CANDIDATE_ARTIFACT_ID" \
+            --candidate-artifact-digest "$CANDIDATE_ARTIFACT_DIGEST" \
+            --expected-origins "$EXPECTED_ARCHIVE_ORIGINS_JSON"
 
       - name: Revalidate original GitHub release artifact identities
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           ARCHIVE_ORIGINS: ${{ steps.handoff.outputs.origins_json }}
-          BASELINE_ARCHIVE: ${{ steps.handoff.outputs.baseline_archive }}
+          BASELINE_ARCHIVE: ${{ steps.handoff.outputs.baseline_archive_path }}
         run: |
           set -euo pipefail
           /usr/bin/python3 - "$ARCHIVE_ORIGINS" "$GITHUB_REPOSITORY" <<'PY'
@@ -5008,7 +5147,7 @@ jobs:
         shell: bash
         env:
           ARCHIVE_ORIGINS: ${{ steps.handoff.outputs.origins_json }}
-          BASELINE_ARCHIVE: ${{ steps.handoff.outputs.baseline_archive }}
+          BASELINE_ARCHIVE: ${{ steps.handoff.outputs.baseline_archive_path }}
           PLATFORM_CANDIDATE_POSTGRES_SERVICE_ID: ${{ job.services.postgres.id }}
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/platform-baseline-playwright-browsers
           PLATFORM_CANDIDATE_FIXTURE_RECEIPT: ${{ runner.temp }}/platform-baseline-candidate-acceptance/fixture-cleanup.json
@@ -5052,8 +5191,8 @@ jobs:
         shell: bash
         env:
           ARCHIVE_ORIGINS: ${{ steps.handoff.outputs.origins_json }}
-          BASELINE_ARCHIVE: ${{ steps.handoff.outputs.baseline_archive }}
-          CANDIDATE_ARCHIVE: ${{ steps.handoff.outputs.candidate_archive }}
+          BASELINE_ARCHIVE: ${{ steps.handoff.outputs.baseline_archive_path }}
+          CANDIDATE_ARCHIVE: ${{ steps.handoff.outputs.candidate_archive_path }}
         run: |
           set -euo pipefail
           /usr/bin/python3 - "$ARCHIVE_ORIGINS" "$BASELINE_ARCHIVE" "$CANDIDATE_ARCHIVE" "$RUNNER_TEMP/platform-baseline-candidate-acceptance/compatibility-receipt.json" "$GITHUB_OUTPUT" <<'PY'
@@ -5252,6 +5391,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 65
     environment: production
+    outputs:
+      actual_deployment_receipt_artifact_id: ${{ steps.actual_deployment_handoff.outputs.artifact_id }}
+      actual_deployment_receipt_artifact_digest: ${{ steps.actual_deployment_handoff.outputs.artifact_digest }}
+      actual_deployment_receipt_sha256: ${{ steps.actual_deployment_handoff.outputs.receipt_sha256 }}
+      actual_deployment_receipt_mode: ${{ steps.actual_deployment_handoff.outputs.mode }}
+      actual_deployment_receipt_source_sha: ${{ steps.actual_deployment_handoff.outputs.source_sha }}
+      actual_deployment_receipt_release_slug: ${{ steps.actual_deployment_handoff.outputs.release_slug }}
     permissions:
       actions: read
       contents: read
@@ -7428,7 +7574,7 @@ jobs:
       - name: Create exact actual-deployment mode receipt
         id: actual_deploy_receipt
         if: ${{ success() && steps.cleanup_ssh.outcome == 'success' && (inputs.mode == 'deploy' || steps.production_deploy.outputs.deployed_source_sha != '') }}
-        continue-on-error: ${{ inputs.mode != 'deploy' }}
+        continue-on-error: ${{ inputs.mode == 'recovery-deploy' || (inputs.mode == 'baseline-reconcile' && steps.production_deploy.outputs.deployed_source_sha == '') }}
         shell: bash
         env:
           DEPLOYED_SOURCE_SHA: ${{ steps.production_deploy.outputs.deployed_source_sha }}
@@ -7484,6 +7630,12 @@ jobs:
               stream.write(raw)
               stream.flush()
               os.fsync(stream.fileno())
+          receipt_sha256 = hashlib.sha256(raw).hexdigest()
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output_stream:
+              output_stream.write(f"receipt_sha256={receipt_sha256}\n")
+              output_stream.write(f"mode={mode}\n")
+              output_stream.write(f"source_sha={source_sha}\n")
+              output_stream.write(f"release_slug={slug}\n")
           if os.environ.get("DEPLOYMENT_OUTCOME") == "reconciled":
               proof_values = {
                   "operation_id": os.environ.get("RECONCILIATION_OPERATION_ID", ""),
@@ -7520,14 +7672,103 @@ jobs:
           PY
 
       - name: Upload exact actual-deployment mode receipt
+        id: actual_deploy_receipt_upload
         if: ${{ steps.cleanup_ssh.outcome == 'success' && steps.actual_deploy_receipt.outcome == 'success' }}
-        continue-on-error: ${{ inputs.mode != 'deploy' }}
+        continue-on-error: ${{ inputs.mode == 'recovery-deploy' || (inputs.mode == 'baseline-reconcile' && steps.production_deploy.outputs.deployed_source_sha == '') }}
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: platform-actual-deployment-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/actual-deployment-receipt.json
           if-no-files-found: error
           retention-days: 1
+
+      - name: Validate actual-deployment handoff outputs
+        id: actual_deployment_handoff
+        if: >-
+          ${{ success() && steps.cleanup_ssh.outcome == 'success' &&
+          steps.actual_deploy_receipt.outcome == 'success' &&
+          steps.actual_deploy_receipt_upload.outcome == 'success' &&
+          (inputs.mode == 'deploy' ||
+           (inputs.mode == 'baseline-reconcile' && steps.production_deploy.outputs.deployed_source_sha != '')) }}
+        shell: bash
+        env:
+          ACTUAL_RECEIPT_PATH: ${{ runner.temp }}/actual-deployment-receipt.json
+          ARTIFACT_ID: ${{ steps.actual_deploy_receipt_upload.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ steps.actual_deploy_receipt_upload.outputs.artifact-digest }}
+          RECEIPT_SHA256: ${{ steps.actual_deploy_receipt.outputs.receipt_sha256 }}
+          RECEIPT_MODE: ${{ steps.actual_deploy_receipt.outputs.mode }}
+          RECEIPT_SOURCE_SHA: ${{ steps.actual_deploy_receipt.outputs.source_sha }}
+          RECEIPT_RELEASE_SLUG: ${{ steps.actual_deploy_receipt.outputs.release_slug }}
+          EXPECTED_SOURCE_SHA: ${{ github.sha }}
+          EXPECTED_MODE: ${{ inputs.mode }}
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 -I -B - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import stat
+
+          def unique_object(pairs):
+              result = {}
+              for key, value in pairs:
+                  if key in result:
+                      raise ValueError("duplicate key")
+                  result[key] = value
+              return result
+
+          path = Path(os.environ["ACTUAL_RECEIPT_PATH"])
+          metadata = path.lstat()
+          if (not stat.S_ISREG(metadata.st_mode) or stat.S_ISLNK(metadata.st_mode)
+                  or metadata.st_uid != os.geteuid() or metadata.st_nlink != 1
+                  or stat.S_IMODE(metadata.st_mode) != 0o600 or not 1 <= metadata.st_size <= 4096):
+              raise SystemExit("actual deployment receipt file metadata is invalid")
+          raw = path.read_bytes()
+          receipt_sha = hashlib.sha256(raw).hexdigest()
+          values = {
+              "artifact_id": os.environ.get("ARTIFACT_ID", ""),
+              "artifact_digest": os.environ.get("ARTIFACT_DIGEST", ""),
+              "receipt_sha256": os.environ.get("RECEIPT_SHA256", ""),
+              "mode": os.environ.get("RECEIPT_MODE", ""),
+              "source_sha": os.environ.get("RECEIPT_SOURCE_SHA", ""),
+              "release_slug": os.environ.get("RECEIPT_RELEASE_SLUG", ""),
+          }
+          if (re.fullmatch(r"[1-9][0-9]{0,31}", values["artifact_id"]) is None
+                  or re.fullmatch(r"sha256:[0-9a-f]{64}", values["artifact_digest"]) is None
+                  or re.fullmatch(r"[0-9a-f]{64}", values["receipt_sha256"]) is None
+                  or values["receipt_sha256"] != receipt_sha
+                  or values["mode"] not in {"deploy", "baseline-reconcile"}
+                  or values["mode"] != os.environ["EXPECTED_MODE"]
+                  or re.fullmatch(r"[0-9a-f]{40}", values["source_sha"]) is None
+                  or values["source_sha"] != os.environ["EXPECTED_SOURCE_SHA"]
+                  or re.fullmatch(r"gha-[1-9][0-9]{0,31}-[1-9][0-9]{0,31}-[0-9a-f]{12}", values["release_slug"]) is None
+                  or not values["release_slug"].endswith("-" + values["source_sha"][:12])):
+              raise SystemExit("actual deployment output identity is empty or malformed")
+          try:
+              receipt = json.loads(raw.decode("ascii"), object_pairs_hook=unique_object)
+          except (UnicodeError, json.JSONDecodeError, ValueError):
+              raise SystemExit("actual deployment receipt bytes are malformed") from None
+          expected = {
+              "schema": 1,
+              "kind": "platform-actual-deployment-mode",
+              "repository": "StrayForest/old_sparky",
+              "workflow_path": ".github/workflows/platform-production-deploy.yml",
+              "run_id": os.environ["GITHUB_RUN_ID"],
+              "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+              "runner_sha": os.environ["EXPECTED_SOURCE_SHA"],
+              "mode": values["mode"],
+              "source_sha": values["source_sha"],
+              "release_slug": values["release_slug"],
+          }
+          canonical = (json.dumps(receipt, ensure_ascii=True, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+          if not isinstance(receipt, dict) or set(receipt) != set(expected) or receipt != expected or raw != canonical:
+              raise SystemExit("actual deployment receipt does not match normalized outputs")
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+              for key, value in values.items():
+                  output.write(f"{key}={value}\n")
+          PY
 
       - name: Upload opened-release reconciliation evidence
         if: ${{ steps.cleanup_ssh.outcome == 'success' && steps.actual_deploy_receipt.outcome == 'success' && steps.production_deploy.outputs.deployment_outcome == 'reconciled' }}
@@ -7572,7 +7813,15 @@ jobs:
     name: Dispatch automatic post-deploy live QA
     needs:
       - production
-    if: ${{ !cancelled() && needs.production.result == 'success' && inputs.mode == 'deploy' }}
+    if: >-
+      ${{ !cancelled() && needs.production.result == 'success' &&
+      (inputs.mode == 'deploy' || inputs.mode == 'baseline-reconcile') &&
+      needs.production.outputs.actual_deployment_receipt_artifact_id != '' &&
+      needs.production.outputs.actual_deployment_receipt_artifact_digest != '' &&
+      needs.production.outputs.actual_deployment_receipt_sha256 != '' &&
+      needs.production.outputs.actual_deployment_receipt_mode == inputs.mode &&
+      needs.production.outputs.actual_deployment_receipt_source_sha == github.sha &&
+      needs.production.outputs.actual_deployment_receipt_release_slug != '' }}
     # QA handoff failure never changes the successful app-install outcome.
     # Missing authorization earns no QA credit; the sequencer fails closed.
     continue-on-error: true
@@ -7586,6 +7835,12 @@ jobs:
       GITHUB_REPOSITORY: ${{ github.repository }}
       GITHUB_API_URL: ${{ github.api_url }}
       WORKFLOW_MODE: ${{ inputs.mode }}
+      actual_deployment_receipt_artifact_id: ${{ needs.production.outputs.actual_deployment_receipt_artifact_id }}
+      actual_deployment_receipt_artifact_digest: ${{ needs.production.outputs.actual_deployment_receipt_artifact_digest }}
+      actual_deployment_receipt_sha256: ${{ needs.production.outputs.actual_deployment_receipt_sha256 }}
+      actual_deployment_receipt_mode: ${{ needs.production.outputs.actual_deployment_receipt_mode }}
+      actual_deployment_receipt_source_sha: ${{ needs.production.outputs.actual_deployment_receipt_source_sha }}
+      actual_deployment_receipt_release_slug: ${{ needs.production.outputs.actual_deployment_receipt_release_slug }}
     steps:
       - name: Check out exact deployed source for handoff validation
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0

@@ -79,6 +79,7 @@ jobs:
       target_sha: ${{ steps.classify.outputs.target_sha }}
       digest: ${{ steps.classify.outputs.digest }}
       reason: ${{ steps.classify.outputs.reason }}
+      route_artifact_id: ${{ steps.route_upload.outputs.artifact-id }}
     steps:
       - name: Checkout candidate history as data only
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -193,6 +194,7 @@ jobs:
             --output classifier-manifest.json \
             --github-output "$GITHUB_OUTPUT"
       - name: Publish route manifest
+        id: route_upload
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: platform-ci-route-${{ github.run_id }}-${{ github.run_attempt }}
@@ -624,6 +626,11 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Download exact classifier artifact for owner ordering
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+        with:
+          artifact-ids: ${{ needs.classifier.outputs.route_artifact_id }}
+          path: ${{ runner.temp }}/platform-ci-route-${{ github.run_id }}-${{ github.run_attempt }}
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.12"
@@ -631,7 +638,15 @@ jobs:
           cache-dependency-path: platform/requirements-ci.lock.txt
       - name: Install canonical hash-locked Python CI environment once for DB-free contours
         run: platform/tools/platform_install_ci_python.sh
-      - name: Run each DB-free catalog contour exactly once
+      - name: Run the complete tool-contract contour with verified owners first
+        env:
+          PLATFORM_EARLY_ROUTE_DIGEST: ${{ needs.classifier.outputs.digest }}
+          PLATFORM_EARLY_ROUTE_TARGET_SHA: ${{ needs.classifier.outputs.target_sha }}
+          PLATFORM_EARLY_ROUTE_EVENT: ${{ needs.classifier.outputs.event }}
+          PLATFORM_EARLY_ROUTE_CLASS: ${{ needs.classifier.outputs.class }}
+          PLATFORM_EARLY_ROUTE_FALLBACK: ${{ needs.classifier.outputs.fallback }}
+          PLATFORM_EARLY_ROUTE_GATES: ${{ needs.classifier.outputs.expected_gates }}
+          PLATFORM_EARLY_ROUTE_ARTIFACT_ID: ${{ needs.classifier.outputs.route_artifact_id }}
         run: |
           set -euo pipefail
           mkdir -p platform/ci-backend/backend-unit \
@@ -641,9 +656,21 @@ jobs:
           .venv_platform/bin/python tools/platform_verify.py backend-unit \
             --manifest ci-backend/backend-unit/manifest.json \
             --summary ci-backend/backend-unit/summary.json --quiet
-          .venv_platform/bin/python tools/platform_verify.py backend-tool-contract \
-            --manifest ci-backend/backend-tool-contract/manifest.json \
-            --summary ci-backend/backend-tool-contract/summary.json --quiet
+          .venv_platform/bin/python tools/platform_early_change_checks.py --contour backend-tool-contract \
+            --manifest "$RUNNER_TEMP/platform-ci-route-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/classifier-manifest.json" \
+            --event-payload "$GITHUB_EVENT_PATH" \
+            --repo-root "$GITHUB_WORKSPACE" \
+            --expected-digest "$PLATFORM_EARLY_ROUTE_DIGEST" \
+            --expected-target-sha "$PLATFORM_EARLY_ROUTE_TARGET_SHA" \
+            --expected-event "$PLATFORM_EARLY_ROUTE_EVENT" \
+            --expected-class "$PLATFORM_EARLY_ROUTE_CLASS" \
+            --expected-fallback "$PLATFORM_EARLY_ROUTE_FALLBACK" \
+            --expected-gates "$PLATFORM_EARLY_ROUTE_GATES" \
+            --expected-run-id "$GITHUB_RUN_ID" \
+            --expected-run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --expected-artifact-id "$PLATFORM_EARLY_ROUTE_ARTIFACT_ID" \
+            --manifest-output ci-backend/backend-tool-contract/manifest.json \
+            --summary-output ci-backend/backend-tool-contract/summary.json
           .venv_platform/bin/python tools/platform_verify.py performance-contract \
             --manifest ci-backend/performance-contract/manifest.json \
             --summary ci-backend/performance-contract/summary.json --quiet
@@ -1426,6 +1453,11 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Download exact classifier artifact for verification owner ordering
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+        with:
+          artifact-ids: ${{ needs.classifier.outputs.route_artifact_id }}
+          path: ${{ runner.temp }}/platform-ci-route-${{ github.run_id }}-${{ github.run_attempt }}
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.12"
@@ -1463,13 +1495,33 @@ jobs:
           test "$("$tool" -version | head -n 1)" = 1.7.12
           printf 'ACTIONLINT_BIN=%s\n' "$tool" >> "$GITHUB_ENV"
       - name: Run canonical verification contract and external catalog contour once
+        env:
+          PLATFORM_EARLY_ROUTE_DIGEST: ${{ needs.classifier.outputs.digest }}
+          PLATFORM_EARLY_ROUTE_TARGET_SHA: ${{ needs.classifier.outputs.target_sha }}
+          PLATFORM_EARLY_ROUTE_EVENT: ${{ needs.classifier.outputs.event }}
+          PLATFORM_EARLY_ROUTE_CLASS: ${{ needs.classifier.outputs.class }}
+          PLATFORM_EARLY_ROUTE_FALLBACK: ${{ needs.classifier.outputs.fallback }}
+          PLATFORM_EARLY_ROUTE_GATES: ${{ needs.classifier.outputs.expected_gates }}
+          PLATFORM_EARLY_ROUTE_ARTIFACT_ID: ${{ needs.classifier.outputs.route_artifact_id }}
         run: |
           set -euo pipefail
           mkdir -p platform/ci-backend/verification-contract
           cd platform
-          .venv_platform/bin/python tools/platform_verify.py verification-contract \
-            --manifest ci-backend/verification-contract/manifest.json \
-            --summary ci-backend/verification-contract/summary.json --quiet
+          .venv_platform/bin/python tools/platform_early_change_checks.py --contour verification-contract \
+            --manifest "$RUNNER_TEMP/platform-ci-route-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/classifier-manifest.json" \
+            --event-payload "$GITHUB_EVENT_PATH" \
+            --repo-root "$GITHUB_WORKSPACE" \
+            --expected-digest "$PLATFORM_EARLY_ROUTE_DIGEST" \
+            --expected-target-sha "$PLATFORM_EARLY_ROUTE_TARGET_SHA" \
+            --expected-event "$PLATFORM_EARLY_ROUTE_EVENT" \
+            --expected-class "$PLATFORM_EARLY_ROUTE_CLASS" \
+            --expected-fallback "$PLATFORM_EARLY_ROUTE_FALLBACK" \
+            --expected-gates "$PLATFORM_EARLY_ROUTE_GATES" \
+            --expected-run-id "$GITHUB_RUN_ID" \
+            --expected-run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --expected-artifact-id "$PLATFORM_EARLY_ROUTE_ARTIFACT_ID" \
+            --manifest-output ci-backend/verification-contract/manifest.json \
+            --summary-output ci-backend/verification-contract/summary.json
       - name: Upload verification contract evidence
         if: ${{ always() }}
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
@@ -1857,6 +1909,11 @@ jobs:
           public_projection_dir=""
           public_projection_dir_id=""
           public_projection_path=""
+          public_reuse_dir=""
+          public_reuse_dir_id=""
+          public_reuse_archive_path=""
+          public_reuse_checksum_path=""
+          reuse_source_slug=""
           projection_ready=0
           canonical_builder_rc=""
           builder_started=0
@@ -2074,6 +2131,55 @@ jobs:
                 fi
               fi
             fi
+            if (( projection_ready == 1 && workflow_rc == 0 && canonical_rc == 0 \
+              && parser_rc == 0 && sanitizer_rc == 0 )); then
+              local reuse_source_metadata=""
+              local reuse_checksum_metadata=""
+              local reuse_dir_metadata=""
+              local reuse_dir_id=""
+              local reuse_archive_metadata=""
+              local reuse_checksum_copy_metadata=""
+              if [[ -z "$release_archive" || -z "$release_checksum" \
+                || ! "$actual_slug" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,179}$ \
+                || -z "$public_reuse_dir" || -z "$public_reuse_dir_id" ]]; then
+                mark_cleanup_failure reuse_source_copy source_identity
+              elif ! sudo -n /usr/bin/test -f "$release_archive" 2>/dev/null \
+                || ! sudo -n /usr/bin/test ! -L "$release_archive" 2>/dev/null \
+                || ! sudo -n /usr/bin/test -f "$release_checksum" 2>/dev/null \
+                || ! sudo -n /usr/bin/test ! -L "$release_checksum" 2>/dev/null; then
+                mark_cleanup_failure reuse_source_copy source_files
+              else
+                reuse_dir_metadata="$(stat -c '%u:%g:%a:%h:%F' -- "$public_reuse_dir" 2>/dev/null)"
+                reuse_dir_id="$(stat -c '%d:%i' -- "$public_reuse_dir" 2>/dev/null)"
+                if [[ "$reuse_dir_metadata" != "${runner_uid}:${runner_gid}:700:2:directory" \
+                  || "$reuse_dir_id" != "$public_reuse_dir_id" ]]; then
+                  mark_cleanup_failure reuse_source_copy destination_directory
+                else
+                  public_reuse_archive_path="$public_reuse_dir/${actual_slug}.tar.gz"
+                  public_reuse_checksum_path="$public_reuse_archive_path.sha256"
+                  if ! sudo -n /usr/bin/install -o "$runner_uid" -g "$runner_gid" -m 0600 \
+                    -- "$release_archive" "$public_reuse_archive_path" 2>/dev/null \
+                    || ! sudo -n /usr/bin/install -o "$runner_uid" -g "$runner_gid" -m 0600 \
+                    -- "$release_checksum" "$public_reuse_checksum_path" 2>/dev/null; then
+                    mark_cleanup_failure reuse_source_copy install_failed
+                  else
+                    reuse_archive_metadata="$(stat -c '%u:%g:%a:%h:%F' -- "$public_reuse_archive_path" 2>/dev/null)"
+                    reuse_checksum_copy_metadata="$(stat -c '%u:%g:%a:%h:%F' -- "$public_reuse_checksum_path" 2>/dev/null)"
+                    reuse_source_metadata="$(sudo -n /usr/bin/stat -c '%u:%g:%a:%h:%F' -- "$release_archive" 2>/dev/null)"
+                    reuse_checksum_metadata="$(sudo -n /usr/bin/stat -c '%u:%g:%a:%h:%F' -- "$release_checksum" 2>/dev/null)"
+                    if [[ "$reuse_archive_metadata" != "${runner_uid}:${runner_gid}:600:1:regular file" \
+                      || "$reuse_checksum_copy_metadata" != "${runner_uid}:${runner_gid}:600:1:regular file" \
+                      || "$reuse_source_metadata" != "0:0:644:1:regular file" \
+                      || "$reuse_checksum_metadata" != "0:0:644:1:regular file" ]]; then
+                      mark_cleanup_failure reuse_source_copy file_metadata
+                    elif ! sudo -n /usr/bin/cmp -s -- "$release_archive" "$public_reuse_archive_path" \
+                      || ! sudo -n /usr/bin/cmp -s -- "$release_checksum" "$public_reuse_checksum_path"; then
+                      mark_cleanup_failure reuse_source_copy content_mismatch
+                    fi
+                  fi
+                fi
+              fi
+            fi
             if [[ -n "$release_root" ]]; then
               if [[ -d "$release_root" && ! -L "$release_root" ]]; then
                 current_id="$(sudo -n /usr/bin/stat -c '%d:%i' -- "$release_root" 2>/dev/null)"
@@ -2135,6 +2241,15 @@ jobs:
               exit 1
             fi
             printf 'projection_path=%s\n' "$public_projection_path" >>"$GITHUB_OUTPUT"
+            [[ -n "$public_reuse_archive_path" && -n "$public_reuse_checksum_path" \
+              && -f "$public_reuse_archive_path" && ! -L "$public_reuse_archive_path" \
+              && -f "$public_reuse_checksum_path" && ! -L "$public_reuse_checksum_path" ]] || {
+              printf '%s\n' 'RELEASE_RUNTIME_BUILD schema=1 status=failed reason=reuse_source_missing'
+              exit 1
+            }
+            printf 'reuse_archive_path=%s\n' "$public_reuse_archive_path" >>"$GITHUB_OUTPUT"
+            printf 'reuse_checksum_path=%s\n' "$public_reuse_checksum_path" >>"$GITHUB_OUTPUT"
+            printf 'reuse_source_slug=%s\n' "$actual_slug" >>"$GITHUB_OUTPUT"
             printf 'RELEASE_RUNTIME_BUILD schema=1 status=passed source_sha=%s artifact_sha256=%s disk_before_bytes=%s disk_after_bytes=%s\n' \
               "$TARGET_SHA" "$artifact_sha256" "$disk_before_bytes" "$disk_after_bytes"
             exit 0
@@ -2178,6 +2293,23 @@ jobs:
             failure_reason=size_projection_temp_failed
             exit 1
           }
+          public_reuse_dir="$runner_temp/platform-release-reuse-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          [[ ! -e "$public_reuse_dir" && ! -L "$public_reuse_dir" ]] || {
+            failure_reason=reuse_source_temp_failed
+            exit 1
+          }
+          mkdir -m 0700 -- "$public_reuse_dir" || { failure_reason=reuse_source_temp_failed; exit 1; }
+          public_reuse_dir_id="$(stat -c '%d:%i' -- "$public_reuse_dir" 2>/dev/null)" || {
+            failure_reason=reuse_source_temp_failed
+            exit 1
+          }
+          [[ "$public_reuse_dir_id" =~ ^[0-9]+:[0-9]+$ \
+            && "$(stat -c '%u:%g:%a:%h:%F' -- "$public_reuse_dir" 2>/dev/null)" == "$(id -u):$(id -g):700:2:directory" ]] || {
+            failure_reason=reuse_source_temp_failed
+            exit 1
+          }
+          printf 'reuse_artifact_dir=%s\n' "$public_reuse_dir" >>"$GITHUB_OUTPUT"
+          printf 'reuse_artifact_dir_id=%s\n' "$public_reuse_dir_id" >>"$GITHUB_OUTPUT"
           disk_before_bytes="$(free_bytes)" || { failure_reason=disk_probe_failed; exit 1; }
           (( disk_before_bytes >= min_free_bytes )) || { failure_reason=insufficient_disk; exit 1; }
 
@@ -2500,6 +2632,64 @@ jobs:
           }
           projection_ready=1
 
+      - name: Create source-bound canonical release reuse manifest
+        id: reuse-manifest
+        if: ${{ success() }}
+        shell: bash
+        env:
+          REUSE_ARTIFACT_DIR: ${{ steps.real-runtime-build.outputs.reuse_artifact_dir }}
+          REUSE_ARTIFACT_DIR_ID: ${{ steps.real-runtime-build.outputs.reuse_artifact_dir_id }}
+          REUSE_ARCHIVE: ${{ steps.real-runtime-build.outputs.reuse_archive_path }}
+          REUSE_CHECKSUM: ${{ steps.real-runtime-build.outputs.reuse_checksum_path }}
+          SOURCE_RELEASE_SLUG: ${{ steps.real-runtime-build.outputs.reuse_source_slug }}
+          TARGET_SHA: ${{ github.sha }}
+          SECURITY_RUN_ID: ${{ github.run_id }}
+          SECURITY_RUN_ATTEMPT: ${{ github.run_attempt }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          test "$REPOSITORY" = "StrayForest/old_sparky"
+          [[ "$SECURITY_RUN_ID" =~ ^[1-9][0-9]{0,31}$ ]]
+          [[ "$SECURITY_RUN_ATTEMPT" =~ ^[1-9][0-9]{0,31}$ ]]
+          [[ "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$SOURCE_RELEASE_SLUG" =~ ^gha-runtime-${SECURITY_RUN_ID}-${SECURITY_RUN_ATTEMPT}-[0-9]{8}T[0-9]{6}Z$ ]]
+          runner_temp="$(readlink -f -- "$RUNNER_TEMP")"
+          [[ "$REUSE_ARTIFACT_DIR" == "$runner_temp/platform-release-reuse-${SECURITY_RUN_ID}-${SECURITY_RUN_ATTEMPT}" ]]
+          [[ "$REUSE_ARTIFACT_DIR_ID" =~ ^[0-9]+:[0-9]+$ ]]
+          [[ "$(stat -c '%d:%i' -- "$REUSE_ARTIFACT_DIR")" == "$REUSE_ARTIFACT_DIR_ID" ]]
+          [[ "$(stat -c '%u:%g:%a:%h:%F' -- "$REUSE_ARTIFACT_DIR")" == "$(id -u):$(id -g):700:2:directory" ]]
+          [[ "$REUSE_ARCHIVE" == "$REUSE_ARTIFACT_DIR/$SOURCE_RELEASE_SLUG.tar.gz" ]]
+          [[ "$REUSE_CHECKSUM" == "$REUSE_ARCHIVE.sha256" ]]
+          [[ -f "$REUSE_ARCHIVE" && ! -L "$REUSE_ARCHIVE" ]]
+          [[ -f "$REUSE_CHECKSUM" && ! -L "$REUSE_CHECKSUM" ]]
+          manifest_path="$REUSE_ARTIFACT_DIR/reuse-manifest.json"
+          /usr/bin/python3 -I "$GITHUB_WORKSPACE/platform/tools/platform_release_reuse.py" \
+            create-manifest --repository-root "$GITHUB_WORKSPACE" \
+            --artifact "$REUSE_ARCHIVE" --checksum "$REUSE_CHECKSUM" \
+            --release-slug "$SOURCE_RELEASE_SLUG" --repository "$REPOSITORY" \
+            --source-sha "$TARGET_SHA" --security-run-id "$SECURITY_RUN_ID" \
+            --security-run-attempt "$SECURITY_RUN_ATTEMPT" \
+            --compression true --python-contract '3.12 linux x86_64' --output "$manifest_path"
+          [[ "$(stat -c '%u:%g:%a:%h:%F' -- "$manifest_path")" == "$(id -u):$(id -g):600:1:regular file" ]]
+          manifest_sha256="$(sha256sum -- "$manifest_path" | awk '{print $1}')"
+          [[ "$manifest_sha256" =~ ^[0-9a-f]{64}$ ]]
+          printf 'manifest_path=%s\n' "$manifest_path" >>"$GITHUB_OUTPUT"
+          printf 'manifest_sha256=%s\n' "$manifest_sha256" >>"$GITHUB_OUTPUT"
+          printf 'source_release_slug=%s\n' "$SOURCE_RELEASE_SLUG" >>"$GITHUB_OUTPUT"
+
+      - name: Upload canonical immutable release reuse input
+        if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/dev' }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: platform-release-reuse-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ steps.real-runtime-build.outputs.reuse_archive_path }}
+            ${{ steps.real-runtime-build.outputs.reuse_checksum_path }}
+            ${{ steps.reuse-manifest.outputs.manifest_path }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
       - name: Upload evidence-only release size projection
         if: ${{ success() }}
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
@@ -2535,6 +2725,54 @@ jobs:
               || "$projection_file_metadata" == "$(id -u):$(id -g):600:1:regular empty file" ]]
             rm -- "$projection_file"
             rmdir -- "$projection_dir"
+          fi
+
+      - name: Remove exact release reuse temporary directory
+        if: ${{ always() }}
+        shell: bash
+        env:
+          RUNNER_TEMP: ${{ runner.temp }}
+          PROOF_RUN_ID: ${{ github.run_id }}
+          PROOF_RUN_ATTEMPT: ${{ github.run_attempt }}
+          REUSE_DIR_ID: ${{ steps.real-runtime-build.outputs.reuse_artifact_dir_id }}
+        run: |
+          set -euo pipefail
+          [[ "$PROOF_RUN_ID" =~ ^[1-9][0-9]{0,31}$ && "$PROOF_RUN_ATTEMPT" =~ ^[1-9][0-9]{0,31}$ ]]
+          runner_temp="$(readlink -f -- "$RUNNER_TEMP")"
+          [[ -d "$runner_temp" && ! -L "$RUNNER_TEMP" ]]
+          reuse_dir="$runner_temp/platform-release-reuse-${PROOF_RUN_ID}-${PROOF_RUN_ATTEMPT}"
+          if [[ -e "$reuse_dir" || -L "$reuse_dir" ]]; then
+            [[ -d "$reuse_dir" && ! -L "$reuse_dir" ]]
+            [[ "$REUSE_DIR_ID" =~ ^[0-9]+:[0-9]+$ ]]
+            [[ "$(stat -c '%d:%i' -- "$reuse_dir")" == "$REUSE_DIR_ID" ]]
+            [[ "$(stat -c '%u:%g:%a:%h:%F' -- "$reuse_dir")" == "$(id -u):$(id -g):700:2:directory" ]]
+            shopt -s nullglob
+            members=("$reuse_dir"/*)
+            (( ${#members[@]} <= 3 ))
+            archive_count=0
+            checksum_count=0
+            manifest_count=0
+            for path in "${members[@]}"; do
+              name="$(basename -- "$path")"
+              if [[ "$name" =~ ^gha-runtime-${PROOF_RUN_ID}-${PROOF_RUN_ATTEMPT}-[0-9]{8}T[0-9]{6}Z\.tar\.gz$ ]]; then
+                ((archive_count += 1))
+              elif [[ "$name" =~ ^gha-runtime-${PROOF_RUN_ID}-${PROOF_RUN_ATTEMPT}-[0-9]{8}T[0-9]{6}Z\.tar\.gz\.sha256$ ]]; then
+                ((checksum_count += 1))
+              elif [[ "$name" == reuse-manifest.json ]]; then
+                ((manifest_count += 1))
+              else
+                echo "Unexpected entry in exact reuse temporary directory." >&2
+                exit 1
+              fi
+              [[ -f "$path" && ! -L "$path" ]]
+              [[ "$(stat -c '%u:%g:%a:%h:%F' -- "$path")" == "$(id -u):$(id -g):600:1:regular file" ]]
+              rm -- "$path"
+            done
+            (( archive_count <= 1 && checksum_count <= 1 && manifest_count <= 1 ))
+            if (( manifest_count == 1 )); then
+              (( archive_count == 1 && checksum_count == 1 ))
+            fi
+            rmdir -- "$reuse_dir"
           fi
 
   status-final:

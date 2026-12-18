@@ -33,6 +33,7 @@ from tests.test_platform_validate_release_artifact import (
     VALIDATOR_SCRIPT,
     release_payload,
 )
+from tests import test_platform_validate_release_artifact as release_artifact_fixture
 from tools import platform_workflow_remote_dispatch
 from tools import platform_runtime_profile_workflow
 from tools import platform_workflow_input_guard
@@ -45,6 +46,8 @@ from tools import platform_storage_maintenance
 from tools import platform_live_qa_guard
 from tools import platform_build_live_qa_runtime
 from tools import platform_test_catalog
+from tools import platform_release_reuse
+from tools import platform_security_release_reuse
 from tools import platform_release_venv_capacity as venv_capacity
 from tools.platform_host_tools_pin import CANDIDATE_RELEASE_HOST_TOOL_NAMES
 from tools import platform_validate_release_artifact as artifact_validator
@@ -11615,6 +11618,525 @@ cleanup
         self.assertNotIn("handoff_mode=deploy", dispatch_validator)
         self.assertNotIn("DEPLOY_MODE: deploy", build)
         self.assertNotIn("DEPLOY_MODE: ${{ inputs.mode }}", build)
+
+    def test_security_reuse_input_is_origin_bound_and_repackages_canonically(self) -> None:
+        source_sha = subprocess.run(
+            ["/usr/bin/git", "-C", str(REPO_ROOT), "rev-parse", "--verify", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        ).stdout.strip()
+        source_epoch = int(
+            subprocess.run(
+                ["/usr/bin/git", "-C", str(REPO_ROOT), "show", "-s", "--format=%ct", source_sha],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            ).stdout.strip()
+        )
+        run_id = "123456789"
+        attempt = "1"
+        timestamp = "20260811T120000Z"
+        source_ref = f"gha-runtime-{run_id}-{attempt}"
+        source_slug = f"{source_ref}-{timestamp}"
+        target_slug = f"gha-987654321-2-{source_sha[:12]}"
+
+        def pack_canonical_tree(root: Path, slug: str, epoch: int, destination: Path) -> None:
+            tar_process = subprocess.Popen(
+                [
+                    "/usr/bin/tar",
+                    "--sort=name",
+                    "--format=posix",
+                    "--pax-option=delete=atime,delete=ctime",
+                    "--owner=0",
+                    "--group=0",
+                    "--numeric-owner",
+                    f"--mtime=@{epoch}",
+                    "-cf",
+                    "-",
+                    slug,
+                ],
+                cwd=root,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            assert tar_process.stdout is not None
+            with destination.open("wb") as archive_output:
+                gzip_process = subprocess.run(
+                    ["/usr/bin/gzip", "-n"],
+                    stdin=tar_process.stdout,
+                    stdout=archive_output,
+                    stderr=subprocess.PIPE,
+                    check=False,
+                    timeout=30,
+                )
+            tar_process.stdout.close()
+            tar_stderr = tar_process.stderr.read() if tar_process.stderr is not None else b""
+            tar_status = tar_process.wait(timeout=30)
+            self.assertEqual(tar_status, 0, tar_stderr.decode("utf-8", errors="replace"))
+            self.assertEqual(
+                gzip_process.returncode,
+                0,
+                gzip_process.stderr.decode("utf-8", errors="replace"),
+            )
+            destination.chmod(0o600)
+
+        with tempfile.TemporaryDirectory() as temporary, patch.object(
+            release_artifact_fixture, "RELEASE_SLUG", source_slug
+        ):
+            root = Path(temporary)
+            source_archive = root / f"{source_slug}.tar.gz"
+            source_fixture_archive = root / "validated-fixture.tar.gz"
+            source_tree = root / "validated-source-tree"
+            payload = release_payload(
+                release_slug=source_slug,
+                release_ref=source_ref,
+                built_at_utc=timestamp,
+                source_git_commit=source_sha,
+                web_build_id="safe-build-id_123",
+                node_version="26.3.1",
+                npm_version="11.16.0",
+            )
+            builder = ReleaseArtifactFixtureBuilder(source_fixture_archive, payload)
+            for index, (member, _content) in enumerate(builder.entries):
+                member.mtime = source_epoch
+                if member.name == f"{source_slug}/RELEASE.json":
+                    canonical_release = (
+                        json.dumps(
+                            payload,
+                            indent=2,
+                            sort_keys=True,
+                            ensure_ascii=True,
+                        )
+                        + "\n"
+                    ).encode("ascii")
+                    builder.entries[index] = (member, canonical_release)
+            builder.write()
+            source_tree.mkdir(mode=0o700)
+            artifact_validator.validate_archive(
+                source_fixture_archive,
+                release_slug=source_slug,
+                expected_source_commit=source_sha,
+                extract_to=source_tree,
+            )
+            pack_canonical_tree(source_tree, source_slug, source_epoch, source_archive)
+            source_checksum = Path(f"{source_archive}.sha256")
+            source_checksum.write_text(
+                f"{hashlib.sha256(source_archive.read_bytes()).hexdigest()}  {source_archive.name}\n",
+                encoding="ascii",
+            )
+            reuse_manifest = platform_release_reuse.create_manifest(
+                repository_root=REPO_ROOT,
+                artifact=source_archive,
+                checksum=source_checksum,
+                release_slug=source_slug,
+                repository="StrayForest/old_sparky",
+                source_sha=source_sha,
+                security_run_id=run_id,
+                security_run_attempt=attempt,
+                compression="true",
+                python_contract="3.12 linux x86_64",
+            )
+            manifest_path = root / "reuse-manifest.json"
+            manifest_path.write_bytes(
+                (
+                    json.dumps(reuse_manifest, sort_keys=True, separators=(",", ":"))
+                    + "\n"
+                ).encode("ascii")
+            )
+            manifest_path.chmod(0o600)
+
+            outer_path = root / "outer.zip"
+            members = (
+                (source_archive.name, source_archive.read_bytes()),
+                (source_checksum.name, source_checksum.read_bytes()),
+                (manifest_path.name, manifest_path.read_bytes()),
+            )
+            with zipfile.ZipFile(outer_path, "w", compression=zipfile.ZIP_STORED) as outer:
+                for name, content in members:
+                    info = zipfile.ZipInfo(name)
+                    info.create_system = 3
+                    info.compress_type = zipfile.ZIP_STORED
+                    info.external_attr = (stat.S_IFREG | 0o600) << 16
+                    outer.writestr(info, content)
+            outer_bytes = outer_path.read_bytes()
+            artifact_id = 456789
+            artifact_name = f"platform-release-reuse-{run_id}-{attempt}"
+            artifact_metadata = {
+                "id": artifact_id,
+                "name": artifact_name,
+                "size_in_bytes": len(outer_bytes),
+                "digest": f"sha256:{hashlib.sha256(outer_bytes).hexdigest()}",
+                "expired": False,
+                "workflow_run": {
+                    "id": int(run_id),
+                    "run_attempt": int(attempt),
+                    "head_sha": source_sha,
+                    "head_branch": "dev",
+                },
+            }
+            run = {
+                "id": int(run_id),
+                "run_attempt": int(attempt),
+                "workflow_id": 321,
+                "path": ".github/workflows/platform-security.yml",
+                "name": "Platform security and build",
+                "event": "push",
+                "head_branch": "dev",
+                "head_sha": source_sha,
+                "status": "completed",
+                "conclusion": "success",
+                "html_url": f"https://github.com/StrayForest/old_sparky/actions/runs/{run_id}",
+                "repository": {
+                    "id": 789,
+                    "full_name": "StrayForest/old_sparky",
+                    "name": "old_sparky",
+                    "owner": {"id": 12, "login": "StrayForest"},
+                },
+            }
+            workflow = {
+                "id": 321,
+                "path": ".github/workflows/platform-security.yml",
+                "name": "Platform security and build",
+            }
+            required_steps = [
+                "Run canonical immutable release builder on trusted dev",
+                "Create source-bound canonical release reuse manifest",
+                "Upload canonical immutable release reuse input",
+            ]
+            job = {
+                "id": 3210,
+                "name": "Trusted dev immutable release runtime",
+                "status": "completed",
+                "conclusion": "success",
+                "steps": [
+                    {"name": name, "status": "completed", "conclusion": "success"}
+                    for name in required_steps
+                ],
+            }
+
+            class FakeApi:
+                def __init__(
+                    self,
+                    downloaded: bytes = outer_bytes,
+                    metadata: dict[str, object] = artifact_metadata,
+                    run_payload: dict[str, object] = run,
+                ) -> None:
+                    self.downloaded = downloaded
+                    self.metadata = metadata
+                    self.run_payload = run_payload
+                    self.download_calls = 0
+
+                def json(self, path: str) -> object:
+                    if path == "repos/StrayForest/old_sparky/actions/workflows/platform-security.yml":
+                        return workflow
+                    if path == f"repos/StrayForest/old_sparky/actions/runs/{run_id}/attempts/{attempt}":
+                        return self.run_payload
+                    if path == f"repos/StrayForest/old_sparky/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100&page=1":
+                        return {"total_count": 1, "jobs": [job]}
+                    if path == f"repos/StrayForest/old_sparky/actions/runs/{run_id}/artifacts?per_page=100&page=1":
+                        return {"total_count": 1, "artifacts": [self.metadata]}
+                    if path == f"repos/StrayForest/old_sparky/actions/artifacts/{artifact_id}":
+                        return self.metadata
+                    raise AssertionError(f"unexpected fake API request: {path}")
+
+                def download(self, path: str, destination: Path, *, maximum_bytes: int) -> None:
+                    self.download_calls += 1
+                    self.asserted_path = path
+                    if len(self.downloaded) > maximum_bytes:
+                        raise AssertionError("fixture exceeded artifact download limit")
+                    destination.write_bytes(self.downloaded)
+                    destination.chmod(0o600)
+
+            output_dir = root / "fetched"
+            api = FakeApi()
+            fetched = platform_security_release_reuse.fetch_reusable_archive(
+                api=api,
+                repository="StrayForest/old_sparky",
+                run_id=run_id,
+                attempt=attempt,
+                source_sha=source_sha,
+                output_dir=output_dir,
+            )
+            self.assertEqual(api.download_calls, 1)
+            self.assertEqual(
+                api.asserted_path,
+                f"repos/StrayForest/old_sparky/actions/artifacts/{artifact_id}/zip",
+            )
+            self.assertEqual(fetched["artifact_id"], str(artifact_id))
+            self.assertEqual(fetched["artifact_digest"], artifact_metadata["digest"])
+            self.assertEqual(fetched["source_release_slug"], source_slug)
+            self.assertEqual(
+                {path.name for path in output_dir.iterdir()},
+                {
+                    source_archive.name,
+                    source_checksum.name,
+                    "reuse-manifest.json",
+                    "source-artifact-identity.json",
+                },
+            )
+
+            target_tree = root / target_slug
+            target_tree.mkdir(mode=0o755)
+            metadata_output = root / "reuse-metadata.json"
+            platform_release_reuse.prepare_reuse_tree(
+                repository_root=REPO_ROOT,
+                artifact=Path(fetched["archive_path"]),
+                checksum=Path(fetched["checksum_path"]),
+                manifest_path=Path(fetched["manifest_path"]),
+                output_tree=target_tree,
+                metadata_output=metadata_output,
+                source_release_slug=source_slug,
+                target_release_slug=target_slug,
+                repository="StrayForest/old_sparky",
+                source_sha=source_sha,
+                security_run_id=run_id,
+                security_run_attempt=attempt,
+            )
+            target_archive = root / f"{target_slug}.tar.gz"
+            pack_canonical_tree(root, target_slug, source_epoch, target_archive)
+            compared = platform_release_reuse.compare_archives(
+                source_archive=Path(fetched["archive_path"]),
+                source_slug=source_slug,
+                target_archive=target_archive,
+                target_slug=target_slug,
+                expected_source_sha=source_sha,
+            )
+            self.assertGreater(compared, 1)
+            cli_compare = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    str(TOOLS_DIR / "platform_release_reuse.py"),
+                    "compare",
+                    "--source-archive",
+                    str(fetched["archive_path"]),
+                    "--source-slug",
+                    source_slug,
+                    "--target-archive",
+                    str(target_archive),
+                    "--target-slug",
+                    target_slug,
+                    "--expected-source-sha",
+                    source_sha,
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(cli_compare.returncode, 0, cli_compare.stderr)
+            self.assertIn("RELEASE_REUSE_EQUIVALENCE schema=1", cli_compare.stdout)
+
+            changed_path = target_tree / "requirements-platform.txt"
+            self.assertTrue(changed_path.is_file())
+            original_bytes = changed_path.read_bytes()
+            changed_path.chmod(stat.S_IMODE(changed_path.stat().st_mode) | stat.S_IWUSR)
+            changed_path.write_bytes(original_bytes + b"tampered")
+            tampered_target_archive = root / "tampered-target.tar.gz"
+            pack_canonical_tree(root, target_slug, source_epoch, tampered_target_archive)
+            with self.assertRaisesRegex(
+                platform_release_reuse.ReuseError,
+                "equivalence-content",
+            ):
+                platform_release_reuse.compare_archives(
+                    source_archive=Path(fetched["archive_path"]),
+                    source_slug=source_slug,
+                    target_archive=tampered_target_archive,
+                    target_slug=target_slug,
+                    expected_source_sha=source_sha,
+                )
+            changed_path.write_bytes(original_bytes)
+
+            target_release_path = target_tree / "RELEASE.json"
+            original_release_bytes = target_release_path.read_bytes()
+            target_release = json.loads(original_release_bytes.decode("ascii"))
+            target_release["web_build_id"] = "different-build-id_123"
+            changed_release_bytes = (
+                json.dumps(
+                    target_release,
+                    indent=2,
+                    sort_keys=True,
+                    ensure_ascii=True,
+                )
+                + "\n"
+            ).encode("ascii")
+            target_release_path.chmod(
+                stat.S_IMODE(target_release_path.stat().st_mode) | stat.S_IWUSR
+            )
+            target_release_path.write_bytes(changed_release_bytes)
+            tampered_identity_archive = root / "tampered-identity.tar.gz"
+            pack_canonical_tree(root, target_slug, source_epoch, tampered_identity_archive)
+            with self.assertRaisesRegex(
+                platform_release_reuse.ReuseError,
+                "equivalence-release-fields",
+            ):
+                platform_release_reuse.compare_archives(
+                    source_archive=Path(fetched["archive_path"]),
+                    source_slug=source_slug,
+                    target_archive=tampered_identity_archive,
+                    target_slug=target_slug,
+                    expected_source_sha=source_sha,
+                )
+            target_release_path.write_bytes(original_release_bytes)
+
+            reordered_job = {
+                **job,
+                "steps": [
+                    {"name": name, "status": "completed", "conclusion": "success"}
+                    for name in reversed(required_steps)
+                ],
+            }
+            with self.assertRaisesRegex(
+                platform_security_release_reuse.ReuseFetchError,
+                "producer-proof-step-order",
+            ):
+                platform_security_release_reuse._validate_producer_job([reordered_job])
+
+            tampered_api = FakeApi(b"not a zip")
+            tampered_output = root / "tampered"
+            with self.assertRaisesRegex(
+                platform_security_release_reuse.ReuseFetchError,
+                "reuse-outer-digest",
+            ):
+                platform_security_release_reuse.fetch_reusable_archive(
+                    api=tampered_api,
+                    repository="StrayForest/old_sparky",
+                    run_id=run_id,
+                    attempt=attempt,
+                    source_sha=source_sha,
+                    output_dir=tampered_output,
+                )
+            self.assertEqual(tampered_api.download_calls, 1)
+            self.assertFalse(tampered_output.exists())
+
+            malicious_outer_path = root / "malicious-outer.zip"
+            with zipfile.ZipFile(
+                malicious_outer_path, "w", compression=zipfile.ZIP_STORED
+            ) as malicious_outer:
+                for name, content in (
+                    *members,
+                    ("unexpected.txt", b"extra member"),
+                ):
+                    info = zipfile.ZipInfo(name)
+                    info.create_system = 3
+                    info.compress_type = zipfile.ZIP_STORED
+                    info.external_attr = (stat.S_IFREG | 0o600) << 16
+                    malicious_outer.writestr(info, content)
+            malicious_bytes = malicious_outer_path.read_bytes()
+            malicious_metadata = {
+                **artifact_metadata,
+                "size_in_bytes": len(malicious_bytes),
+                "digest": f"sha256:{hashlib.sha256(malicious_bytes).hexdigest()}",
+            }
+            malicious_api = FakeApi(
+                malicious_bytes,
+                metadata=malicious_metadata,
+            )
+            malicious_output = root / "malicious"
+            with self.assertRaisesRegex(
+                platform_security_release_reuse.ReuseFetchError,
+                "reuse-outer-members",
+            ):
+                platform_security_release_reuse.fetch_reusable_archive(
+                    api=malicious_api,
+                    repository="StrayForest/old_sparky",
+                    run_id=run_id,
+                    attempt=attempt,
+                    source_sha=source_sha,
+                    output_dir=malicious_output,
+                )
+            self.assertEqual(malicious_api.download_calls, 1)
+            self.assertFalse(malicious_output.exists())
+
+            untrusted_run_api = FakeApi(
+                run_payload={**run, "event": "pull_request"}
+            )
+            untrusted_run_output = root / "untrusted-run"
+            with self.assertRaisesRegex(
+                platform_security_release_reuse.ReuseFetchError,
+                "security-run-identity",
+            ):
+                platform_security_release_reuse.fetch_reusable_archive(
+                    api=untrusted_run_api,
+                    repository="StrayForest/old_sparky",
+                    run_id=run_id,
+                    attempt=attempt,
+                    source_sha=source_sha,
+                    output_dir=untrusted_run_output,
+                )
+            self.assertEqual(untrusted_run_api.download_calls, 0)
+            self.assertFalse(untrusted_run_output.exists())
+
+    def test_production_release_reuse_is_required_and_fails_closed(self) -> None:
+        action = (REPO_ROOT / ".github/actions/platform-release-build/build.sh").read_text(
+            encoding="utf-8"
+        )
+        action_contract = (
+            REPO_ROOT / ".github/actions/platform-release-build/action.yml"
+        ).read_text(encoding="utf-8")
+        builder = BUILD_SCRIPT.read_text(encoding="utf-8")
+        production_workflow = (
+            REPO_ROOT / ".github/workflows/platform-production-deploy.yml"
+        ).read_text(encoding="utf-8")
+        production_build = workflow_job(production_workflow, "build-release")
+        deploy_only_build = workflow_job(production_workflow, "build-deploy-release")
+        classifier = workflow_job(production_workflow, "validate-classifier")
+        reuse_predicate_start = classifier.index("required = bool(")
+        reuse_predicate_end = classifier.index(
+            "print(str(required).lower())", reuse_predicate_start
+        )
+        reuse_predicate = classifier[reuse_predicate_start:reuse_predicate_end]
+        self.assertIn('mode in {"deploy", "baseline-reconcile"}', reuse_predicate)
+        self.assertIn('compression == "enabled"', reuse_predicate)
+        self.assertIn('manifest["class"] == "full"', reuse_predicate)
+        self.assertIn('manifest["deployable"] is True', reuse_predicate)
+        self.assertIn(
+            '(manifest["runtime_sensitive"] is True or manifest["fallback"] is True)',
+            reuse_predicate,
+        )
+        self.assertNotIn('"recovery-deploy"', reuse_predicate)
+        self.assertIn('if [[ "$REUSE_REQUIRED" == true ]]; then', action)
+        self.assertIn("platform_security_release_reuse.py fetch", action)
+        self.assertIn("--reuse-artifact", action)
+        fetch_index = action.index("platform_security_release_reuse.py fetch")
+        fetch_args_end = action.index("reuse_builder_args+=(", fetch_index)
+        self.assertIn("set -euo pipefail", action[:100])
+        self.assertNotIn("||", action[fetch_index:fetch_args_end])
+        self.assertIn('CURRENT_PHASE="archive-reuse"', builder)
+        self.assertIn('if (( reuse_argument_count == 6 )); then', builder)
+        self.assertIn('platform_release_reuse.py" prepare', builder)
+        for marker in (
+            "--sort=name",
+            "--format=posix",
+            "--pax-option=delete=atime,delete=ctime",
+            "--owner=0",
+            "--group=0",
+            "--numeric-owner",
+            '--mtime="@$SOURCE_DATE_EPOCH"',
+            "/usr/bin/gzip -n >\"$ARTIFACT_TEMP\"",
+        ):
+            self.assertIn(marker, builder)
+        validate_index = builder.index('platform_validate_release_artifact.py"')
+        equivalence_index = builder.index('CURRENT_PHASE="archive-reuse-equivalence"')
+        publish_index = action_contract.index('- name: Publish immutable release artifact')
+        build_index = action_contract.index('- name: Build immutable release artifact in CI')
+        self.assertLess(validate_index, equivalence_index)
+        self.assertLess(build_index, publish_index)
+        self.assertIn('platform_release_reuse.py" compare', builder[equivalence_index:])
+        self.assertIn('--source-archive "$REUSE_ARTIFACT"', builder[equivalence_index:])
+        self.assertIn('--target-archive "$ARTIFACT_PATH"', builder[equivalence_index:])
+        self.assertIn('--expected-source-sha "$SOURCE_GIT_COMMIT"', builder[equivalence_index:])
+        self.assertIn("ref: ${{ github.workflow_sha }}", production_build)
+        self.assertIn("ref: ${{ github.workflow_sha }}", deploy_only_build)
+        self.assertIn("target-sha: ${{ env.TARGET_SHA }}", production_build)
+        self.assertIn("target-sha: ${{ env.TARGET_SHA }}", deploy_only_build)
+        self.assertIn('"$GITHUB_SHA" != "$TARGET_SHA"', action)
+        self.assertIn("reuse_required: ${{ steps.validate_manifest.outputs.reuse_required }}", production_workflow)
+        self.assertIn("reuse-required: ${{ needs.validate-classifier.outputs.reuse_required }}", production_workflow)
+        self.assertIn("actions: read", workflow_job(production_workflow, "build-release"))
 
 
 if __name__ == "__main__":

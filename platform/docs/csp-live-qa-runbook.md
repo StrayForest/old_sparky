@@ -103,20 +103,11 @@ ownership and report limiter are in the [security runbook](security-runbook.md).
 
 ## Automatic post-deployment QA and explicit diagnostics
 
-After a successful normal production deploy, the separate post-deploy handoff
-authorizes the sequencer to run Public QA, authenticated UserQA and cleanup
-against the exact deployment. If dispatch or artifact upload reports an error,
-the parent workflow records the handoff as not confirmed because the child may
-already have been dispatched or the authorization artifact may already have
-uploaded. The sequencer independently validates any received authorization;
-only its exact Public, UserQA and cleanup receipts determine QA credit. This
-status does not change the successful production install result. Preflight,
-recovery-deploy and baseline-reconcile skip this automatic handoff. Public and
-UserQA can also be started through their documented operator procedures for
-diagnostics; these runs are not publication gates and must use the exact
-cleanup and absence procedures below. Public QA does not exercise auth or
-Turnstile. Candidate browser acceptance and its exact suite are owned by
-[test-suite governance](test-suite-governance.md).
+After every successful normal app deployment, the separate handoff authorizes Public QA, authenticated UserQA and cleanup for that exact deployment. It covers `mode=deploy` and app-bearing `mode=baseline-reconcile`; production must publish the exact actual-deployment receipt plus nonempty artifact ID/digest, receipt SHA-256, mode, source SHA and release slug. The secret-free handoff checks all six outputs against exact artifact metadata and the canonical receipt before dispatch; an app-bearing reconcile without that receipt earns no automatic QA credit.
+
+Preflight, recovery-deploy, failed/cancelled production and cumulative no-op reconciliation skip QA; a no-op has no receipt or QA obligation. The sequencer binds the receipt to its authorization, rechecks terminal parent success, deployment status and receipt before live work, and prevents duplicate parent claims.
+
+Dispatch/upload errors leave handoff unconfirmed because the child may already exist; the sequencer validates any authorization and only exact Public, UserQA and cleanup receipts earn credit. Check exact parent/sequencer receipts before recovery; never directly dispatch or repeat an authorized delivery. Handoff failure does not alter install success. Public QA does not exercise auth or Turnstile; candidate browser acceptance belongs to [test-suite governance](test-suite-governance.md).
 
 The trusted `platform_live_browser_qa.sh public` stdout is a fixed three-line protocol (counts, child diagnostic, teardown); success text is stderr-only, and extra/missing lines fail closed before Public failure cleanup.
 
@@ -187,7 +178,7 @@ never refresh it from a checkout. The dispatcher checks the fixed
 before invoking the trusted supervisor. Never bypass that check or copy a
 helper from an unrelated checkout.
 
-Recovery, baseline-reconcile and preflight-only runs skip the automatic handoff; an app-bearing baseline-reconcile still requires standalone Public QA, UserQA and cleanup. Follow the [baseline-reconcile LiveQA handoff](liveqa-baseline-reconcile-handoff.md); do not manually dispatch the normal sequencer. The [standalone public rerun procedure](csp-live-qa-failed-provision-recovery.md) applies only after fixture-provision failure. For a fresh roster, use this runbook's reviewed provisioning wrapper after exact-state checks. A `provision=true` replacement with a new marker may proceed once its locked replacement check proves the prior exact roster and all marker-owned rows absent; no four-hour wait applies after that proof. Use [stale-bundle recovery](liveqa-stale-bundle-recovery.md) only for an ambiguous or interrupted operation when the bundle is older than four hours and its exact 13-account roster remains. Never reuse a cleaned or unknown roster. A no-op creates no release or QA obligation; a skipped handoff creates no QA result. Normal deploy runs the handoff only after the production job succeeds, with `!cancelled()` and `mode=deploy`. The secret-free handoff validates the exact production job and deployment receipt, then authorizes a sequencer that revalidates the receipt after full parent-workflow success. Dispatch or upload errors are reported as not confirmed because the child may already have been dispatched or its authorization artifact may already have uploaded; the sequencer's exact receipts determine QA status. These handoff outcomes do not change the successful production install result.
+Preflight, recovery-deploy and no-op skip the handoff; app-bearing baseline-reconcile uses it only with the exact deployment receipt. Use the [baseline-reconcile handoff](liveqa-baseline-reconcile-handoff.md) solely for its historical/missed-handoff case, never manual sequencer dispatch. The [standalone public rerun](csp-live-qa-failed-provision-recovery.md) is only for fixture-provision failure. Fresh-roster replacement still requires locked exact-absence proof; stale-bundle recovery requires age over four hours and the exact 13-account roster. Never reuse cleaned/unknown state. Install success is independent; exact parent and sequencer receipts determine QA credit.
 
 For a direct rerun, `expected_target_sha` is the current `dev` commit that the
 workflow runner will check out. The workflow separately authenticates the

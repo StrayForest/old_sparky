@@ -51,20 +51,31 @@ WORKFLOWS = {
 }
 
 
+def _handoff_receipt_identity(
+    *, mode: str = "deploy", target_sha: str = "a" * 40
+) -> dict[str, str]:
+    return {
+        "actual_deployment_receipt_artifact_id": "81",
+        "actual_deployment_receipt_artifact_digest": "sha256:" + "b" * 64,
+        "actual_deployment_receipt_sha256": "c" * 64,
+        "actual_deployment_receipt_mode": mode,
+        "actual_deployment_receipt_source_sha": target_sha,
+        "actual_deployment_receipt_release_slug": f"gha-12-2-{target_sha[:12]}",
+    }
+
+
 class AutomaticLiveQASequenceContractTests(unittest.TestCase):
-    def test_parent_handoff_authorization_binds_both_runs_and_deploy_mode(self) -> None:
+    def test_parent_handoff_authorization_binds_exact_receipt_and_both_runs(self) -> None:
         target = "a" * 40
         slug = "gha-12-2-aaaaaaaaaaaa"
         document = {
-            "schema": 1,
+            "schema": 2,
             "kind": platform_live_qa_sequence.HANDOFF_AUTH_KIND,
             "repository": "StrayForest/old_sparky",
             "deploy_workflow_path": platform_live_qa_sequence.DEPLOY_WORKFLOW_PATH,
             "deploy_run_id": "12",
             "deploy_run_attempt": "2",
-            "source_sha": target,
-            "mode": "deploy",
-            "release_slug": slug,
+            **_handoff_receipt_identity(),
             "sequence_workflow_path": platform_live_qa_sequence.SEQUENCER_WORKFLOW_PATH,
             "sequence_workflow_id": 77,
             "sequence_run_id": "90",
@@ -76,6 +87,7 @@ class AutomaticLiveQASequenceContractTests(unittest.TestCase):
             "parent_attempt": 2,
             "target_sha": target,
             "release_slug": slug,
+            "receipt_identity": _handoff_receipt_identity(),
             "sequence_run_id": 90,
             "sequence_attempt": 1,
             "sequence_workflow_id": 77,
@@ -84,11 +96,32 @@ class AutomaticLiveQASequenceContractTests(unittest.TestCase):
             platform_live_qa_sequence.validate_handoff_authorization(document, **kwargs),
             document,
         )
+        baseline_document = {
+            **document,
+            **_handoff_receipt_identity(mode="baseline-reconcile"),
+        }
+        self.assertEqual(
+            platform_live_qa_sequence.validate_handoff_authorization(
+                baseline_document,
+                **{
+                    **kwargs,
+                    "receipt_identity": _handoff_receipt_identity(
+                        mode="baseline-reconcile"
+                    ),
+                },
+            ),
+            baseline_document,
+        )
         for changes in (
             {"deploy_run_id": "13"},
             {"deploy_run_attempt": "1"},
-            {"source_sha": "b" * 40},
-            {"mode": "baseline-reconcile"},
+            {"actual_deployment_receipt_source_sha": "b" * 40},
+            {"actual_deployment_receipt_mode": "recovery-deploy"},
+            {"actual_deployment_receipt_artifact_id": "0"},
+            {"actual_deployment_receipt_artifact_digest": "sha256:invalid"},
+            {"actual_deployment_receipt_sha256": "not-a-digest"},
+            {"actual_deployment_receipt_release_slug": "unsafe"},
+            {"schema": 1},
             {"sequence_run_id": "91"},
             {"sequence_run_attempt": "2"},
             {"sequence_workflow_id": 78},
@@ -99,6 +132,90 @@ class AutomaticLiveQASequenceContractTests(unittest.TestCase):
             ):
                 platform_live_qa_sequence.validate_handoff_authorization(
                     {**document, **changes}, **kwargs
+                )
+
+    def test_exact_deployment_receipt_binds_upload_id_digest_and_raw_receipt_sha(self) -> None:
+        target = "a" * 40
+        receipt = {
+            "schema": 1,
+            "kind": platform_live_qa_sequence.DEPLOY_RECEIPT_KIND,
+            "repository": "StrayForest/old_sparky",
+            "workflow_path": platform_live_qa_sequence.DEPLOY_WORKFLOW_PATH,
+            "run_id": "12",
+            "run_attempt": "2",
+            "runner_sha": target,
+            "mode": "baseline-reconcile",
+            "source_sha": target,
+            "release_slug": f"gha-12-2-{target[:12]}",
+        }
+        raw = json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode("ascii") + b"\n"
+        archive_buffer = io.BytesIO()
+        with zipfile.ZipFile(archive_buffer, "w") as archive:
+            member = zipfile.ZipInfo(platform_live_qa_sequence.DEPLOY_RECEIPT_FILE)
+            member.external_attr = 0o100600 << 16
+            archive.writestr(member, raw)
+        archive_bytes = archive_buffer.getvalue()
+        artifact_id = 81
+        artifact_name = f"{platform_live_qa_sequence.DEPLOY_RECEIPT_NAME_PREFIX}12-2"
+        artifact_digest = "sha256:" + hashlib.sha256(archive_bytes).hexdigest()
+        api_row = {
+            "id": artifact_id,
+            "name": artifact_name,
+            "expired": False,
+            "size_in_bytes": len(archive_bytes),
+            "digest": artifact_digest,
+        }
+        metadata = {
+            **api_row,
+            "workflow_run": {"id": 12, "head_sha": target, "run_attempt": 2},
+        }
+
+        client = platform_live_qa_sequence.GitHubActions(
+            "https://api.github.com", "StrayForest/old_sparky", "test-token"
+        )
+
+        def request(_method: str, path: str) -> object:
+            if path == "/actions/runs/12/artifacts?per_page=100&page=1":
+                return {"total_count": 1, "artifacts": [api_row]}
+            if path == "/actions/artifacts/81":
+                return metadata
+            raise AssertionError(path)
+
+        client.request = request
+        client.artifact_bytes = lambda _path: archive_bytes
+        identity = _handoff_receipt_identity(mode="baseline-reconcile")
+        identity.update(
+            {
+                "actual_deployment_receipt_artifact_digest": artifact_digest,
+                "actual_deployment_receipt_sha256": hashlib.sha256(raw).hexdigest(),
+            }
+        )
+        verified = client.exact_deployment_receipt(
+            parent_id=12,
+            attempt=2,
+            target_sha=target,
+            expected_identity=identity,
+        )
+        self.assertEqual(verified["verified_mode"], "baseline-reconcile")
+        self.assertEqual(verified["actual_deployment_receipt_artifact_id"], "81")
+        self.assertEqual(verified["actual_deployment_receipt_artifact_digest"], artifact_digest)
+        self.assertEqual(verified["actual_deployment_receipt_sha256"], hashlib.sha256(raw).hexdigest())
+
+        for field, invalid in (
+            ("actual_deployment_receipt_artifact_id", "82"),
+            ("actual_deployment_receipt_artifact_digest", "sha256:" + "e" * 64),
+            ("actual_deployment_receipt_sha256", "f" * 64),
+            ("actual_deployment_receipt_mode", "deploy"),
+            ("actual_deployment_receipt_release_slug", f"gha-9-9-{target[:12]}"),
+        ):
+            with self.subTest(field=field), self.assertRaises(
+                platform_live_qa_sequence.SequenceError
+            ):
+                client.exact_deployment_receipt(
+                    parent_id=12,
+                    attempt=2,
+                    target_sha=target,
+                    expected_identity={**identity, field: invalid},
                 )
 
     def test_handoff_requires_completed_deploy_job_and_active_parent(self) -> None:
@@ -134,18 +251,53 @@ class AutomaticLiveQASequenceContractTests(unittest.TestCase):
                 raise AssertionError(path)
 
             def exact_deployment_receipt(self, **_kwargs: object) -> dict[str, object]:
+                identity = _handoff_receipt_identity(mode=self.mode)
                 return {
+                    **identity,
                     "verified_mode": self.mode,
-                    "release_slug": "gha-12-2-aaaaaaaaaaaa",
+                    "release_slug": identity[
+                        "actual_deployment_receipt_release_slug"
+                    ],
                 }
 
             def current_dev_sha(self) -> str:
                 return "a" * 40
 
         good = FakeActions()
+        expected_identity = _handoff_receipt_identity()
         self.assertEqual(
-            good.verify_parent_handoff_ready(parent_id=12, attempt=2, target_sha="a" * 40),
-            (19, "gha-12-2-aaaaaaaaaaaa"),
+            good.verify_parent_handoff_ready(
+                parent_id=12,
+                attempt=2,
+                target_sha="a" * 40,
+                expected_identity=expected_identity,
+            ),
+            (
+                19,
+                {
+                    **expected_identity,
+                    "verified_mode": "deploy",
+                    "release_slug": "gha-12-2-aaaaaaaaaaaa",
+                },
+            ),
+        )
+        baseline_title = (
+            "Platform production deploy mode=baseline-reconcile "
+            f"target={'a' * 40} source=6.1 auto=7.1"
+        )
+        baseline = FakeActions(
+            mode="baseline-reconcile",
+            run_changes={"name": baseline_title, "display_title": baseline_title},
+        )
+        baseline_identity = _handoff_receipt_identity(mode="baseline-reconcile")
+        self.assertEqual(
+            baseline.verify_parent_handoff_ready(
+                parent_id=12,
+                attempt=2,
+                target_sha="a" * 40,
+                expected_identity=baseline_identity,
+            )[1]["verified_mode"],
+            "baseline-reconcile",
         )
         cases = (
             (FakeActions(run_changes={"status": "completed", "conclusion": "success"}), "parent_run_identity_invalid"),
@@ -154,14 +306,122 @@ class AutomaticLiveQASequenceContractTests(unittest.TestCase):
             (FakeActions(jobs=[{"name": "Deploy production", "status": "in_progress"}]), "production_job_not_successful"),
             (FakeActions(jobs=[{"name": "Deploy production", "status": "completed", "conclusion": "failure"}]), "production_job_not_successful"),
             (FakeActions(jobs=[None]), "parent_jobs_invalid"),
-            (FakeActions(mode="baseline-reconcile"), "mode_not_normal_deploy"),
         )
         for fake, reason in cases:
             with self.subTest(reason=reason), self.assertRaises(
                 (platform_live_qa_sequence.SequenceError, platform_live_qa_sequence.SequenceSkipped)
             ) as caught:
-                fake.verify_parent_handoff_ready(parent_id=12, attempt=2, target_sha="a" * 40)
+                fake.verify_parent_handoff_ready(
+                    parent_id=12,
+                    attempt=2,
+                    target_sha="a" * 40,
+                    expected_identity=expected_identity,
+                )
             self.assertEqual(caught.exception.reason, reason)
+        with self.assertRaises(platform_live_qa_sequence.SequenceError) as caught:
+            good.verify_parent_handoff_ready(
+                parent_id=12,
+                attempt=2,
+                target_sha="a" * 40,
+                expected_identity=_handoff_receipt_identity(mode="recovery-deploy"),
+            )
+        self.assertEqual(caught.exception.reason, "receipt_identity_invalid")
+
+    def test_terminal_parent_verifies_actual_deploy_for_deploy_and_reconcile(self) -> None:
+        class FakeActions(platform_live_qa_sequence.GitHubActions):
+            def __init__(self, *, mode: str, actual_deploy: bool = True) -> None:
+                self.repository = "StrayForest/old_sparky"
+                self.mode = mode
+                self.actual_deploy = actual_deploy
+
+            def request(self, _method: str, path: str) -> object:
+                if path == "/actions/workflows/platform-production-deploy.yml":
+                    return {
+                        "id": 19,
+                        "path": platform_live_qa_sequence.DEPLOY_WORKFLOW_PATH,
+                        "name": platform_live_qa_sequence.DEPLOY_WORKFLOW_NAME,
+                        "state": "active",
+                    }
+                if path == "/actions/runs/12":
+                    if self.mode == "deploy":
+                        run_name = platform_live_qa_sequence.DEPLOY_WORKFLOW_NAME
+                    else:
+                        run_name = (
+                            "Platform production deploy mode=baseline-reconcile "
+                            f"target={'a' * 40} source=6.1 auto=7.1"
+                        )
+                    return {
+                        "id": 12,
+                        "run_attempt": 2,
+                        "workflow_id": 19,
+                        "path": platform_live_qa_sequence.DEPLOY_WORKFLOW_PATH,
+                        "event": "workflow_dispatch",
+                        "head_branch": "dev",
+                        "head_sha": "a" * 40,
+                        "name": run_name,
+                        "display_title": run_name,
+                        "status": "completed",
+                        "conclusion": "success",
+                    }
+                if path == "/actions/runs/12/attempts/2/jobs?per_page=100&page=1":
+                    return {
+                        "total_count": 1,
+                        "jobs": [{
+                            "name": "Deploy production",
+                            "status": "completed",
+                            "conclusion": "success",
+                        }],
+                    }
+                if path == "/commits/" + "a" * 40 + "/statuses?per_page=100&page=1":
+                    return []
+                raise AssertionError(path)
+
+            def exact_deployment_receipt(self, **kwargs: object) -> dict[str, object]:
+                identity = dict(kwargs["expected_identity"])
+                return {
+                    **identity,
+                    "verified_mode": self.mode,
+                    "release_slug": identity[
+                        "actual_deployment_receipt_release_slug"
+                    ],
+                }
+
+        for mode in ("deploy", "baseline-reconcile"):
+            fake = FakeActions(mode=mode)
+            identity = _handoff_receipt_identity(mode=mode)
+            with self.subTest(mode=mode), mock.patch.object(
+                platform_live_qa_sequence,
+                "validate_deployment_event",
+                return_value=True,
+            ) as validate_event:
+                self.assertEqual(
+                    fake.verify_parent_deploy(
+                        parent_id=12,
+                        attempt=2,
+                        target_sha="a" * 40,
+                        expected_identity=identity,
+                    ),
+                    (mode, 19, "gha-12-2-aaaaaaaaaaaa"),
+                )
+                validate_event.assert_called_once()
+
+        no_op = FakeActions(mode="baseline-reconcile", actual_deploy=False)
+        with mock.patch.object(
+            platform_live_qa_sequence,
+            "validate_deployment_event",
+            return_value=False,
+        ), mock.patch.object(no_op, "exact_deployment_receipt") as receipt_fetch:
+            with self.assertRaises(platform_live_qa_sequence.SequenceSkipped) as caught:
+                no_op.verify_parent_deploy(
+                    parent_id=12,
+                    attempt=2,
+                    target_sha="a" * 40,
+                    expected_identity=_handoff_receipt_identity(
+                        mode="baseline-reconcile"
+                    ),
+                )
+            self.assertEqual(caught.exception.reason, "no_actual_deployment")
+            receipt_fetch.assert_not_called()
 
     def test_dispatch_handoff_binds_acknowledged_child_to_parent_artifact(self) -> None:
         from unittest.mock import patch
@@ -172,9 +432,20 @@ class AutomaticLiveQASequenceContractTests(unittest.TestCase):
             def __init__(self) -> None:
                 self.dispatch_args = None
 
-            def verify_parent_handoff_ready(self, **kwargs: object) -> tuple[int, str]:
+            def verify_parent_handoff_ready(
+                self, **kwargs: object
+            ) -> tuple[int, dict[str, object]]:
                 self.assert_parent = kwargs
-                return 19, "gha-12-2-aaaaaaaaaaaa"
+                identity = dict(kwargs["expected_identity"])
+                return 19, {
+                    **identity,
+                    "verified_mode": identity[
+                        "actual_deployment_receipt_mode"
+                    ],
+                    "release_slug": identity[
+                        "actual_deployment_receipt_release_slug"
+                    ],
+                }
 
             def workflow_id(self, path: str) -> int:
                 if path != platform_live_qa_sequence.SEQUENCER_WORKFLOW_PATH:
@@ -198,7 +469,8 @@ class AutomaticLiveQASequenceContractTests(unittest.TestCase):
                 "GITHUB_SHA": "a" * 40,
                 "GITHUB_API_URL": "https://api.github.com",
                 "GH_TOKEN": "test-token",
-                "WORKFLOW_MODE": "deploy",
+                "WORKFLOW_MODE": "baseline-reconcile",
+                **_handoff_receipt_identity(mode="baseline-reconcile"),
                 "RUNNER_TEMP": temp_dir,
                 "GITHUB_OUTPUT": str(output),
             }
@@ -220,8 +492,66 @@ class AutomaticLiveQASequenceContractTests(unittest.TestCase):
             document = json.loads(receipt_path.read_text(encoding="ascii"))
             self.assertEqual(document["sequence_run_id"], "90")
             self.assertEqual(document["deploy_run_attempt"], "2")
-            self.assertEqual(document["mode"], "deploy")
+            self.assertEqual(document["schema"], 2)
+            self.assertEqual(
+                document["actual_deployment_receipt_mode"], "baseline-reconcile"
+            )
+            self.assertEqual(
+                document["actual_deployment_receipt_artifact_id"], "81"
+            )
+            self.assertEqual(
+                document["actual_deployment_receipt_artifact_digest"],
+                "sha256:" + "b" * 64,
+            )
+            self.assertEqual(document["actual_deployment_receipt_sha256"], "c" * 64)
             self.assertIn("receipt_path=", output.read_text(encoding="ascii"))
+
+    def test_dispatch_handoff_rejects_missing_stale_noop_and_recovery_outputs(self) -> None:
+        from unittest.mock import patch
+
+        class FakeActions:
+            repository = "StrayForest/old_sparky"
+
+            def __init__(self) -> None:
+                self.dispatched = False
+
+            def verify_parent_handoff_ready(self, **_kwargs: object):
+                raise AssertionError("invalid handoff outputs must fail before API verification")
+
+            def dispatch(self, *_args: object, **_kwargs: object) -> int:
+                self.dispatched = True
+                return 90
+
+        base_env = {
+            "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "GITHUB_REF": "refs/heads/dev",
+            "GITHUB_REPOSITORY": "StrayForest/old_sparky",
+            "GITHUB_RUN_ID": "12",
+            "GITHUB_RUN_ATTEMPT": "2",
+            "GITHUB_SHA": "a" * 40,
+            "GITHUB_API_URL": "https://api.github.com",
+            "GH_TOKEN": "test-token",
+            "WORKFLOW_MODE": "baseline-reconcile",
+            **_handoff_receipt_identity(mode="baseline-reconcile"),
+        }
+        mutations = (
+            ({"actual_deployment_receipt_artifact_id": ""}, "receipt_outputs_invalid"),
+            ({"actual_deployment_receipt_mode": "deploy"}, "receipt_outputs_invalid"),
+            ({"actual_deployment_receipt_mode": "recovery-deploy"}, "receipt_outputs_invalid"),
+            ({"actual_deployment_receipt_source_sha": "b" * 40}, "receipt_outputs_invalid"),
+            ({"actual_deployment_receipt_artifact_digest": "sha256:unknown"}, "receipt_outputs_invalid"),
+            ({"WORKFLOW_MODE": "deploy"}, "receipt_outputs_invalid"),
+        )
+        for changes, reason in mutations:
+            fake = FakeActions()
+            with self.subTest(changes=changes), patch.dict(
+                "os.environ", {**base_env, **changes}, clear=True
+            ), patch.object(
+                platform_live_qa_sequence, "GitHubActions", return_value=fake
+            ), self.assertRaises(platform_live_qa_sequence.SequenceError) as caught:
+                platform_live_qa_sequence.dispatch_handoff()
+            self.assertEqual(caught.exception.reason, reason)
+            self.assertFalse(fake.dispatched)
 
     def test_public_dispatch_waits_for_terminal_success_of_parent_workflow(self) -> None:
         from unittest.mock import patch
@@ -670,6 +1000,10 @@ class AutomaticLiveQASequenceContractTests(unittest.TestCase):
             sequence_run_id=90, sequence_attempt=1, target_sha="a" * 40,
             deploy_run_id=12, deploy_attempt=2,
         )
+        FakeActions(mode="baseline-reconcile").verify_active_sequence(
+            sequence_run_id=90, sequence_attempt=1, target_sha="a" * 40,
+            deploy_run_id=12, deploy_attempt=2,
+        )
         cases = (
             (FakeActions(mode="recovery-deploy"), "parent_mode_invalid"),
             (FakeActions(job_status="completed"), "sequence_job_not_active"),
@@ -1091,10 +1425,6 @@ class AutomaticLiveQASequenceContractTests(unittest.TestCase):
         self.assertLess(baseline_receipt, release_transfer)
         handoff_job = _job_block(production, "postdeploy-handoff")
         self.assertIn("needs:\n      - production", handoff_job)
-        self.assertIn(
-            "!cancelled() && needs.production.result == 'success' && inputs.mode == 'deploy'",
-            handoff_job,
-        )
         self.assertIn("continue-on-error: true", handoff_job)
         self.assertIn("actions: write", handoff_job)
         self.assertIn("contents: read", handoff_job)
@@ -1111,6 +1441,17 @@ class AutomaticLiveQASequenceContractTests(unittest.TestCase):
         workflow_definition = yaml.safe_load(production)
         handoff_definition = workflow_definition["jobs"]["postdeploy-handoff"]
         self.assertEqual(
+            " ".join(handoff_definition["if"].split()),
+            "${{ !cancelled() && needs.production.result == 'success' && "
+            "(inputs.mode == 'deploy' || inputs.mode == 'baseline-reconcile') && "
+            "needs.production.outputs.actual_deployment_receipt_artifact_id != '' && "
+            "needs.production.outputs.actual_deployment_receipt_artifact_digest != '' && "
+            "needs.production.outputs.actual_deployment_receipt_sha256 != '' && "
+            "needs.production.outputs.actual_deployment_receipt_mode == inputs.mode && "
+            "needs.production.outputs.actual_deployment_receipt_source_sha == github.sha && "
+            "needs.production.outputs.actual_deployment_receipt_release_slug != '' }}",
+        )
+        self.assertEqual(
             handoff_definition["permissions"],
             {"actions": "write", "contents": "read"},
         )
@@ -1121,6 +1462,12 @@ class AutomaticLiveQASequenceContractTests(unittest.TestCase):
                 "GITHUB_REPOSITORY": "${{ github.repository }}",
                 "GITHUB_API_URL": "${{ github.api_url }}",
                 "WORKFLOW_MODE": "${{ inputs.mode }}",
+                "actual_deployment_receipt_artifact_id": "${{ needs.production.outputs.actual_deployment_receipt_artifact_id }}",
+                "actual_deployment_receipt_artifact_digest": "${{ needs.production.outputs.actual_deployment_receipt_artifact_digest }}",
+                "actual_deployment_receipt_sha256": "${{ needs.production.outputs.actual_deployment_receipt_sha256 }}",
+                "actual_deployment_receipt_mode": "${{ needs.production.outputs.actual_deployment_receipt_mode }}",
+                "actual_deployment_receipt_source_sha": "${{ needs.production.outputs.actual_deployment_receipt_source_sha }}",
+                "actual_deployment_receipt_release_slug": "${{ needs.production.outputs.actual_deployment_receipt_release_slug }}",
             },
         )
 

@@ -674,6 +674,8 @@ class TimingResult(unittest.TextTestResult):
         self.timed_out = False
         self.timeout_message: str | None = None
         self._started_at: float | None = None
+        self._run_started_at: float | None = None
+        self.first_failure_elapsed_ms: float | None = None
         self._subtest_outcomes: dict[str, set[str]] = {}
         self.between_case_cleanup: Callable[[], None] | None = None
         self.between_case_cleanup_failures = 0
@@ -682,6 +684,10 @@ class TimingResult(unittest.TextTestResult):
         self.progress_expected_ids: tuple[str, ...] = ()
         self._active_test_id: str | None = None
         self._progress_write_failed = False
+
+    def startTestRun(self) -> None:
+        self._run_started_at = time.perf_counter()
+        super().startTestRun()
 
     @staticmethod
     def _test_id(test: unittest.case.TestCase) -> str:
@@ -705,8 +711,10 @@ class TimingResult(unittest.TextTestResult):
             outcomes.add("passed")
         elif issubclass(err[0], test.failureException):
             outcomes.add("failed")
+            self._record_first_failure()
         else:
             outcomes.add("error")
+            self._record_first_failure()
         super().addSubTest(test, subtest, err)
 
     def stopTest(self, test: unittest.case.TestCase) -> None:
@@ -731,6 +739,7 @@ class TimingResult(unittest.TextTestResult):
                 # is emitted. Stop before another case can inherit this state;
                 # the existing guarded whole-contour cleanup still runs.
                 self.between_case_cleanup_failures += 1
+                self._record_first_failure()
                 self.shouldStop = True
                 print(
                     "[TEST CLEANUP FAIL] between-case auth rate-limit cleanup failed",
@@ -747,10 +756,12 @@ class TimingResult(unittest.TextTestResult):
 
     def addFailure(self, test: unittest.case.TestCase, err: object) -> None:
         self._record(test, "failed")
+        self._record_first_failure()
         super().addFailure(test, err)
 
     def addError(self, test: unittest.case.TestCase, err: object) -> None:
         self._record(test, "error")
+        self._record_first_failure()
         if (
             isinstance(err, tuple)
             and len(err) >= 2
@@ -766,6 +777,8 @@ class TimingResult(unittest.TextTestResult):
         self.skipped_ids.append(test_id)
         self.skip_reasons[test_id] = reason
         self._record(test, "skipped")
+        if test_id not in INTENTIONAL_SKIP_IDS:
+            self._record_first_failure()
         super().addSkip(test, reason)
 
     def addExpectedFailure(self, test: unittest.case.TestCase, err: object) -> None:
@@ -774,6 +787,7 @@ class TimingResult(unittest.TextTestResult):
 
     def addUnexpectedSuccess(self, test: unittest.case.TestCase) -> None:
         self._record(test, "unexpected-success")
+        self._record_first_failure()
         super().addUnexpectedSuccess(test)
 
     def wasSuccessful(self) -> bool:
@@ -790,6 +804,14 @@ class TimingResult(unittest.TextTestResult):
             )
         )
         self._started_at = None
+
+    def _record_first_failure(self) -> None:
+        if self.first_failure_elapsed_ms is not None or self._run_started_at is None:
+            return
+        self.first_failure_elapsed_ms = round(
+            (time.perf_counter() - self._run_started_at) * 1000,
+            3,
+        )
 
     def _write_progress_checkpoint(self) -> None:
         path = self.progress_path
@@ -936,6 +958,7 @@ def _select_cases(
     contour: str,
     selectors: Sequence[str],
     shard: str | None = None,
+    priority_modules: Sequence[str] = (),
 ) -> tuple[TestCase, ...]:
     all_cases = discover_test_cases()
     issues = catalog_issues(all_cases)
@@ -957,6 +980,22 @@ def _select_cases(
                 "CATALOG CONTRACT FAIL: release-runtime IDs are not uniquely owned by remaining shard"
             )
         owned = tuple(case for case in owned if case.test_id not in runtime_ids)
+    if priority_modules:
+        if contour not in {"backend-tool-contract", VERIFICATION_CONTOUR} or shard is not None:
+            raise SystemExit(
+                "PRIORITY CONTRACT FAIL: module priority is valid only for a complete tool or verification contour"
+            )
+        if len(priority_modules) != len(set(priority_modules)):
+            raise SystemExit("PRIORITY CONTRACT FAIL: duplicate module selector")
+        owned_modules = {case.module for case in owned}
+        unknown_modules = [module for module in priority_modules if module not in owned_modules]
+        if unknown_modules:
+            raise SystemExit("PRIORITY CONTRACT FAIL: module is not owned by the selected contour")
+        priority_set = set(priority_modules)
+        owned = tuple(
+            [case for case in owned if case.module in priority_set]
+            + [case for case in owned if case.module not in priority_set]
+        )
     if not selectors:
         return owned
     selected: list[TestCase] = []
@@ -1195,6 +1234,9 @@ def _summary(
         "unexpected_ids": unexpected_ids,
         "execution_complete": execution_complete,
         "elapsed_ms": round(elapsed_ms, 3),
+        "first_failure_elapsed_ms": (
+            None if result is None else result.first_failure_elapsed_ms
+        ),
         "timeout_seconds": CONTOUR_TIMEOUT_SECONDS[contour],
         "test_id_digest": test_id_digest(expected_ids),
         "timings": sorted(timings, key=lambda item: item["duration_ms"], reverse=True),
@@ -1549,6 +1591,12 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
         default=BACKEND_AGGREGATE,
     )
     parser.add_argument("--focused", nargs="+", metavar="SELECTOR")
+    parser.add_argument(
+        "--prioritize",
+        nargs="+",
+        metavar="MODULE",
+        help="run these catalog-owned modules first, then the full contour",
+    )
     parser.add_argument("--list", action="store_true", dest="list_ids")
     parser.add_argument("--manifest", type=Path)
     parser.add_argument("--summary", type=Path)
@@ -1570,6 +1618,15 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.focused and args.selectors:
         parser.error("use either --focused selectors or positional selectors, not both")
+    if args.prioritize is not None and (
+        args.contour not in {"backend-tool-contract", VERIFICATION_CONTOUR}
+        or args.focused
+        or args.selectors
+        or args.shard is not None
+        or args.component_dir is not None
+        or args.list_ids
+    ):
+        parser.error("--prioritize is valid only for a full tool or verification contour execution")
     if args.progress is not None and (
         args.contour != "backend-privileged"
         or args.component_dir is not None
@@ -1657,7 +1714,12 @@ def _run_contour(args: argparse.Namespace) -> int:
         return 0
     try:
         with _contour_deadline(args.contour):
-            cases = _select_cases(args.contour, selectors, args.shard)
+            cases = _select_cases(
+                args.contour,
+                selectors,
+                args.shard,
+                tuple(args.prioritize or ()),
+            )
             if args.list_ids:
                 for case in cases:
                     print(case.test_id)
@@ -1773,6 +1835,7 @@ def _run_contour(args: argparse.Namespace) -> int:
         f"failed={0 if result is None else len(result.failures)} "
         f"errors={0 if result is None else len(result.errors)} "
         f"skipped={0 if result is None else len(result.skipped)} "
+        f"first_failure_elapsed_ms={payload['first_failure_elapsed_ms']} "
         f"duration_ms={elapsed_ms:.1f}",
         flush=True,
     )

@@ -226,19 +226,19 @@ summaries omit manifest names, paths and proof digests.
 
 ## Production backup for a normal release
 
-For a normal reviewed `dev` release, the operator owns backup dispatch;
-auto-deploy only checks its exact proof. Use this order:
+For a normal reviewed `dev` release, AUTO starts one source-bound `create` after exact Security success
+when closed-route policy requires it; the producer keeps production environment/shared concurrency,
+while AUTO has no production environment/secrets and holds no slot while waiting.
+At entry AUTO suppresses authenticated active/success same-SHA runs; its final per-SHA lock
+rechecks after backup, sends one `2022-11-28` POST with `return_run_details`, and binds the returned
+child ID to exact workflow/ref/SHA. It waits 90 seconds for exact-SHA list visibility; no POST retry.
 
-1. Push the reviewed commit; record the exact Security run ID, attempt and SHA.
-   Require full, deployable and non-fallback classification for a normal app
-   release. Global-guidance routes do not qualify; documented recovery,
-   bootstrap, candidate and docs routes use their own procedures.
-2. If the pinned host-tools closure changes, first complete ADR **C→P**: exact-P full CI and read-only `mode=preflight` source/API-bound bundle proof, route-(a) operator provisioning/self-test, then a fresh exact-P capability preflight. The operator accepts route (a) only; the AUTO-parent bundle is separate readiness evidence, never route-(a) input. If C is unchanged, verify the installed generation.
-3. After exact Security PASS and any required C→P route, inspect for a successful restore-verified receipt or active create producer bound to that Security ID/attempt/SHA. Reuse or wait; AUTO never dispatches backups. If absent with no failed, cancelled or duplicate match, confirm the shared slot is unowned and dispatch exactly one create within AUTO's proof wait. Require `security_started <= created_at <= run_started_at <= backup_job.started_at`.
-4. Verify exact Security and create-only receipt, archive identity, restore/Alembic and keep-one retention proofs; AUTO consumes that receipt. Never create a second backup for the same Security ID/attempt/SHA.
+1. Retain the exact Security run/attempt/SHA; route and host-tools gates decide deployment and backup, with only strict docs-only no-op exempt.
+2. If pinned host tools change, finish ADR **C→P**: exact-P full CI, source/API-bound `mode=preflight`, route-(a) provisioning/self-test and fresh exact-P capability preflight. The AUTO-parent bundle is not route-(a) input; otherwise verify installed generation.
+3. After route validation, AUTO reuses one exact active/successful producer or sends one fixed `workflow_dispatch` (`operation=create`, exact Security ID/attempt/SHA, `ref=dev`), then confirms exact title/source. API uncertainty is never retried; failed, cancelled, rerun, duplicate, stale or malformed producers stop before deployment. Require `security_started <= created_at <= run_started_at <= backup_job.started_at`; do not start a competing create or clear the shared slot.
+4. The independent proof job requires exact Security success, create-only receipt, archive identity, restore/Alembic and keep-one proofs. Never create a second backup for the same Security run/attempt/SHA.
 
-Do not substitute a run ID, attempt or SHA. If a run failed/cancelled, multiple matches exist,
-AUTO's wait ended or `dev` moved, follow [deployment recovery](deployment-runbook.md#preconditions); never duplicate, rebind or manually deploy.
+If the backup producer is missing/ambiguous, AUTO times out or `dev` moved, follow [deployment recovery](deployment-runbook.md#preconditions); never manually deploy or create another producer for that attempt. On dispatch-visibility timeout, use AUTO summary's numeric child run ID to verify that exact run's SHA; if no ID was returned, paginate the exact-SHA production run list. Do not resend until read-only evidence proves that no child was accepted.
 
 Run through GitHub Actions, not a production shell. Security completion polling
 is bounded to 30 minutes and attempt-job stabilization to 15 minutes within the
@@ -247,6 +247,8 @@ runs/attempts and stable job sets; malformed pages or identity drift fail
 closed. Job timestamps remain run-bounded and ordered.
 
 Before SSH inputs or helper staging, the backup workflow authenticates the exact `StrayForest/old_sparky` Security run/attempt through GitHub API: successful `push` of `.github/workflows/platform-security.yml` on `dev`, `head_sha` equal to dispatch SHA and current `dev`, with settled attempt jobs and successful `Verification contract`. It selects one unexpired `platform-backup-verifier-<run-id>-<attempt>` artifact and checks API ID, size and SHA-256 digest. The downloaded outer ZIP must match digest/size before opening and contain exactly one safe regular member, `platform-backup-verifier.zip`.
+
+For `operation=create`, a second exact-source guard fully paginates producer discovery and refuses SSH input on another producer, rerun, failure/cancellation or identity mismatch for this Security ID/attempt/SHA. API errors/rate limits fail closed without redispatch; other operations keep their paths.
 
 The inner helper ZIP is separate from the Actions outer ZIP. Its closed inventory is eight fixed helper files plus `manifest.json`, which declares repository/source SHA, paths, modes, sizes and hashes. The consumer checks members against the manifest and independently compares all eight bytes and modes with the clean exact-source checkout; recalculating the manifest cannot authorize substituted helpers. Nothing is extracted or executed before validation. The outer API digest authenticates only the container. On push, only exact finalizer/auth baseline jobs may be skipped, with their closed shapes and run-bounded timestamps still required.
 
@@ -375,9 +377,11 @@ gh workflow run platform-production-backup.yml \
   -f source_sha="$SOURCE_SHA"
 ```
 
-For a probe-gated backup, dispatch one canonical `create` run while that exact
-Security run is in progress or after it succeeds, within AUTO's proof wait, and set
-`authorization_probe_before_create=true`. The create run reserves the existing
+The probe-gated create is an explicit operator diagnostic, not part of AUTO's
+fixed create payload; AUTO sets `authorization_probe_before_create=false`.
+When a probe-gated create is specifically required, dispatch one canonical
+`create` run while that exact Security run is in progress or after it succeeds
+and set `authorization_probe_before_create=true`. The create run reserves the existing
 `platform-production-deploy` concurrency group while it waits for the exact
 Security attempt to complete successfully and validates the GitHub API artifact
 identity/digest and exact-source helper bundle. No production SSH or helper
@@ -389,10 +393,10 @@ rechecks the current `dev` SHA, staged bundle identity, source and host guards,
 then reacquires the canonical locks before the normal create path. Probe
 failure, unknown status, incomplete cleanup, missing/mismatched receipt or a
 receipt collision stops the run before backup creation and before any
-source-bound backup success receipt can be emitted. The automatic deployment
-workflow still waits for this exact create run to finish and accepts only its
-create-only restore-verified receipt; the probe receipt never authorizes a
-deployment child.
+source-bound backup success receipt can be emitted. If AUTO discovers this
+exact producer, it reuses it and accepts only its final create-only
+restore-verified receipt; the probe receipt never authorizes a deployment
+child.
 
 The option defaults to `false` and is valid only with `operation=create`.
 With it disabled, create and verify-existing retain their normal single-call
@@ -403,8 +407,9 @@ A completed probe cannot diagnose or reclassify an earlier failed backup. If
 the retained evidence does not identify the cause or restore progress, that
 attempt remains `UNKNOWN`.
 
-The automatic deployment workflow waits for this exact create run before it
-dispatches a deployment child. It accepts one completed-success backup run
+AUTO first starts or reuses this exact create run, then its independent proof
+job waits for completion before it dispatches a deployment child. The proof
+accepts one completed-success backup run
 whose workflow, source Security run ID and attempt, source SHA, `dev` ref,
 backup run attempt, production-job start time, artifact API digest and closed
 receipt all agree. Require `security_started <= created_at <= run_started_at

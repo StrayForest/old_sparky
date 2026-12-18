@@ -48,6 +48,7 @@ from tools.platform_workflow_provenance import (  # noqa: E402
     validate_deployment_event,
     collect_github_api_pages,
     validate_deployment_marker,
+    validate_active_deployment_run,
     validate_failed_report_deployment,
     validate_report_only_remote_diagnostic,
     validate_recovery_source_security_gates,
@@ -3741,6 +3742,53 @@ class WorkflowProvenanceTests(unittest.TestCase):
                 expected_target_sha=self.SHA,
                 expected_run_url=f"{run['html_url']}/wrong",
                 now=self.STATUS_FIXTURE_NOW,
+            )
+
+        for active_status in ("queued", "in_progress", "waiting", "pending", "requested"):
+            active_run = copy.deepcopy(run)
+            active_run.update(status=active_status, conclusion=None)
+            self.assertEqual(
+                validate_active_deployment_run(
+                    workflow,
+                    active_run,
+                    expected_run_id=1234,
+                    expected_attempt=2,
+                    expected_target_sha=self.SHA,
+                ),
+                "https://github.com/StrayForest/old_sparky/actions/runs/1234/attempts/2",
+            )
+
+        invalid_active_runs = (
+            {"id": 1235},
+            {"run_attempt": 3},
+            {"workflow_id": 78},
+            {"head_sha": "b" * 40},
+            {"event": "push"},
+            {"head_branch": "main"},
+            {"path": ".github/workflows/other.yml"},
+            {"name": "Other workflow"},
+            {"status": "completed", "conclusion": "success"},
+            {"status": "in_progress", "conclusion": "failure"},
+        )
+        for mutation in invalid_active_runs:
+            active_run = copy.deepcopy(run)
+            active_run.update(status="in_progress", conclusion=None)
+            active_run.update(mutation)
+            with self.subTest(active_deployment_mutation=mutation), self.assertRaises(ProvenanceError):
+                validate_active_deployment_run(
+                    workflow,
+                    active_run,
+                    expected_run_id=1234,
+                    expected_attempt=2,
+                    expected_target_sha=self.SHA,
+                )
+        with self.assertRaises(ProvenanceError):
+            validate_active_deployment_run(
+                {**workflow, "path": ".github/workflows/other.yml"},
+                {**run, "status": "in_progress", "conclusion": None},
+                expected_run_id=1234,
+                expected_attempt=2,
+                expected_target_sha=self.SHA,
             )
 
     def test_exact_failed_report_deployment_requires_failed_run_job_and_bot_marker(self) -> None:

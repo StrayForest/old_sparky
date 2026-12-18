@@ -45,6 +45,12 @@ DEPENDENCY_BASELINE=""
 RELEASE_REF_RAW="workspace"
 RELEASE_REF_SET=0
 RELEASE_SLUG_OVERRIDE=""
+REUSE_ARTIFACT=""
+REUSE_CHECKSUM=""
+REUSE_MANIFEST=""
+REUSE_RELEASE_SLUG=""
+REUSE_SECURITY_RUN_ID=""
+REUSE_SECURITY_RUN_ATTEMPT=""
 CURRENT_PHASE="canonical-preflight"
 FAILURE_REASON="build_failed"
 ORIGINAL_RC=0
@@ -58,6 +64,8 @@ ARTIFACT_SHA_PATH=""
 STAGING_DIR=""
 ARTIFACT_TEMP=""
 CHECKSUM_TEMP=""
+REUSE_METADATA=""
+REUSE_METADATA_ID=""
 RELEASE_ID=""
 ARTIFACT_ID=""
 CHECKSUM_ID=""
@@ -151,10 +159,15 @@ cleanup_staging() {
     chmod -R u+rwX "$STAGING_DIR" 2>/dev/null || cleanup_rc=1
     rm -rf -- "$STAGING_DIR" || cleanup_rc=1
   fi
-  for TEMP_FILE in "$ARTIFACT_TEMP" "$CHECKSUM_TEMP"; do
+  for TEMP_FILE in "$ARTIFACT_TEMP" "$CHECKSUM_TEMP" "$REUSE_METADATA"; do
     if [[ -n "$TEMP_FILE" && -f "$TEMP_FILE" && ! -L "$TEMP_FILE" \
       && "$(dirname "$TEMP_FILE")" == "$OUTPUT_DIR" ]]; then
-      rm -f -- "$TEMP_FILE" || cleanup_rc=1
+      if [[ "$TEMP_FILE" != "$REUSE_METADATA" || -z "$REUSE_METADATA_ID" \
+        || "$(path_identity "$TEMP_FILE")" == "$REUSE_METADATA_ID" ]]; then
+        rm -f -- "$TEMP_FILE" || cleanup_rc=1
+      else
+        cleanup_rc=1
+      fi
     fi
   done
   if [[ "$BUILD_COMPLETE" -eq 0 ]]; then
@@ -231,10 +244,59 @@ while [[ $# -gt 0 ]]; do
       RELEASE_SLUG_OVERRIDE="$2"
       shift 2
       ;;
+    --reuse-artifact)
+      if [[ $# -lt 2 || -n "$REUSE_ARTIFACT" ]]; then
+        echo "--reuse-artifact requires one exact canonical source archive." >&2
+        exit 1
+      fi
+      REUSE_ARTIFACT="$2"
+      shift 2
+      ;;
+    --reuse-checksum)
+      if [[ $# -lt 2 || -n "$REUSE_CHECKSUM" ]]; then
+        echo "--reuse-checksum requires one exact source archive checksum." >&2
+        exit 1
+      fi
+      REUSE_CHECKSUM="$2"
+      shift 2
+      ;;
+    --reuse-manifest)
+      if [[ $# -lt 2 || -n "$REUSE_MANIFEST" ]]; then
+        echo "--reuse-manifest requires one source-bound reuse manifest." >&2
+        exit 1
+      fi
+      REUSE_MANIFEST="$2"
+      shift 2
+      ;;
+    --reuse-release-slug)
+      if [[ $# -lt 2 || -n "$REUSE_RELEASE_SLUG" ]]; then
+        echo "--reuse-release-slug requires one exact source archive slug." >&2
+        exit 1
+      fi
+      REUSE_RELEASE_SLUG="$2"
+      shift 2
+      ;;
+    --reuse-security-run-id)
+      if [[ $# -lt 2 || -n "$REUSE_SECURITY_RUN_ID" ]]; then
+        echo "--reuse-security-run-id requires one exact Security run ID." >&2
+        exit 1
+      fi
+      REUSE_SECURITY_RUN_ID="$2"
+      shift 2
+      ;;
+    --reuse-security-run-attempt)
+      if [[ $# -lt 2 || -n "$REUSE_SECURITY_RUN_ATTEMPT" ]]; then
+        echo "--reuse-security-run-attempt requires one exact Security run attempt." >&2
+        exit 1
+      fi
+      REUSE_SECURITY_RUN_ATTEMPT="$2"
+      shift 2
+      ;;
     --help|-h)
       TELEMETRY_ENABLED=0
       cat <<'EOF'
 Usage: platform_build_release.sh [--dependency-baseline <absolute candidate-release-dir>] [--release-slug <gha-run-attempt-shortsha>] [release-ref]
+       platform_build_release.sh --release-slug <gha-run-attempt-shortsha> --reuse-artifact <archive> --reuse-checksum <checksum> --reuse-manifest <manifest> --reuse-release-slug <source-slug> --reuse-security-run-id <id> --reuse-security-run-attempt <attempt>
 
 Candidate builds omit --dependency-baseline. Enforcement builds must name the
 candidate release directory in the same output root; all Python requirements,
@@ -279,6 +341,28 @@ fi
 if [[ -n "$DEPENDENCY_BASELINE" && "$DEPENDENCY_BASELINE" != /* ]]; then
   echo "Dependency baseline must be an absolute release directory." >&2
   exit 1
+fi
+reuse_argument_count=0
+for reuse_argument in \
+  "$REUSE_ARTIFACT" "$REUSE_CHECKSUM" "$REUSE_MANIFEST" \
+  "$REUSE_RELEASE_SLUG" "$REUSE_SECURITY_RUN_ID" "$REUSE_SECURITY_RUN_ATTEMPT"; do
+  if [[ -n "$reuse_argument" ]]; then
+    ((reuse_argument_count += 1))
+  fi
+done
+if (( reuse_argument_count != 0 && reuse_argument_count != 6 )); then
+  echo "Canonical release reuse requires its complete source identity." >&2
+  exit 1
+fi
+if (( reuse_argument_count == 6 )); then
+  if [[ -z "$RELEASE_SLUG_OVERRIDE" || "$RELEASE_REF_SET" -ne 0 \
+    || -n "$DEPENDENCY_BASELINE" || "$WEB_NEXT_COMPRESSION" != true \
+    || ! "$REUSE_SECURITY_RUN_ID" =~ ^[1-9][0-9]{0,31}$ \
+    || ! "$REUSE_SECURITY_RUN_ATTEMPT" =~ ^[1-9][0-9]{0,31}$ \
+    || ! "$REUSE_RELEASE_SLUG" =~ ^gha-runtime-[1-9][0-9]{0,31}-[1-9][0-9]{0,31}-[0-9]{8}T[0-9]{6}Z$ ]]; then
+    echo "Canonical release reuse inputs are invalid or incompatible with this build mode." >&2
+    exit 1
+  fi
 fi
 if ! setup_phase_telemetry; then
   echo "Release phase telemetry setup failed." >&2
@@ -463,6 +547,45 @@ if [[ -n "$RELEASE_SLUG_OVERRIDE" \
   exit 1
 fi
 mark_phase_passed
+if (( reuse_argument_count == 6 )); then
+  CURRENT_PHASE="archive-reuse"
+  STAGING_DIR="$(mktemp -d "$OUTPUT_DIR/.build-$RELEASE_SLUG.XXXXXX")"
+  chmod 0755 "$STAGING_DIR"
+  REUSE_METADATA="$OUTPUT_DIR/.reuse-meta-$RELEASE_SLUG-$$.json"
+  /usr/bin/python3 -I "$ROOT_DIR/tools/platform_release_reuse.py" prepare \
+    --repository-root "$REPO_ROOT" --artifact "$REUSE_ARTIFACT" \
+    --checksum "$REUSE_CHECKSUM" --manifest "$REUSE_MANIFEST" \
+    --output-tree "$STAGING_DIR" --metadata-output "$REUSE_METADATA" \
+    --source-release-slug "$REUSE_RELEASE_SLUG" \
+    --target-release-slug "$RELEASE_SLUG" \
+    --repository "${GITHUB_REPOSITORY:-StrayForest/old_sparky}" \
+    --source-sha "$SOURCE_GIT_COMMIT" \
+    --security-run-id "$REUSE_SECURITY_RUN_ID" \
+    --security-run-attempt "$REUSE_SECURITY_RUN_ATTEMPT"
+  REUSE_METADATA_ID="$(path_identity "$REUSE_METADATA")"
+  reuse_values="$(/usr/bin/python3 -I -c 'import base64,json,sys; p=json.load(open(sys.argv[1], encoding="ascii")); expected={"schema","source_archive_sha256","source_release_json_sha256","source_release_slug","target_release_slug","source_git_commit","built_at_utc","web_build_id","node_version","npm_version","python_venv_install_evidence"}; assert set(p)==expected and type(p["schema"]) is int and p["schema"]==1 and p["target_release_slug"]==sys.argv[2]; values=[p[k] for k in ("built_at_utc","web_build_id","node_version","npm_version")]; assert all(isinstance(v,str) and "\n" not in v for v in values); evidence=p["python_venv_install_evidence"]; values.append("none" if evidence is None else base64.b64encode(json.dumps(evidence,sort_keys=True,separators=(",",":")).encode("ascii")).decode("ascii")); print("\n".join(values))' "$REUSE_METADATA" "$RELEASE_SLUG")"
+  mapfile -t reuse_values_array <<< "$reuse_values"
+  [[ "${#reuse_values_array[@]}" -eq 5 ]] || {
+    echo "Canonical reuse metadata is incomplete." >&2
+    exit 1
+  }
+  BUILD_TIMESTAMP="${reuse_values_array[0]}"
+  WEB_BUILD_ID="${reuse_values_array[1]}"
+  NODE_VERSION="${reuse_values_array[2]}"
+  PINNED_NPM_VERSION="${reuse_values_array[3]}"
+  if [[ "${reuse_values_array[4]}" == none ]]; then
+    VENV_INSTALL_EVIDENCE="null"
+  else
+    VENV_INSTALL_EVIDENCE="$(/usr/bin/base64 --decode <<<"${reuse_values_array[4]}")"
+  fi
+  [[ "$(path_identity "$REUSE_METADATA")" == "$REUSE_METADATA_ID" ]]
+  rm -f -- "$REUSE_METADATA"
+  REUSE_METADATA=""
+  REUSE_METADATA_ID=""
+  RELEASE_REF="$RELEASE_SLUG"
+  mark_phase_passed
+  CURRENT_PHASE="release-metadata"
+else
 CURRENT_PHASE="node-runtime"
 
 EXPECTED_NODE_VERSION="26.3.1"
@@ -846,6 +969,7 @@ Path(output).write_text(
 PY
 chmod 0444 "$STAGING_DIR/RELEASE.json"
 mark_phase_passed
+fi
 CURRENT_PHASE="artifact-promote"
 
 # npm/Next may preserve group-writable modes from package archives even under
@@ -920,6 +1044,15 @@ CURRENT_PHASE="artifact-validate"
   --artifact "$ARTIFACT_PATH" \
   --checksum "$ARTIFACT_SHA_PATH" \
   --release-slug "$RELEASE_SLUG"
+if (( reuse_argument_count == 6 )); then
+  CURRENT_PHASE="archive-reuse-equivalence"
+  /usr/bin/python3 -I "$ROOT_DIR/tools/platform_release_reuse.py" compare \
+    --source-archive "$REUSE_ARTIFACT" \
+    --source-slug "$REUSE_RELEASE_SLUG" \
+    --target-archive "$ARTIFACT_PATH" \
+    --target-slug "$RELEASE_SLUG" \
+    --expected-source-sha "$SOURCE_GIT_COMMIT"
+fi
 
 if [[ -n "$(git -C "$REPO_ROOT" status --porcelain=v1 --untracked-files=all -- platform)" \
   || "$(git -C "$REPO_ROOT" rev-parse --verify HEAD)" != "$SOURCE_GIT_COMMIT" ]]; then

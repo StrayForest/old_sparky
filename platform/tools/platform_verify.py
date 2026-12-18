@@ -686,6 +686,9 @@ def registry_payload() -> dict[str, object]:
 
 
 _IMPACT_SOURCE_ROUTES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("platform/tools/platform_early_change_checks.py", ("backend-tool-contract", "verification-contract")),
+    ("platform/tools/platform_autodeploy_deployment_guard.py", ("backend-tool-contract",)),
+    ("platform/tools/platform_workflow_provenance.py", ("backend-tool-contract",)),
     ("platform/tools/platform_live_qa_", ("backend-privileged", "backend-tool-contract")),
     ("platform/tools/platform_live_user_qa_", ("backend-privileged", "backend-tool-contract")),
     ("platform/tools/platform_maintenance_qa_", ("backend-privileged", "backend-tool-contract")),
@@ -832,9 +835,42 @@ def impact_plan(changed_paths: Sequence[str]) -> dict[str, object]:
             selected_modules.update({"test_platform_maintenance_qa_evidence", "test_platform_noop_source_binding", "test_platform_remote_workflow_guards"})
         if path.endswith("platform-security.yml"):
             selected_modules.update({
+                "test_platform_backend_test_catalog",
                 "test_platform_ci_classifier",
+                "test_platform_release_build_contract",
                 "test_platform_verification_contract",
             })
+        if path in {
+            "platform/tools/platform_early_change_checks.py",
+            "platform/tools/platform_test_catalog.py",
+            "platform/tools/platform_test_runner.py",
+            "platform/tools/platform_verify.py",
+        }:
+            selected_modules.add("test_platform_backend_test_catalog")
+        if path in {
+            "platform/tools/platform_backup_success_guard.py",
+            "platform/tools/platform_candidate_acceptance_handoff.py",
+            "platform/tools/platform_release_chain_timing.py",
+            "platform/tools/platform_release_reuse.py",
+        }:
+            exact_modules = {
+                "platform/tools/platform_backup_success_guard.py": "test_platform_backup_success_guard",
+                "platform/tools/platform_candidate_acceptance_handoff.py": "test_platform_candidate_acceptance_parallel_contract",
+                "platform/tools/platform_release_chain_timing.py": "test_platform_release_chain_timing",
+                "platform/tools/platform_release_reuse.py": "test_platform_release_build_contract",
+            }
+            selected_modules.add(exact_modules[path])
+        if path == ".github/workflows/platform-production-external-load.yml":
+            selected_modules.update({
+                "test_platform_external_load_workflow_contract",
+                "test_platform_maintenance_qa_evidence",
+            })
+        if path == "platform/tools/platform_early_change_checks.py":
+            selected_modules.add("test_platform_verification_contract")
+        if path == "platform/tools/platform_autodeploy_deployment_guard.py":
+            selected_modules.add("test_platform_backup_probe_workflow_contract")
+        if path == "platform/tools/platform_workflow_provenance.py":
+            selected_modules.add("test_platform_workflow_provenance")
         if path.startswith((
             "platform/tools/platform_verify",
             "platform/tools/platform_test_runner.py",
@@ -843,6 +879,10 @@ def impact_plan(changed_paths: Sequence[str]) -> dict[str, object]:
             selected_modules.add("test_platform_verification_contract")
         if path.endswith("platform_ci_classifier.py"):
             selected_modules.add("test_platform_ci_classifier")
+        if path.endswith("platform_production_classifier_artifact.py"):
+            selected_modules.add("test_platform_ci_classifier")
+        if path == "platform/tools/platform_early_change_checks.py":
+            selected_modules.add("test_platform_backend_test_catalog")
         if path.endswith("platform-production-external-load.yml"):
             selected_modules.update({"test_platform_external_load_workflow_contract", "test_platform_maintenance_qa_evidence"})
 
@@ -1253,6 +1293,7 @@ def _backend_contour_command(
         arguments = arguments[1:]
     if arguments and arguments[0] not in {
         "--focused",
+        "--prioritize",
         "--shard",
         "--list",
         "--manifest",
@@ -1260,14 +1301,27 @@ def _backend_contour_command(
         "--quiet",
     }:
         raise VerificationError(
-            f"{contour} accepts --focused, --shard, --list, --manifest, --summary or --quiet."
+            f"{contour} accepts --focused, --prioritize, --shard, --list, --manifest, --summary or --quiet."
         )
     runner_arguments: list[str] = []
     if arguments and arguments[0] == "--focused":
-        selectors = list(arguments[1:])
+        split_at = next(
+            (index for index, value in enumerate(arguments[1:], start=1) if value.startswith("--")),
+            len(arguments),
+        )
+        selectors = list(arguments[1:split_at])
         if not selectors:
             raise VerificationError(f"{contour} --focused requires at least one selector.")
-        runner_arguments = ["--focused", *selectors]
+        runner_arguments = ["--focused", *selectors, *arguments[split_at:]]
+    elif arguments and arguments[0] == "--prioritize":
+        split_at = next(
+            (index for index, value in enumerate(arguments[1:], start=1) if value.startswith("--")),
+            len(arguments),
+        )
+        modules = list(arguments[1:split_at])
+        if not modules:
+            raise VerificationError(f"{contour} --prioritize requires at least one module.")
+        runner_arguments = ["--prioritize", *modules, *arguments[split_at:]]
     elif arguments and arguments[0] == "--shard":
         if len(arguments) < 2:
             raise VerificationError(f"{contour} --shard requires a shard name.")
@@ -1286,9 +1340,20 @@ def _verification_contract_commands(
 
     if arguments and arguments[0] == "--":
         arguments = arguments[1:]
+    runner_arguments: list[str] = []
+    if arguments and arguments[0] == "--prioritize":
+        split_at = next(
+            (index for index, value in enumerate(arguments[1:], start=1) if value.startswith("--")),
+            len(arguments),
+        )
+        modules = list(arguments[1:split_at])
+        if not modules:
+            raise VerificationError("verification-contract --prioritize requires at least one module.")
+        runner_arguments = ["--prioritize", *modules]
+        arguments = arguments[split_at:]
     if arguments and arguments[0] not in {"--manifest", "--summary", "--quiet"}:
         raise VerificationError(
-            "verification-contract accepts --manifest, --summary or --quiet."
+            "verification-contract accepts --prioritize MODULES, --manifest, --summary or --quiet."
         )
     return (
         [_python(), "tools/platform_verify_contract.py"],
@@ -1297,6 +1362,7 @@ def _verification_contract_commands(
             _tool("platform_test_runner.py"),
             "--contour",
             "verification-contract",
+            *runner_arguments,
             *arguments,
         ],
         [

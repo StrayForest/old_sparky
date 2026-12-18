@@ -363,6 +363,40 @@ def validate_workflow_run(
 ) -> str:
     """Validate workflow metadata and return its exact attempt URL."""
 
+    attempt_url = validate_workflow_run_identity(
+        workflow,
+        run,
+        expected_run_id=expected_run_id,
+        expected_attempt=expected_attempt,
+        expected_target_sha=expected_target_sha,
+        expected_event=expected_event,
+        expected_branch=expected_branch,
+        expected_path=expected_path,
+        expected_name=expected_name,
+        expected_run_name=expected_run_name,
+        server_url=server_url,
+    )
+    if run.get("status") != "completed" or run.get("conclusion") != "success":
+        raise _fail("workflow run is not the expected completed success")
+    return attempt_url
+
+
+def validate_workflow_run_identity(
+    workflow: Mapping[str, Any],
+    run: Mapping[str, Any],
+    *,
+    expected_run_id: int,
+    expected_attempt: int,
+    expected_target_sha: str,
+    expected_event: str,
+    expected_branch: str,
+    expected_path: str,
+    expected_name: str,
+    expected_run_name: str | None = None,
+    server_url: str = GITHUB_SERVER_URL,
+) -> str:
+    """Validate exact workflow/run identity without assuming its lifecycle state."""
+
     workflow_id = _positive_int(workflow.get("id"), "workflow id")
     if workflow.get("path") != expected_path:
         raise _fail("workflow path is not canonical")
@@ -393,8 +427,6 @@ def validate_workflow_run(
         "event": expected_event,
         "head_branch": expected_branch,
         "head_sha": expected_target_sha,
-        "status": "completed",
-        "conclusion": "success",
     }
     for field, value in expected.items():
         if run.get(field) != value:
@@ -405,6 +437,40 @@ def validate_workflow_run(
         expected_attempt=expected_attempt,
         server_url=server_url,
     )
+
+
+ACTIVE_WORKFLOW_RUN_STATUSES = frozenset(
+    {"queued", "in_progress", "waiting", "pending", "requested"}
+)
+
+
+def validate_active_deployment_run(
+    workflow: Mapping[str, Any],
+    run: Mapping[str, Any],
+    *,
+    expected_run_id: int,
+    expected_attempt: int,
+    expected_target_sha: str,
+    server_url: str = GITHUB_SERVER_URL,
+) -> str:
+    """Authenticate a queued/running exact-source production workflow attempt.
+
+    Any active production workflow for the same SHA blocks AUTO dispatch. The
+    caller does not need to infer its mode from an incomplete job snapshot;
+    this conservative fence also prevents preflight/recovery overlap.
+    """
+
+    attempt_url = validate_deployment_run_identity(
+        workflow,
+        run,
+        expected_run_id=expected_run_id,
+        expected_attempt=expected_attempt,
+        expected_target_sha=expected_target_sha,
+        server_url=server_url,
+    )
+    if run.get("status") not in ACTIVE_WORKFLOW_RUN_STATUSES or run.get("conclusion") is not None:
+        raise _fail("production workflow run is not in an authenticated active state")
+    return attempt_url
 
 
 def _expected_deployment_run_name(run: Mapping[str, Any], target_sha: str) -> str:
@@ -421,6 +487,32 @@ def _expected_deployment_run_name(run: Mapping[str, Any], target_sha: str) -> st
     if match is None or run_name != title or match.group("target") != target_sha:
         raise _fail("deployment run name is not a canonical mode marker")
     return title
+
+
+def validate_deployment_run_identity(
+    workflow: Mapping[str, Any],
+    run: Mapping[str, Any],
+    *,
+    expected_run_id: int,
+    expected_attempt: int,
+    expected_target_sha: str,
+    server_url: str = GITHUB_SERVER_URL,
+) -> str:
+    """Validate the canonical exact-source production workflow identity."""
+
+    return validate_workflow_run_identity(
+        workflow,
+        run,
+        expected_run_id=expected_run_id,
+        expected_attempt=expected_attempt,
+        expected_target_sha=expected_target_sha,
+        expected_event="workflow_dispatch",
+        expected_branch="dev",
+        expected_path=DEPLOY_WORKFLOW_PATH,
+        expected_name=DEPLOY_WORKFLOW_NAME,
+        expected_run_name=_expected_deployment_run_name(run, expected_target_sha),
+        server_url=server_url,
+    )
 
 
 def validate_autodeploy_dispatch(
@@ -1351,12 +1443,14 @@ def _build_cli_parser() -> argparse.ArgumentParser:
         description="Validate exact GitHub Actions workflow provenance"
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
-    for command in ("security", "deployment"):
+    for command in ("security", "deployment", "deployment-active"):
         command_parser = subparsers.add_parser(command)
         command_parser.add_argument("--workflow", type=Path, required=True)
         command_parser.add_argument("--run", type=Path, required=True)
-        command_parser.add_argument("--status", type=Path, required=True)
-        command_parser.add_argument("--jobs", type=Path)
+        if command != "deployment-active":
+            command_parser.add_argument("--status", type=Path, required=True)
+        if command == "deployment":
+            command_parser.add_argument("--jobs", type=Path)
         command_parser.add_argument("--expected-run-id", required=True)
         command_parser.add_argument("--expected-attempt", required=True)
         command_parser.add_argument("--expected-target-sha", required=True)
@@ -1387,12 +1481,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         args = _build_cli_parser().parse_args(argv)
         workflow = _read_json(args.workflow)
         run = _read_json(args.run)
-        status_payload = _read_json(args.status)
         if not isinstance(workflow, Mapping) or not isinstance(run, Mapping):
             raise _fail("workflow/run payload is malformed")
         expected_run_id = parse_run_id(args.expected_run_id, "expected run id")
         expected_attempt = parse_run_id(args.expected_attempt, "expected run attempt")
         now = datetime.now(timezone.utc)
+        if args.command == "deployment-active":
+            attempt_url = validate_active_deployment_run(
+                workflow,
+                run,
+                expected_run_id=expected_run_id,
+                expected_attempt=expected_attempt,
+                expected_target_sha=args.expected_target_sha,
+                server_url=GITHUB_SERVER_URL,
+            )
+            print(json.dumps({"attempt_url": attempt_url, "disposition": "active"}, sort_keys=True))
+            return 0
+        status_payload = _read_json(args.status)
         if args.command == "security":
             statuses = _payload_rows(
                 status_payload,

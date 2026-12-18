@@ -444,6 +444,17 @@ def source_bound_backup_dispatch_issues(workflow_text: str) -> list[str]:
         or dispatch_outputs.get("no_backup_noop_only") != "${{ steps.gate.outputs.no_backup_noop_only }}"
     ):
         issues.append("dispatch job must expose both validated backup policy outputs")
+    expected_dispatch_permissions = {
+        "actions": "write",
+        "contents": "read",
+        "statuses": "read",
+    }
+    if source_job_config.get("permissions") != expected_dispatch_permissions:
+        issues.append("source dispatch must have only the exact workflow-dispatch and provenance permissions")
+    source_dispatch_steps = source_job_config.get("steps")
+    if not isinstance(source_dispatch_steps, list):
+        issues.append("source dispatch must define an ordered step list")
+        source_dispatch_steps = []
     expected_env = {
         "GH_TOKEN": "${{ github.token }}",
         "GITHUB_REPOSITORY": "${{ github.repository }}",
@@ -461,6 +472,55 @@ def source_bound_backup_dispatch_issues(workflow_text: str) -> list[str]:
         or guard.get("run", "").strip() != expected_run
     ):
         issues.append("source-bound backup proof must run only the exact guard with exact Security source inputs")
+    ensure_name = "Start or reuse the exact source-bound backup create"
+    ensure_steps = [
+        step for step in source_dispatch_steps
+        if isinstance(step, dict) and step.get("name") == ensure_name
+    ]
+    expected_ensure_env = {
+        "GH_TOKEN": "${{ github.token }}",
+        "GITHUB_REPOSITORY": "${{ github.repository }}",
+        "GITHUB_API_URL": "${{ github.api_url }}",
+        "SOURCE_SECURITY_RUN_ID": "${{ github.event.workflow_run.id }}",
+        "SOURCE_SECURITY_RUN_ATTEMPT": "${{ github.event.workflow_run.run_attempt }}",
+        "TARGET_SHA": "${{ github.event.workflow_run.head_sha }}",
+        "BACKUP_GUARD_TOOL": "${{ github.workspace }}/platform/tools/platform_backup_success_guard.py",
+    }
+    expected_ensure_if = (
+        "steps.gate.outputs.deploy == 'true' && "
+        "steps.gate.outputs.backup_required == 'true'"
+    )
+    expected_ensure_run = 'set -euo pipefail\n/usr/bin/python3 -I -B "$BACKUP_GUARD_TOOL" ensure-create'
+    if len(ensure_steps) != 1:
+        issues.append("source dispatch must contain exactly one gated backup create-or-reuse step")
+    else:
+        ensure = ensure_steps[0]
+        if (
+            set(ensure) != {"name", "id", "if", "shell", "env", "run"}
+            or ensure.get("id") != "ensure-backup-create"
+            or ensure.get("if") != expected_ensure_if
+            or ensure.get("shell") != "bash"
+            or ensure.get("env") != expected_ensure_env
+            or not isinstance(ensure.get("run"), str)
+            or ensure.get("run", "").strip() != expected_ensure_run
+        ):
+            issues.append(
+                "source dispatch backup create-or-reuse must use exact route gate, closed source env and single canonical command"
+            )
+        gate_positions = [
+            index for index, step in enumerate(source_dispatch_steps)
+            if isinstance(step, dict) and step.get("id") == "gate"
+        ]
+        ensure_positions = [
+            index for index, step in enumerate(source_dispatch_steps)
+            if isinstance(step, dict) and step.get("name") == ensure_name
+        ]
+        if (
+            len(gate_positions) != 1
+            or len(ensure_positions) != 1
+            or gate_positions[0] >= ensure_positions[0]
+        ):
+            issues.append("source dispatch backup create-or-reuse must follow the unique route gate")
     if set(recheck) != {"name", "if", "shell", "env", "run"}:
         issues.append("final backup recheck must not add bypass or error-masking keys")
     if (
@@ -474,10 +534,26 @@ def source_bound_backup_dispatch_issues(workflow_text: str) -> list[str]:
         issues.append("final backup recheck must conditionally use exact Security source inputs")
     dispatch_env = dispatch.get("env", {})
     dispatch_run = dispatch.get("run", "")
+    expected_dispatch_env = {
+        "GH_TOKEN": "${{ github.token }}",
+        "DISPATCH_MODE": "${{ needs.dispatch.outputs.mode }}",
+        "ROUTE_CLASS": "${{ needs.dispatch.outputs.route_class }}",
+        "ROUTE_DEPLOYABLE": "${{ needs.dispatch.outputs.route_deployable }}",
+        "ROUTE_RECOVERY_BOOTSTRAP_ONLY": "${{ needs.dispatch.outputs.route_recovery_bootstrap_only }}",
+        "ROUTE_CANDIDATE_PACKAGING_ONLY": "${{ needs.dispatch.outputs.route_candidate_packaging_only }}",
+        "ROUTE_DOCS_ONLY": "${{ needs.dispatch.outputs.route_docs_only }}",
+        "ROUTE_STORAGE_OPERATIONS_ONLY": "${{ needs.dispatch.outputs.route_storage_operations_only }}",
+        "ROUTE_OUT_OF_SCOPE_ONLY": "${{ needs.dispatch.outputs.route_out_of_scope_only }}",
+        "ROUTE_FALLBACK": "${{ needs.dispatch.outputs.route_fallback }}",
+        "BACKUP_REQUIRED": "${{ needs.dispatch.outputs.backup_required }}",
+        "NO_BACKUP_NOOP_ONLY": "${{ needs.dispatch.outputs.no_backup_noop_only }}",
+        "AUTODEPLOY_RUN_ID": "${{ github.run_id }}",
+        "AUTODEPLOY_RUN_ATTEMPT": "${{ github.run_attempt }}",
+        "HOST_TOOLS_SHA": "${{ needs.dispatch.outputs.host_tools_sha }}",
+    }
     if (
         not isinstance(dispatch_env, dict)
-        or dispatch_env.get("BACKUP_REQUIRED") != "${{ needs.dispatch.outputs.backup_required }}"
-        or dispatch_env.get("NO_BACKUP_NOOP_ONLY") != "${{ needs.dispatch.outputs.no_backup_noop_only }}"
+        or dispatch_env != expected_dispatch_env
         or not isinstance(dispatch_run, str)
         or '"$BACKUP_REQUIRED" == "true"' not in dispatch_run
         or '"$BACKUP_REQUIRED" == "false"' not in dispatch_run
@@ -508,8 +584,8 @@ def source_bound_backup_dispatch_issues(workflow_text: str) -> list[str]:
             issues.append("final backup recheck must precede the production child dispatch")
     except ValueError:
         issues.append("source revalidation, final backup recheck, and child dispatch must all be present")
-    if set(dispatch) - {"name", "if", "shell", "env", "run"}:
-        issues.append("production dispatch step must not use a bypass or error-masking key")
+    if set(dispatch) != {"name", "id", "shell", "env", "run"} or dispatch.get("id") != "dispatch-child":
+        issues.append("production dispatch step must use only the exact child-output id and closed step keys")
     dispatch_run = dispatch.get("run")
     if not isinstance(dispatch_run, str):
         issues.append("production dispatch step must have a synchronous shell body")
@@ -529,6 +605,16 @@ def source_bound_backup_dispatch_issues(workflow_text: str) -> list[str]:
     freshness_body = final_source_recheck.get("run", "")
     if total_endpoints != 1 or total_posts != 1 or endpoint not in dispatch_run:
         issues.append("auto-deploy must have one post-proof production dispatch POST")
+    guard_index = dispatch_run.find('"$DEPLOYMENT_GUARD_TOOL"')
+    returned_id_index = dispatch_run.find('--return-dispatch-id "$dispatch_response"')
+    reported_id_index = dispatch_run.find(
+        'echo "dispatched_child_run_id=$dispatch_child_id" >> "$GITHUB_OUTPUT"'
+    )
+    response_index = dispatch_run.find('--confirm-dispatch-response "$dispatch_response"')
+    status_check_index = dispatch_run.find('[[ "$dispatch_http_status" == "200" ]]')
+    success_output_index = dispatch_run.find('echo "dispatched=true" >> "$GITHUB_OUTPUT"')
+    suppression_index = dispatch_run.find('echo "dispatched=false" >> "$GITHUB_OUTPUT"')
+    disposition_case_index = dispatch_run.find('case "$deployment_disposition" in')
     if (
         dispatch.get("shell") != "bash"
         or "set -euo pipefail" not in dispatch_run
@@ -536,26 +622,81 @@ def source_bound_backup_dispatch_issues(workflow_text: str) -> list[str]:
         or '--response "$metadata_dir/dev.json"' not in freshness_body
         or '--expected-sha "$TARGET_SHA"' not in freshness_body
         or post_index < 0
+        or guard_index < 0
+        or returned_id_index < 0
+        or reported_id_index < 0
+        or status_check_index < 0
+        or success_output_index < 0
+        or suppression_index < 0
+        or disposition_case_index < 0
+        or not guard_index < disposition_case_index < suppression_index < post_index < status_check_index < returned_id_index < reported_id_index < response_index < success_output_index
+        or "active|success)" not in dispatch_run
+        or '[[ "$dispatch_child_id" =~ ^[1-9][0-9]{0,31}$ ]]' not in dispatch_run
+        or "return_run_details" not in dispatch_run
+        or dispatch_run.count('echo "dispatched=true" >> "$GITHUB_OUTPUT"') != 1
+        or dispatch_run.count('echo "dispatched=false" >> "$GITHUB_OUTPUT"') != 1
+        or "--retry" in dispatch_run
     ):
-        issues.append("production dispatch must fail closed and recheck dev SHA before its only POST")
+        issues.append("production dispatch must guard before POST and validate the returned child ID before success")
+    summary_step = next(
+        (
+            step
+            for step in final_steps
+            if isinstance(step, dict) and step.get("name") == "Auto-deploy dispatch summary"
+        ),
+        {},
+    )
+    summary_env = summary_step.get("env")
+    summary_run = summary_step.get("run")
+    failure_result_index = (
+        summary_run.find(
+            "final source, backup, host readiness or dispatch confirmation failed; no success is implied."
+        )
+        if isinstance(summary_run, str)
+        else -1
+    )
+    no_child_claim_index = (
+        summary_run.rfind("no child was dispatched") if isinstance(summary_run, str) else -1
+    )
+    if (
+        not isinstance(summary_env, dict)
+        or summary_env.get("CHILD_DISPATCHED") != "${{ steps.dispatch-child.outputs.dispatched }}"
+        or summary_env.get("CHILD_RUN_ID") != "${{ steps.dispatch-child.outputs.dispatched_child_run_id }}"
+        or not isinstance(summary_run, str)
+        or "Returned production child run ID:" not in summary_run
+        or "Reconcile this exact run before any retry." not in summary_run
+        or "Reconcile the exact-SHA workflow-run list before any retry." not in summary_run
+        or "no success is implied" not in summary_run
+        or failure_result_index < 0
+        or no_child_claim_index < 0
+        or no_child_claim_index > failure_result_index
+    ):
+        issues.append("auto-deploy summary must report only the returned child ID or an uncertain outcome")
     return issues
 
 
 def extract_gate_invocations(text: str) -> list[str]:
-    """Extract gate IDs from shell tokens, independent of YAML formatting."""
+    """Extract direct verifier and exact contour-selector gate IDs."""
 
     gates: list[str] = []
     for line in text.splitlines():
-        if "platform_verify.py" not in line:
-            continue
+        parse_line = re.sub(r"\\[ \t]*$", "", line).strip()
         try:
-            tokens = shlex.split(line.strip())
+            tokens = shlex.split(parse_line)
         except ValueError:
             tokens = []
         for index, token in enumerate(tokens):
             if token.endswith("platform_verify.py") and index + 1 < len(tokens):
                 candidate = tokens[index + 1].strip("'\"")
                 if not candidate.startswith("-"):
+                    gates.append(candidate)
+            if (
+                token.endswith("platform_early_change_checks.py")
+                and index + 2 < len(tokens)
+                and tokens[index + 1] == "--contour"
+            ):
+                candidate = tokens[index + 2].strip("'\"")
+                if candidate in {"backend-tool-contract", VERIFICATION_CONTOUR}:
                     gates.append(candidate)
         if not tokens:
             match = re.search(r"platform_verify\.py\s+([^\s'\"]+)", line)
@@ -627,6 +768,121 @@ def _workflow_step_blocks(job_block: str) -> tuple[str, ...]:
         "".join(lines[start:end])
         for start, end in zip(starts, (*starts[1:], len(lines)))
     )
+
+
+def early_change_order_workflow_issues(security_text: str) -> list[str]:
+    """Require exact classifier-bound selectors in both existing owner jobs."""
+
+    issues: list[str] = []
+    expected_environment = {
+        "PLATFORM_EARLY_ROUTE_DIGEST": "${{ needs.classifier.outputs.digest }}",
+        "PLATFORM_EARLY_ROUTE_TARGET_SHA": "${{ needs.classifier.outputs.target_sha }}",
+        "PLATFORM_EARLY_ROUTE_EVENT": "${{ needs.classifier.outputs.event }}",
+        "PLATFORM_EARLY_ROUTE_CLASS": "${{ needs.classifier.outputs.class }}",
+        "PLATFORM_EARLY_ROUTE_FALLBACK": "${{ needs.classifier.outputs.fallback }}",
+        "PLATFORM_EARLY_ROUTE_GATES": "${{ needs.classifier.outputs.expected_gates }}",
+        "PLATFORM_EARLY_ROUTE_ARTIFACT_ID": "${{ needs.classifier.outputs.route_artifact_id }}",
+    }
+    route_path = (
+        "${{ runner.temp }}/platform-ci-route-${{ github.run_id }}-${{ github.run_attempt }}"
+    )
+    job_contracts = (
+        (
+            "backend-static",
+            "backend-tool-contract",
+            "Run the complete tool-contract contour with verified owners first",
+            "Download exact classifier artifact for owner ordering",
+            "ci-backend/backend-tool-contract/manifest.json",
+            "ci-backend/backend-tool-contract/summary.json",
+        ),
+        (
+            "verification-contract",
+            VERIFICATION_CONTOUR,
+            "Run canonical verification contract and external catalog contour once",
+            "Download exact classifier artifact for verification owner ordering",
+            "ci-backend/verification-contract/manifest.json",
+            "ci-backend/verification-contract/summary.json",
+        ),
+    )
+    for job_id, contour, owner_name, download_name, manifest_path, summary_path in job_contracts:
+        job = _workflow_job_block(security_text, job_id)
+        if not job:
+            issues.append(f"{job_id} is missing the exact owner-ordering job")
+            continue
+        if "classifier" not in _workflow_job_needs(job):
+            issues.append(f"{job_id} owner ordering must depend on classifier")
+        download_steps = tuple(
+            step for step in _workflow_step_blocks(job) if download_name in step
+        )
+        if len(download_steps) != 1:
+            issues.append(f"{job_id} must download one exact classifier artifact")
+        else:
+            download = download_steps[0]
+            for marker in (
+                "actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53",
+                "artifact-ids: ${{ needs.classifier.outputs.route_artifact_id }}",
+                f"path: {route_path}",
+            ):
+                if marker not in download:
+                    issues.append(f"{job_id} classifier artifact download is not source-bound")
+                    break
+        owner_steps = tuple(
+            step for step in _workflow_step_blocks(job) if owner_name in step
+        )
+        if len(owner_steps) != 1:
+            issues.append(f"{job_id} must invoke the complete {contour} contour once")
+            continue
+        owner_step = owner_steps[0]
+        command = re.sub(r"\\[ \t]*\n[ \t]*", " ", owner_step)
+        invocation = re.compile(
+            rf"\.venv_platform/bin/python\s+tools/platform_early_change_checks\.py\s+"
+            rf"--contour\s+{re.escape(contour)}(?:\s|$)"
+        )
+        if command.count("tools/platform_early_change_checks.py") != 1 or not invocation.search(
+            command
+        ):
+            issues.append(f"{job_id} must call its exact early owner selector once")
+        expected_arguments = (
+            '--manifest "$RUNNER_TEMP/platform-ci-route-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/classifier-manifest.json"',
+            '--event-payload "$GITHUB_EVENT_PATH"',
+            '--repo-root "$GITHUB_WORKSPACE"',
+            '--expected-digest "$PLATFORM_EARLY_ROUTE_DIGEST"',
+            '--expected-target-sha "$PLATFORM_EARLY_ROUTE_TARGET_SHA"',
+            '--expected-event "$PLATFORM_EARLY_ROUTE_EVENT"',
+            '--expected-class "$PLATFORM_EARLY_ROUTE_CLASS"',
+            '--expected-fallback "$PLATFORM_EARLY_ROUTE_FALLBACK"',
+            '--expected-gates "$PLATFORM_EARLY_ROUTE_GATES"',
+            '--expected-run-id "$GITHUB_RUN_ID"',
+            '--expected-run-attempt "$GITHUB_RUN_ATTEMPT"',
+            '--expected-artifact-id "$PLATFORM_EARLY_ROUTE_ARTIFACT_ID"',
+            f"--manifest-output {manifest_path}",
+            f"--summary-output {summary_path}",
+        )
+        if any(marker not in command for marker in expected_arguments):
+            issues.append(f"{job_id} selector is missing an exact route input or output")
+        for key, value in expected_environment.items():
+            if not re.search(
+                rf"^\s{{10}}{re.escape(key)}:\s*{re.escape(value)}\s*$",
+                owner_step,
+                re.MULTILINE,
+            ):
+                issues.append(f"{job_id} selector does not bind every classifier output")
+                break
+        if "--focused" in owner_step or "continue-on-error" in owner_step:
+            issues.append(f"{job_id} selector must retain the full fail-closed contour")
+
+    verification = _workflow_job_block(security_text, "verification-contract")
+    condition = re.search(r"^    if:\s*(?P<value>[^\n]+)", verification, re.MULTILINE)
+    if (
+        condition is None
+        or "always()" not in condition.group("value")
+        or "needs.classifier.result == 'success'" not in condition.group("value")
+        or "needs.host-tools-pin-preflight.result == 'success'" not in condition.group("value")
+        or "inputs.proof_mode != 'baseline-runtime'" not in condition.group("value")
+        or "permissions:\n      contents: read" not in verification
+    ):
+        issues.append("verification-contract must preserve its required read-only job conditions")
+    return issues
 
 
 def host_tools_candidate_artifact_zip_curl_blocks(workflow_text: str) -> tuple[str, ...]:
@@ -1229,7 +1485,11 @@ def _production_secret_scope_issues(production_text: str) -> list[str]:
         "Create exact actual-deployment mode receipt",
         "Upload exact actual-deployment mode receipt",
     }
-    optional_receipt_expression = "continue-on-error: ${{ inputs.mode != 'deploy' }}"
+    optional_receipt_expression = (
+        "continue-on-error: ${{ inputs.mode == 'recovery-deploy' || "
+        "(inputs.mode == 'baseline-reconcile' "
+        "&& steps.production_deploy.outputs.deployed_source_sha == '') }}"
+    )
     optional_timing_diagnostics = {
         "Assemble source-bound release timing evidence",
         "Upload private release timing evidence",
@@ -1242,7 +1502,9 @@ def _production_secret_scope_issues(production_text: str) -> list[str]:
         name = name_match.group(1)
         if name in conditionally_optional_receipts:
             if optional_receipt_expression not in step:
-                issues.append(f"{name} must be required for deploy and best-effort only outside deploy mode")
+                issues.append(
+                    f"{name} must fail closed for deploy and app-bearing baseline reconciliation"
+                )
         elif name in optional_timing_diagnostics:
             if "continue-on-error: true" not in step:
                 issues.append(f"{name} must remain diagnostic and best-effort")
@@ -1850,7 +2112,7 @@ def _backend_workflow_issues(security_text: str) -> list[str]:
         if re.search(r"^\s{4,}retries?\s*:", block, re.IGNORECASE | re.MULTILINE):
             issues.append(f"backend job {job_id} must not retry component execution")
         for contour in contours:
-            if block.count(f"platform_verify.py {contour}") != 1:
+            if extract_gate_invocations(block).count(contour) != 1:
                 issues.append(
                     f"backend job {job_id} must invoke {contour} exactly once"
                 )
@@ -2187,6 +2449,33 @@ def release_runtime_workflow_issues(security_text: str) -> list[str]:
     if not fixture or not real:
         return issues
 
+    try:
+        workflow_document = yaml.safe_load(security_text)
+    except yaml.YAMLError:
+        workflow_document = None
+    jobs_document = (
+        workflow_document.get("jobs")
+        if isinstance(workflow_document, dict)
+        else None
+    )
+    real_document = (
+        jobs_document.get("release-runtime-real")
+        if isinstance(jobs_document, dict)
+        else None
+    )
+    if not isinstance(real_document, dict):
+        real_steps: list[dict[str, object]] = []
+        issues.append("release-runtime-real must parse as one bounded YAML job")
+    else:
+        if real_document.get("permissions") != {"contents": "read"}:
+            issues.append("release-runtime-real must retain contents: read-only permissions")
+        raw_steps = real_document.get("steps")
+        if not isinstance(raw_steps, list) or not all(isinstance(step, dict) for step in raw_steps):
+            real_steps = []
+            issues.append("release-runtime-real must expose parseable ordered steps")
+        else:
+            real_steps = raw_steps
+
     if "name: Conditional release runtime fixture" not in fixture:
         issues.append("release-runtime must remain the fixture job")
     fixture_needs = _workflow_job_needs(fixture)
@@ -2352,23 +2641,74 @@ def release_runtime_workflow_issues(security_text: str) -> list[str]:
         issues.append("canonical release builder must emit machine-readable phases")
     if "secrets." in real or "PROD_SSH_" in real or "SSH_PRIVATE_KEY" in real:
         issues.append("release-runtime-real must not receive production credentials")
-    projection_upload = (
-        "      - name: Upload evidence-only release size projection\n"
-        "        if: ${{ success() }}\n"
-        "        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0\n"
-        "        with:\n"
-        "          name: platform-release-size-${{ github.run_id }}-${{ github.run_attempt }}\n"
-        "          path: ${{ steps.real-runtime-build.outputs.projection_path }}\n"
-        "          if-no-files-found: error\n"
-        "          retention-days: 14\n"
+    upload_steps = [
+        step for step in real_steps
+        if isinstance(step.get("uses"), str)
+        and step["uses"].startswith("actions/upload-artifact@")
+    ]
+    reuse_upload = {
+        "name": "Upload canonical immutable release reuse input",
+        "if": "${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/dev' }}",
+        "uses": "actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f",
+        "with": {
+            "name": "platform-release-reuse-${{ github.run_id }}-${{ github.run_attempt }}",
+            "path": "\n".join((
+                "${{ steps.real-runtime-build.outputs.reuse_archive_path }}",
+                "${{ steps.real-runtime-build.outputs.reuse_checksum_path }}",
+                "${{ steps.reuse-manifest.outputs.manifest_path }}",
+            )) + "\n",
+            "if-no-files-found": "error",
+            "compression-level": 0,
+            "retention-days": 14,
+        },
+    }
+    projection_upload = {
+        "name": "Upload evidence-only release size projection",
+        "if": "${{ success() }}",
+        "uses": "actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f",
+        "with": {
+            "name": "platform-release-size-${{ github.run_id }}-${{ github.run_attempt }}",
+            "path": "${{ steps.real-runtime-build.outputs.projection_path }}",
+            "if-no-files-found": "error",
+            "retention-days": 14,
+        },
+    }
+    if upload_steps != [reuse_upload, projection_upload]:
+        issues.append(
+            "release-runtime-real may publish only the exact dev-push release reuse input and size projection"
+        )
+    expected_reuse_step_order = (
+        "Run canonical immutable release builder on trusted dev",
+        "Create source-bound canonical release reuse manifest",
+        "Upload canonical immutable release reuse input",
     )
-    upload_steps = tuple(
-        step.rstrip("\n")
-        for step in _workflow_step_blocks(real)
-        if "actions/upload-artifact@" in step
-    )
-    if upload_steps != (projection_upload.rstrip("\n"),) or "actions/attest-build-provenance@" in real:
-        issues.append("release-runtime-real must not publish or attest an artifact")
+    step_positions = {
+        name: [index for index, step in enumerate(real_steps) if step.get("name") == name]
+        for name in expected_reuse_step_order
+    }
+    if any(len(positions) != 1 for positions in step_positions.values()) or [
+        positions[0] for positions in step_positions.values() if positions
+    ] != sorted(positions[0] for positions in step_positions.values() if positions):
+        issues.append(
+            "release-runtime-real reuse upload must follow the unique canonical builder and manifest proof"
+        )
+    if any(step.get("name") == "Prove production-slug archive equivalence" for step in real_steps):
+        issues.append("release-runtime-real must not repeat production-slug packaging or equivalence work")
+    if any(
+        marker in real
+        for marker in (
+            "platform-release-artifact-",
+            "RELEASE.provenance.json",
+            "gh release upload",
+            "gh api",
+            "/actions/artifacts",
+            "attest-build-provenance",
+            "attestations: write",
+            "id-token: write",
+            "statuses: write",
+        )
+    ):
+        issues.append("release-runtime-real must not publish or attest any other artifact")
     if "GITHUB_WORKSPACE/platform/dist/releases" in real or "/root/old_sparky" in real:
         issues.append("release-runtime-real must use task-owned output, not production paths")
     if "platform_build_live_qa_runtime.py" in real_step:
@@ -2577,6 +2917,7 @@ def collect_issues() -> list[str]:
         issues.append("platform-security.yml must publish a machine-readable summary")
     issues.extend(_checkout_credential_issues("platform-security.yml", security_text))
     issues.extend(_ci_dependency_issues(security_text))
+    issues.extend(early_change_order_workflow_issues(security_text))
     invocations = extract_gate_invocations(security_text)
     missing = sorted(set(CI_GATE_IDS) - set(invocations))
     if missing:

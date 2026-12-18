@@ -291,6 +291,7 @@ KNOWN_TEST_MODULES = frozenset(
     test_platform_backup_success_guard
     test_platform_bracket_graph_api
     test_platform_candidate_acceptance_receipt
+    test_platform_candidate_acceptance_parallel_contract
     test_platform_candidate_baseline
     test_platform_candidate_deploy_lifecycle
     test_platform_candidate_nginx_rendered_integration
@@ -408,6 +409,7 @@ KNOWN_TEST_MODULES = frozenset(
     test_platform_release_build_diagnostics
     test_platform_release_build_contract
     test_platform_release_capture_probe
+    test_platform_release_chain_timing
     test_platform_release_recovery_boundaries
     test_platform_release_retention
     test_platform_release_systemd_state
@@ -551,6 +553,7 @@ TOOL_MODULES = frozenset(
         "test_platform_p12_installed_tools",
         "test_platform_p12_sidecar_disposition",
         "test_platform_candidate_baseline",
+        "test_platform_candidate_acceptance_parallel_contract",
         "test_platform_candidate_workflow_contract",
         "test_platform_cdn_check",
         "test_platform_cleanup_orphaned_integration",
@@ -590,6 +593,7 @@ TOOL_MODULES = frozenset(
         "test_platform_r2_smoke",
         "test_platform_release_active_artifact_proof",
         "test_platform_release_capture_probe",
+        "test_platform_release_chain_timing",
         "test_platform_secret_artifact_boundary",
         "test_platform_secret_scan",
         "test_platform_secret_job_isolation",
@@ -760,12 +764,12 @@ TEST_CONTOUR_OVERRIDES: Mapping[tuple[str, str, str], str] = {
 # the sorted current IDs to these digests; a new test therefore needs an
 # explicit catalog update instead of silently inheriting a module default.
 EXPECTED_SNAPSHOT: Mapping[str, object] = {
-    "module_count": 191,
-    "module_digest": "e35c317c3f2135e1f40b2360b3483052f89b21232cdd6cdb0805e417b61cd36a",
-    "test_count": 2773,
-    "test_id_digest": "dddfe870796a7fd2c53e372a39bd23cb42c23d7f4231025af1654d9dd51ea1a6",
-    "backend_test_count": 2686,
-    "backend_test_id_digest": "d5da6b0dd17ee7ee321876ae95357f94063eadb0311d537b59d812f594666c57",
+    "module_count": 193,
+    "module_digest": "c95b3b95641954924c3387bcb95f63c3f6f7e77a977696b671cc11a714858ae1",
+    "test_count": 2803,
+    "test_id_digest": "3cd680de9e9471abbd66f608693c71b50160618c79f7f38b32da0bcc858bf0f7",
+    "backend_test_count": 2716,
+    "backend_test_id_digest": "7f2a0369ef5f1671b56c157683d41bd3528397034b98be5f7f2241111cf44954",
     "verification_test_count": 87,
     "verification_test_id_digest": "47c41a025e2e7ba98841f485f0953bd478310cf37b5cf9b687e12742c232314f",
     "verification_classifier_test_count": 46,
@@ -779,9 +783,9 @@ EXPECTED_SNAPSHOT: Mapping[str, object] = {
 # registry so a future owner change must explain itself in the same change.
 CONTOUR_RATIONALE: Mapping[str, str] = {
     "backend-unit": "pure unit/domain/backend behavior without external operator resources",
-    "backend-tool-contract": "hermetic repository tools, backup restore diagnostics, source-bound artifact proofs, read-only release-capture diagnostics and source-only recovery route contracts without root-owned host state",
+    "backend-tool-contract": "hermetic repository tools, backup restore diagnostics, source-bound artifact proofs, read-only release capture and chain timing diagnostics, sealed candidate acceptance handoff contracts, and source-only recovery route contracts without root-owned host state",
     "backend-integration": "PostgreSQL/Redis workflows and concurrency behavior",
-    "backend-privileged": "root/service-identity, release/install/systemd, artifact ownership, privileged wrappers, candidate transaction ordering, root-owned candidate acceptance receipts, isolated Nginx public-gate and C-rendered application-vhost integration with fail-closed Nginx/OpenSSL prerequisites, verified ephemeral scratch PostgreSQL diagnostics, root-owned API plan-directory permission fixtures, API/worker service-recovery fixtures and exact candidate service identity checks",
+    "backend-privileged": "root/service-identity, release/install/systemd, artifact ownership, privileged wrappers, candidate transaction ordering, root-owned candidate acceptance receipts, canonical release archive reuse producer and equivalence proofs, isolated Nginx public-gate and C-rendered application-vhost integration with fail-closed Nginx/OpenSSL prerequisites, verified ephemeral scratch PostgreSQL diagnostics, root-owned API plan-directory permission fixtures, API/worker service-recovery fixtures and exact candidate service identity checks",
     "performance-contract": "deterministic load, observer and acceptance contracts",
     VERIFICATION_CONTOUR: "registry, workflow and profile ownership self-tests",
 }
@@ -793,10 +797,10 @@ EXPECTED_CONTOUR_SNAPSHOT: Mapping[str, Mapping[str, object]] = {
         "test_id_digest": "a27b5493471bbd599cce8425b1270c87f602966695b5e474cb95bdd29d8d0ab9",
     },
     "backend-tool-contract": {
-        "module_count": 62,
-        "module_digest": "8d327b5b8c9d52a0ac96a174839bdbd789966145ac4ab01ce7ba22fc7fc09bc4",
-        "test_count": 823,
-        "test_id_digest": "a3d6a6ab1267dd514941c1502466becfc3a3518071d4cf314445fd41d29afd17",
+        "module_count": 64,
+        "module_digest": "b6a8252a32a227e0ef2bd7e12ec31e715e208f65caa554f9b764ec910b2d6aae",
+        "test_count": 848,
+        "test_id_digest": "b67a6efb009d5c2233eaa7db302190e2aa91cd63d4e9da2a705c8b2c489a7b74",
     },
     "backend-integration": {
         "module_count": 43,
@@ -807,8 +811,8 @@ EXPECTED_CONTOUR_SNAPSHOT: Mapping[str, Mapping[str, object]] = {
     "backend-privileged": {
         "module_count": 35,
         "module_digest": "f2f29e4f33abadb314ec5d8d4b4b7ec274acf84526994d694d05282330e6d742",
-        "test_count": 893,
-        "test_id_digest": "34aeb57c6002b92d0f8de297cf8b28810ab807927116910f864a8aa8598f9b5e",
+        "test_count": 898,
+        "test_id_digest": "7e3e397787be8709ac39769dfa2ef47e280aa7af6f534db248c5b1e5f2fce94c",
     },
     "performance-contract": {
         "module_count": 13,

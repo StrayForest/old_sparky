@@ -14,6 +14,12 @@ inputs:
     required: true
   platform-web-next-compression:
     required: true
+  workflow-mode:
+    description: Production operation mode selected by the validated workflow dispatch.
+    required: true
+  reuse-required:
+    description: Whether the validated source route requires the exact Security release artifact.
+    required: true
 outputs:
   artifact-id:
     description: Exact uploaded artifact ID.
@@ -85,6 +91,9 @@ runs:
         CLASSIFIER_RUN_ID: ${{ inputs.classifier-run-id }}
         CLASSIFIER_RUN_ATTEMPT: ${{ inputs.classifier-run-attempt }}
         PLATFORM_WEB_NEXT_COMPRESSION: ${{ inputs.platform-web-next-compression }}
+        WORKFLOW_MODE: ${{ inputs.workflow-mode }}
+        REUSE_REQUIRED: ${{ inputs.reuse-required }}
+        GH_TOKEN: ${{ github.token }}
         PLATFORM_RELEASE_BUILDER_ACTION_PATH: ${{ github.action_path }}
       run: bash "$PLATFORM_RELEASE_BUILDER_ACTION_PATH/build.sh"
     - name: Publish immutable release artifact
@@ -98,5 +107,29 @@ runs:
     - name: Remove candidate build tree
       if: ${{ always() }}
       shell: bash
+      env:
+        CLASSIFIER_RUN_ID: ${{ inputs.classifier-run-id }}
+        CLASSIFIER_RUN_ATTEMPT: ${{ inputs.classifier-run-attempt }}
       run: |
+        set -euo pipefail
         rm -rf -- "$GITHUB_WORKSPACE/ci-release" "$GITHUB_WORKSPACE/target-source" "$RUNNER_TEMP/deploy-input"
+        if [[ "$CLASSIFIER_RUN_ID" =~ ^[1-9][0-9]{0,31}$ \
+          && "$CLASSIFIER_RUN_ATTEMPT" =~ ^[1-9][0-9]{0,31}$ ]]; then
+          reuse_dir="$RUNNER_TEMP/platform-release-reuse-${CLASSIFIER_RUN_ID}-${CLASSIFIER_RUN_ATTEMPT}"
+          if [[ -e "$reuse_dir" || -L "$reuse_dir" ]]; then
+            [[ -d "$reuse_dir" && ! -L "$reuse_dir" ]]
+            [[ "$(stat -c '%u:%a:%h:%F' -- "$reuse_dir")" == "$(id -u):700:2:directory" ]]
+            shopt -s nullglob
+            members=("$reuse_dir"/*)
+            (( ${#members[@]} <= 4 ))
+            for path in "${members[@]}"; do
+              name="$(basename -- "$path")"
+              [[ "$name" == reuse-manifest.json || "$name" == source-artifact-identity.json \
+                || "$name" =~ ^gha-runtime-${CLASSIFIER_RUN_ID}-${CLASSIFIER_RUN_ATTEMPT}-[0-9]{8}T[0-9]{6}Z\.tar\.gz(\.sha256)?$ ]]
+              [[ -f "$path" && ! -L "$path" ]]
+              [[ "$(stat -c '%u:%a:%h:%F' -- "$path")" == "$(id -u):600:1:regular file" ]]
+              rm -- "$path"
+            done
+            rmdir -- "$reuse_dir"
+          fi
+        fi

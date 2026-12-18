@@ -121,6 +121,7 @@ from tools.platform_verify_contract import (
     action_pin_issues,
     collect_issues,
     _ci_dependency_issues,
+    early_change_order_workflow_issues,
     extract_gate_invocations,
     host_tools_pin_verification_issues,
     release_runtime_workflow_issues,
@@ -731,6 +732,9 @@ class PlatformVerificationContractTests(unittest.TestCase):
                 self.assertTrue(summary["execution_complete"])
                 self.assertEqual(summary["failures"], failure_count)
                 self.assertEqual(summary["errors"], error_count)
+                first_failure_ms = summary["first_failure_elapsed_ms"]
+                self.assertIsInstance(first_failure_ms, (int, float))
+                self.assertGreaterEqual(first_failure_ms, 0)
                 timings = summary["timings"]
                 self.assertEqual(len(timings), 1)
                 self.assertEqual(timings[0]["test_id"], parent_id)
@@ -3233,6 +3237,13 @@ except lock.VerificationLockError as exc:
         self.assertIn('IFS=, read -r -a projects <<< "${PLATFORM_WEB_HERMETIC_EXPECTED_PROJECTS:-}"', web_ci)
         self.assertIn("smoke projects must come from the fixed runner environment", web_ci)
         self.assertIn('RUN_ID="oldsparky-web-hermetic-ci-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}-${BASHPID}"', web_ci)
+        candidate_contract = '"$TOOLS_DIR/platform_node.sh" "$WEB_ROOT/tests/candidate-release/candidate-qa-reporter-contract.cjs"'
+        self.assertEqual(web_ci.count(candidate_contract), 1)
+        self.assertIn('if [[ "$MODE" == "build" || "$MODE" == "core" ]]; then\n  ' + candidate_contract + '\nfi', web_ci)
+        self.assertLess(web_ci.index(candidate_contract), web_ci.index('case "$MODE" in'))
+        self.assertLess(web_ci.index(candidate_contract), web_ci.index('timed build "$TOOLS_DIR/platform_web_npm.sh" run build'))
+        self.assertLess(web_ci.index(candidate_contract), web_ci.index('"$TOOLS_DIR/platform_web_hermetic_artifact.py" verify'))
+        self.assertLess(web_ci.index(candidate_contract), web_ci.index('"$TOOLS_DIR/platform_web_hermetic_browsers.py"'))
         self.assertIn('PLATFORM_WEB_HERMETIC_STATIC_DIR="$BUILD_DIR/static"', web_ci)
         smoke_spec = (Path(__file__).resolve().parents[1] / "apps" / "platform_web" / "tests" / "smoke" / "frontend-audit-regressions.spec.ts").read_text(encoding="utf-8")
         self.assertIn('process.env.PLATFORM_WEB_HERMETIC_STATIC_DIR', smoke_spec)
@@ -3806,6 +3817,39 @@ except lock.VerificationLockError as exc:
             / ".github/workflows/platform-production-autodeploy.yml"
         ).read_text(encoding="utf-8")
         self.assertEqual(source_bound_backup_dispatch_issues(autodeploy), [])
+        wrong_child_output_id = autodeploy.replace(
+            "        id: dispatch-child\n",
+            "        id: unexpected-child\n",
+            1,
+        )
+        self.assertTrue(
+            any(
+                "production dispatch step must use only the exact child-output id" in issue
+                for issue in source_bound_backup_dispatch_issues(wrong_child_output_id)
+            )
+        )
+        missing_returned_child_id = autodeploy.replace(
+            "--return-dispatch-id \"$dispatch_response\"",
+            "--confirm-dispatch-response \"$dispatch_response\"",
+            1,
+        )
+        self.assertTrue(
+            any(
+                "production dispatch must guard before POST and validate the returned child ID" in issue
+                for issue in source_bound_backup_dispatch_issues(missing_returned_child_id)
+            )
+        )
+        uncertain_report_claims_no_child = autodeploy.replace(
+            "Dispatch outcome may be uncertain. Reconcile the exact-SHA workflow-run list before any retry.",
+            "no child was dispatched after an uncertain response.",
+            1,
+        )
+        self.assertTrue(
+            any(
+                "auto-deploy summary must report only the returned child ID or an uncertain outcome" in issue
+                for issue in source_bound_backup_dispatch_issues(uncertain_report_claims_no_child)
+            )
+        )
         backup_job_start = autodeploy.index("  backup-proof:\n")
         guard_start = autodeploy.index(
             "      - name: Verify exact source-bound restore-verified backup",
@@ -3942,6 +3986,68 @@ except lock.VerificationLockError as exc:
         for index, malformed in enumerate(mutations):
             with self.subTest(mutation=index):
                 self.assertTrue(source_bound_backup_dispatch_issues(malformed))
+        ensure_start = autodeploy.index(
+            "      - name: Start or reuse the exact source-bound backup create\n"
+        )
+        ensure_end = autodeploy.index("\n      - name:", ensure_start + 1)
+        ensure_step = autodeploy[ensure_start:ensure_end]
+        for label, replacement in (
+            (
+                "extra source environment",
+                ensure_step.replace(
+                    "          TARGET_SHA: ${{ github.event.workflow_run.head_sha }}\n",
+                    "          TARGET_SHA: ${{ github.event.workflow_run.head_sha }}\n"
+                    "          SOURCE_RUN_COMPLETED_AT: ${{ github.event.workflow_run.completed_at }}\n",
+                    1,
+                ),
+            ),
+            (
+                "unconditional route",
+                ensure_step.replace("steps.gate.outputs.deploy == 'true'", "always()", 1),
+            ),
+            (
+                "masked failure",
+                ensure_step.replace(
+                    "        id: ensure-backup-create\n",
+                    "        id: ensure-backup-create\n        continue-on-error: true\n",
+                    1,
+                ),
+            ),
+            (
+                "alternate create command",
+                ensure_step.replace("ensure-create", "ensure-create || true", 1),
+            ),
+        ):
+            altered = autodeploy.replace(ensure_step, replacement, 1)
+            with self.subTest(backup_create_step=label):
+                self.assertTrue(
+                    any(
+                        "source dispatch backup create-or-reuse must use exact route gate" in issue
+                        for issue in source_bound_backup_dispatch_issues(altered)
+                    )
+                )
+        duplicated_ensure_step = autodeploy.replace(
+            ensure_step,
+            ensure_step + ensure_step,
+            1,
+        )
+        self.assertTrue(
+            any(
+                "exactly one gated backup create-or-reuse step" in issue
+                for issue in source_bound_backup_dispatch_issues(duplicated_ensure_step)
+            )
+        )
+        writable_dispatch_permissions = autodeploy.replace(
+            "    permissions:\n      actions: write\n      contents: read\n      statuses: read\n",
+            "    permissions:\n      actions: write\n      contents: read\n      statuses: write\n",
+            1,
+        )
+        self.assertTrue(
+            any(
+                "exact workflow-dispatch and provenance permissions" in issue
+                for issue in source_bound_backup_dispatch_issues(writable_dispatch_permissions)
+            )
+        )
         dispatch_end = autodeploy.index("\n      - name: Auto-deploy dispatch summary", dispatch_start)
         dispatch_step = autodeploy[dispatch_start:dispatch_end]
         moved_dispatch = autodeploy[:dispatch_start] + autodeploy[dispatch_end:]
@@ -3960,6 +4066,22 @@ except lock.VerificationLockError as exc:
         )
         workflow_text = SECURITY_WORKFLOW.read_text(encoding="utf-8")
         self.assertEqual(_backend_workflow_issues(workflow_text), [])
+        self.assertEqual(early_change_order_workflow_issues(workflow_text), [])
+        verification_start = workflow_text.index("\n  verification-contract:")
+        changed_verification_job = workflow_text[:verification_start] + workflow_text[
+            verification_start:
+        ].replace(
+            "artifact-ids: ${{ needs.classifier.outputs.route_artifact_id }}",
+            "artifact-ids: 12345",
+            1,
+        )
+        self.assertTrue(
+            any(
+                "verification-contract classifier artifact download is not source-bound"
+                in issue
+                for issue in early_change_order_workflow_issues(changed_verification_job)
+            )
+        )
         privileged_match = re.search(
             r"^  backend-privileged:\n(?P<block>.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)",
             workflow_text,
@@ -4295,8 +4417,124 @@ except lock.VerificationLockError as exc:
         )
         self.assertTrue(
             any(
-                "must not publish" in issue
+                "may publish only" in issue
                 for issue in release_runtime_workflow_issues(release_publishing)
+            )
+        )
+        reuse_upload_step = (
+            "      - name: Upload canonical immutable release reuse input\n"
+            "        if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/dev' }}\n"
+            "        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0\n"
+            "        with:\n"
+            "          name: platform-release-reuse-${{ github.run_id }}-${{ github.run_attempt }}\n"
+            "          path: |\n"
+            "            ${{ steps.real-runtime-build.outputs.reuse_archive_path }}\n"
+            "            ${{ steps.real-runtime-build.outputs.reuse_checksum_path }}\n"
+            "            ${{ steps.reuse-manifest.outputs.manifest_path }}\n"
+            "          if-no-files-found: error\n"
+            "          compression-level: 0\n"
+            "          retention-days: 14\n"
+        )
+        self.assertEqual(workflow_text.count(reuse_upload_step), 1)
+        for label, replacement in (
+            (
+                "unbound artifact name",
+                reuse_upload_step.replace(
+                    "platform-release-reuse-${{ github.run_id }}-${{ github.run_attempt }}",
+                    "platform-release-reuse-latest",
+                    1,
+                ),
+            ),
+            (
+                "arbitrary archive payload",
+                reuse_upload_step.replace(
+                    "${{ steps.real-runtime-build.outputs.reuse_archive_path }}",
+                    "${{ github.workspace }}/release.tar.gz",
+                    1,
+                ),
+            ),
+            (
+                "missing checksum",
+                reuse_upload_step.replace(
+                    "            ${{ steps.real-runtime-build.outputs.reuse_checksum_path }}\n",
+                    "",
+                    1,
+                ),
+            ),
+            (
+                "unbound manifest path",
+                reuse_upload_step.replace(
+                    "${{ steps.reuse-manifest.outputs.manifest_path }}",
+                    "${{ github.workspace }}/reuse-manifest.json",
+                    1,
+                ),
+            ),
+            (
+                "pull request upload",
+                reuse_upload_step.replace(
+                    "github.event_name == 'push' && github.ref == 'refs/heads/dev'",
+                    "github.event_name == 'pull_request'",
+                    1,
+                ),
+            ),
+            (
+                "missing success guard",
+                reuse_upload_step.replace("success() && ", "", 1),
+            ),
+            (
+                "compressed input",
+                reuse_upload_step.replace("compression-level: 0", "compression-level: 6", 1),
+            ),
+            (
+                "extended retention",
+                reuse_upload_step.replace("retention-days: 14", "retention-days: 90", 1),
+            ),
+        ):
+            altered = workflow_text.replace(reuse_upload_step, replacement, 1)
+            with self.subTest(release_reuse_upload=label):
+                self.assertTrue(
+                    any(
+                        "may publish only" in issue
+                        for issue in release_runtime_workflow_issues(altered)
+                    )
+                )
+        duplicated_reuse_upload = workflow_text.replace(
+            reuse_upload_step,
+            reuse_upload_step + reuse_upload_step,
+            1,
+        )
+        self.assertTrue(
+            any(
+                "may publish only" in issue
+                for issue in release_runtime_workflow_issues(duplicated_reuse_upload)
+            )
+        )
+        upload_before_manifest = workflow_text.replace(
+            reuse_upload_step + "\n",
+            "",
+            1,
+        ).replace(
+            "      - name: Create source-bound canonical release reuse manifest",
+            reuse_upload_step + "\n      - name: Create source-bound canonical release reuse manifest",
+            1,
+        )
+        self.assertTrue(
+            any(
+                "must follow the unique canonical builder and manifest proof" in issue
+                for issue in release_runtime_workflow_issues(upload_before_manifest)
+            )
+        )
+        obsolete_security_repack = workflow_text.replace(
+            "      - name: Upload canonical immutable release reuse input",
+            "      - name: Prove production-slug archive equivalence\n"
+            "        run: platform_release_reuse.py compare\n"
+            "      - name: Upload canonical immutable release reuse input",
+            1,
+        )
+        self.assertTrue(
+            any(
+                "must not repeat production-slug packaging or equivalence" in issue
+                for issue in release_runtime_workflow_issues(obsolete_security_repack)
             )
         )
         projection_upload_step = (
@@ -4361,7 +4599,7 @@ except lock.VerificationLockError as exc:
             with self.subTest(release_projection_upload=label):
                 self.assertTrue(
                     any(
-                        "must not publish" in issue
+                        "may publish only" in issue
                         for issue in release_runtime_workflow_issues(altered)
                     )
                 )
@@ -4458,7 +4696,11 @@ except lock.VerificationLockError as exc:
                     for issue in _production_secret_scope_issues(workflow_with_optional_deploy)
                 )
             )
-        receipt_optional_expression = "continue-on-error: ${{ inputs.mode != 'deploy' }}"
+        receipt_optional_expression = (
+            "continue-on-error: ${{ inputs.mode == 'recovery-deploy' || "
+            "(inputs.mode == 'baseline-reconcile' "
+            "&& steps.production_deploy.outputs.deployed_source_sha == '') }}"
+        )
         for receipt_name in (
             "Create exact actual-deployment mode receipt",
             "Upload exact actual-deployment mode receipt",
@@ -4466,15 +4708,30 @@ except lock.VerificationLockError as exc:
             receipt_start = production_text.index(f"      - name: {receipt_name}\n")
             receipt_end = production_text.index("\n      - name:", receipt_start + 1)
             receipt_step = production_text[receipt_start:receipt_end]
-            invalid_receipt_step = receipt_step.replace(receipt_optional_expression, "continue-on-error: true", 1)
-            altered = production_text.replace(receipt_step, invalid_receipt_step, 1)
-            with self.subTest(actual_deployment_receipt=receipt_name):
-                self.assertTrue(
-                    any(
-                        f"{receipt_name} must be required for deploy and best-effort only outside deploy mode" in issue
-                        for issue in _production_secret_scope_issues(altered)
-                    )
+            for label, invalid_expression in (
+                ("all modes best-effort", "continue-on-error: true"),
+                (
+                    "deploy best-effort",
+                    "continue-on-error: ${{ inputs.mode == 'deploy' }}",
+                ),
+                (
+                    "app-bearing baseline best-effort",
+                    receipt_optional_expression.replace("deployed_source_sha == ''", "deployed_source_sha != ''", 1),
+                ),
+            ):
+                invalid_receipt_step = receipt_step.replace(
+                    receipt_optional_expression,
+                    invalid_expression,
+                    1,
                 )
+                altered = production_text.replace(receipt_step, invalid_receipt_step, 1)
+                with self.subTest(actual_deployment_receipt=receipt_name, mode=label):
+                    self.assertTrue(
+                        any(
+                            f"{receipt_name} must fail closed for deploy and app-bearing baseline reconciliation" in issue
+                            for issue in _production_secret_scope_issues(altered)
+                        )
+                    )
         reconciliation_start = production_text.index(
             "      - name: Upload opened-release reconciliation evidence\n"
         )
@@ -4904,10 +5161,12 @@ except lock.VerificationLockError as exc:
         text = """
           run: python3 platform/tools/platform_verify.py backend
           run: python3 platform/tools/platform_verify.py no-such-gate
+          run: python3 tools/platform_early_change_checks.py --contour verification-contract \\
+            --manifest route.json
         """
         self.assertEqual(
             extract_gate_invocations(text),
-            ["backend", "no-such-gate"],
+            ["backend", "no-such-gate", "verification-contract"],
         )
         runtime_ids = set(RELEASE_RUNTIME_TEST_IDS)
         self.assertEqual(len(runtime_ids), 14)

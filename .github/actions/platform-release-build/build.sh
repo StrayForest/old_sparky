@@ -1,4 +1,12 @@
 set -euo pipefail
+case "${REUSE_REQUIRED:-false}" in
+  true|false) ;;
+  *) echo "Validated release reuse route is malformed." >&2; exit 1 ;;
+esac
+case "${WORKFLOW_MODE:-}" in
+  deploy|baseline-reconcile|recovery-deploy) ;;
+  *) echo "Production release builder mode is malformed." >&2; exit 1 ;;
+esac
 ci_build_root=/root/old_sparky
 sudo rm -rf -- "$ci_build_root"
 sudo install -d -o root -g root -m 0755 "$ci_build_root"
@@ -90,6 +98,49 @@ if (
 print(release_slug)
 PY
 )"
+reuse_builder_args=()
+if [[ "$REUSE_REQUIRED" == true ]]; then
+  if [[ ( "$WORKFLOW_MODE" != deploy && "$WORKFLOW_MODE" != baseline-reconcile ) \
+    || "$WEB_COMPRESSION" != enabled || "$PLATFORM_WEB_NEXT_COMPRESSION" != true \
+    || "$GITHUB_REPOSITORY" != StrayForest/old_sparky \
+    || "$GITHUB_REF" != refs/heads/dev || "$GITHUB_SHA" != "$TARGET_SHA" \
+    || ! "$CLASSIFIER_RUN_ID" =~ ^[1-9][0-9]{0,31}$ \
+    || ! "$CLASSIFIER_RUN_ATTEMPT" =~ ^[1-9][0-9]{0,31}$ || -z "${GH_TOKEN:-}" ]]; then
+    echo "Canonical release reuse is incompatible with this dispatch." >&2
+    exit 1
+  fi
+  reuse_source_dir="$RUNNER_TEMP/platform-release-reuse-${CLASSIFIER_RUN_ID}-${CLASSIFIER_RUN_ATTEMPT}"
+  [[ ! -e "$reuse_source_dir" && ! -L "$reuse_source_dir" ]]
+  /usr/bin/python3 -I \
+    "$GITHUB_WORKSPACE/target-source/platform/tools/platform_security_release_reuse.py" fetch \
+    --repository "$GITHUB_REPOSITORY" --run-id "$CLASSIFIER_RUN_ID" \
+    --run-attempt "$CLASSIFIER_RUN_ATTEMPT" --source-sha "$TARGET_SHA" \
+    --output-dir "$reuse_source_dir" --github-output "$GITHUB_OUTPUT"
+  [[ "$(stat -c '%u:%a:%h:%F' -- "$reuse_source_dir")" == "$(id -u):700:2:directory" ]]
+  reuse_archives=("$reuse_source_dir"/gha-runtime-"$CLASSIFIER_RUN_ID"-"$CLASSIFIER_RUN_ATTEMPT"-*.tar.gz)
+  (( ${#reuse_archives[@]} == 1 ))
+  reuse_source_archive="${reuse_archives[0]}"
+  reuse_source_slug="$(basename -- "$reuse_source_archive" .tar.gz)"
+  [[ "$reuse_source_slug" =~ ^gha-runtime-${CLASSIFIER_RUN_ID}-${CLASSIFIER_RUN_ATTEMPT}-[0-9]{8}T[0-9]{6}Z$ ]]
+  reuse_source_checksum="$reuse_source_archive.sha256"
+  reuse_source_manifest="$reuse_source_dir/reuse-manifest.json"
+  [[ -f "$reuse_source_archive" && ! -L "$reuse_source_archive" ]]
+  [[ -f "$reuse_source_checksum" && ! -L "$reuse_source_checksum" ]]
+  [[ -f "$reuse_source_manifest" && ! -L "$reuse_source_manifest" ]]
+  reuse_input="$ci_build_root/platform/dist/reuse-input"
+  sudo install -d -o root -g root -m 0700 "$reuse_input"
+  sudo install -o root -g root -m 0600 -- "$reuse_source_archive" "$reuse_input/$reuse_source_slug.tar.gz"
+  sudo install -o root -g root -m 0600 -- "$reuse_source_checksum" "$reuse_input/$reuse_source_slug.tar.gz.sha256"
+  sudo install -o root -g root -m 0600 -- "$reuse_source_manifest" "$reuse_input/reuse-manifest.json"
+  reuse_builder_args+=(
+    --reuse-artifact "$reuse_input/$reuse_source_slug.tar.gz"
+    --reuse-checksum "$reuse_input/$reuse_source_slug.tar.gz.sha256"
+    --reuse-manifest "$reuse_input/reuse-manifest.json"
+    --reuse-release-slug "$reuse_source_slug"
+    --reuse-security-run-id "$CLASSIFIER_RUN_ID"
+    --reuse-security-run-attempt "$CLASSIFIER_RUN_ATTEMPT"
+  )
+fi
 sudo env -i \
   HOME=/root \
   LANG=C.UTF-8 \
@@ -99,7 +150,7 @@ sudo env -i \
   PLATFORM_RELEASE_PYTHON="$root_runtime_python" \
   PLATFORM_RELEASE_OUTPUT_DIR="$ci_build_root/platform/dist/releases" \
   PLATFORM_WEB_NEXT_COMPRESSION="$PLATFORM_WEB_NEXT_COMPRESSION" \
-  "$ci_build_root/platform/tools/platform_build_release.sh" --release-slug "$release_slug"
+  "$ci_build_root/platform/tools/platform_build_release.sh" --release-slug "$release_slug" "${reuse_builder_args[@]}"
 release_archive="$(sudo find "$ci_build_root/platform/dist/releases" -maxdepth 1 -type f -name "${release_slug}.tar.gz" -print -quit)"
 test -n "$release_archive" || { echo "CI release artifact was not produced" >&2; exit 1; }
 release_checksum="${release_archive}.sha256"

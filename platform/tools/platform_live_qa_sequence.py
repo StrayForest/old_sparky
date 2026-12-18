@@ -27,7 +27,6 @@ from tools.platform_workflow_provenance import (  # noqa: E402
     DEPLOY_WORKFLOW_NAME,
     _expected_deployment_run_name,
     validate_deployment_event,
-    validate_workflow_run,
 )
 
 
@@ -56,6 +55,17 @@ DEPLOY_RECEIPT_FILE = "actual-deployment-receipt.json"
 HANDOFF_AUTH_KIND = "platform-postdeploy-live-qa-authorization"
 HANDOFF_AUTH_NAME_PREFIX = "platform-postdeploy-live-qa-authorization-"
 HANDOFF_AUTH_FILE = "dispatch-authorization.json"
+HANDOFF_RECEIPT_FIELDS = frozenset(
+    {
+        "actual_deployment_receipt_artifact_id",
+        "actual_deployment_receipt_artifact_digest",
+        "actual_deployment_receipt_sha256",
+        "actual_deployment_receipt_mode",
+        "actual_deployment_receipt_source_sha",
+        "actual_deployment_receipt_release_slug",
+    }
+)
+NORMAL_DEPLOYMENT_MODES = frozenset({"deploy", "baseline-reconcile"})
 CHILD_RECEIPT_PREFIX = "platform-postdeploy-live-qa-child-"
 CHILD_RECEIPT_FILE = "child-dispatch-receipt.json"
 SEQUENCE_JOB_NAME = "Validate deployment and run ordered live QA"
@@ -271,6 +281,7 @@ def validate_actual_deploy_receipt(
         or document.get("runner_sha") != source_sha
         or document.get("source_sha") != source_sha
         or SHA_RE.fullmatch(source_sha) is None
+        or not isinstance(document.get("mode"), str)
         or document.get("mode") not in {"deploy", "recovery-deploy", "baseline-reconcile"}
         or not isinstance(slug, str)
         or RELEASE_RE.fullmatch(slug) is None
@@ -278,6 +289,58 @@ def validate_actual_deploy_receipt(
     ):
         raise SequenceError("receipt", "receipt_identity_invalid")
     return str(document["mode"])
+
+
+def validate_handoff_receipt_identity(
+    document: object, *, target_sha: str
+) -> dict[str, str]:
+    if not isinstance(document, Mapping) or set(document) != HANDOFF_RECEIPT_FIELDS:
+        raise SequenceError("receipt", "receipt_identity_invalid")
+    artifact_id = document.get("actual_deployment_receipt_artifact_id")
+    artifact_digest = document.get("actual_deployment_receipt_artifact_digest")
+    receipt_sha = document.get("actual_deployment_receipt_sha256")
+    mode = document.get("actual_deployment_receipt_mode")
+    source_sha = document.get("actual_deployment_receipt_source_sha")
+    release_slug = document.get("actual_deployment_receipt_release_slug")
+    if (
+        not isinstance(artifact_id, str)
+        or RUN_RE.fullmatch(artifact_id) is None
+        or not isinstance(artifact_digest, str)
+        or re.fullmatch(r"sha256:[0-9a-f]{64}", artifact_digest) is None
+        or not isinstance(receipt_sha, str)
+        or HEX_RE.fullmatch(receipt_sha) is None
+        or not isinstance(mode, str)
+        or mode not in NORMAL_DEPLOYMENT_MODES
+        or not isinstance(source_sha, str)
+        or source_sha != target_sha
+        or SHA_RE.fullmatch(target_sha) is None
+        or not isinstance(release_slug, str)
+        or RELEASE_RE.fullmatch(release_slug) is None
+        or not release_slug.endswith(f"-{target_sha[:12]}")
+    ):
+        raise SequenceError("receipt", "receipt_identity_invalid")
+    return {key: str(document[key]) for key in HANDOFF_RECEIPT_FIELDS}
+
+
+def _authorization_receipt_identity(
+    document: Mapping[str, object],
+) -> dict[str, object]:
+    return {key: document.get(key) for key in HANDOFF_RECEIPT_FIELDS}
+
+
+def _receipt_identity_from_environment(
+    *, target_sha: str, expected_mode: str
+) -> dict[str, str]:
+    identity = {
+        key: os.environ.get(key, "") for key in HANDOFF_RECEIPT_FIELDS
+    }
+    try:
+        validated = validate_handoff_receipt_identity(identity, target_sha=target_sha)
+    except SequenceError:
+        raise SequenceError("handoff", "receipt_outputs_invalid") from None
+    if validated["actual_deployment_receipt_mode"] != expected_mode:
+        raise SequenceError("handoff", "receipt_outputs_invalid")
+    return validated
 
 
 def handoff_authorization_name(parent_id: int, attempt: int) -> str:
@@ -291,33 +354,49 @@ def validate_handoff_authorization(
     parent_run_id: int,
     parent_attempt: int,
     target_sha: str,
-    release_slug: str,
+    release_slug: str | None,
     sequence_run_id: int | None,
     sequence_attempt: int | None,
     sequence_workflow_id: int,
+    receipt_identity: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     keys = {
         "schema", "kind", "repository", "deploy_workflow_path",
-        "deploy_run_id", "deploy_run_attempt", "source_sha", "mode",
-        "release_slug", "sequence_workflow_path", "sequence_workflow_id",
+        "deploy_run_id", "deploy_run_attempt", *HANDOFF_RECEIPT_FIELDS,
+        "sequence_workflow_path", "sequence_workflow_id",
         "sequence_run_id", "sequence_run_attempt",
     }
     if not isinstance(document, Mapping) or set(document) != keys:
         raise SequenceError("authorization", "receipt_schema_invalid")
+    actual_receipt_identity = {
+        key: document.get(key) for key in HANDOFF_RECEIPT_FIELDS
+    }
+    try:
+        validated_receipt_identity = validate_handoff_receipt_identity(
+            actual_receipt_identity, target_sha=target_sha
+        )
+    except SequenceError:
+        raise SequenceError("authorization", "receipt_identity_invalid") from None
+    if receipt_identity is not None:
+        try:
+            expected_receipt_identity = validate_handoff_receipt_identity(
+                receipt_identity, target_sha=target_sha
+            )
+        except SequenceError:
+            raise SequenceError("authorization", "receipt_identity_invalid") from None
+        if validated_receipt_identity != expected_receipt_identity:
+            raise SequenceError("authorization", "receipt_identity_invalid")
     if (
         type(document.get("schema")) is not int
-        or document.get("schema") != 1
+        or document.get("schema") != 2
         or document.get("kind") != HANDOFF_AUTH_KIND
         or document.get("repository") != repository
         or document.get("deploy_workflow_path") != DEPLOY_WORKFLOW_PATH
         or document.get("deploy_run_id") != str(parent_run_id)
         or document.get("deploy_run_attempt") != str(parent_attempt)
-        or document.get("source_sha") != target_sha
-        or SHA_RE.fullmatch(target_sha) is None
-        or document.get("mode") != "deploy"
-        or document.get("release_slug") != release_slug
-        or RELEASE_RE.fullmatch(release_slug) is None
-        or not release_slug.endswith(f"-{target_sha[:12]}")
+        or (release_slug is not None and validated_receipt_identity[
+            "actual_deployment_receipt_release_slug"
+        ] != release_slug)
         or document.get("sequence_workflow_path") != SEQUENCER_WORKFLOW_PATH
         or type(document.get("sequence_workflow_id")) is not int
         or document.get("sequence_workflow_id") != sequence_workflow_id
@@ -479,8 +558,18 @@ class GitHubActions:
         validate_required_jobs(jobs, expected_jobs)
 
     def exact_deployment_receipt(
-        self, *, parent_id: int, attempt: int, target_sha: str
+        self,
+        *,
+        parent_id: int,
+        attempt: int,
+        target_sha: str,
+        expected_identity: Mapping[str, object] | None = None,
     ) -> dict[str, object]:
+        expected = (
+            validate_handoff_receipt_identity(expected_identity, target_sha=target_sha)
+            if expected_identity is not None
+            else None
+        )
         expected_name = f"{DEPLOY_RECEIPT_NAME_PREFIX}{parent_id}-{attempt}"
         payload = self.request(
             "GET", f"/actions/runs/{parent_id}/artifacts?per_page=100&page=1"
@@ -504,6 +593,12 @@ class GitHubActions:
             raise SequenceError("receipt", "artifact_missing_or_ambiguous")
         row = matches[0]
         artifact_id = _positive_id(row.get("id"), "receipt")
+        if (
+            expected is not None
+            and str(artifact_id)
+            != expected["actual_deployment_receipt_artifact_id"]
+        ):
+            raise SequenceError("receipt", "artifact_metadata_invalid")
         metadata = self.request("GET", f"/actions/artifacts/{artifact_id}")
         if not isinstance(metadata, Mapping):
             raise SequenceError("receipt", "artifact_metadata_invalid")
@@ -529,6 +624,11 @@ class GitHubActions:
             or row.get("id") != artifact_id
             or row.get("size_in_bytes") != size
             or row.get("digest") != digest
+            or (
+                expected is not None
+                and digest
+                != expected["actual_deployment_receipt_artifact_digest"]
+            )
         ):
             raise SequenceError("receipt", "artifact_metadata_invalid")
         archive_bytes = self.artifact_bytes(f"/actions/artifacts/{artifact_id}/zip")
@@ -565,11 +665,30 @@ class GitHubActions:
         )
         if not isinstance(document, dict):
             raise SequenceError("receipt", "receipt_schema_invalid")
-        return {**document, "verified_mode": mode}
+        identity = {
+            "actual_deployment_receipt_artifact_id": str(artifact_id),
+            "actual_deployment_receipt_artifact_digest": digest,
+            "actual_deployment_receipt_sha256": hashlib.sha256(raw).hexdigest(),
+            "actual_deployment_receipt_mode": mode,
+            "actual_deployment_receipt_source_sha": str(document["source_sha"]),
+            "actual_deployment_receipt_release_slug": str(document["release_slug"]),
+        }
+        if expected is not None and identity != expected:
+            raise SequenceError("receipt", "receipt_identity_invalid")
+        return {**document, **identity, "verified_mode": mode}
 
     def verify_parent_handoff_ready(
-        self, *, parent_id: int, attempt: int, target_sha: str
-    ) -> tuple[int, str]:
+        self,
+        *,
+        parent_id: int,
+        attempt: int,
+        target_sha: str,
+        expected_identity: Mapping[str, object],
+    ) -> tuple[int, dict[str, object]]:
+        expected = validate_handoff_receipt_identity(
+            expected_identity, target_sha=target_sha
+        )
+        expected_mode = expected["actual_deployment_receipt_mode"]
         workflow = self.request("GET", "/actions/workflows/platform-production-deploy.yml")
         workflow_id = validate_workflow(workflow, DEPLOY_WORKFLOW_PATH)
         run = self.request("GET", f"/actions/runs/{parent_id}")
@@ -590,8 +709,9 @@ class GitHubActions:
             or run.get("event") != "workflow_dispatch"
             or run.get("head_branch") != "dev"
             or run.get("head_sha") != target_sha
-            or run.get("name") != DEPLOY_WORKFLOW_NAME
-            or run_name != DEPLOY_WORKFLOW_NAME
+            or run.get("name") != run_name
+            or (expected_mode == "deploy" and run_name != DEPLOY_WORKFLOW_NAME)
+            or (expected_mode == "baseline-reconcile" and run_name == DEPLOY_WORKFLOW_NAME)
             or run.get("status") != "in_progress"
             or run.get("conclusion") is not None
         ):
@@ -622,13 +742,14 @@ class GitHubActions:
         ):
             raise SequenceError("handoff", "production_job_not_successful")
         receipt = self.exact_deployment_receipt(
-            parent_id=parent_id, attempt=attempt, target_sha=target_sha
+            parent_id=parent_id,
+            attempt=attempt,
+            target_sha=target_sha,
+            expected_identity=expected,
         )
-        if receipt.get("verified_mode") != "deploy":
-            raise SequenceSkipped("mode_not_normal_deploy")
         if self.current_dev_sha() != target_sha:
             raise SequenceError("handoff", "dev_head_mismatch")
-        return workflow_id, str(receipt["release_slug"])
+        return workflow_id, receipt
 
     def exact_handoff_authorization(
         self,
@@ -636,10 +757,11 @@ class GitHubActions:
         parent_id: int,
         attempt: int,
         target_sha: str,
-        release_slug: str,
+        release_slug: str | None,
         sequence_run_id: int | None,
         sequence_attempt: int | None,
         sequence_workflow_id: int,
+        receipt_identity: Mapping[str, object] | None = None,
         timeout_seconds: int = 300,
     ) -> dict[str, object]:
         expected_name = handoff_authorization_name(parent_id, attempt)
@@ -748,10 +870,17 @@ class GitHubActions:
             sequence_run_id=sequence_run_id,
             sequence_attempt=sequence_attempt,
             sequence_workflow_id=sequence_workflow_id,
+            receipt_identity=receipt_identity,
         )
 
     def wait_for_parent_success(
-        self, *, parent_id: int, attempt: int, target_sha: str, timeout_seconds: int = 300
+        self,
+        *,
+        parent_id: int,
+        attempt: int,
+        target_sha: str,
+        expected_mode: str,
+        timeout_seconds: int = 300,
     ) -> None:
         workflow = self.request("GET", "/actions/workflows/platform-production-deploy.yml")
         workflow_id = validate_workflow(workflow, DEPLOY_WORKFLOW_PATH)
@@ -775,8 +904,9 @@ class GitHubActions:
                 or run.get("event") != "workflow_dispatch"
                 or run.get("head_branch") != "dev"
                 or run.get("head_sha") != target_sha
-                or run.get("name") != DEPLOY_WORKFLOW_NAME
-                or run_name != DEPLOY_WORKFLOW_NAME
+                or run.get("name") != run_name
+                or (expected_mode == "deploy" and run_name != DEPLOY_WORKFLOW_NAME)
+                or (expected_mode == "baseline-reconcile" and run_name == DEPLOY_WORKFLOW_NAME)
             ):
                 raise SequenceError("parent", "run_identity_invalid")
             status = run.get("status")
@@ -900,31 +1030,23 @@ class GitHubActions:
         return document
 
     def verify_parent_deploy(
-        self, *, parent_id: int, attempt: int, target_sha: str
+        self,
+        *,
+        parent_id: int,
+        attempt: int,
+        target_sha: str,
+        expected_identity: Mapping[str, object],
     ) -> tuple[str, int, str]:
+        expected = validate_handoff_receipt_identity(
+            expected_identity, target_sha=target_sha
+        )
         workflow = self.request("GET", "/actions/workflows/platform-production-deploy.yml")
         workflow_id = validate_workflow(workflow, DEPLOY_WORKFLOW_PATH)
         run = self.request("GET", f"/actions/runs/{parent_id}")
         if not isinstance(run, Mapping):
             raise SequenceError("parent", "run_identity_invalid")
         try:
-            expected_name = _expected_deployment_run_name(run, target_sha)
-            if expected_name != DEPLOY_WORKFLOW_NAME:
-                validate_workflow_run(
-                    workflow,
-                    run,
-                    expected_run_id=parent_id,
-                    expected_attempt=attempt,
-                    expected_target_sha=target_sha,
-                    expected_event="workflow_dispatch",
-                    expected_branch="dev",
-                    expected_path=DEPLOY_WORKFLOW_PATH,
-                    expected_name=DEPLOY_WORKFLOW_NAME,
-                    expected_run_name=expected_name,
-                )
-                raise SequenceSkipped("baseline_reconcile")
-        except SequenceSkipped:
-            raise
+            _expected_deployment_run_name(run, target_sha)
         except (TypeError, ValueError, KeyError):
             raise SequenceError("parent", "run_identity_invalid") from None
         jobs_payload = self.request(
@@ -960,7 +1082,10 @@ class GitHubActions:
         if not actual_deploy:
             raise SequenceSkipped("no_actual_deployment")
         receipt = self.exact_deployment_receipt(
-            parent_id=parent_id, attempt=attempt, target_sha=target_sha
+            parent_id=parent_id,
+            attempt=attempt,
+            target_sha=target_sha,
+            expected_identity=expected,
         )
         return str(receipt["verified_mode"]), workflow_id, str(receipt["release_slug"])
 
@@ -975,6 +1100,7 @@ class GitHubActions:
         parent_attempt: str,
         target_sha: str,
         release_slug: str,
+        receipt_identity: Mapping[str, object] | None = None,
     ) -> bool:
         if current_attempt != 1:
             raise SequenceError("dedupe", "successor_rerun_refused")
@@ -1059,6 +1185,7 @@ class GitHubActions:
                     sequence_run_id=None,
                     sequence_attempt=None,
                     sequence_workflow_id=workflow_id,
+                    receipt_identity=receipt_identity,
                 )
                 if authorized.get("sequence_run_id") != str(prior_id):
                     continue
@@ -1210,21 +1337,33 @@ class GitHubActions:
         ]
         if len(matches) != 1 or matches[0].get("status") != "in_progress":
             raise SequenceError("child_receipt", "sequence_job_not_active")
-        mode, _workflow_id, _release_slug = self.verify_parent_deploy(
+        authorization = self.exact_handoff_authorization(
             parent_id=deploy_run_id,
             attempt=deploy_attempt,
             target_sha=target_sha,
+            release_slug=None,
+            sequence_run_id=sequence_run_id,
+            sequence_attempt=sequence_attempt,
+            sequence_workflow_id=workflow_id,
         )
-        if mode != "deploy":
+        receipt_identity = _authorization_receipt_identity(authorization)
+        mode, _deploy_workflow_id, release_slug = self.verify_parent_deploy(
+            parent_id=deploy_run_id,
+            attempt=deploy_attempt,
+            target_sha=target_sha,
+            expected_identity=receipt_identity,
+        )
+        if mode not in NORMAL_DEPLOYMENT_MODES:
             raise SequenceError("child_receipt", "parent_mode_invalid")
         self.exact_handoff_authorization(
             parent_id=deploy_run_id,
             attempt=deploy_attempt,
             target_sha=target_sha,
-            release_slug=_release_slug,
+            release_slug=release_slug,
             sequence_run_id=sequence_run_id,
             sequence_attempt=sequence_attempt,
             sequence_workflow_id=workflow_id,
+            receipt_identity=receipt_identity,
         )
         if check_current_dev and self.current_dev_sha() != target_sha:
             raise SequenceError("child_receipt", "dev_head_mismatch")
@@ -1430,29 +1569,35 @@ def _verified_parent_context(
     initial_receipt = gh.exact_deployment_receipt(
         parent_id=parent_id, attempt=parent_attempt, target_sha=target_sha
     )
-    if initial_receipt.get("verified_mode") != "deploy":
+    receipt_identity = _authorization_receipt_identity(initial_receipt)
+    if initial_receipt.get("verified_mode") not in NORMAL_DEPLOYMENT_MODES:
         raise SequenceSkipped("mode_not_normal_deploy")
     sequence_workflow_id = gh.workflow_id(SEQUENCER_WORKFLOW_PATH)
     gh.exact_handoff_authorization(
         parent_id=parent_id,
         attempt=parent_attempt,
         target_sha=target_sha,
-        release_slug=str(initial_receipt["release_slug"]),
+        release_slug=str(initial_receipt["actual_deployment_receipt_release_slug"]),
         sequence_run_id=current_run_id,
         sequence_attempt=current_attempt,
         sequence_workflow_id=sequence_workflow_id,
+        receipt_identity=receipt_identity,
     )
     gh.wait_for_parent_success(
         parent_id=parent_id,
         attempt=parent_attempt,
         target_sha=target_sha,
+        expected_mode=str(initial_receipt["verified_mode"]),
     )
     # Only the exact terminal successful normal-deploy parent and its source
     # status can authorize production QA.
     mode, _deploy_workflow_id, _release_slug = gh.verify_parent_deploy(
-        parent_id=parent_id, attempt=parent_attempt, target_sha=target_sha
+        parent_id=parent_id,
+        attempt=parent_attempt,
+        target_sha=target_sha,
+        expected_identity=receipt_identity,
     )
-    if mode != "deploy":
+    if mode not in NORMAL_DEPLOYMENT_MODES:
         raise SequenceSkipped("mode_not_normal_deploy")
     if not gh.verify_sequence_first_delivery(
         current_run_id=current_run_id,
@@ -1463,6 +1608,7 @@ def _verified_parent_context(
         parent_attempt=parent_attempt_text,
         target_sha=target_sha,
         release_slug=_release_slug,
+        receipt_identity=receipt_identity,
     ):
         raise SequenceSkipped("duplicate_parent_delivery")
     if check_current_dev and gh.current_dev_sha() != target_sha:
@@ -1630,20 +1776,26 @@ def dispatch_handoff() -> int:
     parent_id = _environment_id("GITHUB_RUN_ID")
     parent_attempt = _environment_id("GITHUB_RUN_ATTEMPT")
     target_sha = os.environ.get("GITHUB_SHA", "")
+    expected_mode = os.environ.get("WORKFLOW_MODE", "")
     if (
         os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch"
         or os.environ.get("GITHUB_REF") != "refs/heads/dev"
         or os.environ.get("GITHUB_REPOSITORY") != REPO
-        or os.environ.get("WORKFLOW_MODE") != "deploy"
+        or expected_mode not in NORMAL_DEPLOYMENT_MODES
         or SHA_RE.fullmatch(target_sha) is None
     ):
         raise SequenceError("handoff", "parent_event_invalid")
+    expected_identity = _receipt_identity_from_environment(
+        target_sha=target_sha, expected_mode=expected_mode
+    )
     gh = _actions_client()
-    _deploy_workflow_id, release_slug = gh.verify_parent_handoff_ready(
+    _deploy_workflow_id, receipt = gh.verify_parent_handoff_ready(
         parent_id=parent_id,
         attempt=parent_attempt,
         target_sha=target_sha,
+        expected_identity=expected_identity,
     )
+    receipt_identity = _authorization_receipt_identity(receipt)
     sequence_workflow_id = gh.workflow_id(SEQUENCER_WORKFLOW_PATH)
     sequence_run_id = gh.dispatch(
         SEQUENCER_WORKFLOW_PATH,
@@ -1655,15 +1807,13 @@ def dispatch_handoff() -> int:
         },
     )
     document = {
-        "schema": 1,
+        "schema": 2,
         "kind": HANDOFF_AUTH_KIND,
         "repository": REPO,
         "deploy_workflow_path": DEPLOY_WORKFLOW_PATH,
         "deploy_run_id": str(parent_id),
         "deploy_run_attempt": str(parent_attempt),
-        "source_sha": target_sha,
-        "mode": "deploy",
-        "release_slug": release_slug,
+        **receipt_identity,
         "sequence_workflow_path": SEQUENCER_WORKFLOW_PATH,
         "sequence_workflow_id": sequence_workflow_id,
         "sequence_run_id": str(sequence_run_id),
@@ -1675,10 +1825,11 @@ def dispatch_handoff() -> int:
         parent_run_id=parent_id,
         parent_attempt=parent_attempt,
         target_sha=target_sha,
-        release_slug=str(document["release_slug"]),
+        release_slug=str(document["actual_deployment_receipt_release_slug"]),
         sequence_run_id=sequence_run_id,
         sequence_attempt=1,
         sequence_workflow_id=sequence_workflow_id,
+        receipt_identity=receipt_identity,
     )
     receipt_path = _write_handoff_authorization(document)
     _set_output("run_id", str(sequence_run_id))
@@ -1765,7 +1916,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if arguments == ["dispatch-handoff"]:
             child_id = dispatch_handoff()
-            print(f"LIVE_QA_HANDOFF schema=1 status=authorized sequence_run_id={child_id}")
+            print(f"LIVE_QA_HANDOFF schema=2 status=authorized sequence_run_id={child_id}")
             return 0
         if arguments == ["dispatch-public"]:
             child_id = dispatch_public()

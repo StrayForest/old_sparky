@@ -194,6 +194,8 @@ class FakeBackupProofApi:
         self.downloads: list[tuple[int, int, int]] = []
         self.calls: list[str] = []
         self.job_queries: list[tuple[str, str, str]] = []
+        self.create_dispatches: list[backup_guard.BackupBinding] = []
+        self.register_create_on_dispatch = True
 
     def security_run(self, run_id: str) -> dict[str, Any]:
         self.calls.append("security_run")
@@ -207,6 +209,31 @@ class FakeBackupProofApi:
     def backup_workflow(self, path: str) -> dict[str, Any]:
         self.calls.append("backup_workflow")
         return dict(self.workflow)
+
+    def dispatch_backup_create(self, expected: backup_guard.BackupBinding) -> None:
+        self.calls.append("dispatch_backup_create")
+        self.create_dispatches.append(expected)
+        if self.register_create_on_dispatch:
+            self.runs.append(
+                {
+                    "id": BACKUP_RUN_ID + 1,
+                    "workflow_id": 901,
+                    "run_attempt": 1,
+                    "path": BACKUP_WORKFLOW,
+                    "event": "workflow_dispatch",
+                    "head_branch": "dev",
+                    "head_sha": SOURCE_SHA,
+                    "display_title": (
+                        f"Platform backup/probe create s{SECURITY_RUN_ID}."
+                        f"{SECURITY_ATTEMPT} {SOURCE_SHA}"
+                    ),
+                    "status": "queued",
+                    "conclusion": None,
+                    "created_at": _gh_time("19:11:00"),
+                    "run_started_at": None,
+                    "updated_at": _gh_time("19:11:00"),
+                }
+            )
 
     def backup_runs(
         self, workflow_id: int, branch: str, event: str, head_sha: str
@@ -464,6 +491,153 @@ class BackupSuccessGuardTests(unittest.TestCase):
             )
         self.assertEqual(api.calls.count("security_jobs"), 1)
         self.assertNotIn("backup_workflow", api.calls)
+
+    def test_auto_create_dispatches_one_exact_producer_after_security_success(self) -> None:
+        api = FakeBackupProofApi()
+        api.runs.clear()
+        clock = FakeClock()
+
+        decision = backup_guard.ensure_backup_create(
+            api, _binding(), clock=clock, sleep=clock.sleep
+        )
+
+        self.assertEqual(
+            decision,
+            backup_guard.BackupCreateDecision(
+                "dispatched", str(BACKUP_RUN_ID + 1), "1"
+            ),
+        )
+        self.assertEqual(api.create_dispatches, [_binding()])
+        self.assertEqual(api.calls.count("dispatch_backup_create"), 1)
+        self.assertEqual(api.calls.count("security_jobs"), 1)
+        self.assertEqual(clock.sleeps, [2.0])
+
+    def test_auto_create_reuses_exact_active_or_successful_producer(self) -> None:
+        active = FakeBackupProofApi()
+        active.runs[0].update(
+            {"status": "waiting", "conclusion": None, "run_started_at": None}
+        )
+        active_decision = backup_guard.ensure_backup_create(active, _binding())
+        self.assertEqual(active_decision.disposition, "existing_active")
+        self.assertEqual(active_decision.backup_run_id, str(BACKUP_RUN_ID))
+        self.assertFalse(active.create_dispatches)
+
+        successful = FakeBackupProofApi()
+        success_decision = backup_guard.ensure_backup_create(successful, _binding())
+        self.assertEqual(success_decision.disposition, "existing_success")
+        self.assertFalse(successful.create_dispatches)
+
+    def test_backup_proof_waits_for_queued_run_start_without_guessing_a_timestamp(self) -> None:
+        api = FakeBackupProofApi()
+        queued = dict(
+            api.runs[0],
+            status="queued",
+            conclusion=None,
+            run_started_at=None,
+        )
+        completed = dict(api.runs[0])
+        snapshots = iter(([queued], [completed]))
+
+        def changing_backup_runs(workflow_id: int, branch: str, event: str, sha: str):
+            api.calls.append("backup_runs")
+            return [dict(row) for row in next(snapshots)]
+
+        api.backup_runs = changing_backup_runs
+        clock = FakeClock()
+        self.assertEqual(
+            backup_guard.wait_for_backup_success(
+                api, _binding(), clock=clock, sleep=clock.sleep
+            ),
+            _receipt(),
+        )
+        self.assertEqual(api.calls.count("backup_runs"), 2)
+        self.assertEqual(clock.sleeps, [backup_guard.POLL_INTERVAL_SECONDS])
+
+    def test_auto_create_refuses_failed_cancelled_duplicate_and_rerun_producers(self) -> None:
+        mutations = (
+            {"status": "completed", "conclusion": "failure"},
+            {"status": "completed", "conclusion": "cancelled"},
+            {"run_attempt": 2},
+        )
+        for mutation in mutations:
+            api = FakeBackupProofApi()
+            api.runs[0].update(mutation)
+            with self.subTest(mutation=mutation), self.assertRaises(
+                backup_guard.BackupProofError
+            ):
+                backup_guard.ensure_backup_create(api, _binding())
+            self.assertFalse(api.create_dispatches)
+
+        api = FakeBackupProofApi()
+        api.runs.append(dict(api.runs[0], id=BACKUP_RUN_ID + 1))
+        with self.assertRaisesRegex(backup_guard.BackupProofError, "multiple exact"):
+            backup_guard.ensure_backup_create(api, _binding())
+        self.assertFalse(api.create_dispatches)
+
+    def test_auto_create_refuses_stale_source_and_does_not_retry_unconfirmed_dispatch(self) -> None:
+        stale = FakeBackupProofApi()
+        stale.runs.clear()
+        stale.dev_sha = "b" * 40
+        with self.assertRaisesRegex(backup_guard.BackupProofError, "dev moved"):
+            backup_guard.ensure_backup_create(stale, _binding())
+        self.assertFalse(stale.create_dispatches)
+
+        uncertain = FakeBackupProofApi()
+        uncertain.runs.clear()
+        uncertain.register_create_on_dispatch = False
+        clock = FakeClock()
+        with self.assertRaisesRegex(
+            backup_guard.BackupProofError, "do not dispatch a second create"
+        ):
+            backup_guard.ensure_backup_create(
+                uncertain, _binding(), clock=clock, sleep=clock.sleep
+            )
+        self.assertEqual(len(uncertain.create_dispatches), 1)
+        self.assertLess(clock.now, backup_guard.CREATE_DISPATCH_CONFIRM_DEADLINE_SECONDS)
+
+    def test_auto_create_race_with_manual_producer_fails_closed(self) -> None:
+        api = FakeBackupProofApi()
+        api.runs.clear()
+        original_dispatch = api.dispatch_backup_create
+
+        def race_with_manual(expected: backup_guard.BackupBinding) -> None:
+            original_dispatch(expected)
+            api.runs.append(dict(api.runs[-1], id=BACKUP_RUN_ID + 2))
+
+        api.dispatch_backup_create = race_with_manual
+        clock = FakeClock()
+        with self.assertRaisesRegex(backup_guard.BackupProofError, "multiple exact"):
+            backup_guard.ensure_backup_create(
+                api, _binding(), clock=clock, sleep=clock.sleep
+            )
+        self.assertEqual(len(api.create_dispatches), 1)
+
+    def test_backup_workflow_refuses_duplicate_create_before_production_effects(self) -> None:
+        api = FakeBackupProofApi()
+        api.runs[0].update(
+            {
+                "id": BACKUP_RUN_ID,
+                "status": "in_progress",
+                "conclusion": None,
+            }
+        )
+        decision = backup_guard.assert_single_create_producer(
+            api,
+            _binding(),
+            current_run_id=str(BACKUP_RUN_ID),
+            current_run_attempt="1",
+        )
+        self.assertEqual(decision.disposition, "producer_verified")
+        self.assertEqual(decision.backup_run_id, str(BACKUP_RUN_ID))
+
+        api.runs.append(dict(api.runs[0], id=BACKUP_RUN_ID + 1))
+        with self.assertRaisesRegex(backup_guard.BackupProofError, "multiple exact"):
+            backup_guard.assert_single_create_producer(
+                api,
+                _binding(),
+                current_run_id=str(BACKUP_RUN_ID),
+                current_run_attempt="1",
+            )
 
     def test_dev_moving_during_artifact_download_invalidates_the_proof(self) -> None:
         api = FakeBackupProofApi()
@@ -1641,6 +1815,116 @@ class BackupSuccessGuardTests(unittest.TestCase):
                                  f"GitHub backup proof API request failed {expected_code}")
                 for marker in private_markers:
                     self.assertNotIn(marker, str(request_error.exception))
+
+    def test_create_dispatch_posts_one_fixed_exact_payload_without_retry(self) -> None:
+        token = "gh-token-sentinel"
+        api = backup_guard.GitHubBackupProofApi(
+            "StrayForest/old_sparky", "https://api.github.com", token
+        )
+
+        class AcceptedResponse:
+            status = 204
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, _type, _value, _traceback):
+                return False
+
+            def read1(self, _size: int) -> bytes:
+                return b""
+
+        class AcceptedOpener:
+            def __init__(self) -> None:
+                self.request = None
+                self.timeout = None
+                self.calls = 0
+
+            def open(self, request, *, timeout: float):
+                self.calls += 1
+                self.request = request
+                self.timeout = timeout
+                return AcceptedResponse()
+
+        openers: list[AcceptedOpener] = []
+
+        def build_opener(_handler: object) -> AcceptedOpener:
+            opener = AcceptedOpener()
+            openers.append(opener)
+            return opener
+
+        with mock.patch.object(backup_guard, "build_opener", side_effect=build_opener):
+            api.dispatch_backup_create(_binding())
+        request = openers[0].request
+        self.assertEqual(openers[0].calls, 1)
+        self.assertEqual(
+            request.full_url,
+            "https://api.github.com/repos/StrayForest/old_sparky/actions/workflows/"
+            "platform-production-backup.yml/dispatches",
+        )
+        self.assertEqual(request.get_method(), "POST")
+        self.assertEqual(request.get_header("Authorization"), f"Bearer {token}")
+        self.assertEqual(request.get_header("Content-type"), "application/json")
+        self.assertEqual(
+            json.loads(request.data),
+            {
+                "ref": "dev",
+                "inputs": {
+                    "operation": "create",
+                    "authorization_probe_before_create": "false",
+                    "scratch_backend": "tmpfs_v1",
+                    "security_run_id": str(SECURITY_RUN_ID),
+                    "security_run_attempt": str(SECURITY_ATTEMPT),
+                    "source_sha": SOURCE_SHA,
+                    "evict_build_node_cache": "false",
+                    "compact_fallback_runtime_cache": "false",
+                    "resume_fallback_cache_compaction": "false",
+                    "resume_compaction_run_id": "",
+                    "resume_compaction_run_attempt": "",
+                    "resume_compaction_bundle_sha256": "",
+                },
+            },
+        )
+
+        failure_calls: list[int] = []
+
+        class UncertainOpener:
+            def open(self, _request, *, timeout: float):
+                failure_calls.append(1)
+                raise URLError(TimeoutError("private-timeout-sentinel"))
+
+        with mock.patch.object(
+            backup_guard, "build_opener", return_value=UncertainOpener()
+        ), self.assertRaises(backup_guard.BackupProofError) as caught:
+            api.dispatch_backup_create(_binding())
+        self.assertEqual(failure_calls, [1])
+        self.assertNotIn(token, str(caught.exception))
+        self.assertNotIn("private-timeout-sentinel", str(caught.exception))
+
+        rate_limit_calls: list[int] = []
+
+        class RateLimitedOpener:
+            def open(self, request, *, timeout: float):
+                rate_limit_calls.append(1)
+                raise HTTPError(
+                    request.full_url,
+                    429,
+                    "private-rate-limit-sentinel",
+                    {"Retry-After": "120"},
+                    None,
+                )
+
+        with mock.patch.object(
+            backup_guard, "build_opener", return_value=RateLimitedOpener()
+        ), self.assertRaises(backup_guard.BackupProofError) as caught:
+            api.dispatch_backup_create(_binding())
+        self.assertEqual(rate_limit_calls, [1])
+        self.assertEqual(
+            str(caught.exception),
+            "GitHub backup create dispatch failed [api_http_status=429]",
+        )
+        self.assertNotIn(token, str(caught.exception))
+        self.assertNotIn("private-rate-limit-sentinel", str(caught.exception))
 
     def test_artifact_download_uses_documented_endpoint_and_drops_auth_on_redirect(self) -> None:
         token = "gh-token-sentinel"
