@@ -4756,6 +4756,138 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
         self.assertNotIn("postdeploy-handoff", production)
         self.assertIn("needs:\n      - production", handoff)
 
+        output_fields = {
+            "actual_deployment_receipt_artifact_id": "artifact_id",
+            "actual_deployment_receipt_artifact_digest": "artifact_digest",
+            "actual_deployment_receipt_sha256": "receipt_sha256",
+            "actual_deployment_receipt_mode": "mode",
+            "actual_deployment_receipt_source_sha": "source_sha",
+            "actual_deployment_receipt_release_slug": "release_slug",
+        }
+        for job_output, step_output in output_fields.items():
+            self.assertIn(
+                f"      {job_output}: ${{{{ steps.actual_deployment_handoff.outputs.{step_output} }}}}",
+                production,
+            )
+            self.assertIn(
+                f"      {job_output}: ${{{{ needs.production.outputs.{job_output} }}}}",
+                handoff,
+            )
+
+        receipt_upload = _named_step_block(
+            production, "Upload exact actual-deployment mode receipt"
+        )
+        self.assertIn(
+            "uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f",
+            receipt_upload,
+        )
+        receipt_validation = _named_step_block(
+            production, "Validate actual-deployment handoff outputs"
+        )
+        self.assertIn("inputs.mode == 'deploy'", receipt_validation)
+        self.assertIn("inputs.mode == 'baseline-reconcile'", receipt_validation)
+        self.assertIn(
+            "steps.production_deploy.outputs.deployed_source_sha != ''",
+            receipt_validation,
+        )
+        self.assertNotIn("inputs.mode == 'recovery-deploy'", receipt_validation)
+        self.assertIn(
+            "ARTIFACT_DIGEST: ${{ steps.actual_deploy_receipt_upload.outputs.artifact-digest }}",
+            receipt_validation,
+        )
+        run_match = re.search(
+            r"(?ms)^        run: \|\n(?P<body>.*)\Z", receipt_validation
+        )
+        self.assertIsNotNone(run_match)
+        run_source = textwrap.dedent(run_match.group("body"))
+        python_match = re.search(
+            r"(?ms)^/usr/bin/python3 -I -B - <<'PY'\n(?P<body>.*?)\nPY\s*\Z",
+            run_source,
+        )
+        self.assertIsNotNone(python_match)
+        self.assertIn("artifact_digest_hex.removeprefix(\"sha256:\")", python_match.group("body"))
+
+        source_sha = "a" * 40
+        artifact_digest_hex = "b" * 64
+        release_slug = f"gha-12-2-{source_sha[:12]}"
+        def run_handoff_validation(
+            artifact_digest: str, root: Path, mode: str = "deploy"
+        ) -> subprocess.CompletedProcess[str]:
+            receipt = {
+                "schema": 1,
+                "kind": "platform-actual-deployment-mode",
+                "repository": "StrayForest/old_sparky",
+                "workflow_path": ".github/workflows/platform-production-deploy.yml",
+                "run_id": "12",
+                "run_attempt": "2",
+                "runner_sha": source_sha,
+                "mode": mode,
+                "source_sha": source_sha,
+                "release_slug": release_slug,
+            }
+            receipt_bytes = (
+                json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode("ascii")
+                + b"\n"
+            )
+            receipt_sha = hashlib.sha256(receipt_bytes).hexdigest()
+            receipt_path = root / "actual-deployment-receipt.json"
+            receipt_path.write_bytes(receipt_bytes)
+            receipt_path.chmod(0o600)
+            output_path = root / "github-output"
+            env = {
+                "PATH": "/usr/bin:/bin",
+                "ACTUAL_RECEIPT_PATH": str(receipt_path),
+                "ARTIFACT_ID": "81",
+                "ARTIFACT_DIGEST": artifact_digest,
+                "RECEIPT_SHA256": receipt_sha,
+                "RECEIPT_MODE": mode,
+                "RECEIPT_SOURCE_SHA": source_sha,
+                "RECEIPT_RELEASE_SLUG": release_slug,
+                "EXPECTED_SOURCE_SHA": source_sha,
+                "EXPECTED_MODE": mode,
+                "GITHUB_RUN_ID": "12",
+                "GITHUB_RUN_ATTEMPT": "2",
+                "GITHUB_OUTPUT": str(output_path),
+            }
+            return subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", run_source],
+                check=False,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+
+        for mode in ("deploy", "baseline-reconcile"):
+            for supplied_digest in (artifact_digest_hex, f"sha256:{artifact_digest_hex}"):
+                with (
+                    self.subTest(mode=mode, digest_format="raw_or_prefixed"),
+                    tempfile.TemporaryDirectory() as temp_dir,
+                ):
+                    root = Path(temp_dir)
+                    result = run_handoff_validation(supplied_digest, root, mode)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    output_lines = (root / "github-output").read_text(encoding="utf-8").splitlines()
+                    self.assertEqual(output_lines[0], "artifact_id=81")
+                    self.assertEqual(output_lines[1], f"artifact_digest=sha256:{artifact_digest_hex}")
+                    self.assertEqual(output_lines[3], f"mode={mode}")
+                    self.assertEqual(output_lines[4], f"source_sha={source_sha}")
+                    self.assertEqual(output_lines[5], f"release_slug={release_slug}")
+                    self.assertTrue(re.fullmatch(r"receipt_sha256=[0-9a-f]{64}", output_lines[2]))
+
+        for supplied_digest in (
+            "",
+            "A" * 64,
+            f"sha256:sha256:{artifact_digest_hex}",
+        ):
+            with self.subTest(artifact_digest="malformed"), tempfile.TemporaryDirectory() as temp_dir:
+                root = Path(temp_dir)
+                result = run_handoff_validation(supplied_digest, root)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(
+                    "actual deployment output identity is empty or malformed", result.stderr
+                )
+                self.assertFalse((root / "github-output").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
