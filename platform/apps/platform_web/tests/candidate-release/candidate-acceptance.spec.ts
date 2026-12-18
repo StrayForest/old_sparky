@@ -576,6 +576,8 @@ type CandidateRscDrainCheckpoint =
 type CandidateRscDrainObservation = {
   observedRequests: Set<Request>;
   pendingSnapshotRequests: WeakSet<Request>;
+  readinessFramesActive: boolean;
+  rscRequestStartedDuringReadinessFrame: boolean;
   initialPendingCount: number;
   terminalCount: number;
   requestFailureCount: number;
@@ -1886,6 +1888,7 @@ function waitForCandidateRequestLedgerChange(
 function trackCandidateRequestDiagnosticStart(evidence: RequestEvidence, page: Page, request: Request): void {
   const metadata = candidateRequestDiagnosticMetadata(evidence, page, request);
   evidence.requestDiagnosticMetadata.set(request, metadata);
+  recordCandidateRscDrainRequestStart(evidence, page, request);
   let inFlight = evidence.inFlightRequestsByPage.get(page);
   if (!inFlight) {
     inFlight = new Set<Request>();
@@ -1893,15 +1896,24 @@ function trackCandidateRequestDiagnosticStart(evidence: RequestEvidence, page: P
   }
   if (inFlight.size < 512) {
     inFlight.add(request);
-    const activeDrain = evidence.activeRscDrainByPage.get(page);
-    if (activeDrain && metadata.sameOriginRscFetch && activeDrain.observedRequests.size < 512) {
-      activeDrain.observedRequests.add(request);
-    }
     signalCandidateRequestLedgerChange(evidence, page);
   } else if (metadata.sameOriginRscFetch) {
     evidence.rscRequestLedgerOverflowByPage.add(page);
     signalCandidateRequestLedgerChange(evidence, page);
   }
+}
+
+function recordCandidateRscDrainRequestStart(evidence: RequestEvidence, page: Page, request: Request): void {
+  const metadata = evidence.requestDiagnosticMetadata.get(request);
+  const activeDrain = evidence.activeRscDrainByPage.get(page);
+  if (!metadata?.sameOriginRscFetch || !activeDrain) return;
+  if (activeDrain.readinessFramesActive) activeDrain.rscRequestStartedDuringReadinessFrame = true;
+  if (activeDrain.observedRequests.has(request)) return;
+  if (activeDrain.observedRequests.size >= 512) {
+    evidence.rscRequestLedgerOverflowByPage.add(page);
+    return;
+  }
+  activeDrain.observedRequests.add(request);
 }
 
 function finishCandidateRequestDiagnostic(evidence: RequestEvidence, request: Request): void {
@@ -3115,6 +3127,8 @@ async function settleCandidatePendingRscFetchesBeforeNavigation(
   const observation: CandidateRscDrainObservation = {
     observedRequests: new Set(),
     pendingSnapshotRequests: new WeakSet(),
+    readinessFramesActive: false,
+    rscRequestStartedDuringReadinessFrame: false,
     initialPendingCount: 0,
     terminalCount: 0,
     requestFailureCount: 0,
@@ -3123,7 +3137,7 @@ async function settleCandidatePendingRscFetchesBeforeNavigation(
     .filter((request) => isCandidateSameOriginRscFetch(request));
   const abort = (
     abortKind: "request_failure" | "policy_failure" | "ledger_overflow" | "context_closed" | "timeout",
-    phase: "request_ledger" | "browser_frames",
+    phase: "readiness_frames" | "request_ledger" | "browser_frames",
     message: string,
   ): never => {
     emitCandidateRscDrainDiagnostic(
@@ -3140,27 +3154,93 @@ async function settleCandidatePendingRscFetchesBeforeNavigation(
     );
     throw new Error(message);
   };
-  const emitTimeout = (phase: "request_ledger" | "browser_frames"): never => {
+  const emitTimeout = (phase: "readiness_frames" | "request_ledger" | "browser_frames"): never => {
     return abort("timeout", phase, "Candidate route RSC request did not settle before navigation.");
+  };
+  const abortIfUnsafe = (phase: "readiness_frames" | "request_ledger" | "browser_frames"): void => {
+    if (evidence.contextClosed) {
+      abort("context_closed", phase, "Candidate browser context closed during RSC drain.");
+    }
+    if (evidence.rscRequestLedgerOverflowByPage.has(page)) {
+      abort("ledger_overflow", phase, "Candidate route request failed before navigation.");
+    }
+    if (observation.requestFailureCount > 0) {
+      abort("request_failure", phase, "Candidate route request failed before navigation.");
+    }
+    if (evidence.policyRequestFailureCount > failuresBefore || evidence.policyRequestFailuresTruncated) {
+      abort("policy_failure", phase, "Candidate route request failed before navigation.");
+    }
+  };
+  const observeCurrentPendingRequests = (): void => {
+    for (const request of pendingRscRequests()) {
+      if (observation.observedRequests.has(request)) continue;
+      if (observation.observedRequests.size < 512) observation.observedRequests.add(request);
+      else evidence.rscRequestLedgerOverflowByPage.add(page);
+    }
+  };
+  const waitForReadinessFrame = async (): Promise<boolean> => {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) emitTimeout("readiness_frames");
+    const timer: { handle: ReturnType<typeof setTimeout> | undefined } = { handle: undefined };
+    const timeoutMessage = "Candidate route RSC request did not settle before navigation.";
+    try {
+      return await Promise.race([
+        page.evaluate(() => new Promise<boolean>((resolve) => {
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve(document.readyState === "complete")));
+        })),
+        new Promise<never>((_resolve, reject) => {
+          timer.handle = setTimeout(() => reject(new Error(timeoutMessage)), remaining);
+        }),
+      ]);
+    } catch (error) {
+      if (error instanceof Error && error.message === timeoutMessage) emitTimeout("readiness_frames");
+      if (evidence.contextClosed) {
+        abort("context_closed", "readiness_frames", "Candidate browser context closed during RSC drain.");
+      }
+      emitCandidateRscDrainDiagnostic(
+        evidence,
+        page,
+        checkpoint,
+        "readiness_frames",
+        "frame_error",
+        startedAt,
+        failuresBefore,
+        stableEmptyFrames,
+        pendingRscRequests(),
+        observation,
+      );
+      throw error;
+    } finally {
+      if (timer.handle !== undefined) clearTimeout(timer.handle);
+    }
   };
   evidence.activeRscDrainByPage.set(page, observation);
   try {
+    // Let the already-loaded page finish a bounded rendering window before
+    // taking the strict RSC snapshot. Live policy remains active throughout;
+    // requests that survive this window are still members of the fatal batch.
+    observeCurrentPendingRequests();
+    observation.readinessFramesActive = true;
+    let stableReadinessFrames = 0;
+    try {
+      while (stableReadinessFrames < 2) {
+        abortIfUnsafe("readiness_frames");
+        observation.rscRequestStartedDuringReadinessFrame = false;
+        const documentReady = await waitForReadinessFrame();
+        observeCurrentPendingRequests();
+        abortIfUnsafe("readiness_frames");
+        if (documentReady && !observation.rscRequestStartedDuringReadinessFrame) {
+          stableReadinessFrames += 1;
+        } else {
+          stableReadinessFrames = 0;
+        }
+      }
+    } finally {
+      observation.readinessFramesActive = false;
+    }
+
     while (true) {
-      if (evidence.contextClosed) {
-        abort("context_closed", "request_ledger", "Candidate browser context closed during RSC drain.");
-      }
-      if (evidence.rscRequestLedgerOverflowByPage.has(page)) {
-        abort("ledger_overflow", "request_ledger", "Candidate route request failed before navigation.");
-      }
-      if (observation.requestFailureCount > 0) {
-        abort("request_failure", "request_ledger", "Candidate route request failed before navigation.");
-      }
-      if (evidence.policyRequestFailureCount > failuresBefore) {
-        abort("policy_failure", "request_ledger", "Candidate route request failed before navigation.");
-      }
-      if (evidence.policyRequestFailuresTruncated) {
-        abort("policy_failure", "request_ledger", "Candidate route request failed before navigation.");
-      }
+      abortIfUnsafe("request_ledger");
       const pending = pendingRscRequests();
       for (const request of pending) {
         if (observation.observedRequests.size < 512) observation.observedRequests.add(request);
@@ -3222,21 +3302,7 @@ async function settleCandidatePendingRscFetchesBeforeNavigation(
       } finally {
         if (timer.handle !== undefined) clearTimeout(timer.handle);
       }
-      if (evidence.contextClosed) {
-        abort("context_closed", "browser_frames", "Candidate browser context closed during RSC drain.");
-      }
-      if (evidence.rscRequestLedgerOverflowByPage.has(page)) {
-        abort("ledger_overflow", "browser_frames", "Candidate route request failed before navigation.");
-      }
-      if (observation.requestFailureCount > 0) {
-        abort("request_failure", "browser_frames", "Candidate route request failed before navigation.");
-      }
-      if (evidence.policyRequestFailureCount > failuresBefore) {
-        abort("policy_failure", "browser_frames", "Candidate route request failed before navigation.");
-      }
-      if (evidence.policyRequestFailuresTruncated) {
-        abort("policy_failure", "browser_frames", "Candidate route request failed before navigation.");
-      }
+      abortIfUnsafe("browser_frames");
       if (pendingRscRequests().length > 0) {
         stableEmptyFrames = 0;
         continue;
@@ -3255,7 +3321,7 @@ function emitCandidateRscDrainDiagnostic(
   evidence: RequestEvidence,
   page: Page,
   checkpoint: CandidateRscDrainCheckpoint,
-  phase: "request_ledger" | "browser_frames",
+  phase: "readiness_frames" | "request_ledger" | "browser_frames",
   abortKind: "request_failure" | "policy_failure" | "ledger_overflow" | "context_closed" | "timeout" | "frame_error",
   startedAt: number,
   failuresBefore: number,

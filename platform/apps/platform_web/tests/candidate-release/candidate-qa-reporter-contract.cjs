@@ -861,6 +861,23 @@ assert.doesNotMatch(requestTrackingSource, /pendingSnapshotRequests\.add/u,
   "new starts cannot be retroactively added to an already captured pending batch");
 assert.match(candidateAcceptanceSource, /activeDrain\?\.pendingSnapshotRequests\.has\(request\)/u);
 assert.match(pendingRscDrainSource, /observation\.pendingSnapshotRequests\.add\(request\)/u);
+const readinessStart = pendingRscDrainSource.indexOf("stableReadinessFrames < 2");
+const readinessEnd = pendingRscDrainSource.indexOf("observation.readinessFramesActive = false", readinessStart);
+const firstStrictSnapshot = pendingRscDrainSource.indexOf("observation.pendingSnapshotRequests.add(request)");
+assert.ok(readinessStart >= 0 && readinessEnd > readinessStart && firstStrictSnapshot > readinessEnd,
+  "strict pending snapshots start only after the stable readiness window");
+const readinessSource = pendingRscDrainSource.slice(readinessStart, readinessEnd);
+assert.match(pendingRscDrainSource, /document\.readyState === "complete"/u);
+assert.match(readinessSource, /rscRequestStartedDuringReadinessFrame/u);
+assert.match(readinessSource, /abortIfUnsafe\("readiness_frames"\)/u);
+assert.doesNotMatch(readinessSource, /pendingRscRequests\(\)\.length\s*===\s*0/u,
+  "a live ledger is not required to be empty before the strict snapshot");
+const requestStartTrackingStart = candidateAcceptanceSource.indexOf("function trackCandidateRequestDiagnosticStart(");
+const requestStartTrackingEnd = candidateAcceptanceSource.indexOf("\nfunction finishCandidateRequestDiagnostic", requestStartTrackingStart);
+const requestStartTrackingSource = candidateAcceptanceSource.slice(requestStartTrackingStart, requestStartTrackingEnd);
+assert.match(requestStartTrackingSource, /activeDrain\.readinessFramesActive\) activeDrain\.rscRequestStartedDuringReadinessFrame = true/u);
+assert.match(requestStartTrackingSource, /if \(activeDrain\.observedRequests\.size >= 512\) \{\n\s+evidence\.rscRequestLedgerOverflowByPage\.add\(page\)/u,
+  "readiness start detection fails closed at the diagnostic cap");
 assert.match(pendingRscDrainSource, /pending\.some\(\(request\) => evidence\.inFlightRequestsByPage\.get\(page\)\?\.has\(request\)\)/u);
 assert.match(rscFetchHelperSource, /policyRequestFailureCount > failuresBefore/u);
 assert.match(rscFetchHelperSource, /Candidate route RSC request failed before navigation/u);
@@ -1307,19 +1324,37 @@ assert.deepEqual(safeRscDrainLines, [
 assert.doesNotMatch(reporterOutput, /candidate-rsc-drain-diagnostic\] |private\.invalid|secret=token|PRIVATE_RSC_MARKER|private-checkpoint|private-phase/u);
 assert.doesNotMatch(JSON.stringify(rscDrainReport), /candidate-rsc-drain-diagnostic|private\.invalid|secret=token|PRIVATE_RSC_MARKER/u);
 
+const readinessRscDrainReport = captureReport(rscDrainFailures, "failed", [{
+  title: rscDrainTitle,
+  chunk: rscDrainLine(rscDrainPayload({
+    phase: "readiness_frames",
+    abort_kind: "policy_failure",
+    current_pending_count: 0,
+    policy_failure_count: 1,
+    body_pending_count: 0,
+    prefetch_hint_count: 0,
+    terminal_event_count: 0,
+  })),
+}]);
+assert.equal(readinessRscDrainReport.status, "failed");
+assert.deepEqual(reporterOutput.split("\n")
+  .filter((line) => line.startsWith("[candidate-rsc-drain-diagnostic-safe]")), [
+  "[candidate-rsc-drain-diagnostic-safe] journey=candidate:anonymous-public-routes@desktop-chromium project=desktop-chromium browser=chromium checkpoint=tournament_list_navigation phase=readiness_frames abort=policy_failure elapsed_ms=10000 timeout_ms=10000 pending_start=1 pending_current=0 observed=1 response_headers=1 body_pending=0 prefetch_hint=0 terminal_events=0 request_failures=0 policy_failures=1 policy_failures_truncated=false ledger_overflow=false stable_empty_frames=0",
+]);
+
 const earlyRscDrainReport = captureReport(rscDrainFailures, "failed", [
   { title: rscDrainTitle, chunk: rscDrainLine(rscDrainPayload({
     abort_kind: "request_failure",
     request_failure_count: 1,
   })) },
   { title: rscDrainTitle, chunk: rscDrainLine(rscDrainPayload({
-    phase: "browser_frames",
+    phase: "readiness_frames",
     abort_kind: "policy_failure",
     current_pending_count: 0,
     policy_failure_count: 1,
     body_pending_count: 0,
     prefetch_hint_count: 0,
-    terminal_event_count: 1,
+    terminal_event_count: 0,
   })) },
   { title: rscDrainTitle, chunk: rscDrainLine(rscDrainPayload({
     abort_kind: "ledger_overflow",
@@ -1331,7 +1366,7 @@ const safeEarlyRscDrainLines = reporterOutput.split("\n")
   .filter((line) => line.startsWith("[candidate-rsc-drain-diagnostic-safe]"));
 assert.deepEqual(safeEarlyRscDrainLines, [
   "[candidate-rsc-drain-diagnostic-safe] journey=candidate:anonymous-public-routes@desktop-chromium project=desktop-chromium browser=chromium checkpoint=tournament_list_navigation phase=request_ledger abort=request_failure elapsed_ms=10000 timeout_ms=10000 pending_start=1 pending_current=1 observed=1 response_headers=1 body_pending=1 prefetch_hint=1 terminal_events=0 request_failures=1 policy_failures=0 policy_failures_truncated=false ledger_overflow=false stable_empty_frames=0",
-  "[candidate-rsc-drain-diagnostic-safe] journey=candidate:anonymous-public-routes@desktop-chromium project=desktop-chromium browser=chromium checkpoint=tournament_list_navigation phase=browser_frames abort=policy_failure elapsed_ms=10000 timeout_ms=10000 pending_start=1 pending_current=0 observed=1 response_headers=1 body_pending=0 prefetch_hint=0 terminal_events=1 request_failures=0 policy_failures=1 policy_failures_truncated=false ledger_overflow=false stable_empty_frames=0",
+  "[candidate-rsc-drain-diagnostic-safe] journey=candidate:anonymous-public-routes@desktop-chromium project=desktop-chromium browser=chromium checkpoint=tournament_list_navigation phase=readiness_frames abort=policy_failure elapsed_ms=10000 timeout_ms=10000 pending_start=1 pending_current=0 observed=1 response_headers=1 body_pending=0 prefetch_hint=0 terminal_events=0 request_failures=0 policy_failures=1 policy_failures_truncated=false ledger_overflow=false stable_empty_frames=0",
 ]);
 assert.doesNotMatch(reporterOutput, /candidate-rsc-drain-diagnostic\] |private\.invalid|secret=token|PRIVATE_RSC_MARKER/u);
 assert.doesNotMatch(JSON.stringify(earlyRscDrainReport), /candidate-rsc-drain-diagnostic|private\.invalid|secret=token|PRIVATE_RSC_MARKER/u);
@@ -4243,12 +4278,21 @@ async function lateRscArrivalDuringBrowserFlushContract() {
   let browserFlushes = 0;
   let responseReads = 0;
   let lateRequest;
+  let tools;
   const page = {
     context: () => context,
     evaluate: async (callback) => {
-      assert.match(String(callback), /requestAnimationFrame\(\(\) => requestAnimationFrame/u);
+      const callbackSource = String(callback);
+      assert.match(callbackSource, /requestAnimationFrame\(\(\) => requestAnimationFrame/u);
       browserFlushes += 1;
-      if (browserFlushes === 1) inFlight.add(lateRequest);
+      if (browserFlushes <= 2) assert.match(callbackSource, /document\.readyState === "complete"/u);
+      if (browserFlushes === 3) {
+        inFlight.add(lateRequest);
+        tools.start(evidence, page, lateRequest);
+        tools.signal(evidence, page);
+        setTimeout(() => tools.finish(evidence, lateRequest), 0);
+      }
+      return true;
     },
   };
   const inFlight = new Set();
@@ -4276,11 +4320,16 @@ async function lateRscArrivalDuringBrowserFlushContract() {
   };
   const ledgerStart = candidateAcceptanceSource.indexOf("function signalCandidateRequestLedgerChange(");
   const ledgerEnd = candidateAcceptanceSource.indexOf("\nfunction candidateRequestTargetRelation", ledgerStart);
+  const requestStartHelperStart = candidateAcceptanceSource.indexOf("function recordCandidateRscDrainRequestStart(");
+  const requestStartHelperEnd = candidateAcceptanceSource.indexOf("\nfunction finishCandidateRequestDiagnostic", requestStartHelperStart);
   const drainStart = candidateAcceptanceSource.indexOf("function isCandidateRouteRscFetch(");
   const drainEnd = candidateAcceptanceSource.indexOf("\nasync function settleCandidateRouteRscFetchBeforeNavigation", drainStart);
-  assert.ok(ledgerStart >= 0 && ledgerEnd > ledgerStart && drainStart >= 0 && drainEnd > drainStart);
+  assert.ok(ledgerStart >= 0 && ledgerEnd > ledgerStart
+    && requestStartHelperStart >= 0 && requestStartHelperEnd > requestStartHelperStart
+    && drainStart >= 0 && drainEnd > drainStart);
   const compiled = typescript.transpileModule([
     candidateAcceptanceSource.slice(ledgerStart, ledgerEnd),
+    candidateAcceptanceSource.slice(requestStartHelperStart, requestStartHelperEnd),
     candidateAcceptanceSource.slice(drainStart, drainEnd),
   ].join("\n"), {
     compilerOptions: { target: typescript.ScriptTarget.ES2022 },
@@ -4296,11 +4345,12 @@ async function lateRscArrivalDuringBrowserFlushContract() {
     "console",
     `${compiled}; return {
       drain: settleCandidatePendingRscFetchesBeforeNavigation,
+      start: recordCandidateRscDrainRequestStart,
       finish: finishCandidateRequestDiagnostic,
       signal: signalCandidateRequestLedgerChange,
     };`,
   );
-  const tools = createDrain(
+  tools = createDrain(
     candidateOrigin,
     new Map([[context, evidence]]),
     new Set(["desktop-chromium", "pixel-5-chromium", "iphone-13-webkit"]),
@@ -4317,10 +4367,9 @@ async function lateRscArrivalDuringBrowserFlushContract() {
   });
 
   const drainPromise = tools.drain(page, true, "public_content_detail_navigation");
-  setTimeout(() => tools.finish(evidence, lateRequest), 0);
   await drainPromise;
 
-  assert.equal(browserFlushes, 3, "a late request is drained before two empty post-flush observations");
+  assert.equal(browserFlushes, 5, "two readiness samples precede the strict drain and late arrivals are drained before two empty post-flush observations");
   assert.equal(responseReads, 0, "the ledger terminal event releases a request with an unresolved body promise");
   assert.equal(inFlight.size, 0, "the ledger is empty when navigation may begin");
   assert.equal(evidence.policyRequestFailureCount, 0, "the strict request failure counter is unchanged");
@@ -4328,19 +4377,29 @@ async function lateRscArrivalDuringBrowserFlushContract() {
 
   browserFlushes = 0;
   await tools.drain(page, false, "public_content_detail_navigation");
-  assert.equal(browserFlushes, 0, "the existing non-patch route drain keeps its prior no-layout-wait behavior");
+  assert.equal(browserFlushes, 2, "the strict drain always waits for readiness; the flag still controls post-drain layout flushing");
 }
 
 async function strictRscDrainEventContracts() {
   const context = Object.freeze({ id: "strict-rsc-context" });
-  const page = { context: () => context };
+  const page = {
+    context: () => context,
+    evaluate: async (callback) => {
+      assert.match(String(callback), /requestAnimationFrame\(\(\) => requestAnimationFrame/u);
+      assert.match(String(callback), /document\.readyState === "complete"/u);
+      return true;
+    },
+  };
   const compileDrain = (evidence, options = {}) => {
     const ledgerStart = candidateAcceptanceSource.indexOf("function signalCandidateRequestLedgerChange(");
     const ledgerEnd = candidateAcceptanceSource.indexOf("\nfunction candidateRequestTargetRelation", ledgerStart);
+    const requestStartHelperStart = candidateAcceptanceSource.indexOf("function recordCandidateRscDrainRequestStart(");
+    const requestStartHelperEnd = candidateAcceptanceSource.indexOf("\nfunction finishCandidateRequestDiagnostic", requestStartHelperStart);
     const drainStart = candidateAcceptanceSource.indexOf("function isCandidateRouteRscFetch(");
     const drainEnd = candidateAcceptanceSource.indexOf("\nasync function settleCandidateRouteRscFetchBeforeNavigation", drainStart);
     const compiled = typescript.transpileModule([
       candidateAcceptanceSource.slice(ledgerStart, ledgerEnd),
+      candidateAcceptanceSource.slice(requestStartHelperStart, requestStartHelperEnd),
       candidateAcceptanceSource.slice(drainStart, drainEnd),
     ].join("\n"), { compilerOptions: { target: typescript.ScriptTarget.ES2022 } }).outputText;
     const factory = new Function(
@@ -4354,6 +4413,7 @@ async function strictRscDrainEventContracts() {
       "console",
       `${compiled}; return {
         drain: settleCandidatePendingRscFetchesBeforeNavigation,
+        start: recordCandidateRscDrainRequestStart,
         finish: finishCandidateRequestDiagnostic,
         recordFailure: recordCandidateRscDrainRequestFailure,
         signal: signalCandidateRequestLedgerChange,
@@ -4391,6 +4451,28 @@ async function strictRscDrainEventContracts() {
     headers: () => ({ rsc: "1", "next-router-prefetch": "1" }),
     response: () => new Promise(() => undefined),
   };
+  const cappedEvidence = makeEvidence(new Set());
+  const cappedObservation = {
+    observedRequests: new Set(Array.from({ length: 512 }, (_unused, index) => ({ index }))),
+    readinessFramesActive: true,
+    rscRequestStartedDuringReadinessFrame: false,
+  };
+  cappedEvidence.activeRscDrainByPage.set(page, cappedObservation);
+  cappedEvidence.requestDiagnosticMetadata.set(request, { sameOriginRscFetch: true });
+  const cappedTools = compileDrain(cappedEvidence);
+  cappedTools.start(cappedEvidence, page, request);
+  assert.equal(cappedObservation.rscRequestStartedDuringReadinessFrame, true,
+    "readiness start detection does not rely on growing the bounded observation set");
+  assert.equal(cappedEvidence.rscRequestLedgerOverflowByPage.has(page), true,
+    "a new RSC start beyond the bounded diagnostic set fails closed");
+  const waitForSnapshotMember = async (evidence, requestToFind) => {
+    for (let attempts = 0; attempts < 100; attempts += 1) {
+      const observation = evidence.activeRscDrainByPage.get(page);
+      if (observation?.pendingSnapshotRequests.has(requestToFind)) return observation;
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    throw new Error("Synthetic RSC request did not reach the strict snapshot.");
+  };
 
   const failedInFlight = new Set([request]);
   const failedEvidence = makeEvidence(failedInFlight);
@@ -4415,17 +4497,16 @@ async function strictRscDrainEventContracts() {
     console: { info: (prefix, payload) => failedDiagnostics.push([prefix, JSON.parse(payload)]) },
   });
   const failedDrain = failedTools.drain(page, false, "tournament_list_navigation");
-  setTimeout(() => {
-    // A failed request in this page's old-style pending snapshot stays fatal,
-    // even when the exact cancellation classifier would otherwise allow it.
-    failedTools.recordFailure(failedEvidence, request);
-    assert.equal(expectedCancellationTracker.isExpectedCancellation(
-      request,
-      "chromium",
-      "net::ERR_ABORTED",
-    ), true, "fixture models the existing exact eligible Next prefetch cancellation");
-    failedTools.finish(failedEvidence, request);
-  }, 0);
+  const failedObservation = await waitForSnapshotMember(failedEvidence, request);
+  assert.equal(failedObservation.readinessFramesActive, false,
+    "the exact live request remains in flight after readiness and is captured by the strict batch");
+  failedTools.recordFailure(failedEvidence, request);
+  assert.equal(expectedCancellationTracker.isExpectedCancellation(
+    request,
+    "chromium",
+    "net::ERR_ABORTED",
+  ), true, "fixture models the existing exact eligible Next prefetch cancellation");
+  failedTools.finish(failedEvidence, request);
   await assert.rejects(failedDrain, /Candidate route request failed before navigation/u);
   assert.equal(failedEvidence.policyRequestFailureCount, 0);
   assert.equal(failedInFlight.size, 0);
@@ -4476,25 +4557,40 @@ async function strictRscDrainEventContracts() {
     hasStateTree: false,
   }), true);
   const samePageTools = compileDrain(samePageEvidence);
+  const defaultEvaluate = page.evaluate;
+  let samePageReadinessSamples = 0;
+  page.evaluate = async (callback) => {
+    assert.match(String(callback), /document\.readyState === "complete"/u);
+    samePageReadinessSamples += 1;
+    if (samePageReadinessSamples === 2) {
+      const observation = samePageEvidence.activeRscDrainByPage.get(page);
+      assert.equal(observation?.readinessFramesActive, true);
+      samePageInFlight.add(transientPrefetch);
+      samePageEvidence.requestDiagnosticMetadata.set(transientPrefetch, {
+        requestPage: page,
+        sameOriginRscFetch: true,
+        prefetchHint: true,
+      });
+      samePageTools.start(samePageEvidence, page, transientPrefetch);
+      samePageTools.signal(samePageEvidence, page);
+      samePageTools.recordFailure(samePageEvidence, transientPrefetch);
+      assert.equal(samePageTracker.isExpectedCancellation(transientPrefetch, "chromium", "net::ERR_ABORTED"), true);
+      samePageTools.finish(samePageEvidence, transientPrefetch);
+      samePageTracker.requestFinished(transientPrefetch);
+    }
+    return true;
+  };
   const samePageDrain = samePageTools.drain(page, false, "tournament_list_navigation");
-  setTimeout(async () => {
-    samePageInFlight.add(transientPrefetch);
-    samePageEvidence.requestDiagnosticMetadata.set(transientPrefetch, {
-      requestPage: page,
-      sameOriginRscFetch: true,
-      prefetchHint: true,
-    });
-    samePageTools.signal(samePageEvidence, page);
-    await Promise.resolve();
-    samePageTools.recordFailure(samePageEvidence, transientPrefetch);
-    assert.equal(samePageTracker.isExpectedCancellation(transientPrefetch, "chromium", "net::ERR_ABORTED"), true);
-    samePageTools.finish(samePageEvidence, transientPrefetch);
-    samePageTracker.requestFinished(transientPrefetch);
-    samePageTools.finish(samePageEvidence, samePageHeldRequest);
-  }, 0);
+  const samePageSnapshot = await waitForSnapshotMember(samePageEvidence, samePageHeldRequest);
+  assert.equal(samePageSnapshot.pendingSnapshotRequests.has(samePageHeldRequest), true,
+    "readiness never requires a live ledger to become empty before strict capture");
+  samePageTools.finish(samePageEvidence, samePageHeldRequest);
   await samePageDrain;
+  assert.equal(samePageReadinessSamples, 4,
+    "a same-frame RSC start resets the two-sample readiness window");
+  page.evaluate = defaultEvaluate;
   assert.equal(samePageEvidence.policyRequestFailureCount, 0,
-    "an exact same-page optional prefetch cancelled between snapshots remains eligible");
+    "an exact same-page optional prefetch cancelled before the strict snapshot remains eligible");
 
   const invalidCancelRequest = {
     url: () => `${candidateOrigin}/tournaments?_rsc=ordinary`,
@@ -4530,28 +4626,40 @@ async function strictRscDrainEventContracts() {
   const invalidTools = compileDrain(invalidEvidence, {
     console: { info: (prefix, payload) => invalidDiagnostics.push([prefix, JSON.parse(payload)]) },
   });
+  let invalidReadinessSamples = 0;
+  page.evaluate = async (callback) => {
+    assert.match(String(callback), /document\.readyState === "complete"/u);
+    invalidReadinessSamples += 1;
+    if (invalidReadinessSamples === 1) {
+      const observation = invalidEvidence.activeRscDrainByPage.get(page);
+      assert.equal(observation?.readinessFramesActive, true);
+      invalidInFlight.add(invalidCancelRequest);
+      invalidEvidence.requestDiagnosticMetadata.set(invalidCancelRequest, {
+        requestPage: page,
+        sameOriginRscFetch: true,
+        prefetchHint: false,
+      });
+      invalidTools.start(invalidEvidence, page, invalidCancelRequest);
+      invalidTools.signal(invalidEvidence, page);
+      invalidTools.recordFailure(invalidEvidence, invalidCancelRequest);
+      assert.equal(invalidTracker.isExpectedCancellation(invalidCancelRequest, "chromium", "net::ERR_ABORTED"), false,
+        "an unmarked ordinary RSC request does not gain the optional-prefetch exception");
+      invalidEvidence.policyRequestFailureCount += 1;
+      invalidTools.finish(invalidEvidence, invalidCancelRequest);
+      invalidTracker.requestFinished(invalidCancelRequest);
+      invalidTools.finish(invalidEvidence, invalidHeldRequest);
+    }
+    return true;
+  };
   const invalidDrain = invalidTools.drain(page, false, "tournament_list_navigation");
-  setTimeout(() => {
-    invalidInFlight.add(invalidCancelRequest);
-    invalidEvidence.requestDiagnosticMetadata.set(invalidCancelRequest, {
-      requestPage: page,
-      sameOriginRscFetch: true,
-      prefetchHint: false,
-    });
-    invalidTools.recordFailure(invalidEvidence, invalidCancelRequest);
-    assert.equal(invalidTracker.isExpectedCancellation(invalidCancelRequest, "chromium", "net::ERR_ABORTED"), false,
-      "an unmarked ordinary RSC request does not gain the optional-prefetch exception");
-    invalidEvidence.policyRequestFailureCount += 1;
-    invalidTools.finish(invalidEvidence, invalidCancelRequest);
-    invalidTracker.requestFinished(invalidCancelRequest);
-    invalidTools.finish(invalidEvidence, invalidHeldRequest);
-  }, 0);
   await assert.rejects(invalidDrain, /Candidate route request failed before navigation/u);
   assert.deepEqual({
     abort_kind: invalidDiagnostics[0]?.[1]?.abort_kind,
+    phase: invalidDiagnostics[0]?.[1]?.phase,
     request_failure_count: invalidDiagnostics[0]?.[1]?.request_failure_count,
     policy_failure_count: invalidDiagnostics[0]?.[1]?.policy_failure_count,
-  }, { abort_kind: "policy_failure", request_failure_count: 0, policy_failure_count: 1 });
+  }, { abort_kind: "policy_failure", phase: "readiness_frames", request_failure_count: 0, policy_failure_count: 1 });
+  page.evaluate = defaultEvaluate;
 
   const saturatedEvidence = makeEvidence(new Set());
   saturatedEvidence.policyRequestFailureCount = 255;
@@ -4608,13 +4716,12 @@ async function strictRscDrainEventContracts() {
   }), true);
   const otherPageTools = compileDrain(otherPageEvidence);
   const otherPageDrain = otherPageTools.drain(page, false, "tournament_list_navigation");
-  setTimeout(() => {
-    assert.equal(otherPageTracker.isExpectedCancellation(otherRequest, "chromium", "net::ERR_ABORTED"), true);
-    otherPageTools.recordFailure(otherPageEvidence, otherRequest);
-    otherPageTools.finish(otherPageEvidence, otherRequest);
-    otherPageTracker.requestFinished(otherRequest);
-    otherPageTools.finish(otherPageEvidence, heldRequest);
-  }, 0);
+  await waitForSnapshotMember(otherPageEvidence, heldRequest);
+  assert.equal(otherPageTracker.isExpectedCancellation(otherRequest, "chromium", "net::ERR_ABORTED"), true);
+  otherPageTools.recordFailure(otherPageEvidence, otherRequest);
+  otherPageTools.finish(otherPageEvidence, otherRequest);
+  otherPageTracker.requestFinished(otherRequest);
+  otherPageTools.finish(otherPageEvidence, heldRequest);
   await otherPageDrain;
   assert.equal(otherPageEvidence.policyRequestFailureCount, 0,
     "an exact optional prefetch cancellation on another page does not poison this page's drain");
@@ -4629,14 +4736,40 @@ async function strictRscDrainEventContracts() {
   );
 
   let fakeNow = 0;
+  const fakeTimers = new Set();
   const fakeTimeout = (callback, delay) => {
-    const timerId = Symbol("rsc-timeout");
-    queueMicrotask(() => {
+    const timerId = setImmediate(() => {
+      fakeTimers.delete(timerId);
       fakeNow = Math.max(fakeNow, delay);
       callback();
     });
+    fakeTimers.add(timerId);
     return timerId;
   };
+  const fakeClearTimeout = (timerId) => {
+    fakeTimers.delete(timerId);
+    clearImmediate(timerId);
+  };
+  const readinessTimeoutEvidence = makeEvidence(new Set());
+  const readinessTimeoutDiagnostics = [];
+  const evaluateBeforeReadinessTimeout = page.evaluate;
+  page.evaluate = async () => new Promise(() => undefined);
+  const readinessTimeoutTools = compileDrain(readinessTimeoutEvidence, {
+    setTimeout: fakeTimeout,
+    clearTimeout: fakeClearTimeout,
+    Date: { now: () => fakeNow },
+    console: { info: (prefix, payload) => readinessTimeoutDiagnostics.push([prefix, JSON.parse(payload)]) },
+  });
+  fakeNow = 0;
+  await assert.rejects(
+    readinessTimeoutTools.drain(page, false, "tournament_list_navigation"),
+    /Candidate route RSC request did not settle before navigation/u,
+  );
+  assert.equal(fakeNow, 10_000, "readiness consumes the same absolute ten-second drain deadline");
+  assert.equal(readinessTimeoutDiagnostics[0]?.[1]?.phase, "readiness_frames");
+  assert.equal(readinessTimeoutEvidence.activeRscDrainByPage.has(page), false);
+  page.evaluate = evaluateBeforeReadinessTimeout;
+
   const hangingInFlight = new Set([request]);
   const hangingEvidence = makeEvidence(hangingInFlight);
   hangingEvidence.requestDiagnosticMetadata.set(request, {
@@ -4648,7 +4781,7 @@ async function strictRscDrainEventContracts() {
   const timeoutPayloads = [];
   const hangingTools = compileDrain(hangingEvidence, {
     setTimeout: fakeTimeout,
-    clearTimeout: () => undefined,
+    clearTimeout: fakeClearTimeout,
     Date: { now: () => fakeNow },
     console: { info: (prefix, payload) => timeoutPayloads.push([prefix, JSON.parse(payload)]) },
   });
@@ -4683,16 +4816,20 @@ async function strictRscDrainEventContracts() {
     sameOriginRscFetch: true,
     prefetchHint: false,
   });
+  let missedSignalTimerCalls = 0;
   const missedSignalTools = compileDrain(missedSignalEvidence, {
     setTimeout: (callback, delay) => {
-      missedSignalInFlight.clear();
+      missedSignalTimerCalls += 1;
+      if (missedSignalTimerCalls === 3) missedSignalInFlight.clear();
       return fakeTimeout(callback, delay);
     },
-    clearTimeout: () => undefined,
+    clearTimeout: fakeClearTimeout,
     Date: { now: () => fakeNow },
   });
   fakeNow = 0;
   await missedSignalTools.drain(page, false, "tournament_list_navigation");
+  assert.equal(missedSignalTimerCalls, 3,
+    "two readiness frame guards share the third timer with the exact ledger wait");
   assert.equal(missedSignalEvidence.activeRscDrainByPage.has(page), false,
     "the post-subscription ledger recheck observes completion even when its notification was missed");
 
@@ -4703,14 +4840,18 @@ async function strictRscDrainEventContracts() {
     sameOriginRscFetch: true,
     prefetchHint: false,
   });
+  let closedTimerCalls = 0;
   const closedTools = compileDrain(closedEvidence, {
     setTimeout: (callback, delay) => {
-      closedEvidence.contextClosed = true;
-      closedInFlight.clear();
-      closedEvidence.requestLedgerWaitersByPage.clear();
+      closedTimerCalls += 1;
+      if (closedTimerCalls === 3) {
+        closedEvidence.contextClosed = true;
+        closedInFlight.clear();
+        closedEvidence.requestLedgerWaitersByPage.clear();
+      }
       return fakeTimeout(callback, delay);
     },
-    clearTimeout: () => undefined,
+    clearTimeout: fakeClearTimeout,
     Date: { now: () => fakeNow },
   });
   fakeNow = 0;
@@ -4718,6 +4859,8 @@ async function strictRscDrainEventContracts() {
     closedTools.drain(page, false, "tournament_list_navigation"),
     /Candidate browser context closed during RSC drain/u,
   );
+  assert.equal(closedTimerCalls, 3,
+    "context close is exercised against an already captured strict snapshot");
   assert.equal(closedEvidence.activeRscDrainByPage.has(page), false,
     "lost context cannot look like successful empty-ledger completion");
 }

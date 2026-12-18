@@ -1603,6 +1603,16 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         self.assertIn("waitForStableBrowserFrames = false", pending_rsc_drain)
         self.assertIn("Promise.race([", pending_rsc_drain)
         self.assertIn("await waitForCandidateRequestLedgerChange(", pending_rsc_drain)
+        self.assertIn('document.readyState === "complete"', pending_rsc_drain)
+        self.assertIn("stableReadinessFrames < 2", pending_rsc_drain)
+        self.assertIn("rscRequestStartedDuringReadinessFrame", pending_rsc_drain)
+        self.assertLess(
+            pending_rsc_drain.index("stableReadinessFrames < 2"),
+            pending_rsc_drain.index("observation.pendingSnapshotRequests.add(request)"),
+        )
+        self.assertNotIn("pendingRscRequests().length === 0", pending_rsc_drain.split(
+            "stableReadinessFrames < 2", 1
+        )[1].split("observation.readinessFramesActive = false", 1)[0])
         self.assertIn("evidence.contextClosed", pending_rsc_drain)
         self.assertIn("evidence.rscRequestLedgerOverflowByPage.has(page)", pending_rsc_drain)
         self.assertIn("evidence.policyRequestFailuresTruncated", pending_rsc_drain)
@@ -1653,6 +1663,13 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         self.assertIn("metadata.requestPage", rsc_drain_failure_recorder)
         self.assertIn("activeDrain?.pendingSnapshotRequests.has(request)", rsc_drain_failure_recorder)
         self.assertIn("activeDrain.requestFailureCount = Math.min(512", rsc_drain_failure_recorder)
+        rsc_drain_start_recorder = candidate_spec.split(
+            "function recordCandidateRscDrainRequestStart(", 1
+        )[1].split("\n}", 1)[0]
+        self.assertIn("activeDrain.readinessFramesActive", rsc_drain_start_recorder)
+        self.assertIn("activeDrain.rscRequestStartedDuringReadinessFrame = true", rsc_drain_start_recorder)
+        self.assertIn("activeDrain.observedRequests.size >= 512", rsc_drain_start_recorder)
+        self.assertIn("evidence.rscRequestLedgerOverflowByPage.add(page)", rsc_drain_start_recorder)
         self.assertNotIn("rscRequestFailureCount", candidate_spec)
         self.assertNotIn("rscRequestFailureCounterOverflow", candidate_spec)
         rsc_drain_diagnostic = candidate_spec.split(
@@ -1662,6 +1679,7 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         self.assertIn("policy_failure_count:", rsc_drain_diagnostic)
         self.assertIn("policy_failures_truncated:", rsc_drain_diagnostic)
         self.assertIn("ledger_overflow:", rsc_drain_diagnostic)
+        self.assertIn('phase: "readiness_frames"', candidate_spec)
         request_diagnostic_metadata = candidate_spec.split(
             "function candidateRequestDiagnosticMetadata(", 1
         )[1].split("\n}", 1)[0]

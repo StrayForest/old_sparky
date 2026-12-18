@@ -52,7 +52,7 @@ const RSC_DRAIN_CHECKPOINTS = new Set([
   "tournament_hard_reload",
   "public_content_detail_navigation",
 ]);
-const RSC_DRAIN_PHASES = new Set(["request_ledger", "browser_frames"]);
+const RSC_DRAIN_PHASES = new Set(["readiness_frames", "request_ledger", "browser_frames"]);
 const RSC_DRAIN_ABORT_KINDS = new Set([
   "request_failure",
   "policy_failure",
