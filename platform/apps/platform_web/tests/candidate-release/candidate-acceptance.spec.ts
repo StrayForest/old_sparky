@@ -3474,7 +3474,7 @@ test("candidate:anonymous-public-routes", async ({ browser }, testInfo) => {
   });
   expect(Math.max(...desktopHeroGaps) - Math.min(...desktopHeroGaps)).toBeLessThanOrEqual(1);
   await assertNoOverflow(page);
-  await withCandidatePublicPageNavigation(page, "tournament_list_navigation", () => page.goto("/tournaments"));
+  await withCandidatePublicPageNavigation(page, "tournament_list_navigation", () => page.goto("/tournaments"), () => settleCandidatePendingRscFetchesBeforeNavigation(page, true));
   const card = page.getByTestId("tournament-card").filter({ hasText: tournament.name });
   await expect(card).toBeVisible();
   await expect.poll(async () => card.evaluate((node) => {
@@ -3484,7 +3484,7 @@ test("candidate:anonymous-public-routes", async ({ browser }, testInfo) => {
   await assertNoOverflow(page);
   const href = await card.getAttribute("href");
   expect(href).toBe(`/tournaments/${publicTournamentSlug}`);
-  await withCandidatePublicPageNavigation(page, "tournament_detail_navigation", () => page.goto(href!));
+  await withCandidatePublicPageNavigation(page, "tournament_detail_navigation", () => page.goto(href!), () => settleCandidatePendingRscFetchesBeforeNavigation(page, true));
   await expect(page.getByText("Описание", { exact: true })).toBeVisible();
   const bracketLink = page.getByRole("link", { name: "Перейти к сетке" });
   const bracketHref = await bracketLink.getAttribute("href");
@@ -3503,7 +3503,7 @@ test("candidate:anonymous-public-routes", async ({ browser }, testInfo) => {
     page,
     "home_reset_navigation",
     () => page.goto("/"),
-    () => settleCandidatePendingRscFetchesBeforeNavigation(page),
+    () => settleCandidatePendingRscFetchesBeforeNavigation(page, true),
   );
   const initialNonce = await page.locator("script[nonce]").first().evaluate((element) => (element as HTMLScriptElement).nonce);
   expect(initialNonce).toBeTruthy();
@@ -3519,7 +3519,7 @@ test("candidate:anonymous-public-routes", async ({ browser }, testInfo) => {
     })).toBe(true);
   }, () => settleCandidateRouteRscFetchBeforeNavigation(page, tournamentNavigationLink, "/tournaments"));
   expect(await page.locator("script[nonce]").first().evaluate((element) => (element as HTMLScriptElement).nonce)).toBe(initialNonce);
-  const hardReload = await withCandidatePublicPageNavigation(page, "tournament_hard_reload", () => page.reload());
+  const hardReload = await withCandidatePublicPageNavigation(page, "tournament_hard_reload", () => page.reload(), () => settleCandidatePendingRscFetchesBeforeNavigation(page, true));
   const reloadedPolicy = hardReload?.headers()["content-security-policy"] ?? "";
   const nonceMatch = reloadedPolicy.match(/'nonce-([^']+)'/u);
   expect(nonceMatch?.[1]).toBeTruthy();

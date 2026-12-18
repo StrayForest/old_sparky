@@ -154,7 +154,7 @@ function candidateNavigationDrainContractFailure(source) {
     }
     return false;
   };
-  const navigationScopeFailure = (statements, scope) => {
+  const navigationScopeFailure = (statements, scope, ignoredSoftNavigation = null) => {
     const wrappers = [];
     const visit = (node) => {
       if (typescript.isCallExpression(node)) {
@@ -167,7 +167,7 @@ function candidateNavigationDrainContractFailure(source) {
           && unwrap(node.arguments[1]).text === "navigation"
         ) {
           wrappers.push({ call: node, callback: node.arguments[2] });
-        } else if (publicDeparture) {
+        } else if (publicDeparture && node !== ignoredSoftNavigation) {
           wrappers.push({ call: node, callback: node.arguments[2] });
         }
       }
@@ -188,6 +188,38 @@ function candidateNavigationDrainContractFailure(source) {
     ))) return `${scope}_navigation_unwrapped`;
     return null;
   };
+
+  const navigationWrapper = parsed.statements.find((statement) => (
+    typescript.isFunctionDeclaration(statement)
+    && statement.name
+    && statement.name.text === "withCandidatePublicPageNavigation"
+    && statement.body
+  ));
+  if (!navigationWrapper?.body) return "navigation_wrapper_missing";
+  const wrapperPrepareCalls = [];
+  const wrapperDepartureCalls = [];
+  const visitNavigationWrapper = (node) => {
+    if (typescript.isCallExpression(node)) {
+      if (callNamed(node, "prepare")) wrapperPrepareCalls.push(node);
+      if (callNamed(node, "withCandidatePageDeparture")) wrapperDepartureCalls.push(node);
+    }
+    typescript.forEachChild(node, visitNavigationWrapper);
+  };
+  visitNavigationWrapper(navigationWrapper.body);
+  const isDirectlyAwaited = (call) => (
+    call.parent
+    && typescript.isAwaitExpression(call.parent)
+    && call.parent.expression === call
+  );
+  if (wrapperPrepareCalls.length !== 1 || !isDirectlyAwaited(wrapperPrepareCalls[0])) {
+    return "navigation_wrapper_prepare_missing_or_unawaited";
+  }
+  if (wrapperDepartureCalls.length !== 1 || !isDirectlyAwaited(wrapperDepartureCalls[0])) {
+    return "navigation_wrapper_departure_missing_or_unawaited";
+  }
+  if (wrapperPrepareCalls[0].getStart() >= wrapperDepartureCalls[0].getStart()) {
+    return "navigation_wrapper_prepare_order";
+  }
 
   const helper = parsed.statements.find((statement) => (
     typescript.isFunctionDeclaration(statement)
@@ -263,6 +295,126 @@ function candidateNavigationDrainContractFailure(source) {
   if (!detailsLoop || testStatements.indexOf(detailsLoop) >= firstNavigation.index) {
     return "public_test_details_loop";
   }
+
+  const anonymousTest = parsed.statements.flatMap((statement) => {
+    if (!typescript.isExpressionStatement(statement)) return [];
+    const call = callNamed(statement.expression, "test");
+    if (
+      !call
+      || call.arguments.length < 2
+      || !typescript.isStringLiteral(call.arguments[0])
+      || call.arguments[0].text !== "candidate:anonymous-public-routes"
+      || !typescript.isArrowFunction(call.arguments[1])
+      || !typescript.isBlock(call.arguments[1].body)
+    ) return [];
+    return [call.arguments[1].body];
+  });
+  if (anonymousTest.length !== 1) return "anonymous_test_missing_or_ambiguous";
+  const anonymousStatements = anonymousTest[0].statements;
+  const anonymousNavigations = directCalls(
+    anonymousStatements,
+    "withCandidatePublicPageNavigation",
+  );
+  const activePageHardNavigations = [
+    ["tournament_list_navigation", "goto"],
+    ["tournament_detail_navigation", "goto"],
+    ["home_reset_navigation", "goto"],
+    ["tournament_hard_reload", "reload"],
+  ];
+  for (const [checkpoint, method] of activePageHardNavigations) {
+    const matches = anonymousNavigations.filter(({ call }) => (
+      call.arguments.length >= 2
+      && typescript.isStringLiteral(unwrap(call.arguments[1]))
+      && unwrap(call.arguments[1]).text === checkpoint
+    ));
+    if (matches.length !== 1) {
+      return `anonymous_${checkpoint}_navigation_missing_or_ambiguous`;
+    }
+    const { call, index } = matches[0];
+    if (!isIdentifier(unwrap(call.arguments[0]), "page")) {
+      return `anonymous_${checkpoint}_page_binding`;
+    }
+    if (hasPriorTermination(anonymousStatements, index)) {
+      return `anonymous_${checkpoint}_navigation_unreachable`;
+    }
+    if (call.arguments.length !== 4) {
+      return `anonymous_${checkpoint}_drain_missing`;
+    }
+    const navigationCallback = unwrap(call.arguments[2]);
+    if (!typescript.isArrowFunction(navigationCallback)) {
+      return `anonymous_${checkpoint}_navigation_callback`;
+    }
+    const navigation = navigationCalls(navigationCallback.body);
+    if (navigation.length !== 1) {
+      return `anonymous_${checkpoint}_navigation_callback`;
+    }
+    const navigationExpression = unwrap(navigation[0].expression);
+    if (
+      !typescript.isPropertyAccessExpression(navigationExpression)
+      || navigationExpression.name.text !== method
+      || !isIdentifier(unwrap(navigationExpression.expression), "page")
+    ) return `anonymous_${checkpoint}_navigation_callback`;
+    const prepareCallback = unwrap(call.arguments[3]);
+    if (!typescript.isArrowFunction(prepareCallback)) {
+      return `anonymous_${checkpoint}_drain_missing`;
+    }
+    const drainCall = callNamed(
+      unwrap(prepareCallback.body),
+      "settleCandidatePendingRscFetchesBeforeNavigation",
+    );
+    if (!drainCall) return `anonymous_${checkpoint}_drain_missing`;
+    if (!isPageTrue(drainCall)) return `anonymous_${checkpoint}_drain_arguments`;
+  }
+  const softLinkNavigations = anonymousNavigations.filter(({ call }) => (
+    call.arguments.length >= 2
+    && typescript.isStringLiteral(unwrap(call.arguments[1]))
+    && unwrap(call.arguments[1]).text === "tournament_link_click"
+  ));
+  if (softLinkNavigations.length !== 1) return "anonymous_tournament_link_click_missing_or_ambiguous";
+  const softLink = softLinkNavigations[0].call;
+  if (softLink.arguments.length !== 4) return "anonymous_tournament_link_click_prepare_missing";
+  if (!isIdentifier(unwrap(softLink.arguments[0]), "page")) {
+    return "anonymous_tournament_link_click_page_binding";
+  }
+  const softLinkCallback = unwrap(softLink.arguments[2]);
+  if (!typescript.isArrowFunction(softLinkCallback)) return "anonymous_tournament_link_click_callback";
+  let awaitedTournamentLinkClicks = 0;
+  const visitSoftLinkCallback = (node) => {
+    if (typescript.isCallExpression(node)) {
+      const expression = unwrap(node.expression);
+      if (
+        typescript.isPropertyAccessExpression(expression)
+        && expression.name.text === "click"
+        && isIdentifier(unwrap(expression.expression), "tournamentNavigationLink")
+        && isDirectlyAwaited(node)
+      ) awaitedTournamentLinkClicks += 1;
+    }
+    typescript.forEachChild(node, visitSoftLinkCallback);
+  };
+  visitSoftLinkCallback(softLinkCallback.body);
+  if (awaitedTournamentLinkClicks !== 1 || navigationCalls(softLinkCallback.body).length !== 0) {
+    return "anonymous_tournament_link_click_callback";
+  }
+  const softLinkPrepare = unwrap(softLink.arguments[3]);
+  if (!typescript.isArrowFunction(softLinkPrepare)) return "anonymous_tournament_link_click_prepare_missing";
+  const softLinkDrain = callNamed(
+    unwrap(softLinkPrepare.body),
+    "settleCandidateRouteRscFetchBeforeNavigation",
+  );
+  if (
+    !softLinkDrain
+    || softLinkDrain.arguments.length !== 3
+    || !isIdentifier(unwrap(softLinkDrain.arguments[0]), "page")
+    || !isIdentifier(unwrap(softLinkDrain.arguments[1]), "tournamentNavigationLink")
+    || !typescript.isStringLiteral(unwrap(softLinkDrain.arguments[2]))
+    || unwrap(softLinkDrain.arguments[2]).text !== "/tournaments"
+  ) return "anonymous_tournament_link_click_prepare_arguments";
+  const anonymousNavigationFailure = navigationScopeFailure(
+    anonymousStatements,
+    "anonymous_test",
+    softLink,
+  );
+  if (anonymousNavigationFailure) return anonymousNavigationFailure;
   return null;
 }
 
@@ -271,12 +423,31 @@ async function expectRenderedPublicPatch(page: Page, patch: PublicPatch): Promis
   await settleCandidatePendingRscFetchesBeforeNavigation(page, true);
   await withCandidatePageDeparture(page, "navigation", () => page.goto("/patches/fixed"));
 }
+async function withCandidatePublicPageNavigation<T>(
+  page: Page,
+  checkpoint: string,
+  perform: () => Promise<T>,
+  prepare?: () => Promise<void>,
+): Promise<T> {
+  await prepare?.();
+  const result = await withCandidatePageDeparture(page, "navigation", perform, checkpoint);
+  return result;
+}
 test("candidate:public-content-rendering", async ({ page }) => {
   for (const detail of details) {
     await expectRenderedPublicPatch(page, detail);
   }
   await settleCandidatePendingRscFetchesBeforeNavigation(page, true);
   const patchDocumentResponse = await withCandidatePageDeparture(page, "navigation", () => page.goto("/public"));
+});
+test("candidate:anonymous-public-routes", async ({ page }) => {
+  await withCandidatePublicPageNavigation(page, "tournament_list_navigation", () => page.goto("/tournaments"), () => settleCandidatePendingRscFetchesBeforeNavigation(page, true));
+  await withCandidatePublicPageNavigation(page, "tournament_detail_navigation", () => page.goto("/tournaments/fixture"), () => settleCandidatePendingRscFetchesBeforeNavigation(page, true));
+  await withCandidatePublicPageNavigation(page, "home_reset_navigation", () => page.goto("/"), () => settleCandidatePendingRscFetchesBeforeNavigation(page, true));
+  const hardReload = await withCandidatePublicPageNavigation(page, "tournament_hard_reload", () => page.reload(), () => settleCandidatePendingRscFetchesBeforeNavigation(page, true));
+  await withCandidatePublicPageNavigation(page, "tournament_link_click", async () => {
+    await tournamentNavigationLink.click();
+  }, () => settleCandidateRouteRscFetchBeforeNavigation(page, tournamentNavigationLink, "/tournaments"));
 });
 `;
 const replacePublicTestBody = (source, before, after) => {
@@ -286,7 +457,78 @@ const replacePublicTestBody = (source, before, after) => {
   assert.ok(testStart >= 0 && target >= 0, "public navigation fixture mutation target exists");
   return `${source.slice(0, target)}${after}${source.slice(target + before.length)}`;
 };
+const replaceAnonymousTestBody = (source, before, after) => {
+  const marker = 'test("candidate:anonymous-public-routes"';
+  const testStart = source.indexOf(marker);
+  const target = source.indexOf(before, testStart);
+  assert.ok(testStart >= 0 && target >= 0, "anonymous navigation fixture mutation target exists");
+  return `${source.slice(0, target)}${after}${source.slice(target + before.length)}`;
+};
 assert.equal(candidateNavigationDrainContractFailure(navigationDrainFixture), null);
+const anonymousHardReloadCall = 'const hardReload = await withCandidatePublicPageNavigation(page, "tournament_hard_reload", () => page.reload(), () => settleCandidatePendingRscFetchesBeforeNavigation(page, true));';
+assert.equal(
+  candidateNavigationDrainContractFailure(replaceAnonymousTestBody(
+    navigationDrainFixture,
+    anonymousHardReloadCall,
+    anonymousHardReloadCall.replace(", () => settleCandidatePendingRscFetchesBeforeNavigation(page, true)", ""),
+  )),
+  "anonymous_tournament_hard_reload_drain_missing",
+);
+assert.equal(
+  candidateNavigationDrainContractFailure(replaceAnonymousTestBody(
+    navigationDrainFixture,
+    anonymousHardReloadCall,
+    anonymousHardReloadCall.replace("page, true)", "page, false)"),
+  )),
+  "anonymous_tournament_hard_reload_drain_arguments",
+);
+assert.equal(
+  candidateNavigationDrainContractFailure(replaceAnonymousTestBody(
+    navigationDrainFixture,
+    anonymousHardReloadCall,
+    anonymousHardReloadCall.replace('"tournament_hard_reload"', '"unexpected_checkpoint"'),
+  )),
+  "anonymous_tournament_hard_reload_navigation_missing_or_ambiguous",
+);
+assert.equal(
+  candidateNavigationDrainContractFailure(replaceAnonymousTestBody(
+    navigationDrainFixture,
+    anonymousHardReloadCall,
+    anonymousHardReloadCall.replace("() => page.reload()", "() => Promise.resolve()"),
+  )),
+  "anonymous_tournament_hard_reload_navigation_callback",
+);
+assert.equal(
+  candidateNavigationDrainContractFailure(replaceAnonymousTestBody(
+    navigationDrainFixture,
+    anonymousHardReloadCall,
+    anonymousHardReloadCall.replace(
+      'withCandidatePublicPageNavigation(page, "tournament_hard_reload"',
+      'withCandidatePublicPageNavigation(mobilePage, "tournament_hard_reload"',
+    ),
+  )),
+  "anonymous_tournament_hard_reload_page_binding",
+);
+const commentOnlyHardReloadDrain = replaceAnonymousTestBody(
+  navigationDrainFixture,
+  anonymousHardReloadCall,
+  anonymousHardReloadCall.replace(
+    "() => settleCandidatePendingRscFetchesBeforeNavigation(page, true)",
+    "() => { /* settleCandidatePendingRscFetchesBeforeNavigation(page, true) */ }",
+  ),
+);
+assert.equal(
+  candidateNavigationDrainContractFailure(commentOnlyHardReloadDrain),
+  "anonymous_tournament_hard_reload_drain_missing",
+);
+const wrapperPrepareAfterNavigation = navigationDrainFixture.replace(
+  '  await prepare?.();\n  const result = await withCandidatePageDeparture(page, "navigation", perform, checkpoint);',
+  '  const result = await withCandidatePageDeparture(page, "navigation", perform, checkpoint);\n  await prepare?.();',
+);
+assert.equal(
+  candidateNavigationDrainContractFailure(wrapperPrepareAfterNavigation),
+  "navigation_wrapper_prepare_order",
+);
 assert.equal(
   candidateNavigationDrainContractFailure(navigationDrainFixture.replace(
     "await settleCandidatePendingRscFetchesBeforeNavigation(page, true);\n  await withCandidatePageDeparture(page, \"navigation\"",

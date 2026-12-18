@@ -1589,10 +1589,8 @@ class CandidateWorkflowContractTests(unittest.TestCase):
                 )
             else:
                 self.assertIn(f'withCandidatePublicPageNavigation(page, "{checkpoint}"', anonymous_journey)
-        self.assertIn(
-            '() => settleCandidatePendingRscFetchesBeforeNavigation(page)',
-            anonymous_journey,
-        )
+        # Per-checkpoint navigation-drain call sites are owned by the CJS AST
+        # contract; do not mirror them with formatting-sensitive Python strings.
         pending_rsc_drain = candidate_spec.split(
             "async function settleCandidatePendingRscFetchesBeforeNavigation(", 1
         )[1].split("\n}", 1)[0]
