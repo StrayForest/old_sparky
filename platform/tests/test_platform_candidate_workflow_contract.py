@@ -1596,12 +1596,18 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         )[1].split("\n}", 1)[0]
         self.assertIn("inFlightRequestsByPage.get(page)", pending_rsc_drain)
         self.assertIn("isCandidateSameOriginRscFetch(request)", pending_rsc_drain)
-        self.assertIn("const deadline = Date.now() + 10_000;", pending_rsc_drain)
+        self.assertRegex(
+            pending_rsc_drain,
+            r"const startedAt = Date\.now\(\);\s+const deadline = startedAt \+ 10_000;",
+        )
         self.assertIn("waitForStableBrowserFrames = false", pending_rsc_drain)
         self.assertIn("Promise.race([", pending_rsc_drain)
-        self.assertIn("await request.response()", pending_rsc_drain)
-        self.assertIn("await response.finished()", pending_rsc_drain)
-        self.assertIn("request.failure()", pending_rsc_drain)
+        self.assertIn("await waitForCandidateRequestLedgerChange(", pending_rsc_drain)
+        self.assertIn("evidence.contextClosed", pending_rsc_drain)
+        self.assertIn("evidence.rscRequestLedgerOverflowByPage.has(page)", pending_rsc_drain)
+        self.assertIn("evidence.rscRequestFailureCount > rscFailuresBefore", pending_rsc_drain)
+        self.assertNotIn("request.response()", pending_rsc_drain)
+        self.assertNotIn("response.finished()", pending_rsc_drain)
         self.assertNotIn("waitForTimeout", pending_rsc_drain)
         self.assertNotIn("page.goto", pending_rsc_drain)
         self.assertIn('withCandidatePublicPageNavigation(bracketPage, "bracket_navigation"', anonymous_journey)

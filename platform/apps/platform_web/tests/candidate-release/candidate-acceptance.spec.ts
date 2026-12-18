@@ -84,6 +84,7 @@ type CandidateRequestCancellationTracker = {
 };
 
 type RequestEvidence = {
+  contextClosed: boolean;
   externalOrigins: Set<string>;
   blockedExternalRequests: WeakSet<Request>;
   failedLocalRequests: Set<string>;
@@ -98,10 +99,16 @@ type RequestEvidence = {
   activeDeparturesByPage: WeakMap<Page, CandidatePageDepartureDiagnosticContext>;
   activeDepartureScopes: Set<CandidatePageDepartureDiagnosticContext>;
   requestDiagnosticMetadata: WeakMap<Request, CandidateRequestDiagnosticMetadata>;
+  responseHeadersByRequest: WeakSet<Request>;
   inFlightRequestsByPage: Map<Page, Set<Request>>;
+  rscRequestLedgerOverflowByPage: Set<Page>;
+  requestLedgerWaitersByPage: Map<Page, Set<() => void>>;
+  activeRscDrainByPage: WeakMap<Page, CandidateRscDrainObservation>;
   nextDepartureId: number;
   cspProbeRoutes: Record<CandidateCspProbeKind, CandidateCspProbeRouteCounts>;
   policyRequestFailureCount: number;
+  rscRequestFailureCount: number;
+  rscRequestFailureCounterOverflow: boolean;
   policyRequestFailures: Map<string, CandidateRequestFailureGroup>;
   policyRequestFailuresTruncated: boolean;
   requestFailureDiagnosticEmitted: boolean;
@@ -558,7 +565,20 @@ type CandidateRequestDiagnosticMetadata = {
   pageRelation: CandidateRequestPageRelation;
   frameRelation: CandidateRequestFrameRelation;
   targetFamily: CandidateRequestRouteFamily;
+  sameOriginRscFetch: boolean;
+  prefetchHint: boolean;
   departure: CandidatePageDepartureDiagnosticContext | null;
+};
+type CandidateRscDrainCheckpoint =
+  | "tournament_list_navigation"
+  | "tournament_detail_navigation"
+  | "home_reset_navigation"
+  | "tournament_hard_reload"
+  | "public_content_detail_navigation";
+type CandidateRscDrainObservation = {
+  observedRequests: Set<Request>;
+  initialPendingCount: number;
+  terminalCount: number;
 };
 type CandidateRequestFailureGroup = {
   entry: CandidateRequestFailureEntry;
@@ -1801,6 +1821,14 @@ function candidateRequestDiagnosticMetadata(
   try {
     frameRelation = request.frame() === page.mainFrame() ? "main_frame" : "subframe";
   } catch { /* frame ownership remains unavailable */ }
+  let prefetchHint = false;
+  try {
+    const headers = request.headers();
+    prefetchHint = (typeof headers["next-router-prefetch"] === "string"
+      && headers["next-router-prefetch"].length > 0)
+      || (typeof headers["next-router-segment-prefetch"] === "string"
+        && headers["next-router-segment-prefetch"].length > 0);
+  } catch { /* only the closed presence bit is diagnostic */ }
   const departure = candidateRequestDepartureForPage(evidence, page);
   return {
     requestPage: page,
@@ -1808,26 +1836,84 @@ function candidateRequestDiagnosticMetadata(
     pageRelation: departure.pageRelation,
     frameRelation,
     targetFamily: candidatePolicyRouteFamilyFromUrl(request.url()),
+    sameOriginRscFetch: isCandidateSameOriginRscFetch(request),
+    prefetchHint,
     departure: departure.departure,
   };
 }
 
+function signalCandidateRequestLedgerChange(evidence: RequestEvidence, page: Page): void {
+  const waiters = evidence.requestLedgerWaitersByPage.get(page);
+  if (!waiters) return;
+  evidence.requestLedgerWaitersByPage.delete(page);
+  for (const resolve of waiters) resolve();
+}
+
+function waitForCandidateRequestLedgerChange(
+  evidence: RequestEvidence,
+  page: Page,
+  hasPending: () => boolean,
+  timeoutMs: number,
+): Promise<boolean> {
+  if (!hasPending()) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    let settled = false;
+    const timer: { handle: ReturnType<typeof setTimeout> | undefined } = { handle: undefined };
+    const finish = (changed: boolean): void => {
+      if (settled) return;
+      settled = true;
+      if (timer.handle !== undefined) clearTimeout(timer.handle);
+      const waiters = evidence.requestLedgerWaitersByPage.get(page);
+      waiters?.delete(onChange);
+      if (waiters?.size === 0) evidence.requestLedgerWaitersByPage.delete(page);
+      resolve(changed);
+    };
+    const onChange = (): void => finish(true);
+    let waiters = evidence.requestLedgerWaitersByPage.get(page);
+    if (!waiters) {
+      waiters = new Set<() => void>();
+      evidence.requestLedgerWaitersByPage.set(page, waiters);
+    }
+    waiters.add(onChange);
+    timer.handle = setTimeout(() => finish(false), timeoutMs);
+    // Recheck after subscribing so a completion between the initial snapshot and
+    // subscription cannot be lost.
+    if (!hasPending()) finish(true);
+  });
+}
+
 function trackCandidateRequestDiagnosticStart(evidence: RequestEvidence, page: Page, request: Request): void {
-  evidence.requestDiagnosticMetadata.set(request, candidateRequestDiagnosticMetadata(evidence, page, request));
+  const metadata = candidateRequestDiagnosticMetadata(evidence, page, request);
+  evidence.requestDiagnosticMetadata.set(request, metadata);
   let inFlight = evidence.inFlightRequestsByPage.get(page);
   if (!inFlight) {
     inFlight = new Set<Request>();
     evidence.inFlightRequestsByPage.set(page, inFlight);
   }
-  if (inFlight.size < 512) inFlight.add(request);
+  if (inFlight.size < 512) {
+    inFlight.add(request);
+    const activeDrain = evidence.activeRscDrainByPage.get(page);
+    if (activeDrain && metadata.sameOriginRscFetch && activeDrain.observedRequests.size < 512) {
+      activeDrain.observedRequests.add(request);
+    }
+    signalCandidateRequestLedgerChange(evidence, page);
+  } else if (metadata.sameOriginRscFetch) {
+    evidence.rscRequestLedgerOverflowByPage.add(page);
+    signalCandidateRequestLedgerChange(evidence, page);
+  }
 }
 
 function finishCandidateRequestDiagnostic(evidence: RequestEvidence, request: Request): void {
   const metadata = evidence.requestDiagnosticMetadata.get(request);
   if (!metadata?.requestPage) return;
+  const activeDrain = evidence.activeRscDrainByPage.get(metadata.requestPage);
+  if (metadata.sameOriginRscFetch && activeDrain?.observedRequests.has(request)) {
+    activeDrain.terminalCount = Math.min(512, activeDrain.terminalCount + 1);
+  }
   const inFlight = evidence.inFlightRequestsByPage.get(metadata.requestPage);
   inFlight?.delete(request);
   if (inFlight?.size === 0) evidence.inFlightRequestsByPage.delete(metadata.requestPage);
+  signalCandidateRequestLedgerChange(evidence, metadata.requestPage);
 }
 
 function candidateRequestTargetRelation(
@@ -1869,6 +1955,8 @@ function recordCandidateRequestFailure(
         pageRelation: "unavailable" as const,
         frameRelation: "unavailable" as const,
         targetFamily: "unknown" as const,
+        sameOriginRscFetch: false,
+        prefetchHint: false,
         departure: null,
       };
     })();
@@ -2364,7 +2452,7 @@ async function expectDecodedCandidateImage(image: ReturnType<Page["locator"]>): 
 }
 
 async function expectRenderedPublicPatch(page: Page, patch: PublicPatch): Promise<void> {
-  await settleCandidatePendingRscFetchesBeforeNavigation(page, true);
+  await settleCandidatePendingRscFetchesBeforeNavigation(page, true, "public_content_detail_navigation");
   await withCandidatePageDeparture(page, "navigation", () => page.goto(`/patches/${patch.id}`));
   await expect(page.locator(".patch-article")).toBeVisible();
   await expect(page.locator(".hero-title")).toHaveText(`${formatPatchTitle(patch.title)} - ${formatPatchDate(patch.published_at)}`);
@@ -2585,6 +2673,7 @@ function readPublicFixtures(): { manifest: PublicFixtureManifest; index: { patch
 async function attachPolicy(context: BrowserContext, testInfo: TestInfo): Promise<RequestEvidence> {
   const engine: CandidateRequestEngine = testInfo.project.name === "iphone-13-webkit" ? "webkit" : "chromium";
   const evidence: RequestEvidence = {
+    contextClosed: false,
     externalOrigins: new Set(),
     blockedExternalRequests: new WeakSet(),
     failedLocalRequests: new Set(),
@@ -2599,13 +2688,19 @@ async function attachPolicy(context: BrowserContext, testInfo: TestInfo): Promis
     activeDeparturesByPage: new WeakMap(),
     activeDepartureScopes: new Set(),
     requestDiagnosticMetadata: new WeakMap(),
+    responseHeadersByRequest: new WeakSet(),
     inFlightRequestsByPage: new Map(),
+    rscRequestLedgerOverflowByPage: new Set(),
+    requestLedgerWaitersByPage: new Map(),
+    activeRscDrainByPage: new WeakMap(),
     nextDepartureId: 0,
     cspProbeRoutes: {
       image: { hit_count: 0, abort_count: 0 },
       fetch: { hit_count: 0, abort_count: 0 },
     },
     policyRequestFailureCount: 0,
+    rscRequestFailureCount: 0,
+    rscRequestFailureCounterOverflow: false,
     policyRequestFailures: new Map(),
     policyRequestFailuresTruncated: false,
     requestFailureDiagnosticEmitted: false,
@@ -2635,6 +2730,7 @@ async function attachPolicy(context: BrowserContext, testInfo: TestInfo): Promis
   context.on("response", (response) => {
     const status = safeHttpStatus(response.status());
     const request = response.request();
+    evidence.responseHeadersByRequest.add(request);
     recordCandidatePageErrorRequestResponse(evidence, request, status);
     if (typeof status === "number" && status >= 200 && status < 300) return;
     if (evidence.browserNon2xxResponses.length >= 64) {
@@ -2746,6 +2842,13 @@ async function attachPolicy(context: BrowserContext, testInfo: TestInfo): Promis
   });
   context.on("requestfailed", (request) => {
     const errorText = request.failure()?.errorText;
+    if (evidence.requestDiagnosticMetadata.get(request)?.sameOriginRscFetch) {
+      if (evidence.rscRequestFailureCount >= Number.MAX_SAFE_INTEGER) {
+        evidence.rscRequestFailureCounterOverflow = true;
+      } else {
+        evidence.rscRequestFailureCount += 1;
+      }
+    }
     const ownership = evidence.requestCancellationTracker.failureOwnership(request);
     recordCandidatePageErrorRequestFailure(evidence, request, errorText, ownership);
     const expectedCancellation = evidence.requestCancellationTracker.isExpectedCancellation(
@@ -2789,12 +2892,18 @@ async function attachPolicy(context: BrowserContext, testInfo: TestInfo): Promis
     finishCandidateRequestDiagnostic(evidence, request);
   });
   context.on("close", () => {
+    evidence.contextClosed = true;
     evidence.pendingPageImageRequests.clear();
     evidence.requestedPageImageUrls.clear();
     evidence.pageImageFailures.clear();
     evidence.pageImageFailureCounts.clear();
     evidence.pageImageFailuresTruncated.clear();
     evidence.inFlightRequestsByPage.clear();
+    evidence.rscRequestLedgerOverflowByPage.clear();
+    for (const page of [...evidence.requestLedgerWaitersByPage.keys()]) {
+      signalCandidateRequestLedgerChange(evidence, page);
+    }
+    evidence.requestLedgerWaitersByPage.clear();
     evidence.activeDepartureScopes.clear();
     evidence.requestCancellationTracker.clearContext();
   });
@@ -2994,68 +3103,151 @@ function isCandidateSameOriginRscFetch(request: Request): boolean {
 async function settleCandidatePendingRscFetchesBeforeNavigation(
   page: Page,
   waitForStableBrowserFrames = false,
+  checkpoint: CandidateRscDrainCheckpoint = "public_content_detail_navigation",
 ): Promise<void> {
   const evidence = evidenceByContext.get(page.context());
   if (!evidence) throw new Error("Candidate browser policy was not installed.");
   const failuresBefore = evidence.policyRequestFailureCount;
-  const deadline = Date.now() + 10_000;
+  const rscFailuresBefore = evidence.rscRequestFailureCount;
+  const startedAt = Date.now();
+  const deadline = startedAt + 10_000;
   let stableEmptyFrames = 0;
-  while (true) {
-    if (evidence.policyRequestFailureCount > failuresBefore) {
-      throw new Error("Candidate route request failed before navigation.");
-    }
-    const pending = [...(evidence.inFlightRequestsByPage.get(page) ?? [])]
-      .filter((request) => isCandidateSameOriginRscFetch(request));
-    if (pending.length > 0) {
-      stableEmptyFrames = 0;
+  const observation: CandidateRscDrainObservation = {
+    observedRequests: new Set(),
+    initialPendingCount: 0,
+    terminalCount: 0,
+  };
+  const pendingRscRequests = (): Request[] => [...(evidence.inFlightRequestsByPage.get(page) ?? [])]
+    .filter((request) => isCandidateSameOriginRscFetch(request));
+  const emitTimeout = (phase: "request_ledger" | "browser_frames"): never => {
+    emitCandidateRscDrainDiagnostic(
+      evidence,
+      page,
+      checkpoint,
+      phase,
+      startedAt,
+      rscFailuresBefore,
+      stableEmptyFrames,
+      pendingRscRequests(),
+      observation,
+    );
+    throw new Error("Candidate route RSC request did not settle before navigation.");
+  };
+  evidence.activeRscDrainByPage.set(page, observation);
+  try {
+    while (true) {
+      if (evidence.contextClosed) throw new Error("Candidate browser context closed during RSC drain.");
+      if (evidence.rscRequestLedgerOverflowByPage.has(page)
+        || evidence.rscRequestFailureCounterOverflow
+        || evidence.policyRequestFailureCount > failuresBefore
+        || evidence.rscRequestFailureCount > rscFailuresBefore) {
+        throw new Error("Candidate route request failed before navigation.");
+      }
+      const pending = pendingRscRequests();
+      for (const request of pending) {
+        if (observation.observedRequests.size < 512) observation.observedRequests.add(request);
+      }
+      if (pending.length > 0) {
+        if (observation.initialPendingCount === 0) observation.initialPendingCount = pending.length;
+        stableEmptyFrames = 0;
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) emitTimeout("request_ledger");
+        const changed = await waitForCandidateRequestLedgerChange(
+          evidence,
+          page,
+          () => pendingRscRequests().length > 0,
+          remaining,
+        );
+        if (!changed) emitTimeout("request_ledger");
+        continue;
+      }
+
+      if (!waitForStableBrowserFrames) return;
       const remaining = deadline - Date.now();
-      if (remaining <= 0) throw new Error("Candidate route RSC request did not settle before navigation.");
-      let timer: ReturnType<typeof setTimeout> | undefined;
+      if (remaining <= 0) emitTimeout("browser_frames");
+      const timer: { handle: ReturnType<typeof setTimeout> | undefined } = { handle: undefined };
       try {
         await Promise.race([
-          Promise.all(pending.map(async (request) => {
-            const response = await request.response();
-            if (!response || await response.finished() || request.failure()) {
-              throw new Error("Candidate route RSC request failed before navigation.");
-            }
+          page.evaluate(() => new Promise<void>((resolve) => {
+            requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
           })),
           new Promise<never>((_resolve, reject) => {
-            timer = setTimeout(() => reject(new Error("Candidate route RSC request did not settle before navigation.")), remaining);
+            timer.handle = setTimeout(() => reject(new Error("Candidate route RSC request did not settle before navigation.")), remaining);
           }),
         ]);
+      } catch (error) {
+        if (error instanceof Error && error.message === "Candidate route RSC request did not settle before navigation.") {
+          emitTimeout("browser_frames");
+        }
+        throw error;
       } finally {
-        if (timer !== undefined) clearTimeout(timer);
+        if (timer.handle !== undefined) clearTimeout(timer.handle);
       }
-      continue;
+      if (evidence.policyRequestFailureCount > failuresBefore
+        || evidence.rscRequestLedgerOverflowByPage.has(page)
+        || evidence.rscRequestFailureCounterOverflow
+        || evidence.rscRequestFailureCount > rscFailuresBefore) {
+        throw new Error("Candidate route request failed before navigation.");
+      }
+      if (evidence.contextClosed) throw new Error("Candidate browser context closed during RSC drain.");
+      if (pendingRscRequests().length > 0) {
+        stableEmptyFrames = 0;
+        continue;
+      }
+      stableEmptyFrames += 1;
+      if (stableEmptyFrames >= 2) return;
     }
+  } finally {
+    if (evidence.activeRscDrainByPage.get(page) === observation) {
+      evidence.activeRscDrainByPage.delete(page);
+    }
+  }
+}
 
-    if (!waitForStableBrowserFrames) return;
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) throw new Error("Candidate route RSC request did not settle before navigation.");
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      await Promise.race([
-        page.evaluate(() => new Promise<void>((resolve) => {
-          requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
-        })),
-        new Promise<never>((_resolve, reject) => {
-          timer = setTimeout(() => reject(new Error("Candidate route RSC request did not settle before navigation.")), remaining);
-        }),
-      ]);
-    } finally {
-      if (timer !== undefined) clearTimeout(timer);
-    }
-    if (evidence.policyRequestFailureCount > failuresBefore) {
-      throw new Error("Candidate route request failed before navigation.");
-    }
-    const pendingAfterFrames = [...(evidence.inFlightRequestsByPage.get(page) ?? [])]
-      .filter((request) => isCandidateSameOriginRscFetch(request));
-    if (pendingAfterFrames.length > 0) {
-      stableEmptyFrames = 0;
-      continue;
-    }
-    stableEmptyFrames += 1;
-    if (stableEmptyFrames >= 2) return;
+function emitCandidateRscDrainDiagnostic(
+  evidence: RequestEvidence,
+  page: Page,
+  checkpoint: CandidateRscDrainCheckpoint,
+  phase: "request_ledger" | "browser_frames",
+  startedAt: number,
+  rscFailuresBefore: number,
+  stableEmptyFrames: number,
+  pending: Request[],
+  observation: CandidateRscDrainObservation,
+): void {
+  if (!candidateProjectNames.has(evidence.project)
+    || !candidatePublicPolicyStateJourneys.has(evidence.journey)) return;
+  const currentPending = new Set(pending);
+  const observed = [...observation.observedRequests];
+  const responseHeadersReceivedCount = observed.filter((request) => evidence.responseHeadersByRequest.has(request)).length;
+  const bodyPendingCount = observed.filter((request) => (
+    currentPending.has(request) && evidence.responseHeadersByRequest.has(request)
+  )).length;
+  const prefetchHintCount = observed.filter((request) => (
+    evidence.requestDiagnosticMetadata.get(request)?.prefetchHint === true
+  )).length;
+  const payload = {
+    project: evidence.project,
+    browser: evidence.engine,
+    journey: evidence.journey,
+    checkpoint,
+    phase,
+    timeout_ms: 10_000,
+    elapsed_ms: Math.min(10_000, Math.max(0, Date.now() - startedAt)),
+    initial_pending_count: Math.min(512, observation.initialPendingCount),
+    current_pending_count: Math.min(512, pending.length),
+    observed_request_count: Math.min(512, observed.length),
+    response_headers_received_count: Math.min(512, responseHeadersReceivedCount),
+    body_pending_count: Math.min(512, bodyPendingCount),
+    prefetch_hint_count: Math.min(512, prefetchHintCount),
+    terminal_event_count: Math.min(512, observation.terminalCount),
+    request_failure_count: Math.min(255, Math.max(0, evidence.rscRequestFailureCount - rscFailuresBefore)),
+    stable_empty_frames: Math.min(2, stableEmptyFrames),
+  };
+  try {
+    console.info("[candidate-rsc-drain-diagnostic] ", JSON.stringify(payload));
+  } catch {
+    // Diagnostics must not replace the strict request completion and timeout policy.
   }
 }
 
@@ -3474,7 +3666,7 @@ test("candidate:anonymous-public-routes", async ({ browser }, testInfo) => {
   });
   expect(Math.max(...desktopHeroGaps) - Math.min(...desktopHeroGaps)).toBeLessThanOrEqual(1);
   await assertNoOverflow(page);
-  await withCandidatePublicPageNavigation(page, "tournament_list_navigation", () => page.goto("/tournaments"), () => settleCandidatePendingRscFetchesBeforeNavigation(page, true));
+  await withCandidatePublicPageNavigation(page, "tournament_list_navigation", () => page.goto("/tournaments"), () => settleCandidatePendingRscFetchesBeforeNavigation(page, true, "tournament_list_navigation"));
   const card = page.getByTestId("tournament-card").filter({ hasText: tournament.name });
   await expect(card).toBeVisible();
   await expect.poll(async () => card.evaluate((node) => {
@@ -3484,7 +3676,7 @@ test("candidate:anonymous-public-routes", async ({ browser }, testInfo) => {
   await assertNoOverflow(page);
   const href = await card.getAttribute("href");
   expect(href).toBe(`/tournaments/${publicTournamentSlug}`);
-  await withCandidatePublicPageNavigation(page, "tournament_detail_navigation", () => page.goto(href!), () => settleCandidatePendingRscFetchesBeforeNavigation(page, true));
+  await withCandidatePublicPageNavigation(page, "tournament_detail_navigation", () => page.goto(href!), () => settleCandidatePendingRscFetchesBeforeNavigation(page, true, "tournament_detail_navigation"));
   await expect(page.getByText("Описание", { exact: true })).toBeVisible();
   const bracketLink = page.getByRole("link", { name: "Перейти к сетке" });
   const bracketHref = await bracketLink.getAttribute("href");
@@ -3503,7 +3695,7 @@ test("candidate:anonymous-public-routes", async ({ browser }, testInfo) => {
     page,
     "home_reset_navigation",
     () => page.goto("/"),
-    () => settleCandidatePendingRscFetchesBeforeNavigation(page, true),
+    () => settleCandidatePendingRscFetchesBeforeNavigation(page, true, "home_reset_navigation"),
   );
   const initialNonce = await page.locator("script[nonce]").first().evaluate((element) => (element as HTMLScriptElement).nonce);
   expect(initialNonce).toBeTruthy();
@@ -3519,7 +3711,7 @@ test("candidate:anonymous-public-routes", async ({ browser }, testInfo) => {
     })).toBe(true);
   }, () => settleCandidateRouteRscFetchBeforeNavigation(page, tournamentNavigationLink, "/tournaments"));
   expect(await page.locator("script[nonce]").first().evaluate((element) => (element as HTMLScriptElement).nonce)).toBe(initialNonce);
-  const hardReload = await withCandidatePublicPageNavigation(page, "tournament_hard_reload", () => page.reload(), () => settleCandidatePendingRscFetchesBeforeNavigation(page, true));
+  const hardReload = await withCandidatePublicPageNavigation(page, "tournament_hard_reload", () => page.reload(), () => settleCandidatePendingRscFetchesBeforeNavigation(page, true, "tournament_hard_reload"));
   const reloadedPolicy = hardReload?.headers()["content-security-policy"] ?? "";
   const nonceMatch = reloadedPolicy.match(/'nonce-([^']+)'/u);
   expect(nonceMatch?.[1]).toBeTruthy();
@@ -3861,7 +4053,7 @@ test("candidate:public-content-rendering", async ({ page }, testInfo) => {
     state.failure = "not_requested";
     state.source_match = "unavailable";
   }
-  await settleCandidatePendingRscFetchesBeforeNavigation(page, true);
+  await settleCandidatePendingRscFetchesBeforeNavigation(page, true, "public_content_detail_navigation");
   const patchDocumentResponse = await withCandidatePageDeparture(
     page,
     "navigation",

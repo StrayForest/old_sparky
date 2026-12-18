@@ -20,6 +20,39 @@ const LIFECYCLE_DIAGNOSTIC_PREFIX = "[candidate-lifecycle-diagnostic] ";
 const LIFECYCLE_DIAGNOSTIC_MAX_BYTES = 512;
 const LIFECYCLE_DIAGNOSTIC_LIMIT = 15;
 const LIFECYCLE_PHASES = new Set(["session_context_init", "user_workflow_cleanup"]);
+const RSC_DRAIN_DIAGNOSTIC_PREFIX = "[candidate-rsc-drain-diagnostic] ";
+const RSC_DRAIN_DIAGNOSTIC_MAX_BYTES = 1024;
+const RSC_DRAIN_DIAGNOSTIC_LIMIT = 2;
+const RSC_DRAIN_DIAGNOSTIC_KEYS = new Set([
+  "project",
+  "browser",
+  "journey",
+  "checkpoint",
+  "phase",
+  "timeout_ms",
+  "elapsed_ms",
+  "initial_pending_count",
+  "current_pending_count",
+  "observed_request_count",
+  "response_headers_received_count",
+  "body_pending_count",
+  "prefetch_hint_count",
+  "terminal_event_count",
+  "request_failure_count",
+  "stable_empty_frames",
+]);
+const RSC_DRAIN_CHECKPOINTS = new Set([
+  "tournament_list_navigation",
+  "tournament_detail_navigation",
+  "home_reset_navigation",
+  "tournament_hard_reload",
+  "public_content_detail_navigation",
+]);
+const RSC_DRAIN_PHASES = new Set(["request_ledger", "browser_frames"]);
+const RSC_DRAIN_JOURNEYS = new Set([
+  "candidate:anonymous-public-routes",
+  "candidate:public-content-rendering",
+]);
 const REQUEST_FAILURE_DIAGNOSTIC_PREFIX = "[candidate-request-failure-diagnostic] ";
 const REQUEST_FAILURE_DIAGNOSTIC_MAX_BYTES = 3584;
 const REQUEST_FAILURE_DIAGNOSTIC_LIMIT = 4;
@@ -1580,6 +1613,60 @@ function writeLifecycleDiagnostic(line, identity) {
   return true;
 }
 
+function safeRscDrainDiagnostic(line, identity) {
+  if (!line.startsWith(RSC_DRAIN_DIAGNOSTIC_PREFIX)
+    || line.includes("\r")
+    || Buffer.byteLength(`${line}\n`, "utf8") > RSC_DRAIN_DIAGNOSTIC_MAX_BYTES) return false;
+  let payload;
+  try {
+    payload = JSON.parse(line.slice(RSC_DRAIN_DIAGNOSTIC_PREFIX.length));
+  } catch {
+    return false;
+  }
+  if (!exactKeys(payload, RSC_DRAIN_DIAGNOSTIC_KEYS)
+    || payload.project !== identity.projectName
+    || !PUBLIC_PROJECTS.includes(payload.project)
+    || !RSC_DRAIN_JOURNEYS.has(payload.journey)
+    || identity.id !== `${payload.journey}@${payload.project}`
+    || payload.browser !== (payload.project === "iphone-13-webkit" ? "webkit" : "chromium")
+    || !RSC_DRAIN_CHECKPOINTS.has(payload.checkpoint)
+    || !RSC_DRAIN_PHASES.has(payload.phase)
+    || payload.timeout_ms !== 10_000
+    || !boundedCount(payload.elapsed_ms, 10_000)
+    || !boundedCount(payload.initial_pending_count, 512)
+    || !boundedCount(payload.current_pending_count, 512)
+    || !boundedCount(payload.observed_request_count, 512)
+    || !boundedCount(payload.response_headers_received_count, 512)
+    || !boundedCount(payload.body_pending_count, 512)
+    || !boundedCount(payload.prefetch_hint_count, 512)
+    || !boundedCount(payload.terminal_event_count, 512)
+    || !boundedCount(payload.request_failure_count)
+    || !boundedCount(payload.stable_empty_frames, 2)) return false;
+  if (payload.initial_pending_count > payload.observed_request_count
+    || payload.current_pending_count > payload.observed_request_count
+    || payload.response_headers_received_count > payload.observed_request_count
+    || payload.body_pending_count > payload.current_pending_count
+    || payload.body_pending_count > payload.response_headers_received_count
+    || payload.prefetch_hint_count > payload.observed_request_count
+    || payload.terminal_event_count > payload.observed_request_count) return false;
+  process.stdout.write(
+    `[candidate-rsc-drain-diagnostic-safe] journey=${identity.id}`
+    + ` project=${payload.project} browser=${payload.browser}`
+    + ` checkpoint=${payload.checkpoint} phase=${payload.phase}`
+    + ` elapsed_ms=${payload.elapsed_ms} timeout_ms=${payload.timeout_ms}`
+    + ` pending_start=${payload.initial_pending_count}`
+    + ` pending_current=${payload.current_pending_count}`
+    + ` observed=${payload.observed_request_count}`
+    + ` response_headers=${payload.response_headers_received_count}`
+    + ` body_pending=${payload.body_pending_count}`
+    + ` prefetch_hint=${payload.prefetch_hint_count}`
+    + ` terminal_events=${payload.terminal_event_count}`
+    + ` request_failures=${payload.request_failure_count}`
+    + ` stable_empty_frames=${payload.stable_empty_frames}\n`,
+  );
+  return true;
+}
+
 function safeRequestFailureDiagnostic(line, identity) {
   if (!line.startsWith(REQUEST_FAILURE_DIAGNOSTIC_PREFIX)
     || line.includes("\r")
@@ -2326,6 +2413,9 @@ class CandidateQaReporter {
     this.pageImageStatePendingDiagnostics = new Map();
     this.lifecycleDiagnosticBuffers = new Map();
     this.lifecycleDiagnosticCounts = new Map();
+    this.rscDrainDiagnosticBuffers = new Map();
+    this.rscDrainDiagnosticCounts = new Map();
+    this.rscDrainPendingDiagnostics = new Map();
     this.requestFailureDiagnosticBuffers = new Map();
     this.requestFailureDiagnosticCounts = new Map();
     this.requestFailurePendingDiagnostics = new Map();
@@ -2553,6 +2643,32 @@ class CandidateQaReporter {
         this.lifecycleDiagnosticBuffers.delete(identity.id);
       }
     }
+    const rscDrainCount = this.rscDrainDiagnosticCounts.get(identity.id) ?? 0;
+    if (rscDrainCount < RSC_DRAIN_DIAGNOSTIC_LIMIT) {
+      const rscDrainState = this.rscDrainDiagnosticBuffers.get(identity.id)
+        ?? { line: "", bytes: 0, dropping: false };
+      const accepted = consumeBoundedDiagnosticLines(
+        rscDrainState,
+        text,
+        identity,
+        RSC_DRAIN_DIAGNOSTIC_LIMIT - rscDrainCount,
+        RSC_DRAIN_DIAGNOSTIC_MAX_BYTES,
+        (line, eventIdentity) => {
+          const safeLine = safeRscDrainDiagnostic(line, eventIdentity);
+          if (!safeLine) return false;
+          const pending = this.rscDrainPendingDiagnostics.get(eventIdentity.id) ?? [];
+          pending.push(safeLine);
+          this.rscDrainPendingDiagnostics.set(eventIdentity.id, pending);
+          return true;
+        },
+      );
+      if (accepted > 0) this.rscDrainDiagnosticCounts.set(identity.id, rscDrainCount + accepted);
+      if (rscDrainState.line || rscDrainState.dropping) {
+        this.rscDrainDiagnosticBuffers.set(identity.id, rscDrainState);
+      } else {
+        this.rscDrainDiagnosticBuffers.delete(identity.id);
+      }
+    }
     const requestFailureCount = this.requestFailureDiagnosticCounts.get(identity.id) ?? 0;
     if (requestFailureCount < REQUEST_FAILURE_DIAGNOSTIC_LIMIT) {
       const requestFailureState = this.requestFailureDiagnosticBuffers.get(identity.id)
@@ -2629,6 +2745,8 @@ class CandidateQaReporter {
     this.authDiagnosticBuffers.delete(title);
     this.imageDiagnosticBuffers.delete(title);
     this.lifecycleDiagnosticBuffers.delete(title);
+    this.rscDrainDiagnosticBuffers.delete(title);
+    this.rscDrainDiagnosticCounts.delete(title);
     this.requestFailureDiagnosticBuffers.delete(title);
     this.requestFailureDiagnosticCounts.delete(title);
     this.profileSelectionDiagnosticBuffers.delete(title);
@@ -2639,6 +2757,11 @@ class CandidateQaReporter {
       process.stdout.write(requestFailureDiagnostic.join(""));
     }
     this.requestFailurePendingDiagnostics.delete(title);
+    const rscDrainDiagnostics = this.rscDrainPendingDiagnostics.get(title);
+    if (FAILURE_STATUSES.has(outcome) && rscDrainDiagnostics) {
+      process.stdout.write(rscDrainDiagnostics.join(""));
+    }
+    this.rscDrainPendingDiagnostics.delete(title);
     const workflowCheckpointDiagnostic = this.workflowCheckpointPendingDiagnostics.get(title);
     if (FAILURE_STATUSES.has(outcome) && workflowCheckpointDiagnostic) {
       process.stdout.write(workflowCheckpointDiagnostic);
@@ -2753,6 +2876,9 @@ class CandidateQaReporter {
     this.policyStateDiagnosticBuffers.clear();
     this.policyStatePendingDiagnostics.clear();
     this.policyStateDiagnosticCounts.clear();
+    this.rscDrainDiagnosticBuffers.clear();
+    this.rscDrainDiagnosticCounts.clear();
+    this.rscDrainPendingDiagnostics.clear();
     this.workflowCheckpointDiagnosticBuffers.clear();
     this.workflowCheckpointPendingDiagnostics.clear();
     this.workflowCleanupDiagnosticBuffers.clear();
