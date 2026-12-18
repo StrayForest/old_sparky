@@ -31,7 +31,7 @@ Retention policies keep:
 
 | Data | Policy |
 | --- | --- |
-| production releases | checked-in target: newest 2 plus `current`, `previous`, validated shared-venv origin and three static maintenance pins; installed service remains newest 5 until the reviewed release converges; release-only operator staging must pass the validated origin and every installed pin |
+| production releases | checked-in target: newest 2 plus `current`, `previous`, validated shared-venv origin and three static maintenance pins; see [`CURRENT.md`](CURRENT.md#live-and-pending-state) for installed-state evidence; release-only operator staging must pass the validated origin and every installed pin |
 | local release artifacts | newest 5 matching release groups |
 | verified DB backups | all backup-creating callers retain exactly the newest restore-verified pair after checksum, isolated restore and Alembic verification; backup-only rotates backup pairs and skips other retention; verify-existing never prunes ([policy](backup-retention-protection.md)) |
 | Playwright results on the production/pre-production host | 7 days |
