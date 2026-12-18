@@ -1599,6 +1599,7 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         self.assertIn("inFlightRequestsByPage.get(page)", pending_rsc_drain)
         self.assertIn("isCandidateSameOriginRscFetch(request)", pending_rsc_drain)
         self.assertIn("const deadline = Date.now() + 10_000;", pending_rsc_drain)
+        self.assertIn("waitForStableBrowserFrames = false", pending_rsc_drain)
         self.assertIn("Promise.race([", pending_rsc_drain)
         self.assertIn("await request.response()", pending_rsc_drain)
         self.assertIn("await response.finished()", pending_rsc_drain)
@@ -1613,14 +1614,14 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         self.assertIn("await assertPolicy(page.context());", public_content)
         self.assertIn("for (const detail of details) await expectRenderedPublicPatch(page, detail);", public_content)
         self.assertLess(
-            public_content.index("await settleCandidatePendingRscFetchesBeforeNavigation(page);"),
+            public_content.index("await settleCandidatePendingRscFetchesBeforeNavigation(page, true);"),
             public_content.index("const patchDocumentResponse = await withCandidatePageDeparture("),
         )
         public_patch_renderer = candidate_spec.split(
             "async function expectRenderedPublicPatch(", 1
         )[1].split("\n}\n", 1)[0]
         self.assertLess(
-            public_patch_renderer.index("await settleCandidatePendingRscFetchesBeforeNavigation(page);"),
+            public_patch_renderer.index("await settleCandidatePendingRscFetchesBeforeNavigation(page, true);"),
             public_patch_renderer.index('withCandidatePageDeparture(page, "navigation"'),
         )
         self.assertNotIn("const failedLocal = new Set<string>()", public_content)
