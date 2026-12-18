@@ -12167,6 +12167,101 @@ cleanup
                         release_ref=target_slug,
                     ),
                 )
+            directory_pax_records: dict[
+                str, dict[str, tuple[str | None, tuple[tuple[str, str], ...]]]
+            ] = {}
+            trailing_directory_pax_count = 0
+            for archive_path, slug, release_ref in (
+                (Path(fetched["archive_path"]), source_slug, source_ref),
+                (target_archive, target_slug, target_slug),
+            ):
+                records: dict[str, tuple[str | None, tuple[tuple[str, str], ...]]] = {}
+                with tarfile.open(archive_path, mode="r:gz") as archive:
+                    for member in archive:
+                        if not member.isdir():
+                            continue
+                        relative = platform_release_reuse._normalized_member_relative_path(
+                            member,
+                            release_slug=slug,
+                            release_ref=release_ref,
+                        )
+                        pax_path = member.pax_headers.get("path")
+                        if pax_path is not None:
+                            self.assertIn(pax_path, {member.name, f"{member.name}/"})
+                            trailing_directory_pax_count += int(
+                                pax_path == f"{member.name}/"
+                            )
+                        records[relative] = (
+                            pax_path,
+                            platform_release_reuse._normalized_member_pax_headers(
+                                member,
+                                release_slug=slug,
+                                release_ref=release_ref,
+                            ),
+                        )
+                directory_pax_records[slug] = records
+            self.assertGreater(trailing_directory_pax_count, 0)
+            self.assertEqual(
+                set(directory_pax_records[source_slug]),
+                set(directory_pax_records[target_slug]),
+            )
+            self.assertTrue(
+                any(
+                    directory_pax_records[source_slug][relative][0]
+                    != directory_pax_records[target_slug][relative][0]
+                    and directory_pax_records[source_slug][relative][1]
+                    == directory_pax_records[target_slug][relative][1]
+                    for relative in directory_pax_records[source_slug]
+                )
+            )
+            pax_boundary_directory = (
+                "liveqa-runtime/browsers/chromium-1228/"
+                "chrome-linux64/resources/accessibility"
+            )
+            self.assertGreater(
+                len(f"{source_slug}/{pax_boundary_directory}".encode("utf-8")),
+                100,
+            )
+            self.assertGreater(
+                len(f"{target_slug}/{pax_boundary_directory}".encode("utf-8")),
+                100,
+            )
+            with (
+                tarfile.open(Path(fetched["archive_path"]), mode="r:gz") as source_tar,
+                tarfile.open(target_archive, mode="r:gz") as target_tar,
+            ):
+                source_directory = source_tar.getmember(
+                    f"{source_slug}/{pax_boundary_directory}"
+                )
+                target_directory = target_tar.getmember(
+                    f"{target_slug}/{pax_boundary_directory}"
+                )
+                self.assertTrue(source_directory.isdir())
+                self.assertTrue(target_directory.isdir())
+                self.assertEqual(
+                    source_directory.pax_headers.get("path"),
+                    f"{source_directory.name}/",
+                )
+                self.assertEqual(
+                    target_directory.pax_headers.get("path"),
+                    f"{target_directory.name}/",
+                )
+                self.assertEqual(
+                    platform_release_reuse._normalized_member_relative_path(
+                        source_directory,
+                        release_slug=source_slug,
+                        release_ref=source_ref,
+                    ),
+                    pax_boundary_directory,
+                )
+                self.assertEqual(
+                    platform_release_reuse._normalized_member_relative_path(
+                        target_directory,
+                        release_slug=target_slug,
+                        release_ref=target_slug,
+                    ),
+                    pax_boundary_directory,
+                )
             nonpath_pax_source = tarfile.TarInfo(f"{source_slug}/{pax_relative}")
             nonpath_pax_source.pax_headers = {"comment": "source"}
             nonpath_pax_target = tarfile.TarInfo(f"{target_slug}/{pax_relative}")
@@ -12204,6 +12299,50 @@ cleanup
                     release_slug=source_slug,
                     release_ref=source_ref,
                 )
+            canonical_directory_member = tarfile.TarInfo(
+                f"{source_slug}/apps/platform_web/directory"
+            )
+            canonical_directory_member.type = tarfile.DIRTYPE
+            canonical_directory_member.pax_headers = {
+                "path": f"{canonical_directory_member.name}/"
+            }
+            self.assertEqual(
+                platform_release_reuse._normalized_member_pax_headers(
+                    canonical_directory_member,
+                    release_slug=source_slug,
+                    release_ref=source_ref,
+                ),
+                (),
+            )
+            double_slash_directory = tarfile.TarInfo(canonical_directory_member.name)
+            double_slash_directory.type = tarfile.DIRTYPE
+            double_slash_directory.pax_headers = {
+                "path": f"{double_slash_directory.name}//"
+            }
+            with self.assertRaisesRegex(
+                platform_release_reuse.ReuseError,
+                "pax-path-member-mismatch",
+            ):
+                platform_release_reuse._normalized_member_pax_headers(
+                    double_slash_directory,
+                    release_slug=source_slug,
+                    release_ref=source_ref,
+                )
+            trailing_slash_file = tarfile.TarInfo(
+                f"{source_slug}/apps/platform_web/file"
+            )
+            trailing_slash_file.pax_headers = {
+                "path": f"{trailing_slash_file.name}/"
+            }
+            with self.assertRaisesRegex(
+                platform_release_reuse.ReuseError,
+                "pax-path-member-mismatch",
+            ):
+                platform_release_reuse._normalized_member_pax_headers(
+                    trailing_slash_file,
+                    release_slug=source_slug,
+                    release_ref=source_ref,
+                )
             unicode_path_member = tarfile.TarInfo(
                 f"{source_slug}/apps/platform_web/épreuve.js"
             )
@@ -12223,6 +12362,21 @@ cleanup
                     release_ref=source_ref,
                 ),
                 "apps/platform_web/épreuve.js",
+            )
+            unicode_directory_member = tarfile.TarInfo(
+                f"{source_slug}/apps/platform_web/épreuve"
+            )
+            unicode_directory_member.type = tarfile.DIRTYPE
+            unicode_directory_member.pax_headers = {
+                "path": f"{unicode_directory_member.name}/"
+            }
+            self.assertEqual(
+                platform_release_reuse._normalized_member_pax_headers(
+                    unicode_directory_member,
+                    release_slug=source_slug,
+                    release_ref=source_ref,
+                ),
+                (),
             )
             trailing_slash_member = tarfile.TarInfo(
                 f"{source_slug}/apps/platform_web/directory/"

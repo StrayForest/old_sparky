@@ -772,7 +772,12 @@ def _normalized_member_pax_headers(
         if release_slug in key or release_ref in key:
             raise _fail("runtime-slug-pax-reference")
         if key == "path":
-            if value != member.name:
+            canonical_paths = {member.name}
+            if member.isdir():
+                # GNU tar's canonical POSIX form retains one directory slash
+                # in PAX.path; tarfile removes it from TarInfo.name.
+                canonical_paths.add(f"{member.name}/")
+            if value not in canonical_paths:
                 raise _fail("pax-path-member-mismatch")
             continue
         if key == "linkpath" and value != member.linkname:
