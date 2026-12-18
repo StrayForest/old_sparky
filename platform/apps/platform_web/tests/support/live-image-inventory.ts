@@ -1,4 +1,4 @@
-import type { Page } from "@playwright/test";
+import { expect, type Page } from "@playwright/test";
 
 type FailureAttachmentOptions = {
   body: Buffer;
@@ -1016,4 +1016,63 @@ export async function collectLiveImageInventory(
     scrollAttempts,
     observationCoverage: coverage,
   };
+}
+
+export async function assertPublicProfileShell(
+  page: Page,
+  path: string,
+  heading: string,
+): Promise<void> {
+  const response = await page.goto(path, { waitUntil: "domcontentloaded" });
+  expect(response?.status()).toBe(200);
+
+  // RootLayout's client-only insertion effect adds this app-owned marker after
+  // hydration starts; it is absent from the server-rendered HTML.
+  await expect(page.locator("next-route-announcer")).toHaveCount(1);
+  await expect(page.getByRole("banner")).toBeVisible();
+  await expect(page.getByRole("heading", { name: heading, exact: true }).first()).toBeVisible();
+  await expectPlatformBodyFont(page);
+
+  await page.evaluate(async () => {
+    const snapshot = () => {
+      const root = document.documentElement;
+      const bounds = (element: Element | null) => {
+        if (!element) return null;
+        const rect = element.getBoundingClientRect();
+        return [rect.x, rect.y, rect.width, rect.height];
+      };
+      return JSON.stringify({
+        viewportWidth: root.clientWidth,
+        scrollWidth: root.scrollWidth,
+        scrollHeight: root.scrollHeight,
+        body: bounds(document.body),
+        profile: bounds(document.querySelector(".public-profile-view")),
+      });
+    };
+
+    let previous = "";
+    let stableFrames = 0;
+    for (let frame = 0; frame < 8; frame += 1) {
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+      const current = snapshot();
+      stableFrames = current === previous ? stableFrames + 1 : 0;
+      if (stableFrames >= 2) return;
+      previous = current;
+    }
+    throw new Error("public profile layout did not stabilize within 8 animation frames");
+  });
+
+  await expectNoHorizontalOverflow(page);
+}
+
+export async function expectPlatformBodyFont(page: Page): Promise<void> {
+  await expect(page.locator("body")).toHaveCSS("font-family", /serif|system|Arial|Inter/i);
+}
+
+export async function expectNoHorizontalOverflow(page: Page): Promise<void> {
+  const overflow = await page.evaluate(() => Math.max(
+    0,
+    document.documentElement.scrollWidth - document.documentElement.clientWidth,
+  ));
+  expect(overflow).toBeLessThanOrEqual(2);
 }

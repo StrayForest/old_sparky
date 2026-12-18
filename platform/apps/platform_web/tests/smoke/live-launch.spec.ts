@@ -2,10 +2,13 @@ import { expect, test } from "@playwright/test";
 import type { Locator } from "@playwright/test";
 import LiveCountReporter from "../support/live-count-reporter.cjs";
 import {
+  assertPublicProfileShell,
   browserNavigationDocument,
   browserNavigationPath,
   classifyBrowserRequestFailure,
   collectLiveImageInventory,
+  expectNoHorizontalOverflow,
+  expectPlatformBodyFont,
   finalizeBrowserFailureEvidence,
   isCausallyBoundNavigationTeardownCancellation,
   isPotentialNavigationTeardownCancellation,
@@ -880,16 +883,20 @@ const routes = [
   { path: "/tournaments", text: "Deadlock-турниры" },
   { path: "/tournaments/new", text: "Создать турнир" },
   { path: "/profile/me", text: "Профиль игрока" },
-  { path: "/profile/lisalexy", text: "Профиль игрока" }
+  { path: "/profile/lisalexy", text: "Профиль игрока", readiness: "client-profile" }
 ] as const;
 
 for (const route of routes) {
   test(`live route ${route.path} renders without horizontal overflow`, async ({ page }) => {
-    await page.goto(route.path);
+    if ("readiness" in route) {
+      await assertPublicProfileShell(page, route.path, route.text);
+      return;
+    }
 
+    await page.goto(route.path);
     await expect(page.getByRole("banner")).toBeVisible();
     await expect(page.getByRole("heading", { name: route.text, exact: true }).first()).toBeVisible();
-    await expect(page.locator("body")).toHaveCSS("font-family", /serif|system|Arial|Inter/i);
+    await expectPlatformBodyFont(page);
     await expectNoHorizontalOverflow(page);
   });
 }
@@ -1993,14 +2000,6 @@ async function expectDocumentNonce(
   expect(state.inlineScriptNonces.length).toBeGreaterThan(0);
   expect(state.inlineScriptNonces.every((value) => value === nonce)).toBe(true);
   expect(state.styleNonces.every((value) => value === nonce)).toBe(true);
-}
-
-async function expectNoHorizontalOverflow(page: import("@playwright/test").Page) {
-  const overflow = await page.evaluate(() => {
-    const documentElement = document.documentElement;
-    return Math.max(0, documentElement.scrollWidth - documentElement.clientWidth);
-  });
-  expect(overflow).toBeLessThanOrEqual(2);
 }
 
 async function waitForTournamentCardAssets(

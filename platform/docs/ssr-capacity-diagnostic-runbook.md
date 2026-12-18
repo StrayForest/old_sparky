@@ -173,7 +173,7 @@ test -f /opt/oldsparky/platform/current/tools/platform_readonly_live_readiness.p
   --expected-previous-release-manifest-sha "$EXPECTED_PREVIOUS_RELEASE_MANIFEST_SHA" \
   --expected-host-tools-sha "$EXPECTED_HOST_TOOLS_SHA" \
   --expected-previous-host-tools-sha "$EXPECTED_PREVIOUS_HOST_TOOLS_SHA" \
-  --expected-toolset-version production-host-tools-v4 \
+  --expected-toolset-version production-host-tools-v5 \
   > "$EVIDENCE_DIR/readiness.json" 2> "$EVIDENCE_DIR/readiness.stderr"
 test ! -s "$EVIDENCE_DIR/readiness.stderr"
 test "$(/usr/bin/stat -c '%a' "$EVIDENCE_DIR/readiness.json")" = 600
@@ -190,7 +190,7 @@ fixture mutations.
 
 Require exit 0 and `status=ready`. Bind `verifier_source_sha` separately from installed `app_target_sha`; an
 alternate verifier must include its verified `verifier_manifest_sha256`. Bind current/previous app sources and
-release-manifest digests plus C generations; verify all 15 pinned C members by digest/mode and confirm the previous
+release-manifest digests plus C generations; verify all 43 pinned C tool files by digest/mode and confirm the previous
 C directory exists (presence only, not verification of that prior generation). Validate current/previous/shared-venv
 identities and show the allowlisted service profile, HTTP 200 health, clear locks, no marker/plans/jobs, and idle
 enabled maintenance timer/service. The workflow's runner-only `host-capability-preflight` is authoritative for

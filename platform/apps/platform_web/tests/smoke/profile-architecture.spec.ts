@@ -7,6 +7,7 @@ import {
   mapProfileWorkspacePayload,
   parseProfileTab,
 } from "../../lib/profile-model";
+import { assertPublicProfileShell } from "../support/live-image-inventory";
 
 type DreamSlotPayload = {
   slot_number: number;
@@ -394,6 +395,56 @@ test("public profile loads the local hero image when its catalog source fails", 
   const redirectedImage = await page.request.get(new URL("/assets/heroes/Abrams.png", page.url()).toString());
   expect(redirectedImage.status()).toBe(200);
   expect(redirectedImage.headers()["content-type"]).toMatch(/^image\/png/u);
+});
+
+test("public profile shell is ready while a lazy hero image is pending", async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name !== "mobile-layout", "The pending-image profile readiness contract runs once on mobile.");
+
+  const heroImageBytes = await readFile(path.resolve(process.cwd(), "public/assets/heroes/Apollo.png"));
+  let releaseHeldImage!: () => void;
+  const heldImage = new Promise<void>((resolve) => {
+    releaseHeldImage = resolve;
+  });
+  let markImageRequestStarted!: () => void;
+  const imageRequestStarted = new Promise<void>((resolve) => {
+    markImageRequestStarted = resolve;
+  });
+  await page.route("**/api/v1/content/game-assets/heroes/Apollo.png", async (route) => {
+    markImageRequestStarted();
+    await heldImage;
+    await route.fulfill({ status: 200, contentType: "image/png", body: heroImageBytes });
+  });
+
+  try {
+    await assertPublicProfileShell(page, "/profile/lisalexy", "Профиль игрока");
+
+    const image = page.locator('.public-profile-hero img[src="/api/v1/content/game-assets/heroes/Apollo.png"]');
+    await image.scrollIntoViewIfNeeded();
+    await imageRequestStarted;
+    await expect.poll(() => image.evaluate((element) => (element as HTMLImageElement).naturalWidth)).toBe(0);
+    const boxWhileImageIsPending = await image.boundingBox();
+    expect(boxWhileImageIsPending?.width).toBeGreaterThan(0);
+    expect(boxWhileImageIsPending?.height).toBeGreaterThan(0);
+    const overflowWhileImageIsPending = await page.evaluate(() => (
+      Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth)
+    ));
+    expect(overflowWhileImageIsPending).toBeLessThanOrEqual(2);
+
+    const imageResponsePromise = page.waitForResponse((response) => (
+      response.url().endsWith("/api/v1/content/game-assets/heroes/Apollo.png")
+    ));
+    releaseHeldImage();
+    const imageResponse = await imageResponsePromise;
+    expect(imageResponse.status()).toBe(200);
+    await expect.poll(() => image.evaluate((element) => (element as HTMLImageElement).naturalWidth)).toBeGreaterThan(0);
+    const boxAfterImageLoad = await image.boundingBox();
+    expect(boxAfterImageLoad?.x).toBeCloseTo(boxWhileImageIsPending?.x ?? 0, 1);
+    expect(boxAfterImageLoad?.y).toBeCloseTo(boxWhileImageIsPending?.y ?? 0, 1);
+    expect(boxAfterImageLoad?.width).toBeCloseTo(boxWhileImageIsPending?.width ?? 0, 1);
+    expect(boxAfterImageLoad?.height).toBeCloseTo(boxWhileImageIsPending?.height ?? 0, 1);
+  } finally {
+    releaseHeldImage();
+  }
 });
 
 test("Draft hero image advances from a failed valid CDN source to a decoded alternative", async ({ page }, testInfo) => {

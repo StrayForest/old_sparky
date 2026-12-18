@@ -2,7 +2,7 @@
 
 - Status: Operator procedure
 - Owner: Production operator
-- Last reviewed: 2026-12-15
+- Last reviewed: 2026-12-18
 
 Use this procedure only to establish bounded read-only readiness evidence or
 verify an active release after an unsuccessful deployment workflow. It cannot
@@ -165,7 +165,7 @@ test "$(/usr/bin/stat -c '%a' "$EVIDENCE_DIR/verifier-stage-verification.json")"
   --expected-previous-release-manifest-sha "$EXPECTED_PREVIOUS_RELEASE_MANIFEST_SHA" \
   --expected-host-tools-sha "$EXPECTED_HOST_TOOLS_SHA" \
   --expected-previous-host-tools-sha "$EXPECTED_PREVIOUS_HOST_TOOLS_SHA" \
-  --expected-toolset-version production-host-tools-v4 \
+  --expected-toolset-version production-host-tools-v5 \
   > "$EVIDENCE_DIR/readiness.json" 2> "$EVIDENCE_DIR/readiness.stderr"
 test ! -s "$EVIDENCE_DIR/readiness.stderr"
 test "$(/usr/bin/stat -c '%a' "$EVIDENCE_DIR/readiness.json")" = 600
@@ -178,7 +178,9 @@ Require exit 0 and `status=ready`; the JSON must bind `verifier_source_sha`
 separately from installed `app_target_sha` and, for an alternate verifier,
 include the verified `verifier_manifest_sha256`. It must also bind the supplied
 current and previous app sources/release-manifest digests and C generation values, verify
-all 15 pinned C members by digest and normalized manifest mode,
+the 43 pinned C tool files by digest and normalized manifest mode, and validate
+the closed 45-entry installed inventory (43 tool files plus `manifest.json` and
+`capabilities.txt`),
 confirm that a directory exists at the expected previous C generation path
 (presence only; it is not a verification of that prior generation's contents),
 validate the current, previous and shared-venv origin identities, and show the expected allowlisted
