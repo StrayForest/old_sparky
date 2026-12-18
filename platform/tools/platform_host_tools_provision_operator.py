@@ -512,6 +512,7 @@ PREFLIGHT_ALLOWED_SKIPPED_JOBS = frozenset({
     "Exact target artifact acceptance",
     "Exact baseline journeys and migration compatibility",
     "Candidate acceptance required gate",
+    "Verify and seal exact target and baseline archives",
     "Dispatch automatic post-deploy live QA",
 })
 
@@ -533,6 +534,7 @@ PREFLIGHT_EXPECTED_JOB_NAMES = frozenset({
     "Exact baseline journeys and migration compatibility",
     "Candidate acceptance required gate",
     "Deploy production",
+    "Verify and seal exact target and baseline archives",
     "Dispatch automatic post-deploy live QA",
 })
 

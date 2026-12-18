@@ -566,7 +566,12 @@ class AutomaticLiveQASequenceContractTests(unittest.TestCase):
 
             def exact_deployment_receipt(self, **_kwargs: object) -> dict[str, object]:
                 self.calls.append("deploy_receipt")
-                return {"verified_mode": "deploy", "release_slug": "gha-12-2-aaaaaaaaaaaa"}
+                identity = _handoff_receipt_identity(mode="deploy")
+                return {
+                    **identity,
+                    "verified_mode": "deploy",
+                    "release_slug": identity["actual_deployment_receipt_release_slug"],
+                }
 
             def workflow_id(self, _path: str) -> int:
                 return 77
@@ -1777,7 +1782,12 @@ class AutomaticLiveQASequenceContractTests(unittest.TestCase):
                 return "deploy", 12, "gha-12-2-aaaaaaaaaaaa"
 
             def exact_deployment_receipt(self, **_kwargs: object) -> dict[str, object]:
-                return {"verified_mode": "deploy", "release_slug": "gha-12-2-aaaaaaaaaaaa"}
+                identity = _handoff_receipt_identity(mode="deploy")
+                return {
+                    **identity,
+                    "verified_mode": "deploy",
+                    "release_slug": identity["actual_deployment_receipt_release_slug"],
+                }
 
             def exact_handoff_authorization(self, **_kwargs: object) -> dict[str, object]:
                 return {"sequence_run_id": "90"}

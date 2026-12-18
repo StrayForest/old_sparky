@@ -83,6 +83,45 @@ MANIFEST_KEYS = frozenset(
         "input_sha256",
     }
 )
+DIAGNOSTIC_REASONS = frozenset(
+    {
+        "archive-empty",
+        "archive-member-size",
+        "archive-member-unavailable",
+        "archive-read",
+        "archive-root",
+        "archive-size-limit",
+        "checksum-encoding",
+        "checksum-mismatch",
+        "checksum-shape",
+        "file-changed",
+        "file-metadata",
+        "file-open",
+        "file-read",
+        "file-size-limit",
+        "file-unavailable",
+        "manifest-inputs",
+        "manifest-input-digests",
+        "manifest-input-fingerprints",
+        "manifest-input-mismatch",
+        "release-identity",
+        "release-manifest-changed",
+        "release-manifest-invalid",
+        "release-manifest-member",
+        "release-manifest-read",
+        "release-manifest-shape",
+        "release-manifest-size",
+        "release-manifest-unavailable",
+        "runtime-slug-link-reference",
+        "runtime-slug-manifest-key",
+        "runtime-slug-manifest-value",
+        "runtime-slug-owner-reference",
+        "runtime-slug-path-reference",
+        "runtime-slug-pax-reference",
+        "runtime-slug-reference",
+        "source-release-slug",
+    }
+)
 
 
 class ReuseError(ValueError):
@@ -91,6 +130,22 @@ class ReuseError(ValueError):
 
 def _fail(reason: str) -> ReuseError:
     return ReuseError(reason)
+
+
+def diagnostic_reason(error: BaseException) -> str:
+    """Return a closed, path-free failure code for workflow diagnostics."""
+
+    if isinstance(error, ReuseError):
+        reason = str(error)
+        if reason in DIAGNOSTIC_REASONS:
+            return reason
+    if isinstance(error, artifact_validator.ArtifactError):
+        return "canonical-archive-validation"
+    if isinstance(error, (tarfile.TarError, EOFError)):
+        return "archive-format"
+    if isinstance(error, OSError):
+        return "filesystem-validation"
+    return "validation"
 
 
 def _stable_identity(value: os.stat_result) -> tuple[int, ...]:
@@ -953,8 +1008,17 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(f"RELEASE_REUSE_EQUIVALENCE schema=1 status=passed normalized_members={count}")
         return 0
-    except (ReuseError, artifact_validator.ArtifactError, OSError, tarfile.TarError, ValueError):
-        print("RELEASE_REUSE schema=1 status=failed reason=validation", file=sys.stderr)
+    except (
+        ReuseError,
+        artifact_validator.ArtifactError,
+        OSError,
+        tarfile.TarError,
+        ValueError,
+    ) as exc:
+        print(
+            f"RELEASE_REUSE schema=1 status=failed reason={diagnostic_reason(exc)}",
+            file=sys.stderr,
+        )
         return 1
 
 

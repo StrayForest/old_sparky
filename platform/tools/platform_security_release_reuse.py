@@ -19,6 +19,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import zipfile
 import zlib
@@ -49,6 +50,13 @@ MAX_JOB_ROWS = 10_000
 MAX_ARTIFACT_ROWS = 10_000
 MAX_OUTER_ZIP_BYTES = release_reuse.artifact_validator.MAX_ARCHIVE_BYTES + 64 * 1024 * 1024
 MAX_MANIFEST_BYTES = release_reuse.MANIFEST_MAX_BYTES
+FETCH_DIAGNOSTIC_REASONS = frozenset(
+    {
+        "inner-manifest-content-mismatch",
+        "inner-content-validation",
+        *(f"inner-content-{reason}" for reason in release_reuse.DIAGNOSTIC_REASONS),
+    }
+)
 
 
 class ReuseFetchError(ValueError):
@@ -57,6 +65,14 @@ class ReuseFetchError(ValueError):
 
 def _fail(reason: str) -> ReuseFetchError:
     return ReuseFetchError(reason)
+
+
+def _diagnostic_reason(error: BaseException) -> str:
+    if isinstance(error, ReuseFetchError):
+        reason = str(error)
+        if reason in FETCH_DIAGNOSTIC_REASONS:
+            return reason
+    return "validation"
 
 
 def _strict_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -400,6 +416,7 @@ def fetch_reusable_archive(
     *,
     api: Api,
     repository: str,
+    repository_root: Path,
     run_id: str,
     attempt: str,
     source_sha: str,
@@ -407,12 +424,23 @@ def fetch_reusable_archive(
 ) -> dict[str, str]:
     if (
         repository != REPOSITORY
+        or not repository_root.is_absolute()
         or release_reuse.RUN_ID.fullmatch(run_id) is None
         or release_reuse.RUN_ID.fullmatch(attempt) is None
         or release_reuse.SHA40.fullmatch(source_sha) is None
         or not output_dir.is_absolute()
     ):
         raise _fail("fetch-inputs")
+    try:
+        repository_metadata = repository_root.lstat()
+        if (
+            not stat.S_ISDIR(repository_metadata.st_mode)
+            or stat.S_ISLNK(repository_metadata.st_mode)
+            or repository_root.resolve(strict=True) != repository_root
+        ):
+            raise _fail("fetch-repository-root")
+    except OSError as exc:
+        raise _fail("fetch-repository-root") from exc
     output_parent = output_dir.parent
     try:
         parent_metadata = output_parent.lstat()
@@ -589,6 +617,38 @@ def fetch_reusable_archive(
         )
         if archive_sha != manifest["source_archive_sha256"] or archive_size <= 0:
             raise _fail("reuse-inner-archive-digest")
+        try:
+            expected_manifest = release_reuse.create_manifest(
+                repository_root=repository_root,
+                artifact=archive_path,
+                checksum=checksum_path,
+                release_slug=validated_slug,
+                repository=repository,
+                source_sha=source_sha,
+                security_run_id=run_id,
+                security_run_attempt=attempt,
+                compression="true",
+                python_contract="3.12 linux x86_64",
+            )
+        except (
+            release_reuse.ReuseError,
+            release_reuse.artifact_validator.ArtifactError,
+            OSError,
+            tarfile.TarError,
+            RecursionError,
+            ValueError,
+        ) as exc:
+            reason = release_reuse.diagnostic_reason(exc)
+            diagnostic = (
+                f"inner-content-{reason}"
+                if f"inner-content-{reason}" in FETCH_DIAGNOSTIC_REASONS
+                else "inner-content-validation"
+            )
+            raise _fail(diagnostic) from exc
+        if expected_manifest != manifest:
+            raise _fail("inner-manifest-content-mismatch")
+        checksum_sha = hashlib.sha256(checksum_raw).hexdigest()
+        manifest_sha = hashlib.sha256(manifest_raw).hexdigest()
         outer_zip.unlink()
         identity = {
             "schema": 1,
@@ -600,6 +660,8 @@ def fetch_reusable_archive(
             "security_run_attempt": attempt,
             "source_release_slug": validated_slug,
             "source_archive_sha256": archive_sha,
+            "source_checksum_sha256": checksum_sha,
+            "source_reuse_manifest_sha256": manifest_sha,
         }
         identity_path = output_dir / "source-artifact-identity.json"
         raw_identity = (json.dumps(identity, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
@@ -622,6 +684,9 @@ def fetch_reusable_archive(
             "artifact_id": artifact_id,
             "artifact_digest": digest,
             "source_release_slug": validated_slug,
+            "source_archive_sha256": archive_sha,
+            "source_checksum_sha256": checksum_sha,
+            "source_reuse_manifest_sha256": manifest_sha,
             "archive_path": str(archive_path),
             "checksum_path": str(checksum_path),
             "manifest_path": str(manifest_path),
@@ -637,6 +702,7 @@ def _cli(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     fetch = parser.add_subparsers(dest="command", required=True).add_parser("fetch")
     fetch.add_argument("--repository", required=True)
+    fetch.add_argument("--repository-root", type=Path, required=True)
     fetch.add_argument("--run-id", required=True)
     fetch.add_argument("--run-attempt", required=True)
     fetch.add_argument("--source-sha", required=True)
@@ -647,6 +713,7 @@ def _cli(argv: list[str] | None = None) -> int:
         result = fetch_reusable_archive(
             api=GhApi(args.repository),
             repository=args.repository,
+            repository_root=args.repository_root,
             run_id=args.run_id,
             attempt=args.run_attempt,
             source_sha=args.source_sha,
@@ -671,8 +738,12 @@ def _cli(argv: list[str] | None = None) -> int:
         release_reuse.ReuseError,
         zipfile.BadZipFile,
         ValueError,
-    ):
-        print("RELEASE_REUSE_SOURCE schema=1 status=failed reason=validation", file=sys.stderr)
+    ) as exc:
+        print(
+            "RELEASE_REUSE_SOURCE schema=1 status=failed "
+            f"reason={_diagnostic_reason(exc)}",
+            file=sys.stderr,
+        )
         return 1
 
 

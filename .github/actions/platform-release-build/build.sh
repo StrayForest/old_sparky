@@ -113,7 +113,9 @@ if [[ "$REUSE_REQUIRED" == true ]]; then
   [[ ! -e "$reuse_source_dir" && ! -L "$reuse_source_dir" ]]
   /usr/bin/python3 -I \
     "$GITHUB_WORKSPACE/target-source/platform/tools/platform_security_release_reuse.py" fetch \
-    --repository "$GITHUB_REPOSITORY" --run-id "$CLASSIFIER_RUN_ID" \
+    --repository "$GITHUB_REPOSITORY" \
+    --repository-root "$GITHUB_WORKSPACE/target-source" \
+    --run-id "$CLASSIFIER_RUN_ID" \
     --run-attempt "$CLASSIFIER_RUN_ATTEMPT" --source-sha "$TARGET_SHA" \
     --output-dir "$reuse_source_dir" --github-output "$GITHUB_OUTPUT"
   [[ "$(stat -c '%u:%a:%h:%F' -- "$reuse_source_dir")" == "$(id -u):700:2:directory" ]]
@@ -127,11 +129,81 @@ if [[ "$REUSE_REQUIRED" == true ]]; then
   [[ -f "$reuse_source_archive" && ! -L "$reuse_source_archive" ]]
   [[ -f "$reuse_source_checksum" && ! -L "$reuse_source_checksum" ]]
   [[ -f "$reuse_source_manifest" && ! -L "$reuse_source_manifest" ]]
+  reuse_integrity="$(/usr/bin/python3 -I - \
+    "$reuse_source_dir/source-artifact-identity.json" \
+    "$TARGET_SHA" "$CLASSIFIER_RUN_ID" "$CLASSIFIER_RUN_ATTEMPT" "$reuse_source_slug" <<'PY'
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+
+identity_path = Path(sys.argv[1])
+expected_sha, expected_run, expected_attempt, expected_slug = sys.argv[2:]
+metadata = identity_path.lstat()
+if (
+    not stat.S_ISREG(metadata.st_mode)
+    or stat.S_ISLNK(metadata.st_mode)
+    or metadata.st_uid != os.geteuid()
+    or metadata.st_nlink != 1
+    or stat.S_IMODE(metadata.st_mode) != 0o600
+    or identity_path.resolve(strict=True) != identity_path
+):
+    raise SystemExit("source artifact identity metadata is invalid")
+payload = json.loads(identity_path.read_text(encoding="ascii"))
+expected_keys = {
+    "schema", "artifact_id", "artifact_digest", "artifact_size", "source_sha",
+    "security_run_id", "security_run_attempt", "source_release_slug",
+    "source_archive_sha256", "source_checksum_sha256", "source_reuse_manifest_sha256",
+}
+if (
+    set(payload) != expected_keys
+    or type(payload.get("schema")) is not int
+    or payload["schema"] != 1
+    or payload.get("source_sha") != expected_sha
+    or payload.get("security_run_id") != expected_run
+    or payload.get("security_run_attempt") != expected_attempt
+    or payload.get("source_release_slug") != expected_slug
+    or not isinstance(payload.get("artifact_id"), str)
+    or re.fullmatch(r"[1-9][0-9]{0,31}", payload["artifact_id"]) is None
+    or not isinstance(payload.get("artifact_digest"), str)
+    or re.fullmatch(r"sha256:[0-9a-f]{64}", payload["artifact_digest"]) is None
+    or not isinstance(payload.get("artifact_size"), str)
+    or re.fullmatch(r"[1-9][0-9]{0,31}", payload["artifact_size"]) is None
+):
+    raise SystemExit("source artifact identity binding is invalid")
+hashes = [
+    payload.get("source_archive_sha256"),
+    payload.get("source_checksum_sha256"),
+    payload.get("source_reuse_manifest_sha256"),
+]
+if any(not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None for value in hashes):
+    raise SystemExit("source artifact transfer digest is invalid")
+print("\n".join(hashes))
+PY
+  )"
+  mapfile -t reuse_integrity_hashes <<<"$reuse_integrity"
+  (( ${#reuse_integrity_hashes[@]} == 3 ))
   reuse_input="$ci_build_root/platform/dist/reuse-input"
   sudo install -d -o root -g root -m 0700 "$reuse_input"
   sudo install -o root -g root -m 0600 -- "$reuse_source_archive" "$reuse_input/$reuse_source_slug.tar.gz"
   sudo install -o root -g root -m 0600 -- "$reuse_source_checksum" "$reuse_input/$reuse_source_slug.tar.gz.sha256"
   sudo install -o root -g root -m 0600 -- "$reuse_source_manifest" "$reuse_input/reuse-manifest.json"
+  reuse_root_files=(
+    "$reuse_input/$reuse_source_slug.tar.gz"
+    "$reuse_input/$reuse_source_slug.tar.gz.sha256"
+    "$reuse_input/reuse-manifest.json"
+  )
+  for index in "${!reuse_root_files[@]}"; do
+    root_file="${reuse_root_files[$index]}"
+    [[ "$(sudo stat -c '%u:%g:%a:%h:%F' -- "$root_file")" == "0:0:600:1:regular file" ]]
+    installed_sha="$(sudo sha256sum -- "$root_file" | awk '{print $1}')"
+    [[ "$installed_sha" == "${reuse_integrity_hashes[$index]}" ]] || {
+      echo "Canonical release reuse transfer digest mismatch." >&2
+      exit 1
+    }
+  done
   reuse_builder_args+=(
     --reuse-artifact "$reuse_input/$reuse_source_slug.tar.gz"
     --reuse-checksum "$reuse_input/$reuse_source_slug.tar.gz.sha256"

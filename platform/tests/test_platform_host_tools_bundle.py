@@ -308,6 +308,7 @@ class HostToolsBundleTests(unittest.TestCase):
             "Exact target artifact acceptance",
             "Exact baseline journeys and migration compatibility",
             "Candidate acceptance required gate",
+            "Verify and seal exact target and baseline archives",
             "Dispatch automatic post-deploy live QA",
         ]
         return [
@@ -1152,7 +1153,7 @@ class HostToolsBundleTests(unittest.TestCase):
         workflow_display_names = {
             job.get("name", job_id) for job_id, job in workflow_jobs.items()
         }
-        self.assertEqual(len(workflow_jobs), 18)
+        self.assertEqual(len(workflow_jobs), 19)
         self.assertEqual(workflow_display_names, operator_provisioner.PREFLIGHT_EXPECTED_JOB_NAMES)
         self.assertEqual({row["name"] for row in jobs}, workflow_display_names)
         self.assertEqual(
@@ -1287,6 +1288,7 @@ class HostToolsBundleTests(unittest.TestCase):
 
         for job_name in (
             "Candidate acceptance required gate",
+            "Verify and seal exact target and baseline archives",
             "Dispatch automatic post-deploy live QA",
         ):
             unexpected_success = self._preflight_jobs_fixture()

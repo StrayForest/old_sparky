@@ -4332,12 +4332,14 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
         aggregate = _job_block(self.source, "candidate-acceptance")
         production = _job_block(self.source, "production")
         security_provenance = _job_block(self.source, "validate-security-provenance")
+        sealer = _job_block(self.source, "seal-candidate-acceptance-inputs")
         handoff = self.source[self.source.index("base = json.loads(Path(input_path)") :]
         target_if = _job_if_expression(target)
         baseline_if = _job_if_expression(baseline)
         aggregate_if = _job_if_expression(aggregate)
         production_if = _job_if_expression(production)
         security_provenance_if = _job_if_expression(security_provenance)
+        sealer_if = _job_if_expression(sealer)
         common_values: dict[str, object] = {
             "inputs.mode": "baseline-reconcile",
             "inputs.no_backup_noop_only": False,
@@ -4352,7 +4354,10 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
             "needs.validate-recovery-baseline.outputs.cumulative_no_op": "true",
             "needs.validate-recovery-baseline.outputs.runtime_required": "true",
             "needs.validate-active-baseline.result": "success",
+            "needs.validate-active-baseline.outputs.cumulative_no_op": "false",
+            "needs.validate-active-baseline.outputs.runtime_required": "false",
             "needs.host-capability-preflight.result": "success",
+            "needs.validate-baseline-runtime-proof.result": "skipped",
         }
         cases = (
             (False, False, "skipped", True),
@@ -4402,10 +4407,151 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
                     "success" if aggregate_runs else "skipped"
                 )
                 production_runs = _evaluate_workflow_if(production_if, values)
+                sealer_runs = _evaluate_workflow_if(sealer_if, values)
                 self.assertEqual(expected, target_runs)
                 self.assertEqual(expected, baseline_runs)
                 self.assertEqual(expected, aggregate_runs)
                 self.assertEqual(expected, production_runs)
+                self.assertEqual(expected, sealer_runs)
+
+        sealer_mode_cases = (
+            ("preflight", {"inputs.mode": "preflight"}, False),
+            (
+                "deploy",
+                {
+                    "inputs.mode": "deploy",
+                    "needs.build-deploy-release.result": "success",
+                },
+                True,
+            ),
+            (
+                "deploy without exact artifact",
+                {
+                    "inputs.mode": "deploy",
+                    "needs.build-deploy-release.result": "skipped",
+                },
+                False,
+            ),
+            (
+                "exact recovery",
+                {
+                    "inputs.mode": "recovery-deploy",
+                    "needs.validate-recovery-baseline.outputs.cumulative_no_op": "true",
+                    "needs.validate-recovery-baseline.outputs.runtime_required": "true",
+                },
+                True,
+            ),
+            (
+                "recovery with app changes",
+                {
+                    "inputs.mode": "recovery-deploy",
+                    "needs.validate-recovery-baseline.outputs.cumulative_no_op": "false",
+                    "needs.validate-recovery-baseline.outputs.runtime_required": "true",
+                },
+                False,
+            ),
+            (
+                "recovery without required runtime proof",
+                {
+                    "inputs.mode": "recovery-deploy",
+                    "needs.validate-recovery-baseline.outputs.cumulative_no_op": "true",
+                    "needs.validate-recovery-baseline.outputs.runtime_required": "false",
+                },
+                False,
+            ),
+            (
+                "app-bearing baseline reconcile",
+                {
+                    "inputs.mode": "baseline-reconcile",
+                    "inputs.no_backup_noop_only": False,
+                    "needs.validate-active-baseline.outputs.cumulative_no_op": "false",
+                    "needs.validate-active-baseline.outputs.runtime_required": "false",
+                },
+                True,
+            ),
+            (
+                "baseline no-backup no-op route",
+                {
+                    "inputs.mode": "baseline-reconcile",
+                    "inputs.no_backup_noop_only": True,
+                    "needs.validate-active-baseline.outputs.cumulative_no_op": "false",
+                    "needs.validate-active-baseline.outputs.runtime_required": "false",
+                },
+                False,
+            ),
+            (
+                "cumulative baseline no-op",
+                {
+                    "inputs.mode": "baseline-reconcile",
+                    "inputs.no_backup_noop_only": False,
+                    "needs.validate-active-baseline.outputs.cumulative_no_op": "true",
+                    "needs.validate-active-baseline.outputs.runtime_required": "false",
+                },
+                False,
+            ),
+            (
+                "runtime proof failure",
+                {
+                    "inputs.mode": "baseline-reconcile",
+                    "inputs.no_backup_noop_only": False,
+                    "needs.validate-active-baseline.outputs.cumulative_no_op": "false",
+                    "needs.validate-active-baseline.outputs.runtime_required": "true",
+                    "needs.validate-baseline-runtime-proof.result": "failure",
+                },
+                False,
+            ),
+            (
+                "wrong dispatch event",
+                {
+                    "inputs.mode": "deploy",
+                    "github.event_name": "push",
+                    "needs.build-deploy-release.result": "success",
+                },
+                False,
+            ),
+            (
+                "failed host-capability gate",
+                {
+                    "inputs.mode": "deploy",
+                    "needs.host-capability-preflight.result": "failure",
+                    "needs.build-deploy-release.result": "success",
+                },
+                False,
+            ),
+            (
+                "failed dispatch validation",
+                {
+                    "inputs.mode": "deploy",
+                    "needs.validate-dispatch.result": "failure",
+                    "needs.build-deploy-release.result": "success",
+                },
+                False,
+            ),
+            (
+                "failed classifier validation",
+                {
+                    "inputs.mode": "deploy",
+                    "needs.validate-classifier.result": "failure",
+                    "needs.build-deploy-release.result": "success",
+                },
+                False,
+            ),
+            (
+                "failed security provenance",
+                {
+                    "inputs.mode": "deploy",
+                    "needs.validate-security-provenance.result": "failure",
+                    "needs.build-deploy-release.result": "success",
+                },
+                False,
+            ),
+        )
+        for label, overrides, expected in sealer_mode_cases:
+            with self.subTest(sealer_mode=label):
+                self.assertEqual(
+                    expected,
+                    _evaluate_workflow_if(sealer_if, {**common_values, **overrides}),
+                )
 
         for provenance_result in ("failure", "skipped"):
             security_failure_values = {

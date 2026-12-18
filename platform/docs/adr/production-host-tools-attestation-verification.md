@@ -83,6 +83,12 @@ contain the pinned-**C**-missing diagnostic and terminal exit 10. Any extra,
 missing, duplicate, renamed or differently concluded job or step makes the
 artifact ineligible.
 
+The `Verify and seal exact target and baseline archives` job belongs to that
+closed graph and must be skipped in `preflight` mode. Its workflow conditions
+limit it to successful target `deploy`, exact no-op/runtime-required
+`recovery-deploy`, and app-bearing `baseline-reconcile` inputs; do not broaden
+the operator's preflight skip set to accept other unexpected jobs.
+
 The helper requires the exact input-artifact and bundle-artifact IDs. It
 re-fetches each GitHub API artifact record and binds its ID, expected name,
 preflight run ID/head **P**, attempt when supplied, expiration state, size and

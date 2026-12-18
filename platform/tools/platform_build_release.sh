@@ -62,6 +62,7 @@ RELEASE_DIR=""
 ARTIFACT_PATH=""
 ARTIFACT_SHA_PATH=""
 STAGING_DIR=""
+STAGING_ID=""
 ARTIFACT_TEMP=""
 CHECKSUM_TEMP=""
 REUSE_METADATA=""
@@ -144,6 +145,27 @@ path_identity() {
   /usr/bin/stat -c '%d:%i' -- "$1"
 }
 
+create_staging_tree() {
+  local source_release_ref=""
+  local release_identity
+  STAGING_DIR="$(mktemp -d "$OUTPUT_DIR/.build-stage.XXXXXX")"
+  STAGING_ID="$(path_identity "$STAGING_DIR")"
+  if [[ "$(stat -c '%u:%a:%F' -- "$STAGING_DIR")" != "$EUID:700:directory" ]]; then
+    echo "Release staging directory is not private." >&2
+    exit 1
+  fi
+  if [[ -n "$REUSE_RELEASE_SLUG" ]]; then
+    source_release_ref="${REUSE_RELEASE_SLUG%-*}"
+  fi
+  for release_identity in \
+    "$RELEASE_SLUG" "$RELEASE_REF" "$REUSE_RELEASE_SLUG" "$source_release_ref"; do
+    if [[ -n "$release_identity" && "$STAGING_DIR" == *"$release_identity"* ]]; then
+      echo "Release staging path contains a release identity." >&2
+      exit 1
+    fi
+  done
+}
+
 cleanup_staging() {
   local rc=$?
   local cleanup_rc=0
@@ -155,9 +177,14 @@ cleanup_staging() {
   if [[ "$TELEMETRY_ENABLED" -eq 0 ]]; then
     exit "$rc"
   fi
-  if [[ -n "$STAGING_DIR" && -d "$STAGING_DIR" && ! -L "$STAGING_DIR" ]]; then
-    chmod -R u+rwX "$STAGING_DIR" 2>/dev/null || cleanup_rc=1
-    rm -rf -- "$STAGING_DIR" || cleanup_rc=1
+  if [[ -n "$STAGING_DIR" && -e "$STAGING_DIR" ]]; then
+    if [[ -d "$STAGING_DIR" && ! -L "$STAGING_DIR" \
+      && -n "$STAGING_ID" && "$(path_identity "$STAGING_DIR")" == "$STAGING_ID" ]]; then
+      chmod -R u+rwX "$STAGING_DIR" 2>/dev/null || cleanup_rc=1
+      rm -rf -- "$STAGING_DIR" || cleanup_rc=1
+    else
+      cleanup_rc=1
+    fi
   fi
   for TEMP_FILE in "$ARTIFACT_TEMP" "$CHECKSUM_TEMP" "$REUSE_METADATA"; do
     if [[ -n "$TEMP_FILE" && -f "$TEMP_FILE" && ! -L "$TEMP_FILE" \
@@ -549,8 +576,7 @@ fi
 mark_phase_passed
 if (( reuse_argument_count == 6 )); then
   CURRENT_PHASE="archive-reuse"
-  STAGING_DIR="$(mktemp -d "$OUTPUT_DIR/.build-$RELEASE_SLUG.XXXXXX")"
-  chmod 0755 "$STAGING_DIR"
+  create_staging_tree
   REUSE_METADATA="$OUTPUT_DIR/.reuse-meta-$RELEASE_SLUG-$$.json"
   /usr/bin/python3 -I "$ROOT_DIR/tools/platform_release_reuse.py" prepare \
     --repository-root "$REPO_ROOT" --artifact "$REUSE_ARTIFACT" \
@@ -562,6 +588,11 @@ if (( reuse_argument_count == 6 )); then
     --source-sha "$SOURCE_GIT_COMMIT" \
     --security-run-id "$REUSE_SECURITY_RUN_ID" \
     --security-run-attempt "$REUSE_SECURITY_RUN_ATTEMPT"
+  STAGING_ID="$(path_identity "$STAGING_DIR")"
+  [[ "$(stat -c '%u:%a:%F' -- "$STAGING_DIR")" == "$EUID:755:directory" ]] || {
+    echo "Canonical release reuse tree metadata is invalid." >&2
+    exit 1
+  }
   REUSE_METADATA_ID="$(path_identity "$REUSE_METADATA")"
   reuse_values="$(/usr/bin/python3 -I -c 'import base64,json,sys; p=json.load(open(sys.argv[1], encoding="ascii")); expected={"schema","source_archive_sha256","source_release_json_sha256","source_release_slug","target_release_slug","source_git_commit","built_at_utc","web_build_id","node_version","npm_version","python_venv_install_evidence"}; assert set(p)==expected and type(p["schema"]) is int and p["schema"]==1 and p["target_release_slug"]==sys.argv[2]; values=[p[k] for k in ("built_at_utc","web_build_id","node_version","npm_version")]; assert all(isinstance(v,str) and "\n" not in v for v in values); evidence=p["python_venv_install_evidence"]; values.append("none" if evidence is None else base64.b64encode(json.dumps(evidence,sort_keys=True,separators=(",",":")).encode("ascii")).decode("ascii")); print("\n".join(values))' "$REUSE_METADATA" "$RELEASE_SLUG")"
   mapfile -t reuse_values_array <<< "$reuse_values"
@@ -613,8 +644,7 @@ fi
 mark_phase_passed
 CURRENT_PHASE="source-stage"
 
-STAGING_DIR="$(mktemp -d "$OUTPUT_DIR/.build-$RELEASE_SLUG.XXXXXX")"
-chmod 0755 "$STAGING_DIR"
+create_staging_tree
 
 # Stage exactly the tracked bytes from the captured commit. Ignored workspace
 # files (including dotenv files, logs, caches, and local dependencies) can
@@ -976,12 +1006,17 @@ CURRENT_PHASE="artifact-promote"
 # the build umask. Preserve every executable/read-only bit while removing only
 # group/world write authority before the immutable tree is promoted.
 /usr/bin/chmod -R go-w -- "$STAGING_DIR"
+chmod 0755 "$STAGING_DIR"
 if [[ -n "$(find "$STAGING_DIR" ! -type l -perm /022 -print -quit)" ]]; then
   echo "Release staging tree retains unsafe writable permissions." >&2
   exit 1
 fi
 
 RELEASE_ID="$(path_identity "$STAGING_DIR")"
+if [[ "$RELEASE_ID" != "$STAGING_ID" ]]; then
+  echo "Release staging directory identity changed before promotion." >&2
+  exit 1
+fi
 trap '' HUP INT TERM
 /usr/bin/mv -nT -- "$STAGING_DIR" "$RELEASE_DIR"
 if [[ ! -d "$RELEASE_DIR" || -L "$RELEASE_DIR" \
@@ -990,6 +1025,7 @@ if [[ ! -d "$RELEASE_DIR" || -L "$RELEASE_DIR" \
   exit 1
 fi
 STAGING_DIR=""
+STAGING_ID=""
 trap - HUP INT TERM
 trap 'interrupt_build 130' INT
 trap 'interrupt_build 143' TERM

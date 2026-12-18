@@ -8286,9 +8286,18 @@ fail 'private lock detail must not cross the public channel'
             "docs",
             "web-quality",
             "web-hermetic",
-            "verification-contract",
         ):
             self.assertIn(f"platform_verify.py {gate_id}", workflow)
+        self.assertIn(
+            "platform_early_change_checks.py --contour verification-contract",
+            workflow,
+        )
+        early_checks = (
+            REPO_ROOT / "platform/tools/platform_early_change_checks.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn('str(PLATFORM_ROOT / "tools/platform_verify.py")', early_checks)
+        self.assertIn("args.contour,", early_checks)
+        self.assertIn('command.extend(["--prioritize", *modules])', early_checks)
         self.assertIn("DOCS_RESULT", workflow)
         self.assertIn('github.event_name == \'workflow_dispatch\'', workflow)
         self.assertIn("runtime_sensitive", workflow)
@@ -11463,6 +11472,24 @@ cleanup
         script = BUILD_SCRIPT.read_text()
 
         self.assertIn('/usr/bin/flock -n "$BUILD_LOCK_FD"', script)
+        self.assertIn(
+            'STAGING_DIR="$(mktemp -d "$OUTPUT_DIR/.build-stage.XXXXXX")"',
+            script,
+        )
+        self.assertNotIn(".build-$RELEASE_SLUG", script)
+        self.assertIn("create_staging_tree", script)
+        self.assertIn('STAGING_ID="$(path_identity "$STAGING_DIR")"', script)
+        self.assertIn("stat -c '%u:%a:%F'", script)
+        self.assertEqual(script.count("  create_staging_tree\n"), 2)
+        self.assertIn('$(path_identity "$STAGING_DIR")" == "$STAGING_ID"', script)
+        self.assertIn("REUSE_RELEASE_SLUG%-*", script)
+        self.assertIn(
+            '"$RELEASE_SLUG" "$RELEASE_REF" "$REUSE_RELEASE_SLUG" "$source_release_ref"',
+            script,
+        )
+        self.assertIn('release_identity" && "$STAGING_DIR"', script)
+        self.assertIn('chmod 0755 "$STAGING_DIR"', script)
+        self.assertIn('if [[ "$RELEASE_ID" != "$STAGING_ID" ]]; then', script)
         self.assertIn('/usr/bin/mv -nT -- "$STAGING_DIR" "$RELEASE_DIR"', script)
         self.assertIn('"node_version": node_version', script)
         self.assertIn('"npm_version": npm_version', script)
@@ -11712,6 +11739,7 @@ cleanup
                         )
                         + "\n"
                     ).encode("ascii")
+                    member.size = len(canonical_release)
                     builder.entries[index] = (member, canonical_release)
             builder.write()
             source_tree.mkdir(mode=0o700)
@@ -11855,6 +11883,7 @@ cleanup
             fetched = platform_security_release_reuse.fetch_reusable_archive(
                 api=api,
                 repository="StrayForest/old_sparky",
+                repository_root=REPO_ROOT,
                 run_id=run_id,
                 attempt=attempt,
                 source_sha=source_sha,
@@ -11869,6 +11898,18 @@ cleanup
             self.assertEqual(fetched["artifact_digest"], artifact_metadata["digest"])
             self.assertEqual(fetched["source_release_slug"], source_slug)
             self.assertEqual(
+                fetched["source_archive_sha256"],
+                reuse_manifest["source_archive_sha256"],
+            )
+            self.assertEqual(
+                fetched["source_checksum_sha256"],
+                hashlib.sha256(source_checksum.read_bytes()).hexdigest(),
+            )
+            self.assertEqual(
+                fetched["source_reuse_manifest_sha256"],
+                hashlib.sha256(manifest_path.read_bytes()).hexdigest(),
+            )
+            self.assertEqual(
                 {path.name for path in output_dir.iterdir()},
                 {
                     source_archive.name,
@@ -11877,6 +11918,173 @@ cleanup
                     "source-artifact-identity.json",
                 },
             )
+
+            probe_dir = root / "runtime-slug-probe"
+            probe_dir.mkdir(mode=0o700)
+            probe_tree = probe_dir / "tree"
+            probe_tree.mkdir(mode=0o700)
+            artifact_validator.validate_archive(
+                source_archive,
+                release_slug=source_slug,
+                expected_source_commit=source_sha,
+                extract_to=probe_tree,
+            )
+            generated_relative_paths = (
+                "apps/platform_web/.next/required-server-files.js",
+                "apps/platform_web/.next/required-server-files.json",
+                "apps/platform_web/.next/standalone/.next/required-server-files.json",
+                "apps/platform_web/.next/standalone/server.js",
+            )
+            for relative in generated_relative_paths:
+                generated_file = probe_tree / source_slug / relative
+                generated_file.parent.mkdir(parents=True, exist_ok=True)
+                generated_file.write_bytes(
+                    f"{source_slug}\n{source_ref}\n".encode("ascii")
+                )
+                generated_file.chmod(0o644)
+            probe_archive = probe_dir / f"{source_slug}.tar.gz"
+            pack_canonical_tree(probe_tree, source_slug, source_epoch, probe_archive)
+            probe_verified_tree = probe_dir / "verified"
+            probe_verified_tree.mkdir(mode=0o700)
+            artifact_validator.validate_archive(
+                probe_archive,
+                release_slug=source_slug,
+                expected_source_commit=source_sha,
+                extract_to=probe_verified_tree,
+            )
+            with self.assertRaisesRegex(
+                platform_release_reuse.ReuseError,
+                "runtime-slug-reference",
+            ):
+                platform_release_reuse.scan_archive_runtime_slug(
+                    probe_archive,
+                    release_slug=source_slug,
+                    release_ref=source_ref,
+                )
+            probe_checksum = Path(f"{probe_archive}.sha256")
+            probe_checksum.write_text(
+                f"{hashlib.sha256(probe_archive.read_bytes()).hexdigest()}  {probe_archive.name}\n",
+                encoding="ascii",
+            )
+            with self.assertRaisesRegex(
+                platform_release_reuse.ReuseError,
+                "runtime-slug-reference",
+            ):
+                platform_release_reuse.create_manifest(
+                    repository_root=REPO_ROOT,
+                    artifact=probe_archive,
+                    checksum=probe_checksum,
+                    release_slug=source_slug,
+                    repository="StrayForest/old_sparky",
+                    source_sha=source_sha,
+                    security_run_id=run_id,
+                    security_run_attempt=attempt,
+                    compression="true",
+                    python_contract="3.12 linux x86_64",
+                )
+            diagnostic_output = io.StringIO()
+            with redirect_stderr(diagnostic_output):
+                diagnostic_rc = platform_release_reuse.main(
+                    [
+                        "create-manifest",
+                        "--repository-root",
+                        str(REPO_ROOT),
+                        "--artifact",
+                        str(probe_archive),
+                        "--checksum",
+                        str(probe_checksum),
+                        "--release-slug",
+                        source_slug,
+                        "--repository",
+                        "StrayForest/old_sparky",
+                        "--source-sha",
+                        source_sha,
+                        "--security-run-id",
+                        run_id,
+                        "--security-run-attempt",
+                        attempt,
+                        "--compression",
+                        "true",
+                        "--python-contract",
+                        "3.12 linux x86_64",
+                        "--output",
+                        str(probe_dir / "unused-manifest.json"),
+                    ]
+                )
+            self.assertEqual(diagnostic_rc, 1)
+            self.assertIn("reason=runtime-slug-reference", diagnostic_output.getvalue())
+            self.assertNotIn(str(probe_archive), diagnostic_output.getvalue())
+            self.assertEqual(
+                platform_release_reuse.diagnostic_reason(
+                    platform_release_reuse.ReuseError(str(probe_archive))
+                ),
+                "validation",
+            )
+            self.assertEqual(
+                platform_security_release_reuse._diagnostic_reason(
+                    platform_security_release_reuse.ReuseFetchError(
+                        str(probe_archive)
+                    )
+                ),
+                "validation",
+            )
+
+            probe_manifest = {
+                **reuse_manifest,
+                "source_archive_sha256": hashlib.sha256(
+                    probe_archive.read_bytes()
+                ).hexdigest(),
+            }
+            probe_manifest_path = probe_dir / "reuse-manifest.json"
+            probe_manifest_path.write_bytes(
+                (
+                    json.dumps(probe_manifest, sort_keys=True, separators=(",", ":"))
+                    + "\n"
+                ).encode("ascii")
+            )
+            probe_members = (
+                (probe_archive.name, probe_archive.read_bytes()),
+                (probe_checksum.name, probe_checksum.read_bytes()),
+                (probe_manifest_path.name, probe_manifest_path.read_bytes()),
+            )
+            probe_outer_path = probe_dir / "outer.zip"
+            with zipfile.ZipFile(
+                probe_outer_path,
+                "w",
+                compression=zipfile.ZIP_STORED,
+            ) as probe_outer:
+                for name, content in probe_members:
+                    info = zipfile.ZipInfo(name)
+                    info.create_system = 3
+                    info.compress_type = zipfile.ZIP_STORED
+                    info.external_attr = (stat.S_IFREG | 0o600) << 16
+                    probe_outer.writestr(info, content)
+            probe_outer_bytes = probe_outer_path.read_bytes()
+            probe_metadata = {
+                **artifact_metadata,
+                "size_in_bytes": len(probe_outer_bytes),
+                "digest": f"sha256:{hashlib.sha256(probe_outer_bytes).hexdigest()}",
+            }
+            probe_api = FakeApi(
+                probe_outer_bytes,
+                metadata=probe_metadata,
+            )
+            probe_fetch_dir = probe_dir / "fetched"
+            with self.assertRaisesRegex(
+                platform_security_release_reuse.ReuseFetchError,
+                "inner-content-runtime-slug-reference",
+            ):
+                platform_security_release_reuse.fetch_reusable_archive(
+                    api=probe_api,
+                    repository="StrayForest/old_sparky",
+                    repository_root=REPO_ROOT,
+                    run_id=run_id,
+                    attempt=attempt,
+                    source_sha=source_sha,
+                    output_dir=probe_fetch_dir,
+                )
+            self.assertEqual(probe_api.download_calls, 1)
+            self.assertFalse(probe_fetch_dir.exists())
 
             target_tree = root / target_slug
             target_tree.mkdir(mode=0o755)
@@ -12004,6 +12212,7 @@ cleanup
                 platform_security_release_reuse.fetch_reusable_archive(
                     api=tampered_api,
                     repository="StrayForest/old_sparky",
+                    repository_root=REPO_ROOT,
                     run_id=run_id,
                     attempt=attempt,
                     source_sha=source_sha,
@@ -12043,6 +12252,7 @@ cleanup
                 platform_security_release_reuse.fetch_reusable_archive(
                     api=malicious_api,
                     repository="StrayForest/old_sparky",
+                    repository_root=REPO_ROOT,
                     run_id=run_id,
                     attempt=attempt,
                     source_sha=source_sha,
@@ -12062,6 +12272,7 @@ cleanup
                 platform_security_release_reuse.fetch_reusable_archive(
                     api=untrusted_run_api,
                     repository="StrayForest/old_sparky",
+                    repository_root=REPO_ROOT,
                     run_id=run_id,
                     attempt=attempt,
                     source_sha=source_sha,
@@ -12103,6 +12314,16 @@ cleanup
         self.assertIn("--reuse-artifact", action)
         fetch_index = action.index("platform_security_release_reuse.py fetch")
         fetch_args_end = action.index("reuse_builder_args+=(", fetch_index)
+        self.assertIn(
+            '--repository-root "$GITHUB_WORKSPACE/target-source"',
+            action[fetch_index:fetch_args_end],
+        )
+        self.assertLess(fetch_index, action.index('sudo install -d -o root -g root -m 0700 "$reuse_input"'))
+        self.assertIn("source_archive_sha256", action)
+        self.assertIn("source_checksum_sha256", action)
+        self.assertIn("source_reuse_manifest_sha256", action)
+        self.assertIn('sudo sha256sum -- "$root_file"', action)
+        self.assertIn('platform_release_reuse.py" prepare', builder)
         self.assertIn("set -euo pipefail", action[:100])
         self.assertNotIn("||", action[fetch_index:fetch_args_end])
         self.assertIn('CURRENT_PHASE="archive-reuse"', builder)
