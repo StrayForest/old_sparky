@@ -181,6 +181,13 @@ class CandidateAcceptanceHandoffHelperTests(unittest.TestCase):
                 fixture["candidate_archive"],
             )
 
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture = _fixture(root)
+            args = _args(root, fixture)
+            args.artifact_digest = fixture["metadata"]["digest"].removeprefix("sha256:")
+            handoff.verify(args)
+
     def test_metadata_must_bind_exact_id_digest_attempt_source_and_expiry(self) -> None:
         mutations = (
             ("id", 991),
@@ -234,6 +241,32 @@ class CandidateAcceptanceHandoffHelperTests(unittest.TestCase):
             args.candidate_artifact_id = "903"
             with self.assertRaises(handoff.HandoffError):
                 handoff.verify(args)
+
+        scalar_mutations = (
+            ("artifact_id", "", "artifact_id_missing"),
+            ("artifact_id", "0", "artifact_id_malformed"),
+            ("artifact_digest", "", "artifact_digest_missing"),
+            ("artifact_digest", "sha256:invalid", "artifact_digest_malformed"),
+            ("run_id", "", "run_id_missing"),
+            ("run_id", "0", "run_id_malformed"),
+            ("attempt", "", "attempt_missing"),
+            ("attempt", "0", "attempt_malformed"),
+            ("target_sha", "", "target_sha_missing"),
+            ("target_sha", "z" * 40, "target_sha_malformed"),
+            ("candidate_artifact_id", "", "candidate_artifact_id_missing"),
+            ("candidate_artifact_id", "0", "candidate_artifact_id_malformed"),
+            ("candidate_artifact_digest", "", "candidate_artifact_digest_missing"),
+            ("candidate_artifact_digest", "e" * 64, "candidate_artifact_digest_malformed"),
+        )
+        for field, value, reason in scalar_mutations:
+            with self.subTest(field=field, reason=reason), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                fixture = _fixture(root)
+                args = _args(root, fixture)
+                setattr(args, field, value)
+                with self.assertRaises(handoff.HandoffError) as caught:
+                    handoff.verify(args)
+                self.assertEqual(str(caught.exception), reason)
 
     def test_release_manifest_source_is_revalidated_after_extraction(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -290,6 +323,24 @@ class CandidateAcceptanceParallelWorkflowTests(unittest.TestCase):
         self.assertEqual(upload["with"]["retention-days"], 1)
         self.assertEqual(upload["with"]["compression-level"], 0)
         self.assertIn("origins.json", upload["with"]["path"])
+        self.assertEqual(
+            sealer["outputs"]["handoff_artifact_id"],
+            "${{ steps.publish_acceptance_inputs.outputs.artifact-id }}",
+        )
+        self.assertEqual(
+            sealer["outputs"]["handoff_artifact_digest"],
+            "${{ steps.publish_acceptance_inputs.outputs.artifact-digest }}",
+        )
+        self.assertEqual(
+            sealer["outputs"]["candidate_artifact_digest"],
+            "${{ steps.candidate_artifact.outputs.outer_artifact_digest }}",
+        )
+        self.assertEqual(
+            sealer["outputs"]["candidate_artifact_id"],
+            "${{ inputs.mode == 'deploy' && needs.build-deploy-release.outputs.artifact_id || needs.build-release.outputs.artifact_id }}",
+        )
+        candidate_artifact = self._step(sealer, "Verify and safely materialize the exact release artifact")
+        self.assertIn('outer_artifact_digest=sha256:%s', candidate_artifact["run"])
         seal = self._step(sealer, "Seal exact target and baseline archives for parallel acceptance")
         self.assertIn("2_000_000_000", seal["run"])
         self.assertIn("4_000_000_000 + 32_768", seal["run"])
@@ -324,6 +375,24 @@ class CandidateAcceptanceParallelWorkflowTests(unittest.TestCase):
                     "needs.seal-candidate-acceptance-inputs.outputs.handoff_artifact_id",
                     artifact_id_input,
                 )
+                self.assertEqual(
+                    job["env"]["CANDIDATE_ARTIFACT_ID"],
+                    "${{ needs.seal-candidate-acceptance-inputs.outputs.candidate_artifact_id }}",
+                )
+                self.assertEqual(
+                    job["env"]["CANDIDATE_ARTIFACT_DIGEST"],
+                    "${{ needs.seal-candidate-acceptance-inputs.outputs.candidate_artifact_digest }}",
+                )
+                if role == "target":
+                    self.assertEqual(
+                        step["env"]["INPUT_ARTIFACT_DIGEST"],
+                        "${{ needs.seal-candidate-acceptance-inputs.outputs.handoff_artifact_digest }}",
+                    )
+                else:
+                    self.assertEqual(
+                        job["env"]["INPUT_ARTIFACT_DIGEST"],
+                        "${{ needs.seal-candidate-acceptance-inputs.outputs.handoff_artifact_digest }}",
+                    )
         # This is only an npm package-download cache. npm ci recreates the
         # integrity-checked node_modules tree separately in each job.
         target_node = self._step(target, "Set up locked browser runtime")

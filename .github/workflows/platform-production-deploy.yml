@@ -3850,7 +3850,7 @@ jobs:
       handoff_artifact_digest: ${{ steps.publish_acceptance_inputs.outputs.artifact-digest }}
       archive_origins_json: ${{ steps.seal_acceptance_inputs.outputs.archive_origins_json }}
       candidate_artifact_id: ${{ inputs.mode == 'deploy' && needs.build-deploy-release.outputs.artifact_id || needs.build-release.outputs.artifact_id }}
-      candidate_artifact_digest: ${{ inputs.mode == 'deploy' && needs.build-deploy-release.outputs.artifact_digest || needs.build-release.outputs.artifact_digest }}
+      candidate_artifact_digest: ${{ steps.candidate_artifact.outputs.outer_artifact_digest }}
     env:
       TARGET_SHA: ${{ github.sha }}
       WORKFLOW_MODE: ${{ inputs.mode }}

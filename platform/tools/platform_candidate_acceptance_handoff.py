@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import json
 import os
+from collections.abc import Callable
 from pathlib import Path
 import re
 import stat
@@ -64,6 +65,23 @@ def _is_sha(value: object, size: int = 64) -> bool:
 
 def _positive_decimal(value: object) -> bool:
     return isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{0,31}", value) is not None
+
+
+def _required_input(
+    value: object,
+    *,
+    field: str,
+    valid: Callable[[str], bool],
+) -> str:
+    if value is None or value == "":
+        raise HandoffError(f"{field}_missing")
+    if not isinstance(value, str) or not valid(value):
+        raise HandoffError(f"{field}_malformed")
+    return value
+
+
+def _is_raw_or_prefixed_sha256(value: str) -> bool:
+    return _is_sha(value.removeprefix("sha256:"))
 
 
 def _validate_bundle_size_budget(
@@ -316,40 +334,60 @@ def _extract_bundle(
 
 
 def verify(args: argparse.Namespace) -> None:
-    artifact_id = args.artifact_id
-    artifact_digest = args.artifact_digest.removeprefix("sha256:")
-    if (
-        not _positive_decimal(artifact_id)
-        or not _is_sha(artifact_digest)
-        or not _positive_decimal(args.run_id)
-        or not _positive_decimal(args.attempt)
-        or not _is_sha(args.target_sha, 40)
-        or not _positive_decimal(args.candidate_artifact_id)
-        or not re.fullmatch(r"sha256:[0-9a-f]{64}", args.candidate_artifact_digest)
-    ):
-        raise HandoffError("sealed artifact inputs are malformed")
-    expected_name = f"platform-candidate-acceptance-inputs-{args.run_id}-{args.attempt}"
+    artifact_id = _required_input(
+        getattr(args, "artifact_id", None),
+        field="artifact_id",
+        valid=_positive_decimal,
+    )
+    artifact_digest_input = _required_input(
+        getattr(args, "artifact_digest", None),
+        field="artifact_digest",
+        valid=_is_raw_or_prefixed_sha256,
+    )
+    artifact_digest = artifact_digest_input.removeprefix("sha256:")
+    run_id = _required_input(
+        getattr(args, "run_id", None), field="run_id", valid=_positive_decimal
+    )
+    attempt = _required_input(
+        getattr(args, "attempt", None), field="attempt", valid=_positive_decimal
+    )
+    target_sha = _required_input(
+        getattr(args, "target_sha", None),
+        field="target_sha",
+        valid=lambda value: _is_sha(value, 40),
+    )
+    candidate_artifact_id = _required_input(
+        getattr(args, "candidate_artifact_id", None),
+        field="candidate_artifact_id",
+        valid=_positive_decimal,
+    )
+    candidate_artifact_digest = _required_input(
+        getattr(args, "candidate_artifact_digest", None),
+        field="candidate_artifact_digest",
+        valid=lambda value: re.fullmatch(r"sha256:[0-9a-f]{64}", value) is not None,
+    )
+    expected_name = f"platform-candidate-acceptance-inputs-{run_id}-{attempt}"
     metadata = _load_json(Path(args.metadata), "sealed artifact metadata")
     _validate_metadata(
         metadata,
         artifact_id=artifact_id,
         artifact_digest=artifact_digest,
         artifact_name=expected_name,
-        run_id=args.run_id,
-        attempt=args.attempt,
-        source_sha=args.target_sha,
+        run_id=run_id,
+        attempt=attempt,
+        source_sha=target_sha,
         zip_path=Path(args.zip),
     )
     origins, destination = _extract_bundle(
-        Path(args.zip), Path(args.destination), args.expected_origins, args.target_sha
+        Path(args.zip), Path(args.destination), args.expected_origins, target_sha
     )
     candidate = origins["candidate"]
     if (
-        candidate["outer_artifact_id"] != args.candidate_artifact_id
-        or candidate["outer_artifact_digest"] != args.candidate_artifact_digest
-        or candidate["run_id"] != args.run_id
-        or candidate["run_attempt"] != args.attempt
-        or candidate["release_slug"] != f"gha-{args.run_id}-{args.attempt}-{args.target_sha[:12]}"
+        candidate["outer_artifact_id"] != candidate_artifact_id
+        or candidate["outer_artifact_digest"] != candidate_artifact_digest
+        or candidate["run_id"] != run_id
+        or candidate["run_attempt"] != attempt
+        or candidate["release_slug"] != f"gha-{run_id}-{attempt}-{target_sha[:12]}"
     ):
         raise HandoffError("candidate origin differs from the exact production build output")
     output = Path(args.github_output)
