@@ -27,6 +27,7 @@ VSCODE_SERVERS = HOME / ".vscode-server" / "cli" / "servers"
 TMP_ROOT = Path("/tmp")
 LOCK_PATH = Path("/run/oldsparky-operator-storage-retention.lock")
 EXPECTED_OWNER_UID = 0
+NATIVE_WEBKIT_OWNER_UID = 65534
 TRACKED_ENV_TEMPLATE = Path("platform/.env.platform.example")
 TRACKED_ENV_TEMPLATE_MODE = b"100644"
 TRACKED_ENV_TEMPLATE_MAX_BYTES = 64 * 1024
@@ -34,6 +35,14 @@ TRACKED_ENV_TEMPLATE_MAX_BYTES = 64 * 1024
 CODEX_ARTIFACT_RE = re.compile(r"^codex-performance-(\d{8})$")
 VSCODE_SERVER_RE = re.compile(r"^(?:Stable|Insiders)-[0-9a-f]{40}$")
 TMP_BUILD_RE = re.compile(r"^oldsparky-web-hermetic\.[A-Za-z0-9_-]+$")
+NATIVE_WEBKIT_TMP_RE = re.compile(r"^oldsparky-native-webkit\.[A-Za-z0-9]{8}$")
+NATIVE_WEBKIT_PAYLOADS = (
+    Path("browsers"),
+    Path("npm-cache"),
+    Path("web/node_modules"),
+    Path("bin-node"),
+)
+NATIVE_WEBKIT_MIN_AGE = timedelta(hours=24)
 UPLOAD_ORPHAN_RE = re.compile(r"^old-sparky-platform-artifact-([1-9][0-9]{0,31})-([1-9][0-9]{0,31})$")
 UPLOAD_OWNER_MARKER = ".old-sparky-platform-artifact-owner"
 UPLOAD_ORPHAN_MIN_AGE = timedelta(hours=24)
@@ -107,6 +116,9 @@ class Candidate:
     worktree_commit: str | None = None
     integration_target_commit: str | None = None
     worktree_generated_fingerprints: tuple[tuple[Path, str], ...] = ()
+    native_webkit_payload_fingerprints: tuple[tuple[Path, str], ...] = ()
+    native_webkit_payload_stable_fingerprints: tuple[tuple[Path, str], ...] = ()
+    native_webkit_web_identity: tuple[int, int, int, int] | None = None
 
 
 def _run_git(
@@ -359,6 +371,522 @@ def _candidate(category: str, path: Path) -> Candidate | None:
         return None
     allocated = _tree_allocated_bytes(path)
     return Candidate(category, path, _identity(path), allocated)
+
+
+def _native_webkit_stat_signature(info: os.stat_result) -> tuple[int, ...]:
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_mode,
+        info.st_uid,
+        info.st_gid,
+        info.st_nlink,
+        info.st_size,
+        info.st_blocks,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+    )
+
+
+def _native_webkit_fd_identity(info: os.stat_result) -> tuple[int, int, int, int]:
+    return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _native_webkit_object_identity(info: os.stat_result) -> tuple[int, int, int, int]:
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_uid)
+
+
+def _native_webkit_open_root(
+    path: Path,
+) -> tuple[int, int, os.stat_result]:
+    """Open /tmp and its exact child without following either final component."""
+    if path.parent != TMP_ROOT or NATIVE_WEBKIT_TMP_RE.fullmatch(path.name) is None:
+        raise RetentionError("native WebKit environment name is unsafe")
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+    try:
+        tmp_fd = os.open(TMP_ROOT, directory_flags)
+    except OSError as exc:
+        raise RetentionError("native WebKit temporary root is unavailable") from exc
+    root_fd = -1
+    try:
+        tmp_info = os.fstat(tmp_fd)
+        if (
+            not stat.S_ISDIR(tmp_info.st_mode)
+            or tmp_info.st_uid != EXPECTED_OWNER_UID
+            or stat.S_IMODE(tmp_info.st_mode) != 0o1777
+        ):
+            raise RetentionError("native WebKit temporary root metadata is unsafe")
+        root_stat = os.stat(path.name, dir_fd=tmp_fd, follow_symlinks=False)
+        if (
+            not stat.S_ISDIR(root_stat.st_mode)
+            or root_stat.st_uid != NATIVE_WEBKIT_OWNER_UID
+            or stat.S_IMODE(root_stat.st_mode) != 0o700
+            or _absolute_path(path) in _mount_points()
+        ):
+            raise RetentionError("native WebKit environment identity is unsafe")
+        root_fd = os.open(path.name, directory_flags, dir_fd=tmp_fd)
+        root_info = os.fstat(root_fd)
+        current = os.stat(path.name, dir_fd=tmp_fd, follow_symlinks=False)
+        if (
+            _native_webkit_stat_signature(root_info)
+            != _native_webkit_stat_signature(root_stat)
+            or _native_webkit_stat_signature(current)
+            != _native_webkit_stat_signature(root_info)
+        ):
+            raise RetentionError("native WebKit environment changed while opening")
+        return tmp_fd, root_fd, root_info
+    except (OSError, RetentionError) as exc:
+        if root_fd >= 0:
+            os.close(root_fd)
+        os.close(tmp_fd)
+        if isinstance(exc, RetentionError):
+            raise
+        raise RetentionError("native WebKit environment changed while opening") from exc
+
+
+def _native_webkit_open_directory(
+    parent_fd: int, name: str, *, device: int, absolute_path: Path
+) -> tuple[int, os.stat_result]:
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+    descriptor = -1
+    try:
+        before = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        if (
+            not stat.S_ISDIR(before.st_mode)
+            or before.st_uid != NATIVE_WEBKIT_OWNER_UID
+            or before.st_dev != device
+            or _absolute_path(absolute_path) in _mount_points()
+        ):
+            raise RetentionError("native WebKit layout is unsafe")
+        descriptor = os.open(name, flags, dir_fd=parent_fd)
+        opened = os.fstat(descriptor)
+        after = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        if (
+            _native_webkit_stat_signature(before)
+            != _native_webkit_stat_signature(opened)
+            or _native_webkit_stat_signature(opened)
+            != _native_webkit_stat_signature(after)
+        ):
+            raise RetentionError("native WebKit layout changed while opening")
+        return descriptor, opened
+    except (OSError, RetentionError) as exc:
+        if descriptor >= 0:
+            os.close(descriptor)
+        if isinstance(exc, RetentionError):
+            raise
+        raise RetentionError("native WebKit layout is unavailable") from exc
+
+
+def _native_webkit_link_stays_inside(relative: Path, target: str) -> bool:
+    if not target or os.path.isabs(target):
+        return False
+    resolved = os.path.normpath(os.path.join(relative.parent.as_posix(), target))
+    return resolved != ".." and not resolved.startswith(".." + os.sep)
+
+
+def _native_webkit_tree_inventory(
+    parent_fd: int,
+    name: str,
+    absolute_path: Path,
+    *,
+    strict_payload: bool,
+    expected_device: int,
+) -> tuple[int, str, str, int, tuple[int, ...]]:
+    """Inventory through anchored directory descriptors, never following links."""
+    try:
+        root_info = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    except OSError as exc:
+        raise RetentionError("native WebKit payload is unavailable") from exc
+    device = expected_device
+    mount_points = _mount_points()
+    if _absolute_path(absolute_path) in mount_points:
+        raise RetentionError("native WebKit payload contains a mount point")
+    if strict_payload:
+        allowed_owners = {NATIVE_WEBKIT_OWNER_UID}
+        if root_info.st_uid != NATIVE_WEBKIT_OWNER_UID:
+            raise RetentionError("native WebKit payload ownership is unsafe")
+    else:
+        allowed_owners = {0, NATIVE_WEBKIT_OWNER_UID}
+    if root_info.st_uid not in allowed_owners or root_info.st_dev != device:
+        raise RetentionError("native WebKit payload metadata is unsafe")
+
+    def validate(relative: Path, info: os.stat_result) -> None:
+        if (
+            info.st_dev != device
+            or info.st_uid not in allowed_owners
+            or _absolute_path(absolute_path / relative) in mount_points
+        ):
+            raise RetentionError("native WebKit payload metadata is unsafe")
+        if strict_payload:
+            safe_type = stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            if not safe_type or (relative.parts and (relative.name.startswith(".env") or relative.name == ".git")):
+                raise RetentionError("native WebKit payload contains protected or special data")
+            if not stat.S_ISDIR(info.st_mode) and info.st_nlink != 1:
+                raise RetentionError("native WebKit payload contains a hard link")
+
+    def verify_regular(directory_fd: int, child: str, expected: os.stat_result) -> None:
+        descriptor = os.open(
+            child, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=directory_fd
+        )
+        try:
+            opened = os.fstat(descriptor)
+            current = os.stat(child, dir_fd=directory_fd, follow_symlinks=False)
+            expected_signature = _native_webkit_stat_signature(expected)
+            if (
+                _native_webkit_stat_signature(opened) != expected_signature
+                or _native_webkit_stat_signature(current) != expected_signature
+            ):
+                raise RetentionError("native WebKit file changed during inventory")
+        finally:
+            os.close(descriptor)
+
+    validate(Path("."), root_info)
+    records: list[tuple[Path, os.stat_result, str | None]] = []
+    if stat.S_ISDIR(root_info.st_mode):
+        expected_dirs = {Path("."): root_info}
+        visited_dirs: set[Path] = set()
+        try:
+            for directory, dirnames, filenames, directory_fd in os.fwalk(
+                name, dir_fd=parent_fd, follow_symlinks=False
+            ):
+                relative_dir = Path(directory).relative_to(Path(name)) or Path(".")
+                before = os.fstat(directory_fd)
+                expected = expected_dirs.get(relative_dir)
+                if expected is None or _native_webkit_stat_signature(before) != _native_webkit_stat_signature(expected):
+                    raise RetentionError("native WebKit directory changed while walking")
+                visited_dirs.add(relative_dir)
+                validate(relative_dir, before)
+                records.append((relative_dir, before, None))
+                for child in sorted((*dirnames, *filenames)):
+                    relative = relative_dir / child
+                    info = os.stat(child, dir_fd=directory_fd, follow_symlinks=False)
+                    validate(relative, info)
+                    link_target: str | None = None
+                    if stat.S_ISDIR(info.st_mode):
+                        expected_dirs[relative] = info
+                    elif stat.S_ISREG(info.st_mode):
+                        if strict_payload:
+                            verify_regular(directory_fd, child, info)
+                    elif stat.S_ISLNK(info.st_mode) and strict_payload:
+                        link_target = os.readlink(child, dir_fd=directory_fd)
+                        current = os.stat(child, dir_fd=directory_fd, follow_symlinks=False)
+                        if (
+                            _native_webkit_stat_signature(current) != _native_webkit_stat_signature(info)
+                            or not _native_webkit_link_stays_inside(relative, link_target)
+                        ):
+                            raise RetentionError("native WebKit payload has an unsafe symlink")
+                    records.append((relative, info, link_target))
+                after = os.fstat(directory_fd)
+                if _native_webkit_stat_signature(after) != _native_webkit_stat_signature(before):
+                    raise RetentionError("native WebKit directory changed during inventory")
+                if relative_dir == Path("."):
+                    bound = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+                    if _native_webkit_stat_signature(bound) != _native_webkit_stat_signature(after):
+                        raise RetentionError("native WebKit payload binding changed")
+        except (OSError, ValueError) as exc:
+            raise RetentionError("native WebKit payload changed during inventory") from exc
+        if visited_dirs != set(expected_dirs):
+            raise RetentionError("native WebKit directory layout changed during inventory")
+    elif stat.S_ISREG(root_info.st_mode):
+        verify_regular(parent_fd, name, root_info)
+        records.append((Path("."), root_info, None))
+    else:
+        raise RetentionError("native WebKit payload type is unsafe")
+
+    digest = hashlib.sha256()
+    stable_digest = hashlib.sha256()
+    total = 0
+    newest_activity_ns = 0
+    for relative, info, link_target in sorted(records, key=lambda item: item[0].as_posix()):
+        fields = (
+            relative.as_posix(), info.st_dev, info.st_ino, info.st_mode,
+            info.st_uid, info.st_gid, info.st_nlink, info.st_size, info.st_blocks,
+            info.st_mtime_ns, info.st_ctime_ns,
+        )
+        digest.update(repr(fields).encode("utf-8", errors="surrogateescape"))
+        stable_fields = fields[:-1] if relative == Path(".") else fields
+        stable_digest.update(
+            repr(stable_fields).encode("utf-8", errors="surrogateescape")
+        )
+        if link_target is not None:
+            digest.update(os.fsencode(link_target))
+            stable_digest.update(os.fsencode(link_target))
+        total += info.st_blocks * 512
+        newest_activity_ns = max(newest_activity_ns, info.st_mtime_ns, info.st_ctime_ns)
+    return (
+        total,
+        digest.hexdigest(),
+        stable_digest.hexdigest(),
+        newest_activity_ns,
+        _native_webkit_stat_signature(root_info),
+    )
+
+
+def _native_webkit_layout(
+    path: Path, root_fd: int, root_info: os.stat_result
+) -> tuple[
+    int,
+    tuple[tuple[Path, str], ...],
+    tuple[tuple[Path, str], ...],
+    tuple[int, int, int, int],
+]:
+    web_fd, web_info = _native_webkit_open_directory(
+        root_fd,
+        "web",
+        device=root_info.st_dev,
+        absolute_path=path / "web",
+    )
+    fingerprints: list[tuple[Path, str]] = []
+    stable_fingerprints: list[tuple[Path, str]] = []
+    allocated_bytes = 0
+    mount_points = _mount_points()
+    try:
+        for relative in NATIVE_WEBKIT_PAYLOADS:
+            if relative == Path("web/node_modules"):
+                parent_fd = web_fd
+                name = "node_modules"
+                absolute_path = path / relative
+            else:
+                parent_fd = root_fd
+                name = relative.name
+                absolute_path = path / relative
+            try:
+                info = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+            except OSError as exc:
+                raise RetentionError("native WebKit layout is incomplete") from exc
+            if relative == Path("bin-node"):
+                if (
+                    not stat.S_ISREG(info.st_mode)
+                    or info.st_uid != NATIVE_WEBKIT_OWNER_UID
+                    or info.st_dev != root_info.st_dev
+                    or info.st_nlink != 1
+                    or info.st_size <= 0
+                    or not info.st_mode & 0o111
+                    or _absolute_path(absolute_path) in mount_points
+                ):
+                    raise RetentionError("native WebKit Node executable is unsafe")
+            elif not stat.S_ISDIR(info.st_mode):
+                raise RetentionError("native WebKit payload layout is unsafe")
+            size, fingerprint, stable_fingerprint, _, _ = _native_webkit_tree_inventory(
+                parent_fd,
+                name,
+                absolute_path,
+                strict_payload=True,
+                expected_device=root_info.st_dev,
+            )
+            allocated_bytes += size
+            fingerprints.append((relative, fingerprint))
+            stable_fingerprints.append((relative, stable_fingerprint))
+        return (
+            allocated_bytes,
+            tuple(fingerprints),
+            tuple(stable_fingerprints),
+            _native_webkit_object_identity(web_info),
+        )
+    finally:
+        os.close(web_fd)
+
+
+def _native_webkit_candidate(path: Path, *, cutoff_ns: int) -> Candidate | None:
+    tmp_fd, root_fd, root_info = _native_webkit_open_root(path)
+    try:
+        allocated_bytes, fingerprints, stable_fingerprints, web_identity = _native_webkit_layout(
+            path, root_fd, root_info
+        )
+        _, _, _, newest_activity_ns, _ = _native_webkit_tree_inventory(
+            tmp_fd,
+            path.name,
+            path,
+            strict_payload=False,
+            expected_device=root_info.st_dev,
+        )
+        if newest_activity_ns >= cutoff_ns:
+            return None
+        return Candidate(
+            "native_webkit",
+            path,
+            _native_webkit_fd_identity(root_info),
+            allocated_bytes,
+            native_webkit_payload_fingerprints=fingerprints,
+            native_webkit_payload_stable_fingerprints=stable_fingerprints,
+            native_webkit_web_identity=web_identity,
+        )
+    finally:
+        os.close(root_fd)
+        os.close(tmp_fd)
+
+
+def _native_webkit_root_binding(
+    tmp_fd: int,
+    root_fd: int,
+    candidate: Candidate,
+    *,
+    exact: bool,
+) -> os.stat_result:
+    descriptor_info = os.fstat(root_fd)
+    try:
+        named_info = os.stat(
+            candidate.path.name, dir_fd=tmp_fd, follow_symlinks=False
+        )
+    except OSError as exc:
+        raise RetentionError("native WebKit environment binding changed") from exc
+    if (
+        not stat.S_ISDIR(descriptor_info.st_mode)
+        or descriptor_info.st_uid != NATIVE_WEBKIT_OWNER_UID
+        or stat.S_IMODE(descriptor_info.st_mode) != 0o700
+        or _native_webkit_object_identity(named_info)
+        != _native_webkit_object_identity(descriptor_info)
+        or (
+            exact
+            and _native_webkit_fd_identity(descriptor_info) != candidate.identity
+        )
+    ):
+        raise RetentionError("native WebKit environment identity changed")
+    return descriptor_info
+
+
+def _revalidate_native_webkit(candidate: Candidate) -> None:
+    if process_references(candidate.path):
+        raise RetentionError("native WebKit environment became busy")
+    tmp_fd, root_fd, root_info = _native_webkit_open_root(candidate.path)
+    try:
+        if _native_webkit_fd_identity(root_info) != candidate.identity:
+            raise RetentionError("native WebKit environment identity changed")
+        allocated_bytes, fingerprints, stable_fingerprints, web_identity = _native_webkit_layout(
+            candidate.path, root_fd, root_info
+        )
+        if (
+            fingerprints != candidate.native_webkit_payload_fingerprints
+            or stable_fingerprints
+            != candidate.native_webkit_payload_stable_fingerprints
+            or web_identity != candidate.native_webkit_web_identity
+            or allocated_bytes != candidate.allocated_bytes
+        ):
+            raise RetentionError("native WebKit generated payload changed")
+        cutoff_ns = int(
+            (datetime.now(timezone.utc) - NATIVE_WEBKIT_MIN_AGE).timestamp()
+            * 1_000_000_000
+        )
+        _, _, _, newest_activity_ns, _ = _native_webkit_tree_inventory(
+            tmp_fd,
+            candidate.path.name,
+            candidate.path,
+            strict_payload=False,
+            expected_device=root_info.st_dev,
+        )
+        if newest_activity_ns >= cutoff_ns:
+            raise RetentionError("native WebKit environment became recent")
+    finally:
+        os.close(root_fd)
+        os.close(tmp_fd)
+    if process_references(candidate.path):
+        raise RetentionError("native WebKit environment became busy")
+
+
+def _remove_native_webkit(candidate: Candidate) -> int:
+    _revalidate_native_webkit(candidate)
+    if not shutil.rmtree.avoids_symlink_attacks:
+        raise RetentionError("safe native WebKit directory removal is unavailable")
+    tmp_fd, root_fd, root_info = _native_webkit_open_root(candidate.path)
+    quarantine_name = (
+        f".oldsparky-native-webkit-retention-{os.getpid()}-{candidate.identity[1]}"
+    )
+    quarantine_fd = -1
+    quarantine_created = False
+    try:
+        _native_webkit_root_binding(tmp_fd, root_fd, candidate, exact=True)
+        os.mkdir(quarantine_name, 0o700, dir_fd=tmp_fd)
+        quarantine_created = True
+        quarantine_fd = os.open(
+            quarantine_name,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW,
+            dir_fd=tmp_fd,
+        )
+        quarantine_info = os.fstat(quarantine_fd)
+        if (
+            quarantine_info.st_uid != EXPECTED_OWNER_UID
+            or stat.S_IMODE(quarantine_info.st_mode) != 0o700
+            or quarantine_info.st_dev != root_info.st_dev
+        ):
+            raise RetentionError("native WebKit quarantine metadata is unsafe")
+
+        expected_stable = dict(candidate.native_webkit_payload_stable_fingerprints)
+        for index, (relative, expected_fingerprint) in enumerate(candidate.native_webkit_payload_fingerprints):
+            root_info = _native_webkit_root_binding(
+                tmp_fd, root_fd, candidate, exact=False
+            )
+            parent_fd = root_fd
+            opened_parent = False
+            name = relative.name
+            if relative == Path("web/node_modules"):
+                parent_fd, web_info = _native_webkit_open_directory(
+                    root_fd,
+                    "web",
+                    device=root_info.st_dev,
+                    absolute_path=candidate.path / "web",
+                )
+                opened_parent = True
+                name = "node_modules"
+                if _native_webkit_object_identity(web_info) != candidate.native_webkit_web_identity:
+                    os.close(parent_fd)
+                    raise RetentionError("native WebKit web directory changed")
+            try:
+                absolute_path = candidate.path / relative
+                _, fingerprint, _, _, identity = _native_webkit_tree_inventory(
+                    parent_fd,
+                    name,
+                    absolute_path,
+                    strict_payload=True,
+                    expected_device=root_info.st_dev,
+                )
+                current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+                if (
+                    fingerprint != expected_fingerprint
+                    or _native_webkit_stat_signature(current) != identity
+                ):
+                    raise RetentionError("native WebKit generated payload changed")
+                os.rename(name, str(index), src_dir_fd=parent_fd, dst_dir_fd=quarantine_fd)
+                quarantine_path = TMP_ROOT / quarantine_name / str(index)
+                _, _, moved_stable, _, _ = _native_webkit_tree_inventory(
+                    quarantine_fd,
+                    str(index),
+                    quarantine_path,
+                    strict_payload=True,
+                    expected_device=root_info.st_dev,
+                )
+                if moved_stable != expected_stable[relative]:
+                    raise RetentionError("native WebKit payload changed during quarantine")
+                moved_info = os.stat(str(index), dir_fd=quarantine_fd, follow_symlinks=False)
+                if stat.S_ISDIR(moved_info.st_mode):
+                    shutil.rmtree(str(index), dir_fd=quarantine_fd)
+                elif stat.S_ISREG(moved_info.st_mode):
+                    os.unlink(str(index), dir_fd=quarantine_fd)
+                else:
+                    raise RetentionError("native WebKit payload changed type")
+                try:
+                    os.stat(str(index), dir_fd=quarantine_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    pass
+                else:
+                    raise RetentionError("native WebKit payload removal was incomplete")
+            finally:
+                if opened_parent:
+                    os.close(parent_fd)
+        os.rmdir(quarantine_name, dir_fd=tmp_fd)
+        quarantine_created = False
+        return candidate.allocated_bytes
+    except OSError as exc:
+        raise RetentionError("native WebKit payload removal failed") from exc
+    finally:
+        if quarantine_fd >= 0:
+            os.close(quarantine_fd)
+        if quarantine_created:
+            try:
+                os.rmdir(quarantine_name, dir_fd=tmp_fd)
+            except OSError:
+                pass
+        os.close(root_fd)
+        os.close(tmp_fd)
 
 
 def _upload_orphan_valid(path: Path, now: datetime) -> bool:
@@ -1102,6 +1630,21 @@ def build_plan(
                 except (OSError, ValueError, json.JSONDecodeError, RetentionError):
                     skipped["unsafe"] += 1
                 continue
+            if NATIVE_WEBKIT_TMP_RE.fullmatch(path.name) and not path.is_symlink() and path.is_dir():
+                try:
+                    candidate = _native_webkit_candidate(
+                        path, cutoff_ns=int(tmp_cutoff * 1_000_000_000)
+                    )
+                except (OSError, RetentionError):
+                    skipped["unsafe"] += 1
+                    continue
+                if candidate is None:
+                    continue
+                if process_references(path):
+                    skipped["busy"] += 1
+                else:
+                    candidates.append(candidate)
+                continue
             if not TMP_BUILD_RE.fullmatch(path.name) or path.is_symlink() or not path.is_dir():
                 continue
             try:
@@ -1196,6 +1739,9 @@ def build_plan(
 
 
 def _revalidate(candidate: Candidate) -> None:
+    if candidate.category == "native_webkit":
+        _revalidate_native_webkit(candidate)
+        return
     try:
         if candidate.path.is_symlink() or _identity(candidate.path) != candidate.identity:
             raise RetentionError("candidate identity changed")
@@ -1217,6 +1763,8 @@ def _revalidate(candidate: Candidate) -> None:
 
 
 def _remove_candidate(candidate: Candidate) -> int:
+    if candidate.category == "native_webkit":
+        return _remove_native_webkit(candidate)
     _revalidate(candidate)
     if candidate.category == "linked_worktrees":
         _revalidate_worktree_binding(candidate)

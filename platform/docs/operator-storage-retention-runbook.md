@@ -79,6 +79,38 @@ The implementation allowlist contains only:
   `Insiders-<40 lowercase hex>` server generations.
 - `/tmp/oldsparky-web-hermetic.*` directories whose modification time is more
   than 24 hours old.
+- Inactive direct `/tmp/oldsparky-native-webkit.<suffix>` roots, where
+  `<suffix>` is exactly eight ASCII alphanumeric characters. The root must be a
+  real directory owned by UID 65534 (`nobody`) with mode `0700`, and every
+  entry's newest `mtime` or `ctime` in a no-follow scan of the environment
+  must be more than 24 hours old. The root must have no process references.
+  Descendant ownership may be UID 0 or 65534 during the age scan. A candidate
+  must contain all four exact regenerated payloads: `browsers/`, `npm-cache/`,
+  `web/node_modules/`, and `bin-node`; `web/` must be a real UID-65534
+  directory, and `bin-node` a single-link regular executable file. The tool
+  removes only these payloads. Every deleted entry must be UID 65534, on the
+  same device, not mounted, and free of hardlinks and special files. Relative
+  symlinks are accepted only when their lexical target stays within the same
+  payload, and removal never follows them. Root-level and other `web/` content
+  (including source, tests, configuration and results) is preserved; any
+  recent unique content blocks the entire candidate. Preview binds the root
+  identity and each payload metadata fingerprint; apply rechecks age, process
+  references, root/layout and complete payload fingerprints before removal.
+  Apply moves selected payloads through the exact root-owned mode-0700 sibling
+  `/tmp/.oldsparky-native-webkit-retention-<pid>-<root-inode>` on the same
+  device, using anchored no-follow paths. Quarantine entries `0`–`3` map in
+  allowlist order to `browsers`, `npm-cache`, `web/node_modules`, and
+  `bin-node`. After each atomic rename, it rechecks the moved payload's bound
+  identity and fingerprint before deletion. On mismatch or deletion failure,
+  apply fails closed and leaves the nonempty root-owned quarantine outside the
+  normal candidate allowlist. A changed payload remains in quarantine for
+  operator review; the tool never restores it to or overwrites the original
+  name. There is no automatic resume. Do not retry apply or manually move or
+  remove quarantined data. Preserve it for operator review; use only the
+  operator channel and an exact identity inventory to bind the environment,
+  quarantine and payload before any recovery decision. If any identity is
+  ambiguous, leave all paths untouched and escalate to the storage-retention
+  owner. Never remove the environment root or broaden the payload allowlist.
 - Git-registered, root-owned, attached linked worktrees under
   `/root/old_sparky-*`, `/root/oldsparky-worktrees/`,
   `/root/.codex/worktrees/`, `/dev/shm/oldsparky-*`, and the exact temporary
@@ -142,7 +174,9 @@ unlisted caches. It accepts the exact tracked `.env.platform.example` only
 after the bound-tree and index checks above; native worktree removal then
 removes the containing temporary checkout. Add a new category only by
 changing its owner implementation and focused tests; do not create a second
-timer.
+timer. Native WebKit scratch cleanup retains its root and all non-allowlisted
+children; it does not use task-scratch cleanup or the production release/backup
+retention path.
 
 ## Preview and verification
 

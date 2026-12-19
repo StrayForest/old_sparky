@@ -56,6 +56,52 @@ class OperatorStorageRetentionTests(unittest.TestCase):
         path.mkdir(parents=True)
         (path / "payload").write_bytes(b"recreatable")
 
+    def make_native_webkit_environment(self, name: str = "oldsparky-native-webkit.Abc123xZ") -> Path:
+        self.tmp_root.chmod(0o1777)
+        root = self.tmp_root / name
+        root.mkdir(mode=0o700)
+        web = root / "web"
+        web.mkdir(mode=0o700)
+        (web / "src").mkdir()
+        (web / "src" / "keep.js").write_text("source")
+        (web / "tests").mkdir()
+        (web / "tests" / "keep.test.js").write_text("results fixture")
+        (root / "browsers").mkdir()
+        (root / "browsers" / "browser.bin").write_bytes(b"browser")
+        (root / "npm-cache").mkdir()
+        (root / "npm-cache" / "cache.bin").write_bytes(b"cache")
+        (web / "node_modules").mkdir()
+        (web / "node_modules" / ".bin").mkdir()
+        (web / "node_modules" / ".bin" / "tool").symlink_to("../neighbor")
+        (web / "node_modules" / "neighbor").write_text("generated")
+        node = root / "bin-node"
+        node.write_bytes(b"node")
+        node.chmod(0o755)
+        (root / "config.json").write_text("source config")
+        (root / "report.json").write_text("retained report")
+        return root
+
+    def native_webkit_patches(self):
+        """Use the fixture's real UID as a stand-in for the dedicated job UID."""
+        return (
+            mock.patch.object(retention, "TMP_ROOT", self.tmp_root),
+            mock.patch.object(retention, "NATIVE_WEBKIT_OWNER_UID", self.owner_uid),
+            mock.patch.object(retention, "NATIVE_WEBKIT_ACTIVITY_OWNERS", {0, self.owner_uid}),
+            mock.patch.object(retention, "_mount_points", return_value=set()),
+            mock.patch.object(retention, "process_references", return_value=False),
+        )
+
+    def set_native_webkit_old_clock(self) -> datetime:
+        future = datetime.now(timezone.utc) + timedelta(days=2)
+
+        class FutureDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return future if tz is not None else future.replace(tzinfo=None)
+
+        self.enterContext(mock.patch.object(retention, "datetime", FutureDateTime))
+        return future
+
     def test_plan_is_limited_to_exact_reproducible_roots_and_age(self) -> None:
         self.configure_roots()
         old = self.git_dir / "codex-performance-20261001"
@@ -314,6 +360,277 @@ class OperatorStorageRetentionTests(unittest.TestCase):
         self.assertIn("node", observed[browser_cache])
         self.assertIn("python3.12", observed[browser_cache])
         self.assertIn("pip", observed[pip_cache])
+
+    def test_native_webkit_plan_requires_old_inactive_exact_environment(self) -> None:
+        self.configure_roots()
+        stale = self.make_native_webkit_environment()
+        wrong_name = self.make_native_webkit_environment("oldsparky-native-webkit.bad")
+        recent = self.make_native_webkit_environment("oldsparky-native-webkit.Zyx987wV")
+        future = self.set_native_webkit_old_clock()
+        with self.native_webkit_patches()[0], self.native_webkit_patches()[1], self.native_webkit_patches()[2], self.native_webkit_patches()[3], mock.patch.object(
+            retention, "process_references", side_effect=lambda path, *_: path == recent
+        ), mock.patch.object(retention, "_worktree_records", return_value=[]):
+            candidates, skipped, _ = retention.build_plan(future)
+        native_candidates = [item for item in candidates if item.category == "native_webkit"]
+        self.assertEqual([item.path for item in native_candidates], [stale])
+        self.assertGreater(native_candidates[0].allocated_bytes, 0)
+        self.assertTrue(wrong_name.exists())
+        self.assertTrue(recent.exists())
+        self.assertEqual(skipped["busy"], 1)
+
+    def test_native_webkit_partial_sweep_is_skipped_and_complete_rerun_is_eligible(self) -> None:
+        self.configure_roots()
+        environment = self.make_native_webkit_environment()
+        future = self.set_native_webkit_old_clock()
+        with mock.patch.object(retention, "TMP_ROOT", self.tmp_root), mock.patch.object(
+            retention, "NATIVE_WEBKIT_OWNER_UID", self.owner_uid
+        ), mock.patch.object(retention, "NATIVE_WEBKIT_ACTIVITY_OWNERS", {0, self.owner_uid}
+        ), mock.patch.object(retention, "_mount_points", return_value=set()), mock.patch.object(
+            retention, "process_references", return_value=False
+        ), mock.patch.object(retention, "_worktree_records", return_value=[]):
+            shutil.rmtree(environment / "npm-cache")
+            candidates, _, _ = retention.build_plan(future)
+            self.assertNotIn(environment, {item.path for item in candidates})
+            (environment / "npm-cache").mkdir()
+            (environment / "npm-cache" / "cache.bin").write_bytes(b"recreated")
+            candidates, _, _ = retention.build_plan(future)
+            self.assertIn(environment, {item.path for item in candidates})
+
+    def test_native_webkit_rejects_external_links_and_recent_unknown_content(self) -> None:
+        self.configure_roots()
+        external = self.make_native_webkit_environment()
+        (external / "browsers" / "escape").symlink_to("../../outside")
+        recent = self.make_native_webkit_environment("oldsparky-native-webkit.Recent01")
+        with mock.patch.object(retention, "TMP_ROOT", self.tmp_root), mock.patch.object(
+            retention, "NATIVE_WEBKIT_OWNER_UID", self.owner_uid
+        ), mock.patch.object(retention, "NATIVE_WEBKIT_ACTIVITY_OWNERS", {0, self.owner_uid}
+        ), mock.patch.object(retention, "_mount_points", return_value=set()), mock.patch.object(
+            retention, "process_references", return_value=False
+        ), mock.patch.object(retention, "_worktree_records", return_value=[]):
+            candidates, skipped, _ = retention.build_plan()
+        self.assertFalse(any(item.category == "native_webkit" for item in candidates))
+        self.assertTrue(external.exists())
+        self.assertTrue(recent.exists())
+        self.assertGreaterEqual(skipped["unsafe"], 1)
+
+    def test_native_webkit_recent_retained_file_blocks_apply(self) -> None:
+        self.configure_roots()
+        environment = self.make_native_webkit_environment()
+        future = self.set_native_webkit_old_clock()
+        with mock.patch.object(retention, "TMP_ROOT", self.tmp_root), mock.patch.object(
+            retention, "NATIVE_WEBKIT_OWNER_UID", self.owner_uid
+        ), mock.patch.object(retention, "NATIVE_WEBKIT_ACTIVITY_OWNERS", {0, self.owner_uid}
+        ), mock.patch.object(retention, "_mount_points", return_value=set()), mock.patch.object(
+            retention, "process_references", return_value=False
+        ):
+            candidate = retention._native_webkit_candidate(
+                environment, cutoff_ns=int((future - timedelta(hours=24)).timestamp() * 1_000_000_000)
+            )
+        self.assertIsNotNone(candidate)
+        (environment / "report.json").write_text("fresh retained report")
+        with mock.patch.object(retention, "TMP_ROOT", self.tmp_root), mock.patch.object(
+            retention, "NATIVE_WEBKIT_OWNER_UID", self.owner_uid
+        ), mock.patch.object(retention, "NATIVE_WEBKIT_ACTIVITY_OWNERS", {0, self.owner_uid}
+        ), mock.patch.object(retention, "_mount_points", return_value=set()), mock.patch.object(
+            retention, "process_references", return_value=False
+        ), mock.patch.object(retention, "datetime", datetime), self.assertRaises(
+            retention.RetentionError
+        ):
+            retention._remove_candidate(candidate)
+        self.assertTrue(environment.exists())
+        self.assertEqual((environment / "report.json").read_text(), "fresh retained report")
+
+    def test_native_webkit_process_reference_added_after_preview_blocks_apply(self) -> None:
+        self.configure_roots()
+        environment = self.make_native_webkit_environment()
+        future = self.set_native_webkit_old_clock()
+        with mock.patch.object(retention, "TMP_ROOT", self.tmp_root), mock.patch.object(
+            retention, "NATIVE_WEBKIT_OWNER_UID", self.owner_uid
+        ), mock.patch.object(retention, "NATIVE_WEBKIT_ACTIVITY_OWNERS", {0, self.owner_uid}
+        ), mock.patch.object(retention, "_mount_points", return_value=set()), mock.patch.object(
+            retention, "process_references", return_value=False
+        ):
+            candidate = retention._native_webkit_candidate(
+                environment, cutoff_ns=int((future - timedelta(hours=24)).timestamp() * 1_000_000_000)
+            )
+        with mock.patch.object(retention, "TMP_ROOT", self.tmp_root), mock.patch.object(
+            retention, "NATIVE_WEBKIT_OWNER_UID", self.owner_uid
+        ), mock.patch.object(retention, "NATIVE_WEBKIT_ACTIVITY_OWNERS", {0, self.owner_uid}
+        ), mock.patch.object(retention, "_mount_points", return_value=set()), mock.patch.object(
+            retention, "process_references", return_value=True
+        ), self.assertRaises(retention.RetentionError):
+            retention._remove_candidate(candidate)
+        self.assertTrue(environment.exists())
+
+    def test_native_webkit_refuses_hardlinks_and_parent_symlink_swap(self) -> None:
+        self.configure_roots()
+        linked = self.make_native_webkit_environment()
+        external = self.root / "external.bin"
+        external.write_bytes(b"outside fixture")
+        os.link(external, linked / "browsers" / "hardlink")
+        environment = self.make_native_webkit_environment("oldsparky-native-webkit.Swap1234")
+        future = self.set_native_webkit_old_clock()
+        with mock.patch.object(retention, "TMP_ROOT", self.tmp_root), mock.patch.object(
+            retention, "NATIVE_WEBKIT_OWNER_UID", self.owner_uid
+        ), mock.patch.object(retention, "NATIVE_WEBKIT_ACTIVITY_OWNERS", {0, self.owner_uid}
+        ), mock.patch.object(retention, "_mount_points", return_value=set()), mock.patch.object(
+            retention, "process_references", return_value=False
+        ):
+            with self.assertRaises(retention.RetentionError):
+                retention._native_webkit_candidate(
+                    linked, cutoff_ns=int((future - timedelta(hours=24)).timestamp() * 1_000_000_000)
+                )
+            candidate = retention._native_webkit_candidate(
+                environment, cutoff_ns=int((future - timedelta(hours=24)).timestamp() * 1_000_000_000)
+            )
+        web = environment / "web"
+        web.rename(environment / "web-original")
+        (environment / "web").symlink_to(self.root, target_is_directory=True)
+        with mock.patch.object(retention, "TMP_ROOT", self.tmp_root), mock.patch.object(
+            retention, "NATIVE_WEBKIT_OWNER_UID", self.owner_uid
+        ), mock.patch.object(retention, "NATIVE_WEBKIT_ACTIVITY_OWNERS", {0, self.owner_uid}
+        ), mock.patch.object(retention, "_mount_points", return_value=set()), mock.patch.object(
+            retention, "process_references", return_value=False
+        ), self.assertRaises(retention.RetentionError):
+            retention._remove_candidate(candidate)
+        self.assertTrue(external.exists())
+        self.assertTrue((environment / "web-original" / "src" / "keep.js").exists())
+
+    def test_native_webkit_refuses_switched_payload_and_mountpoint(self) -> None:
+        self.configure_roots()
+        environment = self.make_native_webkit_environment()
+        future = self.set_native_webkit_old_clock()
+        with mock.patch.object(retention, "TMP_ROOT", self.tmp_root), mock.patch.object(
+            retention, "NATIVE_WEBKIT_OWNER_UID", self.owner_uid
+        ), mock.patch.object(retention, "NATIVE_WEBKIT_ACTIVITY_OWNERS", {0, self.owner_uid}
+        ), mock.patch.object(retention, "_mount_points", return_value=set()), mock.patch.object(
+            retention, "process_references", return_value=False
+        ):
+            candidate = retention._native_webkit_candidate(
+                environment, cutoff_ns=int((future - timedelta(hours=24)).timestamp() * 1_000_000_000)
+            )
+        payload = environment / "browsers"
+        payload.rename(environment / "browsers-original")
+        payload.mkdir()
+        (payload / "browser.bin").write_bytes(b"replacement")
+        with mock.patch.object(retention, "TMP_ROOT", self.tmp_root), mock.patch.object(
+            retention, "NATIVE_WEBKIT_OWNER_UID", self.owner_uid
+        ), mock.patch.object(retention, "NATIVE_WEBKIT_ACTIVITY_OWNERS", {0, self.owner_uid}
+        ), mock.patch.object(retention, "_mount_points", return_value=set()), mock.patch.object(
+            retention, "process_references", return_value=False
+        ), self.assertRaises(retention.RetentionError):
+            retention._remove_candidate(candidate)
+        self.assertTrue((environment / "browsers-original" / "browser.bin").exists())
+        self.assertTrue((payload / "browser.bin").exists())
+
+        with mock.patch.object(
+            retention, "TMP_ROOT", self.tmp_root
+        ), mock.patch.object(retention, "NATIVE_WEBKIT_OWNER_UID", self.owner_uid), mock.patch.object(
+            retention, "NATIVE_WEBKIT_ACTIVITY_OWNERS", {0, self.owner_uid}
+        ), mock.patch.object(
+            retention,
+            "_mount_points",
+            return_value={str(environment / "browsers")},
+        ), self.assertRaises(retention.RetentionError):
+            retention._native_webkit_candidate(
+                environment,
+                cutoff_ns=int((future - timedelta(hours=24)).timestamp() * 1_000_000_000),
+            )
+
+    def test_native_webkit_removes_only_generated_payloads_and_revalidates(self) -> None:
+        self.configure_roots()
+        environment = self.make_native_webkit_environment()
+        future = self.set_native_webkit_old_clock()
+        self.tmp_root.chmod(0o1777)
+        with mock.patch.object(retention, "TMP_ROOT", self.tmp_root), mock.patch.object(
+            retention, "NATIVE_WEBKIT_OWNER_UID", self.owner_uid
+        ), mock.patch.object(retention, "NATIVE_WEBKIT_ACTIVITY_OWNERS", {0, self.owner_uid}
+        ), mock.patch.object(retention, "_mount_points", return_value=set()), mock.patch.object(
+            retention, "process_references", return_value=False
+        ):
+            candidate = retention._native_webkit_candidate(
+                environment, cutoff_ns=int((future - timedelta(hours=24)).timestamp() * 1_000_000_000)
+            )
+            self.assertIsNotNone(candidate)
+            retention._remove_candidate(candidate)
+        self.assertTrue(environment.exists())
+        self.assertTrue((environment / "web" / "src" / "keep.js").exists())
+        self.assertTrue((environment / "web" / "tests" / "keep.test.js").exists())
+        self.assertEqual((environment / "config.json").read_text(), "source config")
+        self.assertEqual((environment / "report.json").read_text(), "retained report")
+        for path in ("browsers", "npm-cache", "web/node_modules", "bin-node"):
+            self.assertFalse((environment / path).exists(), path)
+        self.assertEqual(list(self.tmp_root.glob(".oldsparky-native-webkit-retention-*")), [])
+
+        environment = self.make_native_webkit_environment("oldsparky-native-webkit.Change01")
+        with mock.patch.object(retention, "TMP_ROOT", self.tmp_root), mock.patch.object(
+            retention, "NATIVE_WEBKIT_OWNER_UID", self.owner_uid
+        ), mock.patch.object(retention, "NATIVE_WEBKIT_ACTIVITY_OWNERS", {0, self.owner_uid}
+        ), mock.patch.object(retention, "_mount_points", return_value=set()), mock.patch.object(
+            retention, "process_references", return_value=False
+        ):
+            candidate = retention._native_webkit_candidate(
+                environment, cutoff_ns=int((future - timedelta(hours=24)).timestamp() * 1_000_000_000)
+            )
+        (environment / "browsers" / "new-content").write_text("changed after preview")
+        with mock.patch.object(retention, "TMP_ROOT", self.tmp_root), mock.patch.object(
+            retention, "NATIVE_WEBKIT_OWNER_UID", self.owner_uid
+        ), mock.patch.object(retention, "_mount_points", return_value=set()), mock.patch.object(
+            retention, "process_references", return_value=False
+        ), self.assertRaises(retention.RetentionError):
+            retention._remove_candidate(candidate)
+        self.assertTrue((environment / "browsers" / "new-content").exists())
+
+    def test_native_webkit_quarantine_rename_race_preserves_replacement(self) -> None:
+        self.configure_roots()
+        environment = self.make_native_webkit_environment()
+        outside = self.root / "replacement.bin"
+        outside.write_bytes(b"outside sentinel")
+        future = self.set_native_webkit_old_clock()
+        self.tmp_root.chmod(0o1777)
+        with mock.patch.object(retention, "TMP_ROOT", self.tmp_root), mock.patch.object(
+            retention, "NATIVE_WEBKIT_OWNER_UID", self.owner_uid
+        ), mock.patch.object(retention, "NATIVE_WEBKIT_ACTIVITY_OWNERS", {0, self.owner_uid}
+        ), mock.patch.object(retention, "_mount_points", return_value=set()), mock.patch.object(
+            retention, "process_references", return_value=False
+        ):
+            candidate = retention._native_webkit_candidate(
+                environment, cutoff_ns=int((future - timedelta(hours=24)).timestamp() * 1_000_000_000)
+            )
+
+        real_rename = os.rename
+        swapped = False
+
+        def swap_before_quarantine(
+            src: str | bytes, dst: str | bytes, *, src_dir_fd=None, dst_dir_fd=None
+        ) -> None:
+            nonlocal swapped
+            if not swapped and src == "browsers":
+                payload = environment / "browsers"
+                real_rename(payload, environment / "browsers-original")
+                payload.mkdir()
+                (payload / "replacement.bin").write_bytes(b"replacement")
+                swapped = True
+            real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+        with mock.patch.object(retention, "TMP_ROOT", self.tmp_root), mock.patch.object(
+            retention, "NATIVE_WEBKIT_OWNER_UID", self.owner_uid
+        ), mock.patch.object(retention, "NATIVE_WEBKIT_ACTIVITY_OWNERS", {0, self.owner_uid}
+        ), mock.patch.object(retention, "_mount_points", return_value=set()), mock.patch.object(
+            retention, "process_references", return_value=False
+        ), mock.patch.object(os, "rename", side_effect=swap_before_quarantine), self.assertRaises(
+            retention.RetentionError
+        ):
+            retention._remove_candidate(candidate)
+        self.assertTrue(swapped)
+        self.assertTrue((environment / "browsers-original" / "browser.bin").exists())
+        self.assertFalse((environment / "browsers").exists())
+        quarantines = list(self.tmp_root.glob(".oldsparky-native-webkit-retention-*"))
+        self.assertEqual(len(quarantines), 1)
+        self.assertEqual((quarantines[0] / "0" / "replacement.bin").read_bytes(), b"replacement")
+        self.assertEqual(outside.read_bytes(), b"outside sentinel")
+        self.assertEqual(quarantines[0].stat().st_uid, self.owner_uid)
+        self.assertEqual(os.stat(quarantines[0]).st_mode & 0o777, 0o700)
 
     def test_apply_removes_only_planned_cache_paths(self) -> None:
         self.configure_roots()

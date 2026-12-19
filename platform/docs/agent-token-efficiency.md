@@ -182,6 +182,9 @@ required evidence, review, safety checks and release gates.
   exact root, every descendant and retained evidence. Names, age, cache type
   and directory prefixes do not establish ownership. Shared-host legacy caches
   and worktrees use the separate [operator storage-retention procedure](operator-storage-retention-runbook.md).
+  The only native WebKit exception is the exact stale-root policy in that
+  procedure: it prunes its allowlisted regenerated payloads after identity,
+  age and inactivity checks, while preserving the root, source and results.
 - Each task owner closes its generated outputs and temporary copies after
   review and required gates finish. Confirm task-owned processes have exited
   and the helper completed cleanup (exit status 125 or a
