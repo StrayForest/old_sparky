@@ -647,7 +647,11 @@ def build_report(
         if not (
             security_ended <= auto_created <= auto_started <= auto_ended
             and auto_started <= dispatch_started <= dispatch_ended <= auto_ended
-            and dispatch_ended <= deploy_created <= deploy_started <= deploy_ended
+            # workflow_dispatch can create the child before its POST step
+            # receives the response, or expose it after that step completes.
+            # The exact successful dispatch step still bounds the earliest
+            # permissible child creation; no response-time upper bound exists.
+            and dispatch_started <= deploy_created <= deploy_started <= deploy_ended
         ):
             raise TimingError("chain_order_invalid")
         intervals = []

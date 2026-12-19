@@ -438,6 +438,28 @@ class ReleaseChainTimingTests(unittest.TestCase):
             report["seconds"]["job_runtime_sum"] - report["seconds"]["job_active_wall"],
         )
 
+        # GitHub can make the exact child visible while the successful
+        # workflow_dispatch POST step is still waiting for its response.
+        api = _FakeApi()
+        api.runs[(DEPLOY_ID, "1")] = {
+            **api.runs[(DEPLOY_ID, "1")],
+            "created_at": "2026-12-01T10:26:30Z",
+        }
+        inside_dispatch = self._report(api=api)
+        self.assertEqual(inside_dispatch["status"], "complete")
+
+        # Preserve the accepted case where the child becomes visible after
+        # the POST step has completed; only creation before POST start fails.
+        api = _FakeApi()
+        api.runs[(DEPLOY_ID, "1")] = {
+            **api.runs[(DEPLOY_ID, "1")],
+            "created_at": "2026-12-01T10:25:59Z",
+        }
+        before_dispatch = self._report(api=api)
+        self.assertEqual(before_dispatch["status"], "incomplete")
+        self.assertEqual(before_dispatch["failure_codes"], ["chain_order_invalid"])
+        self.assertNotIn("seconds", before_dispatch)
+
     def test_successful_noop_is_excluded_from_actual_deploy_timing(self) -> None:
         report = self._report(api=_FakeApi(noop=True), backup=False)
         self.assertEqual(report["status"], "complete")
