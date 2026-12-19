@@ -6,9 +6,11 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shlex
+import stat
 import sys
 from typing import Iterable
 
@@ -77,6 +79,7 @@ except ModuleNotFoundError:  # Direct execution from platform/tools.
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PLATFORM_ROOT = REPO_ROOT / "platform"
 WORKFLOW_ROOT = REPO_ROOT / ".github" / "workflows"
+MAX_WORKFLOW_YAML_BYTES = 500_000
 COMPOSITE_ACTION_ROOT = REPO_ROOT / ".github" / "actions"
 SECURITY_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "platform-security.yml"
 GOVERNANCE_DOC = PLATFORM_ROOT / "docs" / "test-suite-governance.md"
@@ -244,8 +247,94 @@ def _runner_main_has_environment_guard(source: str) -> bool:
     return False
 
 
+def _workflow_yaml_paths(workflow_root: Path | None = None) -> list[Path]:
+    root = WORKFLOW_ROOT if workflow_root is None else workflow_root
+    return sorted(
+        (
+            path
+            for path in root.iterdir()
+            if path.suffix.lower() in {".yml", ".yaml"}
+        ),
+        key=lambda path: path.name,
+    )
+
+
+def workflow_yaml_size_issues(workflow_root: Path | None = None) -> list[str]:
+    """Reject workflow YAML above GitHub's raw-byte limit before parsing it."""
+
+    root = WORKFLOW_ROOT if workflow_root is None else workflow_root
+    try:
+        paths = _workflow_yaml_paths(root)
+    except OSError:
+        return [".github/workflows YAML files cannot be safely enumerated"]
+
+    issues: list[str] = []
+    for path in paths:
+        try:
+            label = path.relative_to(REPO_ROOT).as_posix()
+        except ValueError:
+            label = path.name
+
+        descriptor: int | None = None
+        try:
+            before = path.lstat()
+            if not stat.S_ISREG(before.st_mode):
+                issues.append(f"{label} workflow YAML is not a regular file")
+                continue
+
+            flags = os.O_RDONLY
+            flags |= getattr(os, "O_CLOEXEC", 0)
+            flags |= getattr(os, "O_NOFOLLOW", 0)
+            flags |= getattr(os, "O_NONBLOCK", 0)
+            descriptor = os.open(path, flags)
+            opened = os.fstat(descriptor)
+            current_path = path.lstat()
+            before_identity = (
+                before.st_dev,
+                before.st_ino,
+                before.st_size,
+                before.st_mtime_ns,
+                before.st_ctime_ns,
+            )
+            opened_identity = (
+                opened.st_dev,
+                opened.st_ino,
+                opened.st_size,
+                opened.st_mtime_ns,
+                opened.st_ctime_ns,
+            )
+            current_identity = (
+                current_path.st_dev,
+                current_path.st_ino,
+                current_path.st_size,
+                current_path.st_mtime_ns,
+                current_path.st_ctime_ns,
+            )
+            if (
+                not stat.S_ISREG(opened.st_mode)
+                or before_identity != opened_identity
+                or opened_identity != current_identity
+            ):
+                issues.append(f"{label} workflow YAML changed during byte-size inspection")
+                continue
+            if opened.st_size > MAX_WORKFLOW_YAML_BYTES:
+                issues.append(
+                    f"{label} workflow YAML is {opened.st_size} raw bytes; "
+                    f"maximum is {MAX_WORKFLOW_YAML_BYTES}"
+                )
+        except OSError:
+            issues.append(f"{label} workflow YAML cannot be safely inspected")
+        finally:
+            if descriptor is not None:
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    issues.append(f"{label} workflow YAML cannot be safely inspected")
+    return issues
+
+
 def _workflow_texts() -> Iterable[tuple[Path, str]]:
-    for path in sorted(WORKFLOW_ROOT.glob("*.y*ml")):
+    for path in _workflow_yaml_paths():
         yield path, path.read_text(encoding="utf-8")
 
 
@@ -2894,6 +2983,10 @@ def host_tools_candidate_workflow_issues(workflow_text: str | None = None) -> li
 
 
 def collect_issues() -> list[str]:
+    workflow_size_issues = workflow_yaml_size_issues()
+    if workflow_size_issues:
+        return workflow_size_issues
+
     issues: list[str] = []
 
     issues.extend(f"action pin: {issue}" for issue in action_pin_issues())

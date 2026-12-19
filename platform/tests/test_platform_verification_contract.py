@@ -108,6 +108,7 @@ from tools.platform_verification_lock import (
 
 from tools.platform_verify_contract import (
     ALLOWED_ACTION_OWNERS,
+    MAX_WORKFLOW_YAML_BYTES,
     WEB_IMAGE_INVENTORY_CONFIG,
     WEB_IMAGE_INVENTORY_SPEC,
     WEB_HERMETIC_RUNNER,
@@ -128,6 +129,7 @@ from tools.platform_verify_contract import (
     security_status_permission_issues,
     source_bound_backup_dispatch_issues,
     workflow_level_permission_issues,
+    workflow_yaml_size_issues,
 )
 
 EXPECTED_LOCAL_CI_EXECUTION_ORDER = (
@@ -3801,6 +3803,49 @@ except lock.VerificationLockError as exc:
     def test_production_contours_are_not_dispatchable_as_local_gates(self) -> None:
         with self.assertRaises(VerificationError):
             dispatch("external-load")
+
+    def test_workflow_yaml_size_guard_counts_raw_bytes(self) -> None:
+        limit = 500_000
+        self.assertEqual(MAX_WORKFLOW_YAML_BYTES, limit)
+        with tempfile.TemporaryDirectory() as temporary_root:
+            workflow_root = Path(temporary_root)
+            (workflow_root / "below.yml").write_bytes(b"x" * (limit - 1))
+            (workflow_root / "exact-utf8.yaml").write_bytes(
+                b"x" * (limit - 2) + "é".encode("utf-8")
+            )
+            (workflow_root / "exact-crlf.yml").write_bytes(
+                b"x" * (limit - 2) + b"\r\n"
+            )
+            (workflow_root / "above-ascii.yml").write_bytes(b"x" * (limit + 1))
+            (workflow_root / "above-utf8.yml").write_bytes(
+                b"x" * (limit - 1) + "é".encode("utf-8")
+            )
+            (workflow_root / "above-crlf.yaml").write_bytes(
+                b"x" * (limit - 1) + b"\r\n"
+            )
+            (workflow_root / "ignored.txt").write_bytes(b"x" * (limit + 1))
+            nested_root = workflow_root / "nested"
+            nested_root.mkdir()
+            (nested_root / "ignored.yml").write_bytes(b"x" * (limit + 1))
+
+            self.assertEqual(
+                workflow_yaml_size_issues(workflow_root),
+                [
+                    "above-ascii.yml workflow YAML is 500001 raw bytes; maximum is 500000",
+                    "above-crlf.yaml workflow YAML is 500001 raw bytes; maximum is 500000",
+                    "above-utf8.yml workflow YAML is 500001 raw bytes; maximum is 500000",
+                ],
+            )
+        blocked = ["fixture.yml workflow YAML is 500001 raw bytes; maximum is 500000"]
+        with (
+            patch(
+                "tools.platform_verify_contract.workflow_yaml_size_issues",
+                return_value=blocked,
+            ),
+            patch("tools.platform_verify_contract.action_pin_issues") as action_pins,
+        ):
+            self.assertEqual(collect_issues(), blocked)
+            action_pins.assert_not_called()
 
     def test_contract_self_test_is_clean(self) -> None:
         self.assertEqual(ALLOWED_ACTION_OWNERS, frozenset({"actions"}))

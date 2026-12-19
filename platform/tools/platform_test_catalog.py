@@ -768,12 +768,12 @@ TEST_CONTOUR_OVERRIDES: Mapping[tuple[str, str, str], str] = {
 EXPECTED_SNAPSHOT: Mapping[str, object] = {
     "module_count": 194,
     "module_digest": "59847ca9430e6f3c3e3a12e22583e7a3e953278eb02203c3b6d6262a7440a7ee",
-    "test_count": 2820,
-    "test_id_digest": "3dec9153395d5793e677ada0315ae6d0a4db328a6ca548c1a7f6e30cb4f07550",
+    "test_count": 2821,
+    "test_id_digest": "fd4911ccd77bb41e36aae3b034da23b2d076ea54c7116d82337af649d5e6e2c7",
     "backend_test_count": 2733,
     "backend_test_id_digest": "e38e337f04c1376e501db363d3bd4c4f277d69d3b5f0964b91008e1f0bff7f7e",
-    "verification_test_count": 87,
-    "verification_test_id_digest": "47c41a025e2e7ba98841f485f0953bd478310cf37b5cf9b687e12742c232314f",
+    "verification_test_count": 88,
+    "verification_test_id_digest": "2dc9cfb4edc0734ee9b2f361d4d1764524530cfcd7a7b4b271ea6646b597dda6",
     "verification_classifier_test_count": 46,
     "verification_classifier_test_id_digest": "c002b706da82bd1307dace5dc6b1852dd62c42bac5179767bd3d5648cb072444",
 }
@@ -825,8 +825,8 @@ EXPECTED_CONTOUR_SNAPSHOT: Mapping[str, Mapping[str, object]] = {
     VERIFICATION_CONTOUR: {
         "module_count": 3,
         "module_digest": "bc3b5eb1bc4e61842407a5e9edd6ab07f4bb21581ac2663b4754f6dcdaf5c02c",
-        "test_count": 87,
-        "test_id_digest": "47c41a025e2e7ba98841f485f0953bd478310cf37b5cf9b687e12742c232314f",
+        "test_count": 88,
+        "test_id_digest": "2dc9cfb4edc0734ee9b2f361d4d1764524530cfcd7a7b4b271ea6646b597dda6",
     },
 }
 EXPECTED_MODULE_COUNT = int(EXPECTED_SNAPSHOT["module_count"])

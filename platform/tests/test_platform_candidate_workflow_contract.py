@@ -3632,21 +3632,28 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
             "BASELINE_PREDECESSOR_PROOF_JSON: ${{ needs.host-capability-preflight.outputs.predecessor_proof_json }}",
             sealer,
         )
-        self.assertIn("/actions/runs/${baseline_run_id}/attempts/${baseline_attempt}", sealer)
-        self.assertIn('elif run.get("conclusion") == "success":', sealer)
-        self.assertIn('elif incident and run.get("conclusion") == "failure":', sealer)
-        self.assertIn("/actions/runs/${baseline_run_id}/artifacts?per_page=100", sealer)
-        self.assertIn("original active baseline release artifact is missing or ambiguous", sealer)
+        materializer_shell = (
+            REPOSITORY_ROOT / "platform/tools/platform_candidate_baseline_materializer.sh"
+        ).read_text(encoding="utf-8")
+        materializer_source = (
+            REPOSITORY_ROOT / "platform/tools/platform_candidate_baseline_materializer.py"
+        ).read_text(encoding="utf-8")
+        materializer_contract = materializer_shell + "\n" + materializer_source
+        self.assertIn("/actions/runs/${baseline_run_id}/attempts/${baseline_attempt}", materializer_shell)
+        self.assertIn('elif run.get("conclusion") == "success":', materializer_shell)
+        self.assertIn('elif incident and run.get("conclusion") == "failure":', materializer_shell)
+        self.assertIn("/actions/runs/${baseline_run_id}/artifacts?per_page=100", materializer_shell)
+        self.assertIn("original active baseline release artifact is missing or ambiguous", materializer_shell)
         self.assertIn('payload.get("expired") is not False', sealer)
-        self.assertIn('type(item.get("expired")) is not bool', sealer)
-        self.assertIn('if item.get("expired") is True:', sealer)
-        self.assertIn('if value.get("expired") is True:', sealer)
-        self.assertIn('elif value.get("expired") is False:', sealer)
-        self.assertIn('if not matches and (run_id, attempt, source, slug) == (', sealer)
-        self.assertIn('"46333083805", "1", "e587696c3e320ae32484d5b3ba826b94745af5ec"', sealer)
-        self.assertIn('--active-json "$ACTIVE_BASELINE_JSON"', sealer)
+        self.assertIn('type(item.get("expired")) is not bool', materializer_shell)
+        self.assertIn('if item.get("expired") is True:', materializer_shell)
+        self.assertIn('if value.get("expired") is True:', materializer_shell)
+        self.assertIn('elif value.get("expired") is False:', materializer_shell)
+        self.assertIn('if not matches and (run_id, attempt, source, slug) == (', materializer_shell)
+        self.assertIn('"46333083805", "1", "e587696c3e320ae32484d5b3ba826b94745af5ec"', materializer_shell)
+        self.assertIn('--active-json "$ACTIVE_BASELINE_JSON"', materializer_shell)
         self.assertIn("payload.get(\"digest\") != f\"sha256:{digest}\"", sealer)
-        self.assertIn("original baseline RELEASE.json differs from the live host identity", sealer)
+        self.assertIn("original baseline RELEASE.json differs from the live host identity", materializer_shell)
         self.assertIn("candidate-acceptance-inputs-${{ github.run_id }}-${{ github.run_attempt }}", sealer)
         for incident_binding in (
             "1b3b150bd0b6ff2f68b5a78e05b15715ed9ab91c",
@@ -3663,14 +3670,17 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
             "d9f28bafd37c4a5abbf8e74fdb4aa00159a41c072450cb8f86f88c3eeb4b1c69",
             "stable-config-v2",
             "968017b49ddbd8b7acef64ab3cb6a94fc18b2c98",
-            "152090067910",
             "Run production preflight or deployment",
             "historical_closed_receipt_preimage_available",
             "deploy_workflow_conclusion_attested",
+        ):
+            self.assertIn(incident_binding, materializer_contract)
+        for materializer_binding in (
+            "152090067910",
             "original P artifact does not match the host-predecessor proof",
             "original P archive does not match the host-predecessor proof",
         ):
-            self.assertIn(incident_binding, sealer)
+            self.assertIn(materializer_binding, materializer_shell)
         host_capability = _job_block(self.source, "host-capability-preflight")
         self.assertIn(
             "predecessor_proof_json: ${{ steps.predecessor-proof.outputs.proof_json || steps.p9-predecessor-proof.outputs.proof_json || steps.p12-predecessor-proof.outputs.proof_json }}",
@@ -3682,7 +3692,7 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
         self.assertIn("host-active-predecessor-proof", host_capability)
         self.assertIn("raw.count(b\"\\n\") != 1", host_capability)
         self.assertIn("immutable host predecessor proof does not match the fixed P tuple", host_capability)
-        self.assertIn("host-predecessor proof is not allowed for an ordinary baseline", sealer)
+        self.assertIn("host-predecessor proof is not allowed for an ordinary baseline", materializer_source)
 
         incident_host_check = _named_step_block(
             host_capability, "Verify exact incident deployment on the live host"
@@ -3699,6 +3709,63 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
         baseline_artifact = _named_step_block(
             sealer, "Authenticate and materialize the original active baseline artifact"
         )
+        sealer_source_guard = _named_step_block(
+            sealer, "Verify trusted sealer source before executing tools"
+        )
+        self.assertIn("EXPECTED_WORKFLOW_SHA: ${{ github.workflow_sha }}", sealer_source_guard)
+        sealer_checkout = _named_step_block(
+            sealer, "Check out exact candidate source for the trusted sealer"
+        )
+        self.assertIn("ref: ${{ github.sha }}", sealer_checkout)
+        self.assertIn("path: target-source", sealer_checkout)
+        self.assertIn("persist-credentials: false", sealer_checkout)
+        for expected in (
+            'test "$GITHUB_REF" = "refs/heads/dev"',
+            'test "$GITHUB_SHA" = "$TARGET_SHA"',
+            'test "$EXPECTED_WORKFLOW_SHA" = "$TARGET_SHA"',
+            'git -C "$target_source" rev-parse HEAD',
+            'git -C "$target_source" status --porcelain=v1 --untracked-files=all',
+            'git -C "$target_source" hash-object -- "$helper"',
+        ):
+            self.assertIn(expected, sealer_source_guard)
+        for path in (
+            "platform/tools/platform_candidate_baseline_materializer.py",
+            "platform/tools/platform_candidate_baseline_materializer.sh",
+            "platform/tools/platform_baseline_artifact_expiry_fallback.py",
+            "platform/tools/platform_incident_deploy_baseline.py",
+            "platform/tools/platform_candidate_acceptance_handoff.py",
+            "platform/tools/platform_candidate_acceptance.py",
+            "platform/tools/platform_candidate_baseline.py",
+            "platform/tools/platform_playwright_apt_scope.py",
+        ):
+            self.assertIn(path, sealer_source_guard)
+        self.assertIn("exec /usr/bin/env -u BASH_ENV -u ENV /usr/bin/bash --noprofile --norc -euo pipefail", baseline_artifact)
+        self.assertIn("platform_candidate_baseline_materializer.sh", baseline_artifact)
+        self.assertNotIn("<<'PY'", baseline_artifact)
+        python_commands = [
+            line for line in materializer_shell.splitlines()
+            if "/usr/bin/python3 " in line
+        ]
+        self.assertGreater(len(python_commands), 0)
+        self.assertTrue(
+            all("/usr/bin/python3 -I -B " in line for line in python_commands),
+            python_commands,
+        )
+        self.assertIn(
+            'sys.path.insert(0, str(Path.cwd() / "target-source/platform"))',
+            materializer_source,
+        )
+        self.assertIn(
+            '/usr/bin/python3 -I -B "$GITHUB_WORKSPACE/target-source/platform/tools/platform_candidate_baseline_materializer.py"',
+            materializer_shell,
+        )
+        self.assertNotIn("PROD_SSH_", materializer_shell)
+        self.assertNotIn("PROD_SSH_", materializer_source)
+        self.assertNotIn("PROD_SSH_", sealer)
+        self.assertNotIn("environment: production", sealer)
+        self.assertIn("actions: read", sealer)
+        self.assertIn("contents: read", sealer)
+        self.assertLess(len(baseline_artifact), 4_000)
         for expected in (
             "inputs.mode == 'deploy'",
             "github.actor == 'github-actions[bot]'",
@@ -3770,8 +3837,8 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
             "deploy_incident_predecessor",
             "incident.get(\"failed_step\") != \"Validate actual-deployment handoff outputs\"",
         ):
-            self.assertIn(expected, baseline_artifact)
-        deploy_incident_branch = baseline_artifact.split(
+            self.assertIn(expected, materializer_source)
+        deploy_incident_branch = materializer_shell.split(
             'if [[ "$baseline_deploy_incident" == true ]]; then', 1
         )[1].split('elif [[ "$baseline_p12" == true ]]; then', 1)[0]
         for expected in (
@@ -3789,12 +3856,12 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
         self.assertIn("required_order = [", deploy_incident_branch)
         self.assertIn("positions != sorted(positions)", deploy_incident_branch)
         self.assertIn("exact 3d incident unexpectedly has post-deploy QA credit", deploy_incident_branch)
-        self.assertIn("value.get(\"expired\") is not False", baseline_artifact)
-        self.assertIn("Exact attested predecessor baseline artifact metadata became unavailable.", baseline_artifact)
-        self.assertIn("original active baseline artifact API identity is invalid", baseline_artifact)
-        self.assertIn("3d incident baseline artifact differs from its authenticated proof", baseline_artifact)
-        self.assertIn("3d incident baseline archive differs from its authenticated proof", baseline_artifact)
-        self.assertIn("3d incident baseline RELEASE.json differs from its authenticated proof", baseline_artifact)
+        self.assertIn("value.get(\"expired\") is not False", materializer_shell)
+        self.assertIn("Exact attested predecessor baseline artifact metadata became unavailable.", materializer_shell)
+        self.assertIn("original active baseline artifact API identity is invalid", materializer_shell)
+        self.assertIn("3d incident baseline artifact differs from its authenticated proof", materializer_shell)
+        self.assertIn("3d incident baseline archive differs from its authenticated proof", materializer_shell)
+        self.assertIn("3d incident baseline RELEASE.json differs from its authenticated proof", materializer_shell)
         self.assertIn("failing_jobs != [job]", deploy_incident_branch)
         self.assertIn(
             'step.get("conclusion") in {"cancelled", "timed_out", "action_required"}',
@@ -3878,19 +3945,19 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
             "F39_BASELINE_PROOF_SHA256: ${{ steps.verify_f39_baseline_proof.outputs.proof_sha256 }}",
             baseline_artifact,
         )
-        self.assertIn('incident.get("actual_deployment_receipt_absent") != "true"', baseline_artifact)
-        self.assertIn("f39_predecessor", baseline_artifact)
-        self.assertIn("f39 incident baseline artifact differs from its authenticated proof", baseline_artifact)
-        self.assertIn("f39 incident baseline archive differs from its authenticated proof", baseline_artifact)
-        self.assertIn("f39 incident baseline RELEASE.json differs from its authenticated proof", baseline_artifact)
-        f39_materialization_branch = baseline_artifact.split(
+        self.assertIn('incident.get("actual_deployment_receipt_absent") != "true"', materializer_source)
+        self.assertIn("f39_predecessor", materializer_source)
+        self.assertIn("f39 incident baseline artifact differs from its authenticated proof", materializer_shell)
+        self.assertIn("f39 incident baseline archive differs from its authenticated proof", materializer_shell)
+        self.assertIn("f39 incident baseline RELEASE.json differs from its authenticated proof", materializer_shell)
+        f39_materialization_branch = materializer_shell.split(
             'elif [[ "$baseline_f39" == true ]]; then', 1
         )[1].split('elif [[ "$baseline_p12" == true ]]; then', 1)[0]
         self.assertIn('run.get("conclusion") != "failure"', f39_materialization_branch)
         self.assertIn('"50444038280", "1", "f39fc992c2b7279b4debf162111f9e2db16dad27"', f39_materialization_branch)
         self.assertIn('"gha-50444038280-1-f39fc992c2b7"', f39_materialization_branch)
         self.assertNotIn("expired-E-fallback", f39_materialization_branch)
-        self.assertIn('if [[ "$baseline_p9" == true || "$baseline_deploy_incident" == true || "$baseline_f39" == true || "$baseline_e61" == true ]]', baseline_artifact)
+        self.assertIn('if [[ "$baseline_p9" == true || "$baseline_deploy_incident" == true || "$baseline_f39" == true || "$baseline_e61" == true ]]', materializer_shell)
         self.assertIn("platform-incident-active-baseline-f39", host_capability)
         self.assertIn("platform-incident-active-baseline-f39", sealer)
 
@@ -3906,8 +3973,29 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
         e61_proof_verify = _named_step_block(
             sealer, "Authenticate exact 1e61 predecessor baseline proof"
         )
+        sealer_source_guard_position = sealer.index(
+            "      - name: Verify trusted sealer source before executing tools\n"
+        )
+        for executable_step_name in (
+            "Authenticate exact incident baseline input proof",
+            "Authenticate exact f39 baseline input proof",
+            "Authenticate exact 1e61 predecessor baseline proof",
+            "Authenticate and materialize the original active baseline artifact",
+        ):
+            self.assertLess(
+                sealer_source_guard_position,
+                sealer.index(f"      - name: {executable_step_name}\n"),
+            )
+        self.assertIn("verify-proof-artifact", incident_proof_verify)
+        self.assertIn("verify-f39-proof-artifact", f39_proof_verify)
+        self.assertIn("verify-e61-proof-artifact", e61_proof_verify)
+        self.assertIn("exec /usr/bin/env -u BASH_ENV -u ENV /usr/bin/bash --noprofile --norc -euo pipefail", baseline_artifact)
         p_paths = [
             "platform/tools/platform_incident_deploy_baseline.py",
+            "platform/tools/platform_candidate_baseline_materializer.py",
+            "platform/tools/platform_candidate_baseline_materializer.sh",
+            "platform/tools/platform_verify_contract.py",
+            "platform/tests/test_platform_verification_contract.py",
             ".github/workflows/platform-production-deploy.yml",
             "platform/tests/test_platform_candidate_workflow_contract.py",
         ]
@@ -3920,6 +4008,25 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
         self.assertEqual(p_route["class"], "full")
         self.assertTrue(p_route["deployable"])
         self.assertFalse(p_route["fallback"])
+        p2_paths = [
+            ".github/workflows/platform-production-deploy.yml",
+            "platform/tools/platform_candidate_baseline_materializer.py",
+            "platform/tools/platform_candidate_baseline_materializer.sh",
+            "platform/tests/test_platform_candidate_workflow_contract.py",
+            "platform/tools/platform_verify_contract.py",
+            "platform/tests/test_platform_verification_contract.py",
+            "platform/tools/platform_test_catalog.py",
+            "platform/docs/test-suite-governance.md",
+        ]
+        p2_route = ci_classifier.classify(
+            p2_paths,
+            event="push",
+            target_sha="5" * 40,
+            branch="dev",
+        )
+        self.assertEqual(p2_route["class"], "full")
+        self.assertTrue(p2_route["deployable"])
+        self.assertFalse(p2_route["fallback"])
         self.assertIn(
             "host_tools_sha: ${{ needs.build-host-tools.outputs.host_tools_sha }}",
             host_capability,
@@ -4030,18 +4137,21 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
             "E61_BASELINE_PROOF_SHA256: ${{ steps.verify_e61_baseline_proof.outputs.proof_sha256 }}",
             baseline_artifact,
         )
-        self.assertIn("E61_INCIDENT_KEYS", baseline_artifact)
-        self.assertIn("verifier_host_tools_sha\") != host_tools_sha", baseline_artifact)
-        self.assertIn('incident.get("host_tools_sha") != "5bb288d96229b04415ebce99ecc2f91b137e5fb8"', baseline_artifact)
-        self.assertIn("baseline_e61", baseline_artifact)
-        self.assertIn("e61 predecessor baseline artifact differs from its authenticated proof", baseline_artifact)
-        self.assertIn("1e61 predecessor baseline archive differs from its authenticated proof", baseline_artifact)
-        self.assertIn("1e61 predecessor baseline RELEASE.json differs from its authenticated proof", baseline_artifact)
-        self.assertIn('value.get("digest") != expected_e61_digest', baseline_artifact)
-        self.assertIn('value.get("expired") is not False', baseline_artifact)
-        self.assertIn('if f39_text == "true" or e61_text == "true":', baseline_artifact)
-        self.assertIn('raise SystemExit("attested predecessor baseline artifact is expired")', baseline_artifact)
-        e61_materialization_branch = baseline_artifact.split(
+        self.assertIn("E61_INCIDENT_KEYS", materializer_source)
+        self.assertIn("verifier_host_tools_sha\") != host_tools_sha", materializer_source)
+        self.assertIn('incident.get("host_tools_sha") != "5bb288d96229b04415ebce99ecc2f91b137e5fb8"', materializer_source)
+        self.assertIn(
+            'is_e61 = value["source_sha"] == e61_source or value["release_slug"] == e61_slug',
+            materializer_source,
+        )
+        self.assertIn("e61 predecessor baseline artifact differs from its authenticated proof", materializer_shell)
+        self.assertIn("1e61 predecessor baseline archive differs from its authenticated proof", materializer_shell)
+        self.assertIn("1e61 predecessor baseline RELEASE.json differs from its authenticated proof", materializer_shell)
+        self.assertIn('value.get("digest") != expected_e61_digest', materializer_shell)
+        self.assertIn('value.get("expired") is not False', materializer_shell)
+        self.assertIn('if f39_text == "true" or e61_text == "true":', materializer_shell)
+        self.assertIn('raise SystemExit("attested predecessor baseline artifact is expired")', materializer_shell)
+        e61_materialization_branch = materializer_shell.split(
             'elif [[ "$baseline_e61" == true ]]; then', 1
         )[1].split('elif [[ "$baseline_p12" == true ]]; then', 1)[0]
         self.assertIn('run.get("conclusion") != "failure"', e61_materialization_branch)
@@ -4062,13 +4172,7 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
         ):
             self.assertIn(expected, deployment_runbook)
 
-        materializer_match = re.search(
-            r"(?ms)^          /usr/bin/python3 - .*?<<'PY'\n(?P<code>.*?)^          PY$",
-            baseline_artifact,
-        )
-        self.assertIsNotNone(materializer_match)
-        materializer_code = textwrap.dedent(materializer_match.group("code"))
-        materializer_ast = ast.parse(materializer_code)
+        materializer_ast = ast.parse(materializer_source)
         f39_branch_ast = next(
             node for node in materializer_ast.body
             if isinstance(node, ast.If)
@@ -4327,9 +4431,10 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
                 output_path.write_text("", encoding="utf-8")
                 current_active = active if active is not None else active_identity
                 args = [
-                    sys.executable,
-                    "-c",
-                    materializer_code,
+                    "/usr/bin/python3",
+                    "-I",
+                    "-B",
+                    str(source_root / "platform/tools/platform_candidate_baseline_materializer.py"),
                     json.dumps(current_active, sort_keys=True, separators=(",", ":")),
                     str(output_path),
                     mode,
