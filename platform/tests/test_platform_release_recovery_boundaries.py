@@ -9994,27 +9994,123 @@ def _platform_test_cache_purge_trace(
         path = self.root / "systemctl"
         timer_state = self.root / "operator-retention-timer.state"
         timer_enabled = self.root / "operator-retention-timer.enabled"
+        health_path = self.root / "health-monitor-systemd.json"
         timer_state.write_text("inactive\n", encoding="ascii")
         timer_enabled.write_text("disabled\n", encoding="ascii")
-        path.write_text(
-            "#!/usr/bin/env bash\n"
-            "set -euo pipefail\n"
-            "action=\"${1:-}\"; unit=\"${@: -1}\"\n"
-            "if [[ \"$unit\" == deadlock-operator-storage-retention.timer ]]; then\n"
-            "  case \"$action\" in\n"
-            f"    is-active) value=\"$(cat {str(timer_state)!r})\"; printf '%s\\n' \"$value\"; [[ \"$value\" == active ]] ;;\n"
-            f"    is-enabled) value=\"$(cat {str(timer_enabled)!r})\"; printf '%s\\n' \"$value\"; [[ \"$value\" == enabled ]] ;;\n"
-            f"    enable) printf 'enabled\\n' > {str(timer_enabled)!r} ;;\n"
-            f"    start) printf 'active\\n' > {str(timer_state)!r} ;;\n"
-            "  esac\n"
-            "else\n"
-            "  case \"$action\" in\n"
-            "    is-active) printf '%s\\n' active ;;\n"
-            "    is-enabled) printf '%s\\n' enabled ;;\n"
-            "  esac\n"
-            "fi\n"
-            "exit 0\n"
-        )
+        now_usec = time.monotonic_ns() // 1000
+        health_path.write_text(json.dumps({
+            "service": {
+                "ActiveState": "inactive", "SubState": "dead", "Result": "success",
+                "ExecMainCode": "1", "ExecMainStatus": "0", "MainPID": "0",
+                "ControlPID": "0", "InvocationID": "a" * 32,
+                "ExecMainStartTimestampMonotonic": str(now_usec - 2_000_000),
+                "ExecMainExitTimestampMonotonic": str(now_usec - 1_999_000),
+                "ExecStart": (
+                    "{ path=/opt/oldsparky/platform/shared/venv/bin/python ; "
+                    "argv[]=/opt/oldsparky/platform/shared/venv/bin/python "
+                    "/opt/oldsparky/platform/current/tools/platform_health_monitor.py "
+                    "--disk-min-free-gib 5 --disk-max-used-percent 90 ; "
+                    "ignore_errors=no ; start_time=[fixture] ; stop_time=[fixture] ; pid=0 ; "
+                    "code=exited ; status=0 }"
+                ),
+            },
+            "timer": {
+                "LastTriggerUSecMonotonic": "0",
+                "NextElapseUSecMonotonic": str(now_usec + 3_600_000_000) + "us",
+            },
+        }, sort_keys=True), encoding="ascii")
+        script = """#!/usr/bin/env python3
+import hashlib, json, os, sys, time
+from pathlib import Path
+timer_state = Path(__TIMER_STATE__)
+timer_enabled = Path(__TIMER_ENABLED__)
+health_path = Path(__HEALTH_PATH__)
+args = sys.argv[1:]
+action = args[0] if args else ''
+units = [value for value in args[1:] if not value.startswith('-')]
+if action == 'list-jobs':
+    print('No jobs running.')
+    raise SystemExit(0)
+if action == 'show':
+    unit = args[2]
+    health = json.loads(health_path.read_text())
+    next_elapse = health['timer']['NextElapseUSecMonotonic']
+    if unit == 'deadlock-health-monitor.service':
+        properties = dict(health['service'])
+        properties.update({
+            'Id':'deadlock-health-monitor.service',
+            'FragmentPath':'/etc/systemd/system/deadlock-health-monitor.service',
+            'DropInPaths':'', 'NeedDaemonReload':'no', 'LoadState':'loaded',
+            'UnitFileState':'static', 'Type':'oneshot', 'RemainAfterExit':'no',
+            'Restart':'no', 'TimeoutStartUSec':'1min 30s',
+        })
+    elif unit == 'deadlock-health-monitor.timer':
+        properties = dict(health['timer'])
+        properties.update({
+            'Id':'deadlock-health-monitor.timer',
+            'FragmentPath':'/etc/systemd/system/deadlock-health-monitor.timer',
+            'DropInPaths':'', 'NeedDaemonReload':'no',
+            'Unit':'deadlock-health-monitor.service',
+            'ActiveState':'active', 'SubState':'waiting', 'UnitFileState':'enabled',
+            'NextElapseUSecMonotonic':next_elapse,
+            'RandomizedDelayUSec':'30s', 'AccuracyUSec':'15s', 'Persistent':'yes',
+            'TimersMonotonic':[
+                '{ OnBootUSec=5min; next_elapse=' + next_elapse + ' }',
+                '{ OnUnitActiveUSec=5min; next_elapse=' + next_elapse + ' }',
+            ],
+        })
+    else:
+        raise SystemExit(3)
+    requested = args[-1].partition('=')[2].split(',')
+    for key in requested:
+        if key not in properties:
+            raise SystemExit(4)
+        values = properties[key] if key == 'TimersMonotonic' else [properties[key]]
+        for value in values:
+            print(key + '=' + value)
+    raise SystemExit(0)
+if action == 'is-active':
+    unit = units[0]
+    value = timer_state.read_text().strip() if unit == 'deadlock-operator-storage-retention.timer' else 'active'
+    print(value)
+    raise SystemExit(0 if value == 'active' else 3)
+if action == 'is-enabled':
+    unit = units[0]
+    value = timer_enabled.read_text().strip() if unit == 'deadlock-operator-storage-retention.timer' else 'enabled'
+    print(value)
+    raise SystemExit(0 if value == 'enabled' else 1)
+if action in {'start', 'restart', 'stop', 'enable', 'disable'}:
+    for unit in units:
+        if unit == 'deadlock-operator-storage-retention.timer':
+            if action in {'start', 'restart'}:
+                timer_state.write_text('active\\n')
+            elif action == 'stop':
+                timer_state.write_text('inactive\\n')
+            elif action == 'enable':
+                timer_enabled.write_text('enabled\\n')
+            elif action == 'disable':
+                timer_enabled.write_text('disabled\\n')
+        if action == 'start' and unit == 'deadlock-health-monitor.service':
+            health = json.loads(health_path.read_text())
+            started = time.monotonic_ns() // 1000
+            health['service'].update({
+                'ActiveState':'inactive', 'SubState':'dead', 'Result':'success',
+                'ExecMainCode':'1', 'ExecMainStatus':'0', 'MainPID':'0', 'ControlPID':'0',
+                'InvocationID':hashlib.sha256(f'{started}:{os.getpid()}'.encode()).hexdigest()[:32],
+                'ExecMainStartTimestampMonotonic':str(started),
+                'ExecMainExitTimestampMonotonic':str(started + 1000),
+            })
+            health_path.write_text(json.dumps(health, sort_keys=True))
+    raise SystemExit(0)
+raise SystemExit(0)
+"""
+        for marker, value in (
+            ("__TIMER_STATE__", str(timer_state)),
+            ("__TIMER_ENABLED__", str(timer_enabled)),
+            ("__HEALTH_PATH__", str(health_path)),
+        ):
+            script = script.replace(marker, repr(value))
+        path.write_text(script, encoding="utf-8")
         path.chmod(0o755)
         return path
 
@@ -13003,20 +13099,60 @@ output.chmod(0o600)
                 sort_keys=True,
             )
         )
+        health_path = self.root / "health-monitor-systemd.json"
+        now_usec = time.monotonic_ns() // 1000
+        timer_active = states.get("deadlock-health-monitor.timer", "inactive") == "active"
+        health_service = {
+            "ActiveState": "inactive",
+            "SubState": "dead",
+            "Result": "success",
+            "ExecMainCode": "1",
+            "ExecMainStatus": "0",
+            "MainPID": "0",
+            "ControlPID": "0",
+            "InvocationID": "a" * 32 if timer_active else "",
+            "ExecMainStartTimestampMonotonic": str(now_usec - 2_000_000) if timer_active else "0",
+            "ExecMainExitTimestampMonotonic": str(now_usec - 1_999_000) if timer_active else "0",
+            "ExecStart": (
+                "{ path=/opt/oldsparky/platform/shared/venv/bin/python ; "
+                "argv[]=/opt/oldsparky/platform/shared/venv/bin/python "
+                "/opt/oldsparky/platform/current/tools/platform_health_monitor.py "
+                "--disk-min-free-gib 5 --disk-max-used-percent 90 ; "
+                "ignore_errors=no ; start_time=[fixture] ; stop_time=[fixture] ; pid=0 ; "
+                "code=exited ; status=0 }"
+            ),
+        }
+        health_path.write_text(
+            json.dumps(
+                {
+                    "service": health_service,
+                    "timer": {
+                        "LastTriggerUSecMonotonic": "0",
+                        "NextElapseUSecMonotonic": str(now_usec + 3_600_000_000) + "us",
+                    },
+                },
+                sort_keys=True,
+            ),
+            encoding="ascii",
+        )
         log_path = self.root / "systemctl.log"
         log_path.write_text("")
         path = self.root / "systemctl"
         path.write_text(
             "#!/usr/bin/env python3\n"
+            "import hashlib\n"
             "import json\n"
             "import os\n"
             "from pathlib import Path\n"
             "import sys\n"
+            "import time\n"
             f"state_path = Path({str(state_path)!r})\n"
             f"enabled_path = Path({str(enabled_path)!r})\n"
+            f"health_path = Path({str(health_path)!r})\n"
             f"log_path = Path({str(log_path)!r})\n"
             "state = json.loads(state_path.read_text())\n"
             "enabled = json.loads(enabled_path.read_text())\n"
+            "health = json.loads(health_path.read_text())\n"
             "def state_unit(unit):\n"
             "    if unit in state:\n"
             "        return unit\n"
@@ -13034,6 +13170,49 @@ output.chmod(0o600)
             "argv = sys.argv[1:]\n"
             "action = argv[0] if argv else \"\"\n"
             "units = [value for value in argv[1:] if not value.startswith(\"-\")]\n"
+            "if action == 'list-jobs':\n"
+            "    print('No jobs running.')\n"
+            "    raise SystemExit(0)\n"
+            "if action == 'show':\n"
+            "    unit = argv[2]\n"
+            "    next_elapse = health['timer']['NextElapseUSecMonotonic']\n"
+            "    if unit == 'deadlock-health-monitor.service':\n"
+            "        properties = dict(health['service'])\n"
+            "        properties.update({\n"
+            "            'Id':'deadlock-health-monitor.service',\n"
+            "            'FragmentPath':'/etc/systemd/system/deadlock-health-monitor.service',\n"
+            "            'DropInPaths':'', 'NeedDaemonReload':'no', 'LoadState':'loaded',\n"
+            "            'UnitFileState':'static', 'Type':'oneshot', 'RemainAfterExit':'no',\n"
+            "            'Restart':'no', 'TimeoutStartUSec':'1min 30s',\n"
+            "        })\n"
+            "    elif unit == 'deadlock-health-monitor.timer':\n"
+            "        properties = dict(health['timer'])\n"
+            "        properties.update({\n"
+            "            'Id':'deadlock-health-monitor.timer',\n"
+            "            'FragmentPath':'/etc/systemd/system/deadlock-health-monitor.timer',\n"
+            "            'DropInPaths':'', 'NeedDaemonReload':'no',\n"
+            "            'Unit':'deadlock-health-monitor.service',\n"
+            "            'ActiveState':state.get(state_unit(unit), 'inactive'),\n"
+            "            'SubState':'waiting' if state.get(state_unit(unit)) == 'active' else 'dead',\n"
+            "            'UnitFileState':enabled.get(enabled_unit(unit), 'disabled'),\n"
+            "            'NextElapseUSecMonotonic':next_elapse,\n"
+            "            'RandomizedDelayUSec':'30s', 'AccuracyUSec':'15s',\n"
+            "            'Persistent':'yes',\n"
+            "            'TimersMonotonic':[\n"
+            "                '{ OnBootUSec=5min; next_elapse=' + next_elapse + ' }',\n"
+            "                '{ OnUnitActiveUSec=5min; next_elapse=' + next_elapse + ' }',\n"
+            "            ],\n"
+            "        })\n"
+            "    else:\n"
+            "        raise SystemExit(3)\n"
+            "    requested = argv[-1].partition('=')[2].split(',')\n"
+            "    for key in requested:\n"
+            "        if key not in properties:\n"
+            "            raise SystemExit(4)\n"
+            "        values = properties[key] if key == 'TimersMonotonic' else [properties[key]]\n"
+            "        for value in values:\n"
+            "            print(key + '=' + value)\n"
+            "    raise SystemExit(0)\n"
             "trace_path = os.getenv(\"PLATFORM_TEST_SYSTEMCTL_TRACE\")\n"
             "if trace_path and action in {\"daemon-reload\", \"disable\", \"enable\", \"reload\", \"restart\", \"start\", \"stop\"}:\n"
             "    try:\n"
@@ -13081,6 +13260,16 @@ output.chmod(0o600)
             "        if key in state:\n"
             "            state[key] = \"inactive\" if action == \"stop\" else \"active\"\n"
             "    state_path.write_text(json.dumps(state, sort_keys=True))\n"
+            "    if action == 'start' and 'deadlock-health-monitor.service' in units:\n"
+            "        started = time.monotonic_ns() // 1000\n"
+            "        health['service'].update({\n"
+            "            'ActiveState':'inactive', 'SubState':'dead', 'Result':'success',\n"
+            "            'ExecMainCode':'1', 'ExecMainStatus':'0', 'MainPID':'0', 'ControlPID':'0',\n"
+            "            'InvocationID':hashlib.sha256(f'{started}:{os.getpid()}'.encode()).hexdigest()[:32],\n"
+            "            'ExecMainStartTimestampMonotonic':str(started),\n"
+            "            'ExecMainExitTimestampMonotonic':str(started + 1000),\n"
+            "        })\n"
+            "        health_path.write_text(json.dumps(health, sort_keys=True))\n"
             "    if os.getenv(\"PLATFORM_TEST_SYSTEMCTL_KILL_AFTER\") == f\"{action} {units[0]}\":\n"
             "        os.kill(os.getpid(), 9)\n"
             "    raise SystemExit(0)\n"

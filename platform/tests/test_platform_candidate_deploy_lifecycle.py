@@ -477,6 +477,7 @@ class CandidateDeployLifecycleTests(unittest.TestCase):
         """Run the real controller from artifact through commit with host tools isolated."""
         events = self.root / "fresh-events.log"
         service_state = self.root / "services.json"
+        health_started = max(1, time.monotonic_ns() // 1000 - 2_000_000)
         service_state.write_text(json.dumps({
             "active": {
                 "deadlock-api": True, "deadlock-worker": True, "deadlock-web": True,
@@ -487,6 +488,39 @@ class CandidateDeployLifecycleTests(unittest.TestCase):
                 "deadlock-api": True, "deadlock-worker": True, "deadlock-web": True,
                 "deadlock-cloudflare-ips.timer": True,
                 "deadlock-operator-storage-retention.timer": False,
+            },
+            "health_monitor": {
+                "service": {
+                    "ActiveState": "inactive", "SubState": "dead", "Result": "success",
+                    "ExecMainCode": "1", "ExecMainStatus": "0", "MainPID": "0",
+                    "ControlPID": "0", "InvocationID": "a" * 32,
+                    "ExecMainStartTimestampMonotonic": str(health_started),
+                    "ExecMainExitTimestampMonotonic": str(health_started + 1_000),
+                    "ExecStart": (
+                        "{ path=/opt/oldsparky/platform/shared/venv/bin/python ; "
+                        "argv[]=/opt/oldsparky/platform/shared/venv/bin/python "
+                        "/opt/oldsparky/platform/current/tools/platform_health_monitor.py "
+                        "--disk-min-free-gib 5 --disk-max-used-percent 90 ; "
+                        "ignore_errors=no ; start_time=[old] ; stop_time=[old] ; pid=0 ; "
+                        "code=exited ; status=0 }"
+                    ),
+                    "Id": "deadlock-health-monitor.service",
+                    "FragmentPath": "/etc/systemd/system/deadlock-health-monitor.service",
+                    "DropInPaths": "", "NeedDaemonReload": "no", "LoadState": "loaded",
+                    "UnitFileState": "static", "Type": "oneshot", "RemainAfterExit": "no",
+                    "Restart": "no", "TimeoutStartUSec": "1min 30s",
+                },
+                "timer": {
+                    "Id": "deadlock-health-monitor.timer",
+                    "FragmentPath": "/etc/systemd/system/deadlock-health-monitor.timer",
+                    "DropInPaths": "", "NeedDaemonReload": "no",
+                    "Unit": "deadlock-health-monitor.service",
+                    "ActiveState": "active", "SubState": "waiting",
+                    "UnitFileState": "enabled", "LastTriggerUSecMonotonic": "0",
+                    "NextElapseUSecMonotonic": str(health_started + 3_600_000_000) + "us",
+                    "RandomizedDelayUSec": "30s", "AccuracyUSec": "15s",
+                    "Persistent": "yes",
+                },
             },
         }), encoding="ascii")
 
@@ -505,12 +539,36 @@ class CandidateDeployLifecycleTests(unittest.TestCase):
             path.chmod(0o755)
 
         write_executable(systemctl, """#!/usr/bin/env python3
-import json, os, sys
+import json, os, sys, time
 from pathlib import Path
 state_path = Path(os.environ['PLATFORM_TEST_SERVICE_STATE'])
 state = json.loads(state_path.read_text())
 args = sys.argv[1:]
 with open(os.environ['PLATFORM_TEST_EVENT_LOG'], 'a') as out: out.write('systemd:' + ' '.join(args) + '\\n')
+if args and args[0] == 'list-jobs':
+    print('No jobs running.')
+    raise SystemExit(0)
+if args and args[0] == 'show':
+    unit = args[2]
+    if unit == 'deadlock-health-monitor.service':
+        properties = dict(state['health_monitor']['service'])
+    elif unit == 'deadlock-health-monitor.timer':
+        properties = dict(state['health_monitor']['timer'])
+        next_elapse = properties['NextElapseUSecMonotonic']
+        properties['TimersMonotonic'] = [
+            '{ OnBootUSec=5min; next_elapse=' + next_elapse + ' }',
+            '{ OnUnitActiveUSec=5min; next_elapse=' + next_elapse + ' }',
+        ]
+    else:
+        raise SystemExit(3)
+    requested = args[-1].partition('=')[2].split(',')
+    for key in requested:
+        if key not in properties:
+            raise SystemExit(4)
+        values = properties[key] if key == 'TimersMonotonic' else [properties[key]]
+        for value in values:
+            print(key + '=' + value)
+    raise SystemExit(0)
 op, *units = args
 status = 0
 for unit in units:
@@ -522,7 +580,26 @@ for unit in units:
         value = state['enabled'].get(unit, False)
         print('enabled' if value else 'disabled')
         status = 0 if value else 1
-    elif op in ('start', 'restart'): state['active'][unit] = True
+    elif op in ('start', 'restart'):
+        state['active'][unit] = True
+        if op == 'start' and unit == 'deadlock-health-monitor.service':
+            started = time.monotonic_ns() // 1000
+            health = state['health_monitor']['service']
+            health.update({
+                'ActiveState':'inactive', 'SubState':'dead', 'Result':'success',
+                'ExecMainCode':'1', 'ExecMainStatus':'0', 'MainPID':'0', 'ControlPID':'0',
+                'InvocationID':'b'*32,
+                'ExecMainStartTimestampMonotonic':str(started),
+                'ExecMainExitTimestampMonotonic':str(started + 1000),
+                'ExecStart':(
+                    '{ path=/opt/oldsparky/platform/shared/venv/bin/python ; '
+                    'argv[]=/opt/oldsparky/platform/shared/venv/bin/python '
+                    '/opt/oldsparky/platform/current/tools/platform_health_monitor.py '
+                    '--disk-min-free-gib 5 --disk-max-used-percent 90 ; '
+                    'ignore_errors=no ; start_time=[new] ; stop_time=[new] ; pid=0 ; '
+                    'code=exited ; status=0 }'
+                ),
+            })
     elif op == 'stop': state['active'][unit] = False
     elif op == 'enable': state['enabled'][unit] = True
     elif op == 'disable': state['enabled'][unit] = False
@@ -730,6 +807,10 @@ with open(os.environ['PLATFORM_TEST_EVENT_LOG'],'a') as out: out.write(event+'\\
         self.assertLess(observed.index("runtime:reconcile"), observed.index("nginx-install"))
         self.assertLess(observed.index("preopen-smoke"), observed.index("host-pass"))
         self.assertLess(observed.index("host-pass"), observed.index("open"))
+        health_start = "systemd:start deadlock-health-monitor.service"
+        self.assertEqual(observed.count(health_start), 1, observed)
+        self.assertLess(observed.index("host-pass"), observed.index(health_start))
+        self.assertLess(observed.index(health_start), observed.index("open"))
         self.assertLess(observed.index("open"), observed.index("edge-monitor"))
         open_index = observed.index("open")
         self.assertLess(observed.index("systemd:restart deadlock-api deadlock-worker deadlock-web"), open_index)
@@ -1019,6 +1100,105 @@ with open(os.environ['PLATFORM_TEST_EVENT_LOG'],'a') as out: out.write(event+'\\
         self.assertEqual(transaction._load_record(state)["phase"], "host-smoke-passed")
 
         events = self.root / "resume-events.log"
+        systemctl = self.root / "resume-systemctl-fixture"
+        systemctl_calls = self.root / "resume-systemctl-calls.log"
+        health_state = self.root / "resume-health-monitor-state.json"
+        health_started = max(1, time.monotonic_ns() // 1000 - 2_000_000)
+        health_state.write_text(json.dumps({
+            "service": {
+                "ActiveState": "inactive", "SubState": "dead", "Result": "success",
+                "ExecMainCode": "1", "ExecMainStatus": "0", "MainPID": "0",
+                "ControlPID": "0", "InvocationID": "a" * 32,
+                "ExecMainStartTimestampMonotonic": str(health_started),
+                "ExecMainExitTimestampMonotonic": str(health_started + 1_000),
+            },
+            "timer": {
+                "LastTriggerUSecMonotonic": "0",
+                "NextElapseUSecMonotonic": str(health_started + 3_600_000_000) + "us",
+            },
+        }), encoding="ascii")
+        systemctl.write_text("""#!/usr/bin/env python3
+import json, os, sys, time
+from pathlib import Path
+calls = Path(os.environ['PLATFORM_TEST_SYSTEMCTL_CALLS'])
+health_path = Path(os.environ['PLATFORM_TEST_HEALTH_STATE'])
+args = sys.argv[1:]
+with calls.open('a', encoding='ascii') as stream:
+    stream.write(' '.join(args) + '\\n')
+if args[0] == 'list-jobs':
+    print('No jobs running.')
+    raise SystemExit(0)
+if args[0] == 'show':
+    unit = args[2]
+    health = json.loads(health_path.read_text())
+    next_elapse = health['timer']['NextElapseUSecMonotonic']
+    if unit == 'deadlock-health-monitor.service':
+        properties = dict(health['service'])
+        properties.update({
+            'Id':'deadlock-health-monitor.service',
+            'FragmentPath':'/etc/systemd/system/deadlock-health-monitor.service',
+            'DropInPaths':'', 'NeedDaemonReload':'no', 'LoadState':'loaded',
+            'UnitFileState':'static', 'Type':'oneshot', 'RemainAfterExit':'no',
+            'Restart':'no', 'TimeoutStartUSec':'1min 30s',
+            'ExecStart':(
+                '{ path=/opt/oldsparky/platform/shared/venv/bin/python ; '
+                'argv[]=/opt/oldsparky/platform/shared/venv/bin/python '
+                '/opt/oldsparky/platform/current/tools/platform_health_monitor.py '
+                '--disk-min-free-gib 5 --disk-max-used-percent 90 ; '
+                'ignore_errors=no ; start_time=[old] ; stop_time=[old] ; pid=0 ; '
+                'code=exited ; status=0 }'
+            ),
+        })
+    elif unit == 'deadlock-health-monitor.timer':
+        properties = dict(health['timer'])
+        properties.update({
+            'Id':'deadlock-health-monitor.timer',
+            'FragmentPath':'/etc/systemd/system/deadlock-health-monitor.timer',
+            'DropInPaths':'', 'NeedDaemonReload':'no',
+            'Unit':'deadlock-health-monitor.service', 'ActiveState':'active',
+            'SubState':'waiting', 'UnitFileState':'enabled',
+            'NextElapseUSecMonotonic':next_elapse,
+            'RandomizedDelayUSec':'30s', 'AccuracyUSec':'15s', 'Persistent':'yes',
+            'TimersMonotonic':[
+                '{ OnBootUSec=5min; next_elapse=' + next_elapse + ' }',
+                '{ OnUnitActiveUSec=5min; next_elapse=' + next_elapse + ' }',
+            ],
+        })
+    else:
+        raise SystemExit(3)
+    requested = args[-1].partition('=')[2].split(',')
+    for key in requested:
+        if key not in properties:
+            raise SystemExit(4)
+        values = properties[key] if key == 'TimersMonotonic' else [properties[key]]
+        for value in values:
+            print(key + '=' + value)
+    raise SystemExit(0)
+if args[:2] == ['start', 'deadlock-health-monitor.service']:
+    health = json.loads(health_path.read_text())
+    started = time.monotonic_ns() // 1000
+    health['service'].update({
+        'InvocationID': 'b'*32,
+        'ExecMainStartTimestampMonotonic': str(started),
+        'ExecMainExitTimestampMonotonic': str(started + 1000),
+    })
+    health_path.write_text(json.dumps(health, sort_keys=True))
+    raise SystemExit(0)
+raise SystemExit(0)
+""", encoding="ascii")
+        systemctl.chmod(0o755)
+        deploy = self.tools / "platform_release_deploy.sh"
+        deploy_text = deploy.read_text(encoding="utf-8")
+        self.assertIn('SYSTEMCTL_BIN="/usr/bin/systemctl"', deploy_text)
+        deploy.write_text(
+            deploy_text.replace(
+                'SYSTEMCTL_BIN="/usr/bin/systemctl"',
+                f'SYSTEMCTL_BIN="{systemctl}"',
+                1,
+            ),
+            encoding="utf-8",
+        )
+        deploy.chmod(0o755)
         fake_gate = self.tools / "platform_nginx_public_gate.py"
         fake_gate.write_text(
             "import json, os, sys\n"
@@ -1031,10 +1211,21 @@ with open(os.environ['PLATFORM_TEST_EVENT_LOG'],'a') as out: out.write(event+'\\
         )
         (self.tools / "platform_deploy_smoke.py").write_text("# controlled smoke boundary\n", encoding="ascii")
         resumed = self._run(
-            {**self._environment(), "PLATFORM_TEST_EVENT_LOG": str(events)}, resume=True
+            {
+                **self._environment(),
+                "PLATFORM_TEST_EVENT_LOG": str(events),
+                "PLATFORM_TEST_SYSTEMCTL_CALLS": str(systemctl_calls),
+                "PLATFORM_TEST_HEALTH_STATE": str(health_state),
+            },
+            resume=True,
         )
         self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
         self.assertEqual(events.read_text(encoding="ascii").splitlines(), ["open", "edge-monitor"])
+        systemctl_commands = systemctl_calls.read_text(encoding="ascii").splitlines()
+        self.assertEqual(
+            systemctl_commands.count("start deadlock-health-monitor.service"), 1,
+            systemctl_commands,
+        )
         self.assertIn(
             f"RELEASE_EDGE_MONITOR schema=1 status=failed release_slug={self.target_slug} source_sha={self.target_sha}",
             resumed.stdout.splitlines(),

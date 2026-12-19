@@ -2992,14 +2992,17 @@ def _parser() -> argparse.ArgumentParser:
     health_wait.add_argument("--baseline", required=True)
     health_wait.add_argument("--timeout", type=int, default=HEALTH_MONITOR_WAIT_SECONDS)
     health_deploy_baseline = commands.add_parser("health-monitor-deploy-baseline")
+    health_deploy_baseline.add_argument("--systemctl", default=SYSTEMCTL)
     health_deploy_baseline.add_argument(
         "--timeout", type=int, default=HEALTH_MONITOR_DEPLOY_WAIT_SECONDS,
     )
     health_deploy_admission = commands.add_parser("health-monitor-deploy-admission")
+    health_deploy_admission.add_argument("--systemctl", default=SYSTEMCTL)
     health_deploy_admission.add_argument(
         "--timeout", type=int, default=HEALTH_MONITOR_ADMISSION_WAIT_SECONDS,
     )
     health_deploy_verify = commands.add_parser("verify-health-monitor-deploy-success")
+    health_deploy_verify.add_argument("--systemctl", default=SYSTEMCTL)
     health_deploy_verify.add_argument("--baseline", required=True)
     health_deploy_verify.add_argument(
         "--timeout", type=int, default=HEALTH_MONITOR_ADMISSION_WAIT_SECONDS,

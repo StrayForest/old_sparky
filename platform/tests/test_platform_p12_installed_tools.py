@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 import tempfile
 import unittest
 
+from tools import platform_host_tools_pin as host_tools_pin
 from tools import platform_release_systemd_sidecar_disposition as sidecar
 
 ROOT = Path(__file__).parents[2]
@@ -17,16 +18,28 @@ class P12InstalledToolsTests(unittest.TestCase):
         app = root / "platform"
         release = app / "releases" / sidecar.RELEASE_SLUG
         (release / "contracts").mkdir(parents=True)
-        pin_source = ROOT / "platform/contracts/host_tools_pin.json"
-        shutil.copyfile(pin_source, release / "contracts/host_tools_pin.json")
-        os.chmod(release / "contracts/host_tools_pin.json", 0o644)
+        pin_mode, pin_bytes = host_tools_pin._git_blob(
+            ROOT,
+            sidecar.SOURCE_SHA,
+            "platform/contracts/host_tools_pin.json",
+        )
+        self.assertEqual(pin_mode, 0o644)
+        self.assertGreater(len(pin_bytes), 0)
+        self.assertLessEqual(len(pin_bytes), 16 * 1024)
+        pin_path = release / "contracts/host_tools_pin.json"
+        pin_path.write_bytes(pin_bytes)
+        os.chmod(pin_path, 0o644)
         generation = app / "shared/host-tools" / sidecar.PINNED_HOST_TOOLS_SHA
         generation.mkdir(parents=True)
-        pin = json.loads(pin_source.read_text(encoding="ascii"))
+        pin = json.loads(pin_bytes.decode("ascii"))
+        self.assertEqual(pin.get("host_tools_sha"), sidecar.PINNED_HOST_TOOLS_SHA)
         for item in pin["closure"]:
-            source = ROOT / item["path"]
+            source_mode, source_bytes = host_tools_pin._git_blob(
+                ROOT, pin["host_tools_sha"], item["path"])
+            self.assertEqual(source_mode, item["mode"])
+            self.assertEqual(hashlib.sha256(source_bytes).hexdigest(), item["sha256"])
             target = generation / Path(item["path"]).name
-            shutil.copyfile(source, target)
+            target.write_bytes(source_bytes)
             # Provisioning installs every tool member executable, independent
             # of the source file's 0644/0755 mode.
             os.chmod(target, 0o555)

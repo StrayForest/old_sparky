@@ -1286,8 +1286,13 @@ class PlatformReleaseSystemdStateTests(unittest.TestCase):
         self.assertNotIn("systemctl start", admission)
         self.assertNotIn("run_bounded_command", admission)
         self.assertNotIn("reset-failed", admission)
-        self.assertIn('"$SYSTEMCTL_BIN" start deadlock-health-monitor.service', preopen)
-        self.assertEqual(deploy.count('"$SYSTEMCTL_BIN" start deadlock-health-monitor.service'), 1)
+        self.assertIn(
+            'run_bounded_command "$HEALTH_MONITOR_RUN_TIMEOUT_SECONDS" \\\n    "$SYSTEMCTL_BIN" start deadlock-health-monitor.service',
+            preopen,
+        )
+        self.assertEqual(
+            deploy.count('"$SYSTEMCTL_BIN" start deadlock-health-monitor.service'), 1,
+        )
         self.assertNotIn("reset-failed deadlock-health-monitor.service", deploy)
         self.assertNotIn("restart deadlock-health-monitor.service", deploy)
 
@@ -1303,17 +1308,90 @@ class PlatformReleaseSystemdStateTests(unittest.TestCase):
         self.assertIn('opened)\n      # A retry may resume after the gate opened', final_gate)
         self.assertIn("HEALTH_MONITOR_PREOPEN_WAIT_SECONDS=205", deploy)
         self.assertIn(
-            'health-monitor-deploy-baseline --timeout "$HEALTH_MONITOR_PREOPEN_WAIT_SECONDS"',
+            'health-monitor-deploy-baseline --systemctl "$SYSTEMCTL_BIN" \\\n    --timeout "$HEALTH_MONITOR_PREOPEN_WAIT_SECONDS"',
             preopen,
         )
         self.assertIn(
-            'verify-health-monitor-deploy-success --baseline "$baseline"', preopen,
+            'verify-health-monitor-deploy-success --systemctl "$SYSTEMCTL_BIN" \\\n    --baseline "$baseline"',
+            preopen,
         )
         self.assertIn("--timeout \"$HEALTH_MONITOR_RUN_TIMEOUT_SECONDS\"", preopen)
         self.assertIn("last_trigger_usec_monotonic", preopen)
         self.assertIn("next_elapse_usec_monotonic", preopen)
         self.assertIn("stage=health_monitor phase=%s", deploy)
         self.assertIn("admission_state|preopen_baseline|preopen_start|preopen_proof", deploy)
+
+        self.assertIn('SYSTEMCTL_BIN="/usr/bin/systemctl"', deploy)
+        self.assertIn('--systemctl "$SYSTEMCTL_BIN"', admission)
+        self.assertIn('--systemctl "$SYSTEMCTL_BIN"', preopen)
+        fake_systemctl = str(self.fake_systemctl)
+        state_tool = platform_release_systemd_state
+        original_systemctl_path = state_tool.SYSTEMCTL_PATH
+        baseline_value = {
+            "schema": 1,
+            "action": "start",
+            "invocation_id": "a" * 32,
+            "observed_at_monotonic_usec": 1,
+            "last_trigger_usec_monotonic": 0,
+            "next_elapse_usec_monotonic": 1_000_000_000,
+        }
+
+        def assert_cli_path() -> None:
+            self.assertEqual(state_tool.SYSTEMCTL_PATH, fake_systemctl)
+
+        try:
+            with mock.patch.object(state_tool, "_health_monitor_deploy_admission") as admission_call:
+                with mock.patch.object(
+                    state_tool.sys, "argv",
+                    ["platform_release_systemd_state.py", "health-monitor-deploy-admission",
+                     "--systemctl", fake_systemctl, "--timeout", "17"],
+                ):
+                    def admission_helper(*, timeout: int) -> None:
+                        assert_cli_path()
+                        if timeout != 17:
+                            self.fail("admission timeout changed")
+
+                    admission_call.side_effect = admission_helper
+                    self.assertEqual(state_tool.main(), 0)
+                admission_call.assert_called_once_with(timeout=17)
+
+            with mock.patch.object(
+                state_tool, "_health_monitor_deploy_baseline", return_value=baseline_value,
+            ) as baseline_call, mock.patch("builtins.print") as print_call:
+                with mock.patch.object(
+                    state_tool.sys, "argv",
+                    ["platform_release_systemd_state.py", "health-monitor-deploy-baseline",
+                     "--systemctl", fake_systemctl, "--timeout", "19"],
+                ):
+                    def baseline_helper(*, timeout: int) -> dict[str, object]:
+                        assert_cli_path()
+                        if timeout != 19:
+                            self.fail("baseline timeout changed")
+                        return baseline_value
+
+                    baseline_call.side_effect = baseline_helper
+                    self.assertEqual(state_tool.main(), 0)
+                baseline_call.assert_called_once_with(timeout=19)
+                print_call.assert_called_once_with(json.dumps(
+                    baseline_value, sort_keys=True, separators=(",", ":"),
+                ))
+
+            with mock.patch.object(state_tool, "_verify_health_monitor_deploy_success") as verify_call:
+                with mock.patch.object(
+                    state_tool.sys, "argv",
+                    ["platform_release_systemd_state.py", "verify-health-monitor-deploy-success",
+                     "--systemctl", fake_systemctl, "--baseline", "baseline-bytes", "--timeout", "23"],
+                ):
+                    def verify_helper(baseline: str, *, timeout: int) -> None:
+                        assert_cli_path()
+                        if baseline != "baseline-bytes" or timeout != 23:
+                            self.fail("verify CLI arguments changed")
+
+                    verify_call.side_effect = verify_helper
+                    self.assertEqual(state_tool.main(), 0)
+                verify_call.assert_called_once_with("baseline-bytes", timeout=23)
+        finally:
+            state_tool.SYSTEMCTL_PATH = original_systemctl_path
 
 
 if __name__ == "__main__":

@@ -297,6 +297,18 @@ HOST_TOOLS_PROVENANCE_COMPANION_FILES = frozenset(
 HOST_TOOLS_C_ROUTE_COMPANION_FILES = frozenset(
     {".github/workflows/platform-production-recovery-bootstrap-publish.yml"}
 )
+# The P12 installed-generation fixture also verifies the C2 release controller
+# closure. It remains a recovery-bootstrap path on its own and is admitted to
+# the C2 route only beside one of these exact pinned generation source files.
+HOST_TOOLS_C2_CLOSURE_TRIGGER_FILES = frozenset(
+    {
+        "platform/tools/platform_release_deploy.sh",
+        "platform/tools/platform_release_systemd_state.py",
+    }
+)
+HOST_TOOLS_C2_TEST_COMPANION_FILES = frozenset(
+    {"platform/tests/test_platform_p12_installed_tools.py"}
+)
 HOST_TOOLS_C_LOCK_COMPANION_PATH = "platform/apps/platform_web/package-lock.json"
 HOST_TOOLS_C_LOCK_COMPANION_FILES = frozenset(
     {HOST_TOOLS_C_LOCK_COMPANION_PATH}
@@ -708,9 +720,10 @@ def _is_candidate_packaging_only(files: Sequence[str]) -> bool:
 
 
 def _is_host_tools_provisioning_only(files: Sequence[str]) -> bool:
-    """Recognize C sources, docs, and the exact publisher/lock companions."""
+    """Recognize C sources, docs, and exact publisher/lock/test companions."""
 
     files = route_files_without_root_guide(files)
+    has_c2_closure_trigger = any(path in HOST_TOOLS_C2_CLOSURE_TRIGGER_FILES for path in files)
     # Runtime-sensitive helpers stay on the deployable route when changed on
     # their own. They are source-only in C only alongside an immutable C
     # recovery/controller entry point that packages and executes that code.
@@ -744,6 +757,7 @@ def _is_host_tools_provisioning_only(files: Sequence[str]) -> bool:
         and all(
             path in HOST_TOOLS_PROVISIONING_FILES
             or path in HOST_TOOLS_C_ROUTE_COMPANION_FILES
+            or (has_c2_closure_trigger and path in HOST_TOOLS_C2_TEST_COMPANION_FILES)
             or path in HOST_TOOLS_C_LOCK_COMPANION_FILES
             or path.startswith(DOCS_PREFIX)
             for path in files
@@ -755,6 +769,11 @@ def _is_host_tools_c_bootstrap_only(files: Sequence[str]) -> bool:
     """Keep the publisher's recovery route for wholly recovery-only ranges."""
 
     files = route_files_without_root_guide(files)
+    has_c2_closure_trigger = any(path in HOST_TOOLS_C2_CLOSURE_TRIGGER_FILES for path in files)
+    has_c2_test_companion = (
+        has_c2_closure_trigger
+        and any(path in HOST_TOOLS_C2_TEST_COMPANION_FILES for path in files)
+    )
     recovery_publisher_only = bool(
         any(path in HOST_TOOLS_C_ROUTE_COMPANION_FILES for path in files)
         and _is_recovery_bootstrap_only(files)
@@ -765,6 +784,7 @@ def _is_host_tools_c_bootstrap_only(files: Sequence[str]) -> bool:
         and all(
             path in HOST_TOOLS_PROVISIONING_FILES
             or path in HOST_TOOLS_C_ROUTE_COMPANION_FILES
+            or (has_c2_test_companion and path in HOST_TOOLS_C2_TEST_COMPANION_FILES)
             or path in HOST_TOOLS_C_LOCK_COMPANION_FILES
             or path.startswith(DOCS_PREFIX)
             for path in files

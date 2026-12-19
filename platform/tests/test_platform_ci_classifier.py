@@ -23,6 +23,8 @@ from tools.platform_ci_classifier import (
     CANDIDATE_PACKAGING_FILES,
     CANDIDATE_PACKAGING_REASON,
     HOST_TOOLS_C_ROUTE_COMPANION_FILES,
+    HOST_TOOLS_C2_CLOSURE_TRIGGER_FILES,
+    HOST_TOOLS_C2_TEST_COMPANION_FILES,
     HOST_TOOLS_C_LOCK_COMPANION_FILES,
     HOST_TOOLS_C_LOCK_COMPANION_PATH,
     HOST_TOOLS_PROVISIONING_FILES,
@@ -821,6 +823,20 @@ class PlatformCiClassifierTests(unittest.TestCase):
         self.assertEqual(
             HOST_TOOLS_C_ROUTE_COMPANION_FILES, {publisher_companion}
         )
+        p12_installed_tools_test = "platform/tests/test_platform_p12_installed_tools.py"
+        self.assertEqual(HOST_TOOLS_C2_TEST_COMPANION_FILES, {p12_installed_tools_test})
+        self.assertEqual(
+            HOST_TOOLS_C2_CLOSURE_TRIGGER_FILES,
+            {
+                "platform/tools/platform_release_deploy.sh",
+                "platform/tools/platform_release_systemd_state.py",
+            },
+        )
+        pin = json.loads(
+            (REPO_ROOT / "platform/contracts/host_tools_pin.json").read_text(encoding="ascii")
+        )
+        pinned_source_paths = {item["path"] for item in pin["closure"]}
+        self.assertTrue(HOST_TOOLS_C2_CLOSURE_TRIGGER_FILES <= pinned_source_paths)
         self.assertNotIn(publisher_companion, HOST_TOOLS_PROVISIONING_FILES)
         self.assertNotIn(lock_companion, HOST_TOOLS_PROVISIONING_FILES)
         self.assertFalse(_is_host_tools_provisioning_only([
@@ -963,6 +979,124 @@ class PlatformCiClassifierTests(unittest.TestCase):
         self.assertFalse(actual_c32_manifest["deployable"])
         self.assertFalse(actual_c32_manifest["fallback"])
         validate_manifest(actual_c32_manifest, expected_target_sha=self.TARGET_SHA)
+
+        p12_c2_range = [
+            *sorted(HOST_TOOLS_C2_CLOSURE_TRIGGER_FILES),
+            p12_installed_tools_test,
+            "platform/tools/platform_ci_classifier.py",
+            "platform/tests/test_platform_ci_classifier.py",
+            "platform/docs/test-suite-governance.md",
+        ]
+        p12_c2_manifest = classify(
+            p12_c2_range,
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        self.assertTrue(_is_host_tools_provisioning_only(p12_c2_range))
+        self.assertTrue(_is_host_tools_c_bootstrap_only(p12_c2_range))
+        self.assertEqual(p12_c2_manifest["reason"], CANDIDATE_PACKAGING_REASON)
+        self.assertEqual(p12_c2_manifest["expected_gates"], list(FULL_GATE_IDS))
+        self.assertFalse(p12_c2_manifest["deployable"])
+        self.assertFalse(p12_c2_manifest["fallback"])
+
+        p12_alone = classify(
+            [p12_installed_tools_test],
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        self.assertFalse(_is_host_tools_provisioning_only([p12_installed_tools_test]))
+        self.assertFalse(_is_host_tools_c_bootstrap_only([p12_installed_tools_test]))
+        self.assertTrue(_is_recovery_bootstrap_only([p12_installed_tools_test]))
+        self.assertEqual(p12_alone["reason"], RECOVERY_BOOTSTRAP_REASON)
+        self.assertFalse(p12_alone["deployable"])
+
+        p12_with_neighboring_tool_test = [
+            p12_installed_tools_test,
+            "platform/tests/test_platform_host_tools_bundle.py",
+        ]
+        neighboring_test_route = classify(
+            p12_with_neighboring_tool_test,
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        self.assertFalse(_is_host_tools_c_bootstrap_only(p12_with_neighboring_tool_test))
+        self.assertEqual(neighboring_test_route["reason"], RECOVERY_BOOTSTRAP_REASON)
+        self.assertFalse(neighboring_test_route["deployable"])
+
+        p12_with_other_test = [
+            p12_installed_tools_test,
+            "platform/tests/test_platform_task_scratch.py",
+        ]
+        other_test_route = classify(
+            p12_with_other_test,
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        self.assertFalse(_is_host_tools_c_bootstrap_only(p12_with_other_test))
+        self.assertTrue(other_test_route["deployable"])
+        self.assertFalse(other_test_route["fallback"])
+
+        p12_c2_unknown = classify(
+            [*p12_c2_range, "unreviewed/controller.yml"],
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        self.assertFalse(
+            _is_host_tools_c_bootstrap_only(
+                [*p12_c2_range, "unreviewed/controller.yml"]
+            )
+        )
+        self.assertTrue(p12_c2_unknown["fallback"])
+        self.assertFalse(p12_c2_unknown["deployable"])
+
+        app_package_path = "platform/apps/platform_web/package.json"
+        p12_c2_app = classify(
+            [*p12_c2_range, app_package_path],
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        app_package_only = classify(
+            [app_package_path],
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        self.assertFalse(
+            _is_host_tools_c_bootstrap_only(
+                [*p12_c2_range, app_package_path]
+            )
+        )
+        self.assertTrue(p12_c2_app["deployable"])
+        self.assertEqual(p12_c2_app["runtime_sensitive"], app_package_only["runtime_sensitive"])
+        self.assertFalse(p12_c2_app["runtime_sensitive"])
+
+        runtime_sensitive_app_path = (
+            "platform/apps/platform_web/tests/support/live-engine-preflight.cjs"
+        )
+        p12_c2_runtime_sensitive_app = classify(
+            [*p12_c2_range, runtime_sensitive_app_path],
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        runtime_sensitive_app_only = classify(
+            [runtime_sensitive_app_path],
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        self.assertTrue(p12_c2_runtime_sensitive_app["deployable"])
+        self.assertEqual(
+            p12_c2_runtime_sensitive_app["runtime_sensitive"],
+            runtime_sensitive_app_only["runtime_sensitive"],
+        )
+        self.assertTrue(p12_c2_runtime_sensitive_app["runtime_sensitive"])
 
         c22_recovery_overlap = (
             "platform/tools/platform_deploy_smoke_impl.py",

@@ -1088,7 +1088,8 @@ run_systemctl() {
 
 run_health_monitor_admission() {
   if ! /usr/bin/python3 -I -B "$SYSTEMD_STATE_TOOL" \
-    health-monitor-deploy-admission --timeout "$HEALTH_MONITOR_RUN_TIMEOUT_SECONDS" \
+    health-monitor-deploy-admission --systemctl "$SYSTEMCTL_BIN" \
+    --timeout "$HEALTH_MONITOR_RUN_TIMEOUT_SECONDS" \
     >/dev/null 2>/dev/null; then
     report_candidate_gate_failure health_monitor admission_state
     return 1
@@ -1098,7 +1099,8 @@ run_health_monitor_admission() {
 run_health_monitor_preopen() {
   local baseline action
   if ! baseline="$(/usr/bin/python3 -I -B "$SYSTEMD_STATE_TOOL" \
-    health-monitor-deploy-baseline --timeout "$HEALTH_MONITOR_PREOPEN_WAIT_SECONDS" \
+    health-monitor-deploy-baseline --systemctl "$SYSTEMCTL_BIN" \
+    --timeout "$HEALTH_MONITOR_PREOPEN_WAIT_SECONDS" \
     2>/dev/null)"; then
     report_candidate_gate_failure health_monitor preopen_baseline
     return 1
@@ -1158,7 +1160,8 @@ print(value["action"])
     return 1
   fi
   if ! /usr/bin/python3 -I -B "$SYSTEMD_STATE_TOOL" \
-    verify-health-monitor-deploy-success --baseline "$baseline" \
+    verify-health-monitor-deploy-success --systemctl "$SYSTEMCTL_BIN" \
+    --baseline "$baseline" \
     --timeout "$HEALTH_MONITOR_RUN_TIMEOUT_SECONDS" \
     >/dev/null 2>/dev/null; then
     report_candidate_gate_failure health_monitor preopen_proof
