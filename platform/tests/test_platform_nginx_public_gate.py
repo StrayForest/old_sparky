@@ -1080,17 +1080,34 @@ http {
 
         missing_closing_intent = dict(opened)
         del missing_closing_intent["closing_intent_sha256"]
+        closing_intent_error = "Opened public gate closing-intent digest is malformed"
         with (
-            mock.patch.object(MODULE, "_read_regular", return_value=(MODULE._json_bytes(missing_closing_intent), fake_stat)),
-            self.assertRaisesRegex(MODULE.GateError, "fields are incomplete"),
+            mock.patch.object(
+                MODULE, "_read_regular",
+                return_value=(MODULE._json_bytes(missing_closing_intent), fake_stat),
+            ),
+            self.assertRaisesRegex(
+                MODULE.GateError,
+                r"\AOpened public gate closing-intent digest is malformed\Z",
+            ) as missing_error,
         ):
             MODULE._load_receipt(Path("/private/receipt"))
+        self.assertEqual(missing_error.exception.args, (closing_intent_error,))
+        self.assertEqual(str(missing_error.exception), closing_intent_error)
         malformed_closing_intent = dict(opened, closing_intent_sha256="A" * 64)
         with (
-            mock.patch.object(MODULE, "_read_regular", return_value=(MODULE._json_bytes(malformed_closing_intent), fake_stat)),
-            self.assertRaisesRegex(MODULE.GateError, "closing-intent digest is malformed"),
+            mock.patch.object(
+                MODULE, "_read_regular",
+                return_value=(MODULE._json_bytes(malformed_closing_intent), fake_stat),
+            ),
+            self.assertRaisesRegex(
+                MODULE.GateError,
+                r"\AOpened public gate closing-intent digest is malformed\Z",
+            ) as malformed_error,
         ):
             MODULE._load_receipt(Path("/private/receipt"))
+        self.assertEqual(malformed_error.exception.args, (closing_intent_error,))
+        self.assertEqual(str(malformed_error.exception), closing_intent_error)
 
     def test_open_requires_exact_persisted_host_proof_and_every_true_check(self) -> None:
         self.assertIs(MODULE._unit_config_policy_argument(None), False)
