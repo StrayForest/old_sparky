@@ -13,6 +13,9 @@ const expiredBearerCode = "EXPIREDBEARER26";
 const revokedBearerCode = "REVOKEDBEARER26";
 const wrongBearerCode = "WRONGBEARER26";
 const privateBearerInactiveCookie = "private-bearer-inactive=1";
+const privateBearerActiveCookieName = "private-bearer-active";
+const privateBearerActiveCookieValue = "1";
+const privateBearerActiveCookie = `${privateBearerActiveCookieName}=${privateBearerActiveCookieValue}`;
 const actorUserId = "user-actor";
 const apiRequests: string[] = [];
 const workspaceRequests: Array<{
@@ -99,7 +102,8 @@ test.beforeAll(async () => {
             inviteCode,
             workspaceView: url.searchParams.get("workspace_view") ?? "bracket"
           });
-          const bearerStatus = privateBearerStatus(inviteCode);
+          const activePrivateMember = request.headers.cookie?.includes(privateBearerActiveCookie) ?? false;
+          const bearerStatus = privateBearerStatus(inviteCode, activePrivateMember);
           if (bearerStatus !== null) {
             bearerResponseStatuses.push({ code: inviteCode, status: bearerStatus });
             respondJson(response, bearerStatus, { detail: "Private tournament access denied." });
@@ -118,7 +122,8 @@ test.beforeAll(async () => {
           hasTestCookie,
           url.searchParams.get("include_current_user") !== "false",
           inviteCode,
-          request.headers.cookie?.includes(privateBearerInactiveCookie) ?? false
+          request.headers.cookie?.includes(privateBearerInactiveCookie) ?? false,
+          request.headers.cookie?.includes(privateBearerActiveCookie) ?? false
         ));
       } finally {
         workspaceInFlight -= 1;
@@ -346,6 +351,68 @@ test("registered detail uses compact workspace state and ready vote avoids full 
   await expect.poll(() => participantRequests).toEqual([]);
   await expect.poll(() => usersMeRequests).toBe(0);
   await expect.poll(() => csrfRequests).toBe(1);
+  await expectNoHorizontalOverflow(page);
+});
+
+test("active private members use the exact query-free bracket route", async ({ page }) => {
+  await blockNextRoutePrefetch(page);
+  await page.context().addCookies([{
+    name: "deadlock_platform_session",
+    value: "private-bearer-session",
+    url: webBaseUrl
+  }, {
+    name: "lean-detail-smoke",
+    value: "1",
+    url: webBaseUrl
+  }, {
+    name: privateBearerActiveCookieName,
+    value: privateBearerActiveCookieValue,
+    url: webBaseUrl
+  }]);
+
+  const memberBracketPath = `/tournaments/${privateBearerSlug}/bracket`;
+  const detailResponse = await page.goto(
+    `/tournaments/${privateBearerSlug}?invite_code=${privateBearerCode}`
+  );
+  expect(detailResponse?.status()).toBe(200);
+  const registrationButton = page.getByRole("button", { name: "Отменить регистрацию" });
+  await expect(registrationButton).toBeVisible();
+  await expect.poll(() => safeBearerWorkspaceSnapshot()).toEqual([{
+    slug: privateBearerSlug,
+    inviteCodePresented: true,
+    workspaceView: "detail"
+  }]);
+  await expect.poll(() => safeBearerStatusSnapshot()).toEqual([{ inviteCodePresented: true, status: 200 }]);
+  await waitForWorkspaceQuiescence(page, registrationButton);
+
+  const bracketLink = page.locator("a.bracket-open-link");
+  await expect(bracketLink).toBeVisible();
+  await expect(bracketLink).toHaveAttribute("href", memberBracketPath);
+  await expect(bracketLink).not.toHaveAttribute("aria-disabled", "true");
+  await bracketLink.click();
+  await expect(page).toHaveURL(`${webBaseUrl}${memberBracketPath}`);
+  await expect(page.getByTestId("bracket-match")).toHaveCount(1);
+  await expect(page.locator("[data-testid='bracket-match'] input")).toHaveCount(0);
+  await expect(page.locator("[data-testid='bracket-match'] button")).toHaveCount(0);
+  await expect.poll(() => safeBearerWorkspaceSnapshot()).toEqual([
+    {
+      slug: privateBearerSlug,
+      inviteCodePresented: true,
+      workspaceView: "detail"
+    },
+    {
+      slug: privateBearerSlug,
+      inviteCodePresented: false,
+      workspaceView: "bracket"
+    }
+  ]);
+  await expect.poll(() => safeBearerStatusSnapshot()).toEqual([
+    { inviteCodePresented: true, status: 200 },
+    { inviteCodePresented: false, status: 200 }
+  ]);
+  await waitForWorkspaceQuiescence(page, page.getByTestId("bracket-match"), { lifecycle: false });
+  expect(apiRequests.join("\n")).not.toContain(privateBearerCode);
+  expect(inviteClaimRequests).toBe(0);
   await expectNoHorizontalOverflow(page);
 });
 
@@ -700,15 +767,33 @@ async function expectBearerWorkspaceRequests(
   expect(actual()).toEqual(expected);
 }
 
+function safeBearerWorkspaceSnapshot() {
+  return bearerWorkspaceRequests.map(({ slug, inviteCode, workspaceView }) => ({
+    slug,
+    inviteCodePresented: inviteCode !== null,
+    workspaceView
+  }));
+}
+
+function safeBearerStatusSnapshot() {
+  return bearerResponseStatuses.map(({ code, status }) => ({
+    inviteCodePresented: code !== null,
+    status
+  }));
+}
+
 function workspacePayload(
   slug: string,
   authenticated: boolean,
   includeCurrentUser: boolean,
   inviteCode: string | null = null,
-  inactiveParticipant = false
+  inactiveParticipant = false,
+  activePrivateMember = false
 ) {
   const isReady = slug === readyTournamentSlug;
-  const isPrivateBearer = slug === privateBearerSlug && inviteCode === privateBearerCode;
+  const isPrivateTournament = slug === privateBearerSlug;
+  const isPrivateBearer = isPrivateTournament && inviteCode === privateBearerCode;
+  const isPrivateWorkspaceVisible = isPrivateBearer || (isPrivateTournament && activePrivateMember);
   const currentUser = authenticated && includeCurrentUser ? platformUser() : null;
   type WorkspaceTournamentFixture = Pick<
     PlatformTournament,
@@ -723,15 +808,15 @@ function workspacePayload(
     slug,
     name: isReady ? "Lean Ready Cup" : "Lean Detail Cup",
     description: "Lean tournament detail smoke tournament.",
-    visibility: isPrivateBearer ? "private" : "public",
+    visibility: isPrivateTournament ? "private" : "public",
     status: isReady ? "registration_closed" : "registration_open",
     format_slug: "solo",
     organizer_user_id: "user-organizer",
     organizer_display_name: "Roster Organizer",
     participant_count: 26,
     max_participants: 64,
-    current_user_participant_status: isPrivateBearer
-      ? (inactiveParticipant ? "withdrawn" : null)
+    current_user_participant_status: isPrivateTournament
+      ? (inactiveParticipant ? "withdrawn" : activePrivateMember ? "registered" : null)
       : authenticated ? "registered" : null,
     starts_at: "2026-07-20T18:00:00Z",
     registration_closes_at: "2026-07-20T16:00:00Z",
@@ -739,9 +824,9 @@ function workspacePayload(
     ready_check_ends_at: "2026-07-20T16:20:00Z",
     captain_selection_starts_at: "2026-07-20T16:30:00Z",
     allowed_ranks: ["r1", "r2"],
-    invite_code: isPrivateBearer ? privateBearerCode : null
+    invite_code: isPrivateBearer && !activePrivateMember ? privateBearerCode : null
   };
-  const bracket = isPrivateBearer ? {
+  const bracket = isPrivateWorkspaceVisible ? {
     tournament_id: `t_${slug}`,
     tournament_status: "in_progress",
     status: "ready",
@@ -798,7 +883,10 @@ function workspacePayload(
   };
 }
 
-function privateBearerStatus(inviteCode: string | null): number | null {
+function privateBearerStatus(inviteCode: string | null, activePrivateMember = false): number | null {
+  if (activePrivateMember) {
+    return null;
+  }
   if (inviteCode === privateBearerCode) {
     return null;
   }

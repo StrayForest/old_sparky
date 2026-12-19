@@ -300,9 +300,12 @@ test("live player completes the accelerated tournament journey through visible c
     await expect(playerPage.getByText("Моя команда", { exact: true })).toBeVisible();
     const bracketPath = `/tournaments/${encodeURIComponent(tournamentSlug)}/bracket`;
     const bracketRoute = `${origin}${bracketPath}`;
-    const playerBracketHref = `${bracketPath}?invite_code=${encodeURIComponent(normalizedInviteCode)}`;
+    // The active player has membership; the workspace intentionally omits the
+    // supplied bearer code and exposes the member-only path without a query.
+    const playerBracketHref = bracketPath;
     const openBracketLink = playerPage.locator(`a[href="${playerBracketHref}"]`);
     await expect(openBracketLink).toBeVisible();
+    await expect(openBracketLink).toHaveAttribute("href", playerBracketHref);
     await expect(openBracketLink).not.toHaveAttribute("aria-disabled", "true");
     let organizerPage: import("@playwright/test").Page = await organizerContext.newPage();
     // Install before bracket navigation so every timer on this page belongs to
@@ -825,6 +828,9 @@ async function assertManualBracketRefresh(
     await navigatePageAfterPendingPostFetches(
       playerPage,
       (timeout) => playerPage.reload({ timeout }),
+    );
+    await expect(playerPage).toHaveURL(
+      `${origin}/tournaments/${encodeURIComponent(slug)}/bracket`,
     );
     await expect(playerPage.getByTestId("bracket-shell")).toBeVisible();
     const expectedScheduledAt = Date.parse(scheduledAt);

@@ -1231,6 +1231,8 @@ test("live UserQA keeps authenticated source pages and uses visible Next navigat
   expect(journey).toContain("const bracketReadPage = await playerContext.newPage();");
   expect(journey).toContain("bracketReadPage.goto(tournamentDetailUrl, { timeout })");
   expect(journey).toContain("playerPage = bracketReadPage;");
+  expect(journey).toContain("const playerBracketHref = bracketPath;");
+  expect(journey).not.toContain('const playerBracketHref = `${bracketPath}?invite_code=');
   const deterministicRandomPatch = journey.indexOf(
     "playerContext.addInitScript(() => { Math.random = () => 0; })",
   );
@@ -1247,8 +1249,9 @@ test("live UserQA keeps authenticated source pages and uses visible Next navigat
   expect(journey).toContain("const refreshedOrganizerPage = await organizerContext.newPage();");
   expect(journey).not.toContain("organizerPage.reload(");
   expect(journey.match(/playerPage\.reload\(/gu)).toHaveLength(1);
-  expect(journey.slice(journey.indexOf("async function assertManualBracketRefresh")))
-    .toContain("playerPage.reload({ timeout })");
+  const manualBracketRefresh = journey.slice(journey.indexOf("async function assertManualBracketRefresh"));
+  expect(manualBracketRefresh).toContain("playerPage.reload({ timeout })");
+  expect(manualBracketRefresh).toContain("`${origin}/tournaments/${encodeURIComponent(slug)}/bracket`");
 });
 
 test("tournament creation serializes submit and invite-code async state", () => {
