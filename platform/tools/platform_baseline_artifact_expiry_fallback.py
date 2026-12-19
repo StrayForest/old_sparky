@@ -529,6 +529,8 @@ def _main() -> int:
                     or active.get("pending_operation") is not False
                     or args.archive is not None or args.origins_json is not None):
                 _fail("active_E_identity_not_pinned")
+            if args.github_output is None:
+                _fail("expired_fallback_invocation_invalid")
         else:
             if args.archive is None or args.origins_json is None or args.github_output is not None:
                 _fail("expired_fallback_invocation_invalid")

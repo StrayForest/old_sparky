@@ -5,6 +5,8 @@
 - Last reviewed: 2026-12-19
 
 The executable registry at `platform/tools/platform_verify.py` is the single source of truth for verification ownership, commands, environment requirements and CI membership. Use `list --json` when tooling needs the machine-readable registry. The trusted local pre-push and pre-merge tools validate source/base identity, installed metadata and read-only production compatibility; they do not execute candidate code or run tests. For production-bound source, the exact-SHA `Platform security and build` workflow is the complete suite authority consumed by AUTO and deployment. Do not run a duplicate local full suite or repeat an already successful exact-SHA gate without changed inputs or a failed gate that requires repair. Focused local checks remain available for distinct diagnostics. See the [release pre-push procedure](development-guide.md#release-pre-push-publication) for its metadata and compatibility checks. This document owns architecture and placement rules, not tool arguments.
+The two expired-E fallback CLI modes are guarded in `verification-contract`;
+active identity requires output handoff, while archive/origins mode forbids it.
 For shared-filesystem inventory, resource checks and task-artifact cleanup, follow the [agent work protocol](agent-token-efficiency.md) and [storage-retention runbook](operator-storage-retention-runbook.md). Hosted CI is authoritative; never use broad cleanup globs.
 
 For a local change-impact plan, run from `platform/`:

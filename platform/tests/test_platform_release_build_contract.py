@@ -533,11 +533,74 @@ class PlatformReleaseBuildContractTests(unittest.TestCase):
 
     def test_expired_E_fallback_is_shared_by_both_acceptance_consumers(self) -> None:
         workflow = (REPO_ROOT / ".github/workflows/platform-production-deploy.yml").read_text(encoding="utf-8")
-        self.assertIn("--active-json \"$ACTIVE_BASELINE_JSON\"", workflow)
-        self.assertIn("--archive", workflow)
-        self.assertIn("--origins-json", workflow)
-        self.assertIn("if role == \"baseline\" and value.get(\"expired\") is True:", workflow)
-        self.assertIn("original_E_expiry_metadata_invalid", (TOOLS_DIR / "platform_baseline_artifact_expiry_fallback.py").read_text(encoding="utf-8"))
+        materializer = (
+            TOOLS_DIR / "platform_candidate_baseline_materializer.sh"
+        ).read_text(encoding="utf-8")
+        fallback = (
+            TOOLS_DIR / "platform_baseline_artifact_expiry_fallback.py"
+        ).read_text(encoding="utf-8")
+        sealer = workflow_job(workflow, "seal-candidate-acceptance-inputs")
+        target = workflow_job(workflow, "target-candidate-acceptance")
+        baseline = workflow_job(workflow, "baseline-candidate-acceptance")
+        baseline_identity = baseline.split(
+            "      - name: Revalidate original GitHub release artifact identities\n", 1
+        )[1].split("      - name:", 1)[0]
+
+        self.assertIn(
+            '"$GITHUB_WORKSPACE/target-source/platform/tools/platform_baseline_artifact_expiry_fallback.py"',
+            materializer,
+        )
+        self.assertIn('--active-json "$ACTIVE_BASELINE_JSON"', materializer)
+        self.assertIn('if [[ "$expected_size" == expired ]]; then', materializer)
+        self.assertIn('value.get("expired") is True', materializer)
+        self.assertIn('value.get("expired") is not False', materializer)
+        self.assertIn(
+            'if [[ "$baseline_p9" == true || "$baseline_deploy_incident" == true '
+            '|| "$baseline_f39" == true || "$baseline_e61" == true ]]; then',
+            materializer,
+        )
+        self.assertIn(
+            "Exact attested predecessor baseline artifact metadata became unavailable.",
+            materializer,
+        )
+        self.assertIn('if role == "baseline" and artifact_id == int("15339066072"):', baseline_identity)
+        self.assertIn('if role == "baseline" and value.get("expired") is True:', baseline_identity)
+        self.assertIn('fail(role_code, "artifact_expired_or_unknown")', baseline_identity)
+        self.assertIn("--archive", baseline_identity)
+        self.assertIn("--origins-json", baseline_identity)
+        self.assertIn(
+            "original_E_expiry_metadata_invalid",
+            fallback,
+        )
+
+        self.assertIn(
+            "BASELINE_ARCHIVE: ${{ steps.baseline_artifact.outputs.baseline_archive_path }}",
+            sealer,
+        )
+        self.assertIn(
+            "handoff_artifact_id: ${{ steps.publish_acceptance_inputs.outputs.artifact-id }}",
+            sealer,
+        )
+        self.assertIn(
+            "handoff_artifact_digest: ${{ steps.publish_acceptance_inputs.outputs.artifact-digest }}",
+            sealer,
+        )
+        self.assertIn(
+            "archive_origins_json: ${{ steps.seal_acceptance_inputs.outputs.archive_origins_json }}",
+            sealer,
+        )
+        for consumer in (target, baseline):
+            for binding in (
+                "- seal-candidate-acceptance-inputs",
+                "INPUT_ARTIFACT_ID: ${{ needs.seal-candidate-acceptance-inputs.outputs.handoff_artifact_id }}",
+                "INPUT_ARTIFACT_DIGEST: ${{ needs.seal-candidate-acceptance-inputs.outputs.handoff_artifact_digest }}",
+                "CANDIDATE_ARTIFACT_ID: ${{ needs.seal-candidate-acceptance-inputs.outputs.candidate_artifact_id }}",
+                "CANDIDATE_ARTIFACT_DIGEST: ${{ needs.seal-candidate-acceptance-inputs.outputs."
+                "candidate_artifact_digest }}",
+                "EXPECTED_ARCHIVE_ORIGINS_JSON: ${{ needs.seal-candidate-acceptance-inputs.outputs."
+                "archive_origins_json }}",
+            ):
+                self.assertIn(binding, consumer)
 
     def test_expired_E_fallback_second_consumer_cli_requires_exact_handoff(self) -> None:
         candidate_sha = "ef0fdce0decc0bbcda14525dc77384a5ae177b32"

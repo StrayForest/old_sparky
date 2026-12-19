@@ -2982,6 +2982,126 @@ def host_tools_candidate_workflow_issues(workflow_text: str | None = None) -> li
     return issues
 
 
+def expired_e_fallback_consumer_issues(
+    *,
+    workflow_text: str | None = None,
+    materializer_text: str | None = None,
+    fallback_text: str | None = None,
+) -> list[str]:
+    """Keep both expired-E consumers on their exact CLI handoff modes."""
+
+    try:
+        if workflow_text is None:
+            workflow_text = (WORKFLOW_ROOT / "platform-production-deploy.yml").read_text(
+                encoding="utf-8"
+            )
+        if materializer_text is None:
+            materializer_text = (
+                PLATFORM_ROOT / "tools/platform_candidate_baseline_materializer.sh"
+            ).read_text(encoding="utf-8")
+        if fallback_text is None:
+            fallback_text = (
+                PLATFORM_ROOT / "tools/platform_baseline_artifact_expiry_fallback.py"
+            ).read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return ["expired E fallback consumer sources are unavailable"]
+
+    issues: list[str] = []
+    materializer_invocation = (
+        '  /usr/bin/python3 -I -B "$GITHUB_WORKSPACE/target-source/platform/tools/'
+        'platform_baseline_artifact_expiry_fallback.py" \\\n'
+        '    --root "$root/expired-E-fallback" --active-json "$ACTIVE_BASELINE_JSON" '
+        '--github-output "$GITHUB_OUTPUT"'
+    )
+    materializer_call_count = materializer_text.count(
+        "platform_baseline_artifact_expiry_fallback.py"
+    )
+    if (
+        materializer_call_count != 3
+        or materializer_text.count(materializer_invocation) != materializer_call_count
+    ):
+        issues.append(
+            "expired E materializer must bind all three fallback calls to active identity outputs"
+        )
+
+    sealer = _workflow_job_block(workflow_text, "seal-candidate-acceptance-inputs")
+    materializer_step = next(
+        (
+            step
+            for step in _workflow_step_blocks(sealer)
+            if "name: Authenticate and materialize the original active baseline artifact"
+            in step
+        ),
+        "",
+    )
+    if (
+        not materializer_step
+        or "platform_candidate_baseline_materializer.sh" not in materializer_step
+        or "ACTIVE_BASELINE_JSON:" not in materializer_step
+    ):
+        issues.append(
+            "expired E active-identity consumer must invoke the bound baseline materializer"
+        )
+
+    baseline_job = _workflow_job_block(workflow_text, "baseline-candidate-acceptance")
+    identity_step = next(
+        (
+            step
+            for step in _workflow_step_blocks(baseline_job)
+            if "name: Revalidate original GitHub release artifact identities" in step
+        ),
+        "",
+    )
+    identity_requirements = (
+        "ARCHIVE_ORIGINS: ${{ steps.handoff.outputs.origins_json }}",
+        "BASELINE_ARCHIVE: ${{ steps.handoff.outputs.baseline_archive_path }}",
+        'helper = Path("target-source/platform/tools/platform_baseline_artifact_expiry_fallback.py").resolve()',
+        '["/usr/bin/python3", str(helper), "--root",',
+        '"--archive", os.environ["BASELINE_ARCHIVE"], "--origins-json", origins_json',
+        'if role == "baseline" and artifact_id == int("15339066072"):',
+        'if role == "baseline" and value.get("expired") is True:',
+        "verify_pinned_expiry_chain(role_code, sys.argv[1])",
+    )
+    if (
+        not identity_step
+        or any(requirement not in identity_step for requirement in identity_requirements)
+        or identity_step.count("verify_pinned_expiry_chain(role_code, sys.argv[1])") != 2
+        or '"--github-output"' in identity_step
+    ):
+        issues.append(
+            "expired E archive consumer must retain its exact archive-and-origins mode"
+        )
+
+    active_branch = fallback_text.split("if args.active_json is not None:", 1)
+    if len(active_branch) != 2:
+        active_mode = ""
+        archive_mode = ""
+    else:
+        modes = active_branch[1].split("\n        else:\n", 1)
+        active_mode = modes[0]
+        archive_mode = modes[1].split("\n        result = verify_expired_fallback", 1)[0] if len(modes) == 2 else ""
+    output_bindings = (
+        '("baseline_archive_path", result["archive_path"])',
+        '("baseline_archive_sha256", E_INNER)',
+        '("baseline_outer_artifact_id", E_ARTIFACT)',
+        '("baseline_outer_artifact_digest", E_OUTER)',
+        '("baseline_run_id", E_RUN)',
+        '("baseline_run_attempt", E_ATTEMPT)',
+        '("source_sha", E_SHA)',
+        '("release_slug", E_SLUG)',
+        '("release_json_sha256", E_RELEASE_JSON)',
+    )
+    if (
+        "if args.github_output is None:" not in active_mode
+        or "args.archive is not None or args.origins_json is not None" not in active_mode
+        or "args.archive is None or args.origins_json is None or args.github_output is not None"
+        not in archive_mode
+        or any(binding not in fallback_text for binding in output_bindings)
+    ):
+        issues.append("expired E fallback CLI must keep its two closed output modes")
+    return issues
+
+
 def collect_issues() -> list[str]:
     workflow_size_issues = workflow_yaml_size_issues()
     if workflow_size_issues:
@@ -2989,6 +3109,7 @@ def collect_issues() -> list[str]:
 
     issues: list[str] = []
 
+    issues.extend(expired_e_fallback_consumer_issues())
     issues.extend(f"action pin: {issue}" for issue in action_pin_issues())
     issues.extend(workflow_level_permission_issues())
     for workflow_path, workflow_text in _workflow_texts():

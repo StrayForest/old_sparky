@@ -123,6 +123,7 @@ from tools.platform_verify_contract import (
     collect_issues,
     _ci_dependency_issues,
     early_change_order_workflow_issues,
+    expired_e_fallback_consumer_issues,
     extract_gate_invocations,
     host_tools_pin_verification_issues,
     release_runtime_workflow_issues,
@@ -131,6 +132,7 @@ from tools.platform_verify_contract import (
     workflow_level_permission_issues,
     workflow_yaml_size_issues,
 )
+from tools.platform_ci_classifier import classify as classify_ci_route
 
 EXPECTED_LOCAL_CI_EXECUTION_ORDER = (
     "docs",
@@ -3851,6 +3853,171 @@ except lock.VerificationLockError as exc:
         self.assertEqual(ALLOWED_ACTION_OWNERS, frozenset({"actions"}))
         self.assertEqual(action_pin_issues(), [])
         self.assertEqual(workflow_level_permission_issues(), [])
+        repository_root = Path(__file__).resolve().parents[2]
+        deployment_workflow = (
+            repository_root / ".github/workflows/platform-production-deploy.yml"
+        ).read_text(encoding="utf-8")
+        materializer = (
+            repository_root / "platform/tools/platform_candidate_baseline_materializer.sh"
+        ).read_text(encoding="utf-8")
+        fallback_helper = (
+            repository_root / "platform/tools/platform_baseline_artifact_expiry_fallback.py"
+        ).read_text(encoding="utf-8")
+        self.assertEqual(
+            expired_e_fallback_consumer_issues(
+                workflow_text=deployment_workflow,
+                materializer_text=materializer,
+                fallback_text=fallback_helper,
+            ),
+            [],
+        )
+        missing_materializer_output = materializer.replace(
+            ' --github-output "$GITHUB_OUTPUT"', "", 1
+        )
+        self.assertTrue(
+            any(
+                "materializer must bind all three fallback calls" in issue
+                for issue in expired_e_fallback_consumer_issues(
+                    workflow_text=deployment_workflow,
+                    materializer_text=missing_materializer_output,
+                    fallback_text=fallback_helper,
+                )
+            )
+        )
+        missing_archive_origins = deployment_workflow.replace(
+            '"--origins-json", origins_json', '"--active-json", origins_json', 1
+        )
+        self.assertTrue(
+            any(
+                "archive consumer must retain its exact archive-and-origins mode" in issue
+                for issue in expired_e_fallback_consumer_issues(
+                    workflow_text=missing_archive_origins,
+                    materializer_text=materializer,
+                    fallback_text=fallback_helper,
+                )
+            )
+        )
+        missing_active_output_guard = fallback_helper.replace(
+            "            if args.github_output is None:\n", "", 1
+        )
+        self.assertTrue(
+            any(
+                "CLI must keep its two closed output modes" in issue
+                for issue in expired_e_fallback_consumer_issues(
+                    workflow_text=deployment_workflow,
+                    materializer_text=materializer,
+                    fallback_text=missing_active_output_guard,
+                )
+            )
+        )
+        archive_mode_accepts_no_output = fallback_helper.replace(
+            "or args.github_output is not None:", "or args.github_output is False:", 1
+        )
+        self.assertTrue(
+            any(
+                "CLI must keep its two closed output modes" in issue
+                for issue in expired_e_fallback_consumer_issues(
+                    workflow_text=deployment_workflow,
+                    materializer_text=materializer,
+                    fallback_text=archive_mode_accepts_no_output,
+                )
+            )
+        )
+        p3_paths = [
+            "platform/tools/platform_baseline_artifact_expiry_fallback.py",
+            "platform/tools/platform_verify_contract.py",
+            "platform/tests/test_platform_verification_contract.py",
+            "platform/tests/test_platform_release_build_contract.py",
+            "platform/docs/test-suite-governance.md",
+        ]
+        p3_route = classify_ci_route(
+            p3_paths,
+            event="push",
+            target_sha="c" * 40,
+            branch="dev",
+        )
+        self.assertEqual(p3_route["class"], "full")
+        self.assertTrue(p3_route["deployable"])
+        self.assertFalse(p3_route["fallback"])
+
+        fallback_cli = importlib.import_module(
+            "tools.platform_baseline_artifact_expiry_fallback"
+        )
+        active_identity = {
+            "schema": 1,
+            "source_sha": fallback_cli.E_SHA,
+            "release_slug": fallback_cli.E_SLUG,
+            "release_json_sha256": fallback_cli.E_RELEASE_JSON,
+            "current_link_dev": 1,
+            "current_link_ino": 2,
+            "release_dev": 3,
+            "release_ino": 4,
+            "pending_operation": False,
+        }
+        active_json = json.dumps(active_identity, sort_keys=True, separators=(",", ":"))
+        with tempfile.TemporaryDirectory() as temporary_root:
+            output_path = Path(temporary_root) / "github-output"
+            archive_path = Path(temporary_root) / "baseline.tar.gz"
+            valid_argv = [
+                "platform_baseline_artifact_expiry_fallback.py",
+                "--root",
+                str(Path(temporary_root) / "unused-root"),
+                "--active-json",
+                active_json,
+                "--github-output",
+                str(output_path),
+            ]
+            with (
+                patch.object(sys, "argv", valid_argv),
+                patch.object(
+                    fallback_cli,
+                    "verify_expired_fallback",
+                    return_value={"archive_path": str(archive_path)},
+                ) as verify_active,
+                redirect_stdout(io.StringIO()),
+                redirect_stderr(io.StringIO()),
+            ):
+                self.assertEqual(fallback_cli._main(), 0)
+            verify_active.assert_called_once()
+            output_text = output_path.read_text(encoding="utf-8")
+            self.assertCountEqual(
+                output_text.splitlines(),
+                [
+                    f"baseline_archive_path={archive_path}",
+                    f"baseline_archive_sha256={fallback_cli.E_INNER}",
+                    f"baseline_outer_artifact_id={fallback_cli.E_ARTIFACT}",
+                    f"baseline_outer_artifact_digest={fallback_cli.E_OUTER}",
+                    f"baseline_run_id={fallback_cli.E_RUN}",
+                    f"baseline_run_attempt={fallback_cli.E_ATTEMPT}",
+                    f"source_sha={fallback_cli.E_SHA}",
+                    f"release_slug={fallback_cli.E_SLUG}",
+                    f"release_json_sha256={fallback_cli.E_RELEASE_JSON}",
+                ],
+            )
+
+            missing_output_argv = [
+                "platform_baseline_artifact_expiry_fallback.py",
+                "--root",
+                str(Path(temporary_root) / "unused-root"),
+                "--active-json",
+                active_json,
+            ]
+            missing_output_stderr = io.StringIO()
+            with (
+                patch.object(sys, "argv", missing_output_argv),
+                patch.object(fallback_cli, "_api_status") as api_status,
+                patch.object(fallback_cli, "verify_expired_fallback") as verify_missing,
+                redirect_stdout(io.StringIO()),
+                redirect_stderr(missing_output_stderr),
+            ):
+                self.assertEqual(fallback_cli._main(), 1)
+            api_status.assert_not_called()
+            verify_missing.assert_not_called()
+            self.assertIn(
+                "EXPIRED_E_FALLBACK status=blocked reason=expired_fallback_invocation_invalid",
+                missing_output_stderr.getvalue(),
+            )
+
         actionlint_config = (
             Path(__file__).resolve().parents[2] / ".github/actionlint.yaml"
         ).read_text(encoding="utf-8")
