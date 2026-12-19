@@ -10,16 +10,15 @@ belong in the linked owner documents below.
 
 ## Live and pending state
 
-- Production is deployed from source
-  `9ba1ff0dd89f4bcd3dc12f8899d7b6b56f55bc25`, release
-  `gha-50434620524-1-9ba1ff0dd89f`. The exact-SHA Security run
-  `50433008556`, source-bound backup `50434240792` (artifact
-  `17287855596`), AUTO run `50434210890` and Deploy production `50434620524/1`
-  passed. Its validated mode-`deploy` receipt binds the release run and source;
-  `platform-production-deploy` is successful. The active host-tools candidate
-  was skipped; readiness and deploy host-capability checks passed with the
-  separately installed generation recorded below. See the [deployment
-  runbook](deployment-runbook.md) and [read-only active-release
+- The active release is source `f39fc992c2b7279b4debf162111f9e2db16dad27`,
+  slug `gha-50444038280-1-f39fc992c2b7`. Deploy run `50444038280/1` failed
+  during `Run production preflight or deployment`; it produced no accepted
+  actual-deployment receipt or QA authorization. A same-transaction operator
+  resume completed its required guards, and the subsequent read-only active
+  release proof confirms f39 is current, 9ba is previous, no transaction is
+  pending, and systemd and HTTP health checks pass. This host-state proof does
+  not change the failed workflow conclusion or grant deployment/QA credit. See
+  the [deployment runbook](deployment-runbook.md) and [read-only active-release
   verification](read-only-production-readiness.md#post-deployment-active-release-verification).
 - The separately installed shared host-tools generation is
   `5bb288d96229b04415ebce99ecc2f91b137e5fb8`. The host-tools generation and
@@ -54,9 +53,11 @@ belong in the linked owner documents below.
 
 ## QA and cleanup gates
 
-- For source `9ba1ff0dd89f4bcd3dc12f8899d7b6b56f55bc25`, public live launch
-  sanity `50436072593/1` passed. Automatic UserQA parent `50436020575/1` and
-  child `50436608456/1` failed: the fixed `live-user-journey.spec.ts` desktop
+- Source `f39fc992c2b7279b4debf162111f9e2db16dad27` has no accepted workflow
+  deployment receipt and no post-deploy QA credit. The previous source
+  `9ba1ff0dd89f4bcd3dc12f8899d7b6b56f55bc25` had public live launch sanity
+  `50436072593/1` pass. Its automatic UserQA parent `50436020575/1` and child
+  `50436608456/1` failed: the fixed `live-user-journey.spec.ts` desktop
   run completed its one test and one attempt without timing out, but failed at
   the final `live-user CSP/page/request browser failures` assertion. The bound
   v3 evidence records three aborted external Google Ads POST fetches: player

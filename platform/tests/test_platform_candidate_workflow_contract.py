@@ -8,6 +8,7 @@ import io
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -24,6 +25,7 @@ from urllib.parse import urlsplit
 
 from tools import platform_candidate_acceptance as candidate_acceptance
 from tools import platform_host_tools_bundle as host_tools
+from tools import platform_incident_deploy_baseline as incident_baseline
 from tools import platform_p9_predecessor_attestation as p9_attestation
 from tools import platform_p12_predecessor_attestation as p12_attestation
 from tools import platform_p12_sidecar_disposition as p12_disposition
@@ -3580,6 +3582,47 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
         target = _job_block(self.source, "target-candidate-acceptance")
         sealer = _job_block(self.source, "seal-candidate-acceptance-inputs")
         production = _job_block(self.source, "production")
+        production_deploy_step = _named_step_block(
+            production, "Run production preflight or deployment"
+        )
+        deploy_ssh_commands = [
+            line for line in production_deploy_step.splitlines()
+            if "timeout --foreground 2100s ssh" in line
+        ]
+        self.assertEqual(len(deploy_ssh_commands), 1)
+        self.assertIn(
+            '-o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=12 -F "$SSH_DIR/config"',
+            deploy_ssh_commands[0],
+        )
+        self.assertEqual(production_deploy_step.count("production-deploy < \"$input_path\""), 1)
+        self.assertNotIn("for production_try", production_deploy_step)
+        ssh_binary = shutil.which("ssh")
+        self.assertIsNotNone(ssh_binary, "OpenSSH client is required for the local ssh -G contract")
+        with tempfile.TemporaryDirectory() as ssh_temp:
+            ssh_config = Path(ssh_temp) / "ssh_config"
+            ssh_config.write_text(
+                "Host *\n  ConnectTimeout 60\n  ServerAliveInterval 2\n  ServerAliveCountMax 1\n",
+                encoding="ascii",
+            )
+            resolved = subprocess.run(
+                [
+                    ssh_binary, "-G", "-o", "ConnectTimeout=10",
+                    "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=12",
+                    "-F", str(ssh_config), "deploy-test@127.0.0.1",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=5,
+            )
+            resolved_options = dict(
+                line.split(maxsplit=1) for line in resolved.stdout.splitlines()
+                if len(line.split(maxsplit=1)) == 2
+            )
+            self.assertEqual(resolved_options["connecttimeout"], "10")
+            self.assertEqual(resolved_options["serveraliveinterval"], "15")
+            self.assertEqual(resolved_options["serveralivecountmax"], "12")
         self.assertIn("needs.host-capability-preflight.result == 'success'", target)
         self.assertNotIn("ACTIVE_BASELINE_JSON", target)
         self.assertIn("ACTIVE_BASELINE_JSON", sealer)
@@ -3760,12 +3803,131 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
         self.assertIn("host-capability-preflight.result == 'success'", sealer)
         self.assertIn("needs.candidate-acceptance.result == 'success'", production)
 
+        f39_host_check = _named_step_block(
+            host_capability, "Verify exact recovered f39 baseline on the live host"
+        )
+        f39_proof_create = _named_step_block(
+            host_capability, "Create exact f39 baseline input proof"
+        )
+        f39_proof_upload = _named_step_block(
+            host_capability, "Publish exact f39 baseline input proof"
+        )
+        f39_proof_verify = _named_step_block(
+            sealer, "Authenticate exact f39 baseline input proof"
+        )
+        for expected in (
+            "inputs.mode == 'deploy'",
+            "github.actor == 'github-actions[bot]'",
+            "steps.active-baseline.outputs.source_sha == 'f39fc992c2b7279b4debf162111f9e2db16dad27'",
+            "steps.active-baseline.outputs.release_slug == 'gha-50444038280-1-f39fc992c2b7",
+        ):
+            self.assertIn(expected, f39_host_check)
+        self.assertIn("sudo -n /usr/bin/python3.12 -I -B", f39_host_check)
+        self.assertIn("--expected-source-sha f39fc992c2b7279b4debf162111f9e2db16dad27", f39_host_check)
+        self.assertIn("--expected-release-slug gha-50444038280-1-f39fc992c2b7", f39_host_check)
+        self.assertIn("--expected-run-id 50444038280 --expected-run-attempt 1", f39_host_check)
+        self.assertIn("ulimit -f 64", f39_host_check)
+        self.assertIn("timeout --signal=TERM --kill-after=2s 45s", f39_host_check)
+        self.assertNotIn("GH_TOKEN", f39_host_check)
+        self.assertNotIn("GITHUB_OUTPUT", f39_host_check)
+        self.assertNotIn("PROD_SSH_KEY", f39_proof_create)
+        self.assertIn("GH_TOKEN: ${{ github.token }}", f39_proof_create)
+        self.assertIn("GITHUB_ACTOR: ${{ github.actor }}", f39_proof_create)
+        self.assertIn("steps.verify_f39_active_baseline_on_host.outcome == 'success'", f39_proof_create)
+        self.assertIn("create-f39-proof", f39_proof_create)
+        self.assertIn("platform-incident-active-baseline-f39-${{ github.run_id }}-${{ github.run_attempt }}", f39_proof_upload)
+        self.assertIn("f39-baseline-input.json", f39_proof_upload)
+        self.assertIn("retention-days: 1", f39_proof_upload)
+        self.assertIn(
+            "f39_baseline_proof_artifact_id: ${{ steps.publish_f39_baseline_proof.outputs.artifact-id }}",
+            host_capability,
+        )
+        self.assertIn(
+            "f39_baseline_proof_artifact_digest: ${{ format('sha256:{0}', steps.publish_f39_baseline_proof.outputs.artifact-digest) }}",
+            host_capability,
+        )
+        for expected in (
+            "inputs.mode == 'deploy'", "github.actor == 'github-actions[bot]'",
+            "needs.host-capability-preflight.outputs.baseline_source_sha == 'f39fc992c2b7279b4debf162111f9e2db16dad27'",
+            "needs.host-capability-preflight.outputs.baseline_release_slug == 'gha-50444038280-1-f39fc992c2b7'",
+            "needs.host-capability-preflight.outputs.f39_baseline_proof_artifact_id",
+            "needs.host-capability-preflight.outputs.f39_baseline_proof_artifact_digest",
+        ):
+            self.assertIn(expected, f39_proof_verify)
+        self.assertIn("verify-f39-proof-artifact", f39_proof_verify)
+        self.assertIn("--artifact-digest \"$F39_BASELINE_PROOF_ARTIFACT_DIGEST\"", f39_proof_verify)
+        self.assertIn(
+            "F39_BASELINE_PROOF_ARTIFACT_ID: ${{ needs.host-capability-preflight.outputs.f39_baseline_proof_artifact_id }}",
+            f39_proof_verify,
+        )
+        self.assertIn(
+            "F39_BASELINE_PROOF_ARTIFACT_DIGEST: ${{ needs.host-capability-preflight.outputs.f39_baseline_proof_artifact_digest }}",
+            f39_proof_verify,
+        )
+        self.assertNotIn("PROD_SSH_KEY", f39_proof_verify)
+        self.assertLess(
+            sealer.index("Authenticate exact f39 baseline input proof"),
+            sealer.index("Authenticate and materialize the original active baseline artifact"),
+        )
+        self.assertIn(
+            "F39_BASELINE_PROOF_AUTHENTICATED: ${{ steps.verify_f39_baseline_proof.outputs.authenticated }}",
+            baseline_artifact,
+        )
+        self.assertIn(
+            "F39_BASELINE_PROOF_SHA256: ${{ steps.verify_f39_baseline_proof.outputs.proof_sha256 }}",
+            baseline_artifact,
+        )
+        self.assertIn('incident.get("actual_deployment_receipt_absent") != "true"', baseline_artifact)
+        self.assertIn("f39_predecessor", baseline_artifact)
+        self.assertIn("f39 incident baseline artifact differs from its authenticated proof", baseline_artifact)
+        self.assertIn("f39 incident baseline archive differs from its authenticated proof", baseline_artifact)
+        self.assertIn("f39 incident baseline RELEASE.json differs from its authenticated proof", baseline_artifact)
+        f39_materialization_branch = baseline_artifact.split(
+            'elif [[ "$baseline_f39" == true ]]; then', 1
+        )[1].split('elif [[ "$baseline_p12" == true ]]; then', 1)[0]
+        self.assertIn('run.get("conclusion") != "failure"', f39_materialization_branch)
+        self.assertIn('"50444038280", "1", "f39fc992c2b7279b4debf162111f9e2db16dad27"', f39_materialization_branch)
+        self.assertIn('"gha-50444038280-1-f39fc992c2b7"', f39_materialization_branch)
+        self.assertNotIn("expired-E-fallback", f39_materialization_branch)
+        self.assertIn('if [[ "$baseline_p9" == true || "$baseline_deploy_incident" == true || "$baseline_f39" == true ]]', baseline_artifact)
+        self.assertIn('if f39_text == "true":', baseline_artifact)
+        self.assertIn('if f39_text == "true":\n                  raise SystemExit("f39 incident baseline artifact is expired")', baseline_artifact)
+        self.assertIn("platform-incident-active-baseline-f39", host_capability)
+        self.assertIn("platform-incident-active-baseline-f39", sealer)
+        deployment_runbook = (REPOSITORY_ROOT / "platform/docs/deployment-runbook.md").read_text(
+            encoding="utf-8"
+        )
+        for expected in (
+            "### Exact f39 recovered-deploy baseline attribution",
+            "50444038280/1",
+            "Run production preflight or deployment",
+            "actual-deployment receipt",
+            "no deploy-success or QA credit",
+            "never manually dispatch production",
+        ):
+            self.assertIn(expected, deployment_runbook)
+
         materializer_match = re.search(
             r"(?ms)^          /usr/bin/python3 - .*?<<'PY'\n(?P<code>.*?)^          PY$",
             baseline_artifact,
         )
         self.assertIsNotNone(materializer_match)
         materializer_code = textwrap.dedent(materializer_match.group("code"))
+        materializer_ast = ast.parse(materializer_code)
+        f39_branch_ast = next(
+            node for node in materializer_ast.body
+            if isinstance(node, ast.If)
+            and any(isinstance(child, ast.Name) and child.id == "is_f39"
+                    for child in ast.walk(node.test))
+        )
+        f39_key_assignment = next(
+            node for node in f39_branch_ast.body
+            if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "incident_keys"
+                    for target in node.targets)
+        )
+        self.assertEqual(ast.literal_eval(f39_key_assignment.value), incident_baseline.F39_INCIDENT_KEYS)
+        self.assertEqual(len(incident_baseline.F39_INCIDENT_KEYS), 51)
         incident_keys = {
             "source_sha", "release_slug", "deploy_run_id", "deploy_run_attempt",
             "failed_job_id", "failed_step", "security_run_id", "security_run_attempt",
@@ -3843,6 +4005,69 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
             )
             + "\n"
         ).encode("ascii")
+        f39_incident_keys = set(incident_baseline.F39_INCIDENT_KEYS)
+        f39_identity = {key: "1" for key in f39_incident_keys}
+        f39_identity.update({
+            "source_sha": "f39fc992c2b7279b4debf162111f9e2db16dad27",
+            "release_slug": "gha-50444038280-1-f39fc992c2b7",
+            "deploy_run_id": "50444038280",
+            "deploy_run_attempt": "1",
+            "failed_job_id": "155649688829",
+            "failed_step": "Run production preflight or deployment",
+            "security_run_id": "50442532009",
+            "security_run_attempt": "1",
+            "classifier_manifest_digest": "a" * 64,
+            "backup_run_id": "50443646828",
+            "backup_run_attempt": "1",
+            "backup_artifact_id": "17291343438",
+            "backup_artifact_digest": "sha256:e09f26d9c7d39fdef81f88c8d9846b440b5e2b8ea34d28474f4216d6c81dffd5",
+            "backup_receipt_sha256": "b" * 64,
+            "autodeploy_run_id": "50443609126",
+            "autodeploy_run_attempt": "1",
+            "release_artifact_id": "17292002078",
+            "release_artifact_digest": "sha256:4513a2bef1959d442c10dfa91c7d87107adfd9f9cfbe310bbcba97309db1fb5f",
+            "release_archive_sha256": "c" * 64,
+            "release_json_sha256": "e" * 64,
+            "target_acceptance_artifact_id": "17291794008",
+            "target_acceptance_artifact_digest": "sha256:1cd22bdf5802ad46f11943e361f54794e1df8a4eb2bfc566d32a1df813d2038f",
+            "baseline_acceptance_artifact_id": "17292097744",
+            "baseline_acceptance_artifact_digest": "sha256:2a174116ee8afa3e32409cc0b12881c08ce9476f8b63f5c911567a3bd56107ae",
+            "candidate_handoff_artifact_id": "17291638634",
+            "candidate_handoff_artifact_digest": "sha256:5fc47ce4ed4549ce710457e707f253334fa709afc118d750ed3f48d61a534100",
+            "actual_deployment_receipt_absent": "true",
+            "host_tools_sha": HOST_TOOLS_SOURCE_SHA,
+            "host_tools_handoff_artifact_id": "17292250779",
+            "host_tools_handoff_artifact_digest": "sha256:766f80e6afb4c611df831a1d4754068f32ec4a27bc296af7dbffe456b55a34ff",
+            "previous_source_sha": "9ba1ff0dd89f4bcd3dc12f8899d7b6b56f55bc25",
+            "previous_release_slug": "gha-50434620524-1-9ba1ff0dd89f",
+            "host_readonly_output_sha256": "f" * 64,
+        })
+        f39_canonical_proof = (
+            json.dumps(
+                {
+                    "schema": 1,
+                    "kind": "platform-incident-active-baseline-f39-input",
+                    "purpose": "baseline_artifact_authentication_only",
+                    "consumer": consumer,
+                    "incident": f39_identity,
+                },
+                ensure_ascii=True,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            + "\n"
+        ).encode("ascii")
+        f39_active_identity = {
+            "schema": 1,
+            "source_sha": f39_identity["source_sha"],
+            "release_slug": f39_identity["release_slug"],
+            "release_json_sha256": f39_identity["release_json_sha256"],
+            "current_link_dev": 1,
+            "current_link_ino": 22,
+            "release_dev": 1,
+            "release_ino": 33,
+            "pending_operation": False,
+        }
         with tempfile.TemporaryDirectory() as temp_dir:
             work = Path(temp_dir)
             source_root = work / "target-source"
@@ -3853,6 +4078,7 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
             proof_path = work / "proof.json"
             proof_path.write_bytes(canonical_proof)
             proof_path.chmod(0o600)
+            f39_proof_path = work / "f39-proof.json"
             output_path = work / "github-output"
             output_path.touch(mode=0o600)
 
@@ -3864,9 +4090,17 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
                 proof_sha: str | None = None,
                 active: dict[str, object] | None = None,
                 proof_bytes: bytes = canonical_proof,
+                f39_authenticated: str = "",
+                f39_proof_sha: str | None = None,
+                f39_proof_bytes: bytes | None = None,
             ) -> subprocess.CompletedProcess[str]:
                 proof_path.write_bytes(proof_bytes)
                 proof_path.chmod(0o600)
+                if f39_proof_bytes is None:
+                    f39_proof_path.unlink(missing_ok=True)
+                else:
+                    f39_proof_path.write_bytes(f39_proof_bytes)
+                    f39_proof_path.chmod(0o600)
                 output_path.write_text("", encoding="utf-8")
                 current_active = active if active is not None else active_identity
                 args = [
@@ -3887,6 +4121,12 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
                     consumer["autodeploy_run_id"],
                     consumer["autodeploy_run_attempt"],
                     incident_identity["host_tools_sha"],
+                    str(f39_proof_path),
+                    f39_authenticated,
+                    f39_proof_sha or (
+                        hashlib.sha256(f39_canonical_proof).hexdigest()
+                        if f39_proof_bytes is not None else ""
+                    ),
                 ]
                 env = {
                     "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
@@ -3910,6 +4150,7 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
                 line.split("=", 1) for line in output_path.read_text(encoding="utf-8").splitlines()
             )
             self.assertEqual(selected_outputs["deploy_incident_predecessor"], "true")
+            self.assertEqual(selected_outputs["f39_predecessor"], "false")
             self.assertEqual(selected_outputs["incident_release_artifact_id"], "17269113588")
             self.assertEqual(selected_outputs["incident_failed_step"], "Validate actual-deployment handoff outputs")
             self.assertNotIn("host_readonly_output_sha256", selected_outputs)
@@ -3925,6 +4166,45 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
             ):
                 with self.subTest(incident_materializer=label):
                     refused = run_materializer(**kwargs)
+                    self.assertNotEqual(refused.returncode, 0)
+                    self.assertEqual(output_path.read_text(encoding="utf-8"), "")
+
+            f39_accepted = run_materializer(
+                active=f39_active_identity,
+                f39_authenticated="true",
+                f39_proof_bytes=f39_canonical_proof,
+            )
+            self.assertEqual(f39_accepted.returncode, 0, f39_accepted.stderr)
+            f39_outputs = dict(
+                line.split("=", 1) for line in output_path.read_text(encoding="utf-8").splitlines()
+            )
+            self.assertEqual(f39_outputs["f39_predecessor"], "true")
+            self.assertEqual(f39_outputs["f39_release_artifact_id"], "17292002078")
+            self.assertEqual(
+                f39_outputs["f39_release_artifact_digest"],
+                "sha256:4513a2bef1959d442c10dfa91c7d87107adfd9f9cfbe310bbcba97309db1fb5f",
+            )
+            self.assertNotIn("operation_id", output_path.read_text(encoding="utf-8"))
+            f39_partial_active = dict(
+                f39_active_identity,
+                source_sha="f39fc992c2b7279b4debf162111f9e2db16dad20",
+            )
+            for label, kwargs in (
+                ("wrong mode", {"mode": "baseline-reconcile"}),
+                ("missing authentication", {"f39_authenticated": "false"}),
+                ("wrong target binding", {"supplied_target": "5" * 40}),
+                ("wrong proof digest", {"f39_proof_sha": "0" * 64}),
+                ("partial incident identity", {"active": f39_partial_active}),
+                ("changed authenticated proof", {"f39_proof_bytes": f39_canonical_proof + b" "}),
+            ):
+                with self.subTest(f39_materializer=label):
+                    invalid_f39 = {
+                        "active": f39_active_identity,
+                        "f39_authenticated": "true",
+                        "f39_proof_bytes": f39_canonical_proof,
+                    }
+                    invalid_f39.update(kwargs)
+                    refused = run_materializer(**invalid_f39)
                     self.assertNotEqual(refused.returncode, 0)
                     self.assertEqual(output_path.read_text(encoding="utf-8"), "")
 

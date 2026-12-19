@@ -855,6 +855,8 @@ jobs:
       baseline_release_slug: ${{ steps.active-baseline.outputs.release_slug }}
       incident_baseline_proof_artifact_id: ${{ steps.publish_incident_baseline_proof.outputs.artifact-id }}
       incident_baseline_proof_artifact_digest: ${{ steps.publish_incident_baseline_proof.outputs.artifact-digest }}
+      f39_baseline_proof_artifact_id: ${{ steps.publish_f39_baseline_proof.outputs.artifact-id }}
+      f39_baseline_proof_artifact_digest: ${{ format('sha256:{0}', steps.publish_f39_baseline_proof.outputs.artifact-digest) }}
       predecessor_proof_json: ${{ steps.predecessor-proof.outputs.proof_json || steps.p9-predecessor-proof.outputs.proof_json || steps.p12-predecessor-proof.outputs.proof_json }}
       p12_recovery_binding_json: ${{ steps.p12-predecessor-proof.outputs.recovery_binding_json }}
       host_tools_handoff_artifact_id: ${{ steps.publish-host-tools-handoff.outputs.artifact-id }}
@@ -1551,6 +1553,115 @@ jobs:
           source.unlink()
           PY
 
+      - name: Verify exact recovered f39 baseline on the live host
+        id: verify_f39_active_baseline_on_host
+        if: >-
+          ${{ inputs.mode == 'deploy' && github.actor == 'github-actions[bot]' &&
+          (steps.active-baseline.outputs.source_sha == 'f39fc992c2b7279b4debf162111f9e2db16dad27' ||
+          steps.active-baseline.outputs.release_slug == 'gha-50444038280-1-f39fc992c2b7') }}
+        shell: bash
+        env:
+          PROD_SSH_HOST: ${{ secrets.PROD_SSH_HOST }}
+          PROD_SSH_USER: ${{ secrets.PROD_SSH_USER }}
+          PROD_SSH_KEY: ${{ secrets.PROD_SSH_KEY }}
+          HOST_TOOLS_SHA: ${{ env.HOST_TOOLS_SHA }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test -n "${PROD_SSH_HOST:-}" && test -n "${PROD_SSH_USER:-}" && test -n "${PROD_SSH_KEY:-}"
+          [[ "$HOST_TOOLS_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$GITHUB_REPOSITORY" = "StrayForest/old_sparky"
+          test "$GITHUB_REF" = "refs/heads/dev"
+          test -n "${HOST_TOOLS_SSH_DIR:-}"
+          ssh_dir="$HOST_TOOLS_SSH_DIR"
+          test "$ssh_dir" = "$RUNNER_TEMP/platform-host-capability-ssh"
+          test "$(stat -c '%F:%u:%h:%a' -- "$ssh_dir")" = "directory:$(id -u):2:700" || {
+            echo "Verified host SSH directory is unsafe." >&2; exit 1;
+          }
+          for ssh_file in id_ed25519 known_hosts config; do
+            test "$(stat -c '%F:%u:%h:%a' -- "$ssh_dir/$ssh_file")" = "regular file:$(id -u):1:600" || {
+              echo "Verified host SSH material is unsafe." >&2; exit 1;
+            }
+          done
+          root="$RUNNER_TEMP/platform-incident-active-baseline-f39"
+          test ! -e "$root" && test ! -L "$root"
+          install -d -m 700 "$root"
+          host_proof="$root/host-readonly-proof.json"
+          install -m 600 /dev/null "$host_proof"
+          remote=(ssh -n -T -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -F "$ssh_dir/config" -i "$ssh_dir/id_ed25519" "$PROD_SSH_USER@$PROD_SSH_HOST")
+          remote_command="sudo -n /usr/bin/python3.12 -I -B /opt/oldsparky/platform/shared/host-tools/${HOST_TOOLS_SHA}/platform_candidate_acceptance_receipt.py verify-active-release-from-receipts --app-dir /opt/oldsparky/platform --expected-source-sha f39fc992c2b7279b4debf162111f9e2db16dad27 --expected-release-slug gha-50444038280-1-f39fc992c2b7 --expected-run-id 50444038280 --expected-run-attempt 1"
+          remote_status=0
+          if (
+            ulimit -f 64
+            exec /usr/bin/timeout --signal=TERM --kill-after=2s 45s \
+              "${remote[@]}" "$remote_command"
+          ) >"$host_proof" 2>/dev/null; then
+            :
+          else
+            remote_status="$?"
+          fi
+          test "$remote_status" = 0 || {
+            echo "Exact recovered f39 active-release verification failed." >&2; exit 1;
+          }
+          test "$(stat -c '%F:%u:%h:%a' -- "$host_proof")" = "regular file:$(id -u):1:600"
+          host_proof_size="$(stat -c '%s' -- "$host_proof")"
+          [[ "$host_proof_size" =~ ^[1-9][0-9]{0,4}$ ]] && (( host_proof_size <= 16384 ))
+
+      - name: Create exact f39 baseline input proof
+        id: create_f39_baseline_proof
+        if: >-
+          ${{ steps.verify_f39_active_baseline_on_host.outcome == 'success' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTIVE_BASELINE_JSON: ${{ steps.active-baseline.outputs.identity }}
+          WORKFLOW_MODE: ${{ inputs.mode }}
+          GITHUB_ACTOR: ${{ github.actor }}
+          SECURITY_RUN_ID: ${{ inputs.classifier_run_id }}
+          SECURITY_RUN_ATTEMPT: ${{ inputs.classifier_run_attempt }}
+          AUTODEPLOY_RUN_ID: ${{ inputs.autodeploy_run_id }}
+          AUTODEPLOY_RUN_ATTEMPT: ${{ inputs.autodeploy_run_attempt }}
+          HOST_TOOLS_SHA: ${{ env.HOST_TOOLS_SHA }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$WORKFLOW_MODE" = "deploy"
+          test "$GITHUB_ACTOR" = "github-actions[bot]"
+          test "$GITHUB_REPOSITORY" = "StrayForest/old_sparky"
+          test "$GITHUB_REF" = "refs/heads/dev"
+          root="$RUNNER_TEMP/platform-incident-active-baseline-f39"
+          test -d "$root" && test ! -L "$root"
+          host_proof="$root/host-readonly-proof.json"
+          proof_output="$root/f39-baseline-input.json"
+          test "$(stat -c '%F:%u:%h:%a' -- "$host_proof")" = "regular file:$(id -u):1:600"
+          test ! -e "$proof_output" && test ! -L "$proof_output"
+          /usr/bin/python3 -I -B "$GITHUB_WORKSPACE/target-source/platform/tools/platform_incident_deploy_baseline.py" create-f39-proof \
+            --host-proof-path "$host_proof" \
+            --output "$proof_output" \
+            --consumer-target-sha "$TARGET_SHA" \
+            --consumer-run-id "$GITHUB_RUN_ID" \
+            --consumer-run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --consumer-security-run-id "$SECURITY_RUN_ID" \
+            --consumer-security-run-attempt "$SECURITY_RUN_ATTEMPT" \
+            --consumer-autodeploy-run-id "$AUTODEPLOY_RUN_ID" \
+            --consumer-autodeploy-run-attempt "$AUTODEPLOY_RUN_ATTEMPT" \
+            --host-tools-sha "$HOST_TOOLS_SHA"
+          test "$(stat -c '%F:%u:%h:%a' -- "$proof_output")" = "regular file:$(id -u):1:600"
+          test "$(stat -c '%h' -- "$proof_output")" = 1
+          proof_size="$(stat -c '%s' -- "$proof_output")"
+          [[ "$proof_size" =~ ^[1-9][0-9]{0,4}$ ]] && (( proof_size <= 32768 ))
+
+      - name: Publish exact f39 baseline input proof
+        id: publish_f39_baseline_proof
+        if: >-
+          ${{ steps.create_f39_baseline_proof.outcome == 'success' }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: platform-incident-active-baseline-f39-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/platform-incident-active-baseline-f39/f39-baseline-input.json
+          if-no-files-found: error
+          retention-days: 1
+
       - name: Verify exact incident deployment on the live host
         id: verify_incident_deployment_on_host
         if: >-
@@ -2081,6 +2192,21 @@ jobs:
             rmdir -- "$incident_root"
           fi
           test ! -e "$incident_root" && test ! -L "$incident_root"
+          f39_incident_root="$RUNNER_TEMP/platform-incident-active-baseline-f39"
+          if [[ -e "$f39_incident_root" || -L "$f39_incident_root" ]]; then
+            test -d "$f39_incident_root" && test ! -L "$f39_incident_root"
+            test "$(stat -c '%F:%u:%h:%a' -- "$f39_incident_root")" = "directory:$(id -u):2:700"
+            for f39_file in host-readonly-proof.json f39-baseline-input.json; do
+              f39_path="$f39_incident_root/$f39_file"
+              if [[ -e "$f39_path" || -L "$f39_path" ]]; then
+                test "$(stat -c '%F:%u:%h:%a' -- "$f39_path")" = "regular file:$(id -u):1:600"
+                rm -f -- "$f39_path"
+              fi
+              test ! -e "$f39_path" && test ! -L "$f39_path"
+            done
+            rmdir -- "$f39_incident_root"
+          fi
+          test ! -e "$f39_incident_root" && test ! -L "$f39_incident_root"
           ssh_dir="$RUNNER_TEMP/platform-host-capability-ssh"
           if [[ -d "$ssh_dir" && ! -L "$ssh_dir" ]]; then
             rm -f -- "$ssh_dir/id_ed25519" "$ssh_dir/known_hosts" "$ssh_dir/known_hosts.scan" "$ssh_dir/known_hosts.scan.1" "$ssh_dir/known_hosts.scan.2" "$ssh_dir/config" "$ssh_dir/control.sock" "$ssh_dir/control-master" "$ssh_dir/control-master.sock"
@@ -4149,6 +4275,55 @@ jobs:
           [[ "$proof_sha256" =~ ^[0-9a-f]{64}$ ]]
           printf 'authenticated=true\nproof_sha256=%s\n' "$proof_sha256" >> "$GITHUB_OUTPUT"
 
+      - name: Authenticate exact f39 baseline input proof
+        id: verify_f39_baseline_proof
+        if: >-
+          ${{ inputs.mode == 'deploy' && github.actor == 'github-actions[bot]' &&
+          (needs.host-capability-preflight.outputs.baseline_source_sha == 'f39fc992c2b7279b4debf162111f9e2db16dad27' ||
+          needs.host-capability-preflight.outputs.baseline_release_slug == 'gha-50444038280-1-f39fc992c2b7') }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW_MODE: ${{ inputs.mode }}
+          GITHUB_ACTOR: ${{ github.actor }}
+          F39_BASELINE_PROOF_ARTIFACT_ID: ${{ needs.host-capability-preflight.outputs.f39_baseline_proof_artifact_id }}
+          F39_BASELINE_PROOF_ARTIFACT_DIGEST: ${{ needs.host-capability-preflight.outputs.f39_baseline_proof_artifact_digest }}
+          SECURITY_RUN_ID: ${{ inputs.classifier_run_id }}
+          SECURITY_RUN_ATTEMPT: ${{ inputs.classifier_run_attempt }}
+          AUTODEPLOY_RUN_ID: ${{ inputs.autodeploy_run_id }}
+          AUTODEPLOY_RUN_ATTEMPT: ${{ inputs.autodeploy_run_attempt }}
+          HOST_TOOLS_SHA: ${{ needs.host-capability-preflight.outputs.host_tools_sha }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$WORKFLOW_MODE" = "deploy"
+          test "$GITHUB_ACTOR" = "github-actions[bot]"
+          test "$GITHUB_REPOSITORY" = "StrayForest/old_sparky"
+          test "$GITHUB_REF" = "refs/heads/dev"
+          [[ "$F39_BASELINE_PROOF_ARTIFACT_ID" =~ ^[1-9][0-9]{0,31}$ ]]
+          root="$RUNNER_TEMP/platform-incident-active-baseline-f39"
+          test ! -e "$root" && test ! -L "$root"
+          install -d -m 700 "$root"
+          proof_output="$root/sealed-f39-baseline-input.json"
+          /usr/bin/python3 -I -B "$GITHUB_WORKSPACE/target-source/platform/tools/platform_incident_deploy_baseline.py" verify-f39-proof-artifact \
+            --artifact-id "$F39_BASELINE_PROOF_ARTIFACT_ID" \
+            --artifact-digest "$F39_BASELINE_PROOF_ARTIFACT_DIGEST" \
+            --output-proof "$proof_output" \
+            --consumer-target-sha "$TARGET_SHA" \
+            --consumer-run-id "$GITHUB_RUN_ID" \
+            --consumer-run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --consumer-security-run-id "$SECURITY_RUN_ID" \
+            --consumer-security-run-attempt "$SECURITY_RUN_ATTEMPT" \
+            --consumer-autodeploy-run-id "$AUTODEPLOY_RUN_ID" \
+            --consumer-autodeploy-run-attempt "$AUTODEPLOY_RUN_ATTEMPT" \
+            --host-tools-sha "$HOST_TOOLS_SHA"
+          test "$(stat -c '%F:%u:%h:%a' -- "$proof_output")" = "regular file:$(id -u):1:600"
+          proof_size="$(stat -c '%s' -- "$proof_output")"
+          [[ "$proof_size" =~ ^[1-9][0-9]{0,4}$ ]] && (( proof_size <= 32768 ))
+          proof_sha256="$(sha256sum "$proof_output" | awk '{print $1}')"
+          [[ "$proof_sha256" =~ ^[0-9a-f]{64}$ ]]
+          printf 'authenticated=true\nproof_sha256=%s\n' "$proof_sha256" >> "$GITHUB_OUTPUT"
+
       - name: Authenticate and materialize the original active baseline artifact
         id: baseline_artifact
         shell: bash
@@ -4165,6 +4340,9 @@ jobs:
           INCIDENT_AUTODEPLOY_RUN_ID: ${{ inputs.autodeploy_run_id }}
           INCIDENT_AUTODEPLOY_RUN_ATTEMPT: ${{ inputs.autodeploy_run_attempt }}
           INCIDENT_HOST_TOOLS_SHA: ${{ needs.host-capability-preflight.outputs.host_tools_sha }}
+          F39_BASELINE_PROOF_PATH: ${{ runner.temp }}/platform-incident-active-baseline-f39/sealed-f39-baseline-input.json
+          F39_BASELINE_PROOF_AUTHENTICATED: ${{ steps.verify_f39_baseline_proof.outputs.authenticated }}
+          F39_BASELINE_PROOF_SHA256: ${{ steps.verify_f39_baseline_proof.outputs.proof_sha256 }}
         run: |
           set -euo pipefail
           umask 077
@@ -4178,7 +4356,8 @@ jobs:
             "$TARGET_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" \
             "$INCIDENT_SECURITY_RUN_ID" "$INCIDENT_SECURITY_RUN_ATTEMPT" \
             "$INCIDENT_AUTODEPLOY_RUN_ID" "$INCIDENT_AUTODEPLOY_RUN_ATTEMPT" \
-            "$INCIDENT_HOST_TOOLS_SHA" <<'PY'
+            "$INCIDENT_HOST_TOOLS_SHA" "$F39_BASELINE_PROOF_PATH" \
+            "$F39_BASELINE_PROOF_AUTHENTICATED" "$F39_BASELINE_PROOF_SHA256" <<'PY'
           import hashlib, json, os, re, sys
           import subprocess
           from pathlib import Path
@@ -4195,7 +4374,8 @@ jobs:
           (active_raw, github_output, workflow_mode, incident_proof_path,
            incident_proof_authenticated, incident_proof_sha256, target_sha, consumer_run_id,
            consumer_run_attempt, security_run_id, security_run_attempt,
-           autodeploy_run_id, autodeploy_run_attempt, host_tools_sha) = sys.argv[1:]
+           autodeploy_run_id, autodeploy_run_attempt, host_tools_sha,
+           f39_proof_path, f39_proof_authenticated, f39_proof_sha256) = sys.argv[1:]
           def unique_object(pairs):
               value = {}
               for key, item in pairs:
@@ -4224,6 +4404,116 @@ jobs:
           is_incident = predecessor == "p1"
           is_p9 = predecessor == "p9"
           is_p12 = predecessor == "p12"
+          f39_source = "f39fc992c2b7279b4debf162111f9e2db16dad27"
+          f39_slug = "gha-50444038280-1-f39fc992c2b7"
+          is_f39 = value["source_sha"] == f39_source or value["release_slug"] == f39_slug
+          f39_incident = None
+          if is_f39:
+              if (workflow_mode != "deploy" or value["source_sha"] != f39_source
+                      or value["release_slug"] != f39_slug
+                      or f39_proof_authenticated != "true"):
+                  raise SystemExit("exact f39 baseline proof is missing or out of scope")
+              proof_path = Path(f39_proof_path)
+              try:
+                  before = proof_path.lstat()
+                  if (not stat.S_ISREG(before.st_mode) or proof_path.is_symlink()
+                          or before.st_uid != os.getuid() or before.st_nlink != 1
+                          or stat.S_IMODE(before.st_mode) != 0o600 or before.st_size > 32768):
+                      raise ValueError
+                  descriptor = os.open(proof_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                  try:
+                      with os.fdopen(descriptor, "rb", closefd=False) as proof_stream:
+                          opened = os.fstat(descriptor)
+                          if (opened.st_dev, opened.st_ino, opened.st_size) != (
+                                  before.st_dev, before.st_ino, before.st_size):
+                              raise ValueError
+                          proof_raw = proof_stream.read(32769)
+                          after = os.fstat(descriptor)
+                  finally:
+                      os.close(descriptor)
+                  if (len(proof_raw) != before.st_size or len(proof_raw) > 32768
+                          or (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+                          != (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns)):
+                      raise ValueError
+                  proof = json.loads(proof_raw.decode("ascii"), object_pairs_hook=unique_object)
+              except (OSError, UnicodeError, json.JSONDecodeError, ValueError):
+                  raise SystemExit("exact f39 baseline proof file is invalid") from None
+              if (re.fullmatch(r"[0-9a-f]{64}", f39_proof_sha256) is None
+                      or hashlib.sha256(proof_raw).hexdigest() != f39_proof_sha256):
+                  raise SystemExit("exact f39 baseline proof changed after authentication")
+              consumer_keys = {
+                  "target_sha", "deploy_run_id", "deploy_run_attempt",
+                  "security_run_id", "security_run_attempt",
+                  "autodeploy_run_id", "autodeploy_run_attempt",
+              }
+              incident_keys = {
+                  "source_sha", "release_slug", "deploy_run_id", "deploy_run_attempt",
+                  "failed_job_id", "failed_step", "security_run_id", "security_run_attempt",
+                  "classifier_manifest_digest", "classifier_artifact_id", "classifier_artifact_digest",
+                  "security_runtime_artifact_id", "security_runtime_artifact_digest",
+                  "deploy_input_artifact_id", "deploy_input_artifact_digest",
+                  "backup_run_id", "backup_run_attempt",
+                  "backup_artifact_id", "backup_artifact_digest", "backup_receipt_sha256",
+                  "autodeploy_run_id", "autodeploy_run_attempt", "release_artifact_id",
+                  "release_artifact_digest", "release_archive_sha256", "release_json_sha256",
+                  "target_acceptance_artifact_id", "target_acceptance_artifact_digest",
+                  "baseline_acceptance_artifact_id", "baseline_acceptance_artifact_digest",
+                  "candidate_handoff_artifact_id", "candidate_handoff_artifact_digest",
+                  "actual_deployment_receipt_absent", "host_tools_sha",
+                  "host_tools_handoff_artifact_id", "host_tools_handoff_artifact_digest",
+                  "host_tools_bundle_artifact_id", "host_tools_bundle_artifact_digest",
+                  "previous_source_sha", "previous_release_slug", "previous_release_artifact_id",
+                  "previous_release_artifact_digest", "baseline_archive_sha256",
+                  "baseline_release_json_sha256",
+                  "baseline_receipt_sha256", "baseline_compatibility_receipt_sha256",
+                  "candidate_receipt_sha256", "candidate_unit_config_sha256",
+                  "opened_receipt_sha256", "host_proof_sha256", "host_readonly_output_sha256",
+              }
+              if (not isinstance(proof, dict)
+                      or set(proof) != {"schema", "kind", "purpose", "consumer", "incident"}
+                      or type(proof.get("schema")) is not int or proof["schema"] != 1
+                      or proof.get("kind") != "platform-incident-active-baseline-f39-input"
+                      or proof.get("purpose") != "baseline_artifact_authentication_only"
+                      or proof_raw != (json.dumps(proof, ensure_ascii=True, sort_keys=True,
+                                                  separators=(",", ":")) + "\n").encode("ascii")):
+                  raise SystemExit("exact f39 baseline proof schema is invalid")
+              consumer = proof.get("consumer")
+              incident = proof.get("incident")
+              consumer_expected = {
+                  "target_sha": target_sha,
+                  "deploy_run_id": consumer_run_id,
+                  "deploy_run_attempt": consumer_run_attempt,
+                  "security_run_id": security_run_id,
+                  "security_run_attempt": security_run_attempt,
+                  "autodeploy_run_id": autodeploy_run_id,
+                  "autodeploy_run_attempt": autodeploy_run_attempt,
+              }
+              if (not isinstance(consumer, dict) or set(consumer) != consumer_keys
+                      or consumer != consumer_expected or not isinstance(incident, dict)
+                      or set(incident) != incident_keys):
+                  raise SystemExit("exact f39 baseline proof binding is invalid")
+              if (incident.get("source_sha") != f39_source
+                      or incident.get("release_slug") != f39_slug
+                      or incident.get("deploy_run_id") != "50444038280"
+                      or incident.get("deploy_run_attempt") != "1"
+                      or incident.get("failed_job_id") != "155649688829"
+                      or incident.get("failed_step") != "Run production preflight or deployment"
+                      or incident.get("security_run_id") != "50442532009"
+                      or incident.get("security_run_attempt") != "1"
+                      or incident.get("host_tools_sha") != host_tools_sha
+                      or incident.get("actual_deployment_receipt_absent") != "true"
+                      or incident.get("previous_source_sha") != "9ba1ff0dd89f4bcd3dc12f8899d7b6b56f55bc25"
+                      or incident.get("previous_release_slug") != "gha-50434620524-1-9ba1ff0dd89f"
+                      or incident.get("release_json_sha256") != value["release_json_sha256"]
+                      or re.fullmatch(r"[1-9][0-9]{0,31}", str(incident.get("release_artifact_id", ""))) is None
+                      or re.fullmatch(r"sha256:[0-9a-f]{64}", str(incident.get("release_artifact_digest", ""))) is None
+                      or re.fullmatch(r"[0-9a-f]{64}", str(incident.get("release_archive_sha256", ""))) is None
+                      or re.fullmatch(r"[0-9a-f]{64}", str(incident.get("release_json_sha256", ""))) is None
+                      or re.fullmatch(r"[0-9a-f]{64}", str(incident.get("host_readonly_output_sha256", ""))) is None):
+                  raise SystemExit("exact f39 baseline proof does not bind the active release")
+              f39_incident = incident
+          elif f39_proof_authenticated or f39_proof_sha256 or Path(f39_proof_path).exists():
+              raise SystemExit("f39 baseline proof is not allowed for this active release")
           deploy_incident_source = "3d318f1f52e6f8b8bc0134d33690259881d620fe"
           deploy_incident_slug = "gha-50394990144-1-3d318f1f52e6"
           is_deploy_incident = (
@@ -4237,6 +4527,7 @@ jobs:
                   or value["source_sha"] != deploy_incident_source
                   or value["release_slug"] != deploy_incident_slug
                   or incident_proof_authenticated != "true"
+                  or is_f39
               ):
                   raise SystemExit("exact 3d incident baseline proof is missing or out of scope")
               proof_path = Path(incident_proof_path)
@@ -4426,6 +4717,11 @@ jobs:
                                 ("incident_predecessor", "true" if is_incident else "false"),
                                 ("p9_predecessor", "true" if is_p9 else "false"),
                                 ("p12_predecessor", "true" if is_p12 else "false"),
+                                ("f39_predecessor", "true" if f39_incident is not None else "false"),
+                                ("f39_release_artifact_id", f39_incident["release_artifact_id"] if f39_incident else ""),
+                                ("f39_release_artifact_digest", f39_incident["release_artifact_digest"] if f39_incident else ""),
+                                ("f39_release_archive_sha256", f39_incident["release_archive_sha256"] if f39_incident else ""),
+                                ("f39_release_json_sha256", f39_incident["release_json_sha256"] if f39_incident else ""),
                                 ("deploy_incident_predecessor", "true" if deploy_incident is not None else "false"),
                                 ("incident_release_artifact_id", deploy_incident["release_artifact_id"] if deploy_incident else ""),
                                 ("incident_release_artifact_digest", deploy_incident["release_artifact_digest"] if deploy_incident else ""),
@@ -4442,6 +4738,11 @@ jobs:
           baseline_incident="$(sed -n 's/^incident_predecessor=//p' "$GITHUB_OUTPUT" | tail -n 1)"
           baseline_p9="$(sed -n 's/^p9_predecessor=//p' "$GITHUB_OUTPUT" | tail -n 1)"
           baseline_p12="$(sed -n 's/^p12_predecessor=//p' "$GITHUB_OUTPUT" | tail -n 1)"
+          baseline_f39="$(sed -n 's/^f39_predecessor=//p' "$GITHUB_OUTPUT" | tail -n 1)"
+          f39_release_artifact_id="$(sed -n 's/^f39_release_artifact_id=//p' "$GITHUB_OUTPUT" | tail -n 1)"
+          f39_release_artifact_digest="$(sed -n 's/^f39_release_artifact_digest=//p' "$GITHUB_OUTPUT" | tail -n 1)"
+          f39_release_archive_sha256="$(sed -n 's/^f39_release_archive_sha256=//p' "$GITHUB_OUTPUT" | tail -n 1)"
+          f39_release_json_sha256="$(sed -n 's/^f39_release_json_sha256=//p' "$GITHUB_OUTPUT" | tail -n 1)"
           baseline_deploy_incident="$(sed -n 's/^deploy_incident_predecessor=//p' "$GITHUB_OUTPUT" | tail -n 1)"
           incident_release_artifact_id="$(sed -n 's/^incident_release_artifact_id=//p' "$GITHUB_OUTPUT" | tail -n 1)"
           incident_release_artifact_digest="$(sed -n 's/^incident_release_artifact_digest=//p' "$GITHUB_OUTPUT" | tail -n 1)"
@@ -4449,8 +4750,17 @@ jobs:
           incident_release_json_sha256="$(sed -n 's/^incident_release_json_sha256=//p' "$GITHUB_OUTPUT" | tail -n 1)"
           incident_failed_job_id="$(sed -n 's/^incident_failed_job_id=//p' "$GITHUB_OUTPUT" | tail -n 1)"
           incident_failed_step="$(sed -n 's/^incident_failed_step=//p' "$GITHUB_OUTPUT" | tail -n 1)"
-          [[ "$baseline_incident" =~ ^(true|false)$ && "$baseline_p9" =~ ^(true|false)$ && "$baseline_p12" =~ ^(true|false)$ ]]
+          [[ "$baseline_incident" =~ ^(true|false)$ && "$baseline_p9" =~ ^(true|false)$ && "$baseline_p12" =~ ^(true|false)$ && "$baseline_f39" =~ ^(true|false)$ ]]
           [[ "$baseline_deploy_incident" =~ ^(true|false)$ ]]
+          if [[ "$baseline_f39" == true ]]; then
+            [[ "$baseline_incident" == false && "$baseline_p9" == false && "$baseline_p12" == false && "$baseline_deploy_incident" == false ]]
+            [[ "$f39_release_artifact_id" =~ ^[1-9][0-9]{0,31}$ ]]
+            [[ "$f39_release_artifact_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            [[ "$f39_release_archive_sha256" =~ ^[0-9a-f]{64}$ ]]
+            [[ "$f39_release_json_sha256" == "$(sed -n 's/^release_json_sha256=//p' "$GITHUB_OUTPUT" | tail -n 1)" ]]
+          else
+            test -z "$f39_release_artifact_id$f39_release_artifact_digest$f39_release_archive_sha256$f39_release_json_sha256"
+          fi
           if [[ "$baseline_deploy_incident" == true ]]; then
             [[ "$baseline_incident" == false && "$baseline_p9" == false && "$baseline_p12" == false ]]
             [[ "$incident_release_artifact_id" =~ ^[1-9][0-9]{0,31}$ ]]
@@ -4550,6 +4860,31 @@ jobs:
                           and row.get("conclusion") in {"failure", "cancelled", "timed_out", "action_required"}]
           if failing_jobs != [job]:
               raise SystemExit("exact 3d incident workflow has an unexpected failed job")
+          print(artifact_id)
+          PY
+            )"
+          elif [[ "$baseline_f39" == true ]]; then
+            run_meta="$root/original-run.json"
+            workflow_meta="$root/deploy-workflow.json"
+            gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${baseline_run_id}/attempts/${baseline_attempt}" > "$run_meta"
+            gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/platform-production-deploy.yml" > "$workflow_meta"
+            artifact_id="$(/usr/bin/python3 - "$run_meta" "$workflow_meta" "$baseline_run_id" "$baseline_attempt" "$baseline_sha" "$baseline_slug" "$f39_release_artifact_id" <<'PY'
+          import json, re, sys
+          from pathlib import Path
+          run_path, workflow_path, run_id, attempt, source, slug, artifact_id = sys.argv[1:]
+          run = json.loads(Path(run_path).read_text(encoding="utf-8"))
+          workflow = json.loads(Path(workflow_path).read_text(encoding="utf-8"))
+          if (run.get("id") != int(run_id) or run.get("run_attempt") != int(attempt)
+                  or run.get("head_sha") != source or run.get("head_branch") != "dev"
+                  or run.get("event") != "workflow_dispatch" or run.get("status") != "completed"
+                  or run.get("conclusion") != "failure"
+                  or run.get("workflow_id") != workflow.get("id")
+                  or workflow.get("path") != ".github/workflows/platform-production-deploy.yml"
+                  or (run_id, attempt, source, slug) != (
+                      "50444038280", "1", "f39fc992c2b7279b4debf162111f9e2db16dad27",
+                      "gha-50444038280-1-f39fc992c2b7")
+                  or re.fullmatch(r"[1-9][0-9]{0,31}", artifact_id) is None):
+              raise SystemExit("exact f39 incident deployment attempt is not the fixed failed producer")
           print(artifact_id)
           PY
             )"
@@ -4798,7 +5133,7 @@ jobs:
           fi
           artifact_meta="$root/artifact-metadata.json"
           if ! gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${artifact_id}" > "$artifact_meta"; then
-            if [[ "$baseline_p9" == true || "$baseline_deploy_incident" == true ]]; then
+            if [[ "$baseline_p9" == true || "$baseline_deploy_incident" == true || "$baseline_f39" == true ]]; then
               echo "Exact attested predecessor baseline artifact metadata became unavailable." >&2
               exit 1
             fi
@@ -4806,10 +5141,10 @@ jobs:
               --root "$root/expired-E-fallback" --active-json "$ACTIVE_BASELINE_JSON" --github-output "$GITHUB_OUTPUT"
             exit 0
           fi
-          expected_size="$(/usr/bin/python3 - "$artifact_meta" "$artifact_id" "$baseline_run_id" "$baseline_attempt" "$baseline_sha" "$baseline_incident" "$baseline_p9" "$baseline_deploy_incident" "$incident_release_artifact_digest" <<'PY'
+          expected_size="$(/usr/bin/python3 - "$artifact_meta" "$artifact_id" "$baseline_run_id" "$baseline_attempt" "$baseline_sha" "$baseline_incident" "$baseline_p9" "$baseline_deploy_incident" "$incident_release_artifact_digest" "$baseline_f39" "$f39_release_artifact_digest" <<'PY'
           import json, os, re, sys
           from pathlib import Path
-          path, artifact_id, run_id, attempt, source, incident_text, p9_text, deploy_incident_text, expected_deploy_digest = sys.argv[1:]
+          path, artifact_id, run_id, attempt, source, incident_text, p9_text, deploy_incident_text, expected_deploy_digest, f39_text, expected_f39_digest = sys.argv[1:]
           value = json.loads(Path(path).read_text(encoding="utf-8"))
           linked = value.get("workflow_run")
           size = value.get("size_in_bytes")
@@ -4828,6 +5163,13 @@ jobs:
                   raise SystemExit("3d incident baseline artifact differs from its authenticated proof")
           elif deploy_incident_text != "false":
               raise SystemExit("3d incident baseline selector is malformed")
+          if f39_text == "true":
+              if (value.get("id") != int(artifact_id)
+                      or value.get("digest") != expected_f39_digest
+                      or value.get("expired") is not False):
+                  raise SystemExit("f39 incident baseline artifact differs from its authenticated proof")
+          elif f39_text != "false":
+              raise SystemExit("f39 incident baseline selector is malformed")
           if incident_text == "true":
               proof = json.loads(os.environ.get("BASELINE_PREDECESSOR_PROOF_JSON", ""))
               if (value.get("id") != int(proof["outer_artifact_id"])
@@ -4843,6 +5185,8 @@ jobs:
                       or value.get("expired") is not False):
                   raise SystemExit("P9 release artifact API record differs from C17 attested facts")
           if value.get("expired") is True:
+              if f39_text == "true":
+                  raise SystemExit("f39 incident baseline artifact is expired")
               print("expired")
           elif value.get("expired") is False:
               print(size)
@@ -4865,11 +5209,11 @@ jobs:
           test "$(stat -c '%s' -- "$outer")" = "$expected_size"
           printf '%s  %s\n' "$outer_digest" "$outer" | sha256sum -c - >/dev/null 2>&1
           fi
-          /usr/bin/python3 - "$outer" "$root" "$baseline_slug" "$baseline_sha" "$(sed -n 's/^release_json_sha256=//p' "$GITHUB_OUTPUT" | tail -n 1)" "$artifact_id" "$outer_digest" "$baseline_run_id" "$baseline_attempt" "$GITHUB_OUTPUT" "$baseline_incident" "$baseline_p9" "$baseline_p12" "$baseline_deploy_incident" "$incident_release_archive_sha256" "$incident_release_json_sha256" <<'PY'
+          /usr/bin/python3 - "$outer" "$root" "$baseline_slug" "$baseline_sha" "$(sed -n 's/^release_json_sha256=//p' "$GITHUB_OUTPUT" | tail -n 1)" "$artifact_id" "$outer_digest" "$baseline_run_id" "$baseline_attempt" "$GITHUB_OUTPUT" "$baseline_incident" "$baseline_p9" "$baseline_p12" "$baseline_deploy_incident" "$incident_release_archive_sha256" "$incident_release_json_sha256" "$baseline_f39" "$f39_release_archive_sha256" "$f39_release_json_sha256" <<'PY'
           import hashlib, json, os, re, stat, sys, zipfile
           from pathlib import Path
           import tarfile
-          outer, root, slug, source, release_json_sha, artifact_id, digest, run_id, attempt, output, incident_text, p9_text, p12_text, deploy_incident_text, deploy_incident_archive_sha, deploy_incident_release_json_sha = sys.argv[1:]
+          outer, root, slug, source, release_json_sha, artifact_id, digest, run_id, attempt, output, incident_text, p9_text, p12_text, deploy_incident_text, deploy_incident_archive_sha, deploy_incident_release_json_sha, f39_text, f39_archive_sha, f39_release_json_sha = sys.argv[1:]
           members = [f"{slug}.tar.gz", f"{slug}.tar.gz.sha256", "RELEASE.provenance.json"]
           destination = Path(root)
           with zipfile.ZipFile(outer, allowZip64=False) as bundle:
@@ -4892,6 +5236,11 @@ jobs:
                   raise SystemExit("3d incident baseline archive differs from its authenticated proof")
           elif deploy_incident_text != "false":
               raise SystemExit("3d incident baseline selector is malformed")
+          if f39_text == "true":
+              if archive_sha != f39_archive_sha or release_json_sha != f39_release_json_sha:
+                  raise SystemExit("f39 incident baseline archive differs from its authenticated proof")
+          elif f39_text != "false":
+              raise SystemExit("f39 incident baseline selector is malformed")
           if p9_text == "true":
               sys.path.insert(0, str(Path.cwd() / "target-source/platform"))
               from tools.platform_p9_predecessor_attestation import P9_ARCHIVE_SHA256
@@ -4936,6 +5285,8 @@ jobs:
               raise SystemExit("original baseline RELEASE.json differs from the live host identity")
           if deploy_incident_text == "true" and hashlib.sha256(raw).hexdigest() != deploy_incident_release_json_sha:
               raise SystemExit("3d incident baseline RELEASE.json differs from its authenticated proof")
+          if f39_text == "true" and hashlib.sha256(raw).hexdigest() != f39_release_json_sha:
+              raise SystemExit("f39 incident baseline RELEASE.json differs from its authenticated proof")
           release = json.loads(raw.decode("ascii"))
           if release.get("source_git_commit") != source or release.get("release_slug") != slug:
               raise SystemExit("original baseline release manifest identity is invalid")
@@ -5068,6 +5419,19 @@ jobs:
             rmdir -- "$incident_root"
           fi
           test ! -e "$incident_root" && test ! -L "$incident_root"
+          f39_incident_root="$RUNNER_TEMP/platform-incident-active-baseline-f39"
+          if [[ -e "$f39_incident_root" || -L "$f39_incident_root" ]]; then
+            test -d "$f39_incident_root" && test ! -L "$f39_incident_root"
+            test "$(stat -c '%F:%u:%h:%a' -- "$f39_incident_root")" = "directory:$(id -u):2:700"
+            f39_proof="$f39_incident_root/sealed-f39-baseline-input.json"
+            if [[ -e "$f39_proof" || -L "$f39_proof" ]]; then
+              test "$(stat -c '%F:%u:%h:%a' -- "$f39_proof")" = "regular file:$(id -u):1:600"
+              rm -f -- "$f39_proof"
+            fi
+            test ! -e "$f39_proof" && test ! -L "$f39_proof"
+            rmdir -- "$f39_incident_root"
+          fi
+          test ! -e "$f39_incident_root" && test ! -L "$f39_incident_root"
 
 
   target-candidate-acceptance:
@@ -7610,7 +7974,7 @@ jobs:
           remote_error="$RUNNER_TEMP/platform-production-deploy-remote-error.log"
           umask 077; : > "$remote_log"; : > "$remote_error"; chmod 600 "$remote_log" "$remote_error"
           set +e
-          timeout --foreground 2100s ssh -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -F "$SSH_DIR/config" -i "$SSH_DIR/id_ed25519" "$PROD_SSH_USER@$PROD_SSH_HOST" \
+          timeout --foreground 2100s ssh -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=12 -F "$SSH_DIR/config" -i "$SSH_DIR/id_ed25519" "$PROD_SSH_USER@$PROD_SSH_HOST" \
             /usr/bin/python3.12 -I -B "$HOST_TOOLS_DISPATCHER" production-deploy < "$input_path" > "$remote_log" 2> "$remote_error"
           ssh_rc="$?"
           set -e

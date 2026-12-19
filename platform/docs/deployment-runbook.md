@@ -2,7 +2,7 @@
 
 - Status: Active how-to
 - Owner: Production operator
-- Last reviewed: 2026-12-18
+- Last reviewed: 2026-12-19
 
 Use this document for the normal immutable release path. CSP mode changes and production browser/live-user evidence are intentionally isolated in [`csp-live-qa-runbook.md`](csp-live-qa-runbook.md); do not load that document for routine releases.
 
@@ -369,7 +369,7 @@ Production takes release before retained-load; storage follows the same order. R
 If candidate activation fails, the workflow retains the receipt and records read-only filesystem, inode, mount and API sandbox facts, a sanitized systemd snapshot, and the last three minutes of API, worker and web journals.
 If no complete `RELEASE_DEPLOY` marker is accepted, it emits `RELEASE_REMOTE_DIAGNOSTIC` for `pre_ssh_dev_head`, `remote_dispatch` or `marker_validation`. One exact diagnostic preserves its closed reason (`missing_marker`, `invalid_marker` or `oversized_marker`), child/dispatcher exits, observed bytes (513 means at least 513), and runner stdout/stderr counts. Malformed/duplicate diagnostics map to `remote_failed_without_marker` or `marker_missing_or_invalid`; freshness errors map to `dev_head_probe_failed` or `dev_head_mismatch`. Child output/stderr stays private; `ssh_rc` is local SSH/timeout status or `unavailable` before SSH. Valid deployment markers remain authoritative.
 
-For `mode=deploy` only, a missing remote marker may trigger the read-only `host-verify-opened-release` check when the dispatcher emitted exactly one canonical `RELEASE_REMOTE_DIAGNOSTIC` for `missing_marker` with zero observed child bytes, no stderr and a matching nonzero dispatcher/SSH exit, or SSH returned `255` with zero stdout and no remote diagnostic. In the latter transport case, bounded nonempty stderr stays only in the mode-0600 job-local temporary file and does not authorize or prevent the check. The workflow never repeats `production-deploy`.
+For `mode=deploy` only, a missing remote marker may trigger the read-only `host-verify-opened-release` check when the dispatcher emitted exactly one canonical `RELEASE_REMOTE_DIAGNOSTIC` for `missing_marker` with zero observed child bytes, no stderr and a matching nonzero dispatcher/SSH exit, or SSH returned `255` with zero stdout and no remote diagnostic. In the latter transport case, bounded nonempty stderr stays only in the mode-0600 job-local temporary file and does not authorize or prevent the check. The single mutating SSH command sends server-alive probes every 15 seconds and tolerates 12 unanswered replies (about 180 seconds), under its existing 2100-second timeout; this only reduces brief transport failures. The workflow never repeats `production-deploy`.
 
 The host check independently verifies the exact current deploy run/attempt, release source/slug/
 `RELEASE.json` digest, candidate artifact and acceptance receipt, classifier run/attempt, baseline
@@ -386,29 +386,20 @@ The historical P deployment `49409072065/1` (source `1b3b150bd0b6ff2f68b5a78e05b
 
 ### Exact 3d failed-handoff baseline attribution
 
-Only a fresh normal AUTO `mode=deploy` child may materialize baseline input from exact failed deploy `50394990144/1`, source `3d318f1f52e6f8b8bc0134d33690259881d620fe`, release `gha-50394990144-1-3d318f1f52e6`, whose sole failed step was `Validate actual-deployment handoff outputs`.
-It requires the exact current active-release host proof (healthy, no pending operation, no write), the current child’s bound Security/AUTO/backup tuple, and original deployment receipt, host-tools and release artifacts. The sealer rechecks the failed job/step, artifact API identity, archive digest and `RELEASE.json` against that proof.
+Only a fresh normal AUTO `mode=deploy` child may materialize baseline input from exact failed deploy `50394990144/1`, source `3d318f1f52e6f8b8bc0134d33690259881d620fe`, release `gha-50394990144-1-3d318f1f52e6`, whose sole failed step was `Validate actual-deployment handoff outputs`. It requires the exact current active-release host proof (healthy, no pending operation, no write), the current child’s bound Security/AUTO/backup tuple, and original deployment receipt, host-tools and release artifacts; the sealer rechecks failed job/step, API artifact identity, archive digest and `RELEASE.json` against that proof.
 The old run remains failed and earns no deploy-success or QA credit; any missing, expired or mismatched evidence stops without fallback. To continue, use the reviewed normal `dev` push and allow its exact Security→AUTO→backup→child chain; never manually dispatch production. This exception does not apply to reconcile, recovery or another predecessor.
+
+### Exact f39 recovered-deploy baseline attribution
+
+Only a fresh normal AUTO `mode=deploy` child with the exact active f39 identity may materialize the original baseline from failed deploy `50444038280/1`, source `f39fc992c2b7279b4debf162111f9e2db16dad27`, release `gha-50444038280-1-f39fc992c2b7`. Host preflight runs the pinned installed read-only verifier and binds current f39, previous `9ba1ff0dd89f4bcd3dc12f8899d7b6b56f55bc25`, open gate, healthy services and no pending write to the failed producer evidence.
+The sealed proof binds the exact failed `Deploy production` job and sole failed `Run production preflight or deployment` step, current child Security/AUTO/backup tuple, old release artifact, target/baseline acceptance artifacts, candidate and host-tools handoffs, and absence of an actual-deployment receipt. The sealer authenticates that proof for the current child, then checks the exact release artifact ID/digest, closed archive and `RELEASE.json` hashes before accepting it as baseline input.
+The old run remains failed and earns no deploy-success or QA credit. Any missing, expired or mismatched proof/artifact stops without fallback. Continue only through a reviewed `dev` push and its normal exact-SHA Security→AUTO→backup→child chain; never manually dispatch production or apply this attribution to reconcile, recovery or another predecessor.
 
 ### P9 predecessor-only baseline materialization
 
-Only the P12 workflow may materialize baseline evidence for exact failed P9 run `49858464650/1`,
-source `7e8168244bda2cbe713f047c9b6273a0f47d8a8c`, release `gha-49858464650-1-7e8168244bda`, its
-exact `RELEASE.json` digest, and `Deploy production` job `153646334832` with sole failed step `Run
-production preflight or deployment`. Require the exact P9 release artifact `17028336865`, deploy-input
-bootstrap `17028182894`, C17 host-tools bundle and handoff `17025984752`/`17029655204`, candidate
-receipt `17030025837`, and baseline receipt/compatibility artifact `17028747946`, with each fixed name,
-API digest, size, source, run and attempt binding. Authenticate candidate-acceptance-inputs artifact
-`17030030827` by exact API metadata only; do not download its 148 MB archive. Require the reviewed
-C17 P9 no-write proof bindings and an independent authenticated current C19 `host-release-baseline`
-check for exact source, slug, `RELEASE.json` identity, link/release identity, active pointers/manifest,
-and `pending=false`.
-The C17 proof attests only its exact read-only check; C19 proves current host state. P9 remains failed:
-this grants baseline materialization only, with no deploy-success status, actual-deployment receipt,
-deployment or host write. Later candidates still need normal exact Security, source-bound backup, host
-preflight, acceptance and install proofs. P1 remains bound to its exact tuple; a partial P1 match is
-not P9. Any missing/duplicate/mismatched producer, job, artifact, digest or proof fails closed. Never
-invoke the workflow-only verifier directly or infer deployment success from either read-only result.
+Only the P12 workflow may materialize baseline evidence for exact failed P9 run `49858464650/1`, source `7e8168244bda2cbe713f047c9b6273a0f47d8a8c`, release `gha-49858464650-1-7e8168244bda`, its exact `RELEASE.json` digest, and `Deploy production` job `153646334832` with sole failed step `Run production preflight or deployment`.
+Require exact P9 release artifact `17028336865`, deploy-input bootstrap `17028182894`, C17 host-tools bundle/handoff `17025984752`/`17029655204`, candidate receipt `17030025837`, and baseline receipt/compatibility artifact `17028747946`, each with fixed name, API digest, size, source, run and attempt. Authenticate candidate-acceptance-inputs artifact `17030030827` by exact API metadata only; do not download its 148 MB archive. Require the reviewed C17 P9 no-write proof and an independent authenticated current C19 `host-release-baseline` check for exact source, slug, manifest, links, active pointers and `pending=false`.
+The C17 proof attests only its read-only check; C19 proves current host state. P9 remains failed and this grants baseline materialization only, without deploy-success status, actual-deployment receipt, deployment or host write. Later candidates still require normal exact Security, source-bound backup, host preflight, acceptance and install proofs. P1 remains bound to its exact tuple; a partial P1 match is not P9. Missing or mismatched evidence fails closed. Never invoke the workflow-only verifier directly or infer deployment success from either read-only result.
 
 On every exit, the workflow removes the transient deploy input, remote stdout
 and stderr logs, reconciliation logs and SSH material. Successful bounded
