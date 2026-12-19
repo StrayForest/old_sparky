@@ -2,15 +2,25 @@
 
 from __future__ import annotations
 
+import copy
+from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
+from datetime import datetime, timezone
 import io
 import hashlib
+import json
+import os
+from pathlib import Path
 from types import SimpleNamespace
+import tempfile
 import unittest
 import zipfile
 from unittest import mock
 
 from tools import platform_incident_deploy_baseline as incident
 from tools import platform_candidate_acceptance_receipt as candidate_receipt
+from tools import platform_ci_classifier as ci_classifier
+from tools import platform_workflow_provenance as provenance
 
 
 def _consumer() -> dict[str, str]:
@@ -250,7 +260,14 @@ def _deploy_jobs() -> list[dict[str, object]]:
 def _f39_deploy_jobs() -> list[dict[str, object]]:
     rows: list[dict[str, object]] = []
     for index, (name, conclusion) in enumerate(incident._DEPLOY_JOB_OUTCOMES.items(), start=1):
-        job_id = incident.F39_FAILED_JOB_ID if name == incident.F39_FAILED_JOB_NAME else 170000000000 + index
+        if name == incident.F39_FAILED_JOB_NAME:
+            job_id = incident.F39_FAILED_JOB_ID
+        elif name == "Build deterministic host-tools bundle in CI":
+            job_id = int(incident.F39_PROFILE.host_handoff_producer_job_id)
+        elif name == "Verify immutable production host capabilities":
+            job_id = int(incident.F39_PROFILE.host_verifier_job_id)
+        else:
+            job_id = 170000000000 + index
         steps: list[dict[str, object]] = []
         if name == incident.F39_FAILED_JOB_NAME:
             steps = [
@@ -295,6 +312,630 @@ def _f39_deploy_jobs() -> list[dict[str, object]]:
             "status": "completed", "conclusion": conclusion, "steps": steps,
         })
     return rows
+
+
+def _e61_consumer() -> dict[str, str]:
+    return {
+        "target_sha": "a" * 40,
+        "deploy_run_id": "60000000901",
+        "deploy_run_attempt": "1",
+        "security_run_id": "60000000902",
+        "security_run_attempt": "1",
+        "autodeploy_run_id": "60000000903",
+        "autodeploy_run_attempt": "2",
+    }
+
+
+def _pin_with_payload(pin: incident.ArtifactPin, raw: bytes) -> incident.ArtifactPin:
+    return replace(
+        pin,
+        digest=f"sha256:{hashlib.sha256(raw).hexdigest()}",
+        size=len(raw),
+    )
+
+
+def _e61_receipt_bytes(
+    *, source_sha: str, release_slug: str, archive_sha: str,
+    outer_artifact_id: str, outer_artifact_digest: str,
+    workflow_run_id: str, classifier_run_id: str,
+) -> bytes:
+    value = {
+        "schema_version": 1,
+        "kind": "platform-candidate-acceptance",
+        "status": "passed",
+        "source_sha": source_sha,
+        "release_slug": release_slug,
+        "artifact_sha256": archive_sha,
+        "outer_artifact_id": outer_artifact_id,
+        "outer_artifact_digest": outer_artifact_digest,
+        "workflow_run_id": workflow_run_id,
+        "workflow_run_attempt": "1",
+        "classifier_run_id": classifier_run_id,
+        "classifier_run_attempt": "1",
+        "security_provenance_digest": "f" * 64,
+        "baseline_runtime_proof_digest": None,
+        "public_source_id": candidate_receipt.PUBLIC_SOURCE,
+        "public_fixture_manifest_sha256": "1" * 64,
+        "journey_report_sha256": "2" * 64,
+        "cleanup_receipt_sha256": "3" * 64,
+        "journeys": list(candidate_receipt.EXPECTED_JOURNEYS),
+        "test_counts": dict(candidate_receipt.EXPECTED_COUNTS),
+        "checks": {key: "passed" for key in candidate_receipt.EXPECTED_CHECKS},
+    }
+    return incident._canonical(value)
+
+
+def _e61_artifact_row(
+    pin: incident.ArtifactPin, *, run_id: str, source_sha: str,
+) -> dict[str, object]:
+    return {
+        "id": pin.artifact_id,
+        "name": pin.name,
+        "digest": pin.digest,
+        "size_in_bytes": pin.size,
+        "expired": False,
+        "expires_at": "2999-01-01T00:00:00Z",
+        "workflow_run": {
+            "id": int(run_id), "head_sha": source_sha, "head_branch": "dev",
+        },
+    }
+
+
+class _FakeE61Api:
+    """In-memory exact API projection used by the E61 CLI test only."""
+
+    def __init__(
+        self,
+        *,
+        runs: dict[str, dict[str, object]],
+        jobs: dict[tuple[str, str], list[dict[str, object]]],
+        artifacts: dict[str, list[dict[str, object]]],
+        downloads: dict[int, bytes],
+        statuses: dict[str, list[dict[str, object]]],
+        auto_workflow_id: int,
+    ) -> None:
+        self.runs = runs
+        self.jobs = jobs
+        self.artifacts = artifacts
+        self.downloads = downloads
+        self.statuses = statuses
+        self.deploy_workflow = {
+            "id": incident.DEPLOY_WORKFLOW_ID,
+            "path": incident.DEPLOY_WORKFLOW_PATH,
+            "name": provenance.DEPLOY_WORKFLOW_NAME,
+            "state": "active",
+        }
+        self.security_workflow = {
+            "id": incident.SECURITY_WORKFLOW_ID,
+            "path": ".github/workflows/platform-security.yml",
+            "name": provenance.SECURITY_WORKFLOW_NAME,
+            "state": "active",
+        }
+        self.auto_workflow = {
+            "id": auto_workflow_id,
+            "path": provenance.AUTODEPLOY_WORKFLOW_PATH,
+            "name": provenance.AUTODEPLOY_WORKFLOW_NAME,
+            "state": "active",
+        }
+
+    def _json(self, path: str, **_kwargs: object) -> object:
+        workflows = {
+            f"/actions/workflows/{incident.DEPLOY_WORKFLOW_ID}": self.deploy_workflow,
+            f"/actions/workflows/{incident.SECURITY_WORKFLOW_ID}": self.security_workflow,
+            "/actions/workflows/platform-production-autodeploy.yml": self.auto_workflow,
+        }
+        if path in workflows:
+            return copy.deepcopy(workflows[path])
+        if path.startswith("/commits/"):
+            sha = path.removeprefix("/commits/").split("/", 1)[0]
+            return copy.deepcopy(self.statuses.get(sha, []))
+        raise AssertionError("unexpected fake GitHub API route")
+
+    def security_run(self, run_id: str) -> dict[str, object]:
+        return copy.deepcopy(self.runs[run_id])
+
+    def security_jobs(self, run_id: str, run_attempt: str) -> list[dict[str, object]]:
+        return copy.deepcopy(self.jobs[(run_id, run_attempt)])
+
+    def backup_workflow(self, path: str) -> dict[str, object]:
+        self.assert_backup_workflow_path(path)
+        return {
+            "id": incident.BACKUP_WORKFLOW_ID,
+            "path": path,
+            "state": "active",
+        }
+
+    @staticmethod
+    def assert_backup_workflow_path(path: str) -> None:
+        if path != ".github/workflows/platform-production-backup.yml":
+            raise AssertionError("unexpected fake backup workflow path")
+
+    def backup_artifacts(self, run_id: str) -> list[dict[str, object]]:
+        return copy.deepcopy(self.artifacts.get(run_id, []))
+
+    def download_artifact(self, _run_id: str, artifact_id: int, max_bytes: int) -> bytes:
+        if max_bytes != incident.MAX_SMALL_ARTIFACT_BYTES:
+            raise AssertionError("small evidence ZIP lost its exact download bound")
+        return self.downloads[artifact_id]
+
+
+def _e61_cli_fixture(
+    *, verifier_sha: str,
+) -> tuple[incident.FrozenIncidentProfile, dict[str, str], _FakeE61Api,
+           dict[str, str], dict[str, object]]:
+    base = replace(incident.E61_PROFILE, verifier_host_tools_sha=verifier_sha)
+    consumer = _e61_consumer()
+    target_archive_sha = "a" * 64
+    baseline_archive_sha = "b" * 64
+    target_release_json_sha = "c" * 64
+    baseline_release_json_sha = "d" * 64
+    target_unit_config_sha = "e" * 64
+
+    route_manifest = ci_classifier.classify(
+        ["platform/apps/platform_web/src/main.py"],
+        event="push", target_sha=base.source_sha, branch="dev",
+    )
+    route_zip = _zip_payload({
+        "classifier-manifest.json": json.dumps(
+            route_manifest, sort_keys=True, separators=(",", ":"),
+        ).encode("utf-8"),
+    })
+
+    backup_receipt = {
+        "schema": 1,
+        "kind": "platform_source_bound_backup_success",
+        "repository": incident.REPOSITORY,
+        "ref": "refs/heads/dev",
+        "operation": "create",
+        "source_security_run_id": base.security_run_id,
+        "source_security_run_attempt": base.security_attempt,
+        "source_sha": base.source_sha,
+        "backup_workflow_path": ".github/workflows/platform-production-backup.yml",
+        "backup_run_id": base.backup_run_id,
+        "backup_run_attempt": base.backup_attempt,
+        "backup_head_sha": base.source_sha,
+        "archive_name": "platformdb-20261219T000000Z.dump",
+        "format_version": 2,
+        "archive_sha256": "f" * 64,
+        "archive_size_bytes": 8192,
+        "created": True,
+        "restore_verified": True,
+        "alembic_revision_verified": True,
+        "restored_table_count": 137,
+        "retained_pair_count": 1,
+        "rotation_mode": "rotate-existing",
+    }
+    backup_zip = _zip_payload({
+        "platform-backup-success-receipt.json": incident._canonical(backup_receipt),
+    })
+
+    deploy_input = {
+        "schema": 1,
+        "mode": "preflight",
+        "runtime_profile": "baseline",
+        "release_slug": base.release_slug,
+        "target_sha": base.source_sha,
+        "artifact_remote_dir": "/tmp/old-sparky-platform-artifact-60000000901-1",
+        "classifier_run_id": base.security_run_id,
+        "classifier_run_attempt": base.security_attempt,
+        "web_compression": "enabled",
+    }
+    deploy_input_zip = _zip_payload({
+        "platform-production-deploy-input.json": incident._canonical(deploy_input),
+    })
+    handoff = {
+        "schema": 1,
+        "target_sha": base.source_sha,
+        "host_tools_sha": base.incident_host_tools_sha,
+        "artifact_id": str(base.host_bundle.artifact_id),
+        "artifact_name": base.host_bundle.name,
+        "artifact_size": str(base.host_bundle.size),
+        "artifact_digest": base.host_bundle.digest.removeprefix("sha256:"),
+        "bundle_sha256": "1" * 64,
+        "manifest_sha256": "2" * 64,
+        "capabilities_sha256": "3" * 64,
+        "files_contract_sha256": "4" * 64,
+        "modes_contract_sha256": "5" * 64,
+        "producer_workflow_path": incident.DEPLOY_WORKFLOW_PATH,
+        "source_ref": "refs/heads/dev",
+        "source_digest": base.source_sha,
+        "producer_run_id": base.deploy_run_id,
+        "producer_run_attempt": base.deploy_attempt,
+        "producer_job_id": base.host_handoff_producer_job_id,
+    }
+    handoff_zip = _zip_payload({
+        "platform-host-tools-handoff.json": incident._canonical(handoff),
+    })
+
+    f39_consumer = {
+        "target_sha": base.source_sha,
+        "deploy_run_id": base.deploy_run_id,
+        "deploy_run_attempt": base.deploy_attempt,
+        "security_run_id": base.security_run_id,
+        "security_run_attempt": base.security_attempt,
+        "autodeploy_run_id": base.autodeploy_run_id,
+        "autodeploy_run_attempt": base.autodeploy_attempt,
+    }
+    nested_row = _f39_incident_row()
+    nested_proof = incident.build_frozen_proof(
+        f39_consumer, nested_row, profile=incident.F39_PROFILE,
+    )
+    nested_raw = incident._canonical(nested_proof)
+    nested_zip = _zip_payload({incident.F39_PROOF_MEMBER: nested_raw})
+
+    target_receipt = _e61_receipt_bytes(
+        source_sha=base.source_sha,
+        release_slug=base.release_slug,
+        archive_sha=target_archive_sha,
+        outer_artifact_id=str(base.release_artifact.artifact_id),
+        outer_artifact_digest=base.release_artifact.digest,
+        workflow_run_id=base.deploy_run_id,
+        classifier_run_id=base.security_run_id,
+    )
+    baseline_receipt = _e61_receipt_bytes(
+        source_sha=base.previous_source_sha,
+        release_slug=base.previous_release_slug,
+        archive_sha=baseline_archive_sha,
+        outer_artifact_id=str(base.previous_release_artifact.artifact_id),
+        outer_artifact_digest=base.previous_release_artifact.digest,
+        workflow_run_id=base.deploy_run_id,
+        classifier_run_id=base.security_run_id,
+    )
+    compatibility = incident._canonical({
+        "schema_version": 1,
+        "kind": "platform-candidate-baseline-compatibility",
+        "status": "passed",
+        "baseline": {
+            "source_sha": base.previous_source_sha,
+            "release_slug": base.previous_release_slug,
+            "artifact_sha256": baseline_archive_sha,
+            "release_json_sha256": baseline_release_json_sha,
+            "outer_artifact_id": str(base.previous_release_artifact.artifact_id),
+            "outer_artifact_digest": base.previous_release_artifact.digest,
+            "run_id": base.previous_run_id,
+            "run_attempt": "1",
+        },
+        "candidate": {
+            "source_sha": base.source_sha,
+            "release_slug": base.release_slug,
+            "artifact_sha256": target_archive_sha,
+            "release_json_sha256": target_release_json_sha,
+            "outer_artifact_id": str(base.release_artifact.artifact_id),
+            "outer_artifact_digest": base.release_artifact.digest,
+            "run_id": base.deploy_run_id,
+            "run_attempt": base.deploy_attempt,
+        },
+        "alembic": {
+            "baseline_head": "head_1",
+            "candidate_head": "head_1",
+            "baseline_revisions_sha256": "6" * 64,
+            "candidate_revisions_sha256": "6" * 64,
+            "revision_count": 4,
+        },
+        "checks": {
+            "authenticated_archive_metadata": "passed",
+            "release_manifest_identity": "passed",
+            "single_alembic_head": "passed",
+            "exact_revision_inventory": "passed",
+        },
+    })
+    target_zip = _zip_payload({"gate-receipt.json": target_receipt})
+    baseline_zip = _zip_payload({
+        "gate-receipt.json": baseline_receipt,
+        "compatibility-receipt.json": compatibility,
+    })
+
+    host = {
+        "schema": 1,
+        "status": "opened_release_verified",
+        "source_sha": base.source_sha,
+        "release_slug": base.release_slug,
+        "release_json_sha256": target_release_json_sha,
+        "archive_sha256": target_archive_sha,
+        "candidate_receipt_sha256": hashlib.sha256(target_receipt).hexdigest(),
+        "candidate_unit_config_sha256": target_unit_config_sha,
+        "baseline_source_sha": base.previous_source_sha,
+        "baseline_release_slug": base.previous_release_slug,
+        "baseline_release_json_sha256": baseline_release_json_sha,
+        "baseline_receipt_sha256": hashlib.sha256(baseline_receipt).hexdigest(),
+        "baseline_compatibility_receipt_sha256": hashlib.sha256(compatibility).hexdigest(),
+        "workflow_run_id": base.deploy_run_id,
+        "workflow_run_attempt": base.deploy_attempt,
+        "classifier_run_id": base.security_run_id,
+        "classifier_run_attempt": base.security_attempt,
+        "operation_id": "op_e61_cli_fixture",
+        "opened_receipt_sha256": "7" * 64,
+        "host_proof_sha256": "8" * 64,
+        "transaction_pending": False,
+        "systemd_runtime_policy_validated": True,
+        "http_health_validated": True,
+        "write_performed": False,
+        "workflow_conclusion_attested": False,
+    }
+    active = {
+        "schema": 1,
+        "source_sha": base.source_sha,
+        "release_slug": base.release_slug,
+        "release_json_sha256": target_release_json_sha,
+        "current_link_dev": 1,
+        "current_link_ino": 2,
+        "release_dev": 1,
+        "release_ino": 3,
+        "pending_operation": False,
+    }
+
+    route_pin = _pin_with_payload(base.security_route, route_zip)
+    backup_pin = _pin_with_payload(base.backup_artifact, backup_zip)
+    deploy_input_pin = _pin_with_payload(base.deploy_input, deploy_input_zip)
+    handoff_pin = _pin_with_payload(base.host_handoff, handoff_zip)
+    target_pin = _pin_with_payload(base.target_acceptance, target_zip)
+    baseline_pin = _pin_with_payload(base.baseline_acceptance, baseline_zip)
+    nested_pin = _pin_with_payload(base.nested_proof_pin, nested_zip)
+    profile = replace(
+        base,
+        security_route=route_pin,
+        backup_artifact=backup_pin,
+        deploy_input=deploy_input_pin,
+        host_handoff=handoff_pin,
+        target_acceptance=target_pin,
+        baseline_acceptance=baseline_pin,
+        nested_proof_pin=nested_pin,
+    )
+
+    def run_row(
+        *, run_id: str, workflow_id: int, path: str, name: str, source_sha: str,
+        event: str, status: str, conclusion: str | None, attempt: str,
+        display_title: str | None = None,
+    ) -> dict[str, object]:
+        repository = {
+            "full_name": incident.REPOSITORY,
+            "name": "old_sparky",
+            "owner": {"login": "StrayForest"},
+        }
+        row: dict[str, object] = {
+            "id": int(run_id),
+            "workflow_id": workflow_id,
+            "path": path,
+            "name": name,
+            "run_attempt": int(attempt),
+            "head_branch": "dev",
+            "head_sha": source_sha,
+            "event": event,
+            "status": status,
+            "conclusion": conclusion,
+            "html_url": f"https://github.com/{incident.REPOSITORY}/actions/runs/{run_id}",
+            "repository": repository,
+            "head_repository": copy.deepcopy(repository),
+        }
+        if display_title is not None:
+            row["display_title"] = display_title
+        return row
+
+    auto_workflow_id = 339062753
+    runs = {
+        consumer["deploy_run_id"]: run_row(
+            run_id=consumer["deploy_run_id"], workflow_id=incident.DEPLOY_WORKFLOW_ID,
+            path=incident.DEPLOY_WORKFLOW_PATH, name=provenance.DEPLOY_WORKFLOW_NAME,
+            source_sha=consumer["target_sha"], event="workflow_dispatch",
+            status="in_progress", conclusion=None, attempt=consumer["deploy_run_attempt"],
+        ),
+        profile.security_run_id: run_row(
+            run_id=profile.security_run_id, workflow_id=incident.SECURITY_WORKFLOW_ID,
+            path=".github/workflows/platform-security.yml", name=provenance.SECURITY_WORKFLOW_NAME,
+            source_sha=profile.source_sha, event="push", status="completed",
+            conclusion="success", attempt=profile.security_attempt,
+        ),
+        profile.autodeploy_run_id: run_row(
+            run_id=profile.autodeploy_run_id, workflow_id=auto_workflow_id,
+            path=provenance.AUTODEPLOY_WORKFLOW_PATH, name=provenance.AUTODEPLOY_WORKFLOW_NAME,
+            source_sha=profile.source_sha, event="workflow_run", status="completed",
+            conclusion="success", attempt=profile.autodeploy_attempt,
+            display_title=provenance.AUTODEPLOY_WORKFLOW_NAME,
+        ),
+        profile.backup_run_id: run_row(
+            run_id=profile.backup_run_id, workflow_id=incident.BACKUP_WORKFLOW_ID,
+            path=".github/workflows/platform-production-backup.yml",
+            name="Platform backup/probe create", source_sha=profile.source_sha,
+            event="workflow_dispatch", status="completed", conclusion="success",
+            attempt=profile.backup_attempt,
+            display_title=(
+                f"Platform backup/probe create s{profile.security_run_id}."
+                f"{profile.security_attempt} {profile.source_sha}"
+            ),
+        ),
+        profile.deploy_run_id: run_row(
+            run_id=profile.deploy_run_id, workflow_id=incident.DEPLOY_WORKFLOW_ID,
+            path=incident.DEPLOY_WORKFLOW_PATH, name=provenance.DEPLOY_WORKFLOW_NAME,
+            source_sha=profile.source_sha, event="workflow_dispatch",
+            status="completed", conclusion="failure", attempt=profile.deploy_attempt,
+            display_title=provenance.DEPLOY_WORKFLOW_NAME,
+        ),
+    }
+    previous_run = run_row(
+        run_id=profile.previous_run_id, workflow_id=incident.DEPLOY_WORKFLOW_ID,
+        path=incident.DEPLOY_WORKFLOW_PATH, name=provenance.DEPLOY_WORKFLOW_NAME,
+        source_sha=profile.previous_source_sha, event="workflow_dispatch",
+        status="completed", conclusion="success", attempt="1",
+    )
+    runs[profile.previous_run_id] = previous_run
+
+    security_jobs: list[dict[str, object]] = []
+    required_security_jobs = sorted(provenance.RECOVERY_REQUIRED_SECURITY_JOBS)
+    for index, name in enumerate(required_security_jobs, start=1):
+        security_jobs.append({
+            "id": 180000000000 + index,
+            "name": name,
+            "run_id": int(profile.security_run_id),
+            "run_attempt": int(profile.security_attempt),
+            "head_sha": profile.source_sha,
+            "status": "completed",
+            "conclusion": "success",
+        })
+    while len(security_jobs) < profile.security_job_count:
+        index = len(security_jobs) + 1
+        security_jobs.append({
+            "id": 180000000000 + index,
+            "name": f"Optional successful Security gate {index}",
+            "run_id": int(profile.security_run_id),
+            "run_attempt": int(profile.security_attempt),
+            "head_sha": profile.source_sha,
+            "status": "completed",
+            "conclusion": "success",
+        })
+
+    auto_jobs = [
+        {
+            "id": 181000000001,
+            "name": "Verify exact source-bound restore-verified backup",
+            "run_id": int(profile.autodeploy_run_id),
+            "run_attempt": int(profile.autodeploy_attempt),
+            "head_sha": profile.source_sha,
+            "status": "completed",
+            "conclusion": "success",
+            "steps": [{
+                "name": "Verify exact source-bound restore-verified backup",
+                "status": "completed", "conclusion": "success",
+            }],
+        },
+        {
+            "id": 181000000002,
+            "name": provenance.AUTODEPLOY_DISPATCH_JOB_NAME,
+            "run_id": int(profile.autodeploy_run_id),
+            "run_attempt": int(profile.autodeploy_attempt),
+            "head_sha": profile.source_sha,
+            "status": "completed",
+            "conclusion": "success",
+            "steps": [{
+                "name": provenance.AUTODEPLOY_DISPATCH_STEP_NAME,
+                "status": "completed", "conclusion": "success",
+            }],
+        },
+    ]
+    backup_jobs = [{
+        "id": profile.backup_job_id,
+        "name": "Create restore-verified backup",
+        "run_id": int(profile.backup_run_id),
+        "run_attempt": int(profile.backup_attempt),
+        "head_sha": profile.source_sha,
+        "status": "completed",
+        "conclusion": "success",
+    }]
+    deploy_jobs = _f39_deploy_jobs()
+    for index, job in enumerate(deploy_jobs, start=1):
+        job["id"] = (
+            profile.failed_job_id if job["name"] == profile.failed_job_name
+            else int(profile.host_handoff_producer_job_id)
+            if job["name"] == "Build deterministic host-tools bundle in CI"
+            else int(profile.host_verifier_job_id)
+            if job["name"] == "Verify immutable production host capabilities"
+            else 182000000000 + index
+        )
+        job["run_id"] = int(profile.deploy_run_id)
+        job["run_attempt"] = int(profile.deploy_attempt)
+        job["head_sha"] = profile.source_sha
+        if job["name"] == "Verify and seal exact target and baseline archives":
+            steps = job["steps"]
+            for step in steps:
+                if step["name"] == "Authenticate exact incident baseline input proof":
+                    step["name"] = profile.sealer_auth_step
+                    step["conclusion"] = profile.sealer_auth_conclusion
+
+    consumer_host_job_id = 199999999991
+    current_host_job = {
+        "id": consumer_host_job_id,
+        "name": "Verify immutable production host capabilities",
+        "run_id": int(consumer["deploy_run_id"]),
+        "run_attempt": int(consumer["deploy_run_attempt"]),
+        "head_sha": consumer["target_sha"],
+        "status": "completed",
+        "conclusion": "success",
+        "steps": [
+            {"name": name, "status": "completed", "conclusion": "success"}
+            for name in profile.proof_steps
+        ],
+    }
+    jobs = {
+        (profile.security_run_id, profile.security_attempt): security_jobs,
+        (profile.autodeploy_run_id, profile.autodeploy_attempt): auto_jobs,
+        (profile.backup_run_id, profile.backup_attempt): backup_jobs,
+        (profile.deploy_run_id, profile.deploy_attempt): deploy_jobs,
+        (consumer["deploy_run_id"], consumer["deploy_run_attempt"]): [current_host_job],
+    }
+
+    artifacts: dict[str, list[dict[str, object]]] = {}
+    downloads: dict[int, bytes] = {
+        route_pin.artifact_id: route_zip,
+        backup_pin.artifact_id: backup_zip,
+        deploy_input_pin.artifact_id: deploy_input_zip,
+        handoff_pin.artifact_id: handoff_zip,
+        target_pin.artifact_id: target_zip,
+        baseline_pin.artifact_id: baseline_zip,
+        nested_pin.artifact_id: nested_zip,
+    }
+
+    def add_pin(pin: incident.ArtifactPin, run_id: str, source_sha: str) -> None:
+        artifacts.setdefault(run_id, []).append(
+            _e61_artifact_row(pin, run_id=run_id, source_sha=source_sha),
+        )
+
+    for pin in (route_pin, base.security_runtime):
+        add_pin(pin, profile.security_run_id, profile.source_sha)
+    add_pin(backup_pin, profile.backup_run_id, profile.source_sha)
+    for pin in (
+        deploy_input_pin, handoff_pin, profile.host_bundle, profile.release_artifact,
+        profile.candidate_handoff, target_pin, baseline_pin, nested_pin,
+    ):
+        add_pin(pin, profile.deploy_run_id, profile.source_sha)
+    add_pin(profile.previous_release_artifact, profile.previous_run_id, profile.previous_source_sha)
+
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    def attempt_url(run_id: str, attempt: str) -> str:
+        return f"https://github.com/{incident.REPOSITORY}/actions/runs/{run_id}/attempts/{attempt}"
+
+    statuses = {
+        profile.source_sha: [
+            {
+                "id": 190000000001,
+                "context": provenance.SECURITY_STATUS_CONTEXT,
+                "state": "success",
+                "description": provenance.SECURITY_SUCCESS_DESCRIPTION,
+                "target_url": attempt_url(profile.security_run_id, profile.security_attempt),
+                "updated_at": now,
+                "creator": {"login": "github-actions[bot]", "type": "Bot", "id": 41898282},
+            },
+            {
+                "id": 190000000002,
+                "context": provenance.DEPLOY_STATUS_CONTEXT,
+                "state": "failure",
+                "description": provenance.DEPLOY_FAILURE_DESCRIPTION,
+                "target_url": attempt_url(profile.deploy_run_id, profile.deploy_attempt),
+                "updated_at": now,
+                "creator": {"login": "github-actions[bot]", "type": "Bot", "id": 41898282},
+            },
+        ],
+    }
+    api = _FakeE61Api(
+        runs=runs, jobs=jobs, artifacts=artifacts, downloads=downloads,
+        statuses=statuses, auto_workflow_id=auto_workflow_id,
+    )
+    env = {
+        "GITHUB_REPOSITORY": incident.REPOSITORY,
+        "GITHUB_REF": "refs/heads/dev",
+        "GITHUB_ACTOR": "github-actions[bot]",
+        "GITHUB_SHA": consumer["target_sha"],
+        "TARGET_SHA": consumer["target_sha"],
+        "GITHUB_RUN_ID": consumer["deploy_run_id"],
+        "GITHUB_RUN_ATTEMPT": consumer["deploy_run_attempt"],
+        "SECURITY_RUN_ID": consumer["security_run_id"],
+        "SECURITY_RUN_ATTEMPT": consumer["security_run_attempt"],
+        "AUTODEPLOY_RUN_ID": consumer["autodeploy_run_id"],
+        "AUTODEPLOY_RUN_ATTEMPT": consumer["autodeploy_run_attempt"],
+        "WORKFLOW_MODE": "deploy",
+        "HOST_TOOLS_SHA": profile.verifier_host_tools_sha,
+        "GH_TOKEN": "synthetic-test-token-never-sent",
+        "ACTIVE_BASELINE_JSON": incident._canonical(active).decode("ascii").rstrip("\n"),
+    }
+    return profile, consumer, api, env, host
 
 
 class IncidentDeployBaselineContractTests(unittest.TestCase):
@@ -599,12 +1240,18 @@ class IncidentDeployBaselineContractTests(unittest.TestCase):
                     incident.F39_BASELINE_ACCEPTANCE_ARTIFACT_ID: baseline_zip,
                 }[artifact_id]
 
-        with (
-            mock.patch.object(incident, "F39_TARGET_ACCEPTANCE_ARTIFACT_DIGEST", candidate_digest),
-            mock.patch.object(incident, "F39_TARGET_ACCEPTANCE_ARTIFACT_SIZE", len(candidate_zip)),
-            mock.patch.object(incident, "F39_BASELINE_ACCEPTANCE_ARTIFACT_DIGEST", baseline_digest),
-            mock.patch.object(incident, "F39_BASELINE_ACCEPTANCE_ARTIFACT_SIZE", len(baseline_zip)),
-        ):
+        synthetic_profile = replace(
+            incident.F39_PROFILE,
+            target_acceptance=replace(
+                incident.F39_PROFILE.target_acceptance,
+                digest=candidate_digest, size=len(candidate_zip),
+            ),
+            baseline_acceptance=replace(
+                incident.F39_PROFILE.baseline_acceptance,
+                digest=baseline_digest, size=len(baseline_zip),
+            ),
+        )
+        with mock.patch.object(incident, "F39_PROFILE", synthetic_profile):
             self.assertEqual(
                 incident._validate_f39_acceptance_artifacts(FakeAcceptanceApi(), host),  # type: ignore[arg-type]
                 (hashlib.sha256(candidate_raw).hexdigest(),
@@ -677,6 +1324,484 @@ class IncidentDeployBaselineContractTests(unittest.TestCase):
         rows = _deploy_jobs()[:-1]
         with self.assertRaises(incident.IncidentBaselineError):
             incident._validate_incident_deploy_jobs(rows)
+
+    def test_e61_cli_create_and_verify_refuse_invalid_evidence(self) -> None:
+        self.assertEqual(
+            incident.E61_C_HOST_TOOLS_SHA,
+            "6f0a0b40b5dc2482147ef4ef521dccef0e55ff87",
+        )
+        self.assertEqual(
+            incident.E61_PROFILE.verifier_host_tools_sha,
+            incident.E61_C_HOST_TOOLS_SHA,
+        )
+        self.assertNotEqual(
+            incident.E61_PROFILE.verifier_host_tools_sha,
+            incident.E61_PROFILE.incident_host_tools_sha,
+        )
+        verifier_sha = "c2" * 20
+        profile, consumer, api, env, host = _e61_cli_fixture(verifier_sha=verifier_sha)
+        profile_registry = {**incident.FROZEN_PROFILES, "e61": profile}
+
+        def case_dir(root: Path, label: str) -> Path:
+            path = root / label
+            path.mkdir(mode=0o700)
+            return path
+
+        def consumer_args(values: dict[str, str]) -> list[str]:
+            flags = (
+                ("--consumer-target-sha", "target_sha"),
+                ("--consumer-run-id", "deploy_run_id"),
+                ("--consumer-run-attempt", "deploy_run_attempt"),
+                ("--consumer-security-run-id", "security_run_id"),
+                ("--consumer-security-run-attempt", "security_run_attempt"),
+                ("--consumer-autodeploy-run-id", "autodeploy_run_id"),
+                ("--consumer-autodeploy-run-attempt", "autodeploy_run_attempt"),
+            )
+            return [item for flag, key in flags for item in (flag, values[key])]
+
+        def execute(
+            selected_profile: incident.FrozenIncidentProfile,
+            fake_api: _FakeE61Api,
+            selected_env: dict[str, str],
+            argv: list[str],
+        ) -> tuple[int, str, str]:
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            registry = {**profile_registry, "e61": selected_profile}
+            with (
+                mock.patch.object(incident, "FROZEN_PROFILES", registry),
+                mock.patch.object(incident, "_api", return_value=fake_api),
+                mock.patch.dict(os.environ, selected_env, clear=True),
+                redirect_stdout(stdout),
+                redirect_stderr(stderr),
+            ):
+                result = incident.main(argv)
+            return result, stdout.getvalue(), stderr.getvalue()
+
+        def create_argv(
+            selected_profile: incident.FrozenIncidentProfile,
+            selected_consumer: dict[str, str],
+            host_path: Path,
+            output_path: Path,
+            *, host_tools_sha: str | None = None,
+            incident_source_sha: str | None = None,
+        ) -> list[str]:
+            return [
+                "create-e61-proof",
+                "--incident-source-sha", incident_source_sha or selected_profile.source_sha,
+                "--host-proof-path", str(host_path),
+                "--output", str(output_path),
+                *consumer_args(selected_consumer),
+                "--host-tools-sha", host_tools_sha or selected_profile.verifier_host_tools_sha,
+            ]
+
+        def verify_argv(
+            selected_profile: incident.FrozenIncidentProfile,
+            selected_consumer: dict[str, str],
+            output_path: Path,
+            artifact_id: int,
+            artifact_digest: str,
+            *, host_tools_sha: str | None = None,
+        ) -> list[str]:
+            return [
+                "verify-e61-proof-artifact",
+                "--incident-source-sha", selected_profile.source_sha,
+                "--artifact-id", str(artifact_id),
+                "--artifact-digest", artifact_digest,
+                "--output-proof", str(output_path),
+                *consumer_args(selected_consumer),
+                "--host-tools-sha", host_tools_sha or selected_profile.verifier_host_tools_sha,
+            ]
+
+        def assert_fixed_refusal(result: int, stdout: str, stderr: str, output: Path, label: str) -> None:
+            self.assertEqual(result, 1, label)
+            self.assertEqual(stdout, "", label)
+            self.assertEqual(stderr, "e61 incident baseline proof refused: exact_binding\n", label)
+            self.assertFalse(output.exists(), label)
+
+        with tempfile.TemporaryDirectory(prefix="e61-cli-matrix-") as temporary:
+            root = Path(temporary)
+            create_case = case_dir(root, "create-positive")
+            host_path = create_case / "host-proof.json"
+            host_raw = incident._canonical(host)
+            host_path.write_bytes(host_raw)
+            host_path.chmod(0o600)
+            create_output = create_case / "proof.json"
+            result, stdout, stderr = execute(
+                profile, api, {**env, "RUNNER_TEMP": str(create_case)},
+                create_argv(profile, consumer, host_path, create_output),
+            )
+            self.assertEqual(result, 0, stderr)
+            self.assertEqual(stdout, "e61 incident baseline proof authenticated\n")
+            self.assertEqual(stderr, "")
+            proof_raw = create_output.read_bytes()
+            proof = json.loads(proof_raw.decode("ascii"))
+            self.assertEqual(proof_raw, incident._canonical(proof))
+            self.assertEqual(set(proof), incident.PROOF_KEYS)
+            self.assertEqual(proof["kind"], profile.proof_kind)
+            self.assertEqual(proof["purpose"], incident.PROOF_PURPOSE)
+            self.assertEqual(proof["consumer"], consumer)
+            self.assertEqual(set(proof["incident"]), incident.E61_INCIDENT_KEYS)
+            self.assertEqual(proof["incident"]["source_sha"], incident.E61_SOURCE_SHA)
+            self.assertNotEqual(proof["consumer"]["target_sha"], proof["incident"]["source_sha"])
+            self.assertEqual(proof["consumer"]["deploy_run_attempt"], "1")
+            self.assertEqual(proof["consumer"]["autodeploy_run_attempt"], "2")
+            self.assertEqual(proof["incident"]["autodeploy_run_attempt"], "1")
+            self.assertEqual(proof["incident"]["host_tools_sha"], profile.incident_host_tools_sha)
+            self.assertEqual(proof["incident"]["verifier_host_tools_sha"], verifier_sha)
+            self.assertNotIn("operation_id", proof_raw.decode("ascii"))
+            self.assertNotIn("synthetic-test-token-never-sent", proof_raw.decode("ascii"))
+
+            proof_zip = _zip_payload({profile.proof_member: proof_raw})
+            proof_artifact_id = 199999999992
+            proof_artifact_digest = f"sha256:{hashlib.sha256(proof_zip).hexdigest()}"
+            proof_pin = incident.ArtifactPin(
+                run_id=consumer["deploy_run_id"],
+                artifact_id=proof_artifact_id,
+                name=(f"{profile.proof_artifact_prefix}{consumer['deploy_run_id']}-"
+                      f"{consumer['deploy_run_attempt']}"),
+                digest=proof_artifact_digest,
+                size=len(proof_zip),
+            )
+            api.downloads[proof_artifact_id] = proof_zip
+            api.artifacts.setdefault(consumer["deploy_run_id"], []).append(
+                _e61_artifact_row(
+                    proof_pin, run_id=consumer["deploy_run_id"],
+                    source_sha=consumer["target_sha"],
+                ),
+            )
+            verify_env = {
+                **env,
+                "RUNNER_TEMP": str(root),
+                "E61_BASELINE_PROOF_ARTIFACT_ID": str(proof_artifact_id),
+                "E61_BASELINE_PROOF_ARTIFACT_DIGEST": proof_artifact_digest,
+            }
+            verify_case = case_dir(root, "verify-positive")
+            verify_output = verify_case / "verified-proof.json"
+            result, stdout, stderr = execute(
+                profile, api, verify_env,
+                verify_argv(profile, consumer, verify_output, proof_artifact_id, proof_artifact_digest),
+            )
+            self.assertEqual(result, 0, stderr)
+            self.assertEqual(stdout, "e61 incident baseline proof authenticated\n")
+            self.assertEqual(stderr, "")
+            self.assertEqual(verify_output.read_bytes(), proof_raw)
+            current_job = api.jobs[(consumer["deploy_run_id"], consumer["deploy_run_attempt"])][0]
+            self.assertNotEqual(current_job["id"], profile.host_handoff_producer_job_id)
+            self.assertNotEqual(current_job["id"], profile.host_verifier_job_id)
+
+            stale_verify_case = case_dir(root, "verify-refuse-previous-c-verifier")
+            stale_verify_output = stale_verify_case / "verified-proof.json"
+            result, stdout, stderr = execute(
+                profile, api, verify_env,
+                verify_argv(
+                    profile, consumer, stale_verify_output,
+                    proof_artifact_id, proof_artifact_digest,
+                    host_tools_sha="81869daa58b785de336b2e6646b9426785d18827",
+                ),
+            )
+            assert_fixed_refusal(
+                result, stdout, stderr, stale_verify_output,
+                "previous C verifier pin is rejected",
+            )
+
+            def refuse_create(
+                label: str,
+                *,
+                host_mutation=None,
+                env_mutation=None,
+                api_mutation=None,
+                profile_override: incident.FrozenIncidentProfile = profile,
+                host_tools_sha: str | None = None,
+                incident_source_sha: str | None = None,
+                consumer_mutation=None,
+            ) -> None:
+                with self.subTest(create_refusal=label):
+                    case = case_dir(root, f"create-refuse-{label}")
+                    host_value = copy.deepcopy(host)
+                    if host_mutation is not None:
+                        host_mutation(host_value)
+                    path = case / "host-proof.json"
+                    path.write_bytes(incident._canonical(host_value))
+                    path.chmod(0o600)
+                    output = case / "proof.json"
+                    fake_api = copy.deepcopy(api)
+                    if api_mutation is not None:
+                        api_mutation(fake_api)
+                    selected_env = {**env, "RUNNER_TEMP": str(case)}
+                    if env_mutation is not None:
+                        env_mutation(selected_env)
+                    selected_consumer = dict(consumer)
+                    if consumer_mutation is not None:
+                        consumer_mutation(selected_consumer)
+                    argv = create_argv(
+                        profile_override, selected_consumer, path, output,
+                        host_tools_sha=host_tools_sha,
+                        incident_source_sha=incident_source_sha,
+                    )
+                    result, stdout, stderr = execute(profile_override, fake_api, selected_env, argv)
+                    assert_fixed_refusal(result, stdout, stderr, output, label)
+
+            refuse_create(
+                "historical-app-pin-is-not-verifier-pin",
+                host_tools_sha=profile.incident_host_tools_sha,
+            )
+            refuse_create(
+                "previous-c-verifier-pin-is-not-current",
+                host_tools_sha="81869daa58b785de336b2e6646b9426785d18827",
+            )
+            refuse_create(
+                "incident-source-selector",
+                incident_source_sha="9" * 40,
+            )
+            refuse_create(
+                "manual-actor",
+                env_mutation=lambda value: value.update({"GITHUB_ACTOR": "operator"}),
+            )
+            refuse_create(
+                "consumer-target-mismatch",
+                consumer_mutation=lambda value: value.update({"target_sha": "9" * 40}),
+            )
+            refuse_create(
+                "current-autodeploy-attempt-mismatch",
+                consumer_mutation=lambda value: value.update({"autodeploy_run_attempt": "1"}),
+            )
+            refuse_create(
+                "active-previous-release-mismatch",
+                host_mutation=lambda value: value.update({"baseline_source_sha": "9" * 40}),
+            )
+            refuse_create(
+                "pending-host-transaction",
+                host_mutation=lambda value: value.update({"transaction_pending": True}),
+            )
+            refuse_create(
+                "malformed-host-proof-schema",
+                host_mutation=lambda value: value.update({"unexpected": "field"}),
+            )
+
+            def wrong_old_attempt(fake: _FakeE61Api) -> None:
+                fake.runs[profile.deploy_run_id]["run_attempt"] = 2
+
+            refuse_create("old-deploy-attempt", api_mutation=wrong_old_attempt)
+
+            def wrong_old_host_builder_job(fake: _FakeE61Api) -> None:
+                row = next(
+                    item for item in fake.jobs[(profile.deploy_run_id, profile.deploy_attempt)]
+                    if item["name"] == "Build deterministic host-tools bundle in CI"
+                )
+                row["id"] += 1
+
+            refuse_create("old-host-builder-job-id", api_mutation=wrong_old_host_builder_job)
+
+            def wrong_old_host_verifier_job(fake: _FakeE61Api) -> None:
+                row = next(
+                    item for item in fake.jobs[(profile.deploy_run_id, profile.deploy_attempt)]
+                    if item["name"] == "Verify immutable production host capabilities"
+                )
+                row["id"] += 1
+
+            refuse_create("old-host-verifier-job-id", api_mutation=wrong_old_host_verifier_job)
+
+            def receipt_upload_was_created(fake: _FakeE61Api) -> None:
+                row = next(
+                    item for item in fake.jobs[(profile.deploy_run_id, profile.deploy_attempt)]
+                    if item["name"] == profile.failed_job_name
+                )
+                step = next(item for item in row["steps"] if item["name"] == "Upload exact actual-deployment mode receipt")
+                step["conclusion"] = "success"
+
+            refuse_create("unexpected-receipt-upload", api_mutation=receipt_upload_was_created)
+
+            def previous_qa_was_dispatched(fake: _FakeE61Api) -> None:
+                row = next(
+                    item for item in fake.jobs[(profile.deploy_run_id, profile.deploy_attempt)]
+                    if item["name"] == "Dispatch automatic post-deploy live QA"
+                )
+                row["conclusion"] = "success"
+
+            refuse_create("old-qa-credit", api_mutation=previous_qa_was_dispatched)
+
+            def unexpected_actual_receipt(fake: _FakeE61Api) -> None:
+                pin = incident.ArtifactPin(
+                    run_id=profile.deploy_run_id,
+                    artifact_id=199999999993,
+                    name=f"platform-actual-deployment-{profile.deploy_run_id}-{profile.deploy_attempt}",
+                    digest=f"sha256:{'0' * 64}",
+                    size=1,
+                )
+                fake.artifacts[profile.deploy_run_id].append(
+                    _e61_artifact_row(pin, run_id=profile.deploy_run_id, source_sha=profile.source_sha),
+                )
+
+            refuse_create("unexpected-actual-receipt-artifact", api_mutation=unexpected_actual_receipt)
+
+            def nested_proof_wrong_consumer(fake: _FakeE61Api) -> incident.FrozenIncidentProfile:
+                pin = profile.nested_proof_pin
+                assert pin is not None
+                raw_zip = fake.downloads[pin.artifact_id]
+                raw = incident._single_zip_member(raw_zip, expected_name=incident.F39_PROOF_MEMBER)
+                nested_value = json.loads(raw.decode("ascii"))
+                nested_value["consumer"]["target_sha"] = "9" * 40
+                mutated_raw = incident._canonical(nested_value)
+                mutated_zip = _zip_payload({incident.F39_PROOF_MEMBER: mutated_raw})
+                updated_pin = _pin_with_payload(pin, mutated_zip)
+                fake.downloads[pin.artifact_id] = mutated_zip
+                artifact_row = next(
+                    item for item in fake.artifacts[pin.run_id]
+                    if item["id"] == pin.artifact_id
+                )
+                artifact_row["digest"] = updated_pin.digest
+                artifact_row["size_in_bytes"] = updated_pin.size
+                return replace(profile, nested_proof_pin=updated_pin)
+
+            with self.subTest(create_refusal="nested-f39-proof-wrong-consumer"):
+                case = case_dir(root, "create-refuse-nested-wrong-consumer")
+                host_path = case / "host-proof.json"
+                host_path.write_bytes(incident._canonical(host))
+                host_path.chmod(0o600)
+                output = case / "proof.json"
+                fake_api = copy.deepcopy(api)
+                mutated_profile = nested_proof_wrong_consumer(fake_api)
+                result, stdout, stderr = execute(
+                    mutated_profile, fake_api,
+                    {**env, "RUNNER_TEMP": str(case)},
+                    create_argv(mutated_profile, consumer, host_path, output),
+                )
+                assert_fixed_refusal(result, stdout, stderr, output, "nested-f39-proof-wrong-consumer")
+
+            def no_security_marker(fake: _FakeE61Api) -> None:
+                fake.statuses[profile.source_sha] = [
+                    row for row in fake.statuses[profile.source_sha]
+                    if row["context"] != provenance.SECURITY_STATUS_CONTEXT
+                ]
+
+            refuse_create("missing-security-status", api_mutation=no_security_marker)
+
+            def wrong_backup_owner(fake: _FakeE61Api) -> None:
+                row = fake.artifacts[profile.backup_run_id][0]
+                row["workflow_run"]["id"] += 1
+
+            refuse_create("backup-artifact-wrong-owner", api_mutation=wrong_backup_owner)
+
+            def remove_nested_proof(fake: _FakeE61Api) -> None:
+                pin = profile.nested_proof_pin
+                assert pin is not None
+                fake.artifacts[profile.deploy_run_id] = [
+                    row for row in fake.artifacts[profile.deploy_run_id]
+                    if row["id"] != pin.artifact_id
+                ]
+
+            refuse_create("missing-f39-complement-proof", api_mutation=remove_nested_proof)
+
+            def assert_refused_verify(
+                label: str,
+                *,
+                api_mutation=None,
+                env_mutation=None,
+                artifact_mutation=None,
+                argv_mutation=None,
+            ) -> None:
+                with self.subTest(verify_refusal=label):
+                    case = case_dir(root, f"verify-refuse-{label}")
+                    fake_api = copy.deepcopy(api)
+                    selected_env = {**verify_env, "RUNNER_TEMP": str(case)}
+                    selected_id = proof_artifact_id
+                    selected_digest = proof_artifact_digest
+                    if api_mutation is not None:
+                        api_mutation(fake_api)
+                    if artifact_mutation is not None:
+                        selected_id, selected_digest = artifact_mutation(
+                            fake_api, selected_id, selected_digest,
+                        )
+                        selected_env["E61_BASELINE_PROOF_ARTIFACT_ID"] = str(selected_id)
+                        selected_env["E61_BASELINE_PROOF_ARTIFACT_DIGEST"] = selected_digest
+                    if env_mutation is not None:
+                        env_mutation(selected_env)
+                    output = case / "verified-proof.json"
+                    argv = verify_argv(profile, consumer, output, selected_id, selected_digest)
+                    if argv_mutation is not None:
+                        argv_mutation(argv)
+                    result, stdout, stderr = execute(profile, fake_api, selected_env, argv)
+                    assert_fixed_refusal(result, stdout, stderr, output, label)
+
+            assert_refused_verify(
+                "current-autodeploy-attempt-mismatch",
+                argv_mutation=lambda argv: argv.__setitem__(
+                    argv.index("--consumer-autodeploy-run-attempt") + 1, "1",
+                ),
+            )
+            assert_refused_verify(
+                "manual-actor",
+                env_mutation=lambda value: value.update({"GITHUB_ACTOR": "operator"}),
+            )
+            assert_refused_verify(
+                "output-artifact-id-mismatch",
+                env_mutation=lambda value: value.update({"E61_BASELINE_PROOF_ARTIFACT_ID": "199999999994"}),
+            )
+            assert_refused_verify(
+                "wrong-current-job-attempt",
+                api_mutation=lambda fake: fake.jobs[(consumer["deploy_run_id"], consumer["deploy_run_attempt"])][0].update(
+                    {"run_attempt": 2},
+                ),
+            )
+            assert_refused_verify(
+                "wrong-current-job-head",
+                api_mutation=lambda fake: fake.jobs[(consumer["deploy_run_id"], consumer["deploy_run_attempt"])][0].update(
+                    {"head_sha": "9" * 40},
+                ),
+            )
+
+            def reverse_producer_steps(fake: _FakeE61Api) -> None:
+                steps = fake.jobs[(consumer["deploy_run_id"], consumer["deploy_run_attempt"])][0]["steps"]
+                steps.reverse()
+
+            assert_refused_verify("producer-step-order", api_mutation=reverse_producer_steps)
+
+            def tamper_proof_bytes(fake: _FakeE61Api) -> None:
+                fake.downloads[proof_artifact_id] = b"not-a-zip"
+
+            assert_refused_verify("malformed-current-proof-zip", api_mutation=tamper_proof_bytes)
+
+            def wrong_consumer_proof(
+                fake: _FakeE61Api, artifact_id: int, _digest: str,
+            ) -> tuple[int, str]:
+                value = copy.deepcopy(proof)
+                value["consumer"]["target_sha"] = "9" * 40
+                raw = incident._canonical(value)
+                zipped = _zip_payload({profile.proof_member: raw})
+                digest = f"sha256:{hashlib.sha256(zipped).hexdigest()}"
+                fake.downloads[artifact_id] = zipped
+                row = next(
+                    item for item in fake.artifacts[consumer["deploy_run_id"]]
+                    if item["id"] == artifact_id
+                )
+                row["digest"] = digest
+                row["size_in_bytes"] = len(zipped)
+                return artifact_id, digest
+
+            assert_refused_verify(
+                "proof-bound-to-different-consumer",
+                artifact_mutation=wrong_consumer_proof,
+            )
+
+            def add_zip_member(
+                fake: _FakeE61Api, artifact_id: int, _digest: str,
+            ) -> tuple[int, str]:
+                zipped = _zip_payload({profile.proof_member: proof_raw, "extra.json": b"{}"})
+                digest = f"sha256:{hashlib.sha256(zipped).hexdigest()}"
+                fake.downloads[artifact_id] = zipped
+                row = next(
+                    item for item in fake.artifacts[consumer["deploy_run_id"]]
+                    if item["id"] == artifact_id
+                )
+                row["digest"] = digest
+                row["size_in_bytes"] = len(zipped)
+                return artifact_id, digest
+
+            assert_refused_verify(
+                "extra-proof-member",
+                artifact_mutation=add_zip_member,
+            )
 
 
 if __name__ == "__main__":

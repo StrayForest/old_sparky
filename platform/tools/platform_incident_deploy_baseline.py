@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import io
@@ -16,6 +17,7 @@ import tempfile
 import time
 import zipfile
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Mapping
 
 TOOLS_DIR = Path(__file__).resolve().parent
@@ -175,6 +177,231 @@ F39_INCIDENT_KEYS = frozenset({
     "opened_receipt_sha256", "host_proof_sha256",
     "host_readonly_output_sha256",
 })
+E61_INCIDENT_KEYS = F39_INCIDENT_KEYS | frozenset({
+    "verifier_host_tools_sha", "f39_baseline_proof_artifact_id",
+    "f39_baseline_proof_artifact_digest", "f39_baseline_proof_sha256",
+})
+
+
+@dataclass(frozen=True)
+class ArtifactPin:
+    run_id: str
+    artifact_id: int
+    name: str
+    digest: str
+    size: int
+    max_size: int = MAX_SMALL_ARTIFACT_BYTES
+
+
+@dataclass(frozen=True)
+class FrozenIncidentProfile:
+    """One fixed, source-bound failed-deploy baseline attribution."""
+
+    name: str
+    source_sha: str
+    deploy_run_id: str
+    deploy_attempt: str
+    release_slug: str
+    failed_job_id: int
+    failed_job_name: str
+    failed_step: str
+    failed_step_number: int
+    security_run_id: str
+    security_attempt: str
+    security_route: ArtifactPin
+    security_runtime: ArtifactPin
+    security_job_count: int
+    autodeploy_run_id: str
+    autodeploy_attempt: str
+    backup_run_id: str
+    backup_attempt: str
+    backup_job_id: int
+    backup_artifact: ArtifactPin
+    deploy_input: ArtifactPin
+    host_handoff: ArtifactPin
+    host_handoff_producer_job_id: str
+    host_verifier_job_id: str
+    host_bundle: ArtifactPin
+    release_artifact: ArtifactPin
+    target_acceptance: ArtifactPin
+    baseline_acceptance: ArtifactPin
+    candidate_handoff: ArtifactPin
+    previous_source_sha: str
+    previous_release_slug: str
+    previous_run_id: str
+    previous_release_artifact: ArtifactPin
+    incident_host_tools_sha: str
+    verifier_host_tools_sha: str
+    proof_kind: str
+    proof_member: str
+    proof_artifact_prefix: str
+    proof_steps: tuple[str, str, str]
+    sealer_auth_step: str
+    sealer_auth_conclusion: str
+    incident_keys: frozenset[str]
+    nested_proof_pin: ArtifactPin | None = None
+    nested_proof_profile: str | None = None
+
+
+def _pin(run_id: str, artifact_id: int, name: str, digest: str,
+         size: int, max_size: int = MAX_SMALL_ARTIFACT_BYTES) -> ArtifactPin:
+    return ArtifactPin(run_id, artifact_id, name, digest, size, max_size)
+
+
+F39_PROFILE = FrozenIncidentProfile(
+    name="f39", source_sha=F39_SOURCE_SHA, deploy_run_id=F39_DEPLOY_RUN_ID,
+    deploy_attempt=F39_DEPLOY_ATTEMPT, release_slug=F39_RELEASE_SLUG,
+    failed_job_id=F39_FAILED_JOB_ID, failed_job_name=F39_FAILED_JOB_NAME,
+    failed_step=F39_FAILED_STEP, failed_step_number=26,
+    security_run_id=F39_SECURITY_RUN_ID, security_attempt=F39_SECURITY_RUN_ATTEMPT,
+    security_route=_pin(F39_SECURITY_RUN_ID, F39_SECURITY_ROUTE_ARTIFACT_ID,
+                        f"platform-ci-route-{F39_SECURITY_RUN_ID}-1",
+                        F39_SECURITY_ROUTE_ARTIFACT_DIGEST, F39_SECURITY_ROUTE_ARTIFACT_SIZE),
+    security_runtime=_pin(F39_SECURITY_RUN_ID, F39_SECURITY_RUNTIME_ARTIFACT_ID,
+                          f"platform-release-runtime-proof-{F39_SECURITY_RUN_ID}-1",
+                          F39_SECURITY_RUNTIME_ARTIFACT_DIGEST, F39_SECURITY_RUNTIME_ARTIFACT_SIZE),
+    security_job_count=24, autodeploy_run_id=F39_AUTO_RUN_ID,
+    autodeploy_attempt=F39_AUTO_RUN_ATTEMPT, backup_run_id=F39_BACKUP_RUN_ID,
+    backup_attempt=F39_BACKUP_RUN_ATTEMPT, backup_job_id=F39_BACKUP_JOB_ID,
+    backup_artifact=_pin(F39_BACKUP_RUN_ID, F39_BACKUP_ARTIFACT_ID,
+                         f"platform-backup-success-{F39_BACKUP_RUN_ID}-1",
+                         F39_BACKUP_ARTIFACT_DIGEST, F39_BACKUP_ARTIFACT_SIZE),
+    deploy_input=_pin(F39_DEPLOY_RUN_ID, F39_DEPLOY_INPUT_ARTIFACT_ID,
+                      f"platform-production-deploy-input-{F39_DEPLOY_RUN_ID}-1",
+                      F39_DEPLOY_INPUT_ARTIFACT_DIGEST, F39_DEPLOY_INPUT_ARTIFACT_SIZE),
+    host_handoff=_pin(F39_DEPLOY_RUN_ID, F39_HOST_TOOLS_HANDOFF_ARTIFACT_ID,
+                      f"platform-host-tools-handoff-{F39_DEPLOY_RUN_ID}-1",
+                      F39_HOST_TOOLS_HANDOFF_ARTIFACT_DIGEST, F39_HOST_TOOLS_HANDOFF_ARTIFACT_SIZE),
+    host_handoff_producer_job_id="155646942891",
+    host_verifier_job_id="155647028220",
+    host_bundle=_pin(F39_DEPLOY_RUN_ID, F39_HOST_TOOLS_BUNDLE_ARTIFACT_ID,
+                     f"platform-host-tools-bundle-{F39_DEPLOY_RUN_ID}-1",
+                     F39_HOST_TOOLS_BUNDLE_ARTIFACT_DIGEST, F39_HOST_TOOLS_BUNDLE_ARTIFACT_SIZE,
+                     8 * 1024 * 1024),
+    release_artifact=_pin(F39_DEPLOY_RUN_ID, F39_RELEASE_ARTIFACT_ID,
+                          f"platform-release-artifact-{F39_DEPLOY_RUN_ID}-1",
+                          F39_RELEASE_ARTIFACT_DIGEST, F39_RELEASE_ARTIFACT_SIZE,
+                          MAX_RELEASE_ARTIFACT_BYTES),
+    target_acceptance=_pin(F39_DEPLOY_RUN_ID, F39_TARGET_ACCEPTANCE_ARTIFACT_ID,
+                           f"platform-candidate-acceptance-{F39_DEPLOY_RUN_ID}-1",
+                           F39_TARGET_ACCEPTANCE_ARTIFACT_DIGEST,
+                           F39_TARGET_ACCEPTANCE_ARTIFACT_SIZE),
+    baseline_acceptance=_pin(F39_DEPLOY_RUN_ID, F39_BASELINE_ACCEPTANCE_ARTIFACT_ID,
+                             f"platform-baseline-candidate-acceptance-{F39_DEPLOY_RUN_ID}-1",
+                             F39_BASELINE_ACCEPTANCE_ARTIFACT_DIGEST,
+                             F39_BASELINE_ACCEPTANCE_ARTIFACT_SIZE),
+    candidate_handoff=_pin(F39_DEPLOY_RUN_ID, F39_CANDIDATE_HANDOFF_ARTIFACT_ID,
+                           f"platform-candidate-acceptance-inputs-{F39_DEPLOY_RUN_ID}-1",
+                           F39_CANDIDATE_HANDOFF_ARTIFACT_DIGEST,
+                           F39_CANDIDATE_HANDOFF_ARTIFACT_SIZE, 256 * 1024 * 1024),
+    previous_source_sha=F39_PREVIOUS_SOURCE_SHA,
+    previous_release_slug=F39_PREVIOUS_RELEASE_SLUG,
+    previous_run_id=F39_PREVIOUS_DEPLOY_RUN_ID,
+    previous_release_artifact=_pin(F39_PREVIOUS_DEPLOY_RUN_ID,
+                                   F39_PREVIOUS_RELEASE_ARTIFACT_ID,
+                                   f"platform-release-artifact-{F39_PREVIOUS_DEPLOY_RUN_ID}-1",
+                                   F39_PREVIOUS_RELEASE_ARTIFACT_DIGEST,
+                                   F39_PREVIOUS_RELEASE_ARTIFACT_SIZE, MAX_RELEASE_ARTIFACT_BYTES),
+    incident_host_tools_sha=HOST_TOOLS_SHA, verifier_host_tools_sha=HOST_TOOLS_SHA,
+    proof_kind=F39_PROOF_KIND, proof_member=F39_PROOF_MEMBER,
+    proof_artifact_prefix="platform-incident-active-baseline-f39-",
+    proof_steps=("Verify exact recovered f39 baseline on the live host",
+                 "Create exact f39 baseline input proof", "Publish exact f39 baseline input proof"),
+    sealer_auth_step="Authenticate exact incident baseline input proof",
+    sealer_auth_conclusion="skipped",
+    incident_keys=F39_INCIDENT_KEYS,
+)
+
+E61_SOURCE_SHA = "1e61fea42e5dc92bae6f8b101ec3bfa0eef654a8"
+E61_DEPLOY_RUN_ID = "50467095394"
+E61_DEPLOY_ATTEMPT = "1"
+E61_RELEASE_SLUG = "gha-50467095394-1-1e61fea42e5d"
+# C5 passed exact-SHA Security; its immutable source is the E61 host verifier.
+# The incident's historical application host-tools pin remains 5bb below.
+E61_C_HOST_TOOLS_SHA = "6f0a0b40b5dc2482147ef4ef521dccef0e55ff87"
+E61_PROFILE = FrozenIncidentProfile(
+    name="e61", source_sha=E61_SOURCE_SHA, deploy_run_id=E61_DEPLOY_RUN_ID,
+    deploy_attempt=E61_DEPLOY_ATTEMPT, release_slug=E61_RELEASE_SLUG,
+    failed_job_id=155721663778, failed_job_name="Deploy production",
+    failed_step="Run production preflight or deployment",
+    failed_step_number=26, security_run_id="50465751540", security_attempt="1",
+    security_route=_pin("50465751540", 17301230198,
+                        "platform-ci-route-50465751540-1",
+                        "sha256:12a9e1986456e3aa12288c6fcd727e557848507d76358e10d9feb64795068cf8",
+                        660),
+    security_runtime=_pin("50465751540", 17301210794,
+                          "platform-release-runtime-proof-50465751540-1",
+                          "sha256:5b3d54a29b34c6333d65f5e1f4a984e018636c3c421cb00887c09f2a5c4012d0",
+                          2393),
+    security_job_count=24, autodeploy_run_id="50466921065", autodeploy_attempt="1",
+    backup_run_id="50466948046", backup_attempt="1", backup_job_id=155719113507,
+    backup_artifact=_pin("50466948046", 17301895087,
+                         "platform-backup-success-50466948046-1",
+                         "sha256:ef21d7d85f9f99cd88371cfbf1b3716e0a603987e0f8fc1309ebac9de1565ac1",
+                         986),
+    deploy_input=_pin(E61_DEPLOY_RUN_ID, 17300744777,
+                      "platform-production-deploy-input-50467095394-1",
+                      "sha256:2507271e762bad91df154818faa47d721d069915abfa7214616faad282dc4f1b",
+                      419),
+    host_handoff=_pin(E61_DEPLOY_RUN_ID, 17301266985,
+                      "platform-host-tools-handoff-50467095394-1",
+                      "sha256:8eaca3bb6043f6b17496bd07d270cdf644f8494d47b049cb7f6cae515d6dd9f6",
+                      742),
+    host_handoff_producer_job_id="155719639641",
+    host_verifier_job_id="155719768060",
+    host_bundle=_pin(E61_DEPLOY_RUN_ID, 17300609208,
+                     "platform-host-tools-bundle-50467095394-1",
+                     "sha256:eab00600f129e933492e71bcd9007e86254debb66129ba6a91b726a2d7a6145e",
+                     507466, 8 * 1024 * 1024),
+    release_artifact=_pin(E61_DEPLOY_RUN_ID, 17301317550,
+                          "platform-release-artifact-50467095394-1",
+                          "sha256:7c910014aef08291569a91c51a0aaa9390bd2a75c68d8c8f458f052b70887623",
+                          74_389_770, MAX_RELEASE_ARTIFACT_BYTES),
+    target_acceptance=_pin(E61_DEPLOY_RUN_ID, 17301542493,
+                           "platform-candidate-acceptance-50467095394-1",
+                           "sha256:416612d0b1130319b69fe9148d21abdf507d44781320635d6b0e93ebc35e4ac9",
+                           1_022),
+    baseline_acceptance=_pin(E61_DEPLOY_RUN_ID, 17302030049,
+                             "platform-baseline-candidate-acceptance-50467095394-1",
+                             "sha256:8bac335d4e585f3ccff68b1714ee19eca8cd3e82cec48eaf194bc92f58c13cc5",
+                             1_848),
+    candidate_handoff=_pin(E61_DEPLOY_RUN_ID, 17300828912,
+                           "platform-candidate-acceptance-inputs-50467095394-1",
+                           "sha256:998dd0b083ec6223c5907257ac1fbb272ddea1a5fd84c68a539a3661e4a2c74c",
+                           148_826_184, 256 * 1024 * 1024),
+    previous_source_sha=F39_SOURCE_SHA,
+    previous_release_slug=F39_RELEASE_SLUG,
+    previous_run_id=F39_DEPLOY_RUN_ID,
+    previous_release_artifact=_pin(F39_DEPLOY_RUN_ID, 17292002078,
+                                   "platform-release-artifact-50444038280-1",
+                                   "sha256:4513a2bef1959d442c10dfa91c7d87107adfd9f9cfbe310bbcba97309db1fb5f",
+                                   74_381_106, MAX_RELEASE_ARTIFACT_BYTES),
+    incident_host_tools_sha=HOST_TOOLS_SHA, verifier_host_tools_sha=E61_C_HOST_TOOLS_SHA,
+    proof_kind="platform-incident-active-baseline-e61-input",
+    proof_member="e61-baseline-input.json",
+    proof_artifact_prefix="platform-incident-active-baseline-e61-",
+    proof_steps=("Verify exact active 1e61 baseline on the live host",
+                 "Create exact 1e61 predecessor baseline proof",
+                 "Publish exact 1e61 predecessor baseline proof"),
+    sealer_auth_step="Authenticate exact f39 baseline input proof",
+    sealer_auth_conclusion="success",
+    incident_keys=E61_INCIDENT_KEYS,
+    nested_proof_pin=_pin(E61_DEPLOY_RUN_ID, 17301352546,
+                          "platform-incident-active-baseline-f39-50467095394-1",
+                          "sha256:67db72c6a06c384ddb7dd361764c764fda748f4d0dae71da30a50f778b15de29",
+                          1_819),
+    nested_proof_profile="f39",
+)
+FROZEN_PROFILES = MappingProxyType({"f39": F39_PROFILE, "e61": E61_PROFILE})
+
+
+def _profile_for_command(command: str) -> FrozenIncidentProfile | None:
+    if command in {"create-f39-proof", "verify-f39-proof-artifact"}:
+        return FROZEN_PROFILES["f39"]
+    if command in {"create-e61-proof", "verify-e61-proof-artifact"}:
+        return FROZEN_PROFILES["e61"]
+    return None
+
 HOST_PROOF_KEYS = frozenset({
     "schema", "status", "source_sha", "release_slug", "release_json_sha256",
     "archive_sha256", "candidate_receipt_sha256", "candidate_unit_config_sha256",
@@ -305,56 +532,72 @@ def validate_active_baseline(value: object, host: Mapping[str, Any]) -> None:
         raise IncidentBaselineError("active_baseline_identity_invalid")
 
 
-def validate_f39_host_readonly_proof(value: object, *, host_tools_sha: str) -> dict[str, Any]:
-    """Validate the fresh host-only proof for the recovered f39 release."""
+def validate_frozen_host_readonly_proof(
+    value: object, *, host_tools_sha: str, profile: FrozenIncidentProfile,
+) -> dict[str, Any]:
+    """Validate an exact fresh host proof for one fixed incident profile."""
 
+    prefix = profile.name
     if not isinstance(value, dict) or set(value) != HOST_PROOF_KEYS:
-        raise IncidentBaselineError("f39_host_proof_schema_invalid")
+        raise IncidentBaselineError(f"{prefix}_host_proof_schema_invalid")
     fixed = {
-        "status": "opened_release_verified", "source_sha": F39_SOURCE_SHA,
-        "release_slug": F39_RELEASE_SLUG, "workflow_run_id": F39_DEPLOY_RUN_ID,
-        "workflow_run_attempt": F39_DEPLOY_ATTEMPT,
-        "classifier_run_id": F39_SECURITY_RUN_ID,
-        "classifier_run_attempt": F39_SECURITY_RUN_ATTEMPT,
-        "baseline_source_sha": F39_PREVIOUS_SOURCE_SHA,
-        "baseline_release_slug": F39_PREVIOUS_RELEASE_SLUG,
+        "status": "opened_release_verified", "source_sha": profile.source_sha,
+        "release_slug": profile.release_slug, "workflow_run_id": profile.deploy_run_id,
+        "workflow_run_attempt": profile.deploy_attempt,
+        "classifier_run_id": profile.security_run_id,
+        "classifier_run_attempt": profile.security_attempt,
+        "baseline_source_sha": profile.previous_source_sha,
+        "baseline_release_slug": profile.previous_release_slug,
     }
     if type(value.get("schema")) is not int or value["schema"] != 1:
-        raise IncidentBaselineError("f39_host_proof_schema_invalid")
+        raise IncidentBaselineError(f"{prefix}_host_proof_schema_invalid")
     if any(value.get(key) != expected for key, expected in fixed.items()):
-        raise IncidentBaselineError("f39_host_proof_binding_invalid")
+        raise IncidentBaselineError(f"{prefix}_host_proof_binding_invalid")
     for field in ("transaction_pending", "write_performed", "workflow_conclusion_attested"):
         if type(value.get(field)) is not bool or value[field] is not False:
-            raise IncidentBaselineError("f39_host_proof_mutation_or_pending")
+            raise IncidentBaselineError(f"{prefix}_host_proof_mutation_or_pending")
     for field in ("systemd_runtime_policy_validated", "http_health_validated"):
         if type(value.get(field)) is not bool or value[field] is not True:
-            raise IncidentBaselineError("f39_host_proof_health_invalid")
+            raise IncidentBaselineError(f"{prefix}_host_proof_health_invalid")
     for field in ("release_json_sha256", "archive_sha256", "candidate_receipt_sha256",
                   "candidate_unit_config_sha256", "baseline_release_json_sha256",
                   "baseline_receipt_sha256", "baseline_compatibility_receipt_sha256",
                   "opened_receipt_sha256", "host_proof_sha256"):
         if not isinstance(value.get(field), str) or _HEX_RE.fullmatch(value[field]) is None:
-            raise IncidentBaselineError("f39_host_proof_digest_invalid")
+            raise IncidentBaselineError(f"{prefix}_host_proof_digest_invalid")
     if (not isinstance(value.get("operation_id"), str)
             or re.fullmatch(r"[A-Za-z0-9._-]{1,128}", value["operation_id"]) is None):
-        raise IncidentBaselineError("f39_host_proof_operation_invalid")
-    if host_tools_sha != HOST_TOOLS_SHA:
+        raise IncidentBaselineError(f"{prefix}_host_proof_operation_invalid")
+    if (_SHA_RE.fullmatch(profile.verifier_host_tools_sha) is None
+            or host_tools_sha != profile.verifier_host_tools_sha):
         raise IncidentBaselineError("host_tools_generation_invalid")
     return dict(value)
 
 
-def validate_f39_active_baseline(value: object, host: Mapping[str, Any]) -> None:
+def validate_f39_host_readonly_proof(value: object, *, host_tools_sha: str) -> dict[str, Any]:
+    return validate_frozen_host_readonly_proof(
+        value, host_tools_sha=host_tools_sha, profile=F39_PROFILE,
+    )
+
+
+def validate_frozen_active_baseline(
+    value: object, host: Mapping[str, Any], *, profile: FrozenIncidentProfile,
+) -> None:
     keys = {"schema", "source_sha", "release_slug", "release_json_sha256",
             "current_link_dev", "current_link_ino", "release_dev", "release_ino", "pending_operation"}
     if (not isinstance(value, dict) or set(value) != keys
             or type(value.get("schema")) is not int or value.get("schema") != 1
-            or value.get("source_sha") != F39_SOURCE_SHA
-            or value.get("release_slug") != F39_RELEASE_SLUG
+            or value.get("source_sha") != profile.source_sha
+            or value.get("release_slug") != profile.release_slug
             or value.get("release_json_sha256") != host.get("release_json_sha256")
             or type(value.get("pending_operation")) is not bool or value["pending_operation"]
             or any(type(value.get(key)) is not int or value[key] < 0 for key in ("current_link_dev", "release_dev"))
             or any(type(value.get(key)) is not int or value[key] <= 0 for key in ("current_link_ino", "release_ino"))):
-        raise IncidentBaselineError("f39_active_baseline_identity_invalid")
+        raise IncidentBaselineError(f"{profile.name}_active_baseline_identity_invalid")
+
+
+def validate_f39_active_baseline(value: object, host: Mapping[str, Any]) -> None:
+    validate_frozen_active_baseline(value, host, profile=F39_PROFILE)
 
 
 def validate_consumer_binding(args: argparse.Namespace, env: Mapping[str, str]) -> dict[str, str]:
@@ -401,11 +644,17 @@ def build_proof(consumer: Mapping[str, str], incident: Mapping[str, str]) -> dic
             "consumer": dict(consumer), "incident": dict(incident)}
 
 
-def build_f39_proof(consumer: Mapping[str, str], incident: Mapping[str, str]) -> dict[str, Any]:
-    if set(consumer) != CONSUMER_KEYS or set(incident) != F39_INCIDENT_KEYS:
-        raise IncidentBaselineError("f39_proof_fields_invalid")
-    return {"schema": 1, "kind": F39_PROOF_KIND, "purpose": PROOF_PURPOSE,
+def build_frozen_proof(
+    consumer: Mapping[str, str], incident: Mapping[str, str], *, profile: FrozenIncidentProfile,
+) -> dict[str, Any]:
+    if set(consumer) != CONSUMER_KEYS or set(incident) != profile.incident_keys:
+        raise IncidentBaselineError(f"{profile.name}_proof_fields_invalid")
+    return {"schema": 1, "kind": profile.proof_kind, "purpose": PROOF_PURPOSE,
             "consumer": dict(consumer), "incident": dict(incident)}
+
+
+def build_f39_proof(consumer: Mapping[str, str], incident: Mapping[str, str]) -> dict[str, Any]:
+    return build_frozen_proof(consumer, incident, profile=F39_PROFILE)
 
 
 def validate_proof(value: object, consumer: Mapping[str, str]) -> dict[str, Any]:
@@ -447,67 +696,88 @@ def validate_proof(value: object, consumer: Mapping[str, str]) -> dict[str, Any]
     return value
 
 
-def validate_f39_proof(value: object, consumer: Mapping[str, str]) -> dict[str, Any]:
+def validate_frozen_proof(
+    value: object, consumer: Mapping[str, str], *, profile: FrozenIncidentProfile,
+) -> dict[str, Any]:
+    prefix = profile.name
     if (not isinstance(value, dict) or set(value) != PROOF_KEYS
             or type(value.get("schema")) is not int or value.get("schema") != 1
-            or value.get("kind") != F39_PROOF_KIND or value.get("purpose") != PROOF_PURPOSE
+            or value.get("kind") != profile.proof_kind or value.get("purpose") != PROOF_PURPOSE
             or value.get("consumer") != dict(consumer) or not isinstance(value.get("incident"), dict)
-            or set(value["incident"]) != F39_INCIDENT_KEYS):
-        raise IncidentBaselineError("f39_proof_binding_invalid")
+            or set(value["incident"]) != profile.incident_keys):
+        raise IncidentBaselineError(f"{prefix}_proof_binding_invalid")
     row = value["incident"]
     fixed = {
-        "source_sha": F39_SOURCE_SHA, "release_slug": F39_RELEASE_SLUG,
-        "deploy_run_id": F39_DEPLOY_RUN_ID, "deploy_run_attempt": F39_DEPLOY_ATTEMPT,
-        "failed_job_id": str(F39_FAILED_JOB_ID), "failed_step": F39_FAILED_STEP,
-        "security_run_id": F39_SECURITY_RUN_ID, "security_run_attempt": F39_SECURITY_RUN_ATTEMPT,
-        "classifier_artifact_id": str(F39_SECURITY_ROUTE_ARTIFACT_ID),
-        "classifier_artifact_digest": F39_SECURITY_ROUTE_ARTIFACT_DIGEST,
-        "security_runtime_artifact_id": str(F39_SECURITY_RUNTIME_ARTIFACT_ID),
-        "security_runtime_artifact_digest": F39_SECURITY_RUNTIME_ARTIFACT_DIGEST,
-        "deploy_input_artifact_id": str(F39_DEPLOY_INPUT_ARTIFACT_ID),
-        "deploy_input_artifact_digest": F39_DEPLOY_INPUT_ARTIFACT_DIGEST,
-        "backup_run_id": F39_BACKUP_RUN_ID, "backup_run_attempt": F39_BACKUP_RUN_ATTEMPT,
-        "backup_artifact_id": str(F39_BACKUP_ARTIFACT_ID),
-        "backup_artifact_digest": F39_BACKUP_ARTIFACT_DIGEST,
-        "autodeploy_run_id": F39_AUTO_RUN_ID, "autodeploy_run_attempt": F39_AUTO_RUN_ATTEMPT,
-        "release_artifact_id": str(F39_RELEASE_ARTIFACT_ID),
-        "release_artifact_digest": F39_RELEASE_ARTIFACT_DIGEST,
-        "target_acceptance_artifact_id": str(F39_TARGET_ACCEPTANCE_ARTIFACT_ID),
-        "target_acceptance_artifact_digest": F39_TARGET_ACCEPTANCE_ARTIFACT_DIGEST,
-        "baseline_acceptance_artifact_id": str(F39_BASELINE_ACCEPTANCE_ARTIFACT_ID),
-        "baseline_acceptance_artifact_digest": F39_BASELINE_ACCEPTANCE_ARTIFACT_DIGEST,
-        "candidate_handoff_artifact_id": str(F39_CANDIDATE_HANDOFF_ARTIFACT_ID),
-        "candidate_handoff_artifact_digest": F39_CANDIDATE_HANDOFF_ARTIFACT_DIGEST,
-        "actual_deployment_receipt_absent": "true", "host_tools_sha": HOST_TOOLS_SHA,
-        "host_tools_handoff_artifact_id": str(F39_HOST_TOOLS_HANDOFF_ARTIFACT_ID),
-        "host_tools_handoff_artifact_digest": F39_HOST_TOOLS_HANDOFF_ARTIFACT_DIGEST,
-        "host_tools_bundle_artifact_id": str(F39_HOST_TOOLS_BUNDLE_ARTIFACT_ID),
-        "host_tools_bundle_artifact_digest": F39_HOST_TOOLS_BUNDLE_ARTIFACT_DIGEST,
-        "previous_source_sha": F39_PREVIOUS_SOURCE_SHA,
-        "previous_release_slug": F39_PREVIOUS_RELEASE_SLUG,
-        "previous_release_artifact_id": str(F39_PREVIOUS_RELEASE_ARTIFACT_ID),
-        "previous_release_artifact_digest": F39_PREVIOUS_RELEASE_ARTIFACT_DIGEST,
+        "source_sha": profile.source_sha, "release_slug": profile.release_slug,
+        "deploy_run_id": profile.deploy_run_id, "deploy_run_attempt": profile.deploy_attempt,
+        "failed_job_id": str(profile.failed_job_id), "failed_step": profile.failed_step,
+        "security_run_id": profile.security_run_id, "security_run_attempt": profile.security_attempt,
+        "classifier_artifact_id": str(profile.security_route.artifact_id),
+        "classifier_artifact_digest": profile.security_route.digest,
+        "security_runtime_artifact_id": str(profile.security_runtime.artifact_id),
+        "security_runtime_artifact_digest": profile.security_runtime.digest,
+        "deploy_input_artifact_id": str(profile.deploy_input.artifact_id),
+        "deploy_input_artifact_digest": profile.deploy_input.digest,
+        "backup_run_id": profile.backup_run_id, "backup_run_attempt": profile.backup_attempt,
+        "backup_artifact_id": str(profile.backup_artifact.artifact_id),
+        "backup_artifact_digest": profile.backup_artifact.digest,
+        "autodeploy_run_id": profile.autodeploy_run_id,
+        "autodeploy_run_attempt": profile.autodeploy_attempt,
+        "release_artifact_id": str(profile.release_artifact.artifact_id),
+        "release_artifact_digest": profile.release_artifact.digest,
+        "target_acceptance_artifact_id": str(profile.target_acceptance.artifact_id),
+        "target_acceptance_artifact_digest": profile.target_acceptance.digest,
+        "baseline_acceptance_artifact_id": str(profile.baseline_acceptance.artifact_id),
+        "baseline_acceptance_artifact_digest": profile.baseline_acceptance.digest,
+        "candidate_handoff_artifact_id": str(profile.candidate_handoff.artifact_id),
+        "candidate_handoff_artifact_digest": profile.candidate_handoff.digest,
+        "actual_deployment_receipt_absent": "true",
+        "host_tools_sha": profile.incident_host_tools_sha,
+        "host_tools_handoff_artifact_id": str(profile.host_handoff.artifact_id),
+        "host_tools_handoff_artifact_digest": profile.host_handoff.digest,
+        "host_tools_bundle_artifact_id": str(profile.host_bundle.artifact_id),
+        "host_tools_bundle_artifact_digest": profile.host_bundle.digest,
+        "previous_source_sha": profile.previous_source_sha,
+        "previous_release_slug": profile.previous_release_slug,
+        "previous_release_artifact_id": str(profile.previous_release_artifact.artifact_id),
+        "previous_release_artifact_digest": profile.previous_release_artifact.digest,
     }
+    if profile.nested_proof_pin is not None:
+        fixed.update({
+            "verifier_host_tools_sha": profile.verifier_host_tools_sha,
+            "f39_baseline_proof_artifact_id": str(profile.nested_proof_pin.artifact_id),
+            "f39_baseline_proof_artifact_digest": profile.nested_proof_pin.digest,
+        })
     if any(row.get(key) != expected for key, expected in fixed.items()):
-        raise IncidentBaselineError("f39_proof_incident_mismatch")
-    for key in F39_INCIDENT_KEYS:
+        raise IncidentBaselineError(f"{prefix}_proof_incident_mismatch")
+    for key in profile.incident_keys:
         if not isinstance(row.get(key), str) or not row[key] or len(row[key]) > 512:
-            raise IncidentBaselineError("f39_proof_incident_value_invalid")
+            raise IncidentBaselineError(f"{prefix}_proof_incident_value_invalid")
     for key in ("classifier_manifest_digest", "backup_receipt_sha256", "release_archive_sha256",
                 "release_json_sha256", "baseline_release_json_sha256", "baseline_receipt_sha256",
                 "baseline_archive_sha256", "baseline_compatibility_receipt_sha256", "candidate_receipt_sha256",
                 "candidate_unit_config_sha256", "opened_receipt_sha256", "host_proof_sha256",
                 "host_readonly_output_sha256"):
-        if _HEX_RE.fullmatch(row[key]) is None:
-            raise IncidentBaselineError("f39_proof_incident_digest_invalid")
+        if key in row and _HEX_RE.fullmatch(row[key]) is None:
+            raise IncidentBaselineError(f"{prefix}_proof_incident_digest_invalid")
+    if profile.nested_proof_pin is not None and _HEX_RE.fullmatch(row["f39_baseline_proof_sha256"]) is None:
+        raise IncidentBaselineError(f"{prefix}_proof_incident_digest_invalid")
     for key in ("classifier_artifact_id", "security_runtime_artifact_id", "deploy_input_artifact_id",
                 "backup_artifact_id", "release_artifact_id", "target_acceptance_artifact_id",
                 "baseline_acceptance_artifact_id", "candidate_handoff_artifact_id",
                 "host_tools_handoff_artifact_id", "host_tools_bundle_artifact_id",
                 "previous_release_artifact_id"):
-        if _ID_RE.fullmatch(row[key]) is None:
-            raise IncidentBaselineError("f39_proof_incident_id_invalid")
+        if key in row and _ID_RE.fullmatch(row[key]) is None:
+            raise IncidentBaselineError(f"{prefix}_proof_incident_id_invalid")
+    if profile.nested_proof_pin is not None and _ID_RE.fullmatch(row["f39_baseline_proof_artifact_id"]) is None:
+        raise IncidentBaselineError(f"{prefix}_proof_incident_id_invalid")
+    if profile.nested_proof_pin is not None and _SHA_RE.fullmatch(row["verifier_host_tools_sha"]) is None:
+        raise IncidentBaselineError(f"{prefix}_proof_verifier_generation_invalid")
     return value
+
+
+def validate_f39_proof(value: object, consumer: Mapping[str, str]) -> dict[str, Any]:
+    return validate_frozen_proof(value, consumer, profile=F39_PROFILE)
 
 
 def _api(env: Mapping[str, str]) -> GitHubBackupProofApi:
@@ -743,37 +1013,46 @@ def _validate_incident_deploy_jobs(rows: list[dict[str, Any]]) -> None:
             raise IncidentBaselineError("deploy_extra_step_failure")
 
 
-def _validate_f39_deploy_jobs(rows: list[dict[str, Any]]) -> None:
+def _validate_frozen_deploy_jobs(
+    rows: list[dict[str, Any]], *, profile: FrozenIncidentProfile,
+) -> None:
+    prefix = profile.name
     by_name: dict[str, dict[str, Any]] = {}
     for row in rows:
         name = row.get("name")
         if not isinstance(name, str) or name in by_name:
-            raise IncidentBaselineError("f39_deploy_jobs_ambiguous")
+            raise IncidentBaselineError(f"{prefix}_deploy_jobs_ambiguous")
         by_name[name] = row
     if set(by_name) != set(_DEPLOY_JOB_OUTCOMES):
-        raise IncidentBaselineError("f39_deploy_job_inventory_invalid")
+        raise IncidentBaselineError(f"{prefix}_deploy_job_inventory_invalid")
     for name, conclusion in _DEPLOY_JOB_OUTCOMES.items():
         job = by_name[name]
         if job.get("status") != "completed" or job.get("conclusion") != conclusion:
-            raise IncidentBaselineError("f39_deploy_job_outcome_invalid")
-        if (job.get("run_id") != int(F39_DEPLOY_RUN_ID)
-                or job.get("head_sha") != F39_SOURCE_SHA
-                or ("run_attempt" in job and job.get("run_attempt") != int(F39_DEPLOY_ATTEMPT))):
-            raise IncidentBaselineError("f39_deploy_job_binding_invalid")
-    failed = _job_by_id(rows, F39_FAILED_JOB_ID, F39_FAILED_JOB_NAME)
+            raise IncidentBaselineError(f"{prefix}_deploy_job_outcome_invalid")
+        if (job.get("run_id") != int(profile.deploy_run_id)
+                or job.get("head_sha") != profile.source_sha
+                or ("run_attempt" in job and job.get("run_attempt") != int(profile.deploy_attempt))):
+            raise IncidentBaselineError(f"{prefix}_deploy_job_binding_invalid")
+    host_builder = by_name["Build deterministic host-tools bundle in CI"]
+    if host_builder.get("id") != int(profile.host_handoff_producer_job_id):
+        raise IncidentBaselineError(f"{prefix}_host_builder_job_id_invalid")
+    failed = _job_by_id(rows, profile.failed_job_id, profile.failed_job_name)
+    host_verifier = by_name["Verify immutable production host capabilities"]
+    if host_verifier.get("id") != int(profile.host_verifier_job_id):
+        raise IncidentBaselineError(f"{prefix}_host_verifier_job_id_invalid")
     steps = failed.get("steps")
     if not isinstance(steps, list) or not steps or any(not isinstance(step, dict) for step in steps):
-        raise IncidentBaselineError("f39_deploy_steps_invalid")
+        raise IncidentBaselineError(f"{prefix}_deploy_steps_invalid")
     failed_steps = [step for step in steps if step.get("conclusion") == "failure"]
-    if (len(failed_steps) != 1 or failed_steps[0].get("name") != F39_FAILED_STEP
-            or failed_steps[0].get("number") != 26
+    if (len(failed_steps) != 1 or failed_steps[0].get("name") != profile.failed_step
+            or failed_steps[0].get("number") != profile.failed_step_number
             or failed_steps[0].get("status") != "completed"):
-        raise IncidentBaselineError("f39_deploy_failure_step_invalid")
+        raise IncidentBaselineError(f"{prefix}_deploy_failure_step_invalid")
     for step in steps:
         if (step.get("status") != "completed"
                 or step.get("conclusion") in {"cancelled", "timed_out", "action_required"}
                 or (step.get("conclusion") == "failure" and step is not failed_steps[0])):
-            raise IncidentBaselineError("f39_deploy_extra_step_failure")
+            raise IncidentBaselineError(f"{prefix}_deploy_extra_step_failure")
     for name, conclusion in (
         ("Create exact actual-deployment mode receipt", "skipped"),
         ("Upload exact actual-deployment mode receipt", "skipped"),
@@ -792,7 +1071,7 @@ def _validate_f39_deploy_jobs(rows: list[dict[str, Any]]) -> None:
         "Remove temporary candidate sealer material",
     ):
         _assert_step(sealer, name, "success")
-    _assert_step(sealer, "Authenticate exact incident baseline input proof", "skipped")
+    _assert_step(sealer, profile.sealer_auth_step, profile.sealer_auth_conclusion)
     target_acceptance = by_name["Exact target artifact acceptance"]
     for name in (
         "Authenticate sealed inputs independently for target acceptance",
@@ -813,6 +1092,10 @@ def _validate_f39_deploy_jobs(rows: list[dict[str, Any]]) -> None:
         _assert_step(baseline_acceptance, name, "success")
     _assert_step(by_name["Candidate acceptance required gate"],
                  "Confirm both required acceptance jobs passed", "success")
+
+
+def _validate_f39_deploy_jobs(rows: list[dict[str, Any]]) -> None:
+    _validate_frozen_deploy_jobs(rows, profile=F39_PROFILE)
 
 
 def _artifact_named(api: GitHubBackupProofApi, *, run_id: str, artifact_id: int,
@@ -855,8 +1138,29 @@ def _receipt_expected(*, source_sha: str, release_slug: str, archive_sha: str,
     }
 
 
-def _validate_f39_acceptance_artifacts(api: GitHubBackupProofApi,
-                                       host: Mapping[str, Any]) -> tuple[str, str, str]:
+def _validate_frozen_acceptance_artifacts(
+    api: GitHubBackupProofApi, host: Mapping[str, Any], *, profile: FrozenIncidentProfile,
+) -> tuple[str, str, str]:
+    prefix = profile.name
+    F39_DEPLOY_RUN_ID = profile.deploy_run_id
+    F39_DEPLOY_ATTEMPT = profile.deploy_attempt
+    F39_SOURCE_SHA = profile.source_sha
+    F39_RELEASE_SLUG = profile.release_slug
+    F39_SECURITY_RUN_ID = profile.security_run_id
+    F39_RELEASE_ARTIFACT_ID = profile.release_artifact.artifact_id
+    F39_RELEASE_ARTIFACT_DIGEST = profile.release_artifact.digest
+    F39_TARGET_ACCEPTANCE_ARTIFACT_ID = profile.target_acceptance.artifact_id
+    F39_TARGET_ACCEPTANCE_ARTIFACT_DIGEST = profile.target_acceptance.digest
+    F39_TARGET_ACCEPTANCE_ARTIFACT_SIZE = profile.target_acceptance.size
+    F39_BASELINE_ACCEPTANCE_ARTIFACT_ID = profile.baseline_acceptance.artifact_id
+    F39_BASELINE_ACCEPTANCE_ARTIFACT_DIGEST = profile.baseline_acceptance.digest
+    F39_BASELINE_ACCEPTANCE_ARTIFACT_SIZE = profile.baseline_acceptance.size
+    F39_PREVIOUS_SOURCE_SHA = profile.previous_source_sha
+    F39_PREVIOUS_RELEASE_SLUG = profile.previous_release_slug
+    F39_PREVIOUS_DEPLOY_RUN_ID = profile.previous_run_id
+    F39_PREVIOUS_RELEASE_ARTIFACT_ID = profile.previous_release_artifact.artifact_id
+    F39_PREVIOUS_RELEASE_ARTIFACT_DIGEST = profile.previous_release_artifact.digest
+
     target_artifact = _artifact_named(
         api, run_id=F39_DEPLOY_RUN_ID, artifact_id=F39_TARGET_ACCEPTANCE_ARTIFACT_ID,
         name=f"platform-candidate-acceptance-{F39_DEPLOY_RUN_ID}-{F39_DEPLOY_ATTEMPT}",
@@ -868,7 +1172,7 @@ def _validate_f39_acceptance_artifacts(api: GitHubBackupProofApi,
     target_doc, target_raw = _json_member(target_zip, "gate-receipt.json", limit=1_000_000)
     target_receipt_sha = hashlib.sha256(target_raw).hexdigest()
     if target_raw != _canonical(target_doc) or target_receipt_sha != host.get("candidate_receipt_sha256"):
-        raise IncidentBaselineError("f39_candidate_receipt_binding_invalid")
+        raise IncidentBaselineError(f"{prefix}_candidate_receipt_binding_invalid")
     try:
         validate_candidate_receipt(
             target_raw,
@@ -885,7 +1189,7 @@ def _validate_f39_acceptance_artifacts(api: GitHubBackupProofApi,
             ),
         )
     except (ReceiptError, KeyError, TypeError, ValueError):
-        raise IncidentBaselineError("f39_candidate_receipt_invalid") from None
+        raise IncidentBaselineError(f"{prefix}_candidate_receipt_invalid") from None
 
     baseline_artifact = _artifact_named(
         api, run_id=F39_DEPLOY_RUN_ID, artifact_id=F39_BASELINE_ACCEPTANCE_ARTIFACT_ID,
@@ -903,19 +1207,19 @@ def _validate_f39_acceptance_artifacts(api: GitHubBackupProofApi,
     # The receipt is already a closed ZIP member; parse its bytes directly and
     # retain the exact bytes for the host-stored digest comparison.
     baseline_raw = members["gate-receipt.json"]
-    baseline_doc = _parse_canonical_document(baseline_raw, "f39_baseline_receipt_invalid")
+    baseline_doc = _parse_canonical_document(baseline_raw, f"{prefix}_baseline_receipt_invalid")
     compatibility_raw = members["compatibility-receipt.json"]
     compatibility_doc = _parse_canonical_document(
-        compatibility_raw, "f39_baseline_compatibility_receipt_invalid",
+        compatibility_raw, f"{prefix}_baseline_compatibility_receipt_invalid",
     )
     baseline_receipt_sha = hashlib.sha256(baseline_raw).hexdigest()
     compatibility_sha = hashlib.sha256(compatibility_raw).hexdigest()
     if (baseline_receipt_sha != host.get("baseline_receipt_sha256")
             or compatibility_sha != host.get("baseline_compatibility_receipt_sha256")):
-        raise IncidentBaselineError("f39_baseline_receipt_host_binding_invalid")
+        raise IncidentBaselineError(f"{prefix}_baseline_receipt_host_binding_invalid")
     baseline_archive_sha = baseline_doc.get("artifact_sha256")
     if not isinstance(baseline_archive_sha, str) or _HEX_RE.fullmatch(baseline_archive_sha) is None:
-        raise IncidentBaselineError("f39_baseline_archive_digest_invalid")
+        raise IncidentBaselineError(f"{prefix}_baseline_archive_digest_invalid")
     try:
         validate_candidate_receipt(
             baseline_raw,
@@ -931,10 +1235,10 @@ def _validate_f39_acceptance_artifacts(api: GitHubBackupProofApi,
             ),
         )
     except (ReceiptError, KeyError, TypeError, ValueError):
-        raise IncidentBaselineError("f39_baseline_receipt_invalid") from None
+        raise IncidentBaselineError(f"{prefix}_baseline_receipt_invalid") from None
     if (target_doc.get("security_provenance_digest") != baseline_doc.get("security_provenance_digest")
             or target_doc.get("baseline_runtime_proof_digest") != baseline_doc.get("baseline_runtime_proof_digest")):
-        raise IncidentBaselineError("f39_acceptance_provenance_disagrees")
+        raise IncidentBaselineError(f"{prefix}_acceptance_provenance_disagrees")
 
     expected_baseline_identity = {
         "source_sha": F39_PREVIOUS_SOURCE_SHA, "release_slug": F39_PREVIOUS_RELEASE_SLUG,
@@ -960,7 +1264,7 @@ def _validate_f39_acceptance_artifacts(api: GitHubBackupProofApi,
             or compatibility_doc.get("status") != "passed"
             or compatibility_doc.get("baseline") != expected_baseline_identity
             or compatibility_doc.get("candidate") != expected_candidate_identity):
-        raise IncidentBaselineError("f39_baseline_compatibility_binding_invalid")
+        raise IncidentBaselineError(f"{prefix}_baseline_compatibility_binding_invalid")
     alembic = compatibility_doc.get("alembic")
     checks = compatibility_doc.get("checks")
     if (not isinstance(alembic, dict)
@@ -975,13 +1279,72 @@ def _validate_f39_acceptance_artifacts(api: GitHubBackupProofApi,
             or not isinstance(checks, dict)
             or checks != {"authenticated_archive_metadata": "passed", "release_manifest_identity": "passed",
                           "single_alembic_head": "passed", "exact_revision_inventory": "passed"}):
-        raise IncidentBaselineError("f39_baseline_compatibility_result_invalid")
+        raise IncidentBaselineError(f"{prefix}_baseline_compatibility_result_invalid")
     return target_receipt_sha, baseline_receipt_sha, baseline_archive_sha
 
 
-def authenticate_f39_incident_and_build_fields(
+def _validate_f39_acceptance_artifacts(
+    api: GitHubBackupProofApi, host: Mapping[str, Any],
+) -> tuple[str, str, str]:
+    return _validate_frozen_acceptance_artifacts(api, host, profile=F39_PROFILE)
+
+
+def authenticate_frozen_incident_and_build_fields(
     env: Mapping[str, str], host: Mapping[str, Any], host_readonly_output_sha256: str,
+    *, profile: FrozenIncidentProfile,
 ) -> dict[str, str]:
+    # Keep one authenticated producer/consumer path for both frozen profiles.
+    # These local aliases keep the existing checks readable while every
+    # incident-specific value comes from the immutable profile record.
+    F39_SOURCE_SHA = profile.source_sha
+    F39_DEPLOY_RUN_ID = profile.deploy_run_id
+    F39_DEPLOY_ATTEMPT = profile.deploy_attempt
+    F39_RELEASE_SLUG = profile.release_slug
+    F39_FAILED_JOB_ID = profile.failed_job_id
+    F39_FAILED_STEP = profile.failed_step
+    F39_SECURITY_RUN_ID = profile.security_run_id
+    F39_SECURITY_RUN_ATTEMPT = profile.security_attempt
+    F39_SECURITY_ROUTE_ARTIFACT_ID = profile.security_route.artifact_id
+    F39_SECURITY_ROUTE_ARTIFACT_DIGEST = profile.security_route.digest
+    F39_SECURITY_ROUTE_ARTIFACT_SIZE = profile.security_route.size
+    F39_SECURITY_RUNTIME_ARTIFACT_ID = profile.security_runtime.artifact_id
+    F39_SECURITY_RUNTIME_ARTIFACT_DIGEST = profile.security_runtime.digest
+    F39_SECURITY_RUNTIME_ARTIFACT_SIZE = profile.security_runtime.size
+    F39_AUTO_RUN_ID = profile.autodeploy_run_id
+    F39_AUTO_RUN_ATTEMPT = profile.autodeploy_attempt
+    F39_BACKUP_RUN_ID = profile.backup_run_id
+    F39_BACKUP_RUN_ATTEMPT = profile.backup_attempt
+    F39_BACKUP_JOB_ID = profile.backup_job_id
+    F39_BACKUP_ARTIFACT_ID = profile.backup_artifact.artifact_id
+    F39_BACKUP_ARTIFACT_DIGEST = profile.backup_artifact.digest
+    F39_BACKUP_ARTIFACT_SIZE = profile.backup_artifact.size
+    F39_DEPLOY_INPUT_ARTIFACT_ID = profile.deploy_input.artifact_id
+    F39_DEPLOY_INPUT_ARTIFACT_DIGEST = profile.deploy_input.digest
+    F39_DEPLOY_INPUT_ARTIFACT_SIZE = profile.deploy_input.size
+    F39_HOST_TOOLS_HANDOFF_ARTIFACT_ID = profile.host_handoff.artifact_id
+    F39_HOST_TOOLS_HANDOFF_ARTIFACT_DIGEST = profile.host_handoff.digest
+    F39_HOST_TOOLS_HANDOFF_ARTIFACT_SIZE = profile.host_handoff.size
+    F39_HOST_TOOLS_BUNDLE_ARTIFACT_ID = profile.host_bundle.artifact_id
+    F39_HOST_TOOLS_BUNDLE_ARTIFACT_DIGEST = profile.host_bundle.digest
+    F39_HOST_TOOLS_BUNDLE_ARTIFACT_SIZE = profile.host_bundle.size
+    F39_PREVIOUS_SOURCE_SHA = profile.previous_source_sha
+    F39_PREVIOUS_RELEASE_SLUG = profile.previous_release_slug
+    F39_PREVIOUS_DEPLOY_RUN_ID = profile.previous_run_id
+    F39_PREVIOUS_RELEASE_ARTIFACT_ID = profile.previous_release_artifact.artifact_id
+    F39_PREVIOUS_RELEASE_ARTIFACT_DIGEST = profile.previous_release_artifact.digest
+    F39_PREVIOUS_RELEASE_ARTIFACT_SIZE = profile.previous_release_artifact.size
+    F39_RELEASE_ARTIFACT_ID = profile.release_artifact.artifact_id
+    F39_RELEASE_ARTIFACT_DIGEST = profile.release_artifact.digest
+    F39_RELEASE_ARTIFACT_SIZE = profile.release_artifact.size
+    F39_TARGET_ACCEPTANCE_ARTIFACT_ID = profile.target_acceptance.artifact_id
+    F39_TARGET_ACCEPTANCE_ARTIFACT_DIGEST = profile.target_acceptance.digest
+    F39_BASELINE_ACCEPTANCE_ARTIFACT_ID = profile.baseline_acceptance.artifact_id
+    F39_BASELINE_ACCEPTANCE_ARTIFACT_DIGEST = profile.baseline_acceptance.digest
+    F39_CANDIDATE_HANDOFF_ARTIFACT_ID = profile.candidate_handoff.artifact_id
+    F39_CANDIDATE_HANDOFF_ARTIFACT_DIGEST = profile.candidate_handoff.digest
+    F39_CANDIDATE_HANDOFF_ARTIFACT_SIZE = profile.candidate_handoff.size
+    F39_HOST_TOOLS_HANDOFF_PRODUCER_JOB_ID = profile.host_handoff_producer_job_id
+
     api = _api(env)
     consumer = {
         "deploy_run_id": env.get("GITHUB_RUN_ID", ""),
@@ -1011,7 +1374,7 @@ def authenticate_f39_incident_and_build_fields(
                 event="push", conclusion="success")
     _assert_run_repository(security_run, path=".github/workflows/platform-security.yml")
     security_jobs = _jobs(api, F39_SECURITY_RUN_ID, F39_SECURITY_RUN_ATTEMPT, F39_SOURCE_SHA)
-    if (len(security_jobs) != 24
+    if (len(security_jobs) != profile.security_job_count
             or any(job.get("status") != "completed"
                    or job.get("conclusion") not in {"success", "skipped"}
                    for job in security_jobs)):
@@ -1095,7 +1458,7 @@ def authenticate_f39_incident_and_build_fields(
                 event="workflow_dispatch", conclusion="failure")
     _assert_run_repository(deploy_run, path=DEPLOY_WORKFLOW_PATH)
     deploy_jobs = _jobs(api, F39_DEPLOY_RUN_ID, F39_DEPLOY_ATTEMPT, F39_SOURCE_SHA)
-    _validate_f39_deploy_jobs(deploy_jobs)
+    _validate_frozen_deploy_jobs(deploy_jobs, profile=profile)
     validate_failed_report_deployment(
         deploy_workflow, deploy_run, deploy_jobs, _statuses(api, F39_SOURCE_SHA),
         expected_run_id=int(F39_DEPLOY_RUN_ID), expected_attempt=int(F39_DEPLOY_ATTEMPT),
@@ -1136,11 +1499,11 @@ def authenticate_f39_incident_and_build_fields(
     except (ValueError, TypeError, KeyError):
         raise IncidentBaselineError("f39_host_tools_handoff_invalid") from None
     if (host_tools.get("target_sha") != F39_SOURCE_SHA
-            or host_tools.get("host_tools_sha") != HOST_TOOLS_SHA
+            or host_tools.get("host_tools_sha") != profile.incident_host_tools_sha
             or host_tools.get("producer_workflow_path") != DEPLOY_WORKFLOW_PATH
             or host_tools.get("producer_run_id") != F39_DEPLOY_RUN_ID
             or host_tools.get("producer_run_attempt") != F39_DEPLOY_ATTEMPT
-            or host_tools.get("producer_job_id") != "155646942891"):
+            or host_tools.get("producer_job_id") != F39_HOST_TOOLS_HANDOFF_PRODUCER_JOB_ID):
         raise IncidentBaselineError("f39_host_tools_handoff_binding_invalid")
     host_bundle_name = f"platform-host-tools-bundle-{F39_DEPLOY_RUN_ID}-{F39_DEPLOY_ATTEMPT}"
     if (host_tools.get("artifact_id") != str(F39_HOST_TOOLS_BUNDLE_ARTIFACT_ID)
@@ -1177,8 +1540,8 @@ def authenticate_f39_incident_and_build_fields(
         max_size=MAX_RELEASE_ARTIFACT_BYTES, source_sha=F39_PREVIOUS_SOURCE_SHA,
     )
     del previous_release_artifact
-    target_receipt_sha, baseline_receipt_sha, baseline_archive_sha = _validate_f39_acceptance_artifacts(
-        api, host,
+    target_receipt_sha, baseline_receipt_sha, baseline_archive_sha = _validate_frozen_acceptance_artifacts(
+        api, host, profile=profile,
     )
     _assert_artifact_name_absent(
         api, run_id=F39_DEPLOY_RUN_ID,
@@ -1192,7 +1555,7 @@ def authenticate_f39_incident_and_build_fields(
     manifest_digest = route_manifest.get("digest")
     if not isinstance(manifest_digest, str) or _HEX_RE.fullmatch(manifest_digest) is None:
         raise IncidentBaselineError("f39_classifier_manifest_digest_invalid")
-    return {
+    fields = {
         "source_sha": F39_SOURCE_SHA,
         "release_slug": F39_RELEASE_SLUG,
         "deploy_run_id": F39_DEPLOY_RUN_ID,
@@ -1226,7 +1589,7 @@ def authenticate_f39_incident_and_build_fields(
         "candidate_handoff_artifact_id": str(F39_CANDIDATE_HANDOFF_ARTIFACT_ID),
         "candidate_handoff_artifact_digest": F39_CANDIDATE_HANDOFF_ARTIFACT_DIGEST,
         "actual_deployment_receipt_absent": "true",
-        "host_tools_sha": HOST_TOOLS_SHA,
+        "host_tools_sha": profile.incident_host_tools_sha,
         "host_tools_handoff_artifact_id": str(F39_HOST_TOOLS_HANDOFF_ARTIFACT_ID),
         "host_tools_handoff_artifact_digest": F39_HOST_TOOLS_HANDOFF_ARTIFACT_DIGEST,
         "host_tools_bundle_artifact_id": str(F39_HOST_TOOLS_BUNDLE_ARTIFACT_ID),
@@ -1245,6 +1608,47 @@ def authenticate_f39_incident_and_build_fields(
         "host_proof_sha256": str(host["host_proof_sha256"]),
         "host_readonly_output_sha256": host_readonly_output_sha256,
     }
+    if profile.nested_proof_pin is not None:
+        nested_profile = FROZEN_PROFILES.get(profile.nested_proof_profile or "")
+        nested_pin = profile.nested_proof_pin
+        if (nested_profile is None or nested_profile.name != "f39"
+                or profile.previous_source_sha != nested_profile.source_sha
+                or profile.previous_release_slug != nested_profile.release_slug
+                or nested_pin.run_id != profile.deploy_run_id):
+            raise IncidentBaselineError(f"{profile.name}_nested_proof_profile_invalid")
+        nested_artifact = _artifact_named(
+            api, run_id=nested_pin.run_id, artifact_id=nested_pin.artifact_id,
+            name=nested_pin.name, digest=nested_pin.digest,
+            expected_size=nested_pin.size, max_size=nested_pin.max_size,
+            source_sha=profile.source_sha,
+        )
+        nested_zip = _artifact_bytes(api, nested_pin.run_id, nested_artifact)
+        nested_raw = _single_zip_member(
+            nested_zip, expected_name=nested_profile.proof_member,
+            max_member_bytes=MAX_PROOF_BYTES,
+        )
+        nested_value = _parse_canonical_document(
+            nested_raw, f"{profile.name}_nested_proof_invalid",
+        )
+        nested_consumer = {
+            "target_sha": profile.source_sha,
+            "deploy_run_id": profile.deploy_run_id,
+            "deploy_run_attempt": profile.deploy_attempt,
+            "security_run_id": profile.security_run_id,
+            "security_run_attempt": profile.security_attempt,
+            "autodeploy_run_id": profile.autodeploy_run_id,
+            "autodeploy_run_attempt": profile.autodeploy_attempt,
+        }
+        validate_frozen_proof(
+            nested_value, nested_consumer, profile=nested_profile,
+        )
+        fields.update({
+            "verifier_host_tools_sha": profile.verifier_host_tools_sha,
+            "f39_baseline_proof_artifact_id": str(nested_pin.artifact_id),
+            "f39_baseline_proof_artifact_digest": nested_pin.digest,
+            "f39_baseline_proof_sha256": hashlib.sha256(nested_raw).hexdigest(),
+        })
+    return fields
 
 
 def _statuses(api: GitHubBackupProofApi, sha: str) -> list[dict[str, Any]]:
@@ -1580,56 +1984,66 @@ def _verify_current_artifact(args: argparse.Namespace, consumer: Mapping[str, st
     _atomic_private_write(args.output_proof, proof_raw)
 
 
-def _verify_f39_current_artifact(args: argparse.Namespace, consumer: Mapping[str, str],
-                                 env: Mapping[str, str]) -> None:
+def _verify_frozen_current_artifact(
+    args: argparse.Namespace,
+    consumer: Mapping[str, str],
+    env: Mapping[str, str],
+    *,
+    profile: FrozenIncidentProfile,
+) -> None:
+    prefix = profile.name
     artifact_digest = _api_sha256_digest(args.artifact_digest)
-    env_artifact_digest = _api_sha256_digest(env.get("F39_BASELINE_PROOF_ARTIFACT_DIGEST"))
-    if (str(args.artifact_id) != env.get("F39_BASELINE_PROOF_ARTIFACT_ID")
+    artifact_id_env = f"{prefix.upper()}_BASELINE_PROOF_ARTIFACT_ID"
+    artifact_digest_env = f"{prefix.upper()}_BASELINE_PROOF_ARTIFACT_DIGEST"
+    env_artifact_digest = _api_sha256_digest(env.get(artifact_digest_env))
+    if (str(args.artifact_id) != env.get(artifact_id_env)
             or artifact_digest != env_artifact_digest):
-        raise IncidentBaselineError("f39_proof_artifact_input_binding_invalid")
+        raise IncidentBaselineError(f"{prefix}_proof_artifact_input_binding_invalid")
     api = _api(env)
     _validate_current_run(api, consumer, env)
     jobs = _jobs(api, consumer["deploy_run_id"], consumer["deploy_run_attempt"], consumer["target_sha"])
     matching = [job for job in jobs if job.get("name") == "Verify immutable production host capabilities"]
     if len(matching) != 1:
-        raise IncidentBaselineError("f39_proof_producer_job_missing")
+        raise IncidentBaselineError(f"{prefix}_proof_producer_job_missing")
     producer = matching[0]
     if (producer.get("status") != "completed" or producer.get("conclusion") != "success"
             or producer.get("run_id") != int(consumer["deploy_run_id"])
             or producer.get("head_sha") != consumer["target_sha"]):
-        raise IncidentBaselineError("f39_proof_producer_job_invalid")
+        raise IncidentBaselineError(f"{prefix}_proof_producer_job_invalid")
     if ("run_attempt" in producer
             and producer.get("run_attempt") != int(consumer["deploy_run_attempt"])):
-        raise IncidentBaselineError("f39_proof_producer_attempt_invalid")
-    names = [
-        "Verify exact recovered f39 baseline on the live host",
-        "Create exact f39 baseline input proof",
-        "Publish exact f39 baseline input proof",
-    ]
+        raise IncidentBaselineError(f"{prefix}_proof_producer_attempt_invalid")
     steps = producer.get("steps")
     if not isinstance(steps, list):
-        raise IncidentBaselineError("f39_proof_producer_steps_invalid")
+        raise IncidentBaselineError(f"{prefix}_proof_producer_steps_invalid")
     positions: list[int] = []
-    for wanted in names:
+    for wanted in profile.proof_steps:
         found = [(index, row) for index, row in enumerate(steps)
                  if isinstance(row, dict) and row.get("name") == wanted]
         if (len(found) != 1 or found[0][1].get("status") != "completed"
                 or found[0][1].get("conclusion") != "success"):
-            raise IncidentBaselineError("f39_proof_producer_step_invalid")
+            raise IncidentBaselineError(f"{prefix}_proof_producer_step_invalid")
         positions.append(found[0][0])
     if positions != sorted(positions) or len(set(positions)) != len(positions):
-        raise IncidentBaselineError("f39_proof_producer_step_order_invalid")
+        raise IncidentBaselineError(f"{prefix}_proof_producer_step_order_invalid")
     artifact = _artifact_named(
         api, run_id=consumer["deploy_run_id"], artifact_id=args.artifact_id,
-        name=f"platform-incident-active-baseline-f39-{consumer['deploy_run_id']}-{consumer['deploy_run_attempt']}",
+        name=f"{profile.proof_artifact_prefix}{consumer['deploy_run_id']}-{consumer['deploy_run_attempt']}",
         digest=artifact_digest, max_size=MAX_SMALL_ARTIFACT_BYTES,
         source_sha=consumer["target_sha"],
     )
     zip_bytes = _artifact_bytes(api, consumer["deploy_run_id"], artifact)
-    proof_raw = _single_zip_member(zip_bytes, expected_name=F39_PROOF_MEMBER, max_member_bytes=MAX_PROOF_BYTES)
-    proof = _parse_canonical_document(proof_raw, "f39_proof_artifact_json_invalid")
-    validate_f39_proof(proof, consumer)
+    proof_raw = _single_zip_member(
+        zip_bytes, expected_name=profile.proof_member, max_member_bytes=MAX_PROOF_BYTES,
+    )
+    proof = _parse_canonical_document(proof_raw, f"{prefix}_proof_artifact_json_invalid")
+    validate_frozen_proof(proof, consumer, profile=profile)
     _atomic_private_write(args.output_proof, proof_raw)
+
+
+def _verify_f39_current_artifact(args: argparse.Namespace, consumer: Mapping[str, str],
+                                 env: Mapping[str, str]) -> None:
+    _verify_frozen_current_artifact(args, consumer, env, profile=F39_PROFILE)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -1645,7 +2059,11 @@ def _parser() -> argparse.ArgumentParser:
         ("--consumer-autodeploy-run-attempt", "consumer_autodeploy_run_attempt"),
         ("--host-tools-sha", "host_tools_sha"),
     )
-    for name in ("create-proof", "verify-proof-artifact", "create-f39-proof", "verify-f39-proof-artifact"):
+    for name in (
+        "create-proof", "verify-proof-artifact",
+        "create-f39-proof", "verify-f39-proof-artifact",
+        "create-e61-proof", "verify-e61-proof-artifact",
+    ):
         child = sub.add_parser(name)
         for flag, dest in common:
             child.add_argument(flag, dest=dest, required=True)
@@ -1663,6 +2081,15 @@ def _parser() -> argparse.ArgumentParser:
     verify_f39.add_argument("--artifact-id", required=True, type=int)
     verify_f39.add_argument("--artifact-digest", required=True)
     verify_f39.add_argument("--output-proof", required=True, type=Path)
+    create_e61 = sub.choices["create-e61-proof"]
+    create_e61.add_argument("--incident-source-sha", required=True)
+    create_e61.add_argument("--host-proof-path", required=True, type=Path)
+    create_e61.add_argument("--output", required=True, type=Path)
+    verify_e61 = sub.choices["verify-e61-proof-artifact"]
+    verify_e61.add_argument("--incident-source-sha", required=True)
+    verify_e61.add_argument("--artifact-id", required=True, type=int)
+    verify_e61.add_argument("--artifact-digest", required=True)
+    verify_e61.add_argument("--output-proof", required=True, type=Path)
     return parser
 
 
@@ -1694,62 +2121,72 @@ def _atomic_private_write(path: Path, raw: bytes) -> None:
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     env = os.environ
+    profile = _profile_for_command(args.command)
     try:
-        is_f39 = args.command in {"create-f39-proof", "verify-f39-proof-artifact"}
-        consumer = validate_f39_consumer_binding(args, env) if is_f39 else validate_consumer_binding(args, env)
-        if args.host_tools_sha != HOST_TOOLS_SHA:
+        consumer = validate_consumer_binding(args, env)
+        if (profile is not None and profile.name == "e61"
+                and args.incident_source_sha != profile.source_sha):
+            raise IncidentBaselineError("incident_source_binding_invalid")
+        expected_host_tools_sha = (
+            profile.verifier_host_tools_sha if profile is not None else HOST_TOOLS_SHA
+        )
+        if (_SHA_RE.fullmatch(expected_host_tools_sha) is None
+                or args.host_tools_sha != expected_host_tools_sha):
             raise IncidentBaselineError("host_tools_generation_invalid")
-        if args.command == "create-proof":
+        if args.command in {"create-proof", "create-f39-proof", "create-e61-proof"}:
             host, host_raw = _read_closed_json(args.host_proof_path, max_bytes=16_384)
             if host_raw != _canonical(host):
-                raise IncidentBaselineError("host_proof_not_canonical")
-            host = validate_host_readonly_proof(host, host_tools_sha=args.host_tools_sha)
+                prefix = f"{profile.name}_" if profile is not None else ""
+                raise IncidentBaselineError(f"{prefix}host_proof_not_canonical")
+            if profile is None:
+                host = validate_host_readonly_proof(host, host_tools_sha=args.host_tools_sha)
+            else:
+                host = validate_frozen_host_readonly_proof(
+                    host, host_tools_sha=args.host_tools_sha, profile=profile,
+                )
             active_raw = env.get("ACTIVE_BASELINE_JSON", "")
             if not active_raw or len(active_raw) > 4096:
-                raise IncidentBaselineError("active_baseline_json_invalid")
+                prefix = f"{profile.name}_" if profile is not None else ""
+                raise IncidentBaselineError(f"{prefix}active_baseline_json_invalid")
             try:
                 active = json.loads(active_raw, object_pairs_hook=_unique_object)
             except (UnicodeError, json.JSONDecodeError):
-                raise IncidentBaselineError("active_baseline_json_invalid") from None
-            validate_active_baseline(active, host)
-            incident = authenticate_incident_and_build_fields(
-                env, host, hashlib.sha256(host_raw).hexdigest(),
-            )
-            proof = validate_proof(build_proof(consumer, incident), consumer)
+                prefix = f"{profile.name}_" if profile is not None else ""
+                raise IncidentBaselineError(f"{prefix}active_baseline_json_invalid") from None
+            if profile is None:
+                validate_active_baseline(active, host)
+                incident = authenticate_incident_and_build_fields(
+                    env, host, hashlib.sha256(host_raw).hexdigest(),
+                )
+                proof = validate_proof(build_proof(consumer, incident), consumer)
+            else:
+                validate_frozen_active_baseline(active, host, profile=profile)
+                incident = authenticate_frozen_incident_and_build_fields(
+                    env, host, hashlib.sha256(host_raw).hexdigest(), profile=profile,
+                )
+                proof = validate_frozen_proof(
+                    build_frozen_proof(consumer, incident, profile=profile),
+                    consumer, profile=profile,
+                )
             encoded = _canonical(proof)
             if len(encoded) > MAX_PROOF_BYTES:
-                raise IncidentBaselineError("proof_oversized")
+                prefix = f"{profile.name}_" if profile is not None else ""
+                raise IncidentBaselineError(f"{prefix}proof_oversized")
             _atomic_private_write(args.output, encoded)
         elif args.command == "verify-proof-artifact":
             _verify_current_artifact(args, consumer, env)
-        elif args.command == "create-f39-proof":
-            host, host_raw = _read_closed_json(args.host_proof_path, max_bytes=16_384)
-            if host_raw != _canonical(host):
-                raise IncidentBaselineError("f39_host_proof_not_canonical")
-            host = validate_f39_host_readonly_proof(host, host_tools_sha=args.host_tools_sha)
-            active_raw = env.get("ACTIVE_BASELINE_JSON", "")
-            if not active_raw or len(active_raw) > 4096:
-                raise IncidentBaselineError("f39_active_baseline_json_invalid")
-            try:
-                active = json.loads(active_raw, object_pairs_hook=_unique_object)
-            except (UnicodeError, json.JSONDecodeError):
-                raise IncidentBaselineError("f39_active_baseline_json_invalid") from None
-            validate_f39_active_baseline(active, host)
-            incident = authenticate_f39_incident_and_build_fields(
-                env, host, hashlib.sha256(host_raw).hexdigest(),
-            )
-            proof = validate_f39_proof(build_f39_proof(consumer, incident), consumer)
-            encoded = _canonical(proof)
-            if len(encoded) > MAX_PROOF_BYTES:
-                raise IncidentBaselineError("f39_proof_oversized")
-            _atomic_private_write(args.output, encoded)
         else:
-            _verify_f39_current_artifact(args, consumer, env)
-        print("f39 incident baseline proof authenticated" if is_f39 else "incident baseline proof authenticated")
+            if profile is None:
+                raise IncidentBaselineError("proof_profile_invalid")
+            _verify_frozen_current_artifact(args, consumer, env, profile=profile)
+        print(
+            f"{profile.name} incident baseline proof authenticated"
+            if profile is not None else "incident baseline proof authenticated"
+        )
         return 0
     except (IncidentBaselineError, BackupProofError, ReceiptError, OSError, ValueError, TypeError, KeyError, zipfile.BadZipFile):
-        print("f39 incident baseline proof refused: exact_binding" if args.command in {"create-f39-proof", "verify-f39-proof-artifact"}
-              else "incident baseline proof refused: exact_binding", file=sys.stderr)
+        prefix = f"{profile.name} " if profile is not None else ""
+        print(f"{prefix}incident baseline proof refused: exact_binding", file=sys.stderr)
         return 1
 
 

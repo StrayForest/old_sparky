@@ -24,6 +24,7 @@ from unittest import mock
 from urllib.parse import urlsplit
 
 from tools import platform_candidate_acceptance as candidate_acceptance
+from tools import platform_ci_classifier as ci_classifier
 from tools import platform_host_tools_bundle as host_tools
 from tools import platform_incident_deploy_baseline as incident_baseline
 from tools import platform_p9_predecessor_attestation as p9_attestation
@@ -3889,11 +3890,165 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
         self.assertIn('"50444038280", "1", "f39fc992c2b7279b4debf162111f9e2db16dad27"', f39_materialization_branch)
         self.assertIn('"gha-50444038280-1-f39fc992c2b7"', f39_materialization_branch)
         self.assertNotIn("expired-E-fallback", f39_materialization_branch)
-        self.assertIn('if [[ "$baseline_p9" == true || "$baseline_deploy_incident" == true || "$baseline_f39" == true ]]', baseline_artifact)
-        self.assertIn('if f39_text == "true":', baseline_artifact)
-        self.assertIn('if f39_text == "true":\n                  raise SystemExit("f39 incident baseline artifact is expired")', baseline_artifact)
+        self.assertIn('if [[ "$baseline_p9" == true || "$baseline_deploy_incident" == true || "$baseline_f39" == true || "$baseline_e61" == true ]]', baseline_artifact)
         self.assertIn("platform-incident-active-baseline-f39", host_capability)
         self.assertIn("platform-incident-active-baseline-f39", sealer)
+
+        e61_host_check = _named_step_block(
+            host_capability, "Verify exact active 1e61 baseline on the live host"
+        )
+        e61_proof_create = _named_step_block(
+            host_capability, "Create exact 1e61 predecessor baseline proof"
+        )
+        e61_proof_upload = _named_step_block(
+            host_capability, "Publish exact 1e61 predecessor baseline proof"
+        )
+        e61_proof_verify = _named_step_block(
+            sealer, "Authenticate exact 1e61 predecessor baseline proof"
+        )
+        p_paths = [
+            "platform/tools/platform_incident_deploy_baseline.py",
+            ".github/workflows/platform-production-deploy.yml",
+            "platform/tests/test_platform_candidate_workflow_contract.py",
+        ]
+        p_route = ci_classifier.classify(
+            p_paths,
+            event="push",
+            target_sha="4" * 40,
+            branch="dev",
+        )
+        self.assertEqual(p_route["class"], "full")
+        self.assertTrue(p_route["deployable"])
+        self.assertFalse(p_route["fallback"])
+        self.assertIn(
+            "host_tools_sha: ${{ needs.build-host-tools.outputs.host_tools_sha }}",
+            host_capability,
+        )
+        self.assertIn(
+            "HOST_TOOLS_SHA: ${{ needs.build-host-tools.outputs.host_tools_sha }}",
+            host_capability,
+        )
+        for expected in (
+            "inputs.mode == 'deploy'",
+            "github.actor == 'github-actions[bot]'",
+            "steps.active-baseline.outputs.source_sha == '1e61fea42e5dc92bae6f8b101ec3bfa0eef654a8'",
+            "steps.active-baseline.outputs.release_slug == 'gha-50467095394-1-1e61fea42e5d",
+        ):
+            self.assertIn(expected, e61_host_check)
+        self.assertIn("HOST_TOOLS_SHA: ${{ env.HOST_TOOLS_SHA }}", e61_host_check)
+        self.assertIn("sudo -n /usr/bin/python3.12 -I -B", e61_host_check)
+        self.assertIn(
+            "/opt/oldsparky/platform/shared/host-tools/${HOST_TOOLS_SHA}/platform_candidate_acceptance_receipt.py",
+            e61_host_check,
+        )
+        self.assertIn("--expected-source-sha 1e61fea42e5dc92bae6f8b101ec3bfa0eef654a8", e61_host_check)
+        self.assertIn("--expected-release-slug gha-50467095394-1-1e61fea42e5d", e61_host_check)
+        self.assertIn("--expected-run-id 50467095394 --expected-run-attempt 1", e61_host_check)
+        self.assertIn("timeout --signal=TERM --kill-after=2s 45s", e61_host_check)
+        self.assertNotIn("GH_TOKEN", e61_host_check)
+        self.assertNotIn("GITHUB_OUTPUT", e61_host_check)
+        self.assertNotIn("baseline-reconcile", e61_host_check)
+        self.assertNotIn("recovery-deploy", e61_host_check)
+        self.assertNotIn("PROD_SSH_KEY", e61_proof_create)
+        self.assertIn("GH_TOKEN: ${{ github.token }}", e61_proof_create)
+        self.assertIn("create-e61-proof", e61_proof_create)
+        self.assertIn("--incident-source-sha 1e61fea42e5dc92bae6f8b101ec3bfa0eef654a8", e61_proof_create)
+        self.assertIn("--host-tools-sha \"$HOST_TOOLS_SHA\"", e61_proof_create)
+        self.assertIn(
+            "steps.verify_e61_active_baseline_on_host.outcome == 'success'",
+            e61_proof_create,
+        )
+        self.assertIn("platform-incident-active-baseline-e61-${{ github.run_id }}-${{ github.run_attempt }}", e61_proof_upload)
+        self.assertIn("e61-baseline-input.json", e61_proof_upload)
+        self.assertIn(
+            "path: ${{ runner.temp }}/platform-incident-active-baseline-e61/e61-baseline-input.json",
+            e61_proof_upload,
+        )
+        self.assertIn(
+            "steps.create_e61_baseline_proof.outcome == 'success'",
+            e61_proof_upload,
+        )
+        self.assertIn("retention-days: 1", e61_proof_upload)
+        self.assertIn(
+            "e61_baseline_proof_artifact_id: ${{ steps.publish_e61_baseline_proof.outputs.artifact-id }}",
+            host_capability,
+        )
+        self.assertIn(
+            "e61_baseline_proof_artifact_digest: ${{ format('sha256:{0}', steps.publish_e61_baseline_proof.outputs.artifact-digest) }}",
+            host_capability,
+        )
+        for expected in (
+            "inputs.mode == 'deploy'",
+            "github.actor == 'github-actions[bot]'",
+            "needs.host-capability-preflight.outputs.baseline_source_sha == '1e61fea42e5dc92bae6f8b101ec3bfa0eef654a8'",
+            "needs.host-capability-preflight.outputs.baseline_release_slug == 'gha-50467095394-1-1e61fea42e5d'",
+            "needs.host-capability-preflight.outputs.e61_baseline_proof_artifact_id",
+            "needs.host-capability-preflight.outputs.e61_baseline_proof_artifact_digest",
+        ):
+            self.assertIn(expected, e61_proof_verify)
+        self.assertIn("verify-e61-proof-artifact", e61_proof_verify)
+        self.assertIn("--incident-source-sha 1e61fea42e5dc92bae6f8b101ec3bfa0eef654a8", e61_proof_verify)
+        self.assertIn("--artifact-digest \"$E61_BASELINE_PROOF_ARTIFACT_DIGEST\"", e61_proof_verify)
+        self.assertIn("--host-tools-sha \"$HOST_TOOLS_SHA\"", e61_proof_verify)
+        self.assertIn("- host-capability-preflight", sealer)
+        self.assertIn(
+            "HOST_TOOLS_SHA: ${{ needs.host-capability-preflight.outputs.host_tools_sha }}",
+            e61_proof_verify,
+        )
+        self.assertIn(
+            "E61_BASELINE_PROOF_ARTIFACT_ID: ${{ needs.host-capability-preflight.outputs.e61_baseline_proof_artifact_id }}",
+            e61_proof_verify,
+        )
+        self.assertIn(
+            "E61_BASELINE_PROOF_ARTIFACT_DIGEST: ${{ needs.host-capability-preflight.outputs.e61_baseline_proof_artifact_digest }}",
+            e61_proof_verify,
+        )
+        self.assertNotIn("PROD_SSH_KEY", e61_proof_verify)
+        self.assertNotIn("baseline-reconcile", e61_proof_verify)
+        self.assertNotIn("recovery-deploy", e61_proof_verify)
+        self.assertLess(
+            sealer.index("Authenticate exact 1e61 predecessor baseline proof"),
+            sealer.index("Authenticate and materialize the original active baseline artifact"),
+        )
+        active_baseline_validator = _job_block(self.source, "validate-active-baseline")
+        self.assertNotIn("E61_BASELINE_PROOF", active_baseline_validator)
+        self.assertNotIn("e61_predecessor", active_baseline_validator)
+        self.assertNotIn("E61_BASELINE_PROOF", production)
+        host_cleanup = _named_step_block(
+            host_capability, "Remove host capability verifier material"
+        )
+        sealer_cleanup = _named_step_block(
+            sealer, "Remove temporary candidate sealer material"
+        )
+        self.assertIn("platform-incident-active-baseline-e61", host_cleanup)
+        self.assertIn("platform-incident-active-baseline-e61", sealer_cleanup)
+        self.assertIn(
+            "E61_BASELINE_PROOF_AUTHENTICATED: ${{ steps.verify_e61_baseline_proof.outputs.authenticated }}",
+            baseline_artifact,
+        )
+        self.assertIn(
+            "E61_BASELINE_PROOF_SHA256: ${{ steps.verify_e61_baseline_proof.outputs.proof_sha256 }}",
+            baseline_artifact,
+        )
+        self.assertIn("E61_INCIDENT_KEYS", baseline_artifact)
+        self.assertIn("verifier_host_tools_sha\") != host_tools_sha", baseline_artifact)
+        self.assertIn('incident.get("host_tools_sha") != "5bb288d96229b04415ebce99ecc2f91b137e5fb8"', baseline_artifact)
+        self.assertIn("baseline_e61", baseline_artifact)
+        self.assertIn("e61 predecessor baseline artifact differs from its authenticated proof", baseline_artifact)
+        self.assertIn("1e61 predecessor baseline archive differs from its authenticated proof", baseline_artifact)
+        self.assertIn("1e61 predecessor baseline RELEASE.json differs from its authenticated proof", baseline_artifact)
+        self.assertIn('value.get("digest") != expected_e61_digest', baseline_artifact)
+        self.assertIn('value.get("expired") is not False', baseline_artifact)
+        self.assertIn('if f39_text == "true" or e61_text == "true":', baseline_artifact)
+        self.assertIn('raise SystemExit("attested predecessor baseline artifact is expired")', baseline_artifact)
+        e61_materialization_branch = baseline_artifact.split(
+            'elif [[ "$baseline_e61" == true ]]; then', 1
+        )[1].split('elif [[ "$baseline_p12" == true ]]; then', 1)[0]
+        self.assertIn('run.get("conclusion") != "failure"', e61_materialization_branch)
+        self.assertIn('"50467095394", "1", "1e61fea42e5dc92bae6f8b101ec3bfa0eef654a8"', e61_materialization_branch)
+        self.assertIn('"gha-50467095394-1-1e61fea42e5d", "17301317550"', e61_materialization_branch)
+        self.assertNotIn("expired-E-fallback", e61_materialization_branch)
+
         deployment_runbook = (REPOSITORY_ROOT / "platform/docs/deployment-runbook.md").read_text(
             encoding="utf-8"
         )
@@ -4035,7 +4190,7 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
             "candidate_handoff_artifact_id": "17291638634",
             "candidate_handoff_artifact_digest": "sha256:5fc47ce4ed4549ce710457e707f253334fa709afc118d750ed3f48d61a534100",
             "actual_deployment_receipt_absent": "true",
-            "host_tools_sha": HOST_TOOLS_SOURCE_SHA,
+            "host_tools_sha": incident_baseline.F39_PROFILE.incident_host_tools_sha,
             "host_tools_handoff_artifact_id": "17292250779",
             "host_tools_handoff_artifact_digest": "sha256:766f80e6afb4c611df831a1d4754068f32ec4a27bc296af7dbffe456b55a34ff",
             "previous_source_sha": "9ba1ff0dd89f4bcd3dc12f8899d7b6b56f55bc25",
@@ -4068,6 +4223,64 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
             "release_ino": 33,
             "pending_operation": False,
         }
+        e61_identity = {key: "1" for key in incident_baseline.E61_INCIDENT_KEYS}
+        e61_release_json_sha256 = "e" * 64
+        e61_identity.update({
+            "source_sha": "1e61fea42e5dc92bae6f8b101ec3bfa0eef654a8",
+            "release_slug": "gha-50467095394-1-1e61fea42e5d",
+            "deploy_run_id": "50467095394",
+            "deploy_run_attempt": "1",
+            "failed_job_id": "155721663778",
+            "failed_step": "Run production preflight or deployment",
+            "security_run_id": "50465751540",
+            "security_run_attempt": "1",
+            "autodeploy_run_id": "50466921065",
+            "autodeploy_run_attempt": "1",
+            "backup_run_id": "50466948046",
+            "backup_run_attempt": "1",
+            "backup_artifact_id": "17301895087",
+            "backup_artifact_digest": "sha256:ef21d7d85f9f99cd88371cfbf1b3716e0a603987e0f8fc1309ebac9de1565ac1",
+            "release_artifact_id": "17301317550",
+            "release_artifact_digest": "sha256:7c910014aef08291569a91c51a0aaa9390bd2a75c68d8c8f458f052b70887623",
+            "release_archive_sha256": "d" * 64,
+            "release_json_sha256": e61_release_json_sha256,
+            "actual_deployment_receipt_absent": "true",
+            "host_tools_sha": "5bb288d96229b04415ebce99ecc2f91b137e5fb8",
+            "verifier_host_tools_sha": "c" * 40,
+            "f39_baseline_proof_artifact_id": "17301352546",
+            "f39_baseline_proof_artifact_digest": "sha256:67db72c6a06c384ddb7dd361764c764fda748f4d0dae71da30a50f778b15de29",
+            "previous_source_sha": "f39fc992c2b7279b4debf162111f9e2db16dad27",
+            "previous_release_slug": "gha-50444038280-1-f39fc992c2b7",
+            "previous_release_artifact_id": "17292002078",
+            "previous_release_artifact_digest": "sha256:4513a2bef1959d442c10dfa91c7d87107adfd9f9cfbe310bbcba97309db1fb5f",
+            "host_readonly_output_sha256": "f" * 64,
+        })
+        e61_canonical_proof = (
+            json.dumps(
+                {
+                    "schema": 1,
+                    "kind": "platform-incident-active-baseline-e61-input",
+                    "purpose": "baseline_artifact_authentication_only",
+                    "consumer": consumer,
+                    "incident": e61_identity,
+                },
+                ensure_ascii=True,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            + "\n"
+        ).encode("ascii")
+        e61_active_identity = {
+            "schema": 1,
+            "source_sha": e61_identity["source_sha"],
+            "release_slug": e61_identity["release_slug"],
+            "release_json_sha256": e61_release_json_sha256,
+            "current_link_dev": 1,
+            "current_link_ino": 44,
+            "release_dev": 1,
+            "release_ino": 55,
+            "pending_operation": False,
+        }
         with tempfile.TemporaryDirectory() as temp_dir:
             work = Path(temp_dir)
             source_root = work / "target-source"
@@ -4079,6 +4292,7 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
             proof_path.write_bytes(canonical_proof)
             proof_path.chmod(0o600)
             f39_proof_path = work / "f39-proof.json"
+            e61_proof_path = work / "e61-proof.json"
             output_path = work / "github-output"
             output_path.touch(mode=0o600)
 
@@ -4093,6 +4307,10 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
                 f39_authenticated: str = "",
                 f39_proof_sha: str | None = None,
                 f39_proof_bytes: bytes | None = None,
+                e61_authenticated: str = "",
+                e61_proof_sha: str | None = None,
+                e61_proof_bytes: bytes | None = None,
+                current_host_tools_sha: str | None = None,
             ) -> subprocess.CompletedProcess[str]:
                 proof_path.write_bytes(proof_bytes)
                 proof_path.chmod(0o600)
@@ -4101,6 +4319,11 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
                 else:
                     f39_proof_path.write_bytes(f39_proof_bytes)
                     f39_proof_path.chmod(0o600)
+                if e61_proof_bytes is None:
+                    e61_proof_path.unlink(missing_ok=True)
+                else:
+                    e61_proof_path.write_bytes(e61_proof_bytes)
+                    e61_proof_path.chmod(0o600)
                 output_path.write_text("", encoding="utf-8")
                 current_active = active if active is not None else active_identity
                 args = [
@@ -4120,12 +4343,18 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
                     consumer["security_run_attempt"],
                     consumer["autodeploy_run_id"],
                     consumer["autodeploy_run_attempt"],
-                    incident_identity["host_tools_sha"],
+                    current_host_tools_sha or incident_identity["host_tools_sha"],
                     str(f39_proof_path),
                     f39_authenticated,
                     f39_proof_sha or (
                         hashlib.sha256(f39_canonical_proof).hexdigest()
                         if f39_proof_bytes is not None else ""
+                    ),
+                    str(e61_proof_path),
+                    e61_authenticated,
+                    e61_proof_sha or (
+                        hashlib.sha256(e61_canonical_proof).hexdigest()
+                        if e61_proof_bytes is not None else ""
                     ),
                 ]
                 env = {
@@ -4173,6 +4402,7 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
                 active=f39_active_identity,
                 f39_authenticated="true",
                 f39_proof_bytes=f39_canonical_proof,
+                current_host_tools_sha=HOST_TOOLS_SOURCE_SHA,
             )
             self.assertEqual(f39_accepted.returncode, 0, f39_accepted.stderr)
             f39_outputs = dict(
@@ -4202,9 +4432,106 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
                         "active": f39_active_identity,
                         "f39_authenticated": "true",
                         "f39_proof_bytes": f39_canonical_proof,
+                        "current_host_tools_sha": HOST_TOOLS_SOURCE_SHA,
                     }
                     invalid_f39.update(kwargs)
                     refused = run_materializer(**invalid_f39)
+                    self.assertNotEqual(refused.returncode, 0)
+                    self.assertEqual(output_path.read_text(encoding="utf-8"), "")
+
+            e61_accepted = run_materializer(
+                active=e61_active_identity,
+                e61_authenticated="true",
+                e61_proof_bytes=e61_canonical_proof,
+                current_host_tools_sha="c" * 40,
+            )
+            self.assertEqual(e61_accepted.returncode, 0, e61_accepted.stderr)
+            e61_outputs = dict(
+                line.split("=", 1) for line in output_path.read_text(encoding="utf-8").splitlines()
+            )
+            self.assertEqual(e61_outputs["e61_predecessor"], "true")
+            self.assertEqual(e61_outputs["e61_release_artifact_id"], "17301317550")
+            self.assertEqual(
+                e61_outputs["e61_release_artifact_digest"],
+                "sha256:7c910014aef08291569a91c51a0aaa9390bd2a75c68d8c8f458f052b70887623",
+            )
+            self.assertEqual(e61_outputs["e61_release_archive_sha256"], "d" * 64)
+            self.assertEqual(e61_outputs["e61_release_json_sha256"], e61_release_json_sha256)
+            self.assertNotIn("host_tools_sha", e61_outputs)
+            self.assertNotIn("workflow_conclusion_attested", e61_outputs)
+            self.assertNotIn("qa", " ".join(e61_outputs).lower())
+            self.assertNotIn("operation_id", output_path.read_text(encoding="utf-8"))
+
+            e61_partial_active = dict(
+                e61_active_identity,
+                release_slug="gha-50467095394-2-1e61fea42e5d",
+            )
+            wrong_verifier_identity = dict(e61_identity, verifier_host_tools_sha="5bb288d96229b04415ebce99ecc2f91b137e5fb8")
+            wrong_verifier_proof = (
+                json.dumps(
+                    {
+                        "schema": 1,
+                        "kind": "platform-incident-active-baseline-e61-input",
+                        "purpose": "baseline_artifact_authentication_only",
+                        "consumer": consumer,
+                        "incident": wrong_verifier_identity,
+                    },
+                    ensure_ascii=True,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+                + "\n"
+            ).encode("ascii")
+            wrong_release_identity = dict(e61_identity, release_artifact_id="17301317551")
+            wrong_release_proof = (
+                json.dumps(
+                    {
+                        "schema": 1,
+                        "kind": "platform-incident-active-baseline-e61-input",
+                        "purpose": "baseline_artifact_authentication_only",
+                        "consumer": consumer,
+                        "incident": wrong_release_identity,
+                    },
+                    ensure_ascii=True,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+                + "\n"
+            ).encode("ascii")
+            for label, kwargs in (
+                ("wrong mode", {"mode": "baseline-reconcile"}),
+                ("recovery mode", {"mode": "recovery-deploy"}),
+                ("missing authentication", {"e61_authenticated": "false"}),
+                ("wrong target binding", {"supplied_target": "5" * 40}),
+                ("wrong proof digest", {"e61_proof_sha": "0" * 64}),
+                ("partial source-slug tuple", {"active": e61_partial_active}),
+                (
+                    "wrong installed C verifier pin",
+                    {
+                        "e61_proof_bytes": wrong_verifier_proof,
+                        "e61_proof_sha": hashlib.sha256(wrong_verifier_proof).hexdigest(),
+                        "e61_authenticated": "true",
+                    },
+                ),
+                (
+                    "wrong release artifact identity",
+                    {
+                        "e61_proof_bytes": wrong_release_proof,
+                        "e61_proof_sha": hashlib.sha256(wrong_release_proof).hexdigest(),
+                        "e61_authenticated": "true",
+                    },
+                ),
+                ("changed authenticated proof", {"e61_proof_bytes": e61_canonical_proof + b" "}),
+            ):
+                with self.subTest(e61_materializer=label):
+                    invalid_e61 = {
+                        "active": e61_active_identity,
+                        "e61_authenticated": "true",
+                        "e61_proof_bytes": e61_canonical_proof,
+                        "current_host_tools_sha": "c" * 40,
+                    }
+                    invalid_e61.update(kwargs)
+                    refused = run_materializer(**invalid_e61)
                     self.assertNotEqual(refused.returncode, 0)
                     self.assertEqual(output_path.read_text(encoding="utf-8"), "")
 

@@ -10,16 +10,22 @@ belong in the linked owner documents below.
 
 ## Live and pending state
 
-- The active release is source `f39fc992c2b7279b4debf162111f9e2db16dad27`,
-  slug `gha-50444038280-1-f39fc992c2b7`. Deploy run `50444038280/1` failed
+- The active release is source `1e61fea42e5dc92bae6f8b101ec3bfa0eef654a8`,
+  slug `gha-50467095394-1-1e61fea42e5d`. Deploy run `50467095394/1` failed
   during `Run production preflight or deployment`; it produced no accepted
   actual-deployment receipt or QA authorization. A same-transaction operator
-  resume completed its required guards, and the subsequent read-only active
-  release proof confirms f39 is current, 9ba is previous, no transaction is
+  resume completed its required guards. The subsequent read-only active
+  release proof confirms 1e61 is current, f39 is previous, no transaction is
   pending, and systemd and HTTP health checks pass. This host-state proof does
   not change the failed workflow conclusion or grant deployment/QA credit. See
   the [deployment runbook](deployment-runbook.md) and [read-only active-release
   verification](read-only-production-readiness.md#post-deployment-active-release-verification).
+- Candidate source `6f0a0b40b5dc2482147ef4ef521dccef0e55ff87` passed Security
+  `50498615174/1`, but AUTO `50499942981/1` failed at `Resolve host-tools pin
+  for exact tested source` on the stale pin, before child dispatch. No
+  production action or QA authorization followed; this is not a release-success
+  signal. The next reviewed pin must bind the exact C5 host-tools source and
+  closure.
 - The separately installed shared host-tools generation is
   `5bb288d96229b04415ebce99ecc2f91b137e5fb8`. The host-tools generation and
   application release are separate identities. See the [host-tools
@@ -53,8 +59,9 @@ belong in the linked owner documents below.
 
 ## QA and cleanup gates
 
-- Source `f39fc992c2b7279b4debf162111f9e2db16dad27` has no accepted workflow
-  deployment receipt and no post-deploy QA credit. The previous source
+- Source `1e61fea42e5dc92bae6f8b101ec3bfa0eef654a8` has no accepted workflow
+  deployment receipt and no post-deploy QA credit; its failed workflow and
+  same-transaction resume are described above. The previous source
   `9ba1ff0dd89f4bcd3dc12f8899d7b6b56f55bc25` had public live launch sanity
   `50436072593/1` pass. Its automatic UserQA parent `50436020575/1` and child
   `50436608456/1` failed: the fixed `live-user-journey.spec.ts` desktop

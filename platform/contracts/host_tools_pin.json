@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "repository": "StrayForest/old_sparky",
-  "host_tools_sha": "5bb288d96229b04415ebce99ecc2f91b137e5fb8",
+  "host_tools_sha": "6f0a0b40b5dc2482147ef4ef521dccef0e55ff87",
   "closure": [
     {
       "mode": 493,
@@ -81,7 +81,7 @@
     {
       "mode": 493,
       "path": "platform/tools/platform_release_deploy.sh",
-      "sha256": "58ccbbec7d75b619fcfb22ba866e47a92bd852710748e3590ad57a0d0e2e34c6"
+      "sha256": "908da9fef978ef49dade7cc1a5f7b554324a30a1506c46d80f9145f96c7ec4f0"
     },
     {
       "mode": 493,
@@ -101,7 +101,7 @@
     {
       "mode": 493,
       "path": "platform/tools/platform_release_systemd_state.py",
-      "sha256": "78b6c9a9025cafb873cc0c67da6908048bc3ad5e624f82d2bd3e7450d54f6c11"
+      "sha256": "51c8f241d07ea5a34c487b796ea38657b03ad24ef87bdcca53c0694f98d93e06"
     },
     {
       "mode": 493,
@@ -166,7 +166,7 @@
     {
       "mode": 420,
       "path": "platform/tools/platform_nginx_public_gate.py",
-      "sha256": "514c4259d98622965295942c71ca9ae9324ebf6e40012b66694b0091c66a627e"
+      "sha256": "610e74e7abe6c3db5c8ad3b5add011ee85e7b91355b3661ff0e59e7e1586040b"
     },
     {
       "mode": 420,
