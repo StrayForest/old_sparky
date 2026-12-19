@@ -12,126 +12,99 @@ Reviewed C `0150268ba93eaeb1358bb9c8399c643c7cda021c` adds backward-compatible o
 
 Production deployment control is a release-independent, host-provisioned generation at `/opt/oldsparky/platform/shared/host-tools/<HOST_TOOLS_SHA>/`.
 
-The application release SHA (`TARGET_SHA`) and host-control generation SHA (`HOST_TOOLS_SHA`) are separate contracts. The repository-owned bounded pin at
-[`platform/contracts/host_tools_pin.json`](../../contracts/host_tools_pin.json)
-is the only source for `HOST_TOOLS_SHA`.
-The retained-load export-authority bump uses **C**
-`47551d9c9278da79234314aade6aa1ce55d7f979` and pin commit **P**
-`b806ff4f141b29d2d970ada36b2e3521cd2ce1e9`; the pin records C's exact
-14-member closure. Root provisioning and the exact-P preflight/reconcile remain pending the reviewed merge and are required before the capability is used.
-Pin-only P `01cb972cd6370490031625a2ec4aff973c5c5564` selects cleanup transport
-generation C `b98e54f0a3f90dfb1b34883c0aa9334222b3ac49`. Its 15-member closure
-includes the dispatcher and input guard; pin resolution does not prove provisioning.
-Follow-up stdin-boundary and cleanup-ownership correction uses **C**
-`9b9c0317776b8e788d916b2eb5d4d7ac9cb71af8`; its pin update records the same 14-member
-closure with the exact changed dispatcher and input-guard digests. Exact-P preflight
-and root provisioning remain required before that generation is used. The sudo-policy denial compatibility correction uses **C**
-`f997be4747f70631b79439d02deffd1160bea149` and pin commit **P**
-`246184a12e19fcb2b9e3aabf2cd7d767a08d2214`; P records C's exact 14-member
-closure. Its retained-load executor accepts only status 0 or 1 paired with the
-exact single ASCII denial line for the fixed artifact account and local host.
-Granted privilege output, extra output, other statuses and check errors remain
-fail-closed. Exact-P provisioning and the installed generation self-test are
-required before this generation is used. The deploy-supervisor inventory alignment uses **C**
-`53e99544da7a98e14909f4cd17737cb76e176d22` and pin commit **P**
-`626d7c03a79b0a5bff46185bdf4398d547c055a3`; P records C's exact 14-member
-closure. C includes `platform_retained_load_export_executor.py` in both the
-supervisor's exact manifest inventory and its root-owned helper metadata
-checks, matching the dispatcher and signed bundle. Exact-P provisioning and
-the installed generation self-test are required before this generation is
-used. The
-safe-environment interpreter metadata correction uses **C**
-`b186fbd177ab82330c1ec001d96a2d40474f9552` and pin commit **P**
-`4c954d02494f2f25a9da112bf26e8c02ef6636a2`; P records C's exact 14-member
-closure. The fixed production venv Python path is a root-owned, single-link
-symlink that must resolve to `/usr/bin/python3.12`. The validator checks the
-resolved interpreter as a regular root-owned, single-link file with no
-group/world write or set-id bits; it does not treat Linux symlink mode `0777`
-as target write permission. The exact manifest-bound payload, source,
-approved-tool, script and runtime-ancestry checks remain required. Provisioning
-and the installed-generation self-test are required before this generation is
-used. The active application release and production health are owned by
-[`CURRENT.md`](../CURRENT.md); this ADR does not duplicate those changing facts.
-The retained-export pin-comparison correction uses **C**
-`97f90674ccc45d6e223ee2793ed3f3c46d928fff` and pin-only **P**
-`ef48bd2b6b354a95094dd51260397759b4342445`. P binds the exact 14-member C
-closure. The pin records source Git modes (`0644` or `0755`); the builder
-normalizes installed tool files to `0555`, with `capabilities.txt` and
-`manifest.json` at `0444`. Compare the closed path set and each digest by exact
-relative path, and validate source and installed modes against their separate
-contracts instead of comparing those mode values directly. The next dispatcher
-correction uses **C** `bc1c731454f9f34c1fac8d50ba66960cfe1bf1b7` and pin-only
-**P** `a0a3390e9d52c5080c9c4d46fba4643e0201f08b`. P records C's exact
-14-member closure; the external cleanup and export-removal branches forward
-the validated `load_run_id` and `cleanup_run_id` fields instead of reading an
-absent `run_id`. The reviewed source pin is not proof of installation: the
-verified production app is `01bde73dffe2c7532be97f6c14c07f32e0f41b90` and the
-installed host generation remains
-`b186fbd177ab82330c1ec001d96a2d40474f9552` until signed-artifact provisioning
-and the installed-generation self-test for C complete.
-The live-launch status and bounded-collection correction uses **C**
-`f8909e185fd5120606d43a675ce146287be3b10f` and pin-only **P**
-`6e877addc8b49880c6b83f7c56d93e6454db4da5`. P records C's exact 14-member
-closure. The dispatcher accepts only the fixed SHA-bound live-launch status
-record from the installed supervisor; it does not forward child output. The
-supervisor treats `oldsparky-platform` as the required live-QA identity while
-keeping the legacy `oldsparky` name in collision checks. The bounded collector
-limits both retained status bytes and total stream bytes, and verifies process
-group closure before reporting completion. Signed provisioning and the
-installed-generation self-test for C are required before this generation is
-used.
-The compact Live QA runtime and shared-venv verifier candidate uses **C**
-`032f3879876ab9501b36336219e4d09b95db26b0` and pin-only **P**
-`55f52c871055b75847b9b884e168d01c8385b5bc` with the exact canonical 14-member closure. Exact-P full CI and
-out-of-band provisioning remain pending; this source pin does not establish
-that the generation is installed or active in production.
-The complete-archive, space-bounded bootstrap extraction follow-up uses **C2**
-`382e2b93a69e0352a70feea474f33559f34d28b0` and pin-only **P3**
-`13e635a7d8cb1c5d5c00bbcffca34af1f547e28f`, with the exact ordered
-14-member closure. Exact-P full CI, signed provisioning and the installed
-self-test remain required; these source commits do not establish production
-installation or activation.
-Source generation **T** `532fd2ecefd53d19e7099f0cb9076c19fb0644dc` adds the
-separate, disabled-by-default SSR heap metrics selector to web runtime
-rendering and the static-8 diagnostic profile. It emits only bounded numeric
-RSS/V8 heap/GC samples; it does not change request behavior, admission,
-resource budgets or production service state. The prior source generation
-adds a closed pre-supervisor `dispatch` result to the existing source-bound
-live-launch status parser; it does not loosen the supervisor's failure-stage
-allowlist. Source generation **R**
-`3bde55d29ab7e7b1102b0f1f36608f7ffd4a73ab` makes the production supervisor
-select the heap-metrics key whenever it applies a managed runtime profile.
-The static-8 profile therefore enables the reviewed sampler, while baseline
-and other profiles explicitly write their reviewed false value. Baseline
-rollback selects the same key and clears the diagnostic setting. Pin-only
-commit **S** selects R and records its exact ordered 14-member closure; it
-does not change the installed host generation. The earlier immutable generation
-`f5365c6a56a7e8dad21054e8ae69e0001914adae` remains a separate historical pin;
-that historical pin does not establish its continued presence or which
-generation is active. The installed-generation manifest verifier and the
-production retention ledger are the authorities for that state. The
-bounded `host-capabilities` self-test for the new generation must still include
-`release_baseline=1`, `retained_load_export_cleanup=1`,
-`retained_load_source_binding=1`, and `python_bytecode_disabled=1` before the
-active app may accept a runner/app source mismatch. This pin is source
-provenance, not installation evidence: the new generation still requires
-ordinary exact-S full-CI, preflight source/artifact verification, and approved
-out-of-band root provisioning and self-test at
-`/opt/oldsparky/platform/shared/host-tools/3bde55d29ab7e7b1102b0f1f36608f7ffd4a73ab`.
-Do not infer that the new generation or final pin-bearing application SHA is
-installed from this repository value.
-The bounded LiveQA count protocol and authenticated-read-admission candidate
-use source **C** `bbd7fd6f46dfbd21c3dfd6b1b27f6409c580196e`; its pin-only child
-selects C and updates exactly the dispatcher and shared-environment config
-digests in the 14-member closure. The selected 24x8 profile keeps the existing
-32-slot admitted-plus-waiting envelope and temporarily enables only the
-bounded numeric heap sampler. Exact-C CI, signed provisioning and installed
-self-test are still required; this source pin does not prove activation. The fixed-enum early Live User QA failure-boundary diagnostics use source **C** `a45d5e9cd42b7a738cea76ee8e3dc411d79b36c3` and pin-only **P** `e8557e430958019941f6482975cdbde4223e28a8`; only `platform_workflow_remote_dispatch.py` changes within the 15-member host-tools closure, and exact-P full CI, signed preflight, out-of-band provisioning and installed-generation self-test remain required. The release-diagnostics and test-impact preflight update uses **C** `d33abd32194074d8331ea19bc9c77523afbdf688` and pin-only **P** `25a0a65d9cd20fd0da3f95b5f3920314cdd9dc48`; its 15-member closure changes only the dispatcher and supervisor, adding closed venv-policy stages and stable recovery workflow-identity validation. Exact-P full CI, signed preflight, provisioning and installed self-test remain required; neither commit proves installation.
-The pin records the
-expected repository, exact lowercase commit and a closure baseline of paths,
-source modes and digests. The resolver requires that commit to be a reachable
-ancestor of the reviewed application target. There is no `current` or
-application-SHA fallback.
+The application release SHA (`TARGET_SHA`) and host-control generation SHA (`HOST_TOOLS_SHA`) are separate
+contracts. The repository-owned bounded pin at
+[`platform/contracts/host_tools_pin.json`](../../contracts/host_tools_pin.json) is the only source for
+`HOST_TOOLS_SHA`. The retained-load export-authority bump uses **C**
+`47551d9c9278da79234314aade6aa1ce55d7f979` and pin commit **P** `b806ff4f141b29d2d970ada36b2e3521cd2ce1e9`;
+the pin records C's exact 14-member closure. Root provisioning and the exact-P preflight/reconcile remain
+pending the reviewed merge and are required before the capability is used. Pin-only P
+`01cb972cd6370490031625a2ec4aff973c5c5564` selects cleanup transport generation C
+`b98e54f0a3f90dfb1b34883c0aa9334222b3ac49`. Its 15-member closure includes the dispatcher and input guard; pin
+resolution does not prove provisioning. Follow-up stdin-boundary and cleanup-ownership correction uses **C**
+`9b9c0317776b8e788d916b2eb5d4d7ac9cb71af8`; its pin update records the same 14-member closure with the exact
+changed dispatcher and input-guard digests. Exact-P preflight and root provisioning remain required before
+that generation is used. The sudo-policy denial compatibility correction uses **C**
+`f997be4747f70631b79439d02deffd1160bea149` and pin commit **P** `246184a12e19fcb2b9e3aabf2cd7d767a08d2214`; P
+records C's exact 14-member closure. Its retained-load executor accepts only status 0 or 1 paired with the
+exact single ASCII denial line for the fixed artifact account and local host. Granted privilege output, extra
+output, other statuses and check errors remain fail-closed. Exact-P provisioning and the installed generation
+self-test are required before this generation is used. The deploy-supervisor inventory alignment uses **C**
+`53e99544da7a98e14909f4cd17737cb76e176d22` and pin commit **P** `626d7c03a79b0a5bff46185bdf4398d547c055a3`; P
+records C's exact 14-member closure. C includes `platform_retained_load_export_executor.py` in both the
+supervisor's exact manifest inventory and its root-owned helper metadata checks, matching the dispatcher and
+signed bundle. Exact-P provisioning and the installed generation self-test are required before this generation
+is used. The safe-environment interpreter metadata correction uses **C**
+`b186fbd177ab82330c1ec001d96a2d40474f9552` and pin commit **P** `4c954d02494f2f25a9da112bf26e8c02ef6636a2`; P
+records C's exact 14-member closure. The fixed production venv Python path is a root-owned, single-link
+symlink that must resolve to `/usr/bin/python3.12`. The validator checks the resolved interpreter as a regular
+root-owned, single-link file with no group/world write or set-id bits; it does not treat Linux symlink mode
+`0777` as target write permission. The exact manifest-bound payload, source, approved-tool, script and
+runtime-ancestry checks remain required. Provisioning and the installed-generation self-test are required
+before this generation is used. The active application release and production health are owned by
+[`CURRENT.md`](../CURRENT.md); this ADR does not duplicate those changing facts. The retained-export
+pin-comparison correction uses **C** `97f90674ccc45d6e223ee2793ed3f3c46d928fff` and pin-only **P**
+`ef48bd2b6b354a95094dd51260397759b4342445`. P binds the exact 14-member C closure. The pin records source Git
+modes (`0644` or `0755`); the builder normalizes installed tool files to `0555`, with `capabilities.txt` and
+`manifest.json` at `0444`. Compare the closed path set and each digest by exact relative path, and validate
+source and installed modes against their separate contracts instead of comparing those mode values directly.
+The next dispatcher correction uses **C** `bc1c731454f9f34c1fac8d50ba66960cfe1bf1b7` and pin-only **P**
+`a0a3390e9d52c5080c9c4d46fba4643e0201f08b`. P records C's exact 14-member closure; the external cleanup and
+export-removal branches forward the validated `load_run_id` and `cleanup_run_id` fields instead of reading an
+absent `run_id`. The reviewed source pin is not proof of installation: the verified production app is
+`01bde73dffe2c7532be97f6c14c07f32e0f41b90` and the installed host generation remains
+`b186fbd177ab82330c1ec001d96a2d40474f9552` until signed-artifact provisioning and the installed-generation
+self-test for C complete. The live-launch status and bounded-collection correction uses **C**
+`f8909e185fd5120606d43a675ce146287be3b10f` and pin-only **P** `6e877addc8b49880c6b83f7c56d93e6454db4da5`. P
+records C's exact 14-member closure. The dispatcher accepts only the fixed SHA-bound live-launch status record
+from the installed supervisor; it does not forward child output. The supervisor treats `oldsparky-platform` as
+the required live-QA identity while keeping the legacy `oldsparky` name in collision checks. The bounded
+collector limits both retained status bytes and total stream bytes, and verifies process group closure before
+reporting completion. Signed provisioning and the installed-generation self-test for C are required before
+this generation is used. The compact Live QA runtime and shared-venv verifier candidate uses **C**
+`032f3879876ab9501b36336219e4d09b95db26b0` and pin-only **P** `55f52c871055b75847b9b884e168d01c8385b5bc` with
+the exact canonical 14-member closure. Exact-P full CI and out-of-band provisioning remain pending; this
+source pin does not establish that the generation is installed or active in production. The complete-archive,
+space-bounded bootstrap extraction follow-up uses **C2** `382e2b93a69e0352a70feea474f33559f34d28b0` and
+pin-only **P3** `13e635a7d8cb1c5d5c00bbcffca34af1f547e28f`, with the exact ordered 14-member closure. Exact-P
+full CI, signed provisioning and the installed self-test remain required; these source commits do not
+establish production installation or activation. Source generation **T**
+`532fd2ecefd53d19e7099f0cb9076c19fb0644dc` adds the separate, disabled-by-default SSR heap metrics selector to
+web runtime rendering and the static-8 diagnostic profile. It emits only bounded numeric RSS/V8 heap/GC
+samples; it does not change request behavior, admission, resource budgets or production service state. The
+prior source generation adds a closed pre-supervisor `dispatch` result to the existing source-bound
+live-launch status parser; it does not loosen the supervisor's failure-stage allowlist. Source generation
+**R** `3bde55d29ab7e7b1102b0f1f36608f7ffd4a73ab` makes the production supervisor select the heap-metrics key
+whenever it applies a managed runtime profile. The static-8 profile therefore enables the reviewed sampler,
+while baseline and other profiles explicitly write their reviewed false value. Baseline rollback selects the
+same key and clears the diagnostic setting. Pin-only commit **S** selects R and records its exact ordered
+14-member closure; it does not change the installed host generation. The earlier immutable generation
+`f5365c6a56a7e8dad21054e8ae69e0001914adae` remains a separate historical pin; that historical pin does not
+establish its continued presence or which generation is active. The installed-generation manifest verifier and
+the production retention ledger are the authorities for that state. The bounded `host-capabilities` self-test
+for the new generation must still include `release_baseline=1`, `retained_load_export_cleanup=1`,
+`retained_load_source_binding=1`, and `python_bytecode_disabled=1` before the active app may accept a
+runner/app source mismatch. This pin is source provenance, not installation evidence: the new generation still
+requires ordinary exact-S full-CI, preflight source/artifact verification, and approved out-of-band root
+provisioning and self-test at
+`/opt/oldsparky/platform/shared/host-tools/3bde55d29ab7e7b1102b0f1f36608f7ffd4a73ab`. Do not infer that the
+new generation or final pin-bearing application SHA is installed from this repository value. The bounded
+LiveQA count protocol and authenticated-read-admission candidate use source **C**
+`bbd7fd6f46dfbd21c3dfd6b1b27f6409c580196e`; its pin-only child selects C and updates exactly the dispatcher
+and shared-environment config digests in the 14-member closure. The selected 24x8 profile keeps the existing
+32-slot admitted-plus-waiting envelope and temporarily enables only the bounded numeric heap sampler. Exact-C
+CI, signed provisioning and installed self-test are still required; this source pin does not prove activation.
+The fixed-enum early Live User QA failure-boundary diagnostics use source **C**
+`a45d5e9cd42b7a738cea76ee8e3dc411d79b36c3` and pin-only **P** `e8557e430958019941f6482975cdbde4223e28a8`; only
+`platform_workflow_remote_dispatch.py` changes within the 15-member host-tools closure, and exact-P full CI,
+signed preflight, out-of-band provisioning and installed-generation self-test remain required. The
+release-diagnostics and test-impact preflight update uses **C** `d33abd32194074d8331ea19bc9c77523afbdf688` and
+pin-only **P** `25a0a65d9cd20fd0da3f95b5f3920314cdd9dc48`; its 15-member closure changes only the dispatcher
+and supervisor, adding closed venv-policy stages and stable recovery workflow-identity validation. Exact-P
+full CI, signed preflight, provisioning and installed self-test remain required; neither commit proves
+installation. The pin records the expected repository, exact lowercase commit and a closure baseline of paths,
+source modes and digests. The resolver requires that commit to be a reachable ancestor of the reviewed
+application target. There is no `current` or application-SHA fallback.
 
 The generation directory is `root:root`, regular, link-count 2 and mode
 `0555`.  Every member is a root-owned regular file with link-count 1 and mode
@@ -191,6 +164,25 @@ metadata, and repeats the source/content checks. A missing or mismatched attempt
 field in nested artifact metadata is resolved only through the authoritative
 `/actions/runs/<run_id>/attempts/<run_attempt>` jobs API; no Sigstore lookup is
 part of this normal production artifact proof.
+
+The runner-side installed-generation verifier checks all contract members with
+two bounded read-only SSH calls: one fixed `/usr/bin/stat` invocation and one
+fixed `/usr/bin/sha256sum` invocation. Each receives the allowlisted paths in
+the exact `files.sha256` order, followed by the same independent manifest and
+capabilities rechecks performed by the prior verifier. Metadata output
+includes each path; digest output includes each digest and path. Both outputs
+must match the complete expected byte sequence, including row order and
+count. Each command keeps a 60-second timeout and a 16 KiB stdout cap, and
+failures retain the `member_metadata` or `member_digest` stage. The closed
+inventory, capability self-test and unchanged lock-held final verification
+still run afterward; that final verification independently checks every
+member, root data file, inventory and dispatcher capability while holding the
+canonical release and LiveQA locks. The batch reduces SSH session setup while
+preserving exact-path and anti-drift checks; it does not change the missing
+generation fallback eligibility. For the v5 layout (43 tools and two root
+data files), a successful no-contention readiness check uses 9 authenticated
+SSH command sessions after host-key scanning, down from 99 with per-member
+pre-lock checks; lock contention adds only the existing lock-final retries.
 
 The secret-free candidate release build may run in parallel with this host
 capability gate after its own source and proof prerequisites. Production waits

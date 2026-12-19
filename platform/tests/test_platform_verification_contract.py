@@ -4639,6 +4639,88 @@ except lock.VerificationLockError as exc:
             self.assertTrue(any("owner 'unapproved'" in item for item in action_issues))
         production_text = PRODUCTION_WORKFLOW.read_text(encoding="utf-8")
         self.assertEqual(_production_secret_scope_issues(production_text), [])
+        shared_verifier_path = (
+            Path(__file__).resolve().parents[1]
+            / "tools"
+            / "platform_host_tools_installed_check.py"
+        )
+        shared_verifier_source = shared_verifier_path.read_text(encoding="utf-8")
+        release_builder_path = (
+            Path(__file__).resolve().parents[1]
+            / "tools"
+            / "platform_build_release.sh"
+        )
+        release_builder_source = release_builder_path.read_text(encoding="utf-8")
+        batch_contract_mutations = (
+            (
+                "stat batch command",
+                shared_verifier_source.replace(
+                    '"%F:%u:%g:%h:%a:%n"',
+                    '"%F:%u:%g:%h:%a"',
+                    1,
+                ),
+            ),
+            (
+                "digest batch stage",
+                shared_verifier_source.replace(
+                    'stage="member_digest",\n        timeout=60,',
+                    'stage="root_digest",\n        timeout=60,',
+                    1,
+                ),
+            ),
+            (
+                "exact metadata comparison",
+                shared_verifier_source.replace(
+                    "if metadata != expected_metadata:",
+                    "if metadata == expected_metadata:",
+                    1,
+                ),
+            ),
+            (
+                "exact digest comparison",
+                shared_verifier_source.replace(
+                    "if actual_digests != expected_digests:",
+                    "if actual_digests == expected_digests:",
+                    1,
+                ),
+            ),
+            (
+                "manifest root recheck",
+                shared_verifier_source.replace(
+                    '(f"{generation}/manifest.json", manifest_hash, "444"),',
+                    "",
+                    1,
+                ),
+            ),
+            (
+                "capabilities root recheck",
+                shared_verifier_source.replace(
+                    '(f"{generation}/capabilities.txt", capabilities_hash, "444"),',
+                    "",
+                    1,
+                ),
+            ),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            fixture_root = Path(directory)
+            fixture_tools = fixture_root / "tools"
+            fixture_tools.mkdir()
+            fixture_helper = fixture_tools / "platform_host_tools_installed_check.py"
+            fixture_release_builder = fixture_tools / "platform_build_release.sh"
+            fixture_release_builder.write_text(release_builder_source, encoding="utf-8")
+            for label, altered_source in batch_contract_mutations:
+                with self.subTest(host_tools_batch_contract=label):
+                    self.assertNotEqual(altered_source, shared_verifier_source)
+                    fixture_helper.write_text(altered_source, encoding="utf-8")
+                    with patch(
+                        "tools.platform_verify_contract.PLATFORM_ROOT",
+                        fixture_root,
+                    ):
+                        issues = _production_secret_scope_issues(production_text)
+                    self.assertTrue(
+                        any("shared host verifier" in issue for issue in issues),
+                        issues,
+                    )
         build_block = _workflow_job_block(production_text, "build-deploy-release")
         host_gated_build = build_block.replace(
             "      - validate-classifier\n",

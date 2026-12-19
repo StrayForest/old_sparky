@@ -449,6 +449,80 @@ def _remote(
     )
 
 
+def _verify_prelock_member_batches(
+    remote: list[str],
+    *,
+    generation: str,
+    digests: list[tuple[str, str]],
+    modes: list[tuple[str, str]],
+    manifest_hash: str,
+    capabilities_hash: str,
+) -> set[str]:
+    """Check every pre-lock member with one exact metadata and digest call."""
+
+    expected_names: set[str] = {"manifest.json", "capabilities.txt"}
+    rows: list[tuple[str, str, str]] = []
+    for (expected_hash, relative), (expected_mode, mode_path) in zip(
+        digests, modes, strict=True
+    ):
+        if relative != mode_path:
+            raise VerificationError("host-tools contract row binding changed")
+        expected_names.add(relative)
+        mode = (
+            "444"
+            if relative in {"manifest.json", "capabilities.txt"}
+            else expected_mode
+        )
+        rows.append((f"{generation}/{relative}", expected_hash, mode))
+
+    # Preserve the original independent root-file rechecks after the contract
+    # rows, including the duplicate capabilities path when it is also listed.
+    rows.extend((
+        (f"{generation}/manifest.json", manifest_hash, "444"),
+        (f"{generation}/capabilities.txt", capabilities_hash, "444"),
+    ))
+
+    paths = [path for path, _digest, _mode in rows]
+    expected_metadata = b"".join(
+        f"regular file:0:0:1:{mode}:{path}\n".encode("ascii")
+        for path, _digest, mode in rows
+    )
+    metadata = _remote(
+        remote,
+        "/usr/bin/stat",
+        "-c",
+        "%F:%u:%g:%h:%a:%n",
+        "--",
+        *paths,
+        stage="member_metadata",
+        timeout=60,
+        max_output=MAX_REMOTE_OUTPUT,
+    )
+    if metadata != expected_metadata:
+        raise VerificationError(
+            "host-tools generation member metadata batch differs from contract"
+        )
+
+    expected_digests = b"".join(
+        f"{digest}  {path}\n".encode("ascii")
+        for path, digest, _mode in rows
+    )
+    actual_digests = _remote(
+        remote,
+        "/usr/bin/sha256sum",
+        "--",
+        *paths,
+        stage="member_digest",
+        timeout=60,
+        max_output=MAX_REMOTE_OUTPUT,
+    )
+    if actual_digests != expected_digests:
+        raise VerificationError(
+            "host-tools generation member digest batch differs from contract"
+        )
+    return expected_names
+
+
 def _locked_final_generation_check(
     remote: list[str],
     *,
@@ -582,56 +656,14 @@ def verify_installed_generation(
         ).strip() != b"directory:0:0:2:555":
             raise VerificationError("host-tools generation metadata is unsafe")
 
-        expected: set[str] = {"manifest.json", "capabilities.txt"}
-        for index, ((expected_hash, relative), (expected_mode, mode_path)) in enumerate(zip(digests, modes, strict=True), start=1):
-            if relative != mode_path:
-                raise VerificationError("host-tools contract row binding changed")
-            expected.add(relative)
-            path = f"{generation}/{relative}"
-            expected_mode = "444" if relative in {"manifest.json", "capabilities.txt"} else expected_mode
-            metadata = _remote(
-                remote,
-                "/usr/bin/stat",
-                "-c",
-                "%F:%u:%g:%h:%a",
-                "--",
-                path,
-                stage="member_metadata",
-            ).strip()
-            if metadata != f"regular file:0:0:1:{expected_mode}".encode():
-                raise VerificationError(f"host-tools payload metadata failed at row {index}")
-            output = _remote(
-                remote,
-                "/usr/bin/sha256sum",
-                "--",
-                path,
-                stage="member_digest",
-                max_output=1024,
-            ).decode("ascii", "strict").split()
-            if len(output) != 2 or output[0] != expected_hash or output[1] != path:
-                raise VerificationError(f"host-tools payload digest failed at row {index}")
-        for relative, expected_hash in (("manifest.json", manifest_hash), ("capabilities.txt", capabilities_hash)):
-            path = f"{generation}/{relative}"
-            output = _remote(
-                remote,
-                "/usr/bin/sha256sum",
-                "--",
-                path,
-                stage="root_digest",
-                max_output=1024,
-            ).decode("ascii", "strict").split()
-            if len(output) != 2 or output[0] != expected_hash or output[1] != path:
-                raise VerificationError("host-tools root payload digest failed")
-            if _remote(
-                remote,
-                "/usr/bin/stat",
-                "-c",
-                "%F:%u:%g:%h:%a",
-                "--",
-                path,
-                stage="root_metadata",
-            ).strip() != b"regular file:0:0:1:444":
-                raise VerificationError("host-tools root payload metadata is unsafe")
+        expected = _verify_prelock_member_batches(
+            remote,
+            generation=generation,
+            digests=digests,
+            modes=modes,
+            manifest_hash=manifest_hash,
+            capabilities_hash=capabilities_hash,
+        )
 
         # OpenSSH preserves NUL bytes in stdout; compare exact leaf names rather
         # than line-oriented output, so names containing controls cannot hide.

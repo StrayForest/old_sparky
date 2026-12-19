@@ -1349,6 +1349,7 @@ class HostToolsBundleTests(unittest.TestCase):
 
     def test_installed_checker_reports_closed_stage_for_remote_nonzero(self) -> None:
         cases = (
+            ("member_metadata", 255, "reason=ssh_nonzero ssh_exit_code=255"),
             ("member_digest", 255, "reason=ssh_nonzero ssh_exit_code=255"),
             ("locked_final_check", -9, "reason=ssh_signal signal=9"),
         )
@@ -1708,10 +1709,21 @@ class HostToolsBundleTests(unittest.TestCase):
                 check=True,
             ).stdout.decode("ascii").split()[1]
             generation = f"{installed_check.GENERATION_ROOT}/{SOURCE_SHA}"
-            digests, _modes, manifest_hash, capabilities_hash = installed_check._contract_rows(contract)
+            digests, modes, manifest_hash, capabilities_hash = installed_check._contract_rows(contract)
             expected_names = {"manifest.json", "capabilities.txt", *(path for _digest, path in digests)}
-            payloads = {path: digest for digest, path in digests}
-            payloads.update({"manifest.json": manifest_hash, "capabilities.txt": capabilities_hash})
+            batch_rows = [
+                (
+                    f"{generation}/{relative}",
+                    digest,
+                    "444" if relative == "capabilities.txt" else mode,
+                )
+                for (digest, relative), (mode, _mode_path) in zip(digests, modes, strict=True)
+            ] + [
+                (f"{generation}/manifest.json", manifest_hash, "444"),
+                (f"{generation}/capabilities.txt", capabilities_hash, "444"),
+            ]
+            batch_calls: list[str] = []
+            remote_stages: list[object] = []
             clock = SimpleNamespace(
                 monotonic=Mock(side_effect=[100.0, 100.0, 100.5]),
                 sleep=Mock(),
@@ -1763,6 +1775,7 @@ class HostToolsBundleTests(unittest.TestCase):
                 raise AssertionError(f"unexpected local SSH helper command: {argv!r}")
 
             def remote(_argv: list[str], *args: str, **kwargs: object) -> bytes:
+                remote_stages.append(kwargs.get("stage"))
                 self.assertEqual(_argv[:4], ["/usr/bin/ssh", "-n", "-T", "-o"])
                 self.assertIn("StrictHostKeyChecking yes", (ssh_dir / "config").read_text(encoding="ascii"))
                 self.assertEqual(
@@ -1777,17 +1790,28 @@ class HostToolsBundleTests(unittest.TestCase):
                     return b""
                 if args == ("/usr/bin/test", "!", "-L", generation):
                     return b""
-                if args[:3] == ("/usr/bin/stat", "-c", "%F:%u:%g:%h:%a"):
-                    path = args[-1]
-                    if path == generation:
-                        return b"directory:0:0:2:555\n"
-                    relative = path.removeprefix(generation + "/")
-                    mode = "444" if relative in {"manifest.json", "capabilities.txt"} else "555"
-                    return f"regular file:0:0:1:{mode}\n".encode("ascii")
+                if args == ("/usr/bin/stat", "-c", "%F:%u:%g:%h:%a", "--", generation):
+                    return b"directory:0:0:2:555\n"
+                if args[:4] == ("/usr/bin/stat", "-c", "%F:%u:%g:%h:%a:%n", "--"):
+                    batch_calls.append("member_metadata")
+                    self.assertEqual(args[4:], tuple(path for path, _digest, _mode in batch_rows))
+                    self.assertEqual(kwargs.get("stage"), "member_metadata")
+                    self.assertEqual(kwargs.get("timeout"), 60)
+                    self.assertEqual(kwargs.get("max_output"), installed_check.MAX_REMOTE_OUTPUT)
+                    return b"".join(
+                        f"regular file:0:0:1:{mode}:{path}\n".encode("ascii")
+                        for path, _digest, mode in batch_rows
+                    )
                 if args[:2] == ("/usr/bin/sha256sum", "--"):
-                    path = args[2]
-                    relative = path.removeprefix(generation + "/")
-                    return f"{payloads[relative]}  {path}\n".encode("ascii")
+                    batch_calls.append("member_digest")
+                    self.assertEqual(args[2:], tuple(path for path, _digest, _mode in batch_rows))
+                    self.assertEqual(kwargs.get("stage"), "member_digest")
+                    self.assertEqual(kwargs.get("timeout"), 60)
+                    self.assertEqual(kwargs.get("max_output"), installed_check.MAX_REMOTE_OUTPUT)
+                    return b"".join(
+                        f"{digest}  {path}\n".encode("ascii")
+                        for path, digest, _mode in batch_rows
+                    )
                 if args[:2] == ("/usr/bin/find", "--"):
                     return b"".join(
                         f"{generation}/{name}".encode("ascii") + b"\0"
@@ -1823,7 +1847,171 @@ class HostToolsBundleTests(unittest.TestCase):
             self.assertTrue(created)
             self.assertFalse(ssh_dir.exists())
             self.assertEqual(final_check.call_count, 2)
+            self.assertEqual(batch_calls, ["member_metadata", "member_digest"])
+            self.assertEqual(
+                remote_stages,
+                [
+                    "host_identity",
+                    "generation_presence",
+                    "generation_symlink",
+                    "generation_metadata",
+                    "member_metadata",
+                    "member_digest",
+                    "inventory",
+                    "capability_self_test",
+                ],
+            )
+            self.assertEqual(len(digests), 16)
+            # This v4 fixture has 15 tools plus capabilities.txt. The old
+            # pre-lock route used 2 calls per row plus 4 repeated root-file
+            # calls. This run also simulates one busy lock-final pass.
+            self.assertEqual(len(remote_stages) + final_check.call_count, 10)
+            self.assertEqual(
+                4 + 2 * len(digests) + 4 + 2 + final_check.call_count,
+                44,
+            )
             clock.sleep.assert_called_once_with(5)
+
+            # Each supported layout feeds the same ordered batch contract;
+            # v3/v4/v5 differ only in their source-bound file rows.
+            for version, tool_count in (
+                ("production-host-tools-v3", 14),
+                ("production-host-tools-v4", 15),
+                ("production-host-tools-v5", 43),
+            ):
+                version_rows = [
+                    (f"{index:064x}", f"platform_tool_{index}.py")
+                    for index in range(tool_count)
+                ] + [("c" * 64, "capabilities.txt")]
+                version_modes = [
+                    ("555", name) for _digest, name in version_rows[:-1]
+                ] + [("444", "capabilities.txt")]
+                expected_version_rows = [
+                    (
+                        f"{generation}/{name}",
+                        digest,
+                        "444" if name in {"manifest.json", "capabilities.txt"} else mode,
+                    )
+                    for (digest, name), (mode, _mode_path) in zip(
+                        version_rows, version_modes, strict=True
+                    )
+                ] + [
+                    (f"{generation}/manifest.json", "b" * 64, "444"),
+                    (f"{generation}/capabilities.txt", "c" * 64, "444"),
+                ]
+                self.assertEqual(
+                    len(expected_version_rows),
+                    {"production-host-tools-v3": 17, "production-host-tools-v4": 18,
+                     "production-host-tools-v5": 46}[version],
+                )
+                self.assertEqual(
+                    sum(
+                        path.endswith("/capabilities.txt")
+                        for path, _digest, _mode in expected_version_rows
+                    ),
+                    2,
+                )
+
+                def version_remote(
+                    _argv: list[str], *args: str, **kwargs: object,
+                ) -> bytes:
+                    expected_paths = tuple(row[0] for row in expected_version_rows)
+                    if args[:4] == ("/usr/bin/stat", "-c", "%F:%u:%g:%h:%a:%n", "--"):
+                        self.assertEqual(args[4:], expected_paths)
+                        self.assertEqual(kwargs.get("stage"), "member_metadata")
+                        return b"".join(
+                            f"regular file:0:0:1:{mode}:{path}\n".encode("ascii")
+                            for path, _digest, mode in expected_version_rows
+                        )
+                    if args[:2] == ("/usr/bin/sha256sum", "--"):
+                        self.assertEqual(args[2:], expected_paths)
+                        self.assertEqual(kwargs.get("stage"), "member_digest")
+                        return b"".join(
+                            f"{digest}  {path}\n".encode("ascii")
+                            for path, digest, _mode in expected_version_rows
+                        )
+                    raise AssertionError("unexpected versioned member batch")
+
+                with patch.object(installed_check, "_remote", side_effect=version_remote):
+                    version_names = installed_check._verify_prelock_member_batches(
+                        ["/usr/bin/ssh", "-n", "-T"],
+                        generation=generation,
+                        digests=version_rows,
+                        modes=version_modes,
+                        manifest_hash="b" * 64,
+                        capabilities_hash="c" * 64,
+                    )
+                self.assertEqual(
+                    version_names,
+                    {"manifest.json", *(name for _digest, name in version_rows)},
+                )
+
+            expected_metadata = b"".join(
+                f"regular file:0:0:1:{mode}:{path}\n".encode("ascii")
+                for path, _digest, mode in batch_rows
+            )
+            expected_digest_bytes = b"".join(
+                f"{digest}  {path}\n".encode("ascii")
+                for path, digest, _mode in batch_rows
+            )
+            failure_cases = (
+                ("member_metadata", expected_metadata.replace(b":555:", b":554:", 1)),
+                ("member_metadata", expected_metadata + b"unexpected\n"),
+                ("member_metadata", b"".join(expected_metadata.splitlines(keepends=True)[:-1])),
+                ("member_metadata", b"".join(expected_metadata.splitlines(keepends=True)[::-1])),
+                ("member_digest", expected_digest_bytes.replace(b"  ", b" ", 1)),
+                ("member_digest", expected_digest_bytes + b"unexpected\n"),
+                ("member_digest", b"".join(expected_digest_bytes.splitlines(keepends=True)[:-1])),
+                ("member_digest", b"".join(expected_digest_bytes.splitlines(keepends=True)[::-1])),
+            )
+            for stage, malformed_output in failure_cases:
+                with self.subTest(batch_stage=stage, malformed_output=malformed_output[:32]):
+                    def malformed_remote(
+                        _argv: list[str], *args: str, **kwargs: object,
+                    ) -> bytes:
+                        if stage == "member_metadata":
+                            self.assertEqual(kwargs.get("stage"), "member_metadata")
+                            return malformed_output
+                        if args[:4] == ("/usr/bin/stat", "-c", "%F:%u:%g:%h:%a:%n", "--"):
+                            return expected_metadata
+                        self.assertEqual(kwargs.get("stage"), "member_digest")
+                        return malformed_output
+
+                    with patch.object(installed_check, "_remote", side_effect=malformed_remote):
+                        with self.assertRaises(installed_check.VerificationError):
+                            installed_check._verify_prelock_member_batches(
+                                ["/usr/bin/ssh", "-n", "-T"],
+                                generation=generation,
+                                digests=digests,
+                                modes=modes,
+                                manifest_hash=manifest_hash,
+                                capabilities_hash=capabilities_hash,
+                            )
+
+            for stage in ("member_metadata", "member_digest"):
+                with self.subTest(batch_stage=stage, remote_nonzero=True):
+                    def failed_remote(
+                        _argv: list[str], *args: str, **kwargs: object,
+                    ) -> bytes:
+                        if kwargs.get("stage") == stage:
+                            raise installed_check.RemoteCommandFailure(255, stage=stage)
+                        if args[:4] == ("/usr/bin/stat", "-c", "%F:%u:%g:%h:%a:%n", "--"):
+                            return expected_metadata
+                        return expected_digest_bytes
+
+                    with patch.object(installed_check, "_remote", side_effect=failed_remote):
+                        with self.assertRaises(installed_check.RemoteCommandFailure) as raised:
+                            installed_check._verify_prelock_member_batches(
+                                ["/usr/bin/ssh", "-n", "-T"],
+                                generation=generation,
+                                digests=digests,
+                                modes=modes,
+                                manifest_hash=manifest_hash,
+                                capabilities_hash=capabilities_hash,
+                            )
+                    self.assertEqual(raised.exception.stage, stage)
+                    self.assertEqual(raised.exception.returncode, 255)
+
             v3_rows = [
                 (f"{index:064x}", f"platform_tool_{index}.py")
                 for index in range(14)

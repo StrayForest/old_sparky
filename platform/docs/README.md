@@ -2,7 +2,7 @@
 
 - Status: Active
 - Owner: Platform maintainers
-- Last reviewed: 2026-12-15
+- Last reviewed: 2026-12-19
 
 Start with [`CURRENT.md`](CURRENT.md) for verified production state and open
 gates. Then follow the route below to the owner document for the task. Open
@@ -43,6 +43,7 @@ deeper references only when the task needs them.
 | Task | Owner document |
 | --- | --- |
 | Normal production release and exceptional recovery paths | [Deployment runbook](deployment-runbook.md); [committed predecessor attestation](deployment-runbook-predecessor-attestation.md); [candidate LiveQA preflight diagnostics](liveqa-runtime-preflight-diagnostics.md) |
+| Read-only release and post-deploy QA timing | [Test-suite governance](test-suite-governance.md) |
 | Fixed P1 public-gate snippet repair | [P1 gate repair procedure](public-gate-snippet-repair.md) |
 | Manual exact-ID patch-detail cache reparse | [Patch translation repair runbook](patch-translation-repair-runbook.md#manual-exact-id-repair) |
 | Out-of-band host-tools generation provisioning | [Host-tools provisioning ADR](adr/production-host-tools-provisioning.md#one-time-operator-provisioning-out-of-band); [source-bound artifact verification](adr/production-host-tools-attestation-verification.md) |

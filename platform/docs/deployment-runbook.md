@@ -147,8 +147,11 @@ to `dev`. The chain is:
    retain its closed `HOST_TOOLS_VERIFY schema=1 status=failed` line. Its
    `stage` identifies the fixed check (`host_identity`, `generation_presence`,
    `generation_symlink`, `generation_metadata`, `member_metadata`,
-   `member_digest`, `root_digest`, `root_metadata`, `inventory`,
-   `capability_self_test` or `locked_final_check`); `ssh_exit_code` is the
+   `member_digest`, `inventory`, `capability_self_test` or
+   `locked_final_check`). The current member metadata and digest stages each
+   cover the complete ordered member batch, including the repeated manifest
+   and capabilities checks. `root_digest` and `root_metadata` are historical
+   stage names from earlier exact-SHA workflow versions. `ssh_exit_code` is the
    bounded SSH process status, not raw remote output. Status 255 can represent
    SSH transport failure as well as a command exit, so the code alone does not
    prove which occurred. A signal termination reports only its bounded signal

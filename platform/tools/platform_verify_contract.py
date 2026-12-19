@@ -1150,10 +1150,8 @@ def _production_secret_scope_issues(production_text: str) -> list[str]:
             r'_remote\(remote,\s*"/usr/bin/test",\s*"-d",\s*generation,\s*stage="generation_presence"\)',
             r'_remote\(\s*remote,\s*"/usr/bin/test",\s*"!",\s*"-L",\s*generation,\s*stage="generation_symlink",?\s*\)',
             r'_remote\(\s*remote,\s*"/usr/bin/stat",\s*"-c",\s*"%F:%u:%g:%h:%a",\s*"--",\s*generation,\s*stage="generation_metadata",?\s*\)',
-            r'_remote\(\s*remote,\s*"/usr/bin/stat",\s*"-c",\s*"%F:%u:%g:%h:%a",\s*"--",\s*path,\s*stage="member_metadata",?\s*\)',
-            r'_remote\(\s*remote,\s*"/usr/bin/stat",\s*"-c",\s*"%F:%u:%g:%h:%a",\s*"--",\s*path,\s*stage="root_metadata",?\s*\)',
-            r'_remote\(\s*remote,\s*"/usr/bin/sha256sum",\s*"--",\s*path,\s*stage="member_digest",\s*max_output=1024,\s*\)',
-            r'_remote\(\s*remote,\s*"/usr/bin/sha256sum",\s*"--",\s*path,\s*stage="root_digest",\s*max_output=1024,\s*\)',
+            r'_remote\(\s*remote,\s*"/usr/bin/stat",\s*"-c",\s*"%F:%u:%g:%h:%a:%n",\s*"--",\s*\*paths,\s*stage="member_metadata",\s*timeout=60,\s*max_output=MAX_REMOTE_OUTPUT,\s*\)',
+            r'_remote\(\s*remote,\s*"/usr/bin/sha256sum",\s*"--",\s*\*paths,\s*stage="member_digest",\s*timeout=60,\s*max_output=MAX_REMOTE_OUTPUT,\s*\)',
         )
         for pattern in fixed_remote_check_patterns:
             if re.search(pattern, shared_verifier_source, flags=re.DOTALL) is None:
@@ -1161,6 +1159,20 @@ def _production_secret_scope_issues(production_text: str) -> list[str]:
                     "shared host verifier must bind each fixed remote command to its closed diagnostic stage: "
                     + pattern
                 )
+        exact_batch_contract_markers = (
+            "digests, modes, strict=True",
+            '(f"{generation}/manifest.json", manifest_hash, "444")',
+            '(f"{generation}/capabilities.txt", capabilities_hash, "444")',
+            "paths = [path for path, _digest, _mode in rows]",
+            'f"regular file:0:0:1:{mode}:{path}\\n"',
+            'f"{digest}  {path}\\n"',
+            "if metadata != expected_metadata:",
+            "if actual_digests != expected_digests:",
+        )
+        if any(marker not in shared_verifier_source for marker in exact_batch_contract_markers):
+            issues.append(
+                "shared host verifier must compare exact ordered metadata and digest batches, including root-file rechecks"
+            )
         if any(marker in host_preflight for marker in ("bash -s", "python -c", "platform_host_tools_install.py")):
             issues.append("host capability preflight must not execute dynamic or self-installing code")
         shared_verifier_markers = (
