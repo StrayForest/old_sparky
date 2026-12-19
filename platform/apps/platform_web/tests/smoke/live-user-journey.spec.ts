@@ -161,7 +161,7 @@ test("live player completes the accelerated tournament journey through visible c
     await expect(coverPreview).toHaveCSS("object-fit", "cover");
     await coverPage.close();
 
-    const playerPage = await playerContext.newPage();
+    let playerPage: import("@playwright/test").Page = await playerContext.newPage();
     browserGateCapture.checkpoint = "profile";
     await playerPage.goto(`${origin}/profile/me`);
     await expect(playerPage).toHaveURL(/\/profile\/me$/);
@@ -222,14 +222,18 @@ test("live player completes the accelerated tournament journey through visible c
     }
 
     browserGateCapture.checkpoint = "registration";
-    await navigatePageAfterPendingPostFetches(
-      playerPage,
-      (timeout) => playerPage.goto(`${origin}/tournaments`, { timeout }),
-    );
+    const tournamentsLink = playerPage.locator('.site-header nav a[href="/tournaments"]');
+    await expect(tournamentsLink).toBeVisible();
+    await tournamentsLink.click();
+    await expect(playerPage).toHaveURL(`${origin}/tournaments`);
     await playerPage.getByLabel("Код приглашения").fill(invite.code);
     const normalizedInviteCode = invite.code.trim().toUpperCase();
+    const tournamentDetailUrl = (
+      `${origin}/tournaments/${encodeURIComponent(tournamentSlug)}`
+      + `?invite_code=${encodeURIComponent(normalizedInviteCode)}`
+    );
     await expect(playerPage).toHaveURL(
-      `${origin}/tournaments/${encodeURIComponent(tournamentSlug)}?invite_code=${encodeURIComponent(normalizedInviteCode)}`,
+      tournamentDetailUrl,
     );
     await playerPage.getByRole("button", { name: "Зарегистрироваться" }).click();
     await expect(playerPage.getByRole("button", { name: "Отменить регистрацию" })).toBeVisible();
@@ -239,10 +243,14 @@ test("live player completes the accelerated tournament journey through visible c
     browserGateCapture.checkpoint = "ready_check";
     await apiJson(organizerContext, "tournament_status", `/tournaments/${tournamentSlug}/status`, { status: "registration_closed" });
     await apiJson(organizerContext, "ready_check_start", `/tournaments/${tournamentSlug}/deadlock/ready-check/start`, undefined);
+    const readyCheckPage = await playerContext.newPage();
     await navigatePageAfterPendingPostFetches(
-      playerPage,
-      (timeout) => playerPage.reload({ timeout }),
+      readyCheckPage,
+      (timeout) => readyCheckPage.goto(tournamentDetailUrl, { timeout }),
     );
+    // Keep the registration page alive under the same context gate while the
+    // new authenticated page reads the server-updated Ready Check state.
+    playerPage = readyCheckPage;
     await playerPage.getByRole("button", { name: "Подтвердить участие" }).click();
     await expect(playerPage.getByRole("button", { name: "Отменить подтверждение" })).toBeVisible();
     await screenshot(playerPage, testInfo, "04-ready-confirmed");
@@ -277,17 +285,26 @@ test("live player completes the accelerated tournament journey through visible c
     expect(bracketAfterLock.matches.some((match) => match.round_number === 1)).toBe(true);
 
     browserGateCapture.checkpoint = "bracket";
-    await navigatePageAfterPendingPostFetches(
-      playerPage,
-      (timeout) => playerPage.reload({ timeout }),
-    );
-    await expect(playerPage.getByText("Моя команда", { exact: true })).toBeVisible();
     await Promise.all([
       organizerContext.addInitScript(() => { Math.random = () => 0; }),
       playerContext.addInitScript(() => { Math.random = () => 0; }),
     ]);
-    const organizerPage = await organizerContext.newPage();
-    const bracketRoute = `${origin}/tournaments/${tournamentSlug}/bracket`;
+    const bracketReadPage = await playerContext.newPage();
+    await navigatePageAfterPendingPostFetches(
+      bracketReadPage,
+      (timeout) => bracketReadPage.goto(tournamentDetailUrl, { timeout }),
+    );
+    // Keep the Ready Check page alive under the same context gate while this
+    // page reads the server-updated bracket state.
+    playerPage = bracketReadPage;
+    await expect(playerPage.getByText("Моя команда", { exact: true })).toBeVisible();
+    const bracketPath = `/tournaments/${encodeURIComponent(tournamentSlug)}/bracket`;
+    const bracketRoute = `${origin}${bracketPath}`;
+    const playerBracketHref = `${bracketPath}?invite_code=${encodeURIComponent(normalizedInviteCode)}`;
+    const openBracketLink = playerPage.locator(`a[href="${playerBracketHref}"]`);
+    await expect(openBracketLink).toBeVisible();
+    await expect(openBracketLink).not.toHaveAttribute("aria-disabled", "true");
+    let organizerPage: import("@playwright/test").Page = await organizerContext.newPage();
     // Install before bracket navigation so every timer on this page belongs to
     // the deterministic clock used by the no-background-refresh assertion.
     await playerPage.clock.install();
@@ -296,11 +313,9 @@ test("live player completes the accelerated tournament journey through visible c
         organizerPage,
         (timeout) => organizerPage.goto(bracketRoute, { timeout }),
       ),
-      navigatePageAfterPendingPostFetches(
-        playerPage,
-        (timeout) => playerPage.goto(bracketRoute, { timeout }),
-      ),
+      openBracketLink.click(),
     ]);
+    await expect(playerPage).toHaveURL(`${origin}${playerBracketHref}`);
     await expect(playerPage.getByTestId("bracket-shell")).toBeVisible();
     await expect(organizerPage.getByTestId("bracket-shell")).toBeVisible();
     await assertManualBracketRefresh(
@@ -310,13 +325,15 @@ test("live player completes the accelerated tournament journey through visible c
     );
     await screenshot(playerPage, testInfo, "05-player-bracket");
 
-    // The schedule mutation advances the bracket revision. The player-page
-    // refresh above intentionally checks manual refresh behavior, so reload
-    // the organizer page before reporting against its revision-bound snapshot.
+    // The player-page reload above intentionally checks manual refresh
+    // behavior. Read the organizer's new revision in another page of the same
+    // authenticated context so the original bracket page stays active.
+    const refreshedOrganizerPage = await organizerContext.newPage();
     await navigatePageAfterPendingPostFetches(
-      organizerPage,
-      (timeout) => organizerPage.reload({ timeout }),
+      refreshedOrganizerPage,
+      (timeout) => refreshedOrganizerPage.goto(bracketRoute, { timeout }),
     );
+    organizerPage = refreshedOrganizerPage;
     await expect(organizerPage.getByTestId("bracket-shell")).toBeVisible();
 
     const bracketBeforeScore = await apiJson<{

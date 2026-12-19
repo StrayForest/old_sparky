@@ -11,17 +11,16 @@ belong in the linked owner documents below.
 ## Live and pending state
 
 - Production is deployed from source
-  `ec10540784e47c176ce9d0ade73fdd29567ef5c5`, release
-  `gha-50424074697-1-ec10540784e4`. The normal release sequence passed exact-SHA
-  Security `50422118378/1`, backup `50423668809/1` (artifact
-  `17281974179`), AUTO `50423631187`, host-predecessor proof and E/P sealing,
-  and Deploy production `50424074697/1`. The validated mode-`deploy` receipt
-  binds that run and source; `platform-production-deploy` is successful. The
-  earlier `3d318f1f` deployment attempt remains failed at handoff-output
-  validation and earns no deploy-success or QA credit. Its failure is not
-  rewritten by the later successful `ec105` release. See the
-  [incident-specific baseline attribution](deployment-runbook.md#exact-3d-failed-handoff-baseline-attribution)
-  and [read-only active-release verification](read-only-production-readiness.md#post-deployment-active-release-verification).
+  `9ba1ff0dd89f4bcd3dc12f8899d7b6b56f55bc25`, release
+  `gha-50434620524-1-9ba1ff0dd89f`. The exact-SHA Security run
+  `50433008556`, source-bound backup `50434240792` (artifact
+  `17287855596`), AUTO run `50434210890` and Deploy production `50434620524/1`
+  passed. Its validated mode-`deploy` receipt binds the release run and source;
+  `platform-production-deploy` is successful. The active host-tools candidate
+  was skipped; readiness and deploy host-capability checks passed with the
+  separately installed generation recorded below. See the [deployment
+  runbook](deployment-runbook.md) and [read-only active-release
+  verification](read-only-production-readiness.md#post-deployment-active-release-verification).
 - The separately installed shared host-tools generation is
   `5bb288d96229b04415ebce99ecc2f91b137e5fb8`. The host-tools generation and
   application release are separate identities. See the [host-tools
@@ -55,22 +54,20 @@ belong in the linked owner documents below.
 
 ## QA and cleanup gates
 
-- For source `ec10540784e47c176ce9d0ade73fdd29567ef5c5`, public live launch
-  sanity `50425699366` passed. Automatic UserQA parent `50425656298` and child
-  `50426256396/1` failed: the fixed `live-user-journey.spec.ts` desktop run
-  completed its one test and one attempt without timing out, but exited 1 with
-  `failure_origin=unclassified`. The bound v3 evidence locates the failed
-  assertion at `tests/smoke/live-user-journey.spec.ts:403:80`: one aborted
-  external Google Ads POST fetch from the player context was recorded at the
-  `ready_check` checkpoint; other browser-gate event counts were zero and API
-  failure evidence was unavailable. This narrows the symptom but does not
-  identify the action that caused the request to abort. Public/UserQA therefore
-  remains open and earns no pass credit. Runner SSH-material removal passed.
-  The exact QA state and browser gate are absent, but no cleanup-absence receipt
-  bound to this run's source, app, marker and gate exists, so database cleanup
-  remains unconfirmed. Post-success credential-file cleanup was not run. Follow
-  the [CSP/live QA runbook](csp-live-qa-runbook.md) and [post-UserQA cleanup
-  procedure](liveqa-post-userqa-cleanup.md) before further cleanup or QA work.
+- For source `9ba1ff0dd89f4bcd3dc12f8899d7b6b56f55bc25`, public live launch
+  sanity `50436072593/1` passed. Automatic UserQA parent `50436020575/1` and
+  child `50436608456/1` failed: the fixed `live-user-journey.spec.ts` desktop
+  run completed its one test and one attempt without timing out, but failed at
+  the final `live-user CSP/page/request browser failures` assertion. The bound
+  v3 evidence records three aborted external Google Ads POST fetches: player
+  context at `registration` and `ready_check`, and organizer context at
+  `bracket`; other browser-gate counts were zero and API failure evidence was
+  unavailable. These checkpoints are observation windows, not proof of the
+  requests' start or abort cause. Public/UserQA therefore remains open and earns
+  no pass credit. Exact cleanup is confirmed: all seven absence counts are
+  zero, and the matching QA state and browser-gate directories are absent.
+  Follow the [CSP/live QA runbook](csp-live-qa-runbook.md) and [post-UserQA
+  cleanup procedure](liveqa-post-userqa-cleanup.md) for subsequent QA work.
 - After successful roster provisioning, the deployed release includes
   automatic exact cleanup for a confirmed terminal Public failure and
   preserves the fixed browser-output protocol.

@@ -1217,6 +1217,40 @@ test("tournament detail resolves missing slugs before committing the client shel
   expect(workspaceAccess).toContain('status_code=status.HTTP_403_FORBIDDEN');
 });
 
+test("live UserQA keeps authenticated source pages and uses visible Next navigation", () => {
+  const journey = source("tests/smoke/live-user-journey.spec.ts");
+  const detailView = source("components/tournaments/tournament-detail-view.tsx");
+
+  expect(journey).toContain('.site-header nav a[href="/tournaments"]');
+  expect(journey).toContain("await tournamentsLink.click()");
+  expect(journey).not.toContain('playerPage.goto(`${origin}/tournaments`');
+  expect(journey).not.toContain("playerPage.goto(tournamentDetailUrl");
+  expect(journey.match(/getByLabel\("Код приглашения"\)\.fill\(invite\.code\)/gu)).toHaveLength(1);
+  expect(journey).toContain("const readyCheckPage = await playerContext.newPage();");
+  expect(journey).toContain("readyCheckPage.goto(tournamentDetailUrl, { timeout })");
+  expect(journey).toContain("const bracketReadPage = await playerContext.newPage();");
+  expect(journey).toContain("bracketReadPage.goto(tournamentDetailUrl, { timeout })");
+  expect(journey).toContain("playerPage = bracketReadPage;");
+  const deterministicRandomPatch = journey.indexOf(
+    "playerContext.addInitScript(() => { Math.random = () => 0; })",
+  );
+  const bracketReadPageCreation = journey.indexOf("const bracketReadPage = await playerContext.newPage();");
+  expect(deterministicRandomPatch).toBeGreaterThanOrEqual(0);
+  expect(deterministicRandomPatch).toBeLessThan(bracketReadPageCreation);
+  expect(journey).toContain("const openBracketLink = playerPage.locator(`a[href=\"${playerBracketHref}\"]`);");
+  expect(journey).toContain("openBracketLink.click(),");
+  const bracketLinkStart = detailView.indexOf('<Link\n            aria-disabled={!bracketReady}');
+  const bracketLinkEnd = detailView.indexOf('>\n            {t("tournament.openBracket")}', bracketLinkStart);
+  expect(bracketLinkStart).toBeGreaterThanOrEqual(0);
+  expect(bracketLinkEnd).toBeGreaterThan(bracketLinkStart);
+  expect(detailView.slice(bracketLinkStart, bracketLinkEnd)).toContain("prefetch={false}");
+  expect(journey).toContain("const refreshedOrganizerPage = await organizerContext.newPage();");
+  expect(journey).not.toContain("organizerPage.reload(");
+  expect(journey.match(/playerPage\.reload\(/gu)).toHaveLength(1);
+  expect(journey.slice(journey.indexOf("async function assertManualBracketRefresh")))
+    .toContain("playerPage.reload({ timeout })");
+});
+
 test("tournament creation serializes submit and invite-code async state", () => {
   const createForm = source("components/tournaments/create-tournament-form.tsx");
 

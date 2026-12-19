@@ -115,6 +115,58 @@ test("the shared UserQA observer records closed local browser evidence", async (
   }
 });
 
+test("a same-context fresh read page shares authentication and the strict gate", async ({ browser }) => {
+  const context = await browser.newContext();
+  const capture = createLiveUserBrowserGateCapture();
+  const fixtureExternalOrigin = "https://telemetry.fixture.test";
+  await installLiveUserBrowserGate(context, "local-fresh-read", origin, capture, new Set(), "player");
+  await context.addCookies([{
+    name: "session-fixture",
+    value: "same-context-session",
+    url: origin,
+    httpOnly: true,
+    secure: false,
+    sameSite: "Lax",
+  }]);
+  await context.route(`${fixtureExternalOrigin}/**`, (route) => route.abort("failed"));
+  await context.route(`${origin}/**`, (route) => route.fulfill({
+    status: 200,
+    contentType: "text/html",
+    body: "<!doctype html><html><body>fresh persisted read</body></html>",
+  }));
+
+  try {
+    const sourcePage = await context.newPage();
+    await sourcePage.goto(`${origin}/`);
+    const freshReadPage = await context.newPage();
+    expect(freshReadPage.context()).toBe(context);
+    expect(await context.cookies(origin)).toContainEqual(expect.objectContaining({
+      name: "session-fixture",
+      value: "same-context-session",
+    }));
+    await freshReadPage.goto(`${origin}/`);
+    capture.checkpoint = "ready_check";
+    await freshReadPage.evaluate((url) => {
+      void fetch(url, { method: "POST", body: "local fixture" }).catch(() => undefined);
+    }, `${fixtureExternalOrigin}/failed-post`);
+
+    await expect.poll(() => capture.counts.request_failed).toBe(1);
+    expect(capture.events).toContainEqual(expect.objectContaining({
+      kind: "request_failed",
+      method: "POST",
+      resource_type: "fetch",
+      route: "external",
+      origin_family: "other_external",
+      context_role: "player",
+      checkpoint: "ready_check",
+    }));
+    expect(capture.failures).toEqual(["local-fresh-read:request_failed"]);
+    expect(sourcePage.isClosed()).toBe(false);
+  } finally {
+    await context.close();
+  }
+});
+
 test("document navigation waits for pending POST fetches and keeps failures visible", async ({ browser }) => {
   const context = await browser.newContext();
   const capture = createLiveUserBrowserGateCapture();
