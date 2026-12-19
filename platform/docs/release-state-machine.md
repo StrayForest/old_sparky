@@ -88,9 +88,14 @@ receipt is not rewritten. Recovery validates the marker and closed generation
 before continuing; an emergency-stop marker remains fail-closed. The marker is
 removed only by a verified open/supersession path. Operators must not delete or
 edit it manually.
-Opened receipts retain the exact host-proof digest. When a later operation
-rotates a canonical proof, the old bytes remain in the matching digest-named
-evidence directory and readers accept only the digest named by that receipt.
+An opened receipt retains the exact host-proof digest and the digest of its
+closing intent in `closing_intent_sha256`; `closed_receipt_sha256` remains the
+digest of the exact persisted closed-receipt bytes. Recovery readers require
+both opened-state digests in lowercase SHA-256 form and reject incomplete
+receipts; pinned historical evidence exceptions remain separately
+source-bound. When a later operation rotates a canonical proof, the old bytes
+remain in the matching digest-named evidence directory and readers accept only
+the digest named by that receipt.
 The low-level installer reuses an
 inherited release-lock file descriptor when called by the wrapper; direct
 first-install,
@@ -563,9 +568,8 @@ The runner starts an independent, unauthenticated GET sampler immediately
 before each actual production install operation. It calls only
 `https://old-sparky.com/` and the public read-only
 `/api/v1/content/patch-index` projection, at most once per 15 seconds, with a
-four-second request timeout and no redirects. It stores timestamps, endpoint
-key, HTTP status class, latency and bounded network/timeout outcome; it never reads a
-response body or sends credentials or writes. Sampling runs only for actual
+four-second timeout and no redirects; it records timestamps, endpoint, HTTP status class, latency and bounded network outcomes.
+It reads no bodies, sends no credentials and writes nothing. Sampling runs only for actual
 `deploy`, `baseline-reconcile` when runtime installation is required, and
 `recovery-deploy`; no-op reconciliation and preflight do not sample. It stops
 after the remote operation or bounded cancellation cleanup and is uploaded as

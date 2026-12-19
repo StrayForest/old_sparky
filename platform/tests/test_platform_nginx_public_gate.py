@@ -1053,6 +1053,45 @@ http {
             with self.assertRaisesRegex(MODULE.GateError, "owner or mode"):
                 MODULE._load_receipt(Path("/private/receipt"))
 
+        opened = dict(value)
+        opened.pop("unowned")
+        opened.pop("nginx_generation_identity")
+        opened.update({
+            "state": "opened",
+            "closed_unix_ns": 2,
+            "maintenance_vhost_identity": {"sha256": "1" * 64, "mode": 0o644, "owner": 0},
+            "closed_receipt_sha256": "2" * 64,
+            "gate_snippet_current_identity": {"sha256": "3" * 64, "mode": 0o644, "owner": 0},
+            "nginx_generation_stop_proof": {
+                "unit": "nginx.service", "unit_sha256": "4" * 64,
+                "old_master_pid": 10, "stopped_control_group": "/system.slice/nginx.service",
+                "generation_absent": True, "listeners_absent": [80, 443, 8443],
+                "new_master_pid": 11, "verified_unix_ns": 2,
+            },
+            "opened_unix_ns": 3,
+            "candidate_vhost_identity": {"sha256": "5" * 64, "mode": 0o644, "owner": 0},
+            "gate_snippet_open_identity": {"sha256": "6" * 64, "mode": 0o644, "owner": 0},
+            "candidate_host_proof_sha256": "7" * 64,
+            "closing_intent_sha256": "8" * 64,
+        })
+        opened_raw = MODULE._json_bytes(opened)
+        with mock.patch.object(MODULE, "_read_regular", return_value=(opened_raw, fake_stat)):
+            self.assertEqual(MODULE._load_receipt(Path("/private/receipt"))["state"], "opened")
+
+        missing_closing_intent = dict(opened)
+        del missing_closing_intent["closing_intent_sha256"]
+        with (
+            mock.patch.object(MODULE, "_read_regular", return_value=(MODULE._json_bytes(missing_closing_intent), fake_stat)),
+            self.assertRaisesRegex(MODULE.GateError, "fields are incomplete"),
+        ):
+            MODULE._load_receipt(Path("/private/receipt"))
+        malformed_closing_intent = dict(opened, closing_intent_sha256="A" * 64)
+        with (
+            mock.patch.object(MODULE, "_read_regular", return_value=(MODULE._json_bytes(malformed_closing_intent), fake_stat)),
+            self.assertRaisesRegex(MODULE.GateError, "closing-intent digest is malformed"),
+        ):
+            MODULE._load_receipt(Path("/private/receipt"))
+
     def test_open_requires_exact_persisted_host_proof_and_every_true_check(self) -> None:
         self.assertIs(MODULE._unit_config_policy_argument(None), False)
         self.assertIs(MODULE._unit_config_policy_argument("stable-config-v1"), True)

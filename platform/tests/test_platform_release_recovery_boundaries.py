@@ -12067,6 +12067,7 @@ elif command == 'open':
             or proof.get('candidate_ci_receipt_sha256') != target_ci):
         raise SystemExit('host proof does not bind exact staged candidate')
     transaction = json.loads(state_path.read_bytes())
+    gate['closing_intent_sha256'] = gate['closed_receipt_sha256']
     gate['closed_receipt_sha256'] = transaction['public_gate_receipt_sha256']
     gate['candidate_host_proof_sha256'] = hashlib.sha256(proof_path.read_bytes()).hexdigest()
     gate['state'] = 'opened'

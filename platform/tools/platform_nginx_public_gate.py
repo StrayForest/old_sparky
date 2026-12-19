@@ -524,6 +524,8 @@ def _load_receipt(path: Path) -> dict[str, Any]:
         raise GateError("Public gate closed-state digest is malformed")
     if value["state"] == "opened" and not _is_hex(value.get("candidate_host_proof_sha256"), (64,)):
         raise GateError("Opened public gate host-proof digest is malformed")
+    if value["state"] == "opened" and not _is_hex(value.get("closing_intent_sha256"), (64,)):
+        raise GateError("Opened public gate closing-intent digest is malformed")
     if value["state"] in {"closed", "opened", "baseline-restored"}:
         proof = value.get("nginx_generation_stop_proof")
         proof_fields = {

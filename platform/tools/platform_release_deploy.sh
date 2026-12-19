@@ -577,6 +577,7 @@ try:
             "closed_unix_ns", "maintenance_vhost_identity", "closed_receipt_sha256",
             "gate_snippet_current_identity", "nginx_generation_stop_proof", "opened_unix_ns",
             "candidate_vhost_identity", "gate_snippet_open_identity", "candidate_host_proof_sha256",
+            "closing_intent_sha256",
         },
     }
     require(state in gate_state_fields and set(gate) == gate_required | gate_state_fields[state])
@@ -622,6 +623,7 @@ try:
     require(type(generation.get("verified_unix_ns")) is int and generation["verified_unix_ns"] > 0)
     require(is_hex(gate.get("closed_receipt_sha256"), 64))
     if state == "opened":
+        require(is_hex(gate.get("closing_intent_sha256"), 64))
         require(is_hex(gate.get("candidate_host_proof_sha256"), 64))
         require(type(gate.get("opened_unix_ns")) is int and gate["opened_unix_ns"] > gate["closed_unix_ns"])
         require_file_identity(gate.get("candidate_vhost_identity"))

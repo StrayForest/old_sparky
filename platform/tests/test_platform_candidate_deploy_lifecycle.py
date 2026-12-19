@@ -32,6 +32,66 @@ def _json_bytes(value: dict[str, object]) -> bytes:
     return (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
 
 
+def _closed_gate_fixture(
+    *, app_dir: Path, candidate: Path, source_sha: str, artifact_sha: str,
+    candidate_ci_sha: str, baseline_ci_sha: str, compatibility_sha: str,
+    current_before: str | None, previous_before: str | None,
+    quiesce_sha: str, operation_id: str,
+) -> tuple[dict[str, object], bytes]:
+    intent: dict[str, object] = {
+        "schema_version": 2,
+        "state": "closing",
+        "operation": "install",
+        "operation_id": operation_id,
+        "app_dir": str(app_dir),
+        "current_before": current_before,
+        "previous_before": previous_before,
+        "candidate_release": str(candidate),
+        "candidate_source_sha": source_sha,
+        "candidate_artifact_sha256": artifact_sha,
+        "candidate_ci_receipt_sha256": candidate_ci_sha,
+        "baseline_ci_receipt_sha256": baseline_ci_sha,
+        "baseline_compatibility_receipt_sha256": compatibility_sha,
+        "prior_open_receipt_sha256": None,
+        "quiesce_state_sha256": quiesce_sha,
+        "vhost_path": "/etc/nginx/sites-available/deadlock-platform",
+        "vhost_before": {
+            "sha256": "9" * 64, "device": 1, "inode": 2,
+            "mode": 0o644, "owner": 0,
+        },
+        "gate_snippet_before": None,
+        "maintenance_sha256": "a" * 64,
+        "nginx_master_pid": 123,
+        "old_workers": [],
+        "nginx_generation_identity": {
+            "control_group": "/system.slice/nginx.service",
+            "root_device": 1, "root_inode": 2,
+            "slice_device": 1, "slice_inode": 3,
+            "group_device": 1, "group_inode": 4,
+            "unit_sha256": "b" * 64, "master_pid": 123,
+            "processes": [{"pid": 123, "start_time": 5}],
+        },
+        "drain_timeout_seconds": 120,
+        "created_unix_ns": 1,
+    }
+    value = dict(intent)
+    value.pop("nginx_generation_identity")
+    value.update({
+        "state": "closed",
+        "closed_unix_ns": 2,
+        "maintenance_vhost_identity": {"sha256": "c" * 64, "mode": 0o644, "owner": 0},
+        "closed_receipt_sha256": hashlib.sha256(_json_bytes(intent)).hexdigest(),
+        "gate_snippet_current_identity": {"sha256": "d" * 64, "mode": 0o644, "owner": 0},
+        "nginx_generation_stop_proof": {
+            "unit": "nginx.service", "unit_sha256": "e" * 64,
+            "old_master_pid": 123, "stopped_control_group": "/system.slice/nginx.service",
+            "generation_absent": True, "listeners_absent": [80, 443, 8443],
+            "new_master_pid": 124, "verified_unix_ns": 2,
+        },
+    })
+    return value, _json_bytes(value)
+
+
 def _acceptance_receipt(source: str, slug: str, archive_sha: str, run: str, attempt: str) -> bytes:
     value: dict[str, object] = {
         "schema_version": 1,
@@ -713,14 +773,33 @@ def log(name):
 if command == 'close':
     state = json.loads(state_path.read_text())
     raw = state_path.read_bytes()
-    value = {'schema_version':1,'kind':'platform-public-gate','operation':'install','state':'closed',
-      'operation_id':'a'*32,'candidate_release':state['candidate_release'],
-      'candidate_source_sha':state['candidate_source_sha'],'candidate_artifact_sha256':state['candidate_artifact_sha256'],
+    intent = {'schema_version':2,'state':'closing','operation':'install',
+      'operation_id':'a'*32,'app_dir':str(Path(opts['--app-dir']).resolve()),
+      'current_before':state.get('current_before'),'previous_before':state.get('previous_before'),
+      'candidate_release':state['candidate_release'],'candidate_source_sha':state['candidate_source_sha'],
+      'candidate_artifact_sha256':state['candidate_artifact_sha256'],
       'candidate_ci_receipt_sha256':state['candidate_ci_receipt_sha256'],
       'baseline_compatibility_receipt_sha256':state['baseline_compatibility_receipt_sha256'],
-      'baseline_ci_receipt_sha256':state['baseline_ci_receipt_sha256'],
-      'current_before':state['current_before'],'previous_before':state['previous_before'],
-      'quiesce_state_sha256':hashlib.sha256(raw).hexdigest()}
+      'baseline_ci_receipt_sha256':state['baseline_ci_receipt_sha256'],'prior_open_receipt_sha256':None,
+      'quiesce_state_sha256':hashlib.sha256(raw).hexdigest(),
+      'vhost_path':'/etc/nginx/sites-available/deadlock-platform',
+      'vhost_before':{'sha256':'9'*64,'device':1,'inode':2,'mode':0o644,'owner':0},
+      'gate_snippet_before':None,'maintenance_sha256':'a'*64,'nginx_master_pid':123,'old_workers':[],
+      'nginx_generation_identity':{'control_group':'/system.slice/nginx.service',
+        'root_device':1,'root_inode':2,'slice_device':1,'slice_inode':3,
+        'group_device':1,'group_inode':4,'unit_sha256':'b'*64,'master_pid':123,
+        'processes':[{'pid':123,'start_time':5}]},
+      'drain_timeout_seconds':120,'created_unix_ns':1}
+    value = dict(intent)
+    value.pop('nginx_generation_identity')
+    value.update({'state':'closed','closed_unix_ns':2,
+      'maintenance_vhost_identity':{'sha256':'c'*64,'mode':0o644,'owner':0},
+      'closed_receipt_sha256':hashlib.sha256((json.dumps(intent,sort_keys=True,separators=(',',':'))+'\\n').encode()).hexdigest(),
+      'gate_snippet_current_identity':{'sha256':'d'*64,'mode':0o644,'owner':0},
+      'nginx_generation_stop_proof':{'unit':'nginx.service','unit_sha256':'e'*64,
+        'old_master_pid':123,'stopped_control_group':'/system.slice/nginx.service',
+        'generation_absent':True,'listeners_absent':[80,443,8443],
+        'new_master_pid':124,'verified_unix_ns':2}})
     gate_path.write_text(json.dumps(value,sort_keys=True,separators=(',',':'))+'\\n'); gate_path.chmod(0o600); log('close')
 elif command == 'verify-closed':
     state = json.loads(state_path.read_text())
@@ -731,7 +810,17 @@ elif command == 'stage-candidate-public':
     value = {'schema_version':2,'kind':'platform-public-gate-stage','operation_id':gate['operation_id'],'closed_receipt_sha256':hashlib.sha256(gate_path.read_bytes()).hexdigest(),'candidate_release':state['candidate_release'],'candidate_source_sha':state['candidate_source_sha'],'candidate_artifact_sha256':state['candidate_artifact_sha256'],'candidate_ci_receipt_sha256':state['candidate_ci_receipt_sha256'],**fields}
     path = shared / '.release-public-gate-stage.json'; path.write_text(json.dumps(value,sort_keys=True,separators=(',',':'))+'\\n'); path.chmod(0o600); log('stage-public')
 elif command == 'open':
-    gate = json.loads(gate_path.read_text()); gate['state'] = 'opened'; gate_path.write_text(json.dumps(gate,sort_keys=True,separators=(',',':'))+'\\n'); gate_path.chmod(0o600); log('open')
+    gate = json.loads(gate_path.read_text()); state = json.loads(state_path.read_text())
+    proof_raw = (shared / '.candidate-host-gate.json').read_bytes()
+    proof_digest = hashlib.sha256(proof_raw).hexdigest()
+    if proof_digest != state['candidate_host_receipt_sha256']: raise SystemExit(10)
+    gate['closing_intent_sha256'] = gate['closed_receipt_sha256']
+    gate['closed_receipt_sha256'] = state['public_gate_receipt_sha256']
+    gate['candidate_host_proof_sha256'] = proof_digest
+    gate['state'] = 'opened'; gate['opened_unix_ns'] = 3
+    gate['candidate_vhost_identity'] = {'sha256':'f'*64,'mode':0o644,'owner':0}
+    gate['gate_snippet_open_identity'] = {'sha256':'0'*64,'mode':0o644,'owner':0}
+    gate_path.write_text(json.dumps(gate,sort_keys=True,separators=(',',':'))+'\\n'); gate_path.chmod(0o600); log('open')
 elif command == '__contract_import__': pass
 else: raise SystemExit(9)
 """)
@@ -801,6 +890,12 @@ with open(os.environ['PLATFORM_TEST_EVENT_LOG'],'a') as out: out.write(event+'\\
             "PLATFORM_CANDIDATE_DEADLINE_MONOTONIC_NS": str(time.monotonic_ns() + 3600 * 1_000_000_000),
         })
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        opened_receipt = public_gate._load_receipt(self.shared / ".release-public-gate.json")
+        self.assertEqual(opened_receipt["state"], "opened")
+        self.assertEqual(len(opened_receipt["closing_intent_sha256"]), 64)
+        self.assertTrue(all(character in "0123456789abcdef" for character in opened_receipt["closing_intent_sha256"]))
+        stage_receipt = json.loads((self.shared / ".release-public-gate-stage.json").read_bytes())
+        self.assertEqual(opened_receipt["closed_receipt_sha256"], stage_receipt["closed_receipt_sha256"])
         observed = events.read_text(encoding="ascii").splitlines()
         self.assertEqual(
             [event for event in observed if event.startswith("verify-closed:")],
@@ -904,20 +999,19 @@ with open(os.environ['PLATFORM_TEST_EVENT_LOG'],'a') as out: out.write(event+'\\
             "candidate_unit_config_policy": "stable-config-v1",
         }
         quiesce_digest = "8" * 64
-        gate_raw = _json_bytes({
-            "state": "closed",
-            "operation": "install",
-            "operation_id": operation_id,
-            "candidate_release": str(candidate),
-            "candidate_source_sha": self.target_sha,
-            "candidate_artifact_sha256": self.archive_sha,
-            "candidate_ci_receipt_sha256": self.candidate_receipt.stem,
-            "baseline_ci_receipt_sha256": self.baseline_receipt.stem,
-            "baseline_compatibility_receipt_sha256": compatibility_sha,
-            "current_before": str(self.releases / self.baseline_slug),
-            "previous_before": None,
-            "quiesce_state_sha256": quiesce_digest,
-        })
+        _closed_gate, gate_raw = _closed_gate_fixture(
+            app_dir=self.app,
+            candidate=candidate,
+            source_sha=self.target_sha,
+            artifact_sha=self.archive_sha,
+            candidate_ci_sha=self.candidate_receipt.stem,
+            baseline_ci_sha=self.baseline_receipt.stem,
+            compatibility_sha=compatibility_sha,
+            current_before=str(self.releases / self.baseline_slug),
+            previous_before=None,
+            quiesce_sha=quiesce_digest,
+            operation_id=operation_id,
+        )
         gate_path.write_bytes(gate_raw)
         gate_path.chmod(0o600)
         gate_digest = hashlib.sha256(gate_raw).hexdigest()
@@ -1012,55 +1106,7 @@ with open(os.environ['PLATFORM_TEST_EVENT_LOG'],'a') as out: out.write(event+'\\
         def api_died_after_host_pass() -> None:
             raise public_gate.GateError("candidate API stopped after persisted host PASS")
 
-        closed_receipt = json.loads(gate_raw)
-        closed_receipt.update({
-            "schema_version": public_gate.RECEIPT_SCHEMA,
-            "state": "closed",
-            "app_dir": str(self.app),
-            "prior_open_receipt_sha256": None,
-            "vhost_path": str(public_gate.VHOST_AVAILABLE),
-            "vhost_before": {
-                "sha256": "9" * 64,
-                "device": 1,
-                "inode": 1,
-                "mode": 0o644,
-                "owner": 0,
-            },
-            "gate_snippet_before": None,
-            "maintenance_sha256": "a" * 64,
-            "nginx_master_pid": 123,
-            "old_workers": [],
-            "drain_timeout_seconds": 120,
-            "created_unix_ns": 1,
-            "closed_unix_ns": 2,
-            "maintenance_vhost_identity": {
-                "path": str(public_gate.VHOST_AVAILABLE),
-                "sha256": "a" * 64,
-                "device": 1,
-                "inode": 2,
-                "mode": 0o644,
-                "owner": 0,
-            },
-            "closed_receipt_sha256": gate_digest,
-            "gate_snippet_current_identity": {
-                "path": str(public_gate.PUBLIC_GATE_SNIPPET),
-                "sha256": hashlib.sha256(public_gate.PUBLIC_GATE_CLOSED_BYTES).hexdigest(),
-                "device": 1,
-                "inode": 3,
-                "mode": 0o644,
-                "owner": 0,
-            },
-            "nginx_generation_stop_proof": {
-                "unit": "nginx.service",
-                "unit_sha256": "b" * 64,
-                "old_master_pid": 122,
-                "stopped_control_group": "/system.slice/nginx.service",
-                "generation_absent": True,
-                "listeners_absent": [80, 443, 8443],
-                "new_master_pid": 123,
-                "verified_unix_ns": 2,
-            },
-        })
+        closed_receipt = dict(_closed_gate)
 
         with (
             mock.patch.object(public_gate, "_checked_absolute_directory", return_value=self.app),
@@ -1223,15 +1269,35 @@ raise SystemExit(0)
         deploy.chmod(0o755)
         fake_gate = self.tools / "platform_nginx_public_gate.py"
         fake_gate.write_text(
-            "import json, os, sys\n"
+            "import hashlib, json, os, re, sys\n"
             "if len(sys.argv) < 2 or sys.argv[1] != 'open': raise SystemExit(9)\n"
             "args = dict(zip(sys.argv[2::2], sys.argv[3::2]))\n"
-            "path = args['--receipt']; value = json.load(open(path)); value['state'] = 'opened'; open(path,'w').write(json.dumps(value,sort_keys=True,separators=(',',':'))+'\\n')\n"
+            "path = args['--receipt']; value = json.load(open(path))\n"
+            "state_path = args['--transaction-state']; transaction = json.load(open(state_path))\n"
+            "proof_path = os.path.join(os.path.dirname(path), '.candidate-host-gate.json')\n"
+            "proof_digest = hashlib.sha256(open(proof_path, 'rb').read()).hexdigest()\n"
+            "if proof_digest != transaction['candidate_host_receipt_sha256']: raise SystemExit(10)\n"
+            "if value.get('state') == 'opened':\n"
+            "    if (value.get('closed_receipt_sha256') != transaction['public_gate_receipt_sha256']\n"
+            "            or value.get('candidate_host_proof_sha256') != proof_digest\n"
+            "            or not re.fullmatch(r'[0-9a-f]{64}', value.get('closing_intent_sha256', ''))): raise SystemExit(11)\n"
+            "    event = 'open-replay'\n"
+            "else:\n"
+            "    if value.get('state') != 'closed': raise SystemExit(12)\n"
+            "    value['closing_intent_sha256'] = value['closed_receipt_sha256']\n"
+            "    value['closed_receipt_sha256'] = transaction['public_gate_receipt_sha256']\n"
+            "    value['candidate_host_proof_sha256'] = proof_digest\n"
+            "    value['state'] = 'opened'; value['opened_unix_ns'] = 3\n"
+            "    value['candidate_vhost_identity'] = {'sha256':'f'*64,'mode':0o644,'owner':0}\n"
+            "    value['gate_snippet_open_identity'] = {'sha256':'0'*64,'mode':0o644,'owner':0}\n"
+            "    open(path,'w').write(json.dumps(value,sort_keys=True,separators=(',',':'))+'\\n')\n"
+            "    event = 'open'\n"
             "with open(os.environ['PLATFORM_TEST_EVENT_LOG'], 'a', encoding='ascii') as stream:\n"
-            "    stream.write('open\\n')\n",
+            "    stream.write(event + '\\n')\n",
             encoding="ascii",
         )
         (self.tools / "platform_deploy_smoke.py").write_text("# controlled smoke boundary\n", encoding="ascii")
+        resume_record_raw = state.read_bytes()
         resumed = self._run(
             {
                 **self._environment(),
@@ -1240,6 +1306,11 @@ raise SystemExit(0)
             resume=True,
         )
         self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
+        opened_receipt = public_gate._load_receipt(gate_path)
+        self.assertEqual(opened_receipt["state"], "opened")
+        self.assertEqual(opened_receipt["closing_intent_sha256"], closed_receipt["closed_receipt_sha256"])
+        self.assertEqual(opened_receipt["closed_receipt_sha256"], gate_digest)
+        self.assertEqual(opened_receipt["candidate_host_proof_sha256"], hashlib.sha256(proof_raw).hexdigest())
         self.assertEqual(
             events.read_text(encoding="ascii").splitlines(),
             ["health-start", "open", "edge-monitor"],
@@ -1276,6 +1347,33 @@ raise SystemExit(0)
         )
         self.assertFalse((self.shared / ".release-operation.json").exists())
         self.assertFalse((self.shared / ".systemctl-events.log").exists())
+
+        # Replay the same durable host-pass transaction after the public gate
+        # opened but before the phase write. The shell reader must accept the
+        # exact opened v2 receipt without repeating the health-monitor start.
+        state.write_bytes(resume_record_raw)
+        state.chmod(0o600)
+        events.write_text("", encoding="ascii")
+        systemctl_calls.write_text("", encoding="ascii")
+        opened_resume = self._run(
+            {
+                **self._environment(),
+                "PLATFORM_TEST_EVENT_LOG": str(events),
+            },
+            resume=True,
+        )
+        self.assertEqual(opened_resume.returncode, 0, opened_resume.stdout + opened_resume.stderr)
+        replayed_receipt = public_gate._load_receipt(gate_path)
+        self.assertEqual(replayed_receipt["state"], "opened")
+        self.assertEqual(replayed_receipt["closing_intent_sha256"], closed_receipt["closed_receipt_sha256"])
+        self.assertEqual(events.read_text(encoding="ascii").splitlines(), ["open-replay", "edge-monitor"])
+        self.assertNotIn("start deadlock-health-monitor.service", systemctl_calls.read_text(encoding="ascii"))
+        replay_marker = (
+            f"RELEASE_DEPLOY schema=1 status=passed class=candidate-gated-deployment "
+            f"release_slug={self.target_slug} source_sha={self.target_sha}"
+        )
+        self.assertEqual(opened_resume.stdout.splitlines()[-1], replay_marker)
+        self.assertFalse(state.exists())
 
     def test_real_supervisor_accepts_nineteen_args_and_skips_legacy_restarts_after_open_proof(self) -> None:
         run_id = str(os.getpid())
