@@ -150,12 +150,12 @@ clean initial install, the existing 120-second systemd-operation deadline
 starts only after reconciliation succeeds; individual systemd calls remain
 capped at 30 seconds. Before the gate opens, first-install failure recovery
 may restore the captured baseline only after the transaction-bound closed
-receipt verifies that the gate is closed. `host-smoke-passed` is the open-
-attempt boundary: if the transaction-bound opened receipt validates against
-the operation, candidate and persisted host-proof digest, recovery advances
-to `nginx-applied` and resumes forward. If the receipt does not prove a valid
-open or closed state, retain the candidate, proof and transaction without
-restoring runtime state. After authenticated opening, `nginx-applied`,
+receipt verifies that the gate is closed. At `host-smoke-passed`, only the
+guarded same-operation forward path may continue: exact transaction-bound
+`closed` plus a closed gate permits its open attempt; `opened` must bind
+operation, candidate and persisted host-proof digest before advancing to
+`nginx-applied`. Invalid or ambiguous gate, stage or proof retains candidate and transaction without runtime restore.
+After authenticated opening, `nginx-applied`,
 `smoke-passed` and `activation-committed` retain the accepted candidate and
 resume forward through activation and receipt cleanup; they never restore the
 initial baseline or rewind the phase. A stale or incomplete legacy
@@ -481,10 +481,10 @@ and [production rollback runbook](production-rollback-runbook.md). The manual
 workflow fallback is a GitHub Actions path and does not authorize direct shell
 execution.
 
-When an installer retains a transaction receipt, inspect the exact receipt
-phase and database revision, then follow the matching guarded recovery path
-below. Do not resume by running a generic shell command: migration phases,
-receipt schema and systemd state determine which recovery workflow is valid.
+When an installer retains a receipt, inspect its exact phase and database revision, then follow the
+matching guarded path below. Forward continuation is only the same-operation high-level `--resume`
+specified by the deployment runbook; phase, receipt schema and systemd state determine eligibility.
+Never use a generic shell resume or low-level installer/helper.
 
 For an install receipt in a non-migration-uncertain phase such as
 `nginx-applied`, an operator may perform the explicit recovery through GitHub
