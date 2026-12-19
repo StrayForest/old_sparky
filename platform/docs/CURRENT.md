@@ -2,7 +2,7 @@
 
 - Status: Active source of current production state
 - Owner: Platform maintainers
-- Last reviewed: 2026-12-17
+- Last reviewed: 2026-12-19
 
 Read this page for live pins, pending release work, open QA gates and hard
 operational limits. Product contracts, procedures and detailed run evidence
@@ -10,32 +10,31 @@ belong in the linked owner documents below.
 
 ## Live and pending state
 
-- Production `current` is P12 source
-  `58834e2eb0c37330e61b5fdab78aac9f7a1d539e`, release
-  `gha-49951423152-1-58834e2eb0c3`; `previous` is P9 source
-  `7e816824bda2cbe713f047c9b6273a0f47d8a8c`, release
-  `gha-49858464650-1-7e8168244bda`. P12 became current through the documented
-  same-operation high-level resume after the deployment child
-  `49951423152/1` failed during activation. That original GitHub deployment
-  conclusion remains failed: it has no successful deployment receipt, and its
-  automatic post-deploy QA handoff was skipped. Do not treat the resume as a
-  repaired workflow conclusion or as deployment/QA credit. Before any further
-  production action, follow the runbook's read-only transaction, pointer,
-  receipt and health checks; do not assume recovery markers or pending state
-  are absent. See the [deployment runbook](deployment-runbook.md#release-state-activation-and-recovery).
+- Production `current` is source
+  `3d318f1f52e6f8b8bc0134d33690259881d620fe`, release
+  `gha-50394990144-1-3d318f1f52e6`; `previous` is source
+  `b79824db34b565c1a0ddb8de5f64fe1e7d11bc43`, release
+  `gha-50232966983-1-b79824db34b5`. The exact `50394990144/1` deployment
+  created and uploaded its mode-`deploy` receipt, then failed at
+  `Validate actual-deployment handoff outputs`; its success marker did not
+  complete and automatic post-deploy QA was skipped. The exact read-only
+  active-release verifier confirmed the current/previous identities, healthy
+  systemd and HTTP checks, no pending transaction, no write, and no attested
+  workflow conclusion. The GitHub run remains failed and earns no deploy-success
+  or QA credit. Before another production action, follow the runbook's
+  transaction, pointer, receipt and health checks. See the [incident-specific
+  baseline attribution](deployment-runbook.md#exact-3d-failed-handoff-baseline-attribution)
+  and [read-only active-release verification](read-only-production-readiness.md#post-deployment-active-release-verification).
 - The separately installed shared host-tools generation is
-  `968017b49ddbd8b7acef64ab3cb6a94fc18b2c98` (C968). P pins its exact
-  43-member closure; the pin file SHA-256 is
-  `65f0e6e0fa61afbfe5a31dd7e8df14e6e9bef360bf38af006e11a372cabaaeb1`. The
-  host-tools generation and application release are separate identities. See
-  the [host-tools provisioning ADR](adr/production-host-tools-provisioning.md),
-  [release state machine](release-state-machine.md), and
-  [deployment runbook](deployment-runbook.md).
-- Installed release maintenance still keeps five newest releases, plus
-  `current`, `previous`, its three required pins and the validated shared-venv
-  origin. The reviewed source target reduces the newest-release count to two
-  while preserving those additive protections; it is pending deployment and
-  is not the installed production setting yet.
+  `5bb288d96229b04415ebce99ecc2f91b137e5fb8`. The host-tools generation and
+  application release are separate identities. See the [host-tools
+  provisioning ADR](adr/production-host-tools-provisioning.md), [release state
+  machine](release-state-machine.md), and [deployment runbook](deployment-runbook.md).
+- The active release configures maintenance to keep the two newest releases,
+  plus `current`, `previous`, the required static pins and the validated
+  shared-venv origin. Those protections are additive; the deployment does not
+  itself prove a retention sweep completed. See the [operations
+  runbook](operations-runbook.md#retention-and-disk-safety).
 - Installed-origin API acceptance for patch `1848664643342973` passed: the
   Russian patch detail returns 27 changes, with the leaderboard heading at
   index 21, its four descriptions at indexes 22–25, and the Beta Season 2
@@ -59,11 +58,12 @@ belong in the linked owner documents below.
 
 ## QA and cleanup gates
 
-- For P12, the original CI deployment run failed and automatic post-deploy QA
-  did not run. The same-operation resume established the P12/P9 live pointer
-  pair, but does not supply the missing deployment receipt or QA evidence.
-  Follow the signed recovery and active-release verification procedures before
-  assigning any further release or QA credit.
+- For source `3d318f1f`, deployment child `50394990144/1` failed after the
+  actual-deployment receipt upload because output validation failed; automatic
+  post-deploy QA did not run. Read-only host verification confirms the release
+  is active and healthy, but does not repair the GitHub conclusion or provide
+  QA credit. Follow the incident-specific attribution and active-release
+  verification procedures before assigning any further release or QA credit.
 - After successful roster provisioning, the deployed release includes
   automatic exact cleanup for a confirmed terminal Public failure and
   preserves the fixed browser-output protocol.

@@ -52,6 +52,7 @@ class PlatformBackendTestCatalogTests(unittest.TestCase):
         target_sha = "a" * 40
         path_owner = {
             "platform/tools/platform_backup_success_guard.py": "test_platform_backup_success_guard",
+            "platform/tools/platform_incident_deploy_baseline.py": "test_platform_incident_deploy_baseline",
             "platform/tools/platform_release_chain_timing.py": "test_platform_release_chain_timing",
         }
         changed_paths = tuple(sorted(path_owner))
@@ -319,7 +320,8 @@ class PlatformBackendTestCatalogTests(unittest.TestCase):
         self.assertEqual(removed_modules, ())
         self.assertNotEqual(removed_disposition, "prioritized")
 
-        old_path, new_path = changed_paths
+        old_path = "platform/tools/platform_backup_success_guard.py"
+        new_path = "platform/tools/platform_incident_deploy_baseline.py"
         renamed_route = classify(
             [new_path], event="push", target_sha=target_sha, branch="dev"
         )

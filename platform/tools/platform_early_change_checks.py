@@ -56,6 +56,9 @@ SOURCE_OWNER_MODULES: Mapping[str, Mapping[str, tuple[str, ...]]] = {
             "test_platform_candidate_acceptance_parallel_contract",
         ),
     },
+    "platform/tools/platform_incident_deploy_baseline.py": {
+        "backend-tool-contract": ("test_platform_incident_deploy_baseline",),
+    },
     "platform/tools/platform_early_change_checks.py": {
         "backend-tool-contract": ("test_platform_backend_test_catalog",),
         "verification-contract": ("test_platform_verification_contract",),

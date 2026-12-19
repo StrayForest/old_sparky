@@ -3579,6 +3579,7 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
 
         target = _job_block(self.source, "target-candidate-acceptance")
         sealer = _job_block(self.source, "seal-candidate-acceptance-inputs")
+        production = _job_block(self.source, "production")
         self.assertIn("needs.host-capability-preflight.result == 'success'", target)
         self.assertNotIn("ACTIVE_BASELINE_JSON", target)
         self.assertIn("ACTIVE_BASELINE_JSON", sealer)
@@ -3638,6 +3639,294 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
         self.assertIn("raw.count(b\"\\n\") != 1", host_capability)
         self.assertIn("immutable host predecessor proof does not match the fixed P tuple", host_capability)
         self.assertIn("host-predecessor proof is not allowed for an ordinary baseline", sealer)
+
+        incident_host_check = _named_step_block(
+            host_capability, "Verify exact incident deployment on the live host"
+        )
+        incident_proof_create = _named_step_block(
+            host_capability, "Create exact incident baseline input proof"
+        )
+        incident_proof_upload = _named_step_block(
+            host_capability, "Publish exact incident baseline input proof"
+        )
+        incident_proof_verify = _named_step_block(
+            sealer, "Authenticate exact incident baseline input proof"
+        )
+        baseline_artifact = _named_step_block(
+            sealer, "Authenticate and materialize the original active baseline artifact"
+        )
+        for expected in (
+            "inputs.mode == 'deploy'",
+            "github.actor == 'github-actions[bot]'",
+            "steps.active-baseline.outputs.source_sha == '3d318f1f52e6f8b8bc0134d33690259881d620fe'",
+            "steps.active-baseline.outputs.release_slug == 'gha-50394990144-1-3d318f1f52e6'",
+        ):
+            self.assertIn(expected, incident_host_check)
+        self.assertIn("sudo -n /usr/bin/python3.12 -I -B", incident_host_check)
+        self.assertIn(
+            "/opt/oldsparky/platform/shared/host-tools/${HOST_TOOLS_SHA}/platform_candidate_acceptance_receipt.py",
+            incident_host_check,
+        )
+        self.assertIn("--expected-source-sha 3d318f1f52e6f8b8bc0134d33690259881d620fe", incident_host_check)
+        self.assertIn("--expected-release-slug gha-50394990144-1-3d318f1f52e6", incident_host_check)
+        self.assertIn("--expected-run-id 50394990144 --expected-run-attempt 1", incident_host_check)
+        self.assertIn("ulimit -f 64", incident_host_check)
+        self.assertIn("timeout --signal=TERM --kill-after=2s 45s", incident_host_check)
+        self.assertIn('>"$host_proof" 2>/dev/null', incident_host_check)
+        self.assertNotIn("GH_TOKEN", incident_host_check)
+        self.assertNotIn("GITHUB_OUTPUT", incident_host_check)
+        self.assertIn("GH_TOKEN: ${{ github.token }}", incident_proof_create)
+        self.assertNotIn("PROD_SSH_KEY", incident_proof_create)
+        self.assertIn("AUTODEPLOY_RUN_ID: ${{ inputs.autodeploy_run_id }}", incident_proof_create)
+        self.assertIn("AUTODEPLOY_RUN_ATTEMPT: ${{ inputs.autodeploy_run_attempt }}", incident_proof_create)
+        for argument in (
+            "--host-proof-path", "--output", "--consumer-target-sha",
+            "--consumer-run-id", "--consumer-run-attempt",
+            "--consumer-security-run-id", "--consumer-security-run-attempt",
+            "--consumer-autodeploy-run-id", "--consumer-autodeploy-run-attempt",
+            "--host-tools-sha",
+        ):
+            self.assertIn(argument, incident_proof_create)
+        self.assertIn("WORKFLOW_MODE: ${{ inputs.mode }}", incident_proof_create)
+        self.assertIn("inputs.mode == 'deploy'", host_capability)
+        self.assertIn("steps.verify_incident_deployment_on_host.outcome == 'success'", incident_proof_create)
+        self.assertIn("platform-incident-active-baseline-${{ github.run_id }}-${{ github.run_attempt }}", incident_proof_upload)
+        self.assertIn("incident-baseline-input.json", incident_proof_upload)
+        self.assertIn("retention-days: 1", incident_proof_upload)
+        self.assertIn(
+            "incident_baseline_proof_artifact_id: ${{ steps.publish_incident_baseline_proof.outputs.artifact-id }}",
+            host_capability,
+        )
+        self.assertIn(
+            "incident_baseline_proof_artifact_digest: ${{ steps.publish_incident_baseline_proof.outputs.artifact-digest }}",
+            host_capability,
+        )
+        for expected in (
+            "inputs.mode == 'deploy'", "github.actor == 'github-actions[bot]'",
+            "needs.host-capability-preflight.outputs.baseline_source_sha == '3d318f1f52e6f8b8bc0134d33690259881d620fe'",
+            "needs.host-capability-preflight.outputs.baseline_release_slug == 'gha-50394990144-1-3d318f1f52e6'",
+            "needs.host-capability-preflight.outputs.incident_baseline_proof_artifact_id",
+            "needs.host-capability-preflight.outputs.incident_baseline_proof_artifact_digest",
+        ):
+            self.assertIn(expected, incident_proof_verify)
+        self.assertLess(
+            sealer.index("Authenticate exact incident baseline input proof"),
+            sealer.index("Authenticate and materialize the original active baseline artifact"),
+        )
+        self.assertIn("verify-proof-artifact", incident_proof_verify)
+        self.assertIn("--artifact-digest \"$INCIDENT_PROOF_ARTIFACT_DIGEST\"", incident_proof_verify)
+        self.assertIn("INCIDENT_BASELINE_PROOF_AUTHENTICATED: ${{ steps.verify_incident_baseline_proof.outputs.authenticated }}", baseline_artifact)
+        self.assertIn("INCIDENT_BASELINE_PROOF_SHA256: ${{ steps.verify_incident_baseline_proof.outputs.proof_sha256 }}", baseline_artifact)
+        for expected in (
+            "workflow_mode != \"deploy\"",
+            "value[\"source_sha\"] != deploy_incident_source",
+            "value[\"release_slug\"] != deploy_incident_slug",
+            "incident_proof_authenticated != \"true\"",
+            "exact 3d incident baseline proof is missing or out of scope",
+            "deploy_incident_predecessor",
+            "incident.get(\"failed_step\") != \"Validate actual-deployment handoff outputs\"",
+        ):
+            self.assertIn(expected, baseline_artifact)
+        deploy_incident_branch = baseline_artifact.split(
+            'if [[ "$baseline_deploy_incident" == true ]]; then', 1
+        )[1].split('elif [[ "$baseline_p12" == true ]]; then', 1)[0]
+        for expected in (
+            "jobs?per_page=100&page=1", "Deploy production",
+            "Validate actual-deployment handoff outputs",
+            "Create exact actual-deployment mode receipt",
+            "Upload exact actual-deployment mode receipt",
+            "Mark production deployment failed",
+            "Mark production deployment successful",
+            "Dispatch automatic post-deploy live QA",
+            "conclusion"):
+            self.assertIn(expected, deploy_incident_branch)
+        self.assertNotIn("expired-E-fallback", deploy_incident_branch)
+        self.assertIn("run.get(\"conclusion\") != \"failure\"", deploy_incident_branch)
+        self.assertIn("required_order = [", deploy_incident_branch)
+        self.assertIn("positions != sorted(positions)", deploy_incident_branch)
+        self.assertIn("exact 3d incident unexpectedly has post-deploy QA credit", deploy_incident_branch)
+        self.assertIn("value.get(\"expired\") is not False", baseline_artifact)
+        self.assertIn("Exact attested predecessor baseline artifact metadata became unavailable.", baseline_artifact)
+        self.assertIn("original active baseline artifact API identity is invalid", baseline_artifact)
+        self.assertIn("3d incident baseline artifact differs from its authenticated proof", baseline_artifact)
+        self.assertIn("3d incident baseline archive differs from its authenticated proof", baseline_artifact)
+        self.assertIn("3d incident baseline RELEASE.json differs from its authenticated proof", baseline_artifact)
+        self.assertIn("failing_jobs != [job]", deploy_incident_branch)
+        self.assertIn(
+            'step.get("conclusion") in {"cancelled", "timed_out", "action_required"}',
+            deploy_incident_branch,
+        )
+        self.assertIn("exact 3d incident deployment has an unexpected terminal step", deploy_incident_branch)
+        self.assertIn("host-capability-preflight.result == 'success'", sealer)
+        self.assertIn("needs.candidate-acceptance.result == 'success'", production)
+
+        materializer_match = re.search(
+            r"(?ms)^          /usr/bin/python3 - .*?<<'PY'\n(?P<code>.*?)^          PY$",
+            baseline_artifact,
+        )
+        self.assertIsNotNone(materializer_match)
+        materializer_code = textwrap.dedent(materializer_match.group("code"))
+        incident_keys = {
+            "source_sha", "release_slug", "deploy_run_id", "deploy_run_attempt",
+            "failed_job_id", "failed_step", "security_run_id", "security_run_attempt",
+            "classifier_manifest_digest", "backup_run_id", "backup_run_attempt",
+            "backup_artifact_id", "backup_artifact_digest", "backup_receipt_sha256",
+            "autodeploy_run_id", "autodeploy_run_attempt", "release_artifact_id",
+            "release_artifact_digest", "release_archive_sha256", "release_json_sha256",
+            "actual_receipt_artifact_id", "actual_receipt_artifact_digest",
+            "actual_receipt_sha256", "host_tools_sha", "host_tools_handoff_artifact_id",
+            "host_tools_handoff_artifact_digest", "host_readonly_output_sha256",
+        }
+        incident_identity = {key: "1" for key in incident_keys}
+        incident_identity.update({
+            "source_sha": "3d318f1f52e6f8b8bc0134d33690259881d620fe",
+            "release_slug": "gha-50394990144-1-3d318f1f52e6",
+            "deploy_run_id": "50394990144",
+            "deploy_run_attempt": "1",
+            "failed_job_id": "155487104352",
+            "failed_step": "Validate actual-deployment handoff outputs",
+            "security_run_id": "50392475877",
+            "security_run_attempt": "1",
+            "classifier_manifest_digest": "a" * 64,
+            "backup_run_id": "50394432119",
+            "backup_run_attempt": "1",
+            "backup_artifact_id": "17270630933",
+            "backup_artifact_digest": "sha256:" + "b" * 64,
+            "backup_receipt_sha256": "c" * 64,
+            "autodeploy_run_id": "50394378082",
+            "autodeploy_run_attempt": "1",
+            "release_artifact_id": "17269113588",
+            "release_artifact_digest": "sha256:9a27caf9d4f90e19ab2591764bf5eaee439278cd3932030eedf9210213b31f1b",
+            "release_archive_sha256": "d" * 64,
+            "release_json_sha256": "e" * 64,
+            "actual_receipt_artifact_id": "17271470680",
+            "actual_receipt_artifact_digest": "sha256:8f40fa5ff1c8a9f0947c254e81cbbb727312a40ea67f3cbe1126e7eac0f005ee",
+            "actual_receipt_sha256": "f" * 64,
+            "host_tools_sha": "5bb288d96229b04415ebce99ecc2f91b137e5fb8",
+            "host_tools_handoff_artifact_id": "17270687205",
+            "host_tools_handoff_artifact_digest": "sha256:" + "1" * 64,
+            "host_readonly_output_sha256": "2" * 64,
+        })
+        target_sha = "4" * 40
+        consumer = {
+            "target_sha": target_sha,
+            "deploy_run_id": "900001",
+            "deploy_run_attempt": "1",
+            "security_run_id": "900002",
+            "security_run_attempt": "1",
+            "autodeploy_run_id": "900003",
+            "autodeploy_run_attempt": "1",
+        }
+        active_identity = {
+            "schema": 1,
+            "source_sha": incident_identity["source_sha"],
+            "release_slug": incident_identity["release_slug"],
+            "release_json_sha256": incident_identity["release_json_sha256"],
+            "current_link_dev": 1,
+            "current_link_ino": 2,
+            "release_dev": 1,
+            "release_ino": 3,
+            "pending_operation": False,
+        }
+        canonical_proof = (
+            json.dumps(
+                {
+                    "schema": 1,
+                    "kind": "platform-incident-active-baseline-input",
+                    "purpose": "baseline_artifact_authentication_only",
+                    "consumer": consumer,
+                    "incident": incident_identity,
+                },
+                ensure_ascii=True,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            + "\n"
+        ).encode("ascii")
+        with tempfile.TemporaryDirectory() as temp_dir:
+            work = Path(temp_dir)
+            source_root = work / "target-source"
+            source_root.mkdir()
+            (source_root / "platform").symlink_to(
+                REPOSITORY_ROOT / "platform", target_is_directory=True
+            )
+            proof_path = work / "proof.json"
+            proof_path.write_bytes(canonical_proof)
+            proof_path.chmod(0o600)
+            output_path = work / "github-output"
+            output_path.touch(mode=0o600)
+
+            def run_materializer(
+                *,
+                mode: str = "deploy",
+                authenticated: str = "true",
+                supplied_target: str = target_sha,
+                proof_sha: str | None = None,
+                active: dict[str, object] | None = None,
+                proof_bytes: bytes = canonical_proof,
+            ) -> subprocess.CompletedProcess[str]:
+                proof_path.write_bytes(proof_bytes)
+                proof_path.chmod(0o600)
+                output_path.write_text("", encoding="utf-8")
+                current_active = active if active is not None else active_identity
+                args = [
+                    sys.executable,
+                    "-c",
+                    materializer_code,
+                    json.dumps(current_active, sort_keys=True, separators=(",", ":")),
+                    str(output_path),
+                    mode,
+                    str(proof_path),
+                    authenticated,
+                    proof_sha or hashlib.sha256(canonical_proof).hexdigest(),
+                    supplied_target,
+                    consumer["deploy_run_id"],
+                    consumer["deploy_run_attempt"],
+                    consumer["security_run_id"],
+                    consumer["security_run_attempt"],
+                    consumer["autodeploy_run_id"],
+                    consumer["autodeploy_run_attempt"],
+                    incident_identity["host_tools_sha"],
+                ]
+                env = {
+                    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                    "BASELINE_PREDECESSOR_PROOF_JSON": "",
+                    "P12_PREDECESSOR_RECOVERY_BINDING_JSON": "",
+                    "PYTHONDONTWRITEBYTECODE": "1",
+                }
+                return subprocess.run(
+                    args,
+                    cwd=work,
+                    env=env,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                )
+
+            accepted = run_materializer()
+            self.assertEqual(accepted.returncode, 0, accepted.stderr)
+            selected_outputs = dict(
+                line.split("=", 1) for line in output_path.read_text(encoding="utf-8").splitlines()
+            )
+            self.assertEqual(selected_outputs["deploy_incident_predecessor"], "true")
+            self.assertEqual(selected_outputs["incident_release_artifact_id"], "17269113588")
+            self.assertEqual(selected_outputs["incident_failed_step"], "Validate actual-deployment handoff outputs")
+            self.assertNotIn("host_readonly_output_sha256", selected_outputs)
+            self.assertNotIn(canonical_proof.decode("ascii"), output_path.read_text(encoding="utf-8"))
+            invalid_active = dict(active_identity, release_slug="gha-50394990145-1-3d318f1f52e6")
+            for label, kwargs in (
+                ("wrong mode", {"mode": "baseline-reconcile"}),
+                ("missing authentication", {"authenticated": "false"}),
+                ("wrong target binding", {"supplied_target": "5" * 40}),
+                ("wrong proof digest", {"proof_sha": "0" * 64}),
+                ("partial incident identity", {"active": invalid_active}),
+                ("changed authenticated proof", {"proof_bytes": canonical_proof + b" "}),
+            ):
+                with self.subTest(incident_materializer=label):
+                    refused = run_materializer(**kwargs)
+                    self.assertNotEqual(refused.returncode, 0)
+                    self.assertEqual(output_path.read_text(encoding="utf-8"), "")
 
         producer_source = (
             REPOSITORY_ROOT / "platform/tools/platform_candidate_acceptance.py"

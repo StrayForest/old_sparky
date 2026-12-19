@@ -697,6 +697,7 @@ _IMPACT_SOURCE_ROUTES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("platform/tools/platform_backup_", ("backend-privileged", "backend-tool-contract")),
     ("platform/tools/platform_external_load_", ("backend-tool-contract", "performance-contract")),
     ("platform/tools/platform_candidate_", ("backend-privileged", "backend-tool-contract")),
+    ("platform/tools/platform_incident_deploy_baseline.py", ("backend-tool-contract",)),
     ("platform/tools/platform_verify", ("verification-contract", "backend-tool-contract")),
     ("platform/tools/platform_test_catalog.py", ("verification-contract", "backend-tool-contract")),
     ("platform/tools/platform_test_runner.py", ("verification-contract", "backend-tool-contract", "backend-privileged")),
@@ -850,12 +851,14 @@ def impact_plan(changed_paths: Sequence[str]) -> dict[str, object]:
         if path in {
             "platform/tools/platform_backup_success_guard.py",
             "platform/tools/platform_candidate_acceptance_handoff.py",
+            "platform/tools/platform_incident_deploy_baseline.py",
             "platform/tools/platform_release_chain_timing.py",
             "platform/tools/platform_release_reuse.py",
         }:
             exact_modules = {
                 "platform/tools/platform_backup_success_guard.py": "test_platform_backup_success_guard",
                 "platform/tools/platform_candidate_acceptance_handoff.py": "test_platform_candidate_acceptance_parallel_contract",
+                "platform/tools/platform_incident_deploy_baseline.py": "test_platform_incident_deploy_baseline",
                 "platform/tools/platform_release_chain_timing.py": "test_platform_release_chain_timing",
                 "platform/tools/platform_release_reuse.py": "test_platform_release_build_contract",
             }

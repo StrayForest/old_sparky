@@ -382,13 +382,13 @@ deployment receipt and reconciliation evidence if cleanup succeeds.
 
 This path rejects explicit `RELEASE_DEPLOY status=failed`, invalid/duplicate markers, malformed/oversized proof, failed host checks and arbitrary opaque stdout. SSH exit `1` with `122` unclassified stdout bytes does not qualify even if a later live query appears healthy. The deployment remains failed: do not retry the child, call an installer, infer success from the current pointer or publish a success receipt. Preserve the exact workflow attempt; use [read-only active-release verification](read-only-production-readiness.md#post-deployment-active-release-verification) only with its supported authenticated inputs.
 
-The historical P deployment `49409072065/1` (source `1b3b150bd0b6ff2f68b5a78e05b15715ed9ab91c`,
-release `gha-49409072065-1-1b3b150bd0b6`, baseline E `e587696c3e320ae32484d5b3ba826b94745af5ec`) is
-a separate fixed incident: SSH exit `1` and 122 opaque stdout bytes fail the automatic recovery
-allowlist, and its GitHub conclusion remains failed. Its exact `host-active-predecessor-proof` attests
-only that the fixed P release is the committed host predecessor with reviewed retained evidence; it
-does not reconstruct the missing closed-receipt preimage or change that conclusion. Follow the
-[committed predecessor attestation](deployment-runbook-predecessor-attestation.md) only for that P tuple.
+The historical P deployment `49409072065/1` (source `1b3b150bd0b6ff2f68b5a78e05b15715ed9ab91c`, release `gha-49409072065-1-1b3b150bd0b6`, baseline E `e587696c3e320ae32484d5b3ba826b94745af5ec`) is a separate fixed incident: SSH exit `1` and 122 opaque stdout bytes fail the automatic recovery allowlist, and its GitHub conclusion remains failed. Its exact `host-active-predecessor-proof` attests only that the fixed P release is the committed host predecessor with reviewed retained evidence; it does not reconstruct the missing closed-receipt preimage or change that conclusion. Follow the [committed predecessor attestation](deployment-runbook-predecessor-attestation.md) only for that P tuple.
+
+### Exact 3d failed-handoff baseline attribution
+
+Only a fresh normal AUTO `mode=deploy` child may materialize baseline input from exact failed deploy `50394990144/1`, source `3d318f1f52e6f8b8bc0134d33690259881d620fe`, release `gha-50394990144-1-3d318f1f52e6`, whose sole failed step was `Validate actual-deployment handoff outputs`.
+It requires the exact current active-release host proof (healthy, no pending operation, no write), the current child’s bound Security/AUTO/backup tuple, and original deployment receipt, host-tools and release artifacts. The sealer rechecks the failed job/step, artifact API identity, archive digest and `RELEASE.json` against that proof.
+The old run remains failed and earns no deploy-success or QA credit; any missing, expired or mismatched evidence stops without fallback. To continue, use the reviewed normal `dev` push and allow its exact Security→AUTO→backup→child chain; never manually dispatch production. This exception does not apply to reconcile, recovery or another predecessor.
 
 ### P9 predecessor-only baseline materialization
 
