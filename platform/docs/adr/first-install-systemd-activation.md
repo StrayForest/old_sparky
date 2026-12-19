@@ -37,15 +37,22 @@ receipt pair fail closed before cleanup or a systemd mutation. Existing v2
 receipts without the new field remain readable only through their documented
 legacy recovery boundary; they cannot authorize initial activation.
 
-The deploy state machine has two initial-install activation phases:
+The deploy state machine separates unit preparation from persistent activation:
 
 1. `activation-pending` installs unit files with
    `PLATFORM_ENABLE_SYSTEMD_UNITS=0`, restarts the three application services,
-   and runs readiness/smoke checks.
+   and runs API/worker/web readiness with the public gate closed.
 2. `systemd-activation-pending` restores the recorded baseline, runs the
    installer with `PLATFORM_ENABLE_SYSTEMD_UNITS=1`, verifies all seven units
    are enabled and the services/timers are active, and reruns readiness before
    writing `systemd-activated`.
+3. Nginx staging, private host proof and deploy smoke follow activation. The
+   closed-gate health-monitor check runs after smoke and before open; its timer
+   race, single-start and fail-closed rules are defined in the
+   [release state machine](../release-state-machine.md) and
+   [deployment runbook](../deployment-runbook.md). Initial install skips the
+   pre-quiesce monitor admission because its recorded systemd baseline is
+   inactive and disabled.
 
 The restore, installer, live-QA reconcile, enable/restart, readiness and
 verification sequence has one aggregate 120-second shell deadline. Each

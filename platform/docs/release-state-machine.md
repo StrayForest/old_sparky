@@ -38,7 +38,7 @@ authenticated exact-SHA target + baseline candidate-acceptance receipts
     -> validate immutable target/baseline/compatibility proof
 canonical release lock `/run/lock/oldsparky-platform-release.lock`
  (held for the whole operation)
-    -> pre-quiesce transaction + exact baseline CI/compatibility digests
+    -> pre-quiesce transaction + read-only health admission + baseline digests
     -> close public origin gate and bind close receipt to transaction
     -> quiesce writers
 candidate artifact
@@ -48,13 +48,12 @@ candidate artifact
     -> migration-applied
     -> activation-pending
     -> services-restarted
+    -> systemd-activation-pending / systemd-activated (initial install only)
     -> nginx-pending
-    -> private host proof + pre-open deploy-smoke and readiness-policy receipts
+    -> private host proof + deploy-smoke/readiness receipts + fresh health-monitor pass
     -> open public origin gate
     -> nginx-applied
     -> post-open edge availability monitor
-    -> systemd-activation-pending (initial install only)
-    -> systemd-activated (initial install only)
     -> activation-committed
 ```
 
@@ -130,14 +129,11 @@ rejected. Rollback remains a separate two-pointer operation.
 
 ### Initial-install systemd boundary
 
-The initial install keeps unit-file preparation separate from persistent
-activation. During `activation-pending`, the installer runs with
-`PLATFORM_ENABLE_SYSTEMD_UNITS=0`; services are restarted and readiness/smoke
-checks run while the receipt remains durable. After smoke, the wrapper records
-`systemd-activation-pending`, restores the captured baseline, and runs the
-installer with `PLATFORM_ENABLE_SYSTEMD_UNITS=1`. It then verifies all seven
-units are enabled, the three services and four timers are active, and both
-readiness endpoints pass before recording `systemd-activated`.
+First-install baseline has every intended unit inactive/disabled. During
+`activation-pending`, `PLATFORM_ENABLE_SYSTEMD_UNITS=0` prepares files; API/worker/web pass readiness with the gate closed.
+`systemd-activation-pending` restores the baseline, enables units/timers, verifies them and readiness, then records `systemd-activated`.
+Nginx staging and private smoke/readiness follow. Before open, controller requires a full monitor pass started after smoke (or a fresh successful timer pass), verifies invocation identity/empty jobs, then revalidates the gate.
+The post-smoke baseline waits at most 205 seconds, binds the timer's monotonic last-trigger and next-elapse values, and waits for a tick due within 10 seconds or already triggered without a started invocation. A failed invocation started before the smoke boundary may receive the single required fresh check; a failed invocation started after that boundary may not. After a controlled start, any last-trigger change or ambiguous timer overlap fails closed, even if the explicit check passed. The controller does not retry/reset; a later operator may use the existing same-transaction `--resume` procedure after correcting the cause, preserving strict gate proof. Existing releases require read-only admission (bounded at 100 seconds) before quiescence; first install skips it because baseline is inactive/disabled.
 
 The live-QA payload reconciliation is a separate, bounded candidate step.
 The production supervisor supplies its monotonic candidate deadline; the

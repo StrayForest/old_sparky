@@ -982,6 +982,339 @@ class PlatformReleaseSystemdStateTests(unittest.TestCase):
         )
         self.assertFalse(self.receipt.exists())
 
+    @staticmethod
+    def _health_monitor_service_state(
+        *,
+        active: str = "inactive",
+        substate: str = "dead",
+        result: str = "success",
+        invocation_id: str = "a" * 32,
+        started: str = "2000000",
+        finished: str = "2000100",
+        exit_code: str = "1",
+        exit_status: str = "0",
+        main_pid: str = "0",
+        control_pid: str = "0",
+    ) -> dict[str, str]:
+        return {
+            "ActiveState": active,
+            "SubState": substate,
+            "Result": result,
+            "ExecMainCode": exit_code,
+            "ExecMainStatus": exit_status,
+            "MainPID": main_pid,
+            "ControlPID": control_pid,
+            "InvocationID": invocation_id,
+            "ExecMainStartTimestampMonotonic": started,
+            "ExecMainExitTimestampMonotonic": finished,
+        }
+
+    @staticmethod
+    def _health_monitor_timer_state(
+        *,
+        active: str = "active",
+        substate: str = "waiting",
+        enabled: str = "enabled",
+        last_trigger: str = "0",
+        next_elapse: str = "600s",
+    ) -> dict[str, str]:
+        return {
+            "ActiveState": active,
+            "SubState": substate,
+            "UnitFileState": enabled,
+            "LastTriggerUSecMonotonic": last_trigger,
+            "NextElapseUSecMonotonic": next_elapse,
+        }
+
+    def test_health_monitor_deploy_admission_requires_current_success_without_mutation(self) -> None:
+        service = self._health_monitor_service_state()
+        timer = self._health_monitor_timer_state()
+        with (
+            mock.patch.object(os, "geteuid", return_value=0),
+            mock.patch.object(
+                platform_release_systemd_state, "_health_monitor_identity",
+                return_value=(service, timer),
+            ),
+            mock.patch.object(
+                platform_release_systemd_state, "_health_monitor_relevant_jobs_pending",
+                return_value=False,
+            ),
+        ):
+            platform_release_systemd_state._health_monitor_deploy_admission()
+
+            failed = dict(
+                service,
+                ActiveState="failed",
+                SubState="failed",
+                Result="exit-code",
+                ExecMainStatus="1",
+            )
+            with mock.patch.object(
+                platform_release_systemd_state, "_health_monitor_identity",
+                return_value=(failed, timer),
+            ):
+                with self.assertRaises(platform_release_systemd_state.StateError):
+                    platform_release_systemd_state._health_monitor_deploy_admission()
+
+            never_run = dict(
+                service,
+                InvocationID="",
+                ExecMainStartTimestampMonotonic="0",
+                ExecMainExitTimestampMonotonic="0",
+            )
+            with mock.patch.object(
+                platform_release_systemd_state, "_health_monitor_identity",
+                return_value=(never_run, timer),
+            ):
+                with self.assertRaises(platform_release_systemd_state.StateError):
+                    platform_release_systemd_state._health_monitor_deploy_admission()
+
+            with mock.patch.object(
+                platform_release_systemd_state, "_health_monitor_identity",
+                return_value=(service, dict(timer, ActiveState="inactive")),
+            ):
+                with self.assertRaises(platform_release_systemd_state.StateError):
+                    platform_release_systemd_state._health_monitor_deploy_admission()
+
+    def test_health_monitor_deploy_baseline_waits_and_verifies_one_fresh_success(self) -> None:
+        near_timer = self._health_monitor_timer_state(next_elapse="5s")
+        fired_timer = self._health_monitor_timer_state(
+            last_trigger="1.5s", next_elapse="600s",
+        )
+        prior_success = self._health_monitor_service_state(
+            invocation_id="c" * 32, started="500000", finished="500100",
+        )
+        active = self._health_monitor_service_state(
+            active="activating",
+            substate="start",
+            started="1600000",
+            finished="0",
+            main_pid="123",
+        )
+        passed = self._health_monitor_service_state(
+            invocation_id="b" * 32, started="1600000", finished="1700000",
+        )
+        with (
+            mock.patch.object(os, "geteuid", return_value=0),
+            mock.patch.object(platform_release_systemd_state.time, "clock_gettime", return_value=1.0),
+            mock.patch.object(
+                platform_release_systemd_state, "_health_monitor_identity",
+                side_effect=[
+                    (prior_success, near_timer), (prior_success, near_timer),
+                    (prior_success, fired_timer), (prior_success, fired_timer),
+                    (active, fired_timer), (passed, fired_timer), (passed, fired_timer),
+                ],
+            ),
+            mock.patch.object(
+                platform_release_systemd_state,
+                "_health_monitor_relevant_jobs_pending",
+                return_value=False,
+            ),
+            mock.patch.object(platform_release_systemd_state.time, "sleep"),
+        ):
+            baseline = platform_release_systemd_state._health_monitor_deploy_baseline()
+        self.assertEqual(baseline, {
+            "schema": 1,
+            "action": "already-passed",
+            "invocation_id": "b" * 32,
+            "observed_at_monotonic_usec": 1_000_000,
+            "last_trigger_usec_monotonic": 1_500_000,
+            "next_elapse_usec_monotonic": 600_000_000,
+        })
+
+        timer = self._health_monitor_timer_state()
+        with (
+            mock.patch.object(os, "geteuid", return_value=0),
+            mock.patch.object(platform_release_systemd_state.time, "clock_gettime", return_value=1.0),
+            mock.patch.object(
+                platform_release_systemd_state, "_health_monitor_identity",
+                return_value=(prior_success, timer),
+            ),
+            mock.patch.object(
+                platform_release_systemd_state, "_health_monitor_relevant_jobs_pending",
+                return_value=False,
+            ),
+        ):
+            baseline = platform_release_systemd_state._health_monitor_deploy_baseline()
+            self.assertEqual(baseline["action"], "start")
+            fresh = self._health_monitor_service_state(
+                invocation_id="d" * 32, started="1000001", finished="1000100",
+            )
+            with mock.patch.object(
+                platform_release_systemd_state, "_health_monitor_identity",
+                return_value=(fresh, timer),
+            ):
+                platform_release_systemd_state._verify_health_monitor_deploy_success(json.dumps(baseline))
+
+            # A timer tick between the baseline and controller start may fail
+            # and then be overwritten by the explicit successful invocation.
+            # The changed trigger still makes that proof fail closed.
+            timer_raced = self._health_monitor_timer_state(
+                last_trigger="1.5s", next_elapse="600s",
+            )
+            with mock.patch.object(
+                platform_release_systemd_state, "_health_monitor_identity",
+                return_value=(fresh, timer_raced),
+            ):
+                with self.assertRaises(platform_release_systemd_state.StateError):
+                    platform_release_systemd_state._verify_health_monitor_deploy_success(
+                        json.dumps(baseline),
+                    )
+
+            slow_fresh = self._health_monitor_service_state(
+                invocation_id="d" * 32, started="1000001", finished="14000000",
+            )
+            near_timer = self._health_monitor_timer_state(next_elapse="15s")
+            with (
+                mock.patch.object(os, "geteuid", return_value=0),
+                mock.patch.object(
+                    platform_release_systemd_state.time, "clock_gettime", return_value=10.0,
+                ),
+                mock.patch.object(
+                    platform_release_systemd_state, "_health_monitor_identity",
+                    return_value=(slow_fresh, near_timer),
+                ),
+                mock.patch.object(
+                    platform_release_systemd_state,
+                    "_health_monitor_relevant_jobs_pending",
+                    return_value=False,
+                ),
+            ):
+                with self.assertRaises(platform_release_systemd_state.StateError):
+                    platform_release_systemd_state._verify_health_monitor_deploy_success(
+                        json.dumps(baseline),
+                    )
+
+            stale = dict(fresh, InvocationID="c" * 32, ExecMainStartTimestampMonotonic="999999")
+            with mock.patch.object(
+                platform_release_systemd_state, "_health_monitor_identity",
+                return_value=(stale, timer),
+            ):
+                with self.assertRaises(platform_release_systemd_state.StateError):
+                    platform_release_systemd_state._verify_health_monitor_deploy_success(json.dumps(baseline))
+
+            failed_fresh = dict(
+                fresh,
+                ActiveState="failed",
+                SubState="failed",
+                Result="exit-code",
+                ExecMainStatus="1",
+            )
+            with mock.patch.object(
+                platform_release_systemd_state, "_health_monitor_identity",
+                return_value=(failed_fresh, timer),
+            ):
+                with self.assertRaises(platform_release_systemd_state.StateError):
+                    platform_release_systemd_state._verify_health_monitor_deploy_success(json.dumps(baseline))
+
+        never_run = self._health_monitor_service_state(
+            invocation_id="", started="0", finished="0",
+        )
+        with (
+            mock.patch.object(os, "geteuid", return_value=0),
+            mock.patch.object(platform_release_systemd_state.time, "clock_gettime", return_value=1.0),
+            mock.patch.object(
+                platform_release_systemd_state, "_health_monitor_identity",
+                return_value=(never_run, timer),
+            ),
+            mock.patch.object(
+                platform_release_systemd_state,
+                "_health_monitor_relevant_jobs_pending",
+                return_value=False,
+            ),
+        ):
+            fresh_install_baseline = platform_release_systemd_state._health_monitor_deploy_baseline()
+            self.assertEqual(fresh_install_baseline["action"], "start")
+            self.assertEqual(fresh_install_baseline["invocation_id"], "")
+
+        failed_prior = self._health_monitor_service_state(
+            active="failed", substate="failed", result="exit-code", invocation_id="e" * 32,
+            started="500000", finished="500100", exit_status="1",
+        )
+        prior_trigger_timer = self._health_monitor_timer_state(
+            last_trigger="400ms", next_elapse="600s",
+        )
+        with (
+            mock.patch.object(os, "geteuid", return_value=0),
+            mock.patch.object(platform_release_systemd_state.time, "clock_gettime", return_value=1.0),
+            mock.patch.object(
+                platform_release_systemd_state, "_health_monitor_identity",
+                return_value=(failed_prior, prior_trigger_timer),
+            ),
+            mock.patch.object(
+                platform_release_systemd_state,
+                "_health_monitor_relevant_jobs_pending",
+                return_value=False,
+            ),
+        ):
+            stale_failure_baseline = platform_release_systemd_state._health_monitor_deploy_baseline()
+            self.assertEqual(stale_failure_baseline["action"], "start")
+            self.assertEqual(stale_failure_baseline["last_trigger_usec_monotonic"], 400_000)
+            with mock.patch.object(
+                platform_release_systemd_state, "_health_monitor_identity",
+                return_value=(fresh, prior_trigger_timer),
+            ):
+                platform_release_systemd_state._verify_health_monitor_deploy_success(
+                    json.dumps(stale_failure_baseline),
+                )
+
+        fresh_failure = self._health_monitor_service_state(
+            active="failed", substate="failed", result="exit-code", invocation_id="f" * 32,
+            started="1000001", finished="1000100", exit_status="1",
+        )
+        with (
+            mock.patch.object(os, "geteuid", return_value=0),
+            mock.patch.object(platform_release_systemd_state.time, "clock_gettime", return_value=1.0),
+            mock.patch.object(
+                platform_release_systemd_state, "_health_monitor_identity",
+                return_value=(fresh_failure, timer),
+            ),
+            mock.patch.object(
+                platform_release_systemd_state,
+                "_health_monitor_relevant_jobs_pending",
+                return_value=False,
+            ),
+        ):
+            with self.assertRaises(platform_release_systemd_state.StateError):
+                platform_release_systemd_state._health_monitor_deploy_baseline()
+
+    def test_health_monitor_deploy_controller_has_read_only_admission_and_fresh_preopen_gate(self) -> None:
+        deploy = (REPO_ROOT / "platform/tools/platform_release_deploy.sh").read_text(encoding="utf-8")
+        admission = deploy.split("run_health_monitor_admission() {", 1)[1].split("\n}", 1)[0]
+        preopen = deploy.split("run_health_monitor_preopen() {", 1)[1].split("\n}", 1)[0]
+        self.assertIn("health-monitor-deploy-admission", admission)
+        self.assertNotIn("systemctl start", admission)
+        self.assertNotIn("run_bounded_command", admission)
+        self.assertNotIn("reset-failed", admission)
+        self.assertIn('"$SYSTEMCTL_BIN" start deadlock-health-monitor.service', preopen)
+        self.assertEqual(deploy.count('"$SYSTEMCTL_BIN" start deadlock-health-monitor.service'), 1)
+        self.assertNotIn("reset-failed deadlock-health-monitor.service", deploy)
+        self.assertNotIn("restart deadlock-health-monitor.service", deploy)
+
+        self.assertLess(
+            deploy.index("run_health_monitor_admission ||"),
+            deploy.index("quiesce_runtime_writers\n  timing_record quiesce end"),
+        )
+        final_gate = deploy.split('if [[ "$phase" == "host-smoke-passed" ]]; then', 1)[1]
+        self.assertLess(
+            final_gate.index("run_health_monitor_preopen ||"),
+            final_gate.index('"$PUBLIC_GATE_TOOL" open'),
+        )
+        self.assertIn('opened)\n      # A retry may resume after the gate opened', final_gate)
+        self.assertIn("HEALTH_MONITOR_PREOPEN_WAIT_SECONDS=205", deploy)
+        self.assertIn(
+            'health-monitor-deploy-baseline --timeout "$HEALTH_MONITOR_PREOPEN_WAIT_SECONDS"',
+            preopen,
+        )
+        self.assertIn(
+            'verify-health-monitor-deploy-success --baseline "$baseline"', preopen,
+        )
+        self.assertIn("--timeout \"$HEALTH_MONITOR_RUN_TIMEOUT_SECONDS\"", preopen)
+        self.assertIn("last_trigger_usec_monotonic", preopen)
+        self.assertIn("next_elapse_usec_monotonic", preopen)
+        self.assertIn("stage=health_monitor phase=%s", deploy)
+        self.assertIn("admission_state|preopen_baseline|preopen_start|preopen_proof", deploy)
+
 
 if __name__ == "__main__":
     unittest.main()

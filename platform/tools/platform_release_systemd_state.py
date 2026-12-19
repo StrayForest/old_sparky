@@ -62,18 +62,33 @@ HEALTH_MONITOR_TIMER: Final = "deadlock-health-monitor.timer"
 HEALTH_MONITOR_FRAGMENT: Final = "/etc/systemd/system/deadlock-health-monitor.service"
 HEALTH_MONITOR_PROPERTIES: Final = (
     "Id", "FragmentPath", "DropInPaths", "NeedDaemonReload", "LoadState",
-    "UnitFileState", "Type", "ActiveState", "SubState", "Result", "ExecMainCode",
+    "UnitFileState", "Type", "RemainAfterExit", "Restart", "TimeoutStartUSec",
+    "ActiveState", "SubState", "Result", "ExecMainCode",
     "ExecMainStatus", "MainPID", "ControlPID", "InvocationID",
     "ExecMainStartTimestampMonotonic", "ExecMainExitTimestampMonotonic", "ExecStart",
 )
 HEALTH_MONITOR_TIMER_PROPERTIES: Final = (
     "Id", "FragmentPath", "DropInPaths", "NeedDaemonReload", "Unit",
     "ActiveState", "SubState", "UnitFileState",
-    "LastTriggerUSecMonotonic", "RandomizedDelayUSec", "AccuracyUSec",
-    "Persistent", "TimersMonotonic",
+    "LastTriggerUSecMonotonic", "NextElapseUSecMonotonic",
+    "RandomizedDelayUSec", "AccuracyUSec", "Persistent", "TimersMonotonic",
 )
 HEALTH_MONITOR_WAIT_SECONDS: Final = 450
 HEALTH_MONITOR_POLL_SECONDS: Final = 3
+HEALTH_MONITOR_ADMISSION_WAIT_SECONDS: Final = 100
+HEALTH_MONITOR_TIMER_NEAR_WINDOW_SECONDS: Final = 10
+HEALTH_MONITOR_TIMER_RANDOM_DELAY_SECONDS: Final = 30
+HEALTH_MONITOR_TIMER_ACCURACY_SECONDS: Final = 15
+HEALTH_MONITOR_SERVICE_TIMEOUT_SECONDS: Final = 90
+HEALTH_MONITOR_DEPLOY_MARGIN_SECONDS: Final = 60
+HEALTH_MONITOR_DEPLOY_WAIT_SECONDS: Final = (
+    HEALTH_MONITOR_TIMER_NEAR_WINDOW_SECONDS
+    + HEALTH_MONITOR_TIMER_RANDOM_DELAY_SECONDS
+    + HEALTH_MONITOR_TIMER_ACCURACY_SECONDS
+    + HEALTH_MONITOR_SERVICE_TIMEOUT_SECONDS
+    + HEALTH_MONITOR_DEPLOY_MARGIN_SECONDS
+)
+HEALTH_MONITOR_INVOCATION_PATTERN: Final = re.compile(r"^[0-9a-f]{32}$")
 SLUG_PATTERN: Final = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,179}$")
 OPERATION_ID_PATTERN: Final = re.compile(r"^[0-9a-f]{32}$")
 ACTIVE_STATES: Final = frozenset(("active", "inactive"))
@@ -1140,10 +1155,16 @@ def _parse_show_fields(
     return fields
 
 
-def _fixed_show(unit: str, properties: tuple[str, ...]) -> dict[str, str]:
+def _fixed_show(
+    unit: str,
+    properties: tuple[str, ...],
+    *,
+    timeout: int = 30,
+) -> dict[str, str]:
     status, output = _bounded_command(
         [SYSTEMCTL_PATH, "show", "--all", unit, "--no-pager", "--property=" + ",".join(properties)],
         maximum=32 * 1024,
+        timeout=timeout,
     )
     if status != 0:
         raise StateError("fixed systemd unit properties are unavailable")
@@ -1157,9 +1178,10 @@ def _require_no_environment_files(properties: dict[str, str]) -> None:
         raise StateError("systemd environment-file configuration is unexpected")
 
 
-def _fixed_jobs() -> list[tuple[str, str, str, str]]:
+def _fixed_jobs(*, timeout: int = 30) -> list[tuple[str, str, str, str]]:
     status, output = _bounded_command(
         [SYSTEMCTL_PATH, "list-jobs", "--no-pager", "--all"], maximum=32 * 1024,
+        timeout=timeout,
     )
     if status != 0:
         raise StateError("systemd jobs are unavailable")
@@ -1223,6 +1245,12 @@ def _systemd_timespan_usec(value: str) -> int:
     return int(total)
 
 
+def _health_timer_property_usec(value: str) -> int:
+    if value == "0":
+        return 0
+    return _systemd_timespan_usec(value)
+
+
 def _health_timer_schedule_is_fixed(value: str) -> bool:
     entry = re.compile(
         r"\{\s*(OnBootUSec|OnUnitActiveUSec)=([0-9]+(?:\.[0-9]+)?(?:month|y|min|ms|us|w|d|h|s))"
@@ -1242,9 +1270,30 @@ def _health_timer_schedule_is_fixed(value: str) -> bool:
     )
 
 
-def _health_monitor_identity() -> tuple[dict[str, str], dict[str, str]]:
-    service = _fixed_show(HEALTH_MONITOR_UNIT, HEALTH_MONITOR_PROPERTIES)
-    timer = _fixed_show(HEALTH_MONITOR_TIMER, HEALTH_MONITOR_TIMER_PROPERTIES)
+def _deadline_command_timeout(deadline: float | None) -> int:
+    if deadline is None:
+        return 30
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise StateError("health-monitor proof deadline expired")
+    return min(30, max(1, int(remaining)))
+
+
+def _health_monitor_identity(
+    *, deadline: float | None = None,
+) -> tuple[dict[str, str], dict[str, str]]:
+    if deadline is None:
+        service = _fixed_show(HEALTH_MONITOR_UNIT, HEALTH_MONITOR_PROPERTIES)
+        timer = _fixed_show(HEALTH_MONITOR_TIMER, HEALTH_MONITOR_TIMER_PROPERTIES)
+    else:
+        service = _fixed_show(
+            HEALTH_MONITOR_UNIT, HEALTH_MONITOR_PROPERTIES,
+            timeout=_deadline_command_timeout(deadline),
+        )
+        timer = _fixed_show(
+            HEALTH_MONITOR_TIMER, HEALTH_MONITOR_TIMER_PROPERTIES,
+            timeout=_deadline_command_timeout(deadline),
+        )
     expected_argv = (
         "/opt/oldsparky/platform/shared/venv/bin/python",
         "/opt/oldsparky/platform/current/tools/platform_health_monitor.py",
@@ -1271,6 +1320,10 @@ def _health_monitor_identity() -> tuple[dict[str, str], dict[str, str]]:
         or service["LoadState"] != "loaded"
         or service["UnitFileState"] != "static"
         or service["Type"] != "oneshot"
+        or service["RemainAfterExit"] != "no"
+        or service["Restart"] != "no"
+        or _systemd_timespan_usec(service["TimeoutStartUSec"])
+        != HEALTH_MONITOR_SERVICE_TIMEOUT_SECONDS * 1_000_000
         or set(fields) != {"path", "argv[]", "ignore_errors", "start_time", "stop_time", "pid", "code", "status"}
         or fields["path"] != expected_argv[0]
         or actual_argv != expected_argv
@@ -1282,8 +1335,9 @@ def _health_monitor_identity() -> tuple[dict[str, str], dict[str, str]]:
         or timer["Unit"] != HEALTH_MONITOR_UNIT
         or timer["UnitFileState"] != "enabled"
         or not _health_timer_schedule_is_fixed(timer["TimersMonotonic"])
-        or timer["RandomizedDelayUSec"] != "30s"
-        or timer["AccuracyUSec"] != "15s"
+        or timer["RandomizedDelayUSec"]
+        != f"{HEALTH_MONITOR_TIMER_RANDOM_DELAY_SECONDS}s"
+        or timer["AccuracyUSec"] != f"{HEALTH_MONITOR_TIMER_ACCURACY_SECONDS}s"
         or timer["Persistent"] != "yes"
     ):
         raise StateError("health-monitor unit identity is unsupported")
@@ -1326,6 +1380,324 @@ def _health_monitor_baseline() -> dict[str, object]:
             timer["LastTriggerUSecMonotonic"]
         ),
     }
+
+
+def _health_monitor_relevant_jobs_pending(*, deadline: float | None = None) -> bool:
+    if deadline is None:
+        jobs = _fixed_jobs()
+    else:
+        jobs = _fixed_jobs(timeout=_deadline_command_timeout(deadline))
+    return any(
+        unit in {HEALTH_MONITOR_UNIT, HEALTH_MONITOR_TIMER}
+        for _job_id, unit, _job_type, _job_state in jobs
+    )
+
+
+def _health_monitor_invocation_identity(service: dict[str, str]) -> str:
+    invocation_id = service["InvocationID"]
+    start = service["ExecMainStartTimestampMonotonic"]
+    finish = service["ExecMainExitTimestampMonotonic"]
+    if invocation_id == "":
+        if start not in {"", "0"} or finish not in {"", "0"}:
+            raise StateError("health-monitor empty invocation identity is inconsistent")
+        return ""
+    if (
+        HEALTH_MONITOR_INVOCATION_PATTERN.fullmatch(invocation_id) is None
+        or not start.isdigit()
+        or not finish.isdigit()
+        or int(start) <= 0
+        or int(finish) < int(start)
+    ):
+        raise StateError("health-monitor invocation identity is malformed")
+    return invocation_id
+
+
+def _health_monitor_deploy_baseline(
+    *, timeout: int = HEALTH_MONITOR_DEPLOY_WAIT_SECONDS,
+) -> dict[str, object]:
+    """Wait for a running monitor and classify the post-smoke current result."""
+    if os.geteuid() != 0:
+        raise StateError("health-monitor deploy proof requires root")
+    if not 1 <= timeout <= HEALTH_MONITOR_DEPLOY_WAIT_SECONDS:
+        raise StateError("health-monitor deploy wait is outside the supported bound")
+    observed_at = int(time.clock_gettime(time.CLOCK_MONOTONIC) * 1_000_000)
+    if observed_at <= 0:
+        raise StateError("health-monitor monotonic baseline is unavailable")
+    near_window_usec = HEALTH_MONITOR_TIMER_NEAR_WINDOW_SECONDS * 1_000_000
+    deadline = time.monotonic() + timeout
+    while True:
+        service, timer = _health_monitor_identity(deadline=deadline)
+        if timer["UnitFileState"] != "enabled" or timer["ActiveState"] != "active":
+            raise StateError("health-monitor timer is not enabled and active")
+        timer_trigger = _health_timer_property_usec(timer["LastTriggerUSecMonotonic"])
+        timer_next = _health_timer_property_usec(timer["NextElapseUSecMonotonic"])
+        service_state = service["ActiveState"]
+        service_terminal = (
+            (service_state == "inactive" and service["SubState"] == "dead")
+            or (service_state == "failed" and service["SubState"] == "failed")
+        )
+        timer_waiting = timer["SubState"] == "waiting"
+        pending_job = _health_monitor_relevant_jobs_pending(deadline=deadline)
+        if service_terminal and timer_waiting and not pending_job:
+            if service["MainPID"] != "0" or service["ControlPID"] != "0":
+                raise StateError("health-monitor terminal process state is unsupported")
+            invocation_id = _health_monitor_invocation_identity(service)
+            start_value = service["ExecMainStartTimestampMonotonic"]
+            start = int(start_value) if start_value.isdigit() else 0
+            invocation_at_or_after_floor = bool(invocation_id) and start >= observed_at
+            if invocation_at_or_after_floor:
+                # A timer-triggered full check may finish while this bounded,
+                # read-only wait is in progress. Reuse its result only when it
+                # started after the post-smoke boundary; a failure here is a
+                # real current failure and must not be retried.
+                if (
+                    service_state != "inactive"
+                    or service["SubState"] != "dead"
+                    or service["Result"] != "success"
+                    or service["ExecMainCode"] != "1"
+                    or service["ExecMainStatus"] != "0"
+                    or service["ExecMainExitTimestampMonotonic"] == ""
+                    or int(service["ExecMainExitTimestampMonotonic"]) < start
+                ):
+                    raise StateError("post-smoke health-monitor invocation failed")
+                finish = int(service["ExecMainExitTimestampMonotonic"])
+                confirmed_service, confirmed_timer = _health_monitor_identity(deadline=deadline)
+                confirmed_trigger = _health_timer_property_usec(
+                    confirmed_timer["LastTriggerUSecMonotonic"]
+                )
+                confirmed_next = _health_timer_property_usec(
+                    confirmed_timer["NextElapseUSecMonotonic"]
+                )
+                if (
+                    confirmed_service["InvocationID"] != invocation_id
+                    or confirmed_service["ActiveState"] != "inactive"
+                    or confirmed_service["SubState"] != "dead"
+                    or confirmed_service["Result"] != "success"
+                    or confirmed_service["ExecMainCode"] != "1"
+                    or confirmed_service["ExecMainStatus"] != "0"
+                    or confirmed_timer["UnitFileState"] != "enabled"
+                    or confirmed_timer["ActiveState"] != "active"
+                    or confirmed_timer["SubState"] != "waiting"
+                    or _health_monitor_relevant_jobs_pending(deadline=deadline)
+                ):
+                    continue
+                if confirmed_trigger > finish:
+                    # The timer fired after this service invocation finished;
+                    # its own health result is not yet available.
+                    continue
+                now_usec = int(time.clock_gettime(time.CLOCK_MONOTONIC) * 1_000_000)
+                if (
+                    confirmed_trigger > observed_at
+                    and confirmed_trigger <= start
+                    and confirmed_next > now_usec + near_window_usec
+                ):
+                    return {
+                        "schema": 1,
+                        "action": "already-passed",
+                        "invocation_id": invocation_id,
+                        "observed_at_monotonic_usec": observed_at,
+                        "last_trigger_usec_monotonic": confirmed_trigger,
+                        "next_elapse_usec_monotonic": confirmed_next,
+                    }
+            # Re-read after the job scan. A timer may have started a one-shot
+            # between the first property query and the baseline boundary.
+            confirmed_service, confirmed_timer = _health_monitor_identity(deadline=deadline)
+            confirmed_trigger = _health_timer_property_usec(
+                confirmed_timer["LastTriggerUSecMonotonic"]
+            )
+            confirmed_next = _health_timer_property_usec(
+                confirmed_timer["NextElapseUSecMonotonic"]
+            )
+            if (
+                confirmed_service["InvocationID"] != invocation_id
+                or confirmed_service["ActiveState"] != service_state
+                or confirmed_service["SubState"] != service["SubState"]
+                or confirmed_service["MainPID"] != "0"
+                or confirmed_service["ControlPID"] != "0"
+                or confirmed_timer["UnitFileState"] != "enabled"
+                or confirmed_timer["ActiveState"] != "active"
+                or confirmed_timer["SubState"] != "waiting"
+                or confirmed_trigger != timer_trigger
+                or confirmed_next != timer_next
+                or _health_monitor_relevant_jobs_pending(deadline=deadline)
+            ):
+                continue
+            service_start_value = confirmed_service["ExecMainStartTimestampMonotonic"]
+            service_finish_value = confirmed_service["ExecMainExitTimestampMonotonic"]
+            service_start = int(service_start_value) if service_start_value.isdigit() else 0
+            service_finish = int(service_finish_value) if service_finish_value.isdigit() else 0
+            if timer_trigger > service_start and timer_trigger > service_finish:
+                # The timer has triggered, but this invocation has not begun.
+                # Wait for that exact natural run; never start over it.
+                pass
+            else:
+                now_usec = int(time.clock_gettime(time.CLOCK_MONOTONIC) * 1_000_000)
+                if timer_next > now_usec + near_window_usec:
+                    return {
+                        "schema": 1,
+                        "action": "start",
+                        "invocation_id": invocation_id,
+                        "observed_at_monotonic_usec": observed_at,
+                        "last_trigger_usec_monotonic": timer_trigger,
+                        "next_elapse_usec_monotonic": timer_next,
+                    }
+        if service_state not in {"activating", "inactive", "failed"}:
+            raise StateError("health-monitor service state is unsupported before deploy proof")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise StateError("health-monitor did not become idle before deploy proof")
+        time.sleep(min(1.0, remaining))
+
+
+def _health_monitor_deploy_admission(
+    *, timeout: int = HEALTH_MONITOR_ADMISSION_WAIT_SECONDS,
+) -> None:
+    """Read-only admission check before the public gate is closed."""
+    if os.geteuid() != 0:
+        raise StateError("health-monitor admission proof requires root")
+    if not 1 <= timeout <= HEALTH_MONITOR_ADMISSION_WAIT_SECONDS:
+        raise StateError("health-monitor admission wait is outside the supported bound")
+    deadline = time.monotonic() + timeout
+    while True:
+        service, timer = _health_monitor_identity(deadline=deadline)
+        if timer["UnitFileState"] != "enabled" or timer["ActiveState"] != "active":
+            raise StateError("health-monitor timer is not enabled and active")
+        service_state = service["ActiveState"]
+        if service_state == "activating":
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise StateError("active health-monitor did not finish before admission")
+            time.sleep(min(1.0, remaining))
+            continue
+        if service_state != "inactive" or service["SubState"] != "dead":
+            raise StateError("health-monitor is not in the supported admission state")
+        if timer["SubState"] != "waiting" or _health_monitor_relevant_jobs_pending(deadline=deadline):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise StateError("health-monitor timer did not settle before admission")
+            time.sleep(min(1.0, remaining))
+            continue
+        if (
+            service["Result"] != "success"
+            or service["ExecMainCode"] != "1"
+            or service["ExecMainStatus"] != "0"
+            or service["MainPID"] != "0"
+            or service["ControlPID"] != "0"
+        ):
+            raise StateError("health-monitor admission result is not successful")
+        invocation_id = _health_monitor_invocation_identity(service)
+        if not invocation_id:
+            raise StateError("health-monitor has no successful invocation before admission")
+        confirmed_service, confirmed_timer = _health_monitor_identity(deadline=deadline)
+        if (
+            confirmed_service["InvocationID"] != invocation_id
+            or confirmed_service["ActiveState"] != "inactive"
+            or confirmed_service["SubState"] != "dead"
+            or confirmed_service["Result"] != "success"
+            or confirmed_service["ExecMainCode"] != "1"
+            or confirmed_service["ExecMainStatus"] != "0"
+            or confirmed_timer["UnitFileState"] != "enabled"
+            or confirmed_timer["ActiveState"] != "active"
+            or confirmed_timer["SubState"] != "waiting"
+            or _health_monitor_relevant_jobs_pending(deadline=deadline)
+        ):
+            continue
+        return
+
+
+def _verify_health_monitor_deploy_success(
+    baseline_json: str,
+    *,
+    timeout: int = HEALTH_MONITOR_ADMISSION_WAIT_SECONDS,
+) -> None:
+    if os.geteuid() != 0:
+        raise StateError("health-monitor deploy proof requires root")
+    if not 1 <= timeout <= HEALTH_MONITOR_ADMISSION_WAIT_SECONDS:
+        raise StateError("health-monitor deploy proof timeout is outside the supported bound")
+    try:
+        baseline = json.loads(baseline_json, object_pairs_hook=_strict_object)
+    except (TypeError, json.JSONDecodeError, ValueError) as exc:
+        raise StateError("health-monitor deploy baseline is malformed") from exc
+    if (
+        not isinstance(baseline, dict)
+        or set(baseline) != {
+            "schema", "action", "invocation_id", "observed_at_monotonic_usec",
+            "last_trigger_usec_monotonic", "next_elapse_usec_monotonic",
+        }
+        or type(baseline.get("schema")) is not int
+        or baseline.get("schema") != 1
+        or baseline.get("action") != "start"
+        or not isinstance(baseline.get("invocation_id"), str)
+        or (
+            baseline["invocation_id"] != ""
+            and HEALTH_MONITOR_INVOCATION_PATTERN.fullmatch(baseline["invocation_id"]) is None
+        )
+        or type(baseline.get("observed_at_monotonic_usec")) is not int
+        or baseline["observed_at_monotonic_usec"] <= 0
+        or type(baseline.get("last_trigger_usec_monotonic")) is not int
+        or baseline["last_trigger_usec_monotonic"] < 0
+        or type(baseline.get("next_elapse_usec_monotonic")) is not int
+        or baseline["next_elapse_usec_monotonic"] <= 0
+    ):
+        raise StateError("health-monitor deploy baseline is malformed")
+    deadline = time.monotonic() + timeout
+    if _health_monitor_relevant_jobs_pending(deadline=deadline):
+        raise StateError("health-monitor deploy proof has a queued systemd job")
+    service, timer = _health_monitor_identity(deadline=deadline)
+    if (
+        service["ActiveState"] != "inactive"
+        or service["SubState"] != "dead"
+        or service["Result"] != "success"
+        or service["ExecMainCode"] != "1"
+        or service["ExecMainStatus"] != "0"
+        or service["MainPID"] != "0"
+        or service["ControlPID"] != "0"
+        or timer["UnitFileState"] != "enabled"
+        or timer["ActiveState"] != "active"
+        or timer["SubState"] != "waiting"
+    ):
+        raise StateError("health-monitor deploy invocation did not finish successfully")
+    invocation_id = _health_monitor_invocation_identity(service)
+    start = int(service["ExecMainStartTimestampMonotonic"])
+    finish = int(service["ExecMainExitTimestampMonotonic"])
+    timer_trigger = _health_timer_property_usec(timer["LastTriggerUSecMonotonic"])
+    if (
+        not invocation_id
+        or invocation_id == baseline["invocation_id"]
+        or start <= baseline["observed_at_monotonic_usec"]
+        or finish < start
+        or timer_trigger != baseline["last_trigger_usec_monotonic"]
+    ):
+        raise StateError("health-monitor deploy invocation is not fresh or timer raced it")
+    if _health_monitor_relevant_jobs_pending(deadline=deadline):
+        raise StateError("health-monitor deploy proof raced a systemd job")
+    confirmed_service, confirmed_timer = _health_monitor_identity(deadline=deadline)
+    confirmed_trigger = _health_timer_property_usec(
+        confirmed_timer["LastTriggerUSecMonotonic"],
+    )
+    confirmed_next = _health_timer_property_usec(
+        confirmed_timer["NextElapseUSecMonotonic"],
+    )
+    now_usec = int(time.clock_gettime(time.CLOCK_MONOTONIC) * 1_000_000)
+    if (
+        confirmed_service["InvocationID"] != invocation_id
+        or confirmed_service["ExecMainStartTimestampMonotonic"] != service["ExecMainStartTimestampMonotonic"]
+        or confirmed_service["ExecMainExitTimestampMonotonic"] != service["ExecMainExitTimestampMonotonic"]
+        or confirmed_service["ActiveState"] != "inactive"
+        or confirmed_service["SubState"] != "dead"
+        or confirmed_service["Result"] != "success"
+        or confirmed_service["ExecMainCode"] != "1"
+        or confirmed_service["ExecMainStatus"] != "0"
+        or confirmed_service["MainPID"] != "0"
+        or confirmed_service["ControlPID"] != "0"
+        or confirmed_timer["UnitFileState"] != "enabled"
+        or confirmed_timer["ActiveState"] != "active"
+        or confirmed_timer["SubState"] != "waiting"
+        or confirmed_trigger != baseline["last_trigger_usec_monotonic"]
+        or confirmed_next <= now_usec + HEALTH_MONITOR_TIMER_NEAR_WINDOW_SECONDS * 1_000_000
+        or _health_monitor_relevant_jobs_pending(deadline=deadline)
+    ):
+        raise StateError("health-monitor deploy proof changed during final verification")
 
 
 def _wait_health_monitor_success(baseline_json: str, *, timeout: int) -> None:
@@ -2619,6 +2991,19 @@ def _parser() -> argparse.ArgumentParser:
     health_wait.add_argument("--systemctl", default=SYSTEMCTL)
     health_wait.add_argument("--baseline", required=True)
     health_wait.add_argument("--timeout", type=int, default=HEALTH_MONITOR_WAIT_SECONDS)
+    health_deploy_baseline = commands.add_parser("health-monitor-deploy-baseline")
+    health_deploy_baseline.add_argument(
+        "--timeout", type=int, default=HEALTH_MONITOR_DEPLOY_WAIT_SECONDS,
+    )
+    health_deploy_admission = commands.add_parser("health-monitor-deploy-admission")
+    health_deploy_admission.add_argument(
+        "--timeout", type=int, default=HEALTH_MONITOR_ADMISSION_WAIT_SECONDS,
+    )
+    health_deploy_verify = commands.add_parser("verify-health-monitor-deploy-success")
+    health_deploy_verify.add_argument("--baseline", required=True)
+    health_deploy_verify.add_argument(
+        "--timeout", type=int, default=HEALTH_MONITOR_ADMISSION_WAIT_SECONDS,
+    )
     return parser
 
 
@@ -2732,6 +3117,15 @@ def main() -> int:
             print(json.dumps(_health_monitor_baseline(), sort_keys=True, separators=(",", ":")))
         elif args.command == "wait-health-monitor-success":
             _wait_health_monitor_success(args.baseline, timeout=args.timeout)
+        elif args.command == "health-monitor-deploy-baseline":
+            print(json.dumps(
+                _health_monitor_deploy_baseline(timeout=args.timeout),
+                sort_keys=True, separators=(",", ":"),
+            ))
+        elif args.command == "health-monitor-deploy-admission":
+            _health_monitor_deploy_admission(timeout=args.timeout)
+        elif args.command == "verify-health-monitor-deploy-success":
+            _verify_health_monitor_deploy_success(args.baseline, timeout=args.timeout)
         else:
             raise StateError("unknown systemd state command")
         return 0

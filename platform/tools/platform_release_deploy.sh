@@ -36,6 +36,8 @@ SYSTEMCTL_TIMEOUT_BIN="/usr/bin/timeout"
 SYSTEMD_CALL_TIMEOUT_SECONDS=30
 SYSTEMD_OPERATION_TIMEOUT_SECONDS=120
 SYSTEMD_OPERATION_DEADLINE_NS=""
+HEALTH_MONITOR_RUN_TIMEOUT_SECONDS=100
+HEALTH_MONITOR_PREOPEN_WAIT_SECONDS=205
 LIVE_QA_RECONCILE_TIMEOUT_SECONDS=600
 LIVE_QA_POST_RECONCILE_RESERVE_SECONDS=600
 LIVE_QA_TIMEOUT_KILL_GRACE_SECONDS=5
@@ -84,6 +86,16 @@ report_candidate_gate_failure() {
           ;;
       esac
       printf 'RELEASE_DEPLOY_DIAG schema=1 status=failed stage=public_gate_close phase=%s\n' "$phase" >&2
+      ;;
+    health_monitor)
+      case "$phase" in
+        admission_state|preopen_baseline|preopen_start|preopen_proof)
+          ;;
+        *)
+          phase="unknown"
+          ;;
+      esac
+      printf 'RELEASE_DEPLOY_DIAG schema=1 status=failed stage=health_monitor phase=%s\n' "$phase" >&2
       ;;
     *)
       printf 'RELEASE_DEPLOY_DIAG schema=1 status=failed stage=unknown\n' >&2
@@ -313,6 +325,7 @@ TOOLS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 INSTALL_TOOL="$TOOLS_DIR/platform_release_install.sh"
 TRANSACTION_TOOL="$TOOLS_DIR/platform_release_transaction.py"
 TIMING_TOOL="$TOOLS_DIR/platform_release_timing.py"
+SYSTEMD_STATE_TOOL="$TOOLS_DIR/platform_release_systemd_state.py"
 RUNTIME_RESTORE_TOOL="$TOOLS_DIR/platform_release_restore_runtime.sh"
 PUBLIC_GATE_TOOL="$TOOLS_DIR/platform_nginx_public_gate.py"
 LOCK_HELPER="$TOOLS_DIR/platform_release_lock.sh"
@@ -1071,6 +1084,86 @@ restore_previous_runtime() {
 # each individual systemd, installer, probe or wait call is explicitly capped.
 run_systemctl() {
   run_systemd_bounded "$SYSTEMCTL_BIN" "$@"
+}
+
+run_health_monitor_admission() {
+  if ! /usr/bin/python3 -I -B "$SYSTEMD_STATE_TOOL" \
+    health-monitor-deploy-admission --timeout "$HEALTH_MONITOR_RUN_TIMEOUT_SECONDS" \
+    >/dev/null 2>/dev/null; then
+    report_candidate_gate_failure health_monitor admission_state
+    return 1
+  fi
+}
+
+run_health_monitor_preopen() {
+  local baseline action
+  if ! baseline="$(/usr/bin/python3 -I -B "$SYSTEMD_STATE_TOOL" \
+    health-monitor-deploy-baseline --timeout "$HEALTH_MONITOR_PREOPEN_WAIT_SECONDS" \
+    2>/dev/null)"; then
+    report_candidate_gate_failure health_monitor preopen_baseline
+    return 1
+  fi
+  if ! action="$(printf '%s' "$baseline" | /usr/bin/python3 -I -c '
+import json
+import re
+import sys
+
+def reject_duplicate_keys(pairs):
+    value = {}
+    for key, item in pairs:
+        if key in value:
+            raise ValueError("duplicate key")
+        value[key] = item
+    return value
+
+try:
+    value = json.load(sys.stdin, object_pairs_hook=reject_duplicate_keys)
+except (UnicodeError, ValueError):
+    raise SystemExit(1)
+expected_keys = {
+    "schema", "action", "invocation_id", "observed_at_monotonic_usec",
+    "last_trigger_usec_monotonic", "next_elapse_usec_monotonic",
+}
+if (
+    not isinstance(value, dict)
+    or set(value) != expected_keys
+    or type(value.get("schema")) is not int
+    or value["schema"] != 1
+    or value.get("action") not in {"start", "already-passed"}
+    or not isinstance(value.get("invocation_id"), str)
+    or (
+        value["invocation_id"] != ""
+        and re.fullmatch(r"[0-9a-f]{32}", value["invocation_id"]) is None
+    )
+    or type(value.get("observed_at_monotonic_usec")) is not int
+    or value["observed_at_monotonic_usec"] <= 0
+    or type(value.get("last_trigger_usec_monotonic")) is not int
+    or value["last_trigger_usec_monotonic"] < 0
+    or type(value.get("next_elapse_usec_monotonic")) is not int
+    or value["next_elapse_usec_monotonic"] <= 0
+):
+    raise SystemExit(1)
+print(value["action"])
+' 2>/dev/null)"; then
+    report_candidate_gate_failure health_monitor preopen_baseline
+    return 1
+  fi
+  if [[ "$action" == "already-passed" ]]; then
+    return 0
+  fi
+  if ! run_bounded_command "$HEALTH_MONITOR_RUN_TIMEOUT_SECONDS" \
+    "$SYSTEMCTL_BIN" start deadlock-health-monitor.service \
+    >/dev/null 2>/dev/null; then
+    report_candidate_gate_failure health_monitor preopen_start
+    return 1
+  fi
+  if ! /usr/bin/python3 -I -B "$SYSTEMD_STATE_TOOL" \
+    verify-health-monitor-deploy-success --baseline "$baseline" \
+    --timeout "$HEALTH_MONITOR_RUN_TIMEOUT_SECONDS" \
+    >/dev/null 2>/dev/null; then
+    report_candidate_gate_failure health_monitor preopen_proof
+    return 1
+  fi
 }
 
 read_unit_state() {
@@ -2673,6 +2766,15 @@ if matches == 1 and not invalid:
       --run-attempt "$TIMING_RUN_ATTEMPT" --source-sha "$TIMING_SOURCE_SHA" \
       --release-slug "$TIMING_RELEASE_SLUG" >/dev/null 2>/dev/null || TIMING_STATE=""
   fi
+  if [[ "$INITIAL_INSTALL" -ne 1 ]]; then
+    # A prior failed monitor result must not first become visible after the
+    # public gate closes. Run the exact installed full checker while the
+    # current release is still serving; a failing check aborts admission.
+    run_health_monitor_admission || {
+      public_status failed candidate_gate >&2
+      exit 1
+    }
+  fi
   timing_record quiesce start
   quiesce_runtime_writers
   timing_record quiesce end
@@ -2967,9 +3069,9 @@ if [[ "$phase" == "activation-pending" ]]; then
       exit 1
     }
   fi
-  # Unit files are prepared without mutating enablement or activation. A
-  # clean first install performs its persistent activation only after smoke
-  # has passed and the durable systemd-activation-pending phase is recorded.
+  # Unit files are prepared without mutating enablement or activation. A clean
+  # first install activates them after API/worker/web readiness and records the
+  # durable systemd-activation-pending phase while the public gate is closed.
   if [[ "$INITIAL_INSTALL" -eq 1 ]]; then
     if ! PLATFORM_ENABLE_SYSTEMD_UNITS=0 \
       PLATFORM_SYSTEMD_SOURCE_DIR="$CANDIDATE/deploy/systemd" \
@@ -3189,6 +3291,31 @@ if [[ "$phase" == "nginx-pending" ]]; then
 fi
 
 if [[ "$phase" == "host-smoke-passed" ]]; then
+  gate_state="$(public_gate_receipt_state_for_transaction)" || {
+    public_status failed candidate_gate >&2
+    exit 1
+  }
+  case "$gate_state" in
+    closed)
+      # The full monitor is run synchronously after smoke while the release
+      # lock is held and before any public-open mutation. Its exact fresh
+      # systemd invocation must succeed; a timer's maintenance-window failure
+      # is never accepted as current health.
+      run_health_monitor_preopen || {
+        public_status failed candidate_gate >&2
+        exit 1
+      }
+      ;;
+    opened)
+      # A retry may resume after the gate opened but before the transaction
+      # phase advanced. open_gate revalidates the final runtime state and
+      # re-closes on any failed proof.
+      ;;
+    *)
+      public_status failed candidate_gate >&2
+      exit 1
+      ;;
+  esac
   expected_current="${CURRENT_BEFORE:-none}"
   expected_previous="$(printf '%s' "$TRANSACTION_JSON" | json_field previous_before)"
   expected_previous="${expected_previous:-none}"
