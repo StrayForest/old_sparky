@@ -3,11 +3,20 @@ import {
   createLiveUserBrowserGateCapture,
   installLiveUserBrowserGate,
   liveUserBrowserGateAttachment,
+  navigatePageAfterPendingPostFetches,
 } from "../support/live-user-browser-gate";
 
 const origin = "http://image-inventory.test";
 const privateCanary = "private-canary-token-7f94";
 const externalOrigin = "https://fundingchoicesmessages.google.com";
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((complete) => {
+    resolve = complete;
+  });
+  return { promise, resolve };
+}
 
 test("the shared UserQA observer records closed local browser evidence", async ({ browser }) => {
   const context = await browser.newContext();
@@ -102,6 +111,151 @@ test("the shared UserQA observer records closed local browser evidence", async (
     expect(serialized).not.toContain(externalOrigin);
     expect(serialized).not.toContain("/v1/telemetry");
   } finally {
+    await context.close();
+  }
+});
+
+test("document navigation waits for pending POST fetches and keeps failures visible", async ({ browser }) => {
+  const context = await browser.newContext();
+  const capture = createLiveUserBrowserGateCapture();
+  const fixtureExternalOrigin = "https://telemetry.fixture.test";
+  const postStarted = deferred();
+  const postRelease = deferred();
+  const latePostStarted = deferred();
+  const latePostRelease = deferred();
+  const lateAfterEmptySnapshotStarted = deferred();
+  const lateAfterEmptySnapshotRelease = deferred();
+  let lateAfterEmptySnapshotRouteStarted = false;
+  const pollStarted = deferred();
+  const pollRelease = deferred();
+  const pollFinished = deferred();
+  await installLiveUserBrowserGate(context, "local-fixture", origin, capture, new Set(), "player");
+  await context.route(`${fixtureExternalOrigin}/pending-post`, async (route) => {
+    postStarted.resolve();
+    await postRelease.promise;
+    await route.fulfill({
+      status: 200,
+      headers: { "access-control-allow-origin": origin },
+      body: "ok",
+    });
+  });
+  await context.route(`${fixtureExternalOrigin}/late-post`, async (route) => {
+    latePostStarted.resolve();
+    await latePostRelease.promise;
+    await route.fulfill({
+      status: 200,
+      headers: { "access-control-allow-origin": origin },
+      body: "ok",
+    });
+  });
+  await context.route(`${fixtureExternalOrigin}/late-after-empty-snapshot`, async (route) => {
+    lateAfterEmptySnapshotRouteStarted = true;
+    lateAfterEmptySnapshotStarted.resolve();
+    await lateAfterEmptySnapshotRelease.promise;
+    await route.fulfill({
+      status: 200,
+      headers: { "access-control-allow-origin": origin },
+      body: "ok",
+    });
+  });
+  await context.route(`${fixtureExternalOrigin}/background-poll`, async (route) => {
+    pollStarted.resolve();
+    await pollRelease.promise;
+    await route.fulfill({
+      status: 200,
+      headers: { "access-control-allow-origin": origin },
+      body: "ok",
+    });
+    pollFinished.resolve();
+  });
+  await context.route(`${fixtureExternalOrigin}/failed-post`, (route) => route.abort("failed"));
+  await context.route(`${origin}/**`, (route) => route.fulfill({
+    status: 200,
+    contentType: "text/html",
+    body: "<!doctype html><html><body>local readiness fixture</body></html>",
+  }));
+
+  try {
+    const page = await context.newPage();
+    const pollingPage = await context.newPage();
+    capture.checkpoint = "ready_check";
+    await page.goto(`${origin}/`);
+    await pollingPage.goto(`${origin}/`);
+    await page.evaluate((url) => {
+      void fetch(url, { method: "POST", body: "pending" }).catch(() => undefined);
+    }, `${fixtureExternalOrigin}/pending-post`);
+    await pollingPage.evaluate((url) => {
+      void fetch(url).catch(() => undefined);
+    }, `${fixtureExternalOrigin}/background-poll`);
+    await Promise.all([postStarted.promise, pollStarted.promise]);
+
+    const firstPostFinished = page.waitForEvent("requestfinished", (request) => (
+      request.url() === `${fixtureExternalOrigin}/pending-post`
+    ));
+    let navigationStarted = false;
+    const navigation = navigatePageAfterPendingPostFetches(page, (timeout) => {
+      navigationStarted = true;
+      return page.reload({ timeout });
+    });
+    await page.evaluate((url) => {
+      void fetch(url, { method: "POST", body: "late" }).catch(() => undefined);
+    }, `${fixtureExternalOrigin}/late-post`);
+    await latePostStarted.promise;
+    postRelease.resolve();
+    await firstPostFinished;
+    await Promise.resolve();
+    expect(navigationStarted).toBe(false);
+    latePostRelease.resolve();
+    await navigation;
+    expect(capture.counts.request_failed).toBe(0);
+
+    // The readiness snapshot is page-local and ignores unrelated GET polling.
+    pollRelease.resolve();
+    await pollFinished.promise;
+
+    // Queue a browser task before readiness begins; the first pending snapshot
+    // is empty, but the following task starts a POST fetch before reload.
+    const scheduleLateRequest = page.evaluate((url) => {
+      const channel = new MessageChannel();
+      channel.port1.onmessage = () => {
+        channel.port1.close();
+        channel.port2.close();
+        void fetch(url, { method: "POST", body: "late-empty-snapshot" }).catch(() => undefined);
+      };
+      channel.port2.postMessage(null);
+    }, `${fixtureExternalOrigin}/late-after-empty-snapshot`);
+    let lateNavigationStarted = false;
+    const lateNavigation = navigatePageAfterPendingPostFetches(page, (timeout) => {
+      lateNavigationStarted = true;
+      return page.reload({ timeout });
+    });
+    await expect.poll(() => lateAfterEmptySnapshotRouteStarted).toBe(true);
+    await scheduleLateRequest;
+    await lateAfterEmptySnapshotStarted.promise;
+    expect(lateNavigationStarted).toBe(false);
+    lateAfterEmptySnapshotRelease.resolve();
+    await lateNavigation;
+
+    await page.evaluate((url) => {
+      void fetch(url, { method: "POST", body: "failed" }).catch(() => undefined);
+    }, `${fixtureExternalOrigin}/failed-post`);
+    await expect.poll(() => capture.counts.request_failed).toBe(1);
+    await navigatePageAfterPendingPostFetches(page, (timeout) => page.reload({ timeout }));
+    expect(capture.counts.request_failed).toBe(1);
+    expect(capture.events).toContainEqual(expect.objectContaining({
+      kind: "request_failed",
+      method: "POST",
+      resource_type: "fetch",
+      route: "external",
+      origin_family: "other_external",
+      context_role: "player",
+      checkpoint: "ready_check",
+    }));
+  } finally {
+    postRelease.resolve();
+    latePostRelease.resolve();
+    lateAfterEmptySnapshotRelease.resolve();
+    pollRelease.resolve();
     await context.close();
   }
 });

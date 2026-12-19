@@ -278,11 +278,13 @@ verifies both and persists root-owned mode-0600 copies under
 
 Under the canonical release lock, C writes durable transaction state, closes
 the public Nginx gate and confirms that old workers have drained before
-quiescing or changing venvs, pointers or static files. This candidate has no
-app migrations; before any DB mutation, exactly one authenticated E head must
-equal exactly one P head. Missing, multiple or divergent heads fail closed. A
-future schema-changing release is blocked until a separate proof runs E
-against the target-migrated schema; a fresh baseline DB is not rollback proof. C starts
+quiescing or changing venvs, pointers or static files. The ec105 release adds
+no app migrations beyond revision `20261115_0056_admin_tournament_test_fixtures.py`,
+already present in its production baseline. Before any DB mutation, exactly
+one authenticated E head must equal exactly one P head. Missing, multiple or
+divergent heads fail closed. A future schema-changing release is blocked until
+a separate proof runs E against the target-migrated schema; a fresh baseline
+DB is not rollback proof. C starts
 the actual final API, web and worker with production configuration behind the
 closed gate, validates required timers, then stages and reloads the exact
 installed Nginx config while public access remains closed. Only a host-bound

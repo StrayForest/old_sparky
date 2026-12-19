@@ -1,12 +1,22 @@
-import type { BrowserContext } from "@playwright/test";
+import type { BrowserContext, Page, Request } from "@playwright/test";
 
 export const LIVE_USER_BROWSER_GATE_ATTACHMENT_NAME = "live-user-browser-gate-v3";
+export const LIVE_USER_PAGE_ACTION_TIMEOUT_MS = 15_000;
 
 const CSP_CONSOLE_PREFIX = "__platform_liveqa_csp_violation__:";
 const REPORT_ONLY_FRAME_ANCESTORS_WARNING =
   "The Content Security Policy directive 'frame-ancestors' is ignored when delivered in a report-only policy.";
 const MAX_EVENTS = 32;
 const MAX_COUNT = 255;
+const PAGE_POST_FETCH_STABLE_TURNS = 2;
+
+type PendingPagePostFetch = {
+  settled: Promise<void>;
+  resolve: () => void;
+};
+
+const pendingPagePostFetches = new WeakMap<Page, Map<Request, PendingPagePostFetch>>();
+const pagePostFetchGenerations = new WeakMap<Page, number>();
 
 export type LiveUserBrowserGateKind =
   | "csp_violation"
@@ -88,6 +98,96 @@ function record(
     return;
   }
   capture.events.push({ kind, phase: capture.phase, ...details });
+}
+
+function settlePagePostFetch(page: Page, request: Request) {
+  const pending = pendingPagePostFetches.get(page)?.get(request);
+  if (!pending) return;
+  pendingPagePostFetches.get(page)?.delete(request);
+  pagePostFetchGenerations.set(page, (pagePostFetchGenerations.get(page) ?? 0) + 1);
+  pending.resolve();
+}
+
+function trackPagePostFetches(page: Page) {
+  const pending = new Map<Request, PendingPagePostFetch>();
+  pendingPagePostFetches.set(page, pending);
+  page.on("request", (request) => {
+    if (request.method() !== "POST" || request.resourceType() !== "fetch") return;
+    let resolve!: () => void;
+    const settled = new Promise<void>((complete) => {
+      resolve = complete;
+    });
+    pending.set(request, { settled, resolve });
+    pagePostFetchGenerations.set(page, (pagePostFetchGenerations.get(page) ?? 0) + 1);
+  });
+  page.on("requestfinished", (request) => settlePagePostFetch(page, request));
+}
+
+async function waitForPendingPagePostFetches(page: Page, deadline: number) {
+  const pending = pendingPagePostFetches.get(page);
+  const timeoutMessage = "Page navigation readiness exceeded its bounded POST fetch wait.";
+  let stableEmptyTurns = 0;
+
+  const withinDeadline = async <T>(operation: Promise<T>): Promise<T> => {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new Error(timeoutMessage);
+    let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+    const timeout = new Promise<never>((_resolve, reject) => {
+      timeoutHandle = setTimeout(() => reject(new Error(timeoutMessage)), remaining);
+    });
+    try {
+      return await Promise.race([operation, timeout]);
+    } finally {
+      if (timeoutHandle !== null) clearTimeout(timeoutHandle);
+    }
+  };
+
+  while (Date.now() < deadline) {
+    const snapshot = pending ? [...pending.values()] : [];
+    if (snapshot.length > 0) {
+      await withinDeadline(Promise.all(snapshot.map((request) => request.settled)));
+      stableEmptyTurns = 0;
+      continue;
+    }
+
+    const generationBeforeTurn = pagePostFetchGenerations.get(page) ?? 0;
+    await withinDeadline(page.evaluate(async () => {
+      const nextBrowserTask = () => new Promise<void>((resolve) => {
+        const channel = new MessageChannel();
+        channel.port1.onmessage = () => {
+          channel.port1.close();
+          channel.port2.close();
+          resolve();
+        };
+        channel.port2.postMessage(null);
+      });
+      await nextBrowserTask();
+      await nextBrowserTask();
+    }));
+    const pendingAfterTurn = pending ? pending.size : 0;
+    const generationAfterTurn = pagePostFetchGenerations.get(page) ?? 0;
+    if (pendingAfterTurn === 0 && generationAfterTurn === generationBeforeTurn) {
+      stableEmptyTurns += 1;
+      if (stableEmptyTurns >= PAGE_POST_FETCH_STABLE_TURNS) return;
+    } else {
+      stableEmptyTurns = 0;
+    }
+  }
+  throw new Error(timeoutMessage);
+}
+
+/** Run a document navigation after the page's already-started POST fetches settle. */
+export async function navigatePageAfterPendingPostFetches<T>(
+  page: Page,
+  navigate: (timeoutMs: number) => Promise<T>,
+): Promise<T> {
+  const deadline = Date.now() + LIVE_USER_PAGE_ACTION_TIMEOUT_MS;
+  await waitForPendingPagePostFetches(page, deadline);
+  const remainingTimeoutMs = deadline - Date.now();
+  if (remainingTimeoutMs <= 0) {
+    throw new Error("Page navigation readiness exceeded its bounded POST fetch wait.");
+  }
+  return navigate(remainingTimeoutMs);
 }
 
 function safeDisposition(value: string): "enforce" | "report_only" | "unknown" {
@@ -196,6 +296,7 @@ export async function installLiveUserBrowserGate(
   });
 
   context.on("page", (page) => {
+    trackPagePostFetches(page);
     page.on("console", (message) => {
       const text = message.text();
       if (text.startsWith(CSP_CONSOLE_PREFIX)) {
@@ -257,7 +358,10 @@ export async function installLiveUserBrowserGate(
           isExpectedNextPrefetchAbort
           || isExpectedNavigationApiCancellation
           || isConfirmedMutationTeardown
-        ) return;
+        ) {
+          settlePagePostFetch(page, request);
+          return;
+        }
       } catch {
         route = "unknown";
       }
@@ -273,6 +377,7 @@ export async function installLiveUserBrowserGate(
         checkpoint: capture.checkpoint,
       });
       capture.failures.push(`${label}:request_failed`);
+      settlePagePostFetch(page, request);
     });
   });
 }

@@ -10,20 +10,17 @@ belong in the linked owner documents below.
 
 ## Live and pending state
 
-- Production `current` is source
-  `3d318f1f52e6f8b8bc0134d33690259881d620fe`, release
-  `gha-50394990144-1-3d318f1f52e6`; `previous` is source
-  `b79824db34b565c1a0ddb8de5f64fe1e7d11bc43`, release
-  `gha-50232966983-1-b79824db34b5`. The exact `50394990144/1` deployment
-  created and uploaded its mode-`deploy` receipt, then failed at
-  `Validate actual-deployment handoff outputs`; its success marker did not
-  complete and automatic post-deploy QA was skipped. The exact read-only
-  active-release verifier confirmed the current/previous identities, healthy
-  systemd and HTTP checks, no pending transaction, no write, and no attested
-  workflow conclusion. The GitHub run remains failed and earns no deploy-success
-  or QA credit. Before another production action, follow the runbook's
-  transaction, pointer, receipt and health checks. See the [incident-specific
-  baseline attribution](deployment-runbook.md#exact-3d-failed-handoff-baseline-attribution)
+- Production is deployed from source
+  `ec10540784e47c176ce9d0ade73fdd29567ef5c5`, release
+  `gha-50424074697-1-ec10540784e4`. The normal release sequence passed exact-SHA
+  Security `50422118378/1`, backup `50423668809/1` (artifact
+  `17281974179`), AUTO `50423631187`, host-predecessor proof and E/P sealing,
+  and Deploy production `50424074697/1`. The validated mode-`deploy` receipt
+  binds that run and source; `platform-production-deploy` is successful. The
+  earlier `3d318f1f` deployment attempt remains failed at handoff-output
+  validation and earns no deploy-success or QA credit. Its failure is not
+  rewritten by the later successful `ec105` release. See the
+  [incident-specific baseline attribution](deployment-runbook.md#exact-3d-failed-handoff-baseline-attribution)
   and [read-only active-release verification](read-only-production-readiness.md#post-deployment-active-release-verification).
 - The separately installed shared host-tools generation is
   `5bb288d96229b04415ebce99ecc2f91b137e5fb8`. The host-tools generation and
@@ -58,12 +55,22 @@ belong in the linked owner documents below.
 
 ## QA and cleanup gates
 
-- For source `3d318f1f`, deployment child `50394990144/1` failed after the
-  actual-deployment receipt upload because output validation failed; automatic
-  post-deploy QA did not run. Read-only host verification confirms the release
-  is active and healthy, but does not repair the GitHub conclusion or provide
-  QA credit. Follow the incident-specific attribution and active-release
-  verification procedures before assigning any further release or QA credit.
+- For source `ec10540784e47c176ce9d0ade73fdd29567ef5c5`, public live launch
+  sanity `50425699366` passed. Automatic UserQA parent `50425656298` and child
+  `50426256396/1` failed: the fixed `live-user-journey.spec.ts` desktop run
+  completed its one test and one attempt without timing out, but exited 1 with
+  `failure_origin=unclassified`. The bound v3 evidence locates the failed
+  assertion at `tests/smoke/live-user-journey.spec.ts:403:80`: one aborted
+  external Google Ads POST fetch from the player context was recorded at the
+  `ready_check` checkpoint; other browser-gate event counts were zero and API
+  failure evidence was unavailable. This narrows the symptom but does not
+  identify the action that caused the request to abort. Public/UserQA therefore
+  remains open and earns no pass credit. Runner SSH-material removal passed.
+  The exact QA state and browser gate are absent, but no cleanup-absence receipt
+  bound to this run's source, app, marker and gate exists, so database cleanup
+  remains unconfirmed. Post-success credential-file cleanup was not run. Follow
+  the [CSP/live QA runbook](csp-live-qa-runbook.md) and [post-UserQA cleanup
+  procedure](liveqa-post-userqa-cleanup.md) before further cleanup or QA work.
 - After successful roster provisioning, the deployed release includes
   automatic exact cleanup for a confirmed terminal Public failure and
   preserves the fixed browser-output protocol.

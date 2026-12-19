@@ -5,9 +5,11 @@ import path from "node:path";
 import LiveCountReporter from "../support/live-count-reporter.cjs";
 import {
   LIVE_USER_BROWSER_GATE_ATTACHMENT_NAME,
+  LIVE_USER_PAGE_ACTION_TIMEOUT_MS,
   createLiveUserBrowserGateCapture,
   installLiveUserBrowserGate,
   liveUserBrowserGateAttachment,
+  navigatePageAfterPendingPostFetches,
 } from "../support/live-user-browser-gate";
 import { validateLiveQaOrigin } from "../support/live-qa-origin";
 import { assertLiveQaChromiumSandbox } from "../support/live-qa-sandbox";
@@ -81,8 +83,8 @@ test("live player completes the accelerated tournament journey through visible c
   const authenticatedRosterContexts: import("@playwright/test").BrowserContext[] = [];
   const organizerContext = await browser.newContext();
   const playerContext = await browser.newContext();
-  organizerContext.setDefaultTimeout(15_000);
-  playerContext.setDefaultTimeout(15_000);
+  organizerContext.setDefaultTimeout(LIVE_USER_PAGE_ACTION_TIMEOUT_MS);
+  playerContext.setDefaultTimeout(LIVE_USER_PAGE_ACTION_TIMEOUT_MS);
   const browserGateCapture = createLiveUserBrowserGateCapture();
   const browserGateFailures = browserGateCapture.failures;
   const confirmedBrowserMutations = new Set<string>();
@@ -220,7 +222,10 @@ test("live player completes the accelerated tournament journey through visible c
     }
 
     browserGateCapture.checkpoint = "registration";
-    await playerPage.goto(`${origin}/tournaments`);
+    await navigatePageAfterPendingPostFetches(
+      playerPage,
+      (timeout) => playerPage.goto(`${origin}/tournaments`, { timeout }),
+    );
     await playerPage.getByLabel("Код приглашения").fill(invite.code);
     const normalizedInviteCode = invite.code.trim().toUpperCase();
     await expect(playerPage).toHaveURL(
@@ -234,7 +239,10 @@ test("live player completes the accelerated tournament journey through visible c
     browserGateCapture.checkpoint = "ready_check";
     await apiJson(organizerContext, "tournament_status", `/tournaments/${tournamentSlug}/status`, { status: "registration_closed" });
     await apiJson(organizerContext, "ready_check_start", `/tournaments/${tournamentSlug}/deadlock/ready-check/start`, undefined);
-    await playerPage.reload();
+    await navigatePageAfterPendingPostFetches(
+      playerPage,
+      (timeout) => playerPage.reload({ timeout }),
+    );
     await playerPage.getByRole("button", { name: "Подтвердить участие" }).click();
     await expect(playerPage.getByRole("button", { name: "Отменить подтверждение" })).toBeVisible();
     await screenshot(playerPage, testInfo, "04-ready-confirmed");
@@ -269,7 +277,10 @@ test("live player completes the accelerated tournament journey through visible c
     expect(bracketAfterLock.matches.some((match) => match.round_number === 1)).toBe(true);
 
     browserGateCapture.checkpoint = "bracket";
-    await playerPage.reload();
+    await navigatePageAfterPendingPostFetches(
+      playerPage,
+      (timeout) => playerPage.reload({ timeout }),
+    );
     await expect(playerPage.getByText("Моя команда", { exact: true })).toBeVisible();
     await Promise.all([
       organizerContext.addInitScript(() => { Math.random = () => 0; }),
@@ -281,8 +292,14 @@ test("live player completes the accelerated tournament journey through visible c
     // the deterministic clock used by the no-background-refresh assertion.
     await playerPage.clock.install();
     await Promise.all([
-      organizerPage.goto(bracketRoute),
-      playerPage.goto(bracketRoute),
+      navigatePageAfterPendingPostFetches(
+        organizerPage,
+        (timeout) => organizerPage.goto(bracketRoute, { timeout }),
+      ),
+      navigatePageAfterPendingPostFetches(
+        playerPage,
+        (timeout) => playerPage.goto(bracketRoute, { timeout }),
+      ),
     ]);
     await expect(playerPage.getByTestId("bracket-shell")).toBeVisible();
     await expect(organizerPage.getByTestId("bracket-shell")).toBeVisible();
@@ -296,7 +313,10 @@ test("live player completes the accelerated tournament journey through visible c
     // The schedule mutation advances the bracket revision. The player-page
     // refresh above intentionally checks manual refresh behavior, so reload
     // the organizer page before reporting against its revision-bound snapshot.
-    await organizerPage.reload();
+    await navigatePageAfterPendingPostFetches(
+      organizerPage,
+      (timeout) => organizerPage.reload({ timeout }),
+    );
     await expect(organizerPage.getByTestId("bracket-shell")).toBeVisible();
 
     const bracketBeforeScore = await apiJson<{
@@ -785,7 +805,10 @@ async function assertManualBracketRefresh(
     await playerPage.clock.runFor(2_000);
     expect(backgroundBracketRequests).toBe(0);
 
-    await playerPage.reload();
+    await navigatePageAfterPendingPostFetches(
+      playerPage,
+      (timeout) => playerPage.reload({ timeout }),
+    );
     await expect(playerPage.getByTestId("bracket-shell")).toBeVisible();
     const expectedScheduledAt = Date.parse(scheduledAt);
     await expect.poll(async () => (
