@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import tempfile
@@ -1280,18 +1281,50 @@ class PlatformReleaseSystemdStateTests(unittest.TestCase):
 
     def test_health_monitor_deploy_controller_has_read_only_admission_and_fresh_preopen_gate(self) -> None:
         deploy = (REPO_ROOT / "platform/tools/platform_release_deploy.sh").read_text(encoding="utf-8")
-        admission = deploy.split("run_health_monitor_admission() {", 1)[1].split("\n}", 1)[0]
-        preopen = deploy.split("run_health_monitor_preopen() {", 1)[1].split("\n}", 1)[0]
+        def shell_function_region(name: str, next_name: str) -> str:
+            start = deploy.index(f"{name}() {{")
+            end = deploy.index(f"\n{next_name}() {{", start)
+            return deploy[start:end]
+
+        def normalize_shell_continuations(source: str) -> str:
+            return " ".join(re.sub(r"\\[ \t]*\r?\n[ \t]*", " ", source).split())
+
+        admission = shell_function_region(
+            "run_health_monitor_admission", "run_health_monitor_preopen",
+        )
+        preopen = shell_function_region("run_health_monitor_preopen", "read_unit_state")
+        normalized_preopen = normalize_shell_continuations(preopen)
+        normalized_deploy = normalize_shell_continuations(deploy)
         self.assertIn("health-monitor-deploy-admission", admission)
         self.assertNotIn("systemctl start", admission)
         self.assertNotIn("run_bounded_command", admission)
         self.assertNotIn("reset-failed", admission)
-        self.assertIn(
-            'run_bounded_command "$HEALTH_MONITOR_RUN_TIMEOUT_SECONDS" \\\n    "$SYSTEMCTL_BIN" start deadlock-health-monitor.service',
-            preopen,
+        start_command = (
+            'run_bounded_command "$HEALTH_MONITOR_RUN_TIMEOUT_SECONDS" '
+            '"$SYSTEMCTL_BIN" start deadlock-health-monitor.service'
         )
+        baseline_command = (
+            'health-monitor-deploy-baseline --systemctl "$SYSTEMCTL_BIN" '
+            '--timeout "$HEALTH_MONITOR_PREOPEN_WAIT_SECONDS"'
+        )
+        verify_command = (
+            'verify-health-monitor-deploy-success --systemctl "$SYSTEMCTL_BIN" '
+            '--baseline "$baseline"'
+        )
+        self.assertEqual(normalized_preopen.count(start_command), 1)
+        self.assertEqual(normalized_preopen.count(baseline_command), 1)
+        self.assertEqual(normalized_preopen.count(verify_command), 1)
         self.assertEqual(
-            deploy.count('"$SYSTEMCTL_BIN" start deadlock-health-monitor.service'), 1,
+            normalized_deploy.count('"$SYSTEMCTL_BIN" start deadlock-health-monitor.service'),
+            1,
+        )
+        self.assertLess(
+            normalized_preopen.index(baseline_command),
+            normalized_preopen.index(start_command),
+        )
+        self.assertLess(
+            normalized_preopen.index(start_command),
+            normalized_preopen.index(verify_command),
         )
         self.assertNotIn("reset-failed deadlock-health-monitor.service", deploy)
         self.assertNotIn("restart deadlock-health-monitor.service", deploy)
@@ -1307,14 +1340,6 @@ class PlatformReleaseSystemdStateTests(unittest.TestCase):
         )
         self.assertIn('opened)\n      # A retry may resume after the gate opened', final_gate)
         self.assertIn("HEALTH_MONITOR_PREOPEN_WAIT_SECONDS=205", deploy)
-        self.assertIn(
-            'health-monitor-deploy-baseline --systemctl "$SYSTEMCTL_BIN" \\\n    --timeout "$HEALTH_MONITOR_PREOPEN_WAIT_SECONDS"',
-            preopen,
-        )
-        self.assertIn(
-            'verify-health-monitor-deploy-success --systemctl "$SYSTEMCTL_BIN" \\\n    --baseline "$baseline"',
-            preopen,
-        )
         self.assertIn("--timeout \"$HEALTH_MONITOR_RUN_TIMEOUT_SECONDS\"", preopen)
         self.assertIn("last_trigger_usec_monotonic", preopen)
         self.assertIn("next_elapse_usec_monotonic", preopen)

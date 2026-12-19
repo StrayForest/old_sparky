@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import tarfile
@@ -18,6 +19,7 @@ from tools import platform_candidate_acceptance_receipt as receipt
 from tools import platform_candidate_host_smoke as candidate_host_smoke
 from tools import platform_prepare_artifact_dir as prepare_artifact
 from tools import platform_release_transaction as transaction
+from tools import platform_release_systemd_state as systemd_state
 from tools import platform_workflow_input_guard as input_guard
 from tools import platform_nginx_public_gate as public_gate
 
@@ -529,7 +531,10 @@ class CandidateDeployLifecycleTests(unittest.TestCase):
         deploy = self.tools / "platform_release_deploy.sh"
         deploy_text = deploy.read_text(encoding="utf-8")
         systemctl = self.root / "systemctl-fixture"
-        deploy_text = deploy_text.replace('SYSTEMCTL_BIN="/usr/bin/systemctl"', f'SYSTEMCTL_BIN="{systemctl}"')
+        deploy_text = deploy_text.replace(
+            'SYSTEMCTL_BIN="/usr/bin/systemctl"',
+            f"SYSTEMCTL_BIN={shlex.quote(str(systemctl))}",
+        )
         deploy_text = deploy_text.replace("/usr/bin/curl", str(self.root / "curl-fixture"))
         deploy.write_text(deploy_text, encoding="utf-8")
         deploy.chmod(0o755)
@@ -538,13 +543,14 @@ class CandidateDeployLifecycleTests(unittest.TestCase):
             path.write_text(source, encoding="utf-8")
             path.chmod(0o755)
 
-        write_executable(systemctl, """#!/usr/bin/env python3
-import json, os, sys, time
+        systemctl_source = """#!/usr/bin/env python3
+import json, sys, time
 from pathlib import Path
-state_path = Path(os.environ['PLATFORM_TEST_SERVICE_STATE'])
+state_path = Path(__SERVICE_STATE_PATH__)
+event_path = Path(__EVENT_LOG_PATH__)
 state = json.loads(state_path.read_text())
 args = sys.argv[1:]
-with open(os.environ['PLATFORM_TEST_EVENT_LOG'], 'a') as out: out.write('systemd:' + ' '.join(args) + '\\n')
+with event_path.open('a', encoding='ascii') as out: out.write('systemd:' + ' '.join(args) + '\\n')
 if args and args[0] == 'list-jobs':
     print('No jobs running.')
     raise SystemExit(0)
@@ -605,7 +611,13 @@ for unit in units:
     elif op == 'disable': state['enabled'][unit] = False
 state_path.write_text(json.dumps(state))
 raise SystemExit(status)
-""")
+"""
+        for marker, fixture_path in (
+            ("__SERVICE_STATE_PATH__", service_state),
+            ("__EVENT_LOG_PATH__", events),
+        ):
+            systemctl_source = systemctl_source.replace(marker, repr(str(fixture_path)))
+        write_executable(systemctl, systemctl_source)
         write_executable(self.root / "curl-fixture", """#!/usr/bin/env bash
 printf 'ready\\n' >> "$PLATFORM_TEST_EVENT_LOG"
 exit 0
@@ -1117,11 +1129,12 @@ with open(os.environ['PLATFORM_TEST_EVENT_LOG'],'a') as out: out.write(event+'\\
                 "NextElapseUSecMonotonic": str(health_started + 3_600_000_000) + "us",
             },
         }), encoding="ascii")
-        systemctl.write_text("""#!/usr/bin/env python3
-import json, os, sys, time
+        systemctl_source = """#!/usr/bin/env python3
+import json, sys, time
 from pathlib import Path
-calls = Path(os.environ['PLATFORM_TEST_SYSTEMCTL_CALLS'])
-health_path = Path(os.environ['PLATFORM_TEST_HEALTH_STATE'])
+calls = Path(__SYSTEMCTL_CALLS_PATH__)
+health_path = Path(__HEALTH_STATE_PATH__)
+event_path = Path(__EVENT_LOG_PATH__)
 args = sys.argv[1:]
 with calls.open('a', encoding='ascii') as stream:
     stream.write(' '.join(args) + '\\n')
@@ -1183,9 +1196,18 @@ if args[:2] == ['start', 'deadlock-health-monitor.service']:
         'ExecMainExitTimestampMonotonic': str(started + 1000),
     })
     health_path.write_text(json.dumps(health, sort_keys=True))
+    with event_path.open('a', encoding='ascii') as stream:
+        stream.write('health-start\\n')
     raise SystemExit(0)
 raise SystemExit(0)
-""", encoding="ascii")
+"""
+        for marker, fixture_path in (
+            ("__SYSTEMCTL_CALLS_PATH__", systemctl_calls),
+            ("__HEALTH_STATE_PATH__", health_state),
+            ("__EVENT_LOG_PATH__", events),
+        ):
+            systemctl_source = systemctl_source.replace(marker, repr(str(fixture_path)))
+        systemctl.write_text(systemctl_source, encoding="ascii")
         systemctl.chmod(0o755)
         deploy = self.tools / "platform_release_deploy.sh"
         deploy_text = deploy.read_text(encoding="utf-8")
@@ -1193,7 +1215,7 @@ raise SystemExit(0)
         deploy.write_text(
             deploy_text.replace(
                 'SYSTEMCTL_BIN="/usr/bin/systemctl"',
-                f'SYSTEMCTL_BIN="{systemctl}"',
+                f"SYSTEMCTL_BIN={shlex.quote(str(systemctl))}",
                 1,
             ),
             encoding="utf-8",
@@ -1214,18 +1236,30 @@ raise SystemExit(0)
             {
                 **self._environment(),
                 "PLATFORM_TEST_EVENT_LOG": str(events),
-                "PLATFORM_TEST_SYSTEMCTL_CALLS": str(systemctl_calls),
-                "PLATFORM_TEST_HEALTH_STATE": str(health_state),
             },
             resume=True,
         )
         self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
-        self.assertEqual(events.read_text(encoding="ascii").splitlines(), ["open", "edge-monitor"])
+        self.assertEqual(
+            events.read_text(encoding="ascii").splitlines(),
+            ["health-start", "open", "edge-monitor"],
+        )
         systemctl_commands = systemctl_calls.read_text(encoding="ascii").splitlines()
         self.assertEqual(
             systemctl_commands.count("start deadlock-health-monitor.service"), 1,
             systemctl_commands,
         )
+        self.assertIn(
+            "show --all deadlock-health-monitor.service --no-pager --property="
+            + ",".join(systemd_state.HEALTH_MONITOR_PROPERTIES),
+            systemctl_commands,
+        )
+        self.assertIn(
+            "show --all deadlock-health-monitor.timer --no-pager --property="
+            + ",".join(systemd_state.HEALTH_MONITOR_TIMER_PROPERTIES),
+            systemctl_commands,
+        )
+        self.assertIn("list-jobs --no-pager --all", systemctl_commands)
         self.assertIn(
             f"RELEASE_EDGE_MONITOR schema=1 status=failed release_slug={self.target_slug} source_sha={self.target_sha}",
             resumed.stdout.splitlines(),

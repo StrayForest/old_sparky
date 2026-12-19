@@ -1505,6 +1505,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
                     "deadlock-worker": "inactive",
                     "deadlock-web": "active",
                     "deadlock-cloudflare-ips.timer": "active",
+                    "deadlock-health-monitor.timer": "active",
                     "deadlock-cloudflare-ips.service": "inactive",
                 }
             )
@@ -1605,6 +1606,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
                     "deadlock-worker": "inactive",
                     "deadlock-web": "active",
                     "deadlock-cloudflare-ips.timer": "active",
+                    "deadlock-health-monitor.timer": "active",
                     "deadlock-cloudflare-ips.service": "inactive",
                 },
             )
@@ -8045,6 +8047,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
                 "deadlock-worker": "inactive",
                 "deadlock-web": "active",
                 "deadlock-cloudflare-ips.timer": "inactive",
+                "deadlock-health-monitor.timer": "active",
                 "deadlock-cloudflare-ips.service": "inactive",
             }
         )
@@ -8076,11 +8079,16 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         self.assertTrue((self.shared / STATE_NAME).exists())
         self.assertEqual(self.state_phase(), "quiesce-pending")
         self.assertFalse((self.shared / ".release-quiesce.json").exists())
-        self.assertTrue(
-            all(
-                value == "inactive"
-                for value in json.loads((self.root / "systemd-state.json").read_text()).values()
-            )
+        self.assertEqual(
+            json.loads((self.root / "systemd-state.json").read_text()),
+            {
+                "deadlock-api": "inactive",
+                "deadlock-worker": "inactive",
+                "deadlock-web": "inactive",
+                "deadlock-cloudflare-ips.timer": "inactive",
+                "deadlock-health-monitor.timer": "active",
+                "deadlock-cloudflare-ips.service": "inactive",
+            },
         )
 
         self.prepare_wrapper_cache_purge(current)
