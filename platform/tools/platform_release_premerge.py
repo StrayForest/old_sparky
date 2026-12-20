@@ -35,6 +35,8 @@ SECURITY_CONTEXT = "platform-security-build"
 COMMON_ROOT = Path("/root/old_sparky/.git/oldsparky-release-prepush")
 MANIFEST_NAME = "manifest.json"
 TRUSTED_TOOLS_RELATIVE = Path("trusted/platform/tools")
+TRUSTED_PROVENANCE_MODULE_NAME = "_oldsparky_trusted_platform_tools.platform_workflow_provenance"
+TRUSTED_PROVENANCE_IMPORT_NAME = "platform_workflow_provenance"
 REF_PATH = "repos/StrayForest/old_sparky/git/ref/heads/dev"
 REF_LIMIT = 64 * 1024
 PR_LIMIT = 512 * 1024
@@ -305,19 +307,69 @@ def _trusted_compatibility_module(common_root: Path) -> ModuleType:
 def _load_trusted_candidate(common_root: Path) -> tuple[ModuleType, ModuleType]:
     tools = common_root / TRUSTED_TOOLS_RELATIVE
     candidate_path = tools / "platform_host_tools_candidate.py"
-    source = _read_regular(candidate_path, maximum=2 * 1024 * 1024, owner=0, group=0)
     module_name = "_trusted_release_host_tools_candidate"
+    provenance_path = tools / "platform_workflow_provenance.py"
+    if any(
+        name in sys.modules
+        for name in (
+            module_name,
+            TRUSTED_PROVENANCE_MODULE_NAME,
+            TRUSTED_PROVENANCE_IMPORT_NAME,
+        )
+    ):
+        raise PremergeError("trusted_security_validator_load_failed")
+
     module = ModuleType(module_name)
     module.__file__ = str(candidate_path)
     module.__package__ = ""
-    sys.modules[module_name] = module
+    provenance: ModuleType | None = None
     try:
+        source = _read_regular(candidate_path, maximum=2 * 1024 * 1024, owner=0, group=0)
+        provenance_source = _read_regular(
+            provenance_path,
+            maximum=2 * 1024 * 1024,
+            owner=0,
+            group=0,
+        )
+        trusted_provenance_path = provenance_path.resolve(strict=True)
+        provenance = ModuleType(TRUSTED_PROVENANCE_MODULE_NAME)
+        provenance.__file__ = str(provenance_path)
+        provenance.__package__ = ""
+        sys.modules[TRUSTED_PROVENANCE_MODULE_NAME] = provenance
+        exec(
+            compile(provenance_source, str(provenance_path), "exec", dont_inherit=True),
+            provenance.__dict__,
+        )
+
+        # The trusted candidate classifier's script-mode import uses this
+        # top-level name. Bind it to the module compiled from the root-owned
+        # installed file so import resolution cannot search another path.
+        sys.modules[TRUSTED_PROVENANCE_IMPORT_NAME] = provenance
+        sys.modules[module_name] = module
         exec(compile(source, str(candidate_path), "exec", dont_inherit=True), module.__dict__)
-        provenance = sys.modules["_oldsparky_trusted_platform_tools.platform_workflow_provenance"]
+        if (
+            sys.modules.get(module_name) is not module
+            or sys.modules.get(TRUSTED_PROVENANCE_MODULE_NAME) is not provenance
+            or sys.modules.get(TRUSTED_PROVENANCE_IMPORT_NAME) is not provenance
+            or Path(provenance.__file__).resolve(strict=True) != trusted_provenance_path
+        ):
+            raise PremergeError("trusted_security_validator_load_failed")
+        classifier = getattr(module, "classifier", None)
+        if not isinstance(classifier, ModuleType) or any(
+            getattr(getattr(classifier, name, None), "__globals__", None)
+            is not provenance.__dict__
+            for name in ("parse_run_id", "validate_security_marker")
+        ):
+            raise PremergeError("trusted_security_validator_load_failed")
     except Exception as exc:
-        sys.modules.pop(module_name, None)
+        if isinstance(exc, PremergeError):
+            raise
         raise PremergeError("trusted_security_validator_load_failed") from exc
-    if not isinstance(provenance, ModuleType):
+    finally:
+        sys.modules.pop(module_name, None)
+        sys.modules.pop(TRUSTED_PROVENANCE_IMPORT_NAME, None)
+        sys.modules.pop(TRUSTED_PROVENANCE_MODULE_NAME, None)
+    if provenance is None:
         raise PremergeError("trusted_security_validator_load_failed")
     return module, provenance
 

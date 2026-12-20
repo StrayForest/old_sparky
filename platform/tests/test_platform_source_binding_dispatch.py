@@ -1008,6 +1008,108 @@ class SourceBindingDispatchTests(unittest.TestCase):
                     group=os.getegid(),
                 )
 
+    def test_premerge_candidate_loads_only_the_pinned_provenance_in_isolated_process(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            common = Path(temporary) / "oldsparky-release-prepush"
+            common.mkdir(mode=0o700)
+            tools = common / "trusted/platform/tools"
+            tools.mkdir(parents=True, mode=0o700)
+            installed_premerge = common / "platform_release_premerge.py"
+            installed_premerge.write_bytes(
+                (PLATFORM_ROOT / "tools/platform_release_premerge.py").read_bytes()
+            )
+            installed_premerge.chmod(0o444)
+            for name in (
+                "platform_host_tools_candidate.py",
+                "platform_host_tools_bundle.py",
+                "platform_ci_classifier.py",
+                "platform_workflow_provenance.py",
+            ):
+                installed = tools / name
+                installed.write_bytes((PLATFORM_ROOT / "tools" / name).read_bytes())
+                installed.chmod(0o444)
+
+            isolated_loader = r"""
+import importlib.util
+import os
+from pathlib import Path
+import sys
+from types import ModuleType
+
+helper_path = Path(sys.argv[1])
+common_root = Path(sys.argv[2])
+spec = importlib.util.spec_from_file_location("installed_premerge", helper_path)
+assert spec is not None and spec.loader is not None
+helper = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = helper
+spec.loader.exec_module(helper)
+
+strict_read_regular = helper._read_regular
+def fixture_read_regular(path, *, maximum, owner, group):
+    return strict_read_regular(
+        path,
+        maximum=maximum,
+        owner=os.geteuid(),
+        group=os.getegid(),
+    )
+
+helper._read_regular = fixture_read_regular
+expected_path = common_root / "trusted/platform/tools/platform_workflow_provenance.py"
+starting_path = sys.path[:]
+for _ in range(2):
+    candidate, provenance = helper._load_trusted_candidate(common_root)
+    assert Path(provenance.__file__).resolve() == expected_path.resolve()
+    assert candidate.classifier.parse_run_id.__globals__ is provenance.__dict__
+    assert candidate.classifier.validate_security_marker.__globals__ is provenance.__dict__
+    assert sys.path == starting_path
+    assert "_trusted_release_host_tools_candidate" not in sys.modules
+    assert helper.TRUSTED_PROVENANCE_MODULE_NAME not in sys.modules
+    assert helper.TRUSTED_PROVENANCE_IMPORT_NAME not in sys.modules
+
+candidate_path = common_root / "trusted/platform/tools/platform_host_tools_candidate.py"
+candidate_path.chmod(0o644)
+candidate_path.write_bytes(b"not valid Python")
+candidate_path.chmod(0o444)
+try:
+    helper._load_trusted_candidate(common_root)
+except helper.PremergeError as exc:
+    assert str(exc) == "trusted_security_validator_load_failed"
+else:
+    raise AssertionError("invalid trusted candidate source was accepted")
+assert "_trusted_release_host_tools_candidate" not in sys.modules
+assert helper.TRUSTED_PROVENANCE_MODULE_NAME not in sys.modules
+assert helper.TRUSTED_PROVENANCE_IMPORT_NAME not in sys.modules
+
+wrong = ModuleType("platform_workflow_provenance")
+wrong.__file__ = "/untrusted/platform_workflow_provenance.py"
+sys.modules[helper.TRUSTED_PROVENANCE_IMPORT_NAME] = wrong
+try:
+    helper._load_trusted_candidate(common_root)
+except helper.PremergeError as exc:
+    assert str(exc) == "trusted_security_validator_load_failed"
+else:
+    raise AssertionError("conflicting provenance module was accepted")
+assert sys.modules[helper.TRUSTED_PROVENANCE_IMPORT_NAME] is wrong
+assert helper.TRUSTED_PROVENANCE_MODULE_NAME not in sys.modules
+assert "_trusted_release_host_tools_candidate" not in sys.modules
+"""
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    "-c",
+                    isolated_loader,
+                    str(installed_premerge),
+                    str(common),
+                ],
+                cwd=temporary,
+                capture_output=True,
+                check=False,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_premerge_security_run_binds_source_head_e_separately_from_tested_merge_m(self) -> None:
         base_sha = "a" * 40
         source_sha = "b" * 40

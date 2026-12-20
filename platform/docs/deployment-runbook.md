@@ -17,22 +17,10 @@ Use this document for the normal immutable release path. CSP mode changes and pr
      --pull-request '<PR_NUMBER>' --candidate-sha '<PR_HEAD_SHA>'
    ```
 
-   Read-only mode uses installed `/usr/bin/gh` for bounded API reads. It checks
-   the installed pin/validator, current `dev`, open PR, exact **E**/**B**/**M**
-   graph, successful Security attempt/status, classifier, route, gates and
-   jobs. PR code stays data-only. Require `status=ready`, exact **E**/**M**,
-   successful Security and `github_write_performed=false`. The pre-push hook
-   binds the ticket's `dev` base to the remote's actual old SHA and the pushed
-   candidate, then runs the bounded compatibility probe; a matching
-   archive-retention companion may be absent/pending, but ambiguity refuses.
-   Keep this probe read-only; `--merge` refuses because the merge API cannot
-   atomically bind the reviewed base SHA. Use the guarded exact-base fast-forward
-   after review; never retry ambiguous merges or use an admin bypass.
-   Pre-merge and pre-push check metadata and bounded host compatibility only;
-   neither executes candidate code or tests. The exact-SHA `Platform security
-   and build` result is the full-suite authority consumed by AUTO. Require it
-   once for the target; do not duplicate it locally or rerun it without changed
-   inputs.
+   Read-only mode uses `/usr/bin/gh` for bounded API reads. It checks the installed pin/validator, current `dev`, open PR, exact **E**/**B**/**M** graph, successful Security attempt/status, classifier, route, gates and jobs. PR code stays data-only. Require `status=ready`, exact **E**/**M**, successful Security and `github_write_performed=false`.
+   The pre-push hook binds the ticket's `dev` base to the remote old SHA and pushed candidate, then runs the bounded compatibility probe. A missing/pending matching archive-retention companion is allowed; ambiguity refuses. Keep this probe read-only; `--merge` refuses because the merge API cannot atomically bind the reviewed base SHA. Use the guarded exact-base fast-forward after review; never retry ambiguous merges or use an admin bypass.
+   If pre-merge reports `trusted_security_validator_load_failed`, stop. Verify installed files against the reviewed source SHA and manifest, repair and reinstall only through the documented procedure, then rerun this exact-PR/exact-head check. Never patch installed files manually or proceed on failure.
+   Pre-merge and pre-push check metadata and bounded host compatibility only; neither executes candidate code or tests. The exact-SHA `Platform security and build` result is the full-suite authority consumed by AUTO. Require it once for the target; do not duplicate locally or rerun without changed inputs.
 2. Start from a clean reviewed commit; release metadata records its exact GitHub target SHA.
 3. For release-sensitive source, publish to `dev` with the root-owned
    `--publish` command in the [release pre-push procedure](development-guide.md#release-pre-push-publication).
