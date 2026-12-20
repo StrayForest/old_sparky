@@ -20,6 +20,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from tools import platform_candidate_acceptance_receipt as receipt
+from tools import platform_candidate_baseline as candidate_baseline
 from tools import platform_candidate_host_smoke as host_smoke
 from tools import platform_nginx_public_gate as public_gate
 from tools import platform_release_systemd_state as systemd_state
@@ -77,27 +78,6 @@ def _candidate_receipt() -> dict[str, object]:
 
 def _bytes(value: dict[str, object]) -> bytes:
     return (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
-
-
-def _database_binding_sha256(
-    *, workflow_run_id: str, workflow_run_attempt: str, job_id: str,
-    postgres_service_id_sha256: str, database_name: str,
-    database_schema: str, database_oid: int,
-) -> str:
-    binding = {
-        "schema": "platformdb-test-binding-v1",
-        "workflow_run_id": workflow_run_id,
-        "workflow_run_attempt": workflow_run_attempt,
-        "job_id": job_id,
-        "postgres_service_id_sha256": postgres_service_id_sha256,
-        "database_name": database_name,
-        "database_schema": database_schema,
-        "database_oid": database_oid,
-    }
-    canonical = json.dumps(
-        binding, ensure_ascii=True, allow_nan=False, sort_keys=True, separators=(",", ":")
-    ).encode("ascii")
-    return hashlib.sha256(canonical).hexdigest()
 
 
 def _workflow_receipt_artifact_digest_normalizer() -> tuple[Callable[..., str], str]:
@@ -201,7 +181,7 @@ def _baseline_compatibility_v2_fixture() -> tuple[
     }
     database_oid = 16384
     postgres_service_id_sha256 = "a" * 64
-    binding = _database_binding_sha256(
+    binding = candidate_baseline.compute_database_binding_sha256(
         workflow_run_id="3000", workflow_run_attempt="1",
         job_id="baseline-candidate-acceptance",
         postgres_service_id_sha256=postgres_service_id_sha256,
@@ -1692,7 +1672,7 @@ class CandidateAcceptanceReceiptTests(unittest.TestCase):
 
                 bad_oid = copy.deepcopy(compatibility)
                 bad_oid["runtime"]["database_oid"] += 1
-                bad_oid["runtime"]["database_binding_sha256"] = _database_binding_sha256(
+                bad_oid["runtime"]["database_binding_sha256"] = candidate_baseline.compute_database_binding_sha256(
                     workflow_run_id="3000", workflow_run_attempt="1",
                     job_id="baseline-candidate-acceptance",
                     postgres_service_id_sha256=bad_oid["runtime"]["postgres_service_id_sha256"],
@@ -1949,7 +1929,7 @@ class CandidateAcceptanceReceiptTests(unittest.TestCase):
         attempt_runtime = attempt_compatibility["runtime"]
         self.assertIsInstance(attempt_runtime, dict)
         attempt_runtime["workflow_run_attempt"] = "2"
-        attempt_runtime["database_binding_sha256"] = _database_binding_sha256(
+        attempt_runtime["database_binding_sha256"] = candidate_baseline.compute_database_binding_sha256(
             workflow_run_id=str(attempt_runtime["workflow_run_id"]), workflow_run_attempt="2",
             job_id=str(attempt_runtime["job_id"]),
             postgres_service_id_sha256=str(attempt_runtime["postgres_service_id_sha256"]),
