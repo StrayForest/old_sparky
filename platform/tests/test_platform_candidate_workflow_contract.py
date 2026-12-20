@@ -5106,6 +5106,23 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
         self.assertIn("_database_state_binding(post_migration_state, binding_context)", runtime)
         self.assertIn("_write_private_json(args.runtime_proof_output, runtime_proof)", runtime)
 
+        acceptance = runner_source.split("def run_acceptance", 1)[1].split(
+            "\ndef run_baseline_runtime_compatibility", 1
+        )[0]
+        self.assertLess(
+            acceptance.index("if all_candidate_processes_empty and fixture_state_closed:"),
+            acceptance.rindex("_remove_candidate_workspace(root, expected_identity=root_identity)"),
+        )
+        self.assertIn('getattr(shutil.rmtree, "avoids_symlink_attacks", False)', runner_source)
+        self.assertIn("os.fchmod(descriptor, mode | stat.S_IWUSR)", runner_source)
+        self.assertIn('relative_parent not in {Path("."), Path("candidate")}', runner_source)
+        self.assertIn('SLUG_RE.fullmatch(name[:-len(suffix)])', runner_source)
+        self.assertNotIn("shutil.rmtree(root, ignore_errors=True)", acceptance)
+        self.assertLess(
+            runtime.index("second = run_acceptance("),
+            runtime.rindex("_remove_candidate_workspace(runtime_root, expected_identity=runtime_root_identity)"),
+        )
+
     def test_baseline_compatibility_and_acceptance_share_one_verified_artifact(self) -> None:
         baseline = _job_block(self.source, "baseline-candidate-acceptance")
         self.assertIn("platform_candidate_baseline.py", baseline)
