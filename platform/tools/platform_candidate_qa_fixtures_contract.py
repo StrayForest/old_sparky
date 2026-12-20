@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import os
 import json
 import tempfile
@@ -191,6 +192,97 @@ class CandidateQaFixtureInputContractTests(unittest.TestCase):
             fixtures._identity_digest({"database": "platformdb_candidate", "schema": "platform"}),
             fixtures._identity_digest({"schema": "platform", "database": "platformdb_candidate"}),
         )
+
+    def test_user_seed_and_audit_cleanup_use_columns_shared_with_baseline(self) -> None:
+        from sqlalchemy import insert
+        from sqlalchemy.dialects import postgresql
+
+        from python_packages.platform_infra.models import User
+
+        values = fixtures._candidate_user_insert_values(
+            user_id="candidate-user",
+            email="candidate@example.com",
+            display_name="Candidate",
+            email_verified_at=fixtures.datetime(2026, 1, 1, tzinfo=fixtures.UTC),
+        )
+        shared_user_columns = {
+            "id",
+            "email",
+            "display_name",
+            "status",
+            "email_verified_at",
+            "public_tournament_credits",
+            "private_tournament_credits",
+        }
+        self.assertEqual(set(values), shared_user_columns)
+        statement = insert(User.__table__).values(values)
+        sql = str(statement.compile(dialect=postgresql.dialect()))
+        for column in shared_user_columns:
+            self.assertIn(column, sql)
+        for post_baseline_column in (
+            "tournament_ban_reason",
+            "tournament_banned_at",
+            "tournament_banned_by_user_id",
+        ):
+            self.assertNotIn(post_baseline_column, sql)
+
+        fixture_tree = ast.parse(Path(fixtures.__file__).read_text(encoding="utf-8"))
+        prepare = next(
+            node
+            for node in fixture_tree.body
+            if isinstance(node, ast.AsyncFunctionDef) and node.name == "prepare"
+        )
+        prepare_user_columns = {
+            node.attr
+            for node in ast.walk(prepare)
+            if isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "User"
+        }
+        self.assertEqual(prepare_user_columns, {"id", "email", "__table__"})
+        user_insert_calls = []
+        for node in ast.walk(prepare):
+            if not (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "session"
+                and node.func.attr == "execute"
+                and len(node.args) == 1
+            ):
+                continue
+            values_call = node.args[0]
+            if not (
+                isinstance(values_call, ast.Call)
+                and isinstance(values_call.func, ast.Attribute)
+                and values_call.func.attr == "values"
+                and isinstance(values_call.func.value, ast.Call)
+                and isinstance(values_call.func.value.func, ast.Name)
+                and values_call.func.value.func.id == "insert"
+                and len(values_call.func.value.args) == 1
+                and ast.unparse(values_call.func.value.args[0]) == "User.__table__"
+                and len(values_call.args) == 1
+                and isinstance(values_call.args[0], ast.Call)
+                and isinstance(values_call.args[0].func, ast.Name)
+                and values_call.args[0].func.id == "_candidate_user_insert_values"
+            ):
+                continue
+            user_insert_calls.append(node)
+        self.assertEqual(len(user_insert_calls), 1)
+
+        cleanup = next(
+            node
+            for node in fixture_tree.body
+            if isinstance(node, ast.AsyncFunctionDef) and node.name == "cleanup"
+        )
+        cleanup_audit_columns = {
+            node.attr
+            for node in ast.walk(cleanup)
+            if isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "AuditLog"
+        }
+        self.assertEqual(cleanup_audit_columns, {"actor_user_id", "subject_id"})
 
     def test_candidate_profile_roles_match_backend_allowlist_and_update_bounds(self) -> None:
         from apps.platform_api.app.api.schemas import DeadlockProfileUpdateRequest
