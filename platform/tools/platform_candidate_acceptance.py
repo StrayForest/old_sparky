@@ -1284,7 +1284,10 @@ def _canonical_json_sha256(payload: dict[str, Any]) -> str:
 
 class CandidateGateway(ThreadingHTTPServer):
     daemon_threads = True
-    allow_reuse_address = False
+    # The compatibility gate serves E twice in one job on this fixed port.
+    # Permit reuse after a prior connection on this local port enters TIME_WAIT;
+    # an active listener still fails bind and cannot be displaced.
+    allow_reuse_address = True
 
     def __init__(
         self,
@@ -1870,11 +1873,48 @@ def _database_state_binding(state: dict[str, Any], context: dict[str, str]) -> s
 
 def _safe_candidate_error_line(error: Exception) -> str:
     if not isinstance(error, CandidateError):
-        return "candidate-acceptance: failed stage=candidate_acceptance reason=unexpected_error"
+        # Keep unexpected diagnostics to a fixed class enum; never emit the
+        # exception class name, message, path, or stack.
+        if isinstance(error, json.JSONDecodeError):
+            error_class = "json_error"
+        elif isinstance(error, subprocess.SubprocessError):
+            error_class = "subprocess_error"
+        elif isinstance(error, OSError):
+            error_class = "os_error"
+        else:
+            error_class = "other_error"
+        line = (
+            "candidate-acceptance: failed stage=candidate_acceptance "
+            f"reason=unexpected_error error_class={error_class}"
+        )
+        if getattr(error, "cleanup_failed", False) or getattr(error, "candidate_cleanup_failed", False):
+            line += " cleanup=cleanup_failed"
+        return line
     line = f"candidate-acceptance: failed stage={error.stage_code} reason={error.reason_code}"
     if getattr(error, "cleanup_failed", False):
         line += " cleanup=cleanup_failed"
     return line
+
+
+def _remove_candidate_workspace(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return False
+        if path.exists():
+            shutil.rmtree(path)
+        return not path.exists()
+    except Exception:
+        return False
+
+
+def _mark_candidate_cleanup_failure(error: BaseException) -> None:
+    if isinstance(error, CandidateError):
+        error.cleanup_failed = True
+        return
+    try:
+        setattr(error, "candidate_cleanup_failed", True)
+    except (AttributeError, TypeError):
+        pass
 
 
 def _stage_default_failure_reason(stage: str) -> str:
@@ -2147,7 +2187,7 @@ def run_acceptance(
         runner_temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
         root = Path(tempfile.mkdtemp(prefix=".candidate-acceptance-work-", dir=runner_temp))
         os.chmod(root, 0o700)
-    except (KeyError, OSError, RuntimeError) as exc:
+    except Exception as exc:
         raise CandidateError(
             "candidate runner temporary storage is unavailable",
             stage_code="candidate_artifact",
@@ -2556,7 +2596,7 @@ def run_acceptance(
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 subprocess.run(["sudo", "-n", "update-ca-certificates"], check=True, timeout=30,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            except (FileNotFoundError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            except (OSError, subprocess.SubprocessError):
                 cleanup_errors.append("candidate CA cleanup failed")
         if not browser_process_state["process_group_empty"]:
             cleanup_errors.append("candidate browser processes did not exit; sandbox helper retained")
@@ -2569,7 +2609,8 @@ def run_acceptance(
                 cleanup_errors.append("candidate Chromium sandbox helper cleanup failed")
         fixture_state_closed = not fixture_setup_started or fixture_cleanup_complete
         if all_candidate_processes_empty and fixture_state_closed:
-            shutil.rmtree(root, ignore_errors=True)
+            if not _remove_candidate_workspace(root):
+                cleanup_errors.append("candidate acceptance workspace cleanup failed")
         else:
             cleanup_errors.append("candidate acceptance workspace retained until process and fixture cleanup are proven")
         if cleanup_errors:
@@ -2673,6 +2714,7 @@ def run_baseline_runtime_compatibility(args: argparse.Namespace) -> None:
             stage_code="database_migration",
             reason_code="migration_head_mismatch",
         )
+    runtime_root: Path | None = None
     try:
         runner_temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
         proof_parent = args.runtime_proof_output.parent.resolve(strict=True)
@@ -2688,33 +2730,50 @@ def run_baseline_runtime_compatibility(args: argparse.Namespace) -> None:
     except CandidateError:
         raise
     except (KeyError, OSError, RuntimeError) as exc:
+        error = CandidateError(
+            "baseline runtime compatibility workspace is unavailable",
+            stage_code="candidate_artifact",
+            reason_code="artifact_staging_failed",
+        )
+        if runtime_root is not None and not _remove_candidate_workspace(runtime_root):
+            error.cleanup_failed = True
+        raise error from exc
+    if runtime_root is None:
         raise CandidateError(
             "baseline runtime compatibility workspace is unavailable",
             stage_code="candidate_artifact",
             reason_code="artifact_staging_failed",
-        ) from exc
+        )
     if (
         not args.runtime_proof_output.is_absolute()
         or args.runtime_proof_output.exists()
         or args.runtime_proof_output.is_symlink()
     ):
-        shutil.rmtree(runtime_root, ignore_errors=True)
-        raise CandidateError(
+        error = CandidateError(
             "baseline runtime proof output must be absolute and fresh",
             stage_code="candidate_report",
             reason_code="report_invalid",
         )
+        if not _remove_candidate_workspace(runtime_root):
+            error.cleanup_failed = True
+        raise error
     postgres_service_id = os.environ.get("PLATFORM_CANDIDATE_POSTGRES_SERVICE_ID", "")
-    _candidate_postgres_server_address(postgres_service_id)
-    binding_context = _database_binding_context(args, postgres_service_id)
-    setup_env = {
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-        "HOME": str(runtime_root),
-        "LANG": "C.UTF-8",
-        "LC_ALL": "C.UTF-8",
-    }
+    try:
+        _candidate_postgres_server_address(postgres_service_id)
+        binding_context = _database_binding_context(args, postgres_service_id)
+        setup_env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(runtime_root),
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8",
+        }
+    except BaseException as exc:
+        if not _remove_candidate_workspace(runtime_root):
+            _mark_candidate_cleanup_failure(exc)
+        raise
     candidate: Path | None = None
     candidate_venv: Path | None = None
+    primary_error: BaseException | None = None
     try:
         candidate, candidate_venv, candidate_heads = _stage_compatibility_candidate(
             args, staging_root=runtime_root, env=setup_env,
@@ -2873,15 +2932,19 @@ def run_baseline_runtime_compatibility(args: argparse.Namespace) -> None:
             "test_counts": {"total": 10, "passed": 10, "failed": 0, "skipped": 0},
         }
         _write_private_json(args.runtime_proof_output, runtime_proof)
+    except BaseException as exc:
+        primary_error = exc
+        raise
     finally:
-        if runtime_root.exists() and not runtime_root.is_symlink():
-            shutil.rmtree(runtime_root)
-        if runtime_root.exists():
-            raise CandidateError(
-                "baseline runtime compatibility workspace cleanup failed",
-                stage_code="candidate_cleanup",
-                reason_code="cleanup_failed",
-            )
+        if not _remove_candidate_workspace(runtime_root):
+            if primary_error is not None:
+                _mark_candidate_cleanup_failure(primary_error)
+            else:
+                raise CandidateError(
+                    "baseline runtime compatibility workspace cleanup failed",
+                    stage_code="candidate_cleanup",
+                    reason_code="cleanup_failed",
+                )
 
 
 def main() -> int:
@@ -2955,6 +3018,9 @@ def main() -> int:
             run_acceptance(args)
         return 0
     except (CandidateError, OSError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
+        print(_safe_candidate_error_line(exc), file=sys.stderr)
+        return 1
+    except Exception as exc:
         print(_safe_candidate_error_line(exc), file=sys.stderr)
         return 1
 
