@@ -2,9 +2,10 @@
 """Validate and serialize workflow values crossing the production SSH boundary.
 
 Production workflow entry points accept values from ``workflow_dispatch``.
-This module is intentionally dependency-free so the runner's system Python and
-the production system Python can apply the same closed-world parser.  It never
-prints a rejected value: callers receive only a stable error class.
+This module uses only the standard library and the fixed sibling candidate
+receipt validator so the runner and production host apply the same closed-world
+receipt contract. It never prints a rejected value: callers receive only a
+stable error class.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import stat
 import sys
 import tempfile
@@ -108,32 +110,12 @@ CANDIDATE_GATE_KEYS = frozenset({
     "receipt_artifact_digest", "workflow_run_id", "workflow_run_attempt",
     "archive_origin",
 })
-BASELINE_COMPATIBILITY_KEYS = frozenset({
-    "schema_version", "kind", "status", "baseline", "candidate", "alembic", "checks",
-})
-BASELINE_COMPATIBILITY_IDENTITY_KEYS = frozenset({
-    "source_sha", "release_slug", "artifact_sha256", "release_json_sha256",
-    "outer_artifact_id", "outer_artifact_digest", "run_id", "run_attempt",
-})
-BASELINE_COMPATIBILITY_ALEMBIC_KEYS = frozenset({
-    "baseline_head", "candidate_head", "baseline_revisions_sha256",
-    "candidate_revisions_sha256", "revision_count",
-})
 BASELINE_COMPATIBILITY_CHECKS = {
     "authenticated_archive_metadata": "passed",
     "release_manifest_identity": "passed",
     "single_alembic_head": "passed",
     "exact_revision_inventory": "passed",
 }
-CANDIDATE_RECEIPT_KEYS = frozenset({
-    "schema_version", "kind", "status", "source_sha", "release_slug",
-    "artifact_sha256", "outer_artifact_id", "outer_artifact_digest",
-    "workflow_run_id", "workflow_run_attempt", "classifier_run_id",
-    "classifier_run_attempt", "security_provenance_digest",
-    "baseline_runtime_proof_digest", "public_source_id",
-    "public_fixture_manifest_sha256", "journey_report_sha256",
-    "cleanup_receipt_sha256", "journeys", "test_counts", "checks",
-})
 ARTIFACT_REMOTE_DIR_RE = re.compile(
     r"^/tmp/old-sparky-platform-artifact-[1-9][0-9]{0,31}-[1-9][0-9]{0,31}$"
 )
@@ -176,6 +158,26 @@ class WorkflowInputError(ValueError):
 
 def _invalid() -> WorkflowInputError:
     return WorkflowInputError("workflow input is invalid")
+
+
+_CANDIDATE_RECEIPT_VALIDATOR: Any = None
+
+
+def _candidate_receipt_validator() -> Any:
+    """Load the pinned sibling's shared pure receipt validator once."""
+    global _CANDIDATE_RECEIPT_VALIDATOR
+    if _CANDIDATE_RECEIPT_VALIDATOR is None:
+        path = Path(__file__).resolve().with_name("platform_candidate_acceptance_receipt.py")
+        try:
+            namespace = runpy.run_path(str(path))
+        except (OSError, RuntimeError, SyntaxError):
+            raise _invalid() from None
+        validator = namespace.get("validate_receipt")
+        compatibility_validator = namespace.get("validate_baseline_compatibility_value")
+        if not callable(validator) or not callable(compatibility_validator):
+            raise _invalid()
+        _CANDIDATE_RECEIPT_VALIDATOR = (validator, compatibility_validator)
+    return _CANDIDATE_RECEIPT_VALIDATOR
 
 
 class _WorkflowInputArgumentParser(argparse.ArgumentParser):
@@ -1076,6 +1078,7 @@ def validate_deployment_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
             workflow_run_attempt=workflow_run_attempt,
             security_provenance_digest=security_digest,
             baseline_runtime_proof_digest=baseline_proof_digest,
+            allow_database_binding=True,
         )
         if (
             payload[baseline_gate_key]["archive_origin"]["release_json_sha256"]
@@ -1087,7 +1090,17 @@ def validate_deployment_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
             payload.get(compatibility_digest_key),
             baseline_archive=result[baseline_gate_key]["archive_origin"],
             candidate_archive=result[candidate_gate_key]["archive_origin"],
+            baseline_acceptance_receipt=result[baseline_gate_key]["receipt"],
+            baseline_acceptance_receipt_sha256=result[baseline_gate_key]["receipt_sha256"],
+            candidate_acceptance_receipt=result[candidate_gate_key]["receipt"],
         )
+        if (
+            (compatibility["schema_version"] == 1
+             and result[baseline_gate_key]["receipt"].get("schema_version") != 1)
+            or (compatibility["schema_version"] == 2
+                and result[candidate_gate_key]["receipt"].get("schema_version") != 1)
+        ):
+            raise _invalid()
         result[compatibility_receipt_key] = compatibility
         result[compatibility_digest_key] = compatibility_digest
         result[security_digest_key] = security_digest
@@ -1202,6 +1215,7 @@ def validate_candidate_gate_envelope(
     workflow_run_attempt: str,
     security_provenance_digest: str,
     baseline_runtime_proof_digest: str,
+    allow_database_binding: bool = False,
 ) -> dict[str, Any]:
     """Validate one exact receipt transport envelope and its archive origin."""
 
@@ -1210,7 +1224,6 @@ def validate_candidate_gate_envelope(
     if type(payload.get("schema_version")) is not int or payload.get("schema_version") != 1:
         raise _invalid()
     receipt = _require_mapping(payload.get("receipt"))
-    _require_exact_keys(receipt, CANDIDATE_RECEIPT_KEYS)
     receipt_sha256 = _require_string(payload, "receipt_sha256")
     receipt_artifact_id = _validate_run_id(payload.get("receipt_artifact_id"))
     receipt_artifact_digest = _require_string(payload, "receipt_artifact_digest")
@@ -1261,30 +1274,33 @@ def validate_candidate_gate_envelope(
         raise _invalid() from None
     if hashlib.sha256(receipt_bytes).hexdigest() != receipt_sha256:
         raise _invalid()
-    receipt_bindings = {
+    receipt_validator, _ = _candidate_receipt_validator()
+    expected_receipt = {
         "source_sha": archive_source_sha,
         "release_slug": archive_slug,
-        "artifact_sha256": archive_sha256,
+        "archive_sha256": archive_sha256,
         "outer_artifact_id": outer_artifact_id,
         "outer_artifact_digest": outer_artifact_digest,
+        "archive_origin_run_id": archive_run_id,
+        "archive_origin_run_attempt": archive_run_attempt,
         "workflow_run_id": gate_workflow_run_id,
         "workflow_run_attempt": gate_workflow_run_attempt,
         "classifier_run_id": classifier_run_id,
         "classifier_run_attempt": classifier_run_attempt,
-        "security_provenance_digest": None if security_provenance_digest == "none" else security_provenance_digest,
-        "baseline_runtime_proof_digest": None if baseline_runtime_proof_digest == "none" else baseline_runtime_proof_digest,
+        "security_provenance_digest": security_provenance_digest,
+        "baseline_proof_digest": baseline_runtime_proof_digest,
+        "candidate_receipt_sha256": receipt_sha256,
     }
-    if (
-        type(receipt.get("schema_version")) is not int
-        or receipt.get("schema_version") != 1
-        or receipt.get("kind") != "platform-candidate-acceptance"
-        or receipt.get("status") != "passed"
-        or any(receipt.get(key) != expected for key, expected in receipt_bindings.items())
-    ):
-        raise _invalid()
+    try:
+        validated_receipt = receipt_validator(
+            receipt_bytes, expected=expected_receipt,
+            allow_database_binding=allow_database_binding,
+        )
+    except (ValueError, TypeError):
+        raise _invalid() from None
     return {
         "schema_version": 1,
-        "receipt": dict(receipt),
+        "receipt": validated_receipt,
         "receipt_sha256": receipt_sha256,
         "receipt_artifact_id": receipt_artifact_id,
         "receipt_artifact_digest": receipt_artifact_digest,
@@ -1309,71 +1325,23 @@ def validate_baseline_compatibility_receipt(
     *,
     baseline_archive: Mapping[str, Any],
     candidate_archive: Mapping[str, Any],
+    baseline_acceptance_receipt: Mapping[str, Any] | None = None,
+    baseline_acceptance_receipt_sha256: str | None = None,
+    candidate_acceptance_receipt: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any], str]:
-    """Validate the immutable E-to-P schema compatibility proof."""
+    """Validate the shared immutable E-to-P compatibility receipt contract."""
     value = _require_mapping(value)
-    _require_exact_keys(value, BASELINE_COMPATIBILITY_KEYS)
-    if type(value.get("schema_version")) is not int or value.get("schema_version") != 1:
-        raise _invalid()
-    if value.get("kind") != "platform-candidate-baseline-compatibility" or value.get("status") != "passed":
-        raise _invalid()
-
-    def identity(raw: object, expected: Mapping[str, Any]) -> dict[str, str]:
-        item = _require_mapping(raw)
-        _require_exact_keys(item, BASELINE_COMPATIBILITY_IDENTITY_KEYS)
-        result: dict[str, str] = {}
-        for field in ("source_sha", "release_slug", "artifact_sha256", "release_json_sha256", "outer_artifact_id", "outer_artifact_digest", "run_id", "run_attempt"):
-            result[field] = _require_string(item, field)
-        slug = result["release_slug"]
-        match = re.fullmatch(r"gha-([1-9][0-9]{0,31})-([1-9][0-9]{0,31})-([0-9a-f]{12})", slug)
-        if (
-            SHA_RE.fullmatch(result["source_sha"]) is None
-            or HEX_DIGEST_RE.fullmatch(result["artifact_sha256"]) is None
-            or HEX_DIGEST_RE.fullmatch(result["release_json_sha256"]) is None
-            or re.fullmatch(r"sha256:[0-9a-f]{64}", result["outer_artifact_digest"]) is None
-            or match is None or match.group(1) != result["run_id"]
-            or match.group(2) != result["run_attempt"]
-            or match.group(3) != result["source_sha"][:12]
-            or result != {key: str(expected.get(key)) for key in BASELINE_COMPATIBILITY_IDENTITY_KEYS}
-        ):
-            raise _invalid()
-        if _validate_run_id(item.get("outer_artifact_id")) != result["outer_artifact_id"]:
-            raise _invalid()
-        for field in ("run_id", "run_attempt"):
-            if _validate_run_id(item.get(field)) != result[field]:
-                raise _invalid()
-        return result
-
-    identity(value.get("baseline"), baseline_archive)
-    identity(value.get("candidate"), candidate_archive)
-    alembic = _require_mapping(value.get("alembic"))
-    _require_exact_keys(alembic, BASELINE_COMPATIBILITY_ALEMBIC_KEYS)
-    baseline_head = _require_string(alembic, "baseline_head")
-    candidate_head = _require_string(alembic, "candidate_head")
-    if (
-        not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", baseline_head)
-        or baseline_head != candidate_head
-        or HEX_DIGEST_RE.fullmatch(_require_string(alembic, "baseline_revisions_sha256")) is None
-        or alembic.get("baseline_revisions_sha256") != alembic.get("candidate_revisions_sha256")
-        or HEX_DIGEST_RE.fullmatch(_require_string(alembic, "candidate_revisions_sha256")) is None
-        or type(alembic.get("revision_count")) is not int
-        or alembic["revision_count"] < 0
-    ):
-        raise _invalid()
-    checks = _require_mapping(value.get("checks"))
-    _require_exact_keys(checks, set(BASELINE_COMPATIBILITY_CHECKS))
-    if checks != BASELINE_COMPATIBILITY_CHECKS:
-        raise _invalid()
-    digest = _require_string({"digest": receipt_sha256}, "digest")
-    if HEX_DIGEST_RE.fullmatch(digest) is None:
-        raise _invalid()
-    canonical = (
-        json.dumps(value, ensure_ascii=True, allow_nan=False, sort_keys=True, separators=(",", ":"))
-        + "\n"
-    ).encode("ascii")
-    if hashlib.sha256(canonical).hexdigest() != digest:
-        raise _invalid()
-    return dict(value), digest
+    validator = _candidate_receipt_validator()[1]
+    try:
+        return validator(
+            dict(value), receipt_sha256,
+            baseline=dict(baseline_archive), candidate=dict(candidate_archive),
+            baseline_receipt=dict(baseline_acceptance_receipt) if baseline_acceptance_receipt is not None else None,
+            baseline_receipt_sha256=baseline_acceptance_receipt_sha256,
+            candidate_receipt=dict(candidate_acceptance_receipt) if candidate_acceptance_receipt is not None else None,
+        )
+    except (ValueError, TypeError):
+        raise _invalid() from None
 
 
 def validate_host_tools_payload(payload: Mapping[str, Any]) -> dict[str, str]:

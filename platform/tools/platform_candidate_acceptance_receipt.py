@@ -42,6 +42,7 @@ INCIDENT_P_RECORDED_UNIT_CONFIG_SHA256 = "60340eaf8b124be7e071251bc54b2b97955db1
 INCIDENT_P_CURRENT_STABLE_UNIT_CONFIG_POLICY = "stable-config-v2"
 INCIDENT_P_CURRENT_STABLE_UNIT_CONFIG_SHA256 = "d9f28bafd37c4a5abbf8e74fdb4aa00159a41c072450cb8f86f88c3eeb4b1c69"
 MAX_RECEIPT_BYTES = 1_000_000
+MAX_COMPATIBILITY_REVISION_COUNT = 200_000
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 DECIMAL_RE = re.compile(r"^[1-9][0-9]{0,31}$")
@@ -54,6 +55,9 @@ EXPECTED_KEYS = frozenset({
     "baseline_runtime_proof_digest", "public_source_id",
     "public_fixture_manifest_sha256", "journey_report_sha256",
     "cleanup_receipt_sha256", "journeys", "test_counts", "checks",
+})
+EXPECTED_KEYS_WITH_DATABASE_BINDING = EXPECTED_KEYS | frozenset({
+    "database_oid", "database_binding_sha256",
 })
 PUBLIC_JOURNEYS = (
     "candidate:artifact-identity",
@@ -144,7 +148,9 @@ def _validate_expected(expected: dict[str, str]) -> None:
         _stop("candidate_expected_receipt_digest_invalid")
 
 
-def validate_receipt(raw: bytes, *, expected: dict[str, str]) -> dict[str, Any]:
+def validate_receipt(
+    raw: bytes, *, expected: dict[str, Any], allow_database_binding: bool = False,
+) -> dict[str, Any]:
     """Validate exact candidate gate bytes against dispatcher-owned identity."""
     if not isinstance(raw, bytes) or not raw or len(raw) > MAX_RECEIPT_BYTES:
         _stop("candidate_receipt_size_invalid")
@@ -156,12 +162,15 @@ def validate_receipt(raw: bytes, *, expected: dict[str, str]) -> dict[str, Any]:
         raise
     except (UnicodeError, json.JSONDecodeError):
         _stop("candidate_receipt_json_invalid")
-    if not isinstance(value, dict) or set(value) != EXPECTED_KEYS:
+    if not isinstance(value, dict):
         _stop("candidate_receipt_fields_invalid")
     if _json_bytes(value) != raw:
         _stop("candidate_receipt_encoding_invalid")
-    if type(value.get("schema_version")) is not int or value["schema_version"] != 1:
+    if type(value.get("schema_version")) is not int or value["schema_version"] not in {1, 2}:
         _stop("candidate_receipt_schema_invalid")
+    expected_keys = EXPECTED_KEYS if value["schema_version"] == 1 else EXPECTED_KEYS_WITH_DATABASE_BINDING
+    if set(value) != expected_keys or (value["schema_version"] == 2 and not allow_database_binding):
+        _stop("candidate_receipt_fields_invalid")
     if value.get("kind") != "platform-candidate-acceptance" or value.get("status") != "passed":
         _stop("candidate_receipt_status_invalid")
 
@@ -195,6 +204,19 @@ def validate_receipt(raw: bytes, *, expected: dict[str, str]) -> dict[str, Any]:
             _stop("candidate_receipt_content_digest_invalid")
     if hashlib.sha256(raw).hexdigest() != expected["candidate_receipt_sha256"]:
         _stop("candidate_receipt_artifact_digest_binding_invalid")
+    if value["schema_version"] == 2:
+        database_oid = value.get("database_oid")
+        database_binding_sha256 = value.get("database_binding_sha256")
+        if (
+            type(database_oid) is not int or not 1 <= database_oid <= 0xFFFFFFFF
+            or not _is_sha256(database_binding_sha256)
+            or ("database_oid" in expected and database_oid != expected["database_oid"])
+            or (
+                "database_binding_sha256" in expected
+                and database_binding_sha256 != expected["database_binding_sha256"]
+            )
+        ):
+            _stop("candidate_receipt_database_binding_invalid")
     if value.get("public_source_id") != PUBLIC_SOURCE:
         _stop("candidate_receipt_public_source_invalid")
     if value.get("journeys") != list(EXPECTED_JOURNEYS):
@@ -424,12 +446,216 @@ def verify_and_store_bytes(*, app_dir: Path, raw: bytes, expected: dict[str, str
 
 
 BASELINE_COMPATIBILITY_KEYS = frozenset({"schema_version", "kind", "status", "baseline", "candidate", "alembic", "checks"})
+BASELINE_COMPATIBILITY_V2_KEYS = BASELINE_COMPATIBILITY_KEYS | frozenset({"runtime_proof_sha256", "runtime"})
 COMPATIBILITY_IDENTITY_KEYS = frozenset({"source_sha", "release_slug", "artifact_sha256", "release_json_sha256", "outer_artifact_id", "outer_artifact_digest", "run_id", "run_attempt"})
 COMPATIBILITY_ALEMBIC_KEYS = frozenset({"baseline_head", "candidate_head", "baseline_revisions_sha256", "candidate_revisions_sha256", "revision_count"})
+COMPATIBILITY_ALEMBIC_V2_KEYS = COMPATIBILITY_ALEMBIC_KEYS | frozenset({"candidate_revision_count", "added_revision"})
+COMPATIBILITY_ADDED_REVISION_KEYS = frozenset({"revision", "down_revision", "path", "sha256"})
+COMPATIBILITY_RUNTIME_KEYS = frozenset({
+    "schema_version", "kind", "status", "workflow_run_id", "workflow_run_attempt", "job_id",
+    "database_name", "database_schema", "database_oid", "postgres_service_id_sha256",
+    "database_binding_sha256", "baseline_acceptance_receipt_sha256", "baseline_source_sha",
+    "baseline_archive_sha256", "baseline_head", "pre_migration_head", "candidate_source_sha",
+    "candidate_archive_sha256", "candidate_head", "post_migration_head",
+    "candidate_migration_receipt_sha256", "post_migration_acceptance_receipt_sha256",
+    "journey_report_sha256", "cleanup_receipt_sha256", "journeys", "test_counts",
+})
 COMPATIBILITY_CHECKS = {
     "authenticated_archive_metadata": "passed", "release_manifest_identity": "passed",
     "single_alembic_head": "passed", "exact_revision_inventory": "passed",
 }
+COMPATIBILITY_V2_CHECKS = {
+    "authenticated_archive_metadata": "passed", "release_manifest_identity": "passed",
+    "single_alembic_head": "passed", "unchanged_baseline_revision_prefix": "passed",
+    "single_direct_candidate_child": "passed", "candidate_migration_applied": "passed",
+    "baseline_runtime_on_candidate_schema": "passed", "fixture_cleanup": "passed",
+}
+RUNTIME_TEST_COUNTS = {"total": 10, "passed": 10, "failed": 0, "skipped": 0}
+
+
+def _validate_compatibility_identity(raw: object, expected: dict[str, str]) -> None:
+    if not isinstance(raw, dict) or set(raw) != COMPATIBILITY_IDENTITY_KEYS:
+        _stop("baseline_compatibility_identity_invalid")
+    slug = raw.get("release_slug")
+    match = SLUG_RE.fullmatch(slug) if isinstance(slug, str) else None
+    if (
+        any(type(raw.get(field)) is not str for field in COMPATIBILITY_IDENTITY_KEYS)
+        or raw != expected or match is None
+        or match.group(1) != raw.get("run_id")
+        or match.group(2) != raw.get("run_attempt")
+        or match.group(3) != raw.get("source_sha", "")[:12]
+        or not SHA_RE.fullmatch(raw.get("source_sha", ""))
+        or not HEX_RE.fullmatch(raw.get("artifact_sha256", ""))
+        or not HEX_RE.fullmatch(raw.get("release_json_sha256", ""))
+        or not re.fullmatch(r"[1-9][0-9]{0,31}", raw.get("outer_artifact_id", ""))
+        or not re.fullmatch(r"sha256:[0-9a-f]{64}", raw.get("outer_artifact_digest", ""))
+    ):
+        _stop("baseline_compatibility_identity_binding_invalid")
+
+
+def validate_baseline_compatibility_value(
+    value: dict[str, Any], receipt_sha256: object, *,
+    baseline: dict[str, str], candidate: dict[str, str],
+    baseline_receipt: dict[str, Any] | None = None,
+    baseline_receipt_sha256: str | None = None,
+    candidate_receipt: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], str]:
+    """Validate the single canonical E-to-P compatibility receipt contract."""
+    if not isinstance(value, dict):
+        _stop("baseline_compatibility_receipt_schema_invalid")
+    schema_version = value.get("schema_version")
+    expected_keys = BASELINE_COMPATIBILITY_KEYS if schema_version == 1 else BASELINE_COMPATIBILITY_V2_KEYS
+    if (
+        type(schema_version) is not int or schema_version not in {1, 2}
+        or set(value) != expected_keys
+        or value.get("kind") != "platform-candidate-baseline-compatibility"
+        or value.get("status") != "passed"
+    ):
+        _stop("baseline_compatibility_receipt_schema_invalid")
+    if not isinstance(receipt_sha256, str) or not HEX_RE.fullmatch(receipt_sha256):
+        _stop("baseline_compatibility_receipt_size_or_digest_invalid")
+    if hashlib.sha256(_json_bytes(value)).hexdigest() != receipt_sha256:
+        _stop("baseline_compatibility_receipt_digest_invalid")
+    _validate_compatibility_identity(value.get("baseline"), baseline)
+    _validate_compatibility_identity(value.get("candidate"), candidate)
+    if schema_version == 2 and any(
+        baseline[field] == candidate[field]
+        for field in ("source_sha", "release_slug", "artifact_sha256", "release_json_sha256",
+                      "outer_artifact_id", "outer_artifact_digest")
+    ):
+        _stop("baseline_compatibility_archive_independence_invalid")
+
+    alembic = value.get("alembic")
+    expected_alembic_keys = COMPATIBILITY_ALEMBIC_KEYS if schema_version == 1 else COMPATIBILITY_ALEMBIC_V2_KEYS
+    if not isinstance(alembic, dict) or set(alembic) != expected_alembic_keys:
+        _stop("baseline_compatibility_alembic_schema_invalid")
+    baseline_head = alembic.get("baseline_head")
+    candidate_head = alembic.get("candidate_head")
+    if (
+        not isinstance(baseline_head, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", baseline_head)
+        or not isinstance(candidate_head, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", candidate_head)
+        or not _is_sha256(alembic.get("baseline_revisions_sha256"))
+        or not _is_sha256(alembic.get("candidate_revisions_sha256"))
+        or type(alembic.get("revision_count")) is not int or alembic["revision_count"] < 0
+    ):
+        _stop("baseline_compatibility_alembic_binding_invalid")
+
+    if schema_version == 1:
+        if (
+            baseline_head != candidate_head
+            or alembic["baseline_revisions_sha256"] != alembic["candidate_revisions_sha256"]
+        ):
+            _stop("baseline_compatibility_alembic_binding_invalid")
+        checks = value.get("checks")
+        if not isinstance(checks, dict) or set(checks) != set(COMPATIBILITY_CHECKS) or checks != COMPATIBILITY_CHECKS:
+            _stop("baseline_compatibility_checks_invalid")
+        return dict(value), receipt_sha256
+
+    if (
+        baseline_head == candidate_head
+        or alembic["baseline_revisions_sha256"] == alembic["candidate_revisions_sha256"]
+        or alembic["revision_count"] < 1
+        or type(alembic.get("candidate_revision_count")) is not int
+        or alembic["candidate_revision_count"] != alembic["revision_count"] + 1
+        or alembic["candidate_revision_count"] > MAX_COMPATIBILITY_REVISION_COUNT
+    ):
+        _stop("baseline_compatibility_alembic_binding_invalid")
+    added = alembic.get("added_revision")
+    if (
+        not isinstance(added, dict) or set(added) != COMPATIBILITY_ADDED_REVISION_KEYS
+        or added.get("revision") != candidate_head
+        or added.get("down_revision") != [baseline_head]
+        or type(added.get("revision")) is not str
+        or not isinstance(added.get("path"), str)
+        or re.fullmatch(r"alembic/versions/[A-Za-z0-9][A-Za-z0-9_.-]{0,254}\.py", added["path"]) is None
+        or not _is_sha256(added.get("sha256"))
+    ):
+        _stop("baseline_compatibility_direct_child_invalid")
+
+    runtime = value.get("runtime")
+    if not isinstance(runtime, dict) or set(runtime) != COMPATIBILITY_RUNTIME_KEYS:
+        _stop("baseline_compatibility_runtime_schema_invalid")
+    if (
+        type(runtime.get("schema_version")) is not int or runtime["schema_version"] != 1
+        or runtime.get("kind") != "platform-candidate-baseline-runtime-compatibility"
+        or runtime.get("status") != "passed"
+        or runtime.get("job_id") != "baseline-candidate-acceptance"
+        or runtime.get("database_name") != "platformdb_test"
+        or runtime.get("database_schema") != "platform"
+        or type(runtime.get("database_oid")) is not int or not 1 <= runtime["database_oid"] <= 0xFFFFFFFF
+    ):
+        _stop("baseline_compatibility_runtime_binding_invalid")
+    for field in ("workflow_run_id", "workflow_run_attempt"):
+        if type(runtime.get(field)) is not str or not DECIMAL_RE.fullmatch(runtime[field]):
+            _stop("baseline_compatibility_runtime_binding_invalid")
+    for field in (
+        "postgres_service_id_sha256", "database_binding_sha256", "baseline_acceptance_receipt_sha256",
+        "baseline_archive_sha256", "candidate_archive_sha256", "candidate_migration_receipt_sha256",
+        "post_migration_acceptance_receipt_sha256", "journey_report_sha256", "cleanup_receipt_sha256",
+    ):
+        if not _is_sha256(runtime.get(field)):
+            _stop("baseline_compatibility_runtime_digest_invalid")
+    for field in ("baseline_source_sha", "candidate_source_sha"):
+        source_sha = runtime.get(field)
+        if not isinstance(source_sha, str) or not SHA_RE.fullmatch(source_sha):
+            _stop("baseline_compatibility_runtime_identity_invalid")
+    if (
+        runtime["baseline_source_sha"] != baseline["source_sha"]
+        or runtime["baseline_archive_sha256"] != baseline["artifact_sha256"]
+        or runtime["candidate_source_sha"] != candidate["source_sha"]
+        or runtime["candidate_archive_sha256"] != candidate["artifact_sha256"]
+        or runtime.get("baseline_head") != baseline_head
+        or runtime.get("pre_migration_head") != baseline_head
+        or runtime.get("candidate_head") != candidate_head
+        or runtime.get("post_migration_head") != candidate_head
+    ):
+        _stop("baseline_compatibility_runtime_identity_invalid")
+
+    binding_raw = json.dumps({
+        "schema": "platformdb-test-binding-v1",
+        "workflow_run_id": runtime["workflow_run_id"],
+        "workflow_run_attempt": runtime["workflow_run_attempt"],
+        "job_id": runtime["job_id"],
+        "postgres_service_id_sha256": runtime["postgres_service_id_sha256"],
+        "database_name": runtime["database_name"],
+        "database_schema": runtime["database_schema"],
+        "database_oid": runtime["database_oid"],
+    }, ensure_ascii=True, allow_nan=False, sort_keys=True, separators=(",", ":")).encode("ascii")
+    if hashlib.sha256(binding_raw).hexdigest() != runtime["database_binding_sha256"]:
+        _stop("baseline_compatibility_database_binding_invalid")
+    if (
+        baseline_receipt is None or baseline_receipt_sha256 != runtime["baseline_acceptance_receipt_sha256"]
+        or type(baseline_receipt.get("schema_version")) is not int
+        or baseline_receipt.get("schema_version") != 2
+        or baseline_receipt.get("database_oid") != runtime["database_oid"]
+        or baseline_receipt.get("database_binding_sha256") != runtime["database_binding_sha256"]
+        or baseline_receipt.get("source_sha") != baseline["source_sha"]
+        or baseline_receipt.get("artifact_sha256") != baseline["artifact_sha256"]
+        or baseline_receipt.get("workflow_run_id") != runtime["workflow_run_id"]
+        or baseline_receipt.get("workflow_run_attempt") != runtime["workflow_run_attempt"]
+    ):
+        _stop("baseline_compatibility_baseline_receipt_binding_invalid")
+    if candidate_receipt is not None and (
+        candidate_receipt.get("schema_version") != 1
+        or candidate_receipt.get("workflow_run_id") != runtime["workflow_run_id"]
+        or candidate_receipt.get("workflow_run_attempt") != runtime["workflow_run_attempt"]
+    ):
+        _stop("baseline_compatibility_candidate_receipt_binding_invalid")
+    if runtime.get("journeys") != list(EXPECTED_JOURNEYS):
+        _stop("baseline_compatibility_runtime_journey_coverage_invalid")
+    counts = runtime.get("test_counts")
+    if (
+        not isinstance(counts, dict) or set(counts) != set(RUNTIME_TEST_COUNTS)
+        or any(type(counts.get(key)) is not int for key in RUNTIME_TEST_COUNTS)
+        or counts != RUNTIME_TEST_COUNTS
+    ):
+        _stop("baseline_compatibility_runtime_test_counts_invalid")
+    if hashlib.sha256(_json_bytes(runtime)).hexdigest() != value.get("runtime_proof_sha256"):
+        _stop("baseline_compatibility_runtime_proof_digest_invalid")
+    checks = value.get("checks")
+    if not isinstance(checks, dict) or set(checks) != set(COMPATIBILITY_V2_CHECKS) or checks != COMPATIBILITY_V2_CHECKS:
+        _stop("baseline_compatibility_checks_invalid")
+    return dict(value), receipt_sha256
 
 
 def verify_and_store_baseline_compatibility(*, app_dir: Path, raw: bytes,
@@ -437,56 +663,72 @@ def verify_and_store_baseline_compatibility(*, app_dir: Path, raw: bytes,
                                             baseline: dict[str, str],
                                             candidate: dict[str, str],
                                             persist: bool = True) -> dict[str, str]:
-    """Persist the authenticated, exact E-to-P schema compatibility proof."""
+    """Persist the authenticated E-to-P schema compatibility proof."""
     if os.geteuid() != 0 or app_dir != APP_DIR:
         _stop("baseline_compatibility_store_authority_invalid")
     if len(raw) > MAX_RECEIPT_BYTES or not raw or not HEX_RE.fullmatch(receipt_sha256):
         _stop("baseline_compatibility_receipt_size_or_digest_invalid")
     value = _strict_json(raw, "baseline_compatibility_receipt_json_invalid")
+    if not isinstance(value, dict):
+        _stop("baseline_compatibility_receipt_schema_invalid")
     if _json_bytes(value) != raw or hashlib.sha256(raw).hexdigest() != receipt_sha256:
         _stop("baseline_compatibility_receipt_digest_invalid")
-    if (
-        set(value) != BASELINE_COMPATIBILITY_KEYS
-        or type(value.get("schema_version")) is not int or value.get("schema_version") != 1
-        or value.get("kind") != "platform-candidate-baseline-compatibility"
-        or value.get("status") != "passed"
-    ):
-        _stop("baseline_compatibility_receipt_schema_invalid")
-    for key, expected in (("baseline", baseline), ("candidate", candidate)):
-        identity = value.get(key)
-        if not isinstance(identity, dict) or set(identity) != COMPATIBILITY_IDENTITY_KEYS:
-            _stop("baseline_compatibility_identity_invalid")
-        slug = identity.get("release_slug")
-        match = SLUG_RE.fullmatch(slug) if isinstance(slug, str) else None
+    if value.get("schema_version") == 2:
+        _validate_compatibility_identity(value.get("baseline"), baseline)
+        _validate_compatibility_identity(value.get("candidate"), candidate)
+    baseline_receipt: dict[str, Any] | None = None
+    baseline_receipt_sha256: str | None = None
+    if value.get("schema_version") == 2:
+        runtime = value.get("runtime")
         if (
-            any(type(identity.get(field)) is not str for field in COMPATIBILITY_IDENTITY_KEYS)
-            or identity != expected or match is None
-            or match.group(1) != identity.get("run_id")
-            or match.group(2) != identity.get("run_attempt")
-            or match.group(3) != identity.get("source_sha", "")[:12]
-            or not SHA_RE.fullmatch(identity.get("source_sha", ""))
-            or not HEX_RE.fullmatch(identity.get("artifact_sha256", ""))
-            or not HEX_RE.fullmatch(identity.get("release_json_sha256", ""))
-            or not re.fullmatch(r"[1-9][0-9]{0,31}", identity.get("outer_artifact_id", ""))
-            or not re.fullmatch(r"sha256:[0-9a-f]{64}", identity.get("outer_artifact_digest", ""))
+            not isinstance(runtime, dict)
+            or not isinstance(runtime.get("baseline_acceptance_receipt_sha256"), str)
+            or not HEX_RE.fullmatch(runtime["baseline_acceptance_receipt_sha256"])
         ):
+            _stop("baseline_compatibility_baseline_receipt_binding_invalid")
+        baseline_receipt_sha256 = runtime["baseline_acceptance_receipt_sha256"]
+        baseline_receipt_raw = _read_root_private(
+            app_dir / "shared" / "candidate-acceptance" / baseline["release_slug"]
+            / f"{baseline_receipt_sha256}.json",
+            limit=MAX_RECEIPT_BYTES,
+        )
+        baseline_receipt = _strict_json(baseline_receipt_raw, "baseline_compatibility_baseline_receipt_invalid")
+        baseline_match = SLUG_RE.fullmatch(baseline["release_slug"])
+        if baseline_match is None:
             _stop("baseline_compatibility_identity_binding_invalid")
-    alembic = value.get("alembic")
-    if not isinstance(alembic, dict) or set(alembic) != COMPATIBILITY_ALEMBIC_KEYS:
-        _stop("baseline_compatibility_alembic_schema_invalid")
-    if (
-        not isinstance(alembic.get("baseline_head"), str)
-        or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", alembic["baseline_head"])
-        or alembic.get("baseline_head") != alembic.get("candidate_head")
-        or not HEX_RE.fullmatch(alembic.get("baseline_revisions_sha256", ""))
-        or alembic.get("baseline_revisions_sha256") != alembic.get("candidate_revisions_sha256")
-        or not HEX_RE.fullmatch(alembic.get("candidate_revisions_sha256", ""))
-        or type(alembic.get("revision_count")) is not int or alembic["revision_count"] < 0
-    ):
-        _stop("baseline_compatibility_alembic_binding_invalid")
-    checks = value.get("checks")
-    if not isinstance(checks, dict) or set(checks) != set(COMPATIBILITY_CHECKS) or checks != COMPATIBILITY_CHECKS:
-        _stop("baseline_compatibility_checks_invalid")
+        expected_baseline_receipt = {
+            "source_sha": baseline["source_sha"], "release_slug": baseline["release_slug"],
+            "archive_sha256": baseline["artifact_sha256"],
+            "outer_artifact_id": baseline["outer_artifact_id"],
+            "outer_artifact_digest": baseline["outer_artifact_digest"],
+            "archive_origin_run_id": baseline_match.group(1),
+            "archive_origin_run_attempt": baseline_match.group(2),
+            "workflow_run_id": baseline_receipt.get("workflow_run_id"),
+            "workflow_run_attempt": baseline_receipt.get("workflow_run_attempt"),
+            "classifier_run_id": baseline_receipt.get("classifier_run_id"),
+            "classifier_run_attempt": baseline_receipt.get("classifier_run_attempt"),
+            "security_provenance_digest": baseline_receipt.get("security_provenance_digest") or "none",
+            "baseline_proof_digest": baseline_receipt.get("baseline_runtime_proof_digest") or "none",
+            "candidate_receipt_sha256": baseline_receipt_sha256,
+            "database_oid": runtime.get("database_oid"),
+            "database_binding_sha256": runtime.get("database_binding_sha256"),
+        }
+        if any(
+            type(expected_baseline_receipt.get(field)) is not str
+            for field in (
+                "workflow_run_id", "workflow_run_attempt", "classifier_run_id",
+                "classifier_run_attempt", "security_provenance_digest", "baseline_proof_digest",
+            )
+        ):
+            _stop("baseline_compatibility_baseline_receipt_invalid")
+        validate_receipt(
+            baseline_receipt_raw, expected=expected_baseline_receipt,
+            allow_database_binding=True,
+        )
+    validate_baseline_compatibility_value(
+        value, receipt_sha256, baseline=baseline, candidate=candidate,
+        baseline_receipt=baseline_receipt, baseline_receipt_sha256=baseline_receipt_sha256,
+    )
     shared = app_dir / "shared"
     try:
         shared_mode = stat.S_IMODE(shared.lstat().st_mode)
@@ -1132,7 +1374,7 @@ def verify_opened_gate(*, app_dir: Path, source_sha: str, release_slug: str,
         "baseline_proof_digest": baseline_value.get("baseline_runtime_proof_digest") or "none",
         "candidate_receipt_sha256": baseline_receipt_sha256,
     }
-    validate_receipt(baseline_raw, expected=baseline_expected)
+    validate_receipt(baseline_raw, expected=baseline_expected, allow_database_binding=True)
     if (
         hashlib.sha256(baseline_raw).hexdigest() != baseline_receipt_sha256
         or baseline_value.get("source_sha") != baseline_source_sha
@@ -1164,6 +1406,22 @@ def verify_opened_gate(*, app_dir: Path, source_sha: str, release_slug: str,
         receipt_sha256=baseline_compatibility_receipt_sha256,
         baseline=baseline_identity, candidate=candidate_identity, persist=False,
     )
+    if (
+        receipt.get("schema_version") != 1
+        or (compatibility.get("schema_version") == 1 and baseline_value.get("schema_version") != 1)
+        or (compatibility.get("schema_version") == 2 and baseline_value.get("schema_version") != 2)
+    ):
+        _stop("baseline_compatibility_candidate_receipt_schema_invalid")
+    if compatibility.get("schema_version") == 2:
+        runtime = compatibility.get("runtime")
+        if (
+            not isinstance(runtime, dict)
+            or runtime.get("workflow_run_id") != receipt.get("workflow_run_id")
+            or runtime.get("workflow_run_attempt") != receipt.get("workflow_run_attempt")
+            or runtime.get("workflow_run_id") != baseline_value.get("workflow_run_id")
+            or runtime.get("workflow_run_attempt") != baseline_value.get("workflow_run_attempt")
+        ):
+            _stop("baseline_compatibility_runtime_workflow_binding_invalid")
     return {"state": "opened", "source_sha": source_sha, "release_slug": release_slug,
             "artifact_sha256": archive_sha256, "candidate_receipt_sha256": candidate_receipt_sha256,
             "operation_id": gate["operation_id"], "closed_receipt_sha256": gate["closed_receipt_sha256"],
