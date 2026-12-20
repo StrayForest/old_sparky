@@ -578,6 +578,11 @@ type CandidateRscDrainObservation = {
   pendingSnapshotRequests: WeakSet<Request>;
   readinessFramesActive: boolean;
   rscRequestStartedDuringReadinessFrame: boolean;
+  routePathname?: string;
+  routeRequests?: Set<Request>;
+  routeActivityAt?: number;
+  routeActivityVersion?: number;
+  routeRequestFailureCount?: number;
   initialPendingCount: number;
   terminalCount: number;
   requestFailureCount: number;
@@ -1885,6 +1890,36 @@ function waitForCandidateRequestLedgerChange(
   });
 }
 
+function waitForCandidateRequestLedgerActivity(
+  evidence: RequestEvidence,
+  page: Page,
+  timeoutMs: number,
+  hasRelevantChange: () => boolean,
+): Promise<boolean> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const timer: { handle: ReturnType<typeof setTimeout> | undefined } = { handle: undefined };
+    const finish = (changed: boolean): void => {
+      if (settled) return;
+      settled = true;
+      if (timer.handle !== undefined) clearTimeout(timer.handle);
+      const waiters = evidence.requestLedgerWaitersByPage.get(page);
+      waiters?.delete(onChange);
+      if (waiters?.size === 0) evidence.requestLedgerWaitersByPage.delete(page);
+      resolve(changed);
+    };
+    const onChange = (): void => finish(true);
+    let waiters = evidence.requestLedgerWaitersByPage.get(page);
+    if (!waiters) {
+      waiters = new Set<() => void>();
+      evidence.requestLedgerWaitersByPage.set(page, waiters);
+    }
+    waiters.add(onChange);
+    timer.handle = setTimeout(() => finish(false), timeoutMs);
+    if (evidence.contextClosed || hasRelevantChange()) finish(true);
+  });
+}
+
 function trackCandidateRequestDiagnosticStart(evidence: RequestEvidence, page: Page, request: Request): void {
   const metadata = candidateRequestDiagnosticMetadata(evidence, page, request);
   evidence.requestDiagnosticMetadata.set(request, metadata);
@@ -1907,6 +1942,13 @@ function recordCandidateRscDrainRequestStart(evidence: RequestEvidence, page: Pa
   const metadata = evidence.requestDiagnosticMetadata.get(request);
   const activeDrain = evidence.activeRscDrainByPage.get(page);
   if (!metadata?.sameOriginRscFetch || !activeDrain) return;
+  if (activeDrain.routePathname
+    && activeDrain.routeRequests
+    && isCandidateRouteRscFetch(request, activeDrain.routePathname)) {
+    activeDrain.routeRequests.add(request);
+    activeDrain.routeActivityAt = Date.now();
+    activeDrain.routeActivityVersion = (activeDrain.routeActivityVersion ?? 0) + 1;
+  }
   if (activeDrain.readinessFramesActive) activeDrain.rscRequestStartedDuringReadinessFrame = true;
   if (activeDrain.observedRequests.has(request)) return;
   if (activeDrain.observedRequests.size >= 512) {
@@ -1920,6 +1962,10 @@ function finishCandidateRequestDiagnostic(evidence: RequestEvidence, request: Re
   const metadata = evidence.requestDiagnosticMetadata.get(request);
   if (!metadata?.requestPage) return;
   const activeDrain = evidence.activeRscDrainByPage.get(metadata.requestPage);
+  if (activeDrain?.routeRequests?.delete(request)) {
+    activeDrain.routeActivityAt = Date.now();
+    activeDrain.routeActivityVersion = (activeDrain.routeActivityVersion ?? 0) + 1;
+  }
   if (metadata.sameOriginRscFetch && activeDrain?.observedRequests.has(request)) {
     activeDrain.terminalCount = Math.min(512, activeDrain.terminalCount + 1);
   }
@@ -1933,6 +1979,10 @@ function recordCandidateRscDrainRequestFailure(evidence: RequestEvidence, reques
   const metadata = evidence.requestDiagnosticMetadata.get(request);
   if (!metadata?.sameOriginRscFetch || !metadata.requestPage) return;
   const activeDrain = evidence.activeRscDrainByPage.get(metadata.requestPage);
+  if (activeDrain?.routeRequests?.has(request)) {
+    activeDrain.routeRequestFailureCount = Math.min(512, (activeDrain.routeRequestFailureCount ?? 0) + 1);
+    activeDrain.requestFailureCount = Math.min(512, activeDrain.requestFailureCount + 1);
+  }
   if (!activeDrain?.pendingSnapshotRequests.has(request)) return;
   activeDrain.requestFailureCount = Math.min(512, activeDrain.requestFailureCount + 1);
 }
@@ -3113,6 +3163,9 @@ function isCandidateSameOriginRscFetch(request: Request): boolean {
   }
 }
 
+const CANDIDATE_ROUTE_RSC_READINESS_TIMEOUT_MS = 10_000;
+const CANDIDATE_ROUTE_RSC_QUIET_WINDOW_MS = 500;
+
 async function settleCandidatePendingRscFetchesBeforeNavigation(
   page: Page,
   waitForStableBrowserFrames = false,
@@ -3377,28 +3430,131 @@ async function settleCandidateRouteRscFetchBeforeNavigation(
   const evidence = evidenceByContext.get(page.context());
   if (!evidence) throw new Error("Candidate browser policy was not installed.");
   const failuresBefore = evidence.policyRequestFailureCount;
-  const viewport = await page.evaluate(() => ({
-    x: Math.max(0, window.innerWidth - 1),
-    y: Math.max(0, window.innerHeight - 1),
-  }));
-  await page.mouse.move(viewport.x, viewport.y);
-  await link.hover();
-  while (true) {
-    await page.evaluate(() => new Promise<void>((resolve) => {
-      requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
-    }));
-    if (evidence.policyRequestFailureCount > failuresBefore) {
-      throw new Error("Candidate route request failed before navigation.");
+  const startedAt = Date.now();
+  const deadline = startedAt + CANDIDATE_ROUTE_RSC_READINESS_TIMEOUT_MS;
+  const observation: CandidateRscDrainObservation = {
+    observedRequests: new Set(),
+    pendingSnapshotRequests: new WeakSet(),
+    readinessFramesActive: false,
+    rscRequestStartedDuringReadinessFrame: false,
+    routePathname: pathname,
+    routeRequests: new Set(),
+    routeActivityAt: startedAt,
+    routeActivityVersion: 0,
+    routeRequestFailureCount: 0,
+    initialPendingCount: 0,
+    terminalCount: 0,
+    requestFailureCount: 0,
+  };
+  const stableEmptyFrames = 0;
+  const pendingRouteRequests = (): Request[] => [...(evidence.inFlightRequestsByPage.get(page) ?? [])]
+    .filter((request) => isCandidateRouteRscFetch(request, pathname));
+  const abort = (
+    abortKind: "request_failure" | "policy_failure" | "ledger_overflow" | "context_closed" | "timeout",
+    message: string,
+  ): never => {
+    emitCandidateRscDrainDiagnostic(
+      evidence,
+      page,
+      "tournament_list_navigation",
+      "request_ledger",
+      abortKind,
+      startedAt,
+      failuresBefore,
+      stableEmptyFrames,
+      pendingRouteRequests(),
+      observation,
+    );
+    throw new Error(message);
+  };
+  const abortIfUnsafe = (): void => {
+    if (evidence.contextClosed) abort("context_closed", "Candidate browser context closed during RSC readiness.");
+    if (evidence.rscRequestLedgerOverflowByPage.has(page)) {
+      abort("ledger_overflow", "Candidate route request ledger overflowed before navigation.");
     }
-    const pending = [...(evidence.inFlightRequestsByPage.get(page) ?? [])]
-      .filter((request) => isCandidateRouteRscFetch(request, pathname));
-    if (pending.length === 0) return;
-    await Promise.all(pending.map(async (request) => {
-      const response = await request.response();
-      if (!response || await response.finished() || request.failure()) {
-        throw new Error("Candidate route RSC request failed before navigation.");
-      }
-    }));
+    if ((observation.routeRequestFailureCount ?? 0) > 0) {
+      abort("request_failure", "Candidate route RSC request failed before navigation.");
+    }
+    if (evidence.policyRequestFailureCount > failuresBefore || evidence.policyRequestFailuresTruncated) {
+      abort("policy_failure", "Candidate route request failed before navigation.");
+    }
+  };
+  const timeout = (): never => abort("timeout", "Candidate route RSC readiness timed out before navigation.");
+  const withinDeadline = async <T>(action: () => Promise<T>): Promise<T> => {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) timeout();
+    let deadlineExpired = false;
+    let handle: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        action(),
+        new Promise<never>((_resolve, reject) => {
+          handle = setTimeout(() => {
+            deadlineExpired = true;
+            reject(new Error("Candidate route RSC readiness timed out before navigation."));
+          }, remaining);
+        }),
+      ]);
+    } catch (error) {
+      if (deadlineExpired || Date.now() >= deadline) timeout();
+      throw error;
+    } finally {
+      if (handle !== undefined) clearTimeout(handle);
+    }
+  };
+
+  if (evidence.activeRscDrainByPage.has(page)) {
+    throw new Error("Candidate route RSC readiness cannot overlap another drain.");
+  }
+  evidence.activeRscDrainByPage.set(page, observation);
+  try {
+    const initialPending = pendingRouteRequests();
+    observation.initialPendingCount = initialPending.length;
+    for (const request of initialPending) {
+      observation.routeRequests!.add(request);
+      observation.observedRequests.add(request);
+    }
+    if (initialPending.length > 0) observation.routeActivityAt = Date.now();
+
+    abortIfUnsafe();
+    const viewport = await withinDeadline(() => page.evaluate(() => ({
+      x: Math.max(0, window.innerWidth - 1),
+      y: Math.max(0, window.innerHeight - 1),
+    })));
+    abortIfUnsafe();
+    await withinDeadline(() => page.mouse.move(viewport.x, viewport.y));
+    await withinDeadline(() => link.hover({ timeout: Math.max(1, deadline - Date.now()) }));
+    // Hover completion starts the quiet window. Exact-route starts and
+    // terminals reset it; unrelated traffic only wakes the ledger waiter.
+    observation.routeActivityAt = Date.now();
+
+    while (true) {
+      abortIfUnsafe();
+      const observedRouteActivityVersion = observation.routeActivityVersion ?? 0;
+      const pending = pendingRouteRequests();
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) timeout();
+      const quietRemaining = Math.max(
+        0,
+        CANDIDATE_ROUTE_RSC_QUIET_WINDOW_MS - (Date.now() - (observation.routeActivityAt ?? startedAt)),
+      );
+      if (pending.length === 0 && quietRemaining === 0) return;
+
+      const waitMs = pending.length > 0 ? remaining : Math.min(remaining, quietRemaining);
+      const changed = await waitForCandidateRequestLedgerActivity(
+        evidence,
+        page,
+        waitMs,
+        () => (observation.routeActivityVersion ?? 0) !== observedRouteActivityVersion,
+      );
+      abortIfUnsafe();
+      if (Date.now() >= deadline) timeout();
+      if (!changed) continue;
+    }
+  } finally {
+    if (evidence.activeRscDrainByPage.get(page) === observation) {
+      evidence.activeRscDrainByPage.delete(page);
+    }
   }
 }
 
