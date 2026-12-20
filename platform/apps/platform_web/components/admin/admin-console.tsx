@@ -200,12 +200,17 @@ export function AdminConsole() {
   }, [tournamentFilters.search]);
 
   useEffect(() => {
-    setTournamentFilters((current) => ({
-      ...current,
-      attentionOnly: searchParams.get("attention") === "true",
-      status: searchParams.get("status") ?? current.status,
-      visibility: searchParams.get("visibility") ?? current.visibility
-    }));
+    setTournamentFilters((current) => {
+      const attentionOnly = searchParams.get("attention") === "true";
+      const status = searchParams.get("status") ?? current.status;
+      const visibility = searchParams.get("visibility") ?? current.visibility;
+      if (
+        current.attentionOnly === attentionOnly
+        && current.status === status
+        && current.visibility === visibility
+      ) return current;
+      return { ...current, attentionOnly, status, visibility };
+    });
   }, [searchParams]);
 
   useEffect(() => {

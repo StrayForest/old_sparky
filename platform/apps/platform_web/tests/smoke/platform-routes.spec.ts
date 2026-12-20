@@ -1749,8 +1749,8 @@ test("admin console loads operational data and keeps audited actions explicit", 
   await expect(page.getByRole("heading", { name: "Предрелизные проверки" })).toBeVisible();
   await expect(page.getByTestId("admin-preprod-run-preprod260620120000abcd")).toBeVisible();
 
-  await page.getByRole("button", { name: /Аудит/ }).click();
-  await expect(page.getByRole("heading", { name: "Журнал аудита" })).toBeVisible();
+  await page.getByRole("button", { name: /Журнал/ }).click();
+  await expect(page.getByRole("heading", { name: "Журнал действий" })).toBeVisible();
   await page.getByTestId("admin-audit-87").getByRole("button").click();
   await expect(
     page.getByTestId("admin-audit-inspector").getByText("Resolve disputed bracket state.", { exact: true })

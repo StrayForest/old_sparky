@@ -158,6 +158,17 @@ class PlatformTournamentParticipantExclusionIntegrationTests(
                 db_session.add(UserRole(user_id=user_id, role_id=role.id))
                 await db_session.commit()
 
+    async def _grant_private_tournament_credits(
+        self,
+        user_id: str,
+        credits: int,
+    ) -> None:
+        async with session_factory()() as db_session:
+            user = await db_session.scalar(select(User).where(User.id == user_id))
+            self.assertIsNotNone(user, "Tournament organizer is missing.")
+            user.private_tournament_credits = credits
+            await db_session.commit()
+
     async def test_organizer_remove_retains_disqualification_and_blocks_rejoin(
         self,
     ) -> None:
@@ -408,6 +419,10 @@ class PlatformTournamentParticipantExclusionIntegrationTests(
         self,
     ) -> None:
         organizer = await self._register_user("ban-organizer")
+        # This scenario creates four private tournaments for one organizer.
+        # The account's one monthly allowance covers the first; fund the three
+        # additional fixture creations with explicit private credits.
+        await self._grant_private_tournament_credits(organizer["user_id"], 3)
         admin = await self._register_user("ban-admin")
         player = await self._register_user("ban-player")
         await self._grant_admin(admin["user_id"])

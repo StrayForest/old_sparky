@@ -44,6 +44,7 @@ test("admin tournament list progressively loads, retries, and deduplicates pages
   const secondPage = [firstPage[24], tournament(26), filteredTournament];
   const requestedOffsets: number[] = [];
   const requestedQueries: URLSearchParams[] = [];
+  const requestedDetailSlugs: string[] = [];
   let secondPageAttempts = 0;
 
   await page.context().addCookies([{
@@ -84,6 +85,7 @@ test("admin tournament list progressively loads, retries, and deduplicates pages
       && /^\/api\/v1\/admin\/tournaments\/[^/]+$/u.test(requestUrl.pathname)
     ) {
       const slug = decodeURIComponent(requestUrl.pathname.split("/").at(-1) ?? "");
+      requestedDetailSlugs.push(slug);
       const detail = [...firstPage, ...secondPage].find((item) => item.slug === slug);
       await route.fulfill({
         status: detail ? 200 : 404,
@@ -216,7 +218,8 @@ test("admin tournament list progressively loads, retries, and deduplicates pages
   await expect(page.locator(".ops-tournament-table tbody tr")).toHaveCount(25);
   await expect(page.getByLabel("Навигация админ-панели").getByRole("button", { name: /Турниры/ }).locator("small")).toHaveText("27");
   await expect(page.getByTestId("admin-tournaments-load-more")).toBeVisible();
-  await expect(page.getByTestId("admin-tournament-inspector").getByRole("heading", { level: 2 })).toHaveText("Tournament 01");
+  await expect(page.getByTestId("admin-tournament-inspector").getByRole("heading", { level: 2 })).toHaveText("Tournament 27");
+  expect(requestedDetailSlugs).toContain("tournament-27");
   await expect.poll(() => requestedOffsets).toEqual([0, 25, 25, 0]);
 
   await page.getByTestId("admin-tournament-tournament-05").click();
