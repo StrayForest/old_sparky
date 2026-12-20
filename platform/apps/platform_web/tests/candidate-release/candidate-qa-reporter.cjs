@@ -2326,8 +2326,8 @@ function classifyFailure(detail) {
     ["dns", /ERR_NAME_NOT_RESOLVED|ENOTFOUND|EAI_AGAIN|DNS_PROBE|name or service not known/iu],
     ["connection_refused", /ERR_CONNECTION_REFUSED|ECONNREFUSED|connection refused/iu],
     ["timeout", /timeout|timed out|ETIMEDOUT|deadline exceeded/iu],
-    ["navigation", /page\.goto|navigation|net::ERR_(?:ABORTED|FAILED)/iu],
     ["assertion", /expect\(|AssertionError|expect.{0,100}(?:failed|expected)|to(?:Be|Have|Contain|Equal|Match|Throw)/iu],
+    ["navigation", /page\.goto|navigation|net::ERR_(?:ABORTED|FAILED)/iu],
     ["config", /configuration|config\.|no tests found|invalid.{0,80}(?:project|base.?url|config)/iu],
     ["connectivity", /net::ERR_|ECONNRESET|ENETUNREACH|socket hang up|fetch failed|network.{0,80}(?:error|failed)/iu],
   ];
