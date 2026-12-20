@@ -641,7 +641,7 @@ def _check_security_status(
         provenance,
         github_get,
         lambda page: (
-            f"repos/{REPOSITORY}/commits/{context.tested_merge_sha}/statuses"
+            f"repos/{REPOSITORY}/commits/{context.original_source_head_sha}/statuses"
             f"?per_page=100&page={page}"
         ),
         collection_key="statuses",

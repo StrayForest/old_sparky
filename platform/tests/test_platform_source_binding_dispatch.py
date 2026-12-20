@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import copy
 from contextlib import redirect_stdout
+from datetime import timedelta
 import hashlib
 import io
 import json
@@ -42,6 +43,7 @@ from tools.platform_autodeploy_freshness_guard import (  # noqa: E402
 )
 from tools import platform_release_premerge_compatibility as premerge_compatibility  # noqa: E402
 from tools import platform_release_premerge as premerge_release  # noqa: E402
+from tools import platform_workflow_provenance as workflow_provenance  # noqa: E402
 from tools import platform_host_tools_candidate as host_tools_candidate  # noqa: E402
 from tools import platform_release_test_pre_push_guard as pre_push_guard  # noqa: E402
 from tools import platform_release_test_pre_push_hook as pre_push_hook  # noqa: E402
@@ -1109,6 +1111,129 @@ assert "_trusted_release_host_tools_candidate" not in sys.modules
                 text=True,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_premerge_security_status_binds_exact_attempt_to_source_head_e(self) -> None:
+        base_sha = "a" * 40
+        source_sha = "b" * 40
+        merge_sha = "c" * 40
+        run_id = 123456
+        run_attempt = 2
+        context = SimpleNamespace(
+            original_base_sha=base_sha,
+            original_source_head_sha=source_sha,
+            tested_merge_sha=merge_sha,
+            run_id=run_id,
+            run_attempt=run_attempt,
+        )
+        run_url = (
+            f"{workflow_provenance.GITHUB_SERVER_URL}/"
+            f"{workflow_provenance.REPOSITORY_FULL_NAME}/actions/runs/{run_id}"
+        )
+        attempt_url = f"{run_url}/attempts/{run_attempt}"
+        now = premerge_release.datetime.now(premerge_release.timezone.utc)
+        current_timestamp = now.isoformat(timespec="seconds").replace("+00:00", "Z")
+        stale_timestamp = (
+            now - workflow_provenance.STATUS_MAX_AGE - timedelta(seconds=1)
+        ).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+        def status_row(target_url: str, timestamp: str) -> dict[str, object]:
+            return {
+                "id": 987654,
+                "context": premerge_release.SECURITY_CONTEXT,
+                "state": "success",
+                "description": workflow_provenance.SECURITY_SUCCESS_DESCRIPTION,
+                "target_url": target_url,
+                "created_at": timestamp,
+                "updated_at": timestamp,
+                "creator": {
+                    "login": workflow_provenance.ACTIONS_BOT_LOGIN,
+                    "type": workflow_provenance.ACTIONS_BOT_TYPE,
+                    "id": workflow_provenance.ACTIONS_BOT_ID,
+                },
+            }
+
+        source_path = (
+            f"repos/{premerge_release.REPOSITORY}/commits/{source_sha}/statuses"
+            "?per_page=100&page=1"
+        )
+        merge_path = (
+            f"repos/{premerge_release.REPOSITORY}/commits/{merge_sha}/statuses"
+            "?per_page=100&page=1"
+        )
+
+        def check_status(
+            responses: dict[str, list[dict[str, object]]],
+        ) -> tuple[object, list[str]]:
+            requests: list[str] = []
+
+            def github_get(path: str, limit: int) -> bytes:
+                requests.append(path)
+                self.assertEqual(limit, premerge_release.JOB_PAGE_LIMIT)
+                return json.dumps(responses.get(path, [])).encode("ascii")
+
+            marker = premerge_release._check_security_status(
+                workflow_provenance,
+                github_get,
+                context=context,
+                exact_run={"html_url": run_url},
+            )
+            return marker, requests
+
+        exact_marker = status_row(attempt_url, current_timestamp)
+        previous_merge_marker = status_row(f"{run_url}/attempts/1", current_timestamp)
+        marker, requests = check_status(
+            {
+                source_path: [exact_marker],
+                merge_path: [previous_merge_marker],
+            }
+        )
+        self.assertEqual(marker["target_url"], attempt_url)
+        self.assertEqual(requests, [source_path])
+
+        for label, rejected in (
+            ("stale", status_row(attempt_url, stale_timestamp)),
+            ("wrong_attempt", status_row(f"{run_url}/attempts/1", current_timestamp)),
+        ):
+            with self.subTest(marker=label):
+                requests = []
+
+                def github_get(path: str, limit: int) -> bytes:
+                    requests.append(path)
+                    self.assertEqual(limit, premerge_release.JOB_PAGE_LIMIT)
+                    return json.dumps([rejected]).encode("ascii")
+
+                with self.assertRaisesRegex(
+                    premerge_release.PremergeError,
+                    "security_status_invalid",
+                ):
+                    premerge_release._check_security_status(
+                        workflow_provenance,
+                        github_get,
+                        context=context,
+                        exact_run={"html_url": run_url},
+                    )
+                self.assertEqual(requests, [source_path])
+
+        requests = []
+
+        def github_get_without_source_marker(path: str, limit: int) -> bytes:
+            requests.append(path)
+            self.assertEqual(limit, premerge_release.JOB_PAGE_LIMIT)
+            return json.dumps(
+                [status_row(attempt_url, current_timestamp)] if path == merge_path else []
+            ).encode("ascii")
+
+        with self.assertRaisesRegex(
+            premerge_release.PremergeError,
+            "security_status_invalid",
+        ):
+            premerge_release._check_security_status(
+                workflow_provenance,
+                github_get_without_source_marker,
+                context=context,
+                exact_run={"html_url": run_url},
+            )
+        self.assertEqual(requests, [source_path])
 
     def test_premerge_security_run_binds_source_head_e_separately_from_tested_merge_m(self) -> None:
         base_sha = "a" * 40
