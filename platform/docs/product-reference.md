@@ -2,7 +2,7 @@
 
 - Status: Active reference
 - Owner: Platform API and web
-- Last reviewed: 2026-11-15
+- Last reviewed: 2026-12-20
 
 ## Public surface
 
@@ -37,9 +37,63 @@ client bundles. `/.well-known/security.txt` points to the HTTPS support form.
 - Admin roster operations are intent-specific: the control center separates
   roster correction from lifecycle, role, and destructive cleanup policies;
   each operation rechecks application RBAC and the tournament workflow state.
+- Global tournament participation bans are limited to admin and superadmin
+  operations. They leave the account active and keep the reason in admin-only
+  responses. Self-service and organizer/admin admission, restoration to an
+  active participant status, Ready Check votes, captain responses and automatic
+  roster candidates all recheck the ban in PostgreSQL.
 
 The detailed anonymous/user/organizer/admin/superadmin matrix and known
 exceptions live in the [security audit](application-security-audit.md).
+
+## Admin operations
+
+- `GET /api/v1/admin/users` searches by account ID, display name or email and
+  applies status, role and tournament-ban filters on the server before
+  pagination. Its total and page headers describe the filtered result set;
+  `GET /api/v1/admin/users/{user_id}` hydrates a deep-linked account outside
+  the current page. The API returns role-change capability from the caller's
+  current admin scope.
+- Tournament bans are distinct from account suspension. GET, POST and DELETE
+  under `/api/v1/admin/users/{user_id}/tournament-ban` expose a server-owned
+  preview and apply or clear a ban. An admin previews affected active
+  tournament participations, then applies or clears a ban using the same
+  preview token and explicit confirmation. A changed impact returns a conflict
+  and requires a fresh preview. The ban records its reason, time and actor;
+  the user list exposes only whether the ban is active. Ban capability DTOs
+  retain `blocked_reason` for compatibility and add `blocked_reason_code`;
+  structured mutation errors use `tournament_ban_confirmation_required`,
+  `tournament_ban_preview_stale`, `tournament_ban_already_active`,
+  `tournament_ban_not_active` and `invalid_tournament_ban_reason`.
+- `GET /api/v1/admin/audit-logs` searches and filters the full persisted
+  history before pagination, and `GET /api/v1/admin/audit-logs/{audit_id}`
+  supports a direct event-ID lookup. Actor attribution is
+  `user`, `deleted_user`, `system` or `unknown`: deleting a user retains the
+  deleted-user category without retaining their ID or contact fields, and
+  legacy events with no author evidence remain unknown. Server-generated CSV
+  and JSON exports apply the current filters, omit contact and credential
+  fields, and cap exports at 10,000 rows. Export uses
+  `GET /api/v1/admin/audit-logs/export?format=csv|json` with the same filters.
+- `GET /api/v1/admin/tournaments?attention=true` includes private visibility as an
+  informational item. Unfinished matches, automation failures, lifecycle
+  mismatches and completed tournaments without matches are critical signals;
+  the server returns each row's severity and reasons and sorts critical items
+  first. Analytics exposes separate queue and critical totals.
+- Preprod cleanup is separate from manual tournament fixtures. An admin
+  previews through `POST /api/v1/admin/preprod-test-runs/cleanup/preview`; a
+  superadmin submits cleanup through `POST
+  /api/v1/admin/preprod-test-runs/cleanup` or
+  `POST /api/v1/admin/preprod-test-runs/{marker}/cleanup`. The preview binds
+  the exact selected-run or all-runs scope, including run markers and
+  affected-object counts. Cleanup requires a scope-bound fingerprint, a
+  reason, and a distinct confirmation phrase for one run or all runs. Changed
+  scope, active runs, malformed or incomplete identity inventories,
+  fixture-owned data, and synthetic users with memberships in tournaments
+  outside the selected scope block the operation.
+- User deletion refuses accounts with participant or team-member history in a
+  tournament that has a locked roster or matches. The tournament's lifecycle
+  deletion path must remove that history first; ordinary unlocked, unmatched
+  registration rows retain the existing account-deletion behavior.
 
 ## Tournament contract
 
@@ -76,6 +130,43 @@ exceptions live in the [security audit](application-security-audit.md).
   not expose moderation notes, moderator identity or moderation timestamps.
   Organizer-only participant management uses a separate management DTO that
   retains those fields.
+- Platform admins manage registration participation through
+  `/api/v1/admin/tournaments/{slug}/participants`: `GET` returns the paginated
+  participant list with server-owned status choices and capabilities; `POST`
+  admits by `user_id`; `PATCH /{participant_id}` changes the participant status
+  and moderation note; `DELETE /{participant_id}` retains the record as
+  `disqualified`. The exact `participant_id` list filter supports stable URL
+  selection. Capability `blocked_reason_code` values identify terminal
+  tournaments (`tournament_terminal`), global bans
+  (`global_tournament_ban`), unavailable statuses (`no_available_status`),
+  locked rosters (`locked_roster`), existing matches (`matches_exist`) and
+  closed registration (`registration_closed`) while `blocked_reason` remains
+  available to existing clients. These commands do not edit team slots or
+  assignment JSON; the separate roster controls own those changes.
+- Participant statuses are `registered`, `confirmed`, `checked_in`,
+  `withdrawn` and `disqualified`. A participant removal keeps the row and its
+  moderation history. Inactive rows can be restored only through the explicit
+  status command while the tournament workflow allows it, before a roster is
+  locked or match rows exist, and while the account is not globally banned.
+- `GET /api/v1/admin/users/{user_id}/tournament-ban` returns the current state
+  and an impact preview. `POST` applies the ban and `DELETE` clears it; both
+  require a reason, the exact `preview_token`, and `confirmed: true`. A stale
+  impact returns `409` and requires a new preview and operator review. The
+  preview separates rows to disqualify from active rows that must remain in a
+  locked roster or a tournament with matches. It reports stable tournament
+  references and the allowed resolution for every retained row.
+- A ban retains participant rows in tournament history. It disqualifies active
+  rows only in nonterminal tournaments with no locked assignment and no match,
+  releasing their participant slots and active commitments and pruning their
+  active Ready Check or captain participation. Completed or cancelled
+  tournaments, locked rosters and match history are not rewritten; the ban
+  response reports any continuing active rows. The reason is not included in
+  public participant or workspace responses.
+- Clearing a ban only restores eligibility for future admission and permitted
+  status changes. It never restores rows disqualified by the ban. An active
+  row retained in a locked roster or tournament with matches remains in that
+  history, while its Ready Check, captain and automatic assignment actions
+  remain unavailable during the ban.
 - Ready-check, captain selection, assignment, roster lock and bracket changes
   are server-owned transitions. The UI never infers permission or state.
 - Admin and superadmin users can resume manual tournament test fixtures through
@@ -105,7 +196,9 @@ exceptions live in the [security audit](application-security-audit.md).
   applies. The general admin tournament-delete route refuses marked fixtures.
   Before rolling application code back to a version that does not honor the
   fixture marker, clean up active test fixtures with this admin API. The
-  migration is additive; rollback does not require a schema downgrade.
+  migration is additive; production rollback does not run Alembic downgrade.
+  A direct downgrade discards ban state and audit actor provenance when those
+  fields contain data; see the [ban ADR](adr/tournament-participation-ban.md).
 - The hidden legacy captain `respond`, `close` and `finalize` routes remain
   compatibility writers only; each takes the tournament workflow lock and
   revalidates the round/participant state before committing. Automation and
@@ -139,6 +232,9 @@ exceptions live in the [security audit](application-security-audit.md).
 
 Workflow changes require the dedicated workflow guardrails and role-matrix
 regression coverage.
+
+The participation-ban lock order, preview fingerprint and additive schema are
+recorded in the [tournament participation ban ADR](adr/tournament-participation-ban.md).
 
 ## Public content
 

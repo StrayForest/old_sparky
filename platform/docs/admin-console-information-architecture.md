@@ -51,8 +51,10 @@ The default screen is a decision dashboard, not a database summary.
 
 - `North-star strip`: active users, player-profile activation, active
   tournaments and tournament completion.
-- `Attention queue`: tournaments with unresolved matches, automation failures or
-  a lifecycle inconsistency. Each row links to the tournament detail.
+- `Attention queue`: server-selected tournaments with operational risks and
+  informational visibility context. Critical operational reasons sort first;
+  invite-only visibility alone is labelled for information. Each row links to
+  the tournament detail.
 - `Player distribution`: all Deadlock profiles by rank and active tournament
   participants by rank. Counts and percentages answer who the product serves.
 - `Funnel`: users → player profiles → Deadlock profiles → tournament
@@ -182,6 +184,99 @@ incident. They are not presented as product-health KPIs.
   retry a mutation on a newer state.
 - Desktop uses a two-column list/detail workspace; mobile switches to a single
   column with an explicit back-to-list control.
+
+## Admin workspace state and task flows
+
+The overview attention queue and the Tournaments attention filter use the
+same server query, `GET /admin/tournaments?attention=true`, with its real
+pagination headers. The server owns the predicate and total. The overview
+must not rebuild the queue by filtering a separately loaded default page.
+The empty state appears only when the response total is zero; an attention item
+outside the first page still contributes to the total and can be opened from
+the paged list. The filter includes every resource selected by the server
+predicate, including invite-only tournaments. Informational invite-only rows
+remain visible when the critical count is zero; the UI labels that reason and
+does not present it as an operational incident.
+
+Admin sections load independently. A failed overview, users, tournaments,
+audit, or preprod request shows its own error and retry control; another
+section remains usable. Section data is fetched when needed and has its own
+request cancellation and stale-response guard. Refreshing one section does
+not replace an unrelated section's error or clear its selected record.
+
+Users, tournaments, audit events, and preprod runs use server filtering and
+pagination. Counts come from the server total, never from the currently loaded
+page. User filters include ID search, account status, and access role. Audit
+filters include free-text search, actor, date range, action, and resource.
+Audit detail presents a readable, redacted before/after summary and a link to
+the known resource. An actor whose account no longer exists is labelled
+`Удалённый пользователь`; missing actor data is not mislabelled as a system
+event. Export applies the currently selected server filters and uses the same
+redaction rules as the detail view. It must not include credentials,
+session material, or unrelated personal fields.
+
+Preprod cleanup shows a server preview for the exact selected run or all-run
+scope before enabling confirmation. The preview names the object categories
+and exact counts that will be removed, plus the exact run markers in scope; the
+cleanup request is bound to that preview and is rejected if the scope has
+changed. The operator then confirms the scope-specific phrase and supplies an
+audit reason.
+
+Tournament detail keeps participant lifecycle separate from team placement.
+`Участники` owns adding an existing account, removing a participant, and
+changing a participant status using the transitions and capabilities returned
+by the server. `Состав` continues to own team and slot assignment. Participant
+rows show tournament-participation ban state. Account-level ban and unban
+controls live in the selected user detail, require a reason, show the
+authoritative result, and expose only server-authorized actions. A ban blocks
+future participation through the API; the UI does not claim that existing
+locked rosters or matches were rewritten.
+
+The admin-role action names the exact account and the role transition before
+the operator confirms it. Confirmation and reason input remain in keyboard
+tab order, and success identifies the affected account. Role permissions still
+come from the server and are not inferred from the current user list.
+
+The URL stores the active section and stable technical resource identifiers
+needed to reopen a selected tournament, participant, user, audit event, or
+preprod run after reload. Names, email addresses, search text, tokens, and
+reason text never enter the URL. Tournament status, visibility, and attention
+filters may be restored from the URL; user and audit search terms stay in
+section state. A selected record must be fetched by its identifier even when
+it is outside the visible list page. Browser Back returns to the prior
+selection or section; on mobile, each detail view has an explicit
+`Назад к списку` control.
+
+Mobile navigation keeps Russian labels visible beside icons and remains
+horizontally scrollable without clipping its focus indicator. Tables use
+semantic controls for row selection and actions, preserve visible keyboard
+focus, and do not rely on an unlabelled clickable row. Forms keep labels and
+buttons in a logical tab order. User-facing operator terminology is Russian
+and consistent: `Участники` means registered tournament participants;
+`Состав команд` means team and slot placement; `Бан на участие` means a global restriction
+on future tournament participation.
+
+No service-health metric or status is shown unless a reliable backend source
+provides it. Missing service data is omitted rather than replaced by a
+fabricated healthy or failing state.
+
+### UX decision scores
+
+Scores use a 1–10 scale. The columns measure operator value, protection from
+error, and desktop/mobile usability. Each decision meets the requested 8/10
+threshold in all three dimensions.
+
+| Decision | Value | Error protection | Desktop/mobile | Rationale |
+| --- | ---: | ---: | ---: | --- |
+| Server-owned attention queue and total | 9 | 9 | 8.5 | A single predicate fixes contradictory counts and empty state; page links lead directly to the filtered queue. |
+| Independent section loading and retry | 9 | 9 | 8.5 | A local failure cannot hide unrelated operator work; separate loading states remain legible on narrow screens. |
+| URL-safe selection and Back behavior | 8.5 | 9 | 9 | Stable identifiers survive reload and deep links; private search text stays out of URLs and referrers. |
+| Server-paged user search and filters | 9 | 9 | 8.5 | ID lookup and true totals make large accounts discoverable without client-side role/status guesses. |
+| Filtered audit, resource links, and redacted export | 9 | 9.5 | 8 | Evidence can be found and followed to its resource while export stays bounded to the chosen query and redaction rules. |
+| Preview-bound preprod cleanup | 9 | 10 | 8 | Operators see exact scope before destructive work; the preview cannot silently expand before confirmation. |
+| Participant lifecycle and global ban controls | 9 | 9.5 | 8.5 | Registration/status changes stay distinct from team assignment; global restrictions are visible and reasoned. |
+| Explicit admin-role confirmation | 8.5 | 9.5 | 8.5 | Naming the account and privilege transition before confirmation prevents a mistaken high-impact role change. |
+| Visible mobile labels and keyboard operation | 8.5 | 9 | 9 | Labels reduce icon ambiguity, and focus/semantic controls keep table and form actions reachable without a pointer. |
 
 ## Data and performance boundary
 

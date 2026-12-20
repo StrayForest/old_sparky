@@ -1427,7 +1427,11 @@ test("admin console loads operational data and keeps audited actions explicit", 
     roles: [] as string[],
     can_create_public_tournaments: false,
     public_tournament_credits: 0,
-    private_tournament_credits: 0
+    private_tournament_credits: 0,
+    steam_linked: false,
+    has_password: true,
+    tournament_banned: false,
+    capabilities: { can_change_admin_role: true }
   };
 
   await page.context().addCookies([{
@@ -1524,6 +1528,7 @@ test("admin console loads operational data and keeps audited actions explicit", 
   });
 
   await page.route("**/api/v1/admin/tournaments**", async (route) => {
+    const requestUrl = new URL(route.request().url());
     if (route.request().method() === "DELETE") {
       deleteBody = route.request().postDataJSON() as Record<string, unknown>;
       await route.fulfill({ status: 204, body: "" });
@@ -1537,6 +1542,13 @@ test("admin console loads operational data and keeps audited actions explicit", 
         visibility: String(overrideBody.visibility ?? tournament.visibility),
         admin_override_warning: null
       };
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(tournament) });
+      return;
+    }
+    if (
+      route.request().method() === "GET"
+      && /^\/api\/v1\/admin\/tournaments\/[^/]+$/u.test(requestUrl.pathname)
+    ) {
       await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(tournament) });
       return;
     }
@@ -1632,7 +1644,7 @@ test("admin console loads operational data and keeps audited actions explicit", 
   await page.getByLabel("Навигация админ-панели").getByRole("button", { name: /Турниры/ }).click();
   await expect(page.getByTestId("admin-tournament-admin-cup")).toBeVisible();
   await page.getByTestId("admin-tournament-admin-cup").click();
-  await page.getByRole("button", { name: "Recovery", exact: true }).click();
+  await page.getByRole("button", { name: "Восстановление", exact: true }).click();
 
   const applyOverride = page.getByTestId("admin-apply-override");
   await expect(applyOverride).toBeDisabled();
@@ -1680,7 +1692,7 @@ test("admin console loads operational data and keeps audited actions explicit", 
 
   await page.getByRole("button", { name: /Пользователи/ }).click();
   await expect(page.getByTestId("admin-user-u_managed")).toBeVisible();
-  await page.getByTestId("admin-user-u_managed").click();
+  await page.getByTestId("admin-user-u_managed").getByRole("button", { name: "Открыть пользователя Managed Player" }).click();
   await page.getByTestId("admin-public-credits").fill("2");
   await page.getByTestId("admin-private-credits").fill("4");
   await page.getByTestId("admin-user-action-note").fill("Approved expanded tournament capacity.");
@@ -1692,8 +1704,11 @@ test("admin console loads operational data and keeps audited actions explicit", 
     note: "Approved expanded tournament capacity."
   });
 
-  await page.getByTestId("admin-user-action-note").fill("Add another platform administrator.");
   await page.getByTestId("admin-toggle-admin-role").click();
+  const roleConfirmation = page.getByTestId("admin-role-confirmation");
+  await expect(roleConfirmation.getByText("Аккаунт: Managed Player · managed@example.com")).toBeVisible();
+  await roleConfirmation.locator("textarea").fill("Add another platform administrator.");
+  await roleConfirmation.getByRole("button", { name: "Подтвердить выдачу роли" }).click();
   await expect(page.getByText("Роль сохранена для Managed Player.")).toBeVisible();
   expect(roleBody).toMatchObject({
     is_admin: true,
@@ -1705,7 +1720,7 @@ test("admin console loads operational data and keeps audited actions explicit", 
   await userManagement.getByTestId("admin-user-search").fill("managed");
   const managedDeletionRow = userManagement.locator("tbody tr").filter({ hasText: "managed@example.com" });
   await expect(managedDeletionRow).toBeVisible();
-  await managedDeletionRow.click();
+  await managedDeletionRow.getByRole("button", { name: "Открыть пользователя Managed Player" }).click();
   const userInspector = page.getByTestId("admin-user-inspector");
   await expect(userInspector).toBeVisible();
   await userInspector.locator("details").evaluate((element) => (element as HTMLDetailsElement).open = true);
@@ -1730,12 +1745,13 @@ test("admin console loads operational data and keeps audited actions explicit", 
   await expect(page.getByText("Распределение по рангам", { exact: true })).toBeVisible();
   await expect(page.getByText("Здоровье workflow", { exact: true })).toBeVisible();
 
-  await page.getByRole("button", { name: /Preprod QA/ }).click();
-  await expect(page.getByRole("heading", { name: "Preprod QA" })).toBeVisible();
+  await page.getByRole("button", { name: /Предрелизные проверки/ }).click();
+  await expect(page.getByRole("heading", { name: "Предрелизные проверки" })).toBeVisible();
   await expect(page.getByTestId("admin-preprod-run-preprod260620120000abcd")).toBeVisible();
 
-  await page.getByRole("button", { name: /Аудит/ }).click();
-  await expect(page.getByRole("heading", { name: "Журнал аудита" })).toBeVisible();
+  await page.getByRole("button", { name: /Журнал/ }).click();
+  await expect(page.getByRole("heading", { name: "Журнал действий" })).toBeVisible();
+  await page.getByTestId("admin-audit-87").getByRole("button").click();
   await expect(
     page.getByTestId("admin-audit-inspector").getByText("Resolve disputed bracket state.", { exact: true })
   ).toBeVisible();

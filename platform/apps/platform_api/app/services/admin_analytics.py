@@ -39,16 +39,39 @@ def _attention_filter():
             TournamentMatch.status.not_in(("completed", "cancelled")),
         )
     )
+    has_any_match = exists(
+        select(1).where(TournamentMatch.tournament_id == Tournament.id)
+    )
     has_locked_roster = exists(
         select(1).where(
             TournamentDeadlockAssignmentRun.tournament_id == Tournament.id,
             TournamentDeadlockAssignmentRun.status == "locked",
         )
     )
+    return has_unfinished_match, has_any_match, has_locked_roster
+
+
+def admin_tournament_critical_attention_predicate():
+    has_unfinished_match, has_any_match, has_locked_roster = _attention_filter()
+    return or_(
+        has_unfinished_match,
+        Tournament.automation_failure_count > 0,
+        func.length(func.trim(Tournament.automation_last_error)) > 0,
+        and_(Tournament.status == "registration_open", has_locked_roster),
+        and_(Tournament.status == "completed", ~has_any_match),
+    )
+
+
+def admin_tournament_attention_predicate():
+    """Return the server-owned full attention queue predicate.
+
+    Private visibility remains an informational operator item. It is included
+    in the queue total, but does not increment the critical count on its own.
+    """
+
     return or_(
         Tournament.visibility == "invite_only",
-        has_unfinished_match,
-        and_(Tournament.status == "registration_open", has_locked_roster),
+        admin_tournament_critical_attention_predicate(),
     )
 
 
@@ -141,7 +164,8 @@ async def load_admin_analytics(db_session: AsyncSession) -> dict[str, Any]:
                 select(func.count()).select_from(Tournament).scalar_subquery().label("tournaments_total"),
                 select(func.count()).select_from(Tournament).where(Tournament.status.in_(ACTIVE_TOURNAMENT_STATUSES)).scalar_subquery().label("active_tournaments"),
                 select(func.count()).select_from(Tournament).where(Tournament.status == "completed").scalar_subquery().label("completed_tournaments"),
-                select(func.count()).select_from(Tournament).where(_attention_filter()).scalar_subquery().label("tournaments_attention_total"),
+                select(func.count()).select_from(Tournament).where(admin_tournament_attention_predicate()).scalar_subquery().label("tournaments_attention_total"),
+                select(func.count()).select_from(Tournament).where(admin_tournament_critical_attention_predicate()).scalar_subquery().label("tournaments_critical_attention_total"),
                 select(func.count()).select_from(Tournament).where(Tournament.visibility == "public").scalar_subquery().label("public_tournaments"),
                 select(func.count()).select_from(Tournament).where(Tournament.visibility == "invite_only").scalar_subquery().label("invite_only_tournaments"),
                 select(func.coalesce(func.avg(active_participant_counts.c.participant_count), 0.0)).select_from(active_participant_counts).scalar_subquery().label("average_active_participants_per_tournament"),
@@ -245,6 +269,7 @@ async def load_admin_analytics(db_session: AsyncSession) -> dict[str, Any]:
         "active_tournaments": metric("active_tournaments"),
         "completed_tournaments": metric("completed_tournaments"),
         "tournaments_attention_total": metric("tournaments_attention_total"),
+        "tournaments_critical_attention_total": metric("tournaments_critical_attention_total"),
         "public_tournaments": metric("public_tournaments"),
         "invite_only_tournaments": metric("invite_only_tournaments"),
         "average_active_participants_per_tournament": round(float(metric_row["average_active_participants_per_tournament"] or 0), 1),

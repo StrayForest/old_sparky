@@ -443,10 +443,18 @@ class UserResponse(BaseModel):
     can_unlink_steam: bool = False
 
 
+class AdminUserCapabilitiesResponse(BaseModel):
+    can_change_admin_role: bool = False
+
+
 class AdminUserResponse(UserResponse):
     """Admin view may include retained QA users with reserved email domains."""
 
     email: str | None
+    tournament_banned: bool = False
+    capabilities: AdminUserCapabilitiesResponse = Field(
+        default_factory=AdminUserCapabilitiesResponse
+    )
 
 
 class AdminUserTournamentCreditsUpdateRequest(BaseModel):
@@ -1349,8 +1357,31 @@ class AuditLogResponse(BaseModel):
 
 
 class AdminAuditLogResponse(AuditLogResponse):
+    actor_user_id: str | None = None
     actor_display_name: str | None = None
     actor_email: EmailStr | None = None
+    actor_kind: Literal["user", "deleted_user", "system", "unknown"] = "unknown"
+    subject_slug: str | None = None
+    before: dict[str, Any] = Field(default_factory=dict)
+    after: dict[str, Any] = Field(default_factory=dict)
+
+
+class AdminAuditLogExportItem(BaseModel):
+    id: int
+    action: str
+    subject_type: str
+    subject_id: str | None = None
+    subject_slug: str | None = None
+    actor_user_id: str | None = None
+    actor_kind: Literal["user", "deleted_user", "system", "unknown"]
+    created_at: datetime
+    before: dict[str, Any] = Field(default_factory=dict)
+    after: dict[str, Any] = Field(default_factory=dict)
+
+
+class AdminAuditLogExportResponse(BaseModel):
+    items: list[AdminAuditLogExportItem]
+    total: int
 
 
 class AdminOverviewResponse(BaseModel):
@@ -1392,6 +1423,7 @@ class AdminAnalyticsResponse(BaseModel):
     active_tournaments: int = 0
     completed_tournaments: int = 0
     tournaments_attention_total: int = 0
+    tournaments_critical_attention_total: int = 0
     public_tournaments: int = 0
     invite_only_tournaments: int = 0
     average_active_participants_per_tournament: float = 0.0
@@ -1442,6 +1474,16 @@ class AdminTournamentResponse(TournamentResponse):
     cancelled_match_count: int = 0
     admin_override_warning: str | None = None
     admin_recovery_hint: str | None = None
+    attention_reasons: list[
+        Literal[
+            "invite_only_visibility",
+            "unfinished_matches",
+            "automation_failure",
+            "locked_roster_lifecycle_mismatch",
+            "completed_without_matches",
+        ]
+    ] = Field(default_factory=list)
+    attention_severity: Literal["critical", "informational"] | None = None
 
 
 class AdminTournamentOverrideRequest(BaseModel):
@@ -1648,8 +1690,49 @@ class AdminPreprodTestRunResponse(BaseModel):
 
 
 class AdminPreprodCleanupRequest(BaseModel):
-    confirm: str = Field(pattern="^DELETE_TEST_DATA$")
+    model_config = ConfigDict(extra="forbid")
+
+    confirm: Literal["DELETE_TEST_DATA", "DELETE_ALL_PREPROD_TEST_DATA"]
     note: str = Field(min_length=3, max_length=500)
+    scope_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class AdminPreprodCleanupPreviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    scope: Literal["all", "marker"]
+    marker: str | None = Field(default=None, min_length=1, max_length=64)
+
+    @model_validator(mode="after")
+    def validate_scope_marker(self) -> "AdminPreprodCleanupPreviewRequest":
+        if self.scope == "marker" and not self.marker:
+            raise ValueError("marker is required for marker cleanup preview")
+        if self.scope == "all" and self.marker is not None:
+            raise ValueError("marker is not valid for all-run cleanup preview")
+        return self
+
+
+class AdminPreprodCleanupCapabilitiesResponse(BaseModel):
+    can_cleanup: bool = False
+
+
+class AdminPreprodCleanupPreviewResponse(BaseModel):
+    scope: Literal["all", "marker"]
+    marker: str | None = None
+    scope_fingerprint: str
+    markers: list[str] = Field(default_factory=list)
+    capabilities: AdminPreprodCleanupCapabilitiesResponse = Field(
+        default_factory=AdminPreprodCleanupCapabilitiesResponse
+    )
+    runs_count: int = 0
+    users_count: int = 0
+    tournaments_count: int = 0
+    participants_count: int = 0
+    active_participants_count: int = 0
+    teams_count: int = 0
+    team_members_count: int = 0
+    matches_count: int = 0
+    audit_logs_count: int = 0
 
 
 class AdminTournamentTestCreateRequest(BaseModel):

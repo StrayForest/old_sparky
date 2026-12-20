@@ -88,9 +88,11 @@ logger = logging.getLogger(__name__)
 async def _admin_test_human_user_ids(db_session: AsyncSession, tournament_id: str) -> tuple[str, ...]:
     rows = await db_session.scalars(
         select(TournamentParticipant.user_id)
+        .join(User, User.id == TournamentParticipant.user_id)
         .where(
             TournamentParticipant.tournament_id == tournament_id,
             TournamentParticipant.status.not_in(("withdrawn", "disqualified")),
+            User.tournament_banned_at.is_(None),
             ~exists(select(1).where(AdminTournamentTestPlayer.user_id == TournamentParticipant.user_id)),
         )
         .order_by(TournamentParticipant.user_id)
@@ -331,10 +333,12 @@ def _deadlock_automation_cohort_statement(*, now: datetime, limit: int) -> Any:
             selected_cohort.c.tournament_id
             == TournamentParticipant.tournament_id,
         )
+        .join(User, User.id == TournamentParticipant.user_id)
         .where(
             TournamentParticipant.status.not_in(
                 INACTIVE_PARTICIPANT_STATUSES
-            )
+            ),
+            User.tournament_banned_at.is_(None),
         )
         .group_by(TournamentParticipant.tournament_id)
         .cte("active_participant_counts")
@@ -708,9 +712,12 @@ async def _ensure_ready_check_started(
         str(user_id)
         for user_id in (
             await db_session.scalars(
-                select(TournamentParticipant.user_id).where(
+                select(TournamentParticipant.user_id)
+                .join(User, User.id == TournamentParticipant.user_id)
+                .where(
                     TournamentParticipant.tournament_id == tournament.id,
                     TournamentParticipant.status.not_in(INACTIVE_PARTICIPANT_STATUSES),
+                    User.tournament_banned_at.is_(None),
                 )
             )
         ).all()

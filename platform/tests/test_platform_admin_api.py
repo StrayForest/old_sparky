@@ -92,7 +92,14 @@ class PlatformAdminApiTests(PlatformIsolatedAsyncioTestCase):
                 ).all()
             )
             if user_ids:
-                await db_session.execute(delete(AuditLog).where(AuditLog.actor_user_id.in_(user_ids)))
+                await db_session.execute(
+                    delete(AuditLog).where(
+                        or_(
+                            AuditLog.actor_user_id.in_(user_ids),
+                            AuditLog.subject_id.in_(user_ids),
+                        )
+                    )
+                )
                 await db_session.execute(
                     delete(MediaAsset).where(MediaAsset.owner_user_id.in_(user_ids))
                 )
@@ -480,6 +487,8 @@ class PlatformAdminApiTests(PlatformIsolatedAsyncioTestCase):
         self.assertEqual(listed_tournament["latest_round_number"], 1)
         self.assertEqual(listed_tournament["unfinished_match_count"], 1)
         self.assertIn("Reopen the tournament to in_progress", listed_tournament["admin_recovery_hint"])
+        self.assertIn("unfinished_matches", listed_tournament["attention_reasons"])
+        self.assertEqual(listed_tournament["attention_severity"], "critical")
 
         filtered_response = await admin_user["client"].get(
             "/api/v1/admin/tournaments",
@@ -505,6 +514,7 @@ class PlatformAdminApiTests(PlatformIsolatedAsyncioTestCase):
         )
         self.assertGreaterEqual(overview["tournaments_attention_total"], 1)
         analytics = overview["analytics"]
+        self.assertGreaterEqual(analytics["tournaments_critical_attention_total"], 1)
         self.assertEqual(analytics["users_total"], overview["users_total"])
         self.assertEqual(analytics["tournaments_total"], overview["tournaments_total"])
         self.assertGreaterEqual(analytics["matches_total"], 1)
@@ -611,6 +621,21 @@ class PlatformAdminApiTests(PlatformIsolatedAsyncioTestCase):
         filtered_rows = self._assert_status(filtered_response, 200)
         self.assertEqual(filtered_response.headers["X-Total-Count"], "1")
         self.assertEqual([row["slug"] for row in filtered_rows], [f"{self.prefix}-target"])
+        self.assertEqual(filtered_rows[0]["attention_reasons"], ["invite_only_visibility"])
+        self.assertEqual(filtered_rows[0]["attention_severity"], "informational")
+
+        attention_rows = self._assert_status(
+            await admin_user["client"].get(
+                "/api/v1/admin/tournaments",
+                params={"search": self.prefix, "attention": "true", "limit": 3},
+            ),
+            200,
+        )
+        severities = [row["attention_severity"] for row in attention_rows]
+        self.assertIn("critical", severities)
+        self.assertIn("informational", severities)
+        self.assertEqual(severities[0], "critical")
+        self.assertEqual(severities[-1], "informational")
 
         overview = self._assert_status(
             await admin_user["client"].get("/api/v1/admin/overview"),
@@ -869,12 +894,61 @@ class PlatformAdminApiTests(PlatformIsolatedAsyncioTestCase):
         )
         self.assertIn("admin", role_update["roles"])
 
-        audit_rows = self._assert_status(
-            await superadmin["client"].get("/api/v1/admin/audit-logs?limit=200"),
+        regular_user_detail = self._assert_status(
+            await regular_admin["client"].get(
+                f"/api/v1/admin/users/{managed_user['user_id']}"
+            ),
             200,
         )
+        superadmin_user_detail = self._assert_status(
+            await superadmin["client"].get(
+                f"/api/v1/admin/users/{managed_user['user_id']}"
+            ),
+            200,
+        )
+        self.assertFalse(regular_user_detail["capabilities"]["can_change_admin_role"])
+        self.assertTrue(superadmin_user_detail["capabilities"]["can_change_admin_role"])
+        filtered_users_response = await superadmin["client"].get(
+            "/api/v1/admin/users",
+            params={
+                "search": managed_user["user_id"],
+                "status": "active",
+                "role": "admin",
+                "tournament_banned": "false",
+                "limit": 1,
+                "offset": 0,
+            },
+        )
+        filtered_users = self._assert_status(filtered_users_response, 200)
+        self.assertEqual([user["id"] for user in filtered_users], [managed_user["user_id"]])
+        self.assertEqual(filtered_users_response.headers["x-total-count"], "1")
+        self.assertEqual(filtered_users_response.headers["x-has-more"], "false")
+
+        audit_page_response = await superadmin["client"].get(
+            "/api/v1/admin/audit-logs",
+            params={
+                "action": "admin.user.admin_role",
+                "actor_id": superadmin["user_id"],
+                "subject_id": managed_user["user_id"],
+                "limit": 1,
+                "offset": 0,
+            },
+        )
+        audit_rows = self._assert_status(audit_page_response, 200)
+        self.assertEqual(audit_page_response.headers["x-total-count"], "1")
+        self.assertEqual(len(audit_rows), 1)
         quota_audit = next(
-            row for row in audit_rows
+            row for row in self._assert_status(
+                await superadmin["client"].get(
+                    "/api/v1/admin/audit-logs",
+                    params={
+                        "action": "admin.user.tournament_credits",
+                        "actor_id": regular_admin["user_id"],
+                        "subject_id": managed_user["user_id"],
+                    },
+                ),
+                200,
+            )
             if row["action"] == "admin.user.tournament_credits"
             and row["subject_id"] == managed_user["user_id"]
         )
@@ -891,6 +965,64 @@ class PlatformAdminApiTests(PlatformIsolatedAsyncioTestCase):
             and row["subject_id"] == managed_user["user_id"]
         )
         self.assertEqual(role_audit["actor_email"], superadmin["email"])
+        self.assertEqual(role_audit["actor_kind"], "user")
+        self.assertEqual(role_audit["before"], {"is_admin": False})
+        self.assertEqual(role_audit["after"], {"is_admin": True})
+        role_detail = self._assert_status(
+            await superadmin["client"].get(
+                f"/api/v1/admin/audit-logs/{role_audit['id']}"
+            ),
+            200,
+        )
+        self.assertEqual(role_detail["id"], role_audit["id"])
+        audit_export = self._assert_status(
+            await superadmin["client"].get(
+                "/api/v1/admin/audit-logs/export",
+                params={
+                    "format": "json",
+                    "action": "admin.user.admin_role",
+                    "subject_id": managed_user["user_id"],
+                },
+            ),
+            200,
+        )
+        self.assertEqual(audit_export["total"], 1)
+        self.assertNotIn("actor_email", audit_export["items"][0])
+        self.assertEqual(audit_export["items"][0]["after"], {"is_admin": True})
+
+        formula_action = "=SUM(1,1)"
+        async with session_factory()() as db_session:
+            db_session.add(
+                AuditLog(
+                    actor_user_id=superadmin["user_id"],
+                    actor_kind="user",
+                    action=formula_action,
+                    subject_type="user",
+                    subject_id=managed_user["user_id"],
+                    payload={
+                        "before": {"email": "person@example.invalid", "status": "active"},
+                        "after": {"password": "synthetic-secret", "status": "suspended"},
+                    },
+                )
+            )
+            await db_session.commit()
+        safe_export = self._assert_status(
+            await superadmin["client"].get(
+                "/api/v1/admin/audit-logs/export",
+                params={"format": "json", "action": formula_action},
+            ),
+            200,
+        )
+        self.assertEqual(safe_export["items"][0]["before"], {"status": "active"})
+        self.assertEqual(safe_export["items"][0]["after"], {"status": "suspended"})
+        csv_export = await superadmin["client"].get(
+            "/api/v1/admin/audit-logs/export",
+            params={"format": "csv", "action": formula_action},
+        )
+        self.assertEqual(csv_export.status_code, 200, csv_export.text)
+        self.assertIn("'=SUM(1,1)", csv_export.text)
+        self.assertNotIn("person@example.invalid", csv_export.text)
+        self.assertNotIn("synthetic-secret", csv_export.text)
 
     async def test_admin_user_list_includes_retained_qa_email_domains(self) -> None:
         admin_user = await self._register_user("qa-list-admin")
@@ -963,6 +1095,32 @@ class PlatformAdminApiTests(PlatformIsolatedAsyncioTestCase):
                     finished_at=datetime.now(UTC),
                 )
             )
+            db_session.add_all(
+                [
+                    TournamentParticipant(
+                        tournament_id=tournament.id,
+                        user_id=synthetic_owner["user_id"],
+                        entry_type="solo",
+                        status="registered",
+                    ),
+                    TournamentMatch(
+                        tournament_id=tournament.id,
+                        round_number=1,
+                        sequence_number=1,
+                        home_label="Synthetic home",
+                        away_label="Synthetic away",
+                        status="scheduled",
+                    ),
+                    AuditLog(
+                        actor_user_id=synthetic_owner["user_id"],
+                        actor_kind="user",
+                        action="admin.preprod.synthetic",
+                        subject_type="tournament",
+                        subject_id=tournament.id,
+                        payload={},
+                    ),
+                ]
+            )
             await db_session.commit()
             tournament_id = tournament.id
 
@@ -971,17 +1129,41 @@ class PlatformAdminApiTests(PlatformIsolatedAsyncioTestCase):
             json={
                 "confirm": "DELETE_TEST_DATA",
                 "note": "Only superadmins may clean test data.",
+                "scope_fingerprint": "0" * 64,
             },
             headers=same_origin_request_headers(regular_admin["client"]),
         )
         self.assertEqual(blocked.status_code, 403, blocked.text)
 
+        preview = self._assert_status(
+            await superadmin["client"].post(
+                "/api/v1/admin/preprod-test-runs/cleanup/preview",
+                json={"scope": "marker", "marker": marker},
+                headers=same_origin_request_headers(superadmin["client"]),
+            ),
+            200,
+        )
+        self.assertTrue(preview["capabilities"]["can_cleanup"])
+        self.assertEqual(preview["runs_count"], 1)
+        self.assertEqual(preview["markers"], [marker])
+        self.assertEqual(preview["users_count"], 1)
+        self.assertEqual(preview["tournaments_count"], 1)
+        self.assertEqual(preview["participants_count"], 1)
+        self.assertEqual(preview["active_participants_count"], 1)
+        self.assertEqual(preview["matches_count"], 1)
+        self.assertEqual(preview["audit_logs_count"], 2)
+        detail = self._assert_status(
+            await superadmin["client"].get(f"/api/v1/admin/preprod-test-runs/{marker}"),
+            200,
+        )
+        self.assertEqual(detail["marker"], marker)
         cleaned = self._assert_status(
             await superadmin["client"].post(
                 f"/api/v1/admin/preprod-test-runs/{marker}/cleanup",
                 json={
                     "confirm": "DELETE_TEST_DATA",
                     "note": "Remove inspected synthetic data.",
+                    "scope_fingerprint": preview["scope_fingerprint"],
                 },
                 headers=same_origin_request_headers(superadmin["client"]),
             ),
@@ -990,6 +1172,7 @@ class PlatformAdminApiTests(PlatformIsolatedAsyncioTestCase):
         self.assertTrue(cleaned["ok"])
         self.assertEqual(cleaned["users_deleted"], 1)
         self.assertEqual(cleaned["tournaments_deleted"], 1)
+        self.assertEqual(cleaned["audit_logs_deleted"], 2)
         self.assertEqual(cleaned["remaining_users"], 0)
         self.assertEqual(cleaned["remaining_tournaments"], 0)
 
@@ -1000,6 +1183,93 @@ class PlatformAdminApiTests(PlatformIsolatedAsyncioTestCase):
             self.assertIsNotNone(run)
             self.assertEqual(run.status, "cleaned")
             self.assertTrue(run.cleanup_state["ok"])
+
+    async def test_preprod_cleanup_rejects_malformed_inventory_and_external_memberships(self) -> None:
+        superadmin = await self._register_user("scope-guard-superadmin")
+        synthetic_user = await self._register_user("scope-guard-user")
+        await self._grant_role(superadmin["user_id"], "superadmin")
+        malformed_marker = f"{self.prefix}-malformed-inventory"
+        external_membership_marker = f"{self.prefix}-external-membership"
+        external_tournament_id = str(uuid4())
+        async with session_factory()() as db_session:
+            db_session.add(
+                Tournament(
+                    id=external_tournament_id,
+                    slug=f"{self.prefix}-outside-preprod-scope",
+                    name="Tournament outside PREPROD cleanup scope",
+                    format_slug="solo",
+                    organizer_user_id=superadmin["user_id"],
+                    visibility="public",
+                    status="registration_open",
+                )
+            )
+            db_session.add_all(
+                [
+                    PreprodTestRun(
+                        marker=malformed_marker,
+                        status="passed",
+                        report={"tournament_ids": [[]]},
+                    ),
+                    PreprodTestRun(
+                        marker=external_membership_marker,
+                        status="passed",
+                        report={"user_ids": [synthetic_user["user_id"]]},
+                    ),
+                    TournamentParticipant(
+                        tournament_id=external_tournament_id,
+                        user_id=synthetic_user["user_id"],
+                        entry_type="solo",
+                        status="registered",
+                    ),
+                ]
+            )
+            await db_session.commit()
+
+        malformed = await superadmin["client"].post(
+            "/api/v1/admin/preprod-test-runs/cleanup/preview",
+            json={"scope": "marker", "marker": malformed_marker},
+            headers=same_origin_request_headers(superadmin["client"]),
+        )
+        self.assertEqual(malformed.status_code, 409, malformed.text)
+        self.assertEqual(malformed.json()["detail"]["code"], "preprod_inventory_incomplete")
+
+        external_preview = await superadmin["client"].post(
+            "/api/v1/admin/preprod-test-runs/cleanup/preview",
+            json={"scope": "marker", "marker": external_membership_marker},
+            headers=same_origin_request_headers(superadmin["client"]),
+        )
+        self.assertEqual(external_preview.status_code, 409, external_preview.text)
+        self.assertEqual(
+            external_preview.json()["detail"]["code"],
+            "preprod_user_memberships_outside_scope",
+        )
+        self.assertEqual(external_preview.json()["detail"]["participant_memberships"], 1)
+
+        cleanup = await superadmin["client"].post(
+            f"/api/v1/admin/preprod-test-runs/{external_membership_marker}/cleanup",
+            json={
+                "confirm": "DELETE_TEST_DATA",
+                "note": "Reject participant history outside scope.",
+                "scope_fingerprint": "0" * 64,
+            },
+            headers=same_origin_request_headers(superadmin["client"]),
+        )
+        self.assertEqual(cleanup.status_code, 409, cleanup.text)
+        self.assertEqual(
+            cleanup.json()["detail"]["code"],
+            "preprod_user_memberships_outside_scope",
+        )
+        async with session_factory()() as db_session:
+            self.assertIsNotNone(await db_session.get(User, synthetic_user["user_id"]))
+            self.assertIsNotNone(await db_session.get(Tournament, external_tournament_id))
+            self.assertIsNotNone(
+                await db_session.scalar(
+                    select(TournamentParticipant.id).where(
+                        TournamentParticipant.tournament_id == external_tournament_id,
+                        TournamentParticipant.user_id == synthetic_user["user_id"],
+                    )
+                )
+            )
 
     async def test_preprod_cleanup_refuses_manual_fixture_and_owned_fake_atomically(self) -> None:
         superadmin = await self._register_user("fixture-cleanup-superadmin")
@@ -1079,14 +1349,22 @@ class PlatformAdminApiTests(PlatformIsolatedAsyncioTestCase):
 
         response = await superadmin["client"].post(
             f"/api/v1/admin/preprod-test-runs/{marker}/cleanup",
-            json={"confirm": "DELETE_TEST_DATA", "note": "Must preserve owned fixture data."},
+            json={
+                "confirm": "DELETE_TEST_DATA",
+                "note": "Must preserve owned fixture data.",
+                "scope_fingerprint": "0" * 64,
+            },
             headers=same_origin_request_headers(superadmin["client"]),
         )
         self.assertEqual(response.status_code, 409, response.text)
         self.assertEqual(response.json()["detail"]["code"], "manual_test_fixture_requires_fixture_cleanup")
         marker_only_response = await superadmin["client"].post(
             f"/api/v1/admin/preprod-test-runs/{missing_owner_marker}/cleanup",
-            json={"confirm": "DELETE_TEST_DATA", "note": "Must preserve marker-only fixture data."},
+            json={
+                "confirm": "DELETE_TEST_DATA",
+                "note": "Must preserve marker-only fixture data.",
+                "scope_fingerprint": "0" * 64,
+            },
             headers=same_origin_request_headers(superadmin["client"]),
         )
         self.assertEqual(marker_only_response.status_code, 409, marker_only_response.text)
@@ -1108,6 +1386,69 @@ class PlatformAdminApiTests(PlatformIsolatedAsyncioTestCase):
             self.assertIsNotNone(marker_only_run)
             self.assertEqual(marker_only_run.status, "passed")
             self.assertEqual(marker_only_run.cleanup_state, {})
+
+    async def test_preprod_cleanup_requires_scope_bound_preview_and_matching_confirmation(self) -> None:
+        superadmin = await self._register_user("scope-cleanup-superadmin")
+        owner = await self._register_user("scope-cleanup-owner")
+        await self._grant_role(superadmin["user_id"], "superadmin")
+        marker = f"{self.prefix}-scope-cleanup"
+        async with session_factory()() as db_session:
+            db_session.add(
+                PreprodTestRun(
+                    marker=marker,
+                    status="passed",
+                    report={"user_ids": [owner["user_id"]]},
+                )
+            )
+            await db_session.commit()
+
+        preview = self._assert_status(
+            await superadmin["client"].post(
+                "/api/v1/admin/preprod-test-runs/cleanup/preview",
+                json={"scope": "marker", "marker": marker},
+                headers=same_origin_request_headers(superadmin["client"]),
+            ),
+            200,
+        )
+        self.assertEqual(preview["users_count"], 1)
+        self.assertEqual(len(preview["scope_fingerprint"]), 64)
+
+        async with session_factory()() as db_session:
+            run = await db_session.scalar(
+                select(PreprodTestRun).where(PreprodTestRun.marker == marker)
+            )
+            self.assertIsNotNone(run)
+            run.report = {"user_ids": []}
+            await db_session.commit()
+
+        stale = await superadmin["client"].post(
+            f"/api/v1/admin/preprod-test-runs/{marker}/cleanup",
+            json={
+                "confirm": "DELETE_TEST_DATA",
+                "note": "Reject stale cleanup scope.",
+                "scope_fingerprint": preview["scope_fingerprint"],
+            },
+            headers=same_origin_request_headers(superadmin["client"]),
+        )
+        self.assertEqual(stale.status_code, 409, stale.text)
+        self.assertEqual(stale.json()["detail"]["code"], "preprod_cleanup_scope_changed")
+
+        wrong_scope_confirmation = await superadmin["client"].post(
+            "/api/v1/admin/preprod-test-runs/cleanup",
+            json={
+                "confirm": "DELETE_TEST_DATA",
+                "note": "Reject selected-run confirmation.",
+                "scope_fingerprint": preview["scope_fingerprint"],
+            },
+            headers=same_origin_request_headers(superadmin["client"]),
+        )
+        self.assertEqual(wrong_scope_confirmation.status_code, 422, wrong_scope_confirmation.text)
+        async with session_factory()() as db_session:
+            self.assertIsNotNone(await db_session.get(User, owner["user_id"]))
+            run = await db_session.scalar(
+                select(PreprodTestRun).where(PreprodTestRun.marker == marker)
+            )
+            self.assertEqual(run.status, "passed")
 
     async def test_admin_manual_test_fixture_stages_and_safe_fake_cleanup(self) -> None:
         admin = await self._register_user("manual-test-admin")
@@ -2035,6 +2376,37 @@ class PlatformAdminApiTests(PlatformIsolatedAsyncioTestCase):
         self.assertEqual(expanded_scope.status_code, 409, expanded_scope.text)
         self.assertTrue(expanded_scope.json()["detail"].startswith("Удаление заблокировано"))
 
+        async with session_factory()() as db_session:
+            db_session.add_all(
+                [
+                    AuditLog(
+                        actor_user_id=target["user_id"],
+                        actor_kind="user",
+                        action="admin.test.deleted-author",
+                        subject_type="user",
+                        subject_id=regular_admin["user_id"],
+                        payload={"email": target["email"], "password": "synthetic-secret"},
+                    ),
+                    AuditLog(
+                        actor_user_id=None,
+                        actor_kind=None,
+                        action="admin.test.legacy-unknown",
+                        subject_type="user",
+                        subject_id=regular_admin["user_id"],
+                        payload={},
+                    ),
+                    AuditLog(
+                        actor_user_id=None,
+                        actor_kind="system",
+                        action="admin.test.system-author",
+                        subject_type="user",
+                        subject_id=regular_admin["user_id"],
+                        payload={},
+                    ),
+                ]
+            )
+            await db_session.commit()
+
         lock_sql: list[str] = []
 
         def capture_lock_sql(
@@ -2054,18 +2426,15 @@ class PlatformAdminApiTests(PlatformIsolatedAsyncioTestCase):
 
         sync_engine = engine().sync_engine
         event.listen(sync_engine, "before_cursor_execute", capture_lock_sql)
-        with patch(
-            "apps.platform_api.app.api.routes.admin_user_delete.invalidate_user_session_cache"
-        ) as invalidate_cache:
-            try:
-                deleted = await superadmin["client"].request(
-                    "DELETE",
-                    f"/api/v1/admin/users/{target['user_id']}",
-                    json={"confirmation": target["email"], "note": "Remove the approved account."},
-                    headers=same_origin_request_headers(superadmin["client"]),
-                )
-            finally:
-                event.remove(sync_engine, "before_cursor_execute", capture_lock_sql)
+        try:
+            blocked_history = await superadmin["client"].request(
+                "DELETE",
+                f"/api/v1/admin/users/{target['user_id']}",
+                json={"confirmation": target["email"], "note": "Protect locked tournament history."},
+                headers=same_origin_request_headers(superadmin["client"]),
+            )
+        finally:
+            event.remove(sync_engine, "before_cursor_execute", capture_lock_sql)
         tournament_lock_indexes = [
             index for index, statement in enumerate(lock_sql)
             if "platform.tournaments" in statement
@@ -2078,8 +2447,80 @@ class PlatformAdminApiTests(PlatformIsolatedAsyncioTestCase):
         self.assertTrue(user_lock_indexes, lock_sql)
         self.assertLess(max(tournament_lock_indexes), min(user_lock_indexes), lock_sql)
         self.assertIn("order by", lock_sql[tournament_lock_indexes[0]], lock_sql)
+        self.assertEqual(blocked_history.status_code, 409, blocked_history.text)
+        self.assertEqual(
+            blocked_history.json()["detail"]["code"],
+            "user_has_locked_tournament_history",
+        )
+
+        async with session_factory()() as db_session:
+            self.assertIsNotNone(await db_session.get(User, target["user_id"]))
+            self.assertIsNotNone(
+                await db_session.scalar(
+                    select(TournamentParticipant.id).where(
+                        TournamentParticipant.tournament_id == cascade_tournament_id,
+                        TournamentParticipant.user_id == target["user_id"],
+                    )
+                )
+            )
+            self.assertIsNotNone(
+                await db_session.scalar(
+                    select(TournamentTeamMember.id).where(
+                        TournamentTeamMember.tournament_id == move_target_tournament_id,
+                        TournamentTeamMember.user_id == target["user_id"],
+                    )
+                )
+            )
+            # Remove the synthetic tournaments through their explicit test
+            # teardown path, then verify ordinary account deletion separately.
+            await db_session.execute(
+                delete(Tournament).where(
+                    Tournament.id.in_({cascade_tournament_id, move_target_tournament_id})
+                )
+            )
+            await db_session.commit()
+
+        with patch(
+            "apps.platform_api.app.api.routes.admin_user_delete.invalidate_user_session_cache"
+        ) as invalidate_cache:
+            deleted = await superadmin["client"].request(
+                "DELETE",
+                f"/api/v1/admin/users/{target['user_id']}",
+                json={"confirmation": target["email"], "note": "Remove the approved account."},
+                headers=same_origin_request_headers(superadmin["client"]),
+            )
         self.assertEqual(deleted.status_code, 204, deleted.text)
         invalidate_cache.assert_called_once_with(target["user_id"])
+
+        deleted_author_rows = self._assert_status(
+            await superadmin["client"].get(
+                "/api/v1/admin/audit-logs",
+                params={"action": "admin.test.deleted-author", "actor_kind": "deleted_user"},
+            ),
+            200,
+        )
+        self.assertEqual(len(deleted_author_rows), 1)
+        self.assertEqual(deleted_author_rows[0]["actor_kind"], "deleted_user")
+        self.assertIsNone(deleted_author_rows[0]["actor_user_id"])
+        self.assertIsNone(deleted_author_rows[0]["actor_email"])
+        self.assertNotIn("email", deleted_author_rows[0]["payload"])
+        self.assertNotIn("password", deleted_author_rows[0]["payload"])
+        unknown_rows = self._assert_status(
+            await superadmin["client"].get(
+                "/api/v1/admin/audit-logs",
+                params={"action": "admin.test.legacy-unknown", "actor_kind": "unknown"},
+            ),
+            200,
+        )
+        system_rows = self._assert_status(
+            await superadmin["client"].get(
+                "/api/v1/admin/audit-logs",
+                params={"action": "admin.test.system-author", "actor_kind": "system"},
+            ),
+            200,
+        )
+        self.assertEqual(unknown_rows[0]["actor_kind"], "unknown")
+        self.assertEqual(system_rows[0]["actor_kind"], "system")
 
         async with session_factory()() as db_session:
             self.assertIsNone(await db_session.get(User, target["user_id"]))
@@ -2098,23 +2539,6 @@ class PlatformAdminApiTests(PlatformIsolatedAsyncioTestCase):
                         TournamentTeamMember.user_id == target["user_id"],
                     )
                 )
-            )
-            generation_after_user_cascade = await db_session.scalar(
-                select(Tournament.profile_access_generation).where(
-                    Tournament.id == move_target_tournament_id
-                )
-            )
-            self.assertEqual(
-                generation_after_user_cascade,
-                generation_before_user_cascade + 2,
-            )
-            self.assertEqual(
-                await db_session.scalar(
-                    select(Tournament.profile_access_generation).where(
-                        Tournament.id == cascade_tournament_id
-                    )
-                ),
-                7,
             )
             self.assertEqual(
                 await db_session.scalar(

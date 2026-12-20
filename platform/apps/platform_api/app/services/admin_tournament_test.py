@@ -24,6 +24,7 @@ from python_packages.platform_infra.models import (
     TournamentInvite,
     TournamentParticipant,
     TournamentTeamMember,
+    User,
 )
 
 MAX_FAKE_PLAYERS = 50
@@ -33,9 +34,11 @@ PLAYERS_PER_TEAM = 7
 async def active_human_user_ids(db: AsyncSession, tournament_id: str) -> list[str]:
     return list((await db.scalars(
         select(TournamentParticipant.user_id)
+        .join(User, User.id == TournamentParticipant.user_id)
         .where(
             TournamentParticipant.tournament_id == tournament_id,
             TournamentParticipant.status.not_in(("withdrawn", "disqualified")),
+            User.tournament_banned_at.is_(None),
             ~exists(select(1).where(AdminTournamentTestPlayer.user_id == TournamentParticipant.user_id)),
         )
         .order_by(TournamentParticipant.user_id)
@@ -93,9 +96,11 @@ async def summarize_admin_tournament_test(
     human_ids = await active_human_user_ids(db, tournament.id)
     missing_profile_count = int(await db.scalar(
         select(func.count()).select_from(TournamentParticipant)
+        .join(User, User.id == TournamentParticipant.user_id)
         .where(
             TournamentParticipant.tournament_id == tournament.id,
             TournamentParticipant.status.not_in(("withdrawn", "disqualified")),
+            User.tournament_banned_at.is_(None),
             ~exists(select(1).where(AdminTournamentTestPlayer.user_id == TournamentParticipant.user_id)),
             ~exists(select(1).where(DeadlockProfile.user_id == TournamentParticipant.user_id)),
         )

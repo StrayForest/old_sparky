@@ -37,11 +37,14 @@ test("admin tournament list progressively loads, retries, and deduplicates pages
     visibility: "invite_only",
     status: "completed",
     unfinished_match_count: 1,
+    attention_reasons: ["unfinished_matches"],
+    attention_severity: "critical",
     admin_override_warning: "Review this tournament."
   };
   const secondPage = [firstPage[24], tournament(26), filteredTournament];
   const requestedOffsets: number[] = [];
   const requestedQueries: URLSearchParams[] = [];
+  const requestedDetailSlugs: string[] = [];
   let secondPageAttempts = 0;
 
   await page.context().addCookies([{
@@ -75,10 +78,45 @@ test("admin tournament list progressively loads, retries, and deduplicates pages
     await route.fulfill({ status: 200, contentType: "application/json", body: "[]" });
   });
 
-  await page.route("**/api/v1/admin/tournaments?*", async (route) => {
+  await page.route("**/api/v1/admin/tournaments**", async (route) => {
     const requestUrl = new URL(route.request().url());
+    if (
+      route.request().method() === "GET"
+      && /^\/api\/v1\/admin\/tournaments\/[^/]+$/u.test(requestUrl.pathname)
+    ) {
+      const slug = decodeURIComponent(requestUrl.pathname.split("/").at(-1) ?? "");
+      requestedDetailSlugs.push(slug);
+      const detail = [...firstPage, ...secondPage].find((item) => item.slug === slug);
+      await route.fulfill({
+        status: detail ? 200 : 404,
+        contentType: "application/json",
+        body: JSON.stringify(detail ?? { detail: "Tournament not found." })
+      });
+      return;
+    }
     const limit = Number(requestUrl.searchParams.get("limit"));
     const offset = Number(requestUrl.searchParams.get("offset"));
+    if (
+      requestUrl.searchParams.get("attention") === "true"
+      && limit === 5
+      && offset === 0
+      && !requestUrl.searchParams.has("search")
+      && !requestUrl.searchParams.has("status")
+      && !requestUrl.searchParams.has("visibility")
+    ) {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        headers: {
+          "X-Total-Count": "1",
+          "X-Limit": "5",
+          "X-Offset": "0",
+          "X-Has-More": "false"
+        },
+        body: JSON.stringify([filteredTournament])
+      });
+      return;
+    }
     requestedQueries.push(requestUrl.searchParams);
     requestedOffsets.push(offset);
     expect(limit).toBe(25);
@@ -150,6 +188,7 @@ test("admin tournament list progressively loads, retries, and deduplicates pages
   await expect(page.locator(".ops-tournament-table tbody tr")).toHaveCount(25);
   await expect(page.getByLabel("Навигация админ-панели").getByRole("button", { name: /Турниры/ }).locator("small")).toHaveText("27");
   await expect(page.getByText("Показано 25 из 27", { exact: true })).toBeVisible();
+  await page.getByTestId("admin-tournament-tournament-01").click();
   await expect(page.getByTestId("admin-tournament-inspector").getByRole("heading", { level: 2 })).toHaveText("Tournament 01");
   await expect.poll(() => requestedOffsets).toEqual([0]);
 
@@ -179,7 +218,8 @@ test("admin tournament list progressively loads, retries, and deduplicates pages
   await expect(page.locator(".ops-tournament-table tbody tr")).toHaveCount(25);
   await expect(page.getByLabel("Навигация админ-панели").getByRole("button", { name: /Турниры/ }).locator("small")).toHaveText("27");
   await expect(page.getByTestId("admin-tournaments-load-more")).toBeVisible();
-  await expect(page.getByTestId("admin-tournament-inspector").getByRole("heading", { level: 2 })).toHaveText("Tournament 01");
+  await expect(page.getByTestId("admin-tournament-inspector").getByRole("heading", { level: 2 })).toHaveText("Tournament 27");
+  expect(requestedDetailSlugs).toContain("tournament-27");
   await expect.poll(() => requestedOffsets).toEqual([0, 25, 25, 0]);
 
   await page.getByTestId("admin-tournament-tournament-05").click();
@@ -427,7 +467,8 @@ test("admin recovery switches drafts with the selected tournament and applies B 
   await expect(page.getByTestId("admin-console")).toBeVisible();
   await page.getByLabel("Навигация админ-панели").getByRole("button", { name: /Турниры/ }).click();
   await expect(page.getByTestId("admin-tournament-admin-selection-a")).toBeVisible();
-  await page.getByRole("button", { name: "Recovery", exact: true }).click();
+  await page.getByTestId("admin-tournament-admin-selection-a").click();
+  await page.getByRole("button", { name: "Восстановление", exact: true }).click();
 
   await page.getByTestId("admin-status-override").selectOption("completed");
   await page.getByTestId("admin-override-note").fill("Repair A state before switching.");
@@ -490,7 +531,9 @@ test("admin recovery ignores a delayed A mutation after switching to B", async (
   await page.goto("/platform-ops");
   await expect(page.getByTestId("admin-console")).toBeVisible();
   await page.getByLabel("Навигация админ-панели").getByRole("button", { name: /Турниры/ }).click();
-  await page.getByRole("button", { name: "Recovery", exact: true }).click();
+  await expect(page.getByTestId("admin-tournament-admin-delayed-a")).toBeVisible();
+  await page.getByTestId("admin-tournament-admin-delayed-a").click();
+  await page.getByRole("button", { name: "Восстановление", exact: true }).click();
   await page.getByTestId("admin-status-override").selectOption("completed");
   await page.getByTestId("admin-override-note").fill("Delayed A mutation.");
   await page.getByTestId("admin-apply-override").click();
@@ -557,7 +600,8 @@ test("admin roster resets local controls and permissions on selection switch", a
   await expect(page.getByTestId("admin-console")).toBeVisible();
   await page.getByLabel("Навигация админ-панели").getByRole("button", { name: /Турниры/ }).click();
   await expect(page.getByTestId("admin-tournament-admin-roster-a")).toBeVisible();
-  await page.getByRole("button", { name: "Ростер", exact: true }).click();
+  await page.getByTestId("admin-tournament-admin-roster-a").click();
+  await page.getByRole("button", { name: "Состав команд", exact: true }).click();
   await expect(page.getByTestId("admin-roster-panel")).toBeVisible();
   await page.getByRole("button", { name: /Roster A Player/ }).click();
   await page.getByTestId("admin-roster-panel").getByRole("checkbox").check();
@@ -728,7 +772,35 @@ async function setupAdminConsole(
     await route.fulfill({ status: 200, contentType: "application/json", body: "[]" });
   });
   await page.route("**/api/v1/admin/tournaments**", async (route) => {
-    const requestPath = new URL(route.request().url()).pathname;
+    const requestUrl = new URL(route.request().url());
+    const requestPath = requestUrl.pathname;
+    if (
+      route.request().method() === "GET"
+      && requestUrl.searchParams.get("attention") === "true"
+      && requestUrl.searchParams.get("limit") === "5"
+      && requestUrl.searchParams.get("offset") === "0"
+    ) {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        headers: { "X-Total-Count": "0", "X-Limit": "5", "X-Offset": "0", "X-Has-More": "false" },
+        body: "[]"
+      });
+      return;
+    }
+    if (
+      route.request().method() === "GET"
+      && /^\/api\/v1\/admin\/tournaments\/[^/]+$/u.test(requestPath)
+    ) {
+      const slug = decodeURIComponent(requestPath.split("/").at(-1) ?? "");
+      const detail = tournaments.find((item) => item.slug === slug);
+      await route.fulfill({
+        status: detail ? 200 : 404,
+        contentType: "application/json",
+        body: JSON.stringify(detail ?? { detail: "Tournament not found." })
+      });
+      return;
+    }
     if (onTournamentRequest && await onTournamentRequest(route, requestPath)) return;
     if (route.request().method() === "GET") {
       await route.fulfill({

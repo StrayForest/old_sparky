@@ -16,6 +16,10 @@ export type PlatformUser = {
   steam_linked?: boolean;
   has_password?: boolean;
   can_unlink_steam?: boolean;
+  tournament_banned?: boolean;
+  capabilities?: {
+    can_change_admin_role?: boolean;
+  };
 };
 
 export type PlatformAuthBootstrap = Pick<
@@ -277,8 +281,13 @@ export type PlatformAuditLog = {
   subject_id: string | null;
   payload: Record<string, unknown>;
   created_at: string;
+  actor_user_id?: string | null;
+  actor_kind?: "user" | "deleted_user" | "system" | "unknown";
   actor_display_name?: string | null;
   actor_email?: string | null;
+  before?: Record<string, unknown> | null;
+  after?: Record<string, unknown> | null;
+  subject_slug?: string | null;
 };
 
 export type PlatformAdminOverview = {
@@ -318,6 +327,7 @@ export type PlatformAdminAnalytics = {
   active_tournaments: number;
   completed_tournaments: number;
   tournaments_attention_total: number;
+  tournaments_critical_attention_total?: number;
   public_tournaments: number;
   invite_only_tournaments: number;
   average_active_participants_per_tournament: number;
@@ -388,6 +398,23 @@ export type PlatformAdminPreprodCleanupResult = {
   markers: string[];
   remaining_users: number;
   remaining_tournaments: number;
+};
+
+export type PlatformAdminPreprodCleanupPreview = {
+  scope: "all" | "marker";
+  marker: string | null;
+  scope_fingerprint: string;
+  capabilities: { can_cleanup: boolean };
+  markers: string[];
+  runs_count: number;
+  users_count: number;
+  tournaments_count: number;
+  participants_count: number;
+  active_participants_count: number;
+  teams_count: number;
+  team_members_count: number;
+  matches_count: number;
+  audit_logs_count: number;
 };
 
 export type PlatformAdminTournamentTestCounts = {
@@ -500,6 +527,8 @@ export type PlatformAdminTournament = PlatformTournament & {
   cancelled_match_count: number;
   admin_override_warning: string | null;
   admin_recovery_hint: string | null;
+  attention_reasons?: string[];
+  attention_severity?: "critical" | "informational" | null;
 };
 
 export type PlatformAdminRosterMember = {
@@ -568,6 +597,68 @@ export type PlatformAdminRoster = {
     can_override: boolean;
     blocked_reason: string | null;
   };
+};
+
+export type PlatformAdminTournamentBanReference = {
+  participant_id: string;
+  tournament_id: string;
+  slug: string;
+  name: string;
+  tournament_status: string;
+  participant_status: string;
+  effect: string;
+  reason: string | null;
+  resolution: string | null;
+};
+
+export type PlatformAdminTournamentBanState = {
+  user_id: string;
+  active: boolean;
+  reason: string | null;
+  created_at: string | null;
+  changed_at: string | null;
+  actor_user_id: string | null;
+  preview_token: string;
+  requires_confirmation: boolean;
+  active_participation_count: number;
+  planned_participations: PlatformAdminTournamentBanReference[];
+  remaining_participations: PlatformAdminTournamentBanReference[];
+  changed_participations: number;
+  capabilities: { can_ban: boolean; can_unban: boolean; blocked_reason: string | null; blocked_reason_code?: string | null };
+};
+
+export type PlatformAdminTournamentParticipationBan = {
+  active: boolean;
+  reason: string | null;
+  created_at: string | null;
+  actor_user_id: string | null;
+};
+
+export type PlatformAdminTournamentParticipant = {
+  id: string;
+  tournament_id: string;
+  user_id: string;
+  display_name: string;
+  handle: string | null;
+  status: string;
+  entry_type: string;
+  team_name: string | null;
+  moderation_note: string | null;
+  moderated_at: string | null;
+  moderated_by_user_id: string | null;
+  created_at: string;
+  available_statuses: string[];
+  capabilities: { can_remove: boolean; can_change_status: boolean; blocked_reason: string | null; blocked_reason_code?: string | null };
+  tournament_participation_ban: PlatformAdminTournamentParticipationBan | null;
+};
+
+export type PlatformAdminTournamentParticipantsPage = {
+  items: PlatformAdminTournamentParticipant[];
+  total: number;
+  limit: number;
+  offset: number;
+  has_more: boolean;
+  capabilities: { can_add: boolean; blocked_reason: string | null; blocked_reason_code?: string | null };
 };
 
 export type PlatformTournamentParticipant = {

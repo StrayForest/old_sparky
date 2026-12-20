@@ -5050,6 +5050,15 @@ img.rank-icon,
   border-color: rgba(251, 113, 133, .22);
 }
 
+.ops-attention-row.is-informational .ops-attention-status {
+  color: var(--ui-info, #7dd3fc);
+  background: rgba(56, 189, 248, .1);
+}
+
+.ops-attention-row.is-informational .ops-attention-value { color: var(--ui-text-muted); }
+.ops-attention-row.is-informational:hover { background: rgba(56, 189, 248, .06); border-color: rgba(56, 189, 248, .2); }
+.ops-attention-row.is-critical .ops-attention-value { color: var(--ui-danger); }
+
 .ops-attention-status {
   width: 27px;
   height: 27px;
@@ -5390,9 +5399,11 @@ img.rank-icon,
   .ops-brand, .ops-brand > span:last-child { display: flex; }
   .ops-brand { justify-content: flex-start; padding: 4px 6px 8px; border-bottom: 0; }
   .ops-brand > span:last-child { display: grid; }
-  .ops-nav { display: flex; gap: 3px; overflow-x: auto; padding-top: 3px; }
-  .ops-nav-group, .ops-nav-item > span, .ops-nav-item small { display: none; }
-  .ops-nav-item { width: 42px; flex: 0 0 42px; grid-template-columns: 1fr; justify-items: center; min-height: 36px; }
+  .ops-nav { display: flex; gap: 5px; overflow-x: auto; padding: 4px 3px 6px; scroll-padding-inline: 8px; overscroll-behavior-inline: contain; }
+  .ops-nav-group, .ops-nav-item small { display: none; }
+  .ops-nav-item { width: auto; min-width: max-content; flex: 0 0 auto; display: inline-flex; gap: 7px; padding: 0 10px; min-height: 40px; }
+  .ops-nav-item > span { display: inline; white-space: nowrap; }
+  .ops-nav-item:focus-visible { outline: 2px solid var(--ui-primary-bright); outline-offset: 2px; }
   .ops-scope, .ops-sidebar-bottom { display: none; }
   .ops-content { padding: 18px 14px; }
   .ops-topbar { min-height: 58px; padding: 0 14px; }
@@ -6760,4 +6771,30 @@ ol.patch-change-list.patch-source-list > li::before {
 .auth-lifecycle-icon svg {
   width: 26px;
   height: 26px;
+}
+
+.ops-mobile-back { display: none; }
+.ops-confirm-dialog { width: min(620px, calc(100vw - 28px)); max-height: min(88vh, 900px); padding: 0; color: var(--ui-text); background: #101523; border: 1px solid rgba(148, 163, 184, .24); border-radius: 14px; box-shadow: 0 24px 80px rgba(0, 0, 0, .56); }
+.ops-confirm-dialog::backdrop { background: rgba(2, 5, 12, .74); backdrop-filter: blur(3px); }
+.ops-confirm-dialog-content { display: grid; gap: 14px; max-height: min(88vh, 900px); padding: 22px; overflow-y: auto; }
+.ops-confirm-dialog-content h2, .ops-confirm-dialog-content h3 { margin: 0; color: var(--ui-text); font-size: 19px; line-height: 1.25; }
+.ops-confirm-dialog-content > p { margin: 0; color: var(--ui-text-muted); font-size: 12px; line-height: 1.5; }
+.ops-cleanup-preview-counts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 7px; }
+.ops-cleanup-markers { max-height: 150px; margin: 0; padding: 0 0 0 18px; overflow: auto; color: var(--ui-text-soft); font-size: 11px; }
+.ops-cleanup-markers code { color: #c4b5fd; overflow-wrap: anywhere; }
+.ops-preprod-cleanup-actions { display: grid; gap: 8px; padding-top: 12px; border-top: 1px solid var(--ui-border); }
+.ops-participant-admin { gap: 15px; }
+.ops-participant-table { min-width: 650px; }
+.ops-participant-add, .ops-participant-detail { display: grid; gap: 12px; padding: 14px; background: rgba(5, 8, 19, .45); border: 1px solid var(--ui-border); border-radius: 10px; }
+.ops-participant-add h4 { margin: 0; color: var(--ui-text); font-size: 12px; }
+.ops-section-heading { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.ops-section-heading h3 { margin: 4px 0 0; color: var(--ui-text); font-size: 14px; }
+.ops-detail-header > div { min-width: 0; }
+
+@media (max-width: 880px) {
+  .ops-mobile-back { display: inline-flex; align-items: center; gap: 5px; min-height: 32px; margin: -4px 0 8px; padding: 0 8px 0 2px; color: var(--ui-primary-bright); background: transparent; border: 0; font: inherit; font-size: 11px; font-weight: 750; }
+  .ops-mobile-back:focus-visible { outline: 2px solid var(--ui-primary-bright); outline-offset: 3px; border-radius: 4px; }
+  .ops-cleanup-preview-counts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ops-confirm-dialog-content { padding: 16px; }
+  .ops-participant-add, .ops-participant-detail { padding: 11px; }
 }

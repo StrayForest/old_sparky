@@ -358,16 +358,21 @@ def ensure_participant_restoration_allowed(
     *,
     tournament_status: str,
     has_locked_deadlock_roster: bool,
+    has_matches: bool = False,
 ) -> None:
     """Keep inactive-to-active restoration inside a rebuild-safe window.
 
     Exclusion has an explicit reconciliation path, but restoration would need
     to rebuild ready/captain eligibility and commitments from a canonical
     roster snapshot. Until that path exists, an organizer may only restore a
-    retained participant before the Deadlock workflow starts and before a
-    roster is locked.
+    retained participant before the Deadlock workflow starts, before a roster
+    is locked and before match rows exist.
     """
 
+    if has_matches:
+        raise TournamentWorkflowError(
+            "Inactive participants cannot be restored after matches are created."
+        )
     if tournament_status not in PARTICIPANT_RESTORATION_STATUSES:
         raise TournamentWorkflowError(
             "Inactive participants can only be restored before the tournament starts."

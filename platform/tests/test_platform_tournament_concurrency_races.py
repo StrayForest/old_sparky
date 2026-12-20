@@ -14,8 +14,12 @@ from sqlalchemy import delete, func, select
 from apps.platform_api.app.api.routes import tournaments as tournament_routes
 from apps.platform_api.app.main import create_app
 from apps.platform_api.app.services import deadlock_automation, tournament_workflow
+from apps.platform_api.app.services import tournament_participation_ban
 from apps.platform_api.app.services.deadlock_automation import (
     advance_deadlock_tournament_automation,
+)
+from apps.platform_api.app.services.tournament_workflow import (
+    lock_tournament_for_workflow,
 )
 from python_packages.platform_infra.db import dispose_engine, session_factory
 from python_packages.platform_infra.models import (
@@ -347,6 +351,112 @@ class PlatformTournamentConcurrencyIntegrationTests(PlatformIsolatedAsyncioTestC
                 select(Tournament.status).where(Tournament.slug == slug)
             )
         self.assertEqual(final_status, "cancelled")
+
+    async def test_join_committing_during_ban_preview_returns_stale_preview_conflict(
+        self,
+    ) -> None:
+        organizer = await self._register_user("ban-race-organizer")
+        player = await self._register_user("ban-race-player")
+        slug, _invite_code = await self._seed_tournament(
+            organizer_user_id=organizer["user_id"],
+            suffix="ban-race",
+        )
+
+        async with session_factory()() as db_session:
+            user = await db_session.scalar(
+                select(User).where(User.id == player["user_id"])
+            )
+            self.assertIsNotNone(user)
+            initial_preview = await tournament_participation_ban.tournament_ban_preview(
+                db_session,
+                user=user,
+            )
+
+        user_locked = asyncio.Event()
+        release_join = asyncio.Event()
+        ban_started_user_lock = asyncio.Event()
+        original_lock_preview = tournament_participation_ban._lock_preview_tournaments
+
+        async def join_then_commit() -> str:
+            async with session_factory()() as db_session:
+                tournament = await db_session.scalar(
+                    select(Tournament).where(Tournament.slug == slug)
+                )
+                self.assertIsNotNone(tournament)
+                tournament = await lock_tournament_for_workflow(
+                    db_session,
+                    tournament.id,
+                )
+                player_row = await tournament_participation_ban.lock_user_for_participation(
+                    db_session,
+                    user_id=player["user_id"],
+                )
+                user_locked.set()
+                await release_join.wait()
+                participant = await tournament_routes.create_participant(
+                    db_session,
+                    tournament=tournament,
+                    user=player_row,
+                    entry_type="solo",
+                    team_name=None,
+                )
+                participant_id = str(participant.id)
+                await db_session.commit()
+                return participant_id
+
+        async def observed_preview_locks(*args: Any, **kwargs: Any):
+            locked = await original_lock_preview(*args, **kwargs)
+            ban_started_user_lock.set()
+            return locked
+
+        async def apply_ban() -> None:
+            async with session_factory()() as db_session:
+                await tournament_participation_ban.apply_tournament_ban(
+                    db_session,
+                    user_id=player["user_id"],
+                    actor_user_id=organizer["user_id"],
+                    reason="Race test reason.",
+                    expected_preview_token=initial_preview.preview_token,
+                    confirmed=True,
+                    now=datetime.now(UTC),
+                )
+                await db_session.commit()
+
+        join_task = asyncio.create_task(join_then_commit())
+        ban_task: asyncio.Task[None] | None = None
+        try:
+            await asyncio.wait_for(user_locked.wait(), timeout=10)
+            with patch.object(
+                tournament_participation_ban,
+                "_lock_preview_tournaments",
+                new=observed_preview_locks,
+            ):
+                ban_task = asyncio.create_task(apply_ban())
+                await asyncio.wait_for(ban_started_user_lock.wait(), timeout=10)
+                release_join.set()
+                joined_participant_id = await asyncio.wait_for(join_task, timeout=10)
+                with self.assertRaises(
+                    tournament_participation_ban.TournamentBanImpactChanged
+                ):
+                    await asyncio.wait_for(ban_task, timeout=10)
+        finally:
+            release_join.set()
+            pending = [join_task]
+            if ban_task is not None:
+                pending.append(ban_task)
+            await asyncio.gather(*pending, return_exceptions=True)
+
+        async with session_factory()() as db_session:
+            participant = await db_session.scalar(
+                select(TournamentParticipant).where(
+                    TournamentParticipant.id == joined_participant_id
+                )
+            )
+            final_banned_at = await db_session.scalar(
+                select(User.tournament_banned_at).where(User.id == player["user_id"])
+            )
+        self.assertIsNotNone(participant)
+        self.assertIsNone(final_banned_at)
 
 
 if __name__ == "__main__":
