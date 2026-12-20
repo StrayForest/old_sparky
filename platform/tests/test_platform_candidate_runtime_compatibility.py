@@ -115,10 +115,10 @@ class CandidateRuntimeCompatibilityDispatchTests(unittest.TestCase):
             runtime_manifest = browser_directory / "runtime-manifest.json"
             runtime_manifest.write_bytes(b"runtime")
             os.chmod(runtime_manifest, 0o444)
-            os.chmod(browser_directory, 0o555)
-            os.chmod(runtime, 0o555)
             (runtime / "external-file-link").symlink_to(protected_file)
             (runtime / "external-directory-link").symlink_to(protected_directory, target_is_directory=True)
+            os.chmod(browser_directory, 0o555)
+            os.chmod(runtime, 0o555)
             root_owned_archive = workspace / "gha-123-1-abcdef123456.tar.gz"
             root_owned_archive.write_bytes(b"staged archive")
             os.chmod(root_owned_archive, 0o444)
