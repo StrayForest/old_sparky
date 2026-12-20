@@ -96,6 +96,11 @@ from apps.platform_api.app.services.user_account_read_models import (
 from apps.platform_api.app.services.tournament_participant_policy import (
     enforce_tournament_participant_policy,
 )
+from apps.platform_api.app.services.tournament_participation_ban import (
+    TournamentParticipationBanned,
+    lock_user_for_participation,
+    user_is_tournament_banned,
+)
 from apps.platform_api.app.services.tournament_workspace_access import (
     enforce_tournament_bearer_read_rate_limit,
     ensure_workspace_private_membership,
@@ -3197,6 +3202,10 @@ async def create_participant(
         ensure_solo_entry(entry_type, team_name)
     except TournamentWorkflowError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
+    # Every supported admission writer holds Tournament before this secondary
+    # User lock. The ban check is repeated here so admin, organizer, fixture,
+    # and self-service creation all share the same final guard.
+    await lock_user_for_participation(db_session, user_id=user.id)
     participant = TournamentParticipant(
         id=new_uuid(),
         tournament_id=tournament.id,
@@ -4424,6 +4433,14 @@ async def organizer_add_participant(
             detail="User with this email was not found.",
         )
 
+    try:
+        target_user = await lock_user_for_participation(
+            db_session,
+            user_id=target_user.id,
+        )
+    except TournamentParticipationBanned as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+
     await ensure_no_existing_participant(
         db_session,
         tournament_id=tournament.id,
@@ -4443,6 +4460,8 @@ async def organizer_add_participant(
             entry_type=payload.entry_type,
             team_name=team_name,
         )
+    except TournamentParticipationBanned as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
     except TournamentWorkflowError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     await write_audit_log(
@@ -4491,9 +4510,14 @@ async def organizer_remove_participant(
         tournament_id=tournament.id,
         participant_id=participant_id,
     )
-    await db_session.execute(
-        select(User.id).where(User.id == participant.user_id).with_for_update()
+    target_user = await db_session.scalar(
+        select(User)
+        .where(User.id == participant.user_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
     )
+    if target_user is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found.")
     previous_status = participant.status
     try:
         participant.status = transition_participant_status(
@@ -4526,6 +4550,7 @@ async def organizer_remove_participant(
             now=auth_session.now,
             participant_status=participant.status,
         )
+        await release_participant_slot(db_session, participant_id=participant.id)
         await release_active_commitments(
             db_session,
             tournament_id=tournament.id,
@@ -4593,9 +4618,21 @@ async def organizer_moderate_participant(
     # The write dependency already owns Tournament's row lock. Keep the
     # secondary lock order as Tournament -> User -> workflow rows before
     # checking the locked roster or mutating participant workflow state.
-    await db_session.execute(
-        select(User.id).where(User.id == participant.user_id).with_for_update()
+    target_user = await db_session.scalar(
+        select(User)
+        .where(User.id == participant.user_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
     )
+    if target_user is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found.")
+    if not participant_status_is_inactive(payload.status) and user_is_tournament_banned(
+        target_user
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This account is not eligible to participate in tournaments.",
+        )
 
     if restoring_inactive_participant:
         try:
@@ -4605,6 +4642,14 @@ async def organizer_moderate_participant(
                     db_session,
                     tournament=tournament,
                 ),
+                has_matches=(
+                    await db_session.scalar(
+                        select(TournamentMatch.id)
+                        .where(TournamentMatch.tournament_id == tournament.id)
+                        .limit(1)
+                    )
+                )
+                is not None,
             )
         except TournamentWorkflowError as exc:
             raise HTTPException(
@@ -4660,6 +4705,7 @@ async def organizer_moderate_participant(
             now=auth_session.now,
             participant_status=participant.status,
         )
+        await release_participant_slot(db_session, participant_id=participant.id)
         await release_active_commitments(
             db_session,
             tournament_id=tournament.id,
@@ -5992,6 +6038,19 @@ async def vote_deadlock_ready_check(
                     choice=payload.choice,
                     now=vote_now,
                 )
+                # The vote path remains non-locking on Tournament when an
+                # active round already exists. It takes User only after any
+                # lazy-round Tournament lock, preserving Tournament -> User
+                # order while serializing with a global participation ban.
+                await lock_user_for_participation(
+                    db_session,
+                    user_id=current_user_id,
+                )
+            except TournamentParticipationBanned as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="This account is not eligible to participate in tournaments.",
+                ) from exc
             finally:
                 record_ready_vote_span("ready_vote_preflight_ms", time.perf_counter() - preflight_started)
             tournament = preflight.tournament
@@ -6517,6 +6576,14 @@ async def respond_deadlock_captain_round(
     await db_session.refresh(tournament)
     ensure_deadlock_tournament_format(tournament)
     current_user_id = auth_session.user.id
+    initially_banned_at = await db_session.scalar(
+        select(User.tournament_banned_at).where(User.id == current_user_id)
+    )
+    if initially_banned_at is not None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This account is not eligible to participate in tournaments.",
+        )
     if payload.decision == "decline":
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -6558,6 +6625,13 @@ async def respond_deadlock_captain_round(
     # legacy-compatible writer cannot commit against stale workflow state.
     tournament = await lock_tournament_for_workflow(db_session, tournament.id)
     await db_session.refresh(tournament)
+    try:
+        await lock_user_for_participation(db_session, user_id=current_user_id)
+    except TournamentParticipationBanned as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This account is not eligible to participate in tournaments.",
+        ) from exc
     try:
         ensure_deadlock_roster_staging_allowed(
             format_slug=tournament.format_slug,
@@ -7165,6 +7239,10 @@ async def join_tournament(
     )
     if preflight is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Tournament not found.")
+    try:
+        await lock_user_for_participation(db_session, user_id=auth_session.user.id)
+    except TournamentParticipationBanned as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
     if preflight.has_existing_participant:
         existing_participant = await participant_for_user(
             db_session,

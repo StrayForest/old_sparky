@@ -11,7 +11,8 @@ import {
   Sparkles,
   Trophy,
   UserRound,
-  UsersRound
+  UsersRound,
+  Info
 } from "lucide-react";
 import type {
   PlatformAdminActivityPoint,
@@ -35,10 +36,24 @@ type Navigate = (view: AdminView, context?: string) => void;
 
 export function AdminOverview({
   overview,
-  tournaments,
+  attentionTournaments,
+  attentionTotal,
+  attentionCriticalTotal,
+  attentionLoading,
+  attentionError,
+  onRetryAttention,
   formatDate,
   onNavigate
-}: InsightProps & { overview: PlatformAdminOverview; tournaments: PlatformAdminTournament[]; onNavigate: Navigate }) {
+}: InsightProps & {
+  overview: PlatformAdminOverview;
+  attentionTournaments: PlatformAdminTournament[];
+  attentionTotal: number;
+  attentionCriticalTotal: number;
+  attentionLoading: boolean;
+  attentionError: string;
+  onRetryAttention: () => void;
+  onNavigate: Navigate;
+}) {
   const { t } = useI18n();
   const analytics = overview.analytics;
   if (!analytics) {
@@ -54,9 +69,6 @@ export function AdminOverview({
     );
   }
 
-  const attentionTournaments = tournaments.filter((item) => (
-    item.unfinished_match_count > 0 || Boolean(item.admin_override_warning) || Boolean(item.automation_last_error)
-  )).slice(0, 5);
   const profileActivation = ratio(analytics.deadlock_profiles_total, analytics.users_total);
   const tournamentCompletion = ratio(analytics.completed_tournaments, analytics.tournaments_total);
   const matchCompletion = ratio(analytics.completed_matches, analytics.matches_total);
@@ -87,20 +99,29 @@ export function AdminOverview({
       <div className="ops-overview-grid ops-overview-grid-main">
         <section className="ops-panel ops-attention-panel">
           <PanelHeader icon={<ShieldAlert size={17} />} title={t("admin.new.attentionTitle")} copy={t("admin.new.attentionCopy")} />
-          {attentionTournaments.length > 0 ? (
+          {attentionError ? (
+            <div className="ops-feedback ops-feedback-error" role="alert">
+              <span>{attentionError}</span>
+              <button className="ops-text-button" type="button" onClick={onRetryAttention}>{t("common.retry")}</button>
+            </div>
+          ) : attentionLoading ? (
+            <div className="ops-empty-inline" role="status" aria-busy="true">{t("common.loading")}</div>
+          ) : attentionTotal > 0 && attentionTournaments.length > 0 ? (
             <div className="ops-attention-list">
               {attentionTournaments.map((tournament) => (
-                <button className="ops-attention-row" key={tournament.id} type="button" onClick={() => onNavigate("tournaments", tournament.slug)}>
-                  <span className="ops-attention-status"><AlertTriangle size={15} /></span>
-                  <span className="ops-attention-main"><strong>{tournament.name}</strong><small>{attentionReason(tournament, t)}</small></span>
-                  <span className="ops-attention-value">{tournament.unfinished_match_count || tournament.automation_failure_count || 0}<ArrowUpRight size={15} /></span>
+                <button className={tournament.attention_severity === "critical" ? "ops-attention-row is-critical" : "ops-attention-row is-informational"} key={tournament.id} type="button" onClick={() => onNavigate("tournaments", tournament.slug)}>
+                  <span className="ops-attention-status">{tournament.attention_severity === "critical" ? <AlertTriangle size={15} /> : <Info size={15} />}</span>
+                  <span className="ops-attention-main"><strong>{tournament.name}</strong><small><b>{tournament.attention_severity === "critical" ? t("admin.new.attentionSeverityCritical") : t("admin.new.attentionSeverityInformational")}</b> · {attentionReasons(tournament, t)}</small></span>
+                  <span className="ops-attention-value"><ArrowUpRight size={15} /></span>
                 </button>
               ))}
             </div>
-          ) : (
+          ) : attentionTotal === 0 ? (
             <EmptyInline icon={<CheckCircle2 size={19} />} copy={t("admin.new.noAttention")} />
+          ) : (
+            <div className="ops-empty-inline" role="status">{t("admin.new.attentionQueueTemporarilyIncomplete")}</div>
           )}
-          <div className="ops-panel-footer"><span>{t("admin.new.attentionCount")}</span><strong>{analytics.tournaments_attention_total}</strong></div>
+          <div className="ops-panel-footer"><span>{t("admin.new.attentionCount")} · {t("admin.new.criticalAttentionCount", { value: attentionCriticalTotal })}</span><strong>{attentionTotal.toLocaleString("ru-RU")}</strong></div>
         </section>
 
         <section className="ops-panel">
@@ -268,10 +289,17 @@ function InlineMetric({ label, value }: { label: string; value: number }) { retu
 
 function EmptyInline({ icon, copy }: { icon?: React.ReactNode; copy: string }) { return <div className="ops-empty-inline">{icon ? <span>{icon}</span> : null}<span>{copy}</span></div>; }
 
-function attentionReason(tournament: PlatformAdminTournament, t: (key: string, params?: Record<string, string | number | null | undefined>) => string) {
-  if (tournament.automation_last_error) return t("admin.new.attentionAutomation");
-  if (tournament.unfinished_match_count > 0) return t("admin.new.attentionMatches", { value: tournament.unfinished_match_count });
-  return tournament.admin_override_warning ?? t("admin.new.attentionReview");
+function attentionReasons(tournament: PlatformAdminTournament, t: (key: string, params?: Record<string, string | number | null | undefined>) => string) {
+  return (tournament.attention_reasons ?? []).map((reason) => {
+    switch (reason) {
+      case "invite_only_visibility": return t("admin.new.attentionPrivateTournament");
+      case "unfinished_matches": return t("admin.new.attentionMatches", { value: tournament.unfinished_match_count });
+      case "automation_failure": return t("admin.new.attentionAutomation");
+      case "locked_roster_lifecycle_mismatch": return t("admin.new.attentionLockedRosterMismatch");
+      case "completed_without_matches": return t("admin.new.attentionCompletedWithoutMatches");
+      default: return t("admin.new.attentionReview");
+    }
+  }).join(" · ") || t("admin.new.attentionReview");
 }
 
 function ratio(value: number, total: number): number { return total > 0 ? Number(((value / total) * 100).toFixed(1)) : 0; }

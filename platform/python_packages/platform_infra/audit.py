@@ -17,6 +17,7 @@ async def write_audit_log(
     db_session.add(
         AuditLog(
             actor_user_id=actor_user_id,
+            actor_kind="user" if actor_user_id is not None else "system",
             action=action,
             subject_type=subject_type,
             subject_id=subject_id,

@@ -557,6 +557,10 @@ async def _profile_for_player(
         raise AdminRosterError("The selected player no longer exists.")
     if user.status != "active":
         raise AdminRosterError("Inactive users cannot be assigned to a tournament roster.")
+    if user.tournament_banned_at is not None:
+        raise AdminRosterError(
+            "Users with a global tournament participation ban cannot be assigned to a roster."
+        )
     participant = participant_by_user_id.get(user_id)
     if participant is None:
         raise AdminRosterError("The selected player is not a participant in this tournament.")

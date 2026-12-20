@@ -95,6 +95,7 @@ deeper references only when the task needs them.
 - Trusted CI-handoff source/merge identity: [source-versus-tested merge identity](adr/production-host-tools-provisioning.md#closed-source-versus-tested-merge-identity).
 - Private tournament bearer reads: [private bearer read boundary](adr/private-tournament-bearer-read-boundary.md).
 - Ready Check / bracket boundary: [timing and bracket ADR](adr/ready-check-and-bracket-boundary.md).
+- Admin participant management and global participation bans: [tournament participation ban ADR](adr/tournament-participation-ban.md).
 - Public standalone Draft / Cloudflare edge boundary: [Draft edge ADR](adr/public-draft-edge-boundary.md) and [completion without result links](adr/public-draft-completion-without-result-links.md).
 - Standalone Draft implementation and Cloudflare deployment: [`platform_draft` README](../apps/platform_draft/README.md) and its [path-specific agent guide](../apps/platform_draft/AGENTS.md).
 - Historical implementation context: [`archive/`](archive/).

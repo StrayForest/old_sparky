@@ -43,11 +43,28 @@ class TimestampMixin:
 
 class User(TimestampMixin, Base):
     __tablename__ = "users"
+    __table_args__ = (
+        CheckConstraint(
+            "(tournament_ban_reason IS NULL) = (tournament_banned_at IS NULL)",
+            name="tournament_ban_fields_consistent",
+        ),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
     email: Mapped[str | None] = mapped_column(String(320), unique=True, nullable=True)
     display_name: Mapped[str] = mapped_column(String(40))
     status: Mapped[str] = mapped_column(String(20), default="active")
+    tournament_ban_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    tournament_banned_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    tournament_banned_by_user_id: Mapped[str | None] = mapped_column(
+        String(36),
+        ForeignKey("platform.users.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     email_verified_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True),
         nullable=True,
@@ -1441,6 +1458,12 @@ class PlayerTournamentCommitment(TimestampMixin, Base):
 
 class AuditLog(Base):
     __tablename__ = "audit_logs"
+    __table_args__ = (
+        CheckConstraint(
+            "actor_kind IS NULL OR actor_kind IN ('user', 'system', 'deleted_user')",
+            name="actor_kind_allowed",
+        ),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     actor_user_id: Mapped[str | None] = mapped_column(
@@ -1449,6 +1472,7 @@ class AuditLog(Base):
         nullable=True,
         index=True,
     )
+    actor_kind: Mapped[str | None] = mapped_column(String(16), nullable=True)
     action: Mapped[str] = mapped_column(String(120), index=True)
     subject_type: Mapped[str] = mapped_column(String(64))
     subject_id: Mapped[str | None] = mapped_column(String(36), nullable=True)

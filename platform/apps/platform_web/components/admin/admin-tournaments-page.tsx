@@ -2,9 +2,10 @@
 
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
-import { AlertTriangle, ArrowUpRight, CalendarClock, CheckCircle2, ChevronRight, Eye, GitBranch, LockKeyhole, Search, Settings2, Trash2, Trophy, UsersRound } from "lucide-react";
+import { AlertTriangle, ArrowUpRight, CalendarClock, CheckCircle2, ChevronLeft, ChevronRight, Eye, GitBranch, Info, LockKeyhole, Search, Settings2, Trash2, Trophy, UsersRound } from "lucide-react";
 import { useI18n } from "@/components/i18n-provider";
 import { AdminTournamentRoster } from "@/components/admin/admin-tournament-roster";
+import { AdminTournamentParticipants } from "@/components/admin/admin-tournament-participants";
 import { platformApiMessage, platformApiRequest } from "@/lib/platform-api";
 import type { PlatformAdminTournament } from "@/lib/platform-types";
 
@@ -13,6 +14,10 @@ type AdminTournamentsPageProps = {
   tournaments: PlatformAdminTournament[];
   filteredTotal: number;
   selectedSlug: string | null;
+  selectedTournament: PlatformAdminTournament | null;
+  selectedTournamentError: string;
+  selectedParticipantId: string | null;
+  refreshKey: number;
   filters: AdminTournamentFilters;
   hasMore: boolean;
   isFiltering: boolean;
@@ -23,6 +28,9 @@ type AdminTournamentsPageProps = {
   formatDate: (value: string) => string;
   onFiltersChange: (filters: AdminTournamentFilters) => void;
   onSelect: (slug: string) => void;
+  onSelectParticipant: (id: string | null) => void;
+  onOpenUser: (id: string) => void;
+  onRetrySelected: () => void;
   onLoadMore: () => void;
   onRetry: () => void;
   onUpdate: (tournament: PlatformAdminTournament) => void;
@@ -31,7 +39,7 @@ type AdminTournamentsPageProps = {
 
 export function AdminTournamentsPage(props: AdminTournamentsPageProps) {
   const { t } = useI18n();
-  const selected = props.tournaments.find((item) => item.slug === props.selectedSlug) ?? null;
+  const selected = props.selectedTournament ?? props.tournaments.find((item) => item.slug === props.selectedSlug) ?? null;
   return <section className="ops-page" data-testid="admin-tournaments-page">
     <div className="ops-page-title-row"><div><span className="ops-kicker">{t("admin.new.tournaments")}</span><h1>{t("admin.new.tournamentsTitle")}</h1><p>{t("admin.new.tournamentsCopy")}</p></div><div className="ops-page-count"><strong>{props.filteredTotal.toLocaleString("ru-RU")}</strong><span>{t("admin.new.tournamentsCount")}</span></div></div>
     <div className="ops-toolbar ops-tournaments-toolbar">
@@ -49,36 +57,39 @@ export function AdminTournamentsPage(props: AdminTournamentsPageProps) {
         {props.pageError ? <div className="ops-feedback ops-feedback-error" data-testid="admin-tournaments-page-error" role="alert"><span>{props.pageError}</span><button className="ops-button ops-button-secondary" data-testid="admin-tournaments-page-retry" type="button" disabled={props.isFiltering || props.isLoadingMore || props.isReloading} onClick={props.onRetry}>{t("common.retry")}</button></div> : null}
         {props.hasMore && !props.pageError ? <button className="ops-load-more" data-testid="admin-tournaments-load-more" type="button" disabled={props.isFiltering || props.isLoadingMore || props.isReloading} onClick={props.onLoadMore}>{props.isLoadingMore ? t("common.loading") : t("admin.new.loadMore")}</button> : null}
       </section>
-      <TournamentDetail tournament={selected} enumLabel={props.enumLabel} formatDate={props.formatDate} onUpdate={props.onUpdate} onDelete={props.onDelete} />
+      <TournamentDetail tournament={selected} selectedSlug={props.selectedSlug} selectedTournamentError={props.selectedTournamentError} selectedParticipantId={props.selectedParticipantId} refreshKey={props.refreshKey} enumLabel={props.enumLabel} formatDate={props.formatDate} onUpdate={props.onUpdate} onDelete={props.onDelete} onSelectParticipant={props.onSelectParticipant} onOpenUser={props.onOpenUser} onRetrySelected={props.onRetrySelected} onBackToList={() => props.onSelect("")} />
     </div>
   </section>;
 }
 
 function TournamentRow({ tournament, selected, enumLabel, onSelect }: { tournament: PlatformAdminTournament; selected: boolean; enumLabel: (value: string | null | undefined) => string; onSelect: (slug: string) => void }) {
   const { t } = useI18n();
-  const attention = tournament.unfinished_match_count > 0 || Boolean(tournament.admin_override_warning) || Boolean(tournament.automation_last_error);
+  const attention = tournament.attention_severity;
+  const attentionText = attention === "critical" ? t("admin.new.attentionSeverityCritical") : attention === "informational" ? t("admin.new.attentionSeverityInformational") : t("admin.new.stable");
   return <tr className={selected ? "is-selected" : ""} data-testid={`admin-tournament-${tournament.slug}`} tabIndex={0} onClick={() => onSelect(tournament.slug)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); onSelect(tournament.slug); } }}>
     <td><button className="ops-record" type="button" onClick={() => onSelect(tournament.slug)}><span className="ops-record-icon"><Trophy size={16} /></span><span><strong>{tournament.name}</strong><small>{tournament.organizer_display_name ?? t("common.unknown")} · {tournament.slug}</small></span></button></td>
     <td><span className="ops-status ops-status-info">{enumLabel(tournament.status)}</span><small className="ops-table-subtext">{enumLabel(tournament.visibility)}</small></td>
     <td><strong className="ops-table-number">{tournament.participant_count}</strong><small className="ops-table-subtext">{tournament.max_participants ? t("admin.new.capacityOf", { value: tournament.max_participants }) : t("admin.new.noCapacity")}</small></td>
     <td><strong className="ops-table-number">{tournament.completed_match_count}/{tournament.match_count}</strong><small className="ops-table-subtext">{t("admin.new.matchesCompletedShort")}</small></td>
-    <td><span className={attention ? "ops-status ops-status-danger" : "ops-status ops-status-success"}>{attention ? <AlertTriangle size={13} /> : <CheckCircle2 size={13} />}{attention ? t("admin.new.review") : t("admin.new.stable")}</span></td>
+    <td><span className={attention === "critical" ? "ops-status ops-status-danger" : attention === "informational" ? "ops-status ops-status-info" : "ops-status ops-status-success"}>{attention === "critical" ? <AlertTriangle size={13} /> : attention === "informational" ? <Info size={13} /> : <CheckCircle2 size={13} />}{attentionText}</span>{attention === "informational" ? <small className="ops-table-subtext">{t("admin.new.attentionPrivateTournament")}</small> : null}</td>
     <td><ChevronRight size={16} /></td>
   </tr>;
 }
 
-type DetailTab = "summary" | "roster" | "bracket" | "recovery";
+type DetailTab = "summary" | "participants" | "roster" | "bracket" | "recovery";
 
-function TournamentDetail({ tournament, enumLabel, formatDate, onUpdate, onDelete }: { tournament: PlatformAdminTournament | null; enumLabel: (value: string | null | undefined) => string; formatDate: (value: string) => string; onUpdate: (tournament: PlatformAdminTournament) => void; onDelete: (slug: string) => void }) {
+function TournamentDetail({ tournament, selectedSlug, selectedTournamentError, selectedParticipantId, refreshKey, enumLabel, formatDate, onUpdate, onDelete, onSelectParticipant, onOpenUser, onRetrySelected, onBackToList }: { tournament: PlatformAdminTournament | null; selectedSlug: string | null; selectedTournamentError: string; selectedParticipantId: string | null; refreshKey: number; enumLabel: (value: string | null | undefined) => string; formatDate: (value: string) => string; onUpdate: (tournament: PlatformAdminTournament) => void; onDelete: (slug: string) => void; onSelectParticipant: (id: string | null) => void; onOpenUser: (id: string) => void; onRetrySelected: () => void; onBackToList: () => void }) {
   const { t } = useI18n();
   const [tab, setTab] = useState<DetailTab>("summary");
-  if (!tournament) return <aside className="ops-detail ops-detail-empty"><Trophy size={22} /><strong>{t("admin.new.selectTournamentTitle")}</strong><span>{t("admin.new.selectTournamentCopy")}</span></aside>;
+  useEffect(() => { if (selectedParticipantId) setTab("participants"); }, [selectedParticipantId]);
+  if (!tournament) return <aside className="ops-detail ops-detail-empty" role={selectedTournamentError ? "alert" : undefined}>{selectedTournamentError ? <><Trophy size={22} /><strong>{selectedTournamentError}</strong><span>{t("admin.new.tournamentDetailLoadFailed")}</span><button className="ops-button ops-button-secondary" type="button" onClick={onRetrySelected}>{t("common.retry")}</button></> : selectedSlug ? <><Trophy size={22} /><strong>{t("common.loading")}</strong><span>{t("admin.new.tournamentDetailLoading")}</span></> : <><Trophy size={22} /><strong>{t("admin.new.selectTournamentTitle")}</strong><span>{t("admin.new.selectTournamentCopy")}</span></>}</aside>;
   return <aside className="ops-detail ops-tournament-detail" data-testid="admin-tournament-inspector">
-    <div className="ops-detail-header"><div><span className="ops-kicker">{t("admin.new.tournamentDetail")}</span><h2>{tournament.name}</h2><p>{tournament.organizer_display_name ?? t("common.unknown")} · {tournament.slug}</p></div><Link className="ops-icon-button" href={`/tournaments/${tournament.slug}`} prefetch={false} aria-label={t("admin.new.openTournament")}><Eye size={17} /></Link></div>
+    <div className="ops-detail-header"><div><button className="ops-mobile-back" type="button" onClick={onBackToList}><ChevronLeft size={15} />{t("admin.new.backToList")}</button><span className="ops-kicker">{t("admin.new.tournamentDetail")}</span><h2>{tournament.name}</h2><p>{tournament.organizer_display_name ?? t("common.unknown")} · {tournament.slug}</p></div><Link className="ops-icon-button" href={`/tournaments/${tournament.slug}`} prefetch={false} aria-label={t("admin.new.openTournament")}><Eye size={17} /></Link></div>
     <div className="ops-detail-badges"><span className="ops-status ops-status-info">{enumLabel(tournament.status)}</span><span className="ops-status ops-status-muted">{enumLabel(tournament.visibility)}</span><span className={tournament.has_locked_deadlock_roster ? "ops-status ops-status-warning" : "ops-status ops-status-muted"}><LockKeyhole size={13} />{tournament.has_locked_deadlock_roster ? t("admin.new.rosterLocked") : t("admin.new.rosterOpen")}</span></div>
-    <nav className="ops-detail-tabs" aria-label={t("admin.new.tournamentSections")}>{(["summary", "roster", "bracket", "recovery"] as DetailTab[]).map((value) => <button className={tab === value ? "is-active" : ""} key={value} type="button" onClick={() => setTab(value)}>{detailTabLabel(value, t)}</button>)}</nav>
+    <nav className="ops-detail-tabs" aria-label={t("admin.new.tournamentSections")}>{(["summary", "participants", "roster", "bracket", "recovery"] as DetailTab[]).map((value) => <button className={tab === value ? "is-active" : ""} key={value} type="button" aria-current={tab === value ? "page" : undefined} onClick={() => setTab(value)}>{detailTabLabel(value, t)}</button>)}</nav>
     {tournament.admin_override_warning ? <div className="ops-warning"><AlertTriangle size={16} /><span>{tournament.admin_override_warning}</span></div> : null}
     {tab === "summary" ? <TournamentSummary tournament={tournament} formatDate={formatDate} onOpenRoster={() => setTab("roster")} /> : null}
+    {tab === "participants" ? <AdminTournamentParticipants key={tournament.id} slug={tournament.slug} selectedParticipantId={selectedParticipantId} formatDate={formatDate} enumLabel={enumLabel} refreshKey={refreshKey} onSelectParticipant={onSelectParticipant} onOpenUser={onOpenUser} /> : null}
     {tab === "roster" ? <AdminTournamentRoster key={tournament.id} slug={tournament.slug} formatDate={formatDate} /> : null}
     {tab === "bracket" ? <BracketImpact tournament={tournament} /> : null}
     {tab === "recovery" ? <TournamentRecovery key={tournament.id} tournament={tournament} enumLabel={enumLabel} onUpdate={onUpdate} onDelete={onDelete} /> : null}
@@ -268,4 +279,4 @@ function scheduleFromTournament(tournament: PlatformAdminTournament): ScheduleDr
 function fillFutureSchedule(schedule: ScheduleDraft): ScheduleDraft { const base = Date.now() + 3600000; return { registration_closes_at: schedule.registration_closes_at || dateTimeLocal(new Date(base).toISOString()), ready_check_starts_at: schedule.ready_check_starts_at || dateTimeLocal(new Date(base + 3600000).toISOString()), ready_check_ends_at: schedule.ready_check_ends_at || dateTimeLocal(new Date(base + 7200000).toISOString()), captain_selection_starts_at: schedule.captain_selection_starts_at || dateTimeLocal(new Date(base + 10800000).toISOString()), starts_at: schedule.starts_at || dateTimeLocal(new Date(base + 14400000).toISOString()) }; }
 function dateTimeLocal(value: string | null | undefined): string { if (!value) return ""; const date = new Date(value); const offset = date.getTimezoneOffset(); return new Date(date.getTime() - offset * 60000).toISOString().slice(0, 16); }
 function toIso(value: string): string | null { return value ? new Date(value).toISOString() : null; }
-function detailTabLabel(tab: DetailTab, t: (key: string) => string): string { return { summary: t("admin.new.summaryTab"), roster: t("admin.new.rosterTab"), bracket: t("admin.new.bracketTab"), recovery: t("admin.new.recoveryTab") }[tab]; }
+function detailTabLabel(tab: DetailTab, t: (key: string) => string): string { return { summary: t("admin.new.summaryTab"), participants: t("admin.new.participants"), roster: t("admin.new.rosterTab"), bracket: t("admin.new.bracketTab"), recovery: t("admin.new.recoveryTab") }[tab]; }

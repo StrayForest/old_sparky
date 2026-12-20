@@ -620,6 +620,34 @@ export async function platformApiPageRequest<T>(
   };
 }
 
+export async function platformApiDownload(
+  path: string,
+  fallbackFilename: string,
+  init: RequestInit = {}
+): Promise<{ blob: Blob; filename: string }> {
+  const headers = new Headers(init.headers);
+  if (!headers.has("Accept")) headers.set("Accept", "application/octet-stream, application/json, text/csv");
+  const response = await platformFetch(platformApiUrl(path), {
+    ...init,
+    headers,
+    credentials: "include",
+    cache: init.cache ?? "no-store"
+  });
+  if (!response.ok) {
+    let detail = response.statusText;
+    try {
+      const payload = await response.json() as { detail?: unknown };
+      detail = apiErrorDetail(payload.detail) || detail;
+    } catch {
+      detail = detail || "Platform request failed.";
+    }
+    throw new PlatformApiError(detail, response.status);
+  }
+  const disposition = response.headers.get("Content-Disposition") ?? "";
+  const filename = /filename="([A-Za-z0-9._-]+)"/u.exec(disposition)?.[1] ?? fallbackFilename;
+  return { blob: await response.blob(), filename };
+}
+
 export type AdminRosterMutationOperation =
   | "add-player"
   | "remove-player"

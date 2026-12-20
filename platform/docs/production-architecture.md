@@ -2,7 +2,7 @@
 
 - Status: Active reference
 - Owner: Platform maintainers
-- Last reviewed: 2026-10-20
+- Last reviewed: 2026-12-20
 
 ## Invariants
 
@@ -21,6 +21,21 @@
   keeps a bounded free-slot inventory and allocates sparse slot rows on demand
   above the inventory window, so a large advertised capacity never materializes
   millions of rows.
+- Global participation-ban mutations use the same PostgreSQL boundary. A ban
+  snapshots the target user's active participation impact, locks only affected
+  tournament rows in ascending ID order, then locks the user row and recomputes
+  the preview fingerprint. A changed participant set or tournament state
+  aborts with a conflict. Admission and inactive restoration lock Tournament
+  before User, so a concurrent join either commits before the ban and invalidates
+  its preview or waits and fails the final user-row check. The user row is the
+  final eligibility gate; Redis does not authorize or deny participation.
+- User participation-ban state is additive in the platform schema:
+  `tournament_ban_reason`, `tournament_banned_at` and
+  `tournament_banned_by_user_id` form a nullable, paired state. Ban revocation
+  clears these fields but does not restore participant rows. Audit provenance
+  uses nullable `audit_logs.actor_kind` (`user`, `system`, `deleted_user`); old
+  unknown rows stay NULL and the API presents them as `unknown` rather than
+  guessing their original actor.
 - Ready Check is time-based. The tournament workspace sends
   `ready_check_starts_at`, `ready_check_ends_at` and a UTC `server_time` anchor;
   the browser derives a server-relative monotonic timer and changes the button

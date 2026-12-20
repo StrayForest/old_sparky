@@ -635,9 +635,12 @@ async def prepare_deadlock_ready_vote(
         str(participant_user_id)
         for participant_user_id in (
             await db_session.scalars(
-                select(TournamentParticipant.user_id).where(
+                select(TournamentParticipant.user_id)
+                .join(User, User.id == TournamentParticipant.user_id)
+                .where(
                     TournamentParticipant.tournament_id == tournament.id,
                     TournamentParticipant.status.not_in(INACTIVE_PARTICIPANT_STATUSES),
+                    User.tournament_banned_at.is_(None),
                 )
             )
         ).all()
@@ -860,10 +863,12 @@ async def deadlock_ready_check_read_preflight(
     )
     participant_exists = (
         select(TournamentParticipant.id)
+        .join(User, User.id == TournamentParticipant.user_id)
         .where(
             TournamentParticipant.tournament_id == Tournament.id,
             TournamentParticipant.user_id == user_id,
             TournamentParticipant.status.not_in(INACTIVE_PARTICIPANT_STATUSES),
+            User.tournament_banned_at.is_(None),
         )
         .exists()
     )
@@ -903,10 +908,12 @@ async def deadlock_ready_check_read_preflight(
 def _ready_vote_preflight_columns(*, tournament_id: Any, user_id: str) -> tuple[Any, Any, Any]:
     participant_exists = (
         select(TournamentParticipant.id)
+        .join(User, User.id == TournamentParticipant.user_id)
         .where(
             TournamentParticipant.tournament_id == tournament_id,
             TournamentParticipant.user_id == user_id,
             TournamentParticipant.status.not_in(INACTIVE_PARTICIPANT_STATUSES),
+            User.tournament_banned_at.is_(None),
         )
         .exists()
     )
@@ -1449,6 +1456,7 @@ async def deadlock_ready_candidate_rows_for_round(
             .where(
                 TournamentParticipant.tournament_id == tournament_id,
                 TournamentParticipant.status.not_in(INACTIVE_PARTICIPANT_STATUSES),
+                User.tournament_banned_at.is_(None),
                 ~exists(
                     select(1).where(
                         PlayerTournamentCommitment.user_id == User.id,
@@ -1482,6 +1490,7 @@ async def deadlock_ready_candidate_rows_for_round(
             TournamentDeadlockReadyVote.round_id == round_id,
             TournamentDeadlockReadyVote.choice == "yes",
             TournamentParticipant.status.not_in(INACTIVE_PARTICIPANT_STATUSES),
+            User.tournament_banned_at.is_(None),
             ~exists(
                 select(1).where(
                     PlayerTournamentCommitment.user_id == TournamentDeadlockReadyVote.user_id,
@@ -1607,6 +1616,7 @@ async def deadlock_ready_player_rows_for_assignment(
             .where(
                 TournamentParticipant.tournament_id == tournament_id,
                 TournamentParticipant.status.not_in(INACTIVE_PARTICIPANT_STATUSES),
+                User.tournament_banned_at.is_(None),
                 AdminTournamentTestPlayer.user_id.is_(None),
                 User.id.not_in(assigned) if assigned else text("true"),
                 ~exists(
@@ -1641,6 +1651,7 @@ async def deadlock_ready_player_rows_for_assignment(
                 ).scalar_subquery(),
                 TournamentParticipant.tournament_id == tournament_id,
                 TournamentParticipant.status.not_in(INACTIVE_PARTICIPANT_STATUSES),
+                User.tournament_banned_at.is_(None),
                 User.id.not_in(assigned) if assigned else text("true"),
                 ~exists(
                     select(1).where(
@@ -1677,6 +1688,7 @@ async def deadlock_ready_player_rows_for_assignment(
             TournamentDeadlockReadyVote.round_id == source_ready_round_id,
             TournamentDeadlockReadyVote.choice == "yes",
             TournamentParticipant.status.not_in(("withdrawn", "disqualified")),
+            User.tournament_banned_at.is_(None),
             ~exists(
                 select(1).where(
                     PlayerTournamentCommitment.user_id == TournamentDeadlockReadyVote.user_id,
@@ -1699,6 +1711,7 @@ async def deadlock_ready_user_ids_for_round(
     user_ids = (
         await db_session.scalars(
             select(TournamentDeadlockReadyVote.user_id)
+            .join(User, User.id == TournamentDeadlockReadyVote.user_id)
             .join(
                 TournamentParticipant,
                 (TournamentParticipant.tournament_id == tournament_id)
@@ -1708,6 +1721,7 @@ async def deadlock_ready_user_ids_for_round(
                 TournamentDeadlockReadyVote.round_id == round_id,
                 TournamentDeadlockReadyVote.choice == "yes",
                 TournamentParticipant.status.not_in(INACTIVE_PARTICIPANT_STATUSES),
+                User.tournament_banned_at.is_(None),
             )
             .order_by(TournamentDeadlockReadyVote.user_id.asc())
         )

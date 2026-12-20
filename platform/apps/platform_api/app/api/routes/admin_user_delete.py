@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, exists, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -13,9 +13,12 @@ from python_packages.platform_infra.media.hard_delete import (
     purge_deleted_media_metadata,
 )
 from python_packages.platform_infra.models import (
+    AuditLog,
     AdminTournamentTestPlayer,
     Role,
     Tournament,
+    TournamentDeadlockAssignmentRun,
+    TournamentMatch,
     TournamentParticipant,
     TournamentTeamMember,
     User,
@@ -67,6 +70,51 @@ async def tournament_ids_for_profile_access(
         )
     )
     return {str(value) for value in (*participant_ids.all(), *roster_ids.all())}
+
+
+async def protected_tournament_history_for_user(
+    db_session: AsyncSession,
+    user_id: str,
+) -> tuple[int, int, set[str]]:
+    has_locked_roster = exists(
+        select(1).where(
+            TournamentDeadlockAssignmentRun.tournament_id == Tournament.id,
+            TournamentDeadlockAssignmentRun.status == "locked",
+        )
+    )
+    has_matches = exists(
+        select(1).where(TournamentMatch.tournament_id == Tournament.id)
+    )
+    protected_tournament_ids = select(Tournament.id).where(
+        or_(has_locked_roster, has_matches)
+    )
+    participant_tournament_ids = set(
+        str(value)
+        for value in (
+            await db_session.scalars(
+                select(TournamentParticipant.tournament_id).where(
+                    TournamentParticipant.user_id == user_id,
+                    TournamentParticipant.tournament_id.in_(protected_tournament_ids),
+                )
+            )
+        ).all()
+    )
+    team_member_tournament_ids = set(
+        str(value)
+        for value in (
+            await db_session.scalars(
+                select(TournamentTeamMember.tournament_id).where(
+                    TournamentTeamMember.user_id == user_id,
+                    TournamentTeamMember.tournament_id.in_(protected_tournament_ids),
+                )
+            )
+        ).all()
+    )
+    return (
+        len(participant_tournament_ids),
+        len(team_member_tournament_ids),
+        participant_tournament_ids | team_member_tournament_ids,
+    )
 
 
 @router.delete("/users/{user_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -143,6 +191,25 @@ async def admin_delete_user(
             detail="Удаление заблокировано конкурентным изменением. Повторите попытку.",
         )
 
+    participant_history_count, team_history_count, protected_tournament_ids = (
+        await protected_tournament_history_for_user(db_session, user.id)
+    )
+    if protected_tournament_ids:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "user_has_locked_tournament_history",
+                "message": (
+                    "Удаление заблокировано: аккаунт связан с участием или составом "
+                    "турнира с зафиксированным составом либо матчами. Сначала удалите "
+                    "турнир через его штатный жизненный цикл."
+                ),
+                "participant_tournaments": participant_history_count,
+                "team_member_tournaments": team_history_count,
+                "tournaments": len(protected_tournament_ids),
+            },
+        )
+
     target_roles = await role_slugs_for_user(db_session, user.id)
     if "superadmin" in target_roles:
         raise HTTPException(
@@ -196,6 +263,15 @@ async def admin_delete_user(
                 "statuses": exc.status_counts,
             },
         ) from exc
+
+    # Keep actor provenance without retaining the deleted account's identity.
+    # The locked User row prevents new FK-backed audit events from racing this
+    # update; the FK then clears actor_user_id in the same transaction.
+    await db_session.execute(
+        update(AuditLog)
+        .where(AuditLog.actor_user_id == user.id)
+        .values(actor_kind="deleted_user")
+    )
 
     deleted_snapshot = {
         "id": user.id,

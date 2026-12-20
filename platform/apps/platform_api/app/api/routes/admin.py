@@ -1,8 +1,15 @@
 from __future__ import annotations
 
+import csv
+from datetime import datetime
+import hashlib
+import io
+import json
+import re
+
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from starlette.concurrency import run_in_threadpool
-from sqlalchemy import and_, case, delete, exists, func, or_, select
+from sqlalchemy import and_, case, delete, exists, func, or_, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -13,10 +20,15 @@ from apps.platform_api.app.api.pagination import (
 )
 from apps.platform_api.app.api.schemas import (
     AdminAuditLogResponse,
+    AdminAuditLogExportItem,
+    AdminAuditLogExportResponse,
     AdminAnalyticsResponse,
     AdminOverviewResponse,
     AdminPreprodCleanupRequest,
     AdminPreprodCleanupResponse,
+    AdminPreprodCleanupCapabilitiesResponse,
+    AdminPreprodCleanupPreviewRequest,
+    AdminPreprodCleanupPreviewResponse,
     AdminPreprodTestRunResponse,
     AdminRosterAddPlayerRequest,
     AdminRosterChangeCaptainRequest,
@@ -27,6 +39,7 @@ from apps.platform_api.app.api.schemas import (
     AdminTournamentResponse,
     AdminTournamentDeleteRequest,
     AdminTournamentOverrideRequest,
+    AdminUserCapabilitiesResponse,
     AdminUserResponse,
     AdminUserTournamentCreditsUpdateRequest,
     AdminUserRoleUpdateRequest,
@@ -50,6 +63,8 @@ from python_packages.platform_infra.models import (
     TournamentDeadlockCaptainRound,
     TournamentDeadlockReadyRound,
     TournamentMatch,
+    TournamentTeam,
+    TournamentTeamMember,
     Role,
     User,
     UserRole,
@@ -90,7 +105,11 @@ from apps.platform_api.app.services.admin_roster import (
     mutate_admin_roster,
     public_roster_snapshot,
 )
-from apps.platform_api.app.services.admin_analytics import load_admin_analytics
+from apps.platform_api.app.services.admin_analytics import (
+    admin_tournament_attention_predicate as admin_tournament_attention_filter,
+    admin_tournament_critical_attention_predicate,
+    load_admin_analytics,
+)
 from apps.platform_api.app.services.mutation_idempotency import (
     bind_mutation_idempotency_resource,
     mutation_payload_fingerprint,
@@ -106,6 +125,15 @@ from apps.platform_api.app.services.user_account_read_models import (
 
 router = APIRouter()
 PREPROD_CLEANUP_CHUNK_SIZE = 10_000
+ADMIN_AUDIT_EXPORT_MAX_ROWS = 10_000
+ADMIN_AUDIT_SENSITIVE_KEY = re.compile(
+    r"(?:password|secret|token|cookie|authorization|credential|email|phone|contact|"
+    r"steam(?:_?id)?|discord|session|invite(?:_?code)?|verification(?:_?code)?)",
+    re.IGNORECASE,
+)
+ADMIN_AUDIT_EMAIL = re.compile(
+    r"(?<![\w.+-])[\w.+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![\w.-])"
+)
 INACTIVE_PARTICIPANT_STATUSES = ("withdrawn", "disqualified")
 
 
@@ -117,26 +145,6 @@ def ensure_admin_role(auth_session) -> None:
 def ensure_superadmin_role(auth_session) -> None:
     if "superadmin" not in auth_session.role_slugs:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Superadmin role is required.")
-
-
-def admin_tournament_attention_filter():
-    has_unfinished_match = exists(
-        select(1).where(
-            TournamentMatch.tournament_id == Tournament.id,
-            TournamentMatch.status.not_in(("completed", "cancelled")),
-        )
-    )
-    has_locked_roster = exists(
-        select(1).where(
-            TournamentDeadlockAssignmentRun.tournament_id == Tournament.id,
-            TournamentDeadlockAssignmentRun.status == "locked",
-        )
-    )
-    return or_(
-        Tournament.visibility == "invite_only",
-        has_unfinished_match,
-        and_(Tournament.status == "registration_open", has_locked_roster),
-    )
 
 
 async def role_slugs_for_users(
@@ -174,6 +182,35 @@ def preprod_run_tournament_ids(run: PreprodTestRun) -> set[str]:
     return {str(tournament_id) for tournament_id in raw_ids if str(tournament_id).strip()}
 
 
+def preprod_run_inventory_is_incomplete(run: PreprodTestRun) -> bool:
+    report_value = run.report
+    if report_value is None:
+        report: dict[str, object] = {}
+    elif isinstance(report_value, dict):
+        report = report_value
+    else:
+        return True
+
+    for key in ("user_ids", "tournament_ids"):
+        raw_ids = report.get(key)
+        if raw_ids is None:
+            continue
+        if not isinstance(raw_ids, list) or any(
+            not isinstance(value, str) or not value.strip() or value != value.strip()
+            for value in raw_ids
+        ):
+            return True
+
+    for key in ("tournament_id", "targeted_tournament_id", "scale_tournament_id"):
+        value = report.get(key)
+        if value is not None and (
+            not isinstance(value, str) or not value.strip() or value != value.strip()
+        ):
+            return True
+
+    return False
+
+
 def preprod_cleanup_chunks(values: set[str]) -> list[list[str]]:
     ordered = sorted(values)
     return [
@@ -196,6 +233,269 @@ async def count_existing_ids(
             or 0
         )
     return total
+
+
+def _preprod_scope_conflict(
+    code: str,
+    message: str,
+    **context: object,
+) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail={"code": code, "message": message, **context},
+    )
+
+
+async def _load_preprod_cleanup_runs(
+    db_session: AsyncSession,
+    *,
+    scope: str,
+    marker: str | None,
+    lock: bool = False,
+) -> list[PreprodTestRun]:
+    statement = select(PreprodTestRun)
+    if scope == "all":
+        statement = statement.where(PreprodTestRun.status != "cleaned")
+    else:
+        statement = statement.where(PreprodTestRun.marker == marker)
+    statement = statement.order_by(PreprodTestRun.created_at.desc(), PreprodTestRun.marker.desc())
+    if lock:
+        statement = statement.with_for_update()
+    runs = list((await db_session.scalars(statement)).all())
+    if scope == "marker" and not runs:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Preprod test run not found.")
+    if scope == "marker" and runs[0].status == "cleaned":
+        raise _preprod_scope_conflict(
+            "preprod_run_already_cleaned",
+            "This preprod run is already cleaned.",
+        )
+    if any(run.status == "running" for run in runs):
+        raise _preprod_scope_conflict(
+            "preprod_run_active",
+            "An active preprod run cannot be cleaned.",
+        )
+    if any(preprod_run_inventory_is_incomplete(run) for run in runs):
+        raise _preprod_scope_conflict(
+            "preprod_inventory_incomplete",
+            "A preprod run has no complete identity inventory and cannot be cleaned safely.",
+        )
+    return runs
+
+
+async def _count_preprod_scoped_rows(
+    db_session: AsyncSession,
+    model,
+    *,
+    tournament_ids: set[str],
+    user_ids: set[str],
+    active_only: bool = False,
+) -> int:
+    criteria = []
+    if tournament_ids:
+        criteria.append(model.tournament_id.in_(sorted(tournament_ids)))
+    if user_ids:
+        criteria.append(model.user_id.in_(sorted(user_ids)))
+    if not criteria:
+        return 0
+    conditions = [or_(*criteria)]
+    if active_only:
+        conditions.append(TournamentParticipant.status.not_in(INACTIVE_PARTICIPANT_STATUSES))
+    return int(
+        await db_session.scalar(
+            select(func.count()).select_from(model).where(*conditions)
+        )
+        or 0
+    )
+
+
+async def _count_preprod_user_memberships_outside_scope(
+    db_session: AsyncSession,
+    model,
+    *,
+    user_ids: set[str],
+    tournament_ids: set[str],
+) -> tuple[int, set[str]]:
+    if not user_ids:
+        return 0, set()
+
+    statement = select(model.tournament_id).where(model.user_id.in_(sorted(user_ids)))
+    if tournament_ids:
+        statement = statement.where(model.tournament_id.not_in(sorted(tournament_ids)))
+    rows = (await db_session.scalars(statement)).all()
+    tournament_ids_outside_scope = {str(tournament_id) for tournament_id in rows}
+    return len(rows), tournament_ids_outside_scope
+
+
+async def _build_preprod_cleanup_preview(
+    db_session: AsyncSession,
+    *,
+    scope: str,
+    marker: str | None,
+    runs: list[PreprodTestRun],
+    lock_targets: bool = False,
+    can_cleanup: bool = False,
+) -> AdminPreprodCleanupPreviewResponse:
+    user_ids: set[str] = set()
+    tournament_ids: set[str] = set()
+    run_facts: list[dict[str, object]] = []
+    for run in runs:
+        users_for_run = preprod_run_user_ids(run)
+        tournaments_for_run = preprod_run_tournament_ids(run)
+        user_ids.update(users_for_run)
+        tournament_ids.update(tournaments_for_run)
+        run_facts.append({
+            "id": str(run.id),
+            "marker": run.marker,
+            "status": run.status,
+            "updated_at": run.updated_at.isoformat() if run.updated_at else None,
+            "users": sorted(users_for_run),
+            "tournaments": sorted(tournaments_for_run),
+        })
+
+    if lock_targets:
+        if tournament_ids:
+            list((await db_session.scalars(
+                select(Tournament.id)
+                .where(Tournament.id.in_(sorted(tournament_ids)))
+                .order_by(Tournament.id)
+                .with_for_update()
+            )).all())
+        if user_ids:
+            list((await db_session.scalars(
+                select(User.id)
+                .where(User.id.in_(sorted(user_ids)))
+                .order_by(User.id)
+                .with_for_update()
+            )).all())
+
+    protected_tournaments: set[str] = set()
+    if tournament_ids:
+        protected_tournaments.update((await db_session.scalars(
+            select(AdminTournamentTestFixture.tournament_id).where(
+                AdminTournamentTestFixture.tournament_id.in_(sorted(tournament_ids))
+            )
+        )).all())
+        protected_tournaments.update((await db_session.scalars(
+            select(Tournament.id).where(
+                Tournament.id.in_(sorted(tournament_ids)),
+                Tournament.admin_test_fixture.is_(True),
+            )
+        )).all())
+    protected_fake_users: set[str] = set()
+    if user_ids:
+        protected_fake_users.update((await db_session.scalars(
+            select(AdminTournamentTestPlayer.user_id).where(
+                AdminTournamentTestPlayer.user_id.in_(sorted(user_ids))
+            )
+        )).all())
+    if protected_tournaments or protected_fake_users:
+        raise _preprod_scope_conflict(
+            "manual_test_fixture_requires_fixture_cleanup",
+            "Удалите тестовый турнир и его синтетические аккаунты через раздел ручного тестирования.",
+        )
+
+    outside_participant_count, outside_participant_tournaments = (
+        await _count_preprod_user_memberships_outside_scope(
+            db_session,
+            TournamentParticipant,
+            user_ids=user_ids,
+            tournament_ids=tournament_ids,
+        )
+    )
+    outside_team_member_count, outside_team_member_tournaments = (
+        await _count_preprod_user_memberships_outside_scope(
+            db_session,
+            TournamentTeamMember,
+            user_ids=user_ids,
+            tournament_ids=tournament_ids,
+        )
+    )
+    outside_tournament_ids = outside_participant_tournaments | outside_team_member_tournaments
+    if outside_tournament_ids:
+        raise _preprod_scope_conflict(
+            "preprod_user_memberships_outside_scope",
+            "Очистка заблокирована: тестовые аккаунты связаны с турнирами вне выбранного PREPROD scope.",
+            participant_memberships=outside_participant_count,
+            team_member_memberships=outside_team_member_count,
+            tournaments=len(outside_tournament_ids),
+        )
+
+    participant_count = await _count_preprod_scoped_rows(
+        db_session,
+        TournamentParticipant,
+        tournament_ids=tournament_ids,
+        user_ids=user_ids,
+    )
+    active_participant_count = await _count_preprod_scoped_rows(
+        db_session,
+        TournamentParticipant,
+        tournament_ids=tournament_ids,
+        user_ids=user_ids,
+        active_only=True,
+    )
+    team_count = await _count_preprod_scoped_rows(
+        db_session,
+        TournamentTeam,
+        tournament_ids=tournament_ids,
+        user_ids=set(),
+    )
+    team_member_count = await _count_preprod_scoped_rows(
+        db_session,
+        TournamentTeamMember,
+        tournament_ids=tournament_ids,
+        user_ids=user_ids,
+    )
+    match_count = await _count_preprod_scoped_rows(
+        db_session,
+        TournamentMatch,
+        tournament_ids=tournament_ids,
+        user_ids=set(),
+    )
+    audit_conditions = []
+    if user_ids:
+        audit_conditions.append(AuditLog.actor_user_id.in_(sorted(user_ids)))
+    subject_ids = user_ids | tournament_ids
+    if subject_ids:
+        audit_conditions.append(AuditLog.subject_id.in_(sorted(subject_ids)))
+    audit_count = 0
+    if audit_conditions:
+        audit_count = int(
+            await db_session.scalar(
+                select(func.count()).select_from(AuditLog).where(or_(*audit_conditions))
+            )
+            or 0
+        )
+
+    counts = {
+        "runs_count": len(runs),
+        "users_count": await count_existing_ids(db_session, User, user_ids),
+        "tournaments_count": await count_existing_ids(db_session, Tournament, tournament_ids),
+        "participants_count": participant_count,
+        "active_participants_count": active_participant_count,
+        "teams_count": team_count,
+        "team_members_count": team_member_count,
+        "matches_count": match_count,
+        "audit_logs_count": audit_count,
+    }
+    fingerprint_payload = {
+        "scope": scope,
+        "marker": marker,
+        "runs": run_facts,
+        "user_ids": sorted(user_ids),
+        "tournament_ids": sorted(tournament_ids),
+        "counts": counts,
+    }
+    scope_fingerprint = hashlib.sha256(
+        json.dumps(fingerprint_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return AdminPreprodCleanupPreviewResponse(
+        scope=scope,
+        marker=marker,
+        scope_fingerprint=scope_fingerprint,
+        markers=[run.marker for run in runs],
+        capabilities=AdminPreprodCleanupCapabilitiesResponse(can_cleanup=can_cleanup),
+        **counts,
+    )
 
 
 async def delete_by_ids(
@@ -234,7 +534,12 @@ def serialize_preprod_run(run: PreprodTestRun) -> AdminPreprodTestRunResponse:
     )
 
 
-def serialize_user(user: User, role_slugs: list[str]) -> AdminUserResponse:
+def serialize_user(
+    user: User,
+    role_slugs: list[str],
+    *,
+    actor_role_slugs: list[str],
+) -> AdminUserResponse:
     is_admin = "admin" in role_slugs or "superadmin" in role_slugs
     return AdminUserResponse(
         id=user.id,
@@ -246,6 +551,10 @@ def serialize_user(user: User, role_slugs: list[str]) -> AdminUserResponse:
         can_create_public_tournaments=is_admin or int(user.public_tournament_credits or 0) > 0,
         public_tournament_credits=int(user.public_tournament_credits or 0),
         private_tournament_credits=int(user.private_tournament_credits or 0),
+        tournament_banned=user.tournament_banned_at is not None,
+        capabilities=AdminUserCapabilitiesResponse(
+            can_change_admin_role="superadmin" in actor_role_slugs,
+        ),
     )
 
 
@@ -282,6 +591,29 @@ def admin_tournament_override_warning(
     if tournament.visibility == "invite_only":
         return "Invite-only visibility removes the tournament from the public hub and limits roster/bracket reads to participants, the organizer, or platform admins."
     return None
+
+
+def admin_tournament_attention_reasons(
+    *,
+    tournament: Tournament,
+    match_count: int,
+    unfinished_match_count: int,
+    has_locked_deadlock_roster: bool,
+) -> list[str]:
+    reasons: list[str] = []
+    if tournament.visibility == "invite_only":
+        reasons.append("invite_only_visibility")
+    if unfinished_match_count > 0:
+        reasons.append("unfinished_matches")
+    if int(tournament.automation_failure_count or 0) > 0 or bool(
+        (tournament.automation_last_error or "").strip()
+    ):
+        reasons.append("automation_failure")
+    if tournament.status == "registration_open" and has_locked_deadlock_roster:
+        reasons.append("locked_roster_lifecycle_mismatch")
+    if tournament.status == "completed" and match_count == 0:
+        reasons.append("completed_without_matches")
+    return reasons
 
 
 def admin_tournament_with_counts_stmt(tournament_page=None):
@@ -378,6 +710,17 @@ def serialize_tournament(
     cancelled_match_count: int = 0,
     unfinished_match_count: int = 0,
 ) -> AdminTournamentResponse:
+    attention_reasons = admin_tournament_attention_reasons(
+        tournament=tournament,
+        match_count=match_count,
+        unfinished_match_count=unfinished_match_count,
+        has_locked_deadlock_roster=has_locked_deadlock_roster,
+    )
+    attention_severity = (
+        "critical"
+        if any(reason != "invite_only_visibility" for reason in attention_reasons)
+        else "informational" if attention_reasons else None
+    )
     return AdminTournamentResponse(
         id=tournament.id,
         slug=tournament.slug,
@@ -434,6 +777,8 @@ def serialize_tournament(
             unfinished_match_count=unfinished_match_count,
             has_locked_deadlock_roster=has_locked_deadlock_roster,
         ),
+        attention_reasons=attention_reasons,
+        attention_severity=attention_severity,
     )
 
 
@@ -455,117 +800,545 @@ async def admin_overview(
     )
 
 
+def _admin_audit_actor_kind(audit_log: AuditLog) -> str:
+    if audit_log.actor_user_id is not None:
+        return "user"
+    persisted_kind = getattr(audit_log, "actor_kind", None)
+    if persisted_kind in {"user", "deleted_user"}:
+        return "deleted_user"
+    if persisted_kind == "system":
+        return "system"
+    return "unknown"
+
+
+def _redact_audit_text(value: str) -> str:
+    return ADMIN_AUDIT_EMAIL.sub("[redacted-email]", value)
+
+
+def _sanitize_audit_value(value: object, *, key: str | None = None) -> object | None:
+    if key is not None and ADMIN_AUDIT_SENSITIVE_KEY.search(key):
+        return None
+    if isinstance(value, dict):
+        sanitized: dict[str, object] = {}
+        for raw_key, raw_value in value.items():
+            key_text = str(raw_key)
+            safe_value = _sanitize_audit_value(raw_value, key=key_text)
+            if safe_value is not None:
+                sanitized[key_text] = safe_value
+        return sanitized
+    if isinstance(value, list):
+        return [
+            safe_value
+            for item in value
+            if (safe_value := _sanitize_audit_value(item)) is not None
+        ]
+    if isinstance(value, str):
+        return _redact_audit_text(value)
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    return str(value)
+
+
+def _audit_before_after(payload: dict) -> tuple[dict[str, object], dict[str, object]]:
+    safe_payload = _sanitize_audit_value(payload)
+    if not isinstance(safe_payload, dict):
+        return {}, {}
+
+    raw_before = safe_payload.get("before")
+    raw_after = safe_payload.get("after")
+    before = dict(raw_before) if isinstance(raw_before, dict) else {}
+    after = dict(raw_after) if isinstance(raw_after, dict) else {}
+    for key, value in safe_payload.items():
+        if key.startswith("previous_"):
+            changed_key = key.removeprefix("previous_")
+            before.setdefault(changed_key, value)
+            if changed_key in safe_payload:
+                after.setdefault(changed_key, safe_payload[changed_key])
+    return before, after
+
+
+def _admin_audit_filters(
+    *,
+    search: str | None,
+    action: str | None,
+    subject_type: str | None,
+    subject_id: str | None,
+    actor_id: str | None,
+    actor_kind: str | None,
+    created_from: datetime | None,
+    created_to: datetime | None,
+) -> list:
+    filters = []
+    normalized_search = (search or "").strip()
+    if normalized_search:
+        pattern = f"%{normalized_search}%"
+        filters.append(
+            or_(
+                AuditLog.action.ilike(pattern),
+                AuditLog.subject_type.ilike(pattern),
+                AuditLog.subject_id.ilike(pattern),
+                User.display_name.ilike(pattern),
+                User.email.ilike(pattern),
+            )
+        )
+    if action:
+        filters.append(AuditLog.action == action.strip())
+    if subject_type:
+        filters.append(AuditLog.subject_type == subject_type.strip())
+    if subject_id:
+        filters.append(AuditLog.subject_id == subject_id.strip())
+    if actor_id:
+        filters.append(AuditLog.actor_user_id == actor_id.strip())
+    if actor_kind:
+        actor_kind_column = AuditLog.actor_kind
+        if actor_kind == "user":
+            filters.append(AuditLog.actor_user_id.is_not(None))
+        elif actor_kind == "deleted_user":
+            filters.append(
+                and_(
+                    AuditLog.actor_user_id.is_(None),
+                    actor_kind_column.in_(("user", "deleted_user")),
+                )
+            )
+        elif actor_kind == "system":
+            filters.append(
+                and_(
+                    AuditLog.actor_user_id.is_(None),
+                    actor_kind_column == "system",
+                )
+            )
+        else:
+            filters.append(
+                and_(
+                    AuditLog.actor_user_id.is_(None),
+                    actor_kind_column.is_(None),
+                )
+            )
+    if created_from is not None:
+        filters.append(AuditLog.created_at >= created_from)
+    if created_to is not None:
+        filters.append(AuditLog.created_at <= created_to)
+    return filters
+
+
+def _validate_audit_time_range(
+    created_from: datetime | None,
+    created_to: datetime | None,
+) -> None:
+    if created_from is not None and created_from.tzinfo is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="created_from must include a timezone.",
+        )
+    if created_to is not None and created_to.tzinfo is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="created_to must include a timezone.",
+        )
+    if created_from is not None and created_to is not None and created_from > created_to:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="created_from must not be later than created_to.",
+        )
+
+
+async def _admin_audit_subject_slugs(
+    db_session: AsyncSession,
+    audit_logs: list[AuditLog],
+) -> dict[str, str]:
+    tournament_ids = {
+        str(audit_log.subject_id)
+        for audit_log in audit_logs
+        if audit_log.subject_type == "tournament" and audit_log.subject_id
+    }
+    if not tournament_ids:
+        return {}
+    rows = (
+        await db_session.execute(
+            select(Tournament.id, Tournament.slug).where(
+                Tournament.id.in_(tournament_ids)
+            )
+        )
+    ).all()
+    return {str(tournament_id): str(slug) for tournament_id, slug in rows}
+
+
+def _serialize_admin_audit_log(
+    audit_log: AuditLog,
+    *,
+    actor_display_name: str | None,
+    actor_email: str | None,
+    subject_slug: str | None,
+) -> AdminAuditLogResponse:
+    payload = dict(audit_log.payload or {})
+    safe_payload = _sanitize_audit_value(payload)
+    if not isinstance(safe_payload, dict):
+        safe_payload = {}
+    before, after = _audit_before_after(payload)
+    actor_kind = _admin_audit_actor_kind(audit_log)
+    has_current_actor = audit_log.actor_user_id is not None
+    return AdminAuditLogResponse(
+        id=audit_log.id,
+        action=audit_log.action,
+        subject_type=audit_log.subject_type,
+        subject_id=audit_log.subject_id,
+        payload=safe_payload,
+        created_at=audit_log.created_at,
+        actor_user_id=audit_log.actor_user_id if has_current_actor else None,
+        actor_display_name=actor_display_name if has_current_actor else None,
+        actor_email=actor_email if has_current_actor else None,
+        actor_kind=actor_kind,
+        subject_slug=subject_slug,
+        before=before,
+        after=after,
+    )
+
+
+async def _load_admin_audit_logs(
+    db_session: AsyncSession,
+    *,
+    filters: list,
+    limit: int,
+    offset: int = 0,
+) -> tuple[list[AdminAuditLogResponse], int]:
+    total = int(
+        await db_session.scalar(
+            select(func.count())
+            .select_from(AuditLog)
+            .outerjoin(User, User.id == AuditLog.actor_user_id)
+            .where(*filters)
+        )
+        or 0
+    )
+    rows = (
+        await db_session.execute(
+            select(AuditLog, User.display_name, User.email)
+            .outerjoin(User, User.id == AuditLog.actor_user_id)
+            .where(*filters)
+            .order_by(AuditLog.created_at.desc(), AuditLog.id.desc())
+            .limit(limit)
+            .offset(offset)
+        )
+    ).all()
+    audit_logs = [row[0] for row in rows]
+    subject_slugs = await _admin_audit_subject_slugs(db_session, audit_logs)
+    items = [
+        _serialize_admin_audit_log(
+            audit_log,
+            actor_display_name=actor_display_name,
+            actor_email=actor_email,
+            subject_slug=subject_slugs.get(str(audit_log.subject_id or "")),
+        )
+        for audit_log, actor_display_name, actor_email in rows
+    ]
+    return items, total
+
+
+def _audit_export_item(item: AdminAuditLogResponse) -> AdminAuditLogExportItem:
+    return AdminAuditLogExportItem(
+        id=item.id,
+        action=item.action,
+        subject_type=item.subject_type,
+        subject_id=item.subject_id,
+        subject_slug=item.subject_slug,
+        actor_user_id=item.actor_user_id,
+        actor_kind=item.actor_kind,
+        created_at=item.created_at,
+        before=item.before,
+        after=item.after,
+    )
+
+
+def _safe_audit_csv_cell(value: object) -> object:
+    if not isinstance(value, str):
+        return value
+    stripped = value.lstrip(" \t\r\n")
+    if stripped and stripped[0] in "=+-@":
+        return "'" + value
+    if value.startswith(("\t", "\r", "\n")):
+        return "'" + value
+    return value
+
+
 @router.get("/audit-logs", response_model=list[AdminAuditLogResponse])
 async def admin_list_audit_logs(
+    response: Response,
     search: str | None = Query(default=None, max_length=120),
     action: str | None = Query(default=None, max_length=120),
     subject_type: str | None = Query(default=None, max_length=64),
+    subject_id: str | None = Query(default=None, max_length=36),
+    actor_id: str | None = Query(default=None, max_length=36),
+    actor_kind: str | None = Query(
+        default=None,
+        pattern="^(user|deleted_user|system|unknown)$",
+    ),
+    created_from: datetime | None = Query(default=None),
+    created_to: datetime | None = Query(default=None),
     limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
     auth_session=Depends(get_authenticated_session),
     db_session: AsyncSession = Depends(get_db_session),
 ) -> list[AdminAuditLogResponse]:
     ensure_admin_role(auth_session)
-
-    stmt = (
-        select(AuditLog, User.display_name, User.email)
-        .outerjoin(User, User.id == AuditLog.actor_user_id)
-        .order_by(AuditLog.created_at.desc(), AuditLog.id.desc())
-        .limit(limit)
+    _validate_audit_time_range(created_from, created_to)
+    filters = _admin_audit_filters(
+        search=search,
+        action=action,
+        subject_type=subject_type,
+        subject_id=subject_id,
+        actor_id=actor_id,
+        actor_kind=actor_kind,
+        created_from=created_from,
+        created_to=created_to,
     )
-    normalized_search = (search or "").strip()
-    if normalized_search:
-        pattern = f"%{normalized_search}%"
-        stmt = stmt.where(
-            AuditLog.action.ilike(pattern)
-            | AuditLog.subject_type.ilike(pattern)
-            | AuditLog.subject_id.ilike(pattern)
-            | User.display_name.ilike(pattern)
-            | User.email.ilike(pattern)
-        )
-    if action:
-        stmt = stmt.where(AuditLog.action == action.strip())
-    if subject_type:
-        stmt = stmt.where(AuditLog.subject_type == subject_type.strip())
+    items, total = await _load_admin_audit_logs(
+        db_session,
+        filters=filters,
+        limit=limit,
+        offset=offset,
+    )
+    set_pagination_headers(
+        response,
+        total=total,
+        limit=limit,
+        offset=offset,
+        returned=len(items),
+    )
+    return items
 
-    rows = (await db_session.execute(stmt)).all()
-    return [
-        AdminAuditLogResponse(
-            id=audit_log.id,
-            action=audit_log.action,
-            subject_type=audit_log.subject_type,
-            subject_id=audit_log.subject_id,
-            payload=audit_log.payload,
-            created_at=audit_log.created_at,
-            actor_display_name=actor_display_name,
-            actor_email=actor_email,
+
+@router.get("/audit-logs/export")
+async def admin_export_audit_logs(
+    format: str = Query(pattern="^(csv|json)$"),
+    search: str | None = Query(default=None, max_length=120),
+    action: str | None = Query(default=None, max_length=120),
+    subject_type: str | None = Query(default=None, max_length=64),
+    subject_id: str | None = Query(default=None, max_length=36),
+    actor_id: str | None = Query(default=None, max_length=36),
+    actor_kind: str | None = Query(
+        default=None,
+        pattern="^(user|deleted_user|system|unknown)$",
+    ),
+    created_from: datetime | None = Query(default=None),
+    created_to: datetime | None = Query(default=None),
+    auth_session=Depends(get_authenticated_session),
+    db_session: AsyncSession = Depends(get_db_session),
+) -> Response | AdminAuditLogExportResponse:
+    ensure_admin_role(auth_session)
+    _validate_audit_time_range(created_from, created_to)
+    filters = _admin_audit_filters(
+        search=search,
+        action=action,
+        subject_type=subject_type,
+        subject_id=subject_id,
+        actor_id=actor_id,
+        actor_kind=actor_kind,
+        created_from=created_from,
+        created_to=created_to,
+    )
+    items, total = await _load_admin_audit_logs(
+        db_session,
+        filters=filters,
+        limit=ADMIN_AUDIT_EXPORT_MAX_ROWS,
+    )
+    if total > ADMIN_AUDIT_EXPORT_MAX_ROWS:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail={
+                "code": "audit_export_too_large",
+                "message": "Narrow the audit filters to export at most 10,000 rows.",
+                "total": total,
+                "maximum": ADMIN_AUDIT_EXPORT_MAX_ROWS,
+            },
         )
-        for audit_log, actor_display_name, actor_email in rows
-    ]
+    export_items = [_audit_export_item(item) for item in items]
+    if format == "json":
+        return AdminAuditLogExportResponse(items=export_items, total=total)
+
+    output = io.StringIO(newline="")
+    writer = csv.writer(output)
+    writer.writerow(
+        (
+            "id",
+            "created_at",
+            "actor_kind",
+            "actor_user_id",
+            "action",
+            "subject_type",
+            "subject_id",
+            "subject_slug",
+            "before",
+            "after",
+        )
+    )
+    for item in export_items:
+        writer.writerow(
+            tuple(_safe_audit_csv_cell(value) for value in (
+                item.id,
+                item.created_at.isoformat(),
+                item.actor_kind,
+                item.actor_user_id or "",
+                item.action,
+                item.subject_type,
+                item.subject_id or "",
+                item.subject_slug or "",
+                json.dumps(item.before, ensure_ascii=False, sort_keys=True),
+                json.dumps(item.after, ensure_ascii=False, sort_keys=True),
+            ))
+        )
+    return Response(
+        content=output.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": 'attachment; filename="platform-admin-audit.csv"',
+            "X-Total-Count": str(total),
+        },
+    )
+
+
+@router.get("/audit-logs/{audit_id}", response_model=AdminAuditLogResponse)
+async def admin_get_audit_log(
+    audit_id: int,
+    auth_session=Depends(get_authenticated_session),
+    db_session: AsyncSession = Depends(get_db_session),
+) -> AdminAuditLogResponse:
+    ensure_admin_role(auth_session)
+    row = (
+        await db_session.execute(
+            select(AuditLog, User.display_name, User.email)
+            .outerjoin(User, User.id == AuditLog.actor_user_id)
+            .where(AuditLog.id == audit_id)
+        )
+    ).first()
+    if row is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Audit event not found.",
+        )
+    audit_log, actor_display_name, actor_email = row
+    subject_slugs = await _admin_audit_subject_slugs(db_session, [audit_log])
+    return _serialize_admin_audit_log(
+        audit_log,
+        actor_display_name=actor_display_name,
+        actor_email=actor_email,
+        subject_slug=subject_slugs.get(str(audit_log.subject_id or "")),
+    )
 
 
 @router.get("/preprod-test-runs", response_model=list[AdminPreprodTestRunResponse])
 async def admin_list_preprod_test_runs(
+    response: Response,
+    status_filter: str | None = Query(
+        default=None,
+        alias="status",
+        pattern="^(running|passed|failed|cleaned)$",
+    ),
     limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
     auth_session=Depends(get_authenticated_session),
     db_session: AsyncSession = Depends(get_db_session),
 ) -> list[AdminPreprodTestRunResponse]:
     ensure_admin_role(auth_session)
-
+    filters = []
+    if status_filter is not None:
+        filters.append(PreprodTestRun.status == status_filter)
+    total = int(
+        await db_session.scalar(
+            select(func.count()).select_from(PreprodTestRun).where(*filters)
+        )
+        or 0
+    )
     runs = list(
         (
             await db_session.scalars(
                 select(PreprodTestRun)
+                .where(*filters)
                 .order_by(PreprodTestRun.created_at.desc(), PreprodTestRun.marker.desc())
+                .offset(offset)
                 .limit(limit)
             )
         ).all()
     )
+    set_pagination_headers(
+        response,
+        total=total,
+        limit=limit,
+        offset=offset,
+        returned=len(runs),
+    )
     return [serialize_preprod_run(run) for run in runs]
+
+
+@router.get("/preprod-test-runs/{marker}", response_model=AdminPreprodTestRunResponse)
+async def admin_get_preprod_test_run(
+    marker: str,
+    auth_session=Depends(get_authenticated_session),
+    db_session: AsyncSession = Depends(get_db_session),
+) -> AdminPreprodTestRunResponse:
+    ensure_admin_role(auth_session)
+    run = await db_session.scalar(
+        select(PreprodTestRun).where(PreprodTestRun.marker == marker)
+    )
+    if run is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Preprod test run not found.")
+    return serialize_preprod_run(run)
+
+
+@router.post(
+    "/preprod-test-runs/cleanup/preview",
+    response_model=AdminPreprodCleanupPreviewResponse,
+)
+async def admin_preview_preprod_test_cleanup(
+    payload: AdminPreprodCleanupPreviewRequest,
+    auth_session=Depends(get_authenticated_session),
+    db_session: AsyncSession = Depends(get_db_session),
+) -> AdminPreprodCleanupPreviewResponse:
+    ensure_admin_role(auth_session)
+    runs = await _load_preprod_cleanup_runs(
+        db_session,
+        scope=payload.scope,
+        marker=payload.marker,
+    )
+    return await _build_preprod_cleanup_preview(
+        db_session,
+        scope=payload.scope,
+        marker=payload.marker,
+        runs=runs,
+        can_cleanup="superadmin" in auth_session.role_slugs,
+    )
 
 
 async def cleanup_preprod_runs(
     db_session: AsyncSession,
     *,
+    scope: str,
+    marker: str | None,
     runs: list[PreprodTestRun],
     auth_session,
     note: str,
+    scope_fingerprint: str,
 ) -> AdminPreprodCleanupResponse:
+    preview = await _build_preprod_cleanup_preview(
+        db_session,
+        scope=scope,
+        marker=marker,
+        runs=runs,
+        lock_targets=True,
+        can_cleanup=True,
+    )
+    if preview.scope_fingerprint != scope_fingerprint:
+        await db_session.rollback()
+        raise _preprod_scope_conflict(
+            "preprod_cleanup_scope_changed",
+            "The preprod cleanup scope changed after preview. Review a fresh preview before cleanup.",
+        )
+
     markers = [run.marker for run in runs]
     user_ids: set[str] = set()
     tournament_ids: set[str] = set()
     for run in runs:
         user_ids.update(preprod_run_user_ids(run))
         tournament_ids.update(preprod_run_tournament_ids(run))
-
-    protected_tournaments = set()
-    if tournament_ids:
-        protected_tournaments = set((await db_session.scalars(
-            select(AdminTournamentTestFixture.tournament_id).where(
-                AdminTournamentTestFixture.tournament_id.in_(tournament_ids)
-            )
-        )).all())
-        protected_tournaments.update((await db_session.scalars(
-            select(Tournament.id).where(
-                Tournament.id.in_(tournament_ids),
-                Tournament.admin_test_fixture.is_(True),
-            )
-        )).all())
-    protected_fake_users = set()
-    if user_ids:
-        protected_fake_users = set((await db_session.scalars(
-            select(AdminTournamentTestPlayer.user_id).where(
-                AdminTournamentTestPlayer.user_id.in_(user_ids)
-            )
-        )).all())
-    if protected_tournaments or protected_fake_users:
-        await db_session.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail={
-                "code": "manual_test_fixture_requires_fixture_cleanup",
-                "message": "Удалите тестовый турнир и его синтетические аккаунты через раздел ручного тестирования.",
-            },
-        )
 
     try:
         await purge_deleted_media_metadata(
@@ -655,23 +1428,30 @@ async def admin_cleanup_all_preprod_test_data(
     db_session: AsyncSession = Depends(get_db_session),
 ) -> AdminPreprodCleanupResponse:
     ensure_superadmin_role(auth_session)
-
-    runs = list(
-        (
-            await db_session.scalars(
-                select(PreprodTestRun)
-                .where(PreprodTestRun.status != "cleaned")
-                .order_by(PreprodTestRun.created_at.desc())
-            )
-        ).all()
+    if payload.confirm != "DELETE_ALL_PREPROD_TEST_DATA":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"code": "cleanup_confirmation_mismatch", "scope": "all"},
+        )
+    # Freeze run creation/status updates while the global scope is resolved and
+    # revalidated so a new or changing run cannot slip past the preview token.
+    await db_session.execute(
+        text("LOCK TABLE platform.preprod_test_runs IN SHARE ROW EXCLUSIVE MODE")
     )
-    if not runs:
-        return AdminPreprodCleanupResponse(ok=True)
+    runs = await _load_preprod_cleanup_runs(
+        db_session,
+        scope="all",
+        marker=None,
+        lock=True,
+    )
     return await cleanup_preprod_runs(
         db_session,
+        scope="all",
+        marker=None,
         runs=runs,
         auth_session=auth_session,
         note=payload.note.strip(),
+        scope_fingerprint=payload.scope_fingerprint,
     )
 
 
@@ -683,15 +1463,25 @@ async def admin_cleanup_preprod_test_run(
     db_session: AsyncSession = Depends(get_db_session),
 ) -> AdminPreprodCleanupResponse:
     ensure_superadmin_role(auth_session)
-
-    run = await db_session.scalar(select(PreprodTestRun).where(PreprodTestRun.marker == marker))
-    if run is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Preprod test run not found.")
+    if payload.confirm != "DELETE_TEST_DATA":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"code": "cleanup_confirmation_mismatch", "scope": "marker"},
+        )
+    runs = await _load_preprod_cleanup_runs(
+        db_session,
+        scope="marker",
+        marker=marker,
+        lock=True,
+    )
     return await cleanup_preprod_runs(
         db_session,
-        runs=[run],
+        scope="marker",
+        marker=marker,
+        runs=runs,
         auth_session=auth_session,
         note=payload.note.strip(),
+        scope_fingerprint=payload.scope_fingerprint,
     )
 
 
@@ -748,6 +1538,15 @@ async def admin_list_tournaments(
         )
         or 0
     )
+    page_order = [Tournament.created_at.desc(), Tournament.id.desc()]
+    if attention:
+        page_order.insert(
+            0,
+            case(
+                (admin_tournament_critical_attention_predicate(), 1),
+                else_=0,
+            ).desc(),
+        )
     tournament_page = (
         select(
             Tournament.id.label("id"),
@@ -755,7 +1554,7 @@ async def admin_list_tournaments(
         )
         .join(User, User.id == Tournament.organizer_user_id)
         .where(*filters)
-        .order_by(Tournament.created_at.desc(), Tournament.id.desc())
+        .order_by(*page_order)
         .limit(limit)
         .offset(offset)
         .cte("tournament_page")
@@ -763,6 +1562,10 @@ async def admin_list_tournaments(
     rows = (
         await db_session.execute(
             admin_tournament_with_counts_stmt(tournament_page).order_by(
+                case(
+                    (admin_tournament_critical_attention_predicate(), 1),
+                    else_=0,
+                ).desc() if attention else tournament_page.c.created_at.desc(),
                 tournament_page.c.created_at.desc(),
                 tournament_page.c.id.desc(),
             )
@@ -800,6 +1603,49 @@ async def admin_list_tournaments(
         returned=len(serialized),
     )
     return serialized
+
+
+@router.get("/tournaments/{slug}", response_model=AdminTournamentResponse)
+async def admin_get_tournament(
+    slug: str,
+    auth_session=Depends(get_authenticated_session),
+    db_session: AsyncSession = Depends(get_db_session),
+) -> AdminTournamentResponse:
+    ensure_admin_role(auth_session)
+    row = (
+        await db_session.execute(
+            admin_tournament_with_counts_stmt().where(Tournament.slug == slug)
+        )
+    ).first()
+    if row is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Tournament not found.",
+        )
+    (
+        tournament,
+        organizer_display_name,
+        participant_count,
+        locked_roster_count,
+        match_count,
+        latest_round_number,
+        completed_match_count,
+        cancelled_match_count,
+        unfinished_match_count,
+    ) = row
+    return serialize_tournament(
+        tournament,
+        organizer_display_name,
+        int(participant_count),
+        has_locked_deadlock_roster=bool(int(locked_roster_count)),
+        match_count=int(match_count),
+        latest_round_number=(
+            int(latest_round_number) if latest_round_number is not None else None
+        ),
+        completed_match_count=int(completed_match_count),
+        cancelled_match_count=int(cancelled_match_count),
+        unfinished_match_count=int(unfinished_match_count),
+    )
 
 
 async def _admin_roster_response(
@@ -1123,23 +1969,102 @@ async def admin_delete_tournament(
 
 @router.get("/users", response_model=list[AdminUserResponse])
 async def admin_list_users(
+    response: Response,
     search: str | None = Query(default=None, max_length=120),
+    status_filter: str | None = Query(default=None, alias="status", max_length=20),
+    role: str | None = Query(default=None, max_length=64),
+    tournament_banned: bool | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
     auth_session=Depends(get_authenticated_session),
     db_session: AsyncSession = Depends(get_db_session),
 ) -> list[AdminUserResponse]:
     ensure_admin_role(auth_session)
 
-    stmt = select(User).order_by(User.created_at.desc()).limit(100)
+    filters = []
     normalized_search = (search or "").strip()
     if normalized_search:
         search_pattern = f"%{normalized_search}%"
-        stmt = stmt.where(
-            (User.email.ilike(search_pattern)) | (User.display_name.ilike(search_pattern))
+        filters.append(
+            or_(
+                User.id.ilike(search_pattern),
+                User.email.ilike(search_pattern),
+                User.display_name.ilike(search_pattern),
+            )
         )
+    if status_filter:
+        filters.append(User.status == status_filter.strip())
+    normalized_role = (role or "").strip()
+    if normalized_role:
+        filters.append(
+            exists(
+                select(1)
+                .select_from(UserRole)
+                .join(Role, Role.id == UserRole.role_id)
+                .where(
+                    UserRole.user_id == User.id,
+                    Role.slug == normalized_role,
+                )
+            )
+        )
+    if tournament_banned is not None:
+        filters.append(
+            User.tournament_banned_at.is_not(None)
+            if tournament_banned
+            else User.tournament_banned_at.is_(None)
+        )
+
+    total = int(
+        await db_session.scalar(
+            select(func.count()).select_from(User).where(*filters)
+        )
+        or 0
+    )
+    stmt = (
+        select(User)
+        .where(*filters)
+        .order_by(User.created_at.desc(), User.id.desc())
+        .limit(limit)
+        .offset(offset)
+    )
 
     users = list((await db_session.scalars(stmt)).all())
     roles_by_user = await role_slugs_for_users(db_session, [user.id for user in users])
-    return [serialize_user(user, roles_by_user.get(user.id, [])) for user in users]
+    serialized = [
+        serialize_user(
+            user,
+            roles_by_user.get(user.id, []),
+            actor_role_slugs=list(auth_session.role_slugs),
+        )
+        for user in users
+    ]
+    set_pagination_headers(
+        response,
+        total=total,
+        limit=limit,
+        offset=offset,
+        returned=len(serialized),
+    )
+    return serialized
+
+
+@router.get("/users/{user_id}", response_model=AdminUserResponse)
+async def admin_get_user(
+    user_id: str,
+    auth_session=Depends(get_authenticated_session),
+    db_session: AsyncSession = Depends(get_db_session),
+) -> AdminUserResponse:
+    ensure_admin_role(auth_session)
+
+    user = await db_session.scalar(select(User).where(User.id == user_id))
+    if user is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found.")
+    roles_by_user = await role_slugs_for_users(db_session, [user.id])
+    return serialize_user(
+        user,
+        roles_by_user.get(user.id, []),
+        actor_role_slugs=list(auth_session.role_slugs),
+    )
 
 
 @router.patch("/users/{user_id}/tournament-credits", response_model=AdminUserResponse)
@@ -1183,7 +2108,11 @@ async def admin_update_tournament_credits(
     await delete_user_account_read_model(user.id)
     await db_session.refresh(user)
     roles_by_user = await role_slugs_for_users(db_session, [user.id])
-    return serialize_user(user, roles_by_user.get(user.id, []))
+    return serialize_user(
+        user,
+        roles_by_user.get(user.id, []),
+        actor_role_slugs=list(auth_session.role_slugs),
+    )
 
 
 @router.patch("/users/{user_id}/admin-role", response_model=AdminUserResponse)
@@ -1246,7 +2175,11 @@ async def admin_update_admin_role(
     invalidate_user_session_cache(user.id)
     await delete_user_account_read_model(user.id)
     roles_by_user = await role_slugs_for_users(db_session, [user.id])
-    return serialize_user(user, roles_by_user.get(user.id, []))
+    return serialize_user(
+        user,
+        roles_by_user.get(user.id, []),
+        actor_role_slugs=list(auth_session.role_slugs),
+    )
 
 
 @router.patch("/tournaments/{slug}", response_model=AdminTournamentResponse)

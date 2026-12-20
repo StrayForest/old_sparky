@@ -273,6 +273,13 @@ class PlatformTournamentWorkflowTests(unittest.TestCase):
                         has_locked_deadlock_roster=has_locked_roster,
                     )
 
+        with self.assertRaisesRegex(TournamentWorkflowError, "after matches are created"):
+            ensure_participant_restoration_allowed(
+                tournament_status="registration_closed",
+                has_locked_deadlock_roster=False,
+                has_matches=True,
+            )
+
     def test_opening_round_seeding_uses_deadlock_team_pairing(self):
         seeded_matches = build_seeded_opening_round_matches(
             ("Team 1", "Team 2", "Team 3", "Team 4")
