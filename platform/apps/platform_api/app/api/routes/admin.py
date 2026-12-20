@@ -1562,16 +1562,18 @@ async def admin_list_tournaments(
         .offset(offset)
         .cte("tournament_page")
     )
+    result_order = [tournament_page.c.created_at.desc(), tournament_page.c.id.desc()]
+    if attention:
+        result_order.insert(
+            0,
+            case(
+                (admin_tournament_critical_attention_predicate(), 1),
+                else_=0,
+            ).desc(),
+        )
     rows = (
         await db_session.execute(
-            admin_tournament_with_counts_stmt(tournament_page).order_by(
-                case(
-                    (admin_tournament_critical_attention_predicate(), 1),
-                    else_=0,
-                ).desc() if attention else tournament_page.c.created_at.desc(),
-                tournament_page.c.created_at.desc(),
-                tournament_page.c.id.desc(),
-            )
+            admin_tournament_with_counts_stmt(tournament_page).order_by(*result_order)
         )
     ).all()
     serialized = [

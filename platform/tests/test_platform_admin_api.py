@@ -1151,7 +1151,7 @@ class PlatformAdminApiTests(PlatformIsolatedAsyncioTestCase):
         self.assertEqual(preview["participants_count"], 1)
         self.assertEqual(preview["active_participants_count"], 1)
         self.assertEqual(preview["matches_count"], 1)
-        self.assertEqual(preview["audit_logs_count"], 1)
+        self.assertEqual(preview["audit_logs_count"], 2)
         detail = self._assert_status(
             await superadmin["client"].get(f"/api/v1/admin/preprod-test-runs/{marker}"),
             200,
@@ -1172,6 +1172,7 @@ class PlatformAdminApiTests(PlatformIsolatedAsyncioTestCase):
         self.assertTrue(cleaned["ok"])
         self.assertEqual(cleaned["users_deleted"], 1)
         self.assertEqual(cleaned["tournaments_deleted"], 1)
+        self.assertEqual(cleaned["audit_logs_deleted"], 2)
         self.assertEqual(cleaned["remaining_users"], 0)
         self.assertEqual(cleaned["remaining_tournaments"], 0)
 

@@ -118,7 +118,7 @@ class PlatformTournamentParticipantExclusionIntegrationTests(
             await organizer["client"].post(
                 "/api/v1/tournaments",
                 json={
-                    "name": f"{self.prefix}-{label}",
+                    "name": f"{self.prefix}-{label}"[:25],
                     "visibility": "invite_only",
                     "format_slug": "solo",
                 },

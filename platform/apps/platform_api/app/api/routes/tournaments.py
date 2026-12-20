@@ -4510,14 +4510,9 @@ async def organizer_remove_participant(
         tournament_id=tournament.id,
         participant_id=participant_id,
     )
-    target_user = await db_session.scalar(
-        select(User)
-        .where(User.id == participant.user_id)
-        .with_for_update()
-        .execution_options(populate_existing=True)
-    )
-    if target_user is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found.")
+    # The Tournament row is held by the write dependency. This exclusion does
+    # not need the User lock, so it can prune a vote whose request holds that
+    # row while an active vote is completing.
     previous_status = participant.status
     try:
         participant.status = transition_participant_status(
@@ -4615,24 +4610,24 @@ async def organizer_moderate_participant(
         and not participant_status_is_inactive(payload.status)
     )
 
-    # The write dependency already owns Tournament's row lock. Keep the
-    # secondary lock order as Tournament -> User -> workflow rows before
-    # checking the locked roster or mutating participant workflow state.
-    target_user = await db_session.scalar(
-        select(User)
-        .where(User.id == participant.user_id)
-        .with_for_update()
-        .execution_options(populate_existing=True)
-    )
-    if target_user is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found.")
-    if not participant_status_is_inactive(payload.status) and user_is_tournament_banned(
-        target_user
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="This account is not eligible to participate in tournaments.",
+    # Tournament is already locked. Only status commands that leave or restore
+    # active eligibility need the secondary User lock. Inactive transitions
+    # serialize with a global ban through Tournament and must remain able to
+    # prune a vote that is currently holding the voter's User row.
+    if not participant_status_is_inactive(payload.status):
+        target_user = await db_session.scalar(
+            select(User)
+            .where(User.id == participant.user_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
+        if target_user is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found.")
+        if user_is_tournament_banned(target_user):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="This account is not eligible to participate in tournaments.",
+            )
 
     if restoring_inactive_participant:
         try:
@@ -7472,9 +7467,10 @@ async def leave_tournament(
             detail="Confirmed participants cannot leave the tournament.",
         )
 
-    await db_session.execute(
-        select(User.id).where(User.id == participant.user_id).with_for_update()
-    )
+    # The Tournament row is held by the write dependency. This transition
+    # removes eligibility and must not wait on the user's row while a ready
+    # vote is completing; tournament serialization also orders it against a
+    # global participation ban.
     await release_participant_slot(
         db_session,
         participant_id=participant.id,

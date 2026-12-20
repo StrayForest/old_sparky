@@ -196,12 +196,22 @@ async def _seed_legacy_rows() -> tuple[str, int, int]:
     user_id = str(uuid4())
     tournament_id = str(uuid4())
     async with session_factory()() as db_session:
-        db_session.add(User(id=user_id, email=f"{prefix}@example.test", display_name=prefix))
-        await db_session.flush()
         # This fixture is seeded at TARGET_REVISION, which intentionally
-        # predates current ORM columns. Keep the INSERT on the historical
-        # schema so a new server-defaulted model field cannot leak into its
-        # RETURNING list before that migration has run.
+        # predates current ORM columns. Keep the INSERTs on the historical
+        # schema instead of using the current User mapper, which includes the
+        # participation-ban columns added after this revision.
+        await db_session.execute(
+            text(
+                "INSERT INTO platform.users (id, email, display_name, status) "
+                "VALUES (:id, :email, :display_name, :status)"
+            ),
+            {
+                "id": user_id,
+                "email": f"{prefix}@example.test",
+                "display_name": prefix,
+                "status": "active",
+            },
+        )
         await db_session.execute(
             text(
                 "INSERT INTO platform.tournaments "

@@ -524,22 +524,25 @@ async def _admin_change_participant_status(
     now: datetime,
     action: str,
 ) -> None:
-    user = await db_session.scalar(
-        select(User)
-        .where(User.id == participant.user_id)
-        .with_for_update()
-        .execution_options(populate_existing=True)
-    )
-    if user is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found.")
     previous_status = participant.status
     previous_note = participant.moderation_note
     next_note = (moderation_note or "").strip() or None
-    if not participant_status_is_inactive(next_status) and user_is_tournament_banned(user):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="This account is not eligible to participate in tournaments.",
+    # The caller holds Tournament. Inactive transitions serialize with a ban
+    # there and must not wait on a voter holding User during a ready vote.
+    if not participant_status_is_inactive(next_status):
+        user = await db_session.scalar(
+            select(User)
+            .where(User.id == participant.user_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
+        if user is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found.")
+        if user_is_tournament_banned(user):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="This account is not eligible to participate in tournaments.",
+            )
     restoring = participant_status_is_inactive(
         previous_status
     ) and not participant_status_is_inactive(next_status)
