@@ -191,13 +191,24 @@ ROUTE_MANIFEST_DIGEST_KEYS = (
     "files",
 )
 
-# Summary provenance has two exact split-source forms and one exact PR run-proof
-# form. Every accepted field set is closed and checked against the immutable
-# run context; arbitrary extra keys never become an implicit extension.
+# Summary provenance has two exact split-source forms and two exact PR run-proof
+# forms. The second PR form includes the closed `reused_source_security` object
+# emitted by the current finalizer. Every accepted field set is closed and
+# checked against the immutable run context; arbitrary extra keys never become
+# an implicit extension.
 SUMMARY_PROVENANCE_FIELD_SETS = (
     frozenset({"source_head_sha", "base_sha", "tested_tree_sha", "tested_parents"}),
     frozenset({"source_sha", "base_sha", "tree_sha", "parents"}),
     frozenset({"baseline_guard_result", "proof_mode", "proof_run_attempt", "proof_run_id"}),
+    frozenset(
+        {
+            "baseline_guard_result",
+            "proof_mode",
+            "proof_run_attempt",
+            "proof_run_id",
+            "reused_source_security",
+        }
+    ),
 )
 
 FULL_GATE_IDS: tuple[str, ...] = (
@@ -1415,14 +1426,13 @@ def _validate_summary(summary: Mapping[str, object], context: RunContext) -> Non
         or summary.get("tested_sha") != context.tested_merge_sha
     ):
         raise CandidateError("security final summary target is invalid")
-    if frozenset(extra_keys) == SUMMARY_PROVENANCE_FIELD_SETS[2]:
-        if (
-            summary.get("proof_mode") != "standard"
-            or summary.get("proof_run_id") != context.run_id
-            or summary.get("proof_run_attempt") != context.run_attempt
-            or summary.get("baseline_guard_result") != "skipped"
-        ):
-            raise CandidateError("security final summary PR run proof is invalid")
+    provenance_fields = frozenset(extra_keys)
+    if provenance_fields in {SUMMARY_PROVENANCE_FIELD_SETS[2], SUMMARY_PROVENANCE_FIELD_SETS[3]}:
+        _validate_pr_run_proof(
+            summary,
+            context,
+            includes_reused_source_security=provenance_fields == SUMMARY_PROVENANCE_FIELD_SETS[3],
+        )
     elif extra_keys:
         if frozenset(extra_keys) == SUMMARY_PROVENANCE_FIELD_SETS[0]:
             source_key, tree_key, parents_key = "source_head_sha", "tested_tree_sha", "tested_parents"
@@ -1490,14 +1500,13 @@ def _validate_summary_provenance(summary: Mapping[str, object], context: RunCont
     extra = set(summary) - base_keys
     if not base_keys.issubset(summary) or (extra and frozenset(extra) not in SUMMARY_PROVENANCE_FIELD_SETS):
         raise CandidateError("security final summary schema is not closed")
-    if frozenset(extra) == SUMMARY_PROVENANCE_FIELD_SETS[2]:
-        if (
-            summary.get("proof_mode") != "standard"
-            or summary.get("proof_run_id") != context.run_id
-            or summary.get("proof_run_attempt") != context.run_attempt
-            or summary.get("baseline_guard_result") != "skipped"
-        ):
-            raise CandidateError("security final summary PR run proof is invalid")
+    provenance_fields = frozenset(extra)
+    if provenance_fields in {SUMMARY_PROVENANCE_FIELD_SETS[2], SUMMARY_PROVENANCE_FIELD_SETS[3]}:
+        _validate_pr_run_proof(
+            summary,
+            context,
+            includes_reused_source_security=provenance_fields == SUMMARY_PROVENANCE_FIELD_SETS[3],
+        )
     elif extra:
         source_key, tree_key, parents_key = (
             ("source_head_sha", "tested_tree_sha", "tested_parents")
@@ -1511,6 +1520,41 @@ def _validate_summary_provenance(summary: Mapping[str, object], context: RunCont
         parents = summary.get(parents_key)
         if not isinstance(parents, list) or len(parents) != 2 or tuple(parents) != context.tested_parents:
             raise CandidateError("security final summary ordered parents are invalid")
+
+
+def _validate_pr_run_proof(
+    summary: Mapping[str, object],
+    context: RunContext,
+    *,
+    includes_reused_source_security: bool,
+) -> None:
+    if (
+        type(summary.get("proof_mode")) is not str
+        or summary.get("proof_mode") != "standard"
+        or type(summary.get("proof_run_id")) is not str
+        or summary.get("proof_run_id") != context.run_id
+        or type(summary.get("proof_run_attempt")) is not str
+        or summary.get("proof_run_attempt") != context.run_attempt
+        or type(summary.get("baseline_guard_result")) is not str
+        or summary.get("baseline_guard_result") != "skipped"
+    ):
+        raise CandidateError("security final summary PR run proof is invalid")
+    if not includes_reused_source_security:
+        return
+
+    reused = summary.get("reused_source_security")
+    expected_fields = {"run_id", "run_attempt", "validated_by_baseline_guard", "gates"}
+    if not isinstance(reused, Mapping) or set(reused) != expected_fields:
+        raise CandidateError("security final summary reused-source proof schema is invalid")
+    if (
+        reused.get("run_id") is not None
+        or reused.get("run_attempt") is not None
+        or type(reused.get("validated_by_baseline_guard")) is not bool
+        or reused.get("validated_by_baseline_guard") is not False
+        or type(reused.get("gates")) is not list
+        or reused.get("gates") != []
+    ):
+        raise CandidateError("security final summary reused-source PR proof is invalid")
 
 
 def _read_security_jobs(jobs_path: Path, context: RunContext) -> dict[str, Mapping[str, object]]:

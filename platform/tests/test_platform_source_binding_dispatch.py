@@ -1361,6 +1361,145 @@ assert "_trusted_release_host_tools_candidate" not in sys.modules
                 context,
             )
 
+    def test_candidate_summary_accepts_only_canonical_reused_source_security_proof(self) -> None:
+        source_sha = "b" * 40
+        base_sha = "a" * 40
+        merge_sha = "c" * 40
+        context = SimpleNamespace(
+            run_id="50597541138",
+            run_attempt="1",
+            tested_merge_sha=merge_sha,
+            original_source_head_sha=source_sha,
+            original_base_sha=base_sha,
+            tested_tree_sha="d" * 40,
+            tested_parents=(base_sha, source_sha),
+            original_base_ref="dev",
+            repository=host_tools_candidate.REPOSITORY,
+            original_base_repository=host_tools_candidate.REPOSITORY,
+            original_head_repository=host_tools_candidate.REPOSITORY,
+        )
+        summary: dict[str, object] = {
+            "schema": 1,
+            "tested_sha": merge_sha,
+            "event": "pull_request",
+            "route_event": "pull_request",
+            "class": "full",
+            "reason": "changed files require full validation",
+            "deployable": False,
+            "fallback": False,
+            "manifest_digest": "e" * 64,
+            "expected_gates": list(host_tools_candidate.FULL_GATE_IDS),
+            "gate_results": {gate: "success" for gate in host_tools_candidate.FULL_GATE_IDS},
+            "conditional_gate_results": {
+                "release-runtime": "skipped",
+                "release-runtime-real": "skipped",
+            },
+            "runtime_sensitive": False,
+            "requires_release_runtime": False,
+            "requires_real_release_runtime": False,
+            "missing_or_failed": [],
+            "route_errors": [],
+            "status_start_result": "skipped",
+            "passed": True,
+            "proof_mode": "standard",
+            "proof_run_id": context.run_id,
+            "proof_run_attempt": context.run_attempt,
+            "baseline_guard_result": "skipped",
+            "reused_source_security": {
+                "run_id": None,
+                "run_attempt": None,
+                "validated_by_baseline_guard": False,
+                "gates": [],
+            },
+        }
+        manifest = {
+            "event": "pull_request",
+            "target_sha": merge_sha,
+            "deployable": False,
+            "expected_gates": list(host_tools_candidate.FULL_GATE_IDS),
+            "class": "full",
+            "reason": summary["reason"],
+            "fallback": False,
+            "runtime_sensitive": False,
+            "digest": summary["manifest_digest"],
+        }
+        validators = (
+            host_tools_candidate._validate_summary,
+            host_tools_candidate._validate_summary_provenance,
+        )
+        for validator in validators:
+            with self.subTest(validator=validator.__name__):
+                validator(summary, context)
+        premerge_release._validate_summary_payload(
+            host_tools_candidate, summary, manifest, context
+        )
+        historical_proof = copy.deepcopy(summary)
+        del historical_proof["reused_source_security"]
+        for validator in validators:
+            with self.subTest(validator=validator.__name__, shape="historical_standard_pr"):
+                validator(historical_proof, context)
+        premerge_release._validate_summary_payload(
+            host_tools_candidate, historical_proof, manifest, context
+        )
+
+        invalid_summaries: list[tuple[str, dict[str, object]]] = []
+        for label, key, value in (
+            ("nested_run_id", "run_id", "50597541138"),
+            ("nested_attempt", "run_attempt", "1"),
+            ("nested_guard_not_bool", "validated_by_baseline_guard", 0),
+            ("nested_guard_true", "validated_by_baseline_guard", True),
+            ("nested_gate", "gates", ["security"]),
+            ("nested_gates_type", "gates", None),
+        ):
+            invalid = copy.deepcopy(summary)
+            invalid["reused_source_security"][key] = value
+            invalid_summaries.append((label, invalid))
+        for label, key, value in (
+            ("wrong_run", "proof_run_id", "50597541139"),
+            ("run_id_type", "proof_run_id", 50597541138),
+            ("wrong_attempt", "proof_run_attempt", "2"),
+            ("attempt_type", "proof_run_attempt", True),
+            ("wrong_mode", "proof_mode", "reused"),
+            ("wrong_guard_result", "baseline_guard_result", "success"),
+        ):
+            invalid = copy.deepcopy(summary)
+            invalid[key] = value
+            invalid_summaries.append((label, invalid))
+        extra_key = copy.deepcopy(summary)
+        extra_key["unrecognized_proof"] = False
+        invalid_summaries.append(("top_level_extra", extra_key))
+        missing_key = copy.deepcopy(summary)
+        del missing_key["reused_source_security"]["gates"]
+        invalid_summaries.append(("nested_missing", missing_key))
+        extra_nested_key = copy.deepcopy(summary)
+        extra_nested_key["reused_source_security"]["source_sha"] = source_sha
+        invalid_summaries.append(("nested_extra", extra_nested_key))
+        for label, value in (("nested_not_mapping_none", None), ("nested_not_mapping_list", [])):
+            invalid = copy.deepcopy(summary)
+            invalid["reused_source_security"] = value
+            invalid_summaries.append((label, invalid))
+
+        for validator in validators:
+            for label, invalid in invalid_summaries:
+                with self.subTest(validator=validator.__name__, invalid=label):
+                    with self.assertRaises(host_tools_candidate.CandidateError):
+                        validator(invalid, context)
+        for label, invalid in invalid_summaries:
+            with self.subTest(validator="premerge_payload", invalid=label):
+                with self.assertRaises(premerge_release.PremergeError):
+                    premerge_release._validate_summary_payload(
+                        host_tools_candidate, invalid, manifest, context
+                    )
+
+        non_pr_context = SimpleNamespace(**vars(context))
+        non_pr_context.original_base_ref = "release"
+        with self.assertRaises(host_tools_candidate.CandidateError):
+            host_tools_candidate._validate_summary(summary, non_pr_context)
+        runtime_mismatch = copy.deepcopy(summary)
+        runtime_mismatch["runtime_sensitive"] = True
+        with self.assertRaises(host_tools_candidate.CandidateError):
+            host_tools_candidate._validate_summary(runtime_mismatch, context)
+
     def test_premerge_merge_is_opt_in_and_rechecks_before_head_bound_put(self) -> None:
         base_sha = "a" * 40
         source_sha = "b" * 40
