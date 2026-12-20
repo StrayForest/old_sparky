@@ -86,7 +86,6 @@ class OperatorStorageRetentionTests(unittest.TestCase):
         return (
             mock.patch.object(retention, "TMP_ROOT", self.tmp_root),
             mock.patch.object(retention, "NATIVE_WEBKIT_OWNER_UID", self.owner_uid),
-            mock.patch.object(retention, "NATIVE_WEBKIT_ACTIVITY_OWNERS", {0, self.owner_uid}),
             mock.patch.object(retention, "_mount_points", return_value=set()),
             mock.patch.object(retention, "process_references", return_value=False),
         )
@@ -367,7 +366,7 @@ class OperatorStorageRetentionTests(unittest.TestCase):
         wrong_name = self.make_native_webkit_environment("oldsparky-native-webkit.bad")
         recent = self.make_native_webkit_environment("oldsparky-native-webkit.Zyx987wV")
         future = self.set_native_webkit_old_clock()
-        with self.native_webkit_patches()[0], self.native_webkit_patches()[1], self.native_webkit_patches()[2], self.native_webkit_patches()[3], mock.patch.object(
+        with self.native_webkit_patches()[0], self.native_webkit_patches()[1], self.native_webkit_patches()[2], mock.patch.object(
             retention, "process_references", side_effect=lambda path, *_: path == recent
         ), mock.patch.object(retention, "_worktree_records", return_value=[]):
             candidates, skipped, _ = retention.build_plan(future)
@@ -384,7 +383,6 @@ class OperatorStorageRetentionTests(unittest.TestCase):
         future = self.set_native_webkit_old_clock()
         with mock.patch.object(retention, "TMP_ROOT", self.tmp_root), mock.patch.object(
             retention, "NATIVE_WEBKIT_OWNER_UID", self.owner_uid
-        ), mock.patch.object(retention, "NATIVE_WEBKIT_ACTIVITY_OWNERS", {0, self.owner_uid}
         ), mock.patch.object(retention, "_mount_points", return_value=set()), mock.patch.object(
             retention, "process_references", return_value=False
         ), mock.patch.object(retention, "_worktree_records", return_value=[]):
@@ -403,7 +401,6 @@ class OperatorStorageRetentionTests(unittest.TestCase):
         recent = self.make_native_webkit_environment("oldsparky-native-webkit.Recent01")
         with mock.patch.object(retention, "TMP_ROOT", self.tmp_root), mock.patch.object(
             retention, "NATIVE_WEBKIT_OWNER_UID", self.owner_uid
-        ), mock.patch.object(retention, "NATIVE_WEBKIT_ACTIVITY_OWNERS", {0, self.owner_uid}
         ), mock.patch.object(retention, "_mount_points", return_value=set()), mock.patch.object(
             retention, "process_references", return_value=False
         ), mock.patch.object(retention, "_worktree_records", return_value=[]):
@@ -419,7 +416,6 @@ class OperatorStorageRetentionTests(unittest.TestCase):
         future = self.set_native_webkit_old_clock()
         with mock.patch.object(retention, "TMP_ROOT", self.tmp_root), mock.patch.object(
             retention, "NATIVE_WEBKIT_OWNER_UID", self.owner_uid
-        ), mock.patch.object(retention, "NATIVE_WEBKIT_ACTIVITY_OWNERS", {0, self.owner_uid}
         ), mock.patch.object(retention, "_mount_points", return_value=set()), mock.patch.object(
             retention, "process_references", return_value=False
         ):
@@ -430,7 +426,6 @@ class OperatorStorageRetentionTests(unittest.TestCase):
         (environment / "report.json").write_text("fresh retained report")
         with mock.patch.object(retention, "TMP_ROOT", self.tmp_root), mock.patch.object(
             retention, "NATIVE_WEBKIT_OWNER_UID", self.owner_uid
-        ), mock.patch.object(retention, "NATIVE_WEBKIT_ACTIVITY_OWNERS", {0, self.owner_uid}
         ), mock.patch.object(retention, "_mount_points", return_value=set()), mock.patch.object(
             retention, "process_references", return_value=False
         ), mock.patch.object(retention, "datetime", datetime), self.assertRaises(
@@ -446,7 +441,6 @@ class OperatorStorageRetentionTests(unittest.TestCase):
         future = self.set_native_webkit_old_clock()
         with mock.patch.object(retention, "TMP_ROOT", self.tmp_root), mock.patch.object(
             retention, "NATIVE_WEBKIT_OWNER_UID", self.owner_uid
-        ), mock.patch.object(retention, "NATIVE_WEBKIT_ACTIVITY_OWNERS", {0, self.owner_uid}
         ), mock.patch.object(retention, "_mount_points", return_value=set()), mock.patch.object(
             retention, "process_references", return_value=False
         ):
@@ -455,7 +449,6 @@ class OperatorStorageRetentionTests(unittest.TestCase):
             )
         with mock.patch.object(retention, "TMP_ROOT", self.tmp_root), mock.patch.object(
             retention, "NATIVE_WEBKIT_OWNER_UID", self.owner_uid
-        ), mock.patch.object(retention, "NATIVE_WEBKIT_ACTIVITY_OWNERS", {0, self.owner_uid}
         ), mock.patch.object(retention, "_mount_points", return_value=set()), mock.patch.object(
             retention, "process_references", return_value=True
         ), self.assertRaises(retention.RetentionError):
@@ -472,7 +465,6 @@ class OperatorStorageRetentionTests(unittest.TestCase):
         future = self.set_native_webkit_old_clock()
         with mock.patch.object(retention, "TMP_ROOT", self.tmp_root), mock.patch.object(
             retention, "NATIVE_WEBKIT_OWNER_UID", self.owner_uid
-        ), mock.patch.object(retention, "NATIVE_WEBKIT_ACTIVITY_OWNERS", {0, self.owner_uid}
         ), mock.patch.object(retention, "_mount_points", return_value=set()), mock.patch.object(
             retention, "process_references", return_value=False
         ):
@@ -488,7 +480,6 @@ class OperatorStorageRetentionTests(unittest.TestCase):
         (environment / "web").symlink_to(self.root, target_is_directory=True)
         with mock.patch.object(retention, "TMP_ROOT", self.tmp_root), mock.patch.object(
             retention, "NATIVE_WEBKIT_OWNER_UID", self.owner_uid
-        ), mock.patch.object(retention, "NATIVE_WEBKIT_ACTIVITY_OWNERS", {0, self.owner_uid}
         ), mock.patch.object(retention, "_mount_points", return_value=set()), mock.patch.object(
             retention, "process_references", return_value=False
         ), self.assertRaises(retention.RetentionError):
@@ -502,7 +493,6 @@ class OperatorStorageRetentionTests(unittest.TestCase):
         future = self.set_native_webkit_old_clock()
         with mock.patch.object(retention, "TMP_ROOT", self.tmp_root), mock.patch.object(
             retention, "NATIVE_WEBKIT_OWNER_UID", self.owner_uid
-        ), mock.patch.object(retention, "NATIVE_WEBKIT_ACTIVITY_OWNERS", {0, self.owner_uid}
         ), mock.patch.object(retention, "_mount_points", return_value=set()), mock.patch.object(
             retention, "process_references", return_value=False
         ):
@@ -515,7 +505,6 @@ class OperatorStorageRetentionTests(unittest.TestCase):
         (payload / "browser.bin").write_bytes(b"replacement")
         with mock.patch.object(retention, "TMP_ROOT", self.tmp_root), mock.patch.object(
             retention, "NATIVE_WEBKIT_OWNER_UID", self.owner_uid
-        ), mock.patch.object(retention, "NATIVE_WEBKIT_ACTIVITY_OWNERS", {0, self.owner_uid}
         ), mock.patch.object(retention, "_mount_points", return_value=set()), mock.patch.object(
             retention, "process_references", return_value=False
         ), self.assertRaises(retention.RetentionError):
@@ -526,8 +515,6 @@ class OperatorStorageRetentionTests(unittest.TestCase):
         with mock.patch.object(
             retention, "TMP_ROOT", self.tmp_root
         ), mock.patch.object(retention, "NATIVE_WEBKIT_OWNER_UID", self.owner_uid), mock.patch.object(
-            retention, "NATIVE_WEBKIT_ACTIVITY_OWNERS", {0, self.owner_uid}
-        ), mock.patch.object(
             retention,
             "_mount_points",
             return_value={str(environment / "browsers")},
@@ -544,7 +531,6 @@ class OperatorStorageRetentionTests(unittest.TestCase):
         self.tmp_root.chmod(0o1777)
         with mock.patch.object(retention, "TMP_ROOT", self.tmp_root), mock.patch.object(
             retention, "NATIVE_WEBKIT_OWNER_UID", self.owner_uid
-        ), mock.patch.object(retention, "NATIVE_WEBKIT_ACTIVITY_OWNERS", {0, self.owner_uid}
         ), mock.patch.object(retention, "_mount_points", return_value=set()), mock.patch.object(
             retention, "process_references", return_value=False
         ):
@@ -565,7 +551,6 @@ class OperatorStorageRetentionTests(unittest.TestCase):
         environment = self.make_native_webkit_environment("oldsparky-native-webkit.Change01")
         with mock.patch.object(retention, "TMP_ROOT", self.tmp_root), mock.patch.object(
             retention, "NATIVE_WEBKIT_OWNER_UID", self.owner_uid
-        ), mock.patch.object(retention, "NATIVE_WEBKIT_ACTIVITY_OWNERS", {0, self.owner_uid}
         ), mock.patch.object(retention, "_mount_points", return_value=set()), mock.patch.object(
             retention, "process_references", return_value=False
         ):
@@ -590,7 +575,6 @@ class OperatorStorageRetentionTests(unittest.TestCase):
         self.tmp_root.chmod(0o1777)
         with mock.patch.object(retention, "TMP_ROOT", self.tmp_root), mock.patch.object(
             retention, "NATIVE_WEBKIT_OWNER_UID", self.owner_uid
-        ), mock.patch.object(retention, "NATIVE_WEBKIT_ACTIVITY_OWNERS", {0, self.owner_uid}
         ), mock.patch.object(retention, "_mount_points", return_value=set()), mock.patch.object(
             retention, "process_references", return_value=False
         ):
@@ -615,7 +599,6 @@ class OperatorStorageRetentionTests(unittest.TestCase):
 
         with mock.patch.object(retention, "TMP_ROOT", self.tmp_root), mock.patch.object(
             retention, "NATIVE_WEBKIT_OWNER_UID", self.owner_uid
-        ), mock.patch.object(retention, "NATIVE_WEBKIT_ACTIVITY_OWNERS", {0, self.owner_uid}
         ), mock.patch.object(retention, "_mount_points", return_value=set()), mock.patch.object(
             retention, "process_references", return_value=False
         ), mock.patch.object(os, "rename", side_effect=swap_before_quarantine), self.assertRaises(
