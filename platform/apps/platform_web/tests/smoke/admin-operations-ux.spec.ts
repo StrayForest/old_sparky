@@ -204,7 +204,7 @@ test("attention queue keeps informational private tournaments when critical tota
         await fulfillJson(route, 503, { detail: "Очередь временно недоступна." });
         return;
       }
-      await fulfillJson(route, 200, [tournament("invite-only", "invite_only")], pageHeaders(1, 5, 0, false));
+      await fulfillJson(route, 200, [tournament("invite-only", "invite_only")], pageHeaders(2, 5, 0, true));
       return;
     }
     await fulfillJson(route, 404, { detail: "Unknown test route." });
@@ -223,7 +223,8 @@ test("attention queue keeps informational private tournaments when critical tota
   await expect(queue.getByText("Турнир доступен по приглашению")).toBeVisible();
   await expect(queue.getByText("Критичных: 0")).toBeVisible();
   await expect(queue.getByText("Критичных сигналов нет", { exact: true })).toHaveCount(0);
-  await expect(queue.locator(".ops-panel-footer strong")).toHaveText("1");
+  // The endpoint total is authoritative when the overview aggregate is stale.
+  await expect(queue.locator(".ops-panel-footer strong")).toHaveText("2");
   if ((page.viewportSize()?.width ?? 1440) <= 880) {
     await expect(nav.getByRole("button", { name: "Пользователи" })).toContainText("Пользователи");
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
@@ -290,7 +291,11 @@ test("direct tournament and participant links preserve selection, status, and gl
     }
     if (url.pathname === "/api/v1/admin/users" && method === "GET") {
       if (url.searchParams.has("search")) {
-        await fulfillJson(route, 200, [user("user-candidate", "Новый участник")], pageHeaders(1, 10, 0, false));
+        const offset = Number(url.searchParams.get("offset") ?? "0");
+        const candidatePage = offset === 0
+          ? [user("user-candidate", "Новый участник"), ...Array.from({ length: 9 }, (_, index) => user(`user-extra-${index + 1}`, `Кандидат ${index + 1}`))]
+          : [user("user-candidate-11", "Кандидат 11"), user("user-candidate-12", "Кандидат 12")];
+        await fulfillJson(route, 200, candidatePage, pageHeaders(12, 10, offset, offset + candidatePage.length < 12));
       } else {
         await fulfillJson(route, 200, [], pageHeaders(2, 25, 0, false));
       }
@@ -375,8 +380,17 @@ test("direct tournament and participant links preserve selection, status, and gl
   await expect(page.getByTestId("admin-participant-status-value")).toHaveValue("registered");
   expect(new URL(page.url()).searchParams.get("participant")).toBe("participant-direct");
 
+  const statusControl = page.getByTestId("admin-participant-status-value");
+  await statusControl.focus();
+  await page.keyboard.press("Tab");
+  await expect(page.getByTestId("admin-participant-status-note")).toBeFocused();
+
   await page.getByTestId("admin-participant-user-search").fill("Новый участник");
   await expect(page.getByTestId("admin-participant-user-select")).toBeVisible();
+  await expect(page.getByText("Найдено: 12; показано: 10.")).toBeVisible();
+  await page.getByTestId("admin-participant-user-more").click();
+  await expect(page.getByText("Найдено: 12; показано: 12.")).toBeVisible();
+  await expect(page.getByTestId("admin-participant-user-select")).toContainText("Кандидат 12");
   await page.getByTestId("admin-participant-user-select").selectOption("user-candidate");
   await page.getByTestId("admin-participant-add-note").fill("Исправление регистрации");
   await page.getByTestId("admin-participant-add").click();
@@ -388,6 +402,25 @@ test("direct tournament and participant links preserve selection, status, and gl
   await page.getByTestId("admin-participant-save-status").click();
   await expect.poll(() => participantPatchCount).toBe(1);
   await expect(page.getByTestId("admin-participant-inspector").getByText("Статус заявки пользователя Новый участник изменён.")).toBeVisible();
+  await page.goBack();
+  await expect.poll(() => new URL(page.url()).searchParams.get("participant")).toBe("participant-direct");
+  await page.goForward();
+  await expect.poll(() => new URL(page.url()).searchParams.get("participant")).toBe("participant-new");
+  await expect(page.getByTestId("admin-participant-inspector").getByRole("heading", { level: 3 })).toHaveText("Новый участник");
+
+  const mobileBack = page.getByRole("button", { name: "Назад к списку" });
+  if ((page.viewportSize()?.width ?? 1440) <= 880) {
+    await expect(mobileBack).toBeVisible();
+    await mobileBack.focus();
+    await page.keyboard.press("Enter");
+    await expect.poll(() => new URL(page.url()).searchParams.has("participant")).toBe(false);
+    const participantRecord = page.getByTestId("admin-participant-participant-new").getByRole("button");
+    await participantRecord.focus();
+    await page.keyboard.press("Enter");
+    await expect.poll(() => new URL(page.url()).searchParams.get("participant")).toBe("participant-new");
+  } else {
+    await expect(mobileBack).toBeHidden();
+  }
 
   // Open a selected account directly to verify ID hydration outside the current page.
   await page.goto("/platform-ops?view=users&user=user-target");

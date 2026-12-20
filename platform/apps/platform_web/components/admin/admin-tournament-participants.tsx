@@ -7,6 +7,7 @@ import { PlatformApiError, platformApiMessage, platformApiPageRequest, platformA
 import type { PlatformAdminTournamentParticipant, PlatformAdminTournamentParticipantsPage, PlatformUser } from "@/lib/platform-types";
 
 const participantPageSize = 25;
+const userCandidatePageSize = 10;
 
 export function AdminTournamentParticipants({ slug, selectedParticipantId, formatDate, enumLabel, refreshKey, onSelectParticipant, onOpenUser }: {
   slug: string;
@@ -36,6 +37,8 @@ export function AdminTournamentParticipants({ slug, selectedParticipantId, forma
   const [debouncedUserSearch, setDebouncedUserSearch] = useState("");
   const [userCandidates, setUserCandidates] = useState<PlatformUser[]>([]);
   const [userCandidatesTotal, setUserCandidatesTotal] = useState(0);
+  const [userCandidatesHasMore, setUserCandidatesHasMore] = useState(false);
+  const [loadingMoreUsers, setLoadingMoreUsers] = useState(false);
   const [selectedUserId, setSelectedUserId] = useState("");
   const [addNote, setAddNote] = useState("");
   const [adding, setAdding] = useState(false);
@@ -107,15 +110,17 @@ export function AdminTournamentParticipants({ slug, selectedParticipantId, forma
   }, [userSearch]);
 
   useEffect(() => {
-    if (!debouncedUserSearch.trim()) { setUserCandidates([]); setUserCandidatesTotal(0); setSelectedUserId(""); return; }
     const generation = ++userGeneration.current;
     userController.current?.abort();
+    userController.current = null;
+    setUserCandidates([]); setUserCandidatesTotal(0); setUserCandidatesHasMore(false); setSelectedUserId(""); setLoadingMoreUsers(false);
+    if (!debouncedUserSearch.trim()) return;
     const controller = new AbortController();
     userController.current = controller;
-    const query = new URLSearchParams({ search: debouncedUserSearch.trim(), limit: "10", offset: "0" });
+    const query = new URLSearchParams({ search: debouncedUserSearch.trim(), limit: String(userCandidatePageSize), offset: "0" });
     void platformApiPageRequest<PlatformUser>(`/admin/users?${query.toString()}`, { signal: controller.signal }).then((result) => {
       if (generation !== userGeneration.current || controller.signal.aborted) return;
-      setUserCandidates(result.items); setUserCandidatesTotal(result.total);
+      setUserCandidates(result.items); setUserCandidatesTotal(result.total); setUserCandidatesHasMore(result.hasMore);
     }).catch((requestError: unknown) => {
       if (generation === userGeneration.current && !controller.signal.aborted) setAddError(platformApiMessage(requestError, t("admin.new.userSearchFailed")));
     }).finally(() => {
@@ -123,6 +128,29 @@ export function AdminTournamentParticipants({ slug, selectedParticipantId, forma
     });
     return () => controller.abort();
   }, [debouncedUserSearch, t]);
+
+  async function loadMoreUsers() {
+    if (!debouncedUserSearch.trim() || userSearch.trim() !== debouncedUserSearch.trim() || !userCandidatesHasMore || loadingMoreUsers) return;
+    const generation = ++userGeneration.current;
+    userController.current?.abort();
+    const controller = new AbortController();
+    userController.current = controller;
+    const query = new URLSearchParams({ search: debouncedUserSearch.trim(), limit: String(userCandidatePageSize), offset: String(userCandidates.length) });
+    setLoadingMoreUsers(true); setAddError("");
+    try {
+      const result = await platformApiPageRequest<PlatformUser>(`/admin/users?${query.toString()}`, { signal: controller.signal });
+      if (generation !== userGeneration.current || controller.signal.aborted) return;
+      setUserCandidates((current) => [...current, ...result.items.filter((item) => !current.some((existing) => existing.id === item.id))]);
+      setUserCandidatesTotal(result.total); setUserCandidatesHasMore(result.hasMore);
+    } catch (requestError) {
+      if (generation === userGeneration.current && !controller.signal.aborted) setAddError(platformApiMessage(requestError, t("admin.new.userSearchFailed")));
+    } finally {
+      if (generation === userGeneration.current) {
+        setLoadingMoreUsers(false);
+        if (userController.current === controller) userController.current = null;
+      }
+    }
+  }
 
   useEffect(() => {
     setPage(null); setSelectedDetail(null); setSelectedStatus(""); setReason(""); setMutationError(""); setMutationMessage("");
@@ -144,7 +172,7 @@ export function AdminTournamentParticipants({ slug, selectedParticipantId, forma
         body: JSON.stringify({ user_id: selectedUserId, entry_type: "solo", team_name: null, note: addNote.trim() })
       });
       setAddMessage(t("admin.new.participantAdded", { name: created.display_name }));
-      setAddNote(""); setSelectedUserId(""); setUserSearch("");
+      setAddNote(""); setSelectedUserId(""); setUserSearch(""); setUserCandidates([]); setUserCandidatesTotal(0); setUserCandidatesHasMore(false);
       await loadPage(0);
       onSelectParticipant(created.id);
     } catch (requestError) {
@@ -195,7 +223,7 @@ export function AdminTournamentParticipants({ slug, selectedParticipantId, forma
     </tbody></table></div>
     {!loading && page?.items.length === 0 ? <div className="ops-empty-inline"><UserRound size={17} />{t("admin.new.noParticipants")}</div> : null}
     {page && page.total > participantPageSize ? <div className="ops-pagination" aria-label={t("admin.new.pagination")}><button className="ops-button ops-button-secondary" type="button" disabled={loading || offset === 0} onClick={() => void loadPage(Math.max(0, offset - participantPageSize))}><ChevronLeft size={15} />{t("common.previous")}</button><span>{t("admin.new.pageOf", { page: currentPage, pages: pageCount })}</span><button className="ops-button ops-button-secondary" type="button" disabled={loading || !page.has_more} onClick={() => void loadPage(offset + participantPageSize)}>{t("common.next")}<ChevronRight size={15} /></button></div> : null}
-    {page?.capabilities.can_add ? <section className="ops-participant-add"><h4>{t("admin.new.addParticipant")}</h4><label className="ops-field"><span>{t("admin.new.searchExistingUser")}</span><input data-testid="admin-participant-user-search" value={userSearch} maxLength={120} onChange={(event) => { setUserSearch(event.target.value); setAddError(""); }} /></label>{userCandidatesTotal > 10 ? <small>{t("admin.new.userPickerFirstTen", { count: userCandidatesTotal })}</small> : null}{userCandidates.length ? <label className="ops-field"><span>{t("admin.new.selectUser")}</span><select data-testid="admin-participant-user-select" value={selectedUserId} onChange={(event) => setSelectedUserId(event.target.value)}><option value="">{t("admin.new.selectUser")}</option>{userCandidates.map((candidate) => <option key={candidate.id} value={candidate.id}>{candidate.display_name} · {candidate.id}{candidate.tournament_banned ? ` · ${t("admin.new.participationBanned")}` : ""}</option>)}</select></label> : null}{selectedUserId && userCandidates.find((candidate) => candidate.id === selectedUserId)?.tournament_banned ? <div className="ops-feedback ops-feedback-error" role="status">{t("admin.new.cannotAddBannedUser")}</div> : null}<label className="ops-field"><span>{t("admin.new.reason")}</span><textarea data-testid="admin-participant-add-note" maxLength={1000} value={addNote} onChange={(event) => setAddNote(event.target.value)} /></label>{addError ? <div className="ops-feedback ops-feedback-error" role="alert">{addError}</div> : null}{addMessage ? <div className="ops-feedback ops-feedback-success" aria-live="polite">{addMessage}</div> : null}<button className="ops-button ops-button-primary" data-testid="admin-participant-add" type="button" disabled={!selectedUserId || userCandidates.find((candidate) => candidate.id === selectedUserId)?.tournament_banned || addNote.trim().length < 3 || adding} onClick={() => void addParticipant()}><UserPlus size={15} />{adding ? t("common.saving") : t("admin.new.addParticipant")}</button></section> : page?.capabilities.blocked_reason ? <div className="ops-info"><Shield size={15} />{participantBlockedReason(page.capabilities.blocked_reason_code, t)}</div> : null}
+    {page?.capabilities.can_add ? <section className="ops-participant-add"><h4>{t("admin.new.addParticipant")}</h4><label className="ops-field"><span>{t("admin.new.searchExistingUser")}</span><input data-testid="admin-participant-user-search" value={userSearch} maxLength={120} onChange={(event) => { setUserSearch(event.target.value); setAddError(""); }} /></label>{userCandidatesTotal > 0 ? <small aria-live="polite">{t("admin.new.userPickerResults", { count: userCandidatesTotal, shown: userCandidates.length })}</small> : null}{userCandidates.length ? <label className="ops-field"><span>{t("admin.new.selectUser")}</span><select data-testid="admin-participant-user-select" value={selectedUserId} onChange={(event) => setSelectedUserId(event.target.value)}><option value="">{t("admin.new.selectUser")}</option>{userCandidates.map((candidate) => <option key={candidate.id} value={candidate.id}>{candidate.display_name} · {candidate.id}{candidate.tournament_banned ? ` · ${t("admin.new.participationBanned")}` : ""}</option>)}</select></label> : null}{userCandidatesHasMore ? <button className="ops-button ops-button-secondary" data-testid="admin-participant-user-more" type="button" disabled={loadingMoreUsers || userSearch.trim() !== debouncedUserSearch.trim()} onClick={() => void loadMoreUsers()}>{loadingMoreUsers ? t("common.loading") : t("admin.new.userPickerLoadMore")}</button> : null}{selectedUserId && userCandidates.find((candidate) => candidate.id === selectedUserId)?.tournament_banned ? <div className="ops-feedback ops-feedback-error" role="status">{t("admin.new.cannotAddBannedUser")}</div> : null}<label className="ops-field"><span>{t("admin.new.reason")}</span><textarea data-testid="admin-participant-add-note" maxLength={1000} value={addNote} onChange={(event) => setAddNote(event.target.value)} /></label>{addError ? <div className="ops-feedback ops-feedback-error" role="alert">{addError}</div> : null}{addMessage ? <div className="ops-feedback ops-feedback-success" aria-live="polite">{addMessage}</div> : null}<button className="ops-button ops-button-primary" data-testid="admin-participant-add" type="button" disabled={!selectedUserId || userCandidates.find((candidate) => candidate.id === selectedUserId)?.tournament_banned || addNote.trim().length < 3 || adding} onClick={() => void addParticipant()}><UserPlus size={15} />{adding ? t("common.saving") : t("admin.new.addParticipant")}</button></section> : page?.capabilities.blocked_reason ? <div className="ops-info"><Shield size={15} />{participantBlockedReason(page.capabilities.blocked_reason_code, t)}</div> : null}
     <section className="ops-participant-detail" data-testid="admin-participant-inspector">{selected ? <><div className="ops-detail-header"><div><button className="ops-mobile-back" type="button" onClick={() => onSelectParticipant(null)}><ChevronLeft size={15} />{t("admin.new.backToList")}</button><span className="ops-kicker">{t("admin.new.participantDetail")}</span><h3>{selected.display_name}</h3><p>{selected.user_id}</p></div><button className="ops-text-button" type="button" onClick={() => onOpenUser(selected.user_id)}>{t("admin.new.openUserNamed", { name: selected.display_name })}<ChevronRight size={14} /></button></div><div className="ops-detail-badges"><span className="ops-status ops-status-info">{enumLabel(selected.status)}</span>{selected.tournament_participation_ban?.active ? <span className="ops-status ops-status-danger">{t("admin.new.participationBanned")}</span> : null}</div>{selected.tournament_participation_ban?.active ? <div className="ops-warning">{t("admin.new.participantBannedWarning")}</div> : null}<label className="ops-field"><span>{t("admin.new.participantStatus")}</span><select data-testid="admin-participant-status-value" value={selectedStatus} disabled={!selected.capabilities.can_change_status || mutationBusy} onChange={(event) => setSelectedStatus(event.target.value)}>{!selected.available_statuses.includes(selected.status) ? <option value={selected.status}>{enumLabel(selected.status)}</option> : null}{selected.available_statuses.map((value) => <option key={value} value={value}>{enumLabel(value)}</option>)}</select></label><ReasonField value={reason} onChange={setReason} testId="admin-participant-status-note" /><div className="ops-action-row"><button className="ops-button ops-button-primary" data-testid="admin-participant-save-status" type="button" disabled={!selected.capabilities.can_change_status || selectedStatus === selected.status || reason.trim().length < 3 || mutationBusy} onClick={() => void saveStatus()}>{mutationBusy ? t("common.saving") : t("admin.new.saveParticipantStatus")}</button><button className="ops-button ops-button-danger" data-testid="admin-participant-remove" type="button" disabled={!selected.capabilities.can_remove || mutationBusy} onClick={() => setRemoveTarget(selected)}>{t("admin.new.removeParticipant")}</button></div>{selected.capabilities.blocked_reason ? <div className="ops-info">{participantBlockedReason(selected.capabilities.blocked_reason_code, t)}</div> : null}</> : <div className="ops-detail-empty"><UserRound size={20} /><strong>{selectedParticipantId && mutationError ? mutationError : t("admin.new.selectParticipantTitle")}</strong><span>{t("admin.new.selectParticipantCopy")}</span></div>}{mutationError ? <div className="ops-feedback ops-feedback-error" role="alert">{mutationError}</div> : null}{mutationMessage ? <div className="ops-feedback ops-feedback-success" aria-live="polite">{mutationMessage}</div> : null}</section>
     {removeTarget ? <RemoveParticipantDialog participant={removeTarget} reason={reason} busy={mutationBusy} onReason={setReason} onCancel={() => setRemoveTarget(null)} onConfirm={() => void removeParticipant()} /> : null}
   </div>;
