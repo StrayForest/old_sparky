@@ -196,7 +196,9 @@ exceptions live in the [security audit](application-security-audit.md).
   applies. The general admin tournament-delete route refuses marked fixtures.
   Before rolling application code back to a version that does not honor the
   fixture marker, clean up active test fixtures with this admin API. The
-  migration is additive; rollback does not require a schema downgrade.
+  migration is additive; production rollback does not run Alembic downgrade.
+  A direct downgrade discards ban state and audit actor provenance when those
+  fields contain data; see the [ban ADR](adr/tournament-participation-ban.md).
 - The hidden legacy captain `respond`, `close` and `finalize` routes remain
   compatibility writers only; each takes the tournament workflow lock and
   revalidates the round/participant state before committing. Automation and

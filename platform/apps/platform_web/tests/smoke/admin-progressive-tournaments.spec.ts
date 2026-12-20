@@ -79,6 +79,27 @@ test("admin tournament list progressively loads, retries, and deduplicates pages
     const requestUrl = new URL(route.request().url());
     const limit = Number(requestUrl.searchParams.get("limit"));
     const offset = Number(requestUrl.searchParams.get("offset"));
+    if (
+      requestUrl.searchParams.get("attention") === "true"
+      && limit === 5
+      && offset === 0
+      && !requestUrl.searchParams.has("search")
+      && !requestUrl.searchParams.has("status")
+      && !requestUrl.searchParams.has("visibility")
+    ) {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        headers: {
+          "X-Total-Count": "1",
+          "X-Limit": "5",
+          "X-Offset": "0",
+          "X-Has-More": "false"
+        },
+        body: JSON.stringify([filteredTournament])
+      });
+      return;
+    }
     requestedQueries.push(requestUrl.searchParams);
     requestedOffsets.push(offset);
     expect(limit).toBe(25);
@@ -427,7 +448,7 @@ test("admin recovery switches drafts with the selected tournament and applies B 
   await expect(page.getByTestId("admin-console")).toBeVisible();
   await page.getByLabel("Навигация админ-панели").getByRole("button", { name: /Турниры/ }).click();
   await expect(page.getByTestId("admin-tournament-admin-selection-a")).toBeVisible();
-  await page.getByRole("button", { name: "Recovery", exact: true }).click();
+  await page.getByRole("button", { name: "Восстановление", exact: true }).click();
 
   await page.getByTestId("admin-status-override").selectOption("completed");
   await page.getByTestId("admin-override-note").fill("Repair A state before switching.");
@@ -490,7 +511,7 @@ test("admin recovery ignores a delayed A mutation after switching to B", async (
   await page.goto("/platform-ops");
   await expect(page.getByTestId("admin-console")).toBeVisible();
   await page.getByLabel("Навигация админ-панели").getByRole("button", { name: /Турниры/ }).click();
-  await page.getByRole("button", { name: "Recovery", exact: true }).click();
+  await page.getByRole("button", { name: "Восстановление", exact: true }).click();
   await page.getByTestId("admin-status-override").selectOption("completed");
   await page.getByTestId("admin-override-note").fill("Delayed A mutation.");
   await page.getByTestId("admin-apply-override").click();
@@ -557,7 +578,7 @@ test("admin roster resets local controls and permissions on selection switch", a
   await expect(page.getByTestId("admin-console")).toBeVisible();
   await page.getByLabel("Навигация админ-панели").getByRole("button", { name: /Турниры/ }).click();
   await expect(page.getByTestId("admin-tournament-admin-roster-a")).toBeVisible();
-  await page.getByRole("button", { name: "Ростер", exact: true }).click();
+  await page.getByRole("button", { name: "Состав команд", exact: true }).click();
   await expect(page.getByTestId("admin-roster-panel")).toBeVisible();
   await page.getByRole("button", { name: /Roster A Player/ }).click();
   await page.getByTestId("admin-roster-panel").getByRole("checkbox").check();

@@ -55,7 +55,6 @@ from apps.platform_api.app.services.tournament_runtime_cache import (
     invalidate_tournament_runtime_caches,
 )
 from apps.platform_api.app.services.tournament_workflow import (
-    ensure_participant_restoration_allowed,
     is_solo_tournament_format,
     participant_status_is_inactive,
     lock_tournament_for_workflow,
@@ -66,6 +65,7 @@ from apps.platform_api.app.services.tournament_workflow import (
 from python_packages.platform_domain.tournaments import (
     TournamentWorkflowError,
     can_organizer_manage_participants,
+    ensure_participant_restoration_allowed,
     ensure_deadlock_registration_changes_allowed,
     ensure_organizer_can_moderate_participants,
     next_participant_statuses,

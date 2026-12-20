@@ -1284,11 +1284,34 @@ test("profile editor mutations cannot overlap their editable drafts", () => {
 
 test("admin cleanup keeps committed success independent from reload", () => {
   const admin = source("components/admin/admin-preprod-page.tsx");
-  const cleanupFailure = admin.indexOf("setError(platformApiMessage(requestError, t(\"admin.new.preprodCleanupFailed\")))");
-  const reload = admin.indexOf("await onReload();");
-  const committedComment = admin.indexOf("Cleanup is already committed");
+  const loadPageStart = admin.indexOf("const loadPage = useCallback(async (nextOffset = 0) => {");
+  const loadPageEnd = admin.indexOf("\n  useEffect", loadPageStart);
+  const cleanupStart = admin.indexOf("async function cleanup() {");
+  const cleanupEnd = admin.indexOf("\n  const pageNumber", cleanupStart);
+  expect(loadPageStart).toBeGreaterThan(-1);
+  expect(loadPageEnd).toBeGreaterThan(loadPageStart);
+  expect(cleanupStart).toBeGreaterThan(-1);
+  expect(cleanupEnd).toBeGreaterThan(cleanupStart);
 
-  expect(cleanupFailure).toBeGreaterThan(-1);
-  expect(reload).toBeGreaterThan(-1);
-  expect(committedComment).toBeGreaterThan(reload);
+  const loadPage = admin.slice(loadPageStart, loadPageEnd);
+  const cleanup = admin.slice(cleanupStart, cleanupEnd);
+  const listRequest = loadPage.indexOf("await platformApiPageRequest<PlatformAdminPreprodTestRun>");
+  const listCatch = loadPage.indexOf("} catch (error) {", listRequest);
+  const listFailure = loadPage.indexOf("setLoadError(platformApiMessage(error, t(\"admin.new.preprodLoadFailed\")))", listCatch);
+  expect(listRequest).toBeGreaterThan(-1);
+  expect(listCatch).toBeGreaterThan(listRequest);
+  expect(listFailure).toBeGreaterThan(listCatch);
+  expect(loadPage).not.toContain("setCleanupError(");
+  expect(loadPage).not.toContain("throw ");
+
+  const cleanupRequest = cleanup.indexOf("await platformApiRequest<PlatformAdminPreprodCleanupResult>");
+  const committedSuccess = cleanup.indexOf("setCleanupMessage(t(\"admin.new.preprodCleanupDone\"");
+  const reload = cleanup.indexOf("await loadPage(0)");
+  const cleanupCatch = cleanup.indexOf("} catch (error) {", reload);
+  const cleanupFailure = cleanup.indexOf("setCleanupError(preprodCleanupError(code, error, t))", cleanupCatch);
+  expect(cleanupRequest).toBeGreaterThan(-1);
+  expect(committedSuccess).toBeGreaterThan(cleanupRequest);
+  expect(reload).toBeGreaterThan(committedSuccess);
+  expect(cleanupCatch).toBeGreaterThan(reload);
+  expect(cleanupFailure).toBeGreaterThan(cleanupCatch);
 });

@@ -1632,7 +1632,7 @@ test("admin console loads operational data and keeps audited actions explicit", 
   await page.getByLabel("Навигация админ-панели").getByRole("button", { name: /Турниры/ }).click();
   await expect(page.getByTestId("admin-tournament-admin-cup")).toBeVisible();
   await page.getByTestId("admin-tournament-admin-cup").click();
-  await page.getByRole("button", { name: "Recovery", exact: true }).click();
+  await page.getByRole("button", { name: "Восстановление", exact: true }).click();
 
   const applyOverride = page.getByTestId("admin-apply-override");
   await expect(applyOverride).toBeDisabled();

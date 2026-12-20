@@ -1107,7 +1107,10 @@ async def admin_list_audit_logs(
     return items
 
 
-@router.get("/audit-logs/export")
+@router.get(
+    "/audit-logs/export",
+    response_model=AdminAuditLogExportResponse,
+)
 async def admin_export_audit_logs(
     format: str = Query(pattern="^(csv|json)$"),
     search: str | None = Query(default=None, max_length=120),

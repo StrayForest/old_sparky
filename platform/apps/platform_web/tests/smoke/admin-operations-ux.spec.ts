@@ -408,7 +408,7 @@ test("direct tournament and participant links preserve selection, status, and gl
   await expect.poll(() => new URL(page.url()).searchParams.get("participant")).toBe("participant-new");
   await expect(page.getByTestId("admin-participant-inspector").getByRole("heading", { level: 3 })).toHaveText("Новый участник");
 
-  const mobileBack = page.getByRole("button", { name: "Назад к списку" });
+  const mobileBack = page.getByTestId("admin-participant-inspector").getByRole("button", { name: "Назад к списку" });
   if ((page.viewportSize()?.width ?? 1440) <= 880) {
     await expect(mobileBack).toBeVisible();
     await mobileBack.focus();
@@ -444,13 +444,15 @@ test("direct tournament and participant links preserve selection, status, and gl
   await expect(roleConfirmation.getByText("Аккаунт: Участник турнира · user-target@example.test")).toBeVisible();
   await roleConfirmation.locator("textarea").fill("Назначение для сопровождения турниров");
   await roleConfirmation.getByRole("button", { name: "Подтвердить выдачу роли" }).click();
-  await expect(page.getByTestId("admin-user-inspector").getByText("admin", { exact: true })).toBeVisible();
+  await expect(page.getByTestId("admin-user-inspector").getByText("Админ", { exact: true })).toBeVisible();
   await expectNoPageOverflow(page);
 });
 
 test("preprod cleanup requires a scope preview, exact phrase, and audit reason", async ({ page }) => {
   await setAdminCookie(page);
   let cleanupCalls = 0;
+  let cleanupCommitted = false;
+  let listRefreshFailures = 0;
   await page.route("**/api/v1/admin/**", async (route) => {
     const request = route.request();
     const url = new URL(request.url());
@@ -464,6 +466,11 @@ test("preprod cleanup requires a scope preview, exact phrase, and audit reason",
       return;
     }
     if (url.pathname === "/api/v1/admin/preprod-test-runs" && method === "GET") {
+      if (cleanupCommitted) {
+        listRefreshFailures += 1;
+        await fulfillJson(route, 503, { detail: "Список прогонов недоступен после очистки." });
+        return;
+      }
       await fulfillJson(route, 200, [{
         marker: "run-other",
         status: "passed",
@@ -529,6 +536,7 @@ test("preprod cleanup requires a scope preview, exact phrase, and audit reason",
       const payload = request.postDataJSON() as { confirm: string; note: string; scope_fingerprint: string };
       expect(payload).toEqual({ confirm: "DELETE_TEST_DATA", note: "Очистка завершённого прогона", scope_fingerprint: "b".repeat(64) });
       cleanupCalls += 1;
+      cleanupCommitted = true;
       await fulfillJson(route, 200, { ok: true, runs_updated: 1, tournaments_deleted: 1, users_deleted: 2, audit_logs_deleted: 4, markers: ["run-hidden"], remaining_users: 0, remaining_tournaments: 0 });
       return;
     }
@@ -547,8 +555,13 @@ test("preprod cleanup requires a scope preview, exact phrase, and audit reason",
   await preview.getByTestId("admin-preprod-cleanup-note").fill("Очистка завершённого прогона");
   await expect(preview.getByTestId("admin-preprod-cleanup-confirm-button")).toBeEnabled();
   await preview.getByTestId("admin-preprod-cleanup-confirm-button").click();
-  await expect(page.getByText("Очистка завершена: пользователей 2, турниров 1.")).toBeVisible();
+  const preprodPage = page.getByTestId("admin-preprod-page");
+  await expect(preprodPage.getByText("Очистка завершена: пользователей 2, турниров 1.")).toBeVisible();
+  await expect(preprodPage.getByRole("alert")).toContainText("Список прогонов недоступен после очистки.");
   await expect.poll(() => cleanupCalls).toBe(1);
+  await expect.poll(() => listRefreshFailures).toBe(1);
+  await expect(preprodPage.getByText("Не удалось очистить preprod-данные.", { exact: true })).toHaveCount(0);
+  await expect(page.getByTestId("admin-preprod-cleanup-preview")).toHaveCount(0);
   await expectNoPageOverflow(page);
 });
 

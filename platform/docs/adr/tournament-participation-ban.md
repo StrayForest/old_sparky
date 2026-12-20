@@ -71,9 +71,13 @@ original author cannot be reconstructed; the API renders that state as
 user or system authors, and user deletion marks existing actor events as
 `deleted_user` before its foreign key is cleared.
 
-The schema downgrade refuses because it would discard active ban state and
-audit provenance. Application rollback keeps the additive schema, consistent
-with the platform's forward-migration release policy.
+The schema downgrade removes the additive ban and actor-provenance columns so
+the populated migration scenario can exercise a real upgrade/downgrade edge.
+If those columns contain data, Alembic emits a warning because a direct
+downgrade discards the ban state and actor provenance. Do not run that
+downgrade against production data. Production application rollback switches
+code only and keeps the additive schema, as required by the
+[production rollback runbook](../production-rollback-runbook.md).
 
 ## Consequences
 
