@@ -20,6 +20,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from tools import platform_candidate_acceptance_receipt as receipt
+from tools import platform_candidate_baseline as candidate_baseline
 from tools import platform_candidate_host_smoke as host_smoke
 from tools import platform_nginx_public_gate as public_gate
 from tools import platform_release_systemd_state as systemd_state
@@ -161,6 +162,110 @@ def _baseline_compatibility_receipt(
     }
     raw = _bytes(value)
     return value, hashlib.sha256(raw).hexdigest()
+
+
+def _baseline_compatibility_v2_fixture() -> tuple[
+    dict[str, object], str, dict[str, object], dict[str, object], bytes, dict[str, object], str,
+]:
+    baseline_archive: dict[str, object] = {
+        "source_sha": "9" * 40, "release_slug": "gha-987-1-" + "9" * 12,
+        "artifact_sha256": "6" * 64, "release_json_sha256": "5" * 64,
+        "outer_artifact_id": "654", "outer_artifact_digest": "sha256:" + "4" * 64,
+        "run_id": "987", "run_attempt": "1",
+    }
+    candidate_archive: dict[str, object] = {
+        "source_sha": SOURCE_SHA, "release_slug": RELEASE_SLUG,
+        "artifact_sha256": ARCHIVE_SHA, "release_json_sha256": "3" * 64,
+        "outer_artifact_id": "456", "outer_artifact_digest": OUTER_DIGEST,
+        "run_id": "123", "run_attempt": "2",
+    }
+    database_oid = 16384
+    postgres_service_id_sha256 = "a" * 64
+    binding = candidate_baseline.compute_database_binding_sha256(
+        workflow_run_id="3000", workflow_run_attempt="1",
+        job_id="baseline-candidate-acceptance",
+        postgres_service_id_sha256=postgres_service_id_sha256,
+        database_name="platformdb_test", database_schema="platform", database_oid=database_oid,
+    )
+    baseline_receipt: dict[str, object] = _candidate_receipt()
+    baseline_receipt.update({
+        "schema_version": 2,
+        "source_sha": baseline_archive["source_sha"],
+        "release_slug": baseline_archive["release_slug"],
+        "artifact_sha256": baseline_archive["artifact_sha256"],
+        "outer_artifact_id": baseline_archive["outer_artifact_id"],
+        "outer_artifact_digest": baseline_archive["outer_artifact_digest"],
+        "workflow_run_id": "3000", "workflow_run_attempt": "1",
+        "database_oid": database_oid, "database_binding_sha256": binding,
+    })
+    baseline_raw = _bytes(baseline_receipt)
+    baseline_receipt_sha = hashlib.sha256(baseline_raw).hexdigest()
+    runtime: dict[str, object] = {
+        "schema_version": 1,
+        "kind": "platform-candidate-baseline-runtime-compatibility",
+        "status": "passed",
+        "workflow_run_id": "3000",
+        "workflow_run_attempt": "1",
+        "job_id": "baseline-candidate-acceptance",
+        "database_name": "platformdb_test",
+        "database_schema": "platform",
+        "database_oid": database_oid,
+        "postgres_service_id_sha256": postgres_service_id_sha256,
+        "database_binding_sha256": binding,
+        "baseline_acceptance_receipt_sha256": baseline_receipt_sha,
+        "baseline_source_sha": baseline_archive["source_sha"],
+        "baseline_archive_sha256": baseline_archive["artifact_sha256"],
+        "baseline_head": "revision_0056",
+        "pre_migration_head": "revision_0056",
+        "candidate_source_sha": candidate_archive["source_sha"],
+        "candidate_archive_sha256": candidate_archive["artifact_sha256"],
+        "candidate_head": "revision_0057",
+        "post_migration_head": "revision_0057",
+        "candidate_migration_receipt_sha256": "1" * 64,
+        "post_migration_acceptance_receipt_sha256": "2" * 64,
+        "journey_report_sha256": "3" * 64,
+        "cleanup_receipt_sha256": "4" * 64,
+        "journeys": list(receipt.EXPECTED_JOURNEYS),
+        "test_counts": {"total": 10, "passed": 10, "failed": 0, "skipped": 0},
+    }
+    value: dict[str, object] = {
+        "schema_version": 2,
+        "kind": "platform-candidate-baseline-compatibility",
+        "status": "passed",
+        "baseline": dict(baseline_archive),
+        "candidate": dict(candidate_archive),
+        "alembic": {
+            "baseline_head": "revision_0056",
+            "candidate_head": "revision_0057",
+            "baseline_revisions_sha256": "5" * 64,
+            "candidate_revisions_sha256": "6" * 64,
+            "revision_count": 56,
+            "candidate_revision_count": 57,
+            "added_revision": {
+                "revision": "revision_0057",
+                "down_revision": ["revision_0056"],
+                "path": "alembic/versions/20261220_0057_admin_bans.py",
+                "sha256": "7" * 64,
+            },
+        },
+        "runtime_proof_sha256": hashlib.sha256(_bytes(runtime)).hexdigest(),
+        "runtime": runtime,
+        "checks": {
+            "authenticated_archive_metadata": "passed",
+            "release_manifest_identity": "passed",
+            "single_alembic_head": "passed",
+            "unchanged_baseline_revision_prefix": "passed",
+            "single_direct_candidate_child": "passed",
+            "candidate_migration_applied": "passed",
+            "baseline_runtime_on_candidate_schema": "passed",
+            "fixture_cleanup": "passed",
+        },
+    }
+    raw = _bytes(value)
+    return (
+        baseline_archive, baseline_receipt_sha, candidate_archive, baseline_receipt,
+        baseline_raw, value, hashlib.sha256(raw).hexdigest(),
+    )
 
 
 def _opened_install_fixture(
@@ -1503,12 +1608,106 @@ class CandidateAcceptanceReceiptTests(unittest.TestCase):
                         app_dir=app, raw=raw, receipt_sha256=digest,
                         baseline=baseline_archive, candidate=changed,
                     )
+                changed_head = copy.deepcopy(value)
+                changed_head["alembic"]["candidate_head"] = "revision_2"
+                changed_head_raw = _bytes(changed_head)
+                with self.assertRaisesRegex(receipt.ReceiptError, "alembic_binding_invalid"):
+                    receipt.verify_and_store_baseline_compatibility(
+                        app_dir=app, raw=changed_head_raw,
+                        receipt_sha256=hashlib.sha256(changed_head_raw).hexdigest(),
+                        baseline=baseline_archive, candidate=candidate_archive, persist=False,
+                    )
             self.assertEqual(result, same)
             self.assertEqual(result["path"], str(shared / "baseline-compatibility" / baseline_archive["release_slug"] / f"{digest}.json"))
             stored = Path(result["path"])
             self.assertEqual(stored.read_bytes(), raw)
             self.assertEqual(stat.S_IMODE(stored.stat().st_mode), 0o600)
             self.assertEqual(stored.stat().st_uid, 0)
+
+    def test_baseline_migration_compatibility_binds_direct_child_runtime_and_same_database(self) -> None:
+        (
+            baseline_archive, baseline_receipt_sha, candidate_archive,
+            _baseline_receipt, baseline_raw, compatibility, compatibility_sha,
+        ) = _baseline_compatibility_v2_fixture()
+        with tempfile.TemporaryDirectory(dir="/root") as temporary:
+            app = Path(temporary) / "platform"
+            shared = app / "shared"
+            shared.mkdir(parents=True, mode=0o750)
+            receipt._persist(
+                baseline_raw, store_dir=shared, slug=str(baseline_archive["release_slug"]),
+                digest=baseline_receipt_sha,
+            )
+            raw = _bytes(compatibility)
+            with mock.patch.object(receipt, "APP_DIR", app), mock.patch.object(receipt.os, "geteuid", return_value=0):
+                stored = receipt.verify_and_store_baseline_compatibility(
+                    app_dir=app, raw=raw, receipt_sha256=compatibility_sha,
+                    baseline=baseline_archive, candidate=candidate_archive,
+                )
+                self.assertEqual(
+                    stored["path"],
+                    str(shared / "baseline-compatibility" / str(baseline_archive["release_slug"])
+                        / f"{compatibility_sha}.json"),
+                )
+
+                bad_binding = copy.deepcopy(compatibility)
+                bad_binding["runtime"]["postgres_service_id_sha256"] = "8" * 64
+                bad_binding["runtime_proof_sha256"] = hashlib.sha256(_bytes(bad_binding["runtime"])).hexdigest()
+                bad_binding_raw = _bytes(bad_binding)
+                with self.assertRaisesRegex(receipt.ReceiptError, "database_binding_invalid"):
+                    receipt.verify_and_store_baseline_compatibility(
+                        app_dir=app, raw=bad_binding_raw,
+                        receipt_sha256=hashlib.sha256(bad_binding_raw).hexdigest(),
+                        baseline=baseline_archive, candidate=candidate_archive, persist=False,
+                    )
+
+                bad_parent = copy.deepcopy(compatibility)
+                bad_parent["alembic"]["added_revision"]["down_revision"] = ["older_revision"]
+                bad_parent_raw = _bytes(bad_parent)
+                with self.assertRaisesRegex(receipt.ReceiptError, "direct_child_invalid"):
+                    receipt.verify_and_store_baseline_compatibility(
+                        app_dir=app, raw=bad_parent_raw,
+                        receipt_sha256=hashlib.sha256(bad_parent_raw).hexdigest(),
+                        baseline=baseline_archive, candidate=candidate_archive, persist=False,
+                    )
+
+                bad_oid = copy.deepcopy(compatibility)
+                bad_oid["runtime"]["database_oid"] += 1
+                bad_oid["runtime"]["database_binding_sha256"] = candidate_baseline.compute_database_binding_sha256(
+                    workflow_run_id="3000", workflow_run_attempt="1",
+                    job_id="baseline-candidate-acceptance",
+                    postgres_service_id_sha256=bad_oid["runtime"]["postgres_service_id_sha256"],
+                    database_name="platformdb_test", database_schema="platform",
+                    database_oid=bad_oid["runtime"]["database_oid"],
+                )
+                bad_oid["runtime_proof_sha256"] = hashlib.sha256(_bytes(bad_oid["runtime"])).hexdigest()
+                bad_oid_raw = _bytes(bad_oid)
+                with self.assertRaisesRegex(receipt.ReceiptError, "candidate_receipt_database_binding_invalid"):
+                    receipt.verify_and_store_baseline_compatibility(
+                        app_dir=app, raw=bad_oid_raw,
+                        receipt_sha256=hashlib.sha256(bad_oid_raw).hexdigest(),
+                        baseline=baseline_archive, candidate=candidate_archive, persist=False,
+                    )
+
+    def test_candidate_receipt_v2_database_binding_is_closed_to_baseline_envelopes(self) -> None:
+        value = _candidate_receipt()
+        value["schema_version"] = 2
+        value["database_oid"] = 16384
+        value["database_binding_sha256"] = "a" * 64
+        raw = _bytes(value)
+        with self.assertRaisesRegex(receipt.ReceiptError, "fields_invalid"):
+            receipt.validate_receipt(raw, expected=_expected_for(raw))
+        validated = receipt.validate_receipt(
+            raw, expected=_expected_for(raw), allow_database_binding=True,
+        )
+        self.assertEqual(validated["database_oid"], 16384)
+        with self.assertRaisesRegex(receipt.ReceiptError, "fields_invalid"):
+            receipt.validate_receipt(raw, expected=_expected_for(raw), allow_database_binding=False)
+        for field, invalid in (("database_oid", True), ("database_binding_sha256", "bad")):
+            changed = dict(value)
+            changed[field] = invalid
+            changed_raw = _bytes(changed)
+            with self.subTest(field=field), self.assertRaises(receipt.ReceiptError):
+                receipt.validate_receipt(changed_raw, expected=_expected_for(changed_raw))
 
     def test_deploy_receipt_artifact_digests_normalize_both_verified_envelopes(self) -> None:
         normalize, workflow = _workflow_receipt_artifact_digest_normalizer()
@@ -1549,6 +1748,8 @@ class CandidateAcceptanceReceiptTests(unittest.TestCase):
         qa_run_id, qa_attempt = "37120000000", "1"
         classifier_id, classifier_attempt = "789", "1"
         security_digest = "d" * 64
+        target_release_json_sha256 = "8" * 64
+        baseline_release_json_sha256 = "9" * 64
         target_gate = _gate_envelope(
             source_sha=target_sha, release_slug=target_slug, archive_sha256="b" * 64,
             outer_id="456", outer_digest="sha256:" + "c" * 64,
@@ -1557,6 +1758,7 @@ class CandidateAcceptanceReceiptTests(unittest.TestCase):
             classifier_attempt=classifier_attempt, security_digest=security_digest,
             baseline_proof_digest="none",
         )
+        target_gate["archive_origin"]["release_json_sha256"] = target_release_json_sha256
         baseline_gate = _gate_envelope(
             source_sha=baseline_sha, release_slug=baseline_slug, archive_sha256="6" * 64,
             outer_id="654", outer_digest="sha256:" + "5" * 64,
@@ -1565,11 +1767,12 @@ class CandidateAcceptanceReceiptTests(unittest.TestCase):
             classifier_attempt=classifier_attempt, security_digest=security_digest,
             baseline_proof_digest="none",
         )
+        baseline_gate["archive_origin"]["release_json_sha256"] = baseline_release_json_sha256
         baseline = {
             "schema": 1,
             "source_sha": baseline_sha,
             "release_slug": baseline_slug,
-            "release_json_sha256": "9" * 64,
+            "release_json_sha256": baseline_release_json_sha256,
             "current_link_dev": 7,
             "current_link_ino": 8,
             "release_dev": 7,
@@ -1625,6 +1828,136 @@ class CandidateAcceptanceReceiptTests(unittest.TestCase):
                 invalid[slot] = {**payload[slot], field: bad}
             with self.subTest(slot=slot, field=field), self.assertRaises(input_guard.WorkflowInputError):
                 input_guard.validate_deployment_payload(invalid)
+
+    def test_runtime_deploy_accepts_schema2_only_for_exact_migration_baseline_proof(self) -> None:
+        (
+            baseline_archive, baseline_receipt_sha, candidate_archive,
+            baseline_receipt, _baseline_raw, compatibility, compatibility_sha,
+        ) = _baseline_compatibility_v2_fixture()
+        target_sha = str(candidate_archive["source_sha"])
+        target_slug = str(candidate_archive["release_slug"])
+        baseline_sha = str(baseline_archive["source_sha"])
+        baseline_slug = str(baseline_archive["release_slug"])
+        qa_run_id, qa_attempt = "3000", "1"
+        classifier_id, classifier_attempt = "789", "1"
+        security_digest = "d" * 64
+        target_gate = _gate_envelope(
+            source_sha=target_sha, release_slug=target_slug,
+            archive_sha256=str(candidate_archive["artifact_sha256"]),
+            outer_id=str(candidate_archive["outer_artifact_id"]),
+            outer_digest=str(candidate_archive["outer_artifact_digest"]),
+            origin_run_id=str(candidate_archive["run_id"]), origin_attempt=str(candidate_archive["run_attempt"]),
+            qa_run_id=qa_run_id, qa_attempt=qa_attempt, classifier_run_id=classifier_id,
+            classifier_attempt=classifier_attempt, security_digest=security_digest,
+            baseline_proof_digest="none",
+        )
+        baseline_gate = _gate_envelope(
+            source_sha=baseline_sha, release_slug=baseline_slug,
+            archive_sha256=str(baseline_archive["artifact_sha256"]),
+            outer_id=str(baseline_archive["outer_artifact_id"]),
+            outer_digest=str(baseline_archive["outer_artifact_digest"]),
+            origin_run_id=str(baseline_archive["run_id"]), origin_attempt=str(baseline_archive["run_attempt"]),
+            qa_run_id=qa_run_id, qa_attempt=qa_attempt, classifier_run_id=classifier_id,
+            classifier_attempt=classifier_attempt, security_digest=security_digest,
+            baseline_proof_digest="none",
+        )
+        baseline_receipt_raw = _bytes(baseline_receipt)
+        baseline_gate["receipt"] = baseline_receipt
+        baseline_gate["receipt_sha256"] = baseline_receipt_sha
+        self.assertEqual(hashlib.sha256(baseline_receipt_raw).hexdigest(), baseline_receipt_sha)
+        baseline_identity = {
+            "schema": 1, "source_sha": baseline_sha, "release_slug": baseline_slug,
+            "release_json_sha256": baseline_archive["release_json_sha256"],
+            "current_link_dev": 7, "current_link_ino": 8, "release_dev": 7,
+            "release_ino": 9, "pending_operation": False,
+        }
+        host_tools = {
+            "schema": "1", "target_sha": target_sha, "host_tools_sha": "b" * 40,
+            "artifact_id": "123456", "artifact_name": "platform-host-tools-bundle-123456-2",
+            "artifact_size": "4096", "artifact_digest": "c" * 64,
+            "bundle_sha256": "d" * 64, "manifest_sha256": "e" * 64,
+            "capabilities_sha256": "f" * 64, "files_contract_sha256": "0" * 64,
+            "modes_contract_sha256": "1" * 64,
+            "producer_workflow_path": input_guard.HOST_TOOLS_PRODUCER_WORKFLOW_PATH,
+            "source_ref": "refs/heads/dev", "source_digest": target_sha,
+            "producer_run_id": "123456", "producer_run_attempt": "2",
+            "producer_job_id": "123457",
+        }
+        payload = {
+            "schema": 6, "mode": "deploy", "runtime_profile": "baseline",
+            "release_slug": target_slug, "target_sha": target_sha,
+            "artifact_remote_dir": "/tmp/old-sparky-platform-artifact-37120000000-1",
+            "classifier_run_id": classifier_id, "classifier_run_attempt": classifier_attempt,
+            "web_compression": "enabled", "host_tools": host_tools,
+            "baseline_identity": baseline_identity,
+            "candidate_gate": target_gate, "baseline_candidate_gate": baseline_gate,
+            "security_provenance_digest": security_digest,
+            "baseline_runtime_proof_digest": "none",
+            "baseline_compatibility_receipt": compatibility,
+            "baseline_compatibility_receipt_sha256": compatibility_sha,
+        }
+        validated = input_guard.validate_deployment_payload(payload)
+        self.assertEqual(validated["baseline_compatibility_receipt"]["schema_version"], 2)
+        self.assertEqual(
+            validated["baseline_compatibility_receipt"]["runtime"]["baseline_acceptance_receipt_sha256"],
+            baseline_gate["receipt_sha256"],
+        )
+
+        candidate_v2 = copy.deepcopy(payload)
+        p_receipt = candidate_v2["candidate_gate"]["receipt"]
+        p_receipt["schema_version"] = 2
+        p_receipt["database_oid"] = 16384
+        p_receipt["database_binding_sha256"] = "8" * 64
+        p_receipt_raw = _bytes(p_receipt)
+        candidate_v2["candidate_gate"]["receipt_sha256"] = hashlib.sha256(p_receipt_raw).hexdigest()
+        with self.assertRaises(input_guard.WorkflowInputError):
+            input_guard.validate_deployment_payload(candidate_v2)
+
+        altered_binding = copy.deepcopy(payload)
+        altered = altered_binding["baseline_compatibility_receipt"]
+        altered["runtime"]["postgres_service_id_sha256"] = "9" * 64
+        altered["runtime_proof_sha256"] = hashlib.sha256(_bytes(altered["runtime"])).hexdigest()
+        altered_binding["baseline_compatibility_receipt_sha256"] = hashlib.sha256(_bytes(altered)).hexdigest()
+        with self.assertRaises(input_guard.WorkflowInputError):
+            input_guard.validate_deployment_payload(altered_binding)
+
+        altered_attempt = copy.deepcopy(payload)
+        attempt_compatibility = altered_attempt["baseline_compatibility_receipt"]
+        self.assertIsInstance(attempt_compatibility, dict)
+        attempt_runtime = attempt_compatibility["runtime"]
+        self.assertIsInstance(attempt_runtime, dict)
+        attempt_runtime["workflow_run_attempt"] = "2"
+        attempt_runtime["database_binding_sha256"] = candidate_baseline.compute_database_binding_sha256(
+            workflow_run_id=str(attempt_runtime["workflow_run_id"]), workflow_run_attempt="2",
+            job_id=str(attempt_runtime["job_id"]),
+            postgres_service_id_sha256=str(attempt_runtime["postgres_service_id_sha256"]),
+            database_name=str(attempt_runtime["database_name"]),
+            database_schema=str(attempt_runtime["database_schema"]),
+            database_oid=int(attempt_runtime["database_oid"]),
+        )
+        attempt_compatibility["runtime_proof_sha256"] = hashlib.sha256(
+            _bytes(attempt_runtime),
+        ).hexdigest()
+        altered_attempt["baseline_compatibility_receipt_sha256"] = hashlib.sha256(
+            _bytes(attempt_compatibility),
+        ).hexdigest()
+        with self.assertRaises(input_guard.WorkflowInputError):
+            input_guard.validate_deployment_payload(altered_attempt)
+
+        altered_archive = copy.deepcopy(payload)
+        archive_compatibility = altered_archive["baseline_compatibility_receipt"]
+        self.assertIsInstance(archive_compatibility, dict)
+        archive_runtime = archive_compatibility["runtime"]
+        self.assertIsInstance(archive_runtime, dict)
+        archive_runtime["candidate_archive_sha256"] = "7" * 64
+        archive_compatibility["runtime_proof_sha256"] = hashlib.sha256(
+            _bytes(archive_runtime),
+        ).hexdigest()
+        altered_archive["baseline_compatibility_receipt_sha256"] = hashlib.sha256(
+            _bytes(archive_compatibility),
+        ).hexdigest()
+        with self.assertRaises(input_guard.WorkflowInputError):
+            input_guard.validate_deployment_payload(altered_archive)
 
     def test_runtime_deploy_without_both_gate_slots_is_refused(self) -> None:
         # Legacy deployment-shaped inputs remain readable for preflight, but

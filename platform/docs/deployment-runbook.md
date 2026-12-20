@@ -162,7 +162,9 @@ to `dev`. The chain is:
 6. After host preflight, the builder emits target archive/provenance; `validate-security-provenance` authenticates
    exact source Security snapshots for deploy, recovery-deploy and app-bearing `baseline-reconcile`.
    Read-only `seal-candidate-acceptance-inputs` authenticates the exact target and active-baseline artifacts, closed outer archives, checksums, manifests and source/run origins, then uploads one attempt-bound bundle containing only E/P archives and `origins.json`. The release builder's `artifact-digest` output is bare SHA-256; the sealer validates and normalizes it to `sha256:<hex>` before exporting the candidate origin to both acceptance jobs. The sealed-bundle digest may arrive raw or prefixed; each job binds it to exact artifact ID, API size and digest, run/attempt/head SHA, and the raw ZIP hash before reading the closed members, origins and manifests. Separate PostgreSQL/Redis/browser services remain isolated. They reuse only the exact-lockfile npm download cache, run their own `npm ci` and keep Playwright browsers in separate paths; baseline also revalidates original artifacts and migration compatibility. Production requires both exact source-bound receipts plus compatibility; no-ops skip acceptance, and `runtime_required` controls only baseline-runtime proof.
-   Before transfer or DB/host writes, require exact target/E receipts, all ten target and ten baseline journeys, fixture absence and matching E/target Alembic heads; the runner has no production credentials. C stores root-owned mode-0600 receipts at
+
+   Baseline compatibility accepts an exact same-head inventory with its existing single E run, or one exact additive direct-child migration. For that migration route, E first passes all ten journeys on E's own head, P applies its migration to that same disposable database, and the same E archive then passes all ten journeys and cleanup on P's head without running E Alembic. The runtime proof is a local runner output bound to the exact baseline gate receipt, P archive and migration heads, job PostgreSQL service, database OID and second E report/cleanup; it is consumed by `platform_candidate_baseline.py --runtime-proof` and is not published as a separate artifact or accepted as a workflow input. Production promotion requires the proof validated inside the baseline compatibility receipt. Multiple heads, rewritten revisions, non-direct changes, a changed database binding or incomplete cleanup stop the route before promotion.
+   Before transfer or DB/host writes, require exact target and baseline receipts, all ten target journeys, and the baseline compatibility receipt. For identical E/P Alembic inventories, the baseline receipt proves one E run on the shared head. For a single direct P child, require the bound runtime proof showing E on E's head, P's migration on that same database, then E's ten journeys and cleanup on P's head without E running Alembic. Both routes require fixture absence; the runner has no production credentials. C stores root-owned mode-0600 receipts at
    `shared/candidate-acceptance/<slug>/<receipt_sha256>.json`; moved `dev`
    aborts. Pre-journey failures emit only closed `stage`/`reason` codes; use them with the exact attempt-bound job to identify the precondition. See [test-suite governance](test-suite-governance.md) for bindings and privacy rules.
 
@@ -333,11 +335,15 @@ provisioned, C records the transaction and closes Nginx under
 old workers drained before quiescing or changing venvs, pointers or static
 assets. A failed close may leave an unused snippet while E still serves;
 retain state and use the recovery workflow. Do not edit Nginx files manually.
-This candidate has no app migrations:
-before DB writes exactly one authenticated E head must equal exactly one target
-head. Missing, multiple or divergent heads fail closed. Future schema changes
-remain blocked until E is proven on the P-migrated schema; a fresh DB is not
-rollback evidence.
+The E-to-P compatibility gate accepts identical Alembic inventories or one
+direct additive P revision whose parent is E's head and whose existing E
+revision bytes are unchanged. For a direct child, the isolated baseline job
+proves E on E's schema, applies P's exact migration in the same disposable
+database, and reruns the E application on P's schema with E migrations
+disabled. It binds the database service, name, schema and OID across both E
+runs and the migration, and requires cleanup after each run. Missing, multiple,
+rewritten, non-direct or divergent revisions fail closed. A fresh database is
+not rollback evidence.
 
 C stages the archive, starts the actual API/web/worker and required timers with
 final production settings behind the closed gate, then validates and reloads

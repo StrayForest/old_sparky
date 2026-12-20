@@ -1103,7 +1103,7 @@ class CandidateWorkflowContractTests(unittest.TestCase):
                     "chromium_sandbox_precondition", "chromium_sandbox_install",
                     "chromium_sandbox_staging", "chromium_sandbox_validation",
                     "chromium_sandbox_cleanup", "browser_environment", "browser_trust",
-                    "database_migration", "candidate_services", "candidate_gateway",
+                    "database_migration", "database_binding", "candidate_services", "candidate_gateway",
                     "public_fixture", "browser_journeys", "candidate_report",
                     "candidate_cleanup",
                 }),
@@ -5084,6 +5084,28 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
                 disposition_metadata, disposition_zip, evidence_metadata, tampered_evidence_zip,
             )
 
+    def test_baseline_schema_compatibility_runs_e_then_p_then_e_on_one_database(self) -> None:
+        baseline = _job_block(self.source, "baseline-candidate-acceptance")
+        self.assertIn("timeout-minutes: 210", baseline)
+        self.assertIn("PLATFORM_CANDIDATE_POSTGRES_SERVICE_ID: ${{ job.services.postgres.id }}", baseline)
+        self.assertIn("--compatibility-candidate-archive", baseline)
+        self.assertIn("--runtime-proof-output", baseline)
+        self.assertIn("--baseline-gate-receipt", baseline)
+        self.assertIn("--runtime-proof-file", baseline)
+        self.assertIn("compatibility-receipt.json", baseline)
+
+        runner_source = Path(candidate_acceptance.__file__).read_text(encoding="utf-8")
+        runtime = runner_source.split("def run_baseline_runtime_compatibility", 1)[1].split("\ndef main", 1)[0]
+        first_e = runtime.index("first = run_acceptance(args, database_binding=binding_context)")
+        migrate_p = runtime.index('[str(candidate_venv / "bin" / "python"), "-m", "alembic", "upgrade", "head"]')
+        second_e = runtime.index("second = run_acceptance(")
+        self.assertLess(first_e, migrate_p)
+        self.assertLess(migrate_p, second_e)
+        self.assertIn('migration_mode="preserve"', runtime)
+        self.assertIn("_database_state_binding(pre_migration_state, binding_context)", runtime)
+        self.assertIn("_database_state_binding(post_migration_state, binding_context)", runtime)
+        self.assertIn("_write_private_json(args.runtime_proof_output, runtime_proof)", runtime)
+
     def test_baseline_compatibility_and_acceptance_share_one_verified_artifact(self) -> None:
         baseline = _job_block(self.source, "baseline-candidate-acceptance")
         self.assertIn("platform_candidate_baseline.py", baseline)
@@ -5759,6 +5781,10 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
         self.assertIn('base["schema"] = "2"', handoff)
         self.assertIn('base["baseline_candidate_gate"]', handoff)
         self.assertIn('base["baseline_compatibility_receipt"]', handoff)
+        self.assertIn('trusted_guard = Path(trusted_tools_root) / "platform/tools/platform_workflow_input_guard.py"', handoff)
+        self.assertIn('validate_deployment_payload', handoff)
+        self.assertNotIn('compatibility.get("schema_version") != 1', handoff)
+        self.assertNotIn('"exact_revision_inventory": "passed"', handoff)
         self.assertIn('base["security_provenance_digest"]', handoff)
         self.assertIn('base["baseline_runtime_proof_digest"]', handoff)
         self.assertIn(

@@ -5012,7 +5012,7 @@ jobs:
          (needs.validate-active-baseline.outputs.runtime_required == 'true' &&
           needs.validate-baseline-runtime-proof.result == 'success'))))
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: 210
     permissions:
       actions: read
       contents: read
@@ -5243,12 +5243,14 @@ jobs:
         env:
           ARCHIVE_ORIGINS: ${{ steps.handoff.outputs.origins_json }}
           BASELINE_ARCHIVE: ${{ steps.handoff.outputs.baseline_archive_path }}
+          CANDIDATE_ARCHIVE: ${{ steps.handoff.outputs.candidate_archive_path }}
           PLATFORM_CANDIDATE_POSTGRES_SERVICE_ID: ${{ job.services.postgres.id }}
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/platform-baseline-playwright-browsers
           PLATFORM_CANDIDATE_FIXTURE_RECEIPT: ${{ runner.temp }}/platform-baseline-candidate-acceptance/fixture-cleanup.json
           PLATFORM_CANDIDATE_SESSION_FILE: ${{ runner.temp }}/platform-baseline-candidate-acceptance/session-state.json
           PLATFORM_CANDIDATE_REPORT: ${{ runner.temp }}/platform-baseline-candidate-acceptance/journeys.json
           PLATFORM_CANDIDATE_GATE_RECEIPT: ${{ runner.temp }}/platform-baseline-candidate-acceptance/gate-receipt.json
+          PLATFORM_CANDIDATE_RUNTIME_PROOF: ${{ runner.temp }}/platform-baseline-candidate-acceptance/runtime-compatibility.json
         run: |
           set -euo pipefail
           baseline_runtime_proof_args=()
@@ -5266,6 +5268,14 @@ jobs:
           PY
           )"
           mapfile -t baseline < <(printf '%s\n' "$role_fields")
+          candidate_fields="$(/usr/bin/python3 - "$ARCHIVE_ORIGINS" <<'PY'
+          import json, sys
+          value = json.loads(sys.argv[1])["candidate"]
+          for key in ("source_sha", "release_slug", "artifact_sha256", "outer_artifact_id", "outer_artifact_digest"):
+              print(value[key])
+          PY
+          )"
+          mapfile -t candidate < <(printf '%s\n' "$candidate_fields")
           /usr/bin/python3 target-source/platform/tools/platform_candidate_acceptance.py \
             --release-archive "$BASELINE_ARCHIVE" --release-slug "${baseline[1]}" \
             --expected-source-sha "${baseline[0]}" --workflow-mode "$WORKFLOW_MODE" \
@@ -5276,6 +5286,13 @@ jobs:
             --security-provenance-digest "$SECURITY_PROVENANCE_DIGEST" \
             --baseline-runtime-proof-digest "${BASELINE_RUNTIME_PROOF_DIGEST:-}" \
             "${baseline_runtime_proof_args[@]}" --role baseline \
+            --compatibility-candidate-archive "$CANDIDATE_ARCHIVE" \
+            --compatibility-candidate-archive-sha256 "${candidate[2]}" \
+            --compatibility-candidate-source-sha "${candidate[0]}" \
+            --compatibility-candidate-release-slug "${candidate[1]}" \
+            --compatibility-candidate-outer-artifact-id "${candidate[3]}" \
+            --compatibility-candidate-outer-artifact-digest "${candidate[4]}" \
+            --runtime-proof-output "$PLATFORM_CANDIDATE_RUNTIME_PROOF" \
             --receipt-output "$PLATFORM_CANDIDATE_GATE_RECEIPT"
           receipt_sha256="$(sha256sum "$PLATFORM_CANDIDATE_GATE_RECEIPT" | awk '{print $1}')"
           [[ "$receipt_sha256" =~ ^[0-9a-f]{64}$ ]]
@@ -5288,9 +5305,11 @@ jobs:
           ARCHIVE_ORIGINS: ${{ steps.handoff.outputs.origins_json }}
           BASELINE_ARCHIVE: ${{ steps.handoff.outputs.baseline_archive_path }}
           CANDIDATE_ARCHIVE: ${{ steps.handoff.outputs.candidate_archive_path }}
+          BASELINE_GATE_RECEIPT: ${{ runner.temp }}/platform-baseline-candidate-acceptance/gate-receipt.json
+          RUNTIME_PROOF_FILE: ${{ runner.temp }}/platform-baseline-candidate-acceptance/runtime-compatibility.json
         run: |
           set -euo pipefail
-          /usr/bin/python3 - "$ARCHIVE_ORIGINS" "$BASELINE_ARCHIVE" "$CANDIDATE_ARCHIVE" "$RUNNER_TEMP/platform-baseline-candidate-acceptance/compatibility-receipt.json" "$GITHUB_OUTPUT" <<'PY'
+          /usr/bin/python3 - "$ARCHIVE_ORIGINS" "$BASELINE_ARCHIVE" "$CANDIDATE_ARCHIVE" "$RUNNER_TEMP/platform-baseline-candidate-acceptance/compatibility-receipt.json" "$GITHUB_OUTPUT" "$BASELINE_GATE_RECEIPT" "$RUNTIME_PROOF_FILE" <<'PY'
           import json, subprocess, sys
           from pathlib import Path
           origins = json.loads(sys.argv[1])
@@ -5306,6 +5325,8 @@ jobs:
                   "--candidate-outer-artifact-id", candidate["outer_artifact_id"],
                   "--candidate-outer-artifact-digest", candidate["outer_artifact_digest"],
                   "--candidate-run-id", candidate["run_id"], "--candidate-run-attempt", candidate["run_attempt"],
+                  "--baseline-gate-receipt", sys.argv[6],
+                  "--runtime-proof-file", sys.argv[7],
                   "--receipt-output", sys.argv[4]]
           result = subprocess.run(args, check=True, capture_output=True, text=True, timeout=120)
           line = next((row for row in result.stdout.splitlines() if row.startswith("baseline_compatibility_receipt_sha256=")), None)
@@ -5748,7 +5769,6 @@ jobs:
           candidate_origins = json.loads(candidate_origins_json)
           if baseline_origins != candidate_origins:
               raise SystemExit("target and baseline job archive origins disagree")
-          e_origin, p_origin = baseline_origins["baseline"], baseline_origins["candidate"]
           with zipfile.ZipFile(zip_path, allowZip64=False) as archive:
               infos = archive.infolist()
               names = [item.filename for item in infos]
@@ -5771,43 +5791,14 @@ jobs:
                       result[key] = value
                   return result
               return json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
-          receipt = load(raws["gate-receipt.json"])
-          expected_receipt_keys = {"schema_version", "kind", "status", "source_sha", "release_slug", "artifact_sha256",
-              "outer_artifact_id", "outer_artifact_digest", "workflow_run_id", "workflow_run_attempt", "classifier_run_id",
-              "classifier_run_attempt", "security_provenance_digest", "baseline_runtime_proof_digest", "public_source_id",
-              "public_fixture_manifest_sha256", "journey_report_sha256", "cleanup_receipt_sha256", "journeys", "test_counts", "checks"}
-          journeys = [f"{item}@{project}" for project in ("desktop-chromium", "pixel-5-chromium", "iphone-13-webkit")
-                      for item in ("candidate:artifact-identity", "candidate:anonymous-public-routes", "candidate:public-content-rendering")]
-          journeys.append("candidate:user-workflow@desktop-chromium")
-          checks = {"artifact_identity", "isolated_database_migration", "candidate_api_and_web", "canonical_tls_and_sni",
-                    "candidate_static_assets", "public_patch_source", "public_icon_reachability",
-                    "authenticated_user_journeys", "fixture_cleanup"}
-          if (set(receipt) != expected_receipt_keys or receipt.get("schema_version") != 1
-                  or receipt.get("kind") != "platform-candidate-acceptance" or receipt.get("status") != "passed"
-                  or receipt.get("source_sha") != e_origin["source_sha"] or receipt.get("release_slug") != e_origin["release_slug"]
-                  or receipt.get("artifact_sha256") != e_origin["artifact_sha256"]
-                  or receipt.get("outer_artifact_id") != e_origin["outer_artifact_id"]
-                  or receipt.get("outer_artifact_digest") != e_origin["outer_artifact_digest"]
-                  or receipt.get("workflow_run_id") != workflow_run or receipt.get("workflow_run_attempt") != workflow_attempt
-                  or receipt.get("classifier_run_id") != classifier_run or receipt.get("classifier_run_attempt") != classifier_attempt
-                  or receipt.get("security_provenance_digest") != (security_digest or None)
-                  or receipt.get("baseline_runtime_proof_digest") != (runtime_digest or None)
-                  or receipt.get("journeys") != journeys
-                  or receipt.get("test_counts") != {"total": 10, "passed": 10, "failed": 0, "skipped": 0, "flaky": 0}
-                  or not isinstance(receipt.get("checks"), dict) or set(receipt["checks"]) != checks
-                  or any(value != "passed" for value in receipt["checks"].values())):
-              raise SystemExit("baseline acceptance receipt does not bind all ten journeys and exact origins")
+          receipt_raw = raws["gate-receipt.json"]
+          receipt = load(receipt_raw)
+          if receipt_raw != (json.dumps(receipt, ensure_ascii=True, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii"):
+              raise SystemExit("baseline acceptance receipt is not canonical JSON")
           compatibility_raw = raws["compatibility-receipt.json"]
           compatibility = load(compatibility_raw)
           if compatibility_raw != (json.dumps(compatibility, ensure_ascii=True, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii"):
               raise SystemExit("compatibility receipt is not canonical JSON")
-          if (set(compatibility) != {"schema_version", "kind", "status", "baseline", "candidate", "alembic", "checks"}
-                  or compatibility.get("schema_version") != 1 or compatibility.get("kind") != "platform-candidate-baseline-compatibility"
-                  or compatibility.get("status") != "passed" or compatibility.get("baseline") != e_origin
-                  or compatibility.get("candidate") != p_origin
-                  or compatibility.get("checks") != {"authenticated_archive_metadata": "passed", "release_manifest_identity": "passed",
-                      "single_alembic_head": "passed", "exact_revision_inventory": "passed"}):
-              raise SystemExit("baseline compatibility receipt does not bind exact E/P archive identities")
           receipt_file, compatibility_file = Path(receipt_path), Path(compatibility_path)
           for path, raw in ((receipt_file, raws["gate-receipt.json"]), (compatibility_file, compatibility_raw)):
               fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
@@ -6691,12 +6682,13 @@ jobs:
             "${api_headers[@]}" \
             "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs?per_page=100" \
             --output "$jobs_path"
-          /usr/bin/python3 - "$input_path" "$handoff_path" "$jobs_path" "$bundle_path" "$outer_dir" "$TARGET_SHA" "$HOST_TOOLS_SHA" "$HOST_TOOLS_ARTIFACT_ID" "$HOST_TOOLS_ARTIFACT_NAME" "$HOST_TOOLS_ARTIFACT_SIZE" "$HOST_TOOLS_ARTIFACT_DIGEST" "$HOST_TOOLS_BUNDLE_SHA256" "$HOST_TOOLS_MANIFEST_SHA256" "$HOST_TOOLS_CAPABILITIES_SHA256" "$HOST_TOOLS_FILES_CONTRACT_SHA256" "$HOST_TOOLS_MODES_CONTRACT_SHA256" "$HOST_TOOLS_PRODUCER_WORKFLOW_PATH" "$HOST_TOOLS_SOURCE_REF" "$HOST_TOOLS_PRODUCER_RUN_ID" "$HOST_TOOLS_PRODUCER_RUN_ATTEMPT" "$HOST_TOOLS_PRODUCER_JOB_ID" "$HOST_TOOLS_TOOLSET_VERSION" <<'PY'
+          /usr/bin/python3 - "$input_path" "$handoff_path" "$jobs_path" "$bundle_path" "$outer_dir" "$TARGET_SHA" "$HOST_TOOLS_SHA" "$HOST_TOOLS_ARTIFACT_ID" "$HOST_TOOLS_ARTIFACT_NAME" "$HOST_TOOLS_ARTIFACT_SIZE" "$HOST_TOOLS_ARTIFACT_DIGEST" "$HOST_TOOLS_BUNDLE_SHA256" "$HOST_TOOLS_MANIFEST_SHA256" "$HOST_TOOLS_CAPABILITIES_SHA256" "$HOST_TOOLS_FILES_CONTRACT_SHA256" "$HOST_TOOLS_MODES_CONTRACT_SHA256" "$HOST_TOOLS_PRODUCER_WORKFLOW_PATH" "$HOST_TOOLS_SOURCE_REF" "$HOST_TOOLS_PRODUCER_RUN_ID" "$HOST_TOOLS_PRODUCER_RUN_ATTEMPT" "$HOST_TOOLS_PRODUCER_JOB_ID" "$HOST_TOOLS_TOOLSET_VERSION" "$host_tools_source" <<'PY'
           import hashlib
           import json
           import os
           from pathlib import Path
           import re
+          import runpy
           import stat
           import sys
           import zipfile
@@ -6706,7 +6698,7 @@ jobs:
               target_sha, host_tools_sha, artifact_id, artifact_name, artifact_size, artifact_digest,
               bundle_sha, manifest_sha, capabilities_sha, files_contract_sha, modes_contract_sha,
               producer_workflow_path, source_ref, producer_run_id, producer_attempt, producer_job_id,
-              expected_toolset_version,
+              expected_toolset_version, trusted_tools_root,
           ) = sys.argv[1:]
           handoff = json.loads(Path(handoff_path).read_text(encoding="ascii"))
           expected_handoff = {
@@ -7045,30 +7037,22 @@ jobs:
               if hashlib.sha256(compatibility_raw).hexdigest() != os.environ["BASELINE_COMPATIBILITY_RECEIPT_SHA256"]:
                   raise SystemExit("baseline compatibility receipt digest changed")
               compatibility = json.loads(compatibility_raw.decode("ascii"))
-              if (set(compatibility) != {"schema_version", "kind", "status", "baseline", "candidate", "alembic", "checks"}
-                      or compatibility.get("schema_version") != 1
-                      or compatibility.get("kind") != "platform-candidate-baseline-compatibility"
-                      or compatibility.get("status") != "passed"
-                      or compatibility.get("baseline") != baseline_origin
-                      or compatibility.get("candidate") != target_origin
-                      or compatibility.get("checks") != {"authenticated_archive_metadata": "passed",
-                          "release_manifest_identity": "passed", "single_alembic_head": "passed",
-                          "exact_revision_inventory": "passed"}
-                      or not isinstance(compatibility.get("alembic"), dict)
-                      or set(compatibility["alembic"]) != {"baseline_head", "candidate_head", "baseline_revisions_sha256",
-                          "candidate_revisions_sha256", "revision_count"}
-                      or compatibility["alembic"].get("baseline_head") != compatibility["alembic"].get("candidate_head")
-                      or compatibility["alembic"].get("baseline_revisions_sha256") != compatibility["alembic"].get("candidate_revisions_sha256")
-                      or not isinstance(compatibility["alembic"].get("baseline_revisions_sha256"), str)
-                      or re.fullmatch(r"[0-9a-f]{64}", compatibility["alembic"]["baseline_revisions_sha256"]) is None
-                      or type(compatibility["alembic"].get("revision_count")) is not int
-                      or compatibility["alembic"]["revision_count"] < 1):
-                  raise SystemExit("baseline compatibility receipt origins do not match archive origins")
               base["baseline_compatibility_receipt"] = compatibility
               base["baseline_compatibility_receipt_sha256"] = os.environ["BASELINE_COMPATIBILITY_RECEIPT_SHA256"]
               base["security_provenance_digest"] = os.environ.get("SECURITY_PROVENANCE_DIGEST") or "none"
               base["baseline_runtime_proof_digest"] = os.environ.get("AUTHENTICATED_BASELINE_RUNTIME_PROOF_DIGEST") or "none"
               base["mode"] = "deploy"
+              trusted_guard = Path(trusted_tools_root) / "platform/tools/platform_workflow_input_guard.py"
+              if trusted_guard.is_symlink() or not trusted_guard.is_file():
+                  raise SystemExit("pinned host-tools input validator is unavailable")
+              try:
+                  validator_namespace = runpy.run_path(str(trusted_guard))
+                  validate_deployment = validator_namespace.get("validate_deployment_payload")
+                  if not callable(validate_deployment):
+                      raise ValueError("validator entry point is unavailable")
+                  base = validate_deployment(base)
+              except (OSError, RuntimeError, SyntaxError, ValueError, TypeError):
+                  raise SystemExit("deployment handoff receipt validation failed") from None
           temporary = Path(input_path).with_name(Path(input_path).name + ".host-tools-verified")
           fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
           try:

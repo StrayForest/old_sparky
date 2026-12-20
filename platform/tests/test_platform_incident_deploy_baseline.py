@@ -1261,6 +1261,81 @@ class IncidentDeployBaselineContractTests(unittest.TestCase):
             with self.assertRaises(incident.IncidentBaselineError):
                 incident._validate_f39_acceptance_artifacts(FakeAcceptanceApi(), wrong_host)  # type: ignore[arg-type]
 
+            migrated_compatibility = json.loads(compatibility)
+            migrated_compatibility.update({
+                "schema_version": 2,
+                "runtime_proof_sha256": "e" * 64,
+                "runtime": {"schema_version": 1},
+            })
+            migrated_compatibility_raw = incident._canonical(migrated_compatibility)
+            migrated_baseline_zip = _zip_payload({
+                "gate-receipt.json": baseline_raw,
+                "compatibility-receipt.json": migrated_compatibility_raw,
+            })
+            migrated_baseline_digest = "sha256:" + hashlib.sha256(migrated_baseline_zip).hexdigest()
+            rows[1]["digest"] = migrated_baseline_digest
+            rows[1]["size_in_bytes"] = len(migrated_baseline_zip)
+            synthetic_v2_profile = replace(
+                synthetic_profile,
+                baseline_acceptance=replace(
+                    synthetic_profile.baseline_acceptance,
+                    digest=migrated_baseline_digest, size=len(migrated_baseline_zip),
+                ),
+            )
+
+            class V2AcceptanceApi(FakeAcceptanceApi):
+                def download_artifact(self, _run_id: str, artifact_id: int, max_bytes: int) -> bytes:
+                    if max_bytes != incident.MAX_SMALL_ARTIFACT_BYTES:
+                        raise AssertionError("acceptance artifact download must remain bounded")
+                    return {
+                        incident.F39_TARGET_ACCEPTANCE_ARTIFACT_ID: candidate_zip,
+                        incident.F39_BASELINE_ACCEPTANCE_ARTIFACT_ID: migrated_baseline_zip,
+                    }[artifact_id]
+
+            with mock.patch.object(incident, "F39_PROFILE", synthetic_v2_profile):
+                with self.assertRaises(incident.IncidentBaselineError):
+                    incident._validate_f39_acceptance_artifacts(V2AcceptanceApi(), host)  # type: ignore[arg-type]
+
+            migrated_gate = json.loads(baseline_raw)
+            migrated_gate.update({
+                "schema_version": 2,
+                "database_oid": 16384,
+                "database_binding_sha256": "f" * 64,
+            })
+            migrated_gate_raw = incident._canonical(migrated_gate)
+            migrated_gate_baseline_zip = _zip_payload({
+                "gate-receipt.json": migrated_gate_raw,
+                "compatibility-receipt.json": compatibility,
+            })
+            migrated_gate_digest = "sha256:" + hashlib.sha256(migrated_gate_baseline_zip).hexdigest()
+            rows[1]["digest"] = migrated_gate_digest
+            rows[1]["size_in_bytes"] = len(migrated_gate_baseline_zip)
+            frozen_gate_profile = replace(
+                synthetic_profile,
+                baseline_acceptance=replace(
+                    synthetic_profile.baseline_acceptance,
+                    digest=migrated_gate_digest, size=len(migrated_gate_baseline_zip),
+                ),
+            )
+
+            class V2GateAcceptanceApi(FakeAcceptanceApi):
+                def download_artifact(self, _run_id: str, artifact_id: int, max_bytes: int) -> bytes:
+                    if max_bytes != incident.MAX_SMALL_ARTIFACT_BYTES:
+                        raise AssertionError("acceptance artifact download must remain bounded")
+                    return {
+                        incident.F39_TARGET_ACCEPTANCE_ARTIFACT_ID: candidate_zip,
+                        incident.F39_BASELINE_ACCEPTANCE_ARTIFACT_ID: migrated_gate_baseline_zip,
+                    }[artifact_id]
+
+            migrated_gate_host = dict(
+                host, baseline_receipt_sha256=hashlib.sha256(migrated_gate_raw).hexdigest(),
+            )
+            with mock.patch.object(incident, "F39_PROFILE", frozen_gate_profile):
+                with self.assertRaises(incident.IncidentBaselineError):
+                    incident._validate_f39_acceptance_artifacts(
+                        V2GateAcceptanceApi(), migrated_gate_host,  # type: ignore[arg-type]
+                    )
+
     def test_status_reader_uses_complete_identity_rows_and_bounded_pages(self) -> None:
         sha = incident.INCIDENT_SOURCE_SHA
         first_page = [{"id": index, "context": "unrelated"} for index in range(1, 101)]

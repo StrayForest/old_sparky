@@ -30,11 +30,13 @@ from urllib.parse import urlsplit
 import http.client
 
 if __package__ == "tools":
+    from tools import platform_candidate_baseline as candidate_baseline
     from tools.platform_validate_release_artifact import (
         LIVE_QA_SANDBOX_SHA256,
         LIVE_QA_SANDBOX_SIZE,
     )
 else:
+    import platform_candidate_baseline as candidate_baseline
     from platform_validate_release_artifact import (
         LIVE_QA_SANDBOX_SHA256,
         LIVE_QA_SANDBOX_SIZE,
@@ -501,6 +503,7 @@ CANDIDATE_ERROR_STAGES = frozenset({
     "browser_environment",
     "browser_trust",
     "database_migration",
+    "database_binding",
     "candidate_services",
     "candidate_gateway",
     "public_fixture",
@@ -544,6 +547,13 @@ CANDIDATE_ERROR_REASONS = frozenset({
     "certificate_failed",
     "nss_database_failed",
     "migration_failed",
+    "migration_head_unavailable",
+    "migration_head_invalid",
+    "migration_head_mismatch",
+    "database_identity_unavailable",
+    "database_identity_invalid",
+    "database_binding_invalid",
+    "database_binding_mismatch",
     "api_start_failed",
     "web_start_failed",
     "worker_start_failed",
@@ -1255,13 +1265,21 @@ def _run_browser_tests(
 
 
 def _write_private_json(path: Path, payload: dict[str, Any]) -> None:
-    encoded = (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    encoded = _canonical_json_bytes(payload)
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
         os.write(descriptor, encoded)
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
+
+
+def _canonical_json_bytes(payload: dict[str, Any]) -> bytes:
+    return (json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n").encode("ascii")
+
+
+def _canonical_json_sha256(payload: dict[str, Any]) -> str:
+    return hashlib.sha256(_canonical_json_bytes(payload)).hexdigest()
 
 
 class CandidateGateway(ThreadingHTTPServer):
@@ -1685,6 +1703,171 @@ def _candidate_postgres_server_address(service_id: str) -> str:
     return address.compressed
 
 
+_DATABASE_STATE_SCRIPT = r'''
+import asyncio, json, os
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import create_async_engine
+
+async def main():
+    engine = create_async_engine(
+        os.environ["PLATFORM_DATABASE_URL"],
+        connect_args={"server_settings": {"search_path": "platform"}},
+    )
+    try:
+        async with engine.connect() as connection:
+            identity = (await connection.execute(text(
+                "SELECT current_database(), "
+                "(SELECT oid FROM pg_database WHERE datname = current_database()), "
+                "current_schema()"
+            ))).one()
+            versions = (await connection.execute(text(
+                "SELECT version_num FROM public.alembic_version ORDER BY version_num"
+            ))).scalars().all()
+        print(json.dumps({
+            "database_name": identity[0],
+            "database_oid": identity[1],
+            "database_schema": identity[2],
+            "version_rows": list(versions),
+        }, sort_keys=True, separators=(",", ":")))
+    finally:
+        await engine.dispose()
+
+asyncio.run(main())
+'''
+
+
+def _candidate_database_state(python: Path, *, cwd: Path, env: dict[str, str]) -> dict[str, Any]:
+    try:
+        result = subprocess.run(
+            [str(python), "-c", _DATABASE_STATE_SCRIPT],
+            cwd=cwd,
+            env=env,
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise CandidateError(
+            "candidate database identity is unavailable",
+            stage_code="database_binding",
+            reason_code="database_identity_unavailable",
+        ) from exc
+    if result.returncode != 0:
+        raise CandidateError(
+            "candidate database identity is unavailable",
+            stage_code="database_binding",
+            reason_code="database_identity_unavailable",
+        )
+    try:
+        value = json.loads(result.stdout)
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise CandidateError(
+            "candidate database identity is malformed",
+            stage_code="database_binding",
+            reason_code="database_identity_invalid",
+        ) from exc
+    if (
+        not isinstance(value, dict)
+        or set(value) != {"database_name", "database_oid", "database_schema", "version_rows"}
+        or value.get("database_name") != "platformdb_test"
+        or type(value.get("database_oid")) is not int
+        or value["database_oid"] <= 0
+        or value.get("database_schema") != "platform"
+        or not isinstance(value.get("version_rows"), list)
+        or len(value["version_rows"]) != 1
+        or any(not isinstance(item, str) or not re.fullmatch(r"[A-Za-z0-9_]{1,64}", item)
+               for item in value["version_rows"])
+    ):
+        raise CandidateError(
+            "candidate database identity is invalid",
+            stage_code="database_binding",
+            reason_code="database_identity_invalid",
+        )
+    return value
+
+
+def _candidate_source_heads(python: Path, *, cwd: Path, env: dict[str, str]) -> list[str]:
+    script = (
+        "import json; from alembic.config import Config; "
+        "from alembic.script import ScriptDirectory; "
+        "print(json.dumps(sorted(ScriptDirectory.from_config(Config('alembic.ini')).get_heads())))"
+    )
+    try:
+        result = subprocess.run(
+            [str(python), "-c", script], cwd=cwd, env=env, check=False,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise CandidateError(
+            "candidate Alembic source head is unavailable",
+            stage_code="database_migration",
+            reason_code="migration_head_unavailable",
+        ) from exc
+    if result.returncode != 0:
+        raise CandidateError(
+            "candidate Alembic source head is unavailable",
+            stage_code="database_migration",
+            reason_code="migration_head_unavailable",
+        )
+    try:
+        heads = json.loads(result.stdout)
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise CandidateError(
+            "candidate Alembic source head is malformed",
+            stage_code="database_migration",
+            reason_code="migration_head_invalid",
+        ) from exc
+    if (
+        not isinstance(heads, list)
+        or not heads
+        or any(not isinstance(head, str) or not re.fullmatch(r"[A-Za-z0-9_]{1,64}", head) for head in heads)
+        or heads != sorted(set(heads))
+    ):
+        raise CandidateError(
+            "candidate Alembic source head is invalid",
+            stage_code="database_migration",
+            reason_code="migration_head_invalid",
+        )
+    return heads
+
+
+def _database_binding_context(args: argparse.Namespace, service_id: str) -> dict[str, str]:
+    service_id_sha256 = hashlib.sha256(service_id.encode("ascii")).hexdigest()
+    return {
+        "workflow_run_id": args.github_run_id,
+        "workflow_run_attempt": args.github_run_attempt,
+        "job_id": "baseline-candidate-acceptance",
+        "postgres_service_id_sha256": service_id_sha256,
+        "database_name": "platformdb_test",
+        "database_schema": "platform",
+    }
+
+
+def _database_state_binding(state: dict[str, Any], context: dict[str, str]) -> str:
+    if (
+        state.get("database_name") != context["database_name"]
+        or state.get("database_schema") != context["database_schema"]
+    ):
+        raise CandidateError(
+            "candidate database binding target differs",
+            stage_code="database_binding",
+            reason_code="database_binding_mismatch",
+        )
+    try:
+        return candidate_baseline.compute_database_binding_sha256(
+            **context,
+            database_oid=state["database_oid"],
+        )
+    except (TypeError, ValueError) as exc:
+        raise CandidateError(
+            "candidate database binding inputs are invalid",
+            stage_code="database_binding",
+            reason_code="database_binding_invalid",
+        ) from exc
+
+
 def _safe_candidate_error_line(error: Exception) -> str:
     if not isinstance(error, CandidateError):
         return "candidate-acceptance: failed stage=candidate_acceptance reason=unexpected_error"
@@ -1778,8 +1961,158 @@ def _validate_staged_release_artifact(
             )
 
 
-def run_acceptance(args: argparse.Namespace) -> None:
+def _stage_compatibility_candidate(
+    args: argparse.Namespace,
+    *,
+    staging_root: Path,
+    env: dict[str, str],
+) -> tuple[Path, Path, list[str]]:
+    archive_path = args.compatibility_candidate_archive
+    try:
+        archive = archive_path.resolve(strict=True)
+        archive_size = archive.stat().st_size
+        archive_digest = _sha(archive)
+    except OSError as exc:
+        raise CandidateError(
+            "candidate schema compatibility archive is unavailable",
+            stage_code="candidate_artifact",
+            reason_code="artifact_unavailable",
+        ) from exc
+    if archive_size > MAX_ARCHIVE_BYTES or archive_digest != args.compatibility_candidate_archive_sha256:
+        raise CandidateError(
+            "candidate schema compatibility archive identity differs",
+            stage_code="candidate_artifact",
+            reason_code="artifact_digest_mismatch",
+        )
+    if (
+        not SHA_RE.fullmatch(args.compatibility_candidate_source_sha)
+        or not SLUG_RE.fullmatch(args.compatibility_candidate_release_slug)
+        or not re.fullmatch(r"[1-9][0-9]{0,31}", args.compatibility_candidate_outer_artifact_id)
+        or not HEX_RE.fullmatch(args.compatibility_candidate_outer_artifact_digest.removeprefix("sha256:"))
+    ):
+        raise CandidateError(
+            "candidate schema compatibility identity is malformed",
+            stage_code="candidate_artifact",
+            reason_code="release_identity_invalid",
+        )
+    try:
+        candidate_root = staging_root / "candidate"
+        candidate_root.mkdir(mode=0o700)
+        archive_copy, checksum = _acceptance_staging_paths(candidate_root, args.compatibility_candidate_release_slug)
+        checksum.write_text(f"{args.compatibility_candidate_archive_sha256}  {archive_copy.name}\n", encoding="ascii")
+        shutil.copyfile(archive, archive_copy)
+        app = candidate_root / "app"
+        app.mkdir(mode=0o700)
+    except OSError as exc:
+        raise CandidateError(
+            "candidate schema compatibility staging failed",
+            stage_code="candidate_artifact",
+            reason_code="artifact_staging_failed",
+        ) from exc
+    validator = Path(__file__).resolve().with_name("platform_validate_release_artifact.py")
+    try:
+        _validate_staged_release_artifact(
+            root=candidate_root,
+            archive_copy=archive_copy,
+            checksum=checksum,
+            app=app,
+            validator=validator,
+            release_slug=args.compatibility_candidate_release_slug,
+            expected_source_sha=args.compatibility_candidate_source_sha,
+            owner=os.geteuid(),
+            group=os.getegid(),
+        )
+    except Exception as exc:
+        raise CandidateError(
+            "candidate schema compatibility archive validation failed",
+            stage_code="candidate_artifact",
+            reason_code="artifact_validation_failed",
+        ) from exc
+    archive_copy.unlink()
+    checksum.unlink()
+    candidate = app / args.compatibility_candidate_release_slug
+    try:
+        metadata = json.loads((candidate / "RELEASE.json").read_text(encoding="ascii"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise CandidateError(
+            "candidate schema compatibility manifest is unavailable",
+            stage_code="candidate_artifact",
+            reason_code="artifact_validation_failed",
+        ) from exc
+    if (
+        not isinstance(metadata, dict)
+        or metadata.get("source_git_commit") != args.compatibility_candidate_source_sha
+        or metadata.get("release_slug") != args.compatibility_candidate_release_slug
+        or _sha(archive) != args.compatibility_candidate_archive_sha256
+    ):
+        raise CandidateError(
+            "candidate schema compatibility archive identity differs",
+            stage_code="candidate_artifact",
+            reason_code="identity_mismatch",
+        )
+    venv = candidate_root / "venv"
+    _run(
+        [sys.executable, "-m", "venv", str(venv)], cwd=candidate,
+        env=env, timeout=60, stage_code="candidate_artifact", reason_code="venv_create_failed",
+    )
+    _run(
+        [str(venv / "bin" / "pip"), "install", "--no-index", "--find-links", str(candidate / "wheelhouse"),
+         "--requirement", str(candidate / "requirements-platform.freeze.txt")],
+        cwd=candidate, env=env, timeout=600,
+        stage_code="candidate_artifact", reason_code="offline_wheel_install_failed",
+    )
+    runtime_env = dict(env)
+    runtime_env.update({
+        "PATH": f"{venv / 'bin'}:{env.get('PATH', '/usr/bin:/bin')}",
+        "PYTHONPATH": str(candidate),
+        "PLATFORM_ROOT_DIR": str(candidate),
+        "PLATFORM_ENV_FILE": "/dev/null",
+    })
+    heads = _candidate_source_heads(venv / "bin" / "python", cwd=candidate, env=runtime_env)
+    if len(heads) != 1:
+        raise CandidateError(
+            "candidate Alembic source must have one head",
+            stage_code="database_migration",
+            reason_code="migration_head_invalid",
+        )
+    return candidate, venv, heads
+
+
+def run_acceptance(
+    args: argparse.Namespace,
+    *,
+    migration_mode: str = "upgrade",
+    expected_schema_head: str | None = None,
+    database_binding: dict[str, str] | None = None,
+    receipt_output_override: Path | None = None,
+) -> dict[str, Any]:
     _validate_candidate_acceptance_ci_identity(args)
+    if migration_mode not in {"upgrade", "preserve"} or (
+        migration_mode == "preserve" and (
+            args.role != "baseline"
+            or not expected_schema_head
+            or database_binding is None
+            or receipt_output_override is None
+        )
+    ):
+        raise CandidateError(
+            "candidate acceptance migration mode is invalid",
+            stage_code="runner_identity",
+            reason_code="identity_mismatch",
+        )
+    if database_binding is not None and args.role != "baseline":
+        raise CandidateError(
+            "database-bound acceptance is restricted to the baseline job",
+            stage_code="runner_identity",
+            reason_code="identity_mismatch",
+        )
+    receipt_output_path = receipt_output_override or args.receipt_output
+    if not receipt_output_path.is_absolute() or receipt_output_path.exists() or receipt_output_path.is_symlink():
+        raise CandidateError(
+            "candidate receipt output must be absolute and fresh",
+            stage_code="candidate_report",
+            reason_code="report_invalid",
+        )
     try:
         archive = args.release_archive.resolve(strict=True)
         archive_size = archive.stat().st_size
@@ -1957,6 +2290,10 @@ def run_acceptance(args: argparse.Namespace) -> None:
     browser_process_state = {"process_group_empty": True}
     current_stage = "chromium_sandbox_install"
     primary_error: CandidateError | None = None
+    source_head: str | None = None
+    bound_database_oid: int | None = None
+    bound_database_sha256: str | None = None
+    expected_database_rows: list[str] | None = None
     try:
         # Chromium keeps its normal namespace sandbox. Its pinned set-id helper
         # lives outside runner-writable storage and is removed after the browser
@@ -1982,10 +2319,41 @@ def run_acceptance(args: argparse.Namespace) -> None:
         cert = _tls_certificate(root)
         _install_candidate_ca_in_chromium_nss(cert, home=root)
         current_stage = "database_migration"
-        _run(
-            [str(venv / "bin" / "python"), "-m", "alembic", "upgrade", "head"], cwd=candidate,
-            env=child_env, timeout=600, stage_code="database_migration", reason_code="migration_failed",
-        )
+        if migration_mode == "upgrade":
+            _run(
+                [str(venv / "bin" / "python"), "-m", "alembic", "upgrade", "head"], cwd=candidate,
+                env=child_env, timeout=600, stage_code="database_migration", reason_code="migration_failed",
+            )
+        else:
+            current_stage = "database_binding"
+        if database_binding is not None:
+            if migration_mode == "upgrade":
+                source_heads = _candidate_source_heads(venv / "bin" / "python", cwd=candidate, env=child_env)
+                if len(source_heads) != 1:
+                    raise CandidateError(
+                        "baseline Alembic source must have one head",
+                        stage_code="database_migration",
+                        reason_code="migration_head_invalid",
+                    )
+                source_head = source_heads[0]
+                expected_database_rows = [source_head]
+            else:
+                if not re.fullmatch(r"[A-Za-z0-9_]{1,64}", expected_schema_head or ""):
+                    raise CandidateError(
+                        "preserved database head is invalid",
+                        stage_code="database_binding",
+                        reason_code="migration_head_invalid",
+                    )
+                expected_database_rows = [str(expected_schema_head)]
+            state = _candidate_database_state(venv / "bin" / "python", cwd=candidate, env=child_env)
+            if state["version_rows"] != expected_database_rows:
+                raise CandidateError(
+                    "candidate database migration head differs",
+                    stage_code="database_binding",
+                    reason_code="migration_head_mismatch",
+                )
+            bound_database_oid = state["database_oid"]
+            bound_database_sha256 = _database_state_binding(state, database_binding)
         current_stage = "candidate_services"
         worker_env = _candidate_task_worker_env(child_env)
         api = subprocess.Popen([str(candidate / "tools" / "platform_run_api.sh")], cwd=candidate,
@@ -2065,8 +2433,21 @@ def run_acceptance(args: argparse.Namespace) -> None:
                                                  release_slug=args.release_slug, run_id=run_id,
                                                  fixture_receipt=receipt_path, session_file=session_path)
         public_manifest_digest = _sha(manifest_path)
+        if database_binding is not None:
+            final_state = _candidate_database_state(venv / "bin" / "python", cwd=candidate, env=child_env)
+            final_binding = _database_state_binding(final_state, database_binding)
+            if (
+                final_state["database_oid"] != bound_database_oid
+                or final_binding != bound_database_sha256
+                or final_state["version_rows"] != expected_database_rows
+            ):
+                raise CandidateError(
+                    "candidate database binding changed during acceptance",
+                    stage_code="database_binding",
+                    reason_code="database_binding_mismatch",
+                )
         receipt = {
-            "schema_version": 1,
+            "schema_version": 2 if database_binding is not None else 1,
             "kind": "platform-candidate-acceptance",
             "status": "passed",
             "source_sha": args.expected_source_sha,
@@ -2094,7 +2475,10 @@ def run_acceptance(args: argparse.Namespace) -> None:
                 "fixture_cleanup": "passed",
             },
         }
-        _write_private_json(args.receipt_output, receipt)
+        if database_binding is not None:
+            receipt["database_oid"] = bound_database_oid
+            receipt["database_binding_sha256"] = bound_database_sha256
+        _write_private_json(receipt_output_path, receipt)
     except CandidateError as exc:
         if exc.stage_code == "candidate_acceptance":
             exc.stage_code = current_stage
@@ -2197,6 +2581,307 @@ def run_acceptance(args: argparse.Namespace) -> None:
                     stage_code="candidate_cleanup",
                     reason_code="cleanup_failed",
                 )
+    return {
+        "receipt": receipt,
+        "source_head": source_head,
+        "database_oid": bound_database_oid,
+        "database_binding_sha256": bound_database_sha256,
+        "journey_report_sha256": report_digest,
+        "cleanup_receipt_sha256": receipt["cleanup_receipt_sha256"],
+    }
+
+
+def _classify_baseline_candidate_archives(args: argparse.Namespace) -> tuple[str, str, str]:
+    def identity(
+        *, archive_path: Path, archive_sha256: str, source_sha: str, release_slug: str,
+        outer_artifact_id: str, outer_artifact_digest: str,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, dict[str, tuple[str, ...]]]]:
+        slug = candidate_baseline.SLUG_RE.fullmatch(release_slug)
+        if slug is None:
+            raise CandidateError(
+                "baseline runtime compatibility release slug is invalid",
+                stage_code="candidate_artifact",
+                reason_code="identity_mismatch",
+            )
+        canonical_outer_digest = f"sha256:{outer_artifact_digest.removeprefix('sha256:')}"
+        try:
+            return candidate_baseline._archive_identity(
+                archive_path=archive_path,
+                expected_sha256=archive_sha256,
+                source_sha=source_sha,
+                release_slug=release_slug,
+                outer_artifact_id=outer_artifact_id,
+                outer_artifact_digest=canonical_outer_digest,
+                run_id=slug.group(1),
+                run_attempt=slug.group(2),
+            )
+        except candidate_baseline.BaselineError as exc:
+            raise CandidateError(
+                "baseline runtime compatibility archive inventory failed",
+                stage_code="candidate_artifact",
+                reason_code="artifact_validation_failed",
+            ) from exc
+
+    baseline, baseline_revisions, _ = identity(
+        archive_path=args.release_archive,
+        archive_sha256=args.archive_sha256,
+        source_sha=args.expected_source_sha,
+        release_slug=args.release_slug,
+        outer_artifact_id=args.outer_artifact_id,
+        outer_artifact_digest=args.outer_artifact_digest,
+    )
+    candidate, candidate_revisions, candidate_revision_metadata = identity(
+        archive_path=args.compatibility_candidate_archive,
+        archive_sha256=args.compatibility_candidate_archive_sha256,
+        source_sha=args.compatibility_candidate_source_sha,
+        release_slug=args.compatibility_candidate_release_slug,
+        outer_artifact_id=args.compatibility_candidate_outer_artifact_id,
+        outer_artifact_digest=args.compatibility_candidate_outer_artifact_digest,
+    )
+    try:
+        change_kind, _added_revision = candidate_baseline.classify_revision_compatibility(
+            baseline_head=baseline["head"],
+            baseline_revisions=baseline_revisions,
+            candidate_head=candidate["head"],
+            candidate_revisions=candidate_revisions,
+            candidate_revision_metadata=candidate_revision_metadata,
+        )
+    except candidate_baseline.BaselineError as exc:
+        raise CandidateError(
+            "baseline runtime compatibility revisions are not a supported change",
+            stage_code="database_migration",
+            reason_code="migration_head_mismatch",
+        ) from exc
+    return change_kind, baseline["head"], candidate["head"]
+
+
+def run_baseline_runtime_compatibility(args: argparse.Namespace) -> None:
+    if args.role != "baseline":
+        raise CandidateError(
+            "baseline schema compatibility requires the baseline job role",
+            stage_code="runner_identity",
+            reason_code="identity_mismatch",
+        )
+    _validate_candidate_acceptance_ci_identity(args)
+    change_kind, inventory_baseline_head, inventory_candidate_head = _classify_baseline_candidate_archives(args)
+    if change_kind == "same_head":
+        run_acceptance(args)
+        return
+    if change_kind != "single_direct_child":
+        raise CandidateError(
+            "baseline runtime compatibility revision change is unsupported",
+            stage_code="database_migration",
+            reason_code="migration_head_mismatch",
+        )
+    try:
+        runner_temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
+        proof_parent = args.runtime_proof_output.parent.resolve(strict=True)
+        receipt_parent = args.receipt_output.parent.resolve(strict=True)
+        if runner_temp not in proof_parent.parents or runner_temp not in receipt_parent.parents:
+            raise CandidateError(
+                "baseline runtime proof outputs must remain in runner temporary storage",
+                stage_code="candidate_report",
+                reason_code="report_invalid",
+            )
+        runtime_root = Path(tempfile.mkdtemp(prefix=".candidate-baseline-runtime-work-", dir=runner_temp))
+        os.chmod(runtime_root, 0o700)
+    except CandidateError:
+        raise
+    except (KeyError, OSError, RuntimeError) as exc:
+        raise CandidateError(
+            "baseline runtime compatibility workspace is unavailable",
+            stage_code="candidate_artifact",
+            reason_code="artifact_staging_failed",
+        ) from exc
+    if (
+        not args.runtime_proof_output.is_absolute()
+        or args.runtime_proof_output.exists()
+        or args.runtime_proof_output.is_symlink()
+    ):
+        shutil.rmtree(runtime_root, ignore_errors=True)
+        raise CandidateError(
+            "baseline runtime proof output must be absolute and fresh",
+            stage_code="candidate_report",
+            reason_code="report_invalid",
+        )
+    postgres_service_id = os.environ.get("PLATFORM_CANDIDATE_POSTGRES_SERVICE_ID", "")
+    _candidate_postgres_server_address(postgres_service_id)
+    binding_context = _database_binding_context(args, postgres_service_id)
+    setup_env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(runtime_root),
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+    }
+    candidate: Path | None = None
+    candidate_venv: Path | None = None
+    try:
+        candidate, candidate_venv, candidate_heads = _stage_compatibility_candidate(
+            args, staging_root=runtime_root, env=setup_env,
+        )
+        if len(candidate_heads) != 1:
+            raise CandidateError(
+                "candidate Alembic source must have one head",
+                stage_code="database_migration",
+                reason_code="migration_head_invalid",
+            )
+        candidate_head = candidate_heads[0]
+        if candidate_head != inventory_candidate_head:
+            raise CandidateError(
+                "candidate Alembic source head differs from its authenticated archive inventory",
+                stage_code="database_migration",
+                reason_code="migration_head_mismatch",
+            )
+        first = run_acceptance(args, database_binding=binding_context)
+        baseline_head = first["source_head"]
+        baseline_database_oid = first["database_oid"]
+        baseline_binding_sha256 = first["database_binding_sha256"]
+        if not isinstance(baseline_head, str) or baseline_head != inventory_baseline_head:
+            raise CandidateError(
+                "baseline Alembic source head differs from its authenticated archive inventory",
+                stage_code="database_migration",
+                reason_code="migration_head_mismatch",
+            )
+        baseline_receipt_sha256 = _sha(args.receipt_output)
+        db_url = _candidate_test_database_url("candidate-ci-only-password")
+        migration_env = {
+            **setup_env,
+            "PATH": f"{candidate_venv / 'bin'}:{setup_env['PATH']}",
+            "PYTHONPATH": str(candidate),
+            "PLATFORM_ROOT_DIR": str(candidate),
+            "PLATFORM_APP_DIR": str(runtime_root),
+            "PLATFORM_SHARED_DIR": str(runtime_root),
+            "PLATFORM_PYTHON_BIN": str(candidate_venv / "bin" / "python"),
+            "PLATFORM_ENV_FILE": "/dev/null",
+            "PLATFORM_ENVIRONMENT": "test",
+            "PLATFORM_LOG_LEVEL": "WARNING",
+            "PLATFORM_DATABASE_URL": db_url,
+            "PLATFORM_DB_SCHEMA": "platform",
+            "PLATFORM_REDIS_URL": "redis://127.0.0.1:6379/15",
+            "PLATFORM_CELERY_BROKER_URL": "redis://127.0.0.1:6379/14",
+            "PLATFORM_CELERY_RESULT_BACKEND": "redis://127.0.0.1:6379/13",
+            "PLATFORM_SECRET_KEY": secrets.token_urlsafe(48),
+        }
+        pre_migration_state = _candidate_database_state(
+            candidate_venv / "bin" / "python", cwd=candidate, env=migration_env,
+        )
+        pre_binding_sha256 = _database_state_binding(pre_migration_state, binding_context)
+        pre_migration_head_rows = pre_migration_state["version_rows"]
+        if (
+            pre_migration_state["database_oid"] != baseline_database_oid
+            or pre_binding_sha256 != baseline_binding_sha256
+            or pre_migration_head_rows != [baseline_head]
+        ):
+            raise CandidateError(
+                "baseline database state changed before candidate migration",
+                stage_code="database_binding",
+                reason_code="database_binding_mismatch",
+            )
+        _run(
+            [str(candidate_venv / "bin" / "python"), "-m", "alembic", "upgrade", "head"],
+            cwd=candidate,
+            env=migration_env,
+            timeout=600,
+            stage_code="database_migration",
+            reason_code="migration_failed",
+        )
+        post_migration_state = _candidate_database_state(
+            candidate_venv / "bin" / "python", cwd=candidate, env=migration_env,
+        )
+        post_binding_sha256 = _database_state_binding(post_migration_state, binding_context)
+        if (
+            post_migration_state["database_oid"] != baseline_database_oid
+            or post_binding_sha256 != baseline_binding_sha256
+            or post_migration_state["version_rows"] != [candidate_head]
+        ):
+            raise CandidateError(
+                "candidate migration did not preserve the bound database or reach its exact head",
+                stage_code="database_migration",
+                reason_code="migration_head_mismatch",
+            )
+        migration_receipt = {
+            "schema_version": 1,
+            "kind": "platform-candidate-baseline-schema-migration",
+            "status": "passed",
+            "workflow_run_id": args.github_run_id,
+            "workflow_run_attempt": args.github_run_attempt,
+            "job_id": "baseline-candidate-acceptance",
+            "database_name": "platformdb_test",
+            "database_schema": "platform",
+            "database_oid": baseline_database_oid,
+            "postgres_service_id_sha256": binding_context["postgres_service_id_sha256"],
+            "database_binding_sha256": baseline_binding_sha256,
+            "candidate_source_sha": args.compatibility_candidate_source_sha,
+            "candidate_archive_sha256": args.compatibility_candidate_archive_sha256,
+            "pre_migration_head": baseline_head,
+            "post_migration_head": candidate_head,
+        }
+        migration_receipt_sha256 = _canonical_json_sha256(migration_receipt)
+        second_receipt_path = runtime_root / "post-migration-acceptance-receipt.json"
+        second = run_acceptance(
+            args,
+            migration_mode="preserve",
+            expected_schema_head=candidate_head,
+            database_binding=binding_context,
+            receipt_output_override=second_receipt_path,
+        )
+        if (
+            second["database_oid"] != baseline_database_oid
+            or second["database_binding_sha256"] != baseline_binding_sha256
+        ):
+            raise CandidateError(
+                "post-migration baseline acceptance left the bound database",
+                stage_code="database_binding",
+                reason_code="database_binding_mismatch",
+            )
+        second_report = second["receipt"].get("test_counts")
+        if (
+            not isinstance(second_report, dict)
+            or second_report != {"total": 10, "passed": 10, "failed": 0, "skipped": 0, "flaky": 0}
+        ):
+            raise CandidateError(
+                "post-migration baseline journey counts are incomplete",
+                stage_code="candidate_report",
+                reason_code="report_invalid",
+            )
+        runtime_proof = {
+            "schema_version": 1,
+            "kind": "platform-candidate-baseline-runtime-compatibility",
+            "status": "passed",
+            "workflow_run_id": args.github_run_id,
+            "workflow_run_attempt": args.github_run_attempt,
+            "job_id": "baseline-candidate-acceptance",
+            "database_name": "platformdb_test",
+            "database_schema": "platform",
+            "database_oid": baseline_database_oid,
+            "postgres_service_id_sha256": binding_context["postgres_service_id_sha256"],
+            "database_binding_sha256": baseline_binding_sha256,
+            "baseline_acceptance_receipt_sha256": baseline_receipt_sha256,
+            "baseline_source_sha": args.expected_source_sha,
+            "baseline_archive_sha256": args.archive_sha256,
+            "baseline_head": baseline_head,
+            "pre_migration_head": pre_migration_head_rows[0],
+            "candidate_source_sha": args.compatibility_candidate_source_sha,
+            "candidate_archive_sha256": args.compatibility_candidate_archive_sha256,
+            "candidate_head": candidate_head,
+            "post_migration_head": post_migration_state["version_rows"][0],
+            "candidate_migration_receipt_sha256": migration_receipt_sha256,
+            "post_migration_acceptance_receipt_sha256": _sha(second_receipt_path),
+            "journey_report_sha256": second["journey_report_sha256"],
+            "cleanup_receipt_sha256": second["cleanup_receipt_sha256"],
+            "journeys": REQUIRED_JOURNEYS,
+            "test_counts": {"total": 10, "passed": 10, "failed": 0, "skipped": 0},
+        }
+        _write_private_json(args.runtime_proof_output, runtime_proof)
+    finally:
+        if runtime_root.exists() and not runtime_root.is_symlink():
+            shutil.rmtree(runtime_root)
+        if runtime_root.exists():
+            raise CandidateError(
+                "baseline runtime compatibility workspace cleanup failed",
+                stage_code="candidate_cleanup",
+                reason_code="cleanup_failed",
+            )
 
 
 def main() -> int:
@@ -2217,6 +2902,13 @@ def main() -> int:
     parser.add_argument("--baseline-runtime-proof-required", choices=("true", "false"), default=None)
     parser.add_argument("--role", choices=("target", "baseline"), default="target")
     parser.add_argument("--receipt-output", type=Path, required=True)
+    parser.add_argument("--compatibility-candidate-archive", type=Path)
+    parser.add_argument("--compatibility-candidate-archive-sha256")
+    parser.add_argument("--compatibility-candidate-release-slug")
+    parser.add_argument("--compatibility-candidate-source-sha")
+    parser.add_argument("--compatibility-candidate-outer-artifact-id")
+    parser.add_argument("--compatibility-candidate-outer-artifact-digest")
+    parser.add_argument("--runtime-proof-output", type=Path)
     args = parser.parse_args()
     try:
         for field in ("archive_sha256", "outer_artifact_digest"):
@@ -2241,7 +2933,26 @@ def main() -> int:
                 stage_code="candidate_report",
                 reason_code="report_invalid",
             )
-        run_acceptance(args)
+        compatibility_values = (
+            args.compatibility_candidate_archive,
+            args.compatibility_candidate_archive_sha256,
+            args.compatibility_candidate_release_slug,
+            args.compatibility_candidate_source_sha,
+            args.compatibility_candidate_outer_artifact_id,
+            args.compatibility_candidate_outer_artifact_digest,
+            args.runtime_proof_output,
+        )
+        compatibility_selected = any(value is not None for value in compatibility_values)
+        if compatibility_selected and not all(value is not None for value in compatibility_values):
+            raise CandidateError(
+                "baseline runtime compatibility inputs are incomplete",
+                stage_code="candidate_artifact",
+                reason_code="identity_mismatch",
+            )
+        if compatibility_selected:
+            run_baseline_runtime_compatibility(args)
+        else:
+            run_acceptance(args)
         return 0
     except (CandidateError, OSError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
         print(_safe_candidate_error_line(exc), file=sys.stderr)
