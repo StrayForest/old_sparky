@@ -1861,6 +1861,8 @@ class CandidateAcceptanceReceiptTests(unittest.TestCase):
             classifier_attempt=classifier_attempt, security_digest=security_digest,
             baseline_proof_digest="none",
         )
+        target_gate["archive_origin"]["release_json_sha256"] = candidate_archive["release_json_sha256"]
+        baseline_gate["archive_origin"]["release_json_sha256"] = baseline_archive["release_json_sha256"]
         baseline_receipt_raw = _bytes(baseline_receipt)
         baseline_gate["receipt"] = baseline_receipt
         baseline_gate["receipt_sha256"] = baseline_receipt_sha
