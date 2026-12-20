@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 from argparse import Namespace
+from contextlib import ExitStack
+import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import unittest
+from typing import Any
 from unittest import mock
 
 
@@ -71,6 +76,520 @@ class CandidateRuntimeDatabaseBindingTests(unittest.TestCase):
 
 
 class CandidateRuntimeCompatibilityDispatchTests(unittest.TestCase):
+    def test_gateway_reuse_address_does_not_replace_an_active_listener(self) -> None:
+        self.assertTrue(acceptance.CandidateGateway.allow_reuse_address)
+        self.assertFalse(getattr(acceptance.CandidateGateway, "allow_reuse_port", False))
+
+        active = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        contender = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            active.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            active.bind(("127.0.0.1", 0))
+            active.listen(1)
+            contender.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            with self.assertRaises(OSError):
+                contender.bind(active.getsockname())
+        finally:
+            contender.close()
+            active.close()
+
+    def _run_double_acceptance_mock(
+        self,
+        *,
+        fail_second_gateway: bool = False,
+        fail_outer_cleanup: bool = False,
+    ) -> dict[str, Any]:
+        with tempfile.TemporaryDirectory(prefix="candidate-double-acceptance-") as temporary:
+            root = Path(temporary)
+            output_root = root / "outputs"
+            output_root.mkdir(mode=0o700)
+            browser_cache = root / "platform-baseline-playwright-browsers"
+            browser_cache.mkdir(mode=0o700)
+            baseline_archive = root / "baseline.tar.gz"
+            baseline_archive.write_bytes(b"bounded baseline archive fixture")
+            candidate_archive = root / "candidate.tar.gz"
+            candidate_archive.write_bytes(b"bounded candidate archive fixture")
+            baseline_sha256 = hashlib.sha256(baseline_archive.read_bytes()).hexdigest()
+            candidate_sha256 = hashlib.sha256(candidate_archive.read_bytes()).hexdigest()
+            baseline_head = "20261115_0056"
+            candidate_head = "20261220_0057"
+            baseline_source = "e" * 40
+            candidate_source = "f" * 40
+            baseline_slug = "gha-100-1-eeeeeeeeeeee"
+            candidate_slug = "gha-200-1-ffffffffffff"
+            receipt_path = output_root / "gate-receipt.json"
+            proof_path = output_root / "runtime-proof.json"
+            args = Namespace(
+                role="baseline",
+                release_archive=baseline_archive,
+                archive_sha256=baseline_sha256,
+                release_slug=baseline_slug,
+                expected_source_sha=baseline_source,
+                workflow_mode="baseline-reconcile",
+                outer_artifact_id="101",
+                outer_artifact_digest="sha256:" + "a" * 64,
+                github_run_id="123456",
+                github_run_attempt="2",
+                classifier_run_id="123455",
+                classifier_run_attempt="1",
+                security_provenance_digest="b" * 64,
+                baseline_runtime_proof_digest="",
+                baseline_runtime_proof_required="false",
+                receipt_output=receipt_path,
+                compatibility_candidate_archive=candidate_archive,
+                compatibility_candidate_archive_sha256=candidate_sha256,
+                compatibility_candidate_release_slug=candidate_slug,
+                compatibility_candidate_source_sha=candidate_source,
+                compatibility_candidate_outer_artifact_id="201",
+                compatibility_candidate_outer_artifact_digest="sha256:" + "c" * 64,
+                runtime_proof_output=proof_path,
+            )
+            service_id = "9" * 64
+            database_binding = acceptance._database_binding_context(args, service_id)
+            binding_sha256 = acceptance.candidate_baseline.compute_database_binding_sha256(
+                **database_binding,
+                database_oid=54321,
+            )
+            baseline_state = {
+                "database_name": "platformdb_test",
+                "database_schema": "platform",
+                "database_oid": 54321,
+                "version_rows": [baseline_head],
+            }
+            candidate_state = {**baseline_state, "version_rows": [candidate_head]}
+            database_states = iter((
+                baseline_state,
+                baseline_state,
+                baseline_state,
+                candidate_state,
+                candidate_state,
+                candidate_state,
+            ))
+            records: dict[str, Any] = {
+                "candidate_stage_roots": [],
+                "baseline_stage_roots": [],
+                "database_envs": [],
+                "commands": [],
+                "fixture_calls": [],
+                "browser_envs": [],
+                "wait_urls": [],
+                "gateway_addresses": [],
+                "browser_runs": [],
+                "receipt_writes": [],
+                "outer_runtime_roots": [],
+                "ca_cleanup_calls": 0,
+            }
+
+            class FakeGateway:
+                allow_reuse_address = acceptance.CandidateGateway.allow_reuse_address
+                allow_reuse_port = False
+                call_count = 0
+
+                def __init__(self, address: tuple[str, int], *_args: object) -> None:
+                    type(self).call_count += 1
+                    records["gateway_addresses"].append(address)
+                    if fail_second_gateway and type(self).call_count == 2:
+                        raise OSError("private fixed-port conflict detail")
+                    self.socket = object()
+
+                def serve_forever(self) -> None:
+                    return None
+
+                def shutdown(self) -> None:
+                    return None
+
+                def server_close(self) -> None:
+                    return None
+
+            class FakeTls:
+                def load_cert_chain(self, *_args: object) -> None:
+                    return None
+
+                def set_servername_callback(self, _callback: object) -> None:
+                    return None
+
+                def wrap_socket(self, sock: object, *, server_side: bool) -> object:
+                    del server_side
+                    return sock
+
+            outer_runtime_root: Path | None = None
+            real_rmtree = shutil.rmtree
+
+            def validate_staged_artifact(**kwargs: Any) -> None:
+                nonlocal outer_runtime_root
+                app = kwargs["app"]
+                release_slug = kwargs["release_slug"]
+                expected_source = kwargs["expected_source_sha"]
+                stage_root = Path(kwargs["root"])
+                if expected_source == baseline_source:
+                    records["baseline_stage_roots"].append(stage_root)
+                else:
+                    records["candidate_stage_roots"].append(stage_root)
+                    outer_runtime_root = stage_root.parent
+                    records["outer_runtime_roots"].append(outer_runtime_root)
+                release_root = Path(app) / str(release_slug)
+                release_root.mkdir(mode=0o700)
+                (release_root / "RELEASE.json").write_text(
+                    json.dumps({
+                        "source_git_commit": expected_source,
+                        "release_slug": release_slug,
+                    }),
+                    encoding="ascii",
+                )
+
+            def run_command(argv: list[str], *, cwd: Path, env: dict[str, str], **_kwargs: object) -> None:
+                records["commands"].append((tuple(argv), cwd, dict(env)))
+                if "platform_candidate_qa_fixtures.py" in " ".join(argv):
+                    action = argv[2]
+                    call: dict[str, object] = {"action": action}
+                    if "--run-id" in argv:
+                        call["run_id"] = argv[argv.index("--run-id") + 1]
+                    if "--manifest" in argv:
+                        manifest = Path(argv[argv.index("--manifest") + 1])
+                        manifest.parent.mkdir(parents=True, exist_ok=True)
+                        manifest.write_bytes(b"closed fixture manifest")
+                        call["manifest"] = manifest
+                    if "--receipt" in argv:
+                        fixture_receipt = Path(argv[argv.index("--receipt") + 1])
+                        fixture_receipt.write_bytes(b"fixture cleanup receipt")
+                        call["fixture_receipt"] = fixture_receipt
+                    records["fixture_calls"].append(call)
+
+            def database_probe(_python: Path, *, cwd: Path, env: dict[str, str]) -> dict[str, Any]:
+                records["database_envs"].append((cwd, dict(env)))
+                return next(database_states)
+
+            def source_heads(_python: Path, *, cwd: Path, env: dict[str, str]) -> list[str]:
+                del env
+                return [candidate_head] if candidate_slug in str(cwd) else [baseline_head]
+
+            def make_certificate(directory: Path) -> Path:
+                certificate = directory / "candidate.crt"
+                (directory / "candidate.key").write_bytes(b"synthetic private key fixture")
+                certificate.write_bytes(b"synthetic certificate fixture")
+                return certificate
+
+            def capture_report(_path: Path, **_kwargs: Any) -> tuple[dict[str, Any], str]:
+                return (
+                    {
+                        "public_source_id": "fixture-source",
+                        "test_counts": {
+                            "total": 10,
+                            "passed": 10,
+                            "failed": 0,
+                            "skipped": 0,
+                            "flaky": 0,
+                        },
+                    },
+                    "d" * 64,
+                )
+
+            original_write = acceptance._write_private_json
+
+            def capture_write(path: Path, payload: dict[str, Any]) -> None:
+                original_write(path, payload)
+                records["receipt_writes"].append({
+                    "path": path,
+                    "kind": payload.get("kind"),
+                    "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                    "payload": payload,
+                })
+
+            def direct_subprocess_run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+                records["ca_cleanup_calls"] += 1
+                if fail_second_gateway and records["gateway_addresses"] and len(records["gateway_addresses"]) >= 2:
+                    raise PermissionError("private CA cleanup path")
+                return subprocess.CompletedProcess(argv, 0)
+
+            def browser_run(*_args: object, state: dict[str, bool], env: dict[str, str], **_kwargs: object) -> None:
+                records["browser_runs"].append(state.copy())
+                records["browser_envs"].append(dict(env))
+
+            def rmtree(path: Path, *args: object, **kwargs: object) -> None:
+                if fail_outer_cleanup and outer_runtime_root is not None and Path(path) == outer_runtime_root:
+                    raise PermissionError("private runtime cleanup path")
+                real_rmtree(path, *args, **kwargs)
+
+            error: acceptance.CandidateError | None = None
+            with ExitStack() as stack:
+                stack.enter_context(mock.patch.dict(os.environ, {
+                    "RUNNER_TEMP": temporary,
+                    "PLATFORM_CANDIDATE_POSTGRES_SERVICE_ID": service_id,
+                    "PLAYWRIGHT_BROWSERS_PATH": str(browser_cache),
+                }))
+                patch_values = (
+                    (acceptance, "_validate_candidate_acceptance_ci_identity", mock.Mock()),
+                    (acceptance, "_classify_baseline_candidate_archives", mock.Mock(
+                        return_value=("single_direct_child", baseline_head, candidate_head)
+                    )),
+                    (acceptance, "_candidate_postgres_server_address", mock.Mock(return_value="127.0.0.1")),
+                    (
+                        acceptance,
+                        "_validate_staged_release_artifact",
+                        mock.Mock(side_effect=validate_staged_artifact),
+                    ),
+                    (acceptance, "_candidate_source_heads", mock.Mock(side_effect=source_heads)),
+                    (acceptance, "_candidate_database_state", mock.Mock(side_effect=database_probe)),
+                    (acceptance, "_run", mock.Mock(side_effect=run_command)),
+                    (
+                        acceptance,
+                        "_install_candidate_chromium_sandbox",
+                        mock.Mock(return_value=browser_cache / "chrome_sandbox"),
+                    ),
+                    (acceptance, "_host_alias", mock.Mock(return_value=b"original hosts")),
+                    (acceptance, "_tls_certificate", mock.Mock(side_effect=make_certificate)),
+                    (
+                        acceptance,
+                        "_install_candidate_ca_in_chromium_nss",
+                        mock.Mock(return_value=root / "nssdb"),
+                    ),
+                    (
+                        acceptance,
+                        "_wait_http",
+                        mock.Mock(side_effect=lambda url, **_kw: records["wait_urls"].append(url)),
+                    ),
+                    (
+                        acceptance,
+                        "_start_candidate_task_worker",
+                        mock.Mock(return_value=(mock.Mock(), "candidate-worker")),
+                    ),
+                    (acceptance, "_wait_candidate_task_worker", mock.Mock()),
+                    (acceptance, "_run_browser_tests", mock.Mock(side_effect=browser_run)),
+                    (acceptance, "_validate_report", mock.Mock(side_effect=capture_report)),
+                    (acceptance, "_terminate_candidate_process_group", mock.Mock(return_value=True)),
+                    (acceptance, "_terminate_browser_process_group", mock.Mock(return_value=True)),
+                    (acceptance, "_sudo_python", mock.Mock()),
+                    (acceptance, "_cleanup_candidate_chromium_sandbox", mock.Mock()),
+                    (acceptance, "CandidateGateway", FakeGateway),
+                    (acceptance.ssl, "SSLContext", mock.Mock(side_effect=lambda *_a: FakeTls())),
+                    (acceptance.subprocess, "Popen", mock.Mock(return_value=mock.Mock())),
+                    (acceptance.subprocess, "run", mock.Mock(side_effect=direct_subprocess_run)),
+                    (acceptance.shutil, "rmtree", mock.Mock(side_effect=rmtree)),
+                    (acceptance, "_write_private_json", mock.Mock(side_effect=capture_write)),
+                )
+                for owner, name, replacement in patch_values:
+                    stack.enter_context(mock.patch.object(owner, name, replacement))
+                try:
+                    acceptance.run_baseline_runtime_compatibility(args)
+                except acceptance.CandidateError as exc:
+                    error = exc
+
+                proof = json.loads(proof_path.read_bytes()) if proof_path.exists() else None
+                proof_raw = proof_path.read_bytes() if proof_path.exists() else None
+                if outer_runtime_root is not None:
+                    records["outer_runtime_root_exists_after_run"] = outer_runtime_root.exists()
+                records["error"] = error
+                records["proof"] = proof
+                records["proof_raw"] = proof_raw
+                records["binding_sha256"] = binding_sha256
+                records["baseline_receipt_path"] = receipt_path
+                records["baseline_receipt_sha256"] = (
+                    hashlib.sha256(receipt_path.read_bytes()).hexdigest()
+                    if receipt_path.is_file()
+                    else None
+                )
+                records["proof_path"] = proof_path
+            return records
+
+    def test_double_acceptance_reuses_bound_e_inputs_and_never_replays_e_migration(self) -> None:
+        scenario = self._run_double_acceptance_mock()
+
+        error = scenario["error"]
+        self.assertIsNone(
+            error,
+            "double acceptance unexpectedly failed: "
+            f"stage={getattr(error, 'stage_code', 'untyped')} "
+            f"reason={getattr(error, 'reason_code', 'untyped')}",
+        )
+        proof = scenario["proof"]
+        self.assertIsInstance(proof, dict)
+        self.assertEqual(set(proof), acceptance.candidate_baseline.RUNTIME_PROOF_KEYS)
+        self.assertEqual(scenario["proof_raw"], acceptance._canonical_json_bytes(proof))
+        self.assertEqual(proof["kind"], "platform-candidate-baseline-runtime-compatibility")
+        self.assertEqual(proof["status"], "passed")
+        self.assertEqual(proof["journeys"], acceptance.REQUIRED_JOURNEYS)
+        self.assertEqual(proof["pre_migration_head"], "20261115_0056")
+        self.assertEqual(proof["post_migration_head"], "20261220_0057")
+        self.assertEqual(proof["baseline_head"], "20261115_0056")
+        self.assertEqual(proof["candidate_head"], "20261220_0057")
+        self.assertEqual(proof["database_binding_sha256"], scenario["binding_sha256"])
+        self.assertEqual(proof["database_oid"], 54321)
+        self.assertEqual(
+            proof["baseline_acceptance_receipt_sha256"],
+            scenario["baseline_receipt_sha256"],
+        )
+        self.assertEqual(
+            proof["test_counts"],
+            {"total": 10, "passed": 10, "failed": 0, "skipped": 0},
+        )
+        for field in (
+            "baseline_acceptance_receipt_sha256",
+            "candidate_migration_receipt_sha256",
+            "post_migration_acceptance_receipt_sha256",
+            "journey_report_sha256",
+            "cleanup_receipt_sha256",
+        ):
+            self.assertRegex(proof[field], r"^[0-9a-f]{64}$")
+
+        commands = scenario["commands"]
+        migrations = [item for item in commands if "-m" in item[0] and "alembic" in item[0]]
+        self.assertEqual(len(migrations), 2)
+        self.assertEqual(migrations[0][1].name, "gha-100-1-eeeeeeeeeeee")
+        self.assertEqual(migrations[1][1].name, "gha-200-1-ffffffffffff")
+        self.assertEqual(
+            {item[2]["PLATFORM_DATABASE_URL"] for item in migrations},
+            {item[1]["PLATFORM_DATABASE_URL"] for item in scenario["database_envs"]},
+        )
+        self.assertTrue(all(item[2]["PLATFORM_DB_SCHEMA"] == "platform" for item in migrations))
+        wheel_installs = [
+            item for item in commands if "install" in item[0] and "--requirement" in item[0]
+        ]
+        self.assertEqual(len(wheel_installs), 3)
+        self.assertEqual(
+            [item[1].name for item in wheel_installs],
+            [
+                "gha-200-1-ffffffffffff",
+                "gha-100-1-eeeeeeeeeeee",
+                "gha-100-1-eeeeeeeeeeee",
+            ],
+        )
+        self.assertTrue(all(
+            Path(item[0][item[0].index("--requirement") + 1]).name == "requirements-platform.freeze.txt"
+            for item in wheel_installs
+        ))
+        self.assertEqual(len(scenario["database_envs"]), 6)
+        database_envs = scenario["database_envs"]
+        self.assertEqual(database_envs[0][0].name, "gha-100-1-eeeeeeeeeeee")
+        self.assertEqual(database_envs[1][0].name, "gha-100-1-eeeeeeeeeeee")
+        self.assertEqual(database_envs[2][0].name, "gha-200-1-ffffffffffff")
+        self.assertEqual(database_envs[3][0].name, "gha-200-1-ffffffffffff")
+        self.assertEqual(database_envs[4][0].name, "gha-100-1-eeeeeeeeeeee")
+        self.assertEqual(database_envs[5][0].name, "gha-100-1-eeeeeeeeeeee")
+
+        baseline_stage_roots = scenario["baseline_stage_roots"]
+        self.assertEqual(len(baseline_stage_roots), 2)
+        self.assertNotEqual(baseline_stage_roots[0], baseline_stage_roots[1])
+        acceptance_receipts = [
+            receipt
+            for receipt in scenario["receipt_writes"]
+            if receipt["kind"] == "platform-candidate-acceptance"
+        ]
+        self.assertEqual(len(acceptance_receipts), 2)
+        self.assertEqual(acceptance_receipts[0]["path"], scenario["baseline_receipt_path"])
+        self.assertNotEqual(acceptance_receipts[0]["path"], acceptance_receipts[1]["path"])
+        self.assertEqual(acceptance_receipts[0]["payload"]["schema_version"], 2)
+        self.assertEqual(acceptance_receipts[0]["payload"]["database_oid"], 54321)
+        self.assertEqual(
+            acceptance_receipts[0]["payload"]["database_binding_sha256"],
+            scenario["binding_sha256"],
+        )
+        self.assertEqual(
+            proof["post_migration_acceptance_receipt_sha256"],
+            acceptance_receipts[1]["sha256"],
+        )
+        expected_migration_receipt = {
+            "schema_version": 1,
+            "kind": "platform-candidate-baseline-schema-migration",
+            "status": "passed",
+            "workflow_run_id": "123456",
+            "workflow_run_attempt": "2",
+            "job_id": "baseline-candidate-acceptance",
+            "database_name": "platformdb_test",
+            "database_schema": "platform",
+            "database_oid": 54321,
+            "postgres_service_id_sha256": acceptance._database_binding_context(
+                Namespace(github_run_id="123456", github_run_attempt="2"),
+                "9" * 64,
+            )["postgres_service_id_sha256"],
+            "database_binding_sha256": scenario["binding_sha256"],
+            "candidate_source_sha": "f" * 40,
+            "candidate_archive_sha256": hashlib.sha256(
+                b"bounded candidate archive fixture"
+            ).hexdigest(),
+            "pre_migration_head": "20261115_0056",
+            "post_migration_head": "20261220_0057",
+        }
+        self.assertEqual(
+            proof["candidate_migration_receipt_sha256"],
+            acceptance._canonical_json_sha256(expected_migration_receipt),
+        )
+
+        browser_envs = scenario["browser_envs"]
+        self.assertEqual(len(browser_envs), 2)
+        shared_browser_keys = (
+            "PLATFORM_CANDIDATE_ORIGIN",
+            "PLATFORM_API_PORT",
+            "PLATFORM_WEB_PORT",
+            "PLATFORM_DATABASE_URL",
+            "PLATFORM_DB_SCHEMA",
+        )
+        for key in shared_browser_keys:
+            self.assertEqual(browser_envs[0][key], browser_envs[1][key])
+        self.assertEqual(scenario["gateway_addresses"], [("127.0.0.1", 8443)] * 2)
+        self.assertEqual(len(scenario["wait_urls"]), 6)
+        self.assertEqual(scenario["wait_urls"][:3], scenario["wait_urls"][3:])
+
+        fixture_calls = scenario["fixture_calls"]
+        public_fetches = [call for call in fixture_calls if call["action"] == "fetch-public"]
+        self.assertEqual(len(public_fetches), 2)
+        self.assertEqual(public_fetches[0]["run_id"], public_fetches[1]["run_id"])
+        self.assertNotEqual(public_fetches[0]["manifest"], public_fetches[1]["manifest"])
+        prepared_fixture_receipts = [
+            call["fixture_receipt"] for call in fixture_calls if call["action"] == "prepare"
+        ]
+        self.assertEqual(len(prepared_fixture_receipts), 2)
+        self.assertNotEqual(prepared_fixture_receipts[0], prepared_fixture_receipts[1])
+        self.assertEqual(len(scenario["browser_runs"]), 2)
+        self.assertFalse(scenario["outer_runtime_root_exists_after_run"])
+
+    def test_double_acceptance_preserves_gateway_failure_when_both_cleanups_fail(self) -> None:
+        scenario = self._run_double_acceptance_mock(
+            fail_second_gateway=True,
+            fail_outer_cleanup=True,
+        )
+
+        error = scenario["error"]
+        self.assertIsInstance(error, acceptance.CandidateError)
+        self.assertEqual(error.stage_code, "candidate_gateway")
+        self.assertEqual(error.reason_code, "gateway_setup_failed")
+        self.assertTrue(error.cleanup_failed)
+        diagnostic = acceptance._safe_candidate_error_line(error)
+        self.assertEqual(
+            diagnostic,
+            "candidate-acceptance: failed stage=candidate_gateway "
+            "reason=gateway_setup_failed cleanup=cleanup_failed",
+        )
+        self.assertNotIn("private fixed-port conflict detail", diagnostic)
+        self.assertNotIn("private CA cleanup path", diagnostic)
+        self.assertNotIn("private runtime cleanup path", diagnostic)
+        self.assertEqual(len(scenario["browser_runs"]), 1)
+
+    def test_unexpected_error_class_is_closed_and_contains_no_exception_detail(self) -> None:
+        cases = (
+            (OSError("private path detail"), "os_error"),
+            (subprocess.CalledProcessError(1, ["private-command-path"]), "subprocess_error"),
+            (json.JSONDecodeError("private json detail", "secret payload", 0), "json_error"),
+            (RuntimeError("private runtime detail"), "other_error"),
+        )
+        for error, error_class in cases:
+            with self.subTest(error_class=error_class):
+                line = acceptance._safe_candidate_error_line(error)
+                self.assertEqual(
+                    line,
+                    "candidate-acceptance: failed stage=candidate_acceptance "
+                    f"reason=unexpected_error error_class={error_class}",
+                )
+                self.assertNotIn("private", line)
+                self.assertNotIn("secret payload", line)
+
+        unexpected_cleanup_error = RuntimeError("private runtime detail")
+        acceptance._mark_candidate_cleanup_failure(unexpected_cleanup_error)
+        self.assertEqual(
+            acceptance._safe_candidate_error_line(unexpected_cleanup_error),
+            "candidate-acceptance: failed stage=candidate_acceptance "
+            "reason=unexpected_error error_class=other_error cleanup=cleanup_failed",
+        )
+
     def test_same_head_keeps_the_existing_single_pass_acceptance_path(self) -> None:
         args = Namespace(role="baseline")
         with (
