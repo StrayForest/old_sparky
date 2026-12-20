@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "repository": "StrayForest/old_sparky",
-  "host_tools_sha": "6f0a0b40b5dc2482147ef4ef521dccef0e55ff87",
+  "host_tools_sha": "46cf0c2dcabcca80fda9e555c9da735df7a94088",
   "closure": [
     {
       "mode": 493,
@@ -11,7 +11,7 @@
     {
       "mode": 493,
       "path": "platform/tools/platform_workflow_input_guard.py",
-      "sha256": "89743044d63f06030f1c161d105e40f6a065915f71d5ba05c28b27bf8e4cc9cc"
+      "sha256": "ae9ab504ede6bd63716f7194ee0a40a1a3e5bea27b4fc1876ce4dccb77c67a9e"
     },
     {
       "mode": 493,
@@ -181,7 +181,7 @@
     {
       "mode": 420,
       "path": "platform/tools/platform_candidate_acceptance_receipt.py",
-      "sha256": "eb906dff52b13a5b0eb0bec907cefecbcd5ede1edb8c30cda990f7bf4109facd"
+      "sha256": "6db9df2377caa1177dfe9fce7663cd17153e14703921c04d846d973993bc08ad"
     },
     {
       "mode": 420,
