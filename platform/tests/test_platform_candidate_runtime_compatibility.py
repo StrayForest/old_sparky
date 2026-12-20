@@ -13,6 +13,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from typing import Any
 from unittest import mock
@@ -92,6 +93,157 @@ class CandidateRuntimeCompatibilityDispatchTests(unittest.TestCase):
         finally:
             contender.close()
             active.close()
+
+    def test_workspace_cleanup_removes_owned_readonly_trees_without_following_links(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="candidate-workspace-cleanup-") as temporary:
+            runner_temp = Path(temporary).resolve()
+            protected_file = runner_temp / "protected-file"
+            protected_file.write_bytes(b"outside file")
+            os.chmod(protected_file, 0o444)
+            protected_directory = runner_temp / "protected-directory"
+            protected_directory.mkdir(mode=0o700)
+            protected_child = protected_directory / "sentinel"
+            protected_child.write_bytes(b"outside directory")
+            os.chmod(protected_directory, 0o555)
+
+            workspace = runner_temp / ".candidate-acceptance-work-readonly"
+            workspace.mkdir(mode=0o700)
+            runtime = workspace / "liveqa-runtime"
+            runtime.mkdir(mode=0o700)
+            browser_directory = runtime / "browsers"
+            browser_directory.mkdir(mode=0o700)
+            runtime_manifest = browser_directory / "runtime-manifest.json"
+            runtime_manifest.write_bytes(b"runtime")
+            os.chmod(runtime_manifest, 0o444)
+            (runtime / "external-file-link").symlink_to(protected_file)
+            (runtime / "external-directory-link").symlink_to(protected_directory, target_is_directory=True)
+            os.chmod(browser_directory, 0o555)
+            os.chmod(runtime, 0o555)
+            root_owned_archive = workspace / "gha-123-1-abcdef123456.tar.gz"
+            root_owned_archive.write_bytes(b"staged archive")
+            os.chmod(root_owned_archive, 0o444)
+            root_owned_checksum = workspace / "gha-123-1-abcdef123456.tar.gz.sha256"
+            root_owned_checksum.write_bytes(b"staged checksum")
+            os.chmod(root_owned_checksum, 0o444)
+
+            with mock.patch.dict(os.environ, {"RUNNER_TEMP": str(runner_temp)}):
+                identity = acceptance._candidate_workspace_identity(workspace)
+                self.assertIsNotNone(identity)
+                mode_checks: list[int] = []
+                readonly_file_modes: list[int] = []
+                real_rmtree = shutil.rmtree
+                real_lstat = os.lstat
+                root_owned_entries = {root_owned_archive, root_owned_checksum, runtime / "external-file-link"}
+
+                def lstat_with_root_owned_entries(
+                    path: os.PathLike[str] | str,
+                    *,
+                    dir_fd: int | None = None,
+                ) -> object:
+                    info = real_lstat(path, dir_fd=dir_fd) if dir_fd is not None else real_lstat(path)
+                    if dir_fd is None and Path(path) in root_owned_entries:
+                        return SimpleNamespace(
+                            st_mode=info.st_mode,
+                            st_dev=info.st_dev,
+                            st_ino=info.st_ino,
+                            st_uid=0,
+                            st_nlink=info.st_nlink,
+                        )
+                    return info
+
+                def inspect_then_remove(path: Path) -> None:
+                    for current, _directories, files in os.walk(path, topdown=True, followlinks=False):
+                        current_path = Path(current)
+                        if current_path.name in {"liveqa-runtime", "browsers"}:
+                            mode_checks.append(os.stat(current_path, follow_symlinks=False).st_mode & 0o7777)
+                        for name in files:
+                            if name == "runtime-manifest.json":
+                                readonly_file_modes.append(
+                                    os.stat(current_path / name, follow_symlinks=False).st_mode & 0o7777
+                                )
+                    real_rmtree(path)
+
+                setattr(inspect_then_remove, "avoids_symlink_attacks", True)
+                with (
+                    mock.patch.object(acceptance.os, "lstat", side_effect=lstat_with_root_owned_entries),
+                    mock.patch.object(acceptance.shutil, "rmtree", inspect_then_remove),
+                ):
+                    outcome = acceptance._remove_candidate_workspace(workspace, expected_identity=identity)
+
+                self.assertIsNone(outcome)
+                self.assertFalse(workspace.exists())
+                self.assertEqual(mode_checks, [0o755, 0o755])
+                self.assertEqual(readonly_file_modes, [0o444])
+                self.assertEqual(protected_file.read_bytes(), b"outside file")
+                self.assertEqual(os.stat(protected_file, follow_symlinks=False).st_mode & 0o777, 0o444)
+                self.assertTrue(protected_directory.is_dir())
+                self.assertTrue(protected_child.is_file())
+                self.assertEqual(os.stat(protected_directory, follow_symlinks=False).st_mode & 0o777, 0o555)
+                self.assertIsNone(
+                    acceptance._remove_candidate_workspace(
+                        workspace,
+                        expected_identity=identity,
+                    )
+                )
+                os.chmod(protected_directory, 0o755)
+
+                hardlink_workspace = runner_temp / ".candidate-acceptance-work-hardlink"
+                hardlink_workspace.mkdir(mode=0o700)
+                hardlink = hardlink_workspace / "shared-file"
+                os.link(protected_file, hardlink)
+                hardlink_identity = acceptance._candidate_workspace_identity(hardlink_workspace)
+                self.assertEqual(
+                    acceptance._remove_candidate_workspace(
+                        hardlink_workspace,
+                        expected_identity=hardlink_identity,
+                    ),
+                    "unsafe_entry",
+                )
+                self.assertTrue(hardlink_workspace.is_dir())
+                self.assertEqual(protected_file.read_bytes(), b"outside file")
+
+                replaced_workspace = runner_temp / ".candidate-acceptance-work-replaced"
+                replaced_workspace.mkdir(mode=0o700)
+                replaced_identity = acceptance._candidate_workspace_identity(replaced_workspace)
+                preserved_original = runner_temp / ".candidate-acceptance-work-replaced-original"
+                replaced_workspace.rename(preserved_original)
+                replaced_workspace.mkdir(mode=0o700)
+                self.assertEqual(
+                    acceptance._remove_candidate_workspace(
+                        replaced_workspace,
+                        expected_identity=replaced_identity,
+                    ),
+                    "identity_mismatch",
+                )
+                self.assertTrue(replaced_workspace.is_dir())
+                self.assertTrue(preserved_original.is_dir())
+
+                symlink_workspace = runner_temp / ".candidate-acceptance-work-symlink"
+                symlink_workspace.mkdir(mode=0o700)
+                symlink_identity = acceptance._candidate_workspace_identity(symlink_workspace)
+                symlink_workspace.rmdir()
+                symlink_workspace.symlink_to(protected_directory, target_is_directory=True)
+                self.assertEqual(
+                    acceptance._remove_candidate_workspace(
+                        symlink_workspace,
+                        expected_identity=symlink_identity,
+                    ),
+                    "unsafe_root",
+                )
+                self.assertTrue(symlink_workspace.is_symlink())
+                self.assertTrue(protected_child.is_file())
+
+                foreign_workspace = runner_temp / ".candidate-acceptance-work-foreign"
+                foreign_workspace.mkdir(mode=0o700)
+                foreign_identity = acceptance._candidate_workspace_identity(foreign_workspace)
+                runner_uid = os.geteuid()
+                with mock.patch.object(acceptance.os, "geteuid", return_value=runner_uid + 1):
+                    outcome = acceptance._remove_candidate_workspace(
+                        foreign_workspace,
+                        expected_identity=foreign_identity,
+                    )
+                self.assertEqual(outcome, "unsafe_root")
+                self.assertTrue(foreign_workspace.is_dir())
 
     def _run_double_acceptance_mock(
         self,
@@ -236,6 +388,15 @@ class CandidateRuntimeCompatibilityDispatchTests(unittest.TestCase):
                     }),
                     encoding="ascii",
                 )
+                readonly_runtime = release_root / "liveqa-runtime"
+                readonly_runtime.mkdir(mode=0o700)
+                readonly_child = readonly_runtime / "browsers"
+                readonly_child.mkdir(mode=0o700)
+                runtime_manifest = readonly_child / "runtime-manifest.json"
+                runtime_manifest.write_bytes(b"readonly runtime fixture")
+                os.chmod(runtime_manifest, 0o444)
+                os.chmod(readonly_child, 0o555)
+                os.chmod(readonly_runtime, 0o555)
 
             def run_command(argv: list[str], *, cwd: Path, env: dict[str, str], **_kwargs: object) -> None:
                 records["commands"].append((tuple(argv), cwd, dict(env)))
@@ -308,7 +469,21 @@ class CandidateRuntimeCompatibilityDispatchTests(unittest.TestCase):
             def rmtree(path: Path, *args: object, **kwargs: object) -> None:
                 if fail_outer_cleanup and outer_runtime_root is not None and Path(path) == outer_runtime_root:
                     raise PermissionError("private runtime cleanup path")
+                checked_modes: list[int] = []
+                readonly_file_modes: list[int] = []
+                for current, _directories, files in os.walk(path, topdown=True, followlinks=False):
+                    current_path = Path(current)
+                    if current_path.name in {"liveqa-runtime", "browsers"}:
+                        checked_modes.append(os.stat(current_path, follow_symlinks=False).st_mode & 0o7777)
+                    for name in files:
+                        if name == "runtime-manifest.json":
+                            readonly_file_modes.append(
+                                os.stat(current_path / name, follow_symlinks=False).st_mode & 0o7777
+                            )
+                records.setdefault("readonly_workspace_modes_at_rmtree", []).append(checked_modes)
+                records.setdefault("readonly_file_modes_at_rmtree", []).append(readonly_file_modes)
                 real_rmtree(path, *args, **kwargs)
+            setattr(rmtree, "avoids_symlink_attacks", True)
 
             error: acceptance.CandidateError | None = None
             with ExitStack() as stack:
@@ -364,7 +539,7 @@ class CandidateRuntimeCompatibilityDispatchTests(unittest.TestCase):
                     (acceptance.ssl, "SSLContext", mock.Mock(side_effect=lambda *_a: FakeTls())),
                     (acceptance.subprocess, "Popen", mock.Mock(return_value=mock.Mock())),
                     (acceptance.subprocess, "run", mock.Mock(side_effect=direct_subprocess_run)),
-                    (acceptance.shutil, "rmtree", mock.Mock(side_effect=rmtree)),
+                    (acceptance.shutil, "rmtree", rmtree),
                     (acceptance, "_write_private_json", mock.Mock(side_effect=capture_write)),
                 )
                 for owner, name, replacement in patch_values:
@@ -540,6 +715,13 @@ class CandidateRuntimeCompatibilityDispatchTests(unittest.TestCase):
         self.assertEqual(len(prepared_fixture_receipts), 2)
         self.assertNotEqual(prepared_fixture_receipts[0], prepared_fixture_receipts[1])
         self.assertEqual(len(scenario["browser_runs"]), 2)
+        self.assertEqual(len(scenario["readonly_workspace_modes_at_rmtree"]), 3)
+        self.assertTrue(
+            all(all(mode == 0o755 for mode in modes) for modes in scenario["readonly_workspace_modes_at_rmtree"])
+        )
+        self.assertTrue(
+            all(modes == [0o444] for modes in scenario["readonly_file_modes_at_rmtree"])
+        )
         self.assertFalse(scenario["outer_runtime_root_exists_after_run"])
 
     def test_double_acceptance_preserves_gateway_failure_when_both_cleanups_fail(self) -> None:
@@ -557,7 +739,8 @@ class CandidateRuntimeCompatibilityDispatchTests(unittest.TestCase):
         self.assertEqual(
             diagnostic,
             "candidate-acceptance: failed stage=candidate_gateway "
-            "reason=gateway_setup_failed cleanup=cleanup_failed",
+            "reason=gateway_setup_failed cleanup=cleanup_failed "
+            "cleanup_component=ca cleanup_outcome=cleanup_failed",
         )
         self.assertNotIn("private fixed-port conflict detail", diagnostic)
         self.assertNotIn("private CA cleanup path", diagnostic)
@@ -583,9 +766,21 @@ class CandidateRuntimeCompatibilityDispatchTests(unittest.TestCase):
                 self.assertNotIn("secret payload", line)
 
         unexpected_cleanup_error = RuntimeError("private runtime detail")
-        acceptance._mark_candidate_cleanup_failure(unexpected_cleanup_error)
+        acceptance._mark_candidate_cleanup_failure(
+            unexpected_cleanup_error, "workspace", "remove_failed",
+        )
         self.assertEqual(
             acceptance._safe_candidate_error_line(unexpected_cleanup_error),
+            "candidate-acceptance: failed stage=candidate_acceptance "
+            "reason=unexpected_error error_class=other_error cleanup=cleanup_failed "
+            "cleanup_component=workspace cleanup_outcome=remove_failed",
+        )
+        invalid_cleanup_error = RuntimeError("private cleanup detail")
+        acceptance._mark_candidate_cleanup_failure(
+            invalid_cleanup_error, "private-path", "private-detail",
+        )
+        self.assertEqual(
+            acceptance._safe_candidate_error_line(invalid_cleanup_error),
             "candidate-acceptance: failed stage=candidate_acceptance "
             "reason=unexpected_error error_class=other_error cleanup=cleanup_failed",
         )

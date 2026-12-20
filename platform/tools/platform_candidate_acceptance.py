@@ -571,6 +571,39 @@ CANDIDATE_ERROR_REASONS = frozenset({
     "postgres_service_endpoint",
     *CANDIDATE_SANDBOX_HELPER_REASONS,
 })
+CANDIDATE_CLEANUP_COMPONENTS = frozenset({
+    "workspace",
+    "gateway",
+    "gateway_thread",
+    "candidate_processes",
+    "browser_processes",
+    "fixture",
+    "session",
+    "hosts",
+    "ca",
+    "chromium_sandbox",
+})
+CANDIDATE_CLEANUP_OUTCOMES = frozenset({
+    "identity_invalid",
+    "unsafe_root",
+    "identity_mismatch",
+    "foreign_owner",
+    "cross_device",
+    "unsafe_entry",
+    "state_unavailable",
+    "scan_failed",
+    "mode_update_failed",
+    "remove_failed",
+    "remains",
+    "cleanup_failed",
+    "deferred",
+    "not_empty",
+    "shutdown_failed",
+    "close_failed",
+    "join_failed",
+    "restore_failed",
+    "unlink_failed",
+})
 
 
 class CandidateError(RuntimeError):
@@ -585,6 +618,8 @@ class CandidateError(RuntimeError):
         self.stage_code = stage_code if stage_code in CANDIDATE_ERROR_STAGES else "candidate_acceptance"
         self.reason_code = reason_code if reason_code in CANDIDATE_ERROR_REASONS else "candidate_error"
         self.cleanup_failed = False
+        self.cleanup_component: str | None = None
+        self.cleanup_outcome: str | None = None
 
 
 def _validate_security_provenance_requirement(
@@ -1889,30 +1924,251 @@ def _safe_candidate_error_line(error: Exception) -> str:
         )
         if getattr(error, "cleanup_failed", False) or getattr(error, "candidate_cleanup_failed", False):
             line += " cleanup=cleanup_failed"
+        component = getattr(error, "candidate_cleanup_component", None)
+        outcome = getattr(error, "candidate_cleanup_outcome", None)
+        if component in CANDIDATE_CLEANUP_COMPONENTS and outcome in CANDIDATE_CLEANUP_OUTCOMES:
+            line += f" cleanup_component={component} cleanup_outcome={outcome}"
         return line
     line = f"candidate-acceptance: failed stage={error.stage_code} reason={error.reason_code}"
     if getattr(error, "cleanup_failed", False):
         line += " cleanup=cleanup_failed"
+        component = error.cleanup_component
+        outcome = error.cleanup_outcome
+        if component in CANDIDATE_CLEANUP_COMPONENTS and outcome in CANDIDATE_CLEANUP_OUTCOMES:
+            line += f" cleanup_component={component} cleanup_outcome={outcome}"
     return line
 
 
-def _remove_candidate_workspace(path: Path) -> bool:
+def _candidate_workspace_identity(path: Path) -> tuple[int, int, int] | None:
     try:
-        if path.is_symlink():
+        runner_temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
+        runner_temp_info = os.stat(runner_temp, follow_symlinks=False)
+        runner_uid = os.geteuid()
+        runner_temp_mode = stat.S_IMODE(runner_temp_info.st_mode)
+        if (
+            not stat.S_ISDIR(runner_temp_info.st_mode)
+            or runner_temp_info.st_uid != runner_uid
+            or (runner_temp_mode & 0o300) != 0o300
+            or (runner_temp_mode & 0o022) != 0
+            or not path.is_absolute()
+            or path.parent != runner_temp
+            or not path.name.startswith((".candidate-acceptance-work-", ".candidate-baseline-runtime-work-"))
+        ):
+            return None
+        info = os.lstat(path)
+    except (KeyError, OSError, RuntimeError):
+        return None
+    if (
+        stat.S_ISLNK(info.st_mode)
+        or not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != runner_uid
+        or info.st_dev != runner_temp_info.st_dev
+    ):
+        return None
+    return info.st_dev, info.st_ino, info.st_uid
+
+
+def _remove_candidate_workspace(
+    path: Path,
+    *,
+    expected_identity: tuple[int, int, int] | None,
+) -> str | None:
+    if expected_identity is None:
+        return "identity_invalid"
+    try:
+        runner_temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
+        runner_temp_info = os.stat(runner_temp, follow_symlinks=False)
+        runner_uid = os.geteuid()
+        runner_temp_mode = stat.S_IMODE(runner_temp_info.st_mode)
+        if (
+            not stat.S_ISDIR(runner_temp_info.st_mode)
+            or runner_temp_info.st_uid != runner_uid
+            or (runner_temp_mode & 0o300) != 0o300
+            or (runner_temp_mode & 0o022) != 0
+            or not path.is_absolute()
+            or path.parent != runner_temp
+            or not path.name.startswith((".candidate-acceptance-work-", ".candidate-baseline-runtime-work-"))
+        ):
+            return "unsafe_root"
+        root_info = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except (KeyError, OSError, RuntimeError):
+        return "state_unavailable"
+
+    root_identity = (root_info.st_dev, root_info.st_ino, root_info.st_uid)
+    if stat.S_ISLNK(root_info.st_mode) or not stat.S_ISDIR(root_info.st_mode):
+        return "unsafe_root"
+    if root_identity != expected_identity:
+        return "identity_mismatch"
+    if root_info.st_uid != runner_uid:
+        return "foreign_owner"
+    if root_info.st_dev != runner_temp_info.st_dev:
+        return "cross_device"
+
+    directories: list[tuple[Path, tuple[int, int, int]]] = []
+
+    def raise_walk_error(error: OSError) -> None:
+        raise error
+
+    def is_root_owned_staging_file(entry_path: Path) -> bool:
+        relative_parent = entry_path.parent.relative_to(path)
+        if relative_parent not in {Path("."), Path("candidate")}:
             return False
-        if path.exists():
-            shutil.rmtree(path)
-        return not path.exists()
-    except Exception:
+        name = entry_path.name
+        for suffix in (".tar.gz", ".tar.gz.sha256"):
+            if name.endswith(suffix) and SLUG_RE.fullmatch(name[:-len(suffix)]):
+                return True
         return False
 
+    def validate_entry(entry_path: Path, info: os.stat_result, *, directory: bool) -> str | None:
+        if stat.S_ISLNK(info.st_mode):
+            return (
+                "unsafe_entry"
+                if info.st_uid not in {runner_uid, 0} or info.st_dev != root_info.st_dev or info.st_nlink != 1
+                else None
+            )
+        if info.st_dev != root_info.st_dev:
+            return "cross_device"
+        if directory:
+            mode = stat.S_IMODE(info.st_mode)
+            if (
+                not stat.S_ISDIR(info.st_mode)
+                or info.st_uid != runner_uid
+                or (mode & 0o500) != 0o500
+                or (mode & 0o022) != 0
+                or (mode & 0o7000) != 0
+            ):
+                return "foreign_owner" if stat.S_ISDIR(info.st_mode) and info.st_uid != runner_uid else "unsafe_entry"
+            directories.append((entry_path, (info.st_dev, info.st_ino, info.st_uid)))
+            return None
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            return "unsafe_entry"
+        if info.st_uid != runner_uid and not (info.st_uid == 0 and is_root_owned_staging_file(entry_path)):
+            return "foreign_owner"
+        return None
 
-def _mark_candidate_cleanup_failure(error: BaseException) -> None:
+    try:
+        for current, dirnames, filenames in os.walk(
+            path, topdown=True, onerror=raise_walk_error, followlinks=False,
+        ):
+            current_path = Path(current)
+            current_info = os.lstat(current_path)
+            if current_path == path and (
+                current_info.st_dev, current_info.st_ino, current_info.st_uid
+            ) != expected_identity:
+                return "identity_mismatch"
+            invalid = validate_entry(current_path, current_info, directory=True)
+            if invalid is not None:
+                return invalid
+            traversable_directories: list[str] = []
+            for name in dirnames:
+                entry_path = current_path / name
+                info = os.lstat(entry_path)
+                invalid = validate_entry(
+                    entry_path, info, directory=not stat.S_ISLNK(info.st_mode),
+                )
+                if invalid is not None:
+                    return invalid
+                if not stat.S_ISLNK(info.st_mode):
+                    traversable_directories.append(name)
+            for name in filenames:
+                entry_path = current_path / name
+                info = os.lstat(entry_path)
+                invalid = validate_entry(entry_path, info, directory=False)
+                if invalid is not None:
+                    return invalid
+            dirnames[:] = traversable_directories
+    except OSError:
+        return "scan_failed"
+
+    if not getattr(shutil.rmtree, "avoids_symlink_attacks", False):
+        return "state_unavailable"
+    directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    directory_flags |= getattr(os, "O_CLOEXEC", 0)
+    if not hasattr(os, "O_DIRECTORY") or not hasattr(os, "O_NOFOLLOW"):
+        return "state_unavailable"
+    for directory_path, expected_directory_identity in directories:
+        descriptor: int | None = None
+        outcome: str | None = None
+        close_failed = False
+        try:
+            descriptor = os.open(directory_path, directory_flags)
+            info = os.fstat(descriptor)
+            identity = (info.st_dev, info.st_ino, info.st_uid)
+            if identity != expected_directory_identity or not stat.S_ISDIR(info.st_mode):
+                outcome = "identity_mismatch"
+            elif info.st_uid != runner_uid:
+                outcome = "foreign_owner"
+            elif info.st_dev != root_info.st_dev:
+                outcome = "cross_device"
+            else:
+                mode = stat.S_IMODE(info.st_mode)
+                if not mode & stat.S_IWUSR:
+                    os.fchmod(descriptor, mode | stat.S_IWUSR)
+                    after = os.fstat(descriptor)
+                    if (after.st_dev, after.st_ino, after.st_uid) != expected_directory_identity:
+                        outcome = "identity_mismatch"
+                    elif not stat.S_IMODE(after.st_mode) & stat.S_IWUSR:
+                        outcome = "mode_update_failed"
+        except OSError:
+            outcome = "mode_update_failed"
+        finally:
+            if descriptor is not None:
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    close_failed = True
+        if close_failed:
+            return "mode_update_failed"
+        if outcome is not None:
+            return outcome
+
+    try:
+        current_root = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return "state_unavailable"
+    if (current_root.st_dev, current_root.st_ino, current_root.st_uid) != expected_identity:
+        return "identity_mismatch"
+    if stat.S_ISLNK(current_root.st_mode) or not stat.S_ISDIR(current_root.st_mode):
+        return "unsafe_root"
+    try:
+        shutil.rmtree(path)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return "remove_failed"
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return "state_unavailable"
+    return "remains"
+
+
+def _mark_candidate_cleanup_failure(
+    error: BaseException,
+    component: str,
+    outcome: str,
+) -> None:
     if isinstance(error, CandidateError):
         error.cleanup_failed = True
+        if error.cleanup_component is None and component in CANDIDATE_CLEANUP_COMPONENTS:
+            error.cleanup_component = component
+        if error.cleanup_outcome is None and outcome in CANDIDATE_CLEANUP_OUTCOMES:
+            error.cleanup_outcome = outcome
         return
     try:
         setattr(error, "candidate_cleanup_failed", True)
+        existing_component = getattr(error, "candidate_cleanup_component", None)
+        existing_outcome = getattr(error, "candidate_cleanup_outcome", None)
+        if existing_component not in CANDIDATE_CLEANUP_COMPONENTS and component in CANDIDATE_CLEANUP_COMPONENTS:
+            setattr(error, "candidate_cleanup_component", component)
+        if existing_outcome not in CANDIDATE_CLEANUP_OUTCOMES and outcome in CANDIDATE_CLEANUP_OUTCOMES:
+            setattr(error, "candidate_cleanup_outcome", outcome)
     except (AttributeError, TypeError):
         pass
 
@@ -2183,16 +2439,32 @@ def run_acceptance(
         )
     postgres_service_id = os.environ.get("PLATFORM_CANDIDATE_POSTGRES_SERVICE_ID", "")
     postgres_server_address = _candidate_postgres_server_address(postgres_service_id)
+    root: Path | None = None
+    root_identity: tuple[int, int, int] | None = None
     try:
         runner_temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
         root = Path(tempfile.mkdtemp(prefix=".candidate-acceptance-work-", dir=runner_temp))
+        root_identity = _candidate_workspace_identity(root)
+        if root_identity is None:
+            raise OSError("candidate workspace identity is invalid")
         os.chmod(root, 0o700)
     except Exception as exc:
+        error = CandidateError(
+            "candidate runner temporary storage is unavailable",
+            stage_code="candidate_artifact",
+            reason_code="artifact_staging_failed",
+        )
+        if root is not None:
+            outcome = _remove_candidate_workspace(root, expected_identity=root_identity)
+            if outcome is not None:
+                _mark_candidate_cleanup_failure(error, "workspace", outcome)
+        raise error from exc
+    if root is None or root_identity is None:
         raise CandidateError(
             "candidate runner temporary storage is unavailable",
             stage_code="candidate_artifact",
             reason_code="artifact_staging_failed",
-        ) from exc
+        )
     owner = os.geteuid()
     validator = Path(__file__).resolve().with_name("platform_validate_release_artifact.py")
     archive_copy, checksum = _acceptance_staging_paths(root, args.release_slug)
@@ -2202,12 +2474,15 @@ def run_acceptance(
         app = root / "app"
         app.mkdir(mode=0o700)
     except OSError as exc:
-        shutil.rmtree(root, ignore_errors=True)
-        raise CandidateError(
+        error = CandidateError(
             "candidate artifact staging failed",
             stage_code="candidate_artifact",
             reason_code="artifact_staging_failed",
-        ) from exc
+        )
+        outcome = _remove_candidate_workspace(root, expected_identity=root_identity)
+        if outcome is not None:
+            _mark_candidate_cleanup_failure(error, "workspace", outcome)
+        raise error from exc
     try:
         _validate_staged_release_artifact(
             root=root,
@@ -2221,52 +2496,58 @@ def run_acceptance(
             group=os.getegid(),
         )
     except Exception as exc:
-        try:
-            shutil.rmtree(root)
-        except OSError:
-            raise CandidateError(
-                "candidate artifact validation cleanup failed",
-                stage_code="candidate_artifact",
-                reason_code="cleanup_failed",
-            ) from exc
-        raise CandidateError(
+        error = CandidateError(
             "candidate artifact validation failed",
             stage_code="candidate_artifact",
             reason_code="artifact_validation_failed",
-        ) from exc
-    for path in (archive_copy, checksum):
-        path.unlink()
-    candidate = app / args.release_slug
-    release_file = candidate / "RELEASE.json"
+        )
+        outcome = _remove_candidate_workspace(root, expected_identity=root_identity)
+        if outcome is not None:
+            _mark_candidate_cleanup_failure(error, "workspace", outcome)
+        raise error from exc
     try:
-        metadata = json.loads(release_file.read_text(encoding="ascii"))
-    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-        raise CandidateError(
-            "candidate release manifest is unavailable",
-            stage_code="candidate_artifact",
-            reason_code="artifact_validation_failed",
-        ) from exc
-    if metadata.get("source_git_commit") != args.expected_source_sha or metadata.get("release_slug") != args.release_slug:
-        raise CandidateError(
-            "candidate extracted manifest identity differs",
-            stage_code="candidate_artifact",
-            reason_code="identity_mismatch",
-        )
-    if archive.stat().st_size > MAX_ARCHIVE_BYTES:
-        raise CandidateError(
-            "candidate archive is oversized",
-            stage_code="candidate_artifact",
-            reason_code="artifact_size_invalid",
-        )
+        for path in (archive_copy, checksum):
+            path.unlink()
+        candidate = app / args.release_slug
+        release_file = candidate / "RELEASE.json"
+        try:
+            metadata = json.loads(release_file.read_text(encoding="ascii"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            raise CandidateError(
+                "candidate release manifest is unavailable",
+                stage_code="candidate_artifact",
+                reason_code="artifact_validation_failed",
+            ) from exc
+        if (
+            not isinstance(metadata, dict)
+            or metadata.get("source_git_commit") != args.expected_source_sha
+            or metadata.get("release_slug") != args.release_slug
+        ):
+            raise CandidateError(
+                "candidate extracted manifest identity differs",
+                stage_code="candidate_artifact",
+                reason_code="identity_mismatch",
+            )
+        if archive.stat().st_size > MAX_ARCHIVE_BYTES:
+            raise CandidateError(
+                "candidate archive is oversized",
+                stage_code="candidate_artifact",
+                reason_code="artifact_size_invalid",
+            )
 
-    venv = root / "venv"
-    _run(
-        [sys.executable, "-m", "venv", str(venv)], cwd=candidate,
-        env=os.environ.copy(), timeout=60, stage_code="candidate_artifact", reason_code="venv_create_failed",
-    )
-    _run([str(venv / "bin" / "pip"), "install", "--no-index", "--find-links", str(candidate / "wheelhouse"),
-          "--requirement", str(candidate / "requirements-platform.freeze.txt")], cwd=candidate,
-         env=os.environ.copy(), timeout=600, stage_code="candidate_artifact", reason_code="offline_wheel_install_failed")
+        venv = root / "venv"
+        _run(
+            [sys.executable, "-m", "venv", str(venv)], cwd=candidate,
+            env=os.environ.copy(), timeout=60, stage_code="candidate_artifact", reason_code="venv_create_failed",
+        )
+        _run([str(venv / "bin" / "pip"), "install", "--no-index", "--find-links", str(candidate / "wheelhouse"),
+              "--requirement", str(candidate / "requirements-platform.freeze.txt")], cwd=candidate,
+             env=os.environ.copy(), timeout=600, stage_code="candidate_artifact", reason_code="offline_wheel_install_failed")
+    except BaseException as exc:
+        outcome = _remove_candidate_workspace(root, expected_identity=root_identity)
+        if outcome is not None:
+            _mark_candidate_cleanup_failure(exc, "workspace", outcome)
+        raise
 
     test_password = "candidate-ci-only-password"
     db_url = _candidate_test_database_url(test_password)
@@ -2534,26 +2815,26 @@ def run_acceptance(
         )
         raise primary_error from exc
     finally:
-        cleanup_errors: list[str] = []
+        cleanup_failures: list[tuple[str, str]] = []
         candidate_process_groups_empty = True
         if gateway:
             try:
                 gateway.shutdown()
             except Exception:
-                cleanup_errors.append("candidate gateway shutdown failed")
+                cleanup_failures.append(("gateway", "shutdown_failed"))
             try:
                 gateway.server_close()
             except Exception:
-                cleanup_errors.append("candidate gateway socket close failed")
+                cleanup_failures.append(("gateway", "close_failed"))
         if gateway_thread is not None:
             try:
                 gateway_thread.join(timeout=5)
             except Exception:
                 candidate_process_groups_empty = False
-                cleanup_errors.append("candidate gateway thread cleanup failed")
+                cleanup_failures.append(("gateway_thread", "join_failed"))
             if gateway_thread.is_alive():
                 candidate_process_groups_empty = False
-                cleanup_errors.append("candidate gateway thread did not exit")
+                cleanup_failures.append(("gateway_thread", "not_empty"))
         for process in reversed(processes):
             try:
                 process_group_empty = _terminate_candidate_process_group(process, wait_timeout=10)
@@ -2561,7 +2842,7 @@ def run_acceptance(
                 process_group_empty = False
             if not process_group_empty:
                 candidate_process_groups_empty = False
-                cleanup_errors.append("candidate service process group did not exit")
+                cleanup_failures.append(("candidate_processes", "not_empty"))
         all_candidate_processes_empty = candidate_process_groups_empty and browser_process_state["process_group_empty"]
         if fixture_setup_started and not fixture_cleanup_complete:
             if all_candidate_processes_empty and receipt_path.exists():
@@ -2571,16 +2852,16 @@ def run_acceptance(
                          stage_code="public_fixture", reason_code="fixture_setup_failed")
                     fixture_cleanup_complete = True
                 except Exception:
-                    cleanup_errors.append("fixture cleanup could not prove absence")
+                    cleanup_failures.append(("fixture", "cleanup_failed"))
             else:
-                cleanup_errors.append("fixture cleanup deferred until candidate process groups exit")
+                cleanup_failures.append(("fixture", "deferred"))
         if all_candidate_processes_empty:
             try:
                 session_path.unlink()
             except FileNotFoundError:
                 pass
             except OSError:
-                cleanup_errors.append("candidate session secret cleanup failed")
+                cleanup_failures.append(("session", "unlink_failed"))
         if hosts_original is not None and all_candidate_processes_empty:
             try:
                 _sudo_python(
@@ -2589,7 +2870,7 @@ def run_acceptance(
                     "os.chmod(t, 0o644); os.chown(t, 0, 0); os.replace(t, p)", hosts_original
                 )
             except Exception:
-                cleanup_errors.append("candidate hosts alias restoration failed")
+                cleanup_failures.append(("hosts", "restore_failed"))
         if all_candidate_processes_empty:
             try:
                 subprocess.run(["sudo", "-n", "rm", "-f", "--", str(trusted_ca)], check=True, timeout=30,
@@ -2597,31 +2878,35 @@ def run_acceptance(
                 subprocess.run(["sudo", "-n", "update-ca-certificates"], check=True, timeout=30,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             except (OSError, subprocess.SubprocessError):
-                cleanup_errors.append("candidate CA cleanup failed")
+                cleanup_failures.append(("ca", "cleanup_failed"))
         if not browser_process_state["process_group_empty"]:
-            cleanup_errors.append("candidate browser processes did not exit; sandbox helper retained")
+            cleanup_failures.append(("browser_processes", "not_empty"))
         elif chromium_sandbox_installed:
             try:
                 _cleanup_candidate_chromium_sandbox(
                     run_id=run_id, role=args.role, runtime_token=chromium_sandbox_runtime_token
                 )
             except Exception:
-                cleanup_errors.append("candidate Chromium sandbox helper cleanup failed")
+                cleanup_failures.append(("chromium_sandbox", "cleanup_failed"))
         fixture_state_closed = not fixture_setup_started or fixture_cleanup_complete
         if all_candidate_processes_empty and fixture_state_closed:
-            if not _remove_candidate_workspace(root):
-                cleanup_errors.append("candidate acceptance workspace cleanup failed")
+            outcome = _remove_candidate_workspace(root, expected_identity=root_identity)
+            if outcome is not None:
+                cleanup_failures.append(("workspace", outcome))
         else:
-            cleanup_errors.append("candidate acceptance workspace retained until process and fixture cleanup are proven")
-        if cleanup_errors:
+            cleanup_failures.append(("workspace", "deferred"))
+        if cleanup_failures:
+            cleanup_component, cleanup_outcome = cleanup_failures[0]
             if primary_error is not None:
-                primary_error.cleanup_failed = True
+                _mark_candidate_cleanup_failure(primary_error, cleanup_component, cleanup_outcome)
             else:
-                raise CandidateError(
+                error = CandidateError(
                     "candidate acceptance cleanup failed",
                     stage_code="candidate_cleanup",
                     reason_code="cleanup_failed",
                 )
+                _mark_candidate_cleanup_failure(error, cleanup_component, cleanup_outcome)
+                raise error
     return {
         "receipt": receipt,
         "source_head": source_head,
@@ -2715,6 +3000,7 @@ def run_baseline_runtime_compatibility(args: argparse.Namespace) -> None:
             reason_code="migration_head_mismatch",
         )
     runtime_root: Path | None = None
+    runtime_root_identity: tuple[int, int, int] | None = None
     try:
         runner_temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
         proof_parent = args.runtime_proof_output.parent.resolve(strict=True)
@@ -2726,6 +3012,9 @@ def run_baseline_runtime_compatibility(args: argparse.Namespace) -> None:
                 reason_code="report_invalid",
             )
         runtime_root = Path(tempfile.mkdtemp(prefix=".candidate-baseline-runtime-work-", dir=runner_temp))
+        runtime_root_identity = _candidate_workspace_identity(runtime_root)
+        if runtime_root_identity is None:
+            raise OSError("baseline runtime workspace identity is invalid")
         os.chmod(runtime_root, 0o700)
     except CandidateError:
         raise
@@ -2735,8 +3024,10 @@ def run_baseline_runtime_compatibility(args: argparse.Namespace) -> None:
             stage_code="candidate_artifact",
             reason_code="artifact_staging_failed",
         )
-        if runtime_root is not None and not _remove_candidate_workspace(runtime_root):
-            error.cleanup_failed = True
+        if runtime_root is not None:
+            outcome = _remove_candidate_workspace(runtime_root, expected_identity=runtime_root_identity)
+            if outcome is not None:
+                _mark_candidate_cleanup_failure(error, "workspace", outcome)
         raise error from exc
     if runtime_root is None:
         raise CandidateError(
@@ -2754,8 +3045,9 @@ def run_baseline_runtime_compatibility(args: argparse.Namespace) -> None:
             stage_code="candidate_report",
             reason_code="report_invalid",
         )
-        if not _remove_candidate_workspace(runtime_root):
-            error.cleanup_failed = True
+        outcome = _remove_candidate_workspace(runtime_root, expected_identity=runtime_root_identity)
+        if outcome is not None:
+            _mark_candidate_cleanup_failure(error, "workspace", outcome)
         raise error
     postgres_service_id = os.environ.get("PLATFORM_CANDIDATE_POSTGRES_SERVICE_ID", "")
     try:
@@ -2768,8 +3060,9 @@ def run_baseline_runtime_compatibility(args: argparse.Namespace) -> None:
             "LC_ALL": "C.UTF-8",
         }
     except BaseException as exc:
-        if not _remove_candidate_workspace(runtime_root):
-            _mark_candidate_cleanup_failure(exc)
+        outcome = _remove_candidate_workspace(runtime_root, expected_identity=runtime_root_identity)
+        if outcome is not None:
+            _mark_candidate_cleanup_failure(exc, "workspace", outcome)
         raise
     candidate: Path | None = None
     candidate_venv: Path | None = None
@@ -2936,15 +3229,18 @@ def run_baseline_runtime_compatibility(args: argparse.Namespace) -> None:
         primary_error = exc
         raise
     finally:
-        if not _remove_candidate_workspace(runtime_root):
+        outcome = _remove_candidate_workspace(runtime_root, expected_identity=runtime_root_identity)
+        if outcome is not None:
             if primary_error is not None:
-                _mark_candidate_cleanup_failure(primary_error)
+                _mark_candidate_cleanup_failure(primary_error, "workspace", outcome)
             else:
-                raise CandidateError(
+                error = CandidateError(
                     "baseline runtime compatibility workspace cleanup failed",
                     stage_code="candidate_cleanup",
                     reason_code="cleanup_failed",
                 )
+                _mark_candidate_cleanup_failure(error, "workspace", outcome)
+                raise error
 
 
 def main() -> int:
