@@ -2644,26 +2644,49 @@ class CandidateWorkflowContractTests(unittest.TestCase):
                         return index
             self.fail("candidate fixture insertion statement is missing")
 
-        user_add_index = direct_add_index(
-            lambda argument: isinstance(argument, ast.Name) and argument.id == "user"
+        user_insert_index = next(
+            index
+            for index, statement in enumerate(role_loop.body)
+            if any(
+                isinstance(call, ast.Call)
+                and isinstance(call.func, ast.Attribute)
+                and isinstance(call.func.value, ast.Name)
+                and call.func.value.id == "session"
+                and call.func.attr == "execute"
+                and any(
+                    isinstance(nested, ast.Name)
+                    and nested.id == "_candidate_user_insert_values"
+                    for nested in ast.walk(call)
+                )
+                for call in ast.walk(statement)
+            )
         )
-        flush_index = user_add_index + 1
-        self.assertLess(flush_index, len(role_loop.body))
-        flush_statement = role_loop.body[flush_index]
-        self.assertIsInstance(flush_statement, ast.Expr)
-        self.assertIsInstance(flush_statement.value, ast.Await)
-        flush_call = flush_statement.value.value
-        self.assertIsInstance(flush_call, ast.Call)
-        self.assertIsInstance(flush_call.func, ast.Attribute)
-        self.assertIsInstance(flush_call.func.value, ast.Name)
-        self.assertEqual((flush_call.func.value.id, flush_call.func.attr), ("session", "flush"))
+        user_insert_call = next(
+            call
+            for call in ast.walk(role_loop.body[user_insert_index])
+            if isinstance(call, ast.Call)
+            and isinstance(call.func, ast.Attribute)
+            and isinstance(call.func.value, ast.Name)
+            and call.func.value.id == "session"
+            and call.func.attr == "execute"
+        )
+        self.assertEqual(len(user_insert_call.args), 1)
+        values_call = user_insert_call.args[0]
+        self.assertIsInstance(values_call, ast.Call)
+        self.assertIsInstance(values_call.func, ast.Attribute)
+        self.assertEqual(values_call.func.attr, "values")
+        insert_call = values_call.func.value
+        self.assertIsInstance(insert_call, ast.Call)
+        self.assertIsInstance(insert_call.func, ast.Name)
+        self.assertEqual(insert_call.func.id, "insert")
+        self.assertEqual(ast.unparse(insert_call.args[0]), "User.__table__")
         for dependent_model in ("PlayerProfile", "DeadlockProfile", "UserSession"):
             dependent_add_index = direct_add_index(
                 lambda argument, model=dependent_model: isinstance(argument, ast.Call)
                 and isinstance(argument.func, ast.Name)
                 and argument.func.id == model
             )
-            self.assertGreater(dependent_add_index, flush_index)
+            self.assertGreater(dependent_add_index, user_insert_index)
         prepare_stages = {
             node.args[0].value
             for node in ast.walk(prepare_function)

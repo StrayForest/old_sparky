@@ -961,6 +961,31 @@ def _candidate_database_url() -> str:
     return raw
 
 
+def _candidate_user_insert_values(
+    *,
+    user_id: str,
+    email: str,
+    display_name: str,
+    email_verified_at: datetime,
+) -> dict[str, object]:
+    """Return only columns shared by the baseline and candidate User schemas.
+
+    The baseline acceptance harness comes from the target checkout while its
+    database is still at the active release's Alembic head. Keep this INSERT
+    independent of ORM columns introduced after that head.
+    """
+
+    return {
+        "id": user_id,
+        "email": email,
+        "display_name": display_name,
+        "status": "active",
+        "email_verified_at": email_verified_at,
+        "public_tournament_credits": 3,
+        "private_tournament_credits": 3,
+    }
+
+
 def _candidate_redis_url() -> str:
     raw = _required_env("PLATFORM_REDIS_URL")
     parsed = urlsplit(raw)
@@ -1082,7 +1107,7 @@ async def _verify_services(*, require_empty_redis: bool) -> tuple[dict[str, obje
 
 async def prepare(marker: str, receipt_path: Path) -> None:
     with _prepare_failure_stage("prepare_imports"):
-        from sqlalchemy import select
+        from sqlalchemy import insert, select
         from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
         from python_packages.platform_infra.models import DeadlockProfile, PlayerProfile, User, UserSession
         from python_packages.platform_infra.security import new_session_token, session_token_digest
@@ -1176,20 +1201,19 @@ async def prepare(marker: str, receipt_path: Path) -> None:
                 for index, role in enumerate(ROLES):
                     user_id = user_ids[index]
                     display_name = f"Candidate-{marker}-{role}"[:40]
-                    user = User(
-                        id=user_id,
-                        email=f"{email_prefix}{role}@{CANDIDATE_EMAIL_DOMAIN}",
-                        display_name=display_name,
-                        status="active",
-                        email_verified_at=datetime.now(UTC),
-                        public_tournament_credits=3,
-                        private_tournament_credits=3,
+                    await session.execute(
+                        insert(User.__table__).values(
+                            _candidate_user_insert_values(
+                                user_id=user_id,
+                                email=f"{email_prefix}{role}@{CANDIDATE_EMAIL_DOMAIN}",
+                                display_name=display_name,
+                                email_verified_at=datetime.now(UTC),
+                            )
+                        )
                     )
-                    session.add(user)
-                    # The models intentionally have no ORM relationships. Flush
-                    # each parent before queuing rows that reference its ID so
-                    # the unit of work cannot insert an FK child first.
-                    await session.flush()
+                    # The explicit parent INSERT is executed before queuing
+                    # rows that reference its ID, so no mapper-wide User flush
+                    # can target columns absent from the baseline schema.
                     session.add(PlayerProfile(user_id=user_id, display_name=display_name))
                     session.add(DeadlockProfile(
                         user_id=user_id,
