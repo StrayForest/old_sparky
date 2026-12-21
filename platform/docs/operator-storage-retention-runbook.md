@@ -150,12 +150,49 @@ the creation **P**, but do not require the old worktree's shared `origin/dev`
 to still equal **P** at later retirement. Recheck the exact registered path,
 captured root/admin/common identity, ownership and modes, `HEAD`, common
 directory and admin path. Require clean tracked/untracked status and a clean
-`git clean -ndx -z` dry run before removal. If the private dry-run inventory
-contains only exact, owner-verified regenerated caches (`platform/.ruff_cache`,
-`__pycache__` directories under `platform/`, or regular `*.tsbuildinfo`
-files), the authorized owner may remove only the exact reviewed cache paths
-with `git clean -fdx -- <exact-path>`, then repeat identity and dry-run checks.
-Any other ignored or user data is preserved and blocks removal.
+`git clean -ndx` dry run before removal. `git clean` has no `-z` option; do
+not use or document `git clean -ndx -z`. Capture status with
+`git status --porcelain=v1 -z --untracked-files=all` when a NUL-delimited
+machine-readable status is needed. The clean dry-run inventory is
+line-oriented and must be captured privately and reviewed without splitting
+or rewriting paths; ambiguous output blocks removal. If the private dry-run
+inventory contains only exact, owner-verified regenerated caches
+(`__pycache__` directories under `platform/` or regular `*.tsbuildinfo`
+files), the authorized owner may remove only the exact reviewed paths with
+`git clean -fdx -- <exact-path>`, then repeat identity and dry-run checks.
+Treat the exact repository-root `platform/.ruff_cache` separately: verify its
+real directory identity, owner, mode, non-symlink status, ignore rule and
+regenerated-only contents against a fresh private inventory. Preserve it when
+those checks do not prove the entire exact cache safe to discard. Do not treat
+the name alone as an allowance or clean a parent path or glob. Any other
+ignored or user data is preserved and blocks removal.
+
+For a legacy pre-JIT C29 worktree that has no creation-time **P** or admin
+receipt, do not infer ownership from its name, contents, branch, or mere Git
+registration. Retirement requires one unique, authorized owner record created
+before any inspection that can lead to deletion. Bind it to the exact operator
+decision/change ID, owner, canonical path, expected target SHA, and trusted
+historical evidence for both the root path/inode and the P archive or equivalent
+source attestation used to create this instance. Create this owner record
+before inspecting the candidate for retirement. Once authorized, record the
+current root, admin directory, common Git directory, `.git`, `commondir`, and
+backpointer identity fingerprints and file contents as expected values. If the
+historical binding cannot be established, or another owner/process may act on
+the instance, preserve it and escalate. Do not manufacture a creation receipt
+after the fact. No provisioning helper may be
+started against a legacy instance as part of retirement.
+
+Immediately before native removal, perform two complete, fresh verification
+rounds, with no intervening work or delay. Each round must independently
+reconfirm the unique owner record and exact registered path, current root/admin/
+common identities and ownership/modes, target `HEAD`, `.git`/`commondir`/
+backpointer fingerprints and their contents, registration uniqueness, clean
+tracked/untracked status, reviewed clean dry-run inventory, no process
+references, and no mount at or below either the root or admin path. The second
+round must obtain current values from the filesystem and Git again rather than
+reusing the first round's captured outputs. Any changed or unknown value aborts
+retirement. Do not use a helper, automated cleanup, force removal, or a bypass;
+do not reuse the path or admin record after retirement.
 
 Because C29 shares the repository's common Git directory, the strict
 single-worktree context check must remain blocked while C29 is registered. Do
@@ -188,7 +225,24 @@ COMMON_DIR_ID='<captured-device:inode:uid:mode:links>'
 C29_GIT_FILE_ID='<captured-device:inode:uid:mode:links>'
 C29_COMMONDIR_FILE_ID='<captured-device:inode:uid:mode:links>'
 C29_BACKPOINTER_FILE_ID='<captured-device:inode:uid:mode:links>'
+C29_COMMONDIR_CONTENT='<captured-commondir-file-content>'
+C29_BACKPOINTER_CONTENT='<captured-gitdir-file-content>'
 cd "$SOURCE_ROOT"
+umask 077
+private_inventory_files=()
+cleanup_private_inventory() {
+  local private_path
+  for private_path in "${private_inventory_files[@]}"; do
+    case "$private_path" in
+      /run/oldsparky-c29-clean.*|/run/oldsparky-c29-status.*|/run/oldsparky-c29-process.*|/run/oldsparky-c29-process-error.*)
+        /usr/bin/rm -f -- "$private_path"
+        ;;
+      *) return 1 ;;
+    esac
+  done
+}
+trap cleanup_private_inventory EXIT
+for verification_round in 1 2; do
 test "$(git -C "$C29_ROOT" rev-parse HEAD)" = "$TARGET_SHA"
 test "$(git -C "$C29_ROOT" rev-parse --path-format=absolute --git-common-dir)" = "$COMMON_DIR"
 test "$(git -C "$C29_ROOT" rev-parse --absolute-git-dir)" = "$C29_ADMIN"
@@ -204,21 +258,12 @@ test "$(/usr/bin/stat -c '%d:%i:%u:%a:%h' "$COMMON_DIR")" = "$COMMON_DIR_ID"
 test "$(/usr/bin/stat -c '%d:%i:%u:%a:%h' "$C29_ROOT/.git")" = "$C29_GIT_FILE_ID"
 test "$(/usr/bin/stat -c '%d:%i:%u:%a:%h' "$C29_ADMIN/commondir")" = "$C29_COMMONDIR_FILE_ID"
 test "$(/usr/bin/stat -c '%d:%i:%u:%a:%h' "$C29_ADMIN/gitdir")" = "$C29_BACKPOINTER_FILE_ID"
-test -z "$(git -C "$C29_ROOT" status --porcelain=v1 --untracked-files=all)"
-umask 077
-private_inventory_files=()
-cleanup_private_inventory() {
-  local private_path
-  for private_path in "${private_inventory_files[@]}"; do
-    case "$private_path" in
-      /run/oldsparky-c29-clean.*|/run/oldsparky-c29-process.*|/run/oldsparky-c29-process-error.*)
-        /usr/bin/rm -f -- "$private_path"
-        ;;
-      *) return 1 ;;
-    esac
-  done
-}
-trap cleanup_private_inventory EXIT
+test "$(<"$C29_ADMIN/commondir")" = "$C29_COMMONDIR_CONTENT"
+test "$(<"$C29_ADMIN/gitdir")" = "$C29_BACKPOINTER_CONTENT"
+status_inventory="$(mktemp /run/oldsparky-c29-status.XXXXXX)"
+private_inventory_files+=("$status_inventory")
+git -C "$C29_ROOT" status --porcelain=v1 -z --untracked-files=all > "$status_inventory"
+test ! -s "$status_inventory"
 cache_inventory="$(mktemp /run/oldsparky-c29-clean.XXXXXX)"
 private_inventory_files+=("$cache_inventory")
 git -C "$C29_ROOT" clean -ndx > "$cache_inventory"
@@ -263,6 +308,7 @@ if /usr/bin/findmnt -rn -o TARGET | /usr/bin/awk -v candidate="$C29_ROOT" -v adm
 else
   exit 1
 fi
+done
 git -C "$SOURCE_ROOT" worktree remove "$C29_ROOT"
 ```
 

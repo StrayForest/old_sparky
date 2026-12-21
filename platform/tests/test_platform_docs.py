@@ -76,6 +76,57 @@ class PlatformDocsTests(unittest.TestCase):
 
         self.assertIn("guide.md: missing local link target: missing.md", issues)
 
+    def test_local_fragments_resolve_headings_duplicates_unicode_and_html_anchors(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_dir:
+            root = Path(temporary_dir)
+            (root / "README.md").write_text(
+                "# Docs\n\n"
+                "[Unicode](#caf%C3%A9-guide) [duplicate](#repeat-1) "
+                "[named anchor](guide.md#named-anchor) "
+                "[id anchor](guide.md#id-anchor)\n\n"
+                "## Café guide\n\n## Repeat\n\n## Repeat\n",
+                encoding="utf-8",
+            )
+            (root / "guide.md").write_text(
+                '# Guide\n\n<a name="named-anchor"></a>\n<div id="id-anchor"></div>\n',
+                encoding="utf-8",
+            )
+
+            issues = MODULE.collect_issues(root)
+
+        self.assertEqual(issues, [])
+
+    def test_missing_local_fragments_are_reported_for_same_and_other_documents(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_dir:
+            root = Path(temporary_dir)
+            (root / "README.md").write_text(
+                "# Docs\n\n[same](#absent) [other](guide.md#missing)\n"
+                "[invalid anchor](#x)\n<div name='x'></div>\n",
+                encoding="utf-8",
+            )
+            (root / "guide.md").write_text("# Guide\n", encoding="utf-8")
+
+            issues = MODULE.collect_issues(root)
+
+        self.assertIn("README.md: missing local link fragment: #absent", issues)
+        self.assertIn("README.md: missing local link fragment: guide.md#missing", issues)
+        self.assertIn("README.md: missing local link fragment: #x", issues)
+
+    def test_fragment_links_in_fenced_or_inline_code_are_ignored(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_dir:
+            root = Path(temporary_dir)
+            (root / "README.md").write_text(
+                "# Docs\n\n"
+                "Example: `[inline](#missing)`\n\n"
+                "~~~markdown\n[code](guide.md#missing)\n~~~\n",
+                encoding="utf-8",
+            )
+            (root / "guide.md").write_text("# Guide\n", encoding="utf-8")
+
+            issues = MODULE.collect_issues(root)
+
+        self.assertFalse(any("missing local link fragment" in issue for issue in issues))
+
     def test_malformed_gh_api_substitution_is_reported_by_docs_gate(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_dir:
             root = Path(temporary_dir)

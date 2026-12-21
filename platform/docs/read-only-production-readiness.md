@@ -196,6 +196,142 @@ The collector rechecks release pointers, service identities, locks, plans and
 maintenance state immediately before returning `status=ready`; these checks
 form a bounded observation, not an atomic snapshot.
 
+## Unresolved transport: bounded state projection
+
+When the active-release verifier returns `active_release_gate_projection_binding_invalid`, it does not identify whether the gate is closed or the candidate binding differs. The following root-shell reader provides a bounded observation for this exact ambiguity. Bind its run, attempt, source and slug only from the authenticated deploy-input artifact; invoke it with the fixed production app path shown. It does not acquire locks, write files, read receipt contents, call services or authorize recovery.
+
+```bash
+sudo -n /usr/bin/python3.12 -I -B - \
+  /opt/oldsparky/platform "$DEPLOY_RUN_ID" "$DEPLOY_RUN_ATTEMPT" \
+  "$SOURCE_SHA" "$RELEASE_SLUG" <<'PY'
+import json, os, re, stat, sys
+from pathlib import Path
+
+MAX_BYTES = 65536
+TX_KEYS = set("operation_id version operation phase app_dir current_before previous_before candidate_release shared_venv peer snapshot transition shared_before peer_before current_before_identity previous_before_identity candidate_identity remove_env_on_recovery service_state_before service_enabled_before quiesced_services timer_active_before timer_enabled_before systemd_state_before profile_access_cache_purge_proof candidate_source_sha candidate_artifact_sha256 candidate_ci_receipt_sha256 baseline_ci_receipt_sha256 baseline_compatibility_receipt_sha256 public_gate_operation_id public_gate_receipt_sha256 public_gate_quiesce_sha256 public_gate_stage_receipt_sha256 candidate_host_receipt_sha256 public_gate_target_release public_gate_target_source_sha public_gate_target_artifact_sha256 public_gate_target_ci_receipt_sha256 public_gate_target_ci_receipt_path public_gate_prior_open_receipt_sha256 forward_install_journal_sha256 recovery_authorized_from_phase".split())
+SLUG = re.compile(r"gha-[1-9][0-9]{0,31}-[1-9][0-9]{0,31}-[0-9a-f]{12}\Z")
+HEX40 = re.compile(r"[0-9a-f]{40}\Z")
+OPID = re.compile(r"[0-9a-f]{32}\Z")
+
+def require(ok):
+    if not ok:
+        raise ValueError
+
+def metadata(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
+            info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+def directory(path):
+    info = path.lstat()
+    safe_mode = not info.st_mode & 0o022
+    if path == Path("/tmp"):
+        safe_mode = bool(info.st_mode & stat.S_ISVTX)
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and safe_mode)
+    return info
+
+def pairs(items):
+    result = {}
+    for key, value in items:
+        require(key not in result)
+        result[key] = value
+    return result
+
+def reject_constant(_value):
+    raise ValueError
+
+def private_json(path):
+    before = path.lstat()
+    require(stat.S_ISREG(before.st_mode) and before.st_uid == 0
+            and stat.S_IMODE(before.st_mode) == 0o600 and before.st_nlink == 1
+            and 0 < before.st_size <= MAX_BYTES)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        opened = os.fstat(fd)
+        require(metadata(before) == metadata(opened))
+        chunks, total = [], 0
+        while True:
+            chunk = os.read(fd, min(8192, MAX_BYTES + 1 - total))
+            if not chunk:
+                break
+            total += len(chunk)
+            require(total <= MAX_BYTES)
+            chunks.append(chunk)
+        after = os.fstat(fd)
+        named = path.lstat()
+        require(metadata(before) == metadata(after) == metadata(named))
+    finally:
+        os.close(fd)
+    value = json.loads(b"".join(chunks).decode("utf-8"), object_pairs_hook=pairs,
+                       parse_constant=reject_constant)
+    require(isinstance(value, dict))
+    return value, metadata(before)
+
+def pointer(app, releases, name):
+    path = app / name
+    info = path.lstat()
+    require(stat.S_ISLNK(info.st_mode) and info.st_uid == 0)
+    raw_target = os.readlink(path)
+    target = Path(raw_target)
+    require(target.is_absolute() and target.parent == releases and SLUG.fullmatch(target.name))
+    resolved = path.resolve(strict=True)
+    target_info = resolved.lstat()
+    require(resolved == target and stat.S_ISDIR(target_info.st_mode)
+            and target_info.st_uid == 0)
+    return target.name, metadata(info)
+
+def sample(app, shared, releases, run, attempt, source, slug):
+    tx, tx_meta = private_json(shared / ".release-operation.json")
+    gate, gate_meta = private_json(shared / ".release-public-gate.json")
+    require(set(tx) <= TX_KEYS and tx.get("version") == 3 and tx.get("app_dir") == str(app))
+    require(tx.get("operation") == "install" and tx.get("phase") == "host-smoke-passed")
+    require(tx.get("candidate_source_sha") == source and tx.get("candidate_release") == str(releases / slug))
+    opid = tx.get("operation_id")
+    gate_id = tx.get("public_gate_operation_id")
+    require(isinstance(opid, str) and OPID.fullmatch(opid)
+            and isinstance(gate_id, str) and OPID.fullmatch(gate_id))
+    baseline = tx.get("current_before")
+    require(isinstance(baseline, str))
+    baseline_path = Path(baseline)
+    require(baseline_path.is_absolute() and baseline_path.parent == releases
+            and SLUG.fullmatch(baseline_path.name))
+    require(gate.get("schema_version") == 2 and gate.get("state") == "closed"
+            and gate.get("operation") == "install" and gate.get("operation_id") == gate_id
+            and gate.get("app_dir") == str(app)
+            and gate.get("candidate_source_sha") == source
+            and gate.get("candidate_release") == str(releases / slug)
+            and gate.get("current_before") == baseline
+            and gate.get("previous_before") == tx.get("previous_before"))
+    current, current_meta = pointer(app, releases, "current")
+    previous, previous_meta = pointer(app, releases, "previous")
+    require(current == slug and previous == baseline_path.name)
+    return ((tx_meta, gate_meta, current_meta, previous_meta),
+            (opid, gate_id, current, previous))
+
+try:
+    app = Path(sys.argv[1])
+    run, attempt, source, slug = sys.argv[2:6]
+    require(app.is_absolute() and app == Path(os.path.abspath(app)) and len(sys.argv) == 6
+            and HEX40.fullmatch(source) and re.fullmatch(r"[1-9][0-9]{0,31}", run)
+            and re.fullmatch(r"[1-9][0-9]{0,31}", attempt)
+            and slug == f"gha-{run}-{attempt}-{source[:12]}" and SLUG.fullmatch(slug))
+    for parent in (*app.parents, app):
+        directory(parent)
+    shared, releases = app / "shared", app / "releases"
+    directory(shared)
+    directory(releases)
+    first = sample(app, shared, releases, run, attempt, source, slug)
+    second = sample(app, shared, releases, run, attempt, source, slug)
+    require(first == second)
+    (opid, _gate_id, current, previous) = first[1]
+    print(f"RELEASE_STATE_PROJECTION status=observed run={run} attempt={attempt} source_sha={source} release_slug={slug} operation_id={opid} phase=host-smoke-passed gate=closed gate_binding=matched current={current} previous={previous}")
+except Exception:
+    print("RELEASE_STATE_PROJECTION status=blocked reason=invalid_or_changed_state")
+    raise SystemExit(2)
+PY
+```
+
+Accept only the single `status=observed` line. The production path requires every parent to be root-owned and non-writable; root-owned sticky `/tmp` is recognized only so synthetic fixtures can run under task scratch. The reader checks singly-linked `0600` JSON leaves with duplicate-key rejection and stable inode metadata, the closed transaction key/version set, gate-operation binding, and exact current/previous symlink targets twice. Any failure prints only `status=blocked`; do not inspect raw JSON or call `platform_release_transaction.py status`. This projection is non-atomic and non-authoritative: it cannot prove receipt schemas, absence of a racing writer, or deployment success. It never authorizes `--resume`; the pinned high-level resume must re-read receipts and validate all predicates under its canonical lock.
+
 ## Post-deployment active-release verification
 
 Use this once when automatic deployment reconciliation was ineligible or

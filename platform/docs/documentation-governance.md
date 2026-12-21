@@ -101,11 +101,14 @@ tools/platform_run_quiet.sh "Platform verification contract gate" -- .venv_platf
 git diff --check
 ```
 
-The docs gate checks document shape, repository-local links, project skill
-metadata and closed command-option rules in fenced Bash snippets. It parses
-those snippets without executing them. It does not infer semantic consistency
-between changed code and its owner documents; reviewers verify that relationship
-using the source-of-truth map and the change handoff. For a newly created skill, also run the system skill creator's
+The docs gate checks document shape, repository-local Markdown links and
+fragments, project skill metadata, and closed command-option rules in fenced
+Bash snippets. Local fragments resolve against Markdown headings and explicit
+HTML `id` attributes or named `<a>` anchors. The checker ignores links inside
+fenced and inline code examples and parses Bash snippets without executing
+them. Reviewers use the source-of-truth map and change handoff to verify that
+the owner documents accurately describe the changed code. For a newly
+created skill, also run the system skill creator's
 `quick_validate.py` when available. A local gate blocked by a missing safe
 dependency is not a pass; report it as `LOCAL GATE BLOCKED`.
 

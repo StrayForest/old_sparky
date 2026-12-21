@@ -19,5 +19,5 @@
 
 ## Verification
 
-- UI changes: `../../tools/platform_web_npm.sh run build`.
-- UI plus API contract changes: also run `.venv_platform/bin/python -m unittest discover -s tests` from `platform/`.
+- From `platform/`, run `tools/platform_verify.py impact --changed-path <repo-relative-path>` and complete every owner gate it selects. UI changes use `web-quality`; UI/API contract changes also use `backend` when selected and `web-hermetic` when the affected paths require it. Do not replace canonical gates with raw test discovery or direct build commands.
+- Run task-local builds, browser and test commands through `platform/tools/platform_task_scratch.py` as described in `platform/docs/agent-token-efficiency.md`. Configure generated output under `$TASK_OUTPUT_DIR`; keep the installed app venv and shared host state untouched.

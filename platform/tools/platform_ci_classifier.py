@@ -356,6 +356,7 @@ ORCHESTRATOR_CONTROL_PLANE_GUIDANCE_FILES = frozenset(
         ".codex/agents/platform-qa-reviewer.toml",
         ".codex/agents/release-safety-reviewer.toml",
         ".codex/config.toml",
+        ".codex/orchestrator-policy.toml",
     }
 )
 ORCHESTRATOR_CONTROL_PLANE_TOOL_FILES = frozenset(
@@ -364,9 +365,15 @@ ORCHESTRATOR_CONTROL_PLANE_TOOL_FILES = frozenset(
         "platform/tools/platform_verify.py",
         "platform/tools/platform_orchestrator.py",
         "platform/tools/platform_orchestrator_branches.py",
+        "platform/tools/platform_orchestrator_metrics.py",
+        "platform/tools/platform_orchestrator_policy.py",
+        "platform/tools/platform_orchestrator_state.py",
         "platform/tools/platform_orchestrator_tasks.py",
         "platform/tests/test_platform_orchestrator.py",
         "platform/tests/test_platform_orchestrator_branches.py",
+        "platform/tests/test_platform_orchestrator_metrics.py",
+        "platform/tests/test_platform_orchestrator_policy.py",
+        "platform/tests/test_platform_orchestrator_state.py",
         "platform/tests/test_platform_orchestrator_tasks.py",
         "platform/tests/test_platform_verification_contract.py",
     }

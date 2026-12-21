@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import argparse
+import html
+from html.parser import HTMLParser
 from pathlib import Path
 import re
 import shlex
@@ -14,6 +16,9 @@ DOCS_ROOT = PLATFORM_ROOT / "docs"
 REPO_ROOT = PLATFORM_ROOT.parent
 SKILLS_ROOT = REPO_ROOT / ".agents" / "skills"
 MARKDOWN_LINK = re.compile(r"(?<!!)\[[^]]+\]\(([^)]+)\)")
+FENCE_OPEN = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
+FENCE_CLOSE = re.compile(r"^\s*(`{3,}|~{3,})\s*$")
+ATX_HEADING = re.compile(r"^ {0,3}#{1,6}(?:[ \t]+|$)(.*?)\s*#*\s*$")
 SKILL_NAME = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 MAX_DOCUMENT_LINES = 600
 MAX_SKILL_LINES = 500
@@ -29,15 +34,109 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def _local_target(source: Path, raw_target: str) -> Path | None:
+def _local_link(source: Path, raw_target: str) -> tuple[Path, str | None] | None:
     target = raw_target.strip().strip("<>")
     parsed = urlsplit(target)
-    if parsed.scheme or target.startswith("#"):
+    if parsed.scheme or parsed.netloc:
         return None
     path = unquote(parsed.path)
-    if not path:
-        return None
-    return (source.parent / path).resolve()
+    destination = source if not path else (source.parent / path).resolve()
+    fragment = unquote(parsed.fragment) or None
+    return destination, fragment
+
+
+def markdown_without_fences(markdown: str) -> str:
+    """Keep document prose while blanking fenced code, preserving line numbers."""
+    output: list[str] = []
+    fence_char: str | None = None
+    fence_length = 0
+    for line in markdown.splitlines():
+        if fence_char is None:
+            opening = FENCE_OPEN.match(line)
+            if opening is not None:
+                fence_char = opening.group(1)[0]
+                fence_length = len(opening.group(1))
+                output.append("")
+                continue
+            output.append(line)
+            continue
+        closing = FENCE_CLOSE.match(line)
+        if (closing is not None and closing.group(1)[0] == fence_char
+                and len(closing.group(1)) >= fence_length):
+            fence_char = None
+            fence_length = 0
+        output.append("")
+    return "\n".join(output)
+
+
+def markdown_links(markdown: str) -> list[str]:
+    """Return inline links outside fenced and inline code examples."""
+    prose = markdown_without_fences(markdown)
+    links: list[str] = []
+    for match in MARKDOWN_LINK.finditer(prose):
+        prefix = prose[:match.start()]
+        ticks = re.findall(r"(?<!\\)`+", prefix)
+        if len(ticks) % 2:
+            continue
+        links.append(match.group(1))
+    return links
+
+
+def _heading_text_for_slug(heading: str) -> str:
+    heading = re.sub(r"!\[([^]]*)\]\([^)]*\)", r"\1", heading)
+    heading = re.sub(r"\[([^]]+)\]\([^)]*\)", r"\1", heading)
+    heading = re.sub(r"<[^>]*>", "", heading)
+    heading = re.sub(r"(`+)(.*?)\1", r"\2", heading)
+    heading = html.unescape(heading)
+    return heading.strip().lower()
+
+
+class _AnchorParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.anchors: set[str] = set()
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        for key, value in attrs:
+            if value and (key == "id" or (tag == "a" and key == "name")):
+                self.anchors.add(value)
+
+
+def markdown_anchors(markdown: str) -> set[str]:
+    """Collect GitHub-style ATX heading slugs and explicit HTML anchors."""
+    prose = markdown_without_fences(markdown)
+    parser = _AnchorParser()
+    parser.feed(prose)
+    parser.close()
+    anchors = parser.anchors
+    used_slugs: dict[str, int] = {}
+    for line in prose.splitlines():
+        heading = ATX_HEADING.match(line)
+        if heading is None:
+            continue
+        label = _heading_text_for_slug(heading.group(1))
+        slug = re.sub(r"[^\w -]", "", label, flags=re.UNICODE)
+        slug = re.sub(r"\s", "-", slug).strip("-")
+        occurrence = used_slugs.get(slug, 0)
+        used_slugs[slug] = occurrence + 1
+        anchors.add(slug if occurrence == 0 else f"{slug}-{occurrence}")
+    return anchors
+
+
+def _local_target_issue(target: Path, fragment: str | None, raw_target: str,
+                        label: str, allowed_link_root: Path) -> list[str]:
+    try:
+        target.relative_to(allowed_link_root)
+    except ValueError:
+        return [f"{label}: local link escapes repository docs scope: {raw_target}"]
+    if not target.exists():
+        return [f"{label}: missing local link target: {raw_target}"]
+    if fragment is None or target.suffix.lower() != ".md":
+        return []
+    anchors = markdown_anchors(target.read_text(encoding="utf-8"))
+    if fragment not in anchors:
+        return [f"{label}: missing local link fragment: {raw_target}"]
+    return []
 
 
 def bash_fenced_blocks(markdown: str) -> list[str]:
@@ -216,17 +315,22 @@ def _check_skill(skill: Path, skills_root: Path) -> list[str]:
         issues.append(f"{label}: {len(lines)} lines exceeds the {MAX_SKILL_LINES}-line limit")
     if len(lines) <= 3 or not any(line.startswith("# ") for line in lines[3:]):
         issues.append(f"{label}: body must contain a heading after frontmatter")
-    for raw_target in MARKDOWN_LINK.findall(skill.read_text(encoding="utf-8")):
-        target = _local_target(skill, raw_target)
-        if target is None:
+    for raw_target in markdown_links(skill.read_text(encoding="utf-8")):
+        local_link = _local_link(skill, raw_target)
+        if local_link is None:
             continue
+        target, fragment = local_link
+        skill_root = skill.parent.resolve()
         try:
-            target.relative_to(skill.parent.resolve())
+            target.relative_to(skill_root)
         except ValueError:
             issues.append(f"{label}: local link escapes skill directory: {raw_target}")
             continue
         if not target.exists():
             issues.append(f"{label}: missing local link target: {raw_target}")
+        elif fragment is not None and target.suffix.lower() == ".md":
+            if fragment not in markdown_anchors(target.read_text(encoding="utf-8")):
+                issues.append(f"{label}: missing local link fragment: {raw_target}")
 
     interface = skill.parent / "agents" / "openai.yaml"
     if interface.is_file() and name:
@@ -275,17 +379,14 @@ def collect_issues(docs_root: Path) -> list[str]:
             issues.append(
                 f"{relative}: {len(lines)} lines exceeds the {MAX_DOCUMENT_LINES}-line limit"
             )
-        for raw_target in MARKDOWN_LINK.findall(text):
-            target = _local_target(document, raw_target)
-            if target is None:
+        for raw_target in markdown_links(text):
+            local_link = _local_link(document, raw_target)
+            if local_link is None:
                 continue
-            try:
-                target.relative_to(allowed_link_root)
-            except ValueError:
-                issues.append(f"{relative}: local link escapes repository docs scope: {raw_target}")
-                continue
-            if not target.exists():
-                issues.append(f"{relative}: missing local link target: {raw_target}")
+            target, fragment = local_link
+            issues.extend(
+                _local_target_issue(target, fragment, raw_target, str(relative), allowed_link_root)
+            )
 
         for block_number, block in enumerate(bash_fenced_blocks(text), 1):
             try:
