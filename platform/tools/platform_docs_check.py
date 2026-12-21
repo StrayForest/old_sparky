@@ -302,7 +302,18 @@ def collect_issues(docs_root: Path) -> list[str]:
     for document in documents:
         if document.parent == root and document != index and document.name not in indexed_top_level:
             issues.append(f"README.md: top-level document is not indexed: {document.name}")
-    return issues + _check_skills()
+    issues.extend(_check_skills())
+    # Keep orchestrator role/skill/ownership contracts on the canonical docs
+    # gate.  The module is repository-local and has no optional dependencies.
+    try:
+        if str(PLATFORM_ROOT) not in sys.path:
+            sys.path.insert(0, str(PLATFORM_ROOT))
+        from tools.platform_orchestrator import check_contracts
+
+        issues.extend(check_contracts(REPO_ROOT))
+    except Exception as exc:
+        issues.append(f"orchestrator contract check failed: {type(exc).__name__}: {exc}")
+    return issues
 
 
 def main() -> int:

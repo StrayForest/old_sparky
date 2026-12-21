@@ -703,6 +703,9 @@ _IMPACT_SOURCE_ROUTES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("platform/tools/platform_test_runner.py", ("verification-contract", "backend-tool-contract", "backend-privileged")),
     ("platform/tools/platform_ci_classifier.py", ("verification-contract", "backend-tool-contract")),
     ("platform/tools/platform_production_classifier_artifact.py", ("verification-contract", "backend-tool-contract")),
+    ("platform/tools/platform_orchestrator.py", ("backend-tool-contract",)),
+    ("platform/tools/platform_orchestrator_tasks.py", ("backend-tool-contract",)),
+    ("platform/tools/platform_orchestrator_branches.py", ("backend-tool-contract",)),
     (".github/workflows/platform-security.yml", ("verification-contract", "backend-tool-contract", "backend-privileged")),
     (".github/workflows/platform-live-launch.yml", ("backend-privileged", "backend-tool-contract")),
     (".github/workflows/platform-live-user-qa.yml", ("backend-privileged", "backend-tool-contract")),
@@ -884,6 +887,13 @@ def impact_plan(changed_paths: Sequence[str]) -> dict[str, object]:
             selected_modules.add("test_platform_ci_classifier")
         if path.endswith("platform_production_classifier_artifact.py"):
             selected_modules.add("test_platform_ci_classifier")
+        orchestrator_test_modules = {
+            "platform/tools/platform_orchestrator.py": "test_platform_orchestrator",
+            "platform/tools/platform_orchestrator_tasks.py": "test_platform_orchestrator_tasks",
+            "platform/tools/platform_orchestrator_branches.py": "test_platform_orchestrator_branches",
+        }
+        if path in orchestrator_test_modules:
+            selected_modules.add(orchestrator_test_modules[path])
         if path == "platform/tools/platform_early_change_checks.py":
             selected_modules.add("test_platform_backend_test_catalog")
         if path.endswith("platform-production-external-load.yml"):

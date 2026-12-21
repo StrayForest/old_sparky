@@ -676,6 +676,42 @@ def _is_out_of_scope(path: str) -> bool:
     return path in OUT_OF_SCOPE_EXACT or path.startswith(OUT_OF_SCOPE_PREFIXES)
 
 
+def _is_project_guidance_path(path: str) -> bool:
+    """Match known guidance file shapes without swallowing unknown paths."""
+
+    if (
+        path in PROJECT_GUIDANCE_FILES
+        or path in PROJECT_GUIDANCE_RUNTIME_FILES
+        or path == "AGENTS.md"
+        or path.endswith("/AGENTS.md")
+        or path == ".codex/config.toml"
+    ):
+        return True
+    parts = path.split("/")
+    if (
+        len(parts) == 3
+        and parts[:2] == [".codex", "agents"]
+        and re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*\.toml", parts[2])
+    ):
+        return True
+    if len(parts) == 4 and parts[:2] == [".agents", "skills"]:
+        skill_name, filename = parts[2:]
+        if (
+            re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", skill_name)
+            and filename == "SKILL.md"
+        ):
+            return True
+    if len(parts) == 5 and parts[:2] == [".agents", "skills"]:
+        skill_name, directory, filename = parts[2:]
+        if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", skill_name):
+            return False
+        if directory == "agents" and filename == "openai.yaml":
+            return True
+        if directory == "references" and filename.endswith(".md"):
+            return True
+    return False
+
+
 def route_files_without_root_guide(files: Sequence[str]) -> list[str]:
     """Ignore only root AGENTS.md when another route path is present."""
 
@@ -688,12 +724,12 @@ def route_files_with_project_guidance_companions(files: Sequence[str]) -> list[s
     """Remove only exact project guidance files beside a recognized full route."""
 
     route_files = route_files_without_root_guide(files)
-    guidance_files = PROJECT_GUIDANCE_FILES | PROJECT_GUIDANCE_RUNTIME_FILES
-    companions = [path for path in route_files if path in guidance_files]
+    established_guidance = PROJECT_GUIDANCE_FILES | PROJECT_GUIDANCE_RUNTIME_FILES
+    companions = [path for path in route_files if path in established_guidance]
     if not companions:
         return route_files
 
-    remaining = [path for path in route_files if path not in guidance_files]
+    remaining = [path for path in route_files if path not in established_guidance]
     if not remaining:
         return route_files
 
@@ -825,7 +861,7 @@ def _is_project_guidance_only(files: Sequence[str]) -> bool:
 
     files = route_files_without_root_guide(files)
     return bool(
-        any(path in PROJECT_GUIDANCE_FILES for path in files)
+        any(_is_project_guidance_path(path) for path in files)
         and not any(path in PROJECT_GUIDANCE_RUNTIME_FILES for path in files)
         and not (
             _is_recovery_bootstrap_only(files)
@@ -833,7 +869,7 @@ def _is_project_guidance_only(files: Sequence[str]) -> bool:
             or _is_storage_operations_only(files)
         )
         and all(
-            path in PROJECT_GUIDANCE_FILES or path.startswith(DOCS_PREFIX)
+            _is_project_guidance_path(path) or path.startswith(DOCS_PREFIX)
             for path in files
         )
     )
@@ -843,10 +879,9 @@ def _is_project_guidance_runtime_only(files: Sequence[str]) -> bool:
     """Return whether runtime-sensitive project guidance and docs form an exact route."""
 
     files = route_files_without_root_guide(files)
-    allowed = PROJECT_GUIDANCE_FILES | PROJECT_GUIDANCE_RUNTIME_FILES
     return bool(
         any(path in PROJECT_GUIDANCE_RUNTIME_FILES for path in files)
-        and all(path in allowed or path.startswith(DOCS_PREFIX) for path in files)
+        and all(_is_project_guidance_path(path) or path.startswith(DOCS_PREFIX) for path in files)
         and not (
             _is_recovery_bootstrap_only(files)
             or _is_candidate_packaging_only(files)
@@ -861,6 +896,19 @@ def _is_project_guidance_route(files: Sequence[str]) -> bool:
 
 def _route_for_files(files: Sequence[str]) -> tuple[str, tuple[str, ...], str, bool]:
     """Return class, gates, reason and whether the path set is a fallback."""
+
+    established_guidance = PROJECT_GUIDANCE_FILES | PROJECT_GUIDANCE_RUNTIME_FILES
+    dynamic_guidance_mixed = any(
+        _is_project_guidance_path(path) and path not in established_guidance
+        for path in files
+    ) and not _is_project_guidance_route(files)
+    if dynamic_guidance_mixed:
+        return (
+            "full",
+            FULL_GATE_IDS,
+            "new project-guidance path mixed with other changes requires fail-closed full verification",
+            True,
+        )
 
     if any(
         path.startswith("platform/performance/") and path not in PROJECT_GUIDANCE_FILES

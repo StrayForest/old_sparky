@@ -280,15 +280,94 @@ class PlatformCiClassifierTests(unittest.TestCase):
         self.assertFalse(manifest["fallback"])
         validate_manifest(manifest, expected_target_sha=self.TARGET_SHA)
 
-        unknown = classify(
-            [*files, ".agents/skills/unowned/SKILL.md"],
+        new_guidance = classify(
+            [".agents/skills/new-role/SKILL.md", ".codex/config.toml", "platform/docs/test-suite-governance.md"],
             event="push",
             target_sha=self.TARGET_SHA,
             branch="dev",
         )
-        self.assertTrue(unknown["fallback"])
-        self.assertFalse(unknown["deployable"])
-        self.assertNotEqual(unknown["reason"], PROJECT_GUIDANCE_REASON)
+        self.assertFalse(new_guidance["fallback"])
+        self.assertFalse(new_guidance["deployable"])
+        self.assertEqual(new_guidance["reason"], PROJECT_GUIDANCE_REASON)
+        validate_manifest(new_guidance, expected_target_sha=self.TARGET_SHA)
+
+        new_role_only = classify(
+            [".codex/agents/another-reviewer.toml"],
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        self.assertFalse(new_role_only["fallback"])
+        self.assertFalse(new_role_only["deployable"])
+        self.assertEqual(new_role_only["reason"], PROJECT_GUIDANCE_REASON)
+        validate_manifest(new_role_only, expected_target_sha=self.TARGET_SHA)
+
+        nested_agent_guide = classify(
+            ["platform/apps/new_area/AGENTS.md", "platform/docs/test-suite-governance.md"],
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        self.assertFalse(nested_agent_guide["fallback"])
+        self.assertFalse(nested_agent_guide["deployable"])
+        self.assertEqual(nested_agent_guide["reason"], PROJECT_GUIDANCE_REASON)
+        validate_manifest(nested_agent_guide, expected_target_sha=self.TARGET_SHA)
+
+        mixed_runtime = classify(
+            [".agents/skills/new-role/SKILL.md", "platform/tools/platform_build_release.sh"],
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        self.assertTrue(mixed_runtime["runtime_sensitive"])
+        self.assertTrue(mixed_runtime["fallback"])
+        self.assertFalse(mixed_runtime["deployable"])
+        self.assertEqual(mixed_runtime["class"], "full")
+        validate_manifest(mixed_runtime, expected_target_sha=self.TARGET_SHA)
+
+        app_with_index = classify(
+            ["platform/apps/platform_api/app/main.py", "platform/docs/agent-routing.json"],
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        self.assertFalse(app_with_index["fallback"])
+        self.assertTrue(app_with_index["deployable"])
+        self.assertEqual(app_with_index["class"], "full")
+        validate_manifest(app_with_index, expected_target_sha=self.TARGET_SHA)
+
+        app_with_new_guidance = (
+            "platform/apps/platform_api/app/main.py",
+            ".codex/config.toml",
+            ".codex/agents/new-role.toml",
+            ".agents/skills/new-skill/SKILL.md",
+            "platform/apps/new_area/AGENTS.md",
+        )
+        for guidance_path in app_with_new_guidance[1:]:
+            with self.subTest(guidance_path=guidance_path):
+                mixed = classify(
+                    [app_with_new_guidance[0], guidance_path],
+                    event="push",
+                    target_sha=self.TARGET_SHA,
+                    branch="dev",
+                )
+                self.assertEqual(mixed["class"], "full")
+                self.assertTrue(mixed["fallback"])
+                self.assertFalse(mixed["deployable"])
+                validate_manifest(mixed, expected_target_sha=self.TARGET_SHA)
+
+        for unknown in (".codex/unknown.py", ".agents/skills/new-role/helper.py"):
+            with self.subTest(unknown=unknown):
+                unknown_guidance = classify(
+                    ["platform/apps/platform_api/app/main.py", unknown],
+                    event="push",
+                    target_sha=self.TARGET_SHA,
+                    branch="dev",
+                )
+                self.assertTrue(unknown_guidance["fallback"])
+                self.assertFalse(unknown_guidance["deployable"])
+                self.assertEqual(unknown_guidance["class"], "full")
+                validate_manifest(unknown_guidance, expected_target_sha=self.TARGET_SHA)
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             archive = self._write_production_classifier_archive(root, manifest)
@@ -443,8 +522,9 @@ class PlatformCiClassifierTests(unittest.TestCase):
             target_sha=self.TARGET_SHA,
             branch="dev",
         )
-        self.assertTrue(audited_701_unknown["fallback"])
+        self.assertFalse(audited_701_unknown["fallback"])
         self.assertFalse(audited_701_unknown["deployable"])
+        self.assertEqual(audited_701_unknown["reason"], PROJECT_GUIDANCE_RUNTIME_REASON)
         unknown_performance = classify(
             [*audited_701_files, "platform/performance/unreviewed-report.md"],
             event="push",
@@ -1817,7 +1897,7 @@ class PlatformCiClassifierTests(unittest.TestCase):
         with self.assertRaises(ClassifierError):
             validate_manifest(tampered)
 
-    def test_project_guidance_companions_and_guide_only_route_are_closed(self) -> None:
+    def test_project_guidance_companions_and_guide_only_route_are_dynamic(self) -> None:
         skill_paths = (
             ".agents/skills/code-cleanup-after-changes/SKILL.md",
             ".agents/skills/platform-code-change-verification/SKILL.md",

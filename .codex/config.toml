@@ -1,0 +1,30 @@
+#:schema https://developers.openai.com/codex/config-schema.json
+
+[agents]
+enabled = true
+default_subagent_model = "gpt-6-luna"
+default_subagent_reasoning_effort = "low"
+
+[agents.orchestrator]
+description = "Plans a task, assigns independent work, reviews evidence, and returns one concise result."
+config_file = "agents/orchestrator.toml"
+
+[agents.executor]
+description = "Implements one assigned OldSparky work package and reports exact evidence and blockers."
+config_file = "agents/executor.toml"
+
+[agents.platform_explorer]
+description = "Read-only codebase mapper for OldSparky platform API, web, domain, persistence, and workflow questions."
+config_file = "agents/platform-explorer.toml"
+
+[agents.frontend_reviewer]
+description = "Read-only reviewer for platform web UI, i18n, responsive layout, and interaction state."
+config_file = "agents/frontend-reviewer.toml"
+
+[agents.platform_qa_reviewer]
+description = "Read-only reviewer for MVP launch QA, end-to-end user flows, and regression risks."
+config_file = "agents/platform-qa-reviewer.toml"
+
+[agents.release_safety_reviewer]
+description = "Read-only reviewer for platform release, migration, deploy, smoke, rollback, and production boundary safety."
+config_file = "agents/release-safety-reviewer.toml"

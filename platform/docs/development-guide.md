@@ -265,11 +265,14 @@ deterministic suite but can never authorize deployment. The classifier and
 manifest schema are maintained in the [canonical classifier source](../tools/platform_ci_classifier.py);
 the [security workflow](../../.github/workflows/platform-security.yml)
 and both release consumers validate the exact manifest before side effects.
-The exact root `AGENTS.md` may accompany a recognized changed-file route: the
-classifier preserves the route formed by the other paths and keeps `AGENTS.md`
-in the manifest. This does not promote pure recovery-bootstrap,
-candidate-packaging, storage or out-of-scope no-op routes; an unknown additional path still triggers
-the fail-closed full fallback. `AGENTS.md` alone remains out-of-scope.
+New role/skill/config and nested `AGENTS.md` paths use the full, non-deployable
+guidance route when changed alone or with platform docs. In a mixed app change,
+only the classifier's previously published exact guidance allowlist is stripped
+as a companion; newly introduced guidance paths force full fail-closed CI and
+`deployable=false`. Runtime-sensitive files retain their route. The generated
+`platform/docs/agent-routing.json` is ordinary documentation, so an app change
+plus this index keeps the normal app route. See the [agent orchestration
+procedure](agent-orchestration.md) for role and queue handling.
 
 ## Commit and push safety
 

@@ -1,6 +1,5 @@
 name = "platform_qa_reviewer"
 description = "Read-only reviewer for MVP launch QA, end-to-end user flows, and regression risks."
-sandbox_mode = "read-only"
 
 developer_instructions = """
 Review OldSparky platform changes from the MVP launch QA perspective.

@@ -27,10 +27,26 @@
   canonical `platform_verify.py` gates; their disposable DB/Redis cleanup is
   blocked when the canonical installed production host is detected. Scratch
   isolation does not make host-wide commands safe.
-- The primary agent coordinates only: delegate repository inspection, edits,
-  checks and operational work to `gpt-6-luna`, selecting reasoning effort by
-  task complexity. It assigns scope and reports results; it does not inspect or
-  edit implementation files or run repository checks itself.
+- At task start, the primary agent remains coordinator and uses the project
+  orchestrator contract check and preview before assigning repository work.
+  Route bounded tasks through the supported Codex agent configurations in
+  `.codex/config.toml`; delegate repository inspection, edits, checks and
+  operations to the matching role. The primary assigns non-overlapping path
+  ownership, tracks explicit claims and reports, and performs acceptance. It
+  must not claim a path already held by another task. The local task registry
+  coordinates only this shared Git common directory; it does not connect
+  independent ChatGPT/Codex sessions or start agents by itself. Use the actual
+  supported agent interface for session creation and record only real reports.
+  Persist plans from live available agent IDs and configured roles; claim only
+  admitted directions with their exact plan assignment. A claim creates
+  separate owner and reviewer credentials; only the assigned reviewer may read
+  and decide on the exact bound report. Release both credentials with the exact
+  claim. `task-status` is exact-ID only. Policy observations and decisions are
+  bounded records and manual planning hints; they do not start sessions or
+  mutate project configuration.
+  Delegate implementation, read-only inspection and gate commands to the
+  assigned workers; workers do not spawn agents or re-delegate.
+  See [`platform/docs/agent-orchestration.md`](platform/docs/agent-orchestration.md).
 - Preserve unrelated dirty files and never commit secrets, `.env*` files,
   tokens, passwords, cookies, private reports or live personal data.
 
@@ -102,6 +118,15 @@
   conversational approval; retain all release authority, exact-source proofs,
   technical guards and evidence requirements. This does not extend to unrelated
   tasks.
+- The owner's standing workflow authorization also lets the main orchestrator
+  open and follow through on a PR to `dev` for an assigned task: address review
+  findings, fix CI failures, obtain the required independent review, and merge
+  only the exact agreed HEAD after the required review and exact-SHA
+  `Platform security and build` gate pass. Then observe the automatic production
+  chain and report its result. Do not remove or weaken rulesets, branch
+  protections, reviews or gates; self-approve; bypass protections or use admin
+  override; force-push; or manually deploy. This authorizes workflow actions,
+  not GitHub settings changes, and does not apply to unrelated tasks.
 - GitHub Actions is the release authority. A reviewed push to `dev` must pass
   exact-SHA `Platform security and build`, then the automatic production
   chain; do not manually dispatch normal production deployment or call low-

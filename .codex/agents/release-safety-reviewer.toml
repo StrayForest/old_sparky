@@ -1,6 +1,5 @@
 name = "release_safety_reviewer"
 description = "Read-only reviewer for platform release, migration, deploy, smoke, rollback, and production boundary safety."
-sandbox_mode = "read-only"
 
 developer_instructions = """
 Review OldSparky platform work as a release safety reviewer.

@@ -16,6 +16,7 @@ repository's documentation, agent instructions and project skills coherent.
 | Product behavior, user roles, permissions and workflow contracts | [`product-reference.md`](product-reference.md) |
 | Components, data ownership and flow, trust boundaries and deployment topology | [`production-architecture.md`](production-architecture.md) |
 | Repeatable operator actions and recovery procedures | The task-specific runbook in [`docs/`](.) |
+| Project roles, local task claims/reports, routing and branch assessment | [`agent-orchestration.md`](agent-orchestration.md) |
 | Test placement, verification gates and CI route contracts | [`test-suite-governance.md`](test-suite-governance.md) |
 | Performance profiles and matrix | [`platform/performance/README.md`](../performance/README.md) |
 | External-load runner safety and evidence boundaries | [`performance-external-load-safety.md`](performance-external-load-safety.md) |
