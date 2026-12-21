@@ -110,7 +110,12 @@ type RequestEvidence = {
   policyRequestFailures: Map<string, CandidateRequestFailureGroup>;
   policyRequestFailuresTruncated: boolean;
   tournamentListRscFailureCount: number;
+  tournamentListRscFailureEventCount: number;
+  tournamentListRscExpectedCancellationCount: number;
+  tournamentListRscCapturedDrainFailureCount: number;
+  tournamentListRscOutsideDrainFailureCount: number;
   tournamentListRscFailuresTruncated: boolean;
+  tournamentListRscFailureDiagnosticEmitted: boolean;
   requestFailureDiagnosticEmitted: boolean;
   requestCancellationTracker: CandidateRequestCancellationTracker;
   engine: CandidateRequestEngine;
@@ -2725,7 +2730,12 @@ async function attachPolicy(context: BrowserContext, testInfo: TestInfo): Promis
     policyRequestFailures: new Map(),
     policyRequestFailuresTruncated: false,
     tournamentListRscFailureCount: 0,
+    tournamentListRscFailureEventCount: 0,
+    tournamentListRscExpectedCancellationCount: 0,
+    tournamentListRscCapturedDrainFailureCount: 0,
+    tournamentListRscOutsideDrainFailureCount: 0,
     tournamentListRscFailuresTruncated: false,
+    tournamentListRscFailureDiagnosticEmitted: false,
     requestFailureDiagnosticEmitted: false,
     requestCancellationTracker: candidateRequestCancellation.createCandidateRequestCancellationTracker(origin),
     engine,
@@ -2865,7 +2875,6 @@ async function attachPolicy(context: BrowserContext, testInfo: TestInfo): Promis
   });
   context.on("requestfailed", (request) => {
     const errorText = request.failure()?.errorText;
-    recordCandidateTournamentListRscFailure(evidence, request);
     recordCandidateRscDrainRequestFailure(evidence, request);
     const ownership = evidence.requestCancellationTracker.failureOwnership(request);
     recordCandidatePageErrorRequestFailure(evidence, request, errorText, ownership);
@@ -2874,6 +2883,7 @@ async function attachPolicy(context: BrowserContext, testInfo: TestInfo): Promis
       evidence.engine,
       errorText,
     );
+    recordCandidateTournamentListRscFailure(evidence, request, expectedCancellation);
     if (evidence.blockedExternalRequests.has(request)) {
       recordCandidatePageImageFailure(evidence, request, ownership);
       finishCandidateRequestDiagnostic(evidence, request);
@@ -3106,17 +3116,72 @@ function isCandidateRouteRscFetch(request: Request, pathname: string): boolean {
   }
 }
 
-function recordCandidateTournamentListRscFailure(evidence: RequestEvidence, request: Request): void {
+function recordCandidateTournamentListRscFailure(
+  evidence: RequestEvidence,
+  request: Request,
+  expectedCancellation: boolean,
+): void {
   if (!isCandidateRouteRscFetch(request, "/tournaments")) return;
+  if (evidence.tournamentListRscFailureEventCount >= 512) {
+    evidence.tournamentListRscFailuresTruncated = true;
+    return;
+  }
+  evidence.tournamentListRscFailureEventCount += 1;
+
+  const requestPage = evidence.requestDiagnosticMetadata.get(request)?.requestPage;
+  const activeDrain = requestPage ? evidence.activeRscDrainByPage.get(requestPage) : undefined;
+  const capturedInStrictDrain = activeDrain?.pendingSnapshotRequests?.has(request) === true;
+  if (expectedCancellation && requestPage && !capturedInStrictDrain) {
+    evidence.tournamentListRscExpectedCancellationCount += 1;
+    return;
+  }
+
   if (evidence.tournamentListRscFailureCount >= 512) {
     evidence.tournamentListRscFailuresTruncated = true;
     return;
   }
   evidence.tournamentListRscFailureCount += 1;
+  if (capturedInStrictDrain) {
+    evidence.tournamentListRscCapturedDrainFailureCount += 1;
+  } else {
+    evidence.tournamentListRscOutsideDrainFailureCount += 1;
+  }
+}
+
+function emitCandidateTournamentListRscFailureDiagnostic(evidence: RequestEvidence): void {
+  if (evidence.tournamentListRscFailureDiagnosticEmitted) return;
+  evidence.tournamentListRscFailureDiagnosticEmitted = true;
+  try {
+    const phase = evidence.tournamentListRscCapturedDrainFailureCount > 0
+      && evidence.tournamentListRscOutsideDrainFailureCount > 0
+      ? "multiple"
+      : evidence.tournamentListRscCapturedDrainFailureCount > 0
+        ? "captured_drain_snapshot"
+        : evidence.tournamentListRscFailuresTruncated && evidence.tournamentListRscFailureCount === 0
+          ? "failure_event_ledger"
+          : "outside_captured_drain";
+    console.info("[candidate-tournament-list-rsc-failure-diagnostic] ", JSON.stringify({
+      project: evidence.project,
+      journey: evidence.journey,
+      phase,
+      category: evidence.tournamentListRscFailuresTruncated
+        ? "counter_saturated"
+        : "unexpected_request_failure",
+      failure_count: Math.min(512, evidence.tournamentListRscFailureCount),
+      captured_drain_failure_count: Math.min(512, evidence.tournamentListRscCapturedDrainFailureCount),
+      outside_drain_failure_count: Math.min(512, evidence.tournamentListRscOutsideDrainFailureCount),
+      expected_cancellation_count: Math.min(512, evidence.tournamentListRscExpectedCancellationCount),
+      policy_failure_count: Math.min(255, evidence.policyRequestFailureCount),
+      truncated: evidence.tournamentListRscFailuresTruncated,
+    }));
+  } catch {
+    // Closed diagnostics must not replace the strict request assertion.
+  }
 }
 
 function assertCandidateTournamentListRscHealthy(evidence: RequestEvidence): void {
   if (evidence.tournamentListRscFailureCount > 0 || evidence.tournamentListRscFailuresTruncated) {
+    emitCandidateTournamentListRscFailureDiagnostic(evidence);
     throw new Error("Candidate tournament-list RSC request failed.");
   }
 }
