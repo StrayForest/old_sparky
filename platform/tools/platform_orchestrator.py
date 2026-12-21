@@ -931,8 +931,116 @@ def _context_freshness(root: Path, base_ref: str) -> tuple[str, str, str]:
     return ("behind" if base_contains_head == 0 else "diverged"), head, base
 
 
+def _context_worktree_inventory(root: Path) -> dict[str, int | bool] | None:
+    """Inventory registered worktrees without reading their contents or exposing paths."""
+    try:
+        result = subprocess.run(
+            ["git", "worktree", "list", "--porcelain", "-z"],
+            cwd=root,
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        raw_records = result.stdout.split(b"\0")
+        records: list[list[bytes]] = []
+        record: list[bytes] = []
+        for field in raw_records:
+            if not field:
+                if record:
+                    records.append(record)
+                    record = []
+                continue
+            record.append(field)
+        if record:
+            records.append(record)
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+    if not records:
+        return None
+
+    selected_path = os.fsencode(os.path.normpath(os.fspath(root)))
+    paths: set[bytes] = set()
+    selected_count = 0
+    detached = 0
+    locked = 0
+    prunable = 0
+    for fields in records:
+        record_paths = [field[9:] for field in fields if field.startswith(b"worktree ")]
+        heads = [field[5:] for field in fields if field.startswith(b"HEAD ")]
+        branches = [field[7:] for field in fields if field.startswith(b"branch ")]
+        is_detached = b"detached" in fields
+        is_bare = b"bare" in fields
+        is_locked = any(field == b"locked" or field.startswith(b"locked ") for field in fields)
+        is_prunable = any(field == b"prunable" or field.startswith(b"prunable ") for field in fields)
+        known = (
+            all(field.startswith((b"worktree ", b"HEAD ", b"branch "))
+                or field in {b"detached", b"bare"}
+                or field == b"locked" or field.startswith(b"locked ")
+                or field == b"prunable" or field.startswith(b"prunable ")
+                for field in fields)
+        )
+        if (
+            not known
+            or len(record_paths) != 1
+            or not record_paths[0]
+            or not os.path.isabs(os.fsdecode(record_paths[0]))
+            or len(heads) > 1
+            or len(branches) > 1
+            or sum((is_detached, bool(branches), is_bare)) != 1
+            or (is_bare and (heads or branches or is_detached))
+            or (not is_bare and (
+                len(heads) != 1
+                or re.fullmatch(rb"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", heads[0]) is None
+                or (bool(branches) and not branches[0].startswith(b"refs/heads/"))
+            ))
+            or fields.count(b"detached") > 1
+            or fields.count(b"bare") > 1
+            or sum(field == b"locked" or field.startswith(b"locked ") for field in fields) > 1
+            or sum(field == b"prunable" or field.startswith(b"prunable ") for field in fields) > 1
+        ):
+            return None
+
+        path = os.fsencode(os.path.normpath(os.fsdecode(record_paths[0])))
+        if path in paths:
+            return None
+        paths.add(path)
+        selected_count += path == selected_path
+        detached += is_detached
+        locked += is_locked
+        prunable += is_prunable
+
+    if selected_count != 1:
+        return None
+
+    try:
+        git_dir = subprocess.run(
+            ["git", "rev-parse", "--absolute-git-dir"], cwd=root, check=True,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+        ).stdout.strip()
+        common_dir = subprocess.run(
+            ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            cwd=root, check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+        ).stdout.strip()
+        selected_is_primary = Path(git_dir).resolve(strict=True) == Path(common_dir).resolve(strict=True)
+    except (OSError, subprocess.CalledProcessError, RuntimeError):
+        return None
+
+    return {
+        "registered": len(records),
+        "extra": len(records) - 1,
+        "detached": detached,
+        "locked": locked,
+        "prunable": prunable,
+        "selected_is_primary": selected_is_primary,
+    }
+
+
 def context_diagnostic(
-    repo_root: Path, base_ref: str, changed_paths: Sequence[str]
+    repo_root: Path,
+    base_ref: str,
+    changed_paths: Sequence[str],
+    require_single_worktree: bool = False,
 ) -> tuple[int, str]:
     """Return a non-mutating text report about this checkout and loaded-file candidates."""
     root = Path(repo_root).resolve(strict=True)
@@ -957,6 +1065,7 @@ def context_diagnostic(
     else:
         git_identity = "verified"
 
+    inventory = _context_worktree_inventory(root)
     freshness, head, base = _context_freshness(root, base_ref)
     lines = [
         f"checkout status: {freshness}",
@@ -967,6 +1076,41 @@ def context_diagnostic(
         f"cwd relative to selected worktree: {cwd.relative_to(root).as_posix() or '.'}",
         "instructions status: discovered on disk; active session load is not observable",
     ]
+    strict_worktree_ok = True
+    if inventory is None:
+        lines.extend((
+            "worktree inventory: unknown; Git metadata is unavailable or malformed",
+            "worktree action: confirm the inventory with its owner before creating another copy",
+        ))
+        strict_worktree_ok = False
+    else:
+        selected = "primary" if inventory["selected_is_primary"] else "linked"
+        lines.append(
+            "worktree inventory: "
+            f"registered={inventory['registered']} extra={inventory['extra']} "
+            f"detached={inventory['detached']} locked={inventory['locked']} "
+            f"prunable={inventory['prunable']} selected={selected}"
+        )
+        if inventory["extra"]:
+            lines.append(
+                "worktree action: confirm owners; use exact branch-preserving closeout only "
+                "for your published, attached, unlocked worktree; resolve detached, locked, "
+                "or prunable entries with their owner and preserve other registered worktrees"
+            )
+        else:
+            lines.append("worktree action: no extra worktrees; inventory again before creating a copy")
+        if require_single_worktree:
+            if not inventory["selected_is_primary"]:
+                strict_worktree_ok = False
+                lines.append("strict worktree check: blocked; run from the verified primary checkout")
+            elif inventory["registered"] != 1:
+                strict_worktree_ok = False
+                lines.append("strict worktree check: blocked; registered worktrees remain")
+            elif inventory["prunable"] or inventory["detached"]:
+                strict_worktree_ok = False
+                lines.append("strict worktree check: blocked; worktree metadata is not a clean attached primary")
+            else:
+                lines.append("strict worktree check: passed; the primary checkout is the sole registered worktree")
     limit = _project_doc_limit(root)
     paths = list(changed_paths)
     if not paths:
@@ -989,7 +1133,12 @@ def context_diagnostic(
     else:
         lines.append("route status: context budget within limit")
     return (
-        0 if git_identity == "verified" and freshness in {"equal", "contains"} and not truncated else 1,
+        0 if (
+            git_identity == "verified"
+            and freshness in {"equal", "contains"}
+            and not truncated
+            and (not require_single_worktree or (inventory is not None and strict_worktree_ok))
+        ) else 1,
         "\n".join(lines) + "\n",
     )
 
@@ -1200,15 +1349,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--expected-preview-id")
     parser.add_argument("--base-ref")
     parser.add_argument("--changed-path", action="append", default=[])
+    parser.add_argument(
+        "--require-single-worktree", action="store_true",
+        help="for context only, require the verified primary checkout to be the sole registered worktree",
+    )
     args = parser.parse_args(argv)
     root = args.repo_root.resolve()
     try:
+        if args.require_single_worktree and args.command != "context":
+            parser.error("--require-single-worktree requires context")
         if args.command == "context":
             if not args.base_ref:
                 parser.error("context requires --base-ref")
             if args.expected_preview_id:
                 parser.error("context does not accept --expected-preview-id")
-            code, report = context_diagnostic(root, args.base_ref, args.changed_path)
+            code, report = context_diagnostic(
+                root, args.base_ref, args.changed_path, args.require_single_worktree
+            )
             print(report, end="")
             return code
         if args.command == "check":

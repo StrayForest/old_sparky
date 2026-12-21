@@ -10,6 +10,15 @@
   handoffs and bounded reads. Use the supplied checkout by default; create a
   clone or linked worktree only for a concrete task need, and close that exact
   copy when its local work is complete.
+- Use the primary checkout with a separate task branch by default. Before
+  creating a linked worktree, run the read-only orchestrator context inventory
+  and resolve existing copies by owner; do not layer a new copy over unknown
+  leftovers. Use `git show` or task scratch for diagnostics that need no Git
+  metadata. Close only your exact owned worktree before merge; use strict
+  single-worktree context only when no parallel worktree or authorized C29
+  source is registered. Otherwise compare inventory before/after exact closeout
+  and confirm no own registration remains. The agent work protocol owns the
+  exact commands and crash recovery.
 - Run task-local builds, browser/test commands and temporary project copies
   through `platform/tools/platform_task_scratch.py`; it owns only its exact
   private scratch root and refuses cleanup when ownership or activity is
