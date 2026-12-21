@@ -62,15 +62,57 @@ earlier reviewed mapping, restore
 its role/config source files through ordinary Git review, then preview and
 apply again. Do not edit the generated index by hand.
 
+Before a task claim, verify the session checkout and instruction chain against
+the agreed base. From the repository root, use the context command with that
+base and each package path:
+
+```bash
+python3 platform/tools/platform_orchestrator.py context --repo-root . \
+  --base-ref origin/dev --changed-path platform/docs/agent-orchestration.md
+```
+
+Use the base agreed for the task; do not assume `origin/dev` when another base
+was approved. Treat a missing base, stale checkout, missing instruction file or
+over-budget chain as blocked until the coordinator refreshes or selects the
+correct worktree. The command compares local Git refs only; it does not fetch
+or query GitHub. The coordinator must establish that the agreed base ref is
+current through the approved remote evidence path before trusting the check.
+The command checks files on disk and cannot prove which
+instructions an already-running session received. For a fresh Codex app-server
+thread, compare `result.instructionSources` from `thread/start` with the paths
+reported by the context command. This response lists loaded file paths only; it
+does not attest to their contents or revision. Start the session after the
+intended instruction changes and restart it if an instruction changes later.
+OpenAI documents this response field in the [Codex App Server
+protocol](https://developers.openai.com/codex/app-server/). Starting a thread
+does not run a model turn; do not start a turn just to inspect loaded paths. A
+normal `thread/start` creates a thread and may persist it; there is no
+documented ephemeral option for this method. Do not inspect or resume unrelated
+threads. Codex stops adding project
+instructions at `project_doc_max_bytes`, which defaults to 32 KiB and can be
+overridden by client configuration. Keep each root-to-current-directory chain
+below the effective limit; if it is over budget, shorten or split the project
+instructions and restart the session. See [Codex instruction discovery and
+limits](https://developers.openai.com/codex/guides/agents-md/).
+
 ## Assign work and record actual results
 
-Keep the primary as coordinator. Use one executor for simple work. Split a
-complex request only into independent directions with explicit paths, owner,
-acceptance evidence and required checks. Respect available agent slots; queue
-excess work instead of waiting on circular dependencies. Do not start a child
-agent unless the supported interface can actually create that session.
+Keep the primary as coordinator. Use one executor for simple work. For a
+complex direction, create a configured orchestrator-role lead when the
+supported interface permits nested sessions and there are slots for the lead
+and at least one executor. The lead decomposes the direction and integrates its
+leaves; executors own leaves and do not delegate. If nested sessions are
+unavailable or the required slots do not exist, the primary coordinates the
+independent leaves directly and queues excess work. Never count a waiting lead
+as an executor slot or wait on a cycle where a lead holds the only available
+slot. Split work only into independent directions with explicit paths, owner,
+acceptance evidence and required checks. Do not start a child agent unless the
+supported interface can actually create that session.
 The primary delegates implementation, inspection and gate commands to assigned
-workers; workers do not spawn agents or re-delegate.
+workers. The configured lead may use session messaging to receive executor
+reports, request focused corrections and integrate the direction. Executor
+leaves and reviewers do not spawn agents or re-delegate; the primary remains
+responsible for final review.
 
 For durable local task claims, use the task CLI from `platform/`. Plan from
 real available sessions and their configured roles; do not invent agent IDs.
@@ -79,6 +121,7 @@ The example assumes one currently available `executor` session named
 
 ```bash
 owner=executor-1
+reviewer=/root
 plan_id="agent-orchestration-$(date -u +%Y%m%dT%H%M%SZ)"
 python3 tools/platform_orchestrator_tasks.py plan --input - <<JSON
 {"task_id":"$plan_id","complexity":"simple","available_slots":1,"available_agents":[{"id":"$owner","role":"executor"}],"nested_delegation":false,"directions":[{"id":"primary","depends_on":[],"role":"executor","required_effort":"low"}]}
@@ -100,7 +143,7 @@ role=executor
 effort=low
 python3 tools/platform_orchestrator_tasks.py claim \
   --task-id "$task_id" --plan-id "$plan_id" --direction-id "$direction_id" \
-  --owner "$owner" --role "$role" --effort "$effort" --reviewer orchestrator \
+  --owner "$owner" --role "$role" --effort "$effort" --reviewer "$reviewer" \
   --paths platform/docs/agent-orchestration.md --contracts agent-orchestration \
   --secret-file "$secret_dir/owner-token" \
   --reviewer-secret-file "$secret_dir/reviewer-token"
@@ -137,9 +180,9 @@ source SHA:
 
 ```bash
 python3 tools/platform_orchestrator_tasks.py show-report --task-id "$task_id" \
-  --reviewer orchestrator --reviewer-secret-file "$secret_dir/reviewer-token"
+  --reviewer "$reviewer" --reviewer-secret-file "$secret_dir/reviewer-token"
 python3 tools/platform_orchestrator_tasks.py review --task-id "$task_id" \
-  --reviewer orchestrator --reviewer-secret-file "$secret_dir/reviewer-token" \
+  --reviewer "$reviewer" --reviewer-secret-file "$secret_dir/reviewer-token" \
   --decision accept --source-sha "$(git rev-parse HEAD)" \
   --feedback 'Reviewed the exact report and its bound source scope.'
 ```
@@ -155,7 +198,7 @@ time and cost flags are optional:
 
 ```bash
 python3 tools/platform_orchestrator_tasks.py policy-observe --task-id "$task_id" \
-  --reviewer orchestrator --reviewer-secret-file "$secret_dir/reviewer-token" \
+  --reviewer "$reviewer" --reviewer-secret-file "$secret_dir/reviewer-token" \
   --receipt "$measurement_receipt"
 ```
 
@@ -179,7 +222,7 @@ After acceptance or stop, release the claim and both private tokens:
 ```bash
 python3 tools/platform_orchestrator_tasks.py release --task-id "$task_id" \
   --owner "$owner" --secret-file "$secret_dir/owner-token" \
-  --reviewer orchestrator --reviewer-secret-file "$secret_dir/reviewer-token"
+  --reviewer "$reviewer" --reviewer-secret-file "$secret_dir/reviewer-token"
 rmdir "$secret_dir"
 ```
 
@@ -202,18 +245,80 @@ python3 tools/platform_orchestrator_tasks.py forget \
   --task-id example --owner executor-1
 ```
 
+### Advance a HEAD-bound claim to exact-SHA CI
+
+When a required local gate is unavailable, submit a `blocked` report with the
+actual skipped gate and blocker. Do not mark it passed or accept the report.
+Claims, reports and reviews bind the current worktree `HEAD`; committing while
+an unaccepted claim is active makes that claim stale and prevents another
+report or review. Before advancing `HEAD`, the exact owner must release the
+unaccepted claim with its owner token and the assigned reviewer token. Release
+clears ownership and returns its planned direction to pending; it does not
+accept the work. Save the truthful blocker and local evidence in the handoff,
+because release removes the raw report.
+
+After the commit, verify the new worktree and base, rerun the same plan ID to
+admit the pending direction to the same owner, and reclaim the same task ID,
+paths, contracts and reviewer against the new `HEAD`. Keep the report blocked
+until the required exact-SHA hosted gate has a completed receipt. Then submit a
+completed report bound to that `HEAD`, with the receipt as evidence and every
+required check passed, and request review. Release the claim only after the
+terminal review. Do not carry a local pass forward as proof for a later SHA.
+
 ## Review branches and cleanup candidates
+
+Keep concrete obsolete-code candidates in this section so a later task can
+recheck them. Add a row only after a bounded review identifies a specific
+symbol or file and a source-backed reason to investigate retirement. Record the
+owner, the reported signal, possible dynamic or external consumers, the exact
+recheck, and the condition required before removal. A missing static reference
+is a lead, not proof that code is unused. At the next task touching that area,
+repeat the consumer search and relevant contract checks; keep or block the row
+if the owner, consumers or result remain unclear. Mark a row accepted only
+after a reviewed change removes the exact item and verifies its consumers.
+Delete a row only after acceptance or when the signal is disproved, recording
+the reason in the same reviewed change. Do not use this ledger to authorize
+deletion.
+
+| Candidate (symbol or path) | Owner | Signal and source | Dynamic or external consumers to check | Recheck and removal condition | Status |
+| --- | --- | --- | --- | --- | --- |
+| None currently recorded | — | — | — | Add only from a concrete reviewed finding | — |
 
 Branch assessment is read-only. It checks local refs, tracked and untracked
 changes in linked worktrees, and active claims in this worktree's shared task
 registry. The helper does not query GitHub or mutate refs, worktrees, or claims.
-Focused fixture checks use the existing minimal `git init` repositories and
-temporary files; do not clone the full project or carry `.env*` files into them.
-It accepts a structured, operator-supplied snapshot; the `source` field is a
-format label, not authentication. Capture the PR, current base ref and every
-open PR page before assessment. This example keeps all responses in process
-memory and pipes the snapshot directly to the helper, so no token or evidence
-file is stored. Run it from `platform/` in the checkout being assessed:
+Use the list mode for a bounded branch inventory; it fetches GitHub data through
+the authenticated `gh` CLI, requires the local `origin/<base>` to match the
+live base SHA, and feeds candidates to the existing assessor. It does not
+fetch Git refs, delete branches, mutate claims or take the owner decision.
+Run it from `platform/` in the checkout being assessed:
+
+```bash
+python3 tools/platform_orchestrator_branches.py --inventory --repo . \
+  --base dev --limit 30 --max-pages 3
+```
+
+The output is `complete`, `partial` or `blocked`. The command makes bounded,
+paginated reads of closed PRs, all open PR dependency pages and the branches
+list; it does not issue one API request per branch. With `--max-pages 3`, the
+configured bound is at most 11 GitHub requests. `--limit` caps displayed
+confirmed candidates, not the page scan; `omitted_count` is the exact number of
+additional confirmed candidates. The output reports whether each page stream
+was complete, and separates unresolved `blocked_count` from known, excluded
+`excluded_count`. Partial or blocked inventory cannot support cleanup; resolve
+the missing state or report the exact blocker. Only assessor results requiring
+owner decision become candidates. Review a specific candidate with the
+single-branch mode below when needed; it remains an explicit audit and does not
+require repeating the full manual GitHub snapshot collection for every branch.
+For focused fixture checks, use minimal `git init`
+repositories and temporary files; do not clone the full project or carry
+`.env*` files into them.
+
+The single-branch audit accepts a structured, operator-supplied snapshot; its
+`source` field is a format label, not authentication. Capture the exact PR,
+current base ref and dependent open-PR pages for that explicit audit. This
+example keeps the response in process memory and pipes the snapshot to the
+helper, so no token or evidence file is stored:
 
 ```bash
 set -euo pipefail

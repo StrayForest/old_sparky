@@ -15,13 +15,16 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import subprocess
 import sys
 import tomllib
 from typing import Any, Sequence
+from urllib.parse import unquote, urlsplit
 
 
 INDEX_RELATIVE = Path("platform/docs/agent-routing.json")
 CONFIG_RELATIVE = Path(".codex/config.toml")
+DEFAULT_PROJECT_DOC_MAX_BYTES = 32768
 AGENT_DIR_RELATIVE = Path(".codex/agents")
 AGENT_FIELDS = {
     "name",
@@ -48,6 +51,7 @@ IGNORED_INVENTORY_DIRS = {
     "__pycache__",
 }
 SKILL_REFERENCE = re.compile(r"\$([a-z0-9]+(?:-[a-z0-9]+)*)")
+MARKDOWN_LINK = re.compile(r"(?<!!)\[[^]]+\]\(([^)]+)\)")
 COMPONENT_SOURCE_SUFFIXES = {".cjs", ".js", ".jsx", ".mjs", ".py", ".ts", ".tsx"}
 GLOBAL_SKILL_PATH_RULES = {
     "code-cleanup-after-changes": lambda path: True,
@@ -233,7 +237,7 @@ def _config_contract(root: Path, roles: dict[str, dict[str, Any]]) -> tuple[list
     agents = config.get("agents")
     if not isinstance(agents, dict):
         return [".codex/config.toml: [agents] table is required"], sources
-    top_level_unknown = set(config) - {"agents"}
+    top_level_unknown = set(config) - {"agents", "project_doc_max_bytes"}
     if top_level_unknown:
         issues = [
             ".codex/config.toml: unsupported project keys: "
@@ -241,6 +245,10 @@ def _config_contract(root: Path, roles: dict[str, dict[str, Any]]) -> tuple[list
         ]
     else:
         issues = []
+    if "project_doc_max_bytes" in config:
+        value = config["project_doc_max_bytes"]
+        if type(value) is not int or value <= 0:
+            issues.append(".codex/config.toml project_doc_max_bytes must be a positive integer")
     permitted = {
         "enabled",
         "default_subagent_model",
@@ -372,7 +380,7 @@ def _instruction_skill_names(
     direct: set[str] = set()
     owner_review: set[str] = set()
     for relative in instruction_paths:
-        if not relative.endswith("AGENTS.md"):
+        if Path(relative).name not in {"AGENTS.md", "AGENTS.override.md"}:
             if relative.startswith(".agents/skills/") and relative.endswith("/SKILL.md"):
                 direct.add(PurePosixPath(relative).parts[2])
             continue
@@ -383,7 +391,10 @@ def _instruction_skill_names(
             continue
         references = set(SKILL_REFERENCE.findall(content))
         referenced.update(references)
-        if relative in {"AGENTS.md", "platform/AGENTS.md"}:
+        if relative in {
+            "AGENTS.md", "AGENTS.override.md", "platform/AGENTS.md",
+            "platform/AGENTS.override.md",
+        }:
             for name in references:
                 applies = GLOBAL_SKILL_PATH_RULES.get(name)
                 if applies is None:
@@ -396,6 +407,83 @@ def _instruction_skill_names(
     issues.extend(f"instruction references missing skill ${name}" for name in missing)
     unresolved = sorted(owner_review)
     return sorted(direct & set(skills)), issues, unresolved
+
+
+def _project_doc_limit(root: Path) -> int:
+    """Return the supported project-local instruction byte limit."""
+    config_path = root / CONFIG_RELATIVE
+    if config_path.is_symlink():
+        raise ValueError(".codex/config.toml must not be a symlink")
+    if not config_path.is_file():
+        return DEFAULT_PROJECT_DOC_MAX_BYTES
+    config, issues = _load_toml(root, CONFIG_RELATIVE)
+    if issues or config is None:
+        raise ValueError(".codex/config.toml is unavailable for instruction budget")
+    value = config.get("project_doc_max_bytes", DEFAULT_PROJECT_DOC_MAX_BYTES)
+    if type(value) is not int or value <= 0:
+        raise ValueError("project_doc_max_bytes must be a positive integer")
+    return value
+
+
+def _instruction_chain(root: Path, relative_directory: Path) -> tuple[list[dict[str, Any]], int]:
+    """Find Codex project instruction files on one root-to-directory chain."""
+    chain: list[dict[str, Any]] = []
+    total = 0
+
+    def add_effective_instruction(directory: Path) -> None:
+        nonlocal total
+        for name in ("AGENTS.override.md", "AGENTS.md"):
+            candidate = directory / name
+            if candidate.is_symlink():
+                raise ValueError(f"instruction file is a symlink: {candidate.relative_to(root)}")
+            if not candidate.is_file():
+                continue
+            content = _read_regular(root, candidate.relative_to(root))
+            if not content:
+                continue
+            size = len(content)
+            total += size + (2 if chain else 0)
+            chain.append({"path": candidate.relative_to(root).as_posix(), "bytes": size})
+            return
+
+    add_effective_instruction(root)
+    current = root
+    for part in relative_directory.parts:
+        if part in {"", "."}:
+            continue
+        current = current / part
+        if current.is_symlink():
+            raise ValueError(f"instruction directory is a symlink: {current.relative_to(root)}")
+        if not current.is_dir():
+            break
+        add_effective_instruction(current)
+    return chain, total
+
+
+def _path_instruction_chain(root: Path, relative_path: str) -> tuple[list[dict[str, Any]], int]:
+    path = PurePosixPath(relative_path)
+    directory = Path(*path.parts[:-1]) if path.parts else Path(".")
+    return _instruction_chain(root, directory)
+
+
+def _tracked_agent_paths(root: Path, pattern: str) -> list[str]:
+    """Inventory tracked instruction files without walking dependency trees."""
+    git_metadata = root / ".git"
+    if not git_metadata.exists():
+        return []
+    if git_metadata.is_symlink():
+        raise ValueError(".git metadata path must not be a symlink")
+    try:
+        result = subprocess.run(
+            ["git", "ls-files", "-z", "--", pattern],
+            cwd=root,
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise ValueError("tracked instruction inventory is unavailable") from exc
+    return sorted({item.decode("utf-8") for item in result.stdout.split(b"\0") if item})
 
 
 def _nested_agent_paths(root: Path) -> list[str]:
@@ -415,18 +503,91 @@ def _nested_agent_paths(root: Path) -> list[str]:
                     raise ValueError(f"{candidate.relative_to(root)}: symlink is not allowed")
                 kept.append(name)
             directories[:] = kept
-            if "AGENTS.md" in files:
-                instruction = current_path / "AGENTS.md"
-                if instruction.is_symlink():
-                    raise ValueError(f"{instruction.relative_to(root)}: symlink is not allowed")
-                paths.append(instruction.relative_to(root).as_posix())
-    return sorted(paths)
+            for name in ("AGENTS.md", "AGENTS.override.md"):
+                if name in files:
+                    instruction = current_path / name
+                    if instruction.is_symlink():
+                        raise ValueError(f"{instruction.relative_to(root)}: symlink is not allowed")
+                    paths.append(instruction.relative_to(root).as_posix())
+    paths.extend(
+        path for path in _tracked_agent_paths(root, "*AGENTS.md")
+        if path not in {"AGENTS.md", "platform/AGENTS.md"}
+        if (root / path).is_file() and not (root / path).is_symlink()
+    )
+    paths.extend(
+        path for path in _tracked_agent_paths(root, "*AGENTS.override.md")
+        if path not in {"AGENTS.override.md", "platform/AGENTS.override.md"}
+        if (root / path).is_file() and not (root / path).is_symlink()
+    )
+    return sorted(set(paths))
+
+
+def _instruction_budget_issues(root: Path) -> list[str]:
+    """Check every known instruction scope independently against Codex's byte cap."""
+    try:
+        limit = _project_doc_limit(root)
+        paths = {"AGENTS.md", "AGENTS.override.md"}
+        paths.update(_nested_agent_paths(root))
+        issues: list[str] = []
+        for path in sorted(paths):
+            target = root / path
+            if not target.is_file() or target.is_symlink():
+                continue
+            chain, total = _path_instruction_chain(root, path)
+            if total > limit:
+                issues.append(
+                    f"{path}: Codex instruction ancestor chain is {total} bytes, above {limit} bytes"
+                )
+        return issues
+    except (OSError, ValueError) as exc:
+        return [f"instruction byte budget cannot be checked: {exc}"]
+
+
+def _instruction_link_issues(root: Path) -> list[str]:
+    """Check local Markdown links in project role instructions and AGENTS files."""
+    issues: list[str] = []
+    try:
+        role_paths, role_issues = _agent_files(root)
+        if role_issues:
+            return role_issues
+        instruction_paths = [
+            path for path in (
+                "AGENTS.md", "AGENTS.override.md", "platform/AGENTS.md",
+                "platform/AGENTS.override.md",
+            )
+            if (root / path).is_file() and not (root / path).is_symlink()
+        ] + _nested_agent_paths(root)
+    except (OSError, ValueError) as exc:
+        return [f"instruction links cannot be inventoried: {exc}"]
+    for relative in [*role_paths, *(Path(path) for path in instruction_paths)]:
+        try:
+            text = _read_regular(root, relative).decode("utf-8")
+        except (OSError, UnicodeError, ValueError):
+            issues.append(f"{relative.as_posix()}: instruction source is unreadable for links")
+            continue
+        source = root / relative
+        for raw in MARKDOWN_LINK.findall(text):
+            target_text = raw.strip().strip("<>")
+            parsed = urlsplit(target_text)
+            if parsed.scheme or not parsed.path:
+                continue
+            target = (source.parent / unquote(parsed.path)).resolve()
+            try:
+                target.relative_to(root)
+            except ValueError:
+                issues.append(f"{relative.as_posix()}: local link escapes repository: {raw}")
+                continue
+            if not target.exists():
+                issues.append(f"{relative.as_posix()}: missing local link target: {raw}")
+    return issues
 
 
 def _source_contracts(
     repo_root: Path,
     *,
     require_known_skill_routes: bool = True,
+    require_instruction_budget: bool = True,
+    require_instruction_links: bool = True,
 ) -> list[str]:
     """Validate authored contracts without requiring the generated index to be current."""
     root = Path(repo_root).resolve()
@@ -516,9 +677,16 @@ def _source_contracts(
             sys.path.remove(platform_root)
     _, skill_issues, _ = _skill_inventory(root)
     issues.extend(skill_issues)
+    if require_instruction_budget:
+        issues.extend(_instruction_budget_issues(root))
+    if require_instruction_links:
+        issues.extend(_instruction_link_issues(root))
     try:
         instruction_paths = [
-            path for path in ("AGENTS.md", "platform/AGENTS.md")
+            path for path in (
+                "AGENTS.md", "AGENTS.override.md", "platform/AGENTS.md",
+                "platform/AGENTS.override.md",
+            )
             if (root / path).is_file() and not (root / path).is_symlink()
         ] + _nested_agent_paths(root)
         _, reference_issues, unresolved = _instruction_skill_names(
@@ -595,21 +763,37 @@ def _route_paths(
         raise ValueError("canonical impact plan returned no required gates")
     if any(not isinstance(gate, str) or not gate for gate in required_gates):
         raise ValueError("canonical impact plan contains an invalid required gate")
-    instructions = {"AGENTS.md"}
+    instructions: set[str] = set()
     for path in normalized:
-        parts = PurePosixPath(path).parts
-        for end in range(1, len(parts)):
-            candidate = Path(*parts[:end]) / "AGENTS.md"
-            if (root / candidate).is_file() and not (root / candidate).is_symlink():
-                instructions.add(candidate.as_posix())
-        if path == "AGENTS.md" or path.endswith("/AGENTS.md"):
-            instructions.add(path)
+        chain, _ = _path_instruction_chain(root, path)
+        instructions.update(item["path"] for item in chain)
         if path.startswith(".agents/skills/") and path.endswith("/SKILL.md"):
             instructions.add(path)
         if path.startswith(".codex/"):
             instructions.add(path)
             instructions.add(CONFIG_RELATIVE.as_posix())
     plan["applicable_instructions"] = sorted(instructions)
+    limit = _project_doc_limit(root)
+    chains = []
+    for path in normalized:
+        files, total_bytes = _path_instruction_chain(root, path)
+        chains.append({
+            "changed_path": path,
+            "files": files,
+            "total_bytes": total_bytes,
+            "limit_bytes": limit,
+            "status": "truncated" if total_bytes > limit else "within_limit",
+        })
+    plan["instruction_context"] = chains
+    plan["ready_paths"] = [item["changed_path"] for item in chains if item["status"] == "within_limit"]
+    plan["blocked_paths"] = [item["changed_path"] for item in chains if item["status"] == "truncated"]
+    if any(item["status"] == "truncated" for item in chains):
+        plan["status"] = "instruction_context_truncated"
+        plan["ready_to_assign"] = False
+        plan["owner_review_required"] = True
+        plan["owner_review_reason"] = "Codex project instruction chain exceeds its byte limit"
+    else:
+        plan["ready_to_assign"] = True
     applicable_skills, skill_issues, unresolved_skills = _instruction_skill_names(
         root, sorted(instructions), normalized
     )
@@ -627,7 +811,10 @@ def _route_paths(
         for name in applicable_skills
     ]
     if validate_contracts:
-        contract_issues = _source_contracts(root, require_known_skill_routes=False)
+        contract_issues = _source_contracts(
+            root, require_known_skill_routes=False, require_instruction_budget=False,
+            require_instruction_links=True,
+        )
         if contract_issues:
             raise ValueError("; ".join(contract_issues))
     roles, _, _ = _role_contracts(root)
@@ -658,7 +845,10 @@ def _route_paths(
         if path not in {"AGENTS.md", "platform/AGENTS.md"}
         and not path.startswith(known_prefixes)
     ]
-    owner_review = bool(unknown_paths or unresolved_skills or unresolved_skill_paths)
+    owner_review = bool(
+        unknown_paths or unresolved_skills or unresolved_skill_paths
+        or any(item["status"] == "truncated" for item in chains)
+    )
     plan["role_assignment"] = {
         "executor": "executor" if "executor" in roles else None,
         "reviewers": sorted(reviewers & set(roles)),
@@ -681,7 +871,9 @@ def _route_paths(
     plan["owner_review_paths"] = unknown_paths
     plan["unresolved_global_skills"] = unresolved_skills
     plan["unresolved_skill_paths"] = unresolved_skill_paths
-    if owner_review:
+    if owner_review and any(item["status"] == "truncated" for item in chains):
+        plan["owner_review_reason"] = "Codex project instruction chain exceeds its byte limit"
+    elif owner_review:
         plan["owner_review_reason"] = (
             "unmapped path or skill; keep full gates and identify the owner before assignment"
         )
@@ -691,6 +883,115 @@ def _route_paths(
 def route_paths(repo_root: Path, paths: Sequence[str]) -> dict[str, Any]:
     """Return canonical gates, nearest instructions, skills and role candidates."""
     return _route_paths(Path(repo_root).resolve(), paths, validate_contracts=True)
+
+
+def _context_freshness(root: Path, base_ref: str) -> tuple[str, str, str]:
+    """Compare this worktree HEAD with a caller-selected local ref, without fetching."""
+    if (
+        not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,254}", base_ref)
+        or ".." in base_ref
+        or "@{" in base_ref
+        or base_ref.endswith(("/", ".", ".lock"))
+    ):
+        return "unknown", "unavailable", "invalid or unsafe ref"
+    try:
+        checked = subprocess.run(
+            ["git", "check-ref-format", "--branch", base_ref], cwd=root,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        if checked.returncode != 0:
+            return "unknown", "unavailable", "ref syntax is invalid"
+        head = subprocess.run(
+            ["git", "rev-parse", "--verify", "HEAD^{commit}"], cwd=root,
+            check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+        ).stdout.strip()
+        base = subprocess.run(
+            [
+                "git", "rev-parse", "--verify", "--quiet", "--end-of-options",
+                f"{base_ref}^{{commit}}",
+            ],
+            cwd=root, check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+        ).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return "unknown", "unavailable", "git HEAD or local base ref is unavailable"
+    if head == base:
+        return "equal", head, base
+    head_contains_base = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", base, head], cwd=root,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    ).returncode
+    if head_contains_base == 0:
+        return "contains", head, base
+    base_contains_head = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", head, base], cwd=root,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    ).returncode
+    if head_contains_base not in {0, 1} or base_contains_head not in {0, 1}:
+        return "unknown", head, base
+    return ("behind" if base_contains_head == 0 else "diverged"), head, base
+
+
+def context_diagnostic(
+    repo_root: Path, base_ref: str, changed_paths: Sequence[str]
+) -> tuple[int, str]:
+    """Return a non-mutating text report about this checkout and loaded-file candidates."""
+    root = Path(repo_root).resolve(strict=True)
+    cwd = Path.cwd().resolve(strict=True)
+    try:
+        cwd.relative_to(root)
+    except ValueError:
+        return 2, "context status: unknown\nreason: current directory is outside selected worktree\n"
+    try:
+        selected_git_root = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"], cwd=root, check=True,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+        ).stdout.strip()
+        cwd_git_root = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"], cwd=cwd, check=True,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+        ).stdout.strip()
+        if Path(selected_git_root).resolve() != root or Path(cwd_git_root).resolve() != root:
+            return 2, "context status: unknown\nreason: selected root, cwd, and Git worktree disagree\n"
+    except (OSError, subprocess.CalledProcessError):
+        git_identity = "unknown; selected worktree Git identity is unavailable"
+    else:
+        git_identity = "verified"
+
+    freshness, head, base = _context_freshness(root, base_ref)
+    lines = [
+        f"checkout status: {freshness}",
+        f"HEAD: {head}",
+        f"base ref: {base_ref}",
+        f"base commit: {base}",
+        f"Git worktree identity: {git_identity}",
+        f"cwd relative to selected worktree: {cwd.relative_to(root).as_posix() or '.'}",
+        "instructions status: discovered on disk; active session load is not observable",
+    ]
+    limit = _project_doc_limit(root)
+    paths = list(changed_paths)
+    if not paths:
+        relative_cwd = cwd.relative_to(root)
+        paths = [relative_cwd.as_posix() or "."]
+    truncated = False
+    for path in paths:
+        if path in {"", "."}:
+            chain, total = _instruction_chain(root, Path("."))
+        elif path == cwd.relative_to(root).as_posix():
+            chain, total = _instruction_chain(root, Path(path))
+        else:
+            chain, total = _path_instruction_chain(root, path)
+        state = "truncated" if total > limit else "within-limit"
+        truncated = truncated or state == "truncated"
+        names = ", ".join(f"{item['path']} ({item['bytes']} B)" for item in chain) or "none"
+        lines.append(f"instruction chain {path}: {state}; {total}/{limit} B; {names}")
+    if truncated:
+        lines.append("route status: blocked; project instruction context would be truncated")
+    else:
+        lines.append("route status: context budget within limit")
+    return (
+        0 if git_identity == "verified" and freshness in {"equal", "contains"} and not truncated else 1,
+        "\n".join(lines) + "\n",
+    )
 
 
 def _component_records(root: Path) -> tuple[list[dict[str, Any]], dict[str, bytes]]:
@@ -894,18 +1195,29 @@ def apply(repo_root: Path, expected_preview_id: str) -> bool:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("preview", "check", "apply"))
+    parser.add_argument("command", choices=("preview", "check", "apply", "context"))
     parser.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parents[2])
     parser.add_argument("--expected-preview-id")
+    parser.add_argument("--base-ref")
     parser.add_argument("--changed-path", action="append", default=[])
     args = parser.parse_args(argv)
     root = args.repo_root.resolve()
     try:
+        if args.command == "context":
+            if not args.base_ref:
+                parser.error("context requires --base-ref")
+            if args.expected_preview_id:
+                parser.error("context does not accept --expected-preview-id")
+            code, report = context_diagnostic(root, args.base_ref, args.changed_path)
+            print(report, end="")
+            return code
         if args.command == "check":
             issues = check_contracts(root)
         else:
             issues = _source_contracts(
-                root, require_known_skill_routes=args.command == "apply"
+                root,
+                require_known_skill_routes=args.command == "apply",
+                require_instruction_budget=args.command != "preview",
             )
         if issues:
             print(json.dumps({"status": "invalid", "issues": issues}, indent=2))

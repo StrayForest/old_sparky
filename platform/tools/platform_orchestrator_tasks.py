@@ -39,6 +39,7 @@ MAX_SCOPE_BYTES = 100 * 1024 * 1024
 REGISTRY_DIR = "codex-agent-tasks"
 REGISTRY_NAME = "registry.json"
 SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+SAFE_AGENT_PATH = re.compile(r"^/root(?:/[A-Za-z0-9][A-Za-z0-9._:-]*){0,2}$")
 HEX_SHA = re.compile(r"^[0-9a-f]{40,64}$")
 
 
@@ -161,6 +162,17 @@ def _configured_efforts(repo_root: Path) -> dict[str, str]:
     return result
 
 
+def _valid_agent_id(value: object) -> bool:
+    """Accept configured aliases or canonical Codex task-tree IDs only."""
+    if not isinstance(value, str) or len(value) > 128:
+        return False
+    if SAFE_ID.fullmatch(value):
+        return True
+    if not SAFE_AGENT_PATH.fullmatch(value):
+        return False
+    return all(segment not in {".", ".."} for segment in value.split("/")[1:])
+
+
 def plan_tasks(
     request: dict[str, Any], allowed_roles: set[str] | None = None,
     role_efforts: dict[str, str] | None = None,
@@ -187,7 +199,7 @@ def plan_tasks(
         raise OrchestratorError("available agent IDs must be unique")
     for agent in agents:
         if (not isinstance(agent, dict) or set(agent) != {"id", "role"}
-                or not isinstance(agent["id"], str) or not SAFE_ID.fullmatch(agent["id"])
+                or not _valid_agent_id(agent["id"])
                 or not isinstance(agent["role"], str) or not SAFE_ID.fullmatch(agent["role"])):
             raise OrchestratorError("available agent slots need exact id and role values")
     if (any(not isinstance(item, str) for item in (*completed, *held))
@@ -562,12 +574,13 @@ def _claim_task(
     *, role: str | None = None, plan_id: str | None = None,
     direction_id: str | None = None, reviewer: str | None = None, effort: str | None = None,
 ) -> tuple[str, str | None]:
-    if not SAFE_ID.fullmatch(task_id) or not SAFE_ID.fullmatch(owner):
+    if not SAFE_ID.fullmatch(task_id) or not _valid_agent_id(owner):
         raise OrchestratorError("task_id or owner is invalid")
     if plan_id is not None:
         if (not SAFE_ID.fullmatch(plan_id) or not isinstance(direction_id, str)
                 or not SAFE_ID.fullmatch(direction_id) or role is None or not SAFE_ID.fullmatch(role)
-                or reviewer != "orchestrator" or effort not in {"minimal", "low", "medium", "high", "xhigh"}):
+                or reviewer not in {"orchestrator", "/root"}
+                or effort not in {"minimal", "low", "medium", "high", "xhigh"}):
             raise OrchestratorError("planned claim needs its exact role and assigned orchestrator reviewer")
     elif any(value is not None for value in (role, direction_id, reviewer, effort)):
         raise OrchestratorError("role and reviewer assignment require a persisted plan")
@@ -652,9 +665,9 @@ def bind_reviewer(
     identity: dict[str, str], task_id: str, owner: str, owner_token: str, reviewer: str,
 ) -> str:
     """Attach the project lead to a legacy active claim using owner proof."""
-    if reviewer != "orchestrator":
+    if reviewer not in {"orchestrator", "/root"}:
         raise OrchestratorError("only the configured orchestrator role can review task claims")
-    if reviewer not in _configured_roles(Path(identity["root"])):
+    if reviewer == "orchestrator" and reviewer not in _configured_roles(Path(identity["root"])):
         raise OrchestratorError("assigned reviewer is not a configured project role")
     path, fd = _locked_registry(identity)
     try:
@@ -679,7 +692,8 @@ def unbind_reviewer(identity: dict[str, str], task_id: str, owner: str, owner_to
     try:
         data = _load_registry(path, identity)
         claim = _authorized_claim(data, task_id, owner, owner_token)
-        _authorized_reviewer(claim, "orchestrator", reviewer_token)
+        reviewer = claim.get("reviewer", "orchestrator")
+        _authorized_reviewer(claim, reviewer, reviewer_token)
         claim.pop("reviewer", None)
         claim.pop("reviewer_token_sha256", None)
         data["tasks"][task_id].pop("reviewer", None)
@@ -861,7 +875,7 @@ def review_task(
 ) -> str:
     if decision not in {"accept", "revise", "reassign", "stop"}:
         raise OrchestratorError("decision is invalid")
-    if (not SAFE_ID.fullmatch(reviewer) or not HEX_SHA.fullmatch(source_sha)
+    if (not _valid_agent_id(reviewer) or not HEX_SHA.fullmatch(source_sha)
             or len(feedback.strip()) < 20 or len(feedback) > MAX_REPORT_TEXT):
         raise OrchestratorError("review requires reviewer, exact source SHA and concrete feedback")
     path, fd = _locked_registry(identity)
