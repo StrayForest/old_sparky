@@ -855,6 +855,8 @@ jobs:
       baseline_release_slug: ${{ steps.active-baseline.outputs.release_slug }}
       incident_baseline_proof_artifact_id: ${{ steps.publish_incident_baseline_proof.outputs.artifact-id }}
       incident_baseline_proof_artifact_digest: ${{ steps.publish_incident_baseline_proof.outputs.artifact-digest }}
+      r4ed_baseline_proof_artifact_id: ${{ steps.publish_r4ed_baseline_proof.outputs.artifact-id }}
+      r4ed_baseline_proof_artifact_digest: ${{ format('sha256:{0}', steps.publish_r4ed_baseline_proof.outputs.artifact-digest) }}
       e61_baseline_proof_artifact_id: ${{ steps.publish_e61_baseline_proof.outputs.artifact-id }}
       e61_baseline_proof_artifact_digest: ${{ format('sha256:{0}', steps.publish_e61_baseline_proof.outputs.artifact-digest) }}
       f39_baseline_proof_artifact_id: ${{ steps.publish_f39_baseline_proof.outputs.artifact-id }}
@@ -1554,6 +1556,116 @@ jobs:
               stream.write(f"release_slug={value['release_slug']}\n")
           source.unlink()
           PY
+
+      - name: Verify exact active 4ed baseline on the live host
+        id: verify_r4ed_active_baseline_on_host
+        if: >-
+          ${{ inputs.mode == 'deploy' && github.actor == 'github-actions[bot]' &&
+          (steps.active-baseline.outputs.source_sha == '4ed8305f2ac9cbb49a105ba18439971bf7450a9c' ||
+          steps.active-baseline.outputs.release_slug == 'gha-50900925906-1-4ed8305f2ac9') }}
+        shell: bash
+        env:
+          PROD_SSH_HOST: ${{ secrets.PROD_SSH_HOST }}
+          PROD_SSH_USER: ${{ secrets.PROD_SSH_USER }}
+          PROD_SSH_KEY: ${{ secrets.PROD_SSH_KEY }}
+          HOST_TOOLS_SHA: ${{ env.HOST_TOOLS_SHA }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test -n "${PROD_SSH_HOST:-}" && test -n "${PROD_SSH_USER:-}" && test -n "${PROD_SSH_KEY:-}"
+          test "$HOST_TOOLS_SHA" = "b8d95133aa44eb9764ffe5cfd792ac25a47e5d9b"
+          test "$GITHUB_REPOSITORY" = "StrayForest/old_sparky"
+          test "$GITHUB_REF" = "refs/heads/dev"
+          test -n "${HOST_TOOLS_SSH_DIR:-}"
+          ssh_dir="$HOST_TOOLS_SSH_DIR"
+          test "$ssh_dir" = "$RUNNER_TEMP/platform-host-capability-ssh"
+          test "$(stat -c '%F:%u:%h:%a' -- "$ssh_dir")" = "directory:$(id -u):2:700" || {
+            echo "Verified host SSH directory is unsafe." >&2; exit 1;
+          }
+          for ssh_file in id_ed25519 known_hosts config; do
+            test "$(stat -c '%F:%u:%h:%a' -- "$ssh_dir/$ssh_file")" = "regular file:$(id -u):1:600" || {
+              echo "Verified host SSH material is unsafe." >&2; exit 1;
+            }
+          done
+          root="$RUNNER_TEMP/platform-incident-active-baseline-r4ed"
+          test ! -e "$root" && test ! -L "$root"
+          install -d -m 700 "$root"
+          host_proof="$root/host-readonly-proof.json"
+          install -m 600 /dev/null "$host_proof"
+          remote=(ssh -n -T -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -F "$ssh_dir/config" -i "$ssh_dir/id_ed25519" "$PROD_SSH_USER@$PROD_SSH_HOST")
+          remote_command="sudo -n /usr/bin/python3.12 -I -B /opt/oldsparky/platform/shared/host-tools/${HOST_TOOLS_SHA}/platform_candidate_acceptance_receipt.py verify-active-release-from-receipts --app-dir /opt/oldsparky/platform --expected-source-sha 4ed8305f2ac9cbb49a105ba18439971bf7450a9c --expected-release-slug gha-50900925906-1-4ed8305f2ac9 --expected-run-id 50900925906 --expected-run-attempt 1"
+          remote_status=0
+          if (
+            ulimit -f 64
+            exec /usr/bin/timeout --signal=TERM --kill-after=2s 45s \
+              "${remote[@]}" "$remote_command"
+          ) >"$host_proof" 2>/dev/null; then
+            :
+          else
+            remote_status="$?"
+          fi
+          test "$remote_status" = 0 || {
+            echo "Exact active 4ed release verification failed." >&2; exit 1;
+          }
+          test "$(stat -c '%F:%u:%h:%a' -- "$host_proof")" = "regular file:$(id -u):1:600"
+          host_proof_size="$(stat -c '%s' -- "$host_proof")"
+          [[ "$host_proof_size" =~ ^[1-9][0-9]{0,4}$ ]] && (( host_proof_size <= 16384 ))
+
+      - name: Create exact 4ed predecessor baseline proof
+        id: create_r4ed_baseline_proof
+        if: >-
+          ${{ steps.verify_r4ed_active_baseline_on_host.outcome == 'success' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTIVE_BASELINE_JSON: ${{ steps.active-baseline.outputs.identity }}
+          WORKFLOW_MODE: ${{ inputs.mode }}
+          GITHUB_ACTOR: ${{ github.actor }}
+          SECURITY_RUN_ID: ${{ inputs.classifier_run_id }}
+          SECURITY_RUN_ATTEMPT: ${{ inputs.classifier_run_attempt }}
+          AUTODEPLOY_RUN_ID: ${{ inputs.autodeploy_run_id }}
+          AUTODEPLOY_RUN_ATTEMPT: ${{ inputs.autodeploy_run_attempt }}
+          HOST_TOOLS_SHA: ${{ env.HOST_TOOLS_SHA }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$WORKFLOW_MODE" = "deploy"
+          test "$GITHUB_ACTOR" = "github-actions[bot]"
+          test "$GITHUB_REPOSITORY" = "StrayForest/old_sparky"
+          test "$GITHUB_REF" = "refs/heads/dev"
+          root="$RUNNER_TEMP/platform-incident-active-baseline-r4ed"
+          test -d "$root" && test ! -L "$root"
+          host_proof="$root/host-readonly-proof.json"
+          proof_output="$root/r4ed-baseline-input.json"
+          test "$(stat -c '%F:%u:%h:%a' -- "$host_proof")" = "regular file:$(id -u):1:600"
+          test ! -e "$proof_output" && test ! -L "$proof_output"
+          /usr/bin/python3 -I -B "$GITHUB_WORKSPACE/target-source/platform/tools/platform_incident_deploy_baseline.py" create-r4ed-proof \
+            --incident-source-sha 4ed8305f2ac9cbb49a105ba18439971bf7450a9c \
+            --host-proof-path "$host_proof" \
+            --output "$proof_output" \
+            --consumer-target-sha "$TARGET_SHA" \
+            --consumer-run-id "$GITHUB_RUN_ID" \
+            --consumer-run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --consumer-security-run-id "$SECURITY_RUN_ID" \
+            --consumer-security-run-attempt "$SECURITY_RUN_ATTEMPT" \
+            --consumer-autodeploy-run-id "$AUTODEPLOY_RUN_ID" \
+            --consumer-autodeploy-run-attempt "$AUTODEPLOY_RUN_ATTEMPT" \
+            --host-tools-sha "$HOST_TOOLS_SHA"
+          test "$(stat -c '%F:%u:%h:%a' -- "$proof_output")" = "regular file:$(id -u):1:600"
+          test "$(stat -c '%h' -- "$proof_output")" = 1
+          proof_size="$(stat -c '%s' -- "$proof_output")"
+          [[ "$proof_size" =~ ^[1-9][0-9]{0,4}$ ]] && (( proof_size <= 32768 ))
+
+      - name: Publish exact 4ed predecessor baseline proof
+        id: publish_r4ed_baseline_proof
+        if: >-
+          ${{ steps.create_r4ed_baseline_proof.outcome == 'success' }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: platform-incident-active-baseline-r4ed-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/platform-incident-active-baseline-r4ed/r4ed-baseline-input.json
+          if-no-files-found: error
+          retention-days: 1
 
       - name: Verify exact active 1e61 baseline on the live host
         id: verify_e61_active_baseline_on_host
@@ -2319,6 +2431,21 @@ jobs:
             rmdir -- "$f39_incident_root"
           fi
           test ! -e "$f39_incident_root" && test ! -L "$f39_incident_root"
+          r4ed_incident_root="$RUNNER_TEMP/platform-incident-active-baseline-r4ed"
+          if [[ -e "$r4ed_incident_root" || -L "$r4ed_incident_root" ]]; then
+            test -d "$r4ed_incident_root" && test ! -L "$r4ed_incident_root"
+            test "$(stat -c '%F:%u:%h:%a' -- "$r4ed_incident_root")" = "directory:$(id -u):2:700"
+            for r4ed_file in host-readonly-proof.json r4ed-baseline-input.json sealed-r4ed-baseline-input.json; do
+              r4ed_path="$r4ed_incident_root/$r4ed_file"
+              if [[ -e "$r4ed_path" || -L "$r4ed_path" ]]; then
+                test "$(stat -c '%F:%u:%h:%a' -- "$r4ed_path")" = "regular file:$(id -u):1:600"
+                rm -f -- "$r4ed_path"
+              fi
+              test ! -e "$r4ed_path" && test ! -L "$r4ed_path"
+            done
+            rmdir -- "$r4ed_incident_root"
+          fi
+          test ! -e "$r4ed_incident_root" && test ! -L "$r4ed_incident_root"
           e61_incident_root="$RUNNER_TEMP/platform-incident-active-baseline-e61"
           if [[ -e "$e61_incident_root" || -L "$e61_incident_root" ]]; then
             test -d "$e61_incident_root" && test ! -L "$e61_incident_root"
@@ -4483,6 +4610,56 @@ jobs:
           [[ "$proof_sha256" =~ ^[0-9a-f]{64}$ ]]
           printf 'authenticated=true\nproof_sha256=%s\n' "$proof_sha256" >> "$GITHUB_OUTPUT"
 
+      - name: Authenticate exact 4ed predecessor baseline proof
+        id: verify_r4ed_baseline_proof
+        if: >-
+          ${{ inputs.mode == 'deploy' && github.actor == 'github-actions[bot]' &&
+          (needs.host-capability-preflight.outputs.baseline_source_sha == '4ed8305f2ac9cbb49a105ba18439971bf7450a9c' ||
+          needs.host-capability-preflight.outputs.baseline_release_slug == 'gha-50900925906-1-4ed8305f2ac9') }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW_MODE: ${{ inputs.mode }}
+          GITHUB_ACTOR: ${{ github.actor }}
+          R4ED_BASELINE_PROOF_ARTIFACT_ID: ${{ needs.host-capability-preflight.outputs.r4ed_baseline_proof_artifact_id }}
+          R4ED_BASELINE_PROOF_ARTIFACT_DIGEST: ${{ needs.host-capability-preflight.outputs.r4ed_baseline_proof_artifact_digest }}
+          SECURITY_RUN_ID: ${{ inputs.classifier_run_id }}
+          SECURITY_RUN_ATTEMPT: ${{ inputs.classifier_run_attempt }}
+          AUTODEPLOY_RUN_ID: ${{ inputs.autodeploy_run_id }}
+          AUTODEPLOY_RUN_ATTEMPT: ${{ inputs.autodeploy_run_attempt }}
+          HOST_TOOLS_SHA: ${{ needs.host-capability-preflight.outputs.host_tools_sha }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$WORKFLOW_MODE" = "deploy"
+          test "$GITHUB_ACTOR" = "github-actions[bot]"
+          test "$GITHUB_REPOSITORY" = "StrayForest/old_sparky"
+          test "$GITHUB_REF" = "refs/heads/dev"
+          [[ "$R4ED_BASELINE_PROOF_ARTIFACT_ID" =~ ^[1-9][0-9]{0,31}$ ]]
+          root="$RUNNER_TEMP/platform-incident-active-baseline-r4ed"
+          test ! -e "$root" && test ! -L "$root"
+          install -d -m 700 "$root"
+          proof_output="$root/sealed-r4ed-baseline-input.json"
+          /usr/bin/python3 -I -B "$GITHUB_WORKSPACE/target-source/platform/tools/platform_incident_deploy_baseline.py" verify-r4ed-proof-artifact \
+            --incident-source-sha 4ed8305f2ac9cbb49a105ba18439971bf7450a9c \
+            --artifact-id "$R4ED_BASELINE_PROOF_ARTIFACT_ID" \
+            --artifact-digest "$R4ED_BASELINE_PROOF_ARTIFACT_DIGEST" \
+            --output-proof "$proof_output" \
+            --consumer-target-sha "$TARGET_SHA" \
+            --consumer-run-id "$GITHUB_RUN_ID" \
+            --consumer-run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --consumer-security-run-id "$SECURITY_RUN_ID" \
+            --consumer-security-run-attempt "$SECURITY_RUN_ATTEMPT" \
+            --consumer-autodeploy-run-id "$AUTODEPLOY_RUN_ID" \
+            --consumer-autodeploy-run-attempt "$AUTODEPLOY_RUN_ATTEMPT" \
+            --host-tools-sha "$HOST_TOOLS_SHA"
+          test "$(stat -c '%F:%u:%h:%a' -- "$proof_output")" = "regular file:$(id -u):1:600"
+          proof_size="$(stat -c '%s' -- "$proof_output")"
+          [[ "$proof_size" =~ ^[1-9][0-9]{0,4}$ ]] && (( proof_size <= 32768 ))
+          proof_sha256="$(sha256sum "$proof_output" | awk '{print $1}')"
+          [[ "$proof_sha256" =~ ^[0-9a-f]{64}$ ]]
+          printf 'authenticated=true\nproof_sha256=%s\n' "$proof_sha256" >> "$GITHUB_OUTPUT"
+
       - name: Authenticate exact 1e61 predecessor baseline proof
         id: verify_e61_baseline_proof
         if: >-
@@ -4552,6 +4729,9 @@ jobs:
           F39_BASELINE_PROOF_PATH: ${{ runner.temp }}/platform-incident-active-baseline-f39/sealed-f39-baseline-input.json
           F39_BASELINE_PROOF_AUTHENTICATED: ${{ steps.verify_f39_baseline_proof.outputs.authenticated }}
           F39_BASELINE_PROOF_SHA256: ${{ steps.verify_f39_baseline_proof.outputs.proof_sha256 }}
+          R4ED_BASELINE_PROOF_PATH: ${{ runner.temp }}/platform-incident-active-baseline-r4ed/sealed-r4ed-baseline-input.json
+          R4ED_BASELINE_PROOF_AUTHENTICATED: ${{ steps.verify_r4ed_baseline_proof.outputs.authenticated }}
+          R4ED_BASELINE_PROOF_SHA256: ${{ steps.verify_r4ed_baseline_proof.outputs.proof_sha256 }}
           E61_BASELINE_PROOF_PATH: ${{ runner.temp }}/platform-incident-active-baseline-e61/sealed-e61-baseline-input.json
           E61_BASELINE_PROOF_AUTHENTICATED: ${{ steps.verify_e61_baseline_proof.outputs.authenticated }}
           E61_BASELINE_PROOF_SHA256: ${{ steps.verify_e61_baseline_proof.outputs.proof_sha256 }}
@@ -4712,6 +4892,19 @@ jobs:
             rmdir -- "$f39_incident_root"
           fi
           test ! -e "$f39_incident_root" && test ! -L "$f39_incident_root"
+          r4ed_incident_root="$RUNNER_TEMP/platform-incident-active-baseline-r4ed"
+          if [[ -e "$r4ed_incident_root" || -L "$r4ed_incident_root" ]]; then
+            test -d "$r4ed_incident_root" && test ! -L "$r4ed_incident_root"
+            test "$(stat -c '%F:%u:%h:%a' -- "$r4ed_incident_root")" = "directory:$(id -u):2:700"
+            r4ed_proof="$r4ed_incident_root/sealed-r4ed-baseline-input.json"
+            if [[ -e "$r4ed_proof" || -L "$r4ed_proof" ]]; then
+              test "$(stat -c '%F:%u:%h:%a' -- "$r4ed_proof")" = "regular file:$(id -u):1:600"
+              rm -f -- "$r4ed_proof"
+            fi
+            test ! -e "$r4ed_proof" && test ! -L "$r4ed_proof"
+            rmdir -- "$r4ed_incident_root"
+          fi
+          test ! -e "$r4ed_incident_root" && test ! -L "$r4ed_incident_root"
           e61_incident_root="$RUNNER_TEMP/platform-incident-active-baseline-e61"
           if [[ -e "$e61_incident_root" || -L "$e61_incident_root" ]]; then
             test -d "$e61_incident_root" && test ! -L "$e61_incident_root"

@@ -402,17 +402,19 @@ Only a fresh normal AUTO `mode=deploy` child with the exact active f39 identity 
 
 Only a fresh normal AUTO `mode=deploy` child may materialize baseline input from failed deploy `50467095394/1`, source `1e61fea42e5dc92bae6f8b101ec3bfa0eef654a8`, release `gha-50467095394-1-1e61fea42e5d`, whose sole failed step was `Run production preflight or deployment`. Host preflight must use the exact current reviewed C host-tools verifier and prove active 1e61, previous f39, healthy services and no pending write; it must not require the historical active 1e61 release to have been installed with C. The incident proof keeps the old 5bb application host-tools pin separate and composes the exact nested f39 baseline proof. The sealed proof binds the failed `Deploy production` job, current consumer target/Security/AUTO/backup tuple, host verifier generation, nested f39 proof and original release, acceptance, backup and host-tools artifact identities. The sealer rechecks the exact job and sole failed step, artifact API identities, archive and `RELEASE.json` hashes, and absence of an actual-deployment receipt before using 1e61 only as baseline input. The original run remains failed and earns no deployment-success or QA credit. Missing, expired or mismatched evidence stops without fallback. Continue only through a reviewed `dev` push and its ordinary exact-SHA Security→AUTO→backup→child chain; this attribution is deploy-only and does not apply to reconciliation, recovery or another predecessor.
 
+### Exact 4ed recovered-deploy baseline attribution
+
+Only a reviewed `dev` push through Security, AUTO, backup and a fresh `mode=deploy` child may use the original archive `17479589395` from failed deploy `50900925906/1` as baseline input. Require first-parent source `4ed8305f2ac9cbb49a105ba18439971bf7450a9c`, release `gha-50900925906-1-4ed8305f2ac9`, successful immutable build and acceptance, and the sole failed step 26 in job `157125803064`. The [fixed profile](../tools/platform_incident_deploy_baseline.py) binds the failed status, skipped QA, absent success receipts, previous release and artifact digests. The pinned verifier must prove an opened, healthy release with no pending transaction. The sealer verifies the current attempt’s proof and the original archive and manifest before ordinary acceptance. Stop on any mismatch or expired evidence. Never retry the old child or dispatch manually. The old deployment remains failed with no QA credit.
+
 ### P9 predecessor-only baseline materialization
 
 Only the P12 workflow may materialize baseline evidence for exact failed P9 run `49858464650/1`, source `7e8168244bda2cbe713f047c9b6273a0f47d8a8c`, release `gha-49858464650-1-7e8168244bda`, its exact `RELEASE.json` digest, and `Deploy production` job `153646334832` with sole failed step `Run production preflight or deployment`.
 Require exact P9 release artifact `17028336865`, deploy-input bootstrap `17028182894`, C17 host-tools bundle/handoff `17025984752`/`17029655204`, candidate receipt `17030025837`, and baseline receipt/compatibility artifact `17028747946`, each with fixed name, API digest, size, source, run and attempt. Authenticate candidate-acceptance-inputs artifact `17030030827` by exact API metadata only; do not download its 148 MB archive. Require the reviewed C17 P9 no-write proof and an independent authenticated current C19 `host-release-baseline` check for exact source, slug, manifest, links, active pointers and `pending=false`.
 The C17 proof attests only its read-only check; C19 proves current host state. P9 remains failed and this grants baseline materialization only, without deploy-success status, actual-deployment receipt, deployment or host write. Later candidates still require normal exact Security, source-bound backup, host preflight, acceptance and install proofs. P1 remains bound to its exact tuple; a partial P1 match is not P9. Missing or mismatched evidence fails closed. Never invoke the workflow-only verifier directly or infer deployment success from either read-only result.
 
-On every exit, the workflow removes the transient deploy input, remote stdout
-and stderr logs, reconciliation logs and SSH material. Successful bounded
-reconciliation uploads the closed actual-deployment receipt and separate
-reconciliation evidence; raw failed or invalid proof bytes are not uploaded or
-copied into a public log.
+On every exit, the workflow removes the transient deploy input, remote stdout and stderr logs, reconciliation logs and SSH material.
+Successful bounded reconciliation uploads the closed actual-deployment receipt and separate reconciliation evidence.
+Never upload raw failed or invalid proof bytes or copy them into a public log.
 
 ### Operator read-only active-release verification
 

@@ -392,7 +392,78 @@ E61_PROFILE = FrozenIncidentProfile(
                           1_819),
     nested_proof_profile="f39",
 )
-FROZEN_PROFILES = MappingProxyType({"f39": F39_PROFILE, "e61": E61_PROFILE})
+# Only the recovered 4ed install can supply this predecessor. The original
+# deployment marker remains failed and the new deployment must pass all gates.
+R4ED_HOST_TOOLS_SHA = "b8d95133aa44eb9764ffe5cfd792ac25a47e5d9b"
+R4ED_PROFILE = FrozenIncidentProfile(
+    name="r4ed", source_sha="4ed8305f2ac9cbb49a105ba18439971bf7450a9c",
+    deploy_run_id="50900925906", deploy_attempt="1",
+    release_slug="gha-50900925906-1-4ed8305f2ac9",
+    failed_job_id=157125803064, failed_job_name="Deploy production",
+    failed_step="Run production preflight or deployment", failed_step_number=26,
+    security_run_id="50897835023", security_attempt="1",
+    security_route=_pin("50897835023", 17479527429,
+        "platform-ci-route-50897835023-1",
+        "sha256:09e5297d13bf075a35392b247244355ff67492834e8d13752dd2706a094e81b4",
+        633),
+    security_runtime=_pin("50897835023", 17478648415,
+        "platform-release-runtime-proof-50897835023-1",
+        "sha256:afe479eac87c48fa10d977ed2c788bc375daa13be412447364e118c609c66004",
+        2_394),
+    security_job_count=24, autodeploy_run_id="50900515355", autodeploy_attempt="1",
+    backup_run_id="50900572381", backup_attempt="1", backup_job_id=157119719751,
+    backup_artifact=_pin("50900572381", 17481006846,
+        "platform-backup-success-50900572381-1",
+        "sha256:3f6a8a006fd381843137e0ccceb2ea136d599d51fc7cb0a8cf2ae8500f4c0fc5",
+        986),
+    deploy_input=_pin("50900925906", 17481291059,
+        "platform-production-deploy-input-50900925906-1",
+        "sha256:db049158de88fea6a5420c0eed5441d062c40a74eee8a3ba27655144e080a3e5",
+        421),
+    host_handoff=_pin("50900925906", 17480958570,
+        "platform-host-tools-handoff-50900925906-1",
+        "sha256:d00002236aaae1270f92bc4bd3a157a04ff59e0e9d3146d48648f22ef2fb426b",
+        745),
+    host_handoff_producer_job_id="157121092799", host_verifier_job_id="157121276660",
+    host_bundle=_pin("50900925906", 17481695645,
+        "platform-host-tools-bundle-50900925906-1",
+        "sha256:ddccc9bcb152a7d025f4b49f3c32317cc4940c39e021ca39c59af4466160f825",
+        514_374, 8 * 1024 * 1024),
+    release_artifact=_pin("50900925906", 17479589395,
+        "platform-release-artifact-50900925906-1",
+        "sha256:9bf1b76a7fea814af52d69375653931766314b70bfef38bfa3090e71004a547a",
+        74_610_155, MAX_RELEASE_ARTIFACT_BYTES),
+    target_acceptance=_pin("50900925906", 17482470837,
+        "platform-candidate-acceptance-50900925906-1",
+        "sha256:5322eafb98fb130fa84ecd41b8e0abbf7a8a9dda9b29e0ca0b034915d7b57f96",
+        1_024),
+    baseline_acceptance=_pin("50900925906", 17480393122,
+        "platform-baseline-candidate-acceptance-50900925906-1",
+        "sha256:437853f811eb250520c9e03eaf9d6936c8b35dda31ed68933b96c3d3118eddb4",
+        1_853),
+    candidate_handoff=_pin("50900925906", 17480772785,
+        "platform-candidate-acceptance-inputs-50900925906-1",
+        "sha256:a4c65167a3fe59ca8665c8e57893ac561eeb34647f45d704133dc23bd7bc1fd7",
+        149_271_957, 256 * 1024 * 1024),
+    previous_source_sha="99d93803cbbd370121f53623c991989f1baa56d1",
+    previous_release_slug="gha-50870706587-1-99d93803cbbd", previous_run_id="50870706587",
+    previous_release_artifact=_pin("50870706587", 17468086912,
+        "platform-release-artifact-50870706587-1",
+        "sha256:c16a2df3693e3e41351fa9ba29c8aa61a71a00340b5d4df5f9dee447428d2c10",
+        74_609_499, MAX_RELEASE_ARTIFACT_BYTES),
+    incident_host_tools_sha=R4ED_HOST_TOOLS_SHA, verifier_host_tools_sha=R4ED_HOST_TOOLS_SHA,
+    proof_kind="platform-incident-active-baseline-r4ed-input",
+    proof_member="r4ed-baseline-input.json",
+    proof_artifact_prefix="platform-incident-active-baseline-r4ed-",
+    proof_steps=("Verify exact active 4ed baseline on the live host",
+                 "Create exact 4ed predecessor baseline proof",
+                 "Publish exact 4ed predecessor baseline proof"),
+    sealer_auth_step="Authenticate exact 1e61 predecessor baseline proof",
+    sealer_auth_conclusion="skipped",
+    incident_keys=F39_INCIDENT_KEYS,
+)
+
+FROZEN_PROFILES = MappingProxyType({"f39": F39_PROFILE, "e61": E61_PROFILE, "r4ed": R4ED_PROFILE})
 
 
 def _profile_for_command(command: str) -> FrozenIncidentProfile | None:
@@ -400,6 +471,8 @@ def _profile_for_command(command: str) -> FrozenIncidentProfile | None:
         return FROZEN_PROFILES["f39"]
     if command in {"create-e61-proof", "verify-e61-proof-artifact"}:
         return FROZEN_PROFILES["e61"]
+    if command in {"create-r4ed-proof", "verify-r4ed-proof-artifact"}:
+        return FROZEN_PROFILES["r4ed"]
     return None
 
 HOST_PROOF_KEYS = frozenset({
@@ -1033,6 +1106,8 @@ def _validate_frozen_deploy_jobs(
                 or job.get("head_sha") != profile.source_sha
                 or ("run_attempt" in job and job.get("run_attempt") != int(profile.deploy_attempt))):
             raise IncidentBaselineError(f"{prefix}_deploy_job_binding_invalid")
+    if profile.name == "r4ed":
+        _job_by_id(rows, 157121283082, "Build deploy-only immutable release artifact in CI")
     host_builder = by_name["Build deterministic host-tools bundle in CI"]
     if host_builder.get("id") != int(profile.host_handoff_producer_job_id):
         raise IncidentBaselineError(f"{prefix}_host_builder_job_id_invalid")
@@ -2041,6 +2116,44 @@ def _verify_frozen_current_artifact(
     _atomic_private_write(args.output_proof, proof_raw)
 
 
+def load_r4ed_predecessor(
+    active: Mapping[str, Any], consumer: Mapping[str, str], *,
+    env: Mapping[str, str], mode: str, host_tools_sha: str,
+) -> dict[str, str] | None:
+    """Bind the sealer's private proof to this attempt and the original failed producer."""
+    profile = R4ED_PROFILE
+    proof_path = env.get("R4ED_BASELINE_PROOF_PATH", "")
+    authenticated = env.get("R4ED_BASELINE_PROOF_AUTHENTICATED", "")
+    digest = env.get("R4ED_BASELINE_PROOF_SHA256", "")
+    if (active.get("source_sha") != profile.source_sha
+            and active.get("release_slug") != profile.release_slug):
+        if authenticated or digest or (proof_path and os.path.lexists(proof_path)):
+            raise IncidentBaselineError("r4ed_unexpected_proof")
+        return None
+    if (mode != "deploy" or authenticated != "true" or not proof_path
+            or host_tools_sha != profile.verifier_host_tools_sha
+            or consumer.get("target_sha") == profile.source_sha
+            or consumer.get("deploy_run_id") == profile.deploy_run_id):
+        raise IncidentBaselineError("r4ed_proof_out_of_scope")
+    document, raw = _read_closed_json(Path(proof_path), max_bytes=MAX_PROOF_BYTES)
+    if _canonical(document) != raw or hashlib.sha256(raw).hexdigest() != digest:
+        raise IncidentBaselineError("r4ed_sealed_input_invalid")
+    proof = validate_frozen_proof(document, consumer, profile=profile)
+    incident = proof["incident"]
+    validate_frozen_active_baseline(active, incident, profile=profile)
+
+    api = _api(env)
+    _validate_current_run(api, consumer, env)
+    run = _run(api, profile.deploy_run_id)
+    _assert_run(run, run_id=profile.deploy_run_id, attempt=profile.deploy_attempt,
+                workflow_id=DEPLOY_WORKFLOW_ID, sha=profile.source_sha,
+                event="workflow_dispatch", conclusion="failure")
+    _assert_run_repository(run, path=DEPLOY_WORKFLOW_PATH)
+    jobs = _jobs(api, profile.deploy_run_id, profile.deploy_attempt, profile.source_sha)
+    _validate_frozen_deploy_jobs(jobs, profile=profile)
+    return incident
+
+
 def _verify_f39_current_artifact(args: argparse.Namespace, consumer: Mapping[str, str],
                                  env: Mapping[str, str]) -> None:
     _verify_frozen_current_artifact(args, consumer, env, profile=F39_PROFILE)
@@ -2063,6 +2176,7 @@ def _parser() -> argparse.ArgumentParser:
         "create-proof", "verify-proof-artifact",
         "create-f39-proof", "verify-f39-proof-artifact",
         "create-e61-proof", "verify-e61-proof-artifact",
+        "create-r4ed-proof", "verify-r4ed-proof-artifact",
     ):
         child = sub.add_parser(name)
         for flag, dest in common:
@@ -2081,15 +2195,16 @@ def _parser() -> argparse.ArgumentParser:
     verify_f39.add_argument("--artifact-id", required=True, type=int)
     verify_f39.add_argument("--artifact-digest", required=True)
     verify_f39.add_argument("--output-proof", required=True, type=Path)
-    create_e61 = sub.choices["create-e61-proof"]
-    create_e61.add_argument("--incident-source-sha", required=True)
-    create_e61.add_argument("--host-proof-path", required=True, type=Path)
-    create_e61.add_argument("--output", required=True, type=Path)
-    verify_e61 = sub.choices["verify-e61-proof-artifact"]
-    verify_e61.add_argument("--incident-source-sha", required=True)
-    verify_e61.add_argument("--artifact-id", required=True, type=int)
-    verify_e61.add_argument("--artifact-digest", required=True)
-    verify_e61.add_argument("--output-proof", required=True, type=Path)
+    for profile_name in ("e61", "r4ed"):
+        create_profile = sub.choices[f"create-{profile_name}-proof"]
+        create_profile.add_argument("--incident-source-sha", required=True)
+        create_profile.add_argument("--host-proof-path", required=True, type=Path)
+        create_profile.add_argument("--output", required=True, type=Path)
+        verify_profile = sub.choices[f"verify-{profile_name}-proof-artifact"]
+        verify_profile.add_argument("--incident-source-sha", required=True)
+        verify_profile.add_argument("--artifact-id", required=True, type=int)
+        verify_profile.add_argument("--artifact-digest", required=True)
+        verify_profile.add_argument("--output-proof", required=True, type=Path)
     return parser
 
 
@@ -2124,7 +2239,7 @@ def main(argv: list[str] | None = None) -> int:
     profile = _profile_for_command(args.command)
     try:
         consumer = validate_consumer_binding(args, env)
-        if (profile is not None and profile.name == "e61"
+        if (profile is not None and profile.name in {"e61", "r4ed"}
                 and args.incident_source_sha != profile.source_sha):
             raise IncidentBaselineError("incident_source_binding_invalid")
         expected_host_tools_sha = (
@@ -2133,7 +2248,7 @@ def main(argv: list[str] | None = None) -> int:
         if (_SHA_RE.fullmatch(expected_host_tools_sha) is None
                 or args.host_tools_sha != expected_host_tools_sha):
             raise IncidentBaselineError("host_tools_generation_invalid")
-        if args.command in {"create-proof", "create-f39-proof", "create-e61-proof"}:
+        if args.command in {"create-proof", "create-f39-proof", "create-e61-proof", "create-r4ed-proof"}:
             host, host_raw = _read_closed_json(args.host_proof_path, max_bytes=16_384)
             if host_raw != _canonical(host):
                 prefix = f"{profile.name}_" if profile is not None else ""

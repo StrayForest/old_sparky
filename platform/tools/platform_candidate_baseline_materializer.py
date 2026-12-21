@@ -22,7 +22,9 @@ from tools.platform_p12_predecessor_attestation import (
     classify_predecessor_identity as classify_p12_predecessor,
     validate_predecessor_proof as validate_p12_predecessor_proof,
 )
-from tools.platform_incident_deploy_baseline import E61_INCIDENT_KEYS
+from tools.platform_incident_deploy_baseline import (
+    E61_INCIDENT_KEYS, IncidentBaselineError, load_r4ed_predecessor,
+)
 (active_raw, github_output, workflow_mode, incident_proof_path,
  incident_proof_authenticated, incident_proof_sha256, target_sha, consumer_run_id,
  consumer_run_attempt, security_run_id, security_run_attempt,
@@ -53,6 +55,24 @@ match = re.fullmatch(r"gha-([1-9][0-9]{0,31})-([1-9][0-9]{0,31})-([0-9a-f]{12})"
                      str(value.get("release_slug", "")))
 if match is None or match.group(3) != value["source_sha"][:12]:
     raise SystemExit("active baseline release origin is malformed")
+try:
+    r4ed_incident = load_r4ed_predecessor(value, {
+        "target_sha": target_sha, "deploy_run_id": consumer_run_id,
+        "deploy_run_attempt": consumer_run_attempt, "security_run_id": security_run_id,
+        "security_run_attempt": security_run_attempt, "autodeploy_run_id": autodeploy_run_id,
+        "autodeploy_run_attempt": autodeploy_run_attempt,
+    }, env=os.environ, mode=workflow_mode, host_tools_sha=host_tools_sha)
+    if r4ed_incident is not None:
+        ancestry = subprocess.run(
+            ["git", "-C", str(Path.cwd() / "target-source"), "rev-list",
+             "--first-parent", "--max-count=8193", target_sha],
+            check=True, capture_output=True, text=True, encoding="ascii", timeout=20,
+        ).stdout.splitlines()
+        if (len(ancestry) > 8192 or not ancestry or ancestry[0] != target_sha
+                or value["source_sha"] not in ancestry[1:]):
+            raise IncidentBaselineError("r4ed_first_parent_invalid")
+except (ValueError, OSError, RuntimeError, subprocess.SubprocessError):
+    raise SystemExit("exact 4ed predecessor proof is invalid or out of scope") from None
 predecessor = classify_p12_predecessor(value)
 is_incident = predecessor == "p1"
 is_p9 = predecessor == "p9"
@@ -476,6 +496,9 @@ with Path(github_output).open("a", encoding="utf-8") as output:
                       ("f39_release_artifact_digest", f39_incident["release_artifact_digest"] if f39_incident else ""),
                       ("f39_release_archive_sha256", f39_incident["release_archive_sha256"] if f39_incident else ""),
                       ("f39_release_json_sha256", f39_incident["release_json_sha256"] if f39_incident else ""),
+                      ("r4ed_predecessor", "true" if r4ed_incident is not None else "false"),
+                      ("r4ed_release_artifact_id", r4ed_incident["release_artifact_id"] if r4ed_incident else ""),
+                      ("r4ed_release_archive_sha256", r4ed_incident["release_archive_sha256"] if r4ed_incident else ""),
                       ("e61_predecessor", "true" if e61_incident is not None else "false"),
                       ("e61_release_artifact_id", e61_incident["release_artifact_id"] if e61_incident else ""),
                       ("e61_release_artifact_digest", e61_incident["release_artifact_digest"] if e61_incident else ""),
