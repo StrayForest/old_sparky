@@ -9,6 +9,16 @@ required evidence, review, safety checks and release gates.
 
 ## Orchestrator and delegation
 
+At task start, the primary agent runs the project orchestrator's read-only
+`check` and `preview`, reads only the routed owner documents, and keeps the
+coordinator role. Use role files in `.codex/agents/` through a supported Codex
+agent interface; repository routing and the local Git-common-dir registry do
+not create or connect independent chat sessions. Record exact non-overlapping
+claims, real reports and acceptance. The task registry persists across
+worktrees that share the same Git common directory, not across clones or
+machines. Its detailed commands and abort/restore behavior live in the
+[agent orchestration procedure](agent-orchestration.md).
+
 - Reuse the supplied checkout and task branch. Use `/root/old_sparky` as the
   canonical checkout when coordinating across linked worktrees; do not revive
   superseded branches or copy a checkout as a safety backup. A linked worktree

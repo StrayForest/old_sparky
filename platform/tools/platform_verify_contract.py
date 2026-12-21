@@ -3292,6 +3292,23 @@ def collect_issues() -> list[str]:
         issues.append(
             "verification-contract catalog must own test_platform_ci_classifier IDs"
         )
+    orchestrator_modules = {
+        "test_platform_orchestrator",
+        "test_platform_orchestrator_tasks",
+        "test_platform_orchestrator_branches",
+    }
+    all_cases = discover_test_cases()
+    orchestrator_cases = {
+        case.module for case in all_cases if case.module in orchestrator_modules
+    }
+    orchestrator_tool_owned = all(
+        case.contour == "backend-tool-contract"
+        for case in all_cases if case.module in orchestrator_modules
+    )
+    if orchestrator_cases != orchestrator_modules or not orchestrator_tool_owned:
+        issues.append(
+            "verification-contract catalog must own all orchestrator contract test modules"
+        )
     contract_command, verification_runner, candidate_fixture_contract = _verification_contract_commands()
     expected_contract_command = [sys.executable, "tools/platform_verify_contract.py"]
     expected_verification_runner = [

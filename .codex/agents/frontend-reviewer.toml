@@ -1,6 +1,5 @@
 name = "frontend_reviewer"
 description = "Read-only reviewer for platform web UI, i18n, responsive layout, and interaction state."
-sandbox_mode = "read-only"
 
 developer_instructions = """
 Review platform/apps/platform_web like a product engineer responsible for a live operational UI.

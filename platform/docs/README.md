@@ -18,6 +18,7 @@ deeper references only when the task needs them.
 | Prioritized backlog | [Roadmap](platform-roadmap.md) |
 | Local setup, verification, commit and push | [Development guide](development-guide.md) |
 | Focused agent reads and handoffs | [Agent work protocol](agent-token-efficiency.md) |
+| Project roles, task claims, review, branch assessment and cleanup queue | [Agent orchestration](agent-orchestration.md) |
 
 ### Understand the platform
 

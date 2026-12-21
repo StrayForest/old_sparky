@@ -1,0 +1,237 @@
+{
+  "components": [
+    {
+      "executor": "executor",
+      "instructions": [
+        "AGENTS.md",
+        "platform/AGENTS.md"
+      ],
+      "kind": "application",
+      "path": "platform/apps/platform_api",
+      "required_gates": [
+        "backend",
+        "python-quality",
+        "security",
+        "migration",
+        "docs",
+        "web-quality",
+        "web-hermetic",
+        "verification-contract"
+      ],
+      "reviewers": [
+        "platform_qa_reviewer"
+      ],
+      "routing_basis": "platform/apps/platform_api/__init__.py",
+      "status": "broad_ci_required"
+    },
+    {
+      "executor": "executor",
+      "instructions": [
+        "AGENTS.md",
+        "platform/AGENTS.md",
+        "platform/apps/platform_draft/AGENTS.md"
+      ],
+      "kind": "application",
+      "path": "platform/apps/platform_draft",
+      "required_gates": [
+        "docs",
+        "draft-edge"
+      ],
+      "reviewers": [
+        "orchestrator",
+        "platform_qa_reviewer"
+      ],
+      "routing_basis": "platform/apps/platform_draft/AGENTS.md",
+      "status": "routed"
+    },
+    {
+      "executor": "executor",
+      "instructions": [
+        "AGENTS.md",
+        "platform/AGENTS.md",
+        "platform/apps/platform_web/AGENTS.md"
+      ],
+      "kind": "application",
+      "path": "platform/apps/platform_web",
+      "required_gates": [
+        "backend",
+        "python-quality",
+        "security",
+        "migration",
+        "docs",
+        "web-quality",
+        "web-hermetic",
+        "verification-contract"
+      ],
+      "reviewers": [
+        "frontend_reviewer",
+        "orchestrator",
+        "platform_qa_reviewer"
+      ],
+      "routing_basis": "platform/apps/platform_web/AGENTS.md",
+      "status": "broad_ci_required"
+    },
+    {
+      "executor": "executor",
+      "instructions": [
+        "AGENTS.md",
+        "platform/AGENTS.md"
+      ],
+      "kind": "application",
+      "path": "platform/apps/platform_worker",
+      "required_gates": [
+        "backend",
+        "python-quality",
+        "security",
+        "migration",
+        "docs",
+        "web-quality",
+        "web-hermetic",
+        "verification-contract"
+      ],
+      "reviewers": [
+        "platform_qa_reviewer"
+      ],
+      "routing_basis": "platform/apps/platform_worker/__init__.py",
+      "status": "broad_ci_required"
+    },
+    {
+      "executor": "executor",
+      "instructions": [
+        "AGENTS.md",
+        "platform/AGENTS.md"
+      ],
+      "kind": "python-package",
+      "path": "platform/python_packages/platform_domain",
+      "required_gates": [
+        "backend",
+        "python-quality",
+        "security",
+        "migration",
+        "docs",
+        "web-quality",
+        "web-hermetic",
+        "verification-contract"
+      ],
+      "reviewers": [
+        "platform_qa_reviewer"
+      ],
+      "routing_basis": "platform/python_packages/platform_domain/__init__.py",
+      "status": "broad_ci_required"
+    },
+    {
+      "executor": "executor",
+      "instructions": [
+        "AGENTS.md",
+        "platform/AGENTS.md"
+      ],
+      "kind": "python-package",
+      "path": "platform/python_packages/platform_infra",
+      "required_gates": [
+        "backend",
+        "python-quality",
+        "security",
+        "migration",
+        "docs",
+        "web-quality",
+        "web-hermetic",
+        "verification-contract"
+      ],
+      "reviewers": [
+        "platform_qa_reviewer"
+      ],
+      "routing_basis": "platform/python_packages/platform_infra/__init__.py",
+      "status": "broad_ci_required"
+    },
+    {
+      "instruction_scopes": [
+        "platform/apps/platform_draft/AGENTS.md",
+        "platform/apps/platform_web/AGENTS.md"
+      ]
+    }
+  ],
+  "roles": [
+    {
+      "config_file": ".codex/agents/executor.toml",
+      "description": "Implements one assigned OldSparky work package and reports exact evidence and blockers.",
+      "name": "executor"
+    },
+    {
+      "config_file": ".codex/agents/frontend-reviewer.toml",
+      "description": "Read-only reviewer for platform web UI, i18n, responsive layout, and interaction state.",
+      "name": "frontend_reviewer"
+    },
+    {
+      "config_file": ".codex/agents/orchestrator.toml",
+      "description": "Coordinates an OldSparky task, assigns work packages, checks evidence, and returns one result.",
+      "name": "orchestrator"
+    },
+    {
+      "config_file": ".codex/agents/platform-explorer.toml",
+      "description": "Read-only codebase mapper for OldSparky platform API, web, domain, persistence, and workflow questions.",
+      "name": "platform_explorer"
+    },
+    {
+      "config_file": ".codex/agents/platform-qa-reviewer.toml",
+      "description": "Read-only reviewer for MVP launch QA, end-to-end user flows, and regression risks.",
+      "name": "platform_qa_reviewer"
+    },
+    {
+      "config_file": ".codex/agents/release-safety-reviewer.toml",
+      "description": "Read-only reviewer for platform release, migration, deploy, smoke, rollback, and production boundary safety.",
+      "name": "release_safety_reviewer"
+    }
+  ],
+  "schema": 1,
+  "skills": [
+    {
+      "name": "code-cleanup-after-changes",
+      "path": ".agents/skills/code-cleanup-after-changes/SKILL.md"
+    },
+    {
+      "name": "deadlock-backend-production",
+      "path": ".agents/skills/deadlock-backend-production/SKILL.md"
+    },
+    {
+      "name": "deadlock-workflow-guardrails",
+      "path": ".agents/skills/deadlock-workflow-guardrails/SKILL.md"
+    },
+    {
+      "name": "frontend-ux-polish",
+      "path": ".agents/skills/frontend-ux-polish/SKILL.md"
+    },
+    {
+      "name": "openai-knowledge",
+      "path": ".agents/skills/openai-knowledge/SKILL.md"
+    },
+    {
+      "name": "platform-code-change-verification",
+      "path": ".agents/skills/platform-code-change-verification/SKILL.md"
+    },
+    {
+      "name": "platform-documentation-maintenance",
+      "path": ".agents/skills/platform-documentation-maintenance/SKILL.md"
+    },
+    {
+      "name": "platform-implementation-strategy",
+      "path": ".agents/skills/platform-implementation-strategy/SKILL.md"
+    },
+    {
+      "name": "platform-launch-qa",
+      "path": ".agents/skills/platform-launch-qa/SKILL.md"
+    },
+    {
+      "name": "platform-performance-monitoring",
+      "path": ".agents/skills/platform-performance-monitoring/SKILL.md"
+    },
+    {
+      "name": "platform-storage-retention",
+      "path": ".agents/skills/platform-storage-retention/SKILL.md"
+    },
+    {
+      "name": "release-handoff-summary",
+      "path": ".agents/skills/release-handoff-summary/SKILL.md"
+    }
+  ],
+  "verification_source": "platform/tools/platform_verify.py"
+}

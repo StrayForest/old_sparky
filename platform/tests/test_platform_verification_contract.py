@@ -3582,6 +3582,18 @@ except lock.VerificationLockError as exc:
         self.assertIn("backend-tool-contract", docs_checker_plan["owner_contours"])
         self.assertIn("test_platform_docs", docs_checker_plan["owner_modules"])
 
+        for source_path, test_module in (
+            ("platform/tools/platform_orchestrator.py", "test_platform_orchestrator"),
+            ("platform/tools/platform_orchestrator_tasks.py", "test_platform_orchestrator_tasks"),
+            ("platform/tools/platform_orchestrator_branches.py", "test_platform_orchestrator_branches"),
+        ):
+            with self.subTest(source_path=source_path):
+                plan = impact_plan([source_path])
+                self.assertEqual(plan["status"], "routed")
+                self.assertIn("backend", plan["required_gates"])
+                self.assertIn("backend-tool-contract", plan["owner_contours"])
+                self.assertIn(test_module, plan["owner_modules"])
+
         deployment_runbook_plan = impact_plan(
             ["platform/docs/deployment-runbook.md"]
         )

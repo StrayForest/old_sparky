@@ -27,10 +27,19 @@
   canonical `platform_verify.py` gates; their disposable DB/Redis cleanup is
   blocked when the canonical installed production host is detected. Scratch
   isolation does not make host-wide commands safe.
-- The primary agent coordinates only: delegate repository inspection, edits,
-  checks and operational work to `gpt-6-luna`, selecting reasoning effort by
-  task complexity. It assigns scope and reports results; it does not inspect or
-  edit implementation files or run repository checks itself.
+- At task start, the primary agent remains coordinator and uses the project
+  orchestrator contract check and preview before assigning repository work.
+  Route bounded tasks through the supported Codex agent configurations in
+  `.codex/config.toml`; delegate repository inspection, edits, checks and
+  operations to the matching role. The primary assigns non-overlapping path
+  ownership, tracks explicit claims and reports, and performs acceptance. It
+  must not claim a path already held by another task. The local task registry
+  coordinates only this shared Git common directory; it does not connect
+  independent ChatGPT/Codex sessions or start agents by itself. Use the actual
+  supported agent interface for session creation and record only real reports.
+  Delegate implementation, read-only inspection and gate commands to the
+  assigned workers; workers do not spawn agents or re-delegate.
+  See [`platform/docs/agent-orchestration.md`](platform/docs/agent-orchestration.md).
 - Preserve unrelated dirty files and never commit secrets, `.env*` files,
   tokens, passwords, cookies, private reports or live personal data.
 
