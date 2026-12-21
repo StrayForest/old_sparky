@@ -79,6 +79,7 @@ jobs:
       target_sha: ${{ steps.classify.outputs.target_sha }}
       digest: ${{ steps.classify.outputs.digest }}
       reason: ${{ steps.classify.outputs.reason }}
+      host_tools_c_bootstrap_only: ${{ steps.classify.outputs.host_tools_c_bootstrap_only }}
       route_artifact_id: ${{ steps.route_upload.outputs.artifact-id }}
     steps:
       - name: Checkout candidate history as data only
@@ -551,7 +552,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Validate non-activating C source closure against immutable C2 pin
-        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/dev' && needs.classifier.outputs.class == 'full' && needs.classifier.outputs.reason == 'trusted candidate-packaging change requires full verification and is non-deployable' && needs.classifier.outputs.deployable == 'false' && needs.classifier.outputs.runtime_sensitive == 'false' && needs.classifier.outputs.fallback == 'false' }}
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/dev' && needs.classifier.outputs.host_tools_c_bootstrap_only == 'true' && needs.classifier.outputs.class == 'full' && needs.classifier.outputs.reason == 'trusted candidate-packaging change requires full verification and is non-deployable' && needs.classifier.outputs.deployable == 'false' && needs.classifier.outputs.runtime_sensitive == 'false' && needs.classifier.outputs.fallback == 'false' }}
         shell: bash
         env:
           TARGET_SHA: ${{ needs.classifier.outputs.target_sha }}
@@ -583,7 +584,7 @@ jobs:
             --expected-gates "$EXPECTED_GATES"
 
       - name: Resolve and verify canonical host-tools pin against full target history
-        if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/dev' && needs.classifier.outputs.class == 'full' && needs.classifier.outputs.reason == 'trusted candidate-packaging change requires full verification and is non-deployable' && needs.classifier.outputs.deployable == 'false' && needs.classifier.outputs.runtime_sensitive == 'false' && needs.classifier.outputs.fallback == 'false') }}
+        if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/dev' && needs.classifier.outputs.host_tools_c_bootstrap_only == 'true' && needs.classifier.outputs.class == 'full' && needs.classifier.outputs.reason == 'trusted candidate-packaging change requires full verification and is non-deployable' && needs.classifier.outputs.deployable == 'false' && needs.classifier.outputs.runtime_sensitive == 'false' && needs.classifier.outputs.fallback == 'false') }}
         shell: bash
         env:
           TARGET_SHA: ${{ github.sha }}

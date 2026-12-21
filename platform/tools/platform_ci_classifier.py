@@ -1511,11 +1511,23 @@ def _is_same_repository_dev_pr(
 
 
 def _write_github_output(path: Path, manifest: Mapping[str, object]) -> None:
+    manifest_files = manifest.get("files")
+    host_tools_c_bootstrap_only = bool(
+        manifest.get("class") == "full"
+        and manifest.get("reason") == CANDIDATE_PACKAGING_REASON
+        and manifest.get("deployable") is False
+        and manifest.get("fallback") is False
+        and manifest.get("runtime_sensitive") is False
+        and isinstance(manifest_files, list)
+        and all(isinstance(item, str) for item in manifest_files)
+        and _is_host_tools_c_bootstrap_only(manifest_files)
+    )
     values = {
         "class": manifest["class"],
         "event": manifest["event"],
         "deployable": str(manifest["deployable"]).lower(),
         "fallback": str(manifest["fallback"]).lower(),
+        "host_tools_c_bootstrap_only": str(host_tools_c_bootstrap_only).lower(),
         "expected_gates": json.dumps(manifest["expected_gates"], separators=(",", ":")),
         "target_sha": manifest["target_sha"],
         "digest": manifest["digest"],

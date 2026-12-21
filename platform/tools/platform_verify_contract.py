@@ -2308,6 +2308,15 @@ def host_tools_pin_verification_issues(security_text: str) -> list[str]:
     """Require an early exact-source pin check and explicit downstream gates."""
 
     issues: list[str] = []
+    classifier_block = _workflow_job_block(security_text, "classifier")
+    if (
+        not classifier_block
+        or "host_tools_c_bootstrap_only: ${{ steps.classify.outputs.host_tools_c_bootstrap_only }}"
+        not in classifier_block
+    ):
+        issues.append(
+            "classifier must publish the trusted exact C bootstrap route as a job output"
+        )
     block = _workflow_job_block(security_text, "host-tools-pin-preflight")
     if not block:
         return ["platform-security.yml is missing host-tools-pin-preflight"]
@@ -2338,6 +2347,7 @@ def host_tools_pin_verification_issues(security_text: str) -> list[str]:
         bootstrap = bootstrap_steps[0]
         candidate_route_predicate = (
             "github.event_name == 'push' && github.ref == 'refs/heads/dev' && "
+            "needs.classifier.outputs.host_tools_c_bootstrap_only == 'true' && "
             "needs.classifier.outputs.class == 'full' && "
             "needs.classifier.outputs.reason == 'trusted candidate-packaging change requires full verification and is non-deployable' && "
             "needs.classifier.outputs.deployable == 'false' && "
@@ -2348,6 +2358,7 @@ def host_tools_pin_verification_issues(security_text: str) -> list[str]:
             ("name: Validate non-activating C source closure against immutable C2 pin", "named no-output C validator"),
             ("github.event_name == 'push'", "push-only C validation"),
             ("github.ref == 'refs/heads/dev'", "dev-only C validation"),
+            ("needs.classifier.outputs.host_tools_c_bootstrap_only == 'true'", "exact trusted C bootstrap route"),
             ("needs.classifier.outputs.class == 'full'", "full C route"),
             ("needs.classifier.outputs.reason == 'trusted candidate-packaging change requires full verification and is non-deployable'", "candidate-packaging reason"),
             ("needs.classifier.outputs.deployable == 'false'", "nondeployable C route"),
@@ -2366,7 +2377,9 @@ def host_tools_pin_verification_issues(security_text: str) -> list[str]:
             bootstrap_condition is None
             or bootstrap_condition.group(1) != "${{ " + candidate_route_predicate + " }}"
         ):
-            issues.append("C bootstrap validator must use the exact nondeployable dev-push predicate")
+            issues.append(
+                "C bootstrap validator must use the exact trusted C bootstrap dev-push predicate"
+            )
         if (
             any(marker in bootstrap for marker in ("HOST_TOOLS_SHA", "host_tools_sha", "GITHUB_OUTPUT", "GITHUB_ENV", "pin_output"))
             or re.search(r">\s*(?:\"?\$|/)", bootstrap) is not None

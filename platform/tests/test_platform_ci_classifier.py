@@ -1242,7 +1242,31 @@ class PlatformCiClassifierTests(unittest.TestCase):
         self.assertFalse(actual_c32_manifest["runtime_sensitive"])
         self.assertFalse(actual_c32_manifest["deployable"])
         self.assertFalse(actual_c32_manifest["fallback"])
+        self.assertNotIn("host_tools_c_bootstrap_only", actual_c32_manifest)
         validate_manifest(actual_c32_manifest, expected_target_sha=self.TARGET_SHA)
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "github-output"
+            _write_github_output(output, actual_c32_manifest)
+            values = dict(
+                line.split("=", 1)
+                for line in output.read_text(encoding="utf-8").splitlines()
+            )
+        self.assertEqual(values["host_tools_c_bootstrap_only"], "true")
+
+        generic_candidate_manifest = classify(
+            ["platform/tools/platform_orchestrator.py"],
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "github-output"
+            _write_github_output(output, generic_candidate_manifest)
+            values = dict(
+                line.split("=", 1)
+                for line in output.read_text(encoding="utf-8").splitlines()
+            )
+        self.assertEqual(values["host_tools_c_bootstrap_only"], "false")
 
         p12_c2_range = [
             *sorted(HOST_TOOLS_C2_CLOSURE_TRIGGER_FILES),
