@@ -72,106 +72,240 @@ agent unless the supported interface can actually create that session.
 The primary delegates implementation, inspection and gate commands to assigned
 workers; workers do not spawn agents or re-delegate.
 
-For durable local task claims, use the task CLI from `platform/`:
+For durable local task claims, use the task CLI from `platform/`. Plan from
+real available sessions and their configured roles; do not invent agent IDs.
+The example assumes one currently available `executor` session named
+`executor-1`; replace it with the exact real ID and role before planning.
 
 ```bash
-python3 tools/platform_orchestrator_tasks.py plan --input - <<'JSON'
-{"task_id":"example","complexity":"complex","available_slots":2,"nested_delegation":false,"directions":[{"id":"classifier","depends_on":[]},{"id":"docs","depends_on":[]}]}
+owner=executor-1
+plan_id="agent-orchestration-$(date -u +%Y%m%dT%H%M%SZ)"
+python3 tools/platform_orchestrator_tasks.py plan --input - <<JSON
+{"task_id":"$plan_id","complexity":"simple","available_slots":1,"available_agents":[{"id":"$owner","role":"executor"}],"nested_delegation":false,"directions":[{"id":"primary","depends_on":[],"role":"executor","required_effort":"low"}]}
 JSON
 ```
 
-The plan output identifies admitted and queued directions. Claim each admitted
-direction with its exact owner and repository-relative paths:
+The persisted plan output includes `plan_id`, admitted directions with exact
+owner/role/effort, queued directions and expiry. Claim only an admitted
+direction, using the exact values from that output and two different private
+secret files outside every linked worktree. Keep this shell open through
+release so the exact private directory can be removed afterward:
 
 ```bash
+umask 077
+secret_dir="$(mktemp -d /tmp/oldsparky-task-secrets.XXXXXX)"
+direction_id=primary
+task_id="$plan_id:$direction_id"
+role=executor
+effort=low
 python3 tools/platform_orchestrator_tasks.py claim \
-  --task-id example --owner executor --paths platform/tools/platform_ci_classifier.py \
-  --contracts classifier-test docs-gate --secret-file /private/path/task-token
+  --task-id "$task_id" --plan-id "$plan_id" --direction-id "$direction_id" \
+  --owner "$owner" --role "$role" --effort "$effort" --reviewer orchestrator \
+  --paths platform/docs/agent-orchestration.md --contracts agent-orchestration \
+  --secret-file "$secret_dir/owner-token" \
+  --reviewer-secret-file "$secret_dir/reviewer-token"
 ```
 
 The shared registry is `<git-common-dir>/codex-agent-tasks/registry.json`,
-protected by a mode-0600 lock sidecar. A claim is local to this common Git
-directory. It does not coordinate another clone, host or chat session. The
-claim command verifies root, branch and HEAD and writes an opaque token only to
-the caller's new private file; registry and CLI JSON contain only its digest.
-Do not copy or print the token.
+protected by a mode-0600 lock sidecar. It coordinates only this common Git
+directory, not another clone, host or chat session. Claim verifies the plan
+assignment, role effort ceiling, repository, branch and HEAD. It writes
+separate owner/reviewer tokens to the new private files; registry and ordinary
+CLI results contain only digests and metadata. Never copy or print either
+token. If no real matching session is available, leave the direction queued;
+planning does not start sessions.
+For a pre-upgrade active claim, the owner can use `bind-reviewer` with the
+owner secret to create the separate reviewer credential. If an old report has
+no scope binding, the same owner must submit a fresh report after binding
+before `show-report` or `review` can accept it.
 
-After the executor finishes, record a real report bound to the current HEAD:
+After completion, record a report bound to current HEAD and actual evidence.
+Only mark a check passed when its command or receipt proves it:
 
 ```bash
-python3 tools/platform_orchestrator_tasks.py report --task-id example \
-  --owner executor --secret-file /private/path/task-token --input - <<'JSON'
-{"status":"completed","summary":"Classifier routing updated","source_sha":"<40-lowercase-hex-current-head>","evidence":[{"kind":"command","value":"platform_verify.py backend --focused tests.test_platform_orchestrator"}],"checks":[{"name":"focused orchestrator contracts","status":"passed","command":"platform_verify.py backend --focused tests.test_platform_orchestrator"}],"risks":[],"blocker":null,"next":"coordinator acceptance"}
+python3 tools/platform_docs_check.py
+python3 tools/platform_orchestrator_tasks.py report --task-id "$task_id" \
+  --owner "$owner" --secret-file "$secret_dir/owner-token" --input - <<JSON
+{"status":"completed","summary":"Assigned documentation update completed","source_sha":"$(git rev-parse HEAD)","evidence":[{"kind":"command","value":"python3 tools/platform_docs_check.py"}],"checks":[{"name":"documentation gate","status":"passed","command":"python3 tools/platform_docs_check.py"}],"risks":[],"blocker":null,"next":"review by orchestrator"}
 JSON
 ```
 
-Completed reports need nonempty evidence objects (`kind` is `command` or
-`receipt`, with a value) and check objects with `name`, `status` and either a
-command or receipt binding. A lead verifies those bindings against actual
-output and the report SHA; the helper validates shape, not whether a command
-really ran. Do not claim a pending gate is passed.
-
-Review with `review --task-id example --reviewer lead --decision accept \
-  --source-sha <same-report-sha> --feedback '<at least 20 chars>'`. Acceptance
-requires a completed report with every check passed. Use `revise` with
-actionable feedback to return the same task to the same owner; three revisions
-are allowed, and a fourth stops the task. `reassign` queues the task. The
-current owner must release the exact claim before the lead assigns and claims
-it for a new owner. Reassignment preserves bounded history and the revision
-counter. `blocked`, `failed` and `completed` are distinct report states. Never
-write a simulated interaction as a real report or accept an unrun check.
-
-Release an accepted or stopped task's exact claim and private token:
+Replace the example evidence with the actual command and result for the task;
+CLI validates shape and source/scope binding, not whether a command really ran.
+The assigned reviewer reads only this exact report, then reviews its current
+source SHA:
 
 ```bash
-python3 tools/platform_orchestrator_tasks.py release --task-id example \
-  --owner executor --secret-file /private/path/task-token
+python3 tools/platform_orchestrator_tasks.py show-report --task-id "$task_id" \
+  --reviewer orchestrator --reviewer-secret-file "$secret_dir/reviewer-token"
+python3 tools/platform_orchestrator_tasks.py review --task-id "$task_id" \
+  --reviewer orchestrator --reviewer-secret-file "$secret_dir/reviewer-token" \
+  --decision accept --source-sha "$(git rev-parse HEAD)" \
+  --feedback 'Reviewed the exact report and its bound source scope.'
 ```
 
-Release removes the token file only if it still has the same inode and exact
-private token. If ownership or identity changed, it preserves the file and
-reports that it was not removed. Accepted/stopped metadata is removed on
-release. Unfinished released or queued records keep bounded continuity
-metadata; raw reports and claims are removed. Registry caps are 64 task
-records/claims, four reports per task, and 16 evidence/check/risk entries per
-report. Use `forget --task-id ID --owner OWNER` only for an inactive
-released/queued record. There is no expiry or automatic stale-claim reaper.
-Corrupt or ambiguous registry state is fail-closed; do not delete registry or
-lock files as a shortcut.
+Acceptance requires a completed report with every check passed. `revise`
+returns work to the same owner; the fourth revision stops the task. `reassign`
+queues it for an exact new claim. Never record simulated work as a real report
+or accept an unrun check.
+
+For a real terminal task review, record a policy observation before releasing
+the claim. Provide the reviewer credential and actual measured receipt; elapsed
+time and cost flags are optional:
+
+```bash
+python3 tools/platform_orchestrator_tasks.py policy-observe --task-id "$task_id" \
+  --reviewer orchestrator --reviewer-secret-file "$secret_dir/reviewer-token" \
+  --receipt "$measurement_receipt"
+```
+
+`policy-decide` is an explicit manual planning hint: it requires three distinct
+comparable task observations, a reason and a concrete rollback condition. It
+does not change configuration or assign agents:
+
+```bash
+python3 tools/platform_orchestrator_tasks.py policy-decide \
+  --value medium --reason "$decision_reason" \
+  --observation-ids "$observation_1" "$observation_2" "$observation_3" \
+  --rollback-value low --rollback-condition "$rollback_condition"
+```
+
+Use the emitted exact `policy-rollback` command when that condition is met.
+`policy-status` reports bounded sanitized observations and decisions; receipt
+text is not returned.
+
+After acceptance or stop, release the claim and both private tokens:
+
+```bash
+python3 tools/platform_orchestrator_tasks.py release --task-id "$task_id" \
+  --owner "$owner" --secret-file "$secret_dir/owner-token" \
+  --reviewer orchestrator --reviewer-secret-file "$secret_dir/reviewer-token"
+rmdir "$secret_dir"
+```
+
+Release removes a token file only if it still has the same inode and exact
+token; otherwise it preserves the file and reports that fact. Accepted/stopped
+metadata is removed on release. Unfinished released/queued records keep bounded
+continuity metadata; raw reports and claims are removed. Registry limits are
+64 task records, four reports per task, and 16 evidence/check/risk entries per
+report. `task-status --task-id ID` reads only that exact task or plan, never a
+global list. Plans expire after 30 days and are capped at 32 records; there is
+no automatic stale-claim reaper. Corrupt or ambiguous state is fail-closed.
+Use `forget --task-id ID --owner OWNER` only for an inactive released/queued
+record, and never delete registry or lock files as a shortcut.
 
 After confirming a record is inactive and released/queued, the exact owner may
 remove its bounded continuity metadata:
 
 ```bash
 python3 tools/platform_orchestrator_tasks.py forget \
-  --task-id example --owner executor
+  --task-id example --owner executor-1
 ```
 
 ## Review branches and cleanup candidates
 
-Branch assessment is read-only and uses local Git refs plus supplied verified
-GitHub evidence. It does not query GitHub itself or delete a ref/worktree.
-Provide a closed evidence file only when a verified report exists:
-
-```json
-{"source":"verified-github-report","pull_request_state":"merged","merged_commit":"<full-sha>"}
-```
-
-Then run:
+Branch assessment is read-only. It checks local refs, tracked and untracked
+changes in linked worktrees, and active claims in this worktree's shared task
+registry. The helper does not query GitHub or mutate refs, worktrees, or claims.
+Focused fixture checks use the existing minimal `git init` repositories and
+temporary files; do not clone the full project or carry `.env*` files into them.
+It accepts a structured, operator-supplied snapshot; the `source` field is a
+format label, not authentication. Capture the PR and every open PR page before
+assessment. This example keeps the response in shell memory and pipes the
+snapshot directly to the helper, so no token or evidence file is stored:
 
 ```bash
-python3 tools/platform_orchestrator_branches.py \
-  --repo . --branch <branch> --base dev --evidence /private/path/verified-pr.json
+set -euo pipefail
+repo=StrayForest/old_sparky
+branch=feature/example
+pr_number=123
+pr_json="$(gh api "repos/$repo/pulls/$pr_number")"
+open_pages="$(gh api --paginate --slurp "repos/$repo/pulls?state=open&per_page=100")"
+base_ref="$(jq -er .base.ref <<<"$pr_json")"
+git fetch origin "refs/heads/$base_ref:refs/remotes/origin/$base_ref"
+observed_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+jq -n --arg repo "$repo" --arg branch "$branch" \
+  --arg observed_at "$observed_at" --argjson pr "$pr_json" \
+  --argjson pages "$open_pages" '
+  {
+    schema: 1,
+    source: "gh-api-read-only-snapshot",
+    repository: $repo,
+    observed_at: $observed_at,
+    pull_request: {
+      number: $pr.number,
+      url: $pr.html_url,
+      state: $pr.state,
+      merged_at: $pr.merged_at,
+      merge_commit_sha: $pr.merge_commit_sha,
+      base_repository: $pr.base.repo.full_name,
+      base_ref: $pr.base.ref,
+      base_sha: $pr.base.sha,
+      head_repository: ($pr.head.repo.full_name // ""),
+      head_ref: $pr.head.ref,
+      head_sha: $pr.head.sha,
+      updated_at: $pr.updated_at
+    },
+    dependent_open_pull_requests: [
+      $pages[][]
+      | select(.base.repo.full_name == $repo and .base.ref == $branch and .number != $pr.number)
+      | {
+          number, url: .html_url,
+          base_repository: .base.repo.full_name, base_ref: .base.ref, base_sha: .base.sha,
+          head_repository: (.head.repo.full_name // ""), head_ref: .head.ref, head_sha: .head.sha
+        }
+    ],
+    dependencies_complete: true
+  }' |
+  python3 tools/platform_orchestrator_branches.py \
+    --repo . --branch "$branch" --base "origin/$base_ref" --evidence /dev/stdin
 ```
 
-Output includes exact head/base SHAs, evidence completeness, classification,
-disposition, reason and actions. Incomplete evidence yields review/retain
-outcomes. Even verified integration yields `owner_decision_required`; no branch
-is deleted. Keep a cleanup queue with the exact branch/worktree/artifact path,
-type, owner, evidence source and SHA, active/dirty status, proposed action and
-reason for preserving or blocking. Recheck all bindings before any separately
-authorized cleanup using its native owner procedure. Age, size, name, or a
-search miss is not proof of safe removal.
+If either GitHub request or pagination fails, stop and do not claim a complete
+snapshot. `dependencies_complete` is the operator's assertion that every open
+PR page was read. The helper validates schema, freshness, repository, branch,
+base and exact SHAs; it cannot prove the snapshot came from GitHub. The helper
+does not fetch or access the network. For `--base origin/<branch>`, it resolves
+only the exact `refs/remotes/origin/<branch>` commit and checks that snapshot's
+base branch and SHA match. The explicit fetch above updates that remote-tracking
+ref without changing a local branch. If fetch fails, or the GitHub snapshot and
+fetched ref have different SHAs, stop and recapture/review; a local `dev` SHA
+alone is not current-base evidence. The helper rejects missing refs and
+revision expressions.
+Output includes those bindings, linked-worktree and active-claim status,
+classification, disposition, reason and an empty action list. Stale, mismatched,
+or incomplete evidence cannot support an integration outcome. Even a matching
+integrated branch yields `owner_decision_required`; no branch is deleted.
+
+At task start and close, inventory only the exact current and previous task IDs
+named in the handoff, using `task-status --task-id ID` for each ID. Do not query
+a global task list or infer IDs from registry contents. Record each exact
+object as accepted (the owned work is verified complete), retained (kept with a
+reason), proposed (awaiting owner decision), or blocked (state cannot be
+established safely). Unknown ownership, branch, worktree, activity, or evidence
+is blocked. Remove only task-owned scratch via
+`platform_task_scratch.py` or close the exact owned worktree using its documented
+closeout procedure; preserve proposed/blocked objects for owner review. Never
+perform bulk cleanup or alter GitHub state through this audit.
+
+Run the bounded inventory with IDs copied from the current and previous task
+handoffs. If the previous task ID is unavailable, record that inventory as
+blocked; do not discover it by listing the registry:
+
+```bash
+# Set both values from the current and previous handoffs before running.
+current_task_id='exact-current-handoff-id'
+previous_task_id='exact-previous-handoff-id'
+for task_id in "$current_task_id" "$previous_task_id"; do
+  python3 tools/platform_orchestrator_tasks.py task-status --task-id "$task_id"
+done
+```
+
+`task-status` is read-only and returns only the named task's status, owner and
+role, reviewer, branch/worktree/HEAD, claimed paths/contracts, plan/direction
+IDs, and report count with latest report/scope SHAs. It does not expose tokens,
+report bodies, or another task's paths. Apply the four inventory categories to
+those exact outputs and stop on a blocked or ambiguous record.
 
 GitHub currently reports `delete_branch_on_merge=false` for
 `StrayForest/old_sparky`. Changing this repository-wide setting is outside this

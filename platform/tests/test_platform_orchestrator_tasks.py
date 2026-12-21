@@ -19,8 +19,22 @@ class OrchestratorTasksTests(unittest.TestCase):
         self.git("init", "-b", "main")
         self.git("config", "user.name", "Fixture")
         self.git("config", "user.email", "fixture@example.invalid")
+        (self.root / ".codex/agents").mkdir(parents=True)
+        (self.root / ".codex/config.toml").write_text(
+            '[agents]\nenabled = true\ndefault_subagent_model = "gpt-6-luna"\n'
+            'default_subagent_reasoning_effort = "low"\n\n'
+            '[agents.orchestrator]\ndescription = "lead"\nconfig_file = "agents/orchestrator.toml"\n\n'
+            '[agents.executor]\ndescription = "worker"\nconfig_file = "agents/executor.toml"\n',
+            encoding="utf-8",
+        )
+        for role, effort in (("orchestrator", "medium"), ("executor", "low")):
+            (self.root / f".codex/agents/{role}.toml").write_text(
+                f'name = "{role}"\ndescription = "{role}"\nmodel = "gpt-6-luna"\n'
+                f'model_reasoning_effort = "{effort}"\ndeveloper_instructions = "fixture"\n',
+                encoding="utf-8",
+            )
         (self.root / "README.md").write_text("fixture\n", encoding="utf-8")
-        self.git("add", "README.md")
+        self.git("add", "README.md", ".codex")
         self.git("commit", "-m", "fixture")
         self.identity = tasks.repository_identity(self.root)
 
@@ -41,30 +55,88 @@ class OrchestratorTasksTests(unittest.TestCase):
             text=True, capture_output=True, env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])},
         )
 
+    def report(self, summary: str = "done", status: str = "completed") -> dict[str, object]:
+        check_status = "passed" if status == "completed" else "failed"
+        return {
+            "status": status, "summary": summary, "source_sha": self.identity["head"],
+            "evidence": [{"kind": "receipt", "value": "focused-test-report.json"}],
+            "checks": [{"name": "focused", "status": check_status, "command": "python focused_test.py"}],
+            "risks": [], "blocker": None if status == "completed" else "test failed", "next": "review",
+        }
+
+    def plan_request(self, plan_id: str, directions: list[dict[str, object]], agents: list[dict[str, str]]) -> dict[str, object]:
+        return {
+            "task_id": plan_id, "complexity": "complex", "available_slots": len(agents),
+            "available_agents": agents, "nested_delegation": False, "directions": directions,
+        }
+
     def test_plan_limits_depth_and_avoids_slot_deadlock(self) -> None:
-        simple = tasks.plan_tasks({"task_id": "one", "available_slots": 1})
+        executor = [{"id": "worker-a", "role": "executor"}]
+        configured = tasks._configured_roles(self.root)
+        efforts = tasks._configured_efforts(self.root)
+        simple = tasks.plan_tasks({
+            "task_id": "one", "available_slots": 1, "available_agents": executor,
+        }, configured, efforts)
         self.assertEqual([job["id"] for job in simple["admitted"]], ["primary"])
+        self.assertEqual(simple["admitted"][0]["owner"], "worker-a")
+        self.assertEqual(simple["admitted"][0]["owner_role"], "executor")
         complex_plan = tasks.plan_tasks({
-            "task_id": "many", "complexity": "complex", "available_slots": 1,
+            "task_id": "many", "complexity": "complex", "available_slots": 1, "available_agents": executor,
             "nested_delegation": True,
             "directions": [{"id": "a"}, {"id": "b"}],
-        })
+        }, configured, efforts)
         self.assertEqual(len(complex_plan["admitted"]), 1)
         self.assertEqual(len(complex_plan["queued"]), 1)
         self.assertLessEqual(max(job["depth"] for job in complex_plan["admitted"]), 3)
-        blocked = tasks.plan_tasks({"task_id": "wait", "complexity": "complex", "available_slots": 0, "directions": [{"id": "a"}]})
+        self.assertEqual(complex_plan["delegation_mode"], "root-coordinated")
+        nested_plan = tasks.plan_tasks({
+            "task_id": "nested", "complexity": "complex", "available_slots": 2,
+            "available_agents": [{"id": "lead-a", "role": "orchestrator"}, *executor],
+            "nested_delegation": True, "directions": [{"id": "a"}, {"id": "b"}],
+        }, configured, efforts)
+        self.assertEqual(nested_plan["lead"], {"owner": "lead-a", "role": "orchestrator"})
+        self.assertEqual([item["owner"] for item in nested_plan["admitted"]], ["worker-a"])
+        blocked = tasks.plan_tasks({"task_id": "wait", "complexity": "complex", "available_slots": 0,
+                                    "available_agents": [], "directions": [{"id": "a"}]}, configured, efforts)
         self.assertEqual(blocked["blocker"], "no agent slots available; no task was assigned")
         cycle = tasks.plan_tasks({
             "task_id": "cycle", "complexity": "complex", "available_slots": 2,
+            "available_agents": [{"id": "lead-a", "role": "orchestrator"}, *executor],
             "directions": [{"id": "a", "depends_on": ["b"]}, {"id": "b", "depends_on": ["a"]}],
-        })
+        }, configured, efforts)
         self.assertIn("dependency cycle", cycle["blocker"])
         forward = tasks.plan_tasks({
             "task_id": "order", "complexity": "complex", "available_slots": 2,
+            "available_agents": [{"id": "worker-a", "role": "executor"}, {"id": "worker-b", "role": "executor"}],
             "directions": [{"id": "second", "depends_on": ["first"]}, {"id": "first"}],
-        })
+        }, configured, efforts)
         self.assertEqual([job["id"] for job in forward["admitted"]], ["first"])
         self.assertEqual([job["id"] for job in forward["queued"]], ["second"])
+        resumed = tasks.plan_tasks({
+            "task_id": "order", "complexity": "complex", "available_slots": 1,
+            "available_agents": [{"id": "worker-b", "role": "executor"}],
+            "directions": [{"id": "second", "depends_on": ["first"]}, {"id": "first"}],
+            "completed_directions": ["first"],
+        }, configured, efforts)
+        self.assertEqual([job["id"] for job in resumed["admitted"]], ["second"])
+        risky = tasks.plan_tasks({
+            "task_id": "risk", "complexity": "complex", "available_slots": 1,
+            "available_agents": executor, "directions": [{"id": "risk", "required_effort": "high"}],
+        }, configured, efforts)
+        self.assertFalse(risky["admitted"])
+        self.assertIn("required effort", risky["queued"][0]["queue_reason"])
+
+    def test_cli_simple_plan_without_directions_admits_primary(self) -> None:
+        result = self.cli("tasks", "plan", input_value={
+            "task_id": "simple-cli", "available_slots": 1,
+            "available_agents": [{"id": "worker-one", "role": "executor"}],
+        })
+        self.assertEqual(result.returncode, 0, result.stderr)
+        plan = json.loads(result.stdout)
+        self.assertEqual(plan["plan_id"], "simple-cli")
+        self.assertEqual([(item["id"], item["owner"]) for item in plan["admitted"]],
+                         [("primary", "worker-one")])
+        self.assertEqual(plan["queued"], [])
 
     def test_overlapping_paths_and_contracts_conflict_across_branch_identity(self) -> None:
         token = tasks.claim_task(self.identity, "task-a", "agent-a", ["platform/tools/one.py"], ["api-contract"])
@@ -82,11 +154,21 @@ class OrchestratorTasksTests(unittest.TestCase):
         tool = Path(__file__).resolve().parents[1] / "tools/platform_orchestrator_tasks.py"
         environment = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])}
         children = []
-        secret_files = [Path(self.temporary.name) / "race-a.secret", Path(self.temporary.name) / "race-b.secret"]
+        secret_files = [(Path(self.temporary.name) / f"{owner}.secret",
+                         Path(self.temporary.name) / f"{owner}.reviewer.secret")
+                        for owner in ("agent-a", "agent-b")]
         for owner, secret in zip(("agent-a", "agent-b"), secret_files, strict=True):
+            plan_id = f"race-{owner}"
+            tasks._plan_task_request(self.identity, {
+                "task_id": plan_id, "complexity": "complex", "available_slots": 1,
+                "available_agents": [{"id": owner, "role": "executor"}], "nested_delegation": False,
+                "directions": [{"id": "work"}],
+            })
             children.append(subprocess.Popen(
-                [sys.executable, str(tool), "claim", "--task-id", owner, "--owner", owner,
-                 "--paths", "platform/tools/shared.py", "--secret-file", str(secret)],
+                [sys.executable, str(tool), "claim", "--task-id", f"{plan_id}:work", "--plan-id", plan_id,
+                 "--direction-id", "work", "--owner", owner, "--role", "executor", "--effort", "low",
+                 "--reviewer", "orchestrator", "--paths", "platform/tools/shared.py",
+                 "--secret-file", str(secret[0]), "--reviewer-secret-file", str(secret[1])],
                 cwd=self.root, env=environment, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             ))
         results = [child.communicate(timeout=10) + (child.returncode,) for child in children]
@@ -95,10 +177,14 @@ class OrchestratorTasksTests(unittest.TestCase):
         self.assertEqual(len(data["claims"]), 1)
         winning_id, claim = next(iter(data["claims"].items()))
         winning_secret = secret_files[0] if claim["owner"] == "agent-a" else secret_files[1]
-        tasks.release_task(self.identity, winning_id, claim["owner"], winning_secret.read_text(encoding="ascii").strip())
+        tasks.release_task(
+            self.identity, winning_id, claim["owner"], winning_secret[0].read_text(encoding="ascii").strip(),
+            "orchestrator", winning_secret[1].read_text(encoding="ascii").strip(),
+        )
 
     def test_report_review_revision_reuses_owner_then_accepts(self) -> None:
         token = tasks.claim_task(self.identity, "task-a", "same-agent", ["platform/tools/one.py"], [])
+        reviewer_token = tasks.bind_reviewer(self.identity, "task-a", "same-agent", token, "orchestrator")
         report = {
             "status": "completed", "summary": "first attempt", "source_sha": self.identity["head"],
             "evidence": [{"kind": "receipt", "value": "focused-test-report.json"}],
@@ -106,21 +192,60 @@ class OrchestratorTasksTests(unittest.TestCase):
             "risks": [], "blocker": None, "next": "review",
         }
         self.assertEqual(tasks.report_task(self.identity, "task-a", "same-agent", token, report), "reported")
-        self.assertEqual(tasks.review_task(self.identity, "task-a", "lead", "revise", self.identity["head"], "Please add evidence details."), "revise")
+        self.assertEqual(tasks.review_task(self.identity, "task-a", "orchestrator", "revise", self.identity["head"], "Please add evidence details.", reviewer_token), "revise")
         data = tasks._load_registry(tasks.registry_path(self.identity), self.identity)
         self.assertEqual(data["claims"]["task-a"]["owner"], "same-agent")
         report["summary"] = "corrected attempt"
         self.assertEqual(tasks.report_task(self.identity, "task-a", "same-agent", token, report), "reported")
-        self.assertEqual(tasks.review_task(self.identity, "task-a", "lead", "accept", self.identity["head"], "Evidence and checks reviewed."), "accept")
+        self.assertEqual(tasks.review_task(self.identity, "task-a", "orchestrator", "accept", self.identity["head"], "Evidence and checks reviewed.", reviewer_token), "accept")
         reopened = tasks._load_registry(tasks.registry_path(self.identity), self.identity)
         self.assertEqual(reopened["tasks"]["task-a"]["status"], "accepted")
-        tasks.release_task(self.identity, "task-a", "same-agent", token)
+        tasks.release_task(self.identity, "task-a", "same-agent", token, "orchestrator", reviewer_token)
         released = tasks._load_registry(tasks.registry_path(self.identity), self.identity)
         self.assertNotIn("task-a", released["claims"])
         self.assertNotIn("task-a", released["tasks"])
 
+    def test_accepted_dependency_remains_ready_after_claim_release(self) -> None:
+        request = self.plan_request("dependency-flow", [
+            {"id": "second", "depends_on": ["first"]}, {"id": "first"},
+        ], [{"id": "worker-a", "role": "executor"}])
+        first_plan = tasks._plan_task_request(self.identity, request)
+        first = first_plan["admitted"][0]
+        self.assertEqual(first["id"], "first")
+        owner_token, reviewer_token = tasks.claim_planned_task(
+            self.identity, first["task_id"], first["owner"], first["owner_role"], first["effort"],
+            "dependency-flow", "first", "orchestrator", ["README.md"], [],
+        )
+        tasks.report_task(self.identity, first["task_id"], first["owner"], owner_token,
+                          self.report("first direction complete"))
+        self.assertEqual(tasks.review_task(
+            self.identity, first["task_id"], "orchestrator", "accept", self.identity["head"],
+            "Reviewed the completed dependency and its source receipt.", reviewer_token,
+        ), "accept")
+        tasks.release_task(self.identity, first["task_id"], first["owner"], owner_token,
+                           "orchestrator", reviewer_token)
+
+        resumed = tasks._plan_task_request(self.identity, {
+            **request, "available_agents": [{"id": "worker-b", "role": "executor"}],
+        })
+        self.assertEqual([item["id"] for item in resumed["admitted"]], ["second"])
+        self.assertEqual(resumed["admitted"][0]["owner"], "worker-b")
+        self.assertNotIn("first", [item["id"] for item in resumed["admitted"]])
+
+    def test_review_rejects_source_scope_changed_after_report(self) -> None:
+        token = tasks.claim_task(self.identity, "scope-change", "owner-a", ["README.md"], [])
+        reviewer_token = tasks.bind_reviewer(self.identity, "scope-change", "owner-a", token, "orchestrator")
+        tasks.report_task(self.identity, "scope-change", "owner-a", token, self.report("before change"))
+        (self.root / "README.md").write_text("changed after report\n", encoding="utf-8")
+        with self.assertRaisesRegex(tasks.OrchestratorError, "source files changed"):
+            tasks.review_task(
+                self.identity, "scope-change", "orchestrator", "accept", self.identity["head"],
+                "Review source should remain bound to the report receipt.", reviewer_token,
+            )
+
     def test_reassign_release_and_reopen_preserve_attempt_budget_and_history(self) -> None:
         token = tasks.claim_task(self.identity, "handoff", "first-agent", ["platform/tools/handoff.py"], [])
+        reviewer_token = tasks.bind_reviewer(self.identity, "handoff", "first-agent", token, "orchestrator")
         report = {
             "status": "completed", "summary": "needs a revision", "source_sha": self.identity["head"],
             "evidence": [{"kind": "receipt", "value": "gate-report.json"}],
@@ -128,10 +253,10 @@ class OrchestratorTasksTests(unittest.TestCase):
             "risks": [], "blocker": None, "next": "revise",
         }
         tasks.report_task(self.identity, "handoff", "first-agent", token, report)
-        self.assertEqual(tasks.review_task(self.identity, "handoff", "lead", "revise", self.identity["head"], "Please attach a source receipt."), "revise")
+        self.assertEqual(tasks.review_task(self.identity, "handoff", "orchestrator", "revise", self.identity["head"], "Please attach a source receipt.", reviewer_token), "revise")
         tasks.report_task(self.identity, "handoff", "first-agent", token, report)
-        self.assertEqual(tasks.review_task(self.identity, "handoff", "lead", "reassign", self.identity["head"], "Previous owner unavailable."), "reassign")
-        tasks.release_task(self.identity, "handoff", "first-agent", token)
+        self.assertEqual(tasks.review_task(self.identity, "handoff", "orchestrator", "reassign", self.identity["head"], "Previous owner unavailable.", reviewer_token), "reassign")
+        tasks.release_task(self.identity, "handoff", "first-agent", token, "orchestrator", reviewer_token)
         after_release = tasks._load_registry(tasks.registry_path(self.identity), self.identity)
         self.assertEqual(after_release["tasks"]["handoff"]["revision_count"], 1)
         self.assertEqual(after_release["tasks"]["handoff"]["status"], "queued_for_reassignment")
@@ -161,8 +286,9 @@ class OrchestratorTasksTests(unittest.TestCase):
             "risks": ["unresolved"], "blocker": "gate failed", "next": "fix",
         }
         tasks.report_task(self.identity, "failed-task", "executor", token, report)
+        reviewer_token = tasks.bind_reviewer(self.identity, "failed-task", "executor", token, "orchestrator")
         with self.assertRaisesRegex(tasks.OrchestratorError, "cannot be accepted"):
-            tasks.review_task(self.identity, "failed-task", "lead", "accept", self.identity["head"], "Failure evidence reviewed in detail.")
+            tasks.review_task(self.identity, "failed-task", "orchestrator", "accept", self.identity["head"], "Failure evidence reviewed in detail.", reviewer_token)
 
     def test_completed_report_requires_concrete_checks_and_receipts(self) -> None:
         token = tasks.claim_task(self.identity, "evidence", "executor", ["platform/tools/evidence.py"], [])
@@ -180,57 +306,129 @@ class OrchestratorTasksTests(unittest.TestCase):
     def test_cli_process_restart_conflict_review_release_and_branch_audit(self) -> None:
         plan = self.cli("tasks", "plan", input_value={
             "task_id": "lead-flow", "complexity": "complex", "available_slots": 2,
+            "available_agents": [{"id": "lead", "role": "orchestrator"}, {"id": "executor-a", "role": "executor"}],
             "nested_delegation": True, "directions": [{"id": "leaf-a"}, {"id": "leaf-b"}],
         })
         self.assertEqual(plan.returncode, 0, plan.stderr)
-        self.assertEqual(json.loads(plan.stdout)["delegation_mode"], "lead-with-executor")
+        planned = json.loads(plan.stdout)
+        self.assertEqual(planned["delegation_mode"], "lead-with-executor")
+        self.assertEqual(planned["lead"]["owner"], "lead")
+        assignment = planned["admitted"][0]
+        self.assertEqual(assignment["owner"], "executor-a")
+        task_id = assignment["task_id"]
         secret = Path(self.temporary.name) / "owner.secret"
-        claim_args = ("claim", "--task-id", "leaf-a", "--owner", "executor-a", "--paths", "platform/tools/task.py", "--secret-file", str(secret))
+        reviewer_secret = Path(self.temporary.name) / "reviewer.secret"
+        claim_args = (
+            "claim", "--task-id", task_id, "--plan-id", "lead-flow", "--direction-id", "leaf-a",
+            "--owner", "executor-a", "--role", "executor", "--effort", "low",
+            "--reviewer", "orchestrator", "--paths", "platform/tools/task.py",
+            "--secret-file", str(secret), "--reviewer-secret-file", str(reviewer_secret),
+        )
         claimed = self.cli("tasks", *claim_args)
         self.assertEqual(claimed.returncode, 0, claimed.stderr)
+
+        keep_plan = self.cli("tasks", "plan", input_value={
+            "task_id": "keep-flow", "complexity": "simple", "available_slots": 1,
+            "available_agents": [{"id": "executor-c", "role": "executor"}],
+        })
+        self.assertEqual(keep_plan.returncode, 0, keep_plan.stderr)
         keep_secret = Path(self.temporary.name) / "keep.secret"
-        keep_claim = self.cli("tasks", "claim", "--task-id", "keep", "--owner", "executor-c", "--paths", "platform/tools/unrelated.py", "--secret-file", str(keep_secret))
+        keep_reviewer = Path(self.temporary.name) / "keep.reviewer.secret"
+        keep_claim = self.cli("tasks", "claim", "--task-id", "keep-flow:primary", "--plan-id", "keep-flow",
+                              "--direction-id", "primary", "--owner", "executor-c", "--role", "executor",
+                              "--effort", "low", "--paths", "platform/tools/unrelated.py",
+                              "--secret-file", str(keep_secret), "--reviewer-secret-file", str(keep_reviewer))
         self.assertEqual(keep_claim.returncode, 0, keep_claim.stderr)
-        first = self.cli("tasks", "claim", "--task-id", "different-name", "--owner", "executor-b", "--paths", "platform/tools/task.py/child", "--secret-file", str(Path(self.temporary.name) / "other.secret"))
+        conflict_plan = self.cli("tasks", "plan", input_value={
+            "task_id": "conflict-flow", "complexity": "complex", "available_slots": 1,
+            "available_agents": [{"id": "executor-b", "role": "executor"}], "directions": [{"id": "child"}],
+        })
+        self.assertEqual(conflict_plan.returncode, 0, conflict_plan.stderr)
+        first = self.cli("tasks", "claim", "--task-id", "conflict-flow:child", "--plan-id", "conflict-flow",
+                         "--direction-id", "child", "--owner", "executor-b", "--role", "executor", "--effort", "low",
+                         "--paths", "platform/tools/task.py/child", "--secret-file", str(Path(self.temporary.name) / "other.secret"),
+                         "--reviewer-secret-file", str(Path(self.temporary.name) / "other.reviewer.secret"))
         self.assertEqual(first.returncode, 2)
-        wrong_report = {
-            "status": "completed", "summary": "done", "source_sha": self.identity["head"],
-            "evidence": [{"kind": "receipt", "value": "result.json"}],
-            "checks": [{"name": "gate", "status": "passed", "command": "python focused_test.py"}],
-            "risks": [], "blocker": None, "next": "review",
-        }
-        report_args = ("report", "--task-id", "leaf-a", "--owner", "executor-b", "--secret-file", str(secret))
-        denied = self.cli("tasks", *report_args, input_value=wrong_report)
+        failure = self.report("failed gate", "failed")
+        wrong_report = self.report("done")
+        denied = self.cli("tasks", "report", "--task-id", task_id, "--owner", "executor-b",
+                          "--secret-file", str(secret), input_value=wrong_report)
         self.assertEqual(denied.returncode, 2, denied.stderr)
-        failing = {**wrong_report, "status": "failed", "checks": [{"name": "gate", "status": "failed", "command": "python focused_test.py"}]}
-        good_owner = self.cli("tasks", "report", "--task-id", "leaf-a", "--owner", "executor-a", "--secret-file", str(secret), input_value=failing)
+        good_owner = self.cli("tasks", "report", "--task-id", task_id, "--owner", "executor-a",
+                              "--secret-file", str(secret), input_value=failure)
         self.assertEqual(good_owner.returncode, 0, good_owner.stderr)
-        denied_accept = self.cli("tasks", "review", "--task-id", "leaf-a", "--reviewer", "lead", "--decision", "accept", "--source-sha", self.identity["head"], "--feedback", "I reviewed this failed gate carefully.")
+        wrong_reviewer = Path(self.temporary.name) / "wrong.secret"
+        wrong_reviewer.write_text("wrong\n", encoding="ascii")
+        wrong_reviewer.chmod(0o600)
+        denied_accept = self.cli("tasks", "review", "--task-id", task_id, "--reviewer", "orchestrator",
+                                 "--reviewer-secret-file", str(wrong_reviewer), "--decision", "accept",
+                                 "--source-sha", self.identity["head"], "--feedback", "I reviewed this failed gate carefully.")
         self.assertEqual(denied_accept.returncode, 2)
-        revised = self.cli("tasks", "review", "--task-id", "leaf-a", "--reviewer", "lead", "--decision", "revise", "--source-sha", self.identity["head"], "--feedback", "Please provide a successful test receipt.")
+        visible = self.cli("tasks", "show-report", "--task-id", task_id, "--reviewer", "orchestrator",
+                           "--reviewer-secret-file", str(reviewer_secret))
+        self.assertEqual(visible.returncode, 0, visible.stderr)
+        self.assertEqual(json.loads(visible.stdout)["report"]["status"], "failed")
+        denied_failed = self.cli("tasks", "review", "--task-id", task_id, "--reviewer", "orchestrator",
+                                 "--reviewer-secret-file", str(reviewer_secret), "--decision", "accept",
+                                 "--source-sha", self.identity["head"], "--feedback", "I reviewed this failed gate carefully.")
+        self.assertEqual(denied_failed.returncode, 2)
+        revised = self.cli("tasks", "review", "--task-id", task_id, "--reviewer", "orchestrator",
+                           "--reviewer-secret-file", str(reviewer_secret), "--decision", "revise",
+                           "--source-sha", self.identity["head"], "--feedback", "Please provide a successful test receipt.")
         self.assertEqual(revised.returncode, 0, revised.stderr)
-        repaired = self.cli("tasks", "report", "--task-id", "leaf-a", "--owner", "executor-a", "--secret-file", str(secret), input_value=wrong_report)
+        repaired = self.cli("tasks", "report", "--task-id", task_id, "--owner", "executor-a",
+                            "--secret-file", str(secret), input_value=wrong_report)
         self.assertEqual(repaired.returncode, 0, repaired.stderr)
-        accepted = self.cli("tasks", "review", "--task-id", "leaf-a", "--reviewer", "lead", "--decision", "accept", "--source-sha", self.identity["head"], "--feedback", "I checked the exact source and receipt.")
+        accepted = self.cli("tasks", "review", "--task-id", task_id, "--reviewer", "orchestrator",
+                            "--reviewer-secret-file", str(reviewer_secret), "--decision", "accept",
+                            "--source-sha", self.identity["head"], "--feedback", "I checked the exact source and receipt.")
         self.assertEqual(accepted.returncode, 0, accepted.stderr)
-        released = self.cli("tasks", "release", "--task-id", "leaf-a", "--owner", "executor-a", "--secret-file", str(secret))
+        status = self.cli("tasks", "task-status", "--task-id", task_id)
+        self.assertEqual(status.returncode, 0, status.stderr)
+        self.assertEqual(json.loads(status.stdout)["status"], "accepted")
+        released = self.cli("tasks", "release", "--task-id", task_id, "--owner", "executor-a",
+                            "--secret-file", str(secret), "--reviewer", "orchestrator",
+                            "--reviewer-secret-file", str(reviewer_secret))
         self.assertEqual(released.returncode, 0, released.stderr)
         self.assertFalse(secret.exists())
+        self.assertFalse(reviewer_secret.exists())
         after_release = tasks._load_registry(tasks.registry_path(self.identity), self.identity)
-        self.assertNotIn("leaf-a", after_release["claims"])
-        self.assertIn("keep", after_release["claims"])
-        self.cli("tasks", "release", "--task-id", "keep", "--owner", "executor-c", "--secret-file", str(keep_secret))
+        self.assertNotIn(task_id, after_release["claims"])
+        self.assertIn("keep-flow:primary", after_release["claims"])
+        self.cli("tasks", "release", "--task-id", "keep-flow:primary", "--owner", "executor-c",
+                 "--secret-file", str(keep_secret), "--reviewer", "orchestrator",
+                 "--reviewer-secret-file", str(keep_reviewer))
 
+        reopen_plan = self.cli("tasks", "plan", input_value={
+            "task_id": "resume", "complexity": "simple", "available_slots": 1,
+            "available_agents": [{"id": "same-agent", "role": "executor"}],
+        })
+        self.assertEqual(reopen_plan.returncode, 0, reopen_plan.stderr)
         reopen_secret = Path(self.temporary.name) / "reopen.secret"
-        reopened_claim = self.cli("tasks", "claim", "--task-id", "resume", "--owner", "same-agent", "--paths", "platform/tools/resume.py", "--secret-file", str(reopen_secret))
+        reopen_reviewer = Path(self.temporary.name) / "reopen.reviewer.secret"
+        resume_args = ("claim", "--task-id", "resume:primary", "--plan-id", "resume", "--direction-id", "primary",
+                       "--owner", "same-agent", "--role", "executor", "--effort", "low",
+                       "--paths", "platform/tools/resume.py", "--secret-file", str(reopen_secret),
+                       "--reviewer-secret-file", str(reopen_reviewer))
+        reopened_claim = self.cli("tasks", *resume_args)
         self.assertEqual(reopened_claim.returncode, 0, reopened_claim.stderr)
-        self.cli("tasks", "release", "--task-id", "resume", "--owner", "same-agent", "--secret-file", str(reopen_secret))
+        self.cli("tasks", "release", "--task-id", "resume:primary", "--owner", "same-agent",
+                 "--secret-file", str(reopen_secret), "--reviewer-secret-file", str(reopen_reviewer))
+        reopened_plan = self.cli("tasks", "plan", input_value={
+            "task_id": "resume", "complexity": "simple", "available_slots": 1,
+            "available_agents": [{"id": "same-agent", "role": "executor"}],
+        })
+        self.assertEqual(reopened_plan.returncode, 0, reopened_plan.stderr)
         reopened_secret = Path(self.temporary.name) / "reopen-again.secret"
-        reopened_again = self.cli("tasks", "claim", "--task-id", "resume", "--owner", "same-agent", "--paths", "platform/tools/resume.py", "--secret-file", str(reopened_secret))
+        reopened_reviewer = Path(self.temporary.name) / "reopen-again.reviewer.secret"
+        resume_args = (*resume_args[:resume_args.index("--secret-file")], "--secret-file", str(reopened_secret),
+                       "--reviewer-secret-file", str(reopened_reviewer))
+        reopened_again = self.cli("tasks", *resume_args)
         self.assertEqual(reopened_again.returncode, 0, reopened_again.stderr)
         continuity = json.loads(reopened_again.stdout)["continuity"]
         self.assertEqual(continuity["assignment_count"], 2)
-        self.cli("tasks", "release", "--task-id", "resume", "--owner", "same-agent", "--secret-file", str(reopened_secret))
+        self.cli("tasks", "release", "--task-id", "resume:primary", "--owner", "same-agent",
+                 "--secret-file", str(reopened_secret), "--reviewer-secret-file", str(reopened_reviewer))
 
         self.git("switch", "-c", "feature")
         (self.root / "feature.txt").write_text("feature\n", encoding="utf-8")
@@ -249,13 +447,62 @@ class OrchestratorTasksTests(unittest.TestCase):
         self.git("worktree", "add", "-b", "other-worktree", str(other_worktree), "main")
         private_dir = other_worktree / ".private"
         private_dir.mkdir(mode=0o700)
-        secret_in_other_worktree = self.cli(
-            "tasks", "claim", "--task-id", "foreign-secret", "--owner", "executor",
-            "--paths", "some/file.py", "--secret-file", str(private_dir / "claim.secret"),
+        other_plan = self.cli("tasks", "plan", input_value={
+            "task_id": "foreign-secret", "complexity": "simple", "available_slots": 1,
+            "available_agents": [{"id": "executor", "role": "executor"}],
+        }, cwd=other_worktree)
+        self.assertEqual(other_plan.returncode, 0, other_plan.stderr)
+        foreign_owner_secret = Path(self.temporary.name) / "foreign-owner.secret"
+        foreign_reviewer_secret = Path(self.temporary.name) / "foreign-reviewer.secret"
+        independent_claim = self.cli(
+            "tasks", "claim", "--task-id", "foreign-secret:primary", "--plan-id", "foreign-secret",
+            "--direction-id", "primary", "--owner", "executor", "--role", "executor", "--effort", "low",
+            "--paths", "platform/tools/shared-worktree.py", "--secret-file", str(foreign_owner_secret),
+            "--reviewer-secret-file", str(foreign_reviewer_secret),
             cwd=other_worktree,
         )
-        self.assertEqual(secret_in_other_worktree.returncode, 2)
+        self.assertEqual(independent_claim.returncode, 0, independent_claim.stderr)
+        self.assertTrue(foreign_owner_secret.exists())
+        self.assertTrue(foreign_reviewer_secret.exists())
+
+        conflict_plan = self.cli("tasks", "plan", input_value={
+            "task_id": "shared-path-conflict", "complexity": "simple", "available_slots": 1,
+            "available_agents": [{"id": "local-executor", "role": "executor"}],
+        })
+        self.assertEqual(conflict_plan.returncode, 0, conflict_plan.stderr)
+        shared_path_conflict = self.cli(
+            "tasks", "claim", "--task-id", "shared-path-conflict:primary", "--plan-id", "shared-path-conflict",
+            "--direction-id", "primary", "--owner", "local-executor", "--role", "executor", "--effort", "low",
+            "--paths", "platform/tools/shared-worktree.py/child",
+            "--secret-file", str(Path(self.temporary.name) / "conflict-owner.secret"),
+            "--reviewer-secret-file", str(Path(self.temporary.name) / "conflict-reviewer.secret"),
+        )
+        self.assertEqual(shared_path_conflict.returncode, 2)
+        self.assertIn("ownership conflict", shared_path_conflict.stderr)
+
+        secret_path_plan = self.cli("tasks", "plan", input_value={
+            "task_id": "foreign-secret-path", "complexity": "simple", "available_slots": 1,
+            "available_agents": [{"id": "local-secret-owner", "role": "executor"}],
+        })
+        self.assertEqual(secret_path_plan.returncode, 0, secret_path_plan.stderr)
+        secret_in_linked_worktree = self.cli(
+            "tasks", "claim", "--task-id", "foreign-secret-path:primary", "--plan-id", "foreign-secret-path",
+            "--direction-id", "primary", "--owner", "local-secret-owner", "--role", "executor", "--effort", "low",
+            "--paths", "platform/tools/secret-test.py", "--secret-file", str(private_dir / "claim.secret"),
+            "--reviewer-secret-file", str(Path(self.temporary.name) / "foreign-path-reviewer.secret"),
+        )
+        self.assertEqual(secret_in_linked_worktree.returncode, 2)
+        self.assertIn("outside every linked worktree", secret_in_linked_worktree.stderr)
         self.assertFalse((private_dir / "claim.secret").exists())
+
+        released_foreign = self.cli(
+            "tasks", "release", "--task-id", "foreign-secret:primary", "--owner", "executor",
+            "--secret-file", str(foreign_owner_secret), "--reviewer", "orchestrator",
+            "--reviewer-secret-file", str(foreign_reviewer_secret), cwd=other_worktree,
+        )
+        self.assertEqual(released_foreign.returncode, 0, released_foreign.stderr)
+        self.assertFalse(foreign_owner_secret.exists())
+        self.assertFalse(foreign_reviewer_secret.exists())
 
     def test_claim_secret_cleanup_preserves_replaced_or_foreign_file(self) -> None:
         secret = Path(self.temporary.name) / "claim.secret"

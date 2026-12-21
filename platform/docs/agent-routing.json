@@ -7,6 +7,7 @@
         "platform/AGENTS.md"
       ],
       "kind": "application",
+      "owner_review_required": false,
       "path": "platform/apps/platform_api",
       "required_gates": [
         "backend",
@@ -22,6 +23,86 @@
         "platform_qa_reviewer"
       ],
       "routing_basis": "platform/apps/platform_api/__init__.py",
+      "skill_profiles": {
+        "executor": [
+          {
+            "name": "code-cleanup-after-changes",
+            "path": ".agents/skills/code-cleanup-after-changes/SKILL.md"
+          },
+          {
+            "name": "deadlock-backend-production",
+            "path": ".agents/skills/deadlock-backend-production/SKILL.md"
+          },
+          {
+            "name": "deadlock-workflow-guardrails",
+            "path": ".agents/skills/deadlock-workflow-guardrails/SKILL.md"
+          },
+          {
+            "name": "platform-code-change-verification",
+            "path": ".agents/skills/platform-code-change-verification/SKILL.md"
+          },
+          {
+            "name": "platform-implementation-strategy",
+            "path": ".agents/skills/platform-implementation-strategy/SKILL.md"
+          },
+          {
+            "name": "release-handoff-summary",
+            "path": ".agents/skills/release-handoff-summary/SKILL.md"
+          }
+        ],
+        "platform_qa_reviewer": [
+          {
+            "name": "code-cleanup-after-changes",
+            "path": ".agents/skills/code-cleanup-after-changes/SKILL.md"
+          },
+          {
+            "name": "deadlock-backend-production",
+            "path": ".agents/skills/deadlock-backend-production/SKILL.md"
+          },
+          {
+            "name": "deadlock-workflow-guardrails",
+            "path": ".agents/skills/deadlock-workflow-guardrails/SKILL.md"
+          },
+          {
+            "name": "platform-code-change-verification",
+            "path": ".agents/skills/platform-code-change-verification/SKILL.md"
+          },
+          {
+            "name": "platform-implementation-strategy",
+            "path": ".agents/skills/platform-implementation-strategy/SKILL.md"
+          },
+          {
+            "name": "release-handoff-summary",
+            "path": ".agents/skills/release-handoff-summary/SKILL.md"
+          }
+        ]
+      },
+      "skills": [
+        {
+          "name": "code-cleanup-after-changes",
+          "path": ".agents/skills/code-cleanup-after-changes/SKILL.md"
+        },
+        {
+          "name": "deadlock-backend-production",
+          "path": ".agents/skills/deadlock-backend-production/SKILL.md"
+        },
+        {
+          "name": "deadlock-workflow-guardrails",
+          "path": ".agents/skills/deadlock-workflow-guardrails/SKILL.md"
+        },
+        {
+          "name": "platform-code-change-verification",
+          "path": ".agents/skills/platform-code-change-verification/SKILL.md"
+        },
+        {
+          "name": "platform-implementation-strategy",
+          "path": ".agents/skills/platform-implementation-strategy/SKILL.md"
+        },
+        {
+          "name": "release-handoff-summary",
+          "path": ".agents/skills/release-handoff-summary/SKILL.md"
+        }
+      ],
       "status": "broad_ci_required"
     },
     {
@@ -32,6 +113,7 @@
         "platform/apps/platform_draft/AGENTS.md"
       ],
       "kind": "application",
+      "owner_review_required": false,
       "path": "platform/apps/platform_draft",
       "required_gates": [
         "docs",
@@ -42,6 +124,96 @@
         "platform_qa_reviewer"
       ],
       "routing_basis": "platform/apps/platform_draft/AGENTS.md",
+      "skill_profiles": {
+        "executor": [
+          {
+            "name": "code-cleanup-after-changes",
+            "path": ".agents/skills/code-cleanup-after-changes/SKILL.md"
+          },
+          {
+            "name": "platform-code-change-verification",
+            "path": ".agents/skills/platform-code-change-verification/SKILL.md"
+          },
+          {
+            "name": "platform-documentation-maintenance",
+            "path": ".agents/skills/platform-documentation-maintenance/SKILL.md"
+          },
+          {
+            "name": "platform-implementation-strategy",
+            "path": ".agents/skills/platform-implementation-strategy/SKILL.md"
+          },
+          {
+            "name": "release-handoff-summary",
+            "path": ".agents/skills/release-handoff-summary/SKILL.md"
+          }
+        ],
+        "orchestrator": [
+          {
+            "name": "code-cleanup-after-changes",
+            "path": ".agents/skills/code-cleanup-after-changes/SKILL.md"
+          },
+          {
+            "name": "platform-code-change-verification",
+            "path": ".agents/skills/platform-code-change-verification/SKILL.md"
+          },
+          {
+            "name": "platform-documentation-maintenance",
+            "path": ".agents/skills/platform-documentation-maintenance/SKILL.md"
+          },
+          {
+            "name": "platform-implementation-strategy",
+            "path": ".agents/skills/platform-implementation-strategy/SKILL.md"
+          },
+          {
+            "name": "release-handoff-summary",
+            "path": ".agents/skills/release-handoff-summary/SKILL.md"
+          }
+        ],
+        "platform_qa_reviewer": [
+          {
+            "name": "code-cleanup-after-changes",
+            "path": ".agents/skills/code-cleanup-after-changes/SKILL.md"
+          },
+          {
+            "name": "platform-code-change-verification",
+            "path": ".agents/skills/platform-code-change-verification/SKILL.md"
+          },
+          {
+            "name": "platform-documentation-maintenance",
+            "path": ".agents/skills/platform-documentation-maintenance/SKILL.md"
+          },
+          {
+            "name": "platform-implementation-strategy",
+            "path": ".agents/skills/platform-implementation-strategy/SKILL.md"
+          },
+          {
+            "name": "release-handoff-summary",
+            "path": ".agents/skills/release-handoff-summary/SKILL.md"
+          }
+        ]
+      },
+      "skills": [
+        {
+          "name": "code-cleanup-after-changes",
+          "path": ".agents/skills/code-cleanup-after-changes/SKILL.md"
+        },
+        {
+          "name": "platform-code-change-verification",
+          "path": ".agents/skills/platform-code-change-verification/SKILL.md"
+        },
+        {
+          "name": "platform-documentation-maintenance",
+          "path": ".agents/skills/platform-documentation-maintenance/SKILL.md"
+        },
+        {
+          "name": "platform-implementation-strategy",
+          "path": ".agents/skills/platform-implementation-strategy/SKILL.md"
+        },
+        {
+          "name": "release-handoff-summary",
+          "path": ".agents/skills/release-handoff-summary/SKILL.md"
+        }
+      ],
       "status": "routed"
     },
     {
@@ -52,6 +224,7 @@
         "platform/apps/platform_web/AGENTS.md"
       ],
       "kind": "application",
+      "owner_review_required": false,
       "path": "platform/apps/platform_web",
       "required_gates": [
         "backend",
@@ -69,6 +242,138 @@
         "platform_qa_reviewer"
       ],
       "routing_basis": "platform/apps/platform_web/AGENTS.md",
+      "skill_profiles": {
+        "executor": [
+          {
+            "name": "code-cleanup-after-changes",
+            "path": ".agents/skills/code-cleanup-after-changes/SKILL.md"
+          },
+          {
+            "name": "frontend-ux-polish",
+            "path": ".agents/skills/frontend-ux-polish/SKILL.md"
+          },
+          {
+            "name": "platform-code-change-verification",
+            "path": ".agents/skills/platform-code-change-verification/SKILL.md"
+          },
+          {
+            "name": "platform-documentation-maintenance",
+            "path": ".agents/skills/platform-documentation-maintenance/SKILL.md"
+          },
+          {
+            "name": "platform-implementation-strategy",
+            "path": ".agents/skills/platform-implementation-strategy/SKILL.md"
+          },
+          {
+            "name": "release-handoff-summary",
+            "path": ".agents/skills/release-handoff-summary/SKILL.md"
+          }
+        ],
+        "frontend_reviewer": [
+          {
+            "name": "code-cleanup-after-changes",
+            "path": ".agents/skills/code-cleanup-after-changes/SKILL.md"
+          },
+          {
+            "name": "frontend-ux-polish",
+            "path": ".agents/skills/frontend-ux-polish/SKILL.md"
+          },
+          {
+            "name": "platform-code-change-verification",
+            "path": ".agents/skills/platform-code-change-verification/SKILL.md"
+          },
+          {
+            "name": "platform-documentation-maintenance",
+            "path": ".agents/skills/platform-documentation-maintenance/SKILL.md"
+          },
+          {
+            "name": "platform-implementation-strategy",
+            "path": ".agents/skills/platform-implementation-strategy/SKILL.md"
+          },
+          {
+            "name": "release-handoff-summary",
+            "path": ".agents/skills/release-handoff-summary/SKILL.md"
+          }
+        ],
+        "orchestrator": [
+          {
+            "name": "code-cleanup-after-changes",
+            "path": ".agents/skills/code-cleanup-after-changes/SKILL.md"
+          },
+          {
+            "name": "frontend-ux-polish",
+            "path": ".agents/skills/frontend-ux-polish/SKILL.md"
+          },
+          {
+            "name": "platform-code-change-verification",
+            "path": ".agents/skills/platform-code-change-verification/SKILL.md"
+          },
+          {
+            "name": "platform-documentation-maintenance",
+            "path": ".agents/skills/platform-documentation-maintenance/SKILL.md"
+          },
+          {
+            "name": "platform-implementation-strategy",
+            "path": ".agents/skills/platform-implementation-strategy/SKILL.md"
+          },
+          {
+            "name": "release-handoff-summary",
+            "path": ".agents/skills/release-handoff-summary/SKILL.md"
+          }
+        ],
+        "platform_qa_reviewer": [
+          {
+            "name": "code-cleanup-after-changes",
+            "path": ".agents/skills/code-cleanup-after-changes/SKILL.md"
+          },
+          {
+            "name": "frontend-ux-polish",
+            "path": ".agents/skills/frontend-ux-polish/SKILL.md"
+          },
+          {
+            "name": "platform-code-change-verification",
+            "path": ".agents/skills/platform-code-change-verification/SKILL.md"
+          },
+          {
+            "name": "platform-documentation-maintenance",
+            "path": ".agents/skills/platform-documentation-maintenance/SKILL.md"
+          },
+          {
+            "name": "platform-implementation-strategy",
+            "path": ".agents/skills/platform-implementation-strategy/SKILL.md"
+          },
+          {
+            "name": "release-handoff-summary",
+            "path": ".agents/skills/release-handoff-summary/SKILL.md"
+          }
+        ]
+      },
+      "skills": [
+        {
+          "name": "code-cleanup-after-changes",
+          "path": ".agents/skills/code-cleanup-after-changes/SKILL.md"
+        },
+        {
+          "name": "frontend-ux-polish",
+          "path": ".agents/skills/frontend-ux-polish/SKILL.md"
+        },
+        {
+          "name": "platform-code-change-verification",
+          "path": ".agents/skills/platform-code-change-verification/SKILL.md"
+        },
+        {
+          "name": "platform-documentation-maintenance",
+          "path": ".agents/skills/platform-documentation-maintenance/SKILL.md"
+        },
+        {
+          "name": "platform-implementation-strategy",
+          "path": ".agents/skills/platform-implementation-strategy/SKILL.md"
+        },
+        {
+          "name": "release-handoff-summary",
+          "path": ".agents/skills/release-handoff-summary/SKILL.md"
+        }
+      ],
       "status": "broad_ci_required"
     },
     {
@@ -78,6 +383,7 @@
         "platform/AGENTS.md"
       ],
       "kind": "application",
+      "owner_review_required": false,
       "path": "platform/apps/platform_worker",
       "required_gates": [
         "backend",
@@ -93,6 +399,62 @@
         "platform_qa_reviewer"
       ],
       "routing_basis": "platform/apps/platform_worker/__init__.py",
+      "skill_profiles": {
+        "executor": [
+          {
+            "name": "code-cleanup-after-changes",
+            "path": ".agents/skills/code-cleanup-after-changes/SKILL.md"
+          },
+          {
+            "name": "platform-code-change-verification",
+            "path": ".agents/skills/platform-code-change-verification/SKILL.md"
+          },
+          {
+            "name": "platform-implementation-strategy",
+            "path": ".agents/skills/platform-implementation-strategy/SKILL.md"
+          },
+          {
+            "name": "release-handoff-summary",
+            "path": ".agents/skills/release-handoff-summary/SKILL.md"
+          }
+        ],
+        "platform_qa_reviewer": [
+          {
+            "name": "code-cleanup-after-changes",
+            "path": ".agents/skills/code-cleanup-after-changes/SKILL.md"
+          },
+          {
+            "name": "platform-code-change-verification",
+            "path": ".agents/skills/platform-code-change-verification/SKILL.md"
+          },
+          {
+            "name": "platform-implementation-strategy",
+            "path": ".agents/skills/platform-implementation-strategy/SKILL.md"
+          },
+          {
+            "name": "release-handoff-summary",
+            "path": ".agents/skills/release-handoff-summary/SKILL.md"
+          }
+        ]
+      },
+      "skills": [
+        {
+          "name": "code-cleanup-after-changes",
+          "path": ".agents/skills/code-cleanup-after-changes/SKILL.md"
+        },
+        {
+          "name": "platform-code-change-verification",
+          "path": ".agents/skills/platform-code-change-verification/SKILL.md"
+        },
+        {
+          "name": "platform-implementation-strategy",
+          "path": ".agents/skills/platform-implementation-strategy/SKILL.md"
+        },
+        {
+          "name": "release-handoff-summary",
+          "path": ".agents/skills/release-handoff-summary/SKILL.md"
+        }
+      ],
       "status": "broad_ci_required"
     },
     {
@@ -102,6 +464,7 @@
         "platform/AGENTS.md"
       ],
       "kind": "python-package",
+      "owner_review_required": false,
       "path": "platform/python_packages/platform_domain",
       "required_gates": [
         "backend",
@@ -117,6 +480,74 @@
         "platform_qa_reviewer"
       ],
       "routing_basis": "platform/python_packages/platform_domain/__init__.py",
+      "skill_profiles": {
+        "executor": [
+          {
+            "name": "code-cleanup-after-changes",
+            "path": ".agents/skills/code-cleanup-after-changes/SKILL.md"
+          },
+          {
+            "name": "deadlock-backend-production",
+            "path": ".agents/skills/deadlock-backend-production/SKILL.md"
+          },
+          {
+            "name": "platform-code-change-verification",
+            "path": ".agents/skills/platform-code-change-verification/SKILL.md"
+          },
+          {
+            "name": "platform-implementation-strategy",
+            "path": ".agents/skills/platform-implementation-strategy/SKILL.md"
+          },
+          {
+            "name": "release-handoff-summary",
+            "path": ".agents/skills/release-handoff-summary/SKILL.md"
+          }
+        ],
+        "platform_qa_reviewer": [
+          {
+            "name": "code-cleanup-after-changes",
+            "path": ".agents/skills/code-cleanup-after-changes/SKILL.md"
+          },
+          {
+            "name": "deadlock-backend-production",
+            "path": ".agents/skills/deadlock-backend-production/SKILL.md"
+          },
+          {
+            "name": "platform-code-change-verification",
+            "path": ".agents/skills/platform-code-change-verification/SKILL.md"
+          },
+          {
+            "name": "platform-implementation-strategy",
+            "path": ".agents/skills/platform-implementation-strategy/SKILL.md"
+          },
+          {
+            "name": "release-handoff-summary",
+            "path": ".agents/skills/release-handoff-summary/SKILL.md"
+          }
+        ]
+      },
+      "skills": [
+        {
+          "name": "code-cleanup-after-changes",
+          "path": ".agents/skills/code-cleanup-after-changes/SKILL.md"
+        },
+        {
+          "name": "deadlock-backend-production",
+          "path": ".agents/skills/deadlock-backend-production/SKILL.md"
+        },
+        {
+          "name": "platform-code-change-verification",
+          "path": ".agents/skills/platform-code-change-verification/SKILL.md"
+        },
+        {
+          "name": "platform-implementation-strategy",
+          "path": ".agents/skills/platform-implementation-strategy/SKILL.md"
+        },
+        {
+          "name": "release-handoff-summary",
+          "path": ".agents/skills/release-handoff-summary/SKILL.md"
+        }
+      ],
       "status": "broad_ci_required"
     },
     {
@@ -126,6 +557,7 @@
         "platform/AGENTS.md"
       ],
       "kind": "python-package",
+      "owner_review_required": false,
       "path": "platform/python_packages/platform_infra",
       "required_gates": [
         "backend",
@@ -141,6 +573,74 @@
         "platform_qa_reviewer"
       ],
       "routing_basis": "platform/python_packages/platform_infra/__init__.py",
+      "skill_profiles": {
+        "executor": [
+          {
+            "name": "code-cleanup-after-changes",
+            "path": ".agents/skills/code-cleanup-after-changes/SKILL.md"
+          },
+          {
+            "name": "deadlock-backend-production",
+            "path": ".agents/skills/deadlock-backend-production/SKILL.md"
+          },
+          {
+            "name": "platform-code-change-verification",
+            "path": ".agents/skills/platform-code-change-verification/SKILL.md"
+          },
+          {
+            "name": "platform-implementation-strategy",
+            "path": ".agents/skills/platform-implementation-strategy/SKILL.md"
+          },
+          {
+            "name": "release-handoff-summary",
+            "path": ".agents/skills/release-handoff-summary/SKILL.md"
+          }
+        ],
+        "platform_qa_reviewer": [
+          {
+            "name": "code-cleanup-after-changes",
+            "path": ".agents/skills/code-cleanup-after-changes/SKILL.md"
+          },
+          {
+            "name": "deadlock-backend-production",
+            "path": ".agents/skills/deadlock-backend-production/SKILL.md"
+          },
+          {
+            "name": "platform-code-change-verification",
+            "path": ".agents/skills/platform-code-change-verification/SKILL.md"
+          },
+          {
+            "name": "platform-implementation-strategy",
+            "path": ".agents/skills/platform-implementation-strategy/SKILL.md"
+          },
+          {
+            "name": "release-handoff-summary",
+            "path": ".agents/skills/release-handoff-summary/SKILL.md"
+          }
+        ]
+      },
+      "skills": [
+        {
+          "name": "code-cleanup-after-changes",
+          "path": ".agents/skills/code-cleanup-after-changes/SKILL.md"
+        },
+        {
+          "name": "deadlock-backend-production",
+          "path": ".agents/skills/deadlock-backend-production/SKILL.md"
+        },
+        {
+          "name": "platform-code-change-verification",
+          "path": ".agents/skills/platform-code-change-verification/SKILL.md"
+        },
+        {
+          "name": "platform-implementation-strategy",
+          "path": ".agents/skills/platform-implementation-strategy/SKILL.md"
+        },
+        {
+          "name": "release-handoff-summary",
+          "path": ".agents/skills/release-handoff-summary/SKILL.md"
+        }
+      ],
       "status": "broad_ci_required"
     },
     {
