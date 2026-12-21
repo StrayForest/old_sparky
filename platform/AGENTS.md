@@ -61,7 +61,7 @@
   directory; test placement and gate ownership live in `docs/test-suite-governance.md`.
 - API/domain: `backend`; migration: `migration`; docs/skills: `docs`;
   web: `web-quality` and, when applicable, `web-hermetic`.
-- Release: follow `docs/deployment-runbook.md` and the current CSP mode documented in `docs/CURRENT.md`.
+- Release: follow `docs/deployment-runbook.md` and the enforced CSP procedure in `docs/csp-live-qa-runbook.md`.
 
 For raw GitHub Actions artifact ZIPs, use the authenticated `gh api` command
 with stdout redirected to a private file created under `umask 077`. Verify the
