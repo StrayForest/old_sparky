@@ -76,10 +76,10 @@ def _evidence(value: dict[str, Any] | None) -> tuple[dict[str, Any] | None, str]
     if not isinstance(value, dict):
         raise BranchAuditError("evidence must be a structured JSON object")
     required = {
-        "schema", "source", "repository", "observed_at", "pull_request",
+        "schema", "source", "repository", "observed_at", "current_base_ref", "pull_request",
         "dependent_open_pull_requests", "dependencies_complete",
     }
-    if set(value) != required or value.get("schema") != 1:
+    if set(value) != required or value.get("schema") != 2:
         raise BranchAuditError("evidence does not match the structured GitHub snapshot schema")
     if value.get("source") != "gh-api-read-only-snapshot":
         raise BranchAuditError("evidence source marker is invalid; source text alone is not proof")
@@ -87,6 +87,17 @@ def _evidence(value: dict[str, Any] | None) -> tuple[dict[str, Any] | None, str]
         raise BranchAuditError("evidence repository does not match the supported repository")
     observed_at = _parse_timestamp(value.get("observed_at"), "observed_at")
     age = (datetime.now(timezone.utc) - observed_at).total_seconds()
+    current_base_ref = value["current_base_ref"]
+    if (
+        not isinstance(current_base_ref, dict)
+        or set(current_base_ref) != {"repository", "ref", "sha"}
+        or current_base_ref.get("repository") != REPOSITORY
+        or not isinstance(current_base_ref.get("ref"), str)
+        or not BRANCH.fullmatch(current_base_ref["ref"])
+        or not isinstance(current_base_ref.get("sha"), str)
+        or not SHA.fullmatch(current_base_ref["sha"])
+    ):
+        raise BranchAuditError("current base ref evidence is incomplete or malformed")
     pr = value.get("pull_request")
     pr_fields = {
         "number", "url", "state", "merged_at", "merge_commit_sha",
@@ -280,15 +291,46 @@ def _bound_evidence(
     if value is None:
         return "unavailable", None, None, freshness
     pr = value["pull_request"]
+    current_base_ref = value["current_base_ref"]
     if (
         _repository_slug(repo) != REPOSITORY
         or value["repository"] != _repository_slug(repo)
         or pr["base_repository"] != REPOSITORY
         or pr["base_ref"] != base
         or pr["head_ref"] != branch
-        or pr["base_sha"] != base_head
+        or current_base_ref["repository"] != REPOSITORY
+        or current_base_ref["ref"] != base
+        or current_base_ref["sha"] != base_head
         or pr["head_sha"] != head
     ):
+        return "mismatch", None, value, "stale_or_mismatched"
+    historical_base_is_ancestor = _git(
+        repo,
+        "merge-base",
+        "--is-ancestor",
+        pr["base_sha"],
+        current_base_ref["sha"],
+        check=False,
+    )[0] == 0
+    if not historical_base_is_ancestor:
+        return "mismatch", None, value, "stale_or_mismatched"
+    if pr["merge_commit_sha"] is not None and _git(
+        repo,
+        "merge-base",
+        "--is-ancestor",
+        pr["base_sha"],
+        pr["merge_commit_sha"],
+        check=False,
+    )[0] != 0:
+        return "mismatch", None, value, "stale_or_mismatched"
+    if pr["merge_commit_sha"] is not None and _git(
+        repo,
+        "merge-base",
+        "--is-ancestor",
+        pr["merge_commit_sha"],
+        current_base_ref["sha"],
+        check=False,
+    )[0] != 0:
         return "mismatch", None, value, "stale_or_mismatched"
     if not value["dependencies_complete"]:
         return "incomplete_dependencies", None, value, "incomplete"
@@ -387,6 +429,10 @@ def audit_branch(repo: Path, branch: str, base: str, evidence: dict[str, Any] | 
         "github_evidence": state,
         "evidence_status": evidence_status,
         "evidence_complete": evidence_status == "fresh",
+        "github_historical_base_sha": evidence_value["pull_request"]["base_sha"]
+        if evidence_value else None,
+        "github_current_base_sha": evidence_value["current_base_ref"]["sha"]
+        if evidence_value else None,
         "pull_request_number": evidence_value["pull_request"]["number"] if evidence_value else None,
         "dependent_open_pull_request_count": len(evidence_value["dependent_open_pull_requests"])
         if evidence_value else None,
