@@ -210,62 +210,130 @@ registry. The helper does not query GitHub or mutate refs, worktrees, or claims.
 Focused fixture checks use the existing minimal `git init` repositories and
 temporary files; do not clone the full project or carry `.env*` files into them.
 It accepts a structured, operator-supplied snapshot; the `source` field is a
-format label, not authentication. Capture the PR and every open PR page before
-assessment. This example keeps the response in shell memory and pipes the
-snapshot directly to the helper, so no token or evidence file is stored:
+format label, not authentication. Capture the PR, current base ref and every
+open PR page before assessment. This example keeps all responses in process
+memory and pipes the snapshot directly to the helper, so no token or evidence
+file is stored. Run it from `platform/` in the checkout being assessed:
 
 ```bash
 set -euo pipefail
 repo=StrayForest/old_sparky
 branch=feature/example
 pr_number=123
-pr_json="$(gh api "repos/$repo/pulls/$pr_number")"
-open_pages="$(gh api --paginate --slurp "repos/$repo/pulls?state=open&per_page=100")"
-base_ref="$(jq -er .base.ref <<<"$pr_json")"
-git fetch origin "refs/heads/$base_ref:refs/remotes/origin/$base_ref"
-current_base_json="$(gh api "repos/$repo/git/ref/heads/$base_ref")"
-observed_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-jq -n --arg repo "$repo" --arg branch "$branch" --arg base_ref "$base_ref" \
-  --arg observed_at "$observed_at" --argjson pr "$pr_json" \
-  --argjson current_base "$current_base_json" \
-  --argjson pages "$open_pages" '
-  {
-    schema: 2,
-    source: "gh-api-read-only-snapshot",
-    repository: $repo,
-    observed_at: $observed_at,
-    current_base_ref: {
-      repository: $repo,
-      ref: $base_ref,
-      sha: (if $current_base.object.type == "commit" then $current_base.object.sha else "" end)
-    },
-    pull_request: {
-      number: $pr.number,
-      url: $pr.html_url,
-      state: $pr.state,
-      merged_at: $pr.merged_at,
-      merge_commit_sha: $pr.merge_commit_sha,
-      base_repository: $pr.base.repo.full_name,
-      base_ref: $pr.base.ref,
-      base_sha: $pr.base.sha,
-      head_repository: ($pr.head.repo.full_name // ""),
-      head_ref: $pr.head.ref,
-      head_sha: $pr.head.sha,
-      updated_at: $pr.updated_at
-    },
-    dependent_open_pull_requests: [
-      $pages[][]
-      | select(.base.repo.full_name == $repo and .base.ref == $branch and .number != $pr.number)
-      | {
-          number, url: .html_url,
-          base_repository: .base.repo.full_name, base_ref: .base.ref, base_sha: .base.sha,
-          head_repository: (.head.repo.full_name // ""), head_ref: .head.ref, head_sha: .head.sha
-        }
+python3 - "$repo" "$branch" "$pr_number" <<'PY'
+from datetime import datetime, timezone
+import json
+import re
+import subprocess
+import sys
+
+repo, branch, pr_number = sys.argv[1:]
+
+def gh_api(*args: str) -> str:
+    result = subprocess.run(
+        ["gh", "api", *args], check=True, capture_output=True, text=True
+    )
+    return result.stdout
+
+def parse_paginated_json(raw: str) -> list[object]:
+    if len(raw.encode("utf-8")) > 32 * 1024 * 1024:
+        raise SystemExit("GitHub open-PR snapshot exceeds the 32 MiB limit")
+    decoder = json.JSONDecoder()
+    values: list[object] = []
+    offset = 0
+    while True:
+        while offset < len(raw) and raw[offset].isspace():
+            offset += 1
+        if offset == len(raw):
+            return values
+        value, offset = decoder.raw_decode(raw, offset)
+        if isinstance(value, list):
+            values.extend(value)
+        elif isinstance(value, dict):
+            values.append(value)
+        else:
+            raise SystemExit("GitHub pagination returned an unsupported JSON page")
+
+pr = json.loads(gh_api(f"repos/{repo}/pulls/{pr_number}"))
+base_ref = pr["base"]["ref"]
+if (
+    not isinstance(base_ref, str)
+    or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}", base_ref)
+    or ".." in base_ref
+):
+    raise SystemExit("GitHub returned an unsafe base ref")
+subprocess.run(["git", "check-ref-format", "--branch", base_ref], check=True)
+subprocess.run(
+    [
+        "git", "fetch", "origin",
+        f"refs/heads/{base_ref}:refs/remotes/origin/{base_ref}",
     ],
-    dependencies_complete: true
-  }' |
-  python3 tools/platform_orchestrator_branches.py \
-    --repo . --branch "$branch" --base "origin/$base_ref" --evidence /dev/stdin
+    check=True,
+)
+current_base = json.loads(
+    gh_api(f"repos/{repo}/git/ref/heads/{base_ref}")
+)["object"]
+if current_base.get("type") != "commit":
+    raise SystemExit("GitHub base ref does not resolve directly to a commit")
+
+pages = parse_paginated_json(
+    gh_api("--paginate", f"repos/{repo}/pulls?state=open&per_page=100")
+)
+dependents = [
+    {
+        "number": item["number"],
+        "url": item["html_url"],
+        "base_repository": item["base"]["repo"]["full_name"],
+        "base_ref": item["base"]["ref"],
+        "base_sha": item["base"]["sha"],
+        "head_repository": (item["head"]["repo"] or {}).get("full_name", ""),
+        "head_ref": item["head"]["ref"],
+        "head_sha": item["head"]["sha"],
+    }
+    for item in pages
+    if item["base"]["repo"]["full_name"] == repo
+    and item["base"]["ref"] == branch
+    and item["number"] != pr["number"]
+]
+evidence = {
+    "schema": 2,
+    "source": "gh-api-read-only-snapshot",
+    "repository": repo,
+    "observed_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+    "current_base_ref": {
+        "repository": repo,
+        "ref": base_ref,
+        "sha": current_base["sha"],
+    },
+    "pull_request": {
+        "number": pr["number"],
+        "url": pr["html_url"],
+        "state": pr["state"],
+        "merged_at": pr["merged_at"],
+        "merge_commit_sha": pr["merge_commit_sha"],
+        "base_repository": pr["base"]["repo"]["full_name"],
+        "base_ref": base_ref,
+        "base_sha": pr["base"]["sha"],
+        "head_repository": (pr["head"]["repo"] or {}).get("full_name", ""),
+        "head_ref": pr["head"]["ref"],
+        "head_sha": pr["head"]["sha"],
+        "updated_at": pr["updated_at"],
+    },
+    "dependent_open_pull_requests": dependents,
+    "dependencies_complete": True,
+}
+result = subprocess.run(
+    [
+        "python3", "tools/platform_orchestrator_branches.py",
+        "--repo", ".", "--branch", branch, "--base", f"origin/{base_ref}",
+        "--evidence", "/dev/stdin",
+    ],
+    input=json.dumps(evidence, separators=(",", ":")),
+    check=False,
+    text=True,
+)
+raise SystemExit(result.returncode)
+PY
 ```
 
 If any GitHub request or pagination fails, stop and do not claim a complete
