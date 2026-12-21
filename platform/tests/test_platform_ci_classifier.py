@@ -368,6 +368,190 @@ class PlatformCiClassifierTests(unittest.TestCase):
                 self.assertFalse(unknown_guidance["deployable"])
                 self.assertEqual(unknown_guidance["class"], "full")
                 validate_manifest(unknown_guidance, expected_target_sha=self.TARGET_SHA)
+
+        # This is the exact cumulative #397 control-plane range before the
+        # native-trigger follow-up. The closed family is a full-suite,
+        # non-deployable candidate route so AUTO can authenticate it as a
+        # baseline no-op; it does not enter the native artifact packaging
+        # allowlist.
+        cumulative_397_files = sorted(
+            {
+                ".codex/agents/executor.toml",
+                ".codex/agents/frontend-reviewer.toml",
+                ".codex/agents/orchestrator.toml",
+                ".codex/agents/platform-explorer.toml",
+                ".codex/agents/platform-qa-reviewer.toml",
+                ".codex/agents/release-safety-reviewer.toml",
+                ".codex/config.toml",
+                "AGENTS.md",
+                "platform/docs/README.md",
+                "platform/docs/agent-orchestration.md",
+                "platform/docs/agent-routing.json",
+                "platform/docs/agent-token-efficiency.md",
+                "platform/docs/development-guide.md",
+                "platform/docs/documentation-governance.md",
+                "platform/docs/test-suite-governance.md",
+                "platform/tests/test_platform_ci_classifier.py",
+                "platform/tests/test_platform_orchestrator.py",
+                "platform/tests/test_platform_orchestrator_branches.py",
+                "platform/tests/test_platform_orchestrator_tasks.py",
+                "platform/tests/test_platform_verification_contract.py",
+                "platform/tools/platform_ci_classifier.py",
+                "platform/tools/platform_docs_check.py",
+                "platform/tools/platform_orchestrator.py",
+                "platform/tools/platform_orchestrator_branches.py",
+                "platform/tools/platform_orchestrator_tasks.py",
+                "platform/tools/platform_test_catalog.py",
+                "platform/tools/platform_verify.py",
+                "platform/tools/platform_verify_contract.py",
+            }
+        )
+        cumulative_397 = classify(
+            cumulative_397_files,
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        self.assertEqual(cumulative_397["class"], "full")
+        self.assertEqual(cumulative_397["expected_gates"], list(FULL_GATE_IDS))
+        self.assertEqual(cumulative_397["reason"], CANDIDATE_PACKAGING_REASON)
+        self.assertFalse(cumulative_397["fallback"])
+        self.assertFalse(cumulative_397["runtime_sensitive"])
+        self.assertFalse(cumulative_397["deployable"])
+        validate_manifest(cumulative_397, expected_target_sha=self.TARGET_SHA)
+        cumulative_no_op = classify_cumulative_baseline(
+            cumulative_397,
+            cumulative_397_files,
+            expected_target_sha=self.TARGET_SHA,
+        )
+        self.assertEqual(
+            validate_cumulative_reconcile_route(cumulative_no_op),
+            {"no_op": True, "runtime_required": False},
+        )
+        self.assertTrue(cumulative_no_op["no_op"])
+        cumulative_auto = self._run_auto_deploy_manifest_contract(cumulative_397)
+        self.assertEqual(cumulative_auto["route_class"], "full")
+        self.assertEqual(cumulative_auto["route_candidate_packaging_only"], "true")
+        self.assertEqual(cumulative_auto["route_deployable"], "false")
+        self.assertEqual(cumulative_auto["route_fallback"], "false")
+
+        # Add the first native-trigger PR files to the historical range.
+        # The route remains the same non-deployable no-op because the exact
+        # native build inputs were already in the closed candidate family.
+        cumulative_397_with_trigger_pr = sorted(
+            {
+                *cumulative_397_files,
+                ".github/workflows/platform-codex-archive-retention-build.yml",
+                "platform/docs/codex-archive-retention.md",
+                "platform/tests/test_platform_codex_archive_retention.py",
+            }
+        )
+        cumulative_with_trigger = classify(
+            cumulative_397_with_trigger_pr,
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        self.assertFalse(cumulative_with_trigger["fallback"])
+        self.assertFalse(cumulative_with_trigger["runtime_sensitive"])
+        self.assertFalse(cumulative_with_trigger["deployable"])
+        self.assertEqual(cumulative_with_trigger["reason"], CANDIDATE_PACKAGING_REASON)
+        validate_manifest(cumulative_with_trigger, expected_target_sha=self.TARGET_SHA)
+        self.assertTrue(
+            classify_cumulative_baseline(
+                cumulative_with_trigger,
+                cumulative_397_with_trigger_pr,
+                expected_target_sha=self.TARGET_SHA,
+            )["no_op"]
+        )
+
+        # The actual six-path follow-up PR is tooling-only and remains on the
+        # ordinary candidate route without entering the special mixed-guidance
+        # exception.
+        current_ci_only_pr = sorted(
+            {
+                ".github/workflows/platform-codex-archive-retention-build.yml",
+                "platform/tests/test_platform_codex_archive_retention.py",
+                "platform/docs/codex-archive-retention.md",
+                "platform/tools/platform_ci_classifier.py",
+                "platform/tests/test_platform_ci_classifier.py",
+                "platform/docs/development-guide.md",
+            }
+        )
+        cumulative_final_files = sorted(
+            {*cumulative_397_with_trigger_pr, *current_ci_only_pr}
+        )
+        self.assertEqual(cumulative_final_files, cumulative_397_with_trigger_pr)
+        cumulative_final = classify(
+            cumulative_final_files,
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        self.assertEqual(cumulative_final["reason"], CANDIDATE_PACKAGING_REASON)
+        self.assertFalse(cumulative_final["fallback"])
+        self.assertFalse(cumulative_final["runtime_sensitive"])
+        self.assertFalse(cumulative_final["deployable"])
+        self.assertTrue(
+            classify_cumulative_baseline(
+                cumulative_final,
+                cumulative_final_files,
+                expected_target_sha=self.TARGET_SHA,
+            )["no_op"]
+        )
+        current_ci_only = classify(
+            current_ci_only_pr,
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        self.assertEqual(current_ci_only["reason"], CANDIDATE_PACKAGING_REASON)
+        self.assertFalse(current_ci_only["fallback"])
+        self.assertFalse(current_ci_only["runtime_sensitive"])
+        self.assertFalse(current_ci_only["deployable"])
+        validate_manifest(current_ci_only, expected_target_sha=self.TARGET_SHA)
+
+        separate_control_plane_pr = classify(
+            [
+                ".codex/config.toml",
+                "platform/tools/platform_orchestrator.py",
+                "platform/tests/test_platform_orchestrator.py",
+            ],
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        self.assertEqual(separate_control_plane_pr["reason"], CANDIDATE_PACKAGING_REASON)
+        self.assertFalse(separate_control_plane_pr["fallback"])
+        self.assertFalse(separate_control_plane_pr["runtime_sensitive"])
+        self.assertFalse(separate_control_plane_pr["deployable"])
+        validate_manifest(separate_control_plane_pr, expected_target_sha=self.TARGET_SHA)
+
+        # The closed exception cannot absorb app/runtime code or new guidance
+        # and helper paths. Those diffs retain the generic full fallback.
+        for unsafe_path in (
+            "platform/apps/platform_api/app/main.py",
+            "platform/tools/platform_release_deploy.sh",
+            ".codex/agents/new-role.toml",
+            ".agents/skills/new-role/helper.py",
+        ):
+            with self.subTest(unsafe_path=unsafe_path):
+                unsafe = classify(
+                    [
+                        ".codex/config.toml",
+                        "platform/tools/platform_orchestrator.py",
+                        unsafe_path,
+                    ],
+                    event="push",
+                    target_sha=self.TARGET_SHA,
+                    branch="dev",
+                )
+                self.assertEqual(unsafe["class"], "full")
+                self.assertTrue(unsafe["fallback"])
+                self.assertTrue(unsafe["runtime_sensitive"])
+                self.assertFalse(unsafe["deployable"])
+                validate_manifest(unsafe, expected_target_sha=self.TARGET_SHA)
+
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             archive = self._write_production_classifier_archive(root, manifest)

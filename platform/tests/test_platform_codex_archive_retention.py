@@ -5,7 +5,7 @@ import hashlib
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import sqlite3
 import stat
 import subprocess
@@ -15,6 +15,8 @@ import textwrap
 import unittest
 from unittest import mock
 import zipfile
+
+import yaml
 
 from tools.codex_archive_retention import capture_pr_association, cleanup, verify_artifact
 from tools.platform_ci_classifier import CANDIDATE_PACKAGING_FILES, classify, manifest_digest
@@ -45,6 +47,74 @@ class CodexArchiveRetentionTests(unittest.TestCase):
             '= "${{ steps.lock.outputs.patch_sha256 }}"',
             workflow,
         )
+
+        workflow_config = yaml.safe_load(workflow)
+        workflow_on = workflow_config.get("on", workflow_config.get(True))
+        native_paths = workflow_on["pull_request"]["paths"]
+        lock_relative = "platform/tools/codex_archive_retention/codex-source.lock.json"
+        source_lock = json.loads(
+            (repository_root / lock_relative).read_text(encoding="utf-8")
+        )
+        patch_relative = (
+            PurePosixPath("platform/tools/codex_archive_retention")
+            / source_lock["patch_file"]
+        ).as_posix()
+        expected_native_paths = {
+            ".github/workflows/platform-codex-archive-retention-build.yml",
+            lock_relative,
+            patch_relative,
+        }
+        self.assertEqual(len(native_paths), len(expected_native_paths))
+        self.assertEqual(set(native_paths), expected_native_paths)
+
+        def native_build_selected(changed_paths: set[str]) -> bool:
+            return bool(changed_paths & set(native_paths))
+
+        cases = {
+            "empty diff": (set(), False),
+            "PR 397 CI-only changes": (
+                {
+                    "platform/tools/platform_ci_classifier.py",
+                    "platform/tests/test_platform_ci_classifier.py",
+                    "platform/tools/platform_test_catalog.py",
+                    "platform/tools/platform_verify_contract.py",
+                    "platform/tests/test_platform_verification_contract.py",
+                },
+                False,
+            ),
+            "Python helper, tests and service files": (
+                {
+                    "platform/tools/codex_archive_retention/cleanup.py",
+                    "platform/tools/codex_archive_retention/capture_pr_association.py",
+                    "platform/tools/codex_archive_retention/verify_artifact.py",
+                    "platform/tools/codex_archive_retention/codex-archive-retention.service",
+                    "platform/tools/codex_archive_retention/codex-archive-retention.timer",
+                    "platform/tests/test_platform_codex_archive_retention.py",
+                },
+                False,
+            ),
+            "app plus unrelated CI change": (
+                {
+                    "platform/apps/platform_web/src/example.py",
+                    "platform/tools/platform_ci_classifier.py",
+                },
+                False,
+            ),
+            "unknown path": ({"platform/tools/unowned-helper.py"}, False),
+            "workflow recipe": (
+                {".github/workflows/platform-codex-archive-retention-build.yml"},
+                True,
+            ),
+            "source lock": ({lock_relative}, True),
+            "lock-selected patch": ({patch_relative}, True),
+            "native patch mixed with app": (
+                {patch_relative, "platform/apps/platform_web/src/example.py"},
+                True,
+            ),
+        }
+        for label, (changed_paths, expected) in cases.items():
+            with self.subTest(native_trigger=label):
+                self.assertEqual(native_build_selected(changed_paths), expected)
 
     def test_native_test_filters_aggregate_failures_and_reject_empty_matches(self) -> None:
         repository_root = Path(__file__).resolve().parents[2]

@@ -5,11 +5,8 @@ on:
     branches: [dev]
     paths:
       - ".github/workflows/platform-codex-archive-retention-build.yml"
-      - "platform/tools/codex_archive_retention/**"
-      - "platform/tests/test_platform_codex_archive_retention.py"
-      - "platform/tools/platform_ci_classifier.py"
-      - "platform/tests/test_platform_ci_classifier.py"
-      - "platform/tools/platform_test_catalog.py"
+      - "platform/tools/codex_archive_retention/codex-source.lock.json"
+      - "platform/tools/codex_archive_retention/patches/codex-0.166.0.patch"
 
 # This workflow builds an evidence artifact only. It has no production
 # credentials and never installs the companion or touches a Codex home.

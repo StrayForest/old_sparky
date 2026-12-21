@@ -9,6 +9,10 @@ The [source lock](../tools/codex_archive_retention/codex-source.lock.json) pins 
 packages to `0.166.0` without changing third-party dependencies. PR builds bind head/merge, apply the patch and test;
 they never install, alter timers, read Codex homes or delete sessions. Manifest pins release/codegen4/LTO=false and
 `CARGO_BUILD_JOBS=1`; timeout is 150 minutes, sampling caps at 600 flushed 15-second rows, and timing output is not binary.
+The native workflow is path-triggered only by its workflow file, this source lock and the patch path selected by
+`patch_file`. Python helpers, service/timer files, Python contract tests, classifier and test-catalog changes do not
+start Rust; their normal Security and owner-test gates still apply. A path-filter skip is not build evidence: activation
+still requires the exact successful native and Security attempts, source bindings, hashes and manifest checks below.
 The stripped executable and native artifact ZIP are each bounded at 512 MiB. The build ZIP's total uncompressed
 members are bounded at 512 MiB plus the 64 KiB manifest and 256-byte version file. Security ZIP and classifier
 manifest limits remain 8 MiB and 1 MiB.
