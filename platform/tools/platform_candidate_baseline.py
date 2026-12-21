@@ -348,10 +348,26 @@ def _read_canonical_json(path: Path, label: str) -> tuple[dict[str, Any], bytes]
     return value, raw
 
 
-def _expected_test_counts(value: Any) -> bool:
+def _expected_runtime_test_counts(value: Any) -> bool:
     return isinstance(value, dict) and set(value) == {"total", "passed", "failed", "skipped"} and value == {
         "total": len(REQUIRED_JOURNEYS), "passed": len(REQUIRED_JOURNEYS), "failed": 0, "skipped": 0,
     } and all(type(value[key]) is int for key in ("total", "passed", "failed", "skipped"))
+
+
+def _expected_baseline_gate_test_counts(value: Any) -> bool:
+    expected = {
+        "total": len(REQUIRED_JOURNEYS),
+        "passed": len(REQUIRED_JOURNEYS),
+        "failed": 0,
+        "skipped": 0,
+        "flaky": 0,
+    }
+    return (
+        isinstance(value, dict)
+        and set(value) == set(expected)
+        and all(type(value[key]) is int for key in expected)
+        and value == expected
+    )
 
 
 def compute_database_binding_sha256(
@@ -403,7 +419,7 @@ def _validate_baseline_gate_receipt(
         or type(value.get("database_oid")) is not int
         or not HEX_RE.fullmatch(str(value.get("database_binding_sha256", "")))
         or value.get("journeys") != REQUIRED_JOURNEYS
-        or not _expected_test_counts(value.get("test_counts"))
+        or not _expected_baseline_gate_test_counts(value.get("test_counts"))
         or any(type(value.get(key)) is not str or not HEX_RE.fullmatch(value[key])
                for key in ("journey_report_sha256", "cleanup_receipt_sha256", "public_fixture_manifest_sha256"))
         or not isinstance(value.get("checks"), dict)
@@ -452,7 +468,7 @@ def _validate_runtime_proof(
         or runtime.get("candidate_head") != candidate["head"]
         or runtime.get("post_migration_head") != candidate["head"]
         or runtime.get("journeys") != REQUIRED_JOURNEYS
-        or not _expected_test_counts(runtime.get("test_counts"))
+        or not _expected_runtime_test_counts(runtime.get("test_counts"))
     ):
         raise BaselineError("baseline runtime compatibility proof fields are invalid")
     if runtime["database_binding_sha256"] != compute_database_binding_sha256(

@@ -32,14 +32,22 @@ class CandidateQaFixtureInputContractTests(unittest.TestCase):
     def test_redis_requires_candidate_db_15_on_loopback_without_credentials(self) -> None:
         cases = (
             "redis://redis.example:6379/15",
+            "redis://127.0.0.1/15",
             "redis://127.0.0.1:6379/0",
+            "redis://127.0.0.1:6381/15",
+            "redis://127.0.0.1:not-a-port/15",
             "redis://user:secret@127.0.0.1:6379/15",
             "rediss://127.0.0.1:6379/15",
         )
-        for value in cases:
-            with self.subTest(redis_url=value), patch.dict(os.environ, {"PLATFORM_REDIS_URL": value}):
+        for index, value in enumerate(cases):
+            with self.subTest(case=index), patch.dict(os.environ, {"PLATFORM_REDIS_URL": value}):
                 with self.assertRaises(fixtures.FixtureError):
                     fixtures._candidate_redis_url()
+
+        for port in (6379, 6380):
+            value = f"redis://127.0.0.1:{port}/15"
+            with self.subTest(port=port), patch.dict(os.environ, {"PLATFORM_REDIS_URL": value}):
+                self.assertEqual(fixtures._candidate_redis_url(), value)
 
     def test_fixture_owner_ids_are_deterministic_unique_and_role_scoped(self) -> None:
         first = [fixtures._marker_id("123456789-1", role) for role in fixtures.ROLES]
@@ -482,6 +490,20 @@ class CandidateQaFixtureInputContractTests(unittest.TestCase):
             report = json.loads(report_path.read_text(encoding="utf-8"))
             self.assertEqual(report["status"], "passed")
             self.assertEqual(report["cleanup_receipt_sha256"], fixtures.hashlib.sha256(receipt.read_bytes()).hexdigest())
+
+    def test_final_report_rejects_boolean_test_counts(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            receipt_path, report_path, session, source_sha, marker = self._valid_finalization_inputs(root)
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            report["test_counts"]["failed"] = False
+            self._write_private(report_path, report)
+            with patch.dict(os.environ, {
+                "PLATFORM_CANDIDATE_SOURCE_SHA": source_sha,
+                "PLATFORM_CANDIDATE_RUN_ID": marker,
+            }):
+                fixtures.finalize_report(receipt_path, report_path, session, source_sha, marker)
+            self.assertEqual(json.loads(report_path.read_text(encoding="utf-8"))["status"], "failed")
 
     def test_final_report_fails_closed_for_nonzero_absence_or_present_session(self) -> None:
         for failure in ("absence", "session", "session_count"):

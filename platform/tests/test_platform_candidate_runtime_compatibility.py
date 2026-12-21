@@ -77,6 +77,201 @@ class CandidateRuntimeDatabaseBindingTests(unittest.TestCase):
 
 
 class CandidateRuntimeCompatibilityDispatchTests(unittest.TestCase):
+    def test_candidate_report_rejects_boolean_test_counts(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="candidate-report-counts-") as temporary:
+            root = Path(temporary)
+            fixture_path = root / "fixture-receipt.json"
+            report_path = root / "journey-report.json"
+            source_sha = "a" * 40
+            run_id = "123456789-1"
+            release_slug = "release-a123456789abc"
+            cleanup = {
+                "status": "passed",
+                "exact_created_rows_absent": True,
+                "session_file_absent": True,
+                "absence_counts": dict(acceptance._CANDIDATE_FIXTURE_ABSENCE_COUNTS),
+            }
+            fixture_path.write_text(json.dumps({
+                "schema_version": 1,
+                "source_sha": source_sha,
+                "marker": run_id,
+                "created_counts": dict(acceptance._CANDIDATE_FIXTURE_CREATED_COUNTS),
+                "cleanup": cleanup,
+            }), encoding="ascii")
+            report_path.write_text(json.dumps({
+                "schema_version": 1,
+                "status": "passed",
+                "source_sha": source_sha,
+                "release_slug": release_slug,
+                "run_id": run_id,
+                "test_counts": {"total": 10, "passed": 10, "failed": False, "skipped": 0, "flaky": 0},
+                "test_identity_sha256": "b" * 64,
+                "journeys": acceptance.REQUIRED_JOURNEYS,
+                "cleanup_receipt_sha256": acceptance._sha(fixture_path),
+                "public_fixture_manifest_sha256": "c" * 64,
+                "public_source_id": "https://old-sparky.com/api/v1/content/patch-index",
+            }), encoding="ascii")
+
+            with self.assertRaises(acceptance.CandidateError):
+                acceptance._validate_report(
+                    report_path,
+                    source_sha=source_sha,
+                    release_slug=release_slug,
+                    run_id=run_id,
+                    fixture_receipt=fixture_path,
+                    session_file=root / "session.json",
+                )
+
+    def test_candidate_redis_urls_are_a_closed_port_set(self) -> None:
+        self.assertEqual(
+            acceptance._candidate_redis_urls(6379),
+            (
+                "redis://127.0.0.1:6379/15",
+                "redis://127.0.0.1:6379/14",
+                "redis://127.0.0.1:6379/13",
+            ),
+        )
+        self.assertEqual(
+            acceptance._candidate_redis_urls(6380),
+            (
+                "redis://127.0.0.1:6380/15",
+                "redis://127.0.0.1:6380/14",
+                "redis://127.0.0.1:6380/13",
+            ),
+        )
+        for port in (0, 6381, True, "6380"):
+            with self.subTest(port_type=type(port).__name__), self.assertRaises(acceptance.CandidateError):
+                acceptance._candidate_redis_urls(port)  # type: ignore[arg-type]
+
+    def test_candidate_redis_service_ids_are_distinct_and_exact_loopback_bindings(self) -> None:
+        baseline_service_id = "a" * 64
+        post_migration_service_id = "b" * 64
+        results = (
+            subprocess.CompletedProcess(
+                args=["docker"],
+                returncode=0,
+                stdout=f"{baseline_service_id}\ntrue\n127.0.0.1:6379\n",
+            ),
+            subprocess.CompletedProcess(
+                args=["docker"],
+                returncode=0,
+                stdout=f"{post_migration_service_id}\ntrue\n127.0.0.1:6380\n",
+            ),
+        )
+        with (
+            mock.patch.dict(os.environ, {
+                acceptance._CANDIDATE_REDIS_BASELINE_SERVICE_ID_ENV: baseline_service_id,
+                acceptance._CANDIDATE_REDIS_POST_MIGRATION_SERVICE_ID_ENV: post_migration_service_id,
+            }),
+            mock.patch.object(acceptance.subprocess, "run", side_effect=results) as inspect,
+        ):
+            acceptance._validate_candidate_redis_services()
+
+        self.assertEqual(inspect.call_count, 2)
+        self.assertEqual(inspect.call_args_list[0].args[0][-1], baseline_service_id)
+        self.assertEqual(inspect.call_args_list[1].args[0][-1], post_migration_service_id)
+        self.assertTrue(all(call.kwargs["timeout"] == 10 for call in inspect.call_args_list))
+        self.assertTrue(all(call.kwargs["stderr"] == subprocess.DEVNULL for call in inspect.call_args_list))
+
+        with (
+            mock.patch.dict(os.environ, {
+                acceptance._CANDIDATE_REDIS_BASELINE_SERVICE_ID_ENV: baseline_service_id,
+                acceptance._CANDIDATE_REDIS_POST_MIGRATION_SERVICE_ID_ENV: baseline_service_id,
+            }),
+            mock.patch.object(acceptance.subprocess, "run") as inspect,
+            self.assertRaises(acceptance.CandidateError) as raised,
+        ):
+            acceptance._validate_candidate_redis_services()
+        self.assertEqual(raised.exception.reason_code, "redis_service_id")
+        inspect.assert_not_called()
+
+        with (
+            mock.patch.dict(os.environ, {
+                acceptance._CANDIDATE_REDIS_BASELINE_SERVICE_ID_ENV: baseline_service_id,
+                acceptance._CANDIDATE_REDIS_POST_MIGRATION_SERVICE_ID_ENV: post_migration_service_id,
+            }),
+            mock.patch.object(
+                acceptance.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess(
+                    args=["docker"],
+                    returncode=0,
+                    stdout=f"{baseline_service_id}\nfalse\n127.0.0.1:6379\n",
+                ),
+            ),
+            self.assertRaises(acceptance.CandidateError) as raised,
+        ):
+            acceptance._validate_candidate_redis_services()
+        self.assertEqual(raised.exception.reason_code, "redis_service_state")
+
+        with (
+            mock.patch.dict(os.environ, {
+                acceptance._CANDIDATE_REDIS_BASELINE_SERVICE_ID_ENV: baseline_service_id,
+                acceptance._CANDIDATE_REDIS_POST_MIGRATION_SERVICE_ID_ENV: post_migration_service_id,
+            }),
+            mock.patch.object(
+                acceptance.subprocess,
+                "run",
+                side_effect=(
+                    subprocess.CompletedProcess(
+                        args=["docker"],
+                        returncode=0,
+                        stdout=f"{baseline_service_id}\ntrue\n127.0.0.1:6379\n",
+                    ),
+                    subprocess.CompletedProcess(
+                        args=["docker"],
+                        returncode=0,
+                        stdout=f"{post_migration_service_id}\ntrue\n0.0.0.0:6380\n",
+                    ),
+                ),
+            ),
+            self.assertRaises(acceptance.CandidateError) as raised,
+        ):
+            acceptance._validate_candidate_redis_services()
+        self.assertEqual(raised.exception.reason_code, "redis_service_endpoint")
+
+    def test_candidate_redis_preflight_requires_empty_db15_and_valid_identity(self) -> None:
+        valid = {"run_id": "c" * 40, "version": "7.2.0", "db": 15, "key_count": 0}
+
+        def completed(value: dict[str, object], *, returncode: int = 0) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(
+                args=["python"],
+                returncode=returncode,
+                stdout=json.dumps(value, sort_keys=True, separators=(",", ":")),
+            )
+
+        with mock.patch.object(acceptance.subprocess, "run", return_value=completed(valid)) as probe:
+            state = acceptance._candidate_redis_state(
+                Path("/candidate-python"), cwd=Path("/candidate"),
+                env={"PLATFORM_REDIS_URL": "redis://127.0.0.1:6380/15"},
+            )
+        self.assertEqual(state, valid)
+        self.assertEqual(probe.call_args.args[0][:2], ["/candidate-python", "-c"])
+        self.assertEqual(probe.call_args.kwargs["env"]["PLATFORM_REDIS_URL"], "redis://127.0.0.1:6380/15")
+        self.assertEqual(
+            acceptance._candidate_redis_identity_digest(valid),
+            hashlib.sha256(
+                json.dumps(
+                    {"db": 15, "run_id": "c" * 40, "version": "7.2.0"},
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+            ).hexdigest(),
+        )
+        for invalid in (
+            {**valid, "db": 14},
+            {**valid, "key_count": 1},
+            {**valid, "run_id": "not-a-redis-run-id"},
+            {**valid, "version": ""},
+        ):
+            with self.subTest(field=next(key for key in invalid if invalid[key] != valid.get(key))), mock.patch.object(
+                acceptance.subprocess, "run", return_value=completed(invalid)
+            ), self.assertRaises(acceptance.CandidateError) as raised:
+                acceptance._candidate_redis_state(
+                    Path("/candidate-python"), cwd=Path("/candidate"), env={},
+                )
+            self.assertEqual(raised.exception.reason_code, "redis_identity_invalid")
+
     def test_gateway_reuse_address_does_not_replace_an_active_listener(self) -> None:
         self.assertTrue(acceptance.CandidateGateway.allow_reuse_address)
         self.assertFalse(getattr(acceptance.CandidateGateway, "allow_reuse_port", False))
@@ -250,6 +445,7 @@ class CandidateRuntimeCompatibilityDispatchTests(unittest.TestCase):
         *,
         fail_second_gateway: bool = False,
         fail_outer_cleanup: bool = False,
+        identical_redis_run_id: bool = False,
     ) -> dict[str, Any]:
         with tempfile.TemporaryDirectory(prefix="candidate-double-acceptance-") as temporary:
             root = Path(temporary)
@@ -317,10 +513,22 @@ class CandidateRuntimeCompatibilityDispatchTests(unittest.TestCase):
                 candidate_state,
                 candidate_state,
             ))
+            redis_state_by_port = {
+                6379: {"run_id": "1" * 40, "version": "7.2.0", "db": 15, "key_count": 0},
+                6380: {
+                    "run_id": "1" * 40 if identical_redis_run_id else "2" * 40,
+                    "version": "7.2.0",
+                    "db": 15,
+                    "key_count": 0,
+                },
+            }
             records: dict[str, Any] = {
                 "candidate_stage_roots": [],
                 "baseline_stage_roots": [],
                 "database_envs": [],
+                "redis_envs": [],
+                "redis_states": [],
+                "worker_envs": [],
                 "commands": [],
                 "fixture_calls": [],
                 "browser_envs": [],
@@ -402,7 +610,8 @@ class CandidateRuntimeCompatibilityDispatchTests(unittest.TestCase):
                 records["commands"].append((tuple(argv), cwd, dict(env)))
                 if "platform_candidate_qa_fixtures.py" in " ".join(argv):
                     action = argv[2]
-                    call: dict[str, object] = {"action": action}
+                    port = 6379 if ":6379/15" in env["PLATFORM_REDIS_URL"] else 6380
+                    call: dict[str, object] = {"action": action, "redis_port": port}
                     if "--run-id" in argv:
                         call["run_id"] = argv[argv.index("--run-id") + 1]
                     if "--manifest" in argv:
@@ -412,13 +621,37 @@ class CandidateRuntimeCompatibilityDispatchTests(unittest.TestCase):
                         call["manifest"] = manifest
                     if "--receipt" in argv:
                         fixture_receipt = Path(argv[argv.index("--receipt") + 1])
-                        fixture_receipt.write_bytes(b"fixture cleanup receipt")
+                        if action == "cleanup":
+                            fixture_receipt.write_text(
+                                json.dumps({
+                                    "redis_identity_digest": acceptance._candidate_redis_identity_digest(
+                                        redis_state_by_port[port]
+                                    ),
+                                }),
+                                encoding="ascii",
+                            )
+                        elif action == "prepare":
+                            fixture_receipt.write_bytes(b"fixture setup receipt")
                         call["fixture_receipt"] = fixture_receipt
                     records["fixture_calls"].append(call)
 
             def database_probe(_python: Path, *, cwd: Path, env: dict[str, str]) -> dict[str, Any]:
                 records["database_envs"].append((cwd, dict(env)))
                 return next(database_states)
+
+            def redis_probe(_python: Path, *, cwd: Path, env: dict[str, str]) -> dict[str, Any]:
+                records["redis_envs"].append((cwd, dict(env)))
+                port = 6379 if ":6379/15" in env["PLATFORM_REDIS_URL"] else 6380
+                state = redis_state_by_port[port]
+                records["redis_states"].append(dict(state))
+                return state
+
+            worker_env_builder = acceptance._candidate_task_worker_env
+
+            def capture_worker_env(source: dict[str, str], *, redis_port: int) -> dict[str, str]:
+                worker_env = worker_env_builder(source, redis_port=redis_port)
+                records["worker_envs"].append(dict(worker_env))
+                return worker_env
 
             def source_heads(_python: Path, *, cwd: Path, env: dict[str, str]) -> list[str]:
                 del env
@@ -490,6 +723,8 @@ class CandidateRuntimeCompatibilityDispatchTests(unittest.TestCase):
                 stack.enter_context(mock.patch.dict(os.environ, {
                     "RUNNER_TEMP": temporary,
                     "PLATFORM_CANDIDATE_POSTGRES_SERVICE_ID": service_id,
+                    acceptance._CANDIDATE_REDIS_BASELINE_SERVICE_ID_ENV: "a" * 64,
+                    acceptance._CANDIDATE_REDIS_POST_MIGRATION_SERVICE_ID_ENV: "b" * 64,
                     "PLAYWRIGHT_BROWSERS_PATH": str(browser_cache),
                 }))
                 patch_values = (
@@ -498,6 +733,7 @@ class CandidateRuntimeCompatibilityDispatchTests(unittest.TestCase):
                         return_value=("single_direct_child", baseline_head, candidate_head)
                     )),
                     (acceptance, "_candidate_postgres_server_address", mock.Mock(return_value="127.0.0.1")),
+                    (acceptance, "_validate_candidate_redis_services", mock.Mock()),
                     (
                         acceptance,
                         "_validate_staged_release_artifact",
@@ -505,6 +741,8 @@ class CandidateRuntimeCompatibilityDispatchTests(unittest.TestCase):
                     ),
                     (acceptance, "_candidate_source_heads", mock.Mock(side_effect=source_heads)),
                     (acceptance, "_candidate_database_state", mock.Mock(side_effect=database_probe)),
+                    (acceptance, "_candidate_redis_state", mock.Mock(side_effect=redis_probe)),
+                    (acceptance, "_candidate_task_worker_env", capture_worker_env),
                     (acceptance, "_run", mock.Mock(side_effect=run_command)),
                     (
                         acceptance,
@@ -633,6 +871,24 @@ class CandidateRuntimeCompatibilityDispatchTests(unittest.TestCase):
             for item in wheel_installs
         ))
         self.assertEqual(len(scenario["database_envs"]), 6)
+        self.assertEqual(len(scenario["redis_envs"]), 2)
+        self.assertEqual(
+            [env["PLATFORM_REDIS_URL"] for _cwd, env in scenario["redis_envs"]],
+            ["redis://127.0.0.1:6379/15", "redis://127.0.0.1:6380/15"],
+        )
+        self.assertEqual(
+            [env["PLATFORM_CELERY_BROKER_URL"] for _cwd, env in scenario["redis_envs"]],
+            ["redis://127.0.0.1:6379/14", "redis://127.0.0.1:6380/14"],
+        )
+        self.assertEqual(
+            [env["PLATFORM_CELERY_RESULT_BACKEND"] for _cwd, env in scenario["redis_envs"]],
+            ["redis://127.0.0.1:6379/13", "redis://127.0.0.1:6380/13"],
+        )
+        self.assertEqual(len(scenario["redis_states"]), 2)
+        self.assertNotEqual(
+            scenario["redis_states"][0]["run_id"],
+            scenario["redis_states"][1]["run_id"],
+        )
         database_envs = scenario["database_envs"]
         self.assertEqual(database_envs[0][0].name, "gha-100-1-eeeeeeeeeeee")
         self.assertEqual(database_envs[1][0].name, "gha-100-1-eeeeeeeeeeee")
@@ -700,6 +956,23 @@ class CandidateRuntimeCompatibilityDispatchTests(unittest.TestCase):
         )
         for key in shared_browser_keys:
             self.assertEqual(browser_envs[0][key], browser_envs[1][key])
+        self.assertEqual(
+            [env["PLATFORM_REDIS_URL"] for env in browser_envs],
+            ["redis://127.0.0.1:6379/15", "redis://127.0.0.1:6380/15"],
+        )
+        self.assertEqual(len(scenario["worker_envs"]), 2)
+        self.assertEqual(
+            [env["PLATFORM_REDIS_URL"] for env in scenario["worker_envs"]],
+            ["redis://127.0.0.1:6379/15", "redis://127.0.0.1:6380/15"],
+        )
+        self.assertEqual(
+            [env["PLATFORM_CELERY_BROKER_URL"] for env in scenario["worker_envs"]],
+            ["redis://127.0.0.1:6379/14", "redis://127.0.0.1:6380/14"],
+        )
+        self.assertEqual(
+            [env["PLATFORM_CELERY_RESULT_BACKEND"] for env in scenario["worker_envs"]],
+            ["redis://127.0.0.1:6379/13", "redis://127.0.0.1:6380/13"],
+        )
         self.assertEqual(scenario["gateway_addresses"], [("127.0.0.1", 8443)] * 2)
         self.assertEqual(len(scenario["wait_urls"]), 6)
         self.assertEqual(scenario["wait_urls"][:3], scenario["wait_urls"][3:])
@@ -707,6 +980,7 @@ class CandidateRuntimeCompatibilityDispatchTests(unittest.TestCase):
         fixture_calls = scenario["fixture_calls"]
         public_fetches = [call for call in fixture_calls if call["action"] == "fetch-public"]
         self.assertEqual(len(public_fetches), 2)
+        self.assertEqual([call["redis_port"] for call in public_fetches], [6379, 6380])
         self.assertEqual(public_fetches[0]["run_id"], public_fetches[1]["run_id"])
         self.assertNotEqual(public_fetches[0]["manifest"], public_fetches[1]["manifest"])
         prepared_fixture_receipts = [
@@ -746,6 +1020,21 @@ class CandidateRuntimeCompatibilityDispatchTests(unittest.TestCase):
         self.assertNotIn("private CA cleanup path", diagnostic)
         self.assertNotIn("private runtime cleanup path", diagnostic)
         self.assertEqual(len(scenario["browser_runs"]), 1)
+
+    def test_runtime_rejects_reused_redis_server_id_before_e_or_migration(self) -> None:
+        scenario = self._run_double_acceptance_mock(identical_redis_run_id=True)
+
+        error = scenario["error"]
+        self.assertIsInstance(error, acceptance.CandidateError)
+        self.assertEqual(error.stage_code, "candidate_services")
+        self.assertEqual(error.reason_code, "redis_identity_invalid")
+        self.assertEqual(scenario["browser_runs"], [])
+        self.assertEqual(scenario["fixture_calls"], [])
+        migrations = [
+            item for item in scenario["commands"]
+            if "-m" in item[0] and "alembic" in item[0]
+        ]
+        self.assertEqual(migrations, [])
 
     def test_unexpected_error_class_is_closed_and_contains_no_exception_detail(self) -> None:
         cases = (
@@ -850,6 +1139,18 @@ class CandidateRuntimeCompatibilityDispatchTests(unittest.TestCase):
                 **binding_context,
                 database_oid=54321,
             )
+            baseline_redis_state = {
+                "run_id": "1" * 40,
+                "version": "7.2.0",
+                "db": 15,
+                "key_count": 0,
+            }
+            post_migration_redis_state = {
+                "run_id": "2" * 40,
+                "version": "7.2.0",
+                "db": 15,
+                "key_count": 0,
+            }
             pre_state = {
                 "database_name": "platformdb_test",
                 "database_schema": "platform",
@@ -864,6 +1165,7 @@ class CandidateRuntimeCompatibilityDispatchTests(unittest.TestCase):
                 "database_binding_sha256": binding_sha256,
                 "journey_report_sha256": "1" * 64,
                 "cleanup_receipt_sha256": "2" * 64,
+                "redis_identity_digest": acceptance._candidate_redis_identity_digest(baseline_redis_state),
             }
             second_result = {
                 "receipt": {"test_counts": {"total": 10, "passed": 10, "failed": 0, "skipped": 0, "flaky": 0}},
@@ -872,6 +1174,7 @@ class CandidateRuntimeCompatibilityDispatchTests(unittest.TestCase):
                 "database_binding_sha256": binding_sha256,
                 "journey_report_sha256": "3" * 64,
                 "cleanup_receipt_sha256": "4" * 64,
+                "redis_identity_digest": acceptance._candidate_redis_identity_digest(post_migration_redis_state),
             }
 
             def acceptance_side_effect(_args: Namespace, **kwargs: object) -> dict[str, object]:
@@ -887,6 +1190,8 @@ class CandidateRuntimeCompatibilityDispatchTests(unittest.TestCase):
                 mock.patch.dict(os.environ, {
                     "RUNNER_TEMP": temporary,
                     "PLATFORM_CANDIDATE_POSTGRES_SERVICE_ID": service_id,
+                    acceptance._CANDIDATE_REDIS_BASELINE_SERVICE_ID_ENV: "a" * 64,
+                    acceptance._CANDIDATE_REDIS_POST_MIGRATION_SERVICE_ID_ENV: "b" * 64,
                 }),
                 mock.patch.object(acceptance, "_validate_candidate_acceptance_ci_identity"),
                 mock.patch.object(
@@ -895,12 +1200,18 @@ class CandidateRuntimeCompatibilityDispatchTests(unittest.TestCase):
                     return_value=("single_direct_child", "20261115_0056", "20261220_0057"),
                 ),
                 mock.patch.object(acceptance, "_candidate_postgres_server_address", return_value="172.20.0.2"),
+                mock.patch.object(acceptance, "_validate_candidate_redis_services"),
                 mock.patch.object(
                     acceptance,
                     "_stage_compatibility_candidate",
                     return_value=(root / "candidate", root / "candidate/venv", ["20261220_0057"]),
                 ),
                 mock.patch.object(acceptance, "_candidate_database_state", side_effect=[pre_state, post_state]),
+                mock.patch.object(
+                    acceptance,
+                    "_candidate_redis_state",
+                    side_effect=[baseline_redis_state, post_migration_redis_state],
+                ),
                 mock.patch.object(acceptance, "_run") as run_command,
                 mock.patch.object(acceptance, "run_acceptance", side_effect=acceptance_side_effect) as run_gate,
             ):
@@ -913,6 +1224,8 @@ class CandidateRuntimeCompatibilityDispatchTests(unittest.TestCase):
                 [str(root / "candidate/venv/bin/python"), "-m", "alembic", "upgrade", "head"],
             )
             self.assertEqual(run_gate.call_count, 2)
+            self.assertEqual(run_gate.call_args_list[0].kwargs["redis_port"], 6379)
+            self.assertEqual(run_gate.call_args_list[1].kwargs["redis_port"], 6380)
             self.assertEqual(run_gate.call_args_list[1].kwargs["migration_mode"], "preserve")
             self.assertEqual(run_gate.call_args_list[1].kwargs["expected_schema_head"], "20261220_0057")
             proof = json.loads(proof_path.read_bytes())

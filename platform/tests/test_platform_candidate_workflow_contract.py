@@ -323,7 +323,7 @@ class CandidateWorkflowContractTests(unittest.TestCase):
             "PLATFORM_API_HOST": "127.0.0.1",
             "PLATFORM_WEB_BIND_HOST": "127.0.0.1",
         })
-        worker_env = candidate_acceptance._candidate_task_worker_env(worker_source_env)
+        worker_env = candidate_acceptance._candidate_task_worker_env(worker_source_env, redis_port=6379)
         self.assertEqual(
             set(worker_env),
             set(candidate_acceptance._CANDIDATE_TASK_WORKER_ENV_KEYS)
@@ -333,6 +333,21 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         self.assertEqual(worker_env["PLATFORM_WORKER_CONCURRENCY"], "1")
         self.assertEqual(worker_env["PLATFORM_CELERY_BROKER_URL"], "redis://127.0.0.1:6379/14")
         self.assertEqual(worker_env["PLATFORM_CELERY_RESULT_BACKEND"], "redis://127.0.0.1:6379/13")
+        post_migration_worker_source_env = dict(worker_source_env)
+        post_migration_worker_source_env.update({
+            "PLATFORM_REDIS_URL": "redis://127.0.0.1:6380/15",
+            "PLATFORM_CELERY_BROKER_URL": "redis://127.0.0.1:6380/14",
+            "PLATFORM_CELERY_RESULT_BACKEND": "redis://127.0.0.1:6380/13",
+        })
+        post_migration_worker_env = candidate_acceptance._candidate_task_worker_env(
+            post_migration_worker_source_env, redis_port=6380
+        )
+        self.assertEqual(post_migration_worker_env["PLATFORM_REDIS_URL"], "redis://127.0.0.1:6380/15")
+        self.assertEqual(post_migration_worker_env["PLATFORM_CELERY_BROKER_URL"], "redis://127.0.0.1:6380/14")
+        self.assertEqual(
+            post_migration_worker_env["PLATFORM_CELERY_RESULT_BACKEND"],
+            "redis://127.0.0.1:6380/13",
+        )
         for private_key in (
             "PLATFORM_SECRET_KEY", "PLATFORM_SESSION_COOKIE_NAME", "PLATFORM_CANDIDATE_SESSION_FILE",
             "PLATFORM_CANDIDATE_REPORT", "PLATFORM_WEB_ORIGIN", "PLATFORM_API_HOST", "PLATFORM_WEB_BIND_HOST",
@@ -637,6 +652,31 @@ class CandidateWorkflowContractTests(unittest.TestCase):
             self.assertLess(block.index(materialize_name), block.index(acceptance_name))
             self.assertNotIn(cache_name, materialize_step)
             self.assertIn("total\": 10, \"passed\": 10, \"failed\": 0, \"skipped\": 0, \"flaky\": 0", self.source)
+
+        self.assertEqual(target.count("image: redis:7"), 1)
+        self.assertNotIn("redis_post_migration:", target)
+        self.assertEqual(baseline.count("image: redis:7"), 2)
+        self.assertIn("redis_baseline:\n        image: redis:7", baseline)
+        self.assertIn('          - "127.0.0.1:6379:6379"', baseline)
+        self.assertIn("redis_post_migration:\n        image: redis:7", baseline)
+        self.assertIn('          - "127.0.0.1:6380:6379"', baseline)
+        baseline_acceptance = _named_step_block(
+            baseline, "Run the full journey suite against the exact active baseline E artifact"
+        )
+        self.assertIn(
+            "PLATFORM_CANDIDATE_REDIS_BASELINE_SERVICE_ID: ${{ job.services.redis_baseline.id }}",
+            baseline_acceptance,
+        )
+        self.assertIn(
+            "PLATFORM_CANDIDATE_REDIS_POST_MIGRATION_SERVICE_ID: ${{ job.services.redis_post_migration.id }}",
+            baseline_acceptance,
+        )
+        self.assertNotRegex(baseline.lower(), r"\b(?:flushdb|flushall)\b")
+        self.assertEqual(baseline.count("POSTGRES_DB: platformdb_test"), 1)
+        self.assertEqual(
+            baseline.count("PLATFORM_CANDIDATE_POSTGRES_SERVICE_ID: ${{ job.services.postgres.id }}"),
+            1,
+        )
         runner_source = (REPOSITORY_ROOT / "platform/tools/platform_candidate_acceptance.py").read_text(
             encoding="utf-8"
         )
@@ -5088,6 +5128,14 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
         baseline = _job_block(self.source, "baseline-candidate-acceptance")
         self.assertIn("timeout-minutes: 210", baseline)
         self.assertIn("PLATFORM_CANDIDATE_POSTGRES_SERVICE_ID: ${{ job.services.postgres.id }}", baseline)
+        self.assertIn(
+            "PLATFORM_CANDIDATE_REDIS_BASELINE_SERVICE_ID: ${{ job.services.redis_baseline.id }}",
+            baseline,
+        )
+        self.assertIn(
+            "PLATFORM_CANDIDATE_REDIS_POST_MIGRATION_SERVICE_ID: ${{ job.services.redis_post_migration.id }}",
+            baseline,
+        )
         self.assertIn("--compatibility-candidate-archive", baseline)
         self.assertIn("--runtime-proof-output", baseline)
         self.assertIn("--baseline-gate-receipt", baseline)
@@ -5096,11 +5144,17 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
 
         runner_source = Path(candidate_acceptance.__file__).read_text(encoding="utf-8")
         runtime = runner_source.split("def run_baseline_runtime_compatibility", 1)[1].split("\ndef main", 1)[0]
-        first_e = runtime.index("first = run_acceptance(args, database_binding=binding_context)")
+        first_e = runtime.index("first = run_acceptance(")
         migrate_p = runtime.index('[str(candidate_venv / "bin" / "python"), "-m", "alembic", "upgrade", "head"]')
-        second_e = runtime.index("second = run_acceptance(")
+        first_call_end = runtime.index("\n        baseline_head = first", first_e)
+        first_call = runtime[first_e:first_call_end]
+        second_e = runtime.index("second = run_acceptance(", first_call_end)
+        second_call_end = runtime.index("\n        if (", second_e)
+        second_call = runtime[second_e:second_call_end]
         self.assertLess(first_e, migrate_p)
         self.assertLess(migrate_p, second_e)
+        self.assertIn("redis_port=6379", first_call)
+        self.assertIn("redis_port=6380", second_call)
         self.assertIn('migration_mode="preserve"', runtime)
         self.assertIn("_database_state_binding(pre_migration_state, binding_context)", runtime)
         self.assertIn("_database_state_binding(post_migration_state, binding_context)", runtime)

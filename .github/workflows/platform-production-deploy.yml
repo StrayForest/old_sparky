@@ -5030,10 +5030,19 @@ jobs:
           --health-interval=5s
           --health-timeout=5s
           --health-retries=10
-      redis:
+      redis_baseline:
         image: redis:7
         ports:
-          - 6379:6379
+          - "127.0.0.1:6379:6379"
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+      redis_post_migration:
+        image: redis:7
+        ports:
+          - "127.0.0.1:6380:6379"
         options: >-
           --health-cmd="redis-cli ping"
           --health-interval=5s
@@ -5245,6 +5254,8 @@ jobs:
           BASELINE_ARCHIVE: ${{ steps.handoff.outputs.baseline_archive_path }}
           CANDIDATE_ARCHIVE: ${{ steps.handoff.outputs.candidate_archive_path }}
           PLATFORM_CANDIDATE_POSTGRES_SERVICE_ID: ${{ job.services.postgres.id }}
+          PLATFORM_CANDIDATE_REDIS_BASELINE_SERVICE_ID: ${{ job.services.redis_baseline.id }}
+          PLATFORM_CANDIDATE_REDIS_POST_MIGRATION_SERVICE_ID: ${{ job.services.redis_post_migration.id }}
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/platform-baseline-playwright-browsers
           PLATFORM_CANDIDATE_FIXTURE_RECEIPT: ${{ runner.temp }}/platform-baseline-candidate-acceptance/fixture-cleanup.json
           PLATFORM_CANDIDATE_SESSION_FILE: ${{ runner.temp }}/platform-baseline-candidate-acceptance/session-state.json
