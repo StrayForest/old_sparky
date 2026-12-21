@@ -2,7 +2,7 @@
 
 - Status: Active source of current production state
 - Owner: Platform maintainers
-- Last reviewed: 2026-12-19
+- Last reviewed: 2026-12-21
 
 Read this page for live pins, pending release work, open QA gates and hard
 operational limits. Product contracts, procedures and detailed run evidence
@@ -11,11 +11,13 @@ belong in the linked owner documents below.
 ## Live and pending state
 
 - The active application release is source
-  `68b7c298aaaebfa4c20f64c7b6b6323053c1cba4`, deployed by run
-  `50522060606/1` with an accepted actual-deployment receipt and normal success
-  marker. Its previous release is `1e61fea42e5dc92bae6f8b101ec3bfa0eef654a8`.
-  The installed shared host-tools pin is
-  `6f0a0b40b5dc2482147ef4ef521dccef0e55ff87`; host tools and application
+  `07b25300a4a5b2bbb2bb1aa2ea6ab97158b41655`, deployed by run
+  `50755181824/1` with accepted actual-deployment artifact `17419366381` and
+  the normal success marker. Its previous release is
+  `4bda2d61e23aa4a6f0a4ee267f62c39f6cb46d48`. The release's Alembic head is
+  `20261220_0057`; exact baseline/candidate compatibility and deployment both
+  passed. The installed shared host-tools pin is
+  `b8d95133aa44eb9764ffe5cfd792ac25a47e5d9b`; host tools and application
   releases are separate identities. See the [host-tools provisioning ADR](adr/production-host-tools-provisioning.md),
   [release state machine](release-state-machine.md), and [deployment runbook](deployment-runbook.md).
 - The P3 deployment admission gate remained closed for 140.764 seconds. The
@@ -32,12 +34,14 @@ belong in the linked owner documents below.
   index 21, its four descriptions at indexes 22–25, and the Beta Season 2
   announcement separately at index 26. This preserves the group through
   catalog-driven cached-detail reparsing and translation merge.
-- The active source includes admin manual tournament fixtures and migration
-  `20261115_0056_admin_tournament_test_fixtures.py`. Admins can create and
-  resume a marked fixture, prepare synthetic participants, generate teams
-  through the normal workflow and explicitly clean up only fixture-owned data.
-  The session list refreshes on entry or when the admin selects
-  “Обновить сессии”. See the [manual testing guide](admin-console-information-architecture.md#manual-testing)
+- The active source includes admin manual tournament fixtures from migration
+  `20261115_0056_admin_tournament_test_fixtures.py` and reversible tournament
+  participation bans plus audit actor provenance from migration
+  `20261220_0057_tournament_participation_bans_and_audit_actor_kind.py`.
+  Admins can create and resume a marked fixture, prepare synthetic participants,
+  generate teams through the normal workflow and explicitly clean up only
+  fixture-owned data. The session list refreshes on entry or when the admin
+  selects “Обновить сессии”. See the [manual testing guide](admin-console-information-architecture.md#manual-testing)
   and [product contract](product-reference.md).
 - Human Chrome and live Cloudflare challenge/scoring remain optional
   diagnostics; the CI Siteverify fixture does not establish production
@@ -50,17 +54,14 @@ belong in the linked owner documents below.
 
 ## QA and cleanup gates
 
-- Public Live Launch Sanity `50523242413/1` passed the mobile `/profile` check.
-  UserQA `50523785538/1` failed in `live-desktop` at
-  `live-user-journey.spec.ts:305:35` because the bracket link was not visible;
-  all five counters were zero and there was no timeout. Sequencer
-  `50523206970/1` failed at its final UserQA/cleanup step. The exact absence
-  receipt independently confirms cleanup: all absence counts were zero, the
-  matching state and gate were absent, P3 remained clean, and integrity checks
-  passed. The assertion identifies the failure, but does not establish its
-  underlying cause. UserQA remains failed and receives no pass credit.
-  Follow the [CSP/live QA runbook](csp-live-qa-runbook.md) and [post-UserQA
-  cleanup procedure](liveqa-post-userqa-cleanup.md) for the next exact checks.
+- Automatic post-deploy QA for the active release completed successfully:
+  sequencer `50757441855/1`, Public Live Launch Sanity `50757484570/1`, and
+  authenticated UserQA `50758286074/1`. The sequencer validated both child
+  receipts and successful UserQA cleanup for the exact active source. Public
+  QA is unauthenticated and does not exercise auth or Turnstile. UserQA used
+  synthetic player accounts and organizer/player browser contexts; it did not
+  use an authenticated platform-admin account. See the [CSP/live QA runbook](csp-live-qa-runbook.md)
+  and [post-UserQA cleanup procedure](liveqa-post-userqa-cleanup.md).
 - The P3 timing CLI returned `run_timestamps_invalid` for AUTO
   `50519302296/2`: its `created_at` was one second later than `run_started_at`.
   A read-only exact-job fallback produced measurement-only durations from
