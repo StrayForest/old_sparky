@@ -5411,7 +5411,8 @@ jobs:
               rm -f -- "$root/origins.json"
             fi
             rm -f -- "$root/session-state.json" "$root/fixture-cleanup.json" "$root/journeys.json" \
-              "$root/handoff-metadata.json" "$root/handoff.zip" "$root/gate-receipt.json" "$root/compatibility-receipt.json"
+              "$root/handoff-metadata.json" "$root/handoff.zip" "$root/gate-receipt.json" \
+              "$root/compatibility-receipt.json" "$root/runtime-compatibility.json"
             find "$root" -mindepth 1 -maxdepth 1 -type d -exec rm -rf -- {} +
             rmdir -- "$root"
           fi

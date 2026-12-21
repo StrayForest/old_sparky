@@ -173,6 +173,8 @@ to `dev`. The chain is:
    The verifier checks the original producer and prior jobs, exact artifact IDs/digests, closed ZIPs, receipts and unchanged E manifest; it reruns baseline journeys. On the baseline job's second check, the current handoff must carry the exact pinned E origin and archive bytes. Its new P origin is checked separately against the current run's GitHub artifact metadata; the pinned chain independently checks its earlier P receipt and artifacts.
    A 404 only selects this full chain after recorded expiry and grants no authority alone; errors, missing artifacts or mismatches fail closed. Local ZIPs never authorize.
 
+The baseline candidate-acceptance job explicitly removes every fixed file it creates in its runner-temporary root, including the local runtime sidecar `runtime-compatibility.json`; it deletes manifest-named archives and generated child directories, then requires the root to be absent.
+
 ### Recovery-bootstrap baseline reconciliation
 
 This automatic-only route binds exact source/caller attempts, pinned baseline
