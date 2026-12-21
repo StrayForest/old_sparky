@@ -4347,6 +4347,20 @@ except lock.VerificationLockError as exc:
             [],
         )
         self.assertEqual(host_tools_pin_verification_issues(workflow_text), [])
+        missing_c_bootstrap_route_output = workflow_text.replace(
+            "      host_tools_c_bootstrap_only: ${{ steps.classify.outputs.host_tools_c_bootstrap_only }}\n",
+            "",
+            1,
+        )
+        self.assertTrue(
+            any(
+                "classifier must publish the trusted exact C bootstrap route as a job output"
+                in issue
+                for issue in host_tools_pin_verification_issues(
+                    missing_c_bootstrap_route_output
+                )
+            )
+        )
         self.assertEqual(actionlint_workflow_issues(workflow_text), [])
         for job_id, gate_id in (
             ("python-quality", "python-quality"),
