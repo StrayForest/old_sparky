@@ -61,6 +61,215 @@ which verifies the live remote branch and does not require merge into `dev`.
 Do not wait for this timer to reclaim a completed task copy, and do not broaden
 the timer's integrated-worktree eligibility.
 
+## One-time C29 source worktree lifecycle
+
+### Temporary C29 source worktree
+
+`/tmp/oldsparky-p-candidate-c29` is a just-in-time managed source worktree for
+the authorized owner performing this one-time operator provisioning. It is not
+a standing checkout, backup or general task workspace. Use the canonical
+primary checkout and its task branch for ordinary repository work; use
+`git show` or task scratch for diagnostics that need no Git metadata. Create
+C29 only when the exact verified **P** is ready and the owner is about to run
+the route (a) helper. Do not retain it for another provisioning attempt or
+another task.
+
+Before creation, set `TARGET_SHA` to the verified **P** and `GH` to the pinned,
+prepared CLI. Require canonical primary `HEAD`, local `origin/dev`, and the
+authoritative GitHub `dev` ref to equal that exact **P**. The C29 filesystem
+path and its predicted Git admin path must both be absent (including dangling
+symlinks), the path must not already be registered, and no competing
+provisioning owner or consumer may be active. A failed check or native add
+refusal aborts; never reuse, replace or overwrite an existing path or admin
+directory.
+
+```bash
+set -euo pipefail
+SOURCE_ROOT=/root/old_sparky
+C29_ROOT=/tmp/oldsparky-p-candidate-c29
+TARGET_SHA=<40-lowercase-hex-P>
+GH=<absolute-path-to-prepared-pinned-gh>
+COMMON_DIR="$(git -C "$SOURCE_ROOT" rev-parse --path-format=absolute --git-common-dir)"
+C29_ADMIN="$COMMON_DIR/worktrees/oldsparky-p-candidate-c29"
+test ! -L /tmp && test "$(/usr/bin/stat -c '%u:%a:%F' /tmp)" = "0:1777:directory"
+test "$(git -C "$SOURCE_ROOT" rev-parse HEAD)" = "$TARGET_SHA"
+test "$(git -C "$SOURCE_ROOT" rev-parse origin/dev)" = "$TARGET_SHA"
+test "$("$GH" api repos/StrayForest/old_sparky/git/ref/heads/dev --jq 'select(.ref == "refs/heads/dev" and .object.type == "commit") | .object.sha')" = "$TARGET_SHA"
+test ! -e "$C29_ROOT" && test ! -L "$C29_ROOT"
+test ! -e "$C29_ADMIN" && test ! -L "$C29_ADMIN"
+/usr/bin/python3.12 -I -B - "$SOURCE_ROOT" "$C29_ROOT" <<'PY'
+import os
+import subprocess
+import sys
+
+source, candidate = sys.argv[1:]
+result = subprocess.run(
+    ["git", "-C", source, "worktree", "list", "--porcelain", "-z"],
+    check=True,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.DEVNULL,
+)
+candidate_path = os.fsencode(os.path.normpath(candidate))
+for field in result.stdout.split(b"\0"):
+    if field.startswith(b"worktree "):
+        path = os.fsencode(os.path.normpath(os.fsdecode(field[9:])))
+        if path == candidate_path:
+            raise SystemExit("C29 path is already registered")
+PY
+git -C "$SOURCE_ROOT" worktree add --detach "$C29_ROOT" "$TARGET_SHA"
+test "$(git -C "$C29_ROOT" rev-parse HEAD)" = "$TARGET_SHA"
+test "$(git -C "$C29_ROOT" rev-parse origin/dev)" = "$TARGET_SHA"
+test "$(git -C "$C29_ROOT" rev-parse --path-format=absolute --git-common-dir)" = "$COMMON_DIR"
+test "$(git -C "$C29_ROOT" rev-parse --absolute-git-dir)" = "$C29_ADMIN"
+C29_ROOT_ID="$(/usr/bin/stat -c '%d:%i:%u:%a:%h' "$C29_ROOT")"
+C29_ADMIN_ID="$(/usr/bin/stat -c '%d:%i:%u:%a:%h' "$C29_ADMIN")"
+COMMON_DIR_ID="$(/usr/bin/stat -c '%d:%i:%u:%a:%h' "$COMMON_DIR")"
+C29_GIT_FILE_ID="$(/usr/bin/stat -c '%d:%i:%u:%a:%h' "$C29_ROOT/.git")"
+C29_COMMONDIR_FILE_ID="$(/usr/bin/stat -c '%d:%i:%u:%a:%h' "$C29_ADMIN/commondir")"
+C29_BACKPOINTER_FILE_ID="$(/usr/bin/stat -c '%d:%i:%u:%a:%h' "$C29_ADMIN/gitdir")"
+test "$(/usr/bin/stat -c '%u' "$C29_ROOT")" = 0
+test "$(/usr/bin/stat -c '%u' "$C29_ADMIN")" = 0
+test "$((8#$(/usr/bin/stat -c '%a' "$C29_ROOT") & 0022))" -eq 0
+test "$((8#$(/usr/bin/stat -c '%a' "$C29_ADMIN") & 0022))" -eq 0
+```
+
+Keep the captured root/admin/common directory and `.git`/`commondir`/backpointer
+file identities in the authorized operator change record. Then run the
+provisioning helper with `--managed-worktree`; its
+validation binds the registered path, non-symlink `.git` file, admin directory,
+`commondir`, backpointer and common directory before and under lock, and checks
+root ownership and non-writable descendants. Continue only if those exact
+identities and all **P** checks pass. If any post-add check or helper preflight
+fails, stop and preserve the exact copy and metadata for owner review; do not
+retry, replace or remove it automatically. The helper is the final authority;
+the manual preflight does not replace its identity validation.
+
+After the helper has returned and all consumers have exited, either remove the
+copy immediately after successful provisioning or explicitly retire it. Keep
+the creation **P**, but do not require the old worktree's shared `origin/dev`
+to still equal **P** at later retirement. Recheck the exact registered path,
+captured root/admin/common identity, ownership and modes, `HEAD`, common
+directory and admin path. Require clean tracked/untracked status and a clean
+`git clean -ndx -z` dry run before removal. If the private dry-run inventory
+contains only exact, owner-verified regenerated caches (`platform/.ruff_cache`,
+`__pycache__` directories under `platform/`, or regular `*.tsbuildinfo`
+files), the authorized owner may remove only the exact reviewed cache paths
+with `git clean -fdx -- <exact-path>`, then repeat identity and dry-run checks.
+Any other ignored or user data is preserved and blocks removal.
+
+Because C29 shares the repository's common Git directory, the strict
+single-worktree context check must remain blocked while C29 is registered. Do
+not remove or bypass C29 to make that check pass. Run strict mode from the
+primary only after the authorized owner has removed C29; while it remains,
+record the expected aggregate inventory and exact owner.
+
+Only the authorized owner of the unique operator change ID may retire C29; the
+ID records ownership and is not a lock. Do not start a second provisioning or
+retirement process, or admit another consumer, while removal checks run. Require
+that the provisioning helper has returned and the owner confirms no consumer
+remains. If exclusive ownership cannot be assured, stop and preserve C29. Keep
+the operator shell outside C29. The checks below use Git metadata, `stat`,
+`lsof`, `findmnt` and isolated inline standard-library code; they do not execute
+Python from the worktree. If any identity, process, mount, source, ownership or
+data check is uncertain, leave C29 untouched for owner review. Remove only
+through native Git, without force; the daily retention tool must continue to
+exclude C29:
+
+```bash
+set -euo pipefail
+SOURCE_ROOT=/root/old_sparky
+C29_ROOT=/tmp/oldsparky-p-candidate-c29
+TARGET_SHA=<40-lowercase-hex-P>
+COMMON_DIR=<captured-absolute-common-git-directory>
+C29_ADMIN=<captured-absolute-admin-directory>
+C29_ROOT_ID='<captured-device:inode:uid:mode:links>'
+C29_ADMIN_ID='<captured-device:inode:uid:mode:links>'
+COMMON_DIR_ID='<captured-device:inode:uid:mode:links>'
+C29_GIT_FILE_ID='<captured-device:inode:uid:mode:links>'
+C29_COMMONDIR_FILE_ID='<captured-device:inode:uid:mode:links>'
+C29_BACKPOINTER_FILE_ID='<captured-device:inode:uid:mode:links>'
+cd "$SOURCE_ROOT"
+test "$(git -C "$C29_ROOT" rev-parse HEAD)" = "$TARGET_SHA"
+test "$(git -C "$C29_ROOT" rev-parse --path-format=absolute --git-common-dir)" = "$COMMON_DIR"
+test "$(git -C "$C29_ROOT" rev-parse --absolute-git-dir)" = "$C29_ADMIN"
+test ! -L "$C29_ROOT" && test -d "$C29_ROOT"
+test ! -L "$C29_ADMIN" && test -d "$C29_ADMIN"
+test ! -L "$COMMON_DIR" && test -d "$COMMON_DIR"
+test ! -L "$C29_ROOT/.git" && test -f "$C29_ROOT/.git"
+test ! -L "$C29_ADMIN/commondir" && test -f "$C29_ADMIN/commondir"
+test ! -L "$C29_ADMIN/gitdir" && test -f "$C29_ADMIN/gitdir"
+test "$(/usr/bin/stat -c '%d:%i:%u:%a:%h' "$C29_ROOT")" = "$C29_ROOT_ID"
+test "$(/usr/bin/stat -c '%d:%i:%u:%a:%h' "$C29_ADMIN")" = "$C29_ADMIN_ID"
+test "$(/usr/bin/stat -c '%d:%i:%u:%a:%h' "$COMMON_DIR")" = "$COMMON_DIR_ID"
+test "$(/usr/bin/stat -c '%d:%i:%u:%a:%h' "$C29_ROOT/.git")" = "$C29_GIT_FILE_ID"
+test "$(/usr/bin/stat -c '%d:%i:%u:%a:%h' "$C29_ADMIN/commondir")" = "$C29_COMMONDIR_FILE_ID"
+test "$(/usr/bin/stat -c '%d:%i:%u:%a:%h' "$C29_ADMIN/gitdir")" = "$C29_BACKPOINTER_FILE_ID"
+test -z "$(git -C "$C29_ROOT" status --porcelain=v1 --untracked-files=all)"
+umask 077
+private_inventory_files=()
+cleanup_private_inventory() {
+  local private_path
+  for private_path in "${private_inventory_files[@]}"; do
+    case "$private_path" in
+      /run/oldsparky-c29-clean.*|/run/oldsparky-c29-process.*|/run/oldsparky-c29-process-error.*)
+        /usr/bin/rm -f -- "$private_path"
+        ;;
+      *) return 1 ;;
+    esac
+  done
+}
+trap cleanup_private_inventory EXIT
+cache_inventory="$(mktemp /run/oldsparky-c29-clean.XXXXXX)"
+private_inventory_files+=("$cache_inventory")
+git -C "$C29_ROOT" clean -ndx > "$cache_inventory"
+test ! -s "$cache_inventory"
+/usr/bin/python3.12 -I -B - "$SOURCE_ROOT" "$C29_ROOT" <<'PY'
+import os
+import subprocess
+import sys
+
+source, candidate = sys.argv[1:]
+result = subprocess.run(
+    ["git", "-C", source, "worktree", "list", "--porcelain", "-z"],
+    check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+)
+matches = [
+    os.path.normpath(os.fsdecode(field[9:]))
+    for field in result.stdout.split(b"\0")
+    if field.startswith(b"worktree ")
+    and os.path.normpath(os.fsdecode(field[9:])) == os.path.normpath(candidate)
+]
+if len(matches) != 1:
+    raise SystemExit("C29 registration is missing or ambiguous")
+PY
+for process_path in "$C29_ROOT" "$C29_ADMIN"; do
+  process_inventory="$(mktemp /run/oldsparky-c29-process.XXXXXX)"
+  private_inventory_files+=("$process_inventory")
+  process_errors="$(mktemp /run/oldsparky-c29-process-error.XXXXXX)"
+  private_inventory_files+=("$process_errors")
+  set +e
+  /usr/bin/lsof -nP -t +D "$process_path" > "$process_inventory" 2> "$process_errors"
+  process_status=$?
+  set -e
+  test "$process_status" -eq 1
+  test ! -s "$process_inventory" && test ! -s "$process_errors"
+done
+if /usr/bin/findmnt -rn -o TARGET | /usr/bin/awk -v candidate="$C29_ROOT" -v admin="$C29_ADMIN" '
+  $0 == candidate || index($0, candidate "/") == 1 ||
+  $0 == admin || index($0, admin "/") == 1 { found = 1 }
+  END { if (found) exit 1; exit 0 }
+'; then
+  :
+else
+  exit 1
+fi
+git -C "$SOURCE_ROOT" worktree remove "$C29_ROOT"
+```
+
+Do not pass `--force`, use a retention sweep, or remove a similarly named
+directory. A failed native removal is a stop condition; keep the exact copy and
+request owner review rather than broadening cleanup.
+
 ## Exact cleanup scope
 
 The implementation allowlist contains only:
@@ -119,9 +328,18 @@ The implementation allowlist contains only:
   `/tmp/oldsparky-p-candidate-c9`. No additional suffix shape is accepted.
   Discovery never treats an unregistered directory as a worktree candidate.
   The canonical checkout subtree is excluded from worktree discovery, and
-  `/tmp/oldsparky-p-candidate-c29` is always protected as the production
-  host-tools provisioning source, including resolved-path and root-inode
-  aliases.
+  `/tmp/oldsparky-p-candidate-c29` is always excluded from automatic cleanup,
+  including resolved-path and root-inode aliases. It is an operator-created,
+  short-lived host-tools provisioning worktree, not a standing retention
+  candidate. Only the authorized provisioning owner may create it at the exact
+  verified source SHA immediately before the one-time provisioning action and
+  remove it after use or explicit retirement. Removal requires the exact
+  registered path and unchanged Git/admin-path identity, confirmed source and
+  clean state, no active consumers or retained data, and plain
+  `git -C /root/old_sparky worktree remove /tmp/oldsparky-p-candidate-c29`
+  without `--force`. The automatic retention tool must continue to protect the
+  path; the provisioning and removal lifecycle is owned by the
+  [host-tools provisioning ADR](adr/production-host-tools-provisioning.md).
 
 The primary `/root/old_sparky` checkout is never eligible. A linked worktree
 is eligible only when unlocked, inactive, attached to a local branch, and

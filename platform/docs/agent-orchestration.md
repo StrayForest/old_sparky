@@ -77,6 +77,34 @@ over-budget chain as blocked until the coordinator refreshes or selects the
 correct worktree. The command compares local Git refs only; it does not fetch
 or query GitHub. The coordinator must establish that the agreed base ref is
 current through the approved remote evidence path before trusting the check.
+The context output also inventories registered worktrees using Git's
+NUL-delimited porcelain metadata. It shows aggregate registered, extra,
+detached, locked and prunable counts without printing other worktree paths.
+Ordinary context remains advisory when extra registered worktrees belong to
+parallel tasks; it does not remove copies or block an otherwise valid route.
+Before adding another copy, resolve existing registrations by exact task
+handoffs and owners. Use `git show <sha>:<path>` for source inspection and
+`platform_task_scratch.py` for file-based diagnostics that need no Git
+metadata. Do not silently layer a worktree over an unresolved leftover.
+
+When completion is expected to leave only the primary checkout, and no
+authorized C29 source is registered in the same common directory, run the
+strict check from that verified primary:
+
+```bash
+python3 platform/tools/platform_orchestrator.py context --repo-root . \
+  --base-ref origin/dev --require-single-worktree
+```
+
+Strict mode fails on extra, detached or prunable registrations, unavailable or
+malformed Git metadata, or when invoked from a linked worktree. Do not use it
+as a startup gate while legitimate parallel worktrees or an authorized C29
+source are active. Under parallel work, record ordinary inventory before and
+after exact closeout, use the closeout receipt and exact task record to confirm
+that the owned registration is gone, and explain other changes by owner. Run
+strict mode at the next startup when no other copy is expected. A crash does
+not authorize a timer, sweep or deletion: preserve an ambiguous copy for its
+owner and resolve it before creating another.
 The command checks files on disk and cannot prove which
 instructions an already-running session received. For a fresh Codex app-server
 thread, compare `result.instructionSources` from `thread/start` with the paths
@@ -493,18 +521,14 @@ those exact outputs and stop on a blocked or ambiguous record.
 
 ## Start and retire task branches
 
-Before a new package, refresh its approved base and create a new topic branch
-from that exact `origin/dev` commit. Do not reuse a stale topic branch or reset
-one with unknown ownership. If the requested branch name already exists, stop
-and choose a unique name or obtain an owner decision:
-
-```bash
-topic='codex/replace-with-unique-name'
-worktree='/absolute/path/to/worktree'
-git fetch origin dev
-git rev-parse --verify 'refs/remotes/origin/dev^{commit}'
-git worktree add -b "$topic" "$worktree" refs/remotes/origin/dev
-```
+Use the supplied primary checkout with a new branch from the agreed
+`origin/dev` base by default. Before adding a linked worktree, run ordinary
+context, resolve every registration by task handoff and owner, and bind the
+exact path, branch and owner. Use `git show` or task scratch for diagnostics
+that need no Git metadata; create a linked copy only for concrete isolation.
+Follow the [agent work protocol](agent-token-efficiency.md#orchestrator-and-delegation)
+for exact branch-preserving closeout, strict-vs-parallel checks and crash
+recovery. Never force-remove a copy or remove another owner’s worktree.
 
 Check the current repository setting when planning a merge or a branch-policy
 change; do not treat a checked-in value as current. A repository owner can

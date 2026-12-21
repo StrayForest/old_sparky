@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 import shutil
 import subprocess
@@ -82,6 +84,20 @@ def write_fixture(root: Path) -> None:
     (tools / "platform_ci_classifier.py").write_text("# fixture\n", encoding="utf-8")
     proposal = orchestrator.preview(root)
     orchestrator.apply(root, proposal["preview_id"])
+
+
+def init_git_fixture(root: Path) -> None:
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    subprocess.run(["git", "-C", str(root), "add", "."], check=True)
+    subprocess.run([
+        "git", "-C", str(root), "-c", "user.name=Fixture", "-c",
+        "user.email=fixture@example.invalid", "commit", "-qm", "fixture",
+    ], check=True)
+    head = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "HEAD"], check=True,
+        stdout=subprocess.PIPE, text=True,
+    ).stdout.strip()
+    subprocess.run(["git", "-C", str(root), "branch", "fixture-base", head], check=True)
 
 
 class PlatformOrchestratorTests(unittest.TestCase):
@@ -208,6 +224,136 @@ class PlatformOrchestratorTests(unittest.TestCase):
                 code, report = orchestrator.context_diagnostic(root, "--upload-pack=bad", [])
             self.assertNotEqual(code, 0)
             self.assertIn("checkout status: unknown", report)
+
+    def test_context_worktree_inventory_passes_for_one_primary(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "primary"
+            root.mkdir()
+            write_fixture(root)
+            init_git_fixture(root)
+            with patch("pathlib.Path.cwd", return_value=root):
+                code, report = orchestrator.context_diagnostic(
+                    root, "fixture-base", [], require_single_worktree=True
+                )
+            self.assertEqual(code, 0)
+            self.assertIn(
+                "worktree inventory: registered=1 extra=0 detached=0 locked=0 prunable=0 selected=primary",
+                report,
+            )
+            self.assertIn("strict worktree check: passed", report)
+
+    def test_context_cli_accepts_strict_single_worktree_option(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "primary"
+            root.mkdir()
+            write_fixture(root)
+            init_git_fixture(root)
+            output = StringIO()
+            with patch("pathlib.Path.cwd", return_value=root), redirect_stdout(output):
+                code = orchestrator.main([
+                    "context", "--repo-root", str(root), "--base-ref", "fixture-base",
+                    "--require-single-worktree",
+                ])
+            self.assertEqual(code, 0)
+            self.assertIn("strict worktree check: passed", output.getvalue())
+
+    def test_context_counts_extra_locked_detached_worktree_without_blocking_normal_context(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "primary"
+            root.mkdir()
+            write_fixture(root)
+            init_git_fixture(root)
+            other = Path(temporary) / "other-owner-private-worktree-path"
+            subprocess.run([
+                "git", "-C", str(root), "worktree", "add", "--detach", str(other), "HEAD",
+            ], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            subprocess.run([
+                "git", "-C", str(root), "worktree", "lock", str(other), "--reason", "other-owner",
+            ], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            with patch("pathlib.Path.cwd", return_value=root):
+                code, report = orchestrator.context_diagnostic(root, "fixture-base", [])
+                strict_code, strict_report = orchestrator.context_diagnostic(
+                    root, "fixture-base", [], require_single_worktree=True
+                )
+            self.assertEqual(code, 0)
+            self.assertIn(
+                "worktree inventory: registered=2 extra=1 detached=1 locked=1 prunable=0 selected=primary",
+                report,
+            )
+            self.assertIn("confirm owners; use exact branch-preserving closeout only", report)
+            self.assertNotIn(str(other), report)
+            self.assertNotEqual(strict_code, 0)
+            self.assertIn("strict worktree check: blocked; registered worktrees remain", strict_report)
+            self.assertTrue(other.is_dir())
+            with patch("pathlib.Path.cwd", return_value=other):
+                linked_code, linked_report = orchestrator.context_diagnostic(
+                    other, "fixture-base", [], require_single_worktree=True
+                )
+            self.assertNotEqual(linked_code, 0)
+            self.assertIn("selected=linked", linked_report)
+            self.assertIn("strict worktree check: blocked; run from the verified primary checkout", linked_report)
+            subprocess.run(["git", "-C", str(root), "worktree", "unlock", str(other)], check=True)
+            subprocess.run(["git", "-C", str(root), "worktree", "remove", str(other)], check=True)
+            with patch("pathlib.Path.cwd", return_value=root):
+                code, report = orchestrator.context_diagnostic(
+                    root, "fixture-base", [], require_single_worktree=True
+                )
+            self.assertEqual(code, 0)
+            self.assertIn("registered=1 extra=0 detached=0 locked=0 prunable=0", report)
+            self.assertFalse(other.exists())
+
+    def test_context_reports_prunable_metadata_and_strict_primary_identity(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "primary"
+            root.mkdir()
+            write_fixture(root)
+            init_git_fixture(root)
+            other = Path(temporary) / "missing-linked-worktree"
+            subprocess.run([
+                "git", "-C", str(root), "worktree", "add", "--detach", str(other), "HEAD",
+            ], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            shutil.rmtree(other)
+            with patch("pathlib.Path.cwd", return_value=root):
+                code, report = orchestrator.context_diagnostic(
+                    root, "fixture-base", [], require_single_worktree=True
+                )
+            self.assertNotEqual(code, 0)
+            self.assertIn("registered=2 extra=1 detached=1 locked=0 prunable=1 selected=primary", report)
+            self.assertIn("strict worktree check: blocked; registered worktrees remain", report)
+            subprocess.run(["git", "-C", str(root), "worktree", "prune"], check=True)
+            with patch("pathlib.Path.cwd", return_value=root):
+                code, report = orchestrator.context_diagnostic(
+                    root, "fixture-base", [], require_single_worktree=True
+                )
+            self.assertEqual(code, 0)
+            self.assertIn("strict worktree check: passed", report)
+
+    def test_context_inventory_fails_closed_when_git_worktree_list_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "primary"
+            root.mkdir()
+            write_fixture(root)
+            init_git_fixture(root)
+            real_run = subprocess.run
+
+            def failing_worktree_list(command: object, *args: object, **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+                if command == ["git", "worktree", "list", "--porcelain", "-z"]:
+                    raise subprocess.CalledProcessError(1, command)
+                return real_run(command, *args, **kwargs)  # type: ignore[arg-type]
+
+            with (
+                patch("pathlib.Path.cwd", return_value=root),
+                patch.object(orchestrator.subprocess, "run", side_effect=failing_worktree_list),
+            ):
+                code, report = orchestrator.context_diagnostic(root, "fixture-base", [])
+                strict_code, strict_report = orchestrator.context_diagnostic(
+                    root, "fixture-base", [], require_single_worktree=True
+                )
+            self.assertEqual(code, 0)
+            self.assertIn("worktree inventory: unknown; Git metadata is unavailable or malformed", report)
+            self.assertNotIn(str(temporary), report)
+            self.assertNotEqual(strict_code, 0)
+            self.assertIn("worktree inventory: unknown; Git metadata is unavailable or malformed", strict_report)
 
     def test_context_freshness_distinguishes_contains_behind_and_diverged(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

@@ -23,13 +23,30 @@ is needed, confirm its reported instruction sources against that on-disk
 chain. Its detailed commands and abort/restore behavior live in the
 [agent orchestration procedure](agent-orchestration.md).
 
-- Reuse the supplied checkout and task branch. Use `/root/old_sparky` as the
-  canonical checkout when coordinating across linked worktrees; do not revive
-  superseded branches or copy a checkout as a safety backup. A linked worktree
-  is allowed when branch isolation materially helps; use an archived source
-  copy under task scratch when Git metadata is unnecessary. Make a separate
-  clone only when independent repository metadata is required. Record each
-  exact path and owner, then close the copy when its local work is complete.
+- Reuse the supplied primary checkout with a dedicated task branch by default;
+  do not revive superseded branches or copy a checkout as a safety backup.
+  Before adding a linked worktree, run the `context` inventory below and resolve
+  every existing copy by its exact owner and task record. Do not silently add
+  another copy over leftovers. Use `git show <sha>:<path>` for source inspection
+  and `platform_task_scratch.py` for file-based diagnostics that need no Git
+  metadata. Add a linked worktree only when isolation materially helps; use an
+  archived source copy under task scratch when Git metadata is unnecessary, and
+  make a separate clone only when independent repository metadata is required.
+  Record each exact path and owner, then close only your copy when its local
+  work is complete.
+- The ordinary startup inventory is read-only and allows legitimate parallel
+  work. From the selected primary checkout, use the agreed task base:
+
+  ```bash
+  python3 platform/tools/platform_orchestrator.py context --repo-root . \
+    --base-ref origin/dev
+  ```
+
+  It reports registered, extra, detached, locked and prunable counts without
+  printing paths of other worktrees. If extras exist, identify owners from the
+  task handoffs and exact task IDs; do not remove another owner's registration.
+  A broken or inaccessible inventory is an owner-resolution issue, not
+  permission to create another copy.
 - Use one code executor by default. Add a second agent only for a concrete,
   independent read-only review or task that cannot safely be serialized; do
   not use parallel workers merely to increase throughput. The primary
@@ -41,9 +58,9 @@ chain. Its detailed commands and abort/restore behavior live in the
 - A linked worktree is a task-owned copy. Lock only your own active worktree
   with `git worktree lock <path> --reason <task-id>` so routine retention cannot
   remove it. Never lock or unlock another owner's worktree. At close, stop your
-  work and consumers, then unlock only your own recorded lock. Remove your
-  exact worktree whether its PR is open or merged; an open PR does not require
-  retaining a local copy. For a pushed branch, use the exact closeout command below. It
+  work and consumers, then unlock only your own recorded lock. For a published
+  branch, use the exact closeout command below; an open PR does not require
+  retaining a local copy and closeout does not require a merge. It
   verifies the canonical GitHub `origin` branch still points to the expected
   `HEAD`, checks that the worktree is clean except for exact allowlisted
   generated paths, checks every descendant owner and active process, and
@@ -69,10 +86,29 @@ chain. Its detailed commands and abort/restore behavior live in the
   is enabled for the PR, complete this closeout before merging while the exact
   source branch remains available. Preserve unique unpublished work and
   identify its owner and next action in the handoff.
-  `/tmp/oldsparky-p-candidate-c29` is a protected host-tools provisioning
-  source and must never be removed. The daily operator retention timer remains
-  a separate backstop for inactive, clean, integrated candidates under its
-  exact allowlist; it is not task closeout.
+  After closing your own copy, run `context --require-single-worktree` from the
+  verified primary only when no parallel worktree or authorized C29 source is
+  registered:
+
+  ```bash
+  python3 platform/tools/platform_orchestrator.py context --repo-root . \
+    --base-ref origin/dev --require-single-worktree
+  ```
+
+  During parallel work or an authorized C29 operation, do not run strict mode.
+  Record ordinary inventory before and after your exact closeout, use the
+  closeout result and exact task handoff to confirm your registration is gone,
+  and explain any other count change by its owner. Close your own published
+  copy through the helper; if it is unpublished, active, locked or ambiguous,
+  preserve it and report the owner blocker. At the next startup, repeat ordinary
+  inventory and use strict mode when the primary is expected to be the only
+  copy. A crash does not start a timer or authorize a sweep: leave the
+  identity-uncertain copy for its owner and resolve it before creating another.
+  `/tmp/oldsparky-p-candidate-c29` remains excluded from automatic retention;
+  its short-lived, operator-owned creation and native removal are defined by
+  the [host-tools provisioning ADR](adr/production-host-tools-provisioning.md).
+  The daily operator retention timer remains a separate backstop for eligible
+  inactive worktrees; it is not task closeout and cannot remove C29.
 - Set reasoning effort to `low` for bounded research or mechanical work,
   `medium` for related multi-file changes or behavioral reasoning, and `high`
   for security, data integrity, release/recovery or broad cross-module work.

@@ -298,6 +298,14 @@ supports **route (a) only**, using a read-only `mode=preflight` producer at
 current merged `dev` **P**. It refuses AUTO-parent and deployment-child
 artifacts; routes (b)/(c) remain separate contracts. Workflows never install.
 
+### Temporary C29 source worktree
+
+`/tmp/oldsparky-p-candidate-c29` is an owner-only route (a) worktree created
+just in time at verified **P**. It remains excluded from automated retention.
+The [C29 lifecycle runbook](../operator-storage-retention-runbook.md#one-time-c29-source-worktree-lifecycle)
+defines exact preflight, setup, helper, retirement and abort steps; preserve
+identity validation and use native Git without force.
+
 Prepare official isolated GitHub CLI v2.105.0 per the
 [artifact verification procedure](production-host-tools-attestation-verification.md),
 and keep its private directory/cleanup trap active through the command. The
