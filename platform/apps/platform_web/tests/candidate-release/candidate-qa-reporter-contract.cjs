@@ -75,7 +75,10 @@ function candidateNavigationDrainContractFailure(source) {
   const isIdentifier = (node, name) => typescript.isIdentifier(node) && node.text === name;
   const unwrap = (node) => {
     let current = node;
-    while (typescript.isParenthesizedExpression(current)) current = current.expression;
+    while (typescript.isParenthesizedExpression(current)
+      || typescript.isNonNullExpression(current)
+      || typescript.isAsExpression(current)
+      || typescript.isTypeAssertionExpression(current)) current = current.expression;
     return current;
   };
   const callNamed = (node, name) => {
@@ -472,43 +475,150 @@ function candidateNavigationDrainContractFailure(source) {
   if (hasPriorTermination(anonymousStatements, softLinkIndex)) {
     return "anonymous_tournament_link_click_unreachable";
   }
-  if (softLink.arguments.length !== 4) return "anonymous_tournament_link_click_prepare_missing";
+  if (softLink.arguments.length !== 3) return "anonymous_tournament_link_click_arguments";
   if (!isIdentifier(unwrap(softLink.arguments[0]), "page")) {
     return "anonymous_tournament_link_click_page_binding";
   }
+  let visibleLinkAssertions = 0;
+  const visitVisibleLinkAssertions = (node) => {
+    if (typescript.isCallExpression(node)) {
+      const expression = unwrap(node.expression);
+      if (typescript.isPropertyAccessExpression(expression)
+        && expression.name.text === "toBeVisible"
+        && isDirectlyAwaited(node)
+        && callNamed(expression.expression, "expect")?.arguments.length === 1
+        && isIdentifier(unwrap(callNamed(expression.expression, "expect").arguments[0]), "tournamentNavigationLink")) {
+        visibleLinkAssertions += 1;
+      }
+    }
+    typescript.forEachChild(node, visitVisibleLinkAssertions);
+  };
+  anonymousStatements.slice(0, softLinkIndex).forEach(visitVisibleLinkAssertions);
+  if (visibleLinkAssertions !== 1) return "anonymous_tournament_link_not_visible";
   const softLinkCallback = unwrap(softLink.arguments[2]);
   if (!typescript.isArrowFunction(softLinkCallback)) return "anonymous_tournament_link_click_callback";
-  let awaitedTournamentLinkClicks = 0;
+  let awaitedTournamentLinkFocuses = 0;
+  let awaitedTournamentLinkFocus = null;
+  let awaitedEnterActivations = 0;
+  let awaitedEnterActivation = null;
+  let pointerActivations = 0;
   const visitSoftLinkCallback = (node) => {
     if (typescript.isCallExpression(node)) {
       const expression = unwrap(node.expression);
-      if (
-        typescript.isPropertyAccessExpression(expression)
-        && expression.name.text === "click"
-        && isIdentifier(unwrap(expression.expression), "tournamentNavigationLink")
-        && isDirectlyAwaited(node)
-      ) awaitedTournamentLinkClicks += 1;
+      if (typescript.isPropertyAccessExpression(expression)) {
+        const receiver = unwrap(expression.expression);
+        if (expression.name.text === "focus"
+          && isIdentifier(receiver, "tournamentNavigationLink")
+          && isDirectlyAwaited(node)) {
+          awaitedTournamentLinkFocuses += 1;
+          awaitedTournamentLinkFocus = node;
+        }
+        if (expression.name.text === "click") pointerActivations += 1;
+        if (expression.name.text === "press"
+          && typescript.isPropertyAccessExpression(receiver)
+          && receiver.name.text === "keyboard"
+          && isIdentifier(unwrap(receiver.expression), "page")
+          && node.arguments.length === 1
+          && typescript.isStringLiteral(unwrap(node.arguments[0]))
+          && unwrap(node.arguments[0]).text === "Enter"
+          && isDirectlyAwaited(node)) {
+          awaitedEnterActivations += 1;
+          awaitedEnterActivation = node;
+        }
+      }
     }
     typescript.forEachChild(node, visitSoftLinkCallback);
   };
   visitSoftLinkCallback(softLinkCallback.body);
-  if (awaitedTournamentLinkClicks !== 1 || navigationCalls(softLinkCallback.body).length !== 0) {
+  if (awaitedTournamentLinkFocuses !== 1
+    || awaitedEnterActivations !== 1
+    || pointerActivations !== 0
+    || !awaitedTournamentLinkFocus
+    || !awaitedEnterActivation
+    || awaitedTournamentLinkFocus.getStart() >= awaitedEnterActivation.getStart()
+    || navigationCalls(softLinkCallback.body).length !== 0) {
     return "anonymous_tournament_link_click_callback";
   }
-  const softLinkPrepare = unwrap(softLink.arguments[3]);
-  if (!typescript.isArrowFunction(softLinkPrepare)) return "anonymous_tournament_link_click_prepare_missing";
-  const softLinkDrain = callNamed(
-    unwrap(softLinkPrepare.body),
-    "settleCandidateRouteRscFetchBeforeNavigation",
-  );
-  if (
-    !softLinkDrain
-    || softLinkDrain.arguments.length !== 3
-    || !isIdentifier(unwrap(softLinkDrain.arguments[0]), "page")
-    || !isIdentifier(unwrap(softLinkDrain.arguments[1]), "tournamentNavigationLink")
-    || !typescript.isStringLiteral(unwrap(softLinkDrain.arguments[2]))
-    || unwrap(softLinkDrain.arguments[2]).text !== "/tournaments"
-  ) return "anonymous_tournament_link_click_prepare_arguments";
+  const softLinkDrain = directCalls(anonymousStatements, "settleCandidateContextRscFetchesBeforeNavigation")
+    .filter(({ call, index }) => index < softLinkIndex
+      && call.arguments.length === 2
+      && isIdentifier(unwrap(call.arguments[0]), "anonymous")
+      && typescript.isStringLiteral(unwrap(call.arguments[1]))
+      && unwrap(call.arguments[1]).text === "tournament_list_navigation");
+  if (softLinkDrain.length !== 1) return "anonymous_tournament_link_click_prepare_missing";
+  const preActivationHealthChecks = nestedCalls(anonymousStatements, "assertCandidateTournamentListRscHealthy")
+    .filter(({ call, index }) => index > softLinkDrain[0].index
+      && index < softLinkIndex
+      && typescript.isExpressionStatement(call.parent)
+      && call.parent.expression === call);
+  if (preActivationHealthChecks.length !== 1) {
+    return "anonymous_tournament_link_rsc_health_before_activation_missing";
+  }
+  const callbackDrain = directCalls(softLinkCallback.body.statements, "settleCandidateContextRscFetchesBeforeNavigation")
+    .filter(({ call }) => call.arguments.length === 2
+      && isIdentifier(unwrap(call.arguments[0]), "anonymous")
+      && typescript.isStringLiteral(unwrap(call.arguments[1]))
+      && unwrap(call.arguments[1]).text === "tournament_list_navigation");
+  if (callbackDrain.length !== 1) return "anonymous_tournament_link_click_drain_missing";
+  if (!awaitedEnterActivation || callbackDrain[0].call.getStart() <= awaitedEnterActivation.getStart()) {
+    return "anonymous_tournament_link_click_drain_order";
+  }
+  const callbackHealthChecks = nestedCalls(softLinkCallback.body.statements, "assertCandidateTournamentListRscHealthy");
+  if (callbackHealthChecks.length !== 1 || callbackHealthChecks[0].call.getStart() <= callbackDrain[0].call.getStart()) {
+    return "anonymous_tournament_link_rsc_health_checks_missing";
+  }
+  const healthyChecks = nestedCalls(anonymousStatements, "assertCandidateTournamentListRscHealthy");
+  if (healthyChecks.length < 10) return "anonymous_tournament_link_rsc_health_checks_missing";
+  const pageCloses = directCalls(anonymousStatements, "withCandidatePageDeparture").filter(({ call }) => (
+    call.arguments.length >= 3
+    && typescript.isStringLiteral(unwrap(call.arguments[1]))
+    && unwrap(call.arguments[1]).text === "page_close"
+    && typescript.isArrowFunction(unwrap(call.arguments[2]))
+    && navigationCalls(unwrap(call.arguments[2]).body).length === 0
+  ));
+  if (pageCloses.length !== 4) return "anonymous_tournament_page_close_missing";
+  const pageCloseDrains = directCalls(anonymousStatements, "settleCandidatePendingRscFetchesBeforeNavigation");
+  for (const { call: closeCall, index: closeIndex } of pageCloses) {
+    const closedPageName = unwrap(closeCall.arguments[0]);
+    if (!typescript.isIdentifier(closedPageName)) return "anonymous_tournament_page_close_binding";
+    const hasMatchingDrain = pageCloseDrains.some(({ call: drainCall, index: drainIndex }) => (
+      drainIndex < closeIndex
+      && drainCall.arguments.length === 3
+      && isIdentifier(unwrap(drainCall.arguments[0]), closedPageName.text)
+      && unwrap(drainCall.arguments[1]).kind === typescript.SyntaxKind.TrueKeyword
+      && typescript.isStringLiteral(unwrap(drainCall.arguments[2]))
+      && unwrap(drainCall.arguments[2]).text === "tournament_list_navigation"
+    ));
+    if (!hasMatchingDrain) return "anonymous_tournament_page_close_drain_missing";
+  }
+  const contextCloseStatement = anonymousStatements.find((statement) => (
+    statement.getText(parsed).includes("await anonymous.close()")
+  ));
+  if (!contextCloseStatement
+    || !healthyChecks.some(({ call }) => call.getStart() > contextCloseStatement.getStart())) {
+    return "anonymous_tournament_rsc_health_after_context_close_missing";
+  }
+  const contextDrainHelper = parsed.statements.find((statement) => (
+    typescript.isFunctionDeclaration(statement)
+    && statement.name?.text === "settleCandidateContextRscFetchesBeforeNavigation"
+    && statement.body
+  ));
+  const contextDrainSource = contextDrainHelper?.getText(parsed) ?? "";
+  if (!contextDrainHelper
+    || !/for\s*\(const activePage of context\.pages\(\)\)/u.test(contextDrainSource)
+    || !/if\s*\(activePage\.isClosed\(\)\)\s*continue/u.test(contextDrainSource)
+    || !/await settleCandidatePendingRscFetchesBeforeNavigation\(activePage, true, checkpoint\)/u.test(contextDrainSource)) {
+    return "anonymous_tournament_context_drain_incomplete";
+  }
+  const softLinkSource = softLinkCallback.body.getText(parsed);
+  if (!/expect\(tournamentNavigationLink\)\.toBeFocused\(\)/u.test(softLinkSource)
+    || !/expect\(page\)\.toHaveURL\(\/\\\/tournaments\$\/u\)/u.test(softLinkSource)
+    || !/expect\(card\)\.toBeVisible\(\)/u.test(softLinkSource)
+    || !/item\.naturalWidth\s*>\s*0/u.test(softLinkSource)
+    || softLinkSource.indexOf("settleCandidateContextRscFetchesBeforeNavigation")
+      <= softLinkSource.indexOf("item.naturalWidth")) {
+    return "anonymous_tournament_link_destination_checks_missing";
+  }
   const anonymousNavigationFailure = navigationScopeFailure(
     anonymousStatements,
     "anonymous_test",
@@ -533,6 +643,15 @@ async function withCandidatePublicPageNavigation<T>(
   const result = await withCandidatePageDeparture(page, "navigation", perform, checkpoint);
   return result;
 }
+async function settleCandidateContextRscFetchesBeforeNavigation(
+  context: BrowserContext,
+  checkpoint: CandidateRscDrainCheckpoint,
+): Promise<void> {
+  for (const activePage of context.pages()) {
+    if (activePage.isClosed()) continue;
+    await settleCandidatePendingRscFetchesBeforeNavigation(activePage, true, checkpoint);
+  }
+}
 test("candidate:public-content-rendering", async ({ page }) => {
   for (const detail of details) {
     await expectRenderedPublicPatch(page, detail);
@@ -541,21 +660,54 @@ test("candidate:public-content-rendering", async ({ page }) => {
   const patchDocumentResponse = await withCandidatePageDeparture(page, "navigation", () => page.goto("/public"));
 });
 test("candidate:anonymous-public-routes", async ({ page }) => {
+  const mobilePage = page;
+  const bracketPage = page;
   await withCandidatePublicPageNavigation(page, "home_mobile_navigation", () => page.goto("/"));
   await withCandidatePublicPageNavigation(page, "home_desktop_navigation", () => page.goto("/"));
   await withCandidatePublicPageNavigation(page, "tournament_list_navigation", () => page.goto("/tournaments"), () => settleCandidatePendingRscFetchesBeforeNavigation(page, true, "tournament_list_navigation"));
   await withCandidatePublicPageNavigation(page, "tournament_detail_navigation", () => page.goto("/tournaments/fixture"), () => settleCandidatePendingRscFetchesBeforeNavigation(page, true, "tournament_detail_navigation"));
   await withCandidatePublicPageNavigation(bracketPage, "bracket_navigation", () => bracketPage.goto("/bracket"));
+  await settleCandidatePendingRscFetchesBeforeNavigation(bracketPage, true, "tournament_list_navigation");
+  assertCandidateTournamentListRscHealthy(evidence);
+  await withCandidatePageDeparture(bracketPage, "page_close", () => bracketPage.close(), "bracket_navigation");
+  assertCandidateTournamentListRscHealthy(evidence);
   await withCandidatePublicPageNavigation(page, "home_reset_navigation", () => page.goto("/"), () => settleCandidatePendingRscFetchesBeforeNavigation(page, true, "home_reset_navigation"));
   const hardReload = await withCandidatePublicPageNavigation(page, "tournament_hard_reload", () => page.reload(), () => settleCandidatePendingRscFetchesBeforeNavigation(page, true, "tournament_hard_reload"));
+  const tournamentNavigationLink = page.locator('header.site-header nav a[href="/tournaments"]');
+  await expect(tournamentNavigationLink).toHaveCount(1);
+  await expect(tournamentNavigationLink).toBeVisible();
+  assertCandidateTournamentListRscHealthy(evidence);
+  await settleCandidateContextRscFetchesBeforeNavigation(anonymous, "tournament_list_navigation");
+  assertCandidateTournamentListRscHealthy(evidence);
   await withCandidatePublicPageNavigation(page, "tournament_link_click", async () => {
-    await tournamentNavigationLink.click();
-  }, () => settleCandidateRouteRscFetchBeforeNavigation(page, tournamentNavigationLink, "/tournaments"));
+    await tournamentNavigationLink.focus();
+    await expect(tournamentNavigationLink).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(page).toHaveURL(/\\/tournaments$/u);
+    await expect(card).toBeVisible();
+    await expect.poll(async () => card.evaluate((node) => [...node.querySelectorAll("img")].every((item) => item.complete && item.naturalWidth > 0))).toBe(true);
+    await settleCandidateContextRscFetchesBeforeNavigation(anonymous, "tournament_list_navigation");
+    assertCandidateTournamentListRscHealthy(evidence);
+  });
+  assertCandidateTournamentListRscHealthy(evidence);
   try {
     await withCandidatePublicPageNavigation(createdAdminPage, "admin_navigation", () => createdAdminPage.goto("/admin"));
   } catch {
     throw new Error("fixture navigation failure");
   }
+  await settleCandidatePendingRscFetchesBeforeNavigation(createdAdminPage, true, "tournament_list_navigation");
+  assertCandidateTournamentListRscHealthy(evidence);
+  await withCandidatePageDeparture(createdAdminPage, "page_close", () => createdAdminPage.close(), "admin_navigation");
+  await settleCandidatePendingRscFetchesBeforeNavigation(page, true, "tournament_list_navigation");
+  assertCandidateTournamentListRscHealthy(evidence);
+  await withCandidatePageDeparture(page, "page_close", () => page.close(), "tournament_hard_reload");
+  assertCandidateTournamentListRscHealthy(evidence);
+  await settleCandidatePendingRscFetchesBeforeNavigation(mobilePage, true, "tournament_list_navigation");
+  assertCandidateTournamentListRscHealthy(evidence);
+  await withCandidatePageDeparture(mobilePage, "page_close", () => mobilePage.close(), "home_mobile_navigation");
+  assertCandidateTournamentListRscHealthy(evidence);
+  await anonymous.close();
+  assertCandidateTournamentListRscHealthy(evidence);
 });
 `;
 const replacePublicTestBody = (source, before, after) => {
@@ -573,6 +725,15 @@ const replaceAnonymousTestBody = (source, before, after) => {
   return `${source.slice(0, target)}${after}${source.slice(target + before.length)}`;
 };
 assert.equal(candidateNavigationDrainContractFailure(navigationDrainFixture), null);
+assert.equal(
+  candidateNavigationDrainContractFailure(replaceAnonymousTestBody(
+    navigationDrainFixture,
+    '  await expect(tournamentNavigationLink).toBeVisible();',
+    '  await expect(tournamentNavigationLink).toHaveCount(1);',
+  )),
+  "anonymous_tournament_link_not_visible",
+  "the keyboard transition is bound to the visible tournament link",
+);
 assert.equal(
   candidateNavigationDrainContractFailure(replacePublicTestBody(
     navigationDrainFixture,
@@ -756,6 +917,51 @@ assert.equal(
   )),
   "anonymous_tournament_link_click_unreachable",
 );
+assert.equal(
+  candidateNavigationDrainContractFailure(replaceAnonymousTestBody(
+    navigationDrainFixture,
+    'await page.keyboard.press("Enter");',
+    'await tournamentNavigationLink.click();',
+  )),
+  "anonymous_tournament_link_click_callback",
+  "pointer activation cannot replace keyboard activation of the visible link",
+);
+assert.equal(
+  candidateNavigationDrainContractFailure(replaceAnonymousTestBody(
+    navigationDrainFixture,
+    'await page.keyboard.press("Enter");',
+    'await page.keyboard.press("Space");',
+  )),
+  "anonymous_tournament_link_click_callback",
+  "the visible link is activated with Enter after focus",
+);
+assert.equal(
+  candidateNavigationDrainContractFailure(replaceAnonymousTestBody(
+    navigationDrainFixture,
+    '  await settleCandidateContextRscFetchesBeforeNavigation(anonymous, "tournament_list_navigation");\n  assertCandidateTournamentListRscHealthy(evidence);\n  await withCandidatePublicPageNavigation(page, "tournament_link_click"',
+    '  assertCandidateTournamentListRscHealthy(evidence);\n  await withCandidatePublicPageNavigation(page, "tournament_link_click"',
+  )),
+  "anonymous_tournament_link_click_prepare_missing",
+  "pending foreground/background RSC is drained before the keyboard transition",
+);
+assert.equal(
+  candidateNavigationDrainContractFailure(replaceAnonymousTestBody(
+    navigationDrainFixture,
+    '  await settleCandidateContextRscFetchesBeforeNavigation(anonymous, "tournament_list_navigation");\n  assertCandidateTournamentListRscHealthy(evidence);\n  await withCandidatePublicPageNavigation(page, "tournament_link_click"',
+    '  await settleCandidateContextRscFetchesBeforeNavigation(anonymous, "tournament_list_navigation");\n  await withCandidatePublicPageNavigation(page, "tournament_link_click"',
+  )),
+  "anonymous_tournament_link_rsc_health_before_activation_missing",
+  "the exact-route failure counter is checked after pre-drain and before activation",
+);
+assert.equal(
+  candidateNavigationDrainContractFailure(replaceAnonymousTestBody(
+    navigationDrainFixture,
+    'await settleCandidateContextRscFetchesBeforeNavigation(anonymous, "tournament_list_navigation");\n    assertCandidateTournamentListRscHealthy(evidence);',
+    'assertCandidateTournamentListRscHealthy(evidence);',
+  )),
+  "anonymous_tournament_link_click_drain_missing",
+  "post-transition RSC requests reach a normal terminal before the route check completes",
+);
 for (const invalidFixture of [
   navigationDrainFixture.replace('await settleCandidatePendingRscFetchesBeforeNavigation(page, true, "public_content_detail_navigation");', '// await settleCandidatePendingRscFetchesBeforeNavigation(page, true, "public_content_detail_navigation");'),
   navigationDrainFixture.replace('await settleCandidatePendingRscFetchesBeforeNavigation(page, true, "public_content_detail_navigation");', 'const claim = "await settleCandidatePendingRscFetchesBeforeNavigation(page, true, \\"public_content_detail_navigation\\");";'),
@@ -799,10 +1005,6 @@ const rscFetchHelperStart = candidateAcceptanceSource.indexOf("function isCandid
 const rscFetchHelperEnd = candidateAcceptanceSource.indexOf("\nasync function assertPolicy", rscFetchHelperStart);
 assert.ok(rscFetchHelperStart >= 0 && rscFetchHelperEnd > rscFetchHelperStart);
 const rscFetchHelperSource = candidateAcceptanceSource.slice(rscFetchHelperStart, rscFetchHelperEnd);
-const routeReadinessStart = candidateAcceptanceSource.indexOf("async function settleCandidateRouteRscFetchBeforeNavigation(");
-const routeReadinessEnd = candidateAcceptanceSource.indexOf("\nasync function assertPolicy", routeReadinessStart);
-assert.ok(routeReadinessStart >= 0 && routeReadinessEnd > routeReadinessStart);
-const routeReadinessSource = candidateAcceptanceSource.slice(routeReadinessStart, routeReadinessEnd);
 const pendingRscDrainStart = candidateAcceptanceSource.indexOf(
   "async function settleCandidatePendingRscFetchesBeforeNavigation(",
 );
@@ -824,12 +1026,10 @@ assert.match(rscFetchHelperSource, /requestUrl\.pathname === pathname/u);
 assert.match(rscFetchHelperSource, /request\.method\(\) === "GET"/u);
 assert.match(rscFetchHelperSource, /request\.resourceType\(\) === "fetch"/u);
 assert.match(rscFetchHelperSource, /request\.headers\(\)\.rsc === "1"/u);
-assert.match(routeReadinessSource, /inFlightRequestsByPage\.get\(page\)/u);
-assert.match(routeReadinessSource, /withinDeadline\(\(\) => link\.hover\(\{ timeout:/u);
-assert.match(routeReadinessSource, /waitForCandidateRequestLedgerActivity/u);
-assert.match(routeReadinessSource, /routeActivityVersion/u);
-assert.match(routeReadinessSource, /contextClosed/u);
-assert.match(routeReadinessSource, /CANDIDATE_ROUTE_RSC_READINESS_TIMEOUT_MS/u);
+assert.match(rscFetchHelperSource, /function recordCandidateTournamentListRscFailure/u);
+assert.match(rscFetchHelperSource, /function assertCandidateTournamentListRscHealthy/u);
+assert.match(rscFetchHelperSource, /tournamentListRscFailureCount >= 512/u);
+assert.match(rscFetchHelperSource, /tournamentListRscFailuresTruncated/u);
 assert.match(pendingRscDrainSource, /requestAnimationFrame\(\(\) => requestAnimationFrame/u);
 assert.match(pendingRscDrainSource, /waitForCandidateRequestLedgerChange/u);
 assert.match(pendingRscDrainSource, /const deadline = startedAt \+ 10_000/u);
@@ -854,11 +1054,12 @@ const requestFailedStart = candidateAcceptanceSource.indexOf('context.on("reques
 const requestFailedEnd = candidateAcceptanceSource.indexOf('\n  context.on("close"', requestFailedStart);
 assert.ok(requestFailedStart >= 0 && requestFailedEnd > requestFailedStart);
 const requestFailedSource = candidateAcceptanceSource.slice(requestFailedStart, requestFailedEnd);
+assert.ok(requestFailedSource.indexOf("recordCandidateTournamentListRscFailure(evidence, request)")
+  < requestFailedSource.indexOf("isExpectedCancellation("),
+"exact tournament-list RSC failures are captured before optional-cancellation return");
 assert.ok(requestFailedSource.indexOf("recordCandidateRscDrainRequestFailure(evidence, request)")
   < requestFailedSource.indexOf("isExpectedCancellation("),
 "the old same-page pending-snapshot failure rule runs before optional-cancellation return");
-assert.doesNotMatch(requestFailedSource, /rscRequestFailureCount|rscRequestFailureCounterOverflow/u,
-  "there is no context-global RSC failure counter that bypasses the cancellation classifier");
 const requestTrackingStart = candidateAcceptanceSource.indexOf("function trackCandidateRequestDiagnosticStart(");
 const requestTrackingEnd = candidateAcceptanceSource.indexOf("\nfunction finishCandidateRequestDiagnostic", requestTrackingStart);
 assert.ok(requestTrackingStart >= 0 && requestTrackingEnd > requestTrackingStart);
@@ -887,17 +1088,13 @@ assert.match(requestStartTrackingSource, /if \(activeDrain\.observedRequests\.si
   "readiness start detection fails closed at the diagnostic cap");
 assert.match(pendingRscDrainSource, /pending\.some\(\(request\) => evidence\.inFlightRequestsByPage\.get\(page\)\?\.has\(request\)\)/u);
 assert.match(rscFetchHelperSource, /policyRequestFailureCount > failuresBefore/u);
-assert.match(rscFetchHelperSource, /Candidate route RSC request failed before navigation/u);
 assert.match(rscFetchHelperSource, /waitForStableBrowserFrames/u);
 assert.match(rscFetchHelperSource, /stableEmptyFrames >= 2/u);
 assert.match(candidateAcceptanceSource, /header\.site-header nav a\[href="\/tournaments"\]/u);
-assert.match(candidateAcceptanceSource, /tournamentNavigationLink\.click\(\)/u);
-assert.match(candidateAcceptanceSource, /settleCandidateRouteRscFetchBeforeNavigation\(page, tournamentNavigationLink, "\/tournaments"\)/u);
-assert.match(candidateAcceptanceSource, /const CANDIDATE_ROUTE_RSC_READINESS_TIMEOUT_MS = 10_000/u);
-assert.match(candidateAcceptanceSource, /const CANDIDATE_ROUTE_RSC_QUIET_WINDOW_MS = 500/u);
-assert.match(candidateAcceptanceSource, /waitForCandidateRequestLedgerActivity\(\s*evidence,\s*page,\s*waitMs/u);
-assert.match(candidateAcceptanceSource, /routeRequests\?\.has\(request\)/u);
-assert.match(candidateAcceptanceSource, /routeActivityVersion = \(activeDrain\.routeActivityVersion \?\? 0\) \+ 1/u);
+assert.match(candidateAcceptanceSource, /tournamentNavigationLink\.focus\(\)/u);
+assert.match(candidateAcceptanceSource, /page\.keyboard\.press\("Enter"\)/u);
+assert.match(candidateAcceptanceSource, /settleCandidatePendingRscFetchesBeforeNavigation\(page, true, "tournament_list_navigation"\)/u);
+assert.doesNotMatch(candidateAcceptanceSource, /tournamentNavigationLink\.click\(\)|settleCandidateRouteRscFetchBeforeNavigation|link\.hover\(/u);
 const saved = {
   mkdirSync: fs.mkdirSync,
   writeFileSync: fs.writeFileSync,
@@ -4288,8 +4485,81 @@ const settleCandidateLifecycle = Reporter.settleCandidateLifecycle;
 assert.equal(typeof settleCandidateLifecycle, "function");
 const createCandidateRequestCancellationTracker = Reporter.createCandidateRequestCancellationTracker;
 assert.equal(typeof createCandidateRequestCancellationTracker, "function");
-
 const candidateOrigin = "https://candidate.local.test:8443";
+
+const compiledTournamentListRscHelpers = typescript.transpileModule(rscFetchHelperSource, {
+  compilerOptions: { target: typescript.ScriptTarget.ES2022 },
+}).outputText;
+const createTournamentListRscHelpers = new Function(
+  "origin",
+  `${compiledTournamentListRscHelpers}; return {
+    record: recordCandidateTournamentListRscFailure,
+    assertHealthy: assertCandidateTournamentListRscHealthy,
+  };`,
+);
+const tournamentListRscHelpers = createTournamentListRscHelpers(candidateOrigin);
+const makeTournamentListRscRequest = (pathname = "/tournaments", headers = { rsc: "1", "next-router-prefetch": "1" }, overrides = {}) => ({
+  url: () => `${candidateOrigin}${pathname}?_rsc=synthetic`,
+  method: () => "GET",
+  resourceType: () => "fetch",
+  headers: () => headers,
+  isNavigationRequest: () => false,
+  ...overrides,
+});
+const healthyTournamentEvidence = () => ({
+  tournamentListRscFailureCount: 0,
+  tournamentListRscFailuresTruncated: false,
+  policyRequestFailureCount: 0,
+});
+const successfulTournamentEvidence = healthyTournamentEvidence();
+assert.doesNotThrow(() => tournamentListRscHelpers.assertHealthy(successfulTournamentEvidence),
+  "a normally finished RSC request never enters the requestfailed-only counter");
+assert.equal(successfulTournamentEvidence.tournamentListRscFailureCount, 0);
+for (const unrelatedRequest of [
+  makeTournamentListRscRequest("/tournaments/fixture"),
+  makeTournamentListRscRequest("/patches/fixed"),
+  makeTournamentListRscRequest("/tournaments", { rsc: "1" }, { method: () => "POST" }),
+  makeTournamentListRscRequest("/tournaments", { rsc: "1" }, { resourceType: () => "document" }),
+  makeTournamentListRscRequest("/tournaments", { rsc: "1" }, {
+    url: () => "https://other.invalid/tournaments?_rsc=synthetic",
+  }),
+]) {
+  tournamentListRscHelpers.record(successfulTournamentEvidence, unrelatedRequest);
+}
+assert.equal(successfulTournamentEvidence.tournamentListRscFailureCount, 0,
+  "only same-origin exact-path GET fetch RSC failures enter the dedicated counter");
+const failedTournamentEvidence = healthyTournamentEvidence();
+const failedPrefetch = makeTournamentListRscRequest();
+const expectedCancellationTracker = createCandidateRequestCancellationTracker(candidateOrigin);
+assert.equal(expectedCancellationTracker.requestStarted({}, failedPrefetch, {
+  url: failedPrefetch.url(),
+  isNavigation: false,
+  method: "GET",
+  resourceType: "fetch",
+  rscHeader: "1",
+  prefetchTier: "1",
+  hasSegmentPrefetch: true,
+  hasStateTree: false,
+}), true);
+tournamentListRscHelpers.record(failedTournamentEvidence, failedPrefetch);
+assert.equal(expectedCancellationTracker.isExpectedCancellation(failedPrefetch, "chromium", "net::ERR_ABORTED"), true,
+  "the fixture still models the existing recognized optional-prefetch cancellation");
+failedTournamentEvidence.contextClosed = true;
+assert.equal(failedTournamentEvidence.policyRequestFailureCount, 0,
+  "the fixture's global policy counter remains unchanged for the recognized cancellation");
+assert.throws(() => tournamentListRscHelpers.assertHealthy(failedTournamentEvidence),
+  /Candidate tournament-list RSC request failed/u,
+  "the exact-route failure remains fatal after cancellation classification and context close");
+const cappedTournamentEvidence = healthyTournamentEvidence();
+for (let index = 0; index < 513; index += 1) {
+  tournamentListRscHelpers.record(cappedTournamentEvidence, makeTournamentListRscRequest());
+}
+assert.equal(cappedTournamentEvidence.tournamentListRscFailureCount, 512);
+assert.equal(cappedTournamentEvidence.tournamentListRscFailuresTruncated, true);
+assert.throws(() => tournamentListRscHelpers.assertHealthy(cappedTournamentEvidence),
+  /Candidate tournament-list RSC request failed/u,
+  "counter saturation fails closed");
+
 async function lateRscArrivalDuringBrowserFlushContract() {
   const context = Object.freeze({ id: "late-rsc-context" });
   let browserFlushes = 0;
@@ -4340,7 +4610,7 @@ async function lateRscArrivalDuringBrowserFlushContract() {
   const requestStartHelperStart = candidateAcceptanceSource.indexOf("function recordCandidateRscDrainRequestStart(");
   const requestStartHelperEnd = candidateAcceptanceSource.indexOf("\nfunction finishCandidateRequestDiagnostic", requestStartHelperStart);
   const drainStart = candidateAcceptanceSource.indexOf("function isCandidateRouteRscFetch(");
-  const drainEnd = candidateAcceptanceSource.indexOf("\nasync function settleCandidateRouteRscFetchBeforeNavigation", drainStart);
+  const drainEnd = candidateAcceptanceSource.indexOf("\nasync function assertPolicy", drainStart);
   assert.ok(ledgerStart >= 0 && ledgerEnd > ledgerStart
     && requestStartHelperStart >= 0 && requestStartHelperEnd > requestStartHelperStart
     && drainStart >= 0 && drainEnd > drainStart);
@@ -4413,7 +4683,7 @@ async function strictRscDrainEventContracts() {
     const requestStartHelperStart = candidateAcceptanceSource.indexOf("function recordCandidateRscDrainRequestStart(");
     const requestStartHelperEnd = candidateAcceptanceSource.indexOf("\nfunction finishCandidateRequestDiagnostic", requestStartHelperStart);
     const drainStart = candidateAcceptanceSource.indexOf("function isCandidateRouteRscFetch(");
-    const drainEnd = candidateAcceptanceSource.indexOf("\nasync function settleCandidateRouteRscFetchBeforeNavigation", drainStart);
+    const drainEnd = candidateAcceptanceSource.indexOf("\nasync function assertPolicy", drainStart);
     const compiled = typescript.transpileModule([
       candidateAcceptanceSource.slice(ledgerStart, ledgerEnd),
       candidateAcceptanceSource.slice(requestStartHelperStart, requestStartHelperEnd),
@@ -4433,6 +4703,8 @@ async function strictRscDrainEventContracts() {
         start: recordCandidateRscDrainRequestStart,
         finish: finishCandidateRequestDiagnostic,
         recordFailure: recordCandidateRscDrainRequestFailure,
+        recordListFailure: recordCandidateTournamentListRscFailure,
+        assertListHealthy: assertCandidateTournamentListRscHealthy,
         signal: signalCandidateRequestLedgerChange,
       };`,
     );
@@ -4451,6 +4723,8 @@ async function strictRscDrainEventContracts() {
     contextClosed: false,
     policyRequestFailureCount: 0,
     policyRequestFailuresTruncated: false,
+    tournamentListRscFailureCount: 0,
+    tournamentListRscFailuresTruncated: false,
     inFlightRequestsByPage: new Map([[page, inFlight]]),
     rscRequestLedgerOverflowByPage: new Set(),
     requestLedgerWaitersByPage: new Map(),
@@ -4590,6 +4864,7 @@ async function strictRscDrainEventContracts() {
       });
       samePageTools.start(samePageEvidence, page, transientPrefetch);
       samePageTools.signal(samePageEvidence, page);
+      samePageTools.recordListFailure(samePageEvidence, transientPrefetch);
       samePageTools.recordFailure(samePageEvidence, transientPrefetch);
       assert.equal(samePageTracker.isExpectedCancellation(transientPrefetch, "chromium", "net::ERR_ABORTED"), true);
       samePageTools.finish(samePageEvidence, transientPrefetch);
@@ -4608,6 +4883,9 @@ async function strictRscDrainEventContracts() {
   page.evaluate = defaultEvaluate;
   assert.equal(samePageEvidence.policyRequestFailureCount, 0,
     "an exact same-page optional prefetch cancelled before the strict snapshot remains eligible");
+  assert.throws(() => samePageTools.assertListHealthy(samePageEvidence),
+    /Candidate tournament-list RSC request failed/u,
+    "an exact tournament-list cancellation remains fatal when the general policy counter stays at zero");
 
   const invalidCancelRequest = {
     url: () => `${candidateOrigin}/tournaments?_rsc=ordinary`,
@@ -5177,207 +5455,31 @@ try {
 assert.equal(nextPrefetchTrackerOutput, "");
 assert.doesNotMatch(nextPrefetchTrackerOutput, /PRIVATE_NEXT_PREFETCH_TOKEN|candidate\.local\.test|next-router|state-tree/u);
 
-async function candidateRouteRscReadinessContract() {
-  const supportStart = candidateAcceptanceSource.indexOf("function signalCandidateRequestLedgerChange(");
-  const supportEnd = candidateAcceptanceSource.indexOf("\nfunction candidateRequestTargetRelation", supportStart);
-  const routePredicateStart = candidateAcceptanceSource.indexOf("function isCandidateRouteRscFetch(");
-  const routePredicateEnd = candidateAcceptanceSource.indexOf("\nasync function settleCandidatePendingRscFetchesBeforeNavigation", routePredicateStart);
-  const routeReadinessStart = candidateAcceptanceSource.indexOf("async function settleCandidateRouteRscFetchBeforeNavigation(");
-  const routeReadinessEnd = candidateAcceptanceSource.indexOf("\nasync function assertPolicy", routeReadinessStart);
-  assert.ok(supportStart >= 0 && supportEnd > supportStart
-    && routePredicateStart >= 0 && routePredicateEnd > routePredicateStart
-    && routeReadinessStart >= 0 && routeReadinessEnd > routeReadinessStart);
-
-  const createHarness = ({ deadlineMs = 2_000, quietWindowMs = 500 } = {}) => {
-    let now = 1_000;
-    let nextTimerId = 0;
-    const timers = new Map();
-    const fakeSetTimeout = (callback, delayMs) => {
-      const id = ++nextTimerId;
-      timers.set(id, { callback, due: now + Math.max(0, delayMs) });
-      return id;
-    };
-    const fakeClearTimeout = (id) => timers.delete(id);
-    class FakeDate extends Date {
-      static now() { return now; }
-    }
-    const context = Object.freeze({ id: `route-rsc-context-${deadlineMs}-${quietWindowMs}` });
-    const page = {
-      context: () => context,
-      evaluate: async () => ({ x: 100, y: 200 }),
-      mouse: { move: async () => undefined },
-    };
-    const otherPage = { context: () => context };
-    const evidence = {
-      contextClosed: false,
-      policyRequestFailureCount: 0,
-      policyRequestFailuresTruncated: false,
-      inFlightRequestsByPage: new Map([[page, new Set()], [otherPage, new Set()]]),
-      rscRequestLedgerOverflowByPage: new Set(),
-      requestLedgerWaitersByPage: new Map(),
-      activeRscDrainByPage: new WeakMap(),
-      requestDiagnosticMetadata: new WeakMap(),
-      responseHeadersByRequest: new WeakSet(),
-    };
-    const diagnostics = [];
-    const routeAndConstants = candidateAcceptanceSource
-      .slice(routePredicateStart, routePredicateEnd)
-      .replace("const CANDIDATE_ROUTE_RSC_READINESS_TIMEOUT_MS = 10_000;", `const CANDIDATE_ROUTE_RSC_READINESS_TIMEOUT_MS = ${deadlineMs};`)
-      .replace("const CANDIDATE_ROUTE_RSC_QUIET_WINDOW_MS = 500;", `const CANDIDATE_ROUTE_RSC_QUIET_WINDOW_MS = ${quietWindowMs};`);
-    const compiled = typescript.transpileModule([
-      candidateAcceptanceSource.slice(supportStart, supportEnd),
-      routeAndConstants,
-      candidateAcceptanceSource.slice(routeReadinessStart, routeReadinessEnd),
-    ].join("\n"), { compilerOptions: { target: typescript.ScriptTarget.ES2022 } }).outputText;
-    const factory = new Function(
-      "origin",
-      "evidenceByContext",
-      "emitCandidateRscDrainDiagnostic",
-      "setTimeout",
-      "clearTimeout",
-      "Date",
-      `${compiled}; return {
-        settle: settleCandidateRouteRscFetchBeforeNavigation,
-        start: recordCandidateRscDrainRequestStart,
-        finish: finishCandidateRequestDiagnostic,
-        fail: recordCandidateRscDrainRequestFailure,
-        signal: signalCandidateRequestLedgerChange,
-      };`,
-    );
-    const tools = factory(
-      candidateOrigin,
-      new Map([[context, evidence]]),
-      (_evidence, _page, _checkpoint, _phase, abortKind) => diagnostics.push(abortKind),
-      fakeSetTimeout,
-      fakeClearTimeout,
-      FakeDate,
-    );
-    const flush = async () => {
-      for (let index = 0; index < 8; index += 1) await Promise.resolve();
-    };
-    const advance = async (deltaMs) => {
-      const target = now + deltaMs;
-      while (true) {
-        const next = [...timers.entries()]
-          .filter(([, timer]) => timer.due <= target)
-          .sort((left, right) => left[1].due - right[1].due)[0];
-        if (!next) break;
-        const [id, timer] = next;
-        timers.delete(id);
-        now = timer.due;
-        timer.callback();
-        await flush();
-      }
-      now = target;
-      await flush();
-    };
-    const makeRequest = (pathname = "/tournaments", token = "fixture") => ({
-      url: () => `${candidateOrigin}${pathname}?_rsc=${token}`,
-      method: () => "GET",
-      resourceType: () => "fetch",
-      headers: () => ({ rsc: "1" }),
-    });
-    const start = (request, requestPage = page) => {
-      evidence.requestDiagnosticMetadata.set(request, {
-        requestPage,
-        sameOriginRscFetch: true,
-        prefetchHint: false,
-      });
-      let inFlight = evidence.inFlightRequestsByPage.get(requestPage);
-      if (!inFlight) {
-        inFlight = new Set();
-        evidence.inFlightRequestsByPage.set(requestPage, inFlight);
-      }
-      inFlight.add(request);
-      tools.start(evidence, requestPage, request);
-      tools.signal(evidence, requestPage);
-    };
-    const finish = (request, failed = false) => {
-      if (failed) tools.fail(evidence, request);
-      tools.finish(evidence, request);
-    };
-    return { advance, diagnostics, evidence, finish, flush, makeRequest, otherPage, page, start, tools };
+async function candidateContextRscDrainHelperContract() {
+  const helperStart = candidateAcceptanceSource.indexOf("async function settleCandidateContextRscFetchesBeforeNavigation(");
+  const helperEnd = candidateAcceptanceSource.indexOf("\nfunction emitCandidateRscDrainDiagnostic", helperStart);
+  assert.ok(helperStart >= 0 && helperEnd > helperStart);
+  const compiled = typescript.transpileModule(candidateAcceptanceSource.slice(helperStart, helperEnd), {
+    compilerOptions: { target: typescript.ScriptTarget.ES2022 },
+  }).outputText;
+  const calls = [];
+  const activePage = (id, closed) => ({
+    id,
+    isClosed: () => closed,
+  });
+  const pages = [activePage("foreground", false), activePage("closed", true), activePage("background", false)];
+  const settlePage = async (page, stableFrames, checkpoint) => {
+    calls.push({ page: page.id, stableFrames, checkpoint });
   };
-
-  const late = createHarness();
-  let initialEmptySampleSeen = false;
-  let completion = "pending";
-  const lateRequest = late.makeRequest("/tournaments", "late-rsc");
-  const lateTask = late.tools.settle(late.page, {
-    hover: async () => {
-      initialEmptySampleSeen = late.evidence.activeRscDrainByPage.get(late.page)?.initialPendingCount === 0;
-    },
-  }, "/tournaments").then(() => { completion = "resolved"; }, (error) => { completion = error; });
-  await late.flush();
-  assert.equal(initialEmptySampleSeen, true, "the route hover first observes an empty exact-path ledger");
-  assert.equal(completion, "pending");
-  assert.ok(late.evidence.inFlightRequestsByPage.has(late.page), "the empty request ledger stays page-bound while waiting");
-  await late.advance(100);
-  late.start(lateRequest);
-  await late.flush();
-  assert.equal(completion, "pending", "a delayed exact-route start keeps readiness open");
-  await late.advance(40);
-  late.finish(lateRequest);
-  await late.flush();
-  await late.advance(60);
-  const fastLateRequest = late.makeRequest("/tournaments", "fast-late-rsc");
-  late.start(fastLateRequest);
-  late.finish(fastLateRequest);
-  await late.flush();
-  await late.advance(300);
-  const unrelatedRequest = late.makeRequest("/patches/unrelated", "unrelated-rsc");
-  late.start(unrelatedRequest);
-  await late.flush();
-  late.finish(unrelatedRequest);
-  await late.flush();
-  const otherPageRequest = late.makeRequest("/tournaments", "other-page-rsc");
-  late.start(otherPageRequest, late.otherPage);
-  late.finish(otherPageRequest);
-  await late.flush();
-  assert.equal(completion, "pending", "unrelated same-page RSC activity does not end the quiet window");
-  await late.advance(199);
-  assert.equal(completion, "pending", "the quiet window is still measured from the exact-route terminal event");
-  await late.advance(1);
-  await lateTask;
-  assert.equal(completion, "resolved", "the route becomes ready after the exact-path quiet window");
-  assert.equal(late.evidence.activeRscDrainByPage.has(late.page), false, "the observation is cleared after success");
-  assert.equal(late.evidence.requestLedgerWaitersByPage.size, 0, "event waiters are removed after success");
-
-  const failed = createHarness();
-  const failedRequest = failed.makeRequest("/tournaments", "failed-rsc");
-  let failedCompletion = "pending";
-  const failedTask = failed.tools.settle(failed.page, { hover: async () => undefined }, "/tournaments")
-    .then(() => { failedCompletion = "resolved"; }, (error) => { failedCompletion = error; });
-  await failed.flush();
-  await failed.advance(25);
-  failed.start(failedRequest);
-  await failed.flush();
-  failed.finish(failedRequest, true);
-  await failed.flush();
-  await failedTask;
-  assert.match(String(failedCompletion), /Candidate route RSC request failed before navigation/u,
-    "an exact-path request failure in the quiet window remains fatal");
-  assert.equal(failed.diagnostics.at(-1), "request_failure");
-  assert.equal(failed.evidence.activeRscDrainByPage.has(failed.page), false, "the observation is cleared after failure");
-  assert.equal(failed.evidence.requestLedgerWaitersByPage.size, 0, "event waiters are removed after failure");
-
-  const hanging = createHarness({ deadlineMs: 1_000, quietWindowMs: 500 });
-  const hangingRequest = hanging.makeRequest("/tournaments", "hanging-rsc");
-  let hangingCompletion = "pending";
-  const hangingTask = hanging.tools.settle(hanging.page, { hover: async () => undefined }, "/tournaments")
-    .then(() => { hangingCompletion = "resolved"; }, (error) => { hangingCompletion = error; });
-  await hanging.flush();
-  hanging.start(hangingRequest);
-  await hanging.flush();
-  await hanging.advance(999);
-  assert.equal(hangingCompletion, "pending", "a live exact-route request cannot pass readiness");
-  await hanging.advance(1);
-  await hangingTask;
-  assert.match(String(hangingCompletion), /Candidate route RSC readiness timed out before navigation/u,
-    "a live exact-route request hits the single absolute deadline");
-  assert.equal(hanging.diagnostics.at(-1), "timeout");
-  assert.equal(hanging.evidence.activeRscDrainByPage.has(hanging.page), false, "the observation is cleared after timeout");
-  assert.equal(hanging.evidence.requestLedgerWaitersByPage.size, 0, "event waiters are removed after timeout");
+  const settleContext = new Function(
+    "settleCandidatePendingRscFetchesBeforeNavigation",
+    `${compiled}; return settleCandidateContextRscFetchesBeforeNavigation;`,
+  )(settlePage);
+  await settleContext({ pages: () => pages }, "tournament_list_navigation");
+  assert.deepEqual(calls, [
+    { page: "foreground", stableFrames: true, checkpoint: "tournament_list_navigation" },
+    { page: "background", stableFrames: true, checkpoint: "tournament_list_navigation" },
+  ], "the context drain awaits each open page and skips only pages already closed");
 }
 
 async function lifecycleCleanupHelperContract() {
@@ -5544,11 +5646,11 @@ async function candidateInviteFlightWaiterContract() {
 }
 
 Promise.all([
+  candidateContextRscDrainHelperContract(),
   lifecycleCleanupHelperContract(),
   candidateInviteFlightWaiterContract(),
   lateRscArrivalDuringBrowserFlushContract(),
   strictRscDrainEventContracts(),
-  candidateRouteRscReadinessContract(),
 ]).then(() => {
   process.stdout.write("candidate-qa-reporter-contract: PASS\n");
 }).catch((error) => {
