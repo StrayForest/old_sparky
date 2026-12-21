@@ -65,6 +65,31 @@ const RSC_DRAIN_JOURNEYS = new Set([
   "candidate:anonymous-public-routes",
   "candidate:public-content-rendering",
 ]);
+const TOURNAMENT_LIST_RSC_FAILURE_DIAGNOSTIC_PREFIX = "[candidate-tournament-list-rsc-failure-diagnostic] ";
+const TOURNAMENT_LIST_RSC_FAILURE_DIAGNOSTIC_MAX_BYTES = 768;
+const TOURNAMENT_LIST_RSC_FAILURE_DIAGNOSTIC_LIMIT = 1;
+const TOURNAMENT_LIST_RSC_FAILURE_DIAGNOSTIC_KEYS = new Set([
+  "project",
+  "journey",
+  "phase",
+  "category",
+  "failure_count",
+  "captured_drain_failure_count",
+  "outside_drain_failure_count",
+  "expected_cancellation_count",
+  "policy_failure_count",
+  "truncated",
+]);
+const TOURNAMENT_LIST_RSC_FAILURE_PHASES = new Set([
+  "captured_drain_snapshot",
+  "outside_captured_drain",
+  "multiple",
+  "failure_event_ledger",
+]);
+const TOURNAMENT_LIST_RSC_FAILURE_CATEGORIES = new Set([
+  "unexpected_request_failure",
+  "counter_saturated",
+]);
 const REQUEST_FAILURE_DIAGNOSTIC_PREFIX = "[candidate-request-failure-diagnostic] ";
 const REQUEST_FAILURE_DIAGNOSTIC_MAX_BYTES = 3584;
 const REQUEST_FAILURE_DIAGNOSTIC_LIMIT = 4;
@@ -1690,6 +1715,52 @@ function safeRscDrainDiagnostic(line, identity) {
   return true;
 }
 
+function safeTournamentListRscFailureDiagnostic(line, identity) {
+  if (!line.startsWith(TOURNAMENT_LIST_RSC_FAILURE_DIAGNOSTIC_PREFIX)
+    || line.includes("\r")
+    || Buffer.byteLength(`${line}\n`, "utf8") > TOURNAMENT_LIST_RSC_FAILURE_DIAGNOSTIC_MAX_BYTES) return false;
+  let payload;
+  try {
+    payload = JSON.parse(line.slice(TOURNAMENT_LIST_RSC_FAILURE_DIAGNOSTIC_PREFIX.length));
+  } catch {
+    return false;
+  }
+  if (!exactKeys(payload, TOURNAMENT_LIST_RSC_FAILURE_DIAGNOSTIC_KEYS)
+    || payload.project !== identity.projectName
+    || !PUBLIC_PROJECTS.includes(payload.project)
+    || payload.journey !== "candidate:anonymous-public-routes"
+    || identity.id !== `${payload.journey}@${payload.project}`
+    || !TOURNAMENT_LIST_RSC_FAILURE_PHASES.has(payload.phase)
+    || !TOURNAMENT_LIST_RSC_FAILURE_CATEGORIES.has(payload.category)
+    || !boundedCount(payload.failure_count, 512)
+    || !boundedCount(payload.captured_drain_failure_count, 512)
+    || !boundedCount(payload.outside_drain_failure_count, 512)
+    || !boundedCount(payload.expected_cancellation_count, 512)
+    || !boundedCount(payload.policy_failure_count)
+    || typeof payload.truncated !== "boolean"
+    || payload.failure_count !== payload.captured_drain_failure_count + payload.outside_drain_failure_count
+    || (payload.category === "unexpected_request_failure" && payload.failure_count < 1)
+    || (payload.category === "counter_saturated" && payload.truncated !== true)) return false;
+  const expectedPhase = payload.captured_drain_failure_count > 0 && payload.outside_drain_failure_count > 0
+    ? "multiple"
+    : payload.captured_drain_failure_count > 0
+      ? "captured_drain_snapshot"
+      : payload.outside_drain_failure_count > 0
+        ? "outside_captured_drain"
+        : "failure_event_ledger";
+  if (payload.phase !== expectedPhase
+    || (payload.category === "unexpected_request_failure" && payload.truncated)
+    || (payload.phase === "failure_event_ledger"
+      && (payload.failure_count !== 0 || payload.expected_cancellation_count < 1))) return false;
+  return `[candidate-tournament-list-rsc-failure-safe] journey=${identity.id}`
+    + ` project=${payload.project} phase=${payload.phase} category=${payload.category}`
+    + ` failures=${payload.failure_count}`
+    + ` captured_drain_failures=${payload.captured_drain_failure_count}`
+    + ` outside_drain_failures=${payload.outside_drain_failure_count}`
+    + ` expected_cancellations=${payload.expected_cancellation_count}`
+    + ` policy_failures=${payload.policy_failure_count} truncated=${payload.truncated}\n`;
+}
+
 function safeRequestFailureDiagnostic(line, identity) {
   if (!line.startsWith(REQUEST_FAILURE_DIAGNOSTIC_PREFIX)
     || line.includes("\r")
@@ -2439,6 +2510,9 @@ class CandidateQaReporter {
     this.rscDrainDiagnosticBuffers = new Map();
     this.rscDrainDiagnosticCounts = new Map();
     this.rscDrainPendingDiagnostics = new Map();
+    this.tournamentListRscFailureDiagnosticBuffers = new Map();
+    this.tournamentListRscFailureDiagnosticCounts = new Map();
+    this.tournamentListRscFailurePendingDiagnostics = new Map();
     this.requestFailureDiagnosticBuffers = new Map();
     this.requestFailureDiagnosticCounts = new Map();
     this.requestFailurePendingDiagnostics = new Map();
@@ -2720,6 +2794,34 @@ class CandidateQaReporter {
         this.requestFailureDiagnosticBuffers.delete(identity.id);
       }
     }
+    const tournamentListRscFailureCount = this.tournamentListRscFailureDiagnosticCounts.get(identity.id) ?? 0;
+    if (tournamentListRscFailureCount < TOURNAMENT_LIST_RSC_FAILURE_DIAGNOSTIC_LIMIT) {
+      const state = this.tournamentListRscFailureDiagnosticBuffers.get(identity.id)
+        ?? { line: "", bytes: 0, dropping: false };
+      const pending = this.tournamentListRscFailurePendingDiagnostics.get(identity.id) ?? [];
+      const accepted = consumeBoundedDiagnosticLines(
+        state,
+        text,
+        identity,
+        TOURNAMENT_LIST_RSC_FAILURE_DIAGNOSTIC_LIMIT - tournamentListRscFailureCount,
+        TOURNAMENT_LIST_RSC_FAILURE_DIAGNOSTIC_MAX_BYTES,
+        (line, eventIdentity) => {
+          const safeLine = safeTournamentListRscFailureDiagnostic(line, eventIdentity);
+          if (!safeLine) return false;
+          pending.push(safeLine);
+          this.tournamentListRscFailurePendingDiagnostics.set(eventIdentity.id, pending);
+          return true;
+        },
+      );
+      if (accepted > 0) {
+        this.tournamentListRscFailureDiagnosticCounts.set(identity.id, tournamentListRscFailureCount + accepted);
+      }
+      if (state.line || state.dropping) {
+        this.tournamentListRscFailureDiagnosticBuffers.set(identity.id, state);
+      } else {
+        this.tournamentListRscFailureDiagnosticBuffers.delete(identity.id);
+      }
+    }
     const profileSelectionCount = this.profileSelectionDiagnosticCounts.get(identity.id) ?? 0;
     if (profileSelectionCount < PROFILE_SELECTION_DIAGNOSTIC_LIMIT) {
       const profileSelectionState = this.profileSelectionDiagnosticBuffers.get(identity.id)
@@ -2770,6 +2872,8 @@ class CandidateQaReporter {
     this.lifecycleDiagnosticBuffers.delete(title);
     this.rscDrainDiagnosticBuffers.delete(title);
     this.rscDrainDiagnosticCounts.delete(title);
+    this.tournamentListRscFailureDiagnosticBuffers.delete(title);
+    this.tournamentListRscFailureDiagnosticCounts.delete(title);
     this.requestFailureDiagnosticBuffers.delete(title);
     this.requestFailureDiagnosticCounts.delete(title);
     this.profileSelectionDiagnosticBuffers.delete(title);
@@ -2785,6 +2889,11 @@ class CandidateQaReporter {
       process.stdout.write(rscDrainDiagnostics.join(""));
     }
     this.rscDrainPendingDiagnostics.delete(title);
+    const tournamentListRscFailureDiagnostics = this.tournamentListRscFailurePendingDiagnostics.get(title);
+    if (FAILURE_STATUSES.has(outcome) && tournamentListRscFailureDiagnostics) {
+      process.stdout.write(tournamentListRscFailureDiagnostics.join(""));
+    }
+    this.tournamentListRscFailurePendingDiagnostics.delete(title);
     const workflowCheckpointDiagnostic = this.workflowCheckpointPendingDiagnostics.get(title);
     if (FAILURE_STATUSES.has(outcome) && workflowCheckpointDiagnostic) {
       process.stdout.write(workflowCheckpointDiagnostic);
@@ -2902,6 +3011,9 @@ class CandidateQaReporter {
     this.rscDrainDiagnosticBuffers.clear();
     this.rscDrainDiagnosticCounts.clear();
     this.rscDrainPendingDiagnostics.clear();
+    this.tournamentListRscFailureDiagnosticBuffers.clear();
+    this.tournamentListRscFailureDiagnosticCounts.clear();
+    this.tournamentListRscFailurePendingDiagnostics.clear();
     this.workflowCheckpointDiagnosticBuffers.clear();
     this.workflowCheckpointPendingDiagnostics.clear();
     this.workflowCleanupDiagnosticBuffers.clear();
