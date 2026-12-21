@@ -271,8 +271,27 @@ only the classifier's previously published exact guidance allowlist is stripped
 as a companion; newly introduced guidance paths force full fail-closed CI and
 `deployable=false`. Runtime-sensitive files retain their route. The generated
 `platform/docs/agent-routing.json` is ordinary documentation, so an app change
-plus this index keeps the normal app route. See the [agent orchestration
-procedure](agent-orchestration.md) for role and queue handling.
+plus this index keeps the normal app route.
+
+The orchestrator control-plane family is a separate closed candidate route for
+cumulative baseline reconciliation. It requires at least one of the seven
+published `.codex` role/config files and at least one exact orchestrator
+tooling/test path: `platform/tools/platform_docs_check.py`,
+`platform/tools/platform_verify.py`, the three `platform/tools/platform_orchestrator*.py`
+modules, their three matching tests, or
+`platform/tests/test_platform_verification_contract.py`. The exact paths are
+listed in `ORCHESTRATOR_CONTROL_PLANE_GUIDANCE_FILES` and
+`ORCHESTRATOR_CONTROL_PLANE_TOOL_FILES` in the
+[classifier source](../tools/platform_ci_classifier.py). The family may
+include existing candidate-packaging paths, root `AGENTS.md` and
+`platform/docs/**`. It remains full-CI, non-deployable, non-fallback and
+non-runtime-sensitive, so AUTO can verify a cumulative no-op. It does not add
+paths to `CANDIDATE_PACKAGING_FILES` or trigger native artifact packaging. Any
+application/runtime path, new role or skill, unknown helper, or other unlisted
+path leaves this family and uses full fail-closed CI with `deployable=false`.
+A single known role keeps the existing project-guidance route. See the
+[agent orchestration procedure](agent-orchestration.md) for role and queue
+handling.
 
 ## Commit and push safety
 

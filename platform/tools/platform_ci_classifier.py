@@ -341,6 +341,37 @@ CANDIDATE_PACKAGING_REASON = (
     "trusted candidate-packaging change requires full verification and is non-deployable"
 )
 
+# The orchestrator control plane shipped as a closed guidance+tooling family.
+# It is admitted to the existing non-deployable candidate route so cumulative
+# baseline reconciliation can prove a no-op. Keep this separate from
+# CANDIDATE_PACKAGING_FILES: those paths also define the native artifact
+# packaging boundary. A future control-plane path must be reviewed here
+# explicitly, and unrelated or mixed application paths remain fallback.
+ORCHESTRATOR_CONTROL_PLANE_GUIDANCE_FILES = frozenset(
+    {
+        ".codex/agents/executor.toml",
+        ".codex/agents/frontend-reviewer.toml",
+        ".codex/agents/orchestrator.toml",
+        ".codex/agents/platform-explorer.toml",
+        ".codex/agents/platform-qa-reviewer.toml",
+        ".codex/agents/release-safety-reviewer.toml",
+        ".codex/config.toml",
+    }
+)
+ORCHESTRATOR_CONTROL_PLANE_TOOL_FILES = frozenset(
+    {
+        "platform/tools/platform_docs_check.py",
+        "platform/tools/platform_verify.py",
+        "platform/tools/platform_orchestrator.py",
+        "platform/tools/platform_orchestrator_branches.py",
+        "platform/tools/platform_orchestrator_tasks.py",
+        "platform/tests/test_platform_orchestrator.py",
+        "platform/tests/test_platform_orchestrator_branches.py",
+        "platform/tests/test_platform_orchestrator_tasks.py",
+        "platform/tests/test_platform_verification_contract.py",
+    }
+)
+
 LIVE_QA_RUNTIME_C_FILES = frozenset(
     {
         "platform/tools/platform_live_qa_runtime_install.py",
@@ -745,12 +776,35 @@ def _is_candidate_packaging_only(files: Sequence[str]) -> bool:
     files = route_files_without_root_guide(files)
     return bool(
         _is_host_tools_provisioning_only(files)
+        or _is_orchestrator_control_plane_only(files)
         or (
             any(path in CANDIDATE_PACKAGING_FILES for path in files)
             and all(
                 path in CANDIDATE_PACKAGING_FILES or path.startswith(DOCS_PREFIX)
                 for path in files
             )
+        )
+    )
+
+
+def _is_orchestrator_control_plane_only(files: Sequence[str]) -> bool:
+    """Recognize only the closed guidance/tooling family for the orchestrator."""
+
+    files = route_files_without_root_guide(files)
+    control_plane = (
+        ORCHESTRATOR_CONTROL_PLANE_GUIDANCE_FILES
+        | ORCHESTRATOR_CONTROL_PLANE_TOOL_FILES
+    )
+    has_guidance = any(path in ORCHESTRATOR_CONTROL_PLANE_GUIDANCE_FILES for path in files)
+    has_tooling = any(path in ORCHESTRATOR_CONTROL_PLANE_TOOL_FILES for path in files)
+    return bool(
+        has_guidance
+        and has_tooling
+        and all(
+            path in control_plane
+            or path in CANDIDATE_PACKAGING_FILES
+            or path.startswith(DOCS_PREFIX)
+            for path in files
         )
     )
 
@@ -901,13 +955,23 @@ def _route_for_files(files: Sequence[str]) -> tuple[str, tuple[str, ...], str, b
     dynamic_guidance_mixed = any(
         _is_project_guidance_path(path) and path not in established_guidance
         for path in files
-    ) and not _is_project_guidance_route(files)
+    ) and not _is_project_guidance_route(files) and not _is_orchestrator_control_plane_only(
+        files
+    )
     if dynamic_guidance_mixed:
         return (
             "full",
             FULL_GATE_IDS,
             "new project-guidance path mixed with other changes requires fail-closed full verification",
             True,
+        )
+
+    if _is_orchestrator_control_plane_only(files):
+        return (
+            "full",
+            FULL_GATE_IDS,
+            CANDIDATE_PACKAGING_REASON,
+            False,
         )
 
     if any(
