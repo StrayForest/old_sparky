@@ -5419,6 +5419,21 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
         self.assertIn('for archive in "${handoff_archives[@]}"', cleanup)
         self.assertIn('rm -f -- "$root/$archive"', cleanup)
         self.assertIn('rm -f -- "$root/origins.json"', cleanup)
+        fixed_root_outputs = {
+            "handoff-metadata.json",
+            "handoff.zip",
+            "session-state.json",
+            "fixture-cleanup.json",
+            "journeys.json",
+            "gate-receipt.json",
+            "compatibility-receipt.json",
+            "runtime-compatibility.json",
+        }
+        self.assertTrue(all(name in baseline for name in fixed_root_outputs))
+        self.assertEqual(
+            set(re.findall(r'"\$root/([^"$]+)"', cleanup)),
+            fixed_root_outputs | {"origins.json"},
+        )
         self.assertIn('rmdir -- "$root"', cleanup)
         self.assertIn('test ! -e "$root" && test ! -L "$root"', cleanup)
         self.assertNotIn('rm -rf -- "$root/"*', cleanup)
