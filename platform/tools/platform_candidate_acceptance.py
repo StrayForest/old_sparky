@@ -84,6 +84,9 @@ _CANDIDATE_TASK_WORKER_ENV_KEYS = (
     "PLATFORM_DB_SCHEMA", "PLATFORM_REDIS_URL", "PLATFORM_CELERY_BROKER_URL",
     "PLATFORM_CELERY_RESULT_BACKEND",
 )
+_CANDIDATE_REDIS_BASELINE_SERVICE_ID_ENV = "PLATFORM_CANDIDATE_REDIS_BASELINE_SERVICE_ID"
+_CANDIDATE_REDIS_POST_MIGRATION_SERVICE_ID_ENV = "PLATFORM_CANDIDATE_REDIS_POST_MIGRATION_SERVICE_ID"
+_CANDIDATE_REDIS_PORTS = (6379, 6380)
 _CANDIDATE_WORKER_READINESS_SCRIPT = (
     "import sys; "
     "from apps.platform_worker.worker import celery_app; "
@@ -569,6 +572,12 @@ CANDIDATE_ERROR_REASONS = frozenset({
     "postgres_service_inspect",
     "postgres_service_state",
     "postgres_service_endpoint",
+    "redis_service_id",
+    "redis_service_inspect",
+    "redis_service_state",
+    "redis_service_endpoint",
+    "redis_identity_unavailable",
+    "redis_identity_invalid",
     *CANDIDATE_SANDBOX_HELPER_REASONS,
 })
 CANDIDATE_CLEANUP_COMPONENTS = frozenset({
@@ -729,7 +738,7 @@ def _candidate_task_worker_node(run_id: str, role: str) -> str:
     return f"candidate-qa-{run_id}-{role}@localhost"
 
 
-def _candidate_task_worker_env(source: dict[str, str]) -> dict[str, str]:
+def _candidate_task_worker_env(source: dict[str, str], *, redis_port: int) -> dict[str, str]:
     if any(key not in source for key in _CANDIDATE_TASK_WORKER_ENV_KEYS):
         raise CandidateError(
             "candidate task worker environment is incomplete",
@@ -739,12 +748,13 @@ def _candidate_task_worker_env(source: dict[str, str]) -> dict[str, str]:
     worker_env = {key: source[key] for key in _CANDIDATE_TASK_WORKER_ENV_KEYS}
     worker_env["PLATFORM_RUNTIME_SERVICE"] = "worker"
     worker_env["PLATFORM_WORKER_CONCURRENCY"] = "1"
+    redis_url, broker_url, result_backend_url = _candidate_redis_urls(redis_port)
     if (
         worker_env["PLATFORM_ENVIRONMENT"] != "test"
         or worker_env["PLATFORM_DB_SCHEMA"] != "platform"
-        or worker_env["PLATFORM_REDIS_URL"] != "redis://127.0.0.1:6379/15"
-        or worker_env["PLATFORM_CELERY_BROKER_URL"] != "redis://127.0.0.1:6379/14"
-        or worker_env["PLATFORM_CELERY_RESULT_BACKEND"] != "redis://127.0.0.1:6379/13"
+        or worker_env["PLATFORM_REDIS_URL"] != redis_url
+        or worker_env["PLATFORM_CELERY_BROKER_URL"] != broker_url
+        or worker_env["PLATFORM_CELERY_RESULT_BACKEND"] != result_backend_url
     ):
         raise CandidateError(
             "candidate task worker environment is not isolated",
@@ -1623,6 +1633,7 @@ def _validate_report(path: Path, *, source_sha: str, release_slug: str, run_id: 
         raise CandidateError("candidate journey report source identity differs")
     counts = report.get("test_counts")
     if (not isinstance(counts, dict) or set(counts) != {"total", "passed", "failed", "skipped", "flaky"}
+            or any(type(value) is not int for value in counts.values())
             or counts != {"total": 10, "passed": 10, "failed": 0, "skipped": 0, "flaky": 0}
             or report.get("journeys") != REQUIRED_JOURNEYS
             or not HEX_RE.fullmatch(str(report.get("test_identity_sha256")))
@@ -1739,6 +1750,188 @@ def _candidate_postgres_server_address(service_id: str) -> str:
             reason_code="postgres_service_endpoint",
         )
     return address.compressed
+
+
+def _candidate_redis_service_binding(service_id: str, host_port: int) -> None:
+    if re.fullmatch(r"[a-f0-9]{64}", service_id) is None or host_port not in _CANDIDATE_REDIS_PORTS:
+        raise CandidateError(
+            "candidate Redis service identity is malformed",
+            stage_code="candidate_services",
+            reason_code="redis_service_id",
+        )
+    inspect_format = (
+        '{{.Id}}{{"\\n"}}'
+        '{{.State.Running}}{{"\\n"}}'
+        '{{range (index .HostConfig.PortBindings "6379/tcp")}}{{.HostIp}}:{{.HostPort}}{{end}}'
+    )
+    try:
+        result = subprocess.run(
+            ["docker", "inspect", "--format", inspect_format, service_id],
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise CandidateError(
+            "candidate Redis service identity is unavailable",
+            stage_code="candidate_services",
+            reason_code="redis_service_inspect",
+        ) from exc
+    if result.returncode != 0:
+        raise CandidateError(
+            "candidate Redis service identity is unavailable",
+            stage_code="candidate_services",
+            reason_code="redis_service_inspect",
+        )
+    rows = result.stdout.splitlines()
+    if len(rows) != 3 or rows[0] != service_id or rows[1] != "true":
+        raise CandidateError(
+            "candidate Redis service identity is invalid",
+            stage_code="candidate_services",
+            reason_code="redis_service_state",
+        )
+    if rows[2] != f"127.0.0.1:{host_port}":
+        raise CandidateError(
+            "candidate Redis service endpoint differs",
+            stage_code="candidate_services",
+            reason_code="redis_service_endpoint",
+        )
+
+
+def _validate_candidate_redis_services() -> None:
+    baseline_service_id = os.environ.get(_CANDIDATE_REDIS_BASELINE_SERVICE_ID_ENV, "")
+    post_migration_service_id = os.environ.get(
+        _CANDIDATE_REDIS_POST_MIGRATION_SERVICE_ID_ENV,
+        "",
+    )
+    if (
+        re.fullmatch(r"[a-f0-9]{64}", baseline_service_id) is None
+        or re.fullmatch(r"[a-f0-9]{64}", post_migration_service_id) is None
+        or baseline_service_id == post_migration_service_id
+    ):
+        raise CandidateError(
+            "candidate Redis service identities are invalid",
+            stage_code="candidate_services",
+            reason_code="redis_service_id",
+        )
+    _candidate_redis_service_binding(baseline_service_id, 6379)
+    _candidate_redis_service_binding(post_migration_service_id, 6380)
+
+
+_REDIS_STATE_SCRIPT = r'''
+import asyncio, json, os
+from redis.asyncio import Redis
+
+async def main():
+    client = Redis.from_url(os.environ["PLATFORM_REDIS_URL"], decode_responses=True)
+    try:
+        info = await client.info(section="server")
+        client_info = await client.client_info()
+        print(json.dumps({
+            "run_id": info.get("run_id"),
+            "version": info.get("redis_version"),
+            "db": client_info.get("db"),
+            "key_count": await client.dbsize(),
+        }, sort_keys=True, separators=(",", ":")))
+    finally:
+        await client.aclose()
+
+asyncio.run(main())
+'''
+
+
+def _candidate_redis_state(python: Path, *, cwd: Path, env: dict[str, str]) -> dict[str, Any]:
+    try:
+        result = subprocess.run(
+            [str(python), "-c", _REDIS_STATE_SCRIPT],
+            cwd=cwd,
+            env=env,
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise CandidateError(
+            "candidate Redis identity is unavailable",
+            stage_code="candidate_services",
+            reason_code="redis_identity_unavailable",
+        ) from exc
+    if result.returncode != 0:
+        raise CandidateError(
+            "candidate Redis identity is unavailable",
+            stage_code="candidate_services",
+            reason_code="redis_identity_unavailable",
+        )
+    try:
+        value = json.loads(result.stdout)
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise CandidateError(
+            "candidate Redis identity is malformed",
+            stage_code="candidate_services",
+            reason_code="redis_identity_invalid",
+        ) from exc
+    if (
+        not isinstance(value, dict)
+        or set(value) != {"run_id", "version", "db", "key_count"}
+        or not isinstance(value.get("run_id"), str)
+        or re.fullmatch(r"[a-f0-9]{40}", value["run_id"]) is None
+        or not isinstance(value.get("version"), str)
+        or not value["version"]
+        or type(value.get("db")) is not int
+        or value["db"] != 15
+        or type(value.get("key_count")) is not int
+        or value["key_count"] != 0
+    ):
+        raise CandidateError(
+            "candidate Redis identity or initial namespace is invalid",
+            stage_code="candidate_services",
+            reason_code="redis_identity_invalid",
+        )
+    return value
+
+
+def _candidate_redis_identity_digest(state: dict[str, Any]) -> str:
+    identity = {key: state[key] for key in ("run_id", "version", "db")}
+    return hashlib.sha256(
+        json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def _candidate_redis_urls(port: int) -> tuple[str, str, str]:
+    if type(port) is not int or port not in _CANDIDATE_REDIS_PORTS:
+        raise CandidateError(
+            "candidate Redis endpoint is outside the fixed service set",
+            stage_code="candidate_services",
+            reason_code="redis_service_endpoint",
+        )
+    return (
+        f"redis://127.0.0.1:{port}/15",
+        f"redis://127.0.0.1:{port}/14",
+        f"redis://127.0.0.1:{port}/13",
+    )
+
+
+def _candidate_fixture_redis_identity_digest(path: Path) -> str:
+    try:
+        fixture = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise CandidateError(
+            "candidate Redis cleanup identity is unavailable",
+            stage_code="candidate_report",
+            reason_code="report_invalid",
+        ) from exc
+    digest = fixture.get("redis_identity_digest") if isinstance(fixture, dict) else None
+    if not isinstance(digest, str) or not HEX_RE.fullmatch(digest):
+        raise CandidateError(
+            "candidate Redis cleanup identity is invalid",
+            stage_code="candidate_report",
+            reason_code="report_invalid",
+        )
+    return digest
 
 
 _DATABASE_STATE_SCRIPT = r'''
@@ -2378,11 +2571,13 @@ def run_acceptance(
     args: argparse.Namespace,
     *,
     migration_mode: str = "upgrade",
+    redis_port: int = 6379,
     expected_schema_head: str | None = None,
     database_binding: dict[str, str] | None = None,
     receipt_output_override: Path | None = None,
 ) -> dict[str, Any]:
     _validate_candidate_acceptance_ci_identity(args)
+    expected_redis_port = 6380 if migration_mode == "preserve" else 6379
     if migration_mode not in {"upgrade", "preserve"} or (
         migration_mode == "preserve" and (
             args.role != "baseline"
@@ -2390,9 +2585,9 @@ def run_acceptance(
             or database_binding is None
             or receipt_output_override is None
         )
-    ):
+    ) or type(redis_port) is not int or redis_port != expected_redis_port:
         raise CandidateError(
-            "candidate acceptance migration mode is invalid",
+            "candidate acceptance mode or Redis endpoint is invalid",
             stage_code="runner_identity",
             reason_code="identity_mismatch",
         )
@@ -2551,7 +2746,7 @@ def run_acceptance(
 
     test_password = "candidate-ci-only-password"
     db_url = _candidate_test_database_url(test_password)
-    redis_url = "redis://127.0.0.1:6379/15"
+    redis_url, redis_broker_url, redis_result_backend_url = _candidate_redis_urls(redis_port)
     run_id = f"{args.github_run_id}-{args.github_run_attempt}"
     chromium_sandbox_runtime_token = secrets.token_hex(16)
     fixture_dir = root / "public-fixture"
@@ -2569,8 +2764,8 @@ def run_acceptance(
         "PLATFORM_ENVIRONMENT": "test", "PLATFORM_LOG_LEVEL": "WARNING",
         "PLATFORM_DATABASE_URL": db_url, "PLATFORM_DB_SCHEMA": "platform",
         "PLATFORM_REDIS_URL": redis_url,
-        "PLATFORM_CELERY_BROKER_URL": "redis://127.0.0.1:6379/14",
-        "PLATFORM_CELERY_RESULT_BACKEND": "redis://127.0.0.1:6379/13",
+        "PLATFORM_CELERY_BROKER_URL": redis_broker_url,
+        "PLATFORM_CELERY_RESULT_BACKEND": redis_result_backend_url,
         "PLATFORM_WEB_ORIGIN": ORIGIN, "PLATFORM_COOKIE_SECURE": "true",
         "PLATFORM_SECRET_KEY": secrets.token_urlsafe(48),
         "PLATFORM_SESSION_COOKIE_NAME": "__Host-platform_candidate_session",
@@ -2676,7 +2871,7 @@ def run_acceptance(
             bound_database_oid = state["database_oid"]
             bound_database_sha256 = _database_state_binding(state, database_binding)
         current_stage = "candidate_services"
-        worker_env = _candidate_task_worker_env(child_env)
+        worker_env = _candidate_task_worker_env(child_env, redis_port=redis_port)
         api = subprocess.Popen([str(candidate / "tools" / "platform_run_api.sh")], cwd=candidate,
                                env=child_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                start_new_session=True)
@@ -2753,6 +2948,7 @@ def run_acceptance(
         report, report_digest = _validate_report(report_path, source_sha=args.expected_source_sha,
                                                  release_slug=args.release_slug, run_id=run_id,
                                                  fixture_receipt=receipt_path, session_file=session_path)
+        redis_identity_digest = _candidate_fixture_redis_identity_digest(receipt_path)
         public_manifest_digest = _sha(manifest_path)
         if database_binding is not None:
             final_state = _candidate_database_state(venv / "bin" / "python", cwd=candidate, env=child_env)
@@ -2914,6 +3110,7 @@ def run_acceptance(
         "database_binding_sha256": bound_database_sha256,
         "journey_report_sha256": report_digest,
         "cleanup_receipt_sha256": receipt["cleanup_receipt_sha256"],
+        "redis_identity_digest": redis_identity_digest,
     }
 
 
@@ -2999,6 +3196,7 @@ def run_baseline_runtime_compatibility(args: argparse.Namespace) -> None:
             stage_code="database_migration",
             reason_code="migration_head_mismatch",
         )
+    _validate_candidate_redis_services()
     runtime_root: Path | None = None
     runtime_root_identity: tuple[int, int, int] | None = None
     try:
@@ -3084,18 +3282,8 @@ def run_baseline_runtime_compatibility(args: argparse.Namespace) -> None:
                 stage_code="database_migration",
                 reason_code="migration_head_mismatch",
             )
-        first = run_acceptance(args, database_binding=binding_context)
-        baseline_head = first["source_head"]
-        baseline_database_oid = first["database_oid"]
-        baseline_binding_sha256 = first["database_binding_sha256"]
-        if not isinstance(baseline_head, str) or baseline_head != inventory_baseline_head:
-            raise CandidateError(
-                "baseline Alembic source head differs from its authenticated archive inventory",
-                stage_code="database_migration",
-                reason_code="migration_head_mismatch",
-            )
-        baseline_receipt_sha256 = _sha(args.receipt_output)
         db_url = _candidate_test_database_url("candidate-ci-only-password")
+        redis_url, broker_url, result_backend_url = _candidate_redis_urls(6379)
         migration_env = {
             **setup_env,
             "PATH": f"{candidate_venv / 'bin'}:{setup_env['PATH']}",
@@ -3109,11 +3297,56 @@ def run_baseline_runtime_compatibility(args: argparse.Namespace) -> None:
             "PLATFORM_LOG_LEVEL": "WARNING",
             "PLATFORM_DATABASE_URL": db_url,
             "PLATFORM_DB_SCHEMA": "platform",
-            "PLATFORM_REDIS_URL": "redis://127.0.0.1:6379/15",
-            "PLATFORM_CELERY_BROKER_URL": "redis://127.0.0.1:6379/14",
-            "PLATFORM_CELERY_RESULT_BACKEND": "redis://127.0.0.1:6379/13",
+            "PLATFORM_REDIS_URL": redis_url,
+            "PLATFORM_CELERY_BROKER_URL": broker_url,
+            "PLATFORM_CELERY_RESULT_BACKEND": result_backend_url,
             "PLATFORM_SECRET_KEY": secrets.token_urlsafe(48),
         }
+        baseline_redis_state = _candidate_redis_state(
+            candidate_venv / "bin" / "python", cwd=candidate, env=migration_env,
+        )
+        post_migration_redis_url, post_migration_broker_url, post_migration_result_backend_url = (
+            _candidate_redis_urls(6380)
+        )
+        post_migration_redis_state = _candidate_redis_state(
+            candidate_venv / "bin" / "python",
+            cwd=candidate,
+            env={
+                **migration_env,
+                "PLATFORM_REDIS_URL": post_migration_redis_url,
+                "PLATFORM_CELERY_BROKER_URL": post_migration_broker_url,
+                "PLATFORM_CELERY_RESULT_BACKEND": post_migration_result_backend_url,
+            },
+        )
+        if baseline_redis_state["run_id"] == post_migration_redis_state["run_id"]:
+            raise CandidateError(
+                "candidate Redis services do not have distinct server identities",
+                stage_code="candidate_services",
+                reason_code="redis_identity_invalid",
+            )
+        baseline_redis_identity_digest = _candidate_redis_identity_digest(baseline_redis_state)
+        post_migration_redis_identity_digest = _candidate_redis_identity_digest(post_migration_redis_state)
+        first = run_acceptance(
+            args,
+            redis_port=6379,
+            database_binding=binding_context,
+        )
+        if first.get("redis_identity_digest") != baseline_redis_identity_digest:
+            raise CandidateError(
+                "baseline acceptance Redis identity differs from its job service",
+                stage_code="candidate_services",
+                reason_code="redis_identity_invalid",
+            )
+        baseline_head = first["source_head"]
+        baseline_database_oid = first["database_oid"]
+        baseline_binding_sha256 = first["database_binding_sha256"]
+        if not isinstance(baseline_head, str) or baseline_head != inventory_baseline_head:
+            raise CandidateError(
+                "baseline Alembic source head differs from its authenticated archive inventory",
+                stage_code="database_migration",
+                reason_code="migration_head_mismatch",
+            )
+        baseline_receipt_sha256 = _sha(args.receipt_output)
         pre_migration_state = _candidate_database_state(
             candidate_venv / "bin" / "python", cwd=candidate, env=migration_env,
         )
@@ -3173,10 +3406,17 @@ def run_baseline_runtime_compatibility(args: argparse.Namespace) -> None:
         second = run_acceptance(
             args,
             migration_mode="preserve",
+            redis_port=6380,
             expected_schema_head=candidate_head,
             database_binding=binding_context,
             receipt_output_override=second_receipt_path,
         )
+        if second.get("redis_identity_digest") != post_migration_redis_identity_digest:
+            raise CandidateError(
+                "post-migration acceptance Redis identity differs from its job service",
+                stage_code="candidate_services",
+                reason_code="redis_identity_invalid",
+            )
         if (
             second["database_oid"] != baseline_database_oid
             or second["database_binding_sha256"] != baseline_binding_sha256

@@ -115,7 +115,7 @@ class CandidateBaselineTests(unittest.TestCase):
             "journey_report_sha256": "2" * 64,
             "cleanup_receipt_sha256": "3" * 64,
             "journeys": list(baseline.REQUIRED_JOURNEYS),
-            "test_counts": {"total": 10, "passed": 10, "failed": 0, "skipped": 0},
+            "test_counts": {"total": 10, "passed": 10, "failed": 0, "skipped": 0, "flaky": 0},
             "checks": {key: "passed" for key in baseline.BASELINE_GATE_CHECKS},
             "database_binding_sha256": runtime["database_binding_sha256"],
             "database_oid": runtime["database_oid"],
@@ -135,6 +135,8 @@ class CandidateBaselineTests(unittest.TestCase):
             proof = json.loads(raw)
             self.assertEqual(hashlib.sha256(raw).hexdigest(), digest)
             self.assertEqual(proof["kind"], "platform-candidate-baseline-compatibility")
+            self.assertEqual(proof["schema_version"], 1)
+            self.assertNotIn("runtime", proof)
             self.assertEqual(proof["baseline"]["run_id"], "123")
             self.assertEqual(proof["candidate"]["run_id"], "456")
             self.assertEqual(proof["alembic"]["baseline_head"], "revision_0002")
@@ -204,6 +206,39 @@ class CandidateBaselineTests(unittest.TestCase):
                         baseline_receipt=baseline_gate_receipt,
                         baseline_receipt_sha256=malformed["runtime"]["baseline_acceptance_receipt_sha256"],
                     )
+
+    def test_baseline_gate_counts_require_zero_flaky_and_exact_five_keys(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            args = self._args(root, candidate_revisions={
+                "revision_0001": "revision = 'revision_0001'\ndown_revision = None\n",
+                "revision_0002": "revision = 'revision_0002'\ndown_revision = 'revision_0001'\n",
+                "revision_0003": "revision = 'revision_0003'\ndown_revision = 'revision_0002'\n",
+            })
+            self._runtime_proof(root, args)
+            baseline.run(args)
+            gate = json.loads(args.baseline_gate_receipt.read_bytes())
+            runtime = json.loads(args.runtime_proof_file.read_bytes())
+
+            for counts in (
+                {"total": 10, "passed": 10, "failed": 0, "skipped": 0},
+                {"total": 10, "passed": 10, "failed": 0, "skipped": 0, "flaky": 1},
+                {"total": 10, "passed": 10, "failed": 0, "skipped": 0, "flaky": False},
+            ):
+                invalid_gate = dict(gate)
+                invalid_gate["test_counts"] = counts
+                raw = (json.dumps(invalid_gate, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+                args.baseline_gate_receipt.write_bytes(raw)
+                invalid_runtime = dict(runtime)
+                invalid_runtime["baseline_acceptance_receipt_sha256"] = hashlib.sha256(raw).hexdigest()
+                args.runtime_proof_file.write_bytes(
+                    (json.dumps(invalid_runtime, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+                )
+
+                with self.subTest(counts=counts), self.assertRaisesRegex(
+                    baseline.BaselineError, "exact pre-migration baseline receipt"
+                ):
+                    baseline.run(args)
 
     def test_one_direct_child_without_runtime_proof_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

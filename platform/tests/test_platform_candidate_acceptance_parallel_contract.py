@@ -350,14 +350,17 @@ class CandidateAcceptanceParallelWorkflowTests(unittest.TestCase):
     def test_target_and_baseline_consume_the_same_handoff_independently(self) -> None:
         target = self.jobs["target-candidate-acceptance"]
         baseline = self.jobs["baseline-candidate-acceptance"]
-        for role, job, other in (
-            ("target", target, "baseline-candidate-acceptance"),
-            ("baseline", baseline, "target-candidate-acceptance"),
+        for role, job, other, expected_services in (
+            ("target", target, "baseline-candidate-acceptance", {"postgres", "redis"}),
+            (
+                "baseline", baseline, "target-candidate-acceptance",
+                {"postgres", "redis_baseline", "redis_post_migration"},
+            ),
         ):
             with self.subTest(role=role):
                 self.assertIn("seal-candidate-acceptance-inputs", job["needs"])
                 self.assertNotIn(other, job["needs"])
-                self.assertEqual(set(job["services"]), {"postgres", "redis"})
+                self.assertEqual(set(job["services"]), expected_services)
                 step = self._step(
                     job,
                     f"Authenticate sealed inputs independently for {role} acceptance",

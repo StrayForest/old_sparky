@@ -989,9 +989,17 @@ def _candidate_user_insert_values(
 def _candidate_redis_url() -> str:
     raw = _required_env("PLATFORM_REDIS_URL")
     parsed = urlsplit(raw)
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise FixtureError(
+            "Redis URL is outside the isolated candidate service",
+            reason_code="redis_url_contract",
+        ) from exc
     if (
         parsed.scheme != "redis"
         or parsed.hostname not in {"127.0.0.1", "localhost", "::1"}
+        or port not in {6379, 6380}
         or parsed.path != "/15"
         or parsed.username
         or parsed.password
@@ -1402,6 +1410,7 @@ def finalize_report(receipt_path: Path, report_path: Path, session_path: Path, s
         and report.get("journeys") == expected_journeys
         and isinstance(counts, dict)
         and set(counts) == {"total", "passed", "failed", "skipped", "flaky"}
+        and all(type(value) is int for value in counts.values())
         and counts.get("total") == len(expected_journeys)
         and counts.get("passed") == len(expected_journeys)
         and counts.get("failed") == 0
