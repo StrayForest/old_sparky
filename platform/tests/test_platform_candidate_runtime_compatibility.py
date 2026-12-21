@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from argparse import Namespace
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stderr
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -288,6 +289,107 @@ class CandidateRuntimeCompatibilityDispatchTests(unittest.TestCase):
         finally:
             contender.close()
             active.close()
+
+    def _invoke_gateway_handler(
+        self,
+        connection: mock.Mock,
+        writer: mock.Mock,
+        *,
+        end_headers: mock.Mock | None = None,
+        error_sender: mock.Mock | None = None,
+    ) -> tuple[SimpleNamespace, mock.Mock, str]:
+        error_sender = error_sender or mock.Mock()
+        handler = SimpleNamespace(
+            headers={"Host": "candidate.local.test:8443", "Content-Length": "0"},
+            path="/api/health",
+            command="GET",
+            rfile=io.BytesIO(),
+            wfile=writer,
+            server=SimpleNamespace(api_port=8010, web_port=3000),
+            send_error=error_sender,
+            send_response=mock.Mock(),
+            send_header=mock.Mock(),
+            end_headers=end_headers or mock.Mock(),
+            close_connection=False,
+        )
+        diagnostic = io.StringIO()
+        with (
+            mock.patch.object(acceptance.http.client, "HTTPConnection", return_value=connection),
+            redirect_stderr(diagnostic),
+        ):
+            acceptance.CandidateHandler._handle(handler)
+        return handler, error_sender, diagnostic.getvalue()
+
+    def test_gateway_precommit_upstream_failure_sends_one_502_and_safe_diagnostic(self) -> None:
+        connection = mock.Mock()
+        connection.request.side_effect = OSError("private upstream detail")
+        writer = mock.Mock()
+        writer.closed = False
+
+        handler, error_sender, diagnostic = self._invoke_gateway_handler(connection, writer)
+
+        error_sender.assert_called_once_with(502)
+        self.assertTrue(handler.close_connection)
+        connection.close.assert_called_once_with()
+        self.assertEqual(
+            diagnostic,
+            "candidate-gateway: request_failure phase=upstream_request "
+            "error_class=os_error response_attempted=false\n",
+        )
+        self.assertNotIn("private upstream detail", diagnostic)
+
+    def test_gateway_postcommit_tls_write_failure_closes_without_second_response(self) -> None:
+        for failed_write in ("headers", "body"):
+            with self.subTest(failed_write=failed_write):
+                connection = mock.Mock()
+                response = mock.Mock(status=200, reason="OK")
+                response.read.return_value = b"payload"
+                response.getheaders.return_value = []
+                connection.getresponse.return_value = response
+                writer = mock.Mock()
+                writer.closed = False
+                end_headers = mock.Mock()
+                if failed_write == "headers":
+                    end_headers.side_effect = acceptance.ssl.SSLEOFError("private TLS detail")
+                else:
+                    writer.write.side_effect = acceptance.ssl.SSLEOFError("private TLS detail")
+
+                handler, error_sender, diagnostic = self._invoke_gateway_handler(
+                    connection, writer, end_headers=end_headers
+                )
+
+                error_sender.assert_not_called()
+                self.assertTrue(handler.close_connection)
+                connection.close.assert_called_once_with()
+                self.assertEqual(handler.send_response.call_count, 1)
+                self.assertEqual(
+                    diagnostic,
+                    "candidate-gateway: request_failure "
+                    f"phase=downstream_{failed_write} error_class=tls_eof response_attempted=true\n",
+                )
+                self.assertNotIn("private TLS detail", diagnostic)
+
+    def test_gateway_failed_502_write_is_not_retried(self) -> None:
+        connection = mock.Mock()
+        connection.request.side_effect = OSError("private upstream detail")
+        writer = mock.Mock()
+        writer.closed = False
+        error_sender = mock.Mock(side_effect=OSError("private response detail"))
+
+        handler, error_sender, diagnostic = self._invoke_gateway_handler(
+            connection, writer, error_sender=error_sender
+        )
+
+        error_sender.assert_called_once_with(502)
+        self.assertTrue(handler.close_connection)
+        self.assertEqual(
+            diagnostic,
+            "candidate-gateway: request_failure phase=upstream_request "
+            "error_class=os_error response_attempted=false\n"
+            "candidate-gateway: request_failure phase=downstream_error "
+            "error_class=os_error response_attempted=true\n",
+        )
+        self.assertNotIn("private", diagnostic)
 
     def test_workspace_cleanup_removes_owned_readonly_trees_without_following_links(self) -> None:
         with tempfile.TemporaryDirectory(prefix="candidate-workspace-cleanup-") as temporary:

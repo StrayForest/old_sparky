@@ -1376,39 +1376,61 @@ class CandidateHandler(BaseHTTPRequestHandler):
         return
 
     def _handle(self) -> None:
-        if self.headers.get("Host") != "candidate.local.test:8443":
-            self.send_error(421)
-            return
-        parsed = urlsplit(self.path)
-        if parsed.path == "/_candidate/identity":
-            body = _candidate_identity_payload(
-                self.server.candidate_root, self.server.archive_sha256
-            )
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(body)
-            return
-        upstream_port = self.server.api_port if parsed.path.startswith("/api/") else self.server.web_port
-        connection = http.client.HTTPConnection("127.0.0.1", upstream_port, timeout=30)
-        headers = {key: value for key, value in self.headers.items()
-                   if key.lower() not in {"host", "connection", "content-length", "transfer-encoding"}}
-        headers.update({"Host": "candidate.local.test:8443", "X-Forwarded-Host": "candidate.local.test:8443",
-                        "X-Forwarded-Proto": "https", "X-Forwarded-For": "127.0.0.1"})
+        response_attempted = False
+        phase = "request_validation"
+        connection: http.client.HTTPConnection | None = None
+
+        def send_error_once(status: int) -> None:
+            nonlocal response_attempted, phase
+            # Mark the attempt before BaseHTTPRequestHandler writes it. If the
+            # client has gone away, no second HTTP response can be sent safely.
+            response_attempted = True
+            phase = "downstream_error"
+            self.send_error(status)
+
         try:
+            if self.headers.get("Host") != "candidate.local.test:8443":
+                send_error_once(421)
+                return
+            parsed = urlsplit(self.path)
+            if parsed.path == "/_candidate/identity":
+                body = _candidate_identity_payload(
+                    self.server.candidate_root, self.server.archive_sha256
+                )
+                response_attempted = True
+                phase = "downstream_headers"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                phase = "downstream_body"
+                self.wfile.write(body)
+                self.close_connection = True
+                return
+            upstream_port = self.server.api_port if parsed.path.startswith("/api/") else self.server.web_port
+            connection = http.client.HTTPConnection("127.0.0.1", upstream_port, timeout=30)
+            headers = {key: value for key, value in self.headers.items()
+                       if key.lower() not in {"host", "connection", "content-length", "transfer-encoding"}}
+            headers.update({"Host": "candidate.local.test:8443", "X-Forwarded-Host": "candidate.local.test:8443",
+                            "X-Forwarded-Proto": "https", "X-Forwarded-For": "127.0.0.1"})
+            phase = "request_body"
             size = int(self.headers.get("Content-Length", "0"))
             if size < 0 or size > 5_000_000:
-                self.send_error(413)
+                send_error_once(413)
                 return
             body = self.rfile.read(size) if size else None
+            phase = "upstream_request"
             connection.request(self.command, self.path, body=body, headers=headers)
+            phase = "upstream_headers"
             response = connection.getresponse()
+            phase = "upstream_body"
             payload = response.read(16_000_001)
             if len(payload) > 16_000_000:
-                self.send_error(502)
+                send_error_once(502)
                 return
+            response_attempted = True
+            phase = "downstream_headers"
             self.send_response(response.status, response.reason)
             for key, value in response.getheaders():
                 if key.lower() not in {"connection", "transfer-encoding", "content-length", "server", "date"}:
@@ -1416,13 +1438,23 @@ class CandidateHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(payload)))
             self.send_header("Connection", "close")
             self.end_headers()
+            phase = "downstream_body"
             self.wfile.write(payload)
             self.close_connection = True
-        except (OSError, http.client.HTTPException):
-            if not self.wfile.closed:
-                self.send_error(502)
+        except (OSError, http.client.HTTPException) as exc:
+            self.close_connection = True
+            _emit_candidate_gateway_failure(phase, exc, response_attempted=response_attempted)
+            if not response_attempted:
+                try:
+                    send_error_once(502)
+                except (OSError, http.client.HTTPException) as response_exc:
+                    self.close_connection = True
+                    _emit_candidate_gateway_failure(
+                        "downstream_error", response_exc, response_attempted=True
+                    )
         finally:
-            connection.close()
+            if connection is not None:
+                connection.close()
 
     do_GET = _handle
     do_POST = _handle
@@ -1430,6 +1462,51 @@ class CandidateHandler(BaseHTTPRequestHandler):
     do_PUT = _handle
     do_DELETE = _handle
     do_OPTIONS = _handle
+
+
+_CANDIDATE_GATEWAY_PHASES = frozenset({
+    "request_validation",
+    "request_body",
+    "upstream_request",
+    "upstream_headers",
+    "upstream_body",
+    "downstream_headers",
+    "downstream_body",
+    "downstream_error",
+})
+
+
+def _candidate_gateway_error_class(error: BaseException) -> str:
+    if isinstance(error, ssl.SSLEOFError):
+        return "tls_eof"
+    if isinstance(error, ssl.SSLError):
+        return "tls_error"
+    if isinstance(error, BrokenPipeError):
+        return "broken_pipe"
+    if isinstance(error, ConnectionResetError):
+        return "connection_reset"
+    if isinstance(error, http.client.HTTPException):
+        return "http_exception"
+    if isinstance(error, OSError):
+        return "os_error"
+    return "other_error"
+
+
+def _emit_candidate_gateway_failure(
+    phase: str, error: BaseException, *, response_attempted: bool
+) -> None:
+    safe_phase = phase if phase in _CANDIDATE_GATEWAY_PHASES else "request_validation"
+    line = (
+        "candidate-gateway: request_failure "
+        f"phase={safe_phase} error_class={_candidate_gateway_error_class(error)} "
+            f"response_attempted={'true' if response_attempted else 'false'}"
+    )
+    try:
+        print(line, file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        # A broken diagnostic sink must not emit a raw traceback. The browser
+        # still observes an incomplete request, which keeps acceptance failed.
+        pass
 
 
 def _wait_http(url: str, *, timeout: float, env: dict[str, str]) -> None:
