@@ -371,6 +371,12 @@ ORCHESTRATOR_CONTROL_PLANE_TOOL_FILES = frozenset(
         "platform/tests/test_platform_verification_contract.py",
     }
 )
+ORCHESTRATOR_CONTROL_PLANE_CLASSIFIER_COMPANION_FILES = frozenset(
+    {
+        "platform/tools/platform_ci_classifier.py",
+        "platform/tests/test_platform_ci_classifier.py",
+    }
+)
 
 LIVE_QA_RUNTIME_C_FILES = frozenset(
     {
@@ -797,7 +803,26 @@ def _is_orchestrator_control_plane_only(files: Sequence[str]) -> bool:
     )
     has_guidance = any(path in ORCHESTRATOR_CONTROL_PLANE_GUIDANCE_FILES for path in files)
     has_tooling = any(path in ORCHESTRATOR_CONTROL_PLANE_TOOL_FILES for path in files)
-    return bool(
+    classifier_companion_present = any(
+        path in ORCHESTRATOR_CONTROL_PLANE_CLASSIFIER_COMPANION_FILES for path in files
+    )
+    classifier_companion_complete = (
+        classifier_companion_present
+        and ORCHESTRATOR_CONTROL_PLANE_CLASSIFIER_COMPANION_FILES.issubset(files)
+    )
+    standalone_control_plane = bool(
+        has_tooling
+        and all(
+            path in control_plane
+            or path.startswith(DOCS_PREFIX)
+            or (
+                classifier_companion_complete
+                and path in ORCHESTRATOR_CONTROL_PLANE_CLASSIFIER_COMPANION_FILES
+            )
+            for path in files
+        )
+    )
+    paired_candidate_route = bool(
         has_guidance
         and has_tooling
         and all(
@@ -806,6 +831,9 @@ def _is_orchestrator_control_plane_only(files: Sequence[str]) -> bool:
             or path.startswith(DOCS_PREFIX)
             for path in files
         )
+    )
+    return bool(
+        standalone_control_plane or paired_candidate_route
     )
 
 

@@ -325,6 +325,131 @@ class PlatformCiClassifierTests(unittest.TestCase):
         self.assertEqual(mixed_runtime["class"], "full")
         validate_manifest(mixed_runtime, expected_target_sha=self.TARGET_SHA)
 
+        standalone_orchestrator = classify(
+            [
+                "platform/tools/platform_orchestrator_branches.py",
+                "platform/tests/test_platform_orchestrator_branches.py",
+                "platform/docs/agent-orchestration.md",
+                "platform/docs/test-suite-governance.md",
+            ],
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        self.assertEqual(standalone_orchestrator["class"], "full")
+        self.assertEqual(standalone_orchestrator["expected_gates"], list(FULL_GATE_IDS))
+        self.assertEqual(standalone_orchestrator["reason"], CANDIDATE_PACKAGING_REASON)
+        self.assertFalse(standalone_orchestrator["fallback"])
+        self.assertFalse(standalone_orchestrator["runtime_sensitive"])
+        self.assertFalse(standalone_orchestrator["deployable"])
+        validate_manifest(standalone_orchestrator, expected_target_sha=self.TARGET_SHA)
+
+        current_six_path_package = classify(
+            [
+                "platform/tools/platform_orchestrator_branches.py",
+                "platform/tests/test_platform_orchestrator_branches.py",
+                "platform/docs/agent-orchestration.md",
+                "platform/docs/test-suite-governance.md",
+                "platform/tools/platform_ci_classifier.py",
+                "platform/tests/test_platform_ci_classifier.py",
+            ],
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        self.assertEqual(current_six_path_package["class"], "full")
+        self.assertEqual(current_six_path_package["expected_gates"], list(FULL_GATE_IDS))
+        self.assertEqual(current_six_path_package["reason"], CANDIDATE_PACKAGING_REASON)
+        self.assertFalse(current_six_path_package["fallback"])
+        self.assertFalse(current_six_path_package["runtime_sensitive"])
+        self.assertFalse(current_six_path_package["deployable"])
+        validate_manifest(current_six_path_package, expected_target_sha=self.TARGET_SHA)
+
+        cumulative_orchestrator_paths = [
+            ".codex/agents/executor.toml",
+            ".codex/agents/frontend-reviewer.toml",
+            ".codex/agents/orchestrator.toml",
+            ".codex/agents/platform-explorer.toml",
+            ".codex/agents/platform-qa-reviewer.toml",
+            ".codex/agents/release-safety-reviewer.toml",
+            ".codex/config.toml",
+            ".github/workflows/platform-codex-archive-retention-build.yml",
+            ".github/workflows/platform-security.yml",
+            "AGENTS.md",
+            "platform/docs/README.md",
+            "platform/docs/agent-orchestration.md",
+            "platform/docs/agent-routing.json",
+            "platform/docs/agent-token-efficiency.md",
+            "platform/docs/codex-archive-retention.md",
+            "platform/docs/development-guide.md",
+            "platform/docs/documentation-governance.md",
+            "platform/docs/test-suite-governance.md",
+            "platform/tests/test_platform_ci_classifier.py",
+            "platform/tests/test_platform_codex_archive_retention.py",
+            "platform/tests/test_platform_orchestrator.py",
+            "platform/tests/test_platform_orchestrator_branches.py",
+            "platform/tests/test_platform_orchestrator_tasks.py",
+            "platform/tests/test_platform_verification_contract.py",
+            "platform/tools/platform_ci_classifier.py",
+            "platform/tools/platform_docs_check.py",
+            "platform/tools/platform_orchestrator.py",
+            "platform/tools/platform_orchestrator_branches.py",
+            "platform/tools/platform_orchestrator_tasks.py",
+            "platform/tools/platform_test_catalog.py",
+            "platform/tools/platform_verify.py",
+            "platform/tools/platform_verify_contract.py",
+        ]
+        cumulative_orchestrator = classify_cumulative_baseline_paths(
+            cumulative_orchestrator_paths,
+            target_sha=self.TARGET_SHA,
+        )
+        self.assertEqual(cumulative_orchestrator["class"], "full")
+        self.assertEqual(cumulative_orchestrator["expected_gates"], list(FULL_GATE_IDS))
+        self.assertEqual(cumulative_orchestrator["reason"], CANDIDATE_PACKAGING_REASON)
+        self.assertFalse(cumulative_orchestrator["fallback"])
+        self.assertFalse(cumulative_orchestrator["runtime_sensitive"])
+        self.assertFalse(cumulative_orchestrator["deployable"])
+        validate_manifest(cumulative_orchestrator, expected_target_sha=self.TARGET_SHA)
+
+        candidate_plus_orchestrator = classify(
+            [
+                "platform/tools/platform_orchestrator_branches.py",
+                "platform/tools/platform_host_tools_candidate.py",
+            ],
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        self.assertEqual(candidate_plus_orchestrator["class"], "full")
+        self.assertEqual(
+            candidate_plus_orchestrator["reason"],
+            "platform or workflow change requires the full deterministic suite",
+        )
+        self.assertFalse(candidate_plus_orchestrator["fallback"])
+        self.assertTrue(candidate_plus_orchestrator["deployable"])
+        validate_manifest(
+            candidate_plus_orchestrator,
+            expected_target_sha=self.TARGET_SHA,
+            require_deployable=True,
+        )
+
+        app_plus_orchestrator = classify(
+            [
+                "platform/tools/platform_orchestrator_branches.py",
+                "platform/apps/platform_api/app/main.py",
+            ],
+            event="push",
+            target_sha=self.TARGET_SHA,
+            branch="dev",
+        )
+        self.assertTrue(app_plus_orchestrator["deployable"])
+        self.assertFalse(app_plus_orchestrator["fallback"])
+        validate_manifest(
+            app_plus_orchestrator,
+            expected_target_sha=self.TARGET_SHA,
+            require_deployable=True,
+        )
+
         app_with_index = classify(
             ["platform/apps/platform_api/app/main.py", "platform/docs/agent-routing.json"],
             event="push",

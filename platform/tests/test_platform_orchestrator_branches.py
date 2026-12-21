@@ -22,6 +22,7 @@ class OrchestratorBranchTests(unittest.TestCase):
         self.git("remote", "add", "origin", f"https://github.com/{branches.REPOSITORY}.git")
         (self.repo / "base.txt").write_text("base\n", encoding="utf-8")
         self.commit("base")
+        self.initial_base_sha = self.git("rev-parse", "refs/heads/main")
 
     def tearDown(self) -> None:
         self.temporary.cleanup()
@@ -48,14 +49,20 @@ class OrchestratorBranchTests(unittest.TestCase):
         dependents: list[dict[str, object]] | None = None,
         dependencies_complete: bool = True,
         observed_at: datetime | None = None,
+        head_ref: str = "feature",
     ) -> dict[str, object]:
         merged = state == "merged"
         captured_at = observed_at or datetime.now(timezone.utc)
         return {
-            "schema": 1,
+            "schema": 2,
             "source": "gh-api-read-only-snapshot",
             "repository": branches.REPOSITORY,
             "observed_at": captured_at.isoformat().replace("+00:00", "Z"),
+            "current_base_ref": {
+                "repository": branches.REPOSITORY,
+                "ref": "main",
+                "sha": self.git("rev-parse", "refs/heads/main"),
+            },
             "pull_request": {
                 "number": 42,
                 "url": f"https://github.com/{branches.REPOSITORY}/pull/42",
@@ -65,10 +72,10 @@ class OrchestratorBranchTests(unittest.TestCase):
                 "merge_commit_sha": merge if merged else None,
                 "base_repository": branches.REPOSITORY,
                 "base_ref": "main",
-                "base_sha": self.git("rev-parse", "refs/heads/main"),
+                "base_sha": self.initial_base_sha,
                 "head_repository": branches.REPOSITORY,
-                "head_ref": "feature",
-                "head_sha": self.git("rev-parse", "refs/heads/feature"),
+                "head_ref": head_ref,
+                "head_sha": self.git("rev-parse", f"refs/heads/{head_ref}"),
                 "updated_at": (captured_at - timedelta(seconds=1)).isoformat().replace("+00:00", "Z"),
             },
             "dependent_open_pull_requests": dependents or [],
@@ -78,12 +85,17 @@ class OrchestratorBranchTests(unittest.TestCase):
     def test_ordinary_merge_is_owner_decision_only(self) -> None:
         self.start_feature()
         self.git("merge", "--no-ff", "feature", "-m", "merge feature")
+        self.git("switch", "main")
+        (self.repo / "dev-advanced.txt").write_text("later base commit\n", encoding="utf-8")
+        self.commit("advance base after PR merge")
         result = branches.audit_branch(
             self.repo, "feature", "main",
             self.evidence("merged", self.git("rev-parse", "refs/heads/main")),
         )
         self.assertEqual(result["classification"], "merged-ordinary-or-ancestor")
         self.assertEqual(result["disposition"], "owner_decision_required")
+        self.assertEqual(result["github_historical_base_sha"], self.initial_base_sha)
+        self.assertEqual(result["github_current_base_sha"], self.git("rev-parse", "main"))
         self.assertEqual(result["actions"], [])
 
     def test_exact_fetched_origin_base_ref_is_bound_without_fetching(self) -> None:
@@ -111,7 +123,12 @@ class OrchestratorBranchTests(unittest.TestCase):
         self.start_feature()
         self.git("merge", "--squash", "feature")
         self.commit("squash feature")
-        result = branches.audit_branch(self.repo, "feature", "main")
+        result = branches.audit_branch(
+            self.repo,
+            "feature",
+            "main",
+            self.evidence("merged", self.git("rev-parse", "refs/heads/main")),
+        )
         self.assertEqual(result["classification"], "integrated-squash-or-rebase")
         self.assertEqual(result["disposition"], "review")
 
@@ -124,7 +141,16 @@ class OrchestratorBranchTests(unittest.TestCase):
         self.git("rebase", "main")
         self.git("switch", "main")
         self.git("merge", "--ff-only", "feature")
-        result = branches.audit_branch(self.repo, "feature-stale", "main")
+        result = branches.audit_branch(
+            self.repo,
+            "feature-stale",
+            "main",
+            self.evidence(
+                "merged",
+                self.git("rev-parse", "refs/heads/main"),
+                head_ref="feature-stale",
+            ),
+        )
         self.assertEqual(result["classification"], "integrated-squash-or-rebase")
         self.assertEqual(result["disposition"], "review")
 
@@ -151,7 +177,7 @@ class OrchestratorBranchTests(unittest.TestCase):
         }
         result = branches.audit_branch(
             self.repo, "feature", "main",
-            self.evidence("merged", self.git("rev-parse", "refs/heads/feature"), dependents=[dependent]),
+            self.evidence("open", dependents=[dependent]),
         )
         self.assertEqual(result["classification"], "new-or-unintegrated-commits")
         self.assertEqual(result["disposition"], "retain")
@@ -191,22 +217,62 @@ class OrchestratorBranchTests(unittest.TestCase):
 
     def test_stale_mismatched_and_incomplete_github_evidence_cannot_claim_integration(self) -> None:
         self.start_feature()
+        self.git("merge", "--no-ff", "feature", "-m", "merge feature")
+        merged_head = self.git("rev-parse", "refs/heads/main")
         stale = self.evidence(
-            "merged", self.git("rev-parse", "refs/heads/feature"),
+            "merged", merged_head,
             observed_at=datetime.now(timezone.utc) - timedelta(minutes=10),
         )
         stale_result = branches.audit_branch(self.repo, "feature", "main", stale)
         self.assertEqual(stale_result["evidence_status"], "stale")
         self.assertNotEqual(stale_result["disposition"], "owner_decision_required")
 
-        mismatch = self.evidence("merged", self.git("rev-parse", "refs/heads/feature"))
+        mismatch = self.evidence("merged", merged_head)
         mismatch["pull_request"]["head_sha"] = "b" * 40
         mismatch_result = branches.audit_branch(self.repo, "feature", "main", mismatch)
         self.assertEqual(mismatch_result["evidence_status"], "stale_or_mismatched")
         self.assertNotEqual(mismatch_result["disposition"], "owner_decision_required")
 
+        wrong_current_ref = self.evidence("merged", merged_head)
+        wrong_current_ref["current_base_ref"]["sha"] = "c" * 40
+        wrong_current_result = branches.audit_branch(
+            self.repo, "feature", "main", wrong_current_ref
+        )
+        self.assertEqual(wrong_current_result["evidence_status"], "stale_or_mismatched")
+        self.assertNotEqual(wrong_current_result["disposition"], "owner_decision_required")
+
+        wrong_current_ref_name = self.evidence(
+            "merged", merged_head
+        )
+        wrong_current_ref_name["current_base_ref"]["ref"] = "release"
+        wrong_current_name_result = branches.audit_branch(
+            self.repo, "feature", "main", wrong_current_ref_name
+        )
+        self.assertEqual(wrong_current_name_result["evidence_status"], "stale_or_mismatched")
+        self.assertNotEqual(wrong_current_name_result["disposition"], "owner_decision_required")
+
+        unrelated_base = self.git(
+            "commit-tree", self.git("rev-parse", "main^{tree}"), "-m", "unrelated base"
+        )
+        unrelated_historical_base = self.evidence(
+            "merged", merged_head
+        )
+        unrelated_historical_base["pull_request"]["base_sha"] = unrelated_base
+        unrelated_result = branches.audit_branch(
+            self.repo, "feature", "main", unrelated_historical_base
+        )
+        self.assertEqual(unrelated_result["evidence_status"], "stale_or_mismatched")
+        self.assertNotEqual(unrelated_result["disposition"], "owner_decision_required")
+
+        missing_current_ref = self.evidence(
+            "merged", merged_head
+        )
+        del missing_current_ref["current_base_ref"]
+        with self.assertRaisesRegex(branches.BranchAuditError, "structured GitHub snapshot"):
+            branches.audit_branch(self.repo, "feature", "main", missing_current_ref)
+
         incomplete = self.evidence(
-            "merged", self.git("rev-parse", "refs/heads/feature"), dependencies_complete=False
+            "merged", merged_head, dependencies_complete=False
         )
         incomplete_result = branches.audit_branch(self.repo, "feature", "main", incomplete)
         self.assertEqual(incomplete_result["evidence_status"], "incomplete")
@@ -243,8 +309,8 @@ class OrchestratorBranchTests(unittest.TestCase):
         self.start_feature()
         merge = self.git("rev-parse", "refs/heads/feature")
         result = branches.audit_branch(self.repo, "feature", "main", self.evidence("merged", merge))
-        self.assertEqual(result["classification"], "reported-merge-not-in-base")
-        self.assertEqual(result["disposition"], "review")
+        self.assertEqual(result["evidence_status"], "stale_or_mismatched")
+        self.assertNotEqual(result["disposition"], "owner_decision_required")
 
     def test_contract_hook_is_available(self) -> None:
         self.assertEqual(branches.check_contracts(Path(__file__).resolve().parents[2]), [])

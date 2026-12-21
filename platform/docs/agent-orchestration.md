@@ -223,15 +223,22 @@ pr_json="$(gh api "repos/$repo/pulls/$pr_number")"
 open_pages="$(gh api --paginate --slurp "repos/$repo/pulls?state=open&per_page=100")"
 base_ref="$(jq -er .base.ref <<<"$pr_json")"
 git fetch origin "refs/heads/$base_ref:refs/remotes/origin/$base_ref"
+current_base_json="$(gh api "repos/$repo/git/ref/heads/$base_ref")"
 observed_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-jq -n --arg repo "$repo" --arg branch "$branch" \
+jq -n --arg repo "$repo" --arg branch "$branch" --arg base_ref "$base_ref" \
   --arg observed_at "$observed_at" --argjson pr "$pr_json" \
+  --argjson current_base "$current_base_json" \
   --argjson pages "$open_pages" '
   {
-    schema: 1,
+    schema: 2,
     source: "gh-api-read-only-snapshot",
     repository: $repo,
     observed_at: $observed_at,
+    current_base_ref: {
+      repository: $repo,
+      ref: $base_ref,
+      sha: (if $current_base.object.type == "commit" then $current_base.object.sha else "" end)
+    },
     pull_request: {
       number: $pr.number,
       url: $pr.html_url,
@@ -261,17 +268,21 @@ jq -n --arg repo "$repo" --arg branch "$branch" \
     --repo . --branch "$branch" --base "origin/$base_ref" --evidence /dev/stdin
 ```
 
-If either GitHub request or pagination fails, stop and do not claim a complete
+If any GitHub request or pagination fails, stop and do not claim a complete
 snapshot. `dependencies_complete` is the operator's assertion that every open
 PR page was read. The helper validates schema, freshness, repository, branch,
 base and exact SHAs; it cannot prove the snapshot came from GitHub. The helper
-does not fetch or access the network. For `--base origin/<branch>`, it resolves
-only the exact `refs/remotes/origin/<branch>` commit and checks that snapshot's
-base branch and SHA match. The explicit fetch above updates that remote-tracking
-ref without changing a local branch. If fetch fails, or the GitHub snapshot and
-fetched ref have different SHAs, stop and recapture/review; a local `dev` SHA
-alone is not current-base evidence. The helper rejects missing refs and
-revision expressions.
+does not fetch or access the network. Keep the two GitHub base identities
+separate: `.pull_request.base.sha` is the historical base recorded for that PR,
+while `.current_base_ref.sha` is the current target branch ref fetched from the
+GitHub refs API. The historical base must be an ancestor of the merge commit
+and of the current target. The current ref must bind to the exact repo and
+`base_ref`, and its SHA must equal the exact fetched
+`refs/remotes/origin/<branch>` commit. A later dev advance is valid when the
+historical base and merge commit remain in that fetched target history. If the
+GitHub ref changes between capture and fetch, or any ancestry/ref binding fails,
+stop and recapture/review. The helper rejects missing refs and revision
+expressions.
 Output includes those bindings, linked-worktree and active-claim status,
 classification, disposition, reason and an empty action list. Stale, mismatched,
 or incomplete evidence cannot support an integration outcome. Even a matching
