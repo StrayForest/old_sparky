@@ -16,7 +16,11 @@ agent interface; repository routing and the local Git-common-dir registry do
 not create or connect independent chat sessions. Record exact non-overlapping
 claims, real reports and acceptance. The task registry persists across
 worktrees that share the same Git common directory, not across clones or
-machines. Its detailed commands and abort/restore behavior live in the
+machines. Before claiming work, compare the exact checkout against its agreed
+base and inspect the instruction chain with the context command in the
+[agent orchestration procedure](agent-orchestration.md). When a fresh session
+is needed, confirm its reported instruction sources against that on-disk
+chain. Its detailed commands and abort/restore behavior live in the
 [agent orchestration procedure](agent-orchestration.md).
 
 - Reuse the supplied checkout and task branch. Use `/root/old_sparky` as the

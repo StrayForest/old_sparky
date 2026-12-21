@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import contextlib
 from datetime import datetime, timedelta, timezone
+import io
 import json
 import tempfile
 from pathlib import Path
 import subprocess
 import unittest
+from unittest import mock
 
 from tools import platform_orchestrator_branches as branches
 from tools import platform_orchestrator_tasks as tasks
@@ -314,6 +317,145 @@ class OrchestratorBranchTests(unittest.TestCase):
 
     def test_contract_hook_is_available(self) -> None:
         self.assertEqual(branches.check_contracts(Path(__file__).resolve().parents[2]), [])
+
+    def _inventory_fixture(self, *, open_page: list[dict[str, object]] | None = None):
+        self.start_feature()
+        self.git("merge", "--no-ff", "feature", "-m", "merge feature")
+        base_sha = self.git("rev-parse", "refs/heads/main")
+        head_sha = self.git("rev-parse", "refs/heads/feature")
+        self.git("update-ref", "refs/remotes/origin/main", base_sha)
+        self.git("update-ref", "refs/remotes/origin/feature", head_sha)
+        now = datetime.now(timezone.utc)
+        pr = {
+            "number": 42,
+            "state": "closed",
+            "merged_at": (now - timedelta(seconds=2)).isoformat().replace("+00:00", "Z"),
+            "updated_at": (now - timedelta(seconds=1)).isoformat().replace("+00:00", "Z"),
+            "merge_commit_sha": base_sha,
+            "base": {"repo": {"full_name": branches.REPOSITORY}, "ref": "main", "sha": self.initial_base_sha},
+            "head": {"repo": {"full_name": branches.REPOSITORY}, "ref": "feature", "sha": head_sha},
+        }
+        def gh(endpoint: str, *, deadline: float | None = None):
+            if endpoint == f"repos/{branches.REPOSITORY}":
+                return {"default_branch": "main"}
+            if "/git/ref/heads/main" in endpoint:
+                return {"object": {"type": "commit", "sha": base_sha}}
+            if "/branches?per_page=100" in endpoint:
+                return [{"name": "feature", "protected": False, "commit": {"sha": head_sha}}]
+            if "state=closed" in endpoint:
+                return [pr]
+            if "state=open" in endpoint:
+                return open_page or []
+            raise AssertionError("unexpected GitHub endpoint")
+        return gh
+
+    def test_inventory_lists_only_assessor_accepted_merged_pr_without_fetch(self) -> None:
+        gh = self._inventory_fixture()
+        with mock.patch.object(branches, "_github_json", side_effect=gh) as api, \
+             mock.patch.object(branches, "_git", wraps=branches._git) as git:
+            result = branches._inventory(self.repo, "main", 30, 3)
+        self.assertEqual(result["status"], "complete")
+        self.assertEqual(result["candidates"][0]["pull_request_number"], 42)
+        self.assertEqual(result["candidates"][0]["disposition"], "owner_decision_required")
+        self.assertFalse(any("fetch" in call.args for call in git.call_args_list))
+        self.assertEqual(api.call_count, 5)
+
+    def test_inventory_open_dependency_retains_candidate(self) -> None:
+        dependency = {
+            "number": 43,
+            "base": {"repo": {"full_name": branches.REPOSITORY}, "ref": "feature", "sha": "a" * 40},
+            "head": {"repo": {"full_name": branches.REPOSITORY}, "ref": "next", "sha": "b" * 40},
+        }
+        gh = self._inventory_fixture(open_page=[dependency])
+        with mock.patch.object(branches, "_github_json", side_effect=gh):
+            result = branches._inventory(self.repo, "main", 30, 3)
+        self.assertEqual(result["candidates"], [])
+        self.assertEqual(result["status"], "complete")
+        self.assertEqual(result["excluded_count"], 1)
+
+    def test_inventory_incomplete_open_page_has_no_candidates(self) -> None:
+        gh = self._inventory_fixture()
+        original = gh
+        def incomplete(endpoint: str, *, deadline: float | None = None):
+            if "state=open" in endpoint:
+                return [{"malformed": True}] * 100
+            return original(endpoint, deadline=deadline)
+        with mock.patch.object(branches, "_github_json", side_effect=incomplete):
+            result = branches._inventory(self.repo, "main", 30, 1)
+        self.assertIn(result["status"], {"partial", "blocked"})
+        self.assertEqual(result["candidates"], [])
+
+    def test_inventory_base_ref_mismatch_is_blocked_without_fetch(self) -> None:
+        self.git("update-ref", "refs/remotes/origin/main", self.initial_base_sha)
+        def gh(endpoint: str, *, deadline: float | None = None):
+            if endpoint == f"repos/{branches.REPOSITORY}":
+                return {"default_branch": "main"}
+            return {"object": {"type": "commit", "sha": "f" * 40}}
+        with mock.patch.object(
+            branches, "_github_json",
+            side_effect=gh,
+        ):
+            result = branches._inventory(self.repo, "main", 30, 3)
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["candidates"], [])
+        self.assertIn("fetch origin explicitly", result["reason"])
+
+    def test_inventory_protected_branch_is_not_candidate(self) -> None:
+        gh = self._inventory_fixture()
+        def protected(endpoint: str, *, deadline: float | None = None):
+            value = gh(endpoint, deadline=deadline)
+            if "/branches?per_page=100" in endpoint:
+                value[0]["protected"] = True
+            return value
+        with mock.patch.object(branches, "_github_json", side_effect=protected):
+            result = branches._inventory(self.repo, "main", 30, 3)
+        self.assertEqual(result["candidates"], [])
+        self.assertEqual(result["status"], "complete")
+        self.assertEqual(result["excluded_count"], 1)
+
+    def test_inventory_live_head_mismatch_is_not_candidate(self) -> None:
+        gh = self._inventory_fixture()
+        def changed_remote_head(endpoint: str, *, deadline: float | None = None):
+            value = gh(endpoint, deadline=deadline)
+            if "/branches?per_page=100" in endpoint:
+                value[0]["commit"]["sha"] = "c" * 40
+            return value
+        with mock.patch.object(branches, "_github_json", side_effect=changed_remote_head):
+            result = branches._inventory(self.repo, "main", 30, 3)
+        self.assertEqual(result["candidates"], [])
+        self.assertEqual(result["blocked_count"], 1)
+
+    def test_inventory_unavailable_live_branch_is_blocked(self) -> None:
+        gh = self._inventory_fixture()
+        def unavailable(endpoint: str, *, deadline: float | None = None):
+            if "/branches?per_page=100" in endpoint:
+                raise branches.BranchAuditError("GitHub read unavailable")
+            return gh(endpoint, deadline=deadline)
+        with mock.patch.object(branches, "_github_json", side_effect=unavailable):
+            result = branches._inventory(self.repo, "main", 30, 3)
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["candidates"], [])
+        self.assertEqual(result["blocked_count"], 1)
+
+    def test_inventory_rejects_unsafe_base_and_bounds(self) -> None:
+        with self.assertRaisesRegex(branches.BranchAuditError, "base branch name is invalid"):
+            branches._inventory(self.repo, "main;touch", 30, 3)
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            result = branches.main(["--inventory", "--base", "main", "--limit", "101"])
+        self.assertEqual(result, 2)
+        self.assertIn("limit must be", errors.getvalue())
+
+    def test_github_reads_pin_host_hide_stderr_and_set_timeout(self) -> None:
+        completed = subprocess.CompletedProcess(
+            args=[], returncode=0, stdout='{"default_branch":"main"}', stderr="private diagnostic",
+        )
+        with mock.patch.object(branches.subprocess, "run", return_value=completed) as run:
+            self.assertEqual(branches._github_json("repos/StrayForest/old_sparky"), {"default_branch": "main"})
+        args, kwargs = run.call_args
+        self.assertEqual(args[0], ["gh", "api", "--hostname", "github.com", "repos/StrayForest/old_sparky"])
+        self.assertEqual(kwargs["stderr"], subprocess.DEVNULL)
+        self.assertAlmostEqual(kwargs["timeout"], branches.GH_TIMEOUT_SECONDS, places=4)
 
 
 if __name__ == "__main__":

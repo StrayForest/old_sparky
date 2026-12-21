@@ -44,8 +44,20 @@
   claim. `task-status` is exact-ID only. Policy observations and decisions are
   bounded records and manual planning hints; they do not start sessions or
   mutate project configuration.
+  For a complex direction, start a configured orchestrator-role lead when the
+  supported interface can create nested sessions and there are slots for both
+  that lead and at least one executor. The lead decomposes and integrates its
+  direction; executors own leaves and never delegate. If nesting is unavailable
+  or those slots do not exist, the primary coordinates the leaves directly and
+  queues excess work without waiting on a slot held by a blocked lead.
+  Before a claim, check the exact worktree HEAD against its agreed base and
+  confirm the actual new session loaded the expected instruction paths. Do not
+  accept a stale or incomplete context as current.
   Delegate implementation, read-only inspection and gate commands to the
-  assigned workers; workers do not spawn agents or re-delegate.
+  assigned workers. The configured lead may use session messaging to receive
+  executor reports, request focused corrections and integrate the direction;
+  executor leaves and reviewers do not spawn agents or re-delegate. The
+  primary remains responsible for final review.
   See [`platform/docs/agent-orchestration.md`](platform/docs/agent-orchestration.md).
 - Preserve unrelated dirty files and never commit secrets, `.env*` files,
   tokens, passwords, cookies, private reports or live personal data.

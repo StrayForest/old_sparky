@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import shutil
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -84,6 +85,170 @@ def write_fixture(root: Path) -> None:
 
 
 class PlatformOrchestratorTests(unittest.TestCase):
+    def test_instruction_budget_is_per_ancestor_chain_and_honors_override(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            write_fixture(root)
+            (root / "AGENTS.md").write_bytes(b"r" * 10000)
+            (root / "platform/AGENTS.md").write_bytes(b"p" * 5000)
+            app = root / "platform/apps/new_module"
+            app.mkdir(parents=True)
+            (app / "AGENTS.md").write_bytes(b"a" * 7000)
+            other = root / "platform/apps/other"
+            other.mkdir()
+            (other / "AGENTS.md").write_bytes(b"b" * 7000)
+
+            route = orchestrator.route_paths(root, [
+                "platform/apps/new_module/source.py",
+                "platform/apps/other/source.py",
+            ])
+            self.assertEqual(
+                [item["total_bytes"] for item in route["instruction_context"]],
+                [22004, 22004],
+            )
+            self.assertTrue(all(item["status"] == "within_limit" for item in route["instruction_context"]))
+            self.assertNotEqual(route["status"], "instruction_context_truncated")
+            self.assertEqual(len(route["ready_paths"]), 2)
+            self.assertEqual(route["blocked_paths"], [])
+
+            (app / "AGENTS.md").write_bytes(b"a" * 18000)
+            route = orchestrator.route_paths(root, ["platform/apps/new_module/source.py"])
+            self.assertEqual(route["instruction_context"][0]["total_bytes"], 33004)
+            self.assertEqual(route["status"], "instruction_context_truncated")
+            self.assertTrue(route["owner_review_required"])
+            self.assertFalse(route["ready_to_assign"])
+            self.assertEqual(route["blocked_paths"], ["platform/apps/new_module/source.py"])
+            config = root / ".codex/config.toml"
+            config.write_text(
+                config.read_text(encoding="utf-8").replace(
+                    "[agents]", "project_doc_max_bytes = 40000\n\n[agents]", 1
+                ),
+                encoding="utf-8",
+            )
+            (app / "AGENTS.override.md").write_bytes(b"o" * 5000)
+            route = orchestrator.route_paths(root, ["platform/apps/new_module/source.py"])
+            chain = route["instruction_context"][0]
+            self.assertEqual(chain["total_bytes"], 20004)
+            self.assertEqual(chain["limit_bytes"], 40000)
+            self.assertEqual(chain["status"], "within_limit")
+            self.assertIn("platform/apps/new_module/AGENTS.override.md", route["applicable_instructions"])
+            self.assertNotIn("platform/apps/new_module/AGENTS.md", route["applicable_instructions"])
+
+    def test_invalid_project_instruction_limit_fails_contract(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            write_fixture(root)
+            config = root / ".codex/config.toml"
+            config.write_text(
+                config.read_text(encoding="utf-8").replace(
+                    "[agents]", "project_doc_max_bytes = 0\n\n[agents]", 1
+                ),
+                encoding="utf-8",
+            )
+            self.assertTrue(any("project_doc_max_bytes must be a positive integer" in issue
+                                for issue in orchestrator.check_contracts(root)))
+
+    def test_instruction_budget_inventory_finds_tracked_agents_outside_known_trees(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            write_fixture(root)
+            nested = root / "new_area/deeper/AGENTS.md"
+            nested.parent.mkdir(parents=True)
+            nested.write_bytes(b"x" * 33000)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            subprocess.run(["git", "-C", str(root), "add", "."], check=True)
+            issues = orchestrator._instruction_budget_issues(root)
+            self.assertTrue(any("new_area/deeper/AGENTS.md" in issue for issue in issues))
+
+    def test_instruction_link_contract_checks_role_and_agents_local_links(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            write_fixture(root)
+            agents = root / "AGENTS.md"
+            agents.write_text(agents.read_text(encoding="utf-8") + "\n[missing](missing-guide.md)\n", encoding="utf-8")
+            role = root / ".codex/agents/executor.toml"
+            role.write_text(
+                role.read_text(encoding="utf-8").replace(
+                    "Own only the paths; Preserve unrelated edits;",
+                    "Own only the paths; [missing](missing-role.md) Preserve unrelated edits;",
+                ),
+                encoding="utf-8",
+            )
+            issues = orchestrator._instruction_link_issues(root)
+            self.assertTrue(any("missing-guide.md" in issue for issue in issues))
+            self.assertTrue(any("missing-role.md" in issue for issue in issues))
+
+    def test_context_diagnostic_reports_ref_state_and_unknown_without_git(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            write_fixture(root)
+            with patch("pathlib.Path.cwd", return_value=root):
+                code, report = orchestrator.context_diagnostic(root, "origin/dev", [])
+            self.assertNotEqual(code, 0)
+            self.assertIn("checkout status: unknown", report)
+            self.assertIn("instruction chain .: within-limit", report)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            subprocess.run(["git", "-C", str(root), "add", "."], check=True)
+            subprocess.run([
+                "git", "-C", str(root), "-c", "user.name=Fixture", "-c",
+                "user.email=fixture@example.invalid", "commit", "-qm", "fixture",
+            ], check=True)
+            head = subprocess.run(
+                ["git", "-C", str(root), "rev-parse", "HEAD"], check=True,
+                stdout=subprocess.PIPE, text=True,
+            ).stdout.strip()
+            subprocess.run(["git", "-C", str(root), "branch", "fixture-base", head], check=True)
+            with patch("pathlib.Path.cwd", return_value=root):
+                code, report = orchestrator.context_diagnostic(root, "fixture-base", [])
+            self.assertEqual(code, 0)
+            self.assertIn("checkout status: equal", report)
+            self.assertIn("instructions status: discovered on disk; active session load is not observable", report)
+            self.assertIn("instruction chain .: within-limit", report)
+            with patch("pathlib.Path.cwd", return_value=root):
+                code, report = orchestrator.context_diagnostic(root, "--upload-pack=bad", [])
+            self.assertNotEqual(code, 0)
+            self.assertIn("checkout status: unknown", report)
+
+    def test_context_freshness_distinguishes_contains_behind_and_diverged(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            (root / "tracked").write_text("base\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "tracked"], check=True)
+            subprocess.run([
+                "git", "-C", str(root), "-c", "user.name=Fixture", "-c",
+                "user.email=fixture@example.invalid", "commit", "-qm", "base",
+            ], check=True)
+            base = subprocess.run(
+                ["git", "-C", str(root), "rev-parse", "HEAD"], check=True,
+                stdout=subprocess.PIPE, text=True,
+            ).stdout.strip()
+            subprocess.run(["git", "-C", str(root), "branch", "baseline", base], check=True)
+            (root / "tracked").write_text("ahead\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "tracked"], check=True)
+            subprocess.run([
+                "git", "-C", str(root), "-c", "user.name=Fixture", "-c",
+                "user.email=fixture@example.invalid", "commit", "-qm", "ahead",
+            ], check=True)
+            contains = orchestrator._context_freshness(root, "baseline")
+            self.assertEqual(contains[0], "contains")
+
+            ahead = subprocess.run(
+                ["git", "-C", str(root), "rev-parse", "HEAD"], check=True,
+                stdout=subprocess.PIPE, text=True,
+            ).stdout.strip()
+            subprocess.run(["git", "-C", str(root), "checkout", "-q", "baseline"], check=True)
+            self.assertEqual(orchestrator._context_freshness(root, "missing-ref")[0], "unknown")
+            subprocess.run(["git", "-C", str(root), "branch", "ahead", ahead], check=True)
+            self.assertEqual(orchestrator._context_freshness(root, "ahead")[0], "behind")
+            (root / "tracked").write_text("diverged\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "tracked"], check=True)
+            subprocess.run([
+                "git", "-C", str(root), "-c", "user.name=Fixture", "-c",
+                "user.email=fixture@example.invalid", "commit", "-qm", "diverged",
+            ], check=True)
+            self.assertEqual(orchestrator._context_freshness(root, "ahead")[0], "diverged")
+
     def test_role_config_and_supported_fields_are_checked(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

@@ -13,7 +13,9 @@ import re
 import stat
 import subprocess
 import sys
+import time
 from typing import Any
+from urllib.parse import quote
 
 
 SHA = re.compile(r"^[0-9a-f]{40,64}$")
@@ -21,6 +23,11 @@ BRANCH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$")
 REPOSITORY = "StrayForest/old_sparky"
 EVIDENCE_MAX_AGE_SECONDS = 300
 TASK_REGISTRY_RELATIVE = Path("codex-agent-tasks/registry.json")
+INVENTORY_MAX_LIMIT = 100
+INVENTORY_MAX_PAGES = 10
+GH_TIMEOUT_SECONDS = 20
+GH_INVENTORY_TIMEOUT_SECONDS = 45
+GH_RESPONSE_MAX_BYTES = 16 * 1024 * 1024
 
 
 class BranchAuditError(ValueError):
@@ -217,6 +224,220 @@ def _repository_slug(repo: Path) -> str | None:
         remote,
     )
     return match.group(1) if match else None
+
+
+def _github_json(endpoint: str, *, deadline: float | None = None) -> Any:
+    """Read one bounded GitHub API page through gh without exposing diagnostics."""
+    deadline = deadline if deadline is not None else time.monotonic() + GH_TIMEOUT_SECONDS
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise BranchAuditError("GitHub inventory time budget exhausted")
+    try:
+        result = subprocess.run(
+            ["gh", "api", "--hostname", "github.com", endpoint], check=False, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
+            timeout=min(GH_TIMEOUT_SECONDS, remaining),
+        )
+    except (OSError, UnicodeError, subprocess.TimeoutExpired) as exc:
+        raise BranchAuditError("GitHub read unavailable or timed out") from exc
+    if result.returncode:
+        raise BranchAuditError("GitHub read unavailable")
+    if len(result.stdout.encode("utf-8")) > GH_RESPONSE_MAX_BYTES:
+        raise BranchAuditError("GitHub response exceeds the inventory byte limit")
+    try:
+        value = json.loads(result.stdout)
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise BranchAuditError("GitHub returned malformed JSON") from exc
+    if not isinstance(value, (dict, list)):
+        raise BranchAuditError("GitHub returned an unsupported response")
+    return value
+
+
+def _github_pages(endpoint: str, max_pages: int, *, deadline: float) -> tuple[list[dict[str, Any]], bool]:
+    records: list[dict[str, Any]] = []
+    for page in range(1, max_pages + 1):
+        value = _github_json(f"{endpoint}&page={page}", deadline=deadline)
+        if not isinstance(value, list) or any(not isinstance(item, dict) for item in value):
+            raise BranchAuditError("GitHub pull request page is malformed")
+        records.extend(value)
+        if len(value) < 100:
+            return records, True
+    return records, False
+
+
+def _inventory(repo: Path, base: str, limit: int, max_pages: int) -> dict[str, Any]:
+    """List verified merged-PR candidates without changing local or remote refs."""
+    repo = repo.resolve(strict=True)
+    deadline = time.monotonic() + GH_INVENTORY_TIMEOUT_SECONDS
+    if _repository_slug(repo) != REPOSITORY:
+        raise BranchAuditError("inventory requires the supported GitHub origin")
+    if not BRANCH.fullmatch(base) or base.startswith("-") or ".." in base:
+        raise BranchAuditError("base branch name is invalid")
+    repository_info = _github_json(f"repos/{REPOSITORY}", deadline=deadline)
+    default_branch = repository_info.get("default_branch") if isinstance(repository_info, dict) else None
+    if not isinstance(default_branch, str) or not BRANCH.fullmatch(default_branch):
+        raise BranchAuditError("GitHub default branch is unavailable or malformed")
+    base_sha_value = _github_json(
+        f"repos/{REPOSITORY}/git/ref/heads/{quote(base, safe='')}", deadline=deadline
+    )
+    try:
+        live_base_sha = base_sha_value["object"]["sha"]
+        if base_sha_value["object"].get("type") != "commit" or not SHA.fullmatch(live_base_sha):
+            raise ValueError
+    except (KeyError, TypeError, ValueError):
+        raise BranchAuditError("GitHub base ref is missing or malformed") from None
+
+    local_base_rc, local_base_sha = _git(
+        repo, "rev-parse", "--verify", f"refs/remotes/origin/{base}^{{commit}}", check=False
+    )
+    if local_base_rc or local_base_sha != live_base_sha:
+        return {
+            "schema": 1, "status": "blocked", "base": base, "base_sha": live_base_sha,
+            "examined": 0, "candidates": [], "blocked_count": 1,
+            "reason": "local origin base ref is absent or differs; fetch origin explicitly, then rerun",
+        }
+
+    closed_endpoint = f"repos/{REPOSITORY}/pulls?state=closed&per_page=100&base={quote(base, safe='')}"
+    open_endpoint = f"repos/{REPOSITORY}/pulls?state=open&per_page=100"
+    try:
+        closed, closed_complete = _github_pages(closed_endpoint, max_pages, deadline=deadline)
+        opened, open_complete = _github_pages(open_endpoint, max_pages, deadline=deadline)
+        branch_records, branches_complete = _github_pages(
+            f"repos/{REPOSITORY}/branches?per_page=100", max_pages, deadline=deadline
+        )
+    except BranchAuditError:
+        return {
+            "schema": 1, "status": "blocked", "base": base, "default_branch": default_branch,
+            "base_sha": live_base_sha, "examined": 0, "candidates": [],
+            "blocked_count": 1, "excluded_count": 0, "omitted_count": 0,
+            "closed_pages_complete": False, "open_pages_complete": False,
+            "branches_pages_complete": False,
+            "reason": "GitHub inventory request failed or exceeded its time budget",
+        }
+    live_branches: dict[str, dict[str, Any]] = {}
+    for item in branch_records:
+        name = item.get("name")
+        commit = item.get("commit")
+        if (not isinstance(name, str) or not BRANCH.fullmatch(name)
+                or not isinstance(commit, dict) or not isinstance(commit.get("sha"), str)
+                or not SHA.fullmatch(commit["sha"]) or type(item.get("protected")) is not bool):
+            branches_complete = False
+            continue
+        if name in live_branches:
+            branches_complete = False
+            continue
+        live_branches[name] = {"sha": commit["sha"], "protected": item["protected"]}
+    open_by_branch: dict[str, list[dict[str, Any]]] = {}
+    for pr in opened:
+        try:
+            if pr["base"]["repo"]["full_name"] == REPOSITORY:
+                open_by_branch.setdefault(pr["base"]["ref"], []).append(pr)
+        except (KeyError, TypeError):
+            open_complete = False
+
+    candidates: list[dict[str, Any]] = []
+    blocked_count = 0
+    excluded_count = 0
+    examined = 0
+    for pr in closed:
+        examined += 1
+        try:
+            if pr["base"]["repo"]["full_name"] != REPOSITORY or pr["base"]["ref"] != base:
+                continue
+            if pr.get("state") != "closed":
+                blocked_count += 1
+                continue
+            merged_at = pr["merged_at"]
+            number = pr["number"]
+            head_repo = pr["head"]["repo"]["full_name"] if pr["head"]["repo"] else None
+            branch = pr["head"]["ref"]
+            remote_head_sha = pr["head"]["sha"]
+            merge_sha = pr["merge_commit_sha"]
+            base_sha = pr["base"]["sha"]
+            if merged_at is None:
+                excluded_count += 1
+                continue
+            if (type(number) is not int or number <= 0 or not isinstance(branch, str)
+                    or not BRANCH.fullmatch(branch) or branch.startswith("-") or ".." in branch
+                    or not isinstance(remote_head_sha, str) or not SHA.fullmatch(remote_head_sha)
+                    or not isinstance(merge_sha, str) or not SHA.fullmatch(merge_sha)
+                    or not isinstance(base_sha, str) or not SHA.fullmatch(base_sha)):
+                blocked_count += 1
+                continue
+            if not head_repo or head_repo != REPOSITORY or branch == default_branch:
+                excluded_count += 1
+                continue
+            branch_info = live_branches.get(branch)
+            if branch_info is None:
+                blocked_count += 1
+                continue
+            if branch_info["protected"]:
+                excluded_count += 1
+                continue
+            if branch_info["sha"] != remote_head_sha:
+                blocked_count += 1
+                continue
+            local_rc, local_head = _git(
+                repo, "rev-parse", "--verify", f"refs/remotes/origin/{branch}^{{commit}}", check=False
+            )
+            if local_rc or local_head != remote_head_sha:
+                blocked_count += 1
+                continue
+            if not open_complete:
+                blocked_count += 1
+                continue
+            now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            evidence = {
+                "schema": 2, "source": "gh-api-read-only-snapshot", "repository": REPOSITORY,
+                "observed_at": now,
+                "current_base_ref": {"repository": REPOSITORY, "ref": base, "sha": live_base_sha},
+                "pull_request": {
+                    "number": number, "url": f"https://github.com/{REPOSITORY}/pull/{number}",
+                    "state": "closed", "merged_at": merged_at, "merge_commit_sha": merge_sha,
+                    "base_repository": REPOSITORY, "base_ref": base, "base_sha": base_sha,
+                    "head_repository": head_repo, "head_ref": branch, "head_sha": remote_head_sha,
+                    "updated_at": pr["updated_at"],
+                },
+                "dependent_open_pull_requests": [
+                    {
+                        "number": item["number"],
+                        "url": f"https://github.com/{REPOSITORY}/pull/{item['number']}",
+                        "base_repository": REPOSITORY, "base_ref": branch,
+                        "base_sha": item["base"]["sha"],
+                        "head_repository": (item["head"]["repo"] or {}).get("full_name", ""),
+                        "head_ref": item["head"]["ref"], "head_sha": item["head"]["sha"],
+                    }
+                    for item in open_by_branch.get(branch, [])
+                ],
+                "dependencies_complete": True,
+            }
+            assessed = audit_branch(repo, branch, f"origin/{base}", evidence)
+            if assessed["disposition"] == "owner_decision_required":
+                candidates.append({
+                    "pull_request_number": number, "branch": branch,
+                    "head_sha": remote_head_sha, "classification": assessed["classification"],
+                    "disposition": assessed["disposition"], "reason": assessed["reason"],
+                })
+            elif assessed["disposition"] == "retain":
+                excluded_count += 1
+            else:
+                blocked_count += 1
+        except (KeyError, TypeError, BranchAuditError):
+            blocked_count += 1
+    total_candidates = len(candidates)
+    capped = total_candidates > limit
+    omitted_count = max(0, total_candidates - limit)
+    candidates = candidates[:limit]
+    complete = closed_complete and open_complete and branches_complete and not capped and blocked_count == 0
+    status = "complete" if complete else "blocked" if blocked_count and not candidates else "partial"
+    return {
+        "schema": 1, "status": status,
+        "base": base, "default_branch": default_branch, "base_sha": live_base_sha, "examined": examined,
+        "candidates": candidates, "blocked_count": blocked_count, "excluded_count": excluded_count,
+        "omitted_count": omitted_count, "closed_pages_complete": closed_complete,
+        "open_pages_complete": open_complete, "branches_pages_complete": branches_complete,
+        "reason": None if complete else "bounded or incomplete GitHub inventory; rerun with an explicit larger bound",
+    }
 
 
 def _active_claim_count(repo: Path, branch: str) -> tuple[int | None, str]:
@@ -460,11 +681,26 @@ def check_contracts(repo_root: Path) -> list[str]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, default=Path.cwd())
-    parser.add_argument("--branch", required=True)
-    parser.add_argument("--base", required=True)
+    parser.add_argument("--branch")
+    parser.add_argument("--base")
     parser.add_argument("--evidence", type=Path)
+    parser.add_argument("--inventory", action="store_true")
+    parser.add_argument("--limit", type=int, default=30)
+    parser.add_argument("--max-pages", type=int, default=3)
     args = parser.parse_args(argv)
     try:
+        if args.inventory:
+            if args.branch or args.evidence or not args.base:
+                raise BranchAuditError("inventory requires --base and does not accept --branch or --evidence")
+            if not 1 <= args.limit <= INVENTORY_MAX_LIMIT:
+                raise BranchAuditError(f"inventory limit must be between 1 and {INVENTORY_MAX_LIMIT}")
+            if not 1 <= args.max_pages <= INVENTORY_MAX_PAGES:
+                raise BranchAuditError(f"inventory max-pages must be between 1 and {INVENTORY_MAX_PAGES}")
+            result = _inventory(args.repo, args.base, args.limit, args.max_pages)
+            print(json.dumps(result, sort_keys=True))
+            return 0 if result["status"] == "complete" else 2
+        if not args.branch or not args.base:
+            raise BranchAuditError("single-branch audit requires --branch and --base")
         evidence = None
         if args.evidence:
             try:
