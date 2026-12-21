@@ -15,6 +15,8 @@ from unittest import mock
 
 from tests.test_platform_candidate_deploy_lifecycle import _acceptance_receipt, _json_bytes
 from tests.test_platform_candidate_acceptance_receipt import _opened_install_fixture
+from tools import platform_candidate_baseline as candidate_baseline
+from tools import platform_candidate_acceptance_receipt as candidate_receipt
 from tools import platform_nginx_public_gate as public_gate
 from tools import platform_release_transaction as transaction
 from tools import platform_workflow_input_guard as input_guard
@@ -27,7 +29,14 @@ TOOLS_ROOT = REPO_ROOT / "platform" / "tools"
 class CandidateRollbackLifecycleTests(unittest.TestCase):
     """Exercise typed rollback authority using private temporary release state."""
 
+    SCHEMA_TWO_E_TESTS = frozenset({
+        "test_failed_install_rollback_binds_exact_e_receipt_and_preserves_p_lineage",
+        "test_saved_e_p_compatibility_rejects_database_binding_from_another_runtime",
+        "test_transaction_receipt_schema_two_is_limited_to_explicit_e_baseline_role",
+    })
+
     def setUp(self) -> None:
+        schema2_e = self._testMethodName in self.SCHEMA_TWO_E_TESTS
         self.temp = tempfile.TemporaryDirectory(prefix="candidate-rollback-lifecycle-", dir="/root")
         self.root = Path(self.temp.name)
         self.app = self.root / "platform"
@@ -65,6 +74,15 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
         self.p_archive = self.root / f"{self.p_slug}.tar.gz"
         self.p_archive.write_bytes(b"private synthetic candidate archive")
         self.p_archive_sha = hashlib.sha256(self.p_archive.read_bytes()).hexdigest()
+        self.database_oid = 16384
+        self.postgres_service_id_sha256 = "d" * 64
+        self.database_binding_sha256 = candidate_baseline.compute_database_binding_sha256(
+            workflow_run_id="123", workflow_run_attempt="2",
+            job_id="baseline-candidate-acceptance",
+            postgres_service_id_sha256=self.postgres_service_id_sha256,
+            database_name="platformdb_test", database_schema="platform",
+            database_oid=self.database_oid,
+        )
 
         self.e_release = self._release(self.e_slug, self.e_sha, self.e_archive_sha)
         self.f_release = self._release(self.f_slug, self.f_sha, self.f_archive_sha)
@@ -76,13 +94,27 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
         (self.app / "current").symlink_to(self.e_release)
         (self.app / "previous").symlink_to(self.f_release)
 
+        e_database_binding = (
+            {
+                "database_oid": self.database_oid,
+                "database_binding_sha256": self.database_binding_sha256,
+                "workflow_run_id": "123", "workflow_run_attempt": "2",
+            }
+            if schema2_e else {}
+        )
         self.e_receipt_path, self.e_receipt_sha = self._store_acceptance(
-            self.e_release, self.e_sha, self.e_slug, self.e_archive_sha, "122", "1"
+            self.e_release, self.e_sha, self.e_slug, self.e_archive_sha, "122", "1",
+            **e_database_binding,
+        )
+        p_outer_binding = (
+            {"outer_artifact_id": "9003", "outer_artifact_digest": "sha256:" + "e" * 64}
+            if schema2_e else {}
         )
         self.p_receipt_path, self.p_receipt_sha = self._store_acceptance(
-            self.p_release, self.p_sha, self.p_slug, self.p_archive_sha, "123", "2"
+            self.p_release, self.p_sha, self.p_slug, self.p_archive_sha, "123", "2",
+            **p_outer_binding,
         )
-        self.compatibility_path, self.compatibility_sha = self._store_compatibility()
+        self.compatibility_path, self.compatibility_sha = self._store_compatibility(schema2_e=schema2_e)
         self.state = self.shared / ".release-operation.json"
         self._create_failed_forward_install()
 
@@ -110,9 +142,24 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
 
     def _store_acceptance(
         self, release: Path, source: str, slug: str, artifact: str,
-        run_id: str, attempt: str,
+        run_id: str, attempt: str, *, database_oid: int | None = None,
+        database_binding_sha256: str | None = None,
+        workflow_run_id: str | None = None, workflow_run_attempt: str | None = None,
+        outer_artifact_id: str = "9001",
+        outer_artifact_digest: str = "sha256:" + "c" * 64,
     ) -> tuple[Path, str]:
-        raw = _acceptance_receipt(source, slug, artifact, run_id, attempt)
+        value = json.loads(_acceptance_receipt(source, slug, artifact, run_id, attempt))
+        value["outer_artifact_id"] = outer_artifact_id
+        value["outer_artifact_digest"] = outer_artifact_digest
+        if database_oid is not None or database_binding_sha256 is not None:
+            value.update({
+                "schema_version": 2,
+                "database_oid": database_oid,
+                "database_binding_sha256": database_binding_sha256,
+                "workflow_run_id": workflow_run_id,
+                "workflow_run_attempt": workflow_run_attempt,
+            })
+        raw = _json_bytes(value)
         digest = hashlib.sha256(raw).hexdigest()
         path = self.shared / "candidate-acceptance" / slug / f"{digest}.json"
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -120,39 +167,111 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
         path.chmod(0o600)
         return path, digest
 
-    def _store_compatibility(self) -> tuple[Path, str]:
-        def identity(release: Path, source: str, artifact: str, run: str, attempt: str) -> dict[str, str]:
+    def _store_compatibility(self, *, schema2_e: bool) -> tuple[Path, str]:
+        def identity(
+            release: Path, source: str, artifact: str, run: str, attempt: str,
+            acceptance: dict[str, object],
+        ) -> dict[str, str]:
             raw = (release / "RELEASE.json").read_bytes()
             return {
                 "source_sha": source,
                 "release_slug": release.name,
                 "artifact_sha256": artifact,
                 "release_json_sha256": hashlib.sha256(raw).hexdigest(),
-                "outer_artifact_id": "9001",
-                "outer_artifact_digest": "sha256:" + "c" * 64,
+                "outer_artifact_id": str(acceptance["outer_artifact_id"]),
+                "outer_artifact_digest": str(acceptance["outer_artifact_digest"]),
                 "run_id": run,
                 "run_attempt": attempt,
             }
 
-        value = {
-            "schema_version": 1,
-            "kind": "platform-candidate-baseline-compatibility",
-            "status": "passed",
-            "baseline": identity(self.e_release, self.e_sha, self.e_archive_sha, "122", "1"),
-            "candidate": identity(self.p_release, self.p_sha, self.p_archive_sha, "123", "2"),
-            "alembic": {
-                "baseline_head": "head_a", "candidate_head": "head_a",
-                "baseline_revisions_sha256": "7" * 64,
-                "candidate_revisions_sha256": "7" * 64,
-                "revision_count": 1,
-            },
-            "checks": dict(input_guard.BASELINE_COMPATIBILITY_CHECKS),
-        }
-        raw = _json_bytes(value)
-        input_guard.validate_baseline_compatibility_receipt(
-            value, hashlib.sha256(raw).hexdigest(),
-            baseline_archive=value["baseline"], candidate_archive=value["candidate"],
+        baseline_receipt = json.loads(self.e_receipt_path.read_bytes())
+        candidate_receipt_value = json.loads(self.p_receipt_path.read_bytes())
+        baseline_identity = identity(
+            self.e_release, self.e_sha, self.e_archive_sha, "122", "1", baseline_receipt,
         )
+        candidate_identity = identity(
+            self.p_release, self.p_sha, self.p_archive_sha, "123", "2", candidate_receipt_value,
+        )
+        if not schema2_e:
+            value = {
+                "schema_version": 1,
+                "kind": "platform-candidate-baseline-compatibility",
+                "status": "passed",
+                "baseline": baseline_identity,
+                "candidate": candidate_identity,
+                "alembic": {
+                    "baseline_head": "head_a", "candidate_head": "head_a",
+                    "baseline_revisions_sha256": "7" * 64,
+                    "candidate_revisions_sha256": "7" * 64,
+                    "revision_count": 1,
+                },
+                "checks": dict(input_guard.BASELINE_COMPATIBILITY_CHECKS),
+            }
+        else:
+            runtime = {
+                "schema_version": 1,
+                "kind": "platform-candidate-baseline-runtime-compatibility",
+                "status": "passed",
+                "workflow_run_id": "123",
+                "workflow_run_attempt": "2",
+                "job_id": "baseline-candidate-acceptance",
+                "database_name": "platformdb_test",
+                "database_schema": "platform",
+                "database_oid": self.database_oid,
+                "postgres_service_id_sha256": self.postgres_service_id_sha256,
+                "database_binding_sha256": self.database_binding_sha256,
+                "baseline_acceptance_receipt_sha256": self.e_receipt_sha,
+                "baseline_source_sha": self.e_sha,
+                "baseline_archive_sha256": self.e_archive_sha,
+                "baseline_head": "20261115_0056",
+                "pre_migration_head": "20261115_0056",
+                "candidate_source_sha": self.p_sha,
+                "candidate_archive_sha256": self.p_archive_sha,
+                "candidate_head": "20261220_0057",
+                "post_migration_head": "20261220_0057",
+                "candidate_migration_receipt_sha256": "1" * 64,
+                "post_migration_acceptance_receipt_sha256": self.p_receipt_sha,
+                "journey_report_sha256": "2" * 64,
+                "cleanup_receipt_sha256": "3" * 64,
+                "journeys": list(candidate_receipt.EXPECTED_JOURNEYS),
+                "test_counts": {"total": 10, "passed": 10, "failed": 0, "skipped": 0},
+            }
+            value = {
+                "schema_version": 2,
+                "kind": "platform-candidate-baseline-compatibility",
+                "status": "passed",
+                "baseline": baseline_identity,
+                "candidate": candidate_identity,
+                "alembic": {
+                    "baseline_head": "20261115_0056", "candidate_head": "20261220_0057",
+                    "baseline_revisions_sha256": "7" * 64,
+                    "candidate_revisions_sha256": "8" * 64,
+                    "revision_count": 56,
+                    "candidate_revision_count": 57,
+                    "added_revision": {
+                        "revision": "20261220_0057", "down_revision": ["20261115_0056"],
+                        "path": "alembic/versions/20261220_0057_tournament_participation_bans_and_audit_actor_kind.py",
+                        "sha256": "9" * 64,
+                    },
+                },
+                "runtime_proof_sha256": hashlib.sha256(_json_bytes(runtime)).hexdigest(),
+                "runtime": runtime,
+                "checks": dict(candidate_receipt.COMPATIBILITY_V2_CHECKS),
+            }
+        raw = _json_bytes(value)
+        if schema2_e:
+            input_guard.validate_baseline_compatibility_receipt(
+                value, hashlib.sha256(raw).hexdigest(),
+                baseline_archive=value["baseline"], candidate_archive=value["candidate"],
+                baseline_acceptance_receipt=baseline_receipt,
+                baseline_acceptance_receipt_sha256=self.e_receipt_sha,
+                candidate_acceptance_receipt=candidate_receipt_value,
+            )
+        else:
+            input_guard.validate_baseline_compatibility_receipt(
+                value, hashlib.sha256(raw).hexdigest(),
+                baseline_archive=value["baseline"], candidate_archive=value["candidate"],
+            )
         digest = hashlib.sha256(raw).hexdigest()
         path = self.shared / "baseline-compatibility" / self.e_slug / f"{digest}.json"
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -361,6 +480,80 @@ class CandidateRollbackLifecycleTests(unittest.TestCase):
         self.assertTrue(evidence.is_file())
         self.assertEqual(hashlib.sha256(evidence.read_bytes()).hexdigest(), record["forward_install_journal_sha256"])
         self._exercise_rollback_gate_to_e_open(record)
+
+    def test_saved_e_p_compatibility_rejects_database_binding_from_another_runtime(self) -> None:
+        record = transaction._load_record(self.state)
+        raw = self.compatibility_path.read_bytes()
+        compatibility = json.loads(raw)
+        runtime = compatibility["runtime"]
+        runtime["database_oid"] = self.database_oid + 1
+        runtime["database_binding_sha256"] = candidate_baseline.compute_database_binding_sha256(
+            workflow_run_id=runtime["workflow_run_id"],
+            workflow_run_attempt=runtime["workflow_run_attempt"],
+            job_id=runtime["job_id"],
+            postgres_service_id_sha256=runtime["postgres_service_id_sha256"],
+            database_name=runtime["database_name"],
+            database_schema=runtime["database_schema"],
+            database_oid=runtime["database_oid"],
+        )
+        compatibility["runtime_proof_sha256"] = hashlib.sha256(_json_bytes(runtime)).hexdigest()
+        altered_raw = _json_bytes(compatibility)
+        altered_digest = hashlib.sha256(altered_raw).hexdigest()
+        altered_path = (
+            self.shared / "baseline-compatibility" / self.e_slug / f"{altered_digest}.json"
+        )
+        altered_path.write_bytes(altered_raw)
+        altered_path.chmod(0o600)
+        record["baseline_compatibility_receipt_sha256"] = altered_digest
+
+        with self.assertRaisesRegex(transaction.TransactionError, "saved baseline compatibility receipt is invalid"):
+            transaction._verify_saved_baseline_authority(record, self.app)
+
+    def test_transaction_receipt_schema_two_is_limited_to_explicit_e_baseline_role(self) -> None:
+        helpers = transaction._candidate_receipt_helpers(self.app)
+        with self.assertRaisesRegex(transaction.TransactionError, "content is invalid"):
+            transaction._candidate_acceptance_identity(
+                helpers, self.app, self.e_release, self.e_receipt_sha,
+            )
+        _baseline_raw, baseline = transaction._candidate_acceptance_identity(
+            helpers, self.app, self.e_release, self.e_receipt_sha,
+            allow_database_binding=True,
+        )
+        self.assertEqual(baseline["schema_version"], 2)
+        self.assertEqual(baseline["database_oid"], self.database_oid)
+
+        invalid_baseline = json.loads(self.e_receipt_path.read_bytes())
+        invalid_baseline["database_oid"] = True
+        invalid_raw = _json_bytes(invalid_baseline)
+        invalid_digest = hashlib.sha256(invalid_raw).hexdigest()
+        invalid_path = (
+            self.shared / "candidate-acceptance" / self.e_slug / f"{invalid_digest}.json"
+        )
+        invalid_path.write_bytes(invalid_raw)
+        invalid_path.chmod(0o600)
+        with self.assertRaisesRegex(transaction.TransactionError, "content is invalid"):
+            transaction._candidate_acceptance_identity(
+                helpers, self.app, self.e_release, invalid_digest,
+                allow_database_binding=True,
+            )
+
+        candidate_value = json.loads(self.p_receipt_path.read_bytes())
+        candidate_value.update({
+            "schema_version": 2,
+            "database_oid": self.database_oid,
+            "database_binding_sha256": self.database_binding_sha256,
+        })
+        candidate_raw = _json_bytes(candidate_value)
+        candidate_digest = hashlib.sha256(candidate_raw).hexdigest()
+        candidate_path = (
+            self.shared / "candidate-acceptance" / self.p_slug / f"{candidate_digest}.json"
+        )
+        candidate_path.write_bytes(candidate_raw)
+        candidate_path.chmod(0o600)
+        with self.assertRaisesRegex(transaction.TransactionError, "content is invalid"):
+            transaction._candidate_acceptance_identity(
+                helpers, self.app, self.p_release, candidate_digest,
+            )
 
     def _reset_to_authorized_pre_switch_install(self, *, changed_venv: bool) -> tuple[dict[str, object], tuple[int, int]]:
         """Model an authorized pre-pointer failure while preserving exact venv identities."""

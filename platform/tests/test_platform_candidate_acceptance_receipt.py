@@ -1179,6 +1179,7 @@ class CandidateAcceptanceReceiptTests(unittest.TestCase):
         self._active_release_reconciliation_binds_exact_run_and_is_read_only()
         self._active_release_reconciliation_rejects_other_workflow_attempt()
         self._active_release_reconciliation_projects_retained_receipts()
+        self._active_release_reconciliation_projects_retained_receipts(baseline_schema2=True)
 
     def test_historical_digest_exception_rejects_non_incident_identity(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -1440,7 +1441,9 @@ class CandidateAcceptanceReceiptTests(unittest.TestCase):
                     run_id="123", run_attempt="3", classifier_run_id="789", classifier_run_attempt="1",
                 )
 
-    def _active_release_reconciliation_projects_retained_receipts(self) -> None:
+    def _active_release_reconciliation_projects_retained_receipts(
+        self, *, baseline_schema2: bool = False,
+    ) -> None:
         with tempfile.TemporaryDirectory(dir="/root") as temporary:
             root = Path(temporary)
             app = root / "platform"
@@ -1480,6 +1483,12 @@ class CandidateAcceptanceReceiptTests(unittest.TestCase):
                 "classifier_run_id": "789",
                 "classifier_run_attempt": "1",
             }
+            if baseline_schema2:
+                baseline_value.update({
+                    "schema_version": 2,
+                    "database_oid": 16384,
+                    "database_binding_sha256": "a" * 64,
+                })
             baseline_raw = _bytes(baseline_value)
             baseline_digest = hashlib.sha256(baseline_raw).hexdigest()
             baseline_receipt_path = shared / "candidate-acceptance" / baseline_slug / f"{baseline_digest}.json"
@@ -1708,6 +1717,113 @@ class CandidateAcceptanceReceiptTests(unittest.TestCase):
             changed_raw = _bytes(changed)
             with self.subTest(field=field), self.assertRaises(receipt.ReceiptError):
                 receipt.validate_receipt(changed_raw, expected=_expected_for(changed_raw))
+
+    def test_baseline_v2_receipt_cli_store_requires_exact_database_binding(self) -> None:
+        (
+            baseline_archive, _baseline_receipt_sha, _candidate_archive,
+            baseline_receipt, baseline_raw, _compatibility, _compatibility_sha,
+        ) = _baseline_compatibility_v2_fixture()
+        expected = _expected_for(
+            baseline_raw,
+            source_sha=str(baseline_archive["source_sha"]),
+            release_slug=str(baseline_archive["release_slug"]),
+            archive_sha256=str(baseline_archive["artifact_sha256"]),
+            outer_artifact_id=str(baseline_archive["outer_artifact_id"]),
+            outer_artifact_digest=str(baseline_archive["outer_artifact_digest"]),
+            archive_origin_run_id=str(baseline_archive["run_id"]),
+            archive_origin_run_attempt=str(baseline_archive["run_attempt"]),
+            workflow_run_id=str(baseline_receipt["workflow_run_id"]),
+            workflow_run_attempt=str(baseline_receipt["workflow_run_attempt"]),
+            classifier_run_id=str(baseline_receipt["classifier_run_id"]),
+            classifier_run_attempt=str(baseline_receipt["classifier_run_attempt"]),
+            security_provenance_digest=str(baseline_receipt["security_provenance_digest"]),
+            baseline_proof_digest="none",
+        )
+        database_oid = int(baseline_receipt["database_oid"])
+        database_binding_sha256 = str(baseline_receipt["database_binding_sha256"])
+
+        def invoke(
+            command: str, *, expected_oid: int, expected_binding: str,
+        ) -> tuple[int, str, bytes | None, bool]:
+            with tempfile.TemporaryDirectory(dir="/root") as temporary:
+                app = Path(temporary) / "platform"
+                (app / "shared").mkdir(parents=True, mode=0o755)
+                arguments = [
+                    command,
+                    "--app-dir", str(app),
+                    "--expected-source-sha", expected["source_sha"],
+                    "--expected-release-slug", expected["release_slug"],
+                    "--expected-archive-sha256", expected["archive_sha256"],
+                    "--expected-outer-artifact-id", expected["outer_artifact_id"],
+                    "--expected-outer-artifact-digest", expected["outer_artifact_digest"],
+                    "--expected-archive-origin-run-id", expected["archive_origin_run_id"],
+                    "--expected-archive-origin-run-attempt", expected["archive_origin_run_attempt"],
+                    "--expected-workflow-run-id", expected["workflow_run_id"],
+                    "--expected-workflow-run-attempt", expected["workflow_run_attempt"],
+                    "--expected-classifier-run-id", expected["classifier_run_id"],
+                    "--expected-classifier-run-attempt", expected["classifier_run_attempt"],
+                    "--expected-security-provenance-digest", expected["security_provenance_digest"],
+                    "--expected-baseline-proof-digest", expected["baseline_proof_digest"],
+                    "--expected-candidate-receipt-sha256", expected["candidate_receipt_sha256"],
+                ]
+                if command == "verify-and-store-baseline-stdin":
+                    arguments.extend([
+                        "--expected-database-oid", str(expected_oid),
+                        "--expected-database-binding-sha256", expected_binding,
+                    ])
+                output = io.StringIO()
+                with (
+                    mock.patch.object(receipt, "APP_DIR", app),
+                    mock.patch.object(receipt.os, "geteuid", return_value=0),
+                    mock.patch.object(receipt.sys, "stdin", SimpleNamespace(buffer=io.BytesIO(baseline_raw))),
+                    redirect_stdout(output), redirect_stderr(io.StringIO()),
+                ):
+                    status = receipt.main(arguments)
+                output_text = output.getvalue()
+                stored_path = Path(json.loads(output_text)["path"]) if status == 0 else None
+                stored_bytes = stored_path.read_bytes() if stored_path is not None else None
+                store_created = (app / "shared" / "candidate-acceptance").exists()
+                return status, output_text, stored_bytes, store_created
+
+        status, output, stored_bytes, store_created = invoke(
+            "verify-and-store-baseline-stdin",
+            expected_oid=database_oid,
+            expected_binding=database_binding_sha256,
+        )
+        self.assertEqual(status, 0)
+        stored = json.loads(output)
+        expected_path = (
+            f"/platform/shared/candidate-acceptance/{baseline_archive['release_slug']}"
+            f"/{hashlib.sha256(baseline_raw).hexdigest()}.json"
+        )
+        self.assertTrue(stored["path"].endswith(expected_path))
+        self.assertEqual(stored_bytes, baseline_raw)
+        self.assertTrue(store_created)
+
+        for expected_oid, expected_binding in (
+            (database_oid + 1, database_binding_sha256),
+            (database_oid, "f" * 64),
+        ):
+            with self.subTest(expected_oid=expected_oid, expected_binding=expected_binding[:8]):
+                status, output, stored_bytes, store_created = invoke(
+                    "verify-and-store-baseline-stdin",
+                    expected_oid=expected_oid,
+                    expected_binding=expected_binding,
+                )
+                self.assertEqual(status, 1)
+                self.assertEqual(output, "")
+                self.assertIsNone(stored_bytes)
+                self.assertFalse(store_created)
+
+        status, output, stored_bytes, store_created = invoke(
+            "verify-and-store-stdin",
+            expected_oid=database_oid,
+            expected_binding=database_binding_sha256,
+        )
+        self.assertEqual(status, 1)
+        self.assertEqual(output, "")
+        self.assertIsNone(stored_bytes)
+        self.assertFalse(store_created)
 
     def test_deploy_receipt_artifact_digests_normalize_both_verified_envelopes(self) -> None:
         normalize, workflow = _workflow_receipt_artifact_digest_normalizer()
@@ -2037,6 +2153,163 @@ class CandidateAcceptanceReceiptTests(unittest.TestCase):
         self.assertEqual(run.call_args.kwargs["input"], raw)
         self.assertIn(str(dispatcher.CANDIDATE_ACCEPTANCE_RECEIPT_HELPER), run.call_args.args[0])
         self.assertNotIn("--receipt-input", run.call_args.args[0])
+
+    def test_dispatcher_uses_database_bound_cli_only_for_schema2_baseline_receipt(self) -> None:
+        (
+            baseline_archive, baseline_receipt_sha, candidate_archive,
+            baseline_receipt, baseline_raw, compatibility, compatibility_sha,
+        ) = _baseline_compatibility_v2_fixture()
+        baseline_envelope = _gate_envelope(
+            source_sha=str(baseline_archive["source_sha"]),
+            release_slug=str(baseline_archive["release_slug"]),
+            archive_sha256=str(baseline_archive["artifact_sha256"]),
+            outer_id=str(baseline_archive["outer_artifact_id"]),
+            outer_digest=str(baseline_archive["outer_artifact_digest"]),
+            origin_run_id=str(baseline_archive["run_id"]),
+            origin_attempt=str(baseline_archive["run_attempt"]),
+            qa_run_id="3000", qa_attempt="1", classifier_run_id="789",
+            classifier_attempt="1", security_digest="d" * 64,
+            baseline_proof_digest="none",
+        )
+        baseline_envelope["archive_origin"]["release_json_sha256"] = baseline_archive["release_json_sha256"]
+        baseline_envelope["receipt"] = baseline_receipt
+        baseline_envelope["receipt_sha256"] = baseline_receipt_sha
+        raw = _bytes(baseline_receipt)
+        self.assertEqual(raw, baseline_raw)
+        expected_path = (
+            f"{dispatcher.RUNTIME_ROOT}/shared/candidate-acceptance/{baseline_archive['release_slug']}"
+            f"/{baseline_receipt_sha}.json"
+        )
+        result = {
+            "path": expected_path,
+            "sha256": baseline_receipt_sha,
+            "source_sha": baseline_archive["source_sha"],
+            "release_slug": baseline_archive["release_slug"],
+            "artifact_sha256": baseline_archive["artifact_sha256"],
+        }
+        payload = {
+            "baseline_candidate_gate": baseline_envelope,
+            "classifier_run_id": "789",
+            "classifier_run_attempt": "1",
+            "security_provenance_digest": "d" * 64,
+            "baseline_runtime_proof_digest": "none",
+            "baseline_compatibility_receipt": compatibility,
+            "baseline_compatibility_receipt_sha256": compatibility_sha,
+        }
+        with (
+            mock.patch.object(dispatcher, "_trusted_helper", return_value=True),
+            mock.patch.object(dispatcher.subprocess, "run", return_value=SimpleNamespace(
+                returncode=0,
+                stdout=(json.dumps(result, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii"),
+            )) as run,
+        ):
+            stored = dispatcher._store_candidate_gate_receipt(
+                payload,
+                slot="baseline_candidate_gate",
+                expected_source_sha=str(baseline_archive["source_sha"]),
+                expected_release_slug=str(baseline_archive["release_slug"]),
+            )
+        self.assertIsNotNone(stored)
+        self.assertEqual(stored["path"], expected_path)
+        self.assertEqual(run.call_args.kwargs["input"], baseline_raw)
+        arguments = run.call_args.args[0]
+        helper_index = arguments.index(str(dispatcher.CANDIDATE_ACCEPTANCE_RECEIPT_HELPER))
+        cli_arguments = arguments[helper_index + 1:]
+        self.assertEqual(cli_arguments[0], "verify-and-store-baseline-stdin")
+        runtime = compatibility["runtime"]
+        self.assertEqual(
+            cli_arguments[cli_arguments.index("--expected-database-oid") + 1],
+            str(runtime["database_oid"]),
+        )
+        self.assertEqual(
+            cli_arguments[cli_arguments.index("--expected-database-binding-sha256") + 1],
+            runtime["database_binding_sha256"],
+        )
+
+        malformed_compatibility = {
+            **payload,
+            "baseline_compatibility_receipt_sha256": "0" * 64,
+        }
+        with (
+            mock.patch.object(dispatcher, "_trusted_helper", return_value=True),
+            mock.patch.object(dispatcher.subprocess, "run") as run,
+        ):
+            stored = dispatcher._store_candidate_gate_receipt(
+                malformed_compatibility,
+                slot="baseline_candidate_gate",
+                expected_source_sha=str(baseline_archive["source_sha"]),
+                expected_release_slug=str(baseline_archive["release_slug"]),
+            )
+        self.assertIsNone(stored)
+        run.assert_not_called()
+
+        legacy_compatibility = copy.deepcopy(compatibility)
+        legacy_compatibility["schema_version"] = 1
+        legacy_compatibility_raw = _bytes(legacy_compatibility)
+        legacy_compatibility_payload = {
+            **payload,
+            "baseline_compatibility_receipt": legacy_compatibility,
+            "baseline_compatibility_receipt_sha256": hashlib.sha256(
+                legacy_compatibility_raw
+            ).hexdigest(),
+        }
+        with (
+            mock.patch.object(dispatcher, "_trusted_helper", return_value=True),
+            mock.patch.object(dispatcher.subprocess, "run") as run,
+        ):
+            stored = dispatcher._store_candidate_gate_receipt(
+                legacy_compatibility_payload,
+                slot="baseline_candidate_gate",
+                expected_source_sha=str(baseline_archive["source_sha"]),
+                expected_release_slug=str(baseline_archive["release_slug"]),
+            )
+        self.assertIsNone(stored)
+        run.assert_not_called()
+
+        baseline_v1 = _gate_envelope(
+            source_sha=str(baseline_archive["source_sha"]),
+            release_slug=str(baseline_archive["release_slug"]),
+            archive_sha256=str(baseline_archive["artifact_sha256"]),
+            outer_id=str(baseline_archive["outer_artifact_id"]),
+            outer_digest=str(baseline_archive["outer_artifact_digest"]),
+            origin_run_id=str(baseline_archive["run_id"]),
+            origin_attempt=str(baseline_archive["run_attempt"]),
+            qa_run_id="3000", qa_attempt="1", classifier_run_id="789",
+            classifier_attempt="1", security_digest="d" * 64,
+            baseline_proof_digest="none",
+        )
+        baseline_v1_raw = _bytes(baseline_v1["receipt"])
+        baseline_v1_digest = hashlib.sha256(baseline_v1_raw).hexdigest()
+        baseline_v1_result = {
+            **result,
+            "path": (
+                f"{dispatcher.RUNTIME_ROOT}/shared/candidate-acceptance/{baseline_archive['release_slug']}"
+                f"/{baseline_v1_digest}.json"
+            ),
+            "sha256": baseline_v1_digest,
+        }
+        with (
+            mock.patch.object(dispatcher, "_trusted_helper", return_value=True),
+            mock.patch.object(dispatcher.subprocess, "run", return_value=SimpleNamespace(
+                returncode=0,
+                stdout=(json.dumps(baseline_v1_result, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii"),
+            )) as run,
+        ):
+            stored = dispatcher._store_candidate_gate_receipt(
+                {"baseline_candidate_gate": baseline_v1,
+                 "classifier_run_id": "789", "classifier_run_attempt": "1",
+                 "security_provenance_digest": "d" * 64,
+                 "baseline_runtime_proof_digest": "none"},
+                slot="baseline_candidate_gate",
+                expected_source_sha=str(baseline_archive["source_sha"]),
+                expected_release_slug=str(baseline_archive["release_slug"]),
+            )
+        self.assertIsNotNone(stored)
+        self.assertEqual(stored["sha256"], baseline_v1_digest)
+        cli_arguments = run.call_args.args[0]
+        self.assertIn("verify-and-store-stdin", cli_arguments)
+        self.assertNotIn("verify-and-store-baseline-stdin", cli_arguments)
+        self.assertNotIn("--expected-database-oid", cli_arguments)
 
     def test_dispatcher_persists_baseline_compatibility_into_fixed_content_addressed_slot(self) -> None:
         target = _gate_envelope(

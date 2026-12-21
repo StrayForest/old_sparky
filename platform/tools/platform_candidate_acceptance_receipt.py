@@ -422,12 +422,28 @@ def read_private_input(path: Path) -> bytes:
         os.close(fd)
 
 
-def verify_and_store_bytes(*, app_dir: Path, raw: bytes, expected: dict[str, str]) -> dict[str, str]:
+def verify_and_store_bytes(
+    *,
+    app_dir: Path,
+    raw: bytes,
+    expected: dict[str, Any],
+    allow_database_binding: bool = False,
+) -> dict[str, str]:
     if os.geteuid() != 0:
         _stop("candidate_receipt_root_required")
     if app_dir != APP_DIR:
         _stop("candidate_receipt_app_dir_invalid")
-    value = validate_receipt(raw, expected=expected)
+    if allow_database_binding and (
+        type(expected.get("database_oid")) is not int
+        or not 1 <= expected["database_oid"] <= 0xFFFFFFFF
+        or not _is_sha256(expected.get("database_binding_sha256"))
+    ):
+        _stop("candidate_receipt_database_binding_invalid")
+    value = validate_receipt(
+        raw, expected=expected, allow_database_binding=allow_database_binding,
+    )
+    if allow_database_binding and value.get("schema_version") != 2:
+        _stop("candidate_receipt_fields_invalid")
     digest = hashlib.sha256(raw).hexdigest()
     store_root = app_dir / "shared"
     try:
@@ -1680,8 +1696,15 @@ def verify_active_release(*, app_dir: Path, source_sha: str, release_slug: str,
         )
 
 
-def _project_candidate_receipt(raw: bytes, *, source_sha: str, release_slug: str,
-                               receipt_sha256: str, archive_sha256: str) -> dict[str, Any]:
+def _project_candidate_receipt(
+    raw: bytes,
+    *,
+    source_sha: str,
+    release_slug: str,
+    receipt_sha256: str,
+    archive_sha256: str,
+    allow_database_binding: bool = False,
+) -> dict[str, Any]:
     if hashlib.sha256(raw).hexdigest() != receipt_sha256:
         _stop("active_release_receipt_projection_digest_invalid")
     value = _strict_json(raw, "active_release_receipt_projection_json_invalid")
@@ -1704,7 +1727,7 @@ def _project_candidate_receipt(raw: bytes, *, source_sha: str, release_slug: str
         "baseline_proof_digest": value.get("baseline_runtime_proof_digest") or "none",
         "candidate_receipt_sha256": receipt_sha256,
     }
-    validate_receipt(raw, expected=expected)
+    validate_receipt(raw, expected=expected, allow_database_binding=allow_database_binding)
     return value
 
 
@@ -1817,7 +1840,7 @@ def verify_active_release_from_receipts(*, app_dir: Path, source_sha: str,
         _project_candidate_receipt(
             baseline_receipt_raw, source_sha=baseline_source_sha,
             release_slug=baseline_release_slug, receipt_sha256=baseline_receipt_sha,
-            archive_sha256=baseline_archive_sha,
+            archive_sha256=baseline_archive_sha, allow_database_binding=True,
         )
 
         result = _verify_active_release_under_lock(
@@ -2092,6 +2115,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     commands = parser.add_subparsers(dest="command", required=True)
     file_command = commands.add_parser("verify-and-store")
     stdin_command = commands.add_parser("verify-and-store-stdin")
+    baseline_stdin_command = commands.add_parser("verify-and-store-baseline-stdin")
     opened_command = commands.add_parser("verify-opened")
     opened_command.add_argument("--app-dir", required=True)
     opened_command.add_argument("--expected-source-sha", required=True)
@@ -2122,7 +2146,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     compatibility_command.add_argument("--expected-candidate-b64", required=True)
     compatibility_command.add_argument("--expected-receipt-sha256", required=True)
     commands.add_parser("verify-incident-gate-repair-precheck")
-    for command in (file_command, stdin_command):
+    for command in (file_command, stdin_command, baseline_stdin_command):
         command.add_argument("--app-dir", required=True)
         command.add_argument("--expected-source-sha", required=True)
         command.add_argument("--expected-release-slug", required=True)
@@ -2139,6 +2163,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         command.add_argument("--expected-baseline-proof-digest", required=True)
         command.add_argument("--expected-candidate-receipt-sha256", required=True)
     file_command.add_argument("--receipt-input", required=True)
+    baseline_stdin_command.add_argument("--expected-database-oid", required=True, type=int)
+    baseline_stdin_command.add_argument("--expected-database-binding-sha256", required=True)
     return parser.parse_args(argv)
 
 
@@ -2199,7 +2225,9 @@ def main(argv: list[str] | None = None) -> int:
                 release_slug=arguments.expected_release_slug, run_id=arguments.expected_run_id,
                 run_attempt=arguments.expected_run_attempt,
             )
-        elif arguments.command in {"verify-and-store", "verify-and-store-stdin"}:
+        elif arguments.command in {
+            "verify-and-store", "verify-and-store-stdin", "verify-and-store-baseline-stdin",
+        }:
             expected = {
                 "source_sha": arguments.expected_source_sha,
                 "release_slug": arguments.expected_release_slug,
@@ -2223,6 +2251,10 @@ def main(argv: list[str] | None = None) -> int:
                     expected=expected,
                 )
             else:
+                allow_database_binding = arguments.command == "verify-and-store-baseline-stdin"
+                if allow_database_binding:
+                    expected["database_oid"] = arguments.expected_database_oid
+                    expected["database_binding_sha256"] = arguments.expected_database_binding_sha256
                 raw = sys.stdin.buffer.read(MAX_RECEIPT_BYTES + 1)
                 if len(raw) > MAX_RECEIPT_BYTES:
                     _stop("candidate_receipt_size_invalid")
@@ -2230,6 +2262,7 @@ def main(argv: list[str] | None = None) -> int:
                     app_dir=Path(arguments.app_dir),
                     raw=raw,
                     expected=expected,
+                    allow_database_binding=allow_database_binding,
                 )
     except ReceiptError as exc:
         print(f"candidate acceptance receipt refused: {exc.stage}", file=sys.stderr)

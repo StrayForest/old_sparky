@@ -2078,7 +2078,7 @@ def _verify_prior_open_rollback_for_new_install(
         "public_gate_target_ci_receipt_path": str(
             app / "shared" / "candidate-acceptance" / current.name / f"{old_ci_digest}.json"
         ),
-    }, current)
+    }, current, allow_database_binding=True)
     if (old_target.get("source_sha") != receipt.get("candidate_source_sha")
             or old_target.get("artifact_sha256") != receipt.get("candidate_artifact_sha256")):
         raise GateError("Prior rollback E acceptance receipt differs from its gate identity")
@@ -2114,7 +2114,7 @@ def _verify_prior_open_rollback_for_new_install(
         "public_gate_target_ci_receipt_path": str(
             app / "shared" / "candidate-acceptance" / previous.name / f"{p_ci_digest}.json"
         ),
-    }, previous)
+    }, previous, allow_database_binding=False)
     if (prior_p.get("source_sha") != prior.get("candidate_source_sha")
             or prior_p.get("artifact_sha256") != prior.get("candidate_artifact_sha256")):
         raise GateError("Archived P acceptance receipt differs from its opened-gate identity")
@@ -2158,7 +2158,7 @@ def _verify_prior_open_rollback_for_new_install(
             "public_gate_target_ci_receipt_path": str(
                 app / "shared" / "candidate-acceptance" / current.name / f"{prior_e_ci}.json"
             ),
-        }, current)
+        }, current, allow_database_binding=True)
         if (prior_e.get("source_sha") != old_baseline_tuple.get("source_sha")
                 or prior_e.get("artifact_sha256") != old_baseline_tuple.get("artifact_sha256")):
             raise GateError("Archived E acceptance receipt differs from the E-to-P compatibility identity")
@@ -2239,7 +2239,7 @@ def _verify_prior_baseline_restored_for_new_install(
         "public_gate_target_ci_receipt_path": str(
             app / "shared" / "candidate-acceptance" / current.name / f"{prior_ci_digest}.json"
         ),
-    }, current)
+    }, current, allow_database_binding=True)
     if (prior_acceptance.get("source_sha") != receipt.get("baseline_target_source_sha")
             or prior_acceptance.get("artifact_sha256") != receipt.get("baseline_target_artifact_sha256")):
         raise GateError("Prior E acceptance receipt differs from its restored gate proof")
@@ -2438,7 +2438,7 @@ def _verified_closed_forward_candidate(
     prior_candidate = Path(cast(str, forward.get("candidate_release")))
     try:
         _verify_staged_candidate(prior_candidate, str(forward.get("candidate_source_sha", "")))
-        _candidate_acceptance_receipt(app, forward, prior_candidate)
+        _candidate_acceptance_receipt(app, forward, prior_candidate, allow_database_binding=False)
         _source_sha, _dependency_sha, rendered, _vhost_sha, _renderer_sha = _candidate_config_inputs(prior_candidate)
         _verify_candidate_configs_installed(prior_candidate, rendered)
     except Exception as exc:
@@ -2450,10 +2450,15 @@ def _verified_closed_forward_candidate(
     return True
 
 
-def _candidate_acceptance_receipt(app: Path, transaction: dict[str, Any], candidate: Path) -> dict[str, Any]:
+def _candidate_acceptance_receipt(
+    app: Path, transaction: dict[str, Any], candidate: Path, *,
+    allow_database_binding: bool = False,
+) -> dict[str, Any]:
     target_path, target_source, target_artifact, digest = _transaction_candidate_identity(transaction)
     if transaction.get("operation") not in {"install", "rollback"}:
         raise GateError("Transaction operation cannot use candidate acceptance authority")
+    if allow_database_binding and transaction.get("operation") != "rollback":
+        raise GateError("Database-bound acceptance is reserved for an authenticated E rollback target")
     if not _is_hex(digest, (64,)):
         raise GateError("Rollback/recovery has no exact candidate acceptance receipt digest")
     acceptance_root = app / "shared" / "candidate-acceptance"
@@ -2478,11 +2483,19 @@ def _candidate_acceptance_receipt(app: Path, transaction: dict[str, Any], candid
         "baseline_runtime_proof_digest", "public_source_id", "public_fixture_manifest_sha256",
         "journey_report_sha256", "cleanup_receipt_sha256", "journeys", "test_counts", "checks",
     }
-    if not isinstance(value, dict) or set(value) != required:
+    schema_version = value.get("schema_version") if isinstance(value, dict) else None
+    if (
+        not isinstance(value, dict)
+        or type(schema_version) is not int or schema_version not in {1, 2}
+        or (schema_version == 2 and not allow_database_binding)
+    ):
+        raise GateError("Candidate acceptance receipt fields are incomplete or unexpected")
+    if schema_version == 2:
+        required |= {"database_oid", "database_binding_sha256"}
+    if set(value) != required:
         raise GateError("Candidate acceptance receipt fields are incomplete or unexpected")
     if (
-        type(value.get("schema_version")) is not int
-        or value.get("schema_version") != 1
+        value.get("schema_version") != schema_version
         or value.get("kind") != "platform-candidate-acceptance"
         or value.get("status") != "passed"
         or value.get("release_slug") != candidate.name
@@ -2499,6 +2512,12 @@ def _candidate_acceptance_receipt(app: Path, transaction: dict[str, Any], candid
         raise GateError("Candidate acceptance receipt run identities are malformed")
     if not _is_sha256_digest(value.get("outer_artifact_digest")):
         raise GateError("Candidate acceptance receipt digest is malformed")
+    if schema_version == 2 and (
+        type(value.get("database_oid")) is not int
+        or not 1 <= cast(int, value["database_oid"]) <= 0xFFFFFFFF
+        or not _is_hex(value.get("database_binding_sha256"), (64,))
+    ):
+        raise GateError("Candidate acceptance database binding is malformed")
     if not _is_proof_digest(value.get("security_provenance_digest")):
         raise GateError("Candidate acceptance receipt digest is malformed")
     baseline_proof_digest = value.get("baseline_runtime_proof_digest")
@@ -2662,7 +2681,13 @@ def stage_candidate_public(
     ):
         raise GateError("Transaction candidate source/artifact identity differs")
     _set_gate_diagnostic_phase("stage_candidate_acceptance")
-    _candidate_acceptance_receipt(app, transaction, candidate)
+    _candidate_acceptance_receipt(
+        app, transaction, candidate,
+        allow_database_binding=(
+            transaction.get("operation") == "rollback"
+            and transaction.get("public_gate_target_release") == str(candidate)
+        ),
+    )
 
     _set_gate_diagnostic_phase("stage_candidate_config")
     _check_gate_snippet_closed()
@@ -2912,7 +2937,13 @@ def close_gate(
         raise GateError("Release transaction current pointer snapshot differs")
     if state.get("previous_before") != (str(previous_root) if previous_root else None):
         raise GateError("Release transaction previous pointer snapshot differs")
-    _candidate_acceptance_receipt(app, state, candidate)
+    _candidate_acceptance_receipt(
+        app, state, candidate,
+        allow_database_binding=(
+            state.get("operation") == "rollback"
+            and state.get("public_gate_target_release") == str(candidate)
+        ),
+    )
     if operation == "rollback":
         _verify_staged_candidate(candidate, candidate_source_sha)
         if closed_forward is not None:
@@ -4016,7 +4047,13 @@ def open_gate(
     receipt_digest = _closed_receipt_digest(receipt, receipt_path)
     if state.get("phase") not in {"host-smoke-passed", "nginx-applied"} or state.get("operation") not in {"install", "rollback"}:
         raise GateError("Candidate transaction has no final persisted host PASS")
-    _candidate_acceptance_receipt(app, state, candidate)
+    _candidate_acceptance_receipt(
+        app, state, candidate,
+        allow_database_binding=(
+            state.get("operation") == "rollback"
+            and state.get("public_gate_target_release") == str(candidate)
+        ),
+    )
     proof_raw, proof_info = _read_regular(candidate_pass_receipt, expected_owner=0)
     if stat.S_IMODE(proof_info.st_mode) != 0o600 or proof_info.st_nlink != 1:
         raise GateError("Candidate host proof owner or mode is unsafe")

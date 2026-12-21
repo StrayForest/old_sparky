@@ -29,7 +29,7 @@ prepublication receipt. `outer_artifact_digest` is canonical
 Security and present baseline proof digests accept bare or prefixed lowercase
 64-hex; an absent baseline proof is JSON `null`. Content digests stay bare
 lowercase 64-hex. All source, run-attempt, receipt, journey, count and check
-bindings remain mandatory before the public gate can close.
+bindings remain mandatory before the public gate can close; schema-2 E baseline receipts bind the database OID and digest to persisted E/P compatibility, while forward P stays schema 1 and rollback accepts E schema 2 only through that lineage.
 
 ## State flow
 

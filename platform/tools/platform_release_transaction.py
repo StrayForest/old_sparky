@@ -1802,7 +1802,8 @@ def _read_receipt_json(helpers: dict[str, object], path: Path, *, label: str) ->
 
 
 def _candidate_acceptance_identity(
-    helpers: dict[str, object], app: Path, release: Path, digest: str
+    helpers: dict[str, object], app: Path, release: Path, digest: str,
+    *, allow_database_binding: bool = False,
 ) -> tuple[bytes, dict[str, object]]:
     if re.fullmatch(r"[0-9a-f]{64}", digest) is None:
         raise TransactionError("candidate acceptance digest is invalid")
@@ -1840,7 +1841,9 @@ def _candidate_acceptance_identity(
     if not callable(validator):
         raise TransactionError("candidate receipt validator is unavailable")
     try:
-        validated = cast(dict[str, object], validator(raw, expected=expected))
+        validated = cast(dict[str, object], validator(
+            raw, expected=expected, allow_database_binding=allow_database_binding,
+        ))
     except Exception as exc:
         raise TransactionError("candidate acceptance receipt content is invalid") from exc
     return raw, validated
@@ -1888,7 +1891,7 @@ def _verify_compatibility_pair(
     )):
         raise TransactionError("rollback acceptance or compatibility digest is invalid")
     baseline_raw, baseline = _candidate_acceptance_identity(
-        helpers, app, baseline_release, baseline_ci_digest
+        helpers, app, baseline_release, baseline_ci_digest, allow_database_binding=True,
     )
     candidate_raw, candidate = _candidate_acceptance_identity(
         helpers, app, candidate_release, candidate_ci_digest
@@ -2065,8 +2068,12 @@ def _verify_saved_baseline_authority(
     if not all(isinstance(value, str) for value in (baseline_digest, candidate_digest, compatibility_digest)):
         raise TransactionError("saved E/P acceptance bindings are incomplete")
     helpers = _candidate_receipt_helpers(app)
-    _baseline_raw, baseline = _candidate_acceptance_identity(helpers, app, baseline_release, cast(str, baseline_digest))
-    _candidate_raw, candidate = _candidate_acceptance_identity(helpers, app, candidate_release, cast(str, candidate_digest))
+    _baseline_raw, baseline = _candidate_acceptance_identity(
+        helpers, app, baseline_release, cast(str, baseline_digest), allow_database_binding=True,
+    )
+    _candidate_raw, candidate = _candidate_acceptance_identity(
+        helpers, app, candidate_release, cast(str, candidate_digest),
+    )
     release_raw, release_data = _release_json_identity(baseline_release)
     if (release_data.get("release_slug") != baseline_release.name
             or release_data.get("source_git_commit") != baseline.get("source_sha")):

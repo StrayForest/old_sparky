@@ -1985,15 +1985,31 @@ server {
                 "checks": {name: "passed" for name in MODULE.ACCEPTANCE_CHECKS},
             }
 
-        def consume(value: dict[str, object]) -> dict[str, object]:
+        def consume(
+            value: dict[str, object], *, allow_database_binding: bool = False,
+            operation: str = "install",
+        ) -> dict[str, object]:
             raw = PRODUCER._json_bytes(value)
-            transaction = {
-                "operation": "install",
-                "candidate_release": str(candidate),
-                "candidate_source_sha": source_sha,
-                "candidate_artifact_sha256": archive_sha,
-                "candidate_ci_receipt_sha256": hashlib.sha256(raw).hexdigest(),
-            }
+            digest = hashlib.sha256(raw).hexdigest()
+            if operation == "rollback":
+                transaction = {
+                    "operation": operation,
+                    "public_gate_target_release": str(candidate),
+                    "public_gate_target_source_sha": source_sha,
+                    "public_gate_target_artifact_sha256": archive_sha,
+                    "public_gate_target_ci_receipt_sha256": digest,
+                    "public_gate_target_ci_receipt_path": (
+                        f"/tmp/app/shared/candidate-acceptance/{release_slug}/{digest}.json"
+                    ),
+                }
+            else:
+                transaction = {
+                    "operation": operation,
+                    "candidate_release": str(candidate),
+                    "candidate_source_sha": source_sha,
+                    "candidate_artifact_sha256": archive_sha,
+                    "candidate_ci_receipt_sha256": digest,
+                }
             with (
                 mock.patch.object(MODULE, "_checked_directory"),
                 mock.patch.object(
@@ -2002,7 +2018,10 @@ server {
                     return_value=(raw, _stat(mode=stat.S_IFREG | 0o600, uid=0, nlink=1)),
                 ),
             ):
-                return MODULE._candidate_acceptance_receipt(Path("/tmp/app"), transaction, candidate)
+                return MODULE._candidate_acceptance_receipt(
+                    Path("/tmp/app"), transaction, candidate,
+                    allow_database_binding=allow_database_binding,
+                )
 
         expected_template = producer_value(None)
         expected = {
@@ -2027,6 +2046,28 @@ server {
         accepted = consume(produced)
         self.assertEqual(accepted["outer_artifact_digest"], outer_digest)
         self.assertIsNone(accepted["baseline_runtime_proof_digest"])
+
+        database_bound = producer_value(None)
+        database_bound.update({
+            "schema_version": 2,
+            "database_oid": 16384,
+            "database_binding_sha256": "7" * 64,
+        })
+        with self.assertRaisesRegex(MODULE.GateError, "fields are incomplete"):
+            consume(database_bound, operation="rollback")
+        with self.assertRaisesRegex(MODULE.GateError, "reserved for an authenticated E rollback target"):
+            consume(database_bound, allow_database_binding=True)
+        accepted_database_bound = consume(
+            database_bound, allow_database_binding=True, operation="rollback",
+        )
+        self.assertEqual(accepted_database_bound["database_oid"], 16384)
+
+        for field, invalid in (("database_oid", True), ("database_binding_sha256", "bad")):
+            with self.subTest(database_binding_field=field), self.assertRaisesRegex(
+                MODULE.GateError, "database binding is malformed",
+            ):
+                invalid_receipt = {**database_bound, field: invalid}
+                consume(invalid_receipt, allow_database_binding=True, operation="rollback")
 
         prefixed_security = "sha256:" + "9" * 64
         prefixed_security_value = producer_value(None, prefixed_security)
@@ -2834,8 +2875,11 @@ server {
                     return MODULE.PUBLIC_GATE_OPEN_BYTES, _stat(mode=stat.S_IFREG | 0o644)
                 return real_read(path, expected_owner=expected_owner)
 
-            def acceptance(_app: Path, identity: dict[str, object], target: Path):
-                acceptance_calls.append(identity)
+            def acceptance(
+                _app: Path, identity: dict[str, object], target: Path, *,
+                allow_database_binding: bool = False,
+            ):
+                acceptance_calls.append((identity, target.name, allow_database_binding))
                 return acceptances[target.name]
 
             namespace = {"verify_and_store_baseline_compatibility": lambda **values: compatibility_calls.append(values)}
@@ -2858,6 +2902,10 @@ server {
                 )
             self.assertEqual(digest, hashlib.sha256(receipt_raw).hexdigest())
             self.assertEqual(len(acceptance_calls), 3)
+            self.assertEqual(
+                [(name, allow_database_binding) for _identity, name, allow_database_binding in acceptance_calls],
+                [(e_release.name, True), (p_release.name, False), (e_release.name, True)],
+            )
             self.assertNotEqual(receipt["candidate_ci_receipt_sha256"], new_state["baseline_ci_receipt_sha256"])
             self.assertNotEqual(old_compat_digest, new_state["baseline_compatibility_receipt_sha256"])
             self.assertEqual(compatibility_calls[0]["baseline"]["release_slug"], e_release.name)

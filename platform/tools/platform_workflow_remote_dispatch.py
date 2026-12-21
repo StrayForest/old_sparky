@@ -1254,9 +1254,51 @@ def _store_candidate_gate_receipt(
         "baseline_proof_digest": payload.get("baseline_runtime_proof_digest"),
         "candidate_receipt_sha256": envelope.get("receipt_sha256"),
     }
+    baseline_database_binding: tuple[int, str] | None = None
+    is_baseline_schema2 = (
+        slot == "baseline_candidate_gate"
+        and type(receipt.get("schema_version")) is int
+        and receipt["schema_version"] == 2
+    )
+    if is_baseline_schema2:
+        compatibility = payload.get("baseline_compatibility_receipt")
+        compatibility_digest = payload.get("baseline_compatibility_receipt_sha256")
+        runtime = compatibility.get("runtime") if isinstance(compatibility, dict) else None
+        if not isinstance(compatibility_digest, str) or not isinstance(runtime, dict):
+            return None
+        try:
+            compatibility_raw = (
+                json.dumps(
+                    compatibility, ensure_ascii=True, allow_nan=False,
+                    sort_keys=True, separators=(",", ":"),
+                )
+                + "\n"
+            ).encode("ascii")
+        except (TypeError, ValueError, UnicodeError):
+            return None
+        database_oid = runtime.get("database_oid")
+        database_binding_sha256 = runtime.get("database_binding_sha256")
+        if (
+            hashlib.sha256(compatibility_raw).hexdigest() != compatibility_digest
+            or type(compatibility.get("schema_version")) is not int
+            or compatibility.get("schema_version") != 2
+            or type(runtime.get("schema_version")) is not int
+            or runtime.get("schema_version") != 1
+            or runtime.get("baseline_acceptance_receipt_sha256") != expected["candidate_receipt_sha256"]
+            or type(database_oid) is not int
+            or not 1 <= database_oid <= 0xFFFFFFFF
+            or not isinstance(database_binding_sha256, str)
+            or HEX_DIGEST_RE.fullmatch(database_binding_sha256) is None
+        ):
+            return None
+        baseline_database_binding = (database_oid, database_binding_sha256)
     arguments = [
         SUDO, "-n", "--", SYSTEM_PYTHON, "-I", "-B",
-        str(CANDIDATE_ACCEPTANCE_RECEIPT_HELPER), "verify-and-store-stdin",
+        str(CANDIDATE_ACCEPTANCE_RECEIPT_HELPER),
+        (
+            "verify-and-store-baseline-stdin"
+            if baseline_database_binding is not None else "verify-and-store-stdin"
+        ),
         "--app-dir", str(RUNTIME_ROOT),
         "--expected-source-sha", str(expected["source_sha"]),
         "--expected-release-slug", str(expected["release_slug"]),
@@ -1273,6 +1315,12 @@ def _store_candidate_gate_receipt(
         "--expected-baseline-proof-digest", str(expected["baseline_proof_digest"]),
         "--expected-candidate-receipt-sha256", str(expected["candidate_receipt_sha256"]),
     ]
+    if baseline_database_binding is not None:
+        database_oid, database_binding_sha256 = baseline_database_binding
+        arguments.extend([
+            "--expected-database-oid", str(database_oid),
+            "--expected-database-binding-sha256", database_binding_sha256,
+        ])
     try:
         completed = subprocess.run(
             arguments,
