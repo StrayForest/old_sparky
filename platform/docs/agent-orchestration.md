@@ -491,10 +491,64 @@ IDs, and report count with latest report/scope SHAs. It does not expose tokens,
 report bodies, or another task's paths. Apply the four inventory categories to
 those exact outputs and stop on a blocked or ambiguous record.
 
-GitHub currently reports `delete_branch_on_merge=false` for
-`StrayForest/old_sparky`. Changing this repository-wide setting is outside this
-workflow. An owner may separately review the team-wide effect and repository
-policy before proposing it; until then, preserve remote branches.
+## Start and retire task branches
+
+Before a new package, refresh its approved base and create a new topic branch
+from that exact `origin/dev` commit. Do not reuse a stale topic branch or reset
+one with unknown ownership. If the requested branch name already exists, stop
+and choose a unique name or obtain an owner decision:
+
+```bash
+topic='codex/replace-with-unique-name'
+worktree='/absolute/path/to/worktree'
+git fetch origin dev
+git rev-parse --verify 'refs/remotes/origin/dev^{commit}'
+git worktree add -b "$topic" "$worktree" refs/remotes/origin/dev
+```
+
+Check the current repository setting when planning a merge or a branch-policy
+change; do not treat a checked-in value as current. A repository owner can
+inspect it read-only with:
+
+```bash
+gh api repos/StrayForest/old_sparky --jq '{default_branch, delete_branch_on_merge}'
+```
+
+Changing `delete_branch_on_merge` affects the whole repository and requires a
+separate owner decision. If it is enabled, preview and apply the exact task
+worktree closeout from the verified primary checkout before merging, while the
+source branch still exists. The closeout preserves the local branch and
+refuses a missing or mismatched live remote ref; see the
+[worktree closeout procedure](agent-token-efficiency.md#orchestrator-and-delegation).
+
+Retire an individual topic branch only after its owner decides to retire it.
+Use the read-only inventory above when the remote source ref remains; if GitHub
+already removed it after merge, use the exact merged PR head from the reviewed
+PR evidence. Verify no open dependent PR, no protected or `dev` ref, no linked
+worktree, and no active task claim. A merged, matching single-purpose branch
+may then be removed from the local repository only when its exact PR head is an
+ancestor of fresh `origin/dev`. With `topic` and `recorded_pr_head_sha` set from
+the verified owner/PR evidence, refresh `origin/dev`, confirm the primary
+checkout is at that exact `dev` SHA, check the exact local head, ancestry and
+worktrees, and confirm the exact task IDs show no active claim before local
+deletion:
+
+```bash
+git fetch origin dev
+test "$(git rev-parse HEAD)" = "$(git rev-parse refs/remotes/origin/dev)"
+local_head=$(git rev-parse --verify "refs/heads/$topic^{commit}")
+test "$local_head" = "$recorded_pr_head_sha"
+git merge-base --is-ancestor "$local_head" refs/remotes/origin/dev
+git worktree list --porcelain
+git branch -d "$topic"
+```
+
+A moved head, squash-only or uncertain merge, failed ancestry check, or unknown
+worktree/claim stays for owner review. The delete command removes only the
+local branch; remote branch deletion is a separate owner decision. Closing a
+PR without merging it never establishes that its branch is disposable; require
+a separate explicit owner decision and the same dependency/ownership checks.
+Never bulk-delete branches by age, name, or a stale snapshot.
 
 ## Adapt policy and reduce repeated work
 

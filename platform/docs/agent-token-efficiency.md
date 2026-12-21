@@ -65,8 +65,10 @@ chain. Its detailed commands and abort/restore behavior live in the
   output inventories again before native Git removes the worktree. It does not
   unlock worktrees, force removal, delete branches, or remove the primary
   checkout. Locked, dirty, unpublished, active or ambiguous worktrees stay in
-  place for their owner. Preserve unique unpublished work and identify its
-  owner and next action in the handoff.
+  place for their owner. If GitHub's current `delete_branch_on_merge` setting
+  is enabled for the PR, complete this closeout before merging while the exact
+  source branch remains available. Preserve unique unpublished work and
+  identify its owner and next action in the handoff.
   `/tmp/oldsparky-p-candidate-c29` is a protected host-tools provisioning
   source and must never be removed. The daily operator retention timer remains
   a separate backstop for inactive, clean, integrated candidates under its
