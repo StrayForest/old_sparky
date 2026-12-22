@@ -750,17 +750,8 @@ class ProductionQaContractTests(unittest.TestCase):
                 self.assertFalse(adapter.keep_data)
                 self.assertEqual(adapter.request_origin, adapter.origin)
 
-                async def check_offline_client():
-                    client = await adapter.new_client()
-                    try:
-                        self.assertFalse(client.follow_redirects)
-                        with self.assertRaises(ValueError):
-                            await adapter.new_client("https://example.invalid")
-                    finally:
-                        await client.aclose()
-                        await adapter.system_sampler.stop()
-
-                asyncio.run(check_offline_client())
+                self.assertIn('"--keep-alive", "5"', inspect.getsource(hosted_load.run))
+                asyncio.run(self._check_hosted_http(adapter))
 
         for shape, users, teams, matches in (
             (hosted_load.SMOKE, 56, 8, 6), (hosted_load.FULL, 10_000, 1_280, 1_260),
@@ -834,6 +825,93 @@ class ProductionQaContractTests(unittest.TestCase):
             server.begin("mass_join")
             server.drain(BytesIO(row))
             self.assertEqual(server.finish(), "0/0/0/0 | unavailable | unavailable")
+
+    async def _check_hosted_http(self, adapter):
+        import httpx
+
+        class PrivateFailure(httpx.TransportError):
+            pass
+
+        user = {"id": "private-user"}
+        adapter.session_tokens_by_user_id[user["id"]] = "private-session"
+        adapter.csrf_tokens_by_user_id[user["id"]] = "private-csrf"
+        lost = httpx.RemoteProtocolError("private-message")
+        reads = [httpx.ReadError("private-path"), PrivateFailure("private-data")]
+        calls = []
+        public = []
+        peer_started = asyncio.Event()
+        peer_finished = asyncio.Event()
+
+        async def send(sender, request, **kwargs):
+            calls.append(sender)
+            if request.method == "GET":
+                if reads:
+                    raise reads.pop(0)
+            else:
+                self.assertEqual(request.headers["x-csrf-token"], "private-csrf")
+                self.assertIn("private-session", request.headers["cookie"])
+                self.assertEqual(request.headers["x-platform-qa-phase"], "match_report_round_3")
+                self.assertEqual(json.loads(request.content), {"expected_revision": 49})
+                if request.url.path.endswith("/first/report"):
+                    await peer_started.wait()
+                    raise lost
+                peer_started.set()
+                await asyncio.sleep(0.01)
+                peer_finished.set()
+            return httpx.Response(200, json={}, request=request)
+
+        with (
+            patch.object(httpx.AsyncClient, "send", autospec=True, side_effect=send),
+            patch.object(httpx, "Limits", wraps=httpx.Limits) as limits,
+            patch.object(hosted_load, "emit", side_effect=public.append),
+            patch.object(adapter.system_sampler, "sample", new=AsyncMock()),
+        ):
+            client = await adapter.new_client()
+            try:
+                with self.assertRaises(ValueError):
+                    await adapter.new_client("https://example.invalid")
+                with patch("asyncio.sleep", new=AsyncMock()):
+                    await adapter.run_lifecycle_phase(
+                        "teammate_profile_reads",
+                        lambda: adapter.request_as(client, user, "GET", "/private-profile", expected=200),
+                    )
+                self.assertEqual(calls, [client] * 3)
+                self.assertIn("ReadError=1", public[0])
+                self.assertIn("OtherTransportError=1", public[0])
+
+                async def report_wave():
+                    await asyncio.gather(*(
+                        adapter.request_as(
+                            client, user, "POST", f"/tournaments/private/matches/{match}/report",
+                            expected=200, json_payload={"expected_revision": 49},
+                        )
+                        for match in ("first", "peer")
+                    ))
+
+                with self.assertRaises(httpx.RemoteProtocolError) as raised:
+                    await adapter.run_lifecycle_phase("match_report_round_3", report_wave)
+                self.assertIs(raised.exception, lost)
+                self.assertTrue(peer_finished.is_set())
+                self.assertIsNot(client, adapter.score_client)
+                self.assertEqual(calls[3:], [adapter.score_client] * 2)
+                self.assertEqual(adapter.clients, [client, adapter.score_client])
+                for registered in adapter.clients:
+                    self.assertFalse(registered.follow_redirects)
+                    self.assertFalse(registered.trust_env)
+                    self.assertEqual(registered.timeout, httpx.Timeout(60))
+                self.assertEqual([call.kwargs for call in limits.call_args_list], [
+                    {"max_connections": 128, "max_keepalive_connections": idle, "keepalive_expiry": 1.0}
+                    for idle in (128, 0)
+                ])
+                self.assertIn("| 2 | 1 | unknown |", public[1])
+                self.assertIn("RemoteProtocolError=1 mean/max=", public[1])
+                self.assertIn("ms last=+", public[1])
+                self.assertNotIn("ReadError", public[1])
+                self.assertNotIn("private", " ".join(public).lower())
+            finally:
+                for registered in adapter.clients:
+                    await registered.aclose()
+                await adapter.system_sampler.stop()
 
 
 if __name__ == "__main__":

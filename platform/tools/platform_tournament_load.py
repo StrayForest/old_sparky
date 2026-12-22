@@ -268,7 +268,47 @@ class ServerSamples:
         return f"{len(rows)}/{len(busy)}/{other}/{dropped} | {percentiles(rows)} | {percentiles(busy)}"
 
 
-def phase_row(name: str, seconds: float, http: dict, completed: bool, server: str = "— | — | —") -> str:
+@dataclass
+class TransportTiming:
+    count: int = 0
+    total_ms: float = 0
+    max_ms: float = 0
+    last_at: float = 0
+
+
+class TransportFailures:
+    """Keep one numeric aggregate per known exception type, including failed GET attempts."""
+
+    def __init__(self):
+        self.started = time.monotonic()
+        self.by_kind: dict[str, TransportTiming] = {}
+
+    def record(self, exc: Exception, started: float) -> None:
+        kind = type(exc).__name__
+        if kind not in {
+            "ConnectTimeout", "ReadTimeout", "WriteTimeout", "PoolTimeout",
+            "ConnectError", "ReadError", "WriteError", "CloseError",
+            "LocalProtocolError", "RemoteProtocolError", "ProxyError", "UnsupportedProtocol",
+        }:
+            kind = "OtherTransportError"
+        now = time.monotonic()
+        elapsed_ms = (now - started) * 1000
+        timing = self.by_kind.setdefault(kind, TransportTiming())
+        timing.count += 1
+        timing.total_ms += elapsed_ms
+        timing.max_ms = max(timing.max_ms, elapsed_ms)
+        timing.last_at = now - self.started
+
+    def summary(self) -> str:
+        return " ".join(
+            f"{kind}={t.count} mean/max={t.total_ms / t.count:.2f}/{t.max_ms:.2f}ms last=+{t.last_at:.2f}s"
+            for kind, t in sorted(self.by_kind.items())
+        ) or "none"
+
+
+def phase_row(
+    name: str, seconds: float, http: dict, completed: bool, server: str = "— | — | —", transport: str = "—",
+) -> str:
     # The canonical lifecycle only continues past failed attempts on a bounded
     # retry. A partial phase cannot establish that the retry was sent.
     retries = http["errors"] if completed else "unknown"
@@ -276,7 +316,7 @@ def phase_row(name: str, seconds: float, http: dict, completed: bool, server: st
     return (
         f"| {name} | {seconds:.2f} | {http['requests']} | {http['errors']} | {retries} | "
         f"{http['overall']['p95_ms']} | {http['overall']['p99_ms']} | "
-        f"{http['goodput_per_second']} | {statuses} | {server} |"
+        f"{http['goodput_per_second']} | {statuses} | {server} | {transport} |"
     )
 
 
@@ -301,15 +341,54 @@ def resource_summary(samples: list[dict]) -> str:
 
 
 def build_qa(shape: Shape, scratch: Path, server: ServerSamples):
+    import httpx
     from tools.platform_production_qa import ProductionQa
 
+    failures = TransportFailures()
+    pending_scores = set()
+
+    class HostedClient(httpx.AsyncClient):
+        async def request(self, *args, **kwargs):
+            phase_failures = failures
+            started = time.monotonic()
+            try:
+                return await super().request(*args, **kwargs)
+            except httpx.TransportError as exc:
+                phase_failures.record(exc, started)
+                raise
+
     class HostedQa(ProductionQa):
+        score_client = None
+
+        def _client(self, *, reuse: bool):
+            client = HostedClient(
+                base_url=f"{ORIGIN}/api/v1", follow_redirects=False, trust_env=False,
+                timeout=httpx.Timeout(self.http_timeout),
+                limits=httpx.Limits(
+                    max_connections=self.http_max_connections,
+                    max_keepalive_connections=self.http_max_connections if reuse else 0,
+                    keepalive_expiry=1.0,
+                ),
+            )
+            self.clients.append(client)
+            return client
+
         async def new_client(self, origin=None):
             if origin not in (None, ORIGIN):
                 raise ValueError("Unexpected client origin")
-            client = await super().new_client()
-            client.follow_redirects = False
-            return client
+            return self._client(reuse=True)
+
+        async def request_as(self, client, user, method, path, **kwargs):
+            if method != "POST" or not self.current_phase.startswith("match_report_round_"):
+                return await super().request_as(client, user, method, path, **kwargs)
+            if self.score_client is None:
+                self.score_client = self._client(reuse=False)
+            task = asyncio.current_task()
+            pending_scores.add(task)
+            try:
+                return await super().request_as(self.score_client, user, method, path, **kwargs)
+            finally:
+                pending_scores.discard(task)
 
         async def stop_performance_collection(self):
             # No production journal or nginx log on a disposable Actions VM.
@@ -320,18 +399,31 @@ def build_qa(shape: Shape, scratch: Path, server: ServerSamples):
             ))
 
         async def run_lifecycle_phase(self, name, operation):
+            nonlocal failures
+            failures = TransportFailures()
             server.begin(name)
             started = time.monotonic()
+
+            async def run_wave():
+                try:
+                    return await operation()
+                except Exception:
+                    # gather propagates the first exception while peer POSTs may
+                    # still be running. Finish counting them in the same phase.
+                    if pending_scores:
+                        await asyncio.gather(*pending_scores, return_exceptions=True)
+                    raise
+
             try:
-                return await super().run_lifecycle_phase(name, operation)
+                return await super().run_lifecycle_phase(name, run_wave)
             finally:
                 phase = self.lifecycle_phase_metrics.get(name)
                 http = phase["http"] if phase else self.http_metrics.summary(phases={name})
                 duration = phase["phase_duration_seconds"] if phase else time.monotonic() - started
-                emit(phase_row(name, duration, http, phase is not None, server.finish()))
+                emit(phase_row(name, duration, http, phase is not None, server.finish(), failures.summary()))
                 if phase is None:
-                    failures = self.report.get("http_failure_diagnostics", [])
-                    status = safe_status(failures[0].get("status")) if failures else 0
+                    diagnostics = self.report.get("http_failure_diagnostics", [])
+                    status = safe_status(diagnostics[0].get("status")) if diagnostics else 0
                     reason = safe_error_class("unexpected_status", status=status) if status else "incomplete"
                     emit(f"\nFailed phase {name}, {reason}, unexpected HTTP status {status or 'unavailable'}")
 
@@ -361,8 +453,8 @@ async def exercise(shape: Shape, scratch: Path, server: ServerSamples) -> None:
     emit("\nAPI diagnostics sample every 16th completion per worker plus triggers. "
          "Sample p95 columns show pool checkout ms / connection hold ms / SQL ms / SQL count.")
     emit("\n| Phase | Seconds | Attempts | Errors | Retries | p95 ms | p99 ms | Success/s | HTTP statuses "
-         "| API sample/503/other errors/dropped | Sample p95 | 503 sample p95 |")
-    emit("|---|---:|---:|---:|---:|---:|---:|---:|---|---|---|---|")
+         "| API sample/503/other errors/dropped | Sample p95 | 503 sample p95 | Transport failures |")
+    emit("|---|---:|---:|---:|---:|---:|---:|---:|---|---|---|---|---|")
     started = time.monotonic()
     try:
         report = await qa.run_tournament_lifecycle()
@@ -393,7 +485,7 @@ async def run() -> None:
         api = stack.enter_context(service(
             "api", "gunicorn", "apps.platform_api.app.main:app", "--bind", "127.0.0.1:8010",
             "--worker-class", "apps.platform_api.app.uvicorn_worker.PlatformUvicornWorker",
-            "--workers", "2", "--timeout", "120", stderr=subprocess.PIPE,
+            "--workers", "2", "--timeout", "120", "--keep-alive", "5", stderr=subprocess.PIPE,
         ))
         reader = threading.Thread(target=server.drain, args=(api.stderr,), daemon=True)
         reader.start()

@@ -58,6 +58,13 @@ Ready Check, team assignment, bracket reads, result reporting and completed
 state reads use the API. Ready Vote has a separate limit of eight concurrent
 requests.
 
+Gunicorn's five-second keep-alive matches the API launcher's default. The
+regular HTTP client expires idle connections after one second. A separate
+client for score reports retains no idle connections between requests.
+Both clients use the same connection limit and 60-second timeout. They
+reject redirects and ignore proxy settings. Each score report still uses
+the organizer's session, CSRF token and expected bracket revision.
+
 Roster lock seeds the whole bracket. The first `workspace_view=bracket`
 wave verifies revision 1 and every scheduled slot, including source match
 links. The detail view supplies roster data only. Results use the original
@@ -70,9 +77,22 @@ the graph after lock without issuing a second seed request.
 Any unexpected conflict fails the wave. Do not manually seed this fixture.
 
 Read the step summary for HTTP attempts, errors, retries, latency
-and successful attempts per second by phase. Status zero indicates a transport
-failure. The p95 and p99 include failed attempts. A completed phase counts failed
-attempts followed by a bounded retry. Interrupted phases leave retries unknown.
+and successful attempts per second by phase. Status zero means the harness
+recorded no HTTP response. The transport column counts each recognized HTTPX
+exception type, groups unknown transport exceptions under `OtherTransportError`
+and reports the mean and maximum failed attempt durations in milliseconds
+and the last failure's offset from phase start in seconds. No exception messages
+or request details are published. The p95 and p99 include failed attempts.
+Completed phases count failed attempts followed by a bounded retry.
+Interrupted phases leave retries unknown.
+
+Lifecycle GET requests can retry a transport error or HTTP 503 up to eight
+times. Ready Vote can retry up to eight times only after an explicit HTTP 503.
+A failed score request stops the wave after already active reports finish.
+Never replay a score report or treat a database count as proof of a missing
+response. A committed result can outlive a lost response, and
+other matches in the same wave can finish concurrently. Keep the failed
+run as evidence and use a fresh disposable run to verify any correction.
 
 The API columns use only `request_perf` rows observed during the matching
 phase. Workers log every sixteenth completion plus triggers such as slow
