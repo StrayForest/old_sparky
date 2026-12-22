@@ -2,7 +2,7 @@
 
 - Status: Active how-to
 - Owner: Production operator
-- Last reviewed: 2026-12-19
+- Last reviewed: 2026-12-22
 
 Use this document for the normal immutable release path. CSP mode changes and production browser/live-user evidence are intentionally isolated in [`csp-live-qa-runbook.md`](csp-live-qa-runbook.md); do not load that document for routine releases.
 
@@ -22,40 +22,39 @@ Use this document for the normal immutable release path. CSP mode changes and pr
    If pre-merge reports `trusted_security_validator_load_failed` or rejects the Security summary, stop. Verify installed files against the reviewed source SHA and manifest, repair and reinstall only through the documented procedure, then rerun this exact-PR/exact-head check. If the exact run/attempt status at **E** is absent or mismatched, stop and repair the source-bound validator path; do not copy a status to **M**, substitute an **M** status, or proceed on failure.
    Pre-merge and pre-push check metadata and bounded host compatibility only; neither executes candidate code or tests. The exact-SHA `Platform security and build` result is the full-suite authority consumed by AUTO. Require it once for the target; do not duplicate locally or rerun without changed inputs.
 2. Start from a clean reviewed commit; release metadata records its exact GitHub target SHA.
-3. For release-sensitive source, publish to `dev` with the root-owned
-   `--publish` command in the [release pre-push procedure](development-guide.md#release-pre-push-publication).
-   Supply the current remote `dev` SHA as the expected base; the hook compares
-   it with the remote's actual old SHA during the push. A stale base or
-   compatibility refusal blocks publication; review the new state before
-   trying again. Require exact-SHA Security and a full deployable, non-fallback
-   classifier for ordinary app releases. Follow the documented recovery,
-   bootstrap, candidate or docs route for those changes.
-4. For host-tools changes, finish C full CI, pin in reviewed P, then pass
-   exact-P Security and read-only `mode=preflight` before AUTO. Provision only
-   after authenticated missing-C refusal; otherwise verify the installed pin.
-5. After selecting a deployable route, AUTO starts or reuses one
-   attempt-bound `operation=create` backup for the exact Security run, attempt
-   and target SHA. The operator must not dispatch a duplicate create for that
-   AUTO tuple. AUTO waits for the restore-verified receipt; only a strict
-   docs-only no-op may skip it. Backup proof and host-tools readiness then run
-   in parallel, and AUTO dispatches the child only after both pass. A separate
-   probe-gated operator create is diagnostic-only; follow the [backup
-   procedure](backup-restore-runbook.md#local-verified-backup) and never use it
-   as deployment authority. During AUTO's bounded missing-C wait, its
-   source-bound create proceeds only with backup runtime and all tuple, slot
-   and helper checks; provision only after terminal refusal ([host-tools
-   retry](adr/production-host-tools-provisioning.md#intentional-host-tools-bump-lifecycle).
-6. Confirm disk/pointers; the child proves E-to-P compatibility before
-   mutation. The supervisor waits 120 seconds for the canonical lock. A
-   status-73 `release_supervise` marker is ambiguous; do not infer contention,
-   retry or deploy manually.
+3. For release-sensitive source, use the root-owned [pre-push procedure](development-guide.md#release-pre-push-publication) with `--publish` and the current remote `dev` SHA.
+   The hook checks the actual old SHA. Stop and review any stale base or compatibility refusal before retrying.
+   Ordinary app releases require exact-SHA Security and a full deployable, non-fallback classifier. Follow the documented recovery, bootstrap, candidate or docs route for other changes.
+4. For host-tools changes, finish C full CI, pin in reviewed P, then pass exact-P Security and read-only `mode=preflight` before AUTO. Provision only after authenticated missing-C refusal. Otherwise verify the installed pin.
+5. AUTO starts or reuses one `operation=create` backup per exact Security run, attempt and target SHA. Never dispatch a duplicate.
+   Only a strict docs-only no-op may skip the restore-verified receipt. AUTO dispatches the child after both parallel backup and host-tools readiness checks pass.
+   A separate probe-gated [operator create](backup-restore-runbook.md#local-verified-backup) grants diagnostics only.
+   During AUTO's bounded missing-C wait, its source-bound create still requires backup runtime and all tuple, slot and helper checks. Provision only after [terminal refusal](adr/production-host-tools-provisioning.md#intentional-host-tools-bump-lifecycle).
+6. Confirm disk and pointers. The child proves E-to-P compatibility before mutation. The supervisor waits 120 seconds for the canonical lock. A status-73 `release_supervise` marker is ambiguous. Never infer contention, retry or deploy manually.
 
-For a cancelled pre-deploy child, prove no production job started and cleanup
-passed, verify `dev`/baseline, then rerun full Security (`gh run rerun <RUN_ID>`,
-never `--failed`) and bind a fresh backup. Never rerun AUTO/child. Uncertain
-writes or ownership require [backup recovery](backup-restore-runbook.md#local-verified-backup).
-An AUTO backup-API failure spends its binding: retain terminal evidence, prove
-no child/write/slot owner, fix the cause and start a fresh reviewed sequence.
+For a cancelled pre-deploy child, prove no production job started and cleanup passed, verify `dev` and baseline, then rerun full Security (`gh run rerun <RUN_ID>`, never `--failed`) and bind a fresh backup.
+Never rerun AUTO or its child. Uncertain writes or ownership require [backup recovery](backup-restore-runbook.md#local-verified-backup).
+An AUTO backup-API failure spends its binding. Retain terminal evidence, prove no child, write or slot owner, fix the cause and start a fresh reviewed sequence.
+
+### Stale pull request snapshots
+
+If the same-repository PR merge tree differs from the event, stop. Set `pr`, `run` and `attempt` to the PR number and failed Security run and attempt numbers.
+Set `M` to the job's full `TARGET_SHA`. Compare these authenticated read-only results with its `PR_BASE_SHA` and `PR_HEAD_SHA`.
+
+```bash
+repo=repos/StrayForest/old_sparky
+gh api "$repo/git/ref/heads/dev" --jq .object.sha
+gh api "$repo/pulls/$pr" --jq '[.state,.base.repo.full_name,.base.ref,.base.sha,.head.repo.full_name,.head.ref,.head.sha,.merge_commit_sha]'
+gh api "$repo/actions/runs/$run/attempts/$attempt" --jq '[.event,.path,.head_sha,[.pull_requests[] | [.number,.base.sha,.head.sha]]]'
+gh api "$repo/git/matching-refs/pull/$pr/merge" --jq '.[] | [.ref,.object.sha]'
+gh api "$repo/git/commits/$M" --jq '[.sha,[.parents[].sha]]'
+```
+
+Require an open same-repository PR to `dev`, one matching `pull_request` association for `.github/workflows/platform-security.yml`, current `dev` **B**, reviewed head **E**, and the exact merge ref **M** with ordered parents **[B, E]**.
+If a ref moved, reassess and review the new source. Stop on missing or ambiguous evidence. A rerun cannot repair a stale event.
+If the PR still reports an old base while **M** has current parents, close the stale PR with a supersession note and preserve its branch.
+[Publish a genuine reviewed correction](development-guide.md#release-pre-push-publication) to that topic without force against current **B**, then open one replacement PR to `dev`.
+Recheck the new graph, require independent review, unique successful Security evidence for the new head and the trusted pre-merge check above.
 
 ## Normal production deploy through GitHub Actions
 
