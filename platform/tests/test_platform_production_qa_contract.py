@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
+from tools import platform_tournament_load as hosted_load
 from tools.platform_prepare_external_vote_fixture import (
     FIXTURE_TIMING_STAGES,
     FixtureStageTimings,
@@ -651,6 +652,96 @@ class ProductionQaContractTests(unittest.TestCase):
         self.assertIn('"If-None-Match": etag', source)
         lifecycle_source = source[source.index("async def run_tournament_lifecycle") :]
         self.assertNotIn('f"/tournaments/{tournament[\'slug\']}/participants', lifecycle_source)
+
+        with self.subTest("hosted lifecycle settings are closed before service startup"):
+            from python_packages.platform_infra.config import get_settings
+
+            with patch.dict(os.environ, {}, clear=True), self.assertRaises(RuntimeError):
+                hosted_load.configure()
+            with patch.dict(os.environ, hosted_load.HOSTED, clear=True), patch.object(
+                hosted_load, "_require_nonproduction_test_host", side_effect=RuntimeError("installed")
+            ), self.assertRaisesRegex(RuntimeError, "installed"):
+                hosted_load.configure()
+            with patch.dict(os.environ, hosted_load.HOSTED, clear=True), patch.object(
+                hosted_load, "_require_nonproduction_test_host"
+            ):
+                os.environ["PLATFORM_CELERY_BROKER_URL"] = "redis://example.invalid:6379/13"
+                with self.assertRaises(RuntimeError):
+                    hosted_load.configure()
+                del os.environ["PLATFORM_CELERY_BROKER_URL"]
+                get_settings.cache_clear()
+                self.addCleanup(get_settings.cache_clear)
+                hosted_load.configure()
+                self.assertEqual(os.environ["PLATFORM_ENV_FILE"], "/dev/null")
+                self.assertEqual(os.environ["PLATFORM_WEB_ORIGIN"], "http://127.0.0.1:8010")
+                self.assertEqual(os.environ["PLATFORM_CSRF_ENABLED"], "true")
+                self.assertGreaterEqual(len(os.environ["PLATFORM_SECRET_KEY"]), 32)
+                for key, database in (("REDIS_URL", 15), ("CELERY_BROKER_URL", 13), ("CELERY_RESULT_BACKEND", 14)):
+                    self.assertEqual(os.environ[f"PLATFORM_{key}"], f"redis://127.0.0.1:6379/{database}")
+                adapter = hosted_load.build_qa(hosted_load.FULL, Path(tempfile.gettempdir()))
+                self.assertEqual((adapter.scale_users, adapter.concurrency), (10_000, 128))
+                self.assertFalse(adapter.keep_data)
+                self.assertEqual(adapter.request_origin, adapter.origin)
+
+                async def check_offline_client():
+                    client = await adapter.new_client()
+                    try:
+                        self.assertFalse(client.follow_redirects)
+                        with self.assertRaises(ValueError):
+                            await adapter.new_client("https://example.invalid")
+                    finally:
+                        await client.aclose()
+                        await adapter.system_sampler.stop()
+
+                asyncio.run(check_offline_client())
+
+        for shape, users, teams, matches in (
+            (hosted_load.SMOKE, 56, 8, 6), (hosted_load.FULL, 10_000, 1_280, 1_260),
+        ):
+            with self.subTest(shape=shape):
+                report = {
+                    "passed": True, "created_users": users, "teams_count": teams, "matches_count": matches,
+                    "cleanup": {"ok": True, "users": users, "tournaments": shape.tournaments},
+                }
+                observed = shape.expected()
+                hosted_load.require_complete(shape, observed, report)
+                for field in observed:
+                    with self.assertRaises(RuntimeError):
+                        hosted_load.require_complete(shape, {**observed, field: observed[field] + 1}, report)
+                report["cleanup"]["users"] -= 1
+                with self.assertRaises(RuntimeError):
+                    hosted_load.require_complete(shape, observed, report)
+
+        with self.subTest("only phase aggregates are public, including bounded retries"):
+            metrics = HttpMetricsRecorder()
+            for status in (503, 200):
+                metrics.record(
+                    phase="mass_ready_votes", method="POST", path="/private-identifier",
+                    status_code=status, elapsed_seconds=0.1, ok=status == 200,
+                    started_at=0, finished_at=0.1, response_bytes=100,
+                )
+            http = metrics.summary()
+            row = hosted_load.phase_row("mass_ready_votes", 1.0, http, True)
+            self.assertIn("| 2 | 1 | 1 | 100.0 |", row)
+            self.assertIn("503=1", row)
+            self.assertNotIn("private-identifier", row)
+            self.assertIn("unknown", hosted_load.phase_row("mass_ready_votes", 1.0, http, False))
+            summary = hosted_load.failure_summary(RuntimeError("private-identifier"))
+            self.assertIn("RuntimeError", summary)
+            self.assertNotIn("private-identifier", summary)
+
+        with self.subTest("missing telemetry is distinct from observed zero"):
+            missing = {"postgres_waits": {"error_class": "timeout"}}
+            self.assertEqual(hosted_load.resource_summary([missing]).count("unavailable"), 4)
+            sample = {
+                "processes": {"deadlock-api": {"process_count": 2, "cpu_percent": 0.0, "rss_bytes": 2**20}},
+                "postgres_waits": {"backend_connections": 3, "lock_waiters": 0},
+            }
+            self.assertIn("mean CPU unavailable", hosted_load.resource_summary([sample]))
+            summary = hosted_load.resource_summary([missing, sample, sample])
+            self.assertIn("mean CPU 0.00% (intervals=1)", summary)
+            self.assertIn("peak RSS 1.00 MiB (samples=2)", summary)
+            self.assertIn("PostgreSQL samples 2/3, peak connections 3, peak lock waiters 0", summary)
 
 
 if __name__ == "__main__":

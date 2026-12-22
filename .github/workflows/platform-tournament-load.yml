@@ -1,0 +1,66 @@
+name: Platform isolated tournament load
+
+on:
+  pull_request:
+    branches: [dev]
+    paths:
+      - .github/workflows/platform-tournament-load.yml
+      - platform/tools/platform_tournament_load.py
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tournament-load-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lifecycle:
+    if: >-
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: platformdb_test
+          POSTGRES_USER: platform_user
+          POSTGRES_PASSWORD: platform_password
+        ports:
+          - "127.0.0.1:5432:5432"
+        options: >-
+          --health-cmd="pg_isready -U platform_user -d platformdb_test"
+          --health-interval=5s --health-timeout=5s --health-retries=10
+      redis:
+        image: redis:7
+        ports:
+          - "127.0.0.1:6379:6379"
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s --health-timeout=5s --health-retries=10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+      - name: Install hash-locked CI dependencies
+        run: platform/tools/platform_install_ci_python.sh
+      - name: Run smoke and full tournament lifecycle
+        working-directory: platform
+        run: |
+          set -euo pipefail
+          umask 077
+          private="$(mktemp -d "$RUNNER_TEMP/tournament-load.XXXXXXXX")"
+          trap 'rm -rf -- "$private"' EXIT
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          echo "Tested SHA $GITHUB_SHA"
+          env -i PATH=/usr/bin:/bin LANG=C.UTF-8 HOME="$private" TMPDIR="$private" \
+            GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" RUNNER_OS="$RUNNER_OS" \
+            /usr/bin/timeout --signal=TERM --kill-after=60s 165m \
+            .venv_platform/bin/python -B -m tools.platform_tournament_load \
+            3> >(tee -a "$GITHUB_STEP_SUMMARY") >"$private/runner.log" 2>&1

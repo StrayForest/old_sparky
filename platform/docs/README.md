@@ -65,6 +65,7 @@ deeper references only when the task needs them.
 | External-load runner safety and evidence contract | [External-load execution safety](performance-external-load-safety.md) |
 | Authenticated HTML transport / TTFB hops | [Performance transport](performance-transport-runbook.md) |
 | Load profiles and performance evidence | [`platform/performance/README.md`](../performance/README.md) |
+| Full tournament lifecycle on a disposable Actions runner | [Isolated tournament load](isolated-tournament-load.md) |
 
 ### Validate and secure
 
