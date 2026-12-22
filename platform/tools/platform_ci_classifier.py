@@ -314,6 +314,35 @@ HOST_TOOLS_C_LOCK_COMPANION_FILES = frozenset(
     {HOST_TOOLS_C_LOCK_COMPANION_PATH}
 )
 
+# The first PR proves the change without installing a new generation. Keep
+# the protected paths and companion set independent of the wider push route.
+HOST_TOOLS_C_PR_REQUIRED = frozenset({
+    "platform/tools/platform_release_systemd_state.py",
+    "platform/tools/platform_workflow_input_guard.py",
+    "platform/tools/platform_workflow_remote_dispatch.py",
+    "platform/tests/test_platform_release_systemd_state.py",
+    "platform/tests/test_platform_remote_workflow_guards.py",
+})
+HOST_TOOLS_C_PR_COMPANIONS = frozenset({
+    "platform/tests/test_platform_host_tools_bundle.py",
+    "platform/tests/test_platform_p12_installed_tools.py",
+    "platform/docs/adr/production-host-tools-provisioning.md",
+    "platform/docs/deployment-runbook.md",
+    "platform/docs/test-suite-governance.md",
+    "platform/docs/operations-runbook.md",
+    "platform/docs/performance-external-load-safety.md",
+})
+HOST_TOOLS_C_PR_PROOF = frozenset({
+    ".github/workflows/platform-security.yml",
+    ".github/workflows/platform-host-tools-candidate.yml",
+    "platform/tools/platform_ci_classifier.py",
+    "platform/tools/platform_host_tools_candidate.py",
+    "platform/tools/platform_verify_contract.py",
+    "platform/tests/test_platform_ci_classifier.py",
+    "platform/tests/test_platform_host_tools_bundle.py",
+    "platform/docs/adr/production-host-tools-provisioning.md",
+})
+
 CANDIDATE_PACKAGING_FILES = frozenset(
     {
         ".github/workflows/platform-host-tools-candidate.yml",
@@ -783,12 +812,28 @@ def route_files_with_project_guidance_companions(files: Sequence[str]) -> list[s
     return remaining
 
 
+def is_host_tools_c_pr(files: Sequence[str]) -> bool:
+    paths = set(files)
+    return (
+        len(paths) == len(files)
+        and HOST_TOOLS_C_PR_REQUIRED <= paths <= HOST_TOOLS_C_PR_REQUIRED | HOST_TOOLS_C_PR_COMPANIONS
+    )
+
+
+def _is_host_tools_proof_range(files: Sequence[str]) -> bool:
+    """Preserve the proof-plus-C no-op only until a pin or app path changes."""
+
+    paths = set(files)
+    return HOST_TOOLS_C_PR_PROOF <= paths and is_host_tools_c_pr(tuple(paths - HOST_TOOLS_C_PR_PROOF))
+
+
 def _is_candidate_packaging_only(files: Sequence[str]) -> bool:
     """Return whether a path set is limited to candidate packaging/CI docs."""
 
     files = route_files_without_root_guide(files)
     return bool(
         _is_host_tools_provisioning_only(files)
+        or _is_host_tools_proof_range(files)
         or _is_orchestrator_control_plane_only(files)
         or (
             any(path in CANDIDATE_PACKAGING_FILES for path in files)
@@ -1241,7 +1286,10 @@ def classify(
     runtime_sensitive = runtime_sensitive or fallback
     host_tools_provisioning_only = _is_host_tools_provisioning_only(route_files)
     host_tools_c_bootstrap_only = _is_host_tools_c_bootstrap_only(normalised)
-    if host_tools_provisioning_only and not fallback:
+    if not fallback and (
+        host_tools_provisioning_only
+        or (event == "push" and _is_host_tools_proof_range(normalised))
+    ):
         # C changes the pinned host controller but does not activate app bytes.
         # Keep its route full-CI and non-deployable while allowing the next P
         # source to pin it without AUTO opening an app deployment.
@@ -1395,6 +1443,7 @@ def validate_manifest(
         or (
             any(path in RUNTIME_SENSITIVE_FILES for path in files)
             and not _is_host_tools_provisioning_only(files)
+            and not (event == "push" and _is_host_tools_proof_range(files))
         )
         or storage_operations_only
     )
@@ -1563,6 +1612,11 @@ def _write_github_output(path: Path, manifest: Mapping[str, object]) -> None:
         "deployable": str(manifest["deployable"]).lower(),
         "fallback": str(manifest["fallback"]).lower(),
         "host_tools_c_bootstrap_only": str(host_tools_c_bootstrap_only).lower(),
+        "host_tools_c_pr_only": str(
+            host_tools_c_bootstrap_only
+            and manifest.get("event") == "pull_request"
+            and is_host_tools_c_pr(manifest_files)
+        ).lower(),
         "expected_gates": json.dumps(manifest["expected_gates"], separators=(",", ":")),
         "target_sha": manifest["target_sha"],
         "digest": manifest["digest"],

@@ -222,74 +222,66 @@ those workflows.
 
 ## Trusted pull-request candidate handoff
 
-The default-branch [`platform-host-tools-candidate.yml`](../../../.github/workflows/platform-host-tools-candidate.yml)
-workflow is a non-deployable `workflow_run` consumer of a successful canonical
-`Platform security and build` pull-request run.  Its job runs only from the
-trusted `dev` workflow context, has read-only repository/action/pull-request
-permissions plus the narrowly scoped provenance-attestation permissions, and
-receives no secrets, status/deployment write permission or production
-environment approval.
+The [candidate workflow](../../../.github/workflows/platform-host-tools-candidate.yml)
+consumes a successful PR `Platform security and build` attempt through `workflow_run`.
+It runs only on trusted `dev` with read permissions and scoped provenance attestation,
+without secrets, status or deployment writes, or a production environment.
+Only the immutable default-branch commit **T** supplies the validators, sibling
+helpers and bundle builder. Isolated `python -I -B` treats the PR head **E** as data.
 
-The workflow resolves an immutable trusted default-branch commit **T** and
-executes only validators and the deterministic bundle builder from **T**. Its
-isolated `python -I -B` invocations load the candidate validator's sibling
-bundle helper by the validator's trusted `__file__` path; they never add the
-candidate checkout to `sys.path` or import candidate code. It checks the exact
-workflow ID/name/path, run ID/attempt/conclusion/head and canonical repository,
-then re-reads the same run attempt (including its canonical `pull_requests`
-payload) and pull request before attestation and again before artifact upload.
-The pull request checkout **E** is data only: it is never imported, compiled,
-interpreted or executed. The trusted pin parser resolves host-tools generation
-**C** from **E**. A strict-ancestor **C** that is already reachable from the
-current PR base is a valid existing generation and completes as `eligible=false`
-without building, attesting or uploading an artifact. A novel
-`C ∈ reachable(E) \ reachable(base)` is `eligible=true` and may produce the
-review artifact. This deliberately accepts a PR branch that merge-syncs
-current `dev` before introducing **C**; the merge-sync makes the base reachable
-from **E**, while **C** remains reachable only from the PR head. Malformed,
-unrelated or otherwise ambiguous pin history fails closed. The exact fixed
-closure and its digests remain required.
+Except for the [source proof](#non-activating-v5-source-proof), the trusted parser
+resolves the pin in **E**. Require both the base and **C** as strict ancestors of
+**E**, with the exact closure and digests. A generation reachable from the base
+returns `eligible=false` without an artifact. Only `C ∈ reachable(E) \ reachable(base)`
+can produce review evidence, including after a merge-sync of `dev` into the branch.
+Reject malformed, ambiguous or unrelated histories.
 
-The inner deterministic bundle is attested before upload.  Candidate and
-evidence artifact names bind the pull request, **C**, **E**, security run and
-attempt; each uploaded ZIP is read back through bounded metadata/digest checks
-and a closed one-member archive check.  The resulting evidence JSON is
-mode-0600, size-bounded and explicitly `deployable: false`.  Production
-workflows do not consume either candidate prefix, so this handoff can only
-produce review evidence; it cannot dispatch, provision, install or deploy.
+Attest the deterministic inner bundle before upload. Bind both artifact names to
+the PR, **C**, **E**, run and attempt. Read back each ZIP, checking bounded metadata,
+digest and exactly one member. The bounded mode-0600 evidence JSON records
+`deployable: false`. Production workflows consume neither candidate prefix.
+
+### Non-activating v5 source proof
+
+Land the verifier on `dev` first. In a separate same-repository PR change the systemd
+state parser, workflow input guard and remote dispatcher together with their systemd
+and remote workflow tests. The [classifier](../../tools/platform_ci_classifier.py)
+lists exact paths in `HOST_TOOLS_C_PR_REQUIRED` and `HOST_TOOLS_C_PR_COMPANIONS`.
+Leave the pin, workflow and verifier unchanged.
+
+Require full Security on **M** and independent review of **E**. The event base must
+match the immutable `dev` classifier commit and precede **E**. Require **M**'s tree
+to equal **E**'s. Only base tools recompute the route digest, verify the unchanged
+pin against the pinned generation and base, and check all 43 candidate files.
+The candidate workflow verifies the complete Security attempt and repeats the proof
+on **E** against the authenticated merge tree. Expect no generation output,
+artifact or attestation. Stop on mismatch. If `dev` advances, refresh the branch,
+rerun the checks and review the new head.
+
+After merge require full push Security on **C**. AUTO can start a backup then refuse
+before dispatch because strict resolution still selects the old pin. Verify no app
+or host mutation. The exact proof plus **C** range is source-only. Follow the
+[provisioning procedure](#one-time-operator-provisioning-out-of-band) for separate
+pin-only **P**. The cumulative **C** and **P** range requires runtime checks,
+installed-generation proof and normal app activation because external load
+also uses the current release's dispatcher.
 
 ### Closed source-versus-tested merge identity
 
-The handoff keeps the PR source head **E** separate from the tested synthetic
-merge **M**.  The triggering `workflow_run` snapshot records the exact
-canonical workflow, run ID, run attempt, PR number, base ref/SHA and source
-head/ref; for a `pull_request` run, `workflow_run.head_sha` is the source head
-**E**.  The exact-attempt run API response and its embedded PR snapshot must
-agree with that event and with the current PR response.  The current PR's
-non-null `merge_commit_sha` establishes **M** only after the singular
-`GET /git/matching-refs/pull/<N>/merge` response and `GET /commits/<M>` response
-confirm the same merge ref, a valid tree and exactly two ordered parents
-`[base, E]`.  Missing, null, stale, substituted or raced values are closed
-failures; no source-head fallback is permitted.
+Bind canonical repository, workflow ID/name/path, run ID/attempt/conclusion,
+PR number, repositories, refs, base SHA and `workflow_run.head_sha` (**E**) across
+the event, exact-attempt API response including `pull_requests`, and current PR.
+Require non-null `merge_commit_sha` (**M**), one `GET /git/matching-refs/pull/<N>/merge`
+result, and `GET /commits/<M>` with matching ref, tree and ordered parents
+`[base, E]`. Reject missing, stale or substituted data without a head fallback.
 
-The serialized context includes the source/base repositories and refs, **E**,
-**M**, merge ref, tree and ordered parents.  The security summary's
-`tested_sha` must equal **M**.  If a producer adds split source/base/tree/parent
-provenance, the consumer accepts only one documented closed shape and compares
-every field exactly.  The classifier route artifact is an additional
-defense-in-depth check: its target must be **M**, its manifest must be closed,
-and its digest must equal the summary's manifest digest.  The exact-attempt
-jobs response and artifact metadata must bind every supplied row identity
-(`run_id`, `run_attempt`, source head **E**, source head ref and workflow name)
-to the same run; commit-status metadata is advisory and is not treated as
-producer authority.
-
-Before either attestation or upload, the workflow fetches the exact run and
-latest run snapshot, PR, merge ref and commit again and compares the complete
-immutable context.  This catches synchronize, base/head/merge-ref/tree and
-rerun races.  These checks apply to the candidate `pull_request`/
-`deployable=false` path only; production push/deploy authority remains the
-separate classifier and release contract.
+Require the summary's `tested_sha` and classifier target to equal **M**. Verify the
+closed route manifest against the summary digest and check any split provenance
+fields against the complete immutable context. Bind job and artifact identities
+to the exact attempt, **E**, source ref and workflow. Commit status is advisory.
+Before attestation and again before upload, reread the exact and latest runs,
+PR, merge ref and commit. Reject any context change. Production push and deployment
+authority remains with the separate classifier and release contract.
 
 ## One-time operator provisioning (out of band)
 
@@ -592,8 +584,9 @@ use `validate-c-bootstrap`;
 in C/R overlap, R takes precedence only when the exact publisher is present and
 the entire set is recovery-only. The publisher is read-only and outside the
 installed 43-tool closure; P activation workflow and pin stay outside C.
-Validation binds immutable C2 pin records and the exact bundle without SHA
-output, activation authority or live E/SSH. Other routes use strict resolution.
+Push validation binds immutable pin records and the exact bundle without SHA
+output, activation authority or live E/SSH. The [closed v5 PR proof](#non-activating-v5-source-proof)
+also grants no activation authority. Other routes use strict resolution.
 If installed C2 cannot resolve the bundle, AUTO may refuse before dispatch;
 verify no app or host mutation. Follow the deployment runbook's exact-P
 preflight, eligible missing-C refusal, provisioning, fresh preflight and retry.

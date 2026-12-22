@@ -5146,7 +5146,125 @@ class HostToolsBundleTests(unittest.TestCase):
                     )
                     self.assertIsNone(result)
 
+    def _assert_pr_source_proof(self, root: Path) -> None:
+        source, _, generation = self._c_bootstrap_git_fixture(root)
+
+        def git(*args: str) -> str:
+            return subprocess.check_output(
+                ["/usr/bin/git", "-C", str(source), *args], text=True,
+            ).strip()
+
+        records = []
+        for name in pin.CANDIDATE_RELEASE_HOST_TOOL_NAMES:
+            relative = f"platform/tools/{name}"
+            member = source / relative
+            records.append({
+                "path": relative, "mode": stat.S_IMODE(member.stat().st_mode),
+                "sha256": hashlib.sha256(member.read_bytes()).hexdigest(),
+            })
+        active = source / pin.PIN_RELATIVE_PATH
+        active.write_text(json.dumps({
+            "schema": 1, "repository": candidate.REPOSITORY, "host_tools_sha": generation,
+            "closure": records,
+        }))
+        for name in ("platform_ci_classifier", "platform_host_tools_candidate", "platform_workflow_provenance"):
+            shutil.copyfile(TOOLS_ROOT / f"{name}.py", source / "platform/tools" / f"{name}.py")
+        paths = sorted(ci_classifier.HOST_TOOLS_C_PR_REQUIRED)
+        for path in paths:
+            if path.startswith("platform/tests/"):
+                (source / path).parent.mkdir(exist_ok=True)
+                (source / path).write_text("# original\n")
+        git("add", "-A")
+        git("commit", "-qm", "active v5 generation")
+        base = git("rev-parse", "HEAD")
+        for path in paths:
+            with (source / path).open("a") as output:
+                output.write("\nraise RuntimeError('candidate code must never execute')\n")
+        git("commit", "-qam", "C source only")
+        head = git("rev-parse", "HEAD")
+        tree = git("rev-parse", "HEAD^{tree}")
+        merge = git("commit-tree", tree, "-p", base, "-p", head, "-m", "synthetic merge")
+        git("checkout", "-q", "--detach", merge)
+        route = ci_classifier.classify(paths, event="pull_request", target_sha=merge)
+        _, _, pr = self._candidate_event_fixture()
+        pr["head"]["sha"], pr["base"]["sha"], pr["merge_commit_sha"] = head, base, merge
+        event = root / "pr.json"
+        event.write_text(json.dumps({"number": 115, "pull_request": pr}))
+        env = {
+            "TRUSTED_BASE": base, "ROUTE_DIGEST": route["digest"],
+            "GITHUB_EVENT_PATH": str(event), "GITHUB_WORKSPACE": str(source),
+            "GITHUB_EVENT_NAME": "pull_request", "GITHUB_REPOSITORY": candidate.REPOSITORY,
+            "GITHUB_REF": "refs/pull/115/merge", "GITHUB_SHA": merge, "RUNNER_TEMP": str(root),
+            "EXPECTED_GATES": json.dumps(list(ci_classifier.FULL_GATE_IDS)),
+        }
+        workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/platform-security.yml").read_text())
+        shell = next(
+            step["run"] for step in workflow["jobs"]["host-tools-pin-preflight"]["steps"]
+            if " validate-c-pr " in step.get("run", "")
+        )
+        result = subprocess.run(
+            ["/bin/bash", "-c", shell], cwd=source, env={**os.environ, **env},
+            text=True, capture_output=True, timeout=30, check=False,
+        )
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        self.assertFalse(list(root.glob("c-pr.*")))
+        with self.assertRaises(pin.HostToolsPinError):
+            pin.resolve_pin(source, target_sha=merge)
+
+        def check_event(**overrides: str) -> None:
+            with patch.dict(os.environ, {**env, **overrides}):
+                candidate.validate_c_pr(
+                    source, trusted_sha=base, route_digest=route["digest"], event_path=event,
+                )
+
+        for overrides in (
+            {"GITHUB_REF": "refs/heads/dev"}, {"GITHUB_EVENT_NAME": "push"},
+            {"GITHUB_SHA": head}, {"EXPECTED_GATES": "[]"}, {"GITHUB_REPOSITORY": "other/repo"},
+        ):
+            with self.subTest(overrides=overrides), self.assertRaises(candidate.CandidateError):
+                check_event(**overrides)
+        for actual_head in (
+            {**pr["head"], "repo": {"full_name": "fork/source"}},
+            {**pr["head"], "sha": generation},
+        ):
+            event.write_text(json.dumps({"number": 115, "pull_request": {**pr, "head": actual_head}}))
+            with self.assertRaises(candidate.CandidateError):
+                check_event()
+        for parents, merge_tree in (((head, base), tree), ((base, head), git("rev-parse", f"{base}^{{tree}}"))):
+            wrong = git("commit-tree", merge_tree, "-p", parents[0], "-p", parents[1], "-m", "wrong")
+            git("checkout", "-q", "--detach", wrong)
+            event.write_text(json.dumps({"number": 115, "pull_request": {**pr, "merge_commit_sha": wrong}}))
+            with self.assertRaises(candidate.CandidateError):
+                check_event(GITHUB_SHA=wrong)
+
+        git("checkout", "-q", "--detach", head)
+        context = candidate.RunContext(
+            repository=candidate.REPOSITORY, workflow_id=candidate.SECURITY_WORKFLOW_ID,
+            workflow_name=candidate.SECURITY_WORKFLOW_NAME, workflow_path=candidate.SECURITY_WORKFLOW_PATH,
+            run_id="9001", run_attempt="2", pull_request="115",
+            original_source_head_sha=head, original_base_sha=base, original_base_ref="dev",
+            original_head_ref="codex/controls", original_base_repository=candidate.REPOSITORY,
+            original_head_repository=candidate.REPOSITORY, tested_merge_ref="refs/pull/115/merge",
+            tested_merge_sha=merge, tested_tree_sha=tree, tested_parents=(base, head),
+        )
+        receipt = root / "context.json"
+        receipt.write_text(json.dumps(context.as_payload()))
+
+        def check_candidate(trusted: str = base, digest: str = route["digest"]) -> None:
+            candidate.validate_c_pr(source, trusted_sha=trusted, route_digest=digest, context_path=receipt)
+
+        check_candidate()
+        with self.assertRaises(candidate.CandidateError):
+            check_candidate(trusted=generation)
+        with self.assertRaises(candidate.CandidateError):
+            check_candidate(digest="0" * 64)
+        active.write_text("{}")
+        with self.assertRaises(candidate.CandidateError):
+            check_candidate()
+
     def test_c_bootstrap_validation_rejects_untrusted_route_metadata(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="c-pr-proof-") as temporary:
+            self._assert_pr_source_proof(Path(temporary))
         with tempfile.TemporaryDirectory(prefix="c-bootstrap-route-") as temporary:
             source_root, before_sha, target_sha = self._c_bootstrap_git_fixture(Path(temporary))
             for override in (
@@ -8251,8 +8369,41 @@ raise SystemExit(module.main(["host-capabilities"]))
                     context_path, jobs_path, summary_metadata, summary_archive,
                     route_metadata, route_archive,
                     expected_summary_artifact_id="123", expected_route_artifact_id="124",
-                    output=root / "security-evidence.json",
+                    output=root / "security-evidence.json", github_output=output,
                 )
+                self.assertIn("c_pr_source_only=false\n", output.read_text())
+                c_route = candidate.classifier.classify(
+                    sorted(ci_classifier.HOST_TOOLS_C_PR_REQUIRED),
+                    event="pull_request", target_sha=context.tested_merge_sha,
+                )
+                summary_metadata, summary_archive = artifact_pair(
+                    root, f"platform-ci-summary-{context.run_id}-{context.run_attempt}",
+                    {**full_summary, "manifest_digest": c_route["digest"]},
+                    "platform-security-summary.json", 123,
+                )
+                route_metadata, route_archive = artifact_pair(
+                    root, f"platform-ci-route-{context.run_id}-{context.run_attempt}",
+                    c_route, candidate.ROUTE_MANIFEST_MEMBER, 124,
+                )
+
+                def verify_c_run() -> None:
+                    candidate.verify_security_run(
+                        context_path, jobs_path, summary_metadata, summary_archive,
+                        route_metadata, route_archive,
+                        expected_summary_artifact_id="123", expected_route_artifact_id="124",
+                        output=root / "security-evidence.json", github_output=output,
+                    )
+
+                output.unlink()
+                verify_c_run()
+                self.assertIn("c_pr_source_only=true\n", output.read_text())
+                self.assertIn(f"route_digest={c_route['digest']}\n", output.read_text())
+                output.unlink()
+                missing_proof = [row for row in jobs if row["name"] != "Exact-source host-tools pin preflight"]
+                jobs_path.write_text(json.dumps({"total_count": len(missing_proof), "jobs": missing_proof}))
+                with self.assertRaises(candidate.CandidateError):
+                    verify_c_run()
+                self.assertFalse(output.exists())
 
     def test_candidate_artifacts_bind_route_target_digest_and_attempt(self) -> None:
         """Classifier output is data-only and must target the tested merge."""
@@ -8623,6 +8774,14 @@ raise SystemExit(module.main(["host-capabilities"]))
 
     def test_candidate_workflow_is_workflow_run_only_trusted_and_non_deployable(self) -> None:
         workflow = (REPO_ROOT / ".github/workflows/platform-host-tools-candidate.yml").read_text(encoding="utf-8")
+        for marker in (
+            "steps.security.outputs.c_pr_source_only == 'true'",
+            "steps.security.outputs.c_pr_source_only != 'true'",
+            'trusted-dev/platform/tools/platform_host_tools_candidate.py validate-c-pr',
+            'ROUTE_DIGEST: ${{ steps.security.outputs.route_digest }}',
+        ):
+            with self.subTest(marker=marker):
+                self.assertTrue(host_tools_candidate_workflow_issues(workflow.replace(marker, "true")))
         self.assertIn("workflow_run:", workflow)
         self.assertNotIn("pull_request_target", workflow)
         self.assertNotIn("\n  pull_request:", workflow)

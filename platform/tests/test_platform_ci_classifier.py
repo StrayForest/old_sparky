@@ -23,6 +23,9 @@ from tools.platform_ci_classifier import (
     CANDIDATE_PACKAGING_FILES,
     CANDIDATE_PACKAGING_REASON,
     HOST_TOOLS_C_ROUTE_COMPANION_FILES,
+    HOST_TOOLS_C_PR_COMPANIONS,
+    HOST_TOOLS_C_PR_PROOF,
+    HOST_TOOLS_C_PR_REQUIRED,
     HOST_TOOLS_C2_CLOSURE_TRIGGER_FILES,
     HOST_TOOLS_C2_TEST_COMPANION_FILES,
     HOST_TOOLS_C_LOCK_COMPANION_FILES,
@@ -47,6 +50,7 @@ from tools.platform_ci_classifier import (
     WEB_PR_GATE_IDS,
     _is_host_tools_provisioning_only,
     _is_host_tools_c_bootstrap_only,
+    is_host_tools_c_pr,
     _is_recovery_bootstrap_only,
     ClassifierError,
     SECURITY_WORKFLOW_NAME,
@@ -60,6 +64,7 @@ from tools.platform_ci_classifier import (
 )
 from tools.platform_ci_classifier import _write_github_output
 from tools.platform_safe_zip import UnsafeZipError, extract_single_manifest
+from tools.platform_verify_contract import host_tools_pin_verification_issues
 from tools.platform_production_classifier_artifact import (
     ClassifierArtifactError,
     validate_metadata as validate_production_classifier_metadata,
@@ -1081,7 +1086,78 @@ class PlatformCiClassifierTests(unittest.TestCase):
             require_deployable=True,
         )
 
+    def _assert_nonactivating_c_pr(self) -> None:
+        controls = HOST_TOOLS_C_PR_REQUIRED
+        self.assertEqual(controls, {
+            "platform/tools/platform_release_systemd_state.py",
+            "platform/tools/platform_workflow_input_guard.py",
+            "platform/tools/platform_workflow_remote_dispatch.py",
+            "platform/tests/test_platform_release_systemd_state.py",
+            "platform/tests/test_platform_remote_workflow_guards.py",
+        })
+        pin = {"platform/contracts/host_tools_pin.json"}
+        proof = HOST_TOOLS_C_PR_PROOF
+        full = controls | HOST_TOOLS_C_PR_COMPANIONS
+        self.assertFalse(is_host_tools_c_pr(sorted(pin)))
+        self.assertFalse(_is_host_tools_c_bootstrap_only(sorted(pin)))
+        pin_push = classify(sorted(pin), event="push", branch="dev", target_sha=self.TARGET_SHA)
+        self.assertEqual(pin_push["reason"], RECOVERY_BOOTSTRAP_REASON)
+        self.assertEqual(pin_push["expected_gates"], list(FULL_GATE_IDS))
+        self.assertFalse(pin_push["fallback"] or pin_push["deployable"])
+        for paths in (controls, full):
+            manifest = classify(sorted(paths), event="pull_request", target_sha=self.TARGET_SHA)
+            self.assertEqual(manifest["expected_gates"], list(FULL_GATE_IDS))
+            self.assertEqual(manifest["reason"], CANDIDATE_PACKAGING_REASON)
+            self.assertFalse(manifest["runtime_sensitive"] or manifest["deployable"] or manifest["fallback"])
+            with tempfile.TemporaryDirectory() as temporary:
+                output = Path(temporary) / "output"
+                _write_github_output(output, manifest)
+                self.assertIn("host_tools_c_pr_only=true\n", output.read_text())
+            for extra in (
+                pin, proof, {"platform/tools/platform_host_tools_pin.py"},
+                {"platform/apps/other.py"}, {"platform/docs/other.md"}, {"AGENTS.md"},
+            ):
+                with self.subTest(extra=extra):
+                    self.assertFalse(is_host_tools_c_pr(sorted(paths | extra)))
+            for path in controls:
+                self.assertFalse(is_host_tools_c_pr(sorted(paths - {path})))
+            for latest, cumulative, activation in (
+                (proof, proof, False), (paths, proof | paths, False),
+                (pin, paths | pin, True), (pin, proof | paths | pin, True),
+            ):
+                with self.subTest(latest=latest, cumulative=cumulative):
+                    push = classify(sorted(latest), event="push", branch="dev", target_sha=self.TARGET_SHA)
+                    route = classify_cumulative_baseline(
+                        push, sorted(cumulative), expected_target_sha=self.TARGET_SHA,
+                    )
+                    self.assertEqual(validate_cumulative_reconcile_route(route), {
+                        "no_op": not activation, "runtime_required": activation,
+                    })
+                    self.assertEqual(route["manifest"]["deployable"], activation)
+                    self.assertFalse(route["manifest"]["fallback"])
+                    self.assertEqual(route["manifest"]["expected_gates"], list(FULL_GATE_IDS))
+            mixed = classify(sorted(paths | pin), event="pull_request", target_sha=self.TARGET_SHA)
+            self.assertTrue(mixed["runtime_sensitive"])
+            self.assertFalse(_is_host_tools_c_bootstrap_only(mixed["files"]))
+            mixed_push = classify_cumulative_baseline_paths(
+                sorted(paths | pin | proof | {"platform/apps/other.py"}), target_sha=self.TARGET_SHA,
+            )
+            self.assertTrue(mixed_push["runtime_sensitive"] and mixed_push["deployable"])
+        workflow = SECURITY_WORKFLOW.read_text()
+        self.assertEqual(host_tools_pin_verification_issues(workflow), [])
+        for marker in (
+            "needs.classifier.outputs.trusted_base_sha == github.event.pull_request.base.sha",
+            "github.event.pull_request.head.repo.full_name == 'StrayForest/old_sparky'",
+            "needs.classifier.outputs.host_tools_c_pr_only == 'true'",
+            'git show "$TRUSTED_BASE:platform/tools/$tool.py"',
+            'python3 -I -B "$trusted/platform/tools/platform_host_tools_candidate.py" validate-c-pr',
+            '--event "$GITHUB_EVENT_PATH" --source-root "$GITHUB_WORKSPACE"',
+        ):
+            with self.subTest(marker=marker):
+                self.assertTrue(host_tools_pin_verification_issues(workflow.replace(marker, "true")))
+
     def test_candidate_packaging_is_full_ci_but_non_deployable_for_pr_and_push(self) -> None:
+        self._assert_nonactivating_c_pr()
         candidate_files = {
             ".github/workflows/platform-host-tools-candidate.yml",
             ".github/workflows/platform-codex-archive-retention-build.yml",

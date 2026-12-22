@@ -80,6 +80,8 @@ jobs:
       digest: ${{ steps.classify.outputs.digest }}
       reason: ${{ steps.classify.outputs.reason }}
       host_tools_c_bootstrap_only: ${{ steps.classify.outputs.host_tools_c_bootstrap_only }}
+      host_tools_c_pr_only: ${{ steps.classify.outputs.host_tools_c_pr_only }}
+      trusted_base_sha: ${{ steps.trusted_default.outputs.sha }}
       route_artifact_id: ${{ steps.route_upload.outputs.artifact-id }}
     steps:
       - name: Checkout candidate history as data only
@@ -583,8 +585,29 @@ jobs:
             --fallback "$ROUTE_FALLBACK" \
             --expected-gates "$EXPECTED_GATES"
 
+      - name: Validate non-activating C PR using only trusted base tools
+        if: ${{ github.event_name == 'pull_request' && github.repository == 'StrayForest/old_sparky' && github.event.pull_request.base.repo.full_name == 'StrayForest/old_sparky' && github.event.pull_request.head.repo.full_name == 'StrayForest/old_sparky' && github.event.pull_request.base.ref == 'dev' && needs.classifier.outputs.trusted_base_sha == github.event.pull_request.base.sha && needs.classifier.outputs.target_sha == github.sha && needs.classifier.outputs.host_tools_c_pr_only == 'true' && needs.classifier.outputs.host_tools_c_bootstrap_only == 'true' && needs.classifier.outputs.class == 'full' && needs.classifier.outputs.reason == 'trusted candidate-packaging change requires full verification and is non-deployable' && needs.classifier.outputs.deployable == 'false' && needs.classifier.outputs.runtime_sensitive == 'false' && needs.classifier.outputs.fallback == 'false' }}
+        shell: bash
+        env:
+          TRUSTED_BASE: ${{ needs.classifier.outputs.trusted_base_sha }}
+          ROUTE_DIGEST: ${{ needs.classifier.outputs.digest }}
+          EXPECTED_GATES: ${{ needs.classifier.outputs.expected_gates }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$TRUSTED_BASE" =~ ^[0-9a-f]{40}$ ]]
+          trusted="$(mktemp -d "$RUNNER_TEMP/c-pr.XXXXXXXX")"
+          trap 'rm -rf -- "$trusted"' EXIT
+          mkdir -p "$trusted/platform/tools"
+          for tool in platform_host_tools_candidate platform_host_tools_bundle platform_host_tools_pin platform_ci_classifier platform_workflow_provenance; do
+            git show "$TRUSTED_BASE:platform/tools/$tool.py" > "$trusted/platform/tools/$tool.py"
+          done
+          /usr/bin/python3 -I -B "$trusted/platform/tools/platform_host_tools_candidate.py" validate-c-pr \
+            --event "$GITHUB_EVENT_PATH" --source-root "$GITHUB_WORKSPACE" \
+            --trusted-sha "$TRUSTED_BASE" --route-digest "$ROUTE_DIGEST"
+
       - name: Resolve and verify canonical host-tools pin against full target history
-        if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/dev' && needs.classifier.outputs.host_tools_c_bootstrap_only == 'true' && needs.classifier.outputs.class == 'full' && needs.classifier.outputs.reason == 'trusted candidate-packaging change requires full verification and is non-deployable' && needs.classifier.outputs.deployable == 'false' && needs.classifier.outputs.runtime_sensitive == 'false' && needs.classifier.outputs.fallback == 'false') }}
+        if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/dev' && needs.classifier.outputs.host_tools_c_bootstrap_only == 'true' && needs.classifier.outputs.class == 'full' && needs.classifier.outputs.reason == 'trusted candidate-packaging change requires full verification and is non-deployable' && needs.classifier.outputs.deployable == 'false' && needs.classifier.outputs.runtime_sensitive == 'false' && needs.classifier.outputs.fallback == 'false') && !(github.event_name == 'pull_request' && github.repository == 'StrayForest/old_sparky' && github.event.pull_request.base.repo.full_name == 'StrayForest/old_sparky' && github.event.pull_request.head.repo.full_name == 'StrayForest/old_sparky' && github.event.pull_request.base.ref == 'dev' && needs.classifier.outputs.trusted_base_sha == github.event.pull_request.base.sha && needs.classifier.outputs.target_sha == github.sha && needs.classifier.outputs.host_tools_c_pr_only == 'true' && needs.classifier.outputs.host_tools_c_bootstrap_only == 'true' && needs.classifier.outputs.class == 'full' && needs.classifier.outputs.reason == 'trusted candidate-packaging change requires full verification and is non-deployable' && needs.classifier.outputs.deployable == 'false' && needs.classifier.outputs.runtime_sensitive == 'false' && needs.classifier.outputs.fallback == 'false') }}
         shell: bash
         env:
           TARGET_SHA: ${{ github.sha }}

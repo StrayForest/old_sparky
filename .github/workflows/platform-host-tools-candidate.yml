@@ -287,8 +287,21 @@ jobs:
           path: candidate-data
           persist-credentials: false
 
+      - name: Recheck the non-activating C source against the authenticated merge
+        if: ${{ steps.disposition.outputs.candidate == 'true' && steps.security.outputs.c_pr_source_only == 'true' }}
+        shell: bash
+        env:
+          TRUSTED_BASE: ${{ steps.trusted.outputs.sha }}
+          ROUTE_DIGEST: ${{ steps.security.outputs.route_digest }}
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 -I -B trusted-dev/platform/tools/platform_host_tools_candidate.py validate-c-pr \
+            --context "$RUNNER_TEMP/platform-host-tools-context.json" --source-root "$GITHUB_WORKSPACE/candidate-data" \
+            --trusted-sha "$TRUSTED_BASE" --route-digest "$ROUTE_DIGEST"
+          echo 'Verified C source only. The active pin is unchanged. No candidate artifact or attestation.' >> "$GITHUB_STEP_SUMMARY"
+
       - name: Resolve C from E host_tools_pin with the trusted parser
-        if: ${{ steps.disposition.outputs.candidate == 'true' }}
+        if: ${{ steps.disposition.outputs.candidate == 'true' && steps.security.outputs.c_pr_source_only != 'true' }}
         id: host-tools
         shell: bash
         env:
@@ -308,7 +321,7 @@ jobs:
           printf 'host_tools_sha=%s\n' "$host_tools_sha" >> "$GITHUB_OUTPUT"
 
       - name: Determine PR-introduced C eligibility
-        if: ${{ steps.disposition.outputs.candidate == 'true' }}
+        if: ${{ steps.disposition.outputs.candidate == 'true' && steps.security.outputs.c_pr_source_only != 'true' }}
         id: eligibility
         shell: bash
         env:

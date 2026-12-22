@@ -28,8 +28,8 @@ import zipfile
 from typing import Mapping, Sequence
 
 
-def _load_trusted_bundle() -> ModuleType:
-    """Load the sibling bundle helper from this trusted tools directory only.
+def _load_trusted_helper(name: str) -> ModuleType:
+    """Load a fixed sibling helper from this trusted tools directory only.
 
     The workflow deliberately invokes this file with ``python -I -B``.  In
     isolated mode Python does not add the script directory to ``sys.path``,
@@ -39,6 +39,8 @@ def _load_trusted_bundle() -> ModuleType:
     this dependency.
     """
 
+    if name not in {"platform_host_tools_bundle", "platform_host_tools_pin"}:
+        raise ImportError("trusted helper is not allowlisted")
     script = Path(__file__)
     if script.is_symlink() or script.name != "platform_host_tools_candidate.py":
         raise ImportError("trusted candidate validator path is unsafe")
@@ -51,33 +53,31 @@ def _load_trusted_bundle() -> ModuleType:
             or trusted_tools.parent.parent.is_symlink()
         ):
             raise ImportError("trusted candidate validator directory is unsafe")
-        bundle_path = trusted_tools / "platform_host_tools_bundle.py"
-        metadata = bundle_path.lstat()
+        helper = trusted_tools / f"{name}.py"
+        metadata = helper.lstat()
     except OSError as exc:
-        raise ImportError("trusted bundle helper is unavailable") from exc
+        raise ImportError("trusted helper is unavailable") from exc
     if (
-        bundle_path.is_symlink()
+        helper.is_symlink()
         or not stat.S_ISREG(metadata.st_mode)
         or metadata.st_nlink != 1
     ):
-        raise ImportError("trusted bundle helper metadata is unsafe")
-    spec = importlib.util.spec_from_file_location(
-        "_platform_host_tools_bundle_trusted", bundle_path
-    )
+        raise ImportError("trusted helper metadata is unsafe")
+    spec = importlib.util.spec_from_file_location(f"_{name}_trusted", helper)
     loader = spec.loader if spec is not None else None
     if spec is None or loader is None or spec.origin is None:
-        raise ImportError("trusted bundle helper loader is unavailable")
+        raise ImportError("trusted helper loader is unavailable")
     try:
-        if Path(spec.origin).resolve(strict=True) != bundle_path.resolve(strict=True):
-            raise ImportError("trusted bundle helper origin changed")
+        if Path(spec.origin).resolve(strict=True) != helper.resolve(strict=True):
+            raise ImportError("trusted helper origin changed")
     except OSError as exc:
-        raise ImportError("trusted bundle helper origin is unavailable") from exc
+        raise ImportError("trusted helper origin is unavailable") from exc
     module = importlib.util.module_from_spec(spec)
     loader.exec_module(module)
     return module
 
 
-bundle = _load_trusted_bundle()
+bundle = _load_trusted_helper("platform_host_tools_bundle")
 
 
 def _load_trusted_classifier() -> ModuleType:
@@ -1788,6 +1788,16 @@ def verify_security_run(
         expected_artifact_id=expected_route_artifact_id,
         expected_manifest_digest=_text(summary.get("manifest_digest"), "security summary manifest digest", SHA256_RE),
     )
+    manifest = route_result["manifest"]
+    source_only = classifier.is_host_tools_c_pr(manifest["files"])
+    if source_only and (
+        manifest != classifier.classify(
+            manifest["files"], event=SECURITY_EVENT,
+            target_sha=context.tested_merge_sha, same_repository_dev_pr=True,
+        )
+        or any(summary.get(key) != manifest[key] for key in ("reason", "fallback", "runtime_sensitive"))
+    ):
+        raise CandidateError("C source proof does not match the canonical security route")
     result = {
         "schema": SCHEMA,
         "context": context.as_payload(),
@@ -1802,7 +1812,105 @@ def verify_security_run(
             stream.write(f"summary_artifact_id={summary_result['artifact_id']}\n")
             stream.write(f"summary_artifact_digest={summary_result['artifact_digest']}\n")
             stream.write(f"summary_archive_sha256={summary_result['archive_sha256']}\n")
+            stream.write(f"c_pr_source_only={str(source_only).lower()}\n")
+            stream.write(f"route_digest={manifest['digest']}\n")
     return result
+
+
+def validate_c_pr(
+    source_root: Path, *, trusted_sha: str, route_digest: str,
+    event_path: Path | None = None, context_path: Path | None = None,
+) -> None:
+    """Prove M in Security or recheck E under the authenticated workflow_run.
+
+    The verifier runs from the immutable base. It emits neither a resolved
+    generation nor eligibility for a build, attestation or deployment.
+    """
+    root = _safe_root(source_root, "C source")
+    base = _sha(trusted_sha, "trusted dev SHA")
+    if event_path is not None and context_path is None:
+        event = _object(_read_json(event_path, description="PR event"), "PR event")
+        pr = _object(event.get("pull_request"), "pull request")
+        number = _id(event.get("number"), "PR number")
+        pr_base = _object(pr.get("base"), "PR base")
+        pr_head = _object(pr.get("head"), "PR head")
+        _pr_repository(pr_base.get("repo"), "base repository")
+        _pr_repository(pr_head.get("repo"), "head repository")
+        head = _sha(pr_head.get("sha"), "PR head SHA")
+        merge = target = _sha(os.environ.get("GITHUB_SHA"), "tested merge SHA")
+        if (
+            os.environ.get("GITHUB_EVENT_NAME") != SECURITY_EVENT
+            or os.environ.get("GITHUB_REPOSITORY") != REPOSITORY
+            or json.loads(os.environ.get("EXPECTED_GATES", "null")) != list(FULL_GATE_IDS)
+            or os.environ.get("GITHUB_REF") != f"refs/pull/{number}/merge"
+            or _id(pr.get("number"), "pull request number") != number
+            or pr.get("state") != "open" or pr.get("draft") is not False
+            or pr_base.get("ref") != DEFAULT_BRANCH or pr_base.get("sha") != base
+            or pr.get("merge_commit_sha") not in (None, merge)
+            or _git(root, "rev-list", "--parents", "-n", "1", merge).split() != [merge, base, head]
+        ):
+            raise CandidateError("C source proof is not the exact same-repository dev PR")
+        tested_tree = _git(root, "rev-parse", "--verify", f"{merge}^{{tree}}")
+    elif context_path is not None and event_path is None:
+        context = load_context(context_path)
+        if context.original_base_sha != base:
+            raise CandidateError("trusted dev advanced after the security proof")
+        head = target = context.original_source_head_sha
+        merge = context.tested_merge_sha
+        tested_tree = context.tested_tree_sha
+    else:
+        raise CandidateError("C source proof requires exactly one trusted context")
+
+    pin = _load_trusted_helper("platform_host_tools_pin")
+    if (
+        _git(root, "rev-parse", "--verify", "HEAD^{commit}") != target
+        or _git(root, "rev-parse", "--verify", f"{head}^{{tree}}") != tested_tree
+        or _git(root, "rev-parse", "--is-shallow-repository") != "false"
+        or _git(root, "status", "--porcelain", "--untracked-files=all")
+        or pin._repository_from_remote(_git(root, "remote", "get-url", "origin")) != REPOSITORY
+    ):
+        raise CandidateError("C source checkout is not the exact clean PR tree")
+    _strict_ancestor(root, base, head, "PR base")
+    changed = pin._git_bytes(
+        root, "diff", "--name-only", "--no-renames", "-z", base, target, "--",
+        max_bytes=16 * 1024,
+    ).decode("utf-8").removesuffix("\0").split("\0")
+    route = classifier.classify(
+        changed, event=SECURITY_EVENT, target_sha=merge, same_repository_dev_pr=True,
+    )
+    if (
+        not classifier.is_host_tools_c_pr(changed)
+        or route["digest"] != route_digest or route["class"] != "full"
+        or route["expected_gates"] != list(FULL_GATE_IDS)
+        or route["reason"] != classifier.CANDIDATE_PACKAGING_REASON
+        or route["deployable"] or route["runtime_sensitive"] or route["fallback"]
+    ):
+        raise CandidateError("C source proof differs from the exact trusted classifier route")
+    for path in changed:
+        old_mode, _ = pin._git_blob(root, base, path)
+        mode, data = pin._git_blob(root, target, path)
+        if mode != old_mode or not data:
+            raise CandidateError("C source companion changed mode or is empty")
+    payload = pin._read_pin(root)
+    pin_path = pin.PIN_RELATIVE_PATH.as_posix()
+    if (
+        set(payload) != {"schema", "repository", "host_tools_sha", "closure"}
+        or type(payload["schema"]) is not int or payload["schema"] != pin.SCHEMA
+        or payload["repository"] != REPOSITORY
+        or pin._git_blob(root, base, pin_path) != (0o644, (root / pin_path).read_bytes())
+    ):
+        raise CandidateError("C source changed the active pin")
+    generation = _sha(payload["host_tools_sha"], "pinned generation")
+    _strict_ancestor(root, generation, base, "pinned generation")
+    expected = tuple(f"platform/tools/{name}" for name in pin.CANDIDATE_RELEASE_HOST_TOOL_NAMES)
+    for commit in (generation, base):
+        _, declaration = pin._git_blob(root, commit, "platform/tools/platform_host_tools_bundle.py")
+        if pin._bundle_file_names_from_source(declaration.decode("utf-8")) != pin.CANDIDATE_RELEASE_HOST_TOOL_NAMES:
+            raise CandidateError("C source requires the exact v5 layout")
+        pin._validate_git_closure(root, commit, payload["closure"], expected)
+    pin._validate_git_closure(
+        root, target, [{"path": path} for path in expected], expected, exact_records=False,
+    )
 
 
 def verify_ancestry(
@@ -2204,6 +2312,13 @@ def _parser() -> argparse.ArgumentParser:
     disposition.add_argument("--route-archive", required=True, type=Path)
     disposition.add_argument("--route-artifact-id", required=True)
     disposition.add_argument("--github-output", required=True, type=Path)
+    proof = sub.add_parser("validate-c-pr")
+    proof.add_argument("--source-root", required=True, type=Path)
+    proof.add_argument("--trusted-sha", required=True)
+    proof.add_argument("--route-digest", required=True)
+    proof_source = proof.add_mutually_exclusive_group(required=True)
+    proof_source.add_argument("--event", type=Path)
+    proof_source.add_argument("--context", type=Path)
     ancestry = sub.add_parser("verify-ancestry")
     ancestry.add_argument("--source-root", required=True, type=Path)
     ancestry.add_argument("--base-sha", required=True)
@@ -2309,6 +2424,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 github_output=args.github_output,
             )
             print(f"HOST_TOOLS_CANDIDATE disposition={disposition}")
+        elif args.command == "validate-c-pr":
+            validate_c_pr(
+                args.source_root, trusted_sha=args.trusted_sha, route_digest=args.route_digest,
+                event_path=args.event, context_path=args.context,
+            )
         elif args.command == "verify-ancestry":
             eligible = verify_ancestry(
                 args.source_root,

@@ -2313,6 +2313,8 @@ def host_tools_pin_verification_issues(security_text: str) -> list[str]:
         not classifier_block
         or "host_tools_c_bootstrap_only: ${{ steps.classify.outputs.host_tools_c_bootstrap_only }}"
         not in classifier_block
+        or "host_tools_c_pr_only: ${{ steps.classify.outputs.host_tools_c_pr_only }}" not in classifier_block
+        or "trusted_base_sha: ${{ steps.trusted_default.outputs.sha }}" not in classifier_block
     ):
         issues.append(
             "classifier must publish the trusted exact C bootstrap route as a job output"
@@ -2341,19 +2343,40 @@ def host_tools_pin_verification_issues(security_text: str) -> list[str]:
         step for step in _workflow_step_blocks(block)
         if "platform_host_tools_pin.py validate-c-bootstrap" in step
     )
+    closed_route = (
+        "needs.classifier.outputs.host_tools_c_bootstrap_only == 'true' && "
+        "needs.classifier.outputs.class == 'full' && "
+        "needs.classifier.outputs.reason == 'trusted candidate-packaging change requires full verification and is non-deployable' && "
+        "needs.classifier.outputs.deployable == 'false' && "
+        "needs.classifier.outputs.runtime_sensitive == 'false' && "
+        "needs.classifier.outputs.fallback == 'false'"
+    )
+    candidate_route_predicate = "github.event_name == 'push' && github.ref == 'refs/heads/dev' && " + closed_route
+    c_pr_predicate = (
+        "github.event_name == 'pull_request' && github.repository == 'StrayForest/old_sparky' && "
+        "github.event.pull_request.base.repo.full_name == 'StrayForest/old_sparky' && "
+        "github.event.pull_request.head.repo.full_name == 'StrayForest/old_sparky' && "
+        "github.event.pull_request.base.ref == 'dev' && "
+        "needs.classifier.outputs.trusted_base_sha == github.event.pull_request.base.sha && "
+        "needs.classifier.outputs.target_sha == github.sha && "
+        "needs.classifier.outputs.host_tools_c_pr_only == 'true' && " + closed_route
+    )
+    proofs = [step for step in _workflow_step_blocks(block) if " validate-c-pr " in step]
+    if len(proofs) != 1 or any(marker not in proofs[0].splitlines() for marker in (
+        "        if: ${{ " + c_pr_predicate + " }}",
+        "          TRUSTED_BASE: ${{ needs.classifier.outputs.trusted_base_sha }}",
+        "          ROUTE_DIGEST: ${{ needs.classifier.outputs.digest }}",
+        "          EXPECTED_GATES: ${{ needs.classifier.outputs.expected_gates }}",
+        '            git show "$TRUSTED_BASE:platform/tools/$tool.py" > "$trusted/platform/tools/$tool.py"',
+        '          /usr/bin/python3 -I -B "$trusted/platform/tools/platform_host_tools_candidate.py" validate-c-pr \\',
+        '            --event "$GITHUB_EVENT_PATH" --source-root "$GITHUB_WORKSPACE" \\',
+        '            --trusted-sha "$TRUSTED_BASE" --route-digest "$ROUTE_DIGEST"',
+    )) or any(marker in proofs[0] for marker in ("GITHUB_OUTPUT", "GITHUB_ENV", "HOST_TOOLS_SHA", "pin_output")):
+        issues.append("C PR proof must use the exact same-repository predicate and isolated trusted base verifier")
     if len(bootstrap_steps) != 1:
         issues.append("host-tools-pin-preflight must run the bounded C bootstrap validator exactly once")
     else:
         bootstrap = bootstrap_steps[0]
-        candidate_route_predicate = (
-            "github.event_name == 'push' && github.ref == 'refs/heads/dev' && "
-            "needs.classifier.outputs.host_tools_c_bootstrap_only == 'true' && "
-            "needs.classifier.outputs.class == 'full' && "
-            "needs.classifier.outputs.reason == 'trusted candidate-packaging change requires full verification and is non-deployable' && "
-            "needs.classifier.outputs.deployable == 'false' && "
-            "needs.classifier.outputs.runtime_sensitive == 'false' && "
-            "needs.classifier.outputs.fallback == 'false'"
-        )
         bootstrap_markers = (
             ("name: Validate non-activating C source closure against immutable C2 pin", "named no-output C validator"),
             ("github.event_name == 'push'", "push-only C validation"),
@@ -2407,7 +2430,7 @@ def host_tools_pin_verification_issues(security_text: str) -> list[str]:
         resolver_condition = re.search(r"(?m)^        if: (.+)$", resolver)
         if (
             resolver_condition is None
-            or resolver_condition.group(1) != "${{ !(" + candidate_route_predicate + ") }}"
+            or resolver_condition.group(1) != "${{ !(" + candidate_route_predicate + ") && !(" + c_pr_predicate + ") }}"
         ):
             issues.append("strict host-tools resolver must remain active outside the exact C bootstrap route")
     if "secrets." in block or "environment:" in block:
@@ -2955,6 +2978,26 @@ def host_tools_candidate_workflow_issues(workflow_text: str | None = None) -> li
         if candidate_job is not None
         else []
     )
+    full_route = "steps.disposition.outputs.candidate == 'true'"
+    source_only = "steps.security.outputs.c_pr_source_only"
+    for step_name, condition in (
+        ("Verify allowlisted completed-success jobs and closed final summary", full_route),
+        ("Checkout exact PR head E as data only", full_route),
+        ("Recheck the non-activating C source against the authenticated merge", full_route + " && " + source_only + " == 'true'"),
+        ("Resolve C from E host_tools_pin with the trusted parser", full_route + " && " + source_only + " != 'true'"),
+        ("Determine PR-introduced C eligibility", full_route + " && " + source_only + " != 'true'"),
+    ):
+        if "        if: ${{ " + condition + " }}" not in candidate_steps.get(step_name, "").splitlines():
+            issues.append(f"host-tools candidate must preserve exact C proof and strict pin gates: {step_name}")
+    proof = candidate_steps.get("Recheck the non-activating C source against the authenticated merge", "")
+    if any(marker not in proof for marker in (
+        'TRUSTED_BASE: ${{ steps.trusted.outputs.sha }}',
+        'ROUTE_DIGEST: ${{ steps.security.outputs.route_digest }}',
+        '/usr/bin/python3 -I -B trusted-dev/platform/tools/platform_host_tools_candidate.py validate-c-pr',
+        '--context "$RUNNER_TEMP/platform-host-tools-context.json" --source-root "$GITHUB_WORKSPACE/candidate-data"',
+        '--trusted-sha "$TRUSTED_BASE" --route-digest "$ROUTE_DIGEST"',
+    )):
+        issues.append("host-tools candidate must recheck the authenticated C source before finishing")
     for step_name in (
         "Build and verify deterministic existing host-tools bundle from T",
         "Recheck PR, security run, attempt, and head before attestation",
