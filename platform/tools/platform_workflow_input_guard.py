@@ -33,6 +33,9 @@ MAX_EMAIL_DOMAIN_LENGTH = 253
 MAX_LIVE_MARKER_LENGTH = 63
 EXPECTED_ORIGIN = "https://old-sparky.com"
 EXTERNAL_CONFIRMATION = "RUN-PRODUCTION-EXTERNAL-LOAD"
+TOURNAMENT_LIFECYCLE_CONFIRMATION = "RUN-PRODUCTION-TOURNAMENT-LIFECYCLE-10K"
+TOURNAMENT_LIFECYCLE_KIND = "tournament_lifecycle_10k_v1"
+TOURNAMENT_LIFECYCLE_PROFILE = "tournament-lifecycle-10k-v1"
 TIMEOUT_DIAGNOSTICS_CONFIRMATION = "RUN-PRODUCTION-TIMEOUT-DIAGNOSTICS"
 CPU_DIAGNOSTIC_CONFIRMATION = "RUN-PRODUCTION-CPU-DIAGNOSTIC"
 SSR_CAPACITY_CONFIRMATION = "RUN-PRODUCTION-SSR-CAPACITY-DIAGNOSTIC"
@@ -40,6 +43,7 @@ DELETE_CONFIRMATION = "DELETE-PRODUCTION-RETAINED-LOAD"
 CONFIRMATION_PHRASES = frozenset(
     {
         EXTERNAL_CONFIRMATION,
+        TOURNAMENT_LIFECYCLE_CONFIRMATION,
         TIMEOUT_DIAGNOSTICS_CONFIRMATION,
         CPU_DIAGNOSTIC_CONFIRMATION,
         SSR_CAPACITY_CONFIRMATION,
@@ -473,7 +477,9 @@ def validate_external_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(fixture_kind, str):
         raise _invalid()
     keys = base_keys | {"fixture_kind"}
-    if fixture_kind == "ssr_capacity_diagnostic_v1":
+    if fixture_kind == TOURNAMENT_LIFECYCLE_KIND:
+        keys.add("run_attempt")
+    elif fixture_kind == "ssr_capacity_diagnostic_v1":
         keys.add("ssr_capacity_concurrency")
     elif fixture_kind == "ssr_html_capacity_diagnostic_v1":
         keys.update({"ssr_capacity_concurrency", "ssr_capacity_workload"})
@@ -493,7 +499,11 @@ def validate_external_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
     )
     run_id = _validate_run_id(payload.get("run_id"))
     profile = _require_string(payload, "profile")
-    if profile != "external-vote":
+    expected_profile = (
+        TOURNAMENT_LIFECYCLE_PROFILE if fixture_kind == TOURNAMENT_LIFECYCLE_KIND
+        else "external-vote"
+    )
+    if profile != expected_profile:
         raise _invalid()
     tournament_count = _validate_positive_integer(
         payload.get("tournament_count"), maximum=40
@@ -507,6 +517,7 @@ def validate_external_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
     if timeout_diagnostics not in {"true", "false"}:
         raise _invalid()
     if fixture_kind not in {
+        TOURNAMENT_LIFECYCLE_KIND,
         "external_load", "cpu_diagnostic_only_v1", "ssr_capacity_diagnostic_v1",
         "ssr_html_capacity_diagnostic_v1", "ssr_html_capacity_composite_diagnostic_v1",
     }:
@@ -559,6 +570,15 @@ def validate_external_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
             raise _invalid()
     elif "ssr_capacity_concurrency" in payload:
         raise _invalid()
+    elif fixture_kind == TOURNAMENT_LIFECYCLE_KIND:
+        if (
+            confirmation != TOURNAMENT_LIFECYCLE_CONFIRMATION
+            or setup_concurrency != "20"
+            or tournament_count != "20"
+            or users_per_tournament != "500"
+            or timeout_diagnostics != "false"
+        ):
+            raise _invalid()
     elif fixture_kind == "external_load":
         if timeout_diagnostics == "true":
             if confirmation != TIMEOUT_DIAGNOSTICS_CONFIRMATION:
@@ -583,6 +603,10 @@ def validate_external_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
     }
     if "fixture_kind" in payload:
         result["fixture_kind"] = fixture_kind
+    if fixture_kind == TOURNAMENT_LIFECYCLE_KIND:
+        result["run_attempt"] = _validate_positive_integer(
+            payload.get("run_attempt"), maximum=999_999_999
+        )
     if "fixture_schedule" in payload:
         result["fixture_schedule"] = fixture_schedule
     if fixture_kind in {

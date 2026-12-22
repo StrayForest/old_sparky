@@ -2,7 +2,61 @@
 
 - Status: Active reference
 - Owner: Platform performance
-- Last reviewed: 2026-11-23
+- Last reviewed: 2026-12-22
+
+## Tournament lifecycle host contract
+
+The host input guard reserves one authenticated fixture for 20 separate
+invite-only tournaments with 500 synthetic users each. The guard alone
+cannot activate it. Require a reviewed host generation pinned and deployed
+through the normal release chain and a matching workflow, app supervisor,
+client and cleanup contract. The existing `external-vote` supervisor rejects
+this profile. Never substitute that profile or invoke the helper directly.
+
+The private external handoff must carry these exact string values.
+
+| Field | Value |
+| --- | --- |
+| `profile` | `tournament-lifecycle-10k-v1` |
+| `fixture_kind` | `tournament_lifecycle_10k_v1` |
+| `confirmation` | `RUN-PRODUCTION-TOURNAMENT-LIFECYCLE-10K` |
+| `setup_concurrency` | `20` |
+| `tournament_count` | `20` |
+| `users_per_tournament` | `500` |
+| `timeout_diagnostics` | `false` |
+
+Bind `run_id` and `run_attempt` to the exact workflow launch arguments.
+The attempt is a positive decimal string with at most nine digits. Use
+`target_sha` for the runner source, schema 1 for an exact app match or
+schema 2 with the authenticated `verified-noop` source binding. Require
+the canonical handoff SHA-256, including the attempt, in setup evidence.
+Pass `control_email` to the helper only on stdin. Reject extra inputs,
+including schedule, traffic, destination and diagnostic overrides.
+
+Use the immutable current-app dispatcher with the same validated handoff
+on stdin for both operations. Setup uses `external-fixture --run-id <run>
+--run-attempt <attempt>`. Once client containment is proven closed,
+use `external-finalize --run-id <run> --run-attempt <attempt>`. The bare
+legacy finalizer rejects this fixture. The typed finalizer rejects other
+profiles and waits at most 30 seconds for the fixed supervisor signal.
+
+Before activation, the active supervisor must implement
+`--finalize-tournament-lifecycle-v1 <runner-sha> <run> <attempt> <handoff-sha256>`
+with only the optional schema 2 `--source-binding-base64` pair. It receives
+no control identity. Require the exact active app and source binding, live
+lock holder and root-owned run descriptor matching the kind, run, attempt,
+source and setup digest. Write only the attempt-specific stop signal via
+the verified private directory descriptor. Never rely on the legacy
+`complete` export or acquire a second retained-load lock. Missing, stale
+or changed identity must fail before writing anything.
+
+Stop before client traffic on any launch, source or handoff mismatch.
+Keep session tokens, CSRF values and invite codes in the separate encrypted
+fixture transfer and private runner files. Never publish them in evidence.
+If setup may have started, retain the supervisor exit barrier and use the
+independent retained cleanup path even after a failed finalization.
+Require verified deletion of synthetic data and private exports before
+another attempt. A dispatch return code alone cannot prove setup or cleanup.
 
 ## Runtime deadlines and kill boundary
 

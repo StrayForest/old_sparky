@@ -1185,16 +1185,38 @@ def _fixed_jobs(*, timeout: int = 30) -> list[tuple[str, str, str, str]]:
     )
     if status != 0:
         raise StateError("systemd jobs are unavailable")
-    lines = output.splitlines()
-    if lines == ["No jobs running."]:
+    if output == "No jobs running.\n":
         return []
+    if not output.endswith("\n") or re.search(r"[^\x20-\x7e\n\t]", output):
+        raise StateError("systemd jobs are malformed")
+    lines = output[:-1].split("\n")
     if len(lines) < 2 or lines[0].split() != ["JOB", "UNIT", "TYPE", "STATE"]:
         raise StateError("systemd jobs are malformed")
-    jobs: list[tuple[str, str, str, str]] = []
-    for line in lines[1:]:
-        fields = line.split()
-        if len(fields) != 4 or not fields[0].isdigit():
+    rows = lines[1:]
+    # C-locale systemctl prints "1 jobs listed." too. Older tables have no
+    # footer. Only consume a terminal count that accounts for every job.
+    if rows[-1].endswith(" listed."):
+        footer = rows.pop()
+        if rows and rows[-1] == "":
+            rows.pop()
+        if footer != f"{len(rows)} jobs listed." and not (len(rows) == 1 and footer == "1 job listed."):
             raise StateError("systemd jobs are malformed")
+    if not rows:
+        raise StateError("systemd jobs are malformed")
+    jobs: list[tuple[str, str, str, str]] = []
+    seen: set[str] = set()
+    for line in rows:
+        fields = line.split()
+        if (
+            len(fields) != 4
+            or re.fullmatch(r"[1-9][0-9]{0,9}", fields[0]) is None
+            or fields[0] in seen
+            or re.fullmatch(r"(?:[A-Za-z0-9_.@:-]|\\x[0-9a-f]{2}){1,255}", fields[1]) is None
+            or re.fullmatch(r"[a-z-]{1,64}", fields[2]) is None
+            or fields[3] not in {"running", "waiting"}
+        ):
+            raise StateError("systemd jobs are malformed")
+        seen.add(fields[0])
         jobs.append((fields[0], fields[1], fields[2], fields[3]))
     return jobs
 

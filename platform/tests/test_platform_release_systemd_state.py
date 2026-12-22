@@ -1027,7 +1027,58 @@ class PlatformReleaseSystemdStateTests(unittest.TestCase):
             "NextElapseUSecMonotonic": next_elapse,
         }
 
+    def _assert_job_table_admission(self) -> None:
+        state = platform_release_systemd_state
+        header = " JOB UNIT  TYPE STATE\n"
+        row = "  23 unrelated.service start running\n"
+        with (
+            mock.patch.object(os, "geteuid", return_value=0),
+            mock.patch.object(
+                state, "_health_monitor_identity",
+                return_value=(self._health_monitor_service_state(), self._health_monitor_timer_state()),
+            ),
+            mock.patch.object(state, "_bounded_command") as command,
+        ):
+            command.return_value = (0, "No jobs running.\n")
+            self.assertEqual(state._fixed_jobs(timeout=3), [])
+            command.assert_called_once_with(
+                [state.SYSTEMCTL_PATH, "list-jobs", "--no-pager", "--all"],
+                maximum=32 * 1024, timeout=3,
+            )
+            for footer in ("", "1 job listed.\n", "\n1 jobs listed.\n"):
+                with self.subTest(footer=footer):
+                    command.return_value = (0, header + row + footer)
+                    state._health_monitor_deploy_admission()
+                    with self.assertRaisesRegex(state.StateError, "jobs prevent"):
+                        state._health_monitor_baseline()
+            for unit in (
+                state.HEALTH_MONITOR_UNIT, state.HEALTH_MONITOR_TIMER,
+                state.CLOUDFLARE_UNIT, state.CLOUDFLARE_TIMER,
+            ):
+                with self.subTest(unit=unit):
+                    command.return_value = (0, header + row + f"24 {unit} stop waiting\n\n2 jobs listed.\n")
+                    self.assertEqual(len(state._fixed_jobs()), 2)
+                    if unit in {state.HEALTH_MONITOR_UNIT, state.HEALTH_MONITOR_TIMER}:
+                        self.assertTrue(state._health_monitor_relevant_jobs_pending())
+                    else:
+                        self.assertFalse(state._fixed_pair_jobs_empty())
+            for body in (
+                "", "0 jobs listed.\n", row + "2 jobs listed.\n", row + "\n\n1 jobs listed.\n",
+                row + "1 jobs listed.\n1 jobs listed.\n", row + "1 job listed.\n" + row,
+                row + "1 jobs listed", row + row + "2 jobs listed.\n", row.rstrip(),
+                row + "24 malformed\n", row + "24 bad.service start waiting extra\n",
+                row + "24 x.service start waiting\r\n", "No jobs running.\n",
+            ):
+                with self.subTest(body=body):
+                    command.return_value = (0, header + body)
+                    with self.assertRaises(state.StateError):
+                        state._fixed_jobs()
+            command.return_value = (1, "No jobs running.\n")
+            with self.assertRaises(state.StateError):
+                state._fixed_jobs()
+
     def test_health_monitor_deploy_admission_requires_current_success_without_mutation(self) -> None:
+        self._assert_job_table_admission()
         service = self._health_monitor_service_state()
         timer = self._health_monitor_timer_state()
         with (

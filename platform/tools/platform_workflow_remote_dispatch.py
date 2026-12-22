@@ -85,8 +85,10 @@ try:
         CPU_DIAGNOSTIC_OFF_WINDOW_MS,
         CPU_DIAGNOSTIC_GAP_WINDOW_MS,
         CPU_DIAGNOSTIC_ON_WINDOW_MS_BY_WORKLOAD,
+        TOURNAMENT_LIFECYCLE_KIND,
         WorkflowInputError,
         load_stdin_payload,
+        validate_external_payload,
     )
 except ModuleNotFoundError:  # Imported as ``tools.*`` by local tests.
     try:
@@ -95,8 +97,10 @@ except ModuleNotFoundError:  # Imported as ``tools.*`` by local tests.
             CPU_DIAGNOSTIC_OFF_WINDOW_MS,
             CPU_DIAGNOSTIC_GAP_WINDOW_MS,
             CPU_DIAGNOSTIC_ON_WINDOW_MS_BY_WORKLOAD,
+            TOURNAMENT_LIFECYCLE_KIND,
             WorkflowInputError,
             load_stdin_payload,
+            validate_external_payload,
         )
     except ModuleNotFoundError:
         # Isolated staged execution deliberately removes the script directory
@@ -115,8 +119,10 @@ except ModuleNotFoundError:  # Imported as ``tools.*`` by local tests.
         CPU_DIAGNOSTIC_ON_WINDOW_MS_BY_WORKLOAD = (
             guard_module.CPU_DIAGNOSTIC_ON_WINDOW_MS_BY_WORKLOAD
         )
+        TOURNAMENT_LIFECYCLE_KIND = guard_module.TOURNAMENT_LIFECYCLE_KIND
         WorkflowInputError = guard_module.WorkflowInputError
         load_stdin_payload = guard_module.load_stdin_payload
+        validate_external_payload = guard_module.validate_external_payload
 
 
 RUNTIME_ROOT = Path("/opt/oldsparky/platform")
@@ -4295,9 +4301,20 @@ def _trusted_live_launch_helper() -> bool:
 
 
 def _external_fixture(
-    payload: dict[str, object], *, run_id: str, run_attempt: str
+    payload: dict[str, object], *, run_id: str, run_attempt: str, finalize: bool = False
 ) -> int:
+    lifecycle = payload.get("fixture_kind") == TOURNAMENT_LIFECYCLE_KIND
+    if finalize and not lifecycle:
+        return 2
     try:
+        if lifecycle:
+            payload = validate_external_payload(payload)
+            if (
+                payload["run_attempt"] != run_attempt
+                or ACTIVE_TOOLS_DIR != RUNTIME_ROOT / "current" / "tools"
+                or not _trusted_helper(EXTERNAL_HELPER)
+            ):
+                return 2
         source_arguments = _source_binding_arguments(payload)
         canonical_payload = json.dumps(
             payload, ensure_ascii=True, allow_nan=False, sort_keys=True, separators=(",", ":")
@@ -4311,8 +4328,20 @@ def _external_fixture(
     ):
         return 2
     input_handoff_sha256 = hashlib.sha256(canonical_payload).hexdigest()
+    if finalize:
+        # Only the active supervisor can authenticate the live attempt. Its
+        # private stop signal is independent of the legacy export marker.
+        return _run_sudo(
+            EXTERNAL_HELPER,
+            [
+                "--finalize-tournament-lifecycle-v1", payload["target_sha"],
+                run_id, run_attempt, input_handoff_sha256, *source_arguments,
+            ],
+            timeout_seconds=30,
+        )
     fixture_kind = payload.get("fixture_kind", "external_load")
     if not isinstance(fixture_kind, str) or fixture_kind not in {
+        TOURNAMENT_LIFECYCLE_KIND,
         "external_load",
         "cpu_diagnostic_only_v1",
         "ssr_capacity_diagnostic_v1",
@@ -4334,6 +4363,7 @@ def _external_fixture(
         "--input-handoff-sha256", input_handoff_sha256,
     ]
     if fixture_kind in {
+        TOURNAMENT_LIFECYCLE_KIND,
         "cpu_diagnostic_only_v1",
         "ssr_capacity_diagnostic_v1",
         "ssr_html_capacity_diagnostic_v1",
@@ -5177,7 +5207,7 @@ def main(argv: list[str] | None = None) -> int:
         mode = "cpu-memory-watch"
     elif (
         len(arguments) == 5
-        and arguments[0] == "external-fixture"
+        and arguments[0] in {"external-fixture", "external-finalize"}
         and arguments[1] == "--run-id"
         and RUN_ID_RE.fullmatch(arguments[2]) is not None
         and arguments[3] == "--run-attempt"
@@ -5255,8 +5285,12 @@ def main(argv: list[str] | None = None) -> int:
                 payload,
                 run_id=external_fixture_identity[0],
                 run_attempt=external_fixture_identity[1],
+                finalize=arguments[0] == "external-finalize",
             )
         if arguments == ["external-finalize"]:
+            # The legacy stop marker identifies only a run, not its attempt.
+            if payload.get("fixture_kind") == TOURNAMENT_LIFECYCLE_KIND:
+                return 2
             return _touch_complete(payload)
         if len(arguments) == 5 and arguments[:2] == ["external-cleanup", "--run-attempt"]:
             app_target_sha, _expected_baseline, source_arguments = _source_binding_context(payload)

@@ -30,7 +30,9 @@ sys.path.insert(0, str(PLATFORM_ROOT))
 from tools.platform_workflow_input_guard import (  # noqa: E402
     WorkflowInputError,
     _write_private_json,
+    validate_confirmation,
     validate_control_email,
+    validate_external_payload,
     validate_target_sha,
     validate_utc_timestamp,
 )
@@ -2092,7 +2094,128 @@ class RemoteWorkflowGuardContractTests(unittest.TestCase):
                 self.assertNotIn("secrets.PROD_SSH_", validator)
                 self.assertIn("persist-credentials: false", validator)
 
+    def _assert_tournament_lifecycle_dispatch(self) -> None:
+        dispatch = platform_workflow_remote_dispatch
+        confirmation = "RUN-PRODUCTION-TOURNAMENT-LIFECYCLE-10K"
+        fixture = {
+            "schema": "1", "target_sha": "a" * 40, "control_email": "qa.control@example.test",
+            "run_id": "567890", "run_attempt": "3", "confirmation": confirmation,
+            "profile": "tournament-lifecycle-10k-v1", "fixture_kind": "tournament_lifecycle_10k_v1",
+            "setup_concurrency": "20", "tournament_count": "20", "users_per_tournament": "500",
+            "timeout_diagnostics": "false",
+        }
+        binding = {
+            "schema": 1, "binding_mode": "verified-noop", "runner_sha": fixture["target_sha"],
+            "app_target_sha": "b" * 40,
+            "baseline_identity": {
+                "schema": 1, "source_sha": "b" * 40, "release_slug": "gha-123456-1-bbbbbbbbbbbb",
+                "release_json_sha256": "c" * 64, "current_link_dev": 100, "current_link_ino": 101,
+                "release_dev": 100, "release_ino": 102, "pending_operation": False,
+            },
+            "receipt_document_sha256": "e" * 64, "receipt_artifact_id": "456789",
+            "receipt_artifact_name": "platform-production-noop-source-receipt-123456-2",
+            "receipt_artifact_digest": "sha256:" + "d" * 64, "receipt_archive_sha256": "d" * 64,
+            "cumulative_manifest_sha256": "f" * 64,
+            "source_security_run_id": "234567", "source_security_run_attempt": "1",
+            "autodeploy_run_id": "345678", "autodeploy_run_attempt": "3",
+            "production_deploy_run_id": "123456", "production_deploy_run_attempt": "2",
+        }
+        bound = dict(fixture, schema="2", source_binding=binding)
+        self.assertEqual(validate_confirmation(confirmation, confirmation), confirmation)
+        legacy = dict(fixture, profile="external-vote", confirmation="RUN-PRODUCTION-EXTERNAL-LOAD")
+        del legacy["fixture_kind"], legacy["run_attempt"]
+        self.assertEqual(validate_external_payload(legacy), legacy)
+        for invalid in (
+            *(dict(fixture, **{key: value}) for key, value in (
+                ("profile", "external-vote"), ("fixture_kind", "external_load"),
+                ("confirmation", legacy["confirmation"]), ("timeout_diagnostics", "true"),
+                ("tournament_count", "19"), ("setup_concurrency", "21"),
+                ("users_per_tournament", "499"), ("run_attempt", "0"), ("run_attempt", "03"),
+                ("run_attempt", 3), ("run_attempt", "1000000000"),
+                ("fixture_schedule", "read-mix-concurrency-ramp-v1"),
+                ("ssr_capacity_concurrency", "8"), ("concurrency", "128"),
+                ("invite_code", "unused"), ("origin", "https://example.test"),
+            )),
+            {key: value for key, value in fixture.items() if key != "run_attempt"},
+            {key: value for key, value in fixture.items() if key != "fixture_kind"},
+            dict(fixture, schema="2"), dict(fixture, source_binding=binding),
+            dict(bound, target_sha="c" * 40), dict(bound, source_binding=dict(binding, extra="1")),
+            dict(legacy, confirmation=confirmation), dict(legacy, profile=fixture["profile"]),
+            dict(legacy, run_attempt="3"),
+        ):
+            with self.subTest(fields=sorted(invalid)), self.assertRaises(WorkflowInputError):
+                validate_external_payload(invalid)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            helper = root / "current" / "tools" / "platform_production_external_fixture_qa.sh"
+            helper.parent.mkdir(parents=True)
+            helper.touch()
+            with (
+                mock.patch.object(dispatch, "RUNTIME_ROOT", root),
+                mock.patch.object(dispatch, "ACTIVE_TOOLS_DIR", helper.parent),
+                mock.patch.object(dispatch, "EXTERNAL_HELPER", helper),
+                mock.patch.object(dispatch, "_trusted_helper", return_value=True) as trusted,
+                mock.patch.object(dispatch, "_touch_complete") as legacy_marker,
+                mock.patch.object(dispatch, "_run_bounded_child", return_value=0) as signal,
+                mock.patch.object(dispatch.subprocess, "Popen") as launch,
+            ):
+                def invoke(arguments: list[str], payload: dict[str, object]) -> int:
+                    stream = io.BytesIO(json.dumps(payload).encode("ascii"))
+                    with mock.patch.object(sys, "stdin", mock.Mock(buffer=stream)):
+                        return dispatch.main(arguments)
+
+                setup = ["external-fixture", "--run-id", "567890", "--run-attempt", "3"]
+                finalize = ["external-finalize", *setup[1:]]
+                self.assertEqual(invoke(finalize, legacy), 2)
+                trusted.return_value = False
+                self.assertEqual(invoke(finalize, fixture), 2)
+                self.assertEqual(invoke(setup, fixture), 2)
+                trusted.return_value = True
+                for payload in (fixture, bound):
+                    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("ascii") + b"\n"
+                    self.assertEqual(invoke(["external-finalize"], payload), 2)
+                    for cli in (setup, finalize):
+                        for index, wrong in ((2, "567891"), (4, "4")):
+                            mismatched = cli.copy()
+                            mismatched[index] = wrong
+                            self.assertEqual(invoke(mismatched, payload), 2)
+                    launch.assert_not_called()
+                    signal.assert_not_called()
+                    self.assertEqual(invoke(setup, payload), 0)
+                    launch.assert_called_once()
+                    command = launch.call_args.args[0]
+                    self.assertEqual(command[:12], [
+                        dispatch.SUDO, "-n", "--", str(helper), confirmation, fixture["target_sha"],
+                        "20", "567890", fixture["profile"], "20", "500", "false",
+                    ])
+                    self.assertEqual("--source-binding-base64" in command, payload is bound)
+                    self.assertEqual(command[-6:], [
+                        "--run-attempt", "3", "--input-handoff-sha256", hashlib.sha256(raw).hexdigest(),
+                        "--fixture-kind", fixture["fixture_kind"],
+                    ])
+                    self.assertNotIn(fixture["control_email"], " ".join(command))
+                    launch.return_value.stdin.write.assert_called_once_with(
+                        b'{"schema":1,"control_email":"qa.control@example.test"}\n'
+                    )
+                    launch.reset_mock()
+                    self.assertEqual(invoke(finalize, payload), 0)
+                    signal.assert_called_once_with(
+                        [
+                            dispatch.SUDO, "-n", "--", str(helper), "--finalize-tournament-lifecycle-v1",
+                            fixture["target_sha"], "567890", "3", hashlib.sha256(raw).hexdigest(),
+                            *command[12:-6],
+                        ],
+                        timeout_seconds=30, expected_release_marker=None,
+                    )
+                    signal.reset_mock()
+                signal.return_value = 1
+                self.assertEqual(invoke(finalize, fixture), 1)
+                legacy_marker.assert_not_called()
+                launch.assert_not_called()
+
     def test_handoffs_have_strict_schema_and_no_shell_newline_surfaces(self) -> None:
+        self._assert_tournament_lifecycle_dispatch()
         for key in WORKFLOWS:
             with self.subTest(workflow=key):
                 source = self._source(key)
