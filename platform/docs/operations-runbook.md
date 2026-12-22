@@ -2,7 +2,7 @@
 
 - Status: Active how-to and reference
 - Owner: Production operator
-- Last reviewed: 2026-12-22
+- Last reviewed: 2026-12-23
 
 ## Runtime checks
 
@@ -358,9 +358,9 @@ must not be copied to Actions artifacts.
 
 ### Retained Ready Vote result
 
-The reviewed reference is `ready-vote-static-8`: per worker its admission
-minimum/initial/maximum is exactly `8/8/8`, with the existing two workers and
-the unchanged API pool (`24`, no overflow). The measured canonical ramp on
+The historical `ready-vote-static-8` run used two workers, each with
+admission minimum/initial/maximum `8/8/8` and an API pool of `24` with
+no overflow. The canonical ramp on
 `77fd8682` (workflow `33335224474`) passed the strict SLO through 60 logical
 actions/s, first shed at 70, and reached 79.385 actions/s goodput at 80 while
 that final phase failed the strict SLO. Thus report both values: SLO capacity
@@ -372,8 +372,8 @@ CPU alone is insufficient.
 The same 20–80 ramp with adaptive-v2 (deploy `33337237276`, load workflow
 `33337425315`) had the same SLO capacity but lower maximum goodput
 (`73.528 actions/s`) and severe logical-tail/failure pressure at 80. It was
-not promoted. Restore/static-8 deploy `33337943520` is the final runtime
-reference. The spike run `33338160338` passed normal → burst → normal with
+not promoted. Deploy `33337943520` restored static-8 for that experiment.
+The spike run `33338160338` passed normal → burst → normal with
 zero shedding/retries and p99 `431.439 → 238.336 → 181.006 ms`. The stress
 run `33339421320` passed its separate behavior/correctness contract despite
 overload failures; do not apply the normal final-failure SLO to it. The
@@ -422,9 +422,9 @@ admitted/shed totals, pool wait and periodic CPU-monitor sample cost/count.
 trigger-maintained counter work. The conditional upsert returns `changed=false`
 for an identical choice, so it performs no vote-row update, counter delta or
 cache invalidation. These fields are aggregated by route and QA phase by the
-production QA parser; successful fast requests remain below the normal
-per-request INFO logging path unless the existing slow-request/failure gate
-selects them.
+production QA parser. Each worker samples every 16th request completion
+across routes, so even fast successful votes can appear alongside rows
+selected by logging triggers.
 
 The structured production-QA summary exposes `ready_vote_cpu_pressure_percent`
 with percent-labelled distributions and `ready_vote_count_metrics` with
@@ -453,16 +453,15 @@ after the deadline sheds the request before it can acquire the slot or open a
 database session. Cancellation while waiting removes the waiter registration
 exactly once without counting the cancelled request as admitted or shed.
 
-The reviewed code defaults are per worker: minimum `4`, initial `8`, maximum
-`16`. Production is currently pinned by the runtime profile to static-8:
-minimum/initial/maximum `8/8/8`. The controller smooths CPU samples every
-`0.5 s` with EWMA
-alpha `0.25`; `70%` is watch, `80%` enters pressure and `90%` is severe.
-Latency, admission wait and DB pool wait are additional signals. Pressure
-reduces the limit quickly, while recovery increases it one slot at a time only
-after sustained healthy samples. Thus the aggregate effective concurrency is
-the sum of the two independent worker limits and is intentionally not a global
-Redis semaphore.
+The per-worker code defaults are minimum `4`, initial `8`, maximum `16`. By default the controller smooths CPU samples every `0.5 s` with EWMA alpha `0.25`. The thresholds are `70%` for watch, `80%` for pressure and `90%` for severe pressure. Latency, admission wait and DB pool wait also influence the limit.
+Each worker adjusts its own limit within its configured bounds, reducing it quickly under pressure and recovering one slot at a time after sustained healthy samples.
+
+Record the installed source SHA, workflow run ID, attempt and exact UTC phase window. Keep these checks separate.
+
+1. Record effective minimum, initial limit, maximum, maximum waiters and wait timeout in ms only from independently verified Ready Vote settings for the serving workers. Mark unverified values `unknown`. Defaults, sampled limits, authenticated-read profiles and the 10k client plan cannot establish these settings. Never dump the environment.
+2. In the matching `deadlock-api` journal window, select `request_perf` completions with `method=POST` and a route ending in `/deadlock/ready-check/vote`. Group locally by worker process. Report the count and observed min/max of positive `ready_vote_admission_limit` values per worker, counting missing or zero limits separately.
+   Repeat for the interval subset (`request_perf_selection` of `interval` or `trigger_and_interval`) and record `request_perf_sample_interval`. Keep raw rows and identifiers out of reports.
+   If only the route summary is available, use `sample_count` and `max_count` under `ready_vote_count_metrics.ready_vote_admission_limit`. It cannot establish per-worker ranges.
 
 The browser treats this as one logical action: it enters `Подтверждение...`
 immediately, ignores duplicate activation while pending, retries only the
@@ -470,7 +469,7 @@ explicit overload code at most twice with full bounded jitter, then shows a
 temporary busy message and a short cooldown. Authentication, CSRF, validation,
 eligibility, closed-round and other business errors are never retried.
 
-Performance reports keep full-population HTTP client measurements separate from the diagnostic `request_perf` journal sample. The client summary covers every request issued by the QA phase; server request metrics include only lines selected by the existing slow-request/failure/diagnostic logging policy and must not be interpreted as a population count. Sampled API workspace requests may include the closed `diagnostic_activation` outcome: `plan_active_off`/`plan_active_on` means only that the request trace and plan matched an accepted phase, not that profiling or journal capture succeeded. Other values are bounded activation decisions such as an absent/invalid trace, no valid plan, run mismatch, or prearming; no trace ID or header value is logged, non-workspace requests omit the field, and aggregate counts cover only the selected sample.
+Performance reports keep full-population HTTP client measurements separate from the diagnostic `request_perf` journal sample. The client summary covers every request issued by the QA phase. Server request metrics cover only rows selected by interval sampling, logging triggers or diagnostics. Sampled API workspace requests may include the closed `diagnostic_activation` outcome: `plan_active_off`/`plan_active_on` means only that the request trace and plan matched an accepted phase, not that profiling or journal capture succeeded. Other values are bounded activation decisions such as an absent/invalid trace, no valid plan, run mismatch, or prearming; no trace ID or header value is logged, non-workspace requests omit the field, and aggregate counts cover only the selected sample.
 
 The external Ready Vote fixture creates and joins every tournament before it
 starts any Ready Check. This keeps the first tournament's ten-minute manual
@@ -493,16 +492,12 @@ votes, retries, shedding, database pool wait, admission wait, lock pressure,
 API/PostgreSQL CPU and connections, and duplicate/idempotency behavior. Run
 `ready-vote-slo-v2` for supported traffic, then use the separate capacity,
 stress or spike profile required by the question; clean the exact run before
-another production load. Static limit sweeps must keep the same
-2-vCPU/2-worker/pool envelope and record the operator-selected admission
-limits before selecting an adaptive operating region; do not modify the
-canonical profile to make a candidate pass.
-The reviewed deploy workflow exposes those five points as
-`ready-vote-static-4`, `ready-vote-static-6`, `ready-vote-static-8`,
-`ready-vote-static-12` and `ready-vote-static-16`. Each profile changes only
-the three Ready Vote admission limits and restarts the API after a health
-check; it does not change workers, CPU, PostgreSQL, Redis, pool size or load
-shape. The capacity profile ramps 20, 30, 40, 50, 60, 70 and 80 logical
+another production load. Do not modify the canonical profile to make a candidate pass.
+
+Before an explicitly approved static comparison, verify and record the original settings and health of every serving API worker. Keep CPU, workers, pool and load shape fixed and record each verified admission setting.
+After each candidate, restore the original configuration through the approved recovery procedure. Verify the original settings and health of every serving API worker before another experiment. Stop if either check is unconfirmed. A profile name such as `baseline` or `ready-vote-static-8` cannot prove restoration.
+
+The capacity profile ramps 20, 30, 40, 50, 60, 70 and 80 logical
 actions/s with 30-second steady phases and reports SLO capacity separately
 from maximum stable goodput. CPU alone is not a knee. The 15k candidate is
 `ready-vote-stress-15k-v2`: it is a safety/behavior test, not a final-failure
@@ -510,8 +505,8 @@ SLO, and may conclude `STRESS BEHAVIOR PASS` while the capacity target remains
 unmet. The optional 20k profile is not run unless a specific unresolved
 question requires it. `ready-vote-spike-v1` uses normal → burst → normal
 phases and records pressure entry, peak latency/shedding/goodput, retry
-amplification and recovery. Restore `baseline` after every static candidate
-and use the same external-load confirmation/cleanup gate.
+amplification and recovery. Use the same external-load confirmation and
+cleanup gate for each run.
 The browser timer itself must produce zero Ready Check requests before
 `starts_at`, at `starts_at`, and at `ends_at`.
 

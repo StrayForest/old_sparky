@@ -110,6 +110,8 @@ exit-2 cleanup with no stdout stays an opaque `bad_protocol` failure. The
 failure detail is retained only in incomplete reports and fingerprints; it
 does not change cleanup status or grant diagnostic or capacity credit.
 
+### Protected fetch and native transport comparison
+
 The separately typed `authenticated_html_ssr_capacity_v1` workload measures
 the authenticated `GET /tournaments/<fixture-slug>` document over pinned
 HTTP/1.1 keep-alive. It reuses the existing capacity runner and page route;
@@ -122,16 +124,16 @@ settings, and concurrency fixed and change only the runtime profile. Arm A is
 `authenticated-read-admission-24x8` (`fetch`); arm B is
 `authenticated-read-admission-24x8-native` (`node`). Both preserve the 24/8/
 250 ms admission tuple and the same worker/pool settings. The omitted worker
-DB-pool key keeps the application default of 2 without writing that key; verify
-and record the one web worker, compression, API worker/pool values and active
-profile before A1, and keep them fixed after each switch.
+DB-pool key keeps the application default of 2 without writing that key.
+Before A1, record the single web worker, compression and API worker/pool values.
+After each switch, verify the selected arm, service health and unchanged values.
 The standalone 20-second plan selects the existing run-bound SSR trace, returns
 the server request ID, and allows the same 15-second bounded drain as typed
 HTML plans. Its existing capped, sampled IDs feed the existing SSR projection.
-If B is active initially, switch B→A with the same route before A1; stop if
-the active profile is outside this A/B pair.
+For a separately authorized comparison, verify and record the original active profile and service health before any switch. Stop if either is unconfirmed or the profile is outside this pair.
+If B is active initially, use the protected route for B→A before A1. After the experiment restore the recorded original profile through the same route if needed, even if the last measurement used A. Verify the original profile and service health at closeout. Stop further loads if either check is unconfirmed.
 Use the protected A/B route: it binds exact source/Security, release-root `RELEASE.json` and `contracts/host_tools_pin.json`, expected profile and both locks before web-only mutation; it restarts web, checks readiness, and rolls back without build/migration/backup/pointer changes.
-`runtime_profile_identity` means a prewrite mismatch; `runtime_profile_failed` covers apply/readiness. Start no load until a passing switch or verified healthy A restore.
+`runtime_profile_identity` means a prewrite mismatch. `runtime_profile_failed` covers apply/readiness. A `runtime_profile_restored` failure confirms rollback to the prior arm. Keep loads stopped on any failure.
 For A/B/A, ensure A before A1, switch to B before B, then restore A before A2:
 
 ```bash
@@ -248,13 +250,11 @@ metadata in the Nginx edge access record only; it never enters SSR/API tracing,
 changes SSR sampling or forces an API request log. The separately named timeout-path window keeps
 SSR/event-loop diagnostics and API request logging off; its required evidence
 is the bounded client-timeout to Nginx route/status/upstream-timing join.
-Applying the profile restarts both
-`deadlock-api` and `deadlock-web` with readiness checks because the API gate is read at process
-startup. The `web-ssr-diagnostics` transition is not exposed by the current
-profile-only workflow; keep the active profile unchanged while following the
-A/B procedure below. The 24x8 restore selector explicitly resets
-`PLATFORM_SSR_WORKSPACE_ERROR_DIAGNOSTIC=false` while preserving the 24/8/250ms
-admission tuple and existing API/database pool settings.
+The API reads its diagnostic gate at startup. The profile-only workflow cannot
+select `web-ssr-diagnostics`. Keep the active profile unchanged for this diagnostic.
+The protected fetch/native switch and rollback change only
+`PLATFORM_WEB_SERVER_AUTH_TRANSPORT`. They check that the API and worker process
+identities and environment files remain unchanged.
 The API only accepts internal SSR diagnostic headers from the loopback SSR
 hop; every public API proxy location clears those headers. The API auth/bootstrap gate
 also requires the expected route, method, internal trace marker and startup
@@ -312,16 +312,13 @@ consumption and JSON parsing. Compare only like transport profiles. All spans
 remain disabled with the SSR diagnostic flag off; the bounded capacity plan
 may still explicitly enable its request-local trace.
 
-The diagnostic profile documentation describes its selected settings, but
-the profile-only route below supports only the fetch/native A/B pair. Keep the
-current profile unchanged for other diagnostic windows; do not switch profiles
-through the normal production deploy workflow. If an existing supported
-diagnostic procedure records a web restart or unexpected status, use
-[Web restart evidence](#web-restart-evidence). The 24x8 profile restores the
-diagnostic key and API logging selectors to their baseline values
-(`PLATFORM_SSR_PERF_LOG_ENABLED=false`,
-`PLATFORM_PERF_AUTH_BOOTSTRAP_LOG_ENABLED=false`, `PLATFORM_LOG_LEVEL=INFO` and
-`PLATFORM_PERF_LOG_ENABLED=true`).
+Before and after a [protected fetch/native comparison](#protected-fetch-and-native-transport-comparison),
+independently verify the original values of `PLATFORM_SSR_WORKSPACE_ERROR_DIAGNOSTIC`,
+`PLATFORM_SSR_PERF_LOG_ENABLED`, `PLATFORM_PERF_AUTH_BOOTSTRAP_LOG_ENABLED`,
+`PLATFORM_LOG_LEVEL` and `PLATFORM_PERF_LOG_ENABLED`. The A/B workflow does
+not verify, change or restore these settings. Stop on drift or missing evidence.
+Never dump the environment or switch profiles through the production deploy
+workflow. For unexpected restarts or statuses, use [Web restart evidence](#web-restart-evidence).
 
 The server-side SSR read scheduler bounds internal read-only workspace,
 bootstrap and current-user requests per web process: 24 active operations,
@@ -460,22 +457,24 @@ separately reviewed pinned Node 24 archive, provenance and release/preflight
 support; do not bypass those guards or infer a runtime comparison from a local
 unmanaged Node binary.
 
-Run the two normal external-load workflow windows sequentially:
+Run the two external-load windows sequentially. Verify and record the original
+runtime profile and service health before and after each window. Stop on
+drift or missing evidence. The client comparison permits no profile switch.
 
 Dispatch `profile_id=authenticated-page-load-v1` with
 `timeout_diagnostics=false` using the stdin-only JSON pattern in the
 [SSR capacity diagnostic runbook](ssr-capacity-diagnostic-runbook.md). Reconcile
 that exact workflow run, attempt and head SHA and wait for it with
 `gh run watch <exact-v1-run-id> --repo StrayForest/old_sparky --exit-status`.
-Only after it finishes, dispatch `profile_id=authenticated-page-load-v2` with
+Only after v1 passes and exact cleanup is verified, dispatch `profile_id=authenticated-page-load-v2` with
 the same confirmation and `timeout_diagnostics=false`; reconcile and watch its
 exact run in the same way. Enter the control account only at the hidden prompt.
 
 The workflow owns fixture creation and exact cleanup. If either window has
 unexpected statuses, client errors, a web restart, incomplete observer data or
 cleanup failure, retain it as diagnostic evidence and do not promote the
-transport. Restore/verify `ready-vote-static-8` if an operator runtime profile
-was used for any adjacent server-side A/B.
+transport. For a separately authorized server-side comparison, follow only
+the [protected fetch/native procedure](#protected-fetch-and-native-transport-comparison).
 
 ## Observed production window — 2026-09-11
 
@@ -540,25 +539,17 @@ successful-request latency or goodput.
 
 ## Compression A/B
 
-Next compression is a build-time switch, not a runtime profile toggle. The
-production deploy workflow exposes `web_compression=enabled|disabled`; it
-defaults to `enabled`, passes the choice through the sanitized CI build
-environment, and records the resulting choice in `RELEASE.json`. Keep the
-default artifact compressed, then deploy a separately named candidate from the
-same reviewed source SHA with `web_compression=disabled`:
+Compare Next.js compression only on an isolated test system. Build both arms
+from the same reviewed source SHA, varying only `PLATFORM_WEB_NEXT_COMPRESSION`
+at build time (`true` for the default control, `false` for the candidate).
+Use identical synthetic data, requests and hop probes confined to that system.
+Keep compression enabled unless the comparison shows a reproducible first-byte
+gain without response-integrity or security regressions.
 
-```bash
-gh workflow run platform-production-deploy.yml \
-  --ref dev \
-  -f mode=deploy \
-  -f runtime_profile=ready-vote-static-8 \
-  -f web_compression=disabled
-```
-
-Run the same control/candidate request shape and hop probe. Retain compression
-unless an unchanged-window comparison shows a reproducible first-byte gain
-without response-integrity or security regressions. Do not disable Nginx or
-Cloudflare compression globally as a first response.
+Leave production profiles, Nginx and Cloudflare unchanged. Do not dispatch a
+production deploy for this experiment. Route any accepted change through the
+[normal release procedure](deployment-runbook.md#preconditions) with review,
+exact-SHA `Platform security and build` on `dev` and automatic deployment via AUTO.
 
 ## Cloudflare evidence
 
