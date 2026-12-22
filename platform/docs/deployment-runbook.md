@@ -2,7 +2,7 @@
 
 - Status: Active how-to
 - Owner: Production operator
-- Last reviewed: 2026-12-22
+- Last reviewed: 2026-12-23
 
 Use this document for the normal immutable release path. CSP mode changes and production browser/live-user evidence are intentionally isolated in [`csp-live-qa-runbook.md`](csp-live-qa-runbook.md); do not load that document for routine releases.
 
@@ -21,7 +21,7 @@ Use this document for the normal immutable release path. CSP mode changes and pr
    The pre-push hook binds the ticket's `dev` base to the remote old SHA and pushed candidate, then runs the bounded compatibility probe. A missing/pending matching archive-retention companion is allowed; ambiguity refuses. Keep this probe read-only; `--merge` refuses because the merge API cannot atomically bind the reviewed base SHA. Use the guarded exact-base fast-forward after review; never retry ambiguous merges or use an admin bypass.
    Check the exact attempt’s Security jobs against the authenticated route. Expect 22 jobs for docs-only or out-of-scope, 23 for web-only PRs and 24 for full verification. Each disabled matrix must appear once as a completed, skipped job with no steps and the literal suffix `(${{ matrix.shard }})`. Reject any expanded shards alongside it. Enabled matrices require both named shards to succeed. Web verification also requires successful build, core and aggregate jobs. Stop on any mismatch, `trusted_security_validator_load_failed` or rejected summary. Verify installed files against the reviewed source SHA and manifest, repair and reinstall only through the documented procedure, then rerun the exact PR and head check. If the exact run/attempt status at **E** is absent or mismatched, stop and repair the source-bound validator. Never copy or substitute a status at **M**.
    Pre-merge and pre-push check metadata and bounded host compatibility only; neither executes candidate code or tests. The exact-SHA `Platform security and build` result is the full-suite authority consumed by AUTO. Require it once for the target; do not duplicate locally or rerun without changed inputs.
-2. Start from a clean reviewed commit; release metadata records its exact GitHub target SHA.
+2. Start from a clean reviewed commit. For `security_route_class=docs-only`, also run the [docs-only precheck](#docs-only-precheck) before merging. Release metadata records the exact GitHub target SHA.
 3. For release-sensitive source, use the root-owned [pre-push procedure](development-guide.md#release-pre-push-publication) with `--publish` and the current remote `dev` SHA.
    The hook checks the actual old SHA. Stop and review any stale base or compatibility refusal before retrying.
    Ordinary app releases require exact-SHA Security and a full deployable, non-fallback classifier. Follow the documented recovery, bootstrap, candidate or docs route for other changes.
@@ -35,6 +35,45 @@ Use this document for the normal immutable release path. CSP mode changes and pr
 For a cancelled pre-deploy child, prove no production job started and cleanup passed, verify `dev` and baseline, then rerun full Security (`gh run rerun <RUN_ID>`, never `--failed`) and bind a fresh backup.
 Never rerun AUTO or its child. Uncertain writes or ownership require [backup recovery](backup-restore-runbook.md#local-verified-backup).
 An AUTO backup-API failure spends its binding. Retain terminal evidence, prove no child, write or slot owner, fix the cause and start a fresh reviewed sequence.
+
+### Docs-only precheck
+
+Set `B` and `E` to the full `base_sha` and `source_head_sha` from the exact trusted `ready` result above. Set `X` to the installed `app_target_sha` verified by fresh [read-only readiness](read-only-production-readiness.md) with `status=ready`. Never infer it from `CURRENT.md`, the verifier SHA or a prior receipt. Candidate-packaging and recovery-bootstrap no-ops both leave the installed baseline and the complete X-to-E range intact.
+Run at the root of a clean trusted checkout of current `dev` at B with refreshed `origin/dev` and all three commits available. Treat E only as Git data. Never load PR code.
+
+```bash
+set -euo pipefail
+test "$(git rev-parse --show-toplevel)" = "$PWD"
+test "$(git rev-parse --is-shallow-repository)" = false
+test "$(git rev-parse HEAD)" = "$B"
+test "$(git rev-parse refs/remotes/origin/dev)" = "$B"
+dirty=$(git --no-optional-locks status --porcelain -z --untracked-files=all --ignored=matching | wc -c)
+test "$dirty" -eq 0
+/usr/bin/python3.12 -I -S -B - "$B" "$E" "$X" <<'PY'
+import re, subprocess, sys
+B, E, X = sys.argv[1:]
+if not all(re.fullmatch("[0-9a-f]{40}", s) for s in (B, E, X)):
+    raise SystemExit("invalid commit")
+def git(*args):
+    return subprocess.check_output(["git", "--no-replace-objects", *args]).decode("utf-8")
+git("merge-base", "--is-ancestor", B, E)
+history = git("rev-list", "--first-parent", "--max-count=8193", E).splitlines()
+if len(history) > 8192 or history[:1] != [E] or X not in history:
+    raise SystemExit("unverified baseline ancestry")
+def paths(base, *flags):
+    return git("diff", "--name-only", "-z", *flags, "--no-ext-diff", "--no-textconv", base, E, "--").split("\0")[:-1]
+sys.path.insert(0, "platform")
+from tools.platform_ci_classifier import classify
+from tools.platform_deploy_baseline import classify_cumulative_baseline, validate_cumulative_reconcile_route
+inc = classify(paths(B), event="push", branch="dev", target_sha=E)
+route = classify_cumulative_baseline(inc, paths(X, "--no-renames"), expected_target_sha=E)
+if inc["class"] != "docs-only" or validate_cumulative_reconcile_route(route) != {"no_op": True, "runtime_required": False}:
+    raise SystemExit("stop docs-only merge")
+print("docs-only ranges verified")
+PY
+```
+
+Require exit 0 and `docs-only ranges verified`. Stop on missing evidence, drift or any other route. The child repeats the authoritative checks. If the range is ineligible, use a separate, justified reviewed change through the applicable normal route with all required gates, source-bound backup and proofs. Never substitute a baseline, add dummy changes, retry an unchanged rejection or dispatch manually.
 
 ### Stale pull request snapshots
 
@@ -58,60 +97,20 @@ Recheck the new graph, require independent review, unique successful Security ev
 
 ## Normal production deploy through GitHub Actions
 
-Normal production deployment is automatic after the reviewed commit is pushed
-to `dev`. The chain is:
-
-1. `Platform security and build` runs for the push and publishes the
-   `platform-security-build` commit status plus an exact classifier artifact
-   containing its schema/version, target SHA, expected gates and digest.
-2. `Platform production auto-deploy` receives the completed workflow event only
-   for a push to `dev`.
-3. The auto-deploy gate downloads the classifier artifact from that exact
-   security run, validates its schema, digest, target SHA and non-fallback
-   route, then consumes its `deployable` bit: a deployable `full` route
-   proceeds. A candidate-packaging incremental route remains non-deployable
-   and enters `baseline-reconcile`; that child authenticates the active baseline
-   and full baseline-to-target range. Reconcile is a verified no-op only for
-   an allowed cumulative no-op. If the cumulative range contains app changes,
-   it must classify as a deployable full route with every canonical gate and
-   no fallback; the ordinary source-bound backup remains required, and any
-   exact-target runtime proof required by the cumulative route must pass.
-   Recovery-bootstrap-only or strict docs-only routes also use
-   `baseline-reconcile`, with the documented docs-only no-backup restriction.
-   Every deployable full `dev` push runs the exact-source
-   release-runtime fixture; the full `platform_build_release.sh` build runs
-   once in the production child after proofs. Security runs that builder only
-   for sensitive/fallback routes and authenticated baseline-runtime proof.
+1. For a reviewed push to `dev`, `Platform security and build` publishes the `platform-security-build` status and exact classifier artifact with schema/version, target SHA, expected gates and digest.
+2. `Platform production auto-deploy` receives the completed workflow event only for a push to `dev`.
+3. AUTO validates that exact run's classifier schema, digest, target SHA and non-fallback route before using its `deployable` bit. Candidate-packaging and recovery-bootstrap changes alone grant no deploy authority. Reconciliation permits an app release only for a cumulative deployable full route with every canonical gate, no fallback, a source-bound backup and any required exact-target runtime proof.
+   Every deployable full `dev` push runs the exact-source release-runtime fixture. The production child runs the full `platform_build_release.sh` build once after proofs. Security runs that builder only for sensitive/fallback routes and authenticated baseline-runtime proof.
    A storage no-op requires authenticated recovery input and a range wholly in the closed recovery,
    storage and docs sets; it changes no classifier field and authorizes no app
    work. Other ranges need normal release checks. Recovery-bootstrap no-ops may keep `runtime_sensitive=true` in the canonical full-CI manifest; `runtime_required=false` means no app release is needed, and all Security gates still apply. Changes to `platform_production_deploy_supervisor.sh` require a deployable full route and exact-target release, not the recovery-bootstrap no-op. The gate re-reads current `dev` HEAD and refuses a stale successful CI result. Before production credentials are supplied, the job validates the required freshness guard staged from the host-tools SHA authenticated by preflight; missing or partial staging fails with a bounded pre-SSH diagnostic. The separate optional availability probe is staged from the trusted default-classifier SHA, and starts only when its ready, source, path, mode and digest bindings match. Cleanup removes only the exact run-owned staging directory, including after staging or activation failure. Both host-effect steps recheck the required guard path, mode, digest and source binding before any API read or host access. The post-deploy QA sequencer runs from its exact `dev` workflow SHA with isolated Python startup. Its read-only `branches/dev` request uses curl's native `--retry 3 --retry-delay 1 --retry-max-time 15 --connect-timeout 5 --max-time 10` policy: at most three retries for timeouts and HTTP 408, 429, 500, 502, 503, 504, 522 or 524, with a 10-second cap per transfer and no new retry after the 15-second retry window; an already-started transfer can run to its 10-second cap. It does not retry all errors, follow redirects or accept a fallback SHA. A response that remains unavailable fails the AUTO gate; a returned SHA must still exactly match the tested target.
-   The source run and both status snapshots are checked by the shared dependency-free [`platform_workflow_provenance.py`](../tools/platform_workflow_provenance.py)
-   validator, including the exact repository/workflow/run attempt, SHA, event,
-   branch, conclusion, trusted actor, description and attempt URL. The gate
-   reads GitHub's paginated [list commit statuses endpoint](https://docs.github.com/en/rest/commits/statuses#list-commit-statuses-for-a-reference)
-   (`/commits/{sha}/statuses`), retaining each raw row and its full `creator`
-   object. It then requires `platform-security-build=success` and skips a SHA that already
-   reports `platform-production-deploy=success` only when the matching
-   successful deploy attempt has its exact bot-authored marker.
+   [`platform_workflow_provenance.py`](../tools/platform_workflow_provenance.py) checks the source run and both status snapshots for exact repository/workflow/run attempt, SHA, event, branch, conclusion, trusted actor, description and attempt URL. The gate retains each raw row and full `creator` from GitHub's paginated [commit statuses](https://docs.github.com/en/rest/commits/statuses#list-commit-statuses-for-a-reference) (`/commits/{sha}/statuses`). It requires `platform-security-build=success` and skips a SHA reporting `platform-production-deploy=success` only with the matching successful deployment attempt's exact bot-authored marker.
    Before child dispatch, the guard revalidates the exact Security run/attempt/source and requires complete, terminal, source-bound pages from that attempt's [workflow-jobs endpoint](https://docs.github.com/en/rest/actions/workflow-jobs), with valid start/completion times. The backup run must have the exact Security ID/attempt/SHA title, start after that Security run began, and preserve its own creation→workflow→job timestamp order. The backup workflow independently waits for Security success and rechecks current `dev` before staging or SSH; it then proves the successful restore-verified receipt. Missing, malformed or incomplete Security or backup jobs abort. `updated_at` remains only a consistency upper bound; event `workflow_run.completed_at` is never a fallback.
-   After exact-source routing and host-tools artifact checks, AUTO runs the source-bound backup proof and installed host-tools readiness in parallel. The existing approved probe-gated `operation=create` backup may complete during that wait, before new host-tools provisioning, only through the [backup and restore runbook](backup-restore-runbook.md) source, lock, health and restore checks; it uses the installed generation and grants no provisioning authority. Dispatch still requires both proofs, then revalidates current `dev`, exact Security run/attempt/SHA and backup. Only the authenticated closed docs-only no-op route skips backup proof; AUTO and the child validate that route, and a required failed or skipped proof aborts. Immediately after exact-SHA Security completes, the backup owner checks for a successful restore-verified receipt or active create producer bound to that exact Security run, attempt and SHA. If neither exists and no failed, cancelled, duplicate or ambiguous producer exists, dispatch exactly one `operation=create` for that tuple; do not wait for AUTO to report missing proof. Follow the [production backup procedure](backup-restore-runbook.md#production-backup-for-a-normal-release) for exact inputs, command and receipt checks. Never create a second backup while a matching producer is active or after a matching receipt succeeds; resolve failed or uncertain producers before dispatching another.
-4. The automatic chain dispatches `mode=deploy` for deployable full routes and `mode=baseline-reconcile`
-   for validated candidate-packaging, recovery-bootstrap-only, or docs-only incremental routes; never
-   dispatch either mode manually. Auto may skip backup only for a closed, non-fallback docs-only route
-   and marks the child `no_backup_noop_only`. Every full baseline-reconcile route, including recovery-bootstrap and candidate-packaging, keeps the
-   source-bound backup gate. The child authenticates the cumulative route
-   before deciding whether it is a no-op or an app release.
-   The production workflow authenticates source/caller, validates the cumulative range and active
-   baseline's latest bot-authored deploy marker, attempt URL and successful exact `Deploy production`
-   job. Legacy slugs require root validation, GitHub attempt 1
-   and passing exact checks; unknown formats, reruns and ambiguity fail closed.
-   A no-backup child requires a strict docs-only incremental route and a canonical cumulative manifest for the full active-app-baseline-to-target range:
-   `class=docs-only`, `fallback=false`, exact `docs` and
-   `verification-contract` gates, reason `strict platform/docs-only change`,
-   paths only under `platform/docs`, `cumulative_no_op=true` and
-   `runtime_required=false`; otherwise fail before build/receipt. A prior
-   recovery-bootstrap no-op does not advance/reset the active baseline or remove
-   range paths. Any other class invalidates this route; use a separate valid route with required gates, backup and proofs. Other routes keep source-bound backup; the recovery-bootstrap skip receipt is separate from the authenticated no-op receipt for the unchanged app.
+   After exact-source routing and host-tools artifact checks, AUTO alone starts or reuses one required `operation=create` producer per Security run/attempt/SHA. Follow the [production backup procedure](backup-restore-runbook.md#production-backup-for-a-normal-release) to verify it. Never race AUTO, redispatch or clear the shared slot. Stop on a missing, failed, cancelled, duplicate or ambiguous producer or a failed or skipped required proof.
+   Backup proof and installed host-tools readiness run in parallel. AUTO sets `authorization_probe_before_create=false`. A separately authorized probe-gated operator backup can finish before provisioning using the installed generation and the same source, lock, health and restore checks. It grants no provisioning authority. Dispatch requires both applicable proofs and revalidates current `dev`, exact Security run/attempt/SHA and backup.
+4. AUTO dispatches `mode=deploy` for deployable full routes and `mode=baseline-reconcile` for validated candidate-packaging, recovery-bootstrap-only or docs-only incremental routes. Never dispatch either manually. All full reconciliation routes require source-bound backup. The child authenticates the cumulative route before deciding between a permitted no-op and an app release.
+   The production workflow authenticates source/caller, the cumulative range, and the active baseline's latest bot-authored deploy marker, attempt URL and successful exact `Deploy production` job. Legacy slugs require root validation, GitHub attempt 1 and passing exact checks. Unknown formats, reruns and ambiguity fail closed.
+   Only a strict docs-only route permits AUTO to skip backup and set `no_backup_noop_only`. The child requires both the incremental and full active-app-to-target manifests to have `class=docs-only`, `fallback=false`, exact `docs` and `verification-contract` gates, reason `strict platform/docs-only change` and canonical route paths only under `platform/docs/`. Require `cumulative_no_op=true` and `runtime_required=false` or fail before build/receipt. The recovery-bootstrap skip receipt is separate from the authenticated no-op receipt for the unchanged app.
    `platform/docs/deployment-runbook.md` is itself an exact recovery-bootstrap member, so policy edits use full-gate baseline reconciliation with a source-bound backup; the strict docs-only no-backup route does not apply. The family also includes `platform/tools/platform_cpu_diagnostic_pair.py` as a runner-side diagnostic entry point; it is not imported by application packages. `.agents/skills/platform-storage-retention/SKILL.md` is an approved companion only when a recovery-bootstrap trigger is also present; by itself it stays in the storage-operations route. The exact project-guidance/runtime plus recovery-tooling union has priority over the overlapping recovery-only and storage-recovery family predicates, and requires the same source-bound backup plus baseline-runtime proof. The authenticated no-op applies only when every cumulative changed path remains in a closed family or its named companions/documentation. A cumulative range may also combine only the exact project-guidance/runtime, recovery-bootstrap and candidate-packaging sets plus documentation in the [route table](test-suite-governance.md#ci-route-and-release-authority); this no-op keeps `runtime_sensitive=true` and requires the exact baseline-runtime proof, source-bound backup and baseline-runtime proof receipt. Unknown paths still fail closed, and app/runtime changes use the deployable release route.
    The initial schema-1 `mode=preflight` handoff is a non-executable bootstrap; the shared CI builder accepts only that closed schema, revalidating exact target, classifier attempt, runtime profile, compression, source-bound release slug and artifact path before producing a candidate archive. That archive grants no deployment authority.
    Eligible normal routes set `reuse_required`; the composite fetches only `platform-release-reuse-<classifier_run_id>-<attempt>` from that exact Security run/attempt and verifies API identity/digest before opening. Before any privileged copy of the reuse input, the runner validates the complete canonical archive, checksum, release-identity scan and source-bound manifest against the exact target checkout, then binds SHA-256 for archive/checksum/manifest; all three hashes must match after the root-owned copy, and the root builder independently revalidates before extraction.
