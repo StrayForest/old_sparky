@@ -222,6 +222,20 @@ FULL_GATE_IDS: tuple[str, ...] = (
     "verification-contract",
 )
 
+# GitHub reports a disabled matrix as one literal job with no steps.
+BACKEND_SHARDS = frozenset({
+    "Backend privileged ephemeral contour (recovery-boundaries)",
+    "Backend privileged ephemeral contour (remaining)",
+})
+WEB_SMOKE_SHARDS = frozenset({
+    "Web hermetic smoke (desktop-mobile)",
+    "Web hermetic smoke (wide-tablet)",
+})
+MATRIX_JOBS = (
+    ("backend", BACKEND_SHARDS, "Backend privileged ephemeral contour (${{ matrix.shard }})"),
+    ("web-hermetic", WEB_SMOKE_SHARDS, "Web hermetic smoke (${{ matrix.shard }})"),
+)
+
 # Jobs are an allowlist, not a status context.  Names without an explicit
 # ``name:`` in platform-security.yml are represented by their job id.
 EXPECTED_JOB_NAMES = frozenset(
@@ -232,8 +246,7 @@ EXPECTED_JOB_NAMES = frozenset(
         "Exact-source host-tools pin preflight",
         "Backend DB-free contours",
         "Backend PostgreSQL and Redis integration",
-        "Backend privileged ephemeral contour (recovery-boundaries)",
-        "Backend privileged ephemeral contour (remaining)",
+        *BACKEND_SHARDS,
         "Backend aggregate",
         "Python quality",
         "Security gates",
@@ -243,8 +256,7 @@ EXPECTED_JOB_NAMES = frozenset(
         "Web hermetic",
         "Web hermetic build",
         "Web hermetic core",
-        "Web hermetic smoke (desktop-mobile)",
-        "Web hermetic smoke (wide-tablet)",
+        *WEB_SMOKE_SHARDS,
         "Verification contract",
         "Conditional release runtime fixture",
         "Trusted dev immutable release runtime",
@@ -258,8 +270,7 @@ REQUIRED_SUCCESS_JOB_NAMES = frozenset(
         "Exact-source host-tools pin preflight",
         "Backend DB-free contours",
         "Backend PostgreSQL and Redis integration",
-        "Backend privileged ephemeral contour (recovery-boundaries)",
-        "Backend privileged ephemeral contour (remaining)",
+        *BACKEND_SHARDS,
         "Backend aggregate",
         "Python quality",
         "Security gates",
@@ -269,8 +280,7 @@ REQUIRED_SUCCESS_JOB_NAMES = frozenset(
         "Web hermetic",
         "Web hermetic build",
         "Web hermetic core",
-        "Web hermetic smoke (desktop-mobile)",
-        "Web hermetic smoke (wide-tablet)",
+        *WEB_SMOKE_SHARDS,
         "Verification contract",
         "status-final",
     }
@@ -295,8 +305,7 @@ GATE_JOB_NAMES: Mapping[str, frozenset[str]] = {
         {
             "Backend DB-free contours",
             "Backend PostgreSQL and Redis integration",
-            "Backend privileged ephemeral contour (recovery-boundaries)",
-            "Backend privileged ephemeral contour (remaining)",
+            *BACKEND_SHARDS,
             "Backend aggregate",
         }
     ),
@@ -305,7 +314,7 @@ GATE_JOB_NAMES: Mapping[str, frozenset[str]] = {
     "migration": frozenset({"Migration scenarios"}),
     "docs": frozenset({"Documentation consistency"}),
     "web-quality": frozenset({"web-quality"}),
-    "web-hermetic": frozenset({"Web hermetic"}),
+    "web-hermetic": frozenset({"Web hermetic", "Web hermetic build", "Web hermetic core", *WEB_SMOKE_SHARDS}),
     "verification-contract": frozenset({"Verification contract"}),
 }
 
@@ -1557,18 +1566,29 @@ def _validate_pr_run_proof(
         raise CandidateError("security final summary reused-source PR proof is invalid")
 
 
-def _read_security_jobs(jobs_path: Path, context: RunContext) -> dict[str, Mapping[str, object]]:
+def _read_security_jobs(
+    jobs_path: Path, context: RunContext, *, expected_gates: Sequence[str] = FULL_GATE_IDS,
+) -> dict[str, Mapping[str, object]]:
+    expected_names = set(EXPECTED_JOB_NAMES)
+    placeholders = set()
+    for gate, shards, placeholder in MATRIX_JOBS:
+        if gate not in expected_gates:
+            expected_names.difference_update(shards)
+            expected_names.add(placeholder)
+            placeholders.add(placeholder)
     payload = _object(_read_json(jobs_path, description="security jobs"), "security jobs")
     rows = payload.get("jobs")
-    if not isinstance(rows, list) or len(rows) != len(EXPECTED_JOB_NAMES):
+    if not isinstance(rows, list) or len(rows) != len(expected_names):
         raise CandidateError("security job set is not bounded")
     by_name: dict[str, Mapping[str, object]] = {}
     job_ids: set[int] = set()
     for row in rows:
         job = _object(row, "security job")
         name = _text(job.get("name"), "security job name")
-        if name in by_name or name not in EXPECTED_JOB_NAMES:
+        if name in by_name or name not in expected_names:
             raise CandidateError("security job name is not allowlisted")
+        if name in placeholders and (job.get("conclusion") != "skipped" or job.get("steps") != []):
+            raise CandidateError("disabled security matrix must be skipped with no steps")
         job_id = job.get("id")
         if type(job_id) is not int or job_id <= 0 or job_id in job_ids:
             raise CandidateError("security job id set is invalid")
@@ -1589,7 +1609,7 @@ def _read_security_jobs(jobs_path: Path, context: RunContext) -> dict[str, Mappi
             _text(job.get("check_run_url"), "security job check-run URL", CHECK_RUN_URL_RE)
         by_name[name] = job
         job_ids.add(job_id)
-    if payload.get("total_count") != len(rows) or set(by_name) != EXPECTED_JOB_NAMES:
+    if type(payload.get("total_count")) is not int or payload["total_count"] != len(rows) or set(by_name) != expected_names:
         raise CandidateError("security job allowlist is incomplete")
     return by_name
 
@@ -1600,7 +1620,11 @@ def _validate_disposition_jobs(
     *,
     expected_gates: Sequence[str],
 ) -> None:
-    by_name = _read_security_jobs(jobs_path, context)
+    if tuple(expected_gates) not in (
+        classifier.DOCS_ONLY_GATE_IDS, classifier.OUT_OF_SCOPE_GATE_IDS, classifier.WEB_PR_GATE_IDS,
+    ):
+        raise CandidateError("security disposition route is not canonical")
+    by_name = _read_security_jobs(jobs_path, context, expected_gates=expected_gates)
     successful = {
         "CI route classifier",
         "Exact-source host-tools pin preflight",

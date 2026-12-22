@@ -7847,6 +7847,74 @@ raise SystemExit(module.main(["host-capabilities"]))
                             output=fresh["output"],
                         )
 
+    @staticmethod
+    def _project_pr_jobs(jobs, gates):
+        successes = {"CI route classifier", "Exact-source host-tools pin preflight", "status-final"}
+        for gate in gates:
+            successes.update(candidate.GATE_JOB_NAMES[gate])
+        rows = {
+            job["name"]: {**job, "conclusion": "success" if job["name"] in successes else "skipped"}
+            for job in jobs
+        }
+        for gate, prefix, first, second in (
+            ("backend", "Backend privileged ephemeral contour", "recovery-boundaries", "remaining"),
+            ("web-hermetic", "Web hermetic smoke", "desktop-mobile", "wide-tablet"),
+        ):
+            if gate not in gates:
+                placeholder = prefix + " (${{ matrix.shard }})"
+                row = rows.pop(f"{prefix} ({first})")
+                rows.pop(f"{prefix} ({second})")
+                rows[placeholder] = {**row, "name": placeholder, "steps": []}
+        return list(rows.values())
+
+    def _assert_pr_matrix_jobs(self, path, context, jobs, summary):
+        docs = self._project_pr_jobs(jobs, ci_classifier.DOCS_ONLY_GATE_IDS)
+        web = self._project_pr_jobs(jobs, ci_classifier.WEB_PR_GATE_IDS)
+        self.assertEqual((len(docs), len(web), len(jobs)), (22, 23, 24))
+
+        def verify(rows, gates=ci_classifier.DOCS_ONLY_GATE_IDS):
+            path.write_text(json.dumps({"total_count": len(rows), "jobs": rows}), encoding="utf-8")
+            if gates == candidate.FULL_GATE_IDS:
+                candidate.verify_jobs(path, context, summary)
+            else:
+                candidate._validate_disposition_jobs(path, context, expected_gates=gates)
+
+        verify(docs)
+        verify(web, ci_classifier.WEB_PR_GATE_IDS)
+        for placeholder in (
+            "Backend privileged ephemeral contour (${{ matrix.shard }})",
+            "Web hermetic smoke (${{ matrix.shard }})",
+        ):
+            prefix = placeholder.split(" (")[0]
+            row = next(item for item in docs if item["name"] == placeholder)
+            others = [item for item in docs if item["name"] != placeholder]
+            shards = [{**item, "conclusion": "skipped"} for item in jobs if item["name"].startswith(prefix)]
+            self.assertEqual(len(shards), 2)
+            for change in (
+                {"conclusion": "success"}, {"steps": [{}]}, {"steps": None}, {"run_id": 9002},
+                {"run_attempt": 3}, {"head_sha": context.tested_merge_sha}, {"id": others[0]["id"]},
+                {"name": prefix + " (unknown)"}, {"status": "in_progress"},
+            ):
+                with self.subTest(placeholder=placeholder, change=change), self.assertRaises(candidate.CandidateError):
+                    verify([*others, {**row, **change}])
+            for replacements in ([], [row, row], shards, [shards[0]], [row, *shards]):
+                with self.subTest(placeholder=placeholder, count=len(replacements)), self.assertRaises(candidate.CandidateError):
+                    verify([*others, *replacements])
+            for enabled, gates in ((jobs, candidate.FULL_GATE_IDS), (web, ci_classifier.WEB_PR_GATE_IDS)):
+                if gates == ci_classifier.WEB_PR_GATE_IDS and prefix.startswith("Backend"):
+                    continue
+                with self.subTest(enabled=prefix, gates=gates), self.assertRaises(candidate.CandidateError):
+                    verify([row if item["id"] == row["id"] else item for item in enabled], gates)
+        for required in (
+            "Web hermetic build", "Web hermetic core", "Web hermetic smoke (desktop-mobile)",
+            "Web hermetic smoke (wide-tablet)", "Web hermetic",
+        ):
+            with self.subTest(web_required=required), self.assertRaises(candidate.CandidateError):
+                verify(
+                    [{**item, "conclusion": "skipped"} if item["name"] == required else item for item in web],
+                    ci_classifier.WEB_PR_GATE_IDS,
+                )
+
     def test_candidate_jobs_and_final_summary_are_closed_and_successful(self) -> None:
         context = candidate.RunContext(
             repository=candidate.REPOSITORY,
@@ -7913,6 +7981,7 @@ raise SystemExit(module.main(["host-capabilities"]))
         self.assertTrue(candidate.PR_ALWAYS_SKIPPED_JOB_NAMES.issubset(candidate.EXPECTED_JOB_NAMES))
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "jobs.json"
+            self._assert_pr_matrix_jobs(path, context, jobs, summary)
             path.write_text(json.dumps({"total_count": len(jobs), "jobs": jobs}), encoding="utf-8")
             candidate.verify_jobs(path, context, summary)
             for name in sorted(candidate.PR_ALWAYS_SKIPPED_JOB_NAMES):
@@ -8178,20 +8247,7 @@ raise SystemExit(module.main(["host-capabilities"]))
                             for gate in candidate.FULL_GATE_IDS
                         },
                     }
-                    successful_jobs = {
-                        "CI route classifier",
-                        "Exact-source host-tools pin preflight",
-                        "status-final",
-                    }
-                    for gate in manifest["expected_gates"]:
-                        successful_jobs.update(candidate.GATE_JOB_NAMES[gate])
-                    no_op_jobs = [
-                        {
-                            **job,
-                            "conclusion": "success" if job["name"] in successful_jobs else "skipped",
-                        }
-                        for job in jobs
-                    ]
+                    no_op_jobs = self._project_pr_jobs(jobs, manifest["expected_gates"])
                     jobs_path.write_text(
                         json.dumps({"total_count": len(no_op_jobs), "jobs": no_op_jobs}),
                         encoding="utf-8",
