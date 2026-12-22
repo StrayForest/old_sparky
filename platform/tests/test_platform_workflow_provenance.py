@@ -3129,7 +3129,7 @@ class WorkflowProvenanceTests(unittest.TestCase):
                     "display_title": expected_parent_title,
                     "status": "in_progress",
                     "conclusion": None,
-                    "actor": {"login": "github-actions[bot]"},
+                    "actor": {"login": "github-actions[bot]", "type": "Bot", "id": 41898282},
                     "repository": {"full_name": "StrayForest/old_sparky"},
                 },
                 f"{api_base}/actions/runs/789/attempts/3/jobs?per_page=100": {
@@ -3145,6 +3145,7 @@ class WorkflowProvenanceTests(unittest.TestCase):
                             "conclusion": "success",
                             "steps": [{
                                 "name": "Dispatch exact-target baseline runtime proof",
+                                "number": 2,
                                 "status": "completed",
                                 "conclusion": "success",
                             }],

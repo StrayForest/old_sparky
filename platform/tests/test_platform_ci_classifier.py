@@ -2757,8 +2757,131 @@ class PlatformCiClassifierTests(unittest.TestCase):
         self.assertLess(first_gate_at, final_at)
         self.assertIn("needs: [classifier, baseline-runtime-guard, status-start", security)
 
+    def _assert_baseline_parent_transition(self, script: str) -> None:
+        target = self.TARGET_SHA
+        repo = "StrayForest/old_sparky"
+        api = "https://api.invalid"
+        bot = {"id": 41898282, "login": "github-actions[bot]", "type": "Bot"}
+        success = {"status": "completed", "conclusion": "success"}
+        active = {"status": "in_progress", "conclusion": None}
+        dispatch = "Dispatch exact-target baseline runtime proof"
+        title = f"Platform production deploy mode=baseline-reconcile target={target} source=101.1 auto=102.1"
+        urls = {"dev": "branches/dev", "security-statuses": f"commits/{target}/statuses?per_page=100&page=1"}
+        status = {
+            "id": 1, "creator": bot, "context": "platform-security-build",
+            "created_at": "2021-01-01T00:00:00Z", "state": "success",
+            "target_url": f"https://github.com/{repo}/actions/runs/101/attempts/1",
+        }
+        source_jobs = [
+            {"name": name, **success} for name in (
+                "Backend DB-free contours", "Backend PostgreSQL and Redis integration",
+                "Backend privileged ephemeral contour (recovery-boundaries)",
+                "Backend privileged ephemeral contour (remaining)", "Backend aggregate", "Python quality",
+                "Security gates", "web-quality", "Web hermetic", "Documentation consistency",
+                "Migration scenarios", "Verification contract", "status-final",
+                "Conditional release runtime fixture", "Trusted dev immutable release runtime",
+            )
+        ]
+        step = {"name": dispatch, "number": 2, **success}
+        job = {"name": dispatch, "id": 431, "steps": [step], **success}
+        auto_job = {
+            "name": "Revalidate exact source and dispatch normal production child", **success,
+            "steps": [{"name": "Dispatch production deployment or baseline reconciliation", **success}],
+        }
+
+        def jobs(*rows):
+            return {"total_count": len(rows), "jobs": rows}
+
+        fixtures = {
+            "dev": {"name": "dev", "commit": {"sha": target}}, "security-statuses": [status],
+            "security-jobs": jobs(*source_jobs), "autodeploy-jobs": jobs(auto_job), "deploy-jobs": jobs(job),
+        }
+        for key, run_id, workflow, name, event in (
+            ("security", 101, "platform-security", "Platform security and build", "push"),
+            ("autodeploy", 102, "platform-production-autodeploy", "Platform production auto-deploy", "workflow_run"),
+            ("deploy", 103, "platform-production-deploy", "Platform production deploy", "workflow_dispatch"),
+        ):
+            path = f".github/workflows/{workflow}.yml"
+            urls[f"{key}-workflow"] = f"actions/workflows/{workflow}.yml"
+            urls[f"{key}-run"] = f"actions/runs/{run_id}"
+            urls[f"{key}-jobs"] = f"actions/runs/{run_id}/attempts/1/jobs?per_page=100"
+            fixtures[f"{key}-workflow"] = {"name": name, "path": path, "id": run_id + 100}
+            fixtures[f"{key}-run"] = {
+                "id": run_id, "workflow_id": run_id + 100, "run_attempt": 1, "event": event,
+                "head_branch": "dev", "head_sha": target, "path": path, "repository": {"full_name": repo},
+                **success,
+            }
+        parent = {**fixtures["deploy-run"], **active, "actor": bot, "name": title, "display_title": title}
+        fixtures["deploy-run"] = parent
+        queued = {**parent, "status": "queued"}
+        # Exercise the actual no-checkout step. Only bounded GETs at the expected URLs are stubbed.
+        stub = r"""
+        declare -A reads=()
+        sleep() { [[ "$*" == 5 ]]; }
+        curl() {
+          [[ "$1 $2 $3 $4 $5 $6 $7 $8 $9" == "--fail-with-body --silent --show-error --connect-timeout 5 --max-time 10 --max-filesize 4194304" ]]
+          shift 9
+          [[ "$#" == 9 && "$1 $3 $5 $8" == "--header --header --header --output" ]]
+          local name="${9##*/}"
+          name="${name%.json}"
+          [[ "$7" == "$(<"$RUNNER_TEMP/$name.url")" ]]
+          echo "$name" >> "$RUNNER_TEMP/calls"
+          reads[$name]=$(( ${reads[$name]:-0} + 1 ))
+          local reply="$RUNNER_TEMP/$name.${reads[$name]}"
+          [[ -f "$reply" ]] || reply="$RUNNER_TEMP/$name"
+          [[ -s "$reply" ]] || return 22
+          cat "$reply" > "$9"
+        }
+        """
+        env = {
+            "GITHUB_REPOSITORY": repo, "GITHUB_SERVER_URL": "https://github.com", "GITHUB_API_URL": api,
+            "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/heads/dev", "TARGET_SHA": target,
+            "GITHUB_SHA": target, "SOURCE_SECURITY_RUN_ID": "101", "SOURCE_SECURITY_RUN_ATTEMPT": "1",
+            "AUTODEPLOY_RUN_ID": "102", "AUTODEPLOY_RUN_ATTEMPT": "1", "PRODUCTION_DEPLOY_RUN_ID": "103",
+            "PRODUCTION_DEPLOY_RUN_ATTEMPT": "1", "PROOF_RUN_ID": "104", "PROOF_RUN_ATTEMPT": "1",
+            "PATH": "/usr/bin:/bin", "GH_TOKEN": "fixture",
+        }
+        wait = {"deploy-run.1": queued}
+        for case, overrides, ok, count in (
+            ("ready", {}, True, 11),
+            ("queued", wait, True, 24),
+            ("dispatch and step pending", {"deploy-jobs.1": jobs({**job, **active, "steps": [{**step, **active}]})}, True, 24),
+            ("dispatch pending", {"deploy-jobs.1": jobs({**job, **active})}, True, 24),
+            ("queued forever", {"deploy-run": queued}, False, 59),
+            ("terminal parent", {"deploy-run": {**parent, **success}}, False, 11),
+            ("wrong actor", {"deploy-run": {**queued, "actor": {**bot, "id": 1}}}, False, 11),
+            ("failed dispatch", {**wait, "deploy-jobs": jobs({**job, "conclusion": "failure"})}, False, 11),
+            ("duplicate dispatch", {**wait, "deploy-jobs": jobs(job, job)}, False, 11),
+            ("missing step", {**wait, "deploy-jobs": jobs({**job, "steps": []})}, False, 11),
+            ("GET refused", {**wait, "deploy-run.2": None}, False, 12),
+            ("different job", {**wait, "deploy-jobs.2": jobs({**job, "id": 432})}, False, 13),
+            ("different attempt", {**wait, "deploy-run.2": {**parent, "run_attempt": 2}}, False, 13),
+            ("queue regression", {**wait, "deploy-run.3": queued}, False, 24),
+            ("superseded status", {**wait, "security-statuses.2": [{**status, "state": "pending"}]}, False, 24),
+            ("new dev", {**wait, "dev.2": {"name": "dev", "commit": {"sha": "b" * 40}}}, False, 24),
+        ):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                for key, suffix in urls.items():
+                    (root / f"{key}.url").write_text(f"{api}/repos/{repo}/{suffix}", encoding="utf-8")
+                for key, reply in {**fixtures, **overrides}.items():
+                    (root / key).write_text("" if reply is None else json.dumps(reply), encoding="utf-8")
+                result = subprocess.run(
+                    ["/bin/bash", "-c", stub + script], env={**env, "RUNNER_TEMP": tmp},
+                    capture_output=True, text=True, timeout=15, check=False,
+                )
+                self.assertEqual(result.returncode == 0, ok, result.stderr)
+                self.assertEqual(result.stdout.count("Authenticated exact current dev"), int(ok))
+                calls = (root / "calls").read_text(encoding="utf-8").splitlines()
+                self.assertEqual(len(calls), count, result.stderr)
+                if count == 24:
+                    self.assertEqual(calls[11:13], ["deploy-run", "deploy-jobs"])
+                    self.assertCountEqual(calls[-11:], urls)
+                self.assertFalse(list(root.glob("platform-baseline-proof.*")))
+
     def test_internal_baseline_runtime_lane_is_closed_and_uses_a_distinct_status(self) -> None:
         workflow = SECURITY_WORKFLOW.read_text(encoding="utf-8")
+        self._assert_baseline_parent_transition(yaml.safe_load(workflow)["jobs"]["baseline-runtime-guard"]["steps"][0]["run"])
         production = PRODUCTION_WORKFLOW.read_text(encoding="utf-8")
         finalizer = STATUS_FINALIZER_WORKFLOW.read_text(encoding="utf-8")
         for input_name in (

@@ -253,22 +253,28 @@ jobs:
           )
           fetch() {
             local url="$1" destination="$2"
-            curl --fail-with-body --silent --show-error \
+            curl --fail-with-body --silent --show-error --connect-timeout 5 --max-time 10 \
               --max-filesize 4194304 "${api_headers[@]}" "$url" --output "$destination"
             chmod 600 "$destination"
           }
-          fetch "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/branches/dev" "$metadata_dir/dev.json"
-          fetch "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/workflows/platform-security.yml" "$metadata_dir/security-workflow.json"
-          fetch "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/workflows/platform-production-autodeploy.yml" "$metadata_dir/autodeploy-workflow.json"
-          fetch "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/workflows/platform-production-deploy.yml" "$metadata_dir/deploy-workflow.json"
-          fetch "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/runs/${SOURCE_SECURITY_RUN_ID}" "$metadata_dir/security-run.json"
-          fetch "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/runs/${AUTODEPLOY_RUN_ID}" "$metadata_dir/autodeploy-run.json"
-          fetch "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/runs/${PRODUCTION_DEPLOY_RUN_ID}" "$metadata_dir/deploy-run.json"
-          fetch "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/runs/${PRODUCTION_DEPLOY_RUN_ID}/attempts/${PRODUCTION_DEPLOY_RUN_ATTEMPT}/jobs?per_page=100" "$metadata_dir/deploy-jobs.json"
-          fetch "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/runs/${SOURCE_SECURITY_RUN_ID}/attempts/${SOURCE_SECURITY_RUN_ATTEMPT}/jobs?per_page=100" "$metadata_dir/security-jobs.json"
-          fetch "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/runs/${AUTODEPLOY_RUN_ID}/attempts/${AUTODEPLOY_RUN_ATTEMPT}/jobs?per_page=100" "$metadata_dir/autodeploy-jobs.json"
-          fetch "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/commits/${TARGET_SHA}/statuses?per_page=100&page=1" "$metadata_dir/security-statuses.json"
-          /usr/bin/python3 - "$metadata_dir" "$TARGET_SHA" "$SOURCE_SECURITY_RUN_ID" "$SOURCE_SECURITY_RUN_ATTEMPT" "$AUTODEPLOY_RUN_ID" "$AUTODEPLOY_RUN_ATTEMPT" "$PRODUCTION_DEPLOY_RUN_ID" "$PRODUCTION_DEPLOY_RUN_ATTEMPT" "$PROOF_RUN_ID" "$PROOF_RUN_ATTEMPT" <<'PY'
+          fetch_parent() {
+            fetch "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/runs/${PRODUCTION_DEPLOY_RUN_ID}" "$metadata_dir/deploy-run.json"
+            fetch "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/runs/${PRODUCTION_DEPLOY_RUN_ID}/attempts/${PRODUCTION_DEPLOY_RUN_ATTEMPT}/jobs?per_page=100" "$metadata_dir/deploy-jobs.json"
+          }
+          fetch_all() {
+            fetch "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/branches/dev" "$metadata_dir/dev.json"
+            fetch "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/workflows/platform-security.yml" "$metadata_dir/security-workflow.json"
+            fetch "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/workflows/platform-production-autodeploy.yml" "$metadata_dir/autodeploy-workflow.json"
+            fetch "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/workflows/platform-production-deploy.yml" "$metadata_dir/deploy-workflow.json"
+            fetch "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/runs/${SOURCE_SECURITY_RUN_ID}" "$metadata_dir/security-run.json"
+            fetch "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/runs/${AUTODEPLOY_RUN_ID}" "$metadata_dir/autodeploy-run.json"
+            fetch "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/runs/${SOURCE_SECURITY_RUN_ID}/attempts/${SOURCE_SECURITY_RUN_ATTEMPT}/jobs?per_page=100" "$metadata_dir/security-jobs.json"
+            fetch "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/runs/${AUTODEPLOY_RUN_ID}/attempts/${AUTODEPLOY_RUN_ATTEMPT}/jobs?per_page=100" "$metadata_dir/autodeploy-jobs.json"
+            fetch "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/commits/${TARGET_SHA}/statuses?per_page=100&page=1" "$metadata_dir/security-statuses.json"
+            fetch_parent
+          }
+          validate() {
+            /usr/bin/python3 - "$metadata_dir" "$TARGET_SHA" "$SOURCE_SECURITY_RUN_ID" "$SOURCE_SECURITY_RUN_ATTEMPT" "$AUTODEPLOY_RUN_ID" "$AUTODEPLOY_RUN_ATTEMPT" "$PRODUCTION_DEPLOY_RUN_ID" "$PRODUCTION_DEPLOY_RUN_ATTEMPT" "$PROOF_RUN_ID" "$PROOF_RUN_ATTEMPT" "$1" <<'PY'
           import json
           from datetime import datetime, timezone
           from pathlib import Path
@@ -276,7 +282,7 @@ jobs:
           import sys
 
           root = Path(sys.argv[1])
-          target, security_id, security_attempt, auto_id, auto_attempt, parent_id, parent_attempt, proof_id, proof_attempt = sys.argv[2:]
+          target, security_id, security_attempt, auto_id, auto_attempt, parent_id, parent_attempt, proof_id, proof_attempt, phase = sys.argv[2:]
           decimal = re.compile(r"[1-9][0-9]{0,31}\Z")
           sha_re = re.compile(r"[0-9a-f]{40}\Z")
           if not sha_re.fullmatch(target) or any(not decimal.fullmatch(value) for value in (security_id, security_attempt, auto_id, auto_attempt, parent_id, parent_attempt, proof_id, proof_attempt)):
@@ -305,7 +311,7 @@ jobs:
               if (
                   type(value.get("id")) is not int or str(value["id"]) != run_id
                   or type(value.get("workflow_id")) is not int or value["workflow_id"] != workflow_id
-                  or value.get("run_attempt") != int(attempt)
+                  or type(value.get("run_attempt")) is not int or value["run_attempt"] != int(attempt)
                   or value.get("event") != event
                   or value.get("head_branch") != branch
                   or value.get("head_sha") != target
@@ -319,10 +325,8 @@ jobs:
               ):
                   raise SystemExit("baseline proof run identity mismatch")
               if allow_in_progress:
-                  if value.get("status") not in {"queued", "in_progress", "completed"}:
+                  if value.get("status") not in {"queued", "in_progress"} or value.get("conclusion", "") is not None:
                       raise SystemExit("baseline proof parent state is invalid")
-                  if value.get("status") == "completed" and value.get("conclusion") != "success":
-                      raise SystemExit("baseline proof parent is not successful")
               elif value.get("status") != "completed" or value.get("conclusion") != conclusion:
                   raise SystemExit("baseline proof source run is not completed successfully")
               return value
@@ -340,13 +344,18 @@ jobs:
           expected_parent_title = f"Platform production deploy mode=baseline-reconcile target={target} source={security_id}.{security_attempt} auto={auto_id}.{auto_attempt}"
           if parent.get("name") != expected_parent_title or parent.get("display_title") != expected_parent_title:
               raise SystemExit("baseline proof parent mode marker mismatch")
-          if parent.get("actor", {}).get("login") != "github-actions[bot]" or parent.get("status") != "in_progress":
+          actor = parent.get("actor")
+          if (not isinstance(actor, dict) or actor.get("login") != "github-actions[bot]"
+                  or actor.get("type") != "Bot" or actor.get("id") != 41898282):
               raise SystemExit("baseline proof parent is not the active trusted dispatcher")
+          parent_pending = parent.get("status") != "in_progress"
 
           def jobs(name):
               payload = read(name)
               rows = payload.get("jobs")
-              if not isinstance(rows, list) or len(rows) > 100 or payload.get("total_count") != len(rows):
+              if (not isinstance(rows, list) or len(rows) > 100
+                      or type(payload.get("total_count")) is not int or payload["total_count"] != len(rows)
+                      or any(not isinstance(row, dict) or not isinstance(row.get("name"), str) for row in rows)):
                   raise SystemExit("baseline proof job list is incomplete")
               return rows
 
@@ -437,15 +446,27 @@ jobs:
                   raise SystemExit("baseline source conditional runtime jobs are incomplete or inconsistent")
 
           parent_jobs = jobs("deploy-jobs.json")
-          dispatch_jobs = [item for item in parent_jobs if isinstance(item, dict) and item.get("name") == "Dispatch exact-target baseline runtime proof"]
-          if len(dispatch_jobs) != 1 or dispatch_jobs[0].get("status") != "completed" or dispatch_jobs[0].get("conclusion") != "success":
-              raise SystemExit("baseline proof parent dispatch job did not succeed exactly once")
-          dispatch_steps = dispatch_jobs[0].get("steps")
-          if not isinstance(dispatch_steps, list):
+          dispatch_name = "Dispatch exact-target baseline runtime proof"
+          dispatch_jobs = [item for item in parent_jobs if item["name"] == dispatch_name]
+          if len(dispatch_jobs) != 1:
+              raise SystemExit("baseline proof parent dispatch job is absent or ambiguous")
+          dispatch = dispatch_jobs[0]
+          dispatch_steps = dispatch.get("steps")
+          if (not isinstance(dispatch_steps, list)
+                  or any(not isinstance(row, dict) or not isinstance(row.get("name"), str) for row in dispatch_steps)):
               raise SystemExit("baseline proof parent dispatch steps are unavailable")
-          exact_steps = [item for item in dispatch_steps if isinstance(item, dict) and item.get("name") == "Dispatch exact-target baseline runtime proof"]
-          if len(exact_steps) != 1 or exact_steps[0].get("status") != "completed" or exact_steps[0].get("conclusion") != "success":
-              raise SystemExit("baseline proof parent dispatch step did not succeed exactly once")
+          exact_steps = [item for item in dispatch_steps if item["name"] == dispatch_name]
+          if len(exact_steps) != 1:
+              raise SystemExit("baseline proof parent dispatch step is absent or ambiguous")
+          identity = [security_workflow_id, auto_workflow_id, deploy_workflow_id, dispatch.get("id"), exact_steps[0].get("number")]
+          if any(type(value) is not int or value <= 0 for value in identity):
+              raise SystemExit("baseline proof dispatch identity is invalid")
+          for row in (dispatch, exact_steps[0]):
+              if row.get("status") == "completed" and row.get("conclusion") == "success":
+                  continue
+              if row.get("status") not in {"queued", "in_progress"} or row.get("conclusion", "") is not None:
+                  raise SystemExit("baseline proof parent dispatch did not succeed")
+              parent_pending = True
 
           auto_jobs = jobs("autodeploy-jobs.json")
           auto_dispatch = [
@@ -472,8 +493,40 @@ jobs:
               raise SystemExit("baseline source status response is malformed") from None
           expected_url = f"https://github.com/StrayForest/old_sparky/actions/runs/{security_id}/attempts/{security_attempt}"
           validate_source_security_status(status_rows, expected_url)
-          print("Authenticated exact current dev target and correlated source, auto-deploy, and parent dispatch attempts.")
+          identity_path = root / "initial-identity.json"
+          if phase == "initial" and parent_pending:
+              identity_path.write_text(json.dumps(identity), encoding="utf-8")
+          elif phase != "initial" and identity_path.read_text(encoding="utf-8") != json.dumps(identity):
+              raise SystemExit("baseline proof workflow or dispatch identity changed during wait")
+          if parent_pending:
+              if phase == "final":
+                  raise SystemExit("baseline proof parent is no longer active or dispatch is incomplete")
+              raise SystemExit(75)
+          if phase != "poll":
+              print("Authenticated exact current dev target and correlated source, auto-deploy, and parent dispatch attempts.")
           PY
+          }
+          fetch_all
+          if validate initial; then exit 0; else result=$?; fi
+          [[ "$result" == 75 ]] || exit "$result"
+          # A trusted parent may briefly queue between dispatch and its waiter.
+          # Reserve two bounded GETs per poll. A poll can only trigger a fresh full check.
+          deadline=$((SECONDS + 120))
+          for ((poll=0; poll<24 && SECONDS+25<=deadline; poll++)); do
+            sleep 5
+            fetch_parent
+            if validate poll; then
+              (( SECONDS <= deadline )) || break
+              fetch_all
+              validate final
+              exit 0
+            else
+              result=$?
+            fi
+            [[ "$result" == 75 ]] || exit "$result"
+          done
+          echo "baseline proof parent or dispatch did not become ready within the bounded wait" >&2
+          exit 1
 
   status-start:
     if: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}
