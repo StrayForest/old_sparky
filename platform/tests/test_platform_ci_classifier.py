@@ -904,6 +904,55 @@ class PlatformCiClassifierTests(unittest.TestCase):
             expected_target_sha=self.TARGET_SHA,
             require_deployable=True,
         )
+        self._assert_tournament_lifecycle_route()
+
+    def _assert_tournament_lifecycle_route(self) -> None:
+        profile = "platform/performance/profiles/tournament-lifecycle-10k-v1.json"
+        classifier = [
+            "platform/tools/platform_ci_classifier.py",
+            "platform/tests/test_platform_ci_classifier.py",
+            "platform/docs/test-suite-governance.md",
+        ]
+        application = [
+            profile,
+            "platform/performance/README.md",
+            "platform/tools/platform_production_external_fixture_qa.sh",
+            ".github/workflows/platform-production-external-load.yml",
+        ]
+        self.assertIn(profile, RUNTIME_SENSITIVE_FILES)
+        self.assertNotIn(profile, PROJECT_GUIDANCE_FILES)
+        for event, branch in (("pull_request", ""), ("push", "topic"), ("push", "dev")):
+            for paths, runtime, fallback in (
+                (classifier, False, False),
+                ([profile], True, False),
+                ([profile, "platform/apps/platform_web/package.json"], True, False),
+                (application, True, False),
+                (classifier + application, True, False),
+                ([profile.replace("v1.json", "v2.json")], True, True),
+                ([*application, profile + ".bak"], True, True),
+                ([*classifier, *application, "platform/performance/unreviewed.json"], True, True),
+            ):
+                with self.subTest(event=event, branch=branch, paths=paths):
+                    route = classify(
+                        paths, event=event, target_sha=self.TARGET_SHA, branch=branch,
+                        same_repository_dev_pr=event == "pull_request",
+                    )
+                    self.assertEqual(route["class"], "full")
+                    self.assertEqual(route["expected_gates"], list(FULL_GATE_IDS))
+                    self.assertEqual(route["runtime_sensitive"], runtime)
+                    self.assertEqual(route["fallback"], fallback)
+                    deployable = branch == "dev" and runtime and not fallback
+                    self.assertEqual(route["deployable"], deployable)
+                    validate_manifest(route, expected_target_sha=self.TARGET_SHA, require_deployable=deployable)
+
+        push = classify(classifier, event="push", target_sha=self.TARGET_SHA, branch="dev")
+        for changes, activate in ((classifier, False), (classifier + application, True)):
+            reconcile = classify_cumulative_baseline(
+                push, sorted(changes), expected_target_sha=self.TARGET_SHA,
+            )
+            self.assertEqual(validate_cumulative_reconcile_route(reconcile), {
+                "no_op": not activate, "runtime_required": activate,
+            })
 
     def test_web_only_same_repository_pr_is_fast_but_merged_dev_is_full(self) -> None:
         files = [

@@ -68,6 +68,7 @@ WEB_PR_REASON = "same-repository web-only PR uses web owner gates; merged dev st
 DOCS_ONLY_REASON = "strict platform/docs-only change"
 OUT_OF_SCOPE_GATE_IDS: tuple[str, ...] = ("verification-contract",)
 KNOWN_EVENTS = frozenset({"pull_request", "push", "merge_group", "workflow_dispatch"})
+TOURNAMENT_LIFECYCLE_PROFILE_PATH = "platform/performance/profiles/tournament-lifecycle-10k-v1.json"
 
 # Runtime-sensitive changes retain the normal full route, but also enable the
 # root-owned release-runtime fixture gate in the verification job.  Keeping
@@ -76,6 +77,7 @@ KNOWN_EVENTS = frozenset({"pull_request", "push", "merge_group", "workflow_dispa
 # install/validator contracts and their hermetic test cannot bypass it.
 RUNTIME_SENSITIVE_FILES = frozenset(
     {
+        TOURNAMENT_LIFECYCLE_PROFILE_PATH,
         "platform/tools/platform_build_live_qa_runtime.py",
         "platform/tools/platform_build_release.sh",
         "platform/tools/platform_live_qa_guard.py",
@@ -1055,7 +1057,9 @@ def _route_for_files(files: Sequence[str]) -> tuple[str, tuple[str, ...], str, b
         )
 
     if any(
-        path.startswith("platform/performance/") and path not in PROJECT_GUIDANCE_FILES
+        path.startswith("platform/performance/")
+        and path not in PROJECT_GUIDANCE_FILES
+        and path != TOURNAMENT_LIFECYCLE_PROFILE_PATH
         for path in files
     ):
         return (
