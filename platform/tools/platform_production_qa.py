@@ -327,6 +327,84 @@ class QaFailure(RuntimeError):
     pass
 
 
+def lifecycle_bracket_rounds(
+    bracket: dict[str, Any],
+    *,
+    tournament_id: str,
+    team_count: int,
+    completed_rounds: int = 0,
+    locked_rounds: list[list[dict[str, Any]]] | None = None,
+) -> list[list[dict[str, Any]]]:
+    """Verify the graph seeded by roster lock and the home-win fixture's progression."""
+
+    total_rounds = team_count.bit_length() - 1
+    expected_status = "registration_closed" if not completed_rounds else (
+        "completed" if completed_rounds == total_rounds else "in_progress"
+    )
+    # One lock revision plus exactly one per reported result.
+    reported = team_count - (team_count >> completed_rounds)
+    if (
+        bracket.get("tournament_id") != tournament_id
+        or bracket.get("tournament_status") != expected_status
+        or bracket.get("status") != "ready"
+        or bracket.get("revision") != reported + 1
+    ):
+        raise QaFailure("lifecycle bracket identity, status or revision mismatch")
+
+    teams = {team["id"] for team in bracket["teams"]}
+    matches = bracket["matches"]
+    if (
+        len(teams) != team_count or len(bracket["teams"]) != team_count or not all(teams)
+        or len(matches) != team_count - 1
+        or len({match["id"] for match in matches}) != len(matches)
+        or not all(match["id"] for match in matches)
+    ):
+        raise QaFailure("lifecycle bracket team or match inventory mismatch")
+
+    rounds: list[list[dict[str, Any]]] = []
+    for number in range(1, total_rounds + 1):
+        current = sorted(
+            (match for match in matches if match["round_number"] == number),
+            key=lambda match: match["sequence_number"],
+        )
+        if len(current) != team_count >> number:
+            raise QaFailure("lifecycle bracket round size mismatch")
+        for index, match in enumerate(current):
+            final = number == total_rounds
+            played = number <= completed_rounds
+            if (
+                match["sequence_number"] != index + 1
+                or match["match_format"] != ("bo5" if final else "bo3")
+                or match["ready"] is not (number <= completed_rounds + 1)
+                or match["status"] != ("completed" if played else "scheduled")
+            ):
+                raise QaFailure("lifecycle bracket match state mismatch")
+            if locked_rounds and match["id"] != locked_rounds[number - 1][index]["id"]:
+                raise QaFailure("lifecycle bracket match identity changed after lock")
+            for offset, (team_key, source_key) in enumerate((
+                ("team_a_id", "home_source_match_id"), ("team_b_id", "away_source_match_id"),
+            )):
+                if number == 1:
+                    if match[source_key] is not None or match[team_key] not in teams:
+                        raise QaFailure("lifecycle opening round must cover every team exactly once")
+                    teams.remove(match[team_key])
+                    if locked_rounds and match[team_key] != locked_rounds[0][index][team_key]:
+                        raise QaFailure("lifecycle opening pairing changed after lock")
+                else:
+                    source = rounds[-1][2 * index + offset]
+                    if match[source_key] != source["id"] or match[team_key] != source["winner_team_id"]:
+                        raise QaFailure("lifecycle bracket source or propagated team mismatch")
+            if (
+                match["home_score"] != ((3 if final else 2) if played else None)
+                or match["away_score"] != (0 if played else None)
+                or match["winner_side"] != ("home" if played else None)
+                or match["winner_team_id"] != (match["team_a_id"] if played else None)
+            ):
+                raise QaFailure("lifecycle bracket score or winner mismatch")
+        rounds.append(current)
+    return rounds
+
+
 def response_diagnostics(
     response: httpx.Response,
     *,
@@ -5356,13 +5434,14 @@ class ProductionQa:
             f"/tournaments/{slug}/deadlock/auto-assignment/{run_id}/lock",
             expected=200,
         )
-        await self.request_as(
+        bracket = await self.request_as(
             api_client,
             organizer,
-            "POST",
-            f"/tournaments/{slug}/matches/seed-opening-round",
-            expected=201,
+            "GET",
+            f"/tournaments/{slug}/bracket?teams_view=summary",
+            expected=200,
         )
+        lifecycle_bracket_rounds(bracket, tournament_id=tournament["id"], team_count=READY_TEST_TEAMS)
         await self.request_as(
             api_client,
             organizer,
@@ -6660,14 +6739,7 @@ class ProductionQa:
                     # failure.
                     control_report["assignment_requested"] = True
 
-            with self.phase("bracket_seed"):
-                await self.request_as(
-                    api_client,
-                    organizer,
-                    "POST",
-                    f"/tournaments/{self.tournament_slug}/matches/seed-opening-round",
-                    expected=201,
-                )
+            with self.phase("locked_bracket_read"):
                 bracket = await self.request_as(
                     api_client,
                     organizer,
@@ -6675,6 +6747,7 @@ class ProductionQa:
                     f"/tournaments/{self.tournament_slug}/bracket",
                     expected=200,
                 )
+                lifecycle_bracket_rounds(bracket, tournament_id=self.tournament_id, team_count=self.scale_teams)
             self.report["teams"] = [summarize_team(team) for team in final_run["teams"][: min(32, len(final_run["teams"]))]]
             self.report["strength_ranking"] = [
                 {
@@ -7021,13 +7094,8 @@ class ProductionQa:
         async def mass_bracket_workspace_reads(
             items: list[dict[str, Any]],
             etags: dict[tuple[str, str], str],
-        ) -> dict[str, dict[str, Any]]:
-            first_user_by_slug = {
-                str(slug): users_for_tournament[0]
-                for slug, users_for_tournament in tournament_users.items()
-            }
-
-            async def read_one(item: dict[str, Any]) -> dict[str, Any] | None:
+        ) -> None:
+            async def read_one(item: dict[str, Any]) -> None:
                 payload, status_code, headers = await self.request_as(
                     api_client,
                     item["user"],
@@ -7044,22 +7112,21 @@ class ProductionQa:
                     raise QaFailure("initial bracket workspace team count mismatch")
                 if len(bracket.get("matches") or []) != self.lifecycle_teams_count - 1:
                     raise QaFailure("initial bracket workspace match count mismatch")
+                if bracket.get("revision") != 1:
+                    raise QaFailure("roster lock did not seed exactly one bracket revision")
                 etag = headers.get("etag") or headers.get("ETag")
                 if not etag:
                     raise QaFailure("initial bracket workspace response did not include ETag")
-                etags[(str(item["tournament"]["slug"]), str(item["user"]["id"]))] = etag
-                if item["user"]["id"] == first_user_by_slug[
-                    str(item["tournament"]["slug"])
-                ].get("id"):
-                    return payload
-                return None
+                slug = str(item["tournament"]["slug"])
+                etags[(slug, str(item["user"]["id"]))] = etag
+                if item["user"]["id"] == tournament_users[slug][0]["id"]:
+                    locked_rounds_by_slug[slug] = lifecycle_bracket_rounds(
+                        bracket, tournament_id=item["tournament"]["id"], team_count=self.lifecycle_teams_count,
+                    )
 
-            payloads = await bounded_map(items, read_one)
-            return {
-                str(item["tournament"]["slug"]): payload
-                for item, payload in zip(items, payloads)
-                if payload is not None
-            }
+            await bounded_map(items, read_one)
+            if len(locked_rounds_by_slug) != self.lifecycle_tournament_count:
+                raise QaFailure("missing locked graph for one or more tournaments")
 
         async def mass_bracket_workspace_304(
             items: list[dict[str, Any]],
@@ -7088,6 +7155,7 @@ class ProductionQa:
         async def mass_summary_reads(
             items: list[dict[str, Any]],
             etags: dict[tuple[str, str], str],
+            completed_rounds: int,
         ) -> None:
             async def read_one(item: dict[str, Any]) -> None:
                 payload, status_code, headers = await self.request_as(
@@ -7100,6 +7168,17 @@ class ProductionQa:
                 )
                 if status_code != 200 or not isinstance(payload, dict):
                     raise QaFailure("bracket summary refresh did not return 200 JSON")
+                slug = str(item["tournament"]["slug"])
+                if payload.get("revision") != current_revision_by_slug[slug]:
+                    raise QaFailure("bracket summary revision does not match reported results")
+                if item["user"]["id"] == tournament_users[slug][0]["id"]:
+                    lifecycle_bracket_rounds(
+                        payload,
+                        tournament_id=item["tournament"]["id"],
+                        team_count=self.lifecycle_teams_count,
+                        completed_rounds=completed_rounds,
+                        locked_rounds=locked_rounds_by_slug[slug],
+                    )
                 etag = headers.get("etag") or headers.get("ETag")
                 if not etag:
                     raise QaFailure("bracket summary refresh response did not include ETag")
@@ -7594,32 +7673,11 @@ class ProductionQa:
                 lambda: mass_profile_reads(profile_targets, "opponent_id"),
             )
 
-            async def seed_opening_round(tournament: dict[str, Any]) -> dict[str, Any]:
-                started_at = time.monotonic()
-                payload = await self.request_as(
-                    api_client,
-                    tournament["organizer"],
-                    "POST",
-                    f"/tournaments/{tournament['slug']}/matches/seed-opening-round",
-                    expected=201,
-                )
-                return {"matches": payload, "duration_seconds": time.monotonic() - started_at}
-
-            seeded = await self.run_lifecycle_phase(
-                "bracket_seed",
-                lambda: bounded_map(tournaments, seed_opening_round),
-            )
-            seed_durations = [float(item["duration_seconds"]) for item in seeded]
-            self.lifecycle_timings["bracket_seed_duration"] = {
-                "per_tournament_seconds": seed_durations,
-                "statistics_ms": metric_stats([value * 1000 for value in seed_durations]),
-            }
-            if any(len(item["matches"]) != self.lifecycle_teams_count // 2 for item in seeded):
-                raise QaFailure("opening-round seed did not create the expected number of matches")
-
-            initial_bracket_payloads: dict[str, dict[str, Any]] = {}
+            # Lock creates every round in a single transaction. The workspace
+            # read verifies it without issuing a second, conflicting seed.
+            locked_rounds_by_slug: dict[str, list[list[dict[str, Any]]]] = {}
             initial_bracket_etags: dict[tuple[str, str], str] = {}
-            initial_bracket_payloads = await self.run_lifecycle_phase(
+            await self.run_lifecycle_phase(
                 "initial_bracket_workspace_read_200",
                 lambda: mass_bracket_workspace_reads(all_items, initial_bracket_etags),
             )
@@ -7651,21 +7709,7 @@ class ProductionQa:
                 ),
             )
 
-            current_matches_by_slug: dict[str, list[dict[str, Any]]] = {}
-            current_revision_by_slug: dict[str, int] = {}
-            for tournament in tournaments:
-                slug = str(tournament["slug"])
-                bracket = initial_bracket_payloads[slug].get("bracket") or {}
-                current_matches_by_slug[slug] = sorted(
-                    [
-                        match
-                        for match in bracket.get("matches") or []
-                        if int(match.get("round_number") or 0) == 1
-                    ],
-                    key=lambda match: int(match.get("match_order") or 0),
-                )
-                current_revision_by_slug[slug] = int(bracket.get("revision") or 0)
-
+            current_revision_by_slug = {slug: 1 for slug in locked_rounds_by_slug}
             summary_etags: dict[tuple[str, str], str] = {}
             round_phase_durations: list[float] = []
             match_phase_durations: list[float] = []
@@ -7696,18 +7740,13 @@ class ProductionQa:
                     )
 
                 async def report_round() -> None:
-                    max_matches = max(
-                        len(current_matches_by_slug[str(tournament["slug"])])
-                        for tournament in tournaments
-                    )
-                    for wave_index in range(max_matches):
+                    for wave_index in range(self.lifecycle_teams_count >> round_number):
                         wave = [
                             {
                                 "tournament": tournament,
-                                "match": current_matches_by_slug[str(tournament["slug"])][wave_index],
+                                "match": locked_rounds_by_slug[str(tournament["slug"])][round_number - 1][wave_index],
                             }
                             for tournament in tournaments
-                            if wave_index < len(current_matches_by_slug[str(tournament["slug"])])
                         ]
                         await bounded_map(wave, report_match)
                         for item in wave:
@@ -7716,36 +7755,10 @@ class ProductionQa:
 
                 await self.run_lifecycle_phase(phase_name, report_round)
                 match_phase_durations.append(time.monotonic() - report_started)
-                if round_number < total_rounds:
-                    async def seed_next_round(tournament: dict[str, Any]) -> dict[str, Any]:
-                        started_at = time.monotonic()
-                        payload = await self.request_as(
-                            api_client,
-                            tournament["organizer"],
-                            "POST",
-                            f"/tournaments/{tournament['slug']}/matches/seed-next-round",
-                            expected=201,
-                        )
-                        return {"matches": payload, "duration_seconds": time.monotonic() - started_at}
-
-                    next_round = await self.run_lifecycle_phase(
-                        f"bracket_seed_next_round_{round_number}",
-                        lambda: bounded_map(tournaments, seed_next_round),
-                    )
-                    for tournament, seeded_next in zip(tournaments, next_round):
-                        slug = str(tournament["slug"])
-                        current_matches_by_slug[slug] = sorted(
-                            list(seeded_next["matches"] or []),
-                            key=lambda match: int(match.get("match_order") or 0),
-                        )
-                        # seed-opening-round creates the full graph in the current
-                        # backend flow. seed-next-round returns the existing next
-                        # round in that case and does not advance bracket_revision.
-
                 refresh_started = time.monotonic()
                 await self.run_lifecycle_phase(
                     f"bracket_summary_refresh_round_{round_number}_200",
-                    lambda: mass_summary_reads(all_items, summary_etags),
+                    lambda: mass_summary_reads(all_items, summary_etags, round_number),
                 )
                 await self.run_lifecycle_phase(
                     f"bracket_summary_refresh_round_{round_number}_304",
@@ -7789,7 +7802,7 @@ class ProductionQa:
                         expected_team_count=self.lifecycle_teams_count,
                         expected_status="completed",
                     ),
-                    mass_summary_reads(all_items, summary_etags),
+                    mass_summary_reads(all_items, summary_etags, total_rounds),
                 )
                 await mass_summary_304(all_items, summary_etags)
                 await mass_profile_reads(profile_targets, "opponent_id")
@@ -8132,18 +8145,13 @@ class ProductionQa:
             )
             self.scenario("assignment_publish_lock", locked["status"] == "locked")
 
-            await self.request(
-                organizer["client"],
-                "POST",
-                f"/tournaments/{self.tournament_slug}/matches/seed-opening-round",
-                expected=201,
-            )
             bracket = await self.request(
                 organizer["client"],
                 "GET",
                 f"/tournaments/{self.tournament_slug}/bracket",
                 expected=200,
             )
+            opening_matches = lifecycle_bracket_rounds(bracket, tournament_id=self.tournament_id, team_count=8)[0]
             self.scenario(
                 "full_strength_seeded_graph",
                 len(bracket["matches"]) == 7
@@ -8154,14 +8162,6 @@ class ProductionQa:
                     "teams": len(bracket["teams"]),
                     "revision": bracket["revision"],
                 },
-            )
-            opening_matches = sorted(
-                [
-                    match
-                    for match in bracket["matches"]
-                    if match["round_number"] == 1
-                ],
-                key=lambda match: match["match_order"],
             )
             self.report["initial_pairings"] = [
                 {

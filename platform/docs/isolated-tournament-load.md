@@ -56,7 +56,20 @@ Never point this job at a shared environment.
 Users, profiles and sessions are seeded directly. Tournament creation, joining,
 Ready Check, team assignment, bracket reads, result reporting and completed
 state reads use the API. Ready Vote has a separate limit of eight concurrent
-requests. Read the step summary for HTTP attempts, errors, retries, latency
+requests.
+
+Roster lock seeds the whole bracket. The first `workspace_view=bracket`
+wave verifies revision 1 and every scheduled slot, including source match
+links. The detail view supplies roster data only. Results use the original
+match IDs and advance the revision once per match. Each round's
+`teams_view=summary` wave checks the graph, scores and propagated winners
+for every tournament. A 3–0 final closes the tournament at revision 4 or 64.
+Before cleanup, verify both minimum and maximum database revisions match this
+value. The targeted, scale and write-burst setup paths also read and validate
+the graph after lock without issuing a second seed request.
+Any unexpected conflict fails the wave. Do not manually seed this fixture.
+
+Read the step summary for HTTP attempts, errors, retries, latency
 and successful attempts per second by phase. Status zero indicates a transport
 failure. The p95 and p99 include failed attempts. A completed phase counts failed
 attempts followed by a bounded retry. Interrupted phases leave retries unknown.

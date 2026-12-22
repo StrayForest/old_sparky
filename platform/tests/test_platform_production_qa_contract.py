@@ -1,6 +1,7 @@
 import asyncio
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
+import inspect
 import json
 import os
 import tempfile
@@ -22,7 +23,9 @@ from tools.platform_prepare_external_vote_fixture import (
 from tools.platform_production_qa import (
     HttpMetricsRecorder,
     ProductionQa,
+    QaFailure,
     is_local_origin,
+    lifecycle_bracket_rounds,
     normalize_path_for_slugs,
     write_burst_tournament_name,
 )
@@ -640,18 +643,79 @@ class ProductionQaContractTests(unittest.TestCase):
         self.assertTrue(qa.collect_performance)
         self.assertEqual(qa.request_origin, "https://old-sparky.com")
 
-        source = Path(ProductionQa.run_tournament_lifecycle.__code__.co_filename).read_text()
+        source = inspect.getsource(ProductionQa.run_tournament_lifecycle)
         self.assertIn('workspace?participants_limit=0"', source)
         self.assertIn('&participants_offset=0&workspace_view=detail&include_current_user=false', source)
         self.assertIn('&participants_offset=0&workspace_view=bracket&include_current_user=false', source)
         self.assertIn("/profiles/{target_user_id}", source)
         self.assertIn("/bracket?teams_view=summary", source)
-        self.assertIn("/matches/seed-opening-round", source)
-        self.assertIn("/matches/seed-next-round", source)
+        for flow in (
+            ProductionQa.run_tournament_lifecycle, ProductionQa.setup_tournament_state,
+            ProductionQa.run_scale, ProductionQa.run,
+        ):
+            with self.subTest(flow=flow.__name__):
+                flow_source = inspect.getsource(flow)
+                self.assertNotIn("/matches/seed-opening-round", flow_source)
+                self.assertNotIn("/matches/seed-next-round", flow_source)
+                self.assertIn("lifecycle_bracket_rounds(", flow_source)
         self.assertIn("/matches/{match['id']}/report", source)
         self.assertIn('"If-None-Match": etag', source)
-        lifecycle_source = source[source.index("async def run_tournament_lifecycle") :]
-        self.assertNotIn('f"/tournaments/{tournament[\'slug\']}/participants', lifecycle_source)
+        self.assertNotIn('f"/tournaments/{tournament[\'slug\']}/participants', source)
+
+        with self.subTest("roster lock creates all slots and reports propagate winners"):
+            scheduled = {
+                "status": "scheduled", "home_score": None, "away_score": None,
+                "winner_team_id": None, "winner_side": None,
+            }
+            opener = {
+                **scheduled, "round_number": 1, "match_format": "bo3", "ready": True,
+                "home_source_match_id": None, "away_source_match_id": None,
+            }
+            first = dict(opener, id="first", sequence_number=1, team_a_id="A", team_b_id="B")
+            second = dict(opener, id="second", sequence_number=2, team_a_id="C", team_b_id="D")
+            final = {
+                **scheduled, "id": "final", "round_number": 2, "sequence_number": 1, "match_format": "bo5",
+                "home_source_match_id": "first", "away_source_match_id": "second",
+                "team_a_id": None, "team_b_id": None, "ready": False,
+            }
+            bracket = {
+                "tournament_id": "event", "tournament_status": "registration_closed", "status": "ready",
+                "revision": 1, "teams": [{"id": team} for team in "ABCD"], "matches": [second, first, final],
+            }
+            locked = lifecycle_bracket_rounds(bracket, tournament_id="event", team_count=4)
+            self.assertEqual(locked, [[first, second], [final]])
+            two_teams = dict(bracket, teams=bracket["teams"][:2], matches=[dict(first, match_format="bo5")])
+            self.assertEqual(lifecycle_bracket_rounds(two_teams, tournament_id="event", team_count=2),
+                             [two_teams["matches"]])
+            for matches in (
+                [first, second], [first, first, final], [first, dict(second, team_a_id="B"), final],
+                [first, second, dict(final, home_source_match_id="second")],
+            ):
+                with self.assertRaises(QaFailure):
+                    lifecycle_bracket_rounds(dict(bracket, matches=matches), tournament_id="event", team_count=4)
+
+            def result(match, score):
+                return dict(match, status="completed", home_score=score, away_score=0,
+                            winner_side="home", winner_team_id=match["team_a_id"])
+
+            semifinals = [result(first, 2), result(second, 2)]
+            qualified = dict(final, ready=True, team_a_id="A", team_b_id="C")
+            bracket.update(tournament_status="in_progress", revision=3, matches=[*semifinals, qualified])
+            options = {"tournament_id": "event", "team_count": 4, "locked_rounds": locked}
+            lifecycle_bracket_rounds(bracket, completed_rounds=1, **options)
+            for wrong in (dict(qualified, team_b_id="D"), dict(qualified, id="replacement")):
+                with self.assertRaises(QaFailure):
+                    lifecycle_bracket_rounds(dict(bracket, matches=[*semifinals, wrong]), completed_rounds=1, **options)
+            decided = result(qualified, 3)
+            bracket.update(tournament_status="completed", revision=4, matches=[*semifinals, decided])
+            lifecycle_bracket_rounds(bracket, completed_rounds=2, **options)
+            for broken in (
+                dict(bracket, revision=3), dict(bracket, tournament_status="in_progress"),
+                dict(bracket, matches=[*semifinals, dict(decided, home_score=2)]),
+                dict(bracket, matches=[*semifinals, dict(decided, winner_team_id="C")]),
+            ):
+                with self.assertRaises(QaFailure):
+                    lifecycle_bracket_rounds(broken, completed_rounds=2, **options)
 
         with self.subTest("hosted lifecycle settings are closed before service startup"):
             from python_packages.platform_infra.config import get_settings

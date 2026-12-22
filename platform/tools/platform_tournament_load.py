@@ -101,6 +101,7 @@ class Shape:
         roster = self.tournaments * self.teams * 7
         return {
             "users": users, "sessions": users, "tournaments": self.tournaments,
+            "min_revision": self.teams, "max_revision": self.teams,
             "completed": self.tournaments, "joins": users, "votes": users, "yes_votes": users,
             "teams": self.tournaments * self.teams, "members": roster,
             "commitments": roster, "active_commitments": 0, "matches": matches, "decided": matches,
@@ -122,6 +123,8 @@ async def counts() -> dict[str, int]:
               (SELECT count(*) FROM platform.users) AS users,
               (SELECT count(*) FROM platform.sessions) AS sessions,
               (SELECT count(*) FROM platform.tournaments) AS tournaments,
+              (SELECT coalesce(min(bracket_revision), 0) FROM platform.tournaments) AS min_revision,
+              (SELECT coalesce(max(bracket_revision), 0) FROM platform.tournaments) AS max_revision,
               (SELECT count(*) FROM platform.tournaments WHERE status = 'completed') AS completed,
               (SELECT count(*) FROM platform.tournament_participants) AS joins,
               (SELECT count(*) FROM platform.tournament_deadlock_ready_votes) AS votes,
