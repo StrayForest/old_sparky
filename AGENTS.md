@@ -145,15 +145,19 @@
   conversational approval; retain all release authority, exact-source proofs,
   technical guards and evidence requirements. This does not extend to unrelated
   tasks.
-- The owner's standing workflow authorization also lets the main orchestrator
-  open and follow through on a PR to `dev` for an assigned task: address review
-  findings, fix CI failures, obtain the required independent review, and merge
-  only the exact agreed HEAD after the required review and exact-SHA
-  `Platform security and build` gate pass. Then observe the automatic production
-  chain and report its result. Do not remove or weaken rulesets, branch
-  protections, reviews or gates; self-approve; bypass protections or use admin
-  override; force-push; or manually deploy. This authorizes workflow actions,
-  not GitHub settings changes, and does not apply to unrelated tasks.
+- For every assigned change, the main orchestrator must publish the branch,
+  open or update a PR to `dev`, and carry it through review, merge and the
+  automatic production outcome. Do not stop at a local patch, an open PR,
+  green CI or merge. Resolve review findings and fix in-scope failures. Merge only the
+  agreed HEAD after independent review and exact-SHA `Platform security and
+  build` pass. Follow the production chain through applicable post-deploy
+  checks. Report the installed version, workflow and QA results separately, or
+  confirm an authorized no-op. If an external blocker remains after all
+  authorized work, keep the task open and record the evidence and exact
+  condition for resuming. Do not remove or weaken rulesets, branch protections,
+  reviews or gates; self-approve; bypass protections or use admin override;
+  force-push; manually deploy; or change GitHub settings. This does not apply
+  to unrelated tasks.
 - GitHub Actions is the release authority. A reviewed push to `dev` must pass
   exact-SHA `Platform security and build`, then the automatic production
   chain; do not manually dispatch normal production deployment or call low-
