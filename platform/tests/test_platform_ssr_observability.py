@@ -1,9 +1,15 @@
+from contextlib import redirect_stdout
+import gzip
+from io import BytesIO, StringIO
 import json
+import os
 import unittest
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
+from tools import platform_origin_traffic as traffic
 from tools.platform_production_qa import (
     collect_nginx_access_records,
     parse_request_perf_line,
@@ -292,6 +298,130 @@ class SsrObservabilityTests(unittest.TestCase):
             )
             self.assertEqual(len(records), 1)
             self.assertEqual(records[0]["status"], 200)
+
+        with self.subTest("whole-site windows include rotations and exclude setup and cleanup"):
+            self._check_origin_windows()
+        with self.subTest("interface deltas require an unbroken matched UTC timeline"):
+            self._check_interface_windows()
+
+    def _check_origin_windows(self):
+        prefix = "2026-01-01T00:00:"
+        stamps = [prefix + value + "Z" for value in ("10", "12.4", "18.3", "20.1")]
+        base = traffic.utc(prefix + "00Z")
+        bounds = traffic.windows(*stamps, now=base + 31)
+        self.assertEqual(
+            [(start - base, end - base) for start, end in bounds.values()],
+            [(6, 9), (14, 17), (22, 25)],
+        )
+        for invalid in (stamps[::-1], [*stamps[:2], stamps[1], stamps[3]], [*stamps[:3], "private"]):
+            with self.assertRaises(traffic.Unavailable):
+                traffic.windows(*invalid, now=base + 31)
+        with self.assertRaisesRegex(traffic.Unavailable, "await_log_flush"):
+            traffic.windows(*stamps, now=base + 30)
+
+        def line(second, status=200, host="old-sparky.com"):
+            return (json.dumps({
+                "time": f"2026-01-01T02:00:{second:02d}+02:00", "host": host,
+                "status": status, "bytes": 100, "request_time": second / 1000,
+                "remote_addr": "private-address", "uri": "/private-path", "request_id": "private-id",
+            }) + "\n").encode()
+
+        with (
+            TemporaryDirectory() as root,
+            patch.object(traffic, "LOG_DIR", Path(root)),
+            patch.object(traffic, "_owners", return_value={os.geteuid()}),
+        ):
+            active = Path(root) / traffic.LOG_NAME
+            old = active.with_suffix(".log.1.gz")
+            old.write_bytes(gzip.compress(line(5) + line(6) + line(8, 429) + line(9)))
+            active.write_bytes(
+                line(16, 503) + line(14, 499) + line(15, host="private.invalid")
+                + line(17) + line(21) + line(25)
+            )
+            result = traffic.site_traffic(bounds)
+            self.assertEqual(result["before"]["429"], 1)
+            self.assertEqual(result["before"]["requests"], 2)
+            self.assertEqual(result["during"], {
+                "requests": 2, "body_bytes": 200, "4xx": 1, "5xx": 1, "429": 0, "499": 1,
+                "requests_per_second": 0.667, "body_bytes_per_second": 66.667,
+                "request_ms": {"p50": 14.0, "p95": 16.0, "p99": 16.0},
+            })
+            self.assertEqual(result["after"]["requests"], 0)
+            self.assertIsNone(result["after"]["request_ms"]["p95"])
+            self.assertNotIn("private", json.dumps(result))
+            with patch.object(traffic, "MAX_BYTES", active.stat().st_size), self.assertRaisesRegex(
+                traffic.Unavailable, "log_size"
+            ):
+                traffic.site_traffic(bounds)
+            active.chmod(0o666)
+            with self.assertRaisesRegex(traffic.Unavailable, "unsafe_log"):
+                traffic.site_traffic(bounds)
+            active.chmod(0o600)
+            self.assertEqual(traffic._Snapshot(BytesIO(b"logextra"), 3, float("inf")).read(), b"log")
+            with self.assertRaisesRegex(traffic.Unavailable, "log_budget"):
+                traffic._Snapshot(BytesIO(b""), 0, -1).read()
+            for bad in (b"private\n", line(26, True), line(26)[:-1], b"x" * (traffic.MAX_LINE + 1)):
+                active.write_bytes(line(25) + bad)
+                out = StringIO()
+                with redirect_stdout(out), patch.object(traffic.time, "time", return_value=base + 31):
+                    code = traffic.main([
+                        "compare", "--setup-start", stamps[0], "--phase-start", stamps[1],
+                        "--phase-end", stamps[2], "--cleanup-end", stamps[3],
+                    ])
+                self.assertEqual(code, 1)
+                self.assertEqual(json.loads(out.getvalue())["status"], "unavailable")
+                self.assertNotIn("private", out.getvalue())
+            active.write_bytes(line(24))
+            with self.assertRaisesRegex(traffic.Unavailable, "log_coverage"):
+                traffic.site_traffic(bounds)
+            with patch.object(traffic, "MAX_ROWS", 2), self.assertRaisesRegex(traffic.Unavailable, "log_budget"):
+                traffic.site_traffic(bounds)
+            old.unlink()
+            old.symlink_to(active)
+            with self.assertRaisesRegex(traffic.Unavailable, "unsafe_log"):
+                traffic.site_traffic(bounds)
+
+    def _check_interface_windows(self):
+        route = "private0 00000000 00000000 0003 0 0 0 00000000 0 0 0"
+        dev = "private0: 10 0 1 2 0 0 0 0 20 0 3 4 0 0 0 0"
+        with (
+            patch.object(traffic, "_proc_lines", side_effect=[["header", route], ["h", "h", dev]]),
+            patch.object(traffic.socket, "if_nametoindex", return_value=7),
+        ):
+            self.assertEqual(traffic._snapshot(), (("private0", 7), [10, 20, 2, 4, 1, 3]))
+        with (
+            patch.object(traffic, "_proc_lines", return_value=["header", route, route]),
+            self.assertRaisesRegex(traffic.Unavailable, "ambiguous_default_route"),
+        ):
+            traffic._snapshot()
+
+        def sample(values):
+            with patch.object(traffic, "time") as clock, patch.object(traffic, "_snapshot", side_effect=values):
+                ticks = [i * traffic.NS for i in range(len(values) + 1)]
+                clock.time_ns.side_effect = ticks
+                clock.monotonic_ns.side_effect = [ticks[0], *(t for t in ticks[1:] for _ in range(2))]
+                return traffic.capture(len(values) - 1)
+
+        readings = [("private0", [i * n for n in range(1, 7)]) for i in range(7)]
+        raw = sample(readings)
+        bounds = {"before": (1, 3), "during": (3, 5), "after": (5, 7)}
+        result = traffic.interface_traffic(bounds, json.dumps(raw).encode())
+        self.assertNotIn("private", json.dumps([raw, result]))
+        for row in result.values():
+            self.assertEqual(row["rx_bytes_per_second"], 1)
+            self.assertEqual(row["tx_bytes_per_second"], 2)
+            self.assertEqual(row["intervals"], 2)
+            self.assertEqual(row["tx_errors"], 12)
+        for invalid in (readings[::-1], [readings[0], ("private1", readings[1][1])]):
+            with self.assertRaises(traffic.Unavailable):
+                sample(invalid)
+        rows = raw["intervals"]
+        for bad in (rows[1:], rows[:-1], rows[:1] + rows[2:], [*rows, rows[-1]]):
+            with self.assertRaises(traffic.Unavailable):
+                traffic.interface_traffic(bounds, json.dumps({"schema": 1, "intervals": bad}).encode())
+        rows[0][2] //= 2
+        with self.assertRaisesRegex(traffic.Unavailable, "sample_clock"):
+            traffic.interface_traffic(bounds, json.dumps(raw).encode())
 
     def test_ssr_summary_ignores_malformed_status(self) -> None:
         records = [

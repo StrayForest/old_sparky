@@ -64,6 +64,7 @@ deeper references only when the task needs them.
 | Retained-load cleanup and hermetic web verification | [Retained-load and web verification](retained-load-and-web-verification.md) |
 | Production SSR capacity diagnostic | [SSR capacity diagnostic](ssr-capacity-diagnostic-runbook.md) |
 | External-load runner safety and evidence contract | [External-load execution safety](performance-external-load-safety.md) |
+| Compare site and interface traffic around external SLO runs | [Origin traffic measurement](origin-traffic.md) |
 | Authenticated HTML transport / TTFB hops | [Performance transport](performance-transport-runbook.md) |
 | Load profiles and performance evidence | [`platform/performance/README.md`](../performance/README.md) |
 | Full tournament lifecycle on a disposable Actions runner | [Isolated tournament load](isolated-tournament-load.md) |

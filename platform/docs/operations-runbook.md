@@ -2,7 +2,7 @@
 
 - Status: Active how-to and reference
 - Owner: Production operator
-- Last reviewed: 2026-12-19
+- Last reviewed: 2026-12-22
 
 ## Runtime checks
 
@@ -225,7 +225,7 @@ criteria, and abort/cleanup commands. It sends the control account through
 stdin; do not pass it in command arguments or environment variables. For all
 retained-load operations, keep hosted-runner source and active app source
 separate and satisfy the [retained-load cleanup contract](retained-load-and-web-verification.md).
-Runner containment, deadlines, observer and evidence rules: [external-load safety](performance-external-load-safety.md).
+See [external-load safety](performance-external-load-safety.md) and [origin traffic measurement](origin-traffic.md) for observer limits and matched SLO windows.
 
 To locate the concurrency knee, select `read-mix-concurrency-ramp-v1`. It
 repeats the full 20,000-user route mix at concurrency 16, 32, 48, 64, 80, 96,
