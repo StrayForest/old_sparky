@@ -77,6 +77,9 @@ over-budget chain as blocked until the coordinator refreshes or selects the
 correct worktree. The command compares local Git refs only; it does not fetch
 or query GitHub. The coordinator must establish that the agreed base ref is
 current through the approved remote evidence path before trusting the check.
+The separate `CURRENT.md` summary compares the recorded dev head with cached
+`origin/dev` only. When the task depends on fresh evidence, follow
+[the current-state check](documentation-governance.md#checking-current-state).
 The context output also inventories registered worktrees using Git's
 NUL-delimited porcelain metadata. It shows aggregate registered, extra,
 detached, locked and prunable counts without printing other worktree paths.
@@ -142,25 +145,12 @@ reports, request focused corrections and integrate the direction. Executor
 leaves and reviewers do not spawn agents or re-delegate; the primary remains
 responsible for final review.
 
-For durable local task claims, use the task CLI from `platform/`. Plan from
-real available sessions and their configured roles; do not invent agent IDs.
-The example assumes one currently available `executor` session named
-`executor-1`; replace it with the exact real ID and role before planning.
-
-```bash
-owner=executor-1
-reviewer=/root
-plan_id="agent-orchestration-$(date -u +%Y%m%dT%H%M%SZ)"
-python3 tools/platform_orchestrator_tasks.py plan --input - <<JSON
-{"task_id":"$plan_id","complexity":"simple","available_slots":1,"available_agents":[{"id":"$owner","role":"executor"}],"nested_delegation":false,"directions":[{"id":"primary","depends_on":[],"role":"executor","required_effort":"low"}]}
-JSON
-```
-
-The persisted plan output includes `plan_id`, admitted directions with exact
-owner/role/effort, queued directions and expiry. Claim only an admitted
-direction, using the exact values from that output and two different private
-secret files outside every linked worktree. Keep this shell open through
-release so the exact private directory can be removed afterward:
+Follow [model routing](agent-model-routing.md) for each lead, leaf and reviewer.
+Run `recommend`, then use real sessions and a profiled `plan` from `platform/`.
+Use only the admitted `plan_id`, direction ID, owner, role, model and effort.
+The example continues the documentation plan with an independent reviewer.
+Use two distinct private files outside every linked worktree and keep this
+shell open through release.
 
 ```bash
 umask 077
@@ -168,7 +158,7 @@ secret_dir="$(mktemp -d /tmp/oldsparky-task-secrets.XXXXXX)"
 direction_id=primary
 task_id="$plan_id:$direction_id"
 role=executor
-effort=low
+effort="$live_effort"
 python3 tools/platform_orchestrator_tasks.py claim \
   --task-id "$task_id" --plan-id "$plan_id" --direction-id "$direction_id" \
   --owner "$owner" --role "$role" --effort "$effort" --reviewer "$reviewer" \
@@ -180,7 +170,7 @@ python3 tools/platform_orchestrator_tasks.py claim \
 The shared registry is `<git-common-dir>/codex-agent-tasks/registry.json`,
 protected by a mode-0600 lock sidecar. It coordinates only this common Git
 directory, not another clone, host or chat session. Claim verifies the plan
-assignment, role effort ceiling, repository, branch and HEAD. It writes
+assignment, admitted effort, repository, branch and HEAD. It writes
 separate owner/reviewer tokens to the new private files; registry and ordinary
 CLI results contain only digests and metadata. Never copy or print either
 token. If no real matching session is available, leave the direction queued;
@@ -194,17 +184,18 @@ After completion, record a report bound to current HEAD and actual evidence.
 Only mark a check passed when its command or receipt proves it:
 
 ```bash
-python3 tools/platform_docs_check.py
+.venv_platform/bin/python tools/platform_verify.py docs
 python3 tools/platform_orchestrator_tasks.py report --task-id "$task_id" \
   --owner "$owner" --secret-file "$secret_dir/owner-token" --input - <<JSON
-{"status":"completed","summary":"Assigned documentation update completed","source_sha":"$(git rev-parse HEAD)","evidence":[{"kind":"command","value":"python3 tools/platform_docs_check.py"}],"checks":[{"name":"documentation gate","status":"passed","command":"python3 tools/platform_docs_check.py"}],"risks":[],"blocker":null,"next":"review by orchestrator"}
+{"status":"completed","summary":"Assigned documentation update completed","source_sha":"$(git rev-parse HEAD)","evidence":[{"kind":"command","value":".venv_platform/bin/python tools/platform_verify.py docs"}],"checks":[{"name":"documentation gate","status":"passed","command":".venv_platform/bin/python tools/platform_verify.py docs"}],"risks":[],"blocker":null,"next":"review by orchestrator"}
 JSON
 ```
 
 Replace the example evidence with the actual command and result for the task;
 CLI validates shape and source/scope binding, not whether a command really ran.
-The assigned reviewer reads only this exact report, then reviews its current
-source SHA:
+The assigned reviewer reads only this exact report and reviews its current
+source SHA. Include [verified measurements](agent-model-routing.md#record-outcomes)
+in the same review when available.
 
 ```bash
 python3 tools/platform_orchestrator_tasks.py show-report --task-id "$task_id" \
@@ -220,9 +211,14 @@ returns work to the same owner; the fourth revision stops the task. `reassign`
 queues it for an exact new claim. Never record simulated work as a real report
 or accept an unrun check.
 
-For a real terminal task review, record a policy observation before releasing
-the claim. Provide the reviewer credential and actual measured receipt; elapsed
-time and cost flags are optional:
+Review automatically records the outcome. Use `metrics-status` for the
+[model and effort routing ledger](agent-model-routing.md#recover-and-adapt).
+It retains up to 128 recent outcomes and 128 routing decisions within 4 MiB.
+
+The optional legacy `policy-*` commands manage a separate planning effort
+floor. To change it, record a terminal observation before releasing the
+claim using the reviewer credential and a measured receipt. Keep sensitive
+data out of all inputs, including receipts, reasons and rollback conditions.
 
 ```bash
 python3 tools/platform_orchestrator_tasks.py policy-observe --task-id "$task_id" \
@@ -230,9 +226,9 @@ python3 tools/platform_orchestrator_tasks.py policy-observe --task-id "$task_id"
   --receipt "$measurement_receipt"
 ```
 
-`policy-decide` is an explicit manual planning hint: it requires three distinct
-comparable task observations, a reason and a concrete rollback condition. It
-does not change configuration or assign agents:
+`policy-decide` sets a local low or medium planning floor after three distinct
+comparable observations. Supply the current floor for rollback, a reason and
+a concrete rollback condition.
 
 ```bash
 python3 tools/platform_orchestrator_tasks.py policy-decide \
@@ -242,8 +238,10 @@ python3 tools/platform_orchestrator_tasks.py policy-decide \
 ```
 
 Use the emitted exact `policy-rollback` command when that condition is met.
-`policy-status` reports bounded sanitized observations and decisions; receipt
-text is not returned.
+`policy-status` returns up to 64 observations and 32 manual decisions.
+It omits receipt text but includes task IDs and the supplied `reason` and
+`rollback_condition` text. Keep output private. Manual `measured_cost`
+values do not enter the automatic ledger or its cost-per-acceptance totals.
 
 After acceptance or stop, release the claim and both private tokens:
 
@@ -254,19 +252,18 @@ python3 tools/platform_orchestrator_tasks.py release --task-id "$task_id" \
 rmdir "$secret_dir"
 ```
 
-Release removes a token file only if it still has the same inode and exact
-token; otherwise it preserves the file and reports that fact. Accepted/stopped
-metadata is removed on release. Unfinished released/queued records keep bounded
-continuity metadata; raw reports and claims are removed. Registry limits are
-64 task records, four reports per task, and 16 evidence/check/risk entries per
-report. `task-status --task-id ID` reads only that exact task or plan, never a
-global list. Plans expire after 30 days and are capped at 32 records; there is
-no automatic stale-claim reaper. Corrupt or ambiguous state is fail-closed.
-Use `forget --task-id ID --owner OWNER` only for an inactive released/queued
-record, and never delete registry or lock files as a shortcut.
+Release removes a token only if inode and contents still match; otherwise it preserves it. Accepted/stopped metadata is removed; unfinished released/queued tasks retain bounded continuity, but raw reports/claims are removed. Limits: 64 task records, four reports/task, 16 evidence/check/risk entries/report, 64 plans and 128 tombstones. Status is exact-ID only; plans expire after 30 days, and active claims require owner/reviewer credentials with no stale-claim reaper.
 
-After confirming a record is inactive and released/queued, the exact owner may
-remove its bounded continuity metadata:
+At plan capacity, retire only an exact inactive, unexpired root-coordinator plan after reading its status and digest:
+
+```bash
+python3 tools/platform_orchestrator_tasks.py task-status --task-id <exact-plan-id>
+python3 tools/platform_orchestrator_tasks.py forget-plan --task-id <exact-plan-id> --owner root --expected-plan-sha256 <plan_sha256-from-exact-status>
+```
+
+Under lock, retirement rechecks the digest and refuses active claims, admitted unclaimed directions, expired plans, unresolved directions/tasks or full tombstones. It removes only that plan and released task records, then keeps a 30-day SHA-256 ID tombstone; it never repairs/releases claims. On refusal, preserve state for owner review and never edit registry files. `forget` remains limited to exact inactive tasks. If capacity is full with no safe plan, stop for owner review; corrupt state is fail-closed.
+
+An exact owner may remove bounded continuity metadata for an inactive released/queued task:
 
 ```bash
 python3 tools/platform_orchestrator_tasks.py forget \
@@ -577,11 +574,11 @@ Never bulk-delete branches by age, name, or a stale snapshot.
 ## Adapt policy and reduce repeated work
 
 At task start, check whether source facts, repo files, expected route or
-available slots changed. Reuse an executor with relevant context for related
+available slots changed. Reuse a matching executor with relevant context for related
 work, avoid repeated reads and successful gates, and run independent work in
 parallel only where path ownership cannot overlap. Do not choose models, depth,
-parallelism, budgets or checks from agent instructions or arbitrary task text:
-stay within `.codex/config.toml`, current capacity and mandatory project gates.
+parallelism, budgets or checks from worker suggestions or arbitrary task text.
+Apply [model routing](agent-model-routing.md) within current capacity and gates.
 
 For a persistent configuration change, record the observation and source, old
 and proposed behavior, reason, expected effect, evidence and rollback. Compare

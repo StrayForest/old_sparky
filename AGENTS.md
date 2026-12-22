@@ -46,13 +46,19 @@
   coordinates only this shared Git common directory; it does not connect
   independent ChatGPT/Codex sessions or start agents by itself. Use the actual
   supported agent interface for session creation and record only real reports.
-  Persist plans from live available agent IDs and configured roles; claim only
-  admitted directions with their exact plan assignment. A claim creates
+  For each lead, executor and reviewer, follow the
+  [model routing procedure](platform/docs/agent-model-routing.md). Use live
+  authorized capabilities and a task profile to `recommend` the model and
+  reasoning effort. Launch with the selected pair and a compact fresh context
+  or reuse an exact match. Persist profiled plans from real available IDs,
+  roles and settings. If the client lacks the configured executor, use a
+  native `worker` only under the full executor contract with the same limits.
+  Record the actual runtime role. Claim only admitted directions. A claim creates
   separate owner and reviewer credentials; only the assigned reviewer may read
   and decide on the exact bound report. Release both credentials with the exact
-  claim. `task-status` is exact-ID only. Policy observations and decisions are
-  bounded records and manual planning hints; they do not start sessions or
-  mutate project configuration.
+  claim. `task-status` is exact-ID only. Record verified outcomes and follow
+  the bounded retry and rollback rules. Local decisions may adjust routing
+  within existing limits. Permanent changes require independent review.
   For a complex direction, start a configured orchestrator-role lead when the
   supported interface can create nested sessions and there are slots for both
   that lead and at least one executor. The lead decomposes and integrates its

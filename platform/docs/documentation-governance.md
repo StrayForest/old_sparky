@@ -11,12 +11,15 @@ repository's documentation, agent instructions and project skills coherent.
 
 | Information | Owner |
 | --- | --- |
-| Current production state, verified release evidence and open operational/QA gates | [`CURRENT.md`](CURRENT.md) |
+| Recorded development and production observations and open operational/QA gates | [`CURRENT.md`](CURRENT.md) |
+| Build, deployment and QA run history | [GitHub Actions](https://github.com/StrayForest/old_sparky/actions) |
 | Document routing and reading contract | [`README.md`](README.md) |
 | Product behavior, user roles, permissions and workflow contracts | [`product-reference.md`](product-reference.md) |
 | Components, data ownership and flow, trust boundaries and deployment topology | [`production-architecture.md`](production-architecture.md) |
 | Repeatable operator actions and recovery procedures | The task-specific runbook in [`docs/`](.) |
 | Project roles, local task claims/reports, routing and branch assessment | [`agent-orchestration.md`](agent-orchestration.md) |
+| Executable project agent settings | [`.codex/config.toml`](../../.codex/config.toml) and the configured role files |
+| Model and effort selection, task metrics and routing rollback | [`agent-model-routing.md`](agent-model-routing.md) |
 | Test placement, verification gates and CI route contracts | [`test-suite-governance.md`](test-suite-governance.md) |
 | Performance profiles and matrix | [`platform/performance/README.md`](../performance/README.md) |
 | External-load runner safety and evidence boundaries | [`performance-external-load-safety.md`](performance-external-load-safety.md) |
@@ -90,6 +93,59 @@ steps instead of appending an incident narrative. Make operational instructions
 reproducible: state exact commands, required inputs and source bindings,
 validation and success criteria, and abort and cleanup steps. Keep unrelated
 work moving when the documentation repair does not block it.
+
+## Checking current state
+
+The [startup context check](agent-orchestration.md) compares the recorded dev
+head in `CURRENT.md` with the local `origin/dev` tracking ref. A match means
+only that the cached ref agrees with the record. A difference calls for review
+when the task depends on that state. `unknown` can mean missing local Git
+metadata or an invalid observations table. Routine context uses one local Git
+lookup and does not fetch, query Actions, contact production or write files.
+Its advisory result leaves the checkout and instruction checks independent.
+
+For a task that needs fresh evidence, verify the exact dev ref in GitHub or
+the exact workflow run and attempt using the [deployment runbook](deployment-runbook.md).
+Verify an installed release through the [read-only host procedure](read-only-production-readiness.md#post-deployment-active-release-verification)
+only when the task depends on installed state. Use the exact automatic
+sequencer and its [QA and cleanup evidence](csp-live-qa-runbook.md) for QA.
+The installed release, workflow and deploy-job results, and QA outcome are
+separate observations. Health checks and a recovered release do not establish
+workflow success or QA credit.
+
+From the repository root, compare only the observations needed for the task:
+
+```bash
+python3 -B platform/tools/platform_orchestrator_state.py --repo-root . --evidence "$TASK_OUTPUT_DIR/current-evidence.json"
+```
+
+Make the evidence file in task scratch using mode `0600`. Use a JSON object
+with `schema` set to the integer `1`, `repository` set to
+`StrayForest/old_sparky`, and one or more of `dev`, `installed`, `deploy`, and
+`qa`. Each signal is an object containing exactly four strings:
+`observed_on` (UTC date in `YYYY-MM-DD` form), `source_sha` (full commit),
+`reference`, and `result`. Copy only verified values using these forms:
+
+| Signal | Reference | Result |
+| --- | --- | --- |
+| `dev` | `refs/heads/dev` | `observed` |
+| `installed` | Exact installed `gha-<run>-<attempt>-<source-prefix>` slug | `opened_release_verified` |
+| `deploy` | Exact production deploy `<run>/<attempt>` | Workflow and `Deploy production` job conclusions joined by `/` |
+| `qa` | Associated deploy `<run>/<attempt>` for a skipped gate, or `<deploy run>/<attempt> + <sequencer run>/<attempt>` when dispatched | Verified automatic QA conclusion, `skipped`, or `unknown` |
+
+Keep raw receipts, logs, credentials and private reports out of the input.
+The comparison checks the closed format, source and attempt relationships and
+observation dates. The caller verifies the underlying evidence. An absent
+signal remains unchecked. Earlier, unbound, incomplete and unordered same-day
+disagreements cannot establish a newer state. A malformed file or observations
+table returns exit status 2. A completed comparison returns status 0 and prints
+its findings, including differences.
+
+Update only the affected `CURRENT.md` observation after independently
+checking the source and chronology. Preserve each unmodified row's date and
+keep the deploy and automatic QA bindings consistent when recording a new
+attempt. Ordinary branch pushes and check invocations do not publish state
+updates. Keep run history in Actions and stable rules in their owner files.
 
 ## Verification
 

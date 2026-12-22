@@ -2,7 +2,7 @@
 
 - Status: Active working reference
 - Owner: Platform maintainers
-- Last reviewed: 2026-12-15
+- Last reviewed: 2026-12-21
 
 Use this protocol to reduce repeated context and tool output while preserving
 required evidence, review, safety checks and release gates.
@@ -51,7 +51,7 @@ chain. Its detailed commands and abort/restore behavior live in the
   independent read-only review or task that cannot safely be serialized; do
   not use parallel workers merely to increase throughput. The primary
   coordinates only: it assigns repository inspection, edits, checks and
-  operational work to a `gpt-6-luna` executor, states the owned scope and
+  operational work to the selected executor, states the owned scope and
   reports results. It does not inspect or edit implementation files or run
   repository checks. Keep implementation ownership explicit and avoid
   overlapping edits.
@@ -109,15 +109,13 @@ chain. Its detailed commands and abort/restore behavior live in the
   the [host-tools provisioning ADR](adr/production-host-tools-provisioning.md).
   The daily operator retention timer remains a separate backstop for eligible
   inactive worktrees; it is not task closeout and cannot remove C29.
-- Set reasoning effort to `low` for bounded research or mechanical work,
-  `medium` for related multi-file changes or behavioral reasoning, and `high`
-  for security, data integrity, release/recovery or broad cross-module work.
-  Use a higher effort only when the risk or dependencies need it.
+- Follow [model and effort selection](agent-model-routing.md) for each lead,
+  executor and reviewer. Reuse an idle session only if its role, effective
+  settings, checkout, instructions and relevant context still match.
 - Give each agent one clear owner scope and only the task-relevant context.
-  Parallelize independent work within available capacity. Prefer assigning
-  related follow-up work to an existing idle Luna agent with useful context.
-- When an agent fails or is interrupted, resume the same objective with a Luna
-  agent from the latest checkpoint. Pass the error, current worktree/branch,
+  Parallelize independent work within available capacity.
+- When an agent fails or is interrupted, diagnose the cause and resume the
+  objective from the latest checkpoint. Pass the error, current worktree/branch,
   owned paths and concise `git diff` summary. The retry checks the current diff,
   preserves valid work and completes only the remaining work; do not repeat
   completed actions or successful gates without a new change or failure signal.
@@ -268,11 +266,11 @@ chain. Its detailed commands and abort/restore behavior live in the
   worktree/branch and active agent/run state. Continue from the latest proven
   checkpoint; do not replay deploy, backup, cleanup or another completed side
   effect. On a capacity error, save the checkpoint, verify live state, then
-  send a focused follow-up to the same Luna agent when available. If a new
+  send a focused follow-up to the matching agent when available. If a new
   agent is needed, pass only a compact task packet and evidence links. Use a
   short backoff before retrying; never run a rapid retry loop. Retry the
-  requested model when it recovers; do not switch this task to another model
-  or provider unless the user changes that constraint.
+  requested model when the user explicitly requires that model. Otherwise
+  refresh live capabilities and use only a reviewed, authorized fallback.
 - Treat a failed default environment or workflow attempt as a checkpoint, not
   a reason to repeat a completed gate or create duplicate repositories or
   environments. Check for an existing permitted reuse route and continue from
@@ -370,8 +368,8 @@ chain. Its detailed commands and abort/restore behavior live in the
 - Split work by real ownership or risk (implementation, independent review,
   operations); use one agent for a simple bounded task. Do not impose an
   arbitrary task-size cap that hides a real blocker.
-- Track token use only when session `token_count` usage metadata is available;
-  inspect that metadata alone. Otherwise report operational proxies such as
+- Track token use only from [verified usage metadata](agent-model-routing.md#record-outcomes).
+  Inspect that metadata alone. Otherwise report operational proxies such as
   repeated reads/tests/polls and handoff size. Compare before/after only when
   both were actually recorded; never invent savings percentages, token counts
   or cost. Do not claim a percentage reduction without comparable before/after

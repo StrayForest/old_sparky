@@ -3586,6 +3586,9 @@ except lock.VerificationLockError as exc:
             ("platform/tools/platform_orchestrator.py", "test_platform_orchestrator"),
             ("platform/tools/platform_orchestrator_tasks.py", "test_platform_orchestrator_tasks"),
             ("platform/tools/platform_orchestrator_branches.py", "test_platform_orchestrator_branches"),
+            ("platform/tools/platform_orchestrator_metrics.py", "test_platform_orchestrator_metrics"),
+            ("platform/tools/platform_orchestrator_policy.py", "test_platform_orchestrator_policy"),
+            ("platform/tools/platform_orchestrator_state.py", "test_platform_orchestrator_state"),
         ):
             with self.subTest(source_path=source_path):
                 plan = impact_plan([source_path])

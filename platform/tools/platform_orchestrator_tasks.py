@@ -20,6 +20,11 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 import tomllib
 
+if __package__:
+    from . import platform_orchestrator_metrics as metrics
+else:
+    import platform_orchestrator_metrics as metrics
+
 
 SCHEMA = 1
 MAX_REVISIONS = 3
@@ -29,10 +34,12 @@ MAX_REPORTS_PER_CLAIM = 4
 MAX_REPORT_ITEMS = 16
 MAX_REPORT_TEXT = 1000
 MAX_EVIDENCE_TEXT = 500
-MAX_PLAN_RECORDS = 32
+MAX_PLAN_RECORDS = 64
+MAX_PLAN_TOMBSTONES = 128
 PLAN_TTL = timedelta(days=30)
 MAX_POLICY_OBSERVATIONS = 64
 MAX_POLICY_DECISIONS = 32
+PLAN_EFFORTS = ("minimal", "low", "medium", "high", "xhigh")
 POLICY_COOLDOWN = timedelta(days=7)
 MAX_SCOPE_ENTRIES = 10000
 MAX_SCOPE_BYTES = 100 * 1024 * 1024
@@ -173,9 +180,17 @@ def _valid_agent_id(value: object) -> bool:
     return all(segment not in {".", ".."} for segment in value.split("/")[1:])
 
 
+def _effort_floor(*values: str) -> str:
+    if any(value not in PLAN_EFFORTS for value in values):
+        raise OrchestratorError("invalid planning or required effort")
+    return max(values, key=PLAN_EFFORTS.index)
+
+
 def plan_tasks(
     request: dict[str, Any], allowed_roles: set[str] | None = None,
     role_efforts: dict[str, str] | None = None,
+    *, routes: dict[str, dict[str, Any]] | None = None,
+    lead_route: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a bounded plan from real slots and durable accepted dependencies."""
     task_id = request.get("task_id")
@@ -198,7 +213,8 @@ def plan_tasks(
     if len({item.get("id") for item in agents if isinstance(item, dict)}) != len(agents):
         raise OrchestratorError("available agent IDs must be unique")
     for agent in agents:
-        if (not isinstance(agent, dict) or set(agent) != {"id", "role"}
+        if (not isinstance(agent, dict) or set(agent) not in ({"id", "role"}, {"id", "role", "model", "effort"})
+                or ("model" in agent and not metrics.policy.supported_pair(agent["model"], agent["effort"]))
                 or not _valid_agent_id(agent["id"])
                 or not isinstance(agent["role"], str) or not SAFE_ID.fullmatch(agent["role"])):
             raise OrchestratorError("available agent slots need exact id and role values")
@@ -209,21 +225,32 @@ def plan_tasks(
     roles = allowed_roles if allowed_roles is not None else {"executor", "orchestrator"}
     if not isinstance(roles, set) or any(not isinstance(role, str) for role in roles):
         raise OrchestratorError("allowed project roles are invalid")
-    if any(agent["role"] not in roles for agent in agents):
+    fallback = request.get("native_worker_fallback", False)
+    workers = [slot for slot in agents if slot["role"] == "worker"]
+    if (type(fallback) is not bool or bool(workers) != fallback
+            or fallback and ("executor" not in roles or "inventory" not in request
+                             or any("model" not in worker for worker in workers)
+                             or any(slot["role"] == "executor" for slot in agents))):
+        raise OrchestratorError("native worker fallback needs explicit live settings and no executor session")
+
+    def project_role(slot: dict[str, Any]) -> str:
+        return "executor" if fallback and slot["role"] == "worker" else slot["role"]
+
+    if any(project_role(agent) not in roles for agent in agents):
         raise OrchestratorError("available agent role is not declared by project configuration")
     efforts = role_efforts if role_efforts is not None else {"executor": "low", "orchestrator": "medium"}
     if any(role not in efforts or effort not in {"minimal", "low", "medium", "high", "xhigh"}
            for role, effort in efforts.items()):
         raise OrchestratorError("configured role effort map is invalid")
     planning_effort = request.get("planning_effort", "low")
-    effort_order = {name: index for index, name in enumerate(("minimal", "low", "medium", "high", "xhigh"))}
+    effort_order = {name: index for index, name in enumerate(PLAN_EFFORTS)}
     if planning_effort not in effort_order:
         raise OrchestratorError("planning_effort is invalid")
     complexity = request.get("complexity", "simple")
     if complexity not in {"simple", "complex"}:
         raise OrchestratorError("complexity must be simple or complex")
     if complexity == "simple":
-        directions = [{"id": "primary", "depends_on": []}]
+        directions = [{"id": "primary", "depends_on": [], "required_effort": request.get("required_effort", "low")}]
     if not directions:
         raise OrchestratorError("complex plans require at least one direction")
     seen: set[str] = set()
@@ -276,17 +303,11 @@ def plan_tasks(
                 deps.discard(job_id)
     by_id = {job["id"]: job for job in jobs}
     jobs = [by_id[job_id] for job_id in topological]
+    routes = routes or {}
+    profiled = ("profile" in request or "inventory" in request or "lead_profile" in request
+                or any("profile" in item for item in directions) or bool(routes))
     agent_slots = list(agents)
-    nested_lead = complexity == "complex" and nested and available >= 2 and "orchestrator" in roles
-    lead = None
-    if nested_lead:
-        lead_slot = next((slot for slot in agent_slots if slot["role"] == "orchestrator"), None)
-        if lead_slot is not None:
-            lead = {"owner": lead_slot["id"], "role": "orchestrator"}
-            agent_slots.remove(lead_slot)
-        else:
-            nested_lead = False
-    if complexity == "simple":
+    if complexity == "simple" and not profiled:
         agent_slots = agent_slots[:1]
     completed_set = set(completed)
     held_set = set(held)
@@ -294,17 +315,46 @@ def plan_tasks(
              and all(dep in completed_set for dep in job["depends_on"])]
     assigned: list[dict[str, Any]] = []
     remaining = list(ready)
+
+    def live_match(slot: dict[str, Any], route: dict[str, Any] | None, floor: str) -> bool:
+        return bool(route and route["action"] in ("assign", "escalate")
+                    and slot.get("model") == route["model"] and slot.get("effort") == route["effort"]
+                    and effort_order[floor] <= effort_order[route["effort"]])
+
+    def matches(slot: dict[str, Any], job: dict[str, Any]) -> bool:
+        if job["role"] != project_role(slot):
+            return False
+        floor = _effort_floor(job["required_effort"], planning_effort)
+        route = routes.get(job["id"])
+        if route is None and not profiled:
+            return effort_order[floor] <= effort_order[efforts[slot["role"]]]
+        return live_match(slot, route, floor)
+
+    lead = None
+    if complexity == "complex" and nested and available >= 2 and "orchestrator" in roles:
+        for slot in agent_slots:
+            if slot["role"] != "orchestrator":
+                continue
+            if profiled and not live_match(slot, lead_route, _effort_floor("medium", planning_effort)):
+                continue
+            if not any(other is not slot and matches(other, job) for other in agent_slots for job in ready):
+                break
+            lead = {"owner": slot["id"], "role": "orchestrator"}
+            if profiled:
+                lead.update(model=slot["model"], effort=slot["effort"])
+            agent_slots.remove(slot)
+            break
+
     for slot in agent_slots:
-        matching_index = next((index for index, job in enumerate(remaining)
-                               if job["role"] == slot["role"]
-                               and effort_order[max((job["required_effort"], planning_effort), key=effort_order.__getitem__)]
-                               <= effort_order[efforts[slot["role"]]]), None)
+        matching_index = next((index for index, job in enumerate(remaining) if matches(slot, job)), None)
         if matching_index is None:
             continue
         job = remaining.pop(matching_index)
-        effective_effort = max((job["required_effort"], planning_effort), key=effort_order.__getitem__)
-        assigned.append({**job, "owner": slot["id"], "owner_role": slot["role"],
-                         "effort": effective_effort})
+        effective_effort = _effort_floor(job["required_effort"], planning_effort)
+        assignment = {**job, "owner": slot["id"], "owner_role": job["role"], "effort": effective_effort}
+        if job["id"] in routes:
+            assignment.update(model=slot["model"], effort=slot["effort"], session_role=slot["role"])
+        assigned.append(assignment)
     admitted_ids = {job["id"] for job in assigned}
     queued = []
     for job in jobs:
@@ -314,6 +364,9 @@ def plan_tasks(
             reason = "direction already active or stopped"
         elif not all(dep in completed_set for dep in job["depends_on"]):
             reason = "dependency not accepted"
+        elif job["id"] in routes:
+            route = routes[job["id"]]
+            reason = route["reason"] if route["model"] is None else "no matching live model and effort"
         elif any(item["role"] == job["role"] for item in agent_slots):
             reason = "no role slot meets required effort"
         else:
@@ -435,17 +488,78 @@ def _plan_definition(request: dict[str, Any]) -> dict[str, Any]:
     complexity = request.get("complexity", "simple")
     directions = request.get("directions", [])
     if complexity == "simple":
-        directions = [{"id": "primary", "depends_on": [], "role": "executor", "required_effort": "low"}]
-    return {
+        directions = [{"id": "primary", "required_effort": request.get("required_effort", "low")}]
+    definition = {
         "complexity": complexity,
         "nested_delegation": request.get("nested_delegation", False),
         "directions": [
             {"id": item["id"], "depends_on": list(dict.fromkeys(item.get("depends_on", []))),
              "role": item.get("role", "executor"),
-             "required_effort": item.get("required_effort", "low")}
+             "required_effort": item.get("required_effort", "low"),
+             **({"profile": metrics.policy.validate_profile(item.get("profile", request.get("profile")))}
+                if "profile" in item or "profile" in request else {})}
             for item in directions
         ],
     }
+    profiled = ("inventory" in request or "lead_profile" in request
+                or any("model" in slot for slot in request.get("available_agents", []))
+                or any("profile" in job for job in definition["directions"]))
+    if profiled and any("profile" not in job for job in definition["directions"]):
+        raise OrchestratorError("live inventory requires a profile for each direction")
+    if complexity == "complex" and definition["nested_delegation"]:
+        if "lead_profile" in request or "profile" in request:
+            definition["lead_profile"] = metrics.policy.validate_profile(
+                request.get("lead_profile", request.get("profile"))
+            )
+    return definition
+
+
+def _plan_retirement_blocker(data: dict[str, Any], plan_id: str,
+                             plan: dict[str, Any]) -> str | None:
+    if any(claim.get("plan_id") == plan_id for claim in data["claims"].values()):
+        return "plan has an active claim; owner credentials are required"
+    directions = plan.get("directions")
+    if not isinstance(directions, dict):
+        return "plan directions are malformed"
+    for direction_id, direction in directions.items():
+        if not isinstance(direction, dict) or direction.get("status") not in {"pending", "accepted", "stopped"}:
+            return "plan has an active or unresolved direction"
+        if direction.get("status") == "pending" and direction.get("assigned_owner") is not None:
+            return "plan has an admitted direction that has not been claimed or released"
+        task_id = _direction_task_id(plan_id, direction_id)
+        task = data["tasks"].get(task_id)
+        if task is not None and task.get("status") != "released":
+            return "plan has an active or unresolved task record"
+    return None
+
+
+def _remove_retired_plan(data: dict[str, Any], plan_id: str, plan: dict[str, Any],
+                         now: datetime) -> None:
+    tombstones = data["plan_tombstones"]
+    if len(tombstones) >= MAX_PLAN_TOMBSTONES:
+        raise OrchestratorError("plan retirement tombstone limit reached; owner review is required")
+    plan_hash = hashlib.sha256(plan_id.encode("utf-8")).hexdigest()
+    if plan_hash in tombstones:
+        raise OrchestratorError("plan ID is already retired")
+    tombstones[plan_hash] = _timestamp(now + PLAN_TTL)
+    for direction_id in plan["directions"]:
+        data["tasks"].pop(_direction_task_id(plan_id, direction_id), None)
+    del data["plans"][plan_id]
+
+
+def _available_challenger(
+    data: dict[str, Any], cohort: str, proof: dict[str, Any] | None, *, current: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Reserve at most one qualifying trial per cohort across live plans."""
+    proof = metrics.policy.validate_challenger(proof)
+    if proof is not None:
+        for plan in data["plans"].values():
+            for direction in plan["directions"].values():
+                if (direction is not current and direction.get("cohort") == cohort
+                        and direction.get("status") not in {"accepted", "stopped"}
+                        and direction.get("assigned_owner") and direction.get("launch", {}).get("challenger")):
+                    return None
+    return proof
 
 
 def _plan_task_request(identity: dict[str, str], request: dict[str, Any]) -> dict[str, Any]:
@@ -467,22 +581,25 @@ def _plan_task_request(identity: dict[str, str], request: dict[str, Any]) -> dic
         }
         for old_id, old_plan in list(data["plans"].items()):
             if _parse_timestamp(old_plan.get("expires_at")) <= now:
-                if any(claim.get("plan_id") == old_id for claim in data["claims"].values()):
-                    raise OrchestratorError("expired plan still has active claims; owner review is required")
-                if len(data["plan_tombstones"]) >= MAX_PLAN_RECORDS:
-                    raise OrchestratorError("expired plan tombstone limit reached; owner review is required")
-                plan_hash = hashlib.sha256(old_id.encode("utf-8")).hexdigest()
-                data["plan_tombstones"][plan_hash] = _timestamp(now + PLAN_TTL)
-                del data["plans"][old_id]
+                blocker = _plan_retirement_blocker(data, old_id, old_plan)
+                if blocker is not None:
+                    raise OrchestratorError(f"expired plan cannot be retired: {blocker}; owner review is required")
+                _remove_retired_plan(data, old_id, old_plan, now)
         requested_hash = hashlib.sha256(task_id.encode("utf-8")).hexdigest()
         if requested_hash in data["plan_tombstones"]:
             raise OrchestratorError("expired plan ID cannot be reused during its bounded tombstone lifetime")
         record = data["plans"].get(task_id)
         if record is None:
+            if (any("profile" not in job for job in definition["directions"])
+                    or not any(metrics.approved_pairs(request.get("inventory", {})).values())):
+                raise OrchestratorError("new plans require explicit profiles and a supported live inventory")
             if len(data["plans"]) >= MAX_PLAN_RECORDS:
-                raise OrchestratorError("plan registry limit reached; wait for bounded expiry or owner cleanup")
+                raise OrchestratorError(
+                    "plan registry limit reached; retire one exact inactive plan or request owner review"
+                )
             record = {
                 "created_at": _timestamp(now), "expires_at": _timestamp(now + PLAN_TTL),
+                "coordinator": "root",
                 "definition": definition,
                 "directions": {
                     item["id"]: {"task_id": _direction_task_id(task_id, item["id"]),
@@ -499,16 +616,75 @@ def _plan_task_request(identity: dict[str, str], request: dict[str, Any]) -> dic
         held = [direction_id for direction_id, item in record["directions"].items()
                 if item.get("status") not in {"pending", "accepted"}]
         decisions = data["policy"]["decisions"]
-        planning_effort = decisions[-1]["value"] if decisions else "low"
+        planning_effort = _effort_floor(decisions[-1]["value"] if decisions else "low",
+                                        request.get("planning_effort", "low"))
+        routes = {}
+        trials = set()
+        offers = {"primary": request.get("challenger")}
+        if definition["complexity"] == "complex":
+            if "challenger" in request:
+                raise OrchestratorError("supply challenger evidence on each complex direction")
+            offers = {item["id"]: item.get("challenger") for item in request["directions"]}
+        repairs = request.get("repairs", {})
+        if not isinstance(repairs, dict) or set(repairs) - record["directions"].keys():
+            raise OrchestratorError("invalid direction repair receipts")
+        ledger = None
+        for job in definition["directions"]:
+            key = job["id"]
+            direction = record["directions"][key]
+            if direction["status"] != "pending" or "profile" not in job:
+                continue
+            # A refresh must revoke stale launch bindings even when nothing matches.
+            direction.pop("assigned_owner", None)
+            direction.pop("launch", None)
+            if not all(dep in accepted for dep in job["depends_on"]):
+                continue
+            if ledger is None:
+                ledger = _read_metrics(path, data)
+                previous_count = len(ledger["decisions"])
+            previous = data["tasks"].get(direction["task_id"], {}).get("measurement")
+            floor = _effort_floor(planning_effort, job["required_effort"])
+            cohort = metrics.policy.cohort_key(job["profile"], role=job["role"], floor=floor)
+            proof = _available_challenger(data, cohort, offers[key], current=direction)
+            routes[key] = metrics.recommend(
+                ledger, job["profile"], request.get("inventory", {}), now,
+                previous=previous, repair=repairs.get(key), floor=floor,
+                role=job["role"], challenger=None if cohort in trials else proof,
+            )
+            if routes[key].get("challenger"):
+                trials.add(cohort)
+            direction.update(profile=job["profile"], cohort=routes[key]["cohort"])
+        lead_route = None
+        if ledger is not None and "lead_profile" in definition and request["available_slots"] >= 2:
+            lead_route = metrics.recommend(
+                ledger, definition["lead_profile"], request.get("inventory", {}), now,
+                floor=_effort_floor("medium", planning_effort), role="orchestrator",
+            )
         input_value = {**request, "planning_effort": planning_effort,
                        "completed_directions": accepted, "held_directions": held}
-        plan = plan_tasks(input_value, allowed_roles=allowed_roles, role_efforts=role_efforts)
+        plan = plan_tasks(input_value, allowed_roles=allowed_roles, role_efforts=role_efforts,
+                          routes=routes, lead_route=lead_route)
+        if ledger is not None:
+            plan["routes"] = routes
+            if lead_route is not None:
+                plan["lead_route"] = lead_route
+            if len(ledger["decisions"]) != previous_count:
+                _save_metrics(path, ledger)
         for item in plan["admitted"]:
             direction = record["directions"][item["id"]]
             direction["assigned_owner"] = item["owner"]
             direction["role"] = item["owner_role"]
             direction["effort"] = item["effort"]
             direction["planning_effort"] = plan["planning_effort"]
+            if "model" in item:
+                direction["session_role"] = item["session_role"]
+                route = routes[item["id"]]
+                direction["launch"] = {
+                    "model": item["model"], "effort": item["effort"], "decision_id": route["decision_id"],
+                    "repair_sha256": repairs.get(item["id"]), "challenger": route.get("challenger"),
+                    "floor": _effort_floor(planning_effort, item["required_effort"]),
+                    "inventory": metrics.approved_pairs(request["inventory"]),
+                }
         _write_registry(path, data)
         plan["plan_id"] = task_id
         plan["expires_at"] = record["expires_at"]
@@ -517,7 +693,30 @@ def _plan_task_request(identity: dict[str, str], request: dict[str, Any]) -> dic
         os.close(fd)
 
 
+def _read_metrics(path: Path, data: dict[str, Any]) -> dict[str, Any]:
+    ledger = metrics.read(path)
+    metrics.merge(ledger, data.get("metrics_pending", []))
+    return ledger
+
+
+def _save_metrics(path: Path, ledger: dict[str, Any]) -> None:
+    _atomic_write(path.with_name(metrics.NAME), metrics.sealed(ledger))
+
+
 def _write_registry(path: Path, data: dict[str, Any]) -> None:
+    # Commit the authenticated transition and outbox together. Retrying a
+    # rename after interruption cannot double-count or lose a review.
+    _atomic_write(path, data)
+    if data.get("metrics_pending"):
+        try:
+            _save_metrics(path, _read_metrics(path, data))
+            del data["metrics_pending"]
+            _atomic_write(path, data)
+        except (ValueError, OSError):
+            print("registry saved, metrics synchronization pending, inspect metrics-status", file=sys.stderr)
+
+
+def _atomic_write(path: Path, data: dict[str, Any]) -> None:
     fd, temporary = tempfile.mkstemp(prefix=".registry-", dir=path.parent)
     try:
         os.fchmod(fd, 0o600)
@@ -569,6 +768,30 @@ def claim_planned_task(
     return owner_token, reviewer_token
 
 
+def _check_launch(
+    path: Path, data: dict[str, Any], direction: dict[str, Any], current_roles: set[str],
+) -> None:
+    """Refuse an obsolete assignment after a policy change or a late regression."""
+    launch = direction.get("launch")
+    if not launch or direction["role"] not in current_roles:
+        raise OrchestratorError("missing live launch binding, refresh the plan")
+    ledger = _read_metrics(path, data)
+    before = len(ledger["decisions"])
+    hints = data["policy"]["decisions"]
+    floor = _effort_floor(launch["floor"], hints[-1]["value"] if hints else "low")
+    proof = _available_challenger(data, direction["cohort"], launch["challenger"], current=direction)
+    result = metrics.recommend(
+        ledger, direction["profile"], launch["inventory"], _utcnow(), role=direction["role"],
+        previous=data["tasks"].get(direction["task_id"], {}).get("measurement"),
+        floor=floor, challenger=proof, repair=launch["repair_sha256"],
+    )
+    if len(ledger["decisions"]) != before:
+        _save_metrics(path, ledger)
+    if (result["cohort"] != direction["cohort"]
+            or any(result.get(key) != launch[key] for key in ("model", "effort", "decision_id", "challenger"))):
+        raise OrchestratorError("launch recommendation changed, refresh the plan")
+
+
 def _claim_task(
     identity: dict[str, str], task_id: str, owner: str, paths: list[str], contracts: list[str],
     *, role: str | None = None, plan_id: str | None = None,
@@ -577,6 +800,8 @@ def _claim_task(
     if not SAFE_ID.fullmatch(task_id) or not _valid_agent_id(owner):
         raise OrchestratorError("task_id or owner is invalid")
     if plan_id is not None:
+        if reviewer == owner:
+            raise OrchestratorError("claim owner cannot review delegated work")
         if (not SAFE_ID.fullmatch(plan_id) or not isinstance(direction_id, str)
                 or not SAFE_ID.fullmatch(direction_id) or role is None or not SAFE_ID.fullmatch(role)
                 or reviewer not in {"orchestrator", "/root"}
@@ -618,6 +843,8 @@ def _claim_task(
                 raise OrchestratorError("plan dependencies are not accepted")
             if _parse_timestamp(plan.get("expires_at")) <= _utcnow():
                 raise OrchestratorError("plan has expired; create a new plan ID")
+            if direction.get("profile"):
+                _check_launch(path, data, direction, _configured_roles(Path(identity["root"])))
         token = secrets.token_urlsafe(32)
         reviewer_token = secrets.token_urlsafe(32) if reviewer is not None else None
         claim_record = {
@@ -628,6 +855,7 @@ def _claim_task(
         if plan_id is not None:
             claim_record.update({
                 "plan_id": plan_id, "direction_id": direction_id, "owner_role": role,
+                "session_role": direction.get("session_role", role),
                 "reviewer": reviewer,
                 "reviewer_token_sha256": hashlib.sha256((reviewer_token or "").encode()).hexdigest(),
                 "report_scope_sha256": [],
@@ -655,6 +883,7 @@ def _claim_task(
                          "reviewer": reviewer, "effort": effort,
                          "planning_effort": direction.get("planning_effort", "low")})
             direction["status"] = "assigned"
+        metrics.start(task, claim_record, direction if plan_id is not None else {}, _utcnow())
         _write_registry(path, data)
         return token, reviewer_token
     finally:
@@ -665,6 +894,8 @@ def bind_reviewer(
     identity: dict[str, str], task_id: str, owner: str, owner_token: str, reviewer: str,
 ) -> str:
     """Attach the project lead to a legacy active claim using owner proof."""
+    if reviewer == owner:
+        raise OrchestratorError("claim owner cannot review delegated work")
     if reviewer not in {"orchestrator", "/root"}:
         raise OrchestratorError("only the configured orchestrator role can review task claims")
     if reviewer == "orchestrator" and reviewer not in _configured_roles(Path(identity["root"])):
@@ -710,7 +941,9 @@ def _authorized_claim(data: dict[str, Any], task_id: str, owner: str, token: str
     return claim
 
 
-def _authorized_reviewer(claim: dict[str, Any], reviewer: str, token: str) -> None:
+def _authorized_reviewer(claim: dict[str, Any], reviewer: str, token: str, *, releasing: bool = False) -> None:
+    if not releasing and reviewer == claim.get("owner"):
+        raise OrchestratorError("claim owner cannot review delegated work")
     expected = claim.get("reviewer_token_sha256")
     digest = hashlib.sha256(token.encode()).hexdigest()
     if (claim.get("reviewer") != reviewer or not isinstance(expected, str)
@@ -872,6 +1105,7 @@ def report_task(identity: dict[str, str], task_id: str, owner: str, token: str, 
 def review_task(
     identity: dict[str, str], task_id: str, reviewer: str, decision: str,
     source_sha: str, feedback: str, reviewer_token: str,
+    *, measurements: dict[str, Any] | None = None,
 ) -> str:
     if decision not in {"accept", "revise", "reassign", "stop"}:
         raise OrchestratorError("decision is invalid")
@@ -942,6 +1176,7 @@ def review_task(
                 direction.pop("assigned_owner", None)
             elif decision in {"reassign", "stop"}:
                 direction.pop("assigned_owner", None)
+        metrics.finish(data, task, claim, decision, _utcnow(), measurements)
         _write_registry(path, data)
         return decision
     finally:
@@ -959,11 +1194,12 @@ def release_task(
         if claim.get("reviewer_token_sha256"):
             if reviewer is None or reviewer_token is None:
                 raise OrchestratorError("release requires the assigned reviewer secret")
-            _authorized_reviewer(claim, reviewer, reviewer_token)
+            _authorized_reviewer(claim, reviewer, reviewer_token, releasing=True)
         task = data["tasks"][task_id]
         if task["status"] in {"accepted", "stopped"}:
             del data["tasks"][task_id]
         elif task["status"] not in {"queued_for_reassignment"}:
+            metrics.finish(data, task, claim, "release", _utcnow())
             task["status"] = "released"
         if claim.get("plan_id"):
             direction = data["plans"][claim["plan_id"]]["directions"][claim["direction_id"]]
@@ -986,8 +1222,55 @@ def forget_task(identity: dict[str, str], task_id: str, owner: str) -> None:
             raise OrchestratorError("only the exact owner's inactive task record can be forgotten")
         if task_id in data["claims"]:
             raise OrchestratorError("active task ownership cannot be forgotten")
+        if task.get("measurement", {}).get("profile"):
+            direction = data["plans"][task["plan_id"]]["directions"][task["direction_id"]]
+            if direction["status"] != "pending" or direction.get("assigned_owner") is not None:
+                raise OrchestratorError("cannot forget an admitted or active direction")
+            # Forgetting continuity must never reopen the same direction with
+            # a fresh trial budget or erase its failed cost from assessments.
+            direction["status"] = "stopped"
         del data["tasks"][task_id]
         _write_registry(path, data)
+    finally:
+        os.close(fd)
+
+
+def forget_plan(identity: dict[str, str], plan_id: str, owner: str,
+                expected_plan_sha256: str) -> str:
+    """Retire one exact, unexpired, fully inactive plan and tombstone its ID."""
+    if not SAFE_ID.fullmatch(plan_id) or owner != "root":
+        raise OrchestratorError("plan retirement requires the exact root coordinator and plan ID")
+    if re.fullmatch(r"[0-9a-f]{64}", expected_plan_sha256) is None:
+        raise OrchestratorError("expected plan digest is invalid")
+    path, fd = _locked_registry(identity)
+    try:
+        data = _load_registry(path, identity)
+        plan = data["plans"].get(plan_id)
+        if not isinstance(plan, dict):
+            raise OrchestratorError("exact plan is unavailable")
+        plan_digest = hashlib.sha256(
+            json.dumps(plan, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        if plan_digest != expected_plan_sha256:
+            raise OrchestratorError("exact plan changed since status review")
+        # Older plans predate the persisted coordinator field. The plan CLI has
+        # always assigned root as the project coordinator, so that legacy value
+        # is still exact and does not authorize removal of any task claim.
+        if plan.get("coordinator", "root") != owner:
+            raise OrchestratorError("exact plan is not owned by the root coordinator")
+        now = _utcnow()
+        if _parse_timestamp(plan.get("expires_at")) <= now:
+            raise OrchestratorError("expired plans are retired only by the bounded expiry path")
+        blocker = _plan_retirement_blocker(data, plan_id, plan)
+        if blocker is not None:
+            raise OrchestratorError(blocker)
+        data["plan_tombstones"] = {
+            key: expires for key, expires in data["plan_tombstones"].items()
+            if _parse_timestamp(expires) > now
+        }
+        _remove_retired_plan(data, plan_id, plan, now)
+        _write_registry(path, data)
+        return plan_digest
     finally:
         os.close(fd)
 
@@ -1018,8 +1301,10 @@ def task_status(identity: dict[str, str], task_id: str) -> dict[str, Any]:
             scopes = claim.get("report_scope_sha256", [])
             return {
                 "task_id": task_id,
+                "outcome_id": task.get("measurement", {}).get("id") if task else None,
                 "status": task.get("status") if task else "claim-without-task-record",
                 "owner": claim.get("owner"), "owner_role": claim.get("owner_role"),
+                "session_role": claim.get("session_role", claim.get("owner_role")),
                 "reviewer": claim.get("reviewer"), "branch": claim.get("branch"),
                 "worktree": claim.get("worktree"), "head": claim.get("head"),
                 "paths": claim.get("paths", []), "contracts": claim.get("contracts", []),
@@ -1034,6 +1319,9 @@ def task_status(identity: dict[str, str], task_id: str) -> dict[str, Any]:
             return {
                 "plan_id": task_id, "created_at": plan.get("created_at"),
                 "expires_at": plan.get("expires_at"),
+                "plan_sha256": hashlib.sha256(
+                    json.dumps(plan, sort_keys=True, separators=(",", ":")).encode("utf-8")
+                ).hexdigest(),
                 "directions": [
                     {"id": direction_id, **{
                         key: value for key, value in item.items()
@@ -1214,6 +1502,7 @@ def show_report_task(identity: dict[str, str], task_id: str, reviewer: str, revi
         return {
             "task_id": task_id, "owner": claim["owner"], "reviewer": reviewer,
             "owner_role": claim.get("owner_role"), "branch": claim["branch"],
+            "session_role": claim.get("session_role", claim.get("owner_role")),
             "worktree": claim["worktree"], "head": claim["head"],
             "paths": claim.get("paths", []), "contracts": claim.get("contracts", []),
             "plan_id": claim.get("plan_id"), "direction_id": claim.get("direction_id"),
@@ -1295,12 +1584,13 @@ def check_contracts(repo_root: Path) -> list[str]:
     expected = {
         "plan_tasks", "claim_task", "claim_planned_task", "bind_reviewer", "report_task",
         "show_report_task", "review_task", "release_task", "task_status",
-        "record_policy_observation", "decide_policy", "rollback_policy", "check_contracts",
+        "record_policy_observation", "decide_policy", "rollback_policy", "forget_plan", "check_contracts",
     }
     if not expected.issubset(globals()):
         issues.append("orchestrator task helper is missing a public API")
     if (MAX_REVISIONS != 3 or MAX_ASSIGNMENTS != 5 or MAX_TASK_RECORDS != 64
-            or MAX_REPORTS_PER_CLAIM != 4 or MAX_PLAN_RECORDS != 32
+            or MAX_REPORTS_PER_CLAIM != 4 or MAX_PLAN_RECORDS != 64
+            or MAX_PLAN_TOMBSTONES != 128
             or PLAN_TTL != timedelta(days=30) or MAX_POLICY_OBSERVATIONS != 64
             or MAX_POLICY_DECISIONS != 32 or POLICY_COOLDOWN != timedelta(days=7)
             or REGISTRY_DIR != "codex-agent-tasks"):
@@ -1331,11 +1621,65 @@ def _write_secret_file(path: Path, token: str) -> Path:
     return path
 
 
+def _metrics_command(identity: dict[str, str], args: argparse.Namespace) -> dict[str, Any]:
+    if args.command == "recommend":
+        with (sys.stdin if args.input == "-" else open(args.input, encoding="utf-8")) as stream:
+            request = _read_json(stream)
+        if set(request) - {"profile", "inventory", "previous_outcome_id", "repair_sha256",
+                           "required_effort", "planning_effort", "role", "challenger"}:
+            raise OrchestratorError("invalid recommendation request")
+    path, fd = _locked_registry(identity)
+    try:
+        data = _load_registry(path, identity)
+        ledger = _read_metrics(path, data)
+        decisions = ledger["decisions"]
+        before = len(decisions)
+        if args.command == "metrics-status":
+            return {**ledger, "pending": len(data.get("metrics_pending", [])),
+                    "assessments": metrics.policy.assessments(metrics.observations(ledger), decisions)}
+        if args.command == "metrics-followup":
+            result = metrics.followup(ledger, args.outcome_id, args.regression == "yes", args.receipt_sha256)
+        elif args.command == "metrics-rollback":
+            result = metrics.policy.rollback_decision(decisions, args.decision_id, now=_utcnow())
+            decisions.append(result)
+        else:
+            previous = None
+            if "previous_outcome_id" in request:
+                previous = next((row for row in ledger["outcomes"]
+                                 if row["id"] == request["previous_outcome_id"]), None)
+                if previous is None:
+                    raise OrchestratorError("unknown previous outcome")
+            hints = data["policy"]["decisions"]
+            floor = _effort_floor(hints[-1]["value"] if hints else "low",
+                                  request.get("required_effort", "low"), request.get("planning_effort", "low"))
+            role = request.get("role", "executor")
+            if not isinstance(role, str) or role not in _configured_roles(Path(identity["root"])):
+                raise OrchestratorError("recommendation requires a configured project role")
+            cohort = metrics.policy.cohort_key(request.get("profile"), role=role, floor=floor)
+            result = metrics.recommend(
+                ledger, request.get("profile"), request.get("inventory", {}), _utcnow(),
+                previous=previous, repair=request.get("repair_sha256"), floor=floor,
+                role=role, challenger=_available_challenger(data, cohort, request.get("challenger")),
+            )
+        if len(decisions) != before or (args.command == "metrics-followup" and result["changed"]):
+            _save_metrics(path, ledger)
+        return result
+    finally:
+        os.close(fd)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     plan = commands.add_parser("plan")
     plan.add_argument("--input", default="-")
+    commands.add_parser("recommend").add_argument("--input", default="-")
+    commands.add_parser("metrics-status")
+    commands.add_parser("metrics-rollback").add_argument("--decision-id", required=True)
+    followup = commands.add_parser("metrics-followup")
+    followup.add_argument("--outcome-id", required=True)
+    followup.add_argument("--regression", choices=("yes", "no"), required=True)
+    followup.add_argument("--receipt-sha256", required=True)
     claim = commands.add_parser("claim")
     claim.add_argument("--task-id", required=True)
     claim.add_argument("--plan-id", required=True)
@@ -1368,6 +1712,10 @@ def main(argv: list[str] | None = None) -> int:
     forget = commands.add_parser("forget")
     forget.add_argument("--task-id", required=True)
     forget.add_argument("--owner", required=True)
+    forget_plan_parser = commands.add_parser("forget-plan")
+    forget_plan_parser.add_argument("--task-id", required=True)
+    forget_plan_parser.add_argument("--owner", required=True)
+    forget_plan_parser.add_argument("--expected-plan-sha256", required=True)
     release = commands.add_parser("release")
     release.add_argument("--task-id", required=True)
     release.add_argument("--owner", required=True)
@@ -1381,6 +1729,7 @@ def main(argv: list[str] | None = None) -> int:
     review.add_argument("--decision", choices=("accept", "revise", "reassign", "stop"), required=True)
     review.add_argument("--source-sha", required=True)
     review.add_argument("--feedback", required=True)
+    review.add_argument("--measurements", action="store_true", help="read verified reviewer counters from stdin")
     observe = commands.add_parser("policy-observe")
     observe.add_argument("--task-id", required=True)
     observe.add_argument("--reviewer", required=True)
@@ -1400,7 +1749,9 @@ def main(argv: list[str] | None = None) -> int:
     rollback.add_argument("--reason", required=True)
     try:
         args = parser.parse_args(argv)
-        if args.command == "plan":
+        if args.command == "recommend" or args.command.startswith("metrics-"):
+            result = _metrics_command(repository_identity(), args)
+        elif args.command == "plan":
             identity = repository_identity()
             with (sys.stdin if args.input == "-" else open(args.input, encoding="utf-8")) as stream:
                 result = _plan_task_request(identity, _read_json(stream))
@@ -1463,6 +1814,7 @@ def main(argv: list[str] | None = None) -> int:
             result = {"status": review_task(
                 identity, args.task_id, args.reviewer, args.decision,
                 args.source_sha, args.feedback, reviewer_token,
+                measurements=_read_json(sys.stdin) if args.measurements else None,
             )}
         elif args.command == "task-status":
             result = task_status(repository_identity(), args.task_id)
@@ -1497,6 +1849,12 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "forget":
             forget_task(repository_identity(), args.task_id, args.owner)
             result = {"status": "forgotten", "task_id": args.task_id}
+        elif args.command == "forget-plan":
+            retired_sha256 = forget_plan(
+                repository_identity(), args.task_id, args.owner, args.expected_plan_sha256,
+            )
+            result = {"status": "forgotten", "task_id": args.task_id,
+                      "retired_plan_sha256": retired_sha256}
         else:
             identity = repository_identity()
             secret_path = _validate_secret_path(args.secret_file, identity)
@@ -1510,7 +1868,7 @@ def main(argv: list[str] | None = None) -> int:
                       "owner_secret_removed": removed, "reviewer_secret_removed": reviewer_removed}
         print(json.dumps(result, sort_keys=True))
         return 0
-    except (OrchestratorError, OSError) as exc:
+    except (ValueError, OSError) as exc:
         print(json.dumps({"status": "blocked", "reason": str(exc)}, sort_keys=True), file=sys.stderr)
         return 2
 

@@ -4,11 +4,21 @@ import tempfile
 from pathlib import Path
 import subprocess
 import json
+import hashlib
 import os
 import sys
 import unittest
+from datetime import timedelta
 
 from tools import platform_orchestrator_tasks as tasks
+
+
+PROFILE = {
+    "kind": "docs", "complexity": "simple", "components": 1, "risk": "low",
+    "regression": "low", "uncertainty": "low", "architecture": False,
+}
+LIVE = {"model": "gpt-6-luna", "effort": "low"}
+ROUTING = {"profile": PROFILE, "inventory": {"gpt-6-luna": ["low"]}}
 
 
 class OrchestratorTasksTests(unittest.TestCase):
@@ -66,8 +76,15 @@ class OrchestratorTasksTests(unittest.TestCase):
 
     def plan_request(self, plan_id: str, directions: list[dict[str, object]], agents: list[dict[str, str]]) -> dict[str, object]:
         return {
-            "task_id": plan_id, "complexity": "complex", "available_slots": len(agents),
-            "available_agents": agents, "nested_delegation": False, "directions": directions,
+            **ROUTING, "task_id": plan_id, "complexity": "complex", "available_slots": len(agents),
+            "available_agents": [{**LIVE, **agent} for agent in agents],
+            "nested_delegation": False, "directions": directions,
+        }
+
+    def simple_request(self, plan_id: str, owner: str) -> dict[str, object]:
+        return {
+            **ROUTING, "task_id": plan_id, "available_slots": 1,
+            "available_agents": [{"id": owner, "role": "executor", **LIVE}],
         }
 
     def test_plan_limits_depth_and_avoids_slot_deadlock(self) -> None:
@@ -158,16 +175,22 @@ class OrchestratorTasksTests(unittest.TestCase):
             }, configured, efforts)
 
     def test_cli_simple_plan_without_directions_admits_primary(self) -> None:
-        result = self.cli("tasks", "plan", input_value={
-            "task_id": "simple-cli", "available_slots": 1,
-            "available_agents": [{"id": "worker-one", "role": "executor"}],
-        })
+        request = self.simple_request("simple-cli", "worker-one")
+        for invalid in ({"available_agents": [{"id": "worker-one", "role": "executor"}]},
+                        {"profile": PROFILE}, {"profile": PROFILE, "inventory": {}}):
+            rejected = self.cli("tasks", "plan", input_value={
+                "task_id": "simple-cli", "available_slots": 1, "available_agents": request["available_agents"],
+                **invalid,
+            })
+            self.assertEqual(rejected.returncode, 2, rejected.stdout)
+        result = self.cli("tasks", "plan", input_value=request)
         self.assertEqual(result.returncode, 0, result.stderr)
         plan = json.loads(result.stdout)
         self.assertEqual(plan["plan_id"], "simple-cli")
         self.assertEqual([(item["id"], item["owner"]) for item in plan["admitted"]],
                          [("primary", "worker-one")])
         self.assertEqual(plan["queued"], [])
+        self.assertEqual(plan["admitted"][0]["model"], LIVE["model"])
 
     def test_overlapping_paths_and_contracts_conflict_across_branch_identity(self) -> None:
         token = tasks.claim_task(self.identity, "task-a", "agent-a", ["platform/tools/one.py"], ["api-contract"])
@@ -190,11 +213,9 @@ class OrchestratorTasksTests(unittest.TestCase):
                         for owner in ("agent-a", "agent-b")]
         for owner, secret in zip(("agent-a", "agent-b"), secret_files, strict=True):
             plan_id = f"race-{owner}"
-            tasks._plan_task_request(self.identity, {
-                "task_id": plan_id, "complexity": "complex", "available_slots": 1,
-                "available_agents": [{"id": owner, "role": "executor"}], "nested_delegation": False,
-                "directions": [{"id": "work"}],
-            })
+            tasks._plan_task_request(self.identity, self.plan_request(
+                plan_id, [{"id": "work"}], [{"id": owner, "role": "executor"}],
+            ))
             children.append(subprocess.Popen(
                 [sys.executable, str(tool), "claim", "--task-id", f"{plan_id}:work", "--plan-id", plan_id,
                  "--direction-id", "work", "--owner", owner, "--role", "executor", "--effort", "low",
@@ -257,7 +278,7 @@ class OrchestratorTasksTests(unittest.TestCase):
                            "orchestrator", reviewer_token)
 
         resumed = tasks._plan_task_request(self.identity, {
-            **request, "available_agents": [{"id": "worker-b", "role": "executor"}],
+            **request, "available_agents": [{"id": "worker-b", "role": "executor", **LIVE}],
         })
         self.assertEqual([item["id"] for item in resumed["admitted"]], ["second"])
         self.assertEqual(resumed["admitted"][0]["owner"], "worker-b")
@@ -337,8 +358,11 @@ class OrchestratorTasksTests(unittest.TestCase):
     def test_cli_process_restart_conflict_review_release_and_branch_audit(self) -> None:
         plan = self.cli("tasks", "plan", input_value={
             "task_id": "lead-flow", "complexity": "complex", "available_slots": 2,
-            "available_agents": [{"id": "/root/review_lead/review", "role": "orchestrator"},
-                                 {"id": "/root/baseline", "role": "executor"}],
+            "profile": PROFILE, "lead_profile": {**PROFILE, "complexity": "complex"},
+            "inventory": {"gpt-6-luna": ["low"], "gpt-6.3-astra": ["high"]},
+            "available_agents": [{"id": "/root/review_lead/review", "role": "orchestrator",
+                                  "model": "gpt-6.3-astra", "effort": "high"},
+                                 {"id": "/root/baseline", "role": "executor", **LIVE}],
             "nested_delegation": True, "directions": [{"id": "leaf-a"}, {"id": "leaf-b"}],
         })
         self.assertEqual(plan.returncode, 0, plan.stderr)
@@ -359,10 +383,7 @@ class OrchestratorTasksTests(unittest.TestCase):
         claimed = self.cli("tasks", *claim_args)
         self.assertEqual(claimed.returncode, 0, claimed.stderr)
 
-        keep_plan = self.cli("tasks", "plan", input_value={
-            "task_id": "keep-flow", "complexity": "simple", "available_slots": 1,
-            "available_agents": [{"id": "executor-c", "role": "executor"}],
-        })
+        keep_plan = self.cli("tasks", "plan", input_value=self.simple_request("keep-flow", "executor-c"))
         self.assertEqual(keep_plan.returncode, 0, keep_plan.stderr)
         keep_secret = Path(self.temporary.name) / "keep.secret"
         keep_reviewer = Path(self.temporary.name) / "keep.reviewer.secret"
@@ -371,10 +392,9 @@ class OrchestratorTasksTests(unittest.TestCase):
                               "--effort", "low", "--paths", "platform/tools/unrelated.py",
                               "--secret-file", str(keep_secret), "--reviewer-secret-file", str(keep_reviewer))
         self.assertEqual(keep_claim.returncode, 0, keep_claim.stderr)
-        conflict_plan = self.cli("tasks", "plan", input_value={
-            "task_id": "conflict-flow", "complexity": "complex", "available_slots": 1,
-            "available_agents": [{"id": "executor-b", "role": "executor"}], "directions": [{"id": "child"}],
-        })
+        conflict_plan = self.cli("tasks", "plan", input_value=self.plan_request(
+            "conflict-flow", [{"id": "child"}], [{"id": "executor-b", "role": "executor"}],
+        ))
         self.assertEqual(conflict_plan.returncode, 0, conflict_plan.stderr)
         first = self.cli("tasks", "claim", "--task-id", "conflict-flow:child", "--plan-id", "conflict-flow",
                          "--direction-id", "child", "--owner", "executor-b", "--role", "executor", "--effort", "low",
@@ -431,10 +451,7 @@ class OrchestratorTasksTests(unittest.TestCase):
                  "--secret-file", str(keep_secret), "--reviewer", "orchestrator",
                  "--reviewer-secret-file", str(keep_reviewer))
 
-        reopen_plan = self.cli("tasks", "plan", input_value={
-            "task_id": "resume", "complexity": "simple", "available_slots": 1,
-            "available_agents": [{"id": "same-agent", "role": "executor"}],
-        })
+        reopen_plan = self.cli("tasks", "plan", input_value=self.simple_request("resume", "same-agent"))
         self.assertEqual(reopen_plan.returncode, 0, reopen_plan.stderr)
         reopen_secret = Path(self.temporary.name) / "reopen.secret"
         reopen_reviewer = Path(self.temporary.name) / "reopen.reviewer.secret"
@@ -444,11 +461,18 @@ class OrchestratorTasksTests(unittest.TestCase):
                        "--reviewer-secret-file", str(reopen_reviewer))
         reopened_claim = self.cli("tasks", *resume_args)
         self.assertEqual(reopened_claim.returncode, 0, reopened_claim.stderr)
+        reported = self.cli("tasks", "report", "--task-id", "resume:primary", "--owner", "same-agent",
+                            "--secret-file", str(reopen_secret), input_value=self.report("blocked", "blocked"))
+        self.assertEqual(reported.returncode, 0, reported.stderr)
+        reviewed = self.cli("tasks", "review", "--task-id", "resume:primary", "--reviewer", "orchestrator",
+                            "--reviewer-secret-file", str(reopen_reviewer), "--decision", "reassign",
+                            "--source-sha", self.identity["head"], "--feedback", "Resolve missing dependency first",
+                            "--measurements", input_value={"cause": "dependency", "receipt_sha256": "c" * 64})
+        self.assertEqual(reviewed.returncode, 0, reviewed.stderr)
         self.cli("tasks", "release", "--task-id", "resume:primary", "--owner", "same-agent",
                  "--secret-file", str(reopen_secret), "--reviewer-secret-file", str(reopen_reviewer))
         reopened_plan = self.cli("tasks", "plan", input_value={
-            "task_id": "resume", "complexity": "simple", "available_slots": 1,
-            "available_agents": [{"id": "same-agent", "role": "executor"}],
+            **self.simple_request("resume", "same-agent"), "repairs": {"primary": "e" * 64},
         })
         self.assertEqual(reopened_plan.returncode, 0, reopened_plan.stderr)
         reopened_secret = Path(self.temporary.name) / "reopen-again.secret"
@@ -479,10 +503,8 @@ class OrchestratorTasksTests(unittest.TestCase):
         self.git("worktree", "add", "-b", "other-worktree", str(other_worktree), "main")
         private_dir = other_worktree / ".private"
         private_dir.mkdir(mode=0o700)
-        other_plan = self.cli("tasks", "plan", input_value={
-            "task_id": "foreign-secret", "complexity": "simple", "available_slots": 1,
-            "available_agents": [{"id": "executor", "role": "executor"}],
-        }, cwd=other_worktree)
+        other_plan = self.cli("tasks", "plan", input_value=self.simple_request("foreign-secret", "executor"),
+                              cwd=other_worktree)
         self.assertEqual(other_plan.returncode, 0, other_plan.stderr)
         foreign_owner_secret = Path(self.temporary.name) / "foreign-owner.secret"
         foreign_reviewer_secret = Path(self.temporary.name) / "foreign-reviewer.secret"
@@ -497,10 +519,7 @@ class OrchestratorTasksTests(unittest.TestCase):
         self.assertTrue(foreign_owner_secret.exists())
         self.assertTrue(foreign_reviewer_secret.exists())
 
-        conflict_plan = self.cli("tasks", "plan", input_value={
-            "task_id": "shared-path-conflict", "complexity": "simple", "available_slots": 1,
-            "available_agents": [{"id": "local-executor", "role": "executor"}],
-        })
+        conflict_plan = self.cli("tasks", "plan", input_value=self.simple_request("shared-path-conflict", "local-executor"))
         self.assertEqual(conflict_plan.returncode, 0, conflict_plan.stderr)
         shared_path_conflict = self.cli(
             "tasks", "claim", "--task-id", "shared-path-conflict:primary", "--plan-id", "shared-path-conflict",
@@ -512,10 +531,7 @@ class OrchestratorTasksTests(unittest.TestCase):
         self.assertEqual(shared_path_conflict.returncode, 2)
         self.assertIn("ownership conflict", shared_path_conflict.stderr)
 
-        secret_path_plan = self.cli("tasks", "plan", input_value={
-            "task_id": "foreign-secret-path", "complexity": "simple", "available_slots": 1,
-            "available_agents": [{"id": "local-secret-owner", "role": "executor"}],
-        })
+        secret_path_plan = self.cli("tasks", "plan", input_value=self.simple_request("foreign-secret-path", "local-secret-owner"))
         self.assertEqual(secret_path_plan.returncode, 0, secret_path_plan.stderr)
         secret_in_linked_worktree = self.cli(
             "tasks", "claim", "--task-id", "foreign-secret-path:primary", "--plan-id", "foreign-secret-path",
@@ -552,6 +568,114 @@ class OrchestratorTasksTests(unittest.TestCase):
             tasks.forget_task(self.identity, "stale", "owner-b")
         tasks.forget_task(self.identity, "stale", "owner-a")
         self.assertNotIn("stale", tasks._load_registry(tasks.registry_path(self.identity), self.identity)["tasks"])
+
+    def test_forget_plan_requires_exact_digest_and_no_active_or_unresolved_work(self) -> None:
+        request = self.plan_request(
+            "retire-plan", [{"id": "leaf"}], [{"id": "worker-a", "role": "executor"}],
+        )
+        planned = tasks._plan_task_request(self.identity, request)
+        self.assertEqual(planned["admitted"][0]["owner"], "worker-a")
+        retained = self.plan_request("retained-plan", [{"id": "leaf"}], [])
+        tasks._plan_task_request(self.identity, retained)
+        registry_path = tasks.registry_path(self.identity)
+        data = tasks._load_registry(registry_path, self.identity)
+        data["plans"]["retire-plan"].pop("coordinator")
+        tasks._write_registry(registry_path, data)
+        digest = tasks.task_status(self.identity, "retire-plan")["plan_sha256"]
+        with self.assertRaisesRegex(tasks.OrchestratorError, "has an admitted direction"):
+            tasks.forget_plan(self.identity, "retire-plan", "root", digest)
+
+        direction = planned["admitted"][0]
+        owner_token, reviewer_token = tasks.claim_planned_task(
+            self.identity, direction["task_id"], direction["owner"], direction["owner_role"],
+            direction["effort"], "retire-plan", "leaf", "orchestrator", ["README.md"], [],
+        )
+        digest = tasks.task_status(self.identity, "retire-plan")["plan_sha256"]
+        with self.assertRaisesRegex(tasks.OrchestratorError, "active claim"):
+            tasks.forget_plan(self.identity, "retire-plan", "root", digest)
+        tasks.release_task(
+            self.identity, direction["task_id"], direction["owner"], owner_token,
+            "orchestrator", reviewer_token,
+        )
+
+        digest = tasks.task_status(self.identity, "retire-plan")["plan_sha256"]
+        with self.assertRaisesRegex(tasks.OrchestratorError, "exact plan changed"):
+            tasks.forget_plan(self.identity, "retire-plan", "root", "0" * 64)
+        with self.assertRaisesRegex(tasks.OrchestratorError, "root coordinator"):
+            tasks.forget_plan(self.identity, "retire-plan", "worker-a", digest)
+        retired = tasks.forget_plan(self.identity, "retire-plan", "root", digest)
+        self.assertEqual(retired, digest)
+        data = tasks._load_registry(tasks.registry_path(self.identity), self.identity)
+        self.assertNotIn("retire-plan", data["plans"])
+        self.assertNotIn("retire-plan:leaf", data["tasks"])
+        self.assertIn("retained-plan", data["plans"])
+        self.assertIn(hashlib.sha256(b"retire-plan").hexdigest(), data["plan_tombstones"])
+        with self.assertRaisesRegex(tasks.OrchestratorError, "exact plan is unavailable"):
+            tasks.forget_plan(self.identity, "retire-plan", "root", digest)
+        with self.assertRaisesRegex(tasks.OrchestratorError, "cannot be reused"):
+            tasks._plan_task_request(self.identity, request)
+
+    def test_forget_plan_refuses_expired_unresolved_assignment(self) -> None:
+        request = self.plan_request(
+            "retire-expired", [{"id": "leaf"}], [{"id": "worker-a", "role": "executor"}],
+        )
+        tasks._plan_task_request(self.identity, request)
+        data = tasks._load_registry(tasks.registry_path(self.identity), self.identity)
+        data["plans"]["retire-expired"]["expires_at"] = tasks._timestamp(
+            tasks._utcnow() - timedelta(seconds=1)
+        )
+        tasks._write_registry(tasks.registry_path(self.identity), data)
+        digest = tasks.task_status(self.identity, "retire-expired")["plan_sha256"]
+        with self.assertRaisesRegex(tasks.OrchestratorError, "expired plans"):
+            tasks.forget_plan(self.identity, "retire-expired", "root", digest)
+        new_request = self.plan_request(
+            "after-expired", [{"id": "next"}], [{"id": "worker-a", "role": "executor"}],
+        )
+        with self.assertRaisesRegex(tasks.OrchestratorError, "expired plan cannot be retired"):
+            tasks._plan_task_request(self.identity, new_request)
+        self.assertIn(
+            "retire-expired",
+            tasks._load_registry(tasks.registry_path(self.identity), self.identity)["plans"],
+        )
+
+    def test_forget_plan_prunes_expired_tombstones_and_fails_closed_at_live_limit(self) -> None:
+        request = self.plan_request("retire-tombstone", [{"id": "leaf"}], [])
+        tasks._plan_task_request(self.identity, request)
+        path = tasks.registry_path(self.identity)
+        data = tasks._load_registry(path, self.identity)
+        now = tasks._utcnow()
+        data["plan_tombstones"] = {
+            hashlib.sha256(f"expired-{index}".encode()).hexdigest(): tasks._timestamp(
+                now - timedelta(seconds=1)
+            )
+            for index in range(tasks.MAX_PLAN_TOMBSTONES - 1)
+        }
+        data["plan_tombstones"][hashlib.sha256(b"live-tombstone").hexdigest()] = tasks._timestamp(
+            now + timedelta(days=1)
+        )
+        tasks._write_registry(path, data)
+        digest = tasks.task_status(self.identity, "retire-tombstone")["plan_sha256"]
+        tasks.forget_plan(self.identity, "retire-tombstone", "root", digest)
+        data = tasks._load_registry(path, self.identity)
+        self.assertEqual(len(data["plan_tombstones"]), 2)
+        self.assertIn(hashlib.sha256(b"live-tombstone").hexdigest(), data["plan_tombstones"])
+
+        request = self.plan_request("preserve-at-limit", [{"id": "leaf"}], [])
+        tasks._plan_task_request(self.identity, request)
+        data = tasks._load_registry(path, self.identity)
+        data["plan_tombstones"] = {
+            hashlib.sha256(f"live-{index}".encode()).hexdigest(): tasks._timestamp(
+                tasks._utcnow() + timedelta(days=1)
+            )
+            for index in range(tasks.MAX_PLAN_TOMBSTONES)
+        }
+        tasks._write_registry(path, data)
+        digest = tasks.task_status(self.identity, "preserve-at-limit")["plan_sha256"]
+        with self.assertRaisesRegex(tasks.OrchestratorError, "tombstone limit"):
+            tasks.forget_plan(self.identity, "preserve-at-limit", "root", digest)
+        after = tasks._load_registry(path, self.identity)
+        self.assertIn("preserve-at-limit", after["plans"])
+        self.assertEqual(len(after["plan_tombstones"]), tasks.MAX_PLAN_TOMBSTONES)
 
     def test_contract_hook_is_available(self) -> None:
         self.assertEqual(tasks.check_contracts(Path(__file__).resolve().parents[2]), [])

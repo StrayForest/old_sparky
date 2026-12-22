@@ -2,8 +2,6 @@
 
 [agents]
 enabled = true
-default_subagent_model = "gpt-6-luna"
-default_subagent_reasoning_effort = "low"
 
 [agents.orchestrator]
 description = "Plans a task, assigns independent work, reviews evidence, and returns one concise result."

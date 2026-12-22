@@ -21,7 +21,9 @@ material byte saving without violating CPU/queue/R2 budgets.
 ## Rationale
 
 WebP has broad browser support and keeps one predictable output pipeline.
-Pillow 12.3.0 is pinned and must receive security updates; native decoders run
-inside a concurrency-one worker with task time/memory bounds.
+Keep Pillow security updates in sync across the
+[runtime lock](../../requirements-platform.lock.txt) and
+[CI lock](../../requirements-ci.lock.txt). Native decoders run inside a
+concurrency-one worker with task time and memory limits.
 
 Reference: [Pillow security guidance](https://pillow.readthedocs.io/en/latest/reference/security.html).
