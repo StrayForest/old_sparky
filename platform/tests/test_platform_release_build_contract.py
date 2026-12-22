@@ -10229,6 +10229,46 @@ cleanup
             attempt = "2"
             target_sha = "a" * 40
             raw_digest = "c" * 64
+            attempt_parser = re.search(
+                r"""^/usr/bin/python3 - "\$attempt_metadata" [^\n]+<<'PY'\n(.*?)\nPY$""",
+                deploy,
+                re.MULTILINE | re.DOTALL,
+            )
+            self.assertIsNotNone(attempt_parser)
+            attempt_path = Path(temporary) / "attempt.json"
+            repository = "StrayForest/old_sparky"
+            attempt_payload = {
+                "id": int(run_id), "run_attempt": int(attempt), "head_sha": target_sha,
+                "head_branch": "dev", "event": "workflow_dispatch",
+                "repository": {"full_name": repository},
+                "head_commit": {"message": "Проверка релиза"},
+            }
+
+            def validate_attempt(raw: bytes) -> subprocess.CompletedProcess[str]:
+                attempt_path.write_bytes(raw)
+                return subprocess.run(
+                    [sys.executable, "-I", "-B", "-c", attempt_parser.group(1),
+                     str(attempt_path), run_id, attempt, target_sha, repository],
+                    capture_output=True, text=True, check=False, timeout=10,
+                )
+
+            encoded = json.dumps(attempt_payload, ensure_ascii=False).encode("utf-8")
+            accepted = validate_attempt(encoded)
+            self.assertEqual(accepted.returncode, 0, accepted.stderr)
+            invalid = validate_attempt(encoded.replace("П".encode("utf-8"), b"\xff"))
+            self.assertNotEqual(invalid.returncode, 0)
+            self.assertIn("attempt metadata is invalid", invalid.stderr)
+            for key, value in (
+                ("id", 1), ("run_attempt", 3), ("head_sha", "b" * 40),
+                ("head_branch", "other"), ("event", "push"),
+                ("repository", {"full_name": "other/repo"}),
+            ):
+                with self.subTest(field=key):
+                    changed = json.dumps({**attempt_payload, key: value}, ensure_ascii=False)
+                    rejected = validate_attempt(changed.encode("utf-8"))
+                    self.assertNotEqual(rejected.returncode, 0)
+                    self.assertIn("workflow attempt is not exact", rejected.stderr)
+
             self.assertEqual(
                 input_guard_main(
                     [

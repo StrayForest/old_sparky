@@ -1851,10 +1851,18 @@ class CandidateAcceptanceReceiptTests(unittest.TestCase):
                 metadata.write_text(json.dumps({"digest": expected}), encoding="ascii")
                 self.assertEqual(normalize(raw_digest, metadata, slot), expected)
                 self.assertEqual(normalize(expected, metadata, slot), expected)
+                encoded = json.dumps(
+                    {"digest": expected, "description": "Проверка"}, ensure_ascii=False,
+                ).encode("utf-8")
+                metadata.write_bytes(encoded)
+                self.assertEqual(normalize(raw_digest, metadata, slot), expected)
                 wrong = next(value[0] for other_slot, value in observed.items() if other_slot != slot)
                 for bad in ("", raw_digest.upper(), f"sha256:sha256:{raw_digest}", "g" * 64, wrong):
                     with self.subTest(slot=slot, bad=bad), self.assertRaises(SystemExit):
                         normalize(bad, metadata, slot)
+                metadata.write_bytes(encoded.replace("П".encode("utf-8"), b"\xff"))
+                with self.assertRaisesRegex(SystemExit, "receipt artifact metadata is unavailable"):
+                    normalize(raw_digest, metadata, slot)
 
     def test_runtime_deploy_binds_target_and_baseline_archive_slots_separately(self) -> None:
         target_sha = "a" * 40

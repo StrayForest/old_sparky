@@ -6643,8 +6643,11 @@ jobs:
           from pathlib import Path
 
           path, run_id, attempt, target_sha, repository = sys.argv[1:]
-          payload = json.loads(Path(path).read_text(encoding="ascii"))
-          repo = payload.get("repository")
+          try:
+              payload = json.loads(Path(path).read_text(encoding="utf-8"))
+          except (OSError, UnicodeError, json.JSONDecodeError):
+              raise SystemExit("host-tools production workflow attempt metadata is invalid") from None
+          repo = payload.get("repository") if isinstance(payload, dict) else None
           if (
               not isinstance(payload, dict)
               or type(payload.get("id")) is not int
@@ -7112,7 +7115,7 @@ jobs:
                   raise SystemExit(f"{label} receipt artifact digest is malformed")
               canonical = f"sha256:{match.group(1)}"
               try:
-                  metadata = json.loads(Path(metadata_path).read_text(encoding="ascii"))
+                  metadata = json.loads(Path(metadata_path).read_text(encoding="utf-8"))
               except (OSError, UnicodeError, json.JSONDecodeError):
                   raise SystemExit(f"{label} receipt artifact metadata is unavailable") from None
               if not isinstance(metadata, dict) or metadata.get("digest") != canonical:

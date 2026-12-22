@@ -135,7 +135,7 @@ to `dev`. The chain is:
    members; see the host-tools ADR). Exact-P preflight verifies artifact and
    generation; dispatchers use `/usr/bin/python3.12 -I -B`.
    Host bundle/source bind to `HOST_TOOLS_SHA`; app artifact, provenance,
-   migration and receipt bind to `TARGET_SHA`. API artifact ID/name/run/source/digest and downloaded size are cross-checked by bounded canonical verification. An artifact-list `workflow_run.run_attempt` may be absent or null; exact name, run ID and head SHA remain required, any non-null attempt must match, and the source attempt is independently resolved from GitHub's authoritative attempt endpoint.
+   migration and receipt bind to `TARGET_SHA`. Read GitHub attempt and artifact metadata as strict UTF-8 JSON. Commit messages may contain Unicode. Reject malformed responses before upload and preserve the canonical ASCII encoding of local handoffs and receipts. Use bounded canonical verification for API artifact ID/name/run/source/digest and downloaded size. An artifact-list `workflow_run.run_attempt` may be absent or null. Require exact name, run ID and head SHA, match any non-null attempt and verify the source attempt independently through GitHub's attempt endpoint.
    If the shared installed-generation verifier reports a nonzero SSH check,
    retain its closed `HOST_TOOLS_VERIFY schema=1 status=failed` line. Its
    `stage` identifies the fixed check (`host_identity`, `generation_presence`,
