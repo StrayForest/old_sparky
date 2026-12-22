@@ -29,7 +29,7 @@
       {"name": "registration_close", "logical_actions": 20, "target_logical_actions_per_second": 10, "method": "PATCH", "status": 200},
       {"name": "ready_start", "logical_actions": 20, "target_logical_actions_per_second": 10, "method": "POST", "status": 201},
       {"name": "ready_deadline", "logical_actions": 20, "target_logical_actions_per_second": 40, "method": "GET", "status": 200},
-      {"name": "ready_vote", "logical_actions": 10000, "target_logical_actions_per_second": 70, "method": "POST", "status": 200},
+      {"name": "ready_vote", "logical_actions": 10000, "target_logical_actions_per_second": 30, "method": "POST", "status": 200},
       {"name": "ready_close", "logical_actions": 20, "target_logical_actions_per_second": 10, "method": "POST", "status": 200},
       {"name": "captain_start", "logical_actions": 20, "target_logical_actions_per_second": 10, "method": "POST", "status": 201},
       {"name": "assignment_queue", "logical_actions": 20, "target_logical_actions_per_second": 10, "method": "POST", "status": 202},

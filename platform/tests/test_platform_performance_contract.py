@@ -134,7 +134,20 @@ class PerformanceProfileContractTests(unittest.TestCase):
         self.assertEqual(lifecycle["mode"], "external-tournament-lifecycle")
         self.assertEqual(lifecycle["portfolio"]["cadence"], "on-demand")
         self.assertEqual(lifecycle["traffic"]["concurrency"], 32)
-        self.assertEqual(sum(p["logical_actions"] for p in lifecycle["traffic"]["phases"]), 64120)
+        phases = lifecycle["traffic"]["phases"]
+        self.assertEqual(len(phases), 36)
+        self.assertEqual(sum(p["logical_actions"] for p in phases), 64120)
+        self.assertEqual((phases[4]["name"], phases[4]["logical_actions"],
+                          phases[4]["target_logical_actions_per_second"]), ("ready_vote", 10_000, 30))
+        self.assertLess(10_000 / 30 + 120, 600)
+        # Allow the full 600 s polling deadline within the reviewed scenario limit.
+        nonpoll = sum(p["logical_actions"] / p["target_logical_actions_per_second"]
+                      for p in phases if p["name"] != "assignment_poll")
+        self.assertLess(nonpoll + 600, lifecycle["portfolio"]["request_budget"]["max_duration_seconds"])
+        previous = deepcopy(lifecycle)
+        previous["traffic"]["phases"][4]["target_logical_actions_per_second"] = 70
+        with self.assertRaises(LoadProfileError):
+            validate_profile(previous)
         for field in ("mode", "profile_id"):
             with self.assertRaises(LoadProfileError):
                 validate_profile(dict(lifecycle, **{field: "read-mix" if field == "mode" else "new-id-v1"}))

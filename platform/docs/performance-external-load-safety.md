@@ -71,6 +71,23 @@ The encrypted manifest carries the invite codes. The public descriptor
 binds its digest and counts. Pass only that digest and the positive attempt
 as extra lifecycle identity fields across the worker boundary.
 
+Pace 10,000 votes at 30/s across all 20 tournaments. Allow about 334 seconds
+for voting in the 600-second Ready Check window. The client reserves 120
+seconds before the earliest observed close and stops if the remaining time
+cannot cover the planned vote stream. Keep the 3,600-second scenario limit
+and the 600-second assignment polling deadline. Stop on the first observed
+rejection, including admission shedding. Never replay a mutation.
+
+For a failed phase, inspect `lifecycle_failure` in the candidate
+`external-load.json` from the one-day Actions artifact
+`platform-production-external-load-client-<run>-<attempt>` if available.
+Check the phase, reason, status (zero for transport failure), total and
+phase submission and validation counts. `ready_admission` identifies the
+specific overload response from Ready Check. `unobserved` counts submitted
+work without a processed outcome, including possibly cancelled work.
+These counters cannot establish database state or authorize a pass. Keep
+them out of public evidence. Missing diagnostics leave the cause unknown.
+
 After worker containment, signal the supervisor even if scoring or report
 validation failed. If both client jobs were skipped, an authenticated
 ready fixture can also be stopped. A terminal setup failure before handoff

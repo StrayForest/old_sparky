@@ -47,7 +47,7 @@ FIXTURE_MARKER_RE = re.compile(r"^preprod[0-9]{12}[0-9a-f]{4}$")
 ALLOWED_MODES = {"ready-vote", "read-mix", "page-load", "tournament-lifecycle", lifecycle.MODE}
 # This one reviewed mutation profile is a closed protocol, including the
 # methods, rate limits, order, per-phase status codes and resource budgets.
-LIFECYCLE_DIGEST = "f25772dc9a06734bba77a740466cc7f277134a85e91840fe22d7f79b0cb2fbf9"
+LIFECYCLE_DIGEST = "7e34d3b5b51e4b0a4c3105360131542f4fcdfc993e041203d5ad2c11037bd023"
 ALLOWED_CATEGORIES = {"load", "stress", "spike", "soak", "capacity"}
 ALLOWED_PORTFOLIO_CLASSES = {"default", "diagnostic", "historical"}
 ALLOWED_PORTFOLIO_STATUSES = {"active", "deprecated", "replacement-needed"}
@@ -1585,6 +1585,15 @@ def _write_failed_report(
         "partial_work": bool(partial_work),
         "inflight_unknown": bool(inflight_unknown),
     }
+    if payload["profile_digest"] == LIFECYCLE_DIGEST:
+        if __package__:
+            from .platform_external_tournament_lifecycle import LifecycleFailure
+        else:
+            from platform_external_tournament_lifecycle import LifecycleFailure
+        if type(error) is LifecycleFailure:
+            inventory = error.inventory(profile["traffic"]["phases"])
+            if inventory is not None:
+                payload["lifecycle_failure"] = inventory
     if runtime_budget is not None:
         payload["runtime_budget"] = dict(runtime_budget)
     report_path.write_text(
@@ -2174,9 +2183,10 @@ def run_profile_worker(
         )
         if progress_checkpoint is not None:
             try:
-                # Returning from run_load means all measured futures drained.
-                # A timeout or worker kill skips this line and stays unknown.
-                progress_checkpoint.emit("teardown", inflight_unknown=False)
+                # Draining the executor cannot settle a failed mutation on the server.
+                progress_checkpoint.emit(
+                    "teardown", inflight_unknown=(report is None and profile["mode"] == lifecycle.MODE),
+                )
             except (OSError, TypeError, ValueError):
                 progress_checkpoint = None
     except LoadRuntimeBudgetExceeded as exc:
@@ -2600,7 +2610,8 @@ def _closed_pending_report(profile: Mapping[str, Any], report: Any, isolation: A
         return False
     if profile.get("mode") == lifecycle.MODE:
         return (
-            "origin_observability" not in report and acceptance.get("contract_ok") is True
+            "origin_observability" not in report and "lifecycle_failure" not in report
+            and acceptance.get("contract_ok") is True
             and "worker_failure" not in report and supervisor.get("signal") is None
             and _report_binding(profile, report)["complete"]
             and _canonical_value_matches(acceptance, _lifecycle_acceptance(profile, report))

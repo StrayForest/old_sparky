@@ -360,6 +360,7 @@ class ExternalLoadPendingOriginPipelineTests(unittest.TestCase):
             self.assertTrue(binding["complete"], binding)
             self.assertTrue(platform_load._closed_pending_report(profile, report, PID_NAMESPACE_ISOLATION))
             for invalid in (
+                dict(report, lifecycle_failure={}),
                 dict(report, external_run_attempt="2"), dict(report, fixture_manifest_sha256="e"*64),
                 dict(report, namespace_closed=False), dict(report, assignment_polls=[0, 3] + [1]*18),
                 dict(report, phase_windows=list(reversed(windows))), dict(report, phases=phases | {"unexpected": {}}),
@@ -389,6 +390,32 @@ class ExternalLoadPendingOriginPipelineTests(unittest.TestCase):
                 self.assertEqual(evaluate(), 3)
                 observer["binding"]["external_run_id"] = "124"
                 self.assertEqual(evaluate(), 1)
+
+            from tools.platform_evidence_sanitizer import project_public_artifact
+            from tools.platform_external_tournament_lifecycle import LifecycleFailure
+
+            failure = LifecycleFailure(SimpleNamespace(
+                phases=dict(list(phases.items())[:4]), total=SimpleNamespace(raw=SimpleNamespace(requests=10_261)),
+                dispatched=10_264, failure=(503, "ready_admission"),
+            ))
+            with patch("tools.platform_external_tournament_lifecycle.run_lifecycle", side_effect=failure):
+                self.assertEqual(platform_load.run_profile_worker(profile, manifest, path, runtime_config=runtime), 1)
+            child = json.loads(path.read_text())
+            child.update({"worker_report_schema": WORKER_REPORT_SCHEMA, "worker_exit_code": 1, "report_complete": True})
+            failed = platform_load_runtime._close_reaped_worker_report(child, returncode=1)
+            self.assertEqual(failed["lifecycle_failure"], {
+                "phase": "ready_vote", "reason": "ready_admission", "status": 503, "submitted": 10_264,
+                "validated": 10_261, "phase_submitted": 204, "phase_validated": 201, "unobserved": 2,
+            })
+            for field in ("partial_work", "inflight_unknown"):
+                self.assertIs(failed[field], True)
+            for field in ("passed", "authoritative", "dispatchable"):
+                self.assertIs(failed[field], False)
+            self.assertFalse(platform_load._closed_pending_report(profile, failed, PID_NAMESPACE_ISOLATION))
+            self.assertNotIn("lifecycle_failure", project_public_artifact("external_load", failed))
+            for field, invalid in (("reason", "private"), ("status", True), ("index", -1), ("submitted", 65_001)):
+                with patch.object(failure, field, invalid):
+                    self.assertIsNone(failure.inventory(profile["traffic"]["phases"]))
 
     def test_all_authored_profiles_have_closed_budget_builder_contracts(self) -> None:
         profiles = platform_load.load_profiles()

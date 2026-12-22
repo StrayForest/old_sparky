@@ -412,8 +412,41 @@ class ExternalLoadTests(unittest.TestCase):
         self.assertEqual([event.polls for event in polling.tournaments], [2] + [1] * 19)
         self.assertGreaterEqual(starts[1] - starts[0], 5)
         self.assertEqual(polling.dispatched, 21)
+        vote = platform_load.get_profile("tournament-lifecycle-10k-v1")["traffic"]["phases"][4]
+        for event in run.tournaments:
+            event.ready_deadline = time.monotonic() + 453
         with self.assertRaises(ValueError):
-            run._phase(Mock(), {"name": "ready_vote", "logical_actions": 10000, "target_logical_actions_per_second": 70})
+            run._phase(Mock(), vote)
+        # One real scheduled mutation, followed by immediate abort. Include a
+        # plausible-looking body that must never cross the diagnostic boundary.
+        rejected = b'{"code":"READY_VOTE_OVERLOADED","retryable":true,"retry_after_ms":250}'
+        for reply, reason, status in (
+            (client.TransportResponse(503, "", {}, rejected, "1.1", False, {}), "ready_admission", 503),
+            (client.TransportResponse(503, "", {}, rejected[:-1] + b',"id":"private"}', "1.1", False, {}),
+             "http_status", 503),
+            (client.TransportResponse(200, "", {}, b'{"id":"private"}', "1.1", False, {}), "response_contract", 200),
+            (TimeoutError("private"), "transport", 0),
+        ):
+            voting = client.Lifecycle(manifest, actors, runtime_budget=LoadRuntimeBudget(3600), concurrency=1,
+                                      timeout=30, max_http_attempts=65000, progress_callback=None)
+            for event in voting.tournaments:
+                event.ready_id, event.ready_deadline = 7, time.monotonic() + 600
+            with (
+                self.subTest(reason=reason), patch.object(client, "Lifecycle", return_value=voting),
+                patch.object(client, "HTTP11KeepAliveClient") as transport,
+            ):
+                transport.return_value.last_timing = {}
+                transport.return_value.request.side_effect = [reply]
+                with self.assertRaises(client.LifecycleFailure) as caught:
+                    client.run_lifecycle(
+                        manifest=manifest, users=actors, phase_plan=[vote], runtime_budget=voting.budget,
+                        concurrency=1, timeout=30, max_http_attempts=65000, progress_callback=None,
+                    )
+                transport.return_value.request.assert_called_once()
+                self.assertEqual(caught.exception.inventory([vote]), {
+                    "phase": "ready_vote", "reason": reason, "status": status,
+                    "submitted": 1, "validated": 0, "phase_submitted": 1, "phase_validated": 0, "unobserved": 0,
+                })
 
     def test_read_mix_workspace_projection_retains_only_ready_state_and_clock(self) -> None:
         body = json.dumps(

@@ -128,8 +128,12 @@ quiet window. The fixture creates 10,000 synthetic accounts via SQL and
 A GitHub-hosted client drives tournament registration through completion
 over HTTPS. The [profile](profiles/tournament-lifecycle-10k-v1.json) caps the
 client at 32 concurrent operations, 3,600 seconds and 65,000 HTTP attempts.
-Its ordered phases use at most 64,120 attempts, including up to 120 distinct
-assignment polls per tournament. No HTTP operation is retried. The disposable
+The 36 ordered phases use at most 64,120 attempts, including up to 120
+distinct assignment polls per tournament. Ready Check votes target 30/s
+across all cohorts. Compare runs by source SHA, canonical profile digest
+and vote rate. The same v1 selector also identifies earlier 70/s lifecycle
+runs with a different digest. The separate `ready-vote-transport-pair-v1`
+stress comparison stays at 70/s. No HTTP operation is retried. The disposable
 [isolated lifecycle](../docs/isolated-tournament-load.md) remains independent.
 
 ## Current 11-profile production matrix

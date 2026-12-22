@@ -230,6 +230,59 @@ class Measurements:
         return {"raw_http": self.raw.summary(), "logical": self.logical.summary()}
 
 
+def _rejection_reason(name: str, expected: int, response: TransportResponse | None) -> str:
+    if response is None:
+        return "transport"
+    if response.status == expected:
+        return "deadline"
+    if name == "ready_vote" and response.status == 503:
+        try:
+            body = contract.closed_json(response.body)
+        except (ValueError, RecursionError):
+            return "http_status"
+        if (
+            set(body) == {"code", "retryable", "retry_after_ms"}
+            and body["code"] == "READY_VOTE_OVERLOADED" and body["retryable"] is True
+            and type(body["retry_after_ms"]) is int and body["retry_after_ms"] in (250, 350)
+        ):
+            return "ready_admission"
+    return "http_status"
+
+
+class LifecycleFailure(load.ExternalLoadError):
+    """Only scheduler counts and a closed classification cross the worker boundary."""
+
+    def __init__(self, scenario: Lifecycle):
+        super().__init__("tournament lifecycle contract failed")
+        self.index = len(scenario.phases)
+        self.prior = sum(phase["completed_actions"] for phase in scenario.phases.values())
+        self.validated = scenario.total.raw.requests
+        self.submitted = scenario.dispatched
+        self.status, self.reason = scenario.failure
+
+    def inventory(self, phases: list[dict[str, Any]]) -> dict[str, Any] | None:
+        if (
+            not all(type(n) is int for n in (self.index, self.prior, self.validated, self.submitted))
+            or not 0 <= self.index < len(phases)
+            or not 0 <= self.prior <= self.validated <= self.submitted <= 65_000
+            or self.submitted - self.prior > phases[self.index]["logical_actions"]
+            or type(self.reason) is not str
+            or self.reason not in {"phase_contract", "response_contract", "transport", "deadline",
+                                   "ready_admission", "http_status"}
+            or (self.status is not None and (
+                type(self.status) is not int or not (self.status == 0 or 100 <= self.status <= 599)
+                or self.validated >= self.submitted
+            ))
+        ):
+            return None
+        return {
+            "phase": phases[self.index]["name"], "reason": self.reason, "status": self.status,
+            "submitted": self.submitted, "validated": self.validated,
+            "phase_submitted": self.submitted - self.prior, "phase_validated": self.validated - self.prior,
+            "unobserved": self.submitted - self.validated - int(self.status is not None),
+        }
+
+
 class Lifecycle:
     def __init__(
         self, manifest: dict[str, Any], users: list[Actor], *, runtime_budget: load.LoadRuntimeBudget,
@@ -248,6 +301,7 @@ class Lifecycle:
         self.progress = progress_callback
         self.total = Measurements()
         self.dispatched = 0
+        self.failure: tuple[int | None, str] = (None, "phase_contract")
         self.local = threading.local()
         self.clients: list[HTTP11KeepAliveClient] = []
         self.phases: dict[str, Any] = {}
@@ -374,7 +428,10 @@ class Lifecycle:
                 action, response = future.result()
                 if self.progress:
                     self.progress("http", action)
-                require(action.final.ok and response is not None)
+                if not action.final.ok or response is None:
+                    self.failure = action.final.status, _rejection_reason(name, phase["status"], response)
+                    raise ValueError("unexpected lifecycle response")
+                self.failure = action.final.status, "response_contract"
                 if phase["status"] == 304:
                     require(not response.body)
                     data = {}
@@ -384,6 +441,7 @@ class Lifecycle:
                                    action.started_at_monotonic)
                 measured.add(action)
                 self.total.add(action)
+                self.failure = None, "phase_contract"
 
         for wave, batch in self._batches(name):
             for tournament, actor in batch:
@@ -399,9 +457,9 @@ class Lifecycle:
                 require(enqueued < self.deadline)
                 # No catch-up bursts after a slow operation or a full executor.
                 self.next_time = enqueued + 1 / rate
+                future = executor.submit(self._send, phase, actor, path, body, etag, scheduled, enqueued)
                 offered += 1
                 self.dispatched += 1
-                future = executor.submit(self._send, phase, actor, path, body, etag, scheduled, enqueued)
                 pending[future] = tournament, actor, wave
             while pending:
                 collect(block=True)
@@ -474,11 +532,15 @@ def run_lifecycle(
     max_http_attempts: int, progress_callback: Callable[[str, Any], None] | None,
     **_: Any,
 ) -> dict[str, Any]:
+    scenario = None
     try:
         require(runtime_budget is not None and manifest["purpose"] == contract.PURPOSE)
-        return Lifecycle(
+        scenario = Lifecycle(
             manifest, users, runtime_budget=runtime_budget, concurrency=concurrency,
             timeout=timeout, max_http_attempts=max_http_attempts, progress_callback=progress_callback,
-        ).run(phase_plan)
+        )
+        return scenario.run(phase_plan)
     except (ValueError, KeyError, TypeError, IndexError, OSError, RecursionError, OverflowError) as exc:
+        if scenario is not None:
+            raise LifecycleFailure(scenario) from exc
         raise load.ExternalLoadError("tournament lifecycle contract failed") from exc
