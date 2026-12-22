@@ -11,6 +11,8 @@ from unittest.mock import AsyncMock, Mock, patch
 from fastapi import HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from sqlalchemy.dialects import postgresql
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import make_transient_to_detached
 
 from apps.platform_api.app.api.routes import profiles, tournaments
 from apps.platform_api.app.services import deadlock_automation, player_commitments, tournament_workflow
@@ -35,6 +37,8 @@ from python_packages.platform_infra.models import (
     TournamentDeadlockReadyVoteCountShard,
     TournamentMatch,
     TournamentParticipant,
+    User,
+    UserSession,
 )
 from tests.platform_async_case import PlatformIsolatedAsyncioTestCase
 
@@ -567,25 +571,64 @@ class PersistenceConcurrencyRemediationTests(PlatformIsolatedAsyncioTestCase):
         self.assertIsNone(result)
 
     async def test_auth_touch_uses_isolated_session_transaction(self) -> None:
-        touch_session = Mock()
-        touch_session.execute = AsyncMock(return_value=SimpleNamespace(rowcount=1))
-        touch_session.commit = AsyncMock()
-        factory = Mock(return_value=_AsyncContext(touch_session))
-        auth_session = SimpleNamespace(
-            now=datetime(2026, 8, 23, 12, 0, tzinfo=UTC),
-            session=SimpleNamespace(
-                id="session",
-                last_seen_at=datetime(2026, 8, 23, 11, 0, tzinfo=UTC),
-            ),
+        settings = SimpleNamespace(
+            platform_environment="test",
+            platform_email_verification_required=True,
+            platform_session_cookie_name="platform_session",
+            platform_session_touch_interval_seconds=300,
         )
-        settings = SimpleNamespace(platform_session_touch_interval_seconds=300)
-        with (
-            patch.object(security, "get_settings", return_value=settings),
-            patch.object(security, "session_factory", return_value=factory),
+        request = SimpleNamespace(cookies={"platform_session": "token"})
+        for route in (
+            tournaments.get_deadlock_ready_check_state,
+            tournaments.get_tournament_scoped_profile,
+            tournaments.start_deadlock_ready_check,
         ):
-            await security._touch_authenticated_session(auth_session)
-        touch_session.commit.assert_awaited_once()
-        self.assertEqual(auth_session.session.last_seen_at, auth_session.now)
+            read_only = route is not tournaments.start_deadlock_ready_check
+            authenticate = inspect.signature(route).parameters["auth_session"].default.dependency
+            for stale in (True, False):
+                with self.subTest(route=route.__name__, stale=stale):
+                    last_seen = datetime(2020, 1, 1, tzinfo=UTC) if stale else datetime.now(UTC)
+                    session = UserSession(id="session", last_seen_at=last_seen)
+                    user = User(id="viewer", status="active")
+                    # Attach loaded rows to a real, unbound session so close()
+                    # must detach them and keep the loaded attributes usable.
+                    db = AsyncSession()
+                    self.addAsyncCleanup(db.close)
+                    for row in (session, user):
+                        make_transient_to_detached(row)
+                        db.add(row)
+                    rows = SimpleNamespace(all=lambda: [(session, user, "admin")])
+                    touch = Mock(
+                        execute=AsyncMock(return_value=SimpleNamespace(rowcount=1)),
+                        commit=AsyncMock(),
+                    )
+
+                    def open_touch():
+                        # A one-slot pool cannot serve a second checkout while
+                        # the read still owns its membership/auth connection.
+                        self.assertEqual(db.in_transaction(), not read_only)
+                        return _AsyncContext(touch)
+
+                    def remember(_digest, auth):
+                        if stale:
+                            touch.commit.assert_awaited_once()
+                        self.assertEqual(auth.session.last_seen_at, auth.now if stale else last_seen)
+
+                    with (
+                        patch.object(db, "execute", AsyncMock(return_value=rows)),
+                        patch.object(security, "get_settings", return_value=settings),
+                        patch.object(security, "session_factory", return_value=open_touch) as factory,
+                        patch.object(
+                            security, "remember_authenticated_session", side_effect=remember
+                        ) as cache,
+                    ):
+                        auth = await authenticate(request, db)
+                    cache.assert_called_once()
+                    self.assertEqual(auth.user.id, "viewer")
+                    self.assertEqual(auth.role_slugs, frozenset({"admin"}))
+                    self.assertEqual(factory.call_count, int(stale))
+                    self.assertEqual(db.in_transaction(), not read_only)
+                    self.assertEqual(session in db, not read_only)
 
     async def test_profile_owner_lock_uses_for_update_query(self) -> None:
         db_session = Mock()

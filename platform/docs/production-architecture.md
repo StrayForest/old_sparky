@@ -2,7 +2,7 @@
 
 - Status: Active reference
 - Owner: Platform maintainers
-- Last reviewed: 2026-12-20
+- Last reviewed: 2026-12-22
 
 ## Invariants
 
@@ -105,11 +105,13 @@ disposable synthetic fixture, not production latency SLOs. Re-run them against
 production-sized data before changing index or projection strategy.
 
 The platform connects directly to PostgreSQL with explicit API and worker pool
-limits within the ordinary connection budget. High-volume
-optional-authenticated reads validate the session in their request transaction
-but do not perform a second
-`last_seen_at` write transaction; that metadata is not an authorization
-decision and must not double the connection demand of a read burst.
+limits within the ordinary connection budget. Reads with optional authentication
+validate the session in their request transaction and skip `last_seen_at` writes.
+Ready Check state and tournament profile GETs require authentication. After
+membership and role checks, they release the request connection before the
+conditional `last_seen_at` transaction. Ready Check then reacquires a connection
+for its preflight. Profile cache misses can load access and profile data without
+holding a second connection. Mutation handlers retain their transaction locks.
 
 The authenticated SSR bootstrap path is intentionally smaller than the full
 `/users/me` account snapshot. `GET /api/v1/auth/bootstrap` returns the

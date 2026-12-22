@@ -21,7 +21,7 @@ from python_packages.platform_infra.auth_lifecycle import (
 )
 from python_packages.platform_infra.config import PlatformSettings, get_settings
 from python_packages.platform_infra.csrf import clear_csrf_cookie
-from python_packages.platform_infra.db import get_db_session, session_factory
+from python_packages.platform_infra.db import get_db_session, release_db_connection, session_factory
 from python_packages.platform_infra.models import Role, User, UserRole, UserSession
 from python_packages.platform_infra.performance import (
     measure_auth_bootstrap_stage,
@@ -538,6 +538,7 @@ async def _get_authenticated_session(
     *,
     load_roles: bool,
     touch_session: bool,
+    release_read_connection: bool = False,
 ) -> AuthenticatedSession:
     settings = get_settings()
     token = request.cookies.get(settings.platform_session_cookie_name)
@@ -593,6 +594,10 @@ async def _get_authenticated_session(
         else frozenset()
     )
     auth_session = AuthenticatedSession(user=user, session=user_session, role_slugs=roles, now=now)
+    if release_read_connection:
+        # These reads only need the loaded identity and roles. Return their
+        # connection before the isolated touch or a cold profile cache fill.
+        await release_db_connection(db_session)
     if touch_session:
         await _touch_authenticated_session(auth_session)
     # The vote-only path deliberately does not load roles. Never let that
@@ -613,6 +618,21 @@ async def get_authenticated_session(
         db_session,
         load_roles=True,
         touch_session=True,
+    )
+
+
+async def get_authenticated_session_for_tournament_read(
+    request: Request,
+    db_session: AsyncSession = Depends(get_db_session),
+) -> AuthenticatedSession:
+    """Detach after read-only membership checks, never inside a mutation."""
+
+    return await _get_authenticated_session(
+        request,
+        db_session,
+        load_roles=True,
+        touch_session=True,
+        release_read_connection=True,
     )
 
 
