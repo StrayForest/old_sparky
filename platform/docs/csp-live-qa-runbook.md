@@ -103,7 +103,7 @@ ownership and report limiter are in the [security runbook](security-runbook.md).
 
 ## Automatic post-deployment QA and explicit diagnostics
 
-After every successful normal app deployment, the separate handoff authorizes Public QA, authenticated UserQA and cleanup for that exact deployment. It covers `mode=deploy` and app-bearing `mode=baseline-reconcile`; production must publish the exact actual-deployment receipt plus nonempty artifact ID/digest, receipt SHA-256, mode, source SHA and release slug. The secret-free handoff checks all six outputs against exact artifact metadata and the canonical receipt before dispatch; an app-bearing reconcile without that receipt earns no automatic QA credit.
+After a successful `mode=deploy` or app-bearing `mode=baseline-reconcile`, the separate handoff authorizes Public QA, authenticated UserQA and cleanup for that exact deployment. Require the validated actual-deployment receipt and four nonempty production job outputs covering artifact ID, artifact digest, receipt SHA-256 and mode. The secret-free handoff derives expected source from `github.sha` and release slug `gha-<run-id>-<attempt>-<first-12-sha-digits>` from the same workflow run. Before dispatch, the sequencer must match all six fields to authenticated artifact metadata and the canonical receipt. Missing or conflicting evidence earns no QA credit.
 
 Preflight, recovery-deploy, failed/cancelled production and cumulative no-op reconciliation skip QA; a no-op has no receipt or QA obligation. The sequencer binds the receipt to its authorization, rechecks terminal parent success, deployment status and receipt before live work, and prevents duplicate parent claims.
 

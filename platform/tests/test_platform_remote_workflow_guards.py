@@ -1454,9 +1454,7 @@ class AutomaticLiveQASequenceContractTests(unittest.TestCase):
             "needs.production.outputs.actual_deployment_receipt_artifact_id != '' && "
             "needs.production.outputs.actual_deployment_receipt_artifact_digest != '' && "
             "needs.production.outputs.actual_deployment_receipt_sha256 != '' && "
-            "needs.production.outputs.actual_deployment_receipt_mode == inputs.mode && "
-            "needs.production.outputs.actual_deployment_receipt_source_sha == github.sha && "
-            "needs.production.outputs.actual_deployment_receipt_release_slug != '' }}",
+            "needs.production.outputs.actual_deployment_receipt_mode == inputs.mode }}",
         )
         self.assertEqual(
             handoff_definition["permissions"],
@@ -1473,9 +1471,12 @@ class AutomaticLiveQASequenceContractTests(unittest.TestCase):
                 "actual_deployment_receipt_artifact_digest": "${{ needs.production.outputs.actual_deployment_receipt_artifact_digest }}",
                 "actual_deployment_receipt_sha256": "${{ needs.production.outputs.actual_deployment_receipt_sha256 }}",
                 "actual_deployment_receipt_mode": "${{ needs.production.outputs.actual_deployment_receipt_mode }}",
-                "actual_deployment_receipt_source_sha": "${{ needs.production.outputs.actual_deployment_receipt_source_sha }}",
-                "actual_deployment_receipt_release_slug": "${{ needs.production.outputs.actual_deployment_receipt_release_slug }}",
+                "actual_deployment_receipt_source_sha": "${{ github.sha }}",
             },
+        )
+        self.assertIn(
+            'export actual_deployment_receipt_release_slug="gha-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_SHA:0:12}"',
+            handoff_job,
         )
 
         deploy_job = _job_block(production, "production")

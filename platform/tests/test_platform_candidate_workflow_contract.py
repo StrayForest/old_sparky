@@ -478,7 +478,64 @@ class CandidateWorkflowContractTests(unittest.TestCase):
             candidate_acceptance._sudo_python("pass")
         self.assertEqual(sudo.call_args.args[0][:3], ["sudo", "-n", "/usr/bin/python3"])
 
+    def _assert_host_tools_handoff_source(self) -> None:
+        self.assertNotIn("host_tools_source_digest", self.source.lower())
+        self.assertIn('--source-digest "$TARGET_SHA"', self.source)
+        step = _named_step_block(
+            _job_block(self.source, "production"),
+            "Revalidate host-tools contract before production side effects",
+        )
+        body = textwrap.dedent(step.split("        run: |\n", 1)[1])
+        first = body.index('handoff_sha256="$(/usr/bin/python3 -I -B - "$handoff_path" "$TARGET_SHA"')
+        api = body.index("api_headers=(")
+        archive = body.index('/usr/bin/python3 -I -B - "$handoff_zip" "$handoff_path" "$handoff_sha256"')
+        self.assertLess(first, api)
+        self.assertLess(api, archive)
+        self.assertIn('printf \'%s  %s\\n\' "$HOST_TOOLS_HANDOFF_ARTIFACT_DIGEST" "$handoff_zip" | sha256sum -c', body[api:archive])
+        self.assertIn('"source_digest": target_sha', body[archive:])
+        self.assertIn("if handoff != expected_values:", body[archive:])
+        # Exercise only the local file checks, with no inherited job outputs,
+        # token, API calls or SSH material.
+        commands = body[first:api] + body[archive:body.index("outer_metadata=", archive)]
+        target = "a" * 40
+        fields = {"source_digest": target, "target_sha": target, "source_ref": "refs/heads/dev"}
+        valid = json.dumps(fields).encode("ascii")
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "platform-host-tools-handoff.json"
+            archive_path = Path(temporary) / "handoff.zip"
+
+            def validate(raw: bytes, member: bytes) -> subprocess.CompletedProcess[str]:
+                path.write_bytes(raw)
+                with zipfile.ZipFile(archive_path, "w") as bundle:
+                    bundle.writestr(path.name, member)
+                return subprocess.run(
+                    ["/bin/bash", "-euo", "pipefail", "-c", commands],
+                    env={"PATH": "/usr/bin:/bin", "handoff_path": str(path),
+                         "handoff_zip": str(archive_path), "TARGET_SHA": target},
+                    check=False, capture_output=True, text=True, timeout=10,
+                )
+
+            accepted = validate(valid, valid)
+            self.assertEqual(accepted.returncode, 0, accepted.stderr)
+            self.assertEqual(path.read_bytes(), valid)
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            for raw in (
+                b"{}", b"[]", b"{", b"\xff", valid + b" " * 65536,
+                b'{"source_digest":"wrong",' + valid[1:],
+                json.dumps({**fields, "source_digest": "b" * 40}).encode("ascii"),
+                json.dumps({**fields, "target_sha": "b" * 40}).encode("ascii"),
+                json.dumps({**fields, "source_ref": "refs/heads/other"}).encode("ascii"),
+            ):
+                refused = validate(raw, raw)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn("host-tools handoff source is invalid", refused.stderr)
+            refused = validate(valid, valid + b"\n")
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("host-tools handoff bytes differ", refused.stderr)
+            self.assertEqual(path.read_bytes(), valid)
+
     def test_source_bound_preflight_bundle_validator_accepts_v5_and_rejects_drift(self) -> None:
+        self._assert_host_tools_handoff_source()
         preflight = _job_block(self.source, "host-capability-preflight")
         self.assertLess(
             preflight.index("Rebind outer artifact and verify source-bound inner bundle before extraction"),
@@ -5928,8 +5985,6 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
             "actual_deployment_receipt_artifact_digest": "artifact_digest",
             "actual_deployment_receipt_sha256": "receipt_sha256",
             "actual_deployment_receipt_mode": "mode",
-            "actual_deployment_receipt_source_sha": "source_sha",
-            "actual_deployment_receipt_release_slug": "release_slug",
         }
         for job_output, step_output in output_fields.items():
             self.assertIn(
@@ -5940,6 +5995,22 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
                 f"      {job_output}: ${{{{ needs.production.outputs.{job_output} }}}}",
                 handoff,
             )
+        for field in ("source_sha", "release_slug"):
+            self.assertNotIn(f"actual_deployment_receipt_{field}:", production)
+            self.assertNotIn(f"needs.production.outputs.actual_deployment_receipt_{field}", handoff)
+        self.assertIn("actual_deployment_receipt_source_sha: ${{ github.sha }}", handoff)
+        self.assertIn(
+            'export actual_deployment_receipt_release_slug="gha-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_SHA:0:12}"\n'
+            '          /usr/bin/python3 -I -B platform/tools/platform_live_qa_sequence.py dispatch-handoff',
+            handoff,
+        )
+        condition = _job_if_expression(handoff).removeprefix("${{").removesuffix("}}")
+        for mode in ("deploy", "baseline-reconcile"):
+            outputs = {f"needs.production.outputs.{field}": mode for field in output_fields}
+            values = {"needs.production.result": "success", "inputs.mode": mode, **outputs}
+            self.assertTrue(_evaluate_workflow_if(condition, values))
+            for field in outputs:
+                self.assertFalse(_evaluate_workflow_if(condition, {**values, field: ""}))
 
         receipt_upload = _named_step_block(
             production, "Upload exact actual-deployment mode receipt"
@@ -5977,8 +6048,9 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
         source_sha = "a" * 40
         artifact_digest_hex = "b" * 64
         release_slug = f"gha-12-2-{source_sha[:12]}"
+
         def run_handoff_validation(
-            artifact_digest: str, root: Path, mode: str = "deploy"
+            artifact_digest: str, root: Path, mode: str = "deploy", slug: str = release_slug,
         ) -> subprocess.CompletedProcess[str]:
             receipt = {
                 "schema": 1,
@@ -5990,7 +6062,7 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
                 "runner_sha": source_sha,
                 "mode": mode,
                 "source_sha": source_sha,
-                "release_slug": release_slug,
+                "release_slug": slug,
             }
             receipt_bytes = (
                 json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode("ascii")
@@ -6009,7 +6081,7 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
                 "RECEIPT_SHA256": receipt_sha,
                 "RECEIPT_MODE": mode,
                 "RECEIPT_SOURCE_SHA": source_sha,
-                "RECEIPT_RELEASE_SLUG": release_slug,
+                "RECEIPT_RELEASE_SLUG": slug,
                 "EXPECTED_SOURCE_SHA": source_sha,
                 "EXPECTED_MODE": mode,
                 "GITHUB_RUN_ID": "12",
@@ -6040,6 +6112,13 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
                     self.assertEqual(output_lines[4], f"source_sha={source_sha}")
                     self.assertEqual(output_lines[5], f"release_slug={release_slug}")
                     self.assertTrue(re.fullmatch(r"receipt_sha256=[0-9a-f]{64}", output_lines[2]))
+
+        for slug in (f"gha-13-2-{source_sha[:12]}", f"gha-12-3-{source_sha[:12]}"):
+            with self.subTest(slug=slug), tempfile.TemporaryDirectory() as temp_dir:
+                root = Path(temp_dir)
+                result = run_handoff_validation(artifact_digest_hex, root, slug=slug)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse((root / "github-output").exists())
 
         for supplied_digest in (
             "",

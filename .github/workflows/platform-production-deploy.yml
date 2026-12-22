@@ -846,7 +846,6 @@ jobs:
       host_tools_modes_contract_sha256: ${{ steps.host-tools-handoff.outputs.modes_contract_sha256 }}
       host_tools_producer_workflow_path: ${{ steps.host-tools-handoff.outputs.producer_workflow_path }}
       host_tools_source_ref: ${{ steps.host-tools-handoff.outputs.source_ref }}
-      host_tools_source_digest: ${{ steps.host-tools-handoff.outputs.source_digest }}
       host_tools_producer_run_id: ${{ steps.host-tools-handoff.outputs.producer_run_id }}
       host_tools_producer_run_attempt: ${{ steps.host-tools-handoff.outputs.producer_run_attempt }}
       host_tools_producer_job_id: ${{ steps.host-tools-handoff.outputs.producer_job_id }}
@@ -1462,7 +1461,7 @@ jobs:
                   "artifact_id", "artifact_name", "artifact_size", "artifact_digest",
                   "bundle_sha256", "manifest_sha256", "capabilities_sha256",
                   "files_contract_sha256", "modes_contract_sha256", "producer_workflow_path",
-                  "source_ref", "source_digest", "producer_run_id",
+                  "source_ref", "producer_run_id",
                   "producer_run_attempt", "producer_job_id",
               ):
                   output.write(f"{key}={payload[key]}\n")
@@ -5717,8 +5716,6 @@ jobs:
       actual_deployment_receipt_artifact_digest: ${{ steps.actual_deployment_handoff.outputs.artifact_digest }}
       actual_deployment_receipt_sha256: ${{ steps.actual_deployment_handoff.outputs.receipt_sha256 }}
       actual_deployment_receipt_mode: ${{ steps.actual_deployment_handoff.outputs.mode }}
-      actual_deployment_receipt_source_sha: ${{ steps.actual_deployment_handoff.outputs.source_sha }}
-      actual_deployment_receipt_release_slug: ${{ steps.actual_deployment_handoff.outputs.release_slug }}
     permissions:
       actions: read
       contents: read
@@ -5762,7 +5759,6 @@ jobs:
       HOST_TOOLS_MODES_CONTRACT_SHA256: ${{ needs.host-capability-preflight.outputs.host_tools_modes_contract_sha256 }}
       HOST_TOOLS_PRODUCER_WORKFLOW_PATH: ${{ needs.host-capability-preflight.outputs.host_tools_producer_workflow_path }}
       HOST_TOOLS_SOURCE_REF: ${{ needs.host-capability-preflight.outputs.host_tools_source_ref }}
-      HOST_TOOLS_SOURCE_DIGEST: ${{ needs.host-capability-preflight.outputs.host_tools_source_digest }}
       HOST_TOOLS_PRODUCER_RUN_ID: ${{ needs.host-capability-preflight.outputs.host_tools_producer_run_id }}
       HOST_TOOLS_PRODUCER_RUN_ATTEMPT: ${{ needs.host-capability-preflight.outputs.host_tools_producer_run_attempt }}
       HOST_TOOLS_PRODUCER_JOB_ID: ${{ needs.host-capability-preflight.outputs.host_tools_producer_job_id }}
@@ -6623,10 +6619,42 @@ jobs:
           [[ "$HOST_TOOLS_CAPABILITIES_SHA256" =~ ^[0-9a-f]{64}$ ]]
           [[ "$HOST_TOOLS_FILES_CONTRACT_SHA256" =~ ^[0-9a-f]{64}$ ]]
           [[ "$HOST_TOOLS_MODES_CONTRACT_SHA256" =~ ^[0-9a-f]{64}$ ]]
-          [[ "$HOST_TOOLS_SOURCE_DIGEST" = "$TARGET_SHA" ]]
           [[ "$HOST_TOOLS_SOURCE_REF" = refs/heads/dev ]]
           [[ "$HOST_TOOLS_PRODUCER_RUN_ID" = "$GITHUB_RUN_ID" ]]
           [[ "$HOST_TOOLS_PRODUCER_RUN_ATTEMPT" = "$GITHUB_RUN_ATTEMPT" ]]
+          # Check the downloaded handoff directly. Actions may suppress a job
+          # output repeating the commit SHA. Authenticate these same bytes below.
+          handoff_sha256="$(/usr/bin/python3 -I -B - "$handoff_path" "$TARGET_SHA" <<'PY'
+          import hashlib
+          import json
+          import os
+          import stat
+          import sys
+
+          def unique(pairs):
+              if len(dict(pairs)) != len(pairs):
+                  raise ValueError
+              return dict(pairs)
+
+          path, target = sys.argv[1:]
+          try:
+              with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+                  info = os.fstat(stream.fileno())
+                  if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                          or info.st_uid != os.geteuid() or not 1 <= info.st_size <= 65536):
+                      raise ValueError
+                  raw = stream.read(65537)
+                  if len(raw) != info.st_size:
+                      raise ValueError
+              handoff = json.loads(raw.decode("ascii"), object_pairs_hook=unique)
+              if (not isinstance(handoff, dict) or handoff.get("source_ref") != "refs/heads/dev"
+                      or handoff.get("target_sha") != target or handoff.get("source_digest") != target):
+                  raise ValueError
+          except (OSError, ValueError, RecursionError):
+              raise SystemExit("host-tools handoff source is invalid") from None
+          print(hashlib.sha256(raw).hexdigest())
+          PY
+          )"
           api_headers=(
             --header "Authorization: Bearer $GH_TOKEN"
             --header "Accept: application/vnd.github+json"
@@ -6703,14 +6731,15 @@ jobs:
             "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/artifacts/${HOST_TOOLS_HANDOFF_ARTIFACT_ID}/zip" \
             --output "$handoff_zip"
           printf '%s  %s\n' "$HOST_TOOLS_HANDOFF_ARTIFACT_DIGEST" "$handoff_zip" | sha256sum -c - >/dev/null 2>/dev/null
-          /usr/bin/python3 - "$handoff_zip" "$handoff_path" <<'PY'
+          /usr/bin/python3 -I -B - "$handoff_zip" "$handoff_path" "$handoff_sha256" <<'PY'
+          import hashlib
           import os
           from pathlib import Path
           import stat
           import sys
           import zipfile
 
-          archive_path, output_path = map(Path, sys.argv[1:])
+          archive_path, output_path = map(Path, sys.argv[1:3])
           before = archive_path.lstat()
           if not stat.S_ISREG(before.st_mode) or stat.S_ISLNK(before.st_mode) or before.st_nlink != 1:
               raise SystemExit("host-tools handoff archive is unsafe")
@@ -6732,6 +6761,8 @@ jobs:
                   data = archive.read(info)
                   if len(data) != info.file_size:
                       raise SystemExit("host-tools handoff member changed")
+                  if hashlib.sha256(data).hexdigest() != sys.argv[3]:
+                      raise SystemExit("host-tools handoff bytes differ from the verified artifact")
               after = os.fstat(descriptor)
               if (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns) != (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns):
                   raise SystemExit("host-tools handoff archive changed during read")
@@ -6747,7 +6778,8 @@ jobs:
           temporary = output.with_name(output.name + ".verified")
           fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
           try:
-              os.write(fd, data)
+              if os.write(fd, data) != len(data):
+                  raise SystemExit("host-tools handoff write is incomplete")
               os.fchmod(fd, 0o600)
           finally:
               os.close(fd)
@@ -8037,7 +8069,7 @@ jobs:
                   or re.fullmatch(r"[0-9a-f]{40}", values["source_sha"]) is None
                   or values["source_sha"] != os.environ["EXPECTED_SOURCE_SHA"]
                   or re.fullmatch(r"gha-[1-9][0-9]{0,31}-[1-9][0-9]{0,31}-[0-9a-f]{12}", values["release_slug"]) is None
-                  or not values["release_slug"].endswith("-" + values["source_sha"][:12])):
+                  or values["release_slug"] != f"gha-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}-{values['source_sha'][:12]}"):
               raise SystemExit("actual deployment output identity is empty or malformed")
           try:
               receipt = json.loads(raw.decode("ascii"), object_pairs_hook=unique_object)
@@ -8112,9 +8144,7 @@ jobs:
       needs.production.outputs.actual_deployment_receipt_artifact_id != '' &&
       needs.production.outputs.actual_deployment_receipt_artifact_digest != '' &&
       needs.production.outputs.actual_deployment_receipt_sha256 != '' &&
-      needs.production.outputs.actual_deployment_receipt_mode == inputs.mode &&
-      needs.production.outputs.actual_deployment_receipt_source_sha == github.sha &&
-      needs.production.outputs.actual_deployment_receipt_release_slug != '' }}
+      needs.production.outputs.actual_deployment_receipt_mode == inputs.mode }}
     # QA handoff failure never changes the successful app-install outcome.
     # Missing authorization earns no QA credit; the sequencer fails closed.
     continue-on-error: true
@@ -8132,8 +8162,7 @@ jobs:
       actual_deployment_receipt_artifact_digest: ${{ needs.production.outputs.actual_deployment_receipt_artifact_digest }}
       actual_deployment_receipt_sha256: ${{ needs.production.outputs.actual_deployment_receipt_sha256 }}
       actual_deployment_receipt_mode: ${{ needs.production.outputs.actual_deployment_receipt_mode }}
-      actual_deployment_receipt_source_sha: ${{ needs.production.outputs.actual_deployment_receipt_source_sha }}
-      actual_deployment_receipt_release_slug: ${{ needs.production.outputs.actual_deployment_receipt_release_slug }}
+      actual_deployment_receipt_source_sha: ${{ github.sha }}
     steps:
       - name: Check out exact deployed source for handoff validation
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -8155,6 +8184,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # The sequencer must match all six expected fields to the authenticated receipt.
+          export actual_deployment_receipt_release_slug="gha-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_SHA:0:12}"
           /usr/bin/python3 -I -B platform/tools/platform_live_qa_sequence.py dispatch-handoff
 
       - name: Upload parent-issued exact-child authorization
