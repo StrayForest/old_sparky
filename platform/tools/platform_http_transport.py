@@ -341,7 +341,12 @@ class HTTP11KeepAliveClient:
         self.last_observed_status = None
         self.last_ssr_request_id = None
         self.last_ssr_request_id_malformed = False
-        if method not in {"GET", "POST"}:
+        if method == "PATCH":
+            if self._reuse_connection or not re.fullmatch(
+                r"/api/v1/tournaments/[a-z0-9][a-z0-9-]{0,139}/status", path,
+            ):
+                raise ValueError("invalid tournament status request")
+        elif method not in {"GET", "POST"}:
             raise ValueError("HTTP transport method is unsupported")
         if not path.startswith("/") or "\r" in path or "\n" in path:
             raise ValueError("HTTP transport path is invalid")

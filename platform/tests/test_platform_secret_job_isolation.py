@@ -178,14 +178,24 @@ class ProductionSecretJobIsolationTests(unittest.TestCase):
                 condition_lines.append(following.strip())
             if condition_lines and condition_lines[0].startswith("always() &&"):
                 cleanup_conditions.append(" ".join(condition_lines))
-        self.assertEqual(len(cleanup_conditions), 4)
-        self.assertEqual(cleanup_conditions[1], cleanup_conditions[3])
+        self.assertEqual(len(cleanup_conditions), 5)
+        self.assertEqual(cleanup_conditions[1], cleanup_conditions[4])
         ssh_condition = cleanup_conditions[2]
         identity_gate = "steps.revalidate-finalizer.outputs.cleanup_identity_status == '0'"
         self.assertEqual(ssh_condition, f"{cleanup_conditions[1]} && {identity_gate}")
         self.assertIn("needs.fixture-setup.outputs.pre_candidate_cleanup_allowed == '1'", cleanup_conditions[0])
         condition = cleanup_conditions[1]
+        signal_condition = cleanup_conditions[3]
+        skipped_expression = re.search(
+            r"LIFECYCLE_CLIENT_SKIPPED: >-\s+\$\{\{ (.*?) \}\}", finalizer, re.S,
+        )
+        self.assertIsNotNone(skipped_expression)
+        condition = condition.replace(
+            "env.LIFECYCLE_CLIENT_SKIPPED == 'true'",
+            "(" + " ".join(skipped_expression.group(1).split()) + ")",
+        )
         substitutions = {
+            "inputs.profile_id == 'tournament-lifecycle-10k-v1'": "lifecycle",
             "needs['cpu-diagnostic-pair'].result == 'skipped'": "pair_skipped",
             "needs.namespace-containment-barrier.outputs.namespace_closed_status == '0'": "namespace_closed",
             "needs.namespace-containment-manual-barrier.outputs.manual_required == '0'": "manual_clear",
@@ -200,10 +210,13 @@ class ProductionSecretJobIsolationTests(unittest.TestCase):
         }
         for original, replacement in substitutions.items():
             condition = condition.replace(original, replacement)
+            signal_condition = signal_condition.replace(original, replacement)
         condition = condition.replace("&&", " and ").replace("||", " or ")
+        signal_condition = signal_condition.replace("&&", " and ").replace("||", " or ")
 
-        def allows_cleanup(**overrides: bool) -> bool:
+        def allows_cleanup(*, signal: bool = False, **overrides: bool) -> bool:
             values = {
+                "lifecycle": False,
                 "always_true": True,
                 "namespace_closed": False,
                 "manual_clear": False,
@@ -217,7 +230,7 @@ class ProductionSecretJobIsolationTests(unittest.TestCase):
                 "pair_skipped": True,
                 **overrides,
             }
-            return bool(eval(condition, {"__builtins__": {}}, values))
+            return bool(eval(signal_condition if signal else condition, {"__builtins__": {}}, values))
 
         self.assertTrue(allows_cleanup())
         self.assertTrue(allows_cleanup(
@@ -225,6 +238,17 @@ class ProductionSecretJobIsolationTests(unittest.TestCase):
             setup_success=True, manifest_ready=True,
         ))
         self.assertTrue(allows_cleanup(namespace_closed=True, manual_clear=True, cleanup_flag=False))
+        lifecycle = {"lifecycle": True, "cpu_only": False, "ssr_only": False}
+        self.assertTrue(allows_cleanup(**lifecycle))
+        self.assertFalse(allows_cleanup(signal=True, **lifecycle))
+        ready = {**lifecycle, "cleanup_flag": False, "manifest_missing": False, "setup_success": True, "manifest_ready": True}
+        for signal in (True, False):
+            self.assertTrue(allows_cleanup(signal=signal, **ready))
+            for change in ({"load_skipped": False}, {"pair_skipped": False}, {"setup_success": False}):
+                self.assertFalse(allows_cleanup(signal=signal, **{**ready, **change}))
+            started = {**ready, "load_skipped": False, "namespace_closed": True}
+            self.assertFalse(allows_cleanup(signal=signal, **started))
+            self.assertTrue(allows_cleanup(signal=signal, **started, manual_clear=True))
         for denied in (
             {"cleanup_flag": False},
             {"manifest_missing": False},

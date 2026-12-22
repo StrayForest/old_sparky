@@ -76,6 +76,8 @@ class _KeepAliveHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(response)
 
+    do_PATCH = do_POST
+
     def log_message(self, _format: str, *_args: object) -> None:
         return
 
@@ -171,7 +173,16 @@ class PlatformHttpTransportTests(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             client.get("not-absolute", headers={})
+        path = "/api/v1/tournaments/synthetic/status"
+        with self.assertRaises(ValueError):
+            client.request("PATCH", path, headers={})
         client.close()
+        writer = HTTP11KeepAliveClient(self.origin, timeout=2, max_response_bytes=1024, reuse_connection=False)
+        for invalid in (path + "?override=1", "/api/v1/tournaments/../status", "/other"):
+            with self.assertRaises(ValueError):
+                writer.request("PATCH", invalid, headers={})
+        self.assertEqual(writer.request("PATCH", path, headers={}, body=b"{}").status, 200)
+        self.assertIsNone(writer._connection)
 
     def test_transport_error_classifier_orders_specific_stdlib_errors_first(self) -> None:
         import errno

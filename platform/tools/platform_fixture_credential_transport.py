@@ -40,7 +40,7 @@ INPUT_KEYS = {
 }
 OPTIONAL_INPUT_KEYS = {
     "fixture_kind", "fixture_schedule", "ssr_capacity_concurrency",
-    "ssr_capacity_workload", "source_binding",
+    "ssr_capacity_workload", "source_binding", "run_attempt",
 }
 MANIFEST_KEYS = {
     "schema", "purpose", "origin", "session_cookie_name", "csrf_cookie_name",
@@ -51,9 +51,12 @@ PUBLIC_INPUT_KEYS = {
     "schema", "target_sha", "setup_concurrency", "run_id", "profile",
     "tournament_count", "users_per_tournament", "timeout_diagnostics",
     "fixture_kind", "fixture_schedule", "ssr_capacity_concurrency",
-    "ssr_capacity_workload", "source_binding",
+    "ssr_capacity_workload", "source_binding", "run_attempt",
 }
 READ_MIX_SCHEDULE_PROFILE = "read-mix-concurrency-ramp-v1"
+LIFECYCLE_KIND = "tournament_lifecycle_10k_v1"
+LIFECYCLE_PROFILE = "tournament-lifecycle-10k-v1"
+LIFECYCLE_PURPOSE = "external_tournament_lifecycle"
 
 
 def _safe_error(message: str) -> "NoReturn":
@@ -283,6 +286,13 @@ def build_descriptor(
         _safe_error("fixture descriptor source SHA is invalid")
     fixture_schedule = payload.get("fixture_schedule")
     expected_manifest_keys = MANIFEST_KEYS
+    lifecycle = payload.get("fixture_kind") == LIFECYCLE_KIND
+    if lifecycle:
+        expected_manifest_keys = MANIFEST_KEYS | {"run_id", "run_attempt", "input_handoff_sha256"}
+        if (payload.get("run_attempt") != attempt or manifest.get("run_id") != run_id
+                or manifest.get("run_attempt") != attempt
+                or manifest.get("input_handoff_sha256") != hashlib.sha256(input_raw).hexdigest()):
+            _safe_error("fixture lifecycle handoff identity is invalid")
     if fixture_schedule is not None:
         expected_manifest_keys = MANIFEST_KEYS | {"fixture_schedule"}
     if (
@@ -296,7 +306,7 @@ def build_descriptor(
     if manifest.get("source_binding") != payload.get("source_binding"):
         _safe_error("fixture descriptor source binding differs")
     if (
-        manifest.get("purpose") != "external_ready_vote"
+        manifest.get("purpose") != (LIFECYCLE_PURPOSE if lifecycle else "external_ready_vote")
         or manifest.get("origin") != "https://old-sparky.com"
         or not isinstance(manifest.get("session_cookie_name"), str)
         or re.fullmatch(r"[A-Za-z0-9_-]{1,128}", manifest["session_cookie_name"]) is None
@@ -329,6 +339,10 @@ def build_descriptor(
     ):
         _safe_error("fixture descriptor scheduled dimensions are invalid")
     tournament_row_keys = {"id", "slug", "user_count"}
+    if lifecycle:
+        tournament_row_keys |= {"organizer_user_id", "invite_code"}
+        if len(tournaments) != 20 or len(users) != 10_000:
+            _safe_error("fixture lifecycle population is invalid")
     if fixture_schedule is not None:
         tournament_row_keys |= {"ready_check_starts_at", "ready_check_ends_at"}
     for row in tournaments:
@@ -348,6 +362,18 @@ def build_descriptor(
         for key in ("user_id", "tournament_slug", "session_token", "csrf_token"):
             if not isinstance(row.get(key), str) or re.fullmatch(r"[A-Za-z0-9._~+/=-]{1,1024}", row[key]) is None:
                 _safe_error("fixture descriptor user field is invalid")
+    if lifecycle:
+        if (len({row["user_id"] for row in users}) != 10_000
+                or len({row["slug"] for row in tournaments}) != 20
+                or len({row["id"] for row in tournaments}) != 20):
+            _safe_error("fixture lifecycle identities are duplicated")
+        for index, row in enumerate(tournaments):
+            cohort = users[index * 500:(index + 1) * 500]
+            if (row["user_count"] != 500 or row["organizer_user_id"] != cohort[0]["user_id"]
+                    or not isinstance(row["invite_code"], str)
+                    or re.fullmatch(r"[A-Z0-9]{24}", row["invite_code"]) is None
+                    or any(user["tournament_slug"] != row["slug"] for user in cohort)):
+                _safe_error("fixture lifecycle cohort is invalid")
     public_input = {key: value for key, value in payload.items() if key in PUBLIC_INPUT_KEYS}
     descriptor = {
         "schema": 1,
@@ -360,7 +386,7 @@ def build_descriptor(
             "sha256": hashlib.sha256(manifest_raw).hexdigest(),
             "size_bytes": len(manifest_raw),
             "schema": 2,
-            "purpose": "external_ready_vote",
+            "purpose": manifest["purpose"],
             "origin": "https://old-sparky.com",
             "runner_sha": runner_sha,
             "app_target_sha": app_sha,
@@ -407,11 +433,21 @@ def validate_descriptor(
     if "control_email" in input_value or "confirmation" in input_value:
         _safe_error("fixture descriptor contains a private input field")
     fixture_kind = input_value.get("fixture_kind")
+    lifecycle = fixture_kind == LIFECYCLE_KIND
     fixture_schedule = input_value.get("fixture_schedule")
     expected_input_keys = {
         "schema", "target_sha", "setup_concurrency", "run_id", "profile",
         "tournament_count", "users_per_tournament", "timeout_diagnostics", "fixture_kind",
     }
+    if lifecycle:
+        expected_input_keys.add("run_attempt")
+        if (input_value.get("run_attempt") != attempt or not re.fullmatch(r"[1-9][0-9]{0,8}", attempt)
+                or input_value.get("timeout_diagnostics") != "false"
+                or input_value.get("setup_concurrency") != "20"
+                or input_value.get("tournament_count") != "20" or input_value.get("users_per_tournament") != "500"
+                or manifest.get("tournament_count") != 20 or manifest.get("user_count") != 10_000
+                or manifest.get("users_per_tournament") != [500] * 20):
+            _safe_error("fixture descriptor lifecycle identity or dimensions are invalid")
     if "fixture_schedule" in input_value:
         expected_input_keys.add("fixture_schedule")
         if (
@@ -431,8 +467,8 @@ def validate_descriptor(
     if set(input_value) != expected_input_keys:
         _safe_error("fixture descriptor input schema is invalid")
     if (input_value.get("target_sha") != runner_sha or input_value.get("run_id") != run_id
-            or input_value.get("profile") != "external-vote"
-            or fixture_kind not in {"external_load", "cpu_diagnostic_only_v1", "ssr_capacity_diagnostic_v1", "ssr_html_capacity_diagnostic_v1", "ssr_html_capacity_composite_diagnostic_v1"}
+            or input_value.get("profile") != (LIFECYCLE_PROFILE if lifecycle else "external-vote")
+            or fixture_kind not in {LIFECYCLE_KIND, "external_load", "cpu_diagnostic_only_v1", "ssr_capacity_diagnostic_v1", "ssr_html_capacity_diagnostic_v1", "ssr_html_capacity_composite_diagnostic_v1"}
             or not isinstance(input_value.get("setup_concurrency"), str) or re.fullmatch(r"[1-9][0-9]{0,2}", input_value["setup_concurrency"]) is None
             or not isinstance(input_value.get("tournament_count"), str) or re.fullmatch(r"[1-9][0-9]{0,2}", input_value["tournament_count"]) is None
             or not isinstance(input_value.get("users_per_tournament"), str) or re.fullmatch(r"[1-9][0-9]{0,3}", input_value["users_per_tournament"]) is None
@@ -478,7 +514,7 @@ def validate_descriptor(
         _safe_error("fixture descriptor manifest schema is invalid")
     if (not isinstance(manifest.get("sha256"), str) or re.fullmatch(r"[0-9a-f]{64}", manifest["sha256"]) is None
             or type(manifest.get("size_bytes")) is not int or not 1 <= manifest["size_bytes"] <= MAX_MANIFEST_BYTES
-            or manifest.get("schema") != 2 or manifest.get("purpose") != "external_ready_vote"
+            or manifest.get("schema") != 2 or manifest.get("purpose") != (LIFECYCLE_PURPOSE if lifecycle else "external_ready_vote")
             or manifest.get("origin") != "https://old-sparky.com"
             or manifest.get("runner_sha") != runner_sha or manifest.get("app_target_sha") != app_sha
             or manifest.get("fixture_schedule") != fixture_schedule

@@ -478,7 +478,32 @@ class LoadRuntimeBudgetTests(unittest.TestCase):
                     worker_binding,
                 )
 
-            invalid_payloads: list[dict[str, object]] = []
+            lifecycle_binding = {
+                **worker_binding, "external_run_attempt": "2", "fixture_manifest_sha256": "e" * 64,
+            }
+            lifecycle_config = {
+                **valid_payload, "profile_id": "tournament-lifecycle-10k-v1", "binding": lifecycle_binding,
+            }
+            with patch.dict(os.environ, {}, clear=True):
+                namespace._restore_worker_binding_environment(lifecycle_config)
+                self.assertEqual(os.environ["GITHUB_RUN_ATTEMPT"], "2")
+                self.assertEqual(os.environ["FIXTURE_MANIFEST_SHA256"], "e" * 64)
+                namespace._restore_worker_binding_environment(valid_payload)
+                self.assertNotIn("GITHUB_RUN_ATTEMPT", os.environ)
+                self.assertNotIn("FIXTURE_MANIFEST_SHA256", os.environ)
+            invalid_payloads: list[dict[str, object]] = [
+                {**valid_payload, "binding": lifecycle_binding},
+                {**lifecycle_config, "binding": worker_binding},
+                {**lifecycle_config, "timeout_diagnostics_run_id": external_run_id},
+                *[
+                    {**lifecycle_config, "binding": {**lifecycle_binding, key: value}}
+                    for key, value in (
+                        ("external_run_attempt", "0"), ("external_run_attempt", True),
+                        ("external_run_attempt", "1234567890"), ("fixture_manifest_sha256", "E" * 64),
+                        ("fixture_manifest_sha256", "0" * 63),
+                    )
+                ],
+            ]
             missing_binding = dict(valid_payload)
             missing_binding.pop("binding")
             invalid_payloads.append(missing_binding)

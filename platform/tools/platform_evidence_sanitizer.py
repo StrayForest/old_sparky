@@ -125,6 +125,12 @@ SAFE_PHASES = frozenset(
         "capacity_ramp",
         "manual_refresh",
         "authenticated_page_load",
+        "registration_join", "registration_close", "ready_start", "ready_deadline", "ready_vote",
+        "ready_close", "captain_start", "assignment_queue", "assignment_poll",
+        "assignment_publish", "assignment_lock", "roster_detail", "initial_bracket",
+        "initial_conditional", "teammate_profile", "opponent_profile", "tournament_start",
+        "completed_workspace",
+        *(f"{operation}_round_{number}" for operation in ("score", "graph", "conditional") for number in range(1, 7)),
         "write_burst",
         "close_a",
         "keepalive_b",
@@ -1046,6 +1052,9 @@ PUBLIC_CONTROLLER_STATES = frozenset(
 )
 PUBLIC_ACCEPTANCE_CHECK_KEYS = frozenset(
     {
+        "contract", "goodput_positive", "observer_binding", "origin_safety", "lifecycle_receipts",
+        "accepted_p50_ms", "accepted_p90_ms", "accepted_p95_ms", "accepted_p99_ms",
+        "logical_p95_ms", "logical_p99_ms",
         "complete",
         "contract_ok",
         "timing_complete",
@@ -1073,6 +1082,7 @@ PUBLIC_ACCEPTANCE_CHECK_KEYS = frozenset(
 )
 PUBLIC_BINDING_CHECK_KEYS = frozenset(
     {
+        "lifecycle_identity",
         "report_schema",
         "measurement_schema",
         "timing_schema",
@@ -1930,6 +1940,8 @@ def _project_ramp_analysis(value: Any) -> dict[str, Any]:
 def _project_phase(value: Any) -> dict[str, Any]:
     source = _mapping(value)
     output = _project_summary(source)
+    if _allowed_string(source.get("method"), frozenset({"GET", "POST", "PATCH"})) is not None:
+        output["method"] = source["method"]
     for key in ("configured_actions", "submitted_actions", "missing_actions", "candidate_actions", "completed_actions"):
         number = _copy_int(source, key)
         if number is not None:
@@ -2417,10 +2429,32 @@ def _project_external_load(value: Any) -> dict[str, Any]:
     mode = source.get("mode")
     output["mode"] = (
         mode
-        if _allowed_string(mode, frozenset({"ready-vote", "read-mix", "page-load", "other"}))
+        if _allowed_string(mode, frozenset({"ready-vote", "read-mix", "page-load", "external-tournament-lifecycle", "other"}))
         is not None
         else "other"
     )
+    if mode == "external-tournament-lifecycle":
+        for key, fields in (
+            ("terminal_counts", ("users", "tournaments", "min_revision", "max_revision", "completed",
+                                 "joins", "votes", "yes_votes", "teams", "members", "matches", "decided")),
+            ("profile_reads", ("teammate", "opponent", "other_roster")),
+        ):
+            counters = _mapping(source.get(key))
+            output[key] = {
+                name: counters[name] for name in fields
+                if type(counters.get(name)) is int and 0 <= counters[name] <= 10000
+            }
+        polls = source.get("assignment_polls")
+        if isinstance(polls, list) and len(polls) == 20 and all(type(n) is int and 1 <= n <= 120 for n in polls):
+            output["assignment_polls"] = {"minimum": min(polls), "maximum": max(polls), "total": sum(polls)}
+        identity = _mapping(_mapping(source.get("report_binding")).get("checks"))
+        if identity.get("lifecycle_identity") is True:
+            for field, regex in (
+                ("external_run_attempt", r"[1-9][0-9]{0,8}"), ("fixture_manifest_sha256", r"[0-9a-f]{64}"),
+            ):
+                value = source.get(field)
+                if isinstance(value, str) and re.fullmatch(regex, value):
+                    output[field] = value
     arrival_model = source.get("arrival_model")
     if arrival_model in {
         "open_loop_scheduled_rate", "closed_loop_concurrency_ramp", "closed_loop_staggered_cohort"

@@ -31,6 +31,28 @@ SPEC.loader.exec_module(recovery)
 
 
 class RetainedWriteBurstReportRecoveryTests(unittest.TestCase):
+    def test_recovered_lifecycle_summary_never_claims_terminal_success(self) -> None:
+        path = recovery.lifecycle.ROOT / "gha-25/external-vote/external-vote.json"
+        marker = "preprod261222000001abcd"
+        report = {
+            "marker": marker, "origin_class": "production_origin", "mode": "write-burst",
+            "report_path": str(path), "tournament_visibility": "invite_only",
+            "user_ids": [str(uuid4()) for _ in range(500)], "tournament_ids": [],
+            "lifecycle": {
+                "fixture_kind": "tournament_lifecycle_10k_v1", "external_run_id": "25",
+                "external_run_attempt": "2", "source_git_sha": "a" * 40, "app_target_sha": "a" * 40,
+                "source_binding_sha256": None, "input_handoff_sha256": "b" * 64,
+            },
+        }
+        args = dict(marker=marker, report_path=path, control_email="control@example.invalid")
+        summary = recovery.build_recovered_summary(report, **args, load_run_id="25")
+        self.assertIs(summary["passed"], False)
+        self.assertEqual(summary["planned_tournaments"], 20)
+        self.assertEqual(summary["completed_users"], 500)
+        self.assertNotIn("input_handoff_sha256", json.dumps(summary))
+        with self.assertRaises(RuntimeError):
+            recovery.build_recovered_summary(report, **args, load_run_id="26")
+
     def test_control_email_stdin_is_bounded_and_normalized_before_recovery(self) -> None:
         with patch.object(
             sys,

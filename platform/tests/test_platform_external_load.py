@@ -195,6 +195,226 @@ def load_manifest_from_payload(
 
 
 class ExternalLoadTests(unittest.TestCase):
+    def test_tournament_lifecycle_cohort_and_wire_contract(self) -> None:
+        import hashlib
+        from uuid import UUID
+        from tools import platform_external_tournament_lifecycle as client
+        from tools import platform_external_load as load
+        from tools.platform_load_runtime import LoadRuntimeBudget
+        from tools import platform_fixture_credential_transport, platform_load
+
+        tournaments = [
+            {"id": str(UUID(int=20000 + i)), "slug": f"lc-{i}", "user_count": 500,
+             "organizer_user_id": str(UUID(int=500 * i)), "invite_code": f"{i:024d}"}
+            for i in range(20)
+        ]
+        rows = [
+            {"user_id": str(UUID(int=i)), "tournament_slug": f"lc-{i // 500}",
+             "session_token": f"{i:032d}", "csrf_token": f"{10000 + i:032d}"}
+            for i in range(10000)
+        ]
+        payload = {
+            "schema": 2, "purpose": "external_tournament_lifecycle", "origin": load.EXPECTED_ORIGIN,
+            "session_cookie_name": "session", "csrf_cookie_name": "csrf",
+            "marker": "preprod202612120000abcd", "created_at": "2026-12-12T00:00:00Z",
+            "run_id": "123", "run_attempt": "1", "input_handoff_sha256": "e" * 64,
+            "runner_sha": "a" * 40, "app_target_sha": "a" * 40,
+            "source_binding": None, "source_binding_sha256": None, "tournaments": tournaments, "users": rows,
+        }
+        handoff = json.dumps({
+            "schema": "1", "confirmation": "RUN-PRODUCTION-TOURNAMENT-LIFECYCLE-10K",
+            "target_sha": "a" * 40, "control_email": "fixture-control@example.invalid",
+            "setup_concurrency": "20", "run_id": "123", "run_attempt": "1",
+            "profile": "tournament-lifecycle-10k-v1", "fixture_kind": "tournament_lifecycle_10k_v1",
+            "tournament_count": "20", "users_per_tournament": "500", "timeout_diagnostics": "false",
+        }).encode()
+        payload["input_handoff_sha256"] = hashlib.sha256(handoff).hexdigest()
+        raw = json.dumps(payload).encode()
+        digest = hashlib.sha256(raw).hexdigest()
+        with patch.dict(os.environ, {
+            "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1",
+            "SOURCE_GIT_SHA": "a" * 40, "APP_TARGET_SHA": "a" * 40,
+            "SOURCE_BINDING_SHA256": "", "SOURCE_BINDING_BASE64": "",
+        }):
+            with tempfile.TemporaryDirectory() as root:
+                private, source, descriptor = (Path(root) / name for name in ("input", "source", "descriptor"))
+                for path, content in ((private, handoff), (source, raw)):
+                    path.write_bytes(content)
+                    path.chmod(0o600)
+                platform_fixture_credential_transport.build_descriptor(
+                    private, source, descriptor, "123", "1", "a" * 40, "a" * 40,
+                )
+                environment = platform_load.source_binding_environment_from_handoff(
+                    descriptor, source, runner_sha="a" * 40, app_target_sha="a" * 40,
+                )
+                self.assertEqual(list(environment.items()), [
+                    ("SOURCE_BINDING_BASE64", ""), ("SOURCE_BINDING_SHA256", ""), ("FIXTURE_MANIFEST_SHA256", digest),
+                ])
+            manifest, actors = load.load_lifecycle_manifest_bytes(raw, digest)
+            self.assertEqual(len(actors), 10000)
+            with self.assertRaises(load.ExternalLoadError):
+                load.load_manifest_bytes(raw)
+            with self.assertRaises(load.ExternalLoadError):
+                load.load_lifecycle_manifest_bytes(raw + b" ", digest)
+            for bad in (dict(payload, run_attempt="2"), dict(payload, origin="https://invalid.example"),
+                        dict(payload, users=list(reversed(rows))), dict(payload, users=rows[:-1]),
+                        dict(payload, users=[dict(rows[0], csrf_token="invalid\r\nheader"), *rows[1:]])):
+                tampered = json.dumps(bad).encode()
+                with self.assertRaises(load.ExternalLoadError):
+                    load.load_lifecycle_manifest_bytes(tampered, hashlib.sha256(tampered).hexdigest())
+
+        run = client.Lifecycle(manifest, actors, runtime_budget=LoadRuntimeBudget(3600),
+                               concurrency=32, timeout=30, max_http_attempts=65000, progress_callback=None)
+        tournament = run.tournaments[0]
+        organizer, tid = actors[0], tournaments[0]["id"]
+        self.assertEqual(tournament.operation("registration_join", organizer, 0),
+                         ("/join", {"entry_type": "solo", "invite_code": "0" * 24}))
+        for name, response in (
+            ("ready_start", {"tournament_id": tid, "id": 7, "status": "active", "ready_count": 0,
+                             "eligible_participant_count": 500, "declined_count": 0}),
+            ("ready_deadline", {"tournament": {"id": tid, "status": "registration_closed",
+                                              "ready_check_ends_at": "2026-12-12T00:10:00Z"},
+                                "server_time": "2026-12-12T00:00:05Z",
+                                "ready_check": {"active_round": {"id": 7, "tournament_id": tid,
+                                                                 "status": "active", "eligible_participant_count": 500}}}),
+            ("ready_vote", {"tournament_id": tid, "round_id": 7, "status": "active", "current_user_choice": "yes",
+                            "eligible_participant_count": 500, "changed": True}),
+            ("ready_close", {"id": 7, "tournament_id": tid, "status": "closed", "ready_count": 500,
+                             "eligible_participant_count": 500, "declined_count": 0}),
+            ("captain_start", {"tournament_id": tid, "source_ready_round_id": 7, "id": 8, "assigned_count": 64,
+                               "teams_count": 64, "status": "finalized"}),
+            ("assignment_queue", {"task_id": "queued-job", "status": "queued"}),
+            ("assignment_poll", {"latest_run": None, "published_run": None}),
+        ):
+            tournament.observe(name, organizer, 0, response, "", 0)
+        self.assertEqual(tournament.ready_deadline, 595)
+        for name, status in (("assignment_poll", "generated"), ("assignment_publish", "published"),
+                             ("assignment_lock", "locked")):
+            response = {"id": "assignment", "tournament_id": tid, "teams": [{}] * 64, "status": status,
+                        "source_ready_round_id": 7, "source_captain_round_id": 8}
+            if name == "assignment_poll":
+                response = {"latest_run": response, "published_run": None}
+            else:
+                self.assertEqual(tournament.operation(name, organizer, 0)[0],
+                                 "/deadlock/auto-assignment/assignment/" + name.split("_")[1])
+            tournament.observe(name, organizer, 0, response, "", 0)
+        self.assertEqual(tournament.polls, 2)
+        teams = [{"id": str(i), "members": [{"user_id": actor.user_id} for actor in actors[7*i:7*i+7]]}
+                 for i in range(64)]
+        tournament.observe("roster_detail", organizer, 0, {
+            "tournament": {"id": tid, "status": "registration_closed"},
+            "bracket": {"tournament_id": tid, "revision": 1, "teams": teams},
+        }, "", 0)
+
+        def graph(completed):
+            matches = []
+            for number in range(1, 7):
+                for i in range(64 >> number):
+                    played = number <= completed
+                    ready = number <= completed + 1
+                    home = str(i << number) if ready else None
+                    matches.append({
+                        "id": f"r{number}-{i}", "sequence_number": i + 1, "round_number": number,
+                        "match_format": "bo5" if number == 6 else "bo3", "ready": ready,
+                        "status": "completed" if played else "scheduled",
+                        "team_a_id": home, "team_b_id": str((2*i + 1) << (number - 1)) if ready else None,
+                        "home_source_match_id": f"r{number-1}-{2*i}" if number > 1 else None,
+                        "away_source_match_id": f"r{number-1}-{2*i+1}" if number > 1 else None,
+                        "winner_team_id": home if played else None, "winner_side": "home" if played else None,
+                        "home_score": (3 if number == 6 else 2) if played else None, "away_score": 0 if played else None,
+                    })
+            return {
+                "tournament_id": tid, "tournament_status": "completed" if completed == 6 else
+                ("in_progress" if completed else "registration_closed"), "revision": 65 - (64 >> completed),
+                "teams": teams, "matches": matches, "status": "ready",
+            }
+
+        etag = '"' + "a" * 64 + '"'
+        tournament.observe("initial_bracket", organizer, 0, graph(0), etag, 0)
+        self.assertEqual(tournament.targets[organizer.user_id], (actors[1].user_id, actors[7].user_id))
+        self.assertEqual(len(tournament.targets), 500)
+        with self.assertRaises(ValueError):
+            tournament.observe("initial_conditional", organizer, 0, {}, '"wrong"', 0)
+        for number in range(1, 7):
+            name = f"score_round_{number}"
+            for wave in range(64 >> number):
+                path, body = tournament.operation(name, organizer, wave)
+                self.assertEqual(path, f"/matches/r{number}-{wave}/report")
+                self.assertEqual(body["expected_revision"], 65 - (64 >> (number - 1)) + wave)
+                tournament.observe(name, organizer, wave, {
+                    "tournament_id": tid, "id": f"r{number}-{wave}", "round_number": number, "sequence_number": wave+1,
+                    "home_score": 3 if number == 6 else 2, "away_score": 0, "winner_side": "home",
+                    "winner_team_id": str(wave << number), "status": "completed",
+                }, "", 0)
+            tournament.observe(f"graph_round_{number}", organizer, 0, graph(number), etag, 0)
+            tournament.observe(f"conditional_round_{number}", organizer, 0, {}, etag, 0)
+        self.assertEqual(tournament.revision, 64)
+        with patch.object(client, "HTTP11KeepAliveClient") as transport:
+            transport.return_value.request.side_effect = TimeoutError
+            now = time.monotonic()
+            action, answer = run._send({"method": "POST", "name": name, "status": 200}, organizer,
+                                       "/api/v1/tournaments/lc-0" + path, body, "", now, now)
+            self.assertIsNone(answer)
+            self.assertEqual(action.final.status, 0)
+            self.assertFalse(transport.call_args.kwargs["reuse_connection"])
+            transport.return_value.request.assert_called_once()
+        from tools.platform_load_acceptance import _lifecycle_population
+
+        def respond(method, path, **kwargs):
+            self.assertEqual(method, "PATCH")
+            self.assertIn("X-CSRF-Token", kwargs["headers"])
+            slug = path.split("/")[-2]
+            target = tournaments[int(slug.split("-")[-1])]
+            return client.TransportResponse(
+                200, "OK", {}, json.dumps({"slug": slug, "id": target["id"], "status": "registration_closed"}).encode(),
+                "1.1", False, {},
+            )
+
+        with patch.object(client, "HTTP11KeepAliveClient") as transport, ThreadPoolExecutor(max_workers=2) as pool:
+            transport.return_value.request.side_effect = respond
+            transport.return_value.last_timing = {}
+            run._phase(pool, {"name": "registration_close", "method": "PATCH", "logical_actions": 20,
+                              "target_logical_actions_per_second": 1000, "status": 200})
+            _lifecycle_population(run.phases["registration_close"], {"200": 20})
+            self.assertEqual(transport.return_value.request.call_count, 20)
+
+        # Real phase scheduler, fake clock and wire. Only the unfinished
+        # tournament can be polled again, after its five-second minimum.
+        clock = [time.monotonic()]
+        budget = LoadRuntimeBudget(3600, clock=lambda: clock[0], sleeper=lambda delay: clock.__setitem__(0, clock[0] + delay))
+        polling = client.Lifecycle(manifest, actors, runtime_budget=budget, concurrency=20,
+                                   timeout=30, max_http_attempts=65000, progress_callback=None)
+        for event in polling.tournaments:
+            event.ready_id, event.captain_id = 7, 8
+        slug = tournaments[0]["slug"]
+        starts = []
+
+        def poll(method, path, **kwargs):
+            self.assertEqual(method, "GET")
+            self.assertTrue(path.endswith("/deadlock/auto-assignment"))
+            index = int(path.split("/")[4].split("-")[1])
+            data = {"latest_run": None, "published_run": None}
+            if tournaments[index]["slug"] == slug:
+                starts.append(clock[0])
+            if index != 0 or len(starts) == 2:
+                data["latest_run"] = {
+                    "tournament_id": tournaments[index]["id"], "id": f"assignment-{index}",
+                    "source_ready_round_id": 7, "source_captain_round_id": 8,
+                    "teams": [{}] * 64, "status": "generated",
+                }
+            return client.TransportResponse(200, "OK", {}, json.dumps(data).encode(), "1.1", False, {})
+
+        with patch.object(client, "HTTP11KeepAliveClient") as transport, ThreadPoolExecutor(max_workers=2) as pool:
+            transport.return_value.request.side_effect = poll
+            transport.return_value.last_timing = {}
+            polling._phase(pool, {"name": "assignment_poll", "method": "GET", "logical_actions": 2400,
+                                  "target_logical_actions_per_second": 4, "status": 200})
+        self.assertEqual([event.polls for event in polling.tournaments], [2] + [1] * 19)
+        self.assertGreaterEqual(starts[1] - starts[0], 5)
+        self.assertEqual(polling.dispatched, 21)
+        with self.assertRaises(ValueError):
+            run._phase(Mock(), {"name": "ready_vote", "logical_actions": 10000, "target_logical_actions_per_second": 70})
+
     def test_read_mix_workspace_projection_retains_only_ready_state_and_clock(self) -> None:
         body = json.dumps(
             {

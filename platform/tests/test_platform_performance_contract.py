@@ -129,7 +129,20 @@ class PerformanceProfileContractTests(unittest.TestCase):
     def test_active_registry_exposes_bounded_portfolio_metadata(self) -> None:
         profiles = load_profiles()
 
-        self.assertEqual(len(profiles), 12)
+        self.assertEqual(len(profiles), 13)
+        lifecycle = profiles["tournament-lifecycle-10k-v1"]
+        self.assertEqual(lifecycle["mode"], "external-tournament-lifecycle")
+        self.assertEqual(lifecycle["portfolio"]["cadence"], "on-demand")
+        self.assertEqual(lifecycle["traffic"]["concurrency"], 32)
+        self.assertEqual(sum(p["logical_actions"] for p in lifecycle["traffic"]["phases"]), 64120)
+        for field in ("mode", "profile_id"):
+            with self.assertRaises(LoadProfileError):
+                validate_profile(dict(lifecycle, **{field: "read-mix" if field == "mode" else "new-id-v1"}))
+        for field, value in (("concurrency", 128), ("timeout_seconds", 31), ("duplicate_count", 1)):
+            altered = deepcopy(lifecycle)
+            altered["traffic"][field] = value
+            with self.assertRaises(LoadProfileError):
+                validate_profile(altered)
         self.assertEqual(
             {profile["portfolio"]["status"] for profile in profiles.values()},
             {"active"},

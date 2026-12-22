@@ -682,6 +682,23 @@ class EvidencePrivacyTests(unittest.TestCase):
         self.assertIsNone(projected_open_loop["capacity_attribution"]["server_capacity_claim"])
 
     def test_external_load_source_identity_is_closed_and_digest_bound(self) -> None:
+        lifecycle = project_public_artifact("external_load", {
+            "mode": "external-tournament-lifecycle",
+            "input_handoff_sha256": "b" * 64, "assignment_polls": [1] * 20,
+            "profile_reads": {"teammate": 8960, "private": "credential"},
+            "terminal_counts": {"members": 8960, "user_id": "credential"},
+            "phases": {"score_round_6": {"method": "POST", "completed_actions": 20,
+                                         "invite_code": "credential", "etag": "credential"},
+                       "score_round_7": {"completed_actions": 1}},
+        })
+        self.assertEqual(lifecycle["mode"], "external-tournament-lifecycle")
+        self.assertEqual(lifecycle["profile_reads"], {"teammate": 8960})
+        self.assertEqual(lifecycle["terminal_counts"], {"members": 8960})
+        self.assertEqual(lifecycle["assignment_polls"], {"minimum": 1, "maximum": 1, "total": 20})
+        self.assertEqual(set(lifecycle["phases"]), {"score_round_6"})
+        self.assertNotIn("credential", json.dumps(lifecycle))
+        self.assertNotIn("b" * 64, json.dumps(lifecycle))
+
         binding: dict[str, object] = {
             "schema": 1,
             "binding_mode": "verified-noop",

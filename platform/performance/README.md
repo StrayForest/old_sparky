@@ -2,7 +2,7 @@
 
 - Status: Active reference
 - Owner: Platform performance
-- Last reviewed: 2026-11-23
+- Last reviewed: 2026-12-22
 
 [`docs/CURRENT.md`](../docs/CURRENT.md) owns the live production disposition
 and open performance gates. This reference owns profile contracts and detailed
@@ -97,6 +97,7 @@ active registry and is not selectable by the production workflow.
 | `ready-vote-capacity-ramp-v2` | default/active | 20–80 logical Ready Vote actions/s, 30s steady phases |
 | `ready-vote-saturation-ramp-v4` | diagnostic/active | 120–135 logical Ready Vote actions/s, 30s steady phases |
 | `ready-vote-transport-pair-v1` | diagnostic/active | On-demand HTTP/1.1 close-versus-keepalive ABBA comparison at 70 actions/s |
+| `tournament-lifecycle-10k-v1` | diagnostic/active | Twenty invite-only tournaments, 10,000 synthetic players, six rounds per bracket and exact cleanup |
 | `ready-vote-stress-15k-v2` | default/active | 15,000-user aggressive Ready Vote behavior test |
 | `ready-vote-stress-20k-v2` | diagnostic/active | Optional 20,000-user unresolved-question stress test |
 | `ready-vote-spike-v1` | default/active | Normal → burst → normal with recovery phases |
@@ -106,21 +107,30 @@ active registry and is not selectable by the production workflow.
 | `authenticated-page-load-v1` | default/active | Full authenticated Next.js tournament HTML control |
 | `authenticated-page-load-v2` | diagnostic/active | HTTP/1.1 keep-alive transport comparison |
 
-The current source portfolio contains 12 active profiles, all dispatchable
+The current source portfolio contains 13 active profiles, all dispatchable
 through the production external-load workflow. Eleven profiles form the final
-load matrix; `ready-vote-transport-pair-v1` is a separate on-demand diagnostic
-and never counts toward that matrix or its capacity result. It uses four
+load matrix. The two on-demand diagnostics have no matrix or supported-load
+capacity credit. `ready-vote-transport-pair-v1` uses four
 30-second 70-action/s phases in close/keepalive/keepalive/close order, each on
 a distinct five-tournament cohort with 420 actors per tournament (the other
 80 fixture users per tournament remain untouched); its timing comparison does
 not alter the matrix profiles or their acceptance thresholds. The retired
 saturation v1–v3 contracts are retained only under
-[`profiles/retained-v1/`](profiles/retained-v1/README.md); lifecycle QA has no
-canonical JSON placeholder in this registry and remains a separate
-preproduction harness concern. Derive this portfolio from the executable
+[`profiles/retained-v1/`](profiles/retained-v1/README.md). Derive this portfolio from the executable
 [profile registry](../tools/platform_load.py)
 and the reviewed [production workflow choices](../../.github/workflows/platform-production-external-load.yml),
 not from retained report counts.
+
+For `tournament-lifecycle-10k-v1` follow the [lifecycle safety contract](../docs/performance-external-load-safety.md#tournament-lifecycle-host-contract)
+and [origin traffic procedure](../docs/origin-traffic.md) during an approved
+quiet window. The fixture creates 10,000 synthetic accounts via SQL and
+20 private tournaments with zero joins. Account signup is outside this test.
+A GitHub-hosted client drives tournament registration through completion
+over HTTPS. The [profile](profiles/tournament-lifecycle-10k-v1.json) caps the
+client at 32 concurrent operations, 3,600 seconds and 65,000 HTTP attempts.
+Its ordered phases use at most 64,120 attempts, including up to 120 distinct
+assignment polls per tournament. No HTTP operation is retried. The disposable
+[isolated lifecycle](../docs/isolated-tournament-load.md) remains independent.
 
 ## Current 11-profile production matrix
 
@@ -193,7 +203,7 @@ Capacity attribution is unknown because 100% of offered ramp tasks started
 late; no server capacity ceiling is certified. Cell 11 showed CPU pressure and
 no database lock queue, but the protective-shed trigger remains unproven.
 
-Before every cell dispatch, obtain a fresh canonical FULL readiness receipt
+Before every matrix or diagnostic dispatch, obtain a fresh canonical FULL readiness receipt
 after the automatic production chain has completed and before fixture setup
 starts. Use release receipts for A and its previous release, and the active
 host-tools pin for C; the verifier SHA must equal A. Run this in the authorized
@@ -222,7 +232,7 @@ test "$(/usr/bin/stat -c '%a' "$EVIDENCE_DIR")" = 700
   --expected-previous-release-manifest-sha "$EXPECTED_PREVIOUS_RELEASE_MANIFEST_SHA" \
   --expected-host-tools-sha "$EXPECTED_HOST_TOOLS_SHA" \
   --expected-previous-host-tools-sha "$EXPECTED_PREVIOUS_HOST_TOOLS_SHA" \
-  --expected-toolset-version production-host-tools-v4 \
+  --expected-toolset-version production-host-tools-v5 \
   > "$EVIDENCE_DIR/readiness.json" 2> "$EVIDENCE_DIR/readiness.stderr"
 test ! -s "$EVIDENCE_DIR/readiness.stderr"
 test "$(/usr/bin/stat -c '%a' "$EVIDENCE_DIR/readiness.json")" = 600

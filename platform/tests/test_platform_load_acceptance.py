@@ -234,6 +234,52 @@ SLO = {
 
 
 class LoadAcceptanceTests(unittest.TestCase):
+    def test_tournament_lifecycle_requires_closed_receipts(self) -> None:
+        from pathlib import Path
+        import tempfile
+        from tools import platform_tournament_lifecycle_contract as lifecycle
+
+        source = {
+            "external_run_id": "123", "external_run_attempt": "2",
+            "source_git_sha": "a" * 40, "app_target_sha": "a" * 40, "source_binding_sha256": None,
+            "fixture_manifest_sha256": "e" * 64,
+        }
+        terminal = {**source, "fixture_kind": lifecycle.KIND, "counts": dict(lifecycle.TERMINAL_COUNTS)}
+        matrix = {"schema": 1, "passed": True, "lifecycle": terminal}
+        cleanup = {
+            "ok": True, "control_account_preserved": True, "markers": 1, "users_deleted": 10000,
+            "tournaments_deleted": 20, "remaining_users": 0, "remaining_tournaments": 0,
+            "remaining_sessions": 0, "remaining_audit_logs": 0,
+            "read_models": {"keys_expected": 20_140, "keys_deleted": 53, "keys_remaining": 0},
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            matrix_path, cleanup_path = Path(temporary) / "matrix.json", Path(temporary) / "cleanup.json"
+
+            def check(first, second, identity=source):
+                matrix_path.write_text(json.dumps(first), encoding="utf-8")
+                cleanup_path.write_text(json.dumps(second), encoding="utf-8")
+                return lifecycle.validate_lifecycle_receipts(matrix_path, cleanup_path, **identity)
+
+            self.assertEqual(check(matrix, cleanup), lifecycle.TERMINAL_COUNTS)
+            for key, value in (("external_run_attempt", "3"), ("fixture_manifest_sha256", "d" * 64),
+                               ("external_run_id", "124"), ("source_git_sha", "b" * 40)):
+                with self.assertRaises(ValueError):
+                    check(matrix, cleanup, {**source, key: value})
+            for bad in ({"decided": 1259}, {"active_commitments": False}, {"joins": 10000.0}, {"extra": 0}):
+                altered = {**terminal, "counts": {**terminal["counts"], **bad}}
+                with self.assertRaises(ValueError):
+                    check({**matrix, "lifecycle": altered}, cleanup)
+            for bad in ({"ok": 1}, {"remaining_sessions": 1}, {"already_cleaned": True}, {"markers": True},
+                        {"read_models": dict(cleanup["read_models"], keys_remaining=1)},
+                        {"read_models": dict(cleanup["read_models"], keys_expected=80)},
+                        {"read_models": dict(cleanup["read_models"], keys_expected=20_141)},
+                        {"read_models": dict(cleanup["read_models"], keys_deleted=20_141)}):
+                with self.assertRaises(ValueError):
+                    check(matrix, {**cleanup, **bad})
+            matrix_path.write_text('{"passed":true,"passed":true}', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                lifecycle.validate_lifecycle_receipts(matrix_path, cleanup_path, **source)
+
     @staticmethod
     def _closed_cli_report(profile_id: str, *, budget_miss: bool) -> tuple[dict[str, object], dict[str, object]]:
         profile = get_profile(profile_id)
@@ -1278,6 +1324,7 @@ class LoadAcceptanceTests(unittest.TestCase):
                 "ready-vote-stress-15k-v2",
                 "ready-vote-stress-20k-v2",
                 "ready-vote-transport-pair-v1",
+                "tournament-lifecycle-10k-v1",
             },
         )
         resource_fields = (
@@ -1544,6 +1591,7 @@ class LoadAcceptanceTests(unittest.TestCase):
                 "ready-vote-stress-15k-v2",
                 "ready-vote-stress-20k-v2",
                 "ready-vote-transport-pair-v1",
+                "tournament-lifecycle-10k-v1",
             },
         )
 

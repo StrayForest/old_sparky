@@ -292,9 +292,109 @@ def _add_explicit_child_to_first_raw_summary(value: object) -> bool:
 
 
 class ExternalLoadPendingOriginPipelineTests(unittest.TestCase):
+    def test_tournament_lifecycle_replays_closed_measurements(self) -> None:
+        from tools import platform_tournament_lifecycle_contract as contract
+        from tests.test_platform_load_acceptance import canonical_logical, canonical_raw
+
+        profile = platform_load.get_profile(contract.PROFILE)
+        now = datetime(2026, 12, 12, tzinfo=UTC)
+        polls = [1] * 19 + [2]
+        phases, windows = {}, []
+        started = now.isoformat()
+
+        def summaries(statuses):
+            count = sum(statuses.values())
+            logical, raw = canonical_logical(count), canonical_raw(count)
+            logical["final_status_counts"] = raw["status_counts"] = statuses
+            logical["accepted_request_latency"] = raw["latency"] = raw["timing"]["service_latency"]
+            return {"raw_http": raw, "logical": logical}
+
+        for phase in profile["traffic"]["phases"]:
+            name = phase["name"]
+            count = sum(polls) if name == "assignment_poll" else phase["logical_actions"]
+            rate = phase["target_logical_actions_per_second"]
+            seconds = count / rate + 5
+            end = now + timedelta(seconds=seconds)
+            window = {"started_at": now.isoformat(), "finished_at": end.isoformat()}
+            windows.append({"phase": name, **window})
+            phases[name] = {
+                **window, "duration_seconds": seconds, "target_logical_actions_per_second": rate,
+                "completed_actions": count, "method": phase["method"], **summaries({str(phase["status"]): count}),
+            }
+            now = end
+        measured = summaries({"200": 51520 + sum(polls), "201": 10040, "202": 20, "304": 140})
+        measured.update({
+            "overall": measured["raw_http"], "phases": phases, "phase_windows": windows,
+            "started_at": started, "finished_at": now.isoformat(),
+            "users": 10000, "assignment_polls": polls, "profile_reads": contract.PROFILE_READS,
+            "origin_class": "production_origin", "client_transport": "http1-keepalive",
+            "mode": contract.MODE, "scope": "full_population", "fixture_marker": "preprod202612120000abcd",
+            "terminal_counts": {key: value for key, value in contract.TERMINAL_COUNTS.items()
+                                if key not in {"sessions", "commitments", "active_commitments"}},
+        })
+        identity = {"external_run_attempt": "1", "fixture_manifest_sha256": "c" * 64}
+        env = {
+            "SOURCE_GIT_SHA": "a" * 40, "APP_TARGET_SHA": "a" * 40, "GITHUB_RUN_ID": "123",
+            "SOURCE_BINDING_BASE64": "", "SOURCE_BINDING_SHA256": "",
+            "GITHUB_RUN_ATTEMPT": "1", "FIXTURE_MANIFEST_SHA256": "c" * 64,
+        }
+        stamp = time.monotonic()
+        runtime = {"binding": identity, "started_at_monotonic": stamp,
+                   "scenario_deadline_monotonic": stamp + 3600, "runner_deadline_monotonic": stamp + 5400}
+        with (
+            tempfile.TemporaryDirectory() as work, patch.dict(os.environ, env), redirect_stdout(io.StringIO()),
+            patch("tools.platform_external_load.load_lifecycle_manifest_bytes", return_value=({}, [])),
+            patch("tools.platform_external_tournament_lifecycle.run_lifecycle", return_value=measured),
+        ):
+            path = Path(work) / "report.json"
+            manifest = Path(work) / "manifest.json"
+            manifest.write_bytes(b"{}")
+            manifest.chmod(0o600)
+            self.assertEqual(platform_load.run_profile_worker(profile, manifest, path, runtime_config=runtime), 1)
+            child = json.loads(path.read_text())
+            self.assertEqual(child["acceptance"]["decision"], "STRESS PENDING ORIGIN EVIDENCE")
+            child.update({"worker_report_schema": WORKER_REPORT_SCHEMA, "worker_exit_code": 1,
+                          "report_complete": True, "partial_work": False, "inflight_unknown": False})
+            report = platform_load_runtime._close_reaped_worker_report(child, returncode=1)
+            binding = platform_load._report_binding(profile, report)
+            self.assertTrue(binding["complete"], binding)
+            self.assertTrue(platform_load._closed_pending_report(profile, report, PID_NAMESPACE_ISOLATION))
+            for invalid in (
+                dict(report, external_run_attempt="2"), dict(report, fixture_manifest_sha256="e"*64),
+                dict(report, namespace_closed=False), dict(report, assignment_polls=[0, 3] + [1]*18),
+                dict(report, phase_windows=list(reversed(windows))), dict(report, phases=phases | {"unexpected": {}}),
+            ):
+                self.assertFalse(platform_load._closed_pending_report(profile, invalid, PID_NAMESPACE_ISOLATION))
+            broken = deepcopy(report)
+            broken["phases"]["ready_vote"]["logical"]["timing"]["expected_count"] = 9999
+            self.assertFalse(platform_load._closed_pending_report(profile, broken, PID_NAMESPACE_ISOLATION))
+            observer = {
+                "started_at": started, "finished_at": now.isoformat(), "timed_out": False, "stop_file_seen": True,
+                "binding": {"fixture_marker": measured["fixture_marker"], "external_run_id": "123", "complete": True},
+                "server_request_perf_logs": {"pool_checkout_wait_ms": {"p95_ms": 50, "p99_ms": 100}},
+                "system": {"postgres_backend_connections": {"max": 52}, "cpu_per_core": {"0": {"max_percent": 65}},
+                           "postgres_waits": {"max_waiting_backends": 20, "max_lock_waiters": 20}},
+            }
+            observer_path = Path(work) / "server-observability.json"
+
+            def evaluate():
+                observer_path.write_text(json.dumps(observer))
+                path.write_text(json.dumps(report))
+                return platform_load.evaluate_report(profile, path, observer_path, defer_completed_slo_failure=True)
+
+            self.assertEqual(evaluate(), 1)
+            with patch.object(contract, "validate_lifecycle_receipts", return_value=contract.TERMINAL_COUNTS):
+                self.assertEqual(evaluate(), 0)
+                observer["system"]["postgres_backend_connections"]["max"] = 53
+                self.assertEqual(evaluate(), 3)
+                observer["binding"]["external_run_id"] = "124"
+                self.assertEqual(evaluate(), 1)
+
     def test_all_authored_profiles_have_closed_budget_builder_contracts(self) -> None:
         profiles = platform_load.load_profiles()
-        self.assertEqual(len(profiles), 12)
+        self.assertEqual(len(profiles), 13)
+        lifecycle = profiles.pop("tournament-lifecycle-10k-v1")
+        self.assertIs(_acceptance_budget_evidence(lifecycle["acceptance"], require_statuses=True)["complete"], True)
         diagnostic = profiles.pop(READY_VOTE_TRANSPORT_PAIR_PROFILE_ID)
         self.assertEqual(len(profiles), 11)
         self.assertEqual(diagnostic["portfolio"]["class"], "diagnostic")
@@ -609,8 +709,8 @@ class ExternalLoadPendingOriginPipelineTests(unittest.TestCase):
 
     def test_all_authored_builders_close_transport_and_server_failures(self) -> None:
         profiles = platform_load.load_profiles()
-        self.assertEqual(len(profiles), 12)
-        ordinary_profiles = set(profiles) - {READY_VOTE_TRANSPORT_PAIR_PROFILE_ID}
+        self.assertEqual(len(profiles), 13)
+        ordinary_profiles = set(profiles) - {READY_VOTE_TRANSPORT_PAIR_PROFILE_ID, "tournament-lifecycle-10k-v1"}
         self.assertEqual(len(ordinary_profiles), 11)
         for profile_id in ordinary_profiles:
             profile = platform_load.get_profile(profile_id)

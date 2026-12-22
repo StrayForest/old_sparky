@@ -9,9 +9,17 @@ traffic final-failure SLO.
 from __future__ import annotations
 
 import math
+from collections import Counter
 from collections.abc import Mapping
+from datetime import datetime, timedelta
 import re
 from typing import Any
+
+
+if __package__:
+    from . import platform_tournament_lifecycle_contract as lifecycle
+else:
+    import platform_tournament_lifecycle_contract as lifecycle
 
 
 TIMING_EVIDENCE_SCHEMA = 2
@@ -2653,6 +2661,141 @@ def _phase_budget_evidence_is_structurally_complete(
         ):
             return False
     return True
+
+
+def _lifecycle_utc(value: Any) -> datetime:
+    timestamp = datetime.fromisoformat(value)
+    if timestamp.utcoffset() != timedelta(0):
+        raise ValueError("lifecycle timestamps must use UTC")
+    return timestamp
+
+
+def _lifecycle_population(
+    source: Mapping[str, Any], statuses: dict[str, int],
+) -> None:
+    """A single HTTP attempt must account for each measured logical action."""
+    count = sum(statuses.values())
+    raw, logical = source["raw_http"], source["logical"]
+    require = lifecycle.require
+    require(raw["scope"] == "full_population" and logical["scope"] == "logical_user_actions")
+    require(lifecycle.exact_counts(raw["status_counts"], statuses))
+    require(lifecycle.exact_counts(logical["final_status_counts"], statuses))
+    for summary, totals, zeros in (
+        (raw, ("requests", "successful_responses"),
+         ("errors", "temporary_overload_responses", "unexpected_statuses", "retry_attempts", "total_retries")),
+        (logical, ("actions", "final_successes"), ("final_failures", "total_retries")),
+    ):
+        require(all(type(summary[k]) is int and summary[k] == count for k in totals))
+        require(all(type(summary[k]) is int and summary[k] == 0 for k in zeros))
+        require(_number(summary, "final_failure_rate_percent") == 0)
+        require(_number(summary, "retry_amplification_percent") == 0)
+        timing = summary["timing"]
+        require(timing_summary_is_complete(timing, require_metrics=True) and timing["expected_count"] == count)
+    require(_number(raw, "temporary_overload_rate_percent") == 0)
+    require(raw["latency"] == logical["accepted_request_latency"] == raw["timing"]["service_latency"])
+    require(all(raw["timing"][metric] == logical["timing"][metric] for metric in _TIMING_METRICS))
+
+
+def _lifecycle_measurements(profile: Mapping[str, Any], report: Mapping[str, Any]) -> float:
+    require = lifecycle.require
+    polls = lifecycle.poll_count(report)
+    http_counts = {k: v for k, v in lifecycle.TERMINAL_COUNTS.items()
+                   if k not in {"sessions", "commitments", "active_commitments"}}
+    require(lifecycle.exact_counts(report["terminal_counts"], http_counts))
+    require(lifecycle.exact_counts(report["profile_reads"], lifecycle.PROFILE_READS))
+    require(type(report["users"]) is int and report["users"] == 10000)
+    require(report["origin_class"] == "production_origin" and report["client_transport"] == "http1-keepalive")
+    runtime = report["runtime_budget"]
+    require(runtime["within_duration_budget"] is True and runtime["within_runner_budget"] is True
+            and runtime["budget_exceeded"] is False)
+    require(_number(runtime, "actual_elapsed_seconds") <= 3600 and _number(runtime, "actual_runner_seconds") <= 5400)
+    started, finished = _lifecycle_utc(report["started_at"]), _lifecycle_utc(report["finished_at"])
+    seconds = (finished - started).total_seconds()
+    require(0 < seconds <= 3600)
+    plan = profile["traffic"]["phases"]
+    require(set(report["phases"]) == {row["name"] for row in plan})
+    previous = started
+    distribution: Counter[str] = Counter()
+    for spec, window in zip(plan, report["phase_windows"], strict=True):
+        name = spec["name"]
+        row = report["phases"][name]
+        count = polls if name == "assignment_poll" else spec["logical_actions"]
+        status, rate = str(spec["status"]), spec["target_logical_actions_per_second"]
+        require(type(row["completed_actions"]) is int and row["completed_actions"] == count)
+        require(row["method"] == spec["method"] and _number(row, "target_logical_actions_per_second") == rate)
+        require(window == {"phase": name, "started_at": row["started_at"], "finished_at": row["finished_at"]})
+        start, end = _lifecycle_utc(row["started_at"]), _lifecycle_utc(row["finished_at"])
+        require(previous <= start < end <= finished)
+        previous = end
+        duration = _number(row, "duration_seconds")
+        require(duration >= (count - 1) / rate - 0.001)
+        require(abs(duration - (end - start).total_seconds()) <= 1)
+        if name == "assignment_poll":
+            require(duration <= 600)
+        _lifecycle_population(row, {status: count})
+        distribution[status] += count
+    require(sum(distribution.values()) == lifecycle.FIXED_REQUESTS + polls)
+    _lifecycle_population(report, dict(distribution))
+    require(report["overall"] == report["raw_http"])
+    return sum(distribution.values()) / seconds
+
+
+def evaluate_lifecycle(
+    profile: Mapping[str, Any], report: Mapping[str, Any], *,
+    observer: dict[str, Any] | None = None, database_counts: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    """Replay the bounded phase graph. Only an independently closed origin can pass."""
+    invalid = {"passed": False, "decision": "LOAD REPORT BINDING FAIL", "contract_ok": False}
+    try:
+        goodput = _lifecycle_measurements(profile, report)
+        budgets = profile["acceptance"]
+        checks = {
+            "contract": True, "timing_complete": True,
+            "goodput_positive": goodput >= budgets["minimum_useful_goodput_actions_per_second"],
+        }
+        for label, metrics, thresholds in (
+            ("accepted", report["raw_http"]["latency"], budgets["accepted_request_latency"]),
+            ("logical", report["logical"]["timing"]["user_observed_latency"], budgets["logical_latency"]),
+        ):
+            for key, maximum in thresholds.items():
+                checks[f"{label}_{key}"] = _number(metrics, key) <= maximum
+        decision: dict[str, Any] = {
+            "passed": False, "contract_ok": True, "checks": checks,
+            "decision": "STRESS PENDING ORIGIN EVIDENCE", "pending_origin_evidence": True,
+            "successful_goodput_actions_per_second": round(goodput, 4),
+            "shed_percent": 0, "retry_amplification_percent": 0,
+        }
+        if observer is None:
+            return decision
+        lifecycle.require(lifecycle.exact_counts(database_counts, lifecycle.TERMINAL_COUNTS))
+        lifecycle.require(all(database_counts[key] == count for key, count in report["terminal_counts"].items()))
+        binding = _observer_binding_check(
+            observer, expected_fixture_marker=report["fixture_marker"],
+            expected_external_run_id=report["external_run_id"],
+        )
+        lifecycle.require(binding["complete"] is True)
+        lifecycle.require(_lifecycle_utc(observer["started_at"]) <= _lifecycle_utc(report["started_at"])
+                          and _lifecycle_utc(report["finished_at"]) <= _lifecycle_utc(observer["finished_at"]))
+        safety = _origin_safety_checks(budgets, observer, require_complete_diagnostics=True)
+        checks.update({"observer_binding": True, "lifecycle_receipts": True, "origin_safety": safety["passed"]})
+        complete = safety["checks"]["required_diagnostics_present"] and all(
+            _number(row, field) is not None
+            for row, field in (
+                (observer["system"]["postgres_backend_connections"], "max"),
+                (observer["system"]["postgres_waits"], "max_waiting_backends"),
+                (observer["system"]["postgres_waits"], "max_lock_waiters"),
+            )
+        )
+        cpu = observer["system"]["cpu_per_core"]
+        lifecycle.require(complete and bool(cpu) and all(_number(v, "max_percent") is not None for v in cpu.values()))
+        passed = all(checks.values())
+        decision.update({
+            "passed": passed, "decision": "STRESS BEHAVIOR PASS" if passed else "STRESS BEHAVIOR FAIL",
+            "pending_origin_evidence": False, "origin_safety": safety, "observer_binding": binding,
+        })
+        return decision
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+        return invalid
 
 
 def evaluate_acceptance(

@@ -349,6 +349,26 @@ class SsrObservabilityTests(unittest.TestCase):
             self.assertEqual(result["after"]["requests"], 0)
             self.assertIsNone(result["after"]["request_ms"]["p95"])
             self.assertNotIn("private", json.dumps(result))
+            # A URI may contain raw non-UTF-8 octets. Neither valid nor invalid
+            # opaque strings enter the measured projection.
+            damaged = active.read_bytes().replace(b"private-path", b"private-\xffpath")
+            active.write_bytes(damaged)
+            old.write_bytes(gzip.compress(gzip.decompress(old.read_bytes()).replace(b"private-id", b"private-\xc3(")))
+            self.assertEqual(traffic.site_traffic(bounds), result)
+            self.assertEqual(set(traffic._decode_access_row(damaged.splitlines()[0])), traffic.MEASURED)
+            duplicate = old.with_suffix("")
+            duplicate.write_bytes(line(5))
+            with self.assertRaisesRegex(traffic.Unavailable, "rotation_ambiguous"):
+                traffic.site_traffic(bounds)
+            duplicate.unlink()
+            compressed = old.read_bytes()
+            old.write_bytes(compressed[:-4])
+            with self.assertRaises(EOFError):
+                traffic.site_traffic(bounds)
+            old.write_bytes(gzip.compress(line(6)))
+            with self.assertRaisesRegex(traffic.Unavailable, "log_coverage"):
+                traffic.site_traffic(bounds)
+            old.write_bytes(compressed)
             with patch.object(traffic, "MAX_BYTES", active.stat().st_size), self.assertRaisesRegex(
                 traffic.Unavailable, "log_size"
             ):
@@ -360,7 +380,17 @@ class SsrObservabilityTests(unittest.TestCase):
             self.assertEqual(traffic._Snapshot(BytesIO(b"logextra"), 3, float("inf")).read(), b"log")
             with self.assertRaisesRegex(traffic.Unavailable, "log_budget"):
                 traffic._Snapshot(BytesIO(b""), 0, -1).read()
-            for bad in (b"private\n", line(26, True), line(26)[:-1], b"x" * (traffic.MAX_LINE + 1)):
+            raw = line(26)
+            for bad in (
+                b"private\n", line(26, True), line(26)[:-1], b"x" * (traffic.MAX_LINE + 1),
+                raw.replace(b'"uri"', b'"ur\xffi"'), raw.replace(b'"uri"', b'"unexpected"'),
+                raw.replace(b"private", b"\\udcff"), raw.replace(b'"host"', b'"host":"first","host"'),
+                raw.replace(b"old-sparky", b"old-\xffsparky"), raw.replace(b"T02:", b"\xff02:"),
+                raw.replace(b"200", b"2\xff0"), raw.replace(b"100", b"1\xff0"),
+                raw.replace(b"0.026", b"0.0\xff6"), raw.replace(b"0.026", b"NaN"),
+                raw.replace(b'"private-id"', b'{"value":"private"}'), line(26, 900, "other.invalid"),
+                raw.replace(b'"request_id": "private-id"', b'"connection": true'),
+            ):
                 active.write_bytes(line(25) + bad)
                 out = StringIO()
                 with redirect_stdout(out), patch.object(traffic.time, "time", return_value=base + 31):

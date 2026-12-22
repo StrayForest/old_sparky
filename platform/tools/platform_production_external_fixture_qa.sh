@@ -19,6 +19,9 @@ EXTERNAL_CONFIRMATION="RUN-PRODUCTION-EXTERNAL-LOAD"
 TIMEOUT_DIAGNOSTICS_CONFIRMATION="RUN-PRODUCTION-TIMEOUT-DIAGNOSTICS"
 CPU_DIAGNOSTIC_CONFIRMATION="RUN-PRODUCTION-CPU-DIAGNOSTIC"
 SSR_CAPACITY_CONFIRMATION="RUN-PRODUCTION-SSR-CAPACITY-DIAGNOSTIC"
+LIFECYCLE_CONFIRMATION="RUN-PRODUCTION-TOURNAMENT-LIFECYCLE-10K"
+LIFECYCLE_KIND="tournament_lifecycle_10k_v1"
+LIFECYCLE_PROFILE="tournament-lifecycle-10k-v1"
 EXPECTED_ORIGIN="https://old-sparky.com"
 MAX_RUNTIME="180m"
 # Explicit ``-B`` flags below are the primary contract.  Keep this defense
@@ -50,6 +53,11 @@ fi
 source "$LOCK_HELPER"
 # shellcheck source=/dev/null
 source "$OBSERVER_SHUTDOWN_HELPER"
+if [[ "${1:-}" == "--finalize-tournament-lifecycle-v1" ]]; then
+  # The live supervisor already owns this lock. The signal helper verifies
+  # its exact argv, flock parent, attempt, active release and private binding.
+  exec "$SYSTEM_PYTHON" -I -B "$TOOLS_DIR/platform_abort_retained_load.py" "$@"
+fi
 ORIGINAL_ARGS=("$@")
 platform_retained_load_lock_supervise "${ORIGINAL_ARGS[@]}" || {
   echo "Another retained load or cleanup operation is already running on this host." >&2
@@ -138,10 +146,17 @@ done
 if [[ -z "$fixture_kind" ]]; then
   fixture_kind="external_load"
 fi
-[[ "$profile" == "external-vote" ]] || {
-  echo "External-load fixture supports only the external-vote profile." >&2
+if [[ "$profile" == "$LIFECYCLE_PROFILE" || "$fixture_kind" == "$LIFECYCLE_KIND" \
+      || "$confirmation" == "$LIFECYCLE_CONFIRMATION" ]]; then
+  [[ "$profile" == "$LIFECYCLE_PROFILE" && "$fixture_kind" == "$LIFECYCLE_KIND" \
+    && "$confirmation" == "$LIFECYCLE_CONFIRMATION" && "$concurrency" == "20" \
+    && "$external_vote_tournament_count" == "20" && "$external_vote_users_per_tournament" == "500" \
+    && "$timeout_diagnostics" == "false" && -z "$fixture_schedule" \
+    && -n "$run_attempt" && -n "$input_handoff_sha256" ]] || exit 2
+elif [[ "$profile" != "external-vote" ]]; then
+  echo "External-load fixture profile is unsupported." >&2
   exit 1
-}
+fi
 if [[ -n "$fixture_schedule" ]] && [[ "$fixture_kind" != "external_load" \
   || "$external_vote_tournament_count" != "40" \
   || "$external_vote_users_per_tournament" != "500" \
@@ -195,6 +210,7 @@ if [[ -n "$input_handoff_sha256" && ! "$input_handoff_sha256" =~ ^[0-9a-f]{64}$ 
   exit 1
 fi
 if [[ -n "$fixture_kind" && "$fixture_kind" != "external_load" \
+  && "$fixture_kind" != "$LIFECYCLE_KIND" \
   && "$fixture_kind" != "cpu_diagnostic_only_v1" \
   && "$fixture_kind" != "ssr_capacity_diagnostic_v1" \
   && "$fixture_kind" != "ssr_html_capacity_diagnostic_v1" \
@@ -324,6 +340,7 @@ trap 'handle_supervisor_signal 130' INT
 trap 'handle_supervisor_signal 143' TERM
 validate_fixture_confirmation() {
   case "$confirmation:$fixture_kind" in
+    "$LIFECYCLE_CONFIRMATION:$LIFECYCLE_KIND") return 0 ;;
     "$EXTERNAL_CONFIRMATION:external_load"|"$TIMEOUT_DIAGNOSTICS_CONFIRMATION:external_load"|\
       "$CPU_DIAGNOSTIC_CONFIRMATION:cpu_diagnostic_only_v1"|\
       "$SSR_CAPACITY_CONFIRMATION:ssr_capacity_diagnostic_v1"|\
@@ -421,6 +438,9 @@ external_vote_timing="$external_vote_root/fixture-timing.json"
 external_vote_manifest="$external_vote_root/manifest.json"
 external_vote_summary="$external_vote_root/matrix-summary.json"
 external_vote_complete="$export_dir/complete"
+if [[ "$fixture_kind" == "$LIFECYCLE_KIND" ]]; then
+  external_vote_complete="$run_root/lifecycle-stop-$run_attempt"
+fi
 external_vote_ready="$export_dir/ready"
 external_vote_observer_output="$external_vote_root/server-observability.json"
 external_vote_observer_log="$external_vote_root/server-observer.log"
@@ -445,7 +465,7 @@ record_progress() {
     --source-sha "$target_sha"
     --external-run-id "$run_id"
     --run-attempt "$run_attempt"
-    --profile-id external-vote
+    --profile-id "$profile"
     --stop-marker-seen "$stop_marker_seen"
   )
   if [[ -n "$observer_exit_code" ]]; then
@@ -463,6 +483,12 @@ if [[ -n "$source_binding_b64" ]]; then
 fi
 if [[ -n "$fixture_schedule" ]]; then
   fixture_source_binding_args+=(--fixture-schedule "$fixture_schedule")
+fi
+unset fixture_stdin
+fixture_stdin=""
+if [[ "$fixture_kind" == "$LIFECYCLE_KIND" ]]; then
+  fixture_stdin="$control_email"
+  fixture_source_binding_args+=(--lifecycle "$run_id" "$run_attempt" "$input_handoff_sha256")
 fi
 
 set +e
@@ -482,8 +508,9 @@ timeout --signal=TERM --kill-after=30s "$MAX_RUNTIME" \
     --concurrency "$concurrency" \
     --http-timeout 30 \
     "${fixture_source_binding_args[@]}" \
-    > "$run_root/qa-command.log" 2>&1
+    > "$run_root/qa-command.log" 2>&1 <<< "$fixture_stdin"
 qa_status="$?"
+unset fixture_stdin control_email
 set -e
 
 # The command log can contain exception text, request values or credential
@@ -494,6 +521,7 @@ set -e
 rm -f -- "$run_root/qa-command.log"
 test ! -e "$run_root/qa-command.log"
 
+if [[ "$fixture_kind" != "$LIFECYCLE_KIND" || "$qa_status" == "0" ]]; then
 "$SYSTEM_PYTHON" -I -B - "$external_vote_report" "$external_vote_summary" \
   "$qa_status" \
   "$external_vote_tournament_count" "$external_vote_users_per_tournament" <<'PY'
@@ -548,6 +576,7 @@ Path(summary_path).write_text(
     encoding="utf-8",
 )
 PY
+fi
 
 if [[ "$qa_status" == "0" && -s "$external_vote_manifest" ]]; then
   # The manifest is temporary session credential material. It is exported
@@ -555,7 +584,7 @@ if [[ "$qa_status" == "0" && -s "$external_vote_manifest" ]]; then
   # Actions artifact.
   install -o "$export_uid" -g "$export_gid" -m 0600 \
     "$external_vote_manifest" "$export_dir/manifest.json"
-  if [[ "$fixture_kind" == "cpu_diagnostic_only_v1" \
+  if [[ "$fixture_kind" == "$LIFECYCLE_KIND" || "$fixture_kind" == "cpu_diagnostic_only_v1" \
     || "$fixture_kind" == "ssr_capacity_diagnostic_v1" \
     || "$fixture_kind" == "ssr_html_capacity_diagnostic_v1" \
     || "$fixture_kind" == "ssr_html_capacity_composite_diagnostic_v1" ]]; then
@@ -580,6 +609,7 @@ if (
     or re.fullmatch(r"[0-9a-f]{64}", input_sha) is None
     or fixture_kind not in {
         "cpu_diagnostic_only_v1",
+        "tournament_lifecycle_10k_v1",
         "ssr_capacity_diagnostic_v1",
         "ssr_html_capacity_diagnostic_v1",
         "ssr_html_capacity_composite_diagnostic_v1",
@@ -596,11 +626,16 @@ flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW
 fd = os.open(manifest_path, flags)
 try:
     meta = os.fstat(fd)
-    if not stat.S_ISREG(meta.st_mode) or meta.st_uid != 0 or meta.st_gid != 0 or meta.st_nlink != 1 or stat.S_IMODE(meta.st_mode) != 0o600 or meta.st_size <= 0 or meta.st_size > 1_048_576:
+    limit = 24 * 1024 * 1024 if fixture_kind == "tournament_lifecycle_10k_v1" else 1_048_576
+    if not stat.S_ISREG(meta.st_mode) or meta.st_uid != 0 or meta.st_gid != 0 or meta.st_nlink != 1 or stat.S_IMODE(meta.st_mode) != 0o600 or not 0 < meta.st_size <= limit:
         raise SystemExit(1)
     digest = hashlib.sha256()
     while chunk := os.read(fd, 65536):
         digest.update(chunk)
+    if fixture_kind == "tournament_lifecycle_10k_v1":
+        from_check = json.loads((manifest_path.parent / "external-vote.json").read_bytes())
+        if from_check.get("fixture_manifest_sha256") != digest.hexdigest():
+            raise SystemExit(1)
 finally:
     os.close(fd)
 record = {
@@ -628,11 +663,16 @@ try:
 finally:
     os.close(out)
 PY
-    echo "CPU diagnostic abort binding could not be published safely." >&2
+    echo "Typed fixture abort binding could not be published safely." >&2
     qa_status=1
   }
   fi
-  rm -f -- "$external_vote_complete" "$external_vote_ready"
+  if [[ "$fixture_kind" == "$LIFECYCLE_KIND" ]]; then
+    [[ ! -e "$external_vote_complete" && ! -L "$external_vote_complete" ]] || exit 1
+  else
+    rm -f -- "$external_vote_complete"
+  fi
+  rm -f -- "$external_vote_ready"
 
   # Bind the observer to the exact fixture created by this run.  The prepare
   # command writes the marker to both the manifest and report; requiring an
@@ -681,7 +721,7 @@ PY
       --run-attempt "$run_attempt"
       --source-sha "$target_sha"
       --progress-path "$external_vote_progress"
-      --profile-id external-vote
+      --profile-id "$profile"
     )
   fi
   if [[ "$timeout_diagnostics" == "true" ]]; then
@@ -707,12 +747,12 @@ PY
     : > "$external_vote_ready"
     chown "$export_uid:$export_gid" "$external_vote_ready"
     chmod 0600 "$external_vote_ready"
+    printf 'PRODUCTION_EXTERNAL_LOAD_READY=%s\n' "$export_dir/manifest.json"
   fi
-  printf 'PRODUCTION_EXTERNAL_LOAD_READY=%s\n' "$export_dir/manifest.json"
   observer_deadline=$(( $(date +%s) + 10800 ))
   observer_waited_early=0
   observer_early_status=0
-  while [[ ! -e "$external_vote_complete" ]]; do
+  while [[ ! -e "$external_vote_complete" && "$qa_status" == "0" ]]; do
     if ! kill -0 "$observer_pid" 2>/dev/null; then
       wait "$observer_pid" 2>/dev/null || observer_early_status="$?"
       observer_waited_early=1
@@ -735,7 +775,14 @@ PY
   else
     progress_stop_marker_seen=false
   fi
-  if [[ ! -e "$external_vote_complete" ]]; then
+  if [[ "$fixture_kind" == "$LIFECYCLE_KIND" && "$progress_stop_marker_seen" != "true" ]]; then
+    qa_status=1
+    if [[ "$observer_waited_early" == "0" ]]; then
+      platform_external_fixture_stop_observer_group "$observer_pid" || exit 1
+      observer_waited_early=1
+      observer_early_status=1
+    fi
+  elif [[ ! -e "$external_vote_complete" ]]; then
     : > "$external_vote_complete"
     chown "$export_uid:$export_gid" "$external_vote_complete"
     chmod 0600 "$external_vote_complete"
@@ -783,6 +830,15 @@ Path(destination).write_text(
     encoding="utf-8",
 )
 PY
+  fi
+  if [[ "$fixture_kind" == "$LIFECYCLE_KIND" && "$qa_status" == "0" ]]; then
+    # Scope the post-client proof to the original private inventory. A failed
+    # proof never disables independent cleanup or publishes the raw error.
+    timeout --signal=TERM --kill-after=10s 120s env PLATFORM_RUNTIME_SERVICE=qa \
+      "$QA_PYTHON" -B "$TOOLS_DIR/platform_prepare_external_vote_fixture.py" \
+      --env-file "$RUNTIME_ROOT/shared/.env.platform" --report-path "$external_vote_report" \
+      --manifest-path "$external_vote_manifest" --tournament-count 20 --users-per-tournament 500 \
+      --concurrency 20 --verify-lifecycle "${fixture_source_binding_args[@]}" >/dev/null 2>&1 || qa_status=1
   fi
   # No credential-bearing manifest should survive the measurement barrier.
   rm -f -- "$external_vote_manifest" "$export_dir/manifest.json" "$export_dir/timeout-diagnostic-ids.json" "$external_vote_ready"
@@ -833,10 +889,21 @@ find "$run_root" -xdev -type f -links 1 \
   -exec chmod 0600 -- {} +
 
 safe_matrix_summary="$run_root/fixture-export-matrix-summary.json"
+if [[ "$fixture_kind" == "$LIFECYCLE_KIND" ]]; then
+  rm -f -- "$external_vote_manifest" "$export_dir/manifest.json" "$external_vote_ready"
+  if [[ "$qa_status" == "0" && "$progress_write_failed" == "0" \
+        && -f "$external_vote_root/terminal.json" && ! -L "$external_vote_root/terminal.json" ]]; then
+    safe_matrix_summary="$external_vote_root/terminal.json"
+  else
+    qa_status=1
+    (umask 077; set -o noclobber; printf '%s\n' '{"schema":1,"passed":false}' > "$safe_matrix_summary")
+  fi
+else
 env PLATFORM_RUNTIME_SERVICE=qa "$QA_PYTHON" -B \
   "$TOOLS_DIR/platform_prepare_external_vote_fixture.py" \
   --project-fixture-timing "$external_vote_timing" \
   "$summary_path" "$safe_matrix_summary" "$qa_status"
+fi
 install -o "$export_uid" -g "$export_gid" -m 0600 \
   "$safe_matrix_summary" "$export_dir/matrix-summary.json"
 install -o "$export_uid" -g "$export_gid" -m 0600 \

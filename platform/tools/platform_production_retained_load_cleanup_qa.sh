@@ -251,6 +251,11 @@ test "$platform_origin" = "$EXPECTED_ORIGIN" || {
 
 CLEANUP_STAGE="run_root"
 run_root="$RUN_ROOT_BASE/gha-$load_run_id"
+if [[ -f "$run_root/lifecycle-attempt.json" || ! -e "$run_root" ]]; then
+  # A release lock alone cannot exclude a reparented observer or setup child.
+  "$SYSTEM_PYTHON" -I -B "$TOOLS_DIR/platform_abort_retained_load.py" \
+    --verify-no-active-run "$load_run_id" >/dev/null || exit 1
+fi
 if [[ -L "$run_root" ]]; then
   echo "The selected retained load run root must not be a symlink." >&2
   exit 1
@@ -262,11 +267,6 @@ if [[ ! -e "$run_root" ]]; then
       echo "Never-started proof conflicts with a retained-load export path." >&2
       exit 1
     fi
-    "$SYSTEM_PYTHON" -I -B "$TOOLS_DIR/platform_abort_retained_load.py" \
-      --verify-no-active-run "$load_run_id" >/dev/null || {
-      echo "Never-started proof conflicts with exact retained-load activity." >&2
-      exit 1
-    }
   fi
   export_dir="/tmp/old-sparky-production-retained-cleanup-$cleanup_run_id"
   if [[ -e "$export_dir" || -L "$export_dir" ]]; then
@@ -282,6 +282,7 @@ if [[ ! -e "$run_root" ]]; then
   CLEANUP_STAGE="orphan_cleanup"
   orphan_cleanup_args=(
     --load-run-id "$load_run_id"
+    --app-target-sha "$app_target_sha"
     --control-email-stdin
     --confirm "$CONFIRMATION"
     --result-path "$result_path"
@@ -380,9 +381,20 @@ if (( recovery_needed == 1 )) || {
   # directory as a safe no-op after confirming no fixture/control evidence
   # exists.  A published control or report always follows the manifest path
   # below and still requires the full identity-checked cleanup.
-  if (( profile_count == 0 )) && [[ ! -e "$run_root/control.json" \
-    && ! -e "$run_root/event-triggered.json" \
+  partial_root=0
+  if (( profile_count == 1 )) && [[ "$recovery_profile" == "external-vote" \
+      && -f "$run_root/lifecycle-attempt.json" ]]; then
+    rm -f -- "$run_root/lifecycle-empty.json"
+    run_external_vote_recovery
+    if [[ -f "$run_root/lifecycle-empty.json" && ! -L "$run_root/lifecycle-empty.json" ]]; then
+      partial_root=1
+    fi
+  elif (( profile_count == 0 )) && [[ ! -e "$run_root/lifecycle-attempt.json" \
+    && ! -e "$run_root/control.json" && ! -e "$run_root/event-triggered.json" \
     && ! -e "$run_root/matrix-summary.json" ]]; then
+    partial_root=1
+  fi
+  if (( partial_root == 1 )); then
     if find "$run_root" -type l -print -quit | grep -q .; then
       echo "The selected partial retained load run contains an unexpected symlink." >&2
       exit 1
@@ -412,7 +424,7 @@ if (( recovery_needed == 1 )) || {
     echo "No fixture inventory was published; removed the exact partial run root."
     exit 0
   fi
-  if (( profile_count == 1 )); then
+  if (( profile_count == 1 )) && [[ ! -f "$run_root/lifecycle-attempt.json" ]]; then
     run_external_vote_recovery
   fi
   shopt -s nullglob
@@ -447,6 +459,7 @@ printf '%s\n' "$control_email" | "$SYSTEM_PYTHON" -I -B "$TOOLS_DIR/platform_saf
   --pythonpath "$LIVE_QA_PAYLOAD_ROOT" \
   -- "$QA_PYTHON" "$LIVE_QA_PAYLOAD_ROOT/platform/tools/platform_cleanup_retained_matrix.py" \
   --summary "$summary_path" \
+  --app-target-sha "$app_target_sha" \
   --run-root "$run_root" \
   --control-email-stdin \
   --confirm "$CONFIRMATION" \

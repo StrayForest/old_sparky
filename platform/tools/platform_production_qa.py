@@ -337,72 +337,15 @@ def lifecycle_bracket_rounds(
 ) -> list[list[dict[str, Any]]]:
     """Verify the graph seeded by roster lock and the home-win fixture's progression."""
 
-    total_rounds = team_count.bit_length() - 1
-    expected_status = "registration_closed" if not completed_rounds else (
-        "completed" if completed_rounds == total_rounds else "in_progress"
-    )
-    # One lock revision plus exactly one per reported result.
-    reported = team_count - (team_count >> completed_rounds)
-    if (
-        bracket.get("tournament_id") != tournament_id
-        or bracket.get("tournament_status") != expected_status
-        or bracket.get("status") != "ready"
-        or bracket.get("revision") != reported + 1
-    ):
-        raise QaFailure("lifecycle bracket identity, status or revision mismatch")
+    from tools.platform_tournament_lifecycle_contract import verify_bracket
 
-    teams = {team["id"] for team in bracket["teams"]}
-    matches = bracket["matches"]
-    if (
-        len(teams) != team_count or len(bracket["teams"]) != team_count or not all(teams)
-        or len(matches) != team_count - 1
-        or len({match["id"] for match in matches}) != len(matches)
-        or not all(match["id"] for match in matches)
-    ):
-        raise QaFailure("lifecycle bracket team or match inventory mismatch")
-
-    rounds: list[list[dict[str, Any]]] = []
-    for number in range(1, total_rounds + 1):
-        current = sorted(
-            (match for match in matches if match["round_number"] == number),
-            key=lambda match: match["sequence_number"],
+    try:
+        return verify_bracket(
+            bracket, tournament_id=tournament_id, team_count=team_count,
+            completed_rounds=completed_rounds, locked_rounds=locked_rounds,
         )
-        if len(current) != team_count >> number:
-            raise QaFailure("lifecycle bracket round size mismatch")
-        for index, match in enumerate(current):
-            final = number == total_rounds
-            played = number <= completed_rounds
-            if (
-                match["sequence_number"] != index + 1
-                or match["match_format"] != ("bo5" if final else "bo3")
-                or match["ready"] is not (number <= completed_rounds + 1)
-                or match["status"] != ("completed" if played else "scheduled")
-            ):
-                raise QaFailure("lifecycle bracket match state mismatch")
-            if locked_rounds and match["id"] != locked_rounds[number - 1][index]["id"]:
-                raise QaFailure("lifecycle bracket match identity changed after lock")
-            for offset, (team_key, source_key) in enumerate((
-                ("team_a_id", "home_source_match_id"), ("team_b_id", "away_source_match_id"),
-            )):
-                if number == 1:
-                    if match[source_key] is not None or match[team_key] not in teams:
-                        raise QaFailure("lifecycle opening round must cover every team exactly once")
-                    teams.remove(match[team_key])
-                    if locked_rounds and match[team_key] != locked_rounds[0][index][team_key]:
-                        raise QaFailure("lifecycle opening pairing changed after lock")
-                else:
-                    source = rounds[-1][2 * index + offset]
-                    if match[source_key] != source["id"] or match[team_key] != source["winner_team_id"]:
-                        raise QaFailure("lifecycle bracket source or propagated team mismatch")
-            if (
-                match["home_score"] != ((3 if final else 2) if played else None)
-                or match["away_score"] != (0 if played else None)
-                or match["winner_side"] != ("home" if played else None)
-                or match["winner_team_id"] != (match["team_a_id"] if played else None)
-            ):
-                raise QaFailure("lifecycle bracket score or winner mismatch")
-        rounds.append(current)
-    return rounds
+    except ValueError as exc:
+        raise QaFailure(str(exc)) from exc
 
 
 def response_diagnostics(

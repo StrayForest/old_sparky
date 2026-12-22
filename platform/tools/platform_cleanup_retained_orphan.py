@@ -27,6 +27,7 @@ sys.path.insert(0, str(PLATFORM_ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from python_packages.platform_infra.config import get_settings, validate_platform_settings
+from python_packages.platform_infra import retained_tournament_lifecycle as lifecycle
 from python_packages.platform_infra.db import dispose_engine, session_factory
 from python_packages.platform_infra.models import PreprodTestRun, User
 from platform_workflow_input_guard import validate_never_started_cleanup_proof
@@ -61,6 +62,7 @@ def _external_load_export_path(load_run_id: str) -> Path:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--load-run-id", required=True)
+    parser.add_argument("--app-target-sha")
     add_control_email_argument(parser)
     parser.add_argument("--confirm", required=True)
     parser.add_argument("--result-path", type=Path, required=True)
@@ -107,7 +109,7 @@ def build_durable_manifest(
     if (
         mode == "write-burst"
         and stored_run_path == legacy_report_path
-        and isinstance(stored.get("external_vote"), dict)
+        and (isinstance(stored.get("external_vote"), dict) or "lifecycle" in stored)
     ):
         # The first external-vote supervisor stored a write-burst report below
         # its transport-specific directory. Keep this narrow compatibility
@@ -147,6 +149,12 @@ def build_durable_manifest(
         raise RuntimeError("read-mix durable QA row owns too many tournaments")
     if mode == "write-burst" and len(tournament_ids) > 64:
         raise RuntimeError("write-burst durable QA row owns too many tournaments")
+    if "lifecycle" in stored:
+        lifecycle.inventory(stored)
+        lifecycle.require(
+            stored_run_path == legacy_report_path and stored["user_ids"] == user_ids
+            and stored["lifecycle"]["external_run_id"] == load_run_id
+        )
     normalized_control_email = control_email.strip().lower()
     if not re.fullmatch(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+", normalized_control_email):
         raise RuntimeError("control email is invalid")
@@ -162,6 +170,7 @@ def build_durable_manifest(
             "user_ids": user_ids,
             "tournament_ids": tournament_ids,
             "visibility": stored.get("tournament_visibility"),
+            **({"lifecycle": stored["lifecycle"]} if "lifecycle" in stored else {}),
             "request_origin": EXPECTED_ORIGIN,
         }],
         "summary_path": report_path,
@@ -329,6 +338,8 @@ async def clean_orphan(args: argparse.Namespace) -> dict[str, Any]:
         if never_started_proof is not None:
             raise RuntimeError("never-started cleanup proof conflicts with a durable QA row")
         stored_user_ids = (rows[0].report or {}).get("user_ids")
+        if "lifecycle" in (rows[0].report or {}):
+            lifecycle.require(rows[0].report["lifecycle"]["app_target_sha"] == args.app_target_sha)
         already_cleaned = (
             str(rows[0].status or "").lower() == "cleaned"
             or bool(rows[0].cleanup_state)

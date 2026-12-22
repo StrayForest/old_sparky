@@ -1,4 +1,4 @@
-"""Read-only origin traffic comparison for an independently verified external SLO run."""
+"""Read-only origin traffic comparison for an independently verified external run."""
 
 from __future__ import annotations
 
@@ -41,6 +41,45 @@ def _unique(items):
     result = dict(items)
     require(len(items) == len(result), "duplicate_field")
     return result
+
+
+MEASURED = frozenset({"time", "host", "status", "bytes", "request_time"})
+OPAQUE = frozenset({
+    "request_id", "timeout_diagnostic_id", "cf_ray", "remote_addr", "method", "uri", "limit_conn_status",
+    "upstream_connect_time", "upstream_header_time", "upstream_time", "upstream_status", "upstream_addr",
+    "upstream_content_encoding", "upstream_transfer_encoding", "upstream_x_accel_buffering",
+    "content_encoding", "transfer_encoding", "x_accel_buffering", "request_completion",
+})
+INTEGERS = frozenset({"connection", "connection_requests"})
+KNOWN = MEASURED | OPAQUE | INTEGERS
+SURROGATES = re.compile(r"[\ud800-\udfff]")
+
+
+def _decode_access_row(line: bytes):
+    # Invalid UTF-8 bytes survive only inside known, discarded flat string values.
+    text = line.decode("utf-8", "surrogateescape")
+    row = json.loads(text, object_pairs_hook=_unique)
+    require(type(row) is dict and MEASURED <= row.keys() <= KNOWN, "log_shape")
+    escaped = []
+    for key, value in row.items():
+        if key in OPAQUE:
+            require(isinstance(value, str), "log_shape")
+            if not value.isascii():
+                escaped.extend(SURROGATES.findall(value))
+        elif key in INTEGERS:
+            require(type(value) is int and value >= 0, "log_shape")
+    # JSON escape sequences must never introduce extra unpaired surrogates.
+    require(escaped == SURROGATES.findall(text), "log_encoding")
+    require(isinstance(row["host"], str) and re.fullmatch(r"[!-~]+", row["host"]), "log_shape")
+    require(isinstance(row["time"], str) and re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:Z|[+-][0-9]{2}:[0-9]{2})",
+        row["time"]), "log_time")
+    require(type(row["status"]) is int and 100 <= row["status"] <= 599, "log_status")
+    require(type(row["bytes"]) is int and 0 <= row["bytes"] <= 10**12, "log_bytes")
+    require(type(row["request_time"]) in (int, float) and 0 <= row["request_time"] <= 86400, "log_duration")
+    stamp = datetime.fromisoformat(row["time"])
+    require(stamp.tzinfo is not None and not stamp.microsecond, "log_time")
+    return {key: row[key] for key in MEASURED}
 
 
 def utc(value: str) -> float:
@@ -138,7 +177,7 @@ def _access_rows(earliest: int):
                         total += len(line)
                         require(count <= MAX_ROWS and total <= MAX_BYTES and time.monotonic() <= deadline, "log_budget")
                         require(len(line) <= MAX_LINE and line.endswith(b"\n"), "log_line")
-                        yield json.loads(line.decode("utf-8"), object_pairs_hook=_unique)
+                        yield _decode_access_row(line)
                     require(time.monotonic() <= deadline, "log_budget")
         current = _inventory(directory)
         final = _safe_info(LOG_DIR.lstat(), directory=True)
@@ -157,16 +196,10 @@ def site_traffic(bounds):
     latencies = {key: [] for key in bounds}
     earlier = later = False
     for row in _access_rows(bounds["before"][0]):
-        require(isinstance(row, dict) and isinstance(row.get("host"), str), "log_shape")
         if row["host"] != "old-sparky.com":
             continue
-        stamp = datetime.fromisoformat(row["time"])
-        require(stamp.tzinfo is not None and not stamp.microsecond, "log_time")
-        at = int(stamp.timestamp())
+        at = int(datetime.fromisoformat(row["time"]).timestamp())
         status, size, latency = row["status"], row["bytes"], row["request_time"]
-        require(type(status) is int and 100 <= status <= 599, "log_status")
-        require(type(size) is int and 0 <= size <= 10**12, "log_bytes")
-        require(type(latency) in (float, int) and 0 <= latency <= 86_400, "log_duration")
         earlier |= at < bounds["before"][0]
         later |= at >= bounds["after"][1]
         for key, (start, end) in bounds.items():

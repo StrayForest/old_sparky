@@ -6,12 +6,13 @@
 
 ## Tournament lifecycle host contract
 
-The host input guard reserves one authenticated fixture for 20 separate
-invite-only tournaments with 500 synthetic users each. The guard alone
-cannot activate it. Require a reviewed host generation pinned and deployed
-through the normal release chain and a matching workflow, app supervisor,
-client and cleanup contract. The existing `external-vote` supervisor rejects
-this profile. Never substitute that profile or invoke the helper directly.
+Use only the [external production workflow](../../.github/workflows/platform-production-external-load.yml)
+from reviewed `dev` after the automatic release, post-deploy checks and a
+fresh FULL readiness receipt for the active and previous releases and v5
+host generations. Use the [operator procedure](origin-traffic.md) for the
+quiet window, hidden control identity, dispatch and traffic measurements.
+Never substitute `external-vote`, schedule a run or invoke a helper directly.
+Run one attempt at a time. Stop if the active generation or app changes.
 
 The private external handoff must carry these exact string values.
 
@@ -40,7 +41,7 @@ use `external-finalize --run-id <run> --run-attempt <attempt>`. The bare
 legacy finalizer rejects this fixture. The typed finalizer rejects other
 profiles and waits at most 30 seconds for the fixed supervisor signal.
 
-Before activation, the active supervisor must implement
+The active supervisor accepts
 `--finalize-tournament-lifecycle-v1 <runner-sha> <run> <attempt> <handoff-sha256>`
 with only the optional schema 2 `--source-binding-base64` pair. It receives
 no control identity. Require the exact active app and source binding, live
@@ -57,6 +58,43 @@ If setup may have started, retain the supervisor exit barrier and use the
 independent retained cleanup path even after a failed finalization.
 Require verified deletion of synthetic data and private exports before
 another attempt. A dispatch return code alone cannot prove setup or cleanup.
+
+The private manifest binds 20 disjoint cohorts of 500 users to the exact
+attempt, app, runner and setup digest. Each cohort's first synthetic user
+organizes its invite-only tournament. Setup provisions accounts via SQL
+and creates no joins. This diagnostic does not test account signup. Each
+actor joins and votes via HTTPS with at most 32 concurrent client operations
+across the cohorts. Require the exact 36 ordered phase windows in
+the [profile](../performance/profiles/tournament-lifecycle-10k-v1.json),
+all 20 automatic brackets and six score rounds with no replay on failure.
+The encrypted manifest carries the invite codes. The public descriptor
+binds its digest and counts. Pass only that digest and the positive attempt
+as extra lifecycle identity fields across the worker boundary.
+
+After worker containment, signal the supervisor even if scoring or report
+validation failed. If both client jobs were skipped, an authenticated
+ready fixture can also be stopped. A terminal setup failure before handoff
+can authorize cleanup only with the explicit first-attempt failure marker
+and both clients skipped. If a client started, missing namespace closure
+blocks automatic cleanup. Follow the [retained recovery procedure](retained-load-and-web-verification.md)
+for that exact failed run, attempt and source. Lifecycle abort requires the
+authenticated terminal controller even when a supervisor exit record exists.
+Confirm the shared lock, supervisor and owned processes are clear before
+exact cleanup. Preserve the control account. Stop on unknown ownership.
+
+Require the exact run, attempt, source, app, binding and private manifest
+digest in the pre-cleanup database receipt. Verify 10,000 users, sessions,
+joins and yes votes, 20 completed tournaments at revision 64, 1,280 teams,
+8,960 members and released commitments, and 1,260 decided matches. The
+separate cleanup receipt must prove one marker, 10,000 deleted users, 20
+deleted tournaments, zero remaining users, tournaments, sessions, audit
+records and owned read-model keys, plus control-account preservation.
+Require exactly 20,140 expected keys, two per user and seven per tournament.
+Fewer keys may need deletion if some were never cached or already expired.
+Partial recovery cannot satisfy this full-run check.
+Require successful private export removal and SSH teardown as well. A
+missing, failed or mismatched receipt invalidates the run even when the
+client finished. Keep the failed outcome after recovery.
 
 ## Runtime deadlines and kill boundary
 
@@ -96,7 +134,7 @@ malformed or incomplete worker produces a failed report with
 `partial_work=true` and `inflight_unknown=true`; a missing child report cannot
 replace the primary timeout or containment reason. A teardown, report-parser
 or publication overrun is always a failed envelope and never `reason=none` or
-success. The finalizer blocks all
+success. For a started client the finalizer blocks automatic
 cleanup on missing/false `namespace_closed` and exposes a separate manual
 emergency barrier. Linux namespace workers set `PR_SET_PDEATHSIG=SIGKILL` as
 an orphan guard. A non-root pidfd watchdog additionally reclaims the complete
@@ -368,9 +406,10 @@ SQL text. Unknown route/error/backend values collapse to `other`; control
 account state is only `control_account_preserved: bool`.
 
 For production external-load runs, the fixture `matrix-summary.json` is a
-pre-cleanup measurement/setup receipt and deliberately leaves control-account
-preservation false. The later `cleanup-summary.json` is the authoritative
-preservation receipt: it is emitted only after the run-bound cleanup verifies
+pre-cleanup measurement/setup receipt. The lifecycle receipt contains only
+its schema, result and bound terminal counts. Other fixture receipts leave
+control-account preservation false. The later `cleanup-summary.json` is the
+authoritative preservation receipt. Run-bound cleanup verifies
 the designated control account remains and the synthetic fixture is removed.
 Keep those stage-specific booleans separate when reviewing artifacts.
 

@@ -1,4 +1,4 @@
-# Measure origin traffic around a supported-load run
+# Measure origin traffic around an external load run
 
 - Status: Active operator how-to
 - Owner: Production operator
@@ -17,7 +17,7 @@ interface traffic separate. The analyzer has no acceptance authority.
    and before each dispatch, run the installed FULL readiness collector and
    receipt checks in the [performance procedure](../performance/README.md).
    Supply `--expected-toolset-version production-host-tools-v5` for the
-   current v5 pin. The older v4 example applies only to its matching pin.
+   current v5 pin.
    Require a fresh ready receipt, matching verifier and active app, exact
    previous/current bindings and closed cleanup for any prior fixture.
    Stop if the release changes, another load overlaps or the clocks cannot
@@ -26,7 +26,10 @@ interface traffic separate. The analyzer has no acceptance authority.
    with existing read access. Stop on denied access. Leave permissions
    and services unchanged. Allow at least 60 seconds before dispatch and
    after fixture finalization for the usual 30-second profiles. Extend
-   both margins for longer waves. Press Ctrl+C after the final margin to
+   both margins to at least 10 minutes for the 500-second lifecycle join
+   wave. Increase them if measured duration or job overhead requires it.
+   Keep the comparison within two hours. Avoid other load, releases or
+   service changes. Press Ctrl+C after the final margin to
    finish early. The sampler exits automatically after two hours.
 
 ```bash
@@ -39,8 +42,8 @@ test -f "$tool"
 /usr/bin/python3.12 -I -B "$tool" sample --seconds 7200 > "$traffic_dir/interface.json"
 ```
 
-3. In a separate interactive operator terminal dispatch exactly one of
-   `ready-vote-slo-v2` and `read-mix-human-v2`. Supply the control account
+3. In a separate interactive operator terminal dispatch exactly one approved
+   profile from the table below. Supply the control account
    through the hidden terminal prompt. Never expose it in arguments or logs.
 
 ```bash
@@ -54,13 +57,15 @@ import json
 import sys
 import warnings
 
-if sys.argv[1] not in {"ready-vote-slo-v2", "read-mix-human-v2"}:
+profile = sys.argv[1]
+if profile not in {"ready-vote-slo-v2", "read-mix-human-v2", "ready-vote-transport-pair-v1", "tournament-lifecycle-10k-v1"}:
     raise SystemExit("Select the approved profile")
 warnings.simplefilter("error", getpass.GetPassWarning)
 json.dump({"ref": "dev", "inputs": {
-    "confirmation": "RUN-PRODUCTION-EXTERNAL-LOAD",
+    "confirmation": ("RUN-PRODUCTION-TOURNAMENT-LIFECYCLE-10K"
+                     if profile == "tournament-lifecycle-10k-v1" else "RUN-PRODUCTION-EXTERNAL-LOAD"),
     "control_email": getpass.getpass("Control account email: "),
-    "profile_id": sys.argv[1],
+    "profile_id": profile,
 }}, sys.stdout, separators=(",", ":"))
 sys.stdout.write("\n")
 PY
@@ -86,7 +91,7 @@ gh api "repos/$repo/actions/runs/$run_id/attempts/$attempt/jobs?per_page=100" \
    In sanitized `external-load.json`, verify the profile ID and digest,
    `run_window_status=complete`, `phase_windows_status=complete`, full
    timing populations and zero dropped
-   work. Use the first phase's UTC `started_at` and `finished_at`. Reject
+   work. Use the selected phase's UTC `started_at` and `finished_at`. Reject
    extra, missing or unordered windows. Keep the workflow's acceptance
    result and record synthetic attempts, errors, retries and latency from
    the corresponding client phase separately.
@@ -95,6 +100,16 @@ gh api "repos/$repo/actions/runs/$run_id/attempts/$attempt/jobs?per_page=100" \
 | --- | --- | --- |
 | `ready-vote-slo-v2` | `write_burst`, `write_burst` | `phases.primary` with its raw HTTP and logical summaries. Exclude duplicate votes and follow-up state reads. |
 | `read-mix-human-v2` | `read_mix_c128` | `phases.read_mix` |
+| `ready-vote-transport-pair-v1` | `write_external_vote_close_a`, `write_external_vote_keepalive_b`, `write_external_vote_keepalive_c`, `write_external_vote_close_d` | Compare `close_a`, `keepalive_b`, `keepalive_c` and `close_d` individually. |
+| `tournament-lifecycle-10k-v1` | All 36 `traffic.phases[].name` values in the exact [profile](../performance/profiles/tournament-lifecycle-10k-v1.json) order | Use `registration_join` for the primary comparison. Compare `ready_vote`, `initial_bracket`, `teammate_profile`, `opponent_profile` and `completed_workspace` separately. |
+
+For lifecycle stress evidence verify that each `phase_windows[].phase`
+matches its profile name and the corresponding `phases` entry. Require
+10,000 completed actions in each selected phase and the [terminal database
+and cleanup evidence](performance-external-load-safety.md#tournament-lifecycle-host-contract).
+Run the comparison once per selected wave using the same setup and
+cleanup bounds. Do not combine the waves into one interval. The transport
+pair and lifecycle are on-demand diagnostics with no matrix or SLO credit.
 
 5. On the VPS wait at least six seconds beyond the final window for the
    Nginx flush. Use UTC values ending in `Z` or `+00:00`. Without a sampler,
@@ -102,8 +117,8 @@ gh api "repos/$repo/actions/runs/$run_id/attempts/$attempt/jobs?per_page=100" \
 
 ```bash
 /usr/bin/python3.12 -I -B "$tool" compare \
-  --setup-start '<setup-job-start-UTC>' --phase-start '<first-phase-start-UTC>' \
-  --phase-end '<first-phase-finish-UTC>' --cleanup-end '<finalizer-finish-UTC>' \
+  --setup-start '<setup-job-start-UTC>' --phase-start '<selected-phase-start-UTC>' \
+  --phase-end '<selected-phase-finish-UTC>' --cleanup-end '<finalizer-finish-UTC>' \
   --network < "$traffic_dir/interface.json"
 ```
 
@@ -124,7 +139,11 @@ site rows bracketing the comparison in the active file or up to seven
 rotations modified since the first window. Sparse traffic can leave such
 evidence unavailable. Bracketing cannot prove continuous logging. Treat
 known gaps as unknown. The reader stops at 192 MiB of physical or decoded
-input, 300,000 records, 16 KiB per line or 60 seconds. Keep only numeric
+input, 300,000 records, 16 KiB per line or 60 seconds. It discards opaque
+Nginx strings such as URIs even when they contain non-UTF-8 bytes. Unknown
+keys, malformed measurement fields and ambiguous rotations invalidate
+the comparison. Never edit logs or loosen bounds to manufacture coverage.
+Keep only numeric
 summaries. Never print raw logs or export the capture.
 On success or failure of the sampler, workflow or comparison, stop any
 remaining sampler with Ctrl+C and exit the dedicated shell. Its exit trap

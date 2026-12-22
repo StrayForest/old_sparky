@@ -18,6 +18,33 @@ from tools.platform_production_qa import ProductionQa
 
 
 class RetainedOrphanCleanupTests(unittest.TestCase):
+    def test_lifecycle_recovery_preserves_exact_order_and_attempt(self) -> None:
+        path = cleanup._legacy_external_vote_report_path(run_id="25")
+        marker = "preprod261222000001abcd"
+        identity = {
+            "fixture_kind": "tournament_lifecycle_10k_v1", "external_run_id": "25",
+            "external_run_attempt": "2", "source_git_sha": "a" * 40, "app_target_sha": "a" * 40,
+            "source_binding_sha256": None, "input_handoff_sha256": "b" * 64,
+        }
+        ids = [str(uuid4()) for _ in range(500)]
+        run = SimpleNamespace(
+            marker=marker, origin=cleanup.EXPECTED_ORIGIN, report_path=path, status="running",
+            cleanup_state={}, report={
+                "marker": marker, "report_path": path, "mode": "write-burst", "lifecycle": identity,
+                "origin_class": "production_origin", "tournament_visibility": "invite_only",
+                "user_ids": ids, "tournament_ids": [],
+            },
+        )
+        args = dict(load_run_id="25", control_email="control@example.invalid")
+        row = cleanup.build_durable_manifest(run, **args)["rows"][0]
+        self.assertEqual(row["lifecycle"], identity)
+        self.assertEqual(row["user_ids"], ids)
+        with self.assertRaises(RuntimeError):
+            cleanup.build_durable_manifest(run, **args, resolved_user_ids=ids[::-1])
+        identity["external_run_attempt"] = "0"
+        with self.assertRaises(RuntimeError):
+            cleanup.build_durable_manifest(run, **args)
+
     @staticmethod
     def _cleanup_result(*, valid: bool = True) -> dict[str, object]:
         return {

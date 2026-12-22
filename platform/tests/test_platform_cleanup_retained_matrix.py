@@ -25,6 +25,32 @@ SPEC.loader.exec_module(cleanup)
 
 
 class RetainedMatrixManifestTests(unittest.TestCase):
+    def test_scoped_lifecycle_cache_projection_includes_only_owned_slugs_and_accounts(self) -> None:
+        uid, tid = str(uuid4()), str(uuid4())
+        marker = "preprod261222000001abcd"
+        keys = cleanup._lifecycle_keys({uid}, marker, {tid: 2})
+        self.assertEqual(len(set(keys)), 5)
+        self.assertEqual(sum(uid in key for key in keys), 2)
+        self.assertEqual(sum("lc03-261222000001abcd" in key for key in keys), 3)
+        client = mock.AsyncMock()
+        client.delete.return_value = 0
+        client.exists.return_value = 0
+        with mock.patch.object(cleanup, "redis_client", return_value=client):
+            result = asyncio.run(cleanup._delete_and_verify_read_models({tid}, keys))
+        self.assertEqual(result["keys_expected"], 9)
+        self.assertEqual(client.delete.await_args, client.exists.await_args)
+        users = {str(uuid4()) for _ in range(10_000)}
+        owned = {str(uuid4()): index for index in range(20)}
+        full = cleanup._lifecycle_keys(users, marker, owned)
+        client.reset_mock()
+        with mock.patch.object(cleanup, "redis_client", return_value=client):
+            with self.assertRaises(RuntimeError):
+                asyncio.run(cleanup._delete_and_verify_read_models(set(owned), full + [full[0]]))
+            client.delete.assert_not_called()
+            result = asyncio.run(cleanup._delete_and_verify_read_models(set(owned), full))
+        self.assertEqual(result["keys_expected"], 20_140)
+        self.assertEqual(client.delete.await_args_list, client.exists.await_args_list)
+
     @staticmethod
     def _cleanup_result(*, already_cleaned: bool = False) -> dict[str, object]:
         result: dict[str, object] = {

@@ -3789,6 +3789,14 @@ except lock.VerificationLockError as exc:
         self.assertEqual(test_owner["owner_contours"], ["backend-privileged"])
         self.assertIn("backend", test_owner["required_gates"])
         self.assertIn("test_platform_live_qa_wrappers", test_owner["owner_modules"])
+        for module, contour in (
+            ("test_platform_retained_tournament_lifecycle", "backend-tool-contract"),
+            ("test_platform_external_load_workflow_contract", "backend-tool-contract"),
+            ("test_platform_load_runtime", "performance-contract"),
+        ):
+            lifecycle_owner = impact_plan([f"platform/tests/{module}.py"])
+            self.assertEqual(lifecycle_owner["owner_contours"], [contour])
+            self.assertFalse(lifecycle_owner["skip_authority"])
 
         unknown = impact_plan(["platform/tools/new_unmapped_consumer.py"])
         self.assertEqual(unknown["status"], "broad_ci_required")
@@ -5819,6 +5827,7 @@ except lock.VerificationLockError as exc:
             set(profiles),
             {
                 "ready-vote-slo-v2",
+                "tournament-lifecycle-10k-v1",
                 "ready-vote-transport-pair-v1",
                 "ready-vote-capacity-ramp-v2",
                 "ready-vote-saturation-ramp-v4",
@@ -5832,6 +5841,12 @@ except lock.VerificationLockError as exc:
                 "authenticated-page-load-v2",
             },
         )
+        lifecycle = get_profile("tournament-lifecycle-10k-v1")
+        self.assertEqual(lifecycle["mode"], "external-tournament-lifecycle")
+        self.assertEqual(lifecycle["fixture"], {
+            "tournament_count": 20, "users_per_tournament": 500, "setup_concurrency": 20, "max_total_users": 10000,
+        })
+        self.assertEqual(lifecycle["traffic"]["retry"]["max_retries"], 0)
         profile = get_profile("ready-vote-slo-v2")
         self.assertEqual(profile_digest(profile), profile_digest(profile))
         self.assertEqual(profile["execution"]["generator"], "GitHub-hosted external runner")

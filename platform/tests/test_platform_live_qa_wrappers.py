@@ -10146,6 +10146,14 @@ class LiveQaWrapperContractTests(unittest.TestCase):
             missing_exit.pop(legacy_only_field)
         self.assertNotEqual(execute(unavailable, missing_exit).returncode, 0)
         valid_absent = execute(unavailable, missing_exit, terminal_enabled=True)
+        lifecycle_kind = "tournament_lifecycle_10k_v1"
+        for variant in (proof, missing_exit):
+            bound = {**variant, "fixture_kind": lifecycle_kind, "terminal_controller": controller}
+            receipt = execute(unavailable, bound, terminal_enabled=True)
+            self.assertEqual(receipt.returncode, 0, receipt.stderr)
+            self.assertNotEqual(execute(unavailable, bound).returncode, 0)
+            del bound["terminal_controller"]
+            self.assertNotEqual(execute(unavailable, bound, terminal_enabled=True).returncode, 0)
         self.assertEqual(
             valid_absent.returncode,
             0,

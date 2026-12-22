@@ -685,6 +685,11 @@ class ProductionQaContractTests(unittest.TestCase):
             }
             locked = lifecycle_bracket_rounds(bracket, tournament_id="event", team_count=4)
             self.assertEqual(locked, [[first, second], [final]])
+            from tools.platform_tournament_lifecycle_contract import verify_bracket
+
+            self.assertEqual(verify_bracket(bracket, tournament_id="event", team_count=4), locked)
+            with self.assertRaises(QaFailure):
+                lifecycle_bracket_rounds(dict(bracket, revision=True), tournament_id="event", team_count=4)
             two_teams = dict(bracket, teams=bracket["teams"][:2], matches=[dict(first, match_format="bo5")])
             self.assertEqual(lifecycle_bracket_rounds(two_teams, tournament_id="event", team_count=2),
                              [two_teams["matches"]])

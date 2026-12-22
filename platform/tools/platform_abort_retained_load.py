@@ -394,7 +394,10 @@ def _closed_root_json(path: Path, *, maximum: int) -> dict[str, object] | None:
         return None
 
 
+LIFECYCLE_KIND = "tournament_lifecycle_10k_v1"
+LIFECYCLE_PROFILE = "tournament-lifecycle-10k-v1"
 ABORT_FIXTURE_KINDS = frozenset({
+    LIFECYCLE_KIND,
     "cpu_diagnostic_only_v1",
     "ssr_capacity_diagnostic_v1",
     "ssr_html_capacity_diagnostic_v1",
@@ -463,6 +466,17 @@ def _diagnostic_abort_binding(
         return None
 
     manifest_path = external_vote_root / "manifest.json"
+    lifecycle = marker["fixture_kind"] == LIFECYCLE_KIND
+    limit = 24 * 1024 * 1024 if lifecycle else 1_048_576
+    attempt = None
+    if lifecycle:
+        attempt = _closed_root_json(run_root / "lifecycle-attempt.json", maximum=4096)
+        if (not attempt or attempt.get("fixture_kind") != LIFECYCLE_KIND
+                or attempt.get("external_run_id") != run_id or attempt.get("external_run_attempt") != run_attempt
+                or attempt.get("source_git_sha") != expected_runner_sha or attempt.get("app_target_sha") != target_sha
+                or attempt.get("input_handoff_sha256") != marker["input_handoff_sha256"]
+                or re.fullmatch(r"preprod[0-9]{12}[0-9a-f]{4}", str(attempt.get("marker"))) is None):
+            return None
     try:
         manifest_meta = manifest_path.lstat()
     except FileNotFoundError:
@@ -481,7 +495,7 @@ def _diagnostic_abort_binding(
             or manifest_meta.st_gid != 0
             or manifest_meta.st_nlink != 1
             or stat.S_IMODE(manifest_meta.st_mode) != 0o600
-            or manifest_meta.st_size > 1_048_576
+            or not 0 < manifest_meta.st_size <= limit
         ):
             return None
         descriptor = os.open(manifest_path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
@@ -499,10 +513,11 @@ def _diagnostic_abort_binding(
                 return None
             digest = hashlib.sha256()
             pieces = bytearray()
-            while chunk := os.read(descriptor, 65536):
+            while chunk := os.read(descriptor, min(65536, limit + 1 - len(pieces))):
                 digest.update(chunk)
-                if len(pieces) <= 1_048_576:
-                    pieces.extend(chunk)
+                pieces.extend(chunk)
+            if len(pieces) != opened.st_size or os.fstat(descriptor).st_ctime_ns != opened.st_ctime_ns:
+                return None
         finally:
             os.close(descriptor)
         manifest = json.loads(pieces.decode("utf-8"))
@@ -513,9 +528,97 @@ def _diagnostic_abort_binding(
         or not isinstance(manifest, dict)
         or manifest.get("runner_sha") != expected_runner_sha
         or manifest.get("app_target_sha") != target_sha
+        or (lifecycle and (
+            manifest.get("schema") != 2 or manifest.get("purpose") != "external_tournament_lifecycle"
+            or manifest.get("run_id") != run_id or manifest.get("run_attempt") != run_attempt
+            or manifest.get("input_handoff_sha256") != marker["input_handoff_sha256"]
+            or attempt is None or manifest.get("marker") != attempt["marker"]
+            or manifest.get("source_binding_sha256") != attempt.get("source_binding_sha256")
+            or not isinstance(manifest.get("users"), list) or len(manifest["users"]) != 10_000
+            or not isinstance(manifest.get("tournaments"), list) or len(manifest["tournaments"]) != 20
+        ))
     ):
         return None
     return marker
+
+
+def _lifecycle_lock_owner(setup: list[str]) -> tuple[int, int, int, int]:
+    """Bind the exclusive retained lock and its live bash child to one attempt."""
+    meta = Path(LOCK_PATH).lstat()
+    if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != 0 or meta.st_gid != 0
+            or meta.st_nlink != 1 or stat.S_IMODE(meta.st_mode) != 0o600):
+        raise RuntimeError("retained lock is unsafe")
+    for line in Path("/proc/locks").read_text(encoding="ascii").splitlines():
+        fields = line.split()
+        if len(fields) < 6 or fields[1:4] != ["FLOCK", "ADVISORY", "WRITE"]:
+            continue
+        major, minor, inode = fields[5].split(":")
+        if (os.makedev(int(major, 16), int(minor, 16)), int(inode)) != (meta.st_dev, meta.st_ino):
+            continue
+        pid = int(fields[4])
+        proc = Path("/proc") / str(pid)
+        expected = [next(iter(SCRIPT_PATHS)), *setup]
+        if (proc.stat().st_uid != 0 or os.readlink(proc / "exe") != "/usr/bin/flock"
+                or cmdline(pid)[-len(expected)-2:] != ["--close", LOCK_PATH, *expected]):
+            break
+        children = (proc / "task" / str(pid) / "children").read_text(encoding="ascii").split()
+        if len(children) != 1:
+            break
+        child = int(children[0])
+        child_proc = Path("/proc") / str(child)
+        if (child_proc.stat().st_uid != 0 or os.readlink(child_proc / "exe") != "/usr/bin/bash"
+                or cmdline(child)[1:] != expected):
+            break
+        ticks = _process_start_time(pid)
+        child_ticks = _process_start_time(child)
+        if ticks and child_ticks:
+            return pid, ticks, child, child_ticks
+    raise RuntimeError("no matching live retained lock holder")
+
+
+def _finalize_lifecycle(arguments: list[str]) -> int:
+    if (os.geteuid() != 0 or IS_ROOT_STAGED_HELPER or len(arguments) not in (4, 6)
+            or SCRIPT_FILE != (ACTIVE_TOOLS_ROOT / SCRIPT_FILE.name).resolve(strict=True)):
+        return 2
+    source, run_id, attempt, handoff, *binding = arguments
+    if (not re.fullmatch(r"[0-9a-f]{40}", source) or not RUN_ID_RE.fullmatch(run_id)
+            or not re.fullmatch(r"[1-9][0-9]{0,8}", attempt)
+            or not re.fullmatch(r"[0-9a-f]{64}", handoff)):
+        return 2
+    app = source
+    if binding:
+        if binding[0] != "--source-binding-base64" or not binding[1]:
+            return 2
+        from platform_noop_source_binding import validate_active_runtime_binding_argument
+        app = validate_active_runtime_binding_argument(binding[1], expected_runner_sha=source)["app_target_sha"]
+    if json.loads(Path(RELEASE_PATH).read_bytes()).get("source_git_commit") != app:
+        return 2
+    setup = [
+        "RUN-PRODUCTION-TOURNAMENT-LIFECYCLE-10K", source, "20", run_id,
+        LIFECYCLE_PROFILE, "20", "500", "false", *binding, "--run-attempt", attempt,
+        "--input-handoff-sha256", handoff, "--fixture-kind", LIFECYCLE_KIND,
+    ]
+    owner = _lifecycle_lock_owner(setup)
+    root = RUN_ROOT_BASE / f"gha-{run_id}"
+    directory = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_RDONLY)
+    try:
+        meta = os.fstat(directory)
+        marker = _diagnostic_abort_binding(run_id, attempt, app, source)
+        manifest_path = root / "external-vote" / "manifest.json"
+        if (not marker or marker["fixture_kind"] != LIFECYCLE_KIND
+                or marker["input_handoff_sha256"] != handoff
+                or not stat.S_ISREG(manifest_path.lstat().st_mode)
+                or meta.st_uid != 0 or meta.st_gid != 0 or stat.S_IMODE(meta.st_mode) != 0o700
+                or not os.path.samestat(meta, root.lstat()) or _lifecycle_lock_owner(setup) != owner):
+            return 2
+        # O_EXCL makes even an identical repeated signal fail closed.
+        fd = os.open(f"lifecycle-stop-{attempt}", os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                     | os.O_CLOEXEC | os.O_WRONLY, 0o600, dir_fd=directory)
+        os.close(fd)
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+    return 0
 
 
 def _binding_matches_abort(
@@ -1147,6 +1250,20 @@ def main() -> int:
         raise SystemExit("active production release does not match target_sha")
 
     roots, tree, scan_errors_before, identities_before = _process_state(args.load_run_id)
+    lifecycle = binding_before is not None and binding_before.get("fixture_kind") == LIFECYCLE_KIND
+    lifecycle_evidence = RUN_ROOT_BASE / f"gha-{args.load_run_id}" / "lifecycle-attempt.json"
+    if lifecycle_evidence.exists() or lifecycle_evidence.is_symlink() or any(
+        LIFECYCLE_KIND in cmdline(pid) or LIFECYCLE_PROFILE in cmdline(pid) for pid in roots
+    ):
+        if not lifecycle or scan_errors_before or terminal_controller is None:
+            raise SystemExit("lifecycle abort requires the exact terminal attempt and manifest")
+    if lifecycle:
+        for pid in roots:
+            arguments = cmdline(pid)
+            if "--run-attempt" in arguments:
+                index = arguments.index("--run-attempt")
+                if arguments[index + 1:index + 2] != [args.load_run_attempt]:
+                    raise SystemExit("lifecycle abort process belongs to a different attempt")
     if not roots:
         # The exact supervisor may already be absent. Reconcile only the
         # current source/run/manifest binding, two fresh process scans, the
@@ -1161,7 +1278,10 @@ def main() -> int:
         exit_code = _supervisor_exit_code(args.load_run_id)
         lock_clear = _retained_lock_is_clear()
         if (
-            not _binding_matches_abort(
+            (binding is not None and binding.get("fixture_kind") == LIFECYCLE_KIND
+             and (not lifecycle or binding != binding_before))
+            or (lifecycle and binding_before != binding)
+            or not _binding_matches_abort(
                 binding,
                 run_id=args.load_run_id,
                 run_attempt=args.load_run_attempt,
@@ -1194,6 +1314,7 @@ def main() -> int:
             print(f"ABORT_ONLY_JSON={json.dumps(receipt, ensure_ascii=True, sort_keys=True, separators=(',', ':'))}")
             return 0
         abort_only = {
+            **({"terminal_controller": terminal_controller} if lifecycle else {}),
             "schema": 1,
             "status": "safe_for_exact_fixture_cleanup",
             "fixture_kind": binding["fixture_kind"],
@@ -1232,6 +1353,10 @@ def main() -> int:
     print("Exact process snapshot:")
     print(snapshot, end="" if snapshot.endswith("\n") else "\n")
     termination_signals = ["SIGTERM"]
+    if lifecycle and binding_before != _diagnostic_abort_binding(
+        args.load_run_id, args.load_run_attempt, args.target_sha, expected_runner_sha
+    ):
+        raise SystemExit("lifecycle abort binding changed before signal")
     signal_tree(tree, identities_before, signal.SIGTERM)
     deadline = time.monotonic() + 30.0
     remaining = alive(tree)
@@ -1257,6 +1382,10 @@ def main() -> int:
     exit_code = _supervisor_exit_code(args.load_run_id)
     lock_clear = _retained_lock_is_clear()
     abort_only = None
+    if (lifecycle and binding_before != binding) or (
+        binding is not None and binding.get("fixture_kind") == LIFECYCLE_KIND and not lifecycle
+    ):
+        raise RuntimeError("lifecycle abort binding changed")
     if (
         exit_code is None
         and terminal_controller is not None
@@ -1304,6 +1433,7 @@ def main() -> int:
             "input_handoff_sha256": binding["input_handoff_sha256"],
             "fixture_manifest_sha256": binding["fixture_manifest_sha256"],
             "remote_stage": "supervisor_terminated",
+            **({"terminal_controller": terminal_controller} if lifecycle else {}),
             "supervisor_selector": "fixed_script_paths_run_root_and_run_id",
             "supervisor_roots_before": len(roots),
             "supervisor_tree_before": len(tree),
@@ -1327,4 +1457,9 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--finalize-tournament-lifecycle-v1"]:
+        try:
+            raise SystemExit(_finalize_lifecycle(sys.argv[2:]))
+        except (OSError, ValueError, RuntimeError, TypeError, KeyError):
+            raise SystemExit("lifecycle supervisor signal refused") from None
     raise SystemExit(main())

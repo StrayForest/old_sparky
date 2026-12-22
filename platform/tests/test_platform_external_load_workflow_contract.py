@@ -443,6 +443,125 @@ class ExternalLoadWorkflowContractTests(unittest.TestCase):
         cls.jobs = _jobs(cls.source)
         cls.canary_source = CANARY_WORKFLOW.read_text(encoding="utf-8")
 
+    def test_tournament_lifecycle_requires_exact_dispatch_and_terminal_proofs(self) -> None:
+        from tools.platform_workflow_input_guard import validate_external_payload
+        from tools.platform_tournament_lifecycle_contract import validate_lifecycle_receipts
+
+        profile = "tournament-lifecycle-10k-v1"
+        validator = self.jobs["validate-external-inputs"]
+        dispatch = _step_script(validator, "Reject invalid external-load dispatch before checkout")
+        for key, value in {
+            "cpu_diagnostic_pair": "false", "ssr_capacity_diagnostic_only": "false",
+            "ssr_capacity_concurrency": "8", "ssr_capacity_workload": "authenticated_workspace_read_capacity_v1",
+        }.items():
+            dispatch = dispatch.replace("${{ inputs." + key + " }}", value)
+        serialize = _step_script(validator, "Serialize the private external-load input")
+        setup = _step_script(self.jobs["fixture-setup"], "Revalidate external handoff and exact target SHA")
+        finalizer = self.jobs["fixture-finalize"]
+        finalize = _step_script(finalizer, "Signal fixture completion and collect origin evidence")
+        cleanup = _step_script(finalizer, "Exact cleanup of external fixture")
+        self.assertIn('external-finalize --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"', finalize)
+        self.assertIn("env.LIFECYCLE_CLIENT_SKIPPED == 'true'", finalizer)
+        self.assertNotIn("actions/checkout", finalizer)
+        self.assertNotIn("actions/checkout", self.jobs["fixture-setup"])
+        self.assertIn("FIXTURE_MANIFEST_SHA256=", self.jobs["load-client"])
+        self.assertIn("validate_lifecycle_receipts(", self.jobs["evaluate-load"])
+        manifest_sha = "b" * 64
+        source = "a" * 40
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            private = root / "external-input"
+            private.mkdir()
+            payload_path = root / "platform-production-external-load-input.json"
+            control = root / "platform-production-control-email"
+            control.write_text("fixture-control@example.invalid\n", encoding="ascii")
+            control.chmod(0o600)
+            env = {
+                "PATH": "/usr/bin:/bin", "RUNNER_TEMP": temporary,
+                "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/heads/dev",
+                "GITHUB_RUN_ID": "123456", "GITHUB_RUN_ATTEMPT": "3", "RUN_ID": "123456",
+                "PROFILE_ID": profile, "EXPECTED_PROFILE_ID": profile, "TARGET_SHA": source, "APP_TARGET_SHA": source,
+                "QA_CONFIRMATION": "RUN-PRODUCTION-TOURNAMENT-LIFECYCLE-10K",
+                "TIMEOUT_DIAGNOSTICS": "false", "CPU_DIAGNOSTIC_ONLY": "false",
+                "SSR_CAPACITY_DIAGNOSTIC_ONLY": "false", "SSR_CAPACITY_CONCURRENCY": "8",
+                "SSR_CAPACITY_WORKLOAD": "authenticated_workspace_read_capacity_v1",
+                "PROFILE_SETUP_CONCURRENCY": "20", "PROFILE_TOURNAMENT_COUNT": "20", "PROFILE_USERS_PER_TOURNAMENT": "500",
+                "SOURCE_BINDING_BASE64": "", "SOURCE_BINDING_SHA256": "", "LIFECYCLE_MANIFEST_SHA256": manifest_sha,
+            }
+
+            def execute(script, *, accepted=True, **changes):
+                result = subprocess.run(
+                    ["/bin/bash", "-euo", "pipefail", "-c", script], env={**env, **changes},
+                    check=False, capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(result.returncode == 0, accepted, result.stderr)
+                self.assertNotIn("fixture-control", result.stdout + result.stderr)
+
+            execute(dispatch)
+            execute(dispatch, accepted=False, QA_CONFIRMATION="RUN-PRODUCTION-EXTERNAL-LOAD")
+            execute(dispatch, accepted=False, PROFILE_ID="ready-vote-slo-v2")
+            execute(dispatch, accepted=False, TIMEOUT_DIAGNOSTICS="true")
+            execute(serialize, accepted=False, PROFILE_TOURNAMENT_COUNT="19")
+            execute(serialize, accepted=False, GITHUB_RUN_ATTEMPT="0")
+            execute(serialize)
+            payload = json.loads(payload_path.read_bytes())
+            self.assertEqual(validate_external_payload(payload), payload)
+            self.assertNotIn("fixture_schedule", payload)
+            self.assertEqual(payload["run_attempt"], "3")
+            payload_path = payload_path.rename(private / payload_path.name)
+            execute(setup)
+            execute(setup, accepted=False, GITHUB_RUN_ATTEMPT="4")
+            execute(setup, accepted=False, EXPECTED_PROFILE_ID="ready-vote-slo-v2")
+
+            exit_check = finalize[finalize.index('exit_path="$artifact_dir/supervisor.exit"'):].split("break", 1)[0]
+            for raw in (b"0\n", b"255\n", b"0", b"0\n\n", b"0\0\n", b"00\n", b"256\n"):
+                (root / "supervisor.exit").write_bytes(raw)
+                expected_status = {b"0\n": "0", b"255\n": "255"}.get(raw)
+                execute(
+                    'observer_ready=0; remote_status=1\n' + exit_check
+                    + '\n[[ "$observer_ready" == "$EXPECTED_READY" && "$remote_status" == "$EXPECTED_STATUS" ]]',
+                    artifact_dir=temporary, EXPECTED_STATUS=expected_status or "1",
+                    EXPECTED_READY="0" if expected_status is None else "1",
+                )
+
+            binding = {
+                "external_run_id": "123456", "external_run_attempt": "3", "source_git_sha": source,
+                "app_target_sha": source, "source_binding_sha256": None, "fixture_manifest_sha256": manifest_sha,
+            }
+            counts = {
+                "users": 10000, "sessions": 10000, "tournaments": 20, "min_revision": 64, "max_revision": 64,
+                "completed": 20, "joins": 10000, "votes": 10000, "yes_votes": 10000, "teams": 1280,
+                "members": 8960, "commitments": 8960, "active_commitments": 0, "matches": 1260, "decided": 1260,
+            }
+            matrix = root / "matrix-summary.json"
+            matrix.write_text(json.dumps({"schema": 1, "passed": True, "lifecycle": {
+                **binding, "fixture_kind": payload["fixture_kind"], "counts": counts,
+            }}), encoding="ascii")
+            proof = finalize.split("<<'PY' || finalize_status=1\n", 1)[1].split("\nPY", 1)[0]
+            check = f"/usr/bin/python3 -I - {matrix} {payload_path} <<'PY'\n{proof}\nPY"
+            execute(check)
+            execute(check, accepted=False, GITHUB_RUN_ATTEMPT="2")
+            execute(check, accepted=False, LIFECYCLE_MANIFEST_SHA256="f" * 64)
+            clean = {
+                "ok": True, "control_account_preserved": True, "markers": 1, "users_deleted": 10000,
+                "tournaments_deleted": 20, "remaining_users": 0, "remaining_tournaments": 0,
+                "remaining_sessions": 0, "remaining_audit_logs": 0,
+                "read_models": {"keys_expected": 20_140, "keys_deleted": 72, "keys_remaining": 0},
+            }
+            cleanup_path = root / "cleanup-summary.json"
+            raw = root / "source"
+            project = cleanup.split("project_cleanup_summary() {", 1)[1].split("\nPY\n}", 1)[0]
+            command = f"project_cleanup_summary() {{{project}\nPY\n}}\nproject_cleanup_summary {raw} {cleanup_path}"
+            for change in (
+                {"remaining_users": False}, {"users_deleted": 9999}, {"extra": "private"},
+                {"read_models": {**clean["read_models"], "keys_expected": 80}},
+                {"read_models": {**clean["read_models"], "keys_expected": 20_141}},
+                {},
+            ):
+                raw.write_text(json.dumps({**clean, **change}), encoding="ascii")
+                execute(command, accepted=not change)
+            self.assertEqual(validate_lifecycle_receipts(matrix, cleanup_path, **binding), counts)
+
     def test_dag_has_explicit_result_barriers_and_always_cleanup(self) -> None:
         self.assertIn("needs.fixture-setup.result == 'success'", self.jobs["load-client"])
         self.assertIn("needs.validate-external-inputs.result == 'success'", self.jobs["load-client"])

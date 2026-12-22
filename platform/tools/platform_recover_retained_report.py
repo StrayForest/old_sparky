@@ -23,14 +23,15 @@ import sys
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import func, or_, select
 
 PLATFORM_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PLATFORM_ROOT))
 
 from python_packages.platform_infra.config import get_settings, validate_platform_settings
+from python_packages.platform_infra import retained_tournament_lifecycle as lifecycle
 from python_packages.platform_infra.db import dispose_engine, session_factory
-from python_packages.platform_infra.models import PreprodTestRun, User
+from python_packages.platform_infra.models import PreprodTestRun, Tournament, User
 
 
 EXPECTED_ORIGIN = "https://old-sparky.com"
@@ -111,7 +112,8 @@ def _regular_file(path: Path, *, required: bool) -> bool:
         if required:
             raise RuntimeError(f"required recovery file is missing: {path}") from None
         return False
-    if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != 0:
+    if (stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_uid != 0 or metadata.st_nlink != 1):
         raise RuntimeError(f"recovery file must be a root-owned regular 0600 file: {path}")
     # The interrupted root supervisor can leave a report created by Python's
     # default 0644 mode before its final chmod pass. Tighten that exact file
@@ -227,6 +229,10 @@ def build_recovered_summary(
         else {"all": 26, "single-join": 3, "single-ready": 3, "multi-staggered": 20}.get(selection, 0)
     )
     planned_users = int(report.get("requested_users") or 10000)
+    if "lifecycle" in report:
+        lifecycle.inventory(report)
+        lifecycle.require(report["lifecycle"]["external_run_id"] == load_run_id)
+        planned_tournaments = 20
     return {
         "mode": mode,
         "target_sha": "recovered-from-durable-run",
@@ -376,6 +382,27 @@ async def recover(args: argparse.Namespace) -> dict[str, Any]:
                 )
             ).all()
         )
+        intent_path = run_root / "lifecycle-attempt.json"
+        if not rows and args.mode == "external-vote" and _regular_file(intent_path, required=False):
+            # The first full batch and its run row share a transaction. If it
+            # never committed, authorize only the existing empty-root path.
+            identity = json.loads(intent_path.read_bytes())
+            marker = identity.pop("marker")
+            lifecycle.validate_identity(identity, str(report_path))
+            lifecycle.require(MARKER_PATTERN.fullmatch(marker) is not None)
+            lifecycle.require(not any(report_path.parent.iterdir()))
+            lifecycle.require(not _regular_file(run_root / "diagnostic-abort-binding.json", required=False))
+            for query in (
+                select(PreprodTestRun.id).where(or_(PreprodTestRun.marker == marker,
+                    PreprodTestRun.report_path.like(f"{run_root}/%"))),
+                select(User.id).where(User.email.like(f"{marker}-%@example.com")),
+                select(Tournament.id).where(Tournament.description.like(f"Write burst profile {marker} %")),
+            ):
+                lifecycle.require(await db_session.scalar(query.limit(1)) is None)
+            lifecycle.require(await db_session.scalar(select(func.count()).select_from(User)
+                              .where(func.lower(User.email) == control_email)) == 1)
+            _write_root_json(run_root / "lifecycle-empty.json", {"empty": True})
+            return {"users": 0, "tournaments": 0}
         if len(rows) != 1:
             raise RuntimeError(
                 "database must contain exactly one PreprodTestRun for the exact retained report path"
@@ -394,13 +421,20 @@ async def recover(args: argparse.Namespace) -> dict[str, Any]:
             marker=marker,
         )
         tournament_ids = _uuid_list(stored.get("tournament_ids"), field="tournament_ids")
-        stored = _persist_recovered_identity(
-            run,
-            stored_report=stored,
-            user_ids=user_ids,
-            tournament_ids=tournament_ids,
-        )
-        await db_session.commit()
+        if "lifecycle" in stored:
+            lifecycle.inventory(stored)
+            lifecycle.require(args.mode == "external-vote" and run.created_users == len(user_ids))
+            lifecycle.require(stored["lifecycle"]["external_run_id"] == args.load_run_id)
+            _regular_file(intent_path, required=True)
+            lifecycle.require(json.loads(intent_path.read_bytes()) == {**stored["lifecycle"], "marker": marker})
+        else:
+            stored = _persist_recovered_identity(
+                run,
+                stored_report=stored,
+                user_ids=user_ids,
+                tournament_ids=tournament_ids,
+            )
+            await db_session.commit()
     if not user_ids:
         raise RuntimeError("durable QA row contains no synthetic users to recover")
     if str(stored.get("report_path") or run.report_path) != str(report_path):
@@ -421,6 +455,7 @@ async def recover(args: argparse.Namespace) -> dict[str, Any]:
             != set(user_ids)
             or set(_uuid_list(existing.get("tournament_ids"), field="existing tournament_ids"))
             != set(tournament_ids)
+            or existing.get("lifecycle") != stored.get("lifecycle")
         ):
             raise RuntimeError("existing retained report does not match durable QA identity")
         report = existing

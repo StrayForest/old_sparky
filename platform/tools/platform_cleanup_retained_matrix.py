@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from contextlib import AsyncExitStack
 from datetime import UTC, datetime
 import importlib.util
 import json
@@ -29,6 +30,7 @@ sys.path.insert(0, str(PLATFORM_ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from python_packages.platform_infra.config import get_settings, validate_platform_settings
+from python_packages.platform_infra import retained_tournament_lifecycle as lifecycle
 from python_packages.platform_infra.db import dispose_engine, session_factory
 from python_packages.platform_infra.media.hard_delete import purge_deleted_media_metadata
 from python_packages.platform_infra.redis import dispose_redis_clients, redis_client
@@ -364,6 +366,9 @@ def load_matrix_manifest(
             field=f"{marker}.tournament_ids",
             allow_empty=True,
         )
+        if "lifecycle" in report:
+            lifecycle.inventory(report)
+            lifecycle.require(len(rows) == 1 and run_root == report_path.parent.parent)
         if mode in {"scale", "read-mix"} and len(row_tournaments) > 1:
             raise ValueError("a matrix row may own at most one tournament")
         max_tournaments = (
@@ -385,6 +390,7 @@ def load_matrix_manifest(
                 "user_ids": row_users,
                 "tournament_ids": row_tournaments,
                 "visibility": report.get("tournament_visibility"),
+                **({"lifecycle": report["lifecycle"]} if "lifecycle" in report else {}),
                 "request_origin": str(report.get("request_origin") or "").rstrip("/"),
             }
         )
@@ -422,7 +428,38 @@ async def _count_ids(db_session, model: Any, ids: set[str]) -> int:
     )
 
 
-async def _delete_and_verify_read_models(tournament_ids: set[str]) -> dict[str, int]:
+def _lifecycle_keys(user_ids: set[str], marker: str, owned: dict[str, int]) -> list[str]:
+    from apps.platform_api.app.services.profile_read_models import profile_read_model_key
+    from apps.platform_api.app.services.tournament_profile_access import (
+        profile_access_key, profile_roster_key, profile_viewers_key,
+    )
+    from apps.platform_api.app.services.user_account_read_models import user_account_read_model_key
+
+    keys = [key(uid) for uid in sorted(user_ids) for key in (profile_read_model_key, user_account_read_model_key)]
+    for index in sorted(owned.values()):
+        slug = lifecycle.cohort_name(marker, index).lower()
+        keys.extend([profile_access_key(slug), profile_roster_key(slug), profile_viewers_key(slug)])
+    lifecycle.require(len(keys) == 2 * len(user_ids) + 3 * len(owned))
+    return keys
+
+
+async def _verify_lifecycle_deletion(db: Any, marker: str, owned: dict[str, int], users: set[str]) -> None:
+    # A retry after a committed deletion must not clear the cache of a later
+    # tournament that happens to have acquired the same unique slug.
+    slugs = [lifecycle.cohort_name(marker, value).lower() for value in owned.values()]
+    for query in (
+        select(Tournament.id).where(Tournament.slug.in_(slugs)),
+        select(UserSession.id).where(UserSession.user_id.in_(users)),
+        select(TournamentParticipant.id).where(TournamentParticipant.tournament_id.in_(owned)),
+        select(PlayerTournamentCommitment.id).where(PlayerTournamentCommitment.tournament_id.in_(owned)),
+        select(AuditLog.id).where(AuditLog.actor_user_id.in_(users)),
+    ):
+        lifecycle.require(await db.scalar(query.limit(1)) is None)
+
+
+async def _delete_and_verify_read_models(
+    tournament_ids: set[str], extra_keys: list[str] | None = None,
+) -> dict[str, int]:
     """Delete only this run's projections and fail closed if any survive.
 
     The ordinary application helper intentionally treats Redis as an optional
@@ -437,11 +474,20 @@ async def _delete_and_verify_read_models(tournament_ids: set[str]) -> dict[str, 
         for tournament_id in sorted(tournament_ids)
         for model in READ_MODEL_KINDS
     ]
+    keys.extend(extra_keys or [])
+    if extra_keys:
+        # Two keys per user, three per slug and four per tournament ID.
+        # Full success requires 20,140 distinct keys. Partial runs derive
+        # only their own smaller inventory from the locked durable rows.
+        lifecycle.require(len(set(keys)) == len(keys) == len(extra_keys) + 4 * len(tournament_ids))
     if not keys:
         return {"keys_expected": 0, "keys_deleted": 0, "keys_remaining": 0}
     client = redis_client(decode_responses=False, shared=True)
-    deleted = int(await client.delete(*keys) or 0)
-    remaining = int(await client.exists(*keys) or 0)
+    deleted = remaining = 0
+    for offset in range(0, len(keys), 500):
+        deleted += int(await client.delete(*keys[offset:offset + 500]))
+    for offset in range(0, len(keys), 500):
+        remaining += int(await client.exists(*keys[offset:offset + 500]))
     if remaining:
         raise RuntimeError(
             "retained matrix cleanup left Redis read-model projections behind"
@@ -488,6 +534,8 @@ async def _already_cleaned_manifest_result(
         raise RuntimeError("database cleanup state is mixed for the matrix manifest")
 
     report_by_marker = {row["marker"]: row for row in manifest["rows"]}
+    extra_keys = []
+    tournament_ids = set(manifest["tournament_ids"])
     for run in runs:
         row = report_by_marker[run.marker]
         stored_report = dict(run.report or {})
@@ -499,6 +547,21 @@ async def _already_cleaned_manifest_result(
         ):
             raise RuntimeError("database run provenance does not match the matrix report")
         cleanup_state = dict(run.cleanup_state or {})
+        if "lifecycle" in stored_report or "lifecycle" in row:
+            lifecycle.inventory(stored_report)
+            owned = cleanup_state.get("lifecycle_owned")
+            lifecycle.require(
+                len(runs) == 1 and stored_report["lifecycle"] == row["lifecycle"]
+                and stored_report["user_ids"] == row["user_ids"]
+                and stored_report["tournament_ids"] == row["tournament_ids"]
+                and isinstance(owned, dict) and len(owned) <= 20
+                and len(set(owned.values())) == len(owned)
+                and all(type(i) is int and 0 <= i < 20 for i in owned.values())
+                and (not tournament_ids or set(owned) == tournament_ids)
+            )
+            tournament_ids = set(_uuid_list(list(owned), field="lifecycle_owned"))
+            await _verify_lifecycle_deletion(db_session, run.marker, owned, set(row["user_ids"]))
+            extra_keys = _lifecycle_keys(set(row["user_ids"]), run.marker, owned)
         if (
             str(run.status or "").lower() != "cleaned"
             or cleanup_state.get("ok") is not True
@@ -517,7 +580,6 @@ async def _already_cleaned_manifest_result(
             )
 
     user_ids = set(manifest["user_ids"])
-    tournament_ids = set(manifest["tournament_ids"])
     remaining_users = await _count_ids(db_session, User, user_ids)
     remaining_tournaments = await _count_ids(db_session, Tournament, tournament_ids)
     control_remaining = int(
@@ -531,7 +593,7 @@ async def _already_cleaned_manifest_result(
     if remaining_users or remaining_tournaments or control_remaining != 1:
         raise RuntimeError("database cleanup state does not match the empty fixture boundary")
 
-    read_models = await _delete_and_verify_read_models(tournament_ids)
+    read_models = await _delete_and_verify_read_models(tournament_ids, extra_keys)
 
     result = {
         "ok": True,
@@ -608,13 +670,15 @@ async def cleanup_manifest(
     user_ids = set(manifest["user_ids"])
     tournament_ids = set(manifest["tournament_ids"])
     control_email = str(manifest["_control_email"])
-    async with session_factory()() as db_session:
+    extra_keys = []
+    async with session_factory()() as db_session, AsyncExitStack() as barriers:
         already_cleaned = await _already_cleaned_manifest_result(db_session, manifest)
         if already_cleaned is not None:
             validate_cleanup_completion_result(already_cleaned)
             return already_cleaned
 
         recovered_tournament_ids: dict[str, set[str]] = {}
+        lifecycle_owned: dict[str, int] | None = None
         if manifest["mode"] in {"read-mix", "write-burst"}:
             for row in manifest["rows"]:
                 marker = row["marker"]
@@ -639,6 +703,10 @@ async def cleanup_manifest(
                         )
                     ).all()
                 )
+                if "lifecycle" in row:
+                    # Durable ordered ownership is stricter than the legacy
+                    # marker search; reconcile it below under the parent locks.
+                    continue
                 recovered = _merge_recovered_marker_tournaments(
                     row,
                     candidates,
@@ -672,6 +740,23 @@ async def cleanup_manifest(
             ):
                 raise RuntimeError("database run provenance does not match the matrix report")
             stored_report = dict(run.report or {})
+            if "lifecycle" in stored_report or "lifecycle" in row:
+                lifecycle.require(
+                    len(runs) == 1 and row.get("lifecycle") == stored_report["lifecycle"]
+                    and row["user_ids"] == stored_report["user_ids"]
+                    and row["tournament_ids"] == stored_report["tournament_ids"]
+                    and run.created_users == len(row["user_ids"])
+                    and stored_report["report_path"] == run.report_path
+                    and run.marker == stored_report["marker"]
+                )
+                lifecycle_owned, _ = await lifecycle.inspect_scope(db_session, stored_report, stage="cleanup")
+                tournament_ids = set(lifecycle_owned)
+                recovered_tournament_ids[run.marker] = tournament_ids - set(row["tournament_ids"])
+                row["tournament_ids"] = sorted(tournament_ids)
+                extra_keys = _lifecycle_keys(user_ids, run.marker, lifecycle_owned)
+                await barriers.enter_async_context(lifecycle.worker_fence(
+                    redis_client(decode_responses=False, shared=True), tournament_ids,
+                ))
             stored_tournament_ids = set(stored_report.get("tournament_ids") or [])
             manifest_tournament_ids = set(row["tournament_ids"])
             stored_user_ids = stored_report.get("user_ids")
@@ -775,7 +860,7 @@ async def cleanup_manifest(
             db_session,
             user_ids,
             audit_subject_ids,
-            preserved_actor_ids={control_user_id},
+            preserved_actor_ids={control_user_id} if lifecycle_owned is None else set(),
         )
 
         media_deleted = await purge_deleted_media_metadata(
@@ -806,7 +891,7 @@ async def cleanup_manifest(
         )
         await db_session.flush()
         user_result = await db_session.execute(delete(User).where(User.id.in_(user_ids)))
-        read_models = await _delete_and_verify_read_models(tournament_ids)
+        read_models = await _delete_and_verify_read_models(tournament_ids, extra_keys)
         deleted_at = datetime.now(UTC).isoformat()
         cleanup_state = {
             "ok": True,
@@ -820,6 +905,10 @@ async def cleanup_manifest(
             "read_models": read_models,
         }
         for run in runs:
+            if lifecycle_owned is not None:
+                lifecycle.require(cleanup_state["users_deleted"] == len(user_ids))
+                lifecycle.require(cleanup_state["tournaments_deleted"] == len(tournament_ids))
+                cleanup_state["lifecycle_owned"] = lifecycle_owned
             run.cleanup_state = cleanup_state
             run.status = "cleaned"
         await db_session.commit()
@@ -870,11 +959,13 @@ async def cleanup_manifest(
             raise RuntimeError("retained matrix cleanup left fixture rows behind")
         if control_remaining != 1:
             raise RuntimeError("retained matrix cleanup did not preserve the control account")
+        if lifecycle_owned is not None:
+            await _verify_lifecycle_deletion(verify_session, next(iter(markers)), lifecycle_owned, user_ids)
 
     # Re-check after the durable transaction as a final race-safe barrier. A
     # stale worker/cache writer that raced the DB delete cannot leave a green
     # cleanup result with projections behind.
-    read_models = await _delete_and_verify_read_models(tournament_ids)
+    read_models = await _delete_and_verify_read_models(tournament_ids, extra_keys)
 
     result = {
         "ok": True,
@@ -895,6 +986,7 @@ async def cleanup_manifest(
 async def async_main() -> int:
     parser = argparse.ArgumentParser(description="Cleanup one exact production retained load matrix.")
     parser.add_argument("--summary", type=Path, required=True)
+    parser.add_argument("--app-target-sha")
     parser.add_argument("--run-root", type=Path, required=True)
     add_control_email_argument(parser)
     parser.add_argument("--confirm", required=True)
@@ -911,6 +1003,9 @@ async def async_main() -> int:
         expected_control_email=control_email,
         repair_permissions=True,
     )
+    for row in manifest.get("rows", []):
+        if "lifecycle" in row:
+            lifecycle.require(row["lifecycle"]["app_target_sha"] == args.app_target_sha)
     result = await cleanup_manifest(manifest)
     validate_cleanup_completion_result(result)
     args.result_path.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")

@@ -1510,6 +1510,106 @@ class FixtureCredentialTransportTests(unittest.TestCase):
 
 
 class FixtureCredentialWorkflowBoundaryTests(unittest.TestCase):
+    def test_lifecycle_descriptor_binds_private_cohorts_without_exporting_credentials(self) -> None:
+        from uuid import UUID
+
+        from tools import platform_fixture_credential_transport as transport
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            private, manifest, descriptor = (root / name for name in ("input", "manifest", "descriptor"))
+            runner, app = "b" * 40, "a" * 40
+            binding = FixtureCredentialTransportTests._binding(runner, app)
+            handoff = {
+                "schema": "2", "confirmation": "RUN-PRODUCTION-TOURNAMENT-LIFECYCLE-10K",
+                "target_sha": runner, "control_email": "fixture-control@example.invalid",
+                "setup_concurrency": "20", "run_id": "567890", "run_attempt": "3",
+                "profile": "tournament-lifecycle-10k-v1", "fixture_kind": "tournament_lifecycle_10k_v1",
+                "tournament_count": "20", "users_per_tournament": "500", "timeout_diagnostics": "false",
+                "source_binding": binding,
+            }
+            private.write_text(json.dumps(handoff, sort_keys=True, separators=(",", ":")) + "\n", encoding="ascii")
+            private.chmod(0o600)
+            body = {
+                "schema": 2, "purpose": "external_tournament_lifecycle", "origin": "https://old-sparky.com",
+                "session_cookie_name": "__Host-session", "csrf_cookie_name": "__Host-session_csrf",
+                "marker": "preprod202611020000abcd", "created_at": "2026-11-02T00:00:00Z",
+                "runner_sha": runner, "app_target_sha": app, "source_binding": binding,
+                "source_binding_sha256": hashlib.sha256(json.dumps(binding, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
+                "run_id": "567890", "run_attempt": "3", "input_handoff_sha256": hashlib.sha256(private.read_bytes()).hexdigest(),
+                "tournaments": [
+                    {"id": str(UUID(int=20_000 + i)), "slug": f"private-{i}", "user_count": 500,
+                     "organizer_user_id": str(UUID(int=500 * i)), "invite_code": f"FAKE{i:020d}"}
+                    for i in range(20)
+                ],
+                "users": [
+                    {"user_id": str(UUID(int=i)), "tournament_slug": f"private-{i // 500}",
+                     "session_token": f"synthetic-session-{i:032d}", "csrf_token": f"synthetic-csrf-{i:032d}"}
+                    for i in range(10_000)
+                ],
+            }
+
+            def project():
+                manifest.write_text(json.dumps(body), encoding="ascii")
+                manifest.chmod(0o600)
+                transport.build_descriptor(private, manifest, descriptor, "567890", "3", runner, app)
+
+            project()
+            public = transport.validate_descriptor(descriptor, "567890", "3", runner, app)
+            self.assertEqual(public["manifest"]["sha256"], hashlib.sha256(manifest.read_bytes()).hexdigest())
+            steps = yaml.safe_load(
+                (WORKFLOW_ROOT / "platform-production-external-load.yml").read_text(encoding="utf-8")
+            )["jobs"]["fixture-setup"]["steps"]
+            env = {
+                "PATH": "/usr/bin:/bin", "GITHUB_RUN_ID": "567890", "GITHUB_RUN_ATTEMPT": "3",
+                "EXPECTED_PROFILE_ID": handoff["profile"], "GITHUB_OUTPUT": str(root / "outputs"),
+                "PYTHONDONTWRITEBYTECODE": "1",
+            }
+            inline = root / "projection"
+            for name, args in (
+                ("Validate closed fixture manifest", [manifest, private, runner, app]),
+                ("Encrypt fixture manifest and write its nonsecret descriptor", [private, manifest, inline, "567890", "3", runner, app]),
+            ):
+                code = _named_step(steps, name)["run"].split("<<'PY'\n", 1)[1].split("\nPY", 1)[0]
+                result = subprocess.run(
+                    [sys.executable, "-", *args], env=env, input=code, text=True,
+                    capture_output=True, timeout=10, check=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(inline.read_bytes()), public)
+            self.assertEqual((root / "outputs").read_text().strip(), "lifecycle_manifest_sha256=" + public["manifest"]["sha256"])
+            exported = subprocess.run(
+                [sys.executable, REPO_ROOT / "platform/tools/platform_load.py", "export-source-binding-env",
+                 "--input-handoff", inline, "--manifest", manifest, "--runner-sha", runner, "--app-target-sha", app],
+                env=env, text=True, capture_output=True, timeout=10, check=False,
+            )
+            self.assertEqual(exported.returncode, 0, exported.stderr)
+            self.assertEqual(len(exported.stdout.splitlines()), 3)
+            self.assertEqual(exported.stdout.splitlines()[2], "FIXTURE_MANIFEST_SHA256=" + public["manifest"]["sha256"])
+            for value in ("FAKE", "private-", "user-", "synthetic-", "invite_code", "organizer_user_id",
+                          "input_handoff_sha256", "control_email", "confirmation", "session_token", "csrf_token"):
+                self.assertNotIn(value, descriptor.read_text(encoding="ascii"))
+            for change in (
+                {"run_attempt": "2"}, {"setup_concurrency": "19"}, {"fixture_kind": "external_load"},
+                {"profile": "external-vote"}, {"timeout_diagnostics": "true"}, {"tournament_count": "21"},
+                {"fixture_schedule": "read-mix-concurrency-ramp-v1"},
+            ):
+                descriptor.write_text(json.dumps({**public, "input": {**public["input"], **change}}), encoding="ascii")
+                with self.assertRaises(SystemExit):
+                    transport.validate_descriptor(descriptor, "567890", "3", runner, app)
+            descriptor.unlink()
+            for record, field, invalid in (
+                (body, "input_handoff_sha256", "e" * 64), (body, "run_attempt", "2"),
+                (body["tournaments"][1], "organizer_user_id", "user-0"),
+                (body["tournaments"][0], "invite_code", "invalid"),
+                (body["users"][499], "tournament_slug", "private-1"),
+            ):
+                original, record[field] = record[field], invalid
+                with self.assertRaises(SystemExit):
+                    project()
+                record[field] = original
+                self.assertFalse(descriptor.exists())
+
     def test_workflow_age_install_encrypt_consumer_decrypt_uses_real_archive_layout(self) -> None:
         from tools import platform_fixture_credential_transport as transport
 

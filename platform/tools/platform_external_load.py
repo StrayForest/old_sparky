@@ -2955,6 +2955,64 @@ def _manifest_source_binding(payload: Mapping[str, Any]) -> tuple[str, str, dict
     return runner_sha, app_target_sha, binding, binding_digest
 
 
+def load_lifecycle_manifest_bytes(raw: bytes, digest: str) -> tuple[dict[str, Any], list[VirtualUser]]:
+    """Only the lifecycle dispatcher may consume this descriptor-bound private fixture."""
+    try:
+        from tools import platform_tournament_lifecycle_contract as lifecycle
+    except ModuleNotFoundError:
+        import platform_tournament_lifecycle_contract as lifecycle
+
+    require = lifecycle.require
+    uuid = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
+    try:
+        require(hashlib.sha256(raw).hexdigest() == digest)
+        payload = lifecycle.closed_json(raw)
+        require(set(payload) == {
+            "schema", "purpose", "origin", "session_cookie_name", "csrf_cookie_name",
+            "marker", "created_at", "tournaments", "users", "runner_sha", "app_target_sha",
+            "source_binding", "source_binding_sha256", "run_id", "run_attempt", "input_handoff_sha256",
+        })
+        require(type(payload["schema"]) is int and payload["schema"] == 2)
+        require(payload["purpose"] == lifecycle.PURPOSE and payload["origin"] == EXPECTED_ORIGIN)
+        _manifest_source_binding(payload)
+        require(bool(RUN_ID_RE.fullmatch(payload["run_id"])) and payload["run_id"] == os.environ.get("GITHUB_RUN_ID"))
+        require(bool(lifecycle.ATTEMPT.fullmatch(payload["run_attempt"]))
+                and payload["run_attempt"] == os.environ.get("GITHUB_RUN_ATTEMPT"))
+        require(bool(lifecycle.DIGEST.fullmatch(payload["input_handoff_sha256"])))
+        require(bool(MARKER_RE.fullmatch(payload["marker"])))
+        require(datetime.fromisoformat(payload["created_at"]).utcoffset() is not None)
+        require(payload["session_cookie_name"] != payload["csrf_cookie_name"])
+        for key in ("session_cookie_name", "csrf_cookie_name"):
+            require(bool(re.fullmatch(r"[A-Za-z0-9_-]{1,128}", payload[key])))
+        tournaments = payload["tournaments"]
+        require(isinstance(tournaments, list) and len(tournaments) == 20)
+        require(isinstance(payload["users"], list) and len(payload["users"]) == 10000)
+        users: list[VirtualUser] = []
+        for index, tournament in enumerate(tournaments):
+            require(isinstance(tournament, dict) and set(tournament) == {
+                "id", "slug", "user_count", "organizer_user_id", "invite_code",
+            })
+            require(type(tournament["user_count"]) is int and tournament["user_count"] == 500)
+            require(bool(uuid.fullmatch(tournament["id"])) and bool(SLUG_RE.fullmatch(tournament["slug"])))
+            require(bool(re.fullmatch(r"[A-Z0-9]{24}", tournament["invite_code"])))
+            for row in payload["users"][index * 500:(index + 1) * 500]:
+                require(isinstance(row, dict) and set(row) == {
+                    "user_id", "tournament_slug", "session_token", "csrf_token",
+                })
+                require(row["tournament_slug"] == tournament["slug"] and bool(uuid.fullmatch(row["user_id"])))
+                for key in ("session_token", "csrf_token"):
+                    require(bool(re.fullmatch(r"[a-zA-Z0-9._~+/=-]{32,1024}", row[key])))
+                users.append(VirtualUser(**row))
+            require(users[index * 500].user_id == tournament["organizer_user_id"])
+        for key in ("id", "slug", "invite_code"):
+            require(len({tournament[key] for tournament in tournaments}) == 20)
+        for key in ("user_id", "session_token", "csrf_token"):
+            require(len({getattr(user, key) for user in users}) == 10000)
+        return payload, users
+    except (ValueError, KeyError, TypeError, RecursionError, ExternalLoadError) as exc:
+        raise ExternalLoadError("lifecycle fixture rejected") from exc
+
+
 def load_manifest(path: Path) -> tuple[dict[str, Any], list[VirtualUser]]:
     try:
         raw = path.read_bytes()

@@ -12,21 +12,24 @@ import argparse
 import asyncio
 from collections import Counter, defaultdict
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import hashlib
 import json
 import math
 import os
 from pathlib import Path
 import re
+import secrets
 import stat
 import sys
 import tempfile
 import time
 from typing import Any, Iterator
+from uuid import uuid4
 
 try:
     from platform_production_qa import (
+        HERO_PATTERNS, ROLE_PATTERNS, VALID_RANKS, qa_display_name,
         ProductionQa,
         QaFailure,
         dispose_engine,
@@ -38,6 +41,7 @@ except ModuleNotFoundError as exc:  # Imported as ``tools.*`` by focused tests.
     if exc.name != "platform_production_qa":
         raise
     from tools.platform_production_qa import (
+        HERO_PATTERNS, ROLE_PATTERNS, VALID_RANKS, qa_display_name,
         ProductionQa,
         QaFailure,
         dispose_engine,
@@ -45,6 +49,14 @@ except ModuleNotFoundError as exc:  # Imported as ``tools.*`` by focused tests.
         metric_stats,
     )
     from tools.platform_evidence_sanitizer import safe_route_key
+
+from sqlalchemy import func, select
+
+from python_packages.platform_infra import models as m
+from python_packages.platform_infra import retained_tournament_lifecycle as lifecycle
+from python_packages.platform_infra.config import get_settings, validate_platform_settings
+from python_packages.platform_infra.db import session_factory
+from python_packages.platform_infra.security import new_session_token, session_token_digest
 
 
 PUBLIC_ORIGIN = "https://old-sparky.com"
@@ -104,7 +116,7 @@ class FixtureStageTimings:
         return {name: dict(stage) for name, stage in self._stages.items()}
 
 
-def atomic_write_json(path: Path, payload: dict[str, Any], *, mode: int) -> None:
+def atomic_write_json(path: Path, payload: dict[str, Any], *, mode: int, canonical: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary_name = tempfile.mkstemp(
         prefix=f".{path.name}.",
@@ -116,7 +128,10 @@ def atomic_write_json(path: Path, payload: dict[str, Any], *, mode: int) -> None
         os.fchmod(descriptor, mode)
         with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
             descriptor = -1
-            json.dump(payload, stream, indent=2, ensure_ascii=False)
+            if canonical:
+                json.dump(payload, stream, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+            else:
+                json.dump(payload, stream, indent=2, ensure_ascii=False)
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
@@ -520,6 +535,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--runner-sha")
     parser.add_argument("--source-binding-base64")
     parser.add_argument("--fixture-schedule", choices=(READ_MIX_SCHEDULE_PROFILE,))
+    parser.add_argument("--lifecycle", nargs=3, metavar=("RUN", "ATTEMPT", "HANDOFF"))
+    parser.add_argument("--verify-lifecycle", action="store_true")
     return parser.parse_args()
 
 
@@ -544,6 +561,188 @@ def project_fixture_timing_main(argv: list[str]) -> int:
     except (OSError, ValueError):
         raise SystemExit("external fixture timing projection failed") from None
     return 0
+
+
+async def _seed_sessions(qa: ProductionQa, report: dict[str, Any]) -> list[dict[str, str]]:
+    """Commit each whole cohort with its inventory, including the first run row."""
+    now = datetime.now(UTC)
+    expires = now + timedelta(days=get_settings().platform_session_ttl_days)
+    users = []
+    control = sys.stdin.buffer.read(256)
+    lifecycle.require(0 < len(control) <= 255 and control.endswith(b"\n") and control.count(b"\n") == 1)
+    control_email = control[:-1].decode("ascii").lower()
+    async with session_factory()() as db:
+        lifecycle.require(await db.scalar(select(func.count()).select_from(m.User)
+                          .where(func.lower(m.User.email) == control_email)) == 1)
+        lifecycle.require(not control_email.startswith(f"{qa.marker}-"))
+        roles = list((await db.scalars(select(m.Role).where(
+            m.Role.slug.in_(("authenticated_user", "player"))
+        ))).all())
+        lifecycle.require({role.slug for role in roles} == {"authenticated_user", "player"})
+        lifecycle.require(await db.scalar(select(m.PreprodTestRun.id).where(
+            m.PreprodTestRun.report_path == str(qa.report_path)
+        )) is None)
+        run = m.PreprodTestRun(
+            marker=qa.marker, status="running", origin=PUBLIC_ORIGIN,
+            requested_users=10_000, report_path=str(qa.report_path), started_at=now,
+        )
+        db.add(run)
+        for start in range(0, 10_000, 500):
+            batch = []
+            for index in range(start, start + 500):
+                label = f"p{index:05d}"
+                uid = str(uuid4())
+                batch.append(m.User(
+                    id=uid, email=f"{qa.marker}-{label}@example.com",
+                    display_name=qa_display_name(qa.marker, label),
+                    status="active", email_verified_at=now,
+                    public_tournament_credits=0, private_tournament_credits=0,
+                ))
+            db.add_all(batch)
+            await db.flush()
+            for index, user in enumerate(batch, start):
+                token = new_session_token()
+                qa.session_tokens_by_user_id[user.id] = token
+                users.append({"id": user.id})
+                db.add_all([
+                    m.PlayerProfile(user_id=user.id, display_name=user.display_name,
+                                    captain_team_name=f"T{index + 1:05d}"),
+                    m.DeadlockProfile(
+                        user_id=user.id, rank=VALID_RANKS[index % len(VALID_RANKS)],
+                        subrank=6 - index % 6, playtime="1501-2000",
+                        roles=list(ROLE_PATTERNS[index % len(ROLE_PATTERNS)]),
+                        pool=list(HERO_PATTERNS[index % len(HERO_PATTERNS)]),
+                        captain_priority="yes" if index % 500 < 128 else "neutral",
+                    ),
+                    m.UserSession(user_id=user.id, token_digest=session_token_digest(token),
+                                  ip_address="127.0.0.1", user_agent=lifecycle.KIND, expires_at=expires),
+                    *(m.UserRole(user_id=user.id, role_id=role.id) for role in roles),
+                ])
+            report["user_ids"] = [user["id"] for user in users]
+            run.report = dict(report)
+            run.created_users = len(users)
+            await db.commit()
+    qa.preseed_csrf_tokens(users)
+    return users
+
+
+async def _open_cohorts(qa: ProductionQa, users: list[dict[str, str]]) -> list[dict[str, Any]]:
+    api_client = await qa.new_client(LOCAL_API_ORIGIN)
+
+    async def create(index: int) -> dict[str, Any]:
+        owner = users[index * 500]
+        code = secrets.token_hex(12).upper()
+        created = await qa.request_as(
+            api_client, owner, "POST", "/tournaments", expected=201,
+            json_payload={
+                "name": lifecycle.cohort_name(qa.marker, index),
+                "description": lifecycle.description(qa.marker, index),
+                "visibility": "invite_only", "format_slug": "solo", "invite_code": code,
+                "allowed_ranks": VALID_RANKS, "max_participants": 500, "teams_count": 64,
+                "match_format": "bo3", "final_format": "bo5",
+            },
+        )
+        slug = created["slug"]
+        lifecycle.require(slug == lifecycle.cohort_name(qa.marker, index).lower())
+        await qa.request_as(
+            api_client, owner, "PATCH", f"/tournaments/{slug}/status",
+            expected=200, json_payload={"status": "registration_open"},
+        )
+        return {"id": created["id"], "slug": slug, "user_count": 500,
+                "organizer_user_id": owner["id"], "invite_code": code}
+
+    try:
+        # Drain even the failed cohort. A lost response must never replay a POST.
+        results = await asyncio.gather(*(create(i) for i in range(20)), return_exceptions=True)
+        lifecycle.require(all(isinstance(row, dict) for row in results))
+        return [row for row in results if isinstance(row, dict)]
+    finally:
+        await api_client.aclose()
+
+
+async def _lifecycle(
+    args: argparse.Namespace, qa: ProductionQa, app_sha: str | None,
+    source_binding: dict[str, Any] | None, binding_digest: str | None,
+) -> dict[str, Any]:
+    run_id, attempt, input_sha = args.lifecycle
+    identity = {
+        "fixture_kind": lifecycle.KIND, "external_run_id": run_id, "external_run_attempt": attempt,
+        "source_git_sha": args.runner_sha, "app_target_sha": app_sha,
+        "source_binding_sha256": binding_digest, "input_handoff_sha256": input_sha,
+    }
+    lifecycle.validate_identity(identity, str(args.report_path))
+    settings = get_settings()
+    validate_platform_settings(settings)
+    lifecycle.require(settings.platform_environment == "production" and settings.platform_web_origin.rstrip("/") == PUBLIC_ORIGIN)
+    lifecycle.require((args.tournament_count, args.users_per_tournament, args.concurrency) == (20, 500, 20))
+    lifecycle.require(args.fixture_schedule is None and args.manifest_path == args.report_path.with_name("manifest.json"))
+    terminal = args.verify_lifecycle
+    if terminal:
+        raw = args.manifest_path.read_bytes()
+        manifest = json.loads(raw)
+        report = json.loads(args.report_path.read_text(encoding="utf-8"))
+        lifecycle.require(report["lifecycle"] == identity and report["passed"] is True)
+        lifecycle.require(manifest["marker"] == report["marker"])
+        lifecycle.require(hashlib.sha256(raw).hexdigest() == report["fixture_manifest_sha256"])
+    else:
+        report = {
+            "marker": qa.marker, "origin_class": "production_origin", "mode": "write-burst",
+            "report_path": str(args.report_path), "tournament_visibility": "invite_only",
+            "lifecycle": identity, "tournament_ids": [], "passed": False,
+        }
+        atomic_write_json(args.report_path.parent.parent / "lifecycle-attempt.json",
+                          {**identity, "marker": qa.marker}, mode=0o600, canonical=True)
+        users = await _seed_sessions(qa, report)
+        tournaments = await _open_cohorts(qa, users)
+        manifest = {
+            "schema": 2, "purpose": lifecycle.PURPOSE, "origin": PUBLIC_ORIGIN,
+            "session_cookie_name": qa.session_cookie_name, "csrf_cookie_name": qa.csrf_cookie_name,
+            "marker": qa.marker, "created_at": datetime.now(UTC).isoformat(),
+            "runner_sha": args.runner_sha, "app_target_sha": app_sha,
+            "source_binding": source_binding, "source_binding_sha256": binding_digest,
+            "run_id": run_id, "run_attempt": attempt, "input_handoff_sha256": input_sha,
+            "tournaments": tournaments,
+            "users": [{
+                "user_id": uid, "tournament_slug": tournaments[i // 500]["slug"],
+                "session_token": qa.session_tokens_by_user_id[uid],
+                "csrf_token": qa.csrf_tokens_by_user_id[uid],
+            } for i, uid in enumerate(report["user_ids"])],
+        }
+        report["tournament_ids"] = [row["id"] for row in tournaments]
+    async with session_factory()() as db:
+        run = (await db.scalars(select(m.PreprodTestRun).where(
+            m.PreprodTestRun.report_path == str(args.report_path)
+        ).with_for_update())).one()
+        lifecycle.require(run.marker == report["marker"] and run.origin == PUBLIC_ORIGIN and not run.cleanup_state)
+        lifecycle.require(run.report["lifecycle"] == identity and run.report["user_ids"] == report["user_ids"])
+        if terminal:
+            lifecycle.require(run.report == report and run.status == "passed")
+        else:
+            lifecycle.require(run.status == "running" and run.report["tournament_ids"] == [])
+        _, counts = await lifecycle.inspect_scope(
+            db, report, stage="terminal" if terminal else "handoff",
+            session_digests={user["user_id"]: session_token_digest(user["session_token"]) for user in manifest["users"]},
+            codes={row["id"]: row["invite_code"] for row in manifest["tournaments"]},
+        )
+        if terminal:
+            proof = {key: identity[key] for key in (
+                "fixture_kind", "external_run_id", "external_run_attempt", "source_git_sha",
+                "app_target_sha", "source_binding_sha256",
+            )}
+            proof.update(fixture_manifest_sha256=report["fixture_manifest_sha256"], counts=counts)
+            atomic_write_json(args.report_path.with_name("terminal.json"),
+                              {"schema": 1, "passed": True, "lifecycle": proof}, mode=0o600)
+        else:
+            atomic_write_json(args.manifest_path, manifest, mode=0o600)
+            report["fixture_manifest_sha256"] = hashlib.sha256(args.manifest_path.read_bytes()).hexdigest()
+            report.update(passed=True, created_users=10_000)
+            run.report = report
+            run.tournaments_created = 20
+            run.status = "passed"
+            run.finished_at = datetime.now(UTC)
+            await db.commit()
+            atomic_write_json(args.report_path, report, mode=0o600)
+    return report
 
 
 async def prepare(args: argparse.Namespace) -> dict[str, Any]:
@@ -620,6 +819,10 @@ async def prepare(args: argparse.Namespace) -> dict[str, Any]:
     # The write-burst constructor normally sizes one single-ready fixture.
     # This preparation mode deliberately creates a multi-tournament cohort.
     qa.scale_users = total_users
+    if getattr(args, "lifecycle", None):
+        return await _lifecycle(args, qa, app_target_sha, source_binding, source_binding_sha256)
+    if getattr(args, "verify_lifecycle", False):
+        raise QaFailure("lifecycle verification requires a bound attempt")
     qa.report["requested_users"] = total_users
     qa.report["external_vote"] = {
         "tournament_count": args.tournament_count,

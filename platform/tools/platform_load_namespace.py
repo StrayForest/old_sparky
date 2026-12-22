@@ -79,8 +79,20 @@ def _validated_worker_binding(
     """Return only the exact runner/app identity validated in the private config."""
 
     binding = payload.get("binding")
-    if not isinstance(binding, dict) or set(binding) != _WORKER_BINDING_KEYS:
+    lifecycle = payload.get("profile_id") == "tournament-lifecycle-10k-v1"
+    expected = _WORKER_BINDING_KEYS
+    if lifecycle:
+        expected = expected | {"external_run_attempt", "fixture_manifest_sha256"}
+    if not isinstance(binding, dict) or set(binding) != expected:
         raise NamespaceIntegrityError("namespace worker binding is invalid")
+    if lifecycle and (
+        payload.get("timeout_diagnostics_run_id") is not None
+        or not isinstance(binding["external_run_attempt"], str)
+        or re.fullmatch(r"[1-9][0-9]{0,8}", binding["external_run_attempt"]) is None
+        or not isinstance(binding["fixture_manifest_sha256"], str)
+        or _SOURCE_BINDING_SHA256_RE.fullmatch(binding["fixture_manifest_sha256"]) is None
+    ):
+        raise NamespaceIntegrityError("namespace lifecycle binding is invalid")
     source_git_sha = binding.get("source_git_sha")
     app_target_sha = binding.get("app_target_sha")
     external_run_id = binding.get("external_run_id")
@@ -251,6 +263,13 @@ def _restore_worker_binding_environment(payload: dict[str, object]) -> None:
     os.environ["SOURCE_GIT_SHA"] = source_git_sha
     os.environ["GITHUB_RUN_ID"] = external_run_id
     os.environ["APP_TARGET_SHA"] = app_target_sha
+    if payload.get("profile_id") == "tournament-lifecycle-10k-v1":
+        binding = payload["binding"]
+        os.environ["GITHUB_RUN_ATTEMPT"] = binding["external_run_attempt"]
+        os.environ["FIXTURE_MANIFEST_SHA256"] = binding["fixture_manifest_sha256"]
+    else:
+        os.environ.pop("GITHUB_RUN_ATTEMPT", None)
+        os.environ.pop("FIXTURE_MANIFEST_SHA256", None)
     if source_binding is None:
         os.environ.pop("SOURCE_BINDING_BASE64", None)
         os.environ.pop("SOURCE_BINDING_SHA256", None)

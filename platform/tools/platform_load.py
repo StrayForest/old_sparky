@@ -29,6 +29,11 @@ except ModuleNotFoundError:  # Imported as ``tools.platform_load`` by tests.
     from tools.platform_evidence_sanitizer import SAFE_ERROR_CLASSES, safe_error_class
 
 
+if __package__:
+    from . import platform_tournament_lifecycle_contract as lifecycle
+else:
+    import platform_tournament_lifecycle_contract as lifecycle
+
 PLATFORM_ROOT = Path(__file__).resolve().parents[1]
 PROFILE_ROOT = PLATFORM_ROOT / "performance" / "profiles"
 PROFILE_SCHEMA = 2
@@ -39,7 +44,10 @@ PROFILE_ID_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*-v[0-9]+$")
 SOURCE_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 RUN_ID_RE = re.compile(r"^[1-9][0-9]{0,31}$")
 FIXTURE_MARKER_RE = re.compile(r"^preprod[0-9]{12}[0-9a-f]{4}$")
-ALLOWED_MODES = {"ready-vote", "read-mix", "page-load", "tournament-lifecycle"}
+ALLOWED_MODES = {"ready-vote", "read-mix", "page-load", "tournament-lifecycle", lifecycle.MODE}
+# This one reviewed mutation profile is a closed protocol, including the
+# methods, rate limits, order, per-phase status codes and resource budgets.
+LIFECYCLE_DIGEST = "f25772dc9a06734bba77a740466cc7f277134a85e91840fe22d7f79b0cb2fbf9"
 ALLOWED_CATEGORIES = {"load", "stress", "spike", "soak", "capacity"}
 ALLOWED_PORTFOLIO_CLASSES = {"default", "diagnostic", "historical"}
 ALLOWED_PORTFOLIO_STATUSES = {"active", "deprecated", "replacement-needed"}
@@ -271,8 +279,8 @@ def _planned_work(payload: Mapping[str, Any]) -> dict[str, int | None]:
     Ready Vote has duplicate actions, bounded retries, and one authoritative
     state GET per tournament in addition to the primary actions. Keep these
     costs in one planner so validation and runtime enforcement agree.
-    Lifecycle profiles are executed by the separate QA harness and therefore
-    deliberately have no external HTTP-attempt plan here.
+    Only the historical QA-only lifecycle has no external attempt plan.
+    The external lifecycle plan represents its maximum assignment poll count.
     """
 
     fixture = _require_mapping(payload.get("fixture"), field="fixture")
@@ -290,6 +298,13 @@ def _planned_work(payload: Mapping[str, Any]) -> dict[str, int | None]:
     retry = _require_mapping(traffic.get("retry"), field="traffic.retry")
     max_retries = int(retry.get("max_retries") or 0)
 
+    if mode == lifecycle.MODE:
+        return {
+            "primary_logical_actions": primary_actions, "duplicate_logical_actions": 0,
+            "state_read_requests": 0, "logical_actions": primary_actions,
+            "http_attempts": primary_actions, "minimum_http_attempts": lifecycle.FIXED_REQUESTS + 20,
+            "phase_logical_actions": {item["name"]: item["logical_actions"] for item in phases},
+        }
     if mode == "ready-vote":
         logical_actions = primary_actions + duplicate_count
         http_attempts = (
@@ -479,6 +494,9 @@ def validate_profile(payload: Mapping[str, Any]) -> dict[str, Any]:
     mode = payload.get("mode")
     if mode not in ALLOWED_MODES:
         raise LoadProfileError(f"profile mode is unsupported: {mode!r}")
+    if mode == lifecycle.MODE or profile_id == lifecycle.PROFILE:
+        if profile_digest(payload) != LIFECYCLE_DIGEST:
+            raise LoadProfileError("lifecycle profile differs from its fixed execution contract")
     for field in ("purpose", "description"):
         if not isinstance(payload.get(field), str) or not payload[field].strip():
             raise LoadProfileError(f"profile {field} is required")
@@ -565,7 +583,7 @@ def validate_profile(payload: Mapping[str, Any]) -> dict[str, Any]:
     client_transport = payload.get("client_transport", DEFAULT_CLIENT_TRANSPORT)
     if not isinstance(client_transport, str) or client_transport not in ALLOWED_PAGE_TRANSPORTS:
         raise LoadProfileError("profile client_transport is unsupported")
-    if mode != "page-load" and client_transport != DEFAULT_CLIENT_TRANSPORT:
+    if mode not in {"page-load", lifecycle.MODE} and client_transport != DEFAULT_CLIENT_TRANSPORT:
         raise LoadProfileError(
             "non-default client_transport is only supported for page-load profiles"
         )
@@ -573,7 +591,10 @@ def validate_profile(payload: Mapping[str, Any]) -> dict[str, Any]:
     if manual_refresh_count > workspace_users:
         raise LoadProfileError("profile manual refresh count exceeds the workspace cohort")
     phase_plan = []
-    if traffic.get("phases") is not None:
+    if mode == lifecycle.MODE:
+        # Lifecycle phases revisit the same actors and include variable polling.
+        phase_plan = traffic["phases"]
+    elif traffic.get("phases") is not None:
         phase_plan = _validate_phase_plan(traffic.get("phases"), total_users=total_users)
     if category in {"capacity", "spike"} and not phase_plan:
         raise LoadProfileError(f"{category} profiles must define traffic.phases")
@@ -989,6 +1010,11 @@ def _runtime_budget_binding(
     mode = profile.get("mode")
     primary = _strict_nonnegative_int(planned_work.get("primary_logical_actions"))
     total_logical = _strict_nonnegative_int(planned_work.get("logical_actions"))
+    if mode == lifecycle.MODE:
+        try:
+            total_logical = lifecycle.FIXED_REQUESTS + lifecycle.poll_count(report)
+        except ValueError:
+            total_logical = None
     state_reads = _strict_nonnegative_int(planned_work.get("state_read_requests"))
     worst_case = planned_work.get("http_attempts")
     worst_case = (
@@ -1252,6 +1278,14 @@ def _report_phase_envelope(profile: Mapping[str, Any], report: Mapping[str, Any]
                 )
                 and actual_stages == authored_stages
             )
+    elif mode == lifecycle.MODE:
+        expected_keys = {phase["name"] for phase in phase_plan}
+        phase_keys_closed = set(phases) == expected_keys
+        phase_values_mapping = all(isinstance(value, Mapping) for value in phases.values())
+        windows = report.get("phase_windows")
+        phase_plan_closed = isinstance(windows, list) and [
+            item.get("phase") if isinstance(item, dict) else None for item in windows
+        ] == [phase["name"] for phase in phase_plan]
     elif mode == "page-load":
         phase_keys_closed = set(phases) == {"authenticated_page_load"}
         phase_plan_closed = True
@@ -1276,7 +1310,7 @@ def _report_phase_envelope(profile: Mapping[str, Any], report: Mapping[str, Any]
     logical = report.get("logical")
     logical = logical if isinstance(logical, Mapping) else {}
     expected_logical_scope = (
-        "logical_user_actions" if mode == "ready-vote" else "full_population"
+        "logical_user_actions" if mode in {"ready-vote", lifecycle.MODE} else "full_population"
     )
     # ``overall`` is the aggregate HTTP envelope (including Ready Vote state
     # reads), not a second logical-action summary.  Keep the boundary closed
@@ -1444,6 +1478,16 @@ def _report_binding(profile: Mapping[str, Any], report: Mapping[str, Any]) -> di
         "runtime_budget": bool(runtime_budget["complete"]),
         "evidence_envelope": bool(envelope["complete"]),
     }
+    if expected_mode == lifecycle.MODE:
+        try:
+            identity = _lifecycle_identity()
+        except LoadProfileError:
+            identity = {}
+        checks["lifecycle_identity"] = (
+            bool(identity) and all(report.get(key) == value for key, value in identity.items())
+            and all(key in report for key in ("source_binding", "source_binding_sha256", "app_target_sha"))
+            and profile_digest(profile) == LIFECYCLE_DIGEST
+        )
     return {
         "complete": all(checks.values()),
         "checks": checks,
@@ -1481,6 +1525,9 @@ def _report_binding(profile: Mapping[str, Any], report: Mapping[str, Any]) -> di
 def ensure_dispatchable(profile: Mapping[str, Any]) -> None:
     """Fail before fixture setup when a profile is not a runnable contour."""
 
+    if profile.get("mode") == lifecycle.MODE or profile.get("profile_id") == lifecycle.PROFILE:
+        if profile_digest(profile) != LIFECYCLE_DIGEST:
+            raise LoadProfileError("invalid lifecycle dispatch profile")
     portfolio = profile["portfolio"]
     if (
         portfolio.get("class") != "default" and portfolio.get("class") != "diagnostic"
@@ -1558,7 +1605,12 @@ def _run_external_load_or_report(
     try:
         return run_load(**kwargs)
     except error_type as exc:
-        _write_failed_report(profile, contract, report_path, exc)
+        # A failed lifecycle mutation may already have reached the server.
+        # Only the independent finalizer can settle its outcome.
+        uncertain = profile.get("mode") == lifecycle.MODE
+        _write_failed_report(
+            profile, contract, report_path, exc, partial_work=uncertain, inflight_unknown=uncertain,
+        )
         print(
             json.dumps(
                 {
@@ -1810,13 +1862,18 @@ def source_binding_environment_from_handoff(
                 **environment,
             })
             try:
-                from tools.platform_external_load import load_manifest_bytes
+                from tools.platform_external_load import load_lifecycle_manifest_bytes, load_manifest_bytes
             except ModuleNotFoundError:  # Direct execution from platform/tools.
-                from platform_external_load import load_manifest_bytes
+                from platform_external_load import load_lifecycle_manifest_bytes, load_manifest_bytes
             manifest_raw = _read_private_bounded_bytes(
                 manifest_path, maximum_bytes=24 * 1024 * 1024,
             )
-            manifest, _actors = load_manifest_bytes(manifest_raw)
+            if descriptor is not None and descriptor["input"].get("profile") == lifecycle.PROFILE:
+                digest = descriptor["manifest"]["sha256"]
+                manifest, _actors = load_lifecycle_manifest_bytes(manifest_raw, digest)
+                environment["FIXTURE_MANIFEST_SHA256"] = digest
+            else:
+                manifest, _actors = load_manifest_bytes(manifest_raw)
             if descriptor is not None:
                 public_manifest = descriptor["manifest"]
                 if (
@@ -1856,6 +1913,14 @@ def source_binding_environment_from_handoff(
         TypeError, UnicodeError, ValueError,
     ) as exc:
         raise LoadProfileError("source-binding input handoff failed closed validation") from exc
+
+
+def _lifecycle_identity() -> dict[str, str]:
+    attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "")
+    digest = os.environ.get("FIXTURE_MANIFEST_SHA256", "")
+    if not lifecycle.ATTEMPT.fullmatch(attempt) or not lifecycle.DIGEST.fullmatch(digest):
+        raise LoadProfileError("invalid lifecycle launch binding")
+    return {"external_run_attempt": attempt, "fixture_manifest_sha256": digest}
 
 
 def _external_run_id() -> str:
@@ -1981,7 +2046,25 @@ def run_profile_worker(
             progress_checkpoint = None
 
     try:
-        manifest, users = load_manifest(manifest_path)
+        if profile["mode"] == lifecycle.MODE:
+            if __package__:
+                from .platform_external_load import load_lifecycle_manifest_bytes
+                from .platform_external_tournament_lifecycle import run_lifecycle
+            else:
+                from platform_external_load import load_lifecycle_manifest_bytes
+                from platform_external_tournament_lifecycle import run_lifecycle
+            identity = _lifecycle_identity()
+            if runtime_config is None or timeout_diagnostics_run_id is not None or any(
+                runtime_config.get("binding", {}).get(key) != value for key, value in identity.items()
+            ):
+                raise ExternalLoadError("lifecycle requires an exact worker launch")
+            manifest, users = load_lifecycle_manifest_bytes(
+                _read_private_bounded_bytes(manifest_path, maximum_bytes=24 * 1024 * 1024),
+                identity["fixture_manifest_sha256"],
+            )
+            run_load = run_lifecycle
+        else:
+            manifest, users = load_manifest(manifest_path)
         manifest_app_target = manifest.get("app_target_sha", source_git_sha)
         manifest_binding = manifest.get("source_binding")
         manifest_binding_digest = manifest.get("source_binding_sha256")
@@ -1991,7 +2074,7 @@ def run_profile_worker(
             or manifest_binding_digest != source_binding_sha256
         ):
             raise ExternalLoadError("fixture manifest source binding differs from workflow")
-    except ExternalLoadError as exc:
+    except (ExternalLoadError, LoadProfileError, OSError, ValueError) as exc:
         _write_failed_report(profile, contract, report_path, exc)
         print(
             json.dumps(
@@ -2179,6 +2262,9 @@ def run_profile_worker(
     )
     report["load_contract"]["http_attempts"] = actual_http_attempts
     report["load_contract"]["total_http_attempts"] = actual_http_attempts
+    if profile["mode"] == lifecycle.MODE:
+        report.update(identity)
+        report["acceptance"] = _lifecycle_acceptance(profile, report)
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text(
         json.dumps(report, indent=2, ensure_ascii=False) + "\n",
@@ -2263,6 +2349,11 @@ def run_profile(
     ensure_dispatchable(profile)
     contract = profile_contract(profile)
     try:
+        identity = {}
+        if profile["mode"] == lifecycle.MODE:
+            if timeout_diagnostics_run_id is not None:
+                raise LoadProfileError("lifecycle does not support timeout diagnostics")
+            identity = _lifecycle_identity()
         source_git_sha = _source_git_sha()
         external_run_id = _external_run_id()
         app_target_sha, source_binding, source_binding_sha256 = (
@@ -2330,6 +2421,7 @@ def run_profile(
                 "source_binding": source_binding,
                 "source_binding_sha256": source_binding_sha256,
                 "external_run_id": external_run_id,
+                **identity,
             },
             "progress_checkpoint_path": str(progress_path),
             "progress_context": progress_context,
@@ -2461,7 +2553,10 @@ def _is_closed_pending_origin_candidate(
         or getattr(result, "namespace_closed", None) is not True
     ):
         return False
-    report = getattr(result, "report", None)
+    return _closed_pending_report(profile, getattr(result, "report", None), getattr(result, "isolation", None))
+
+
+def _closed_pending_report(profile: Mapping[str, Any], report: Any, isolation: Any) -> bool:
     if not isinstance(report, Mapping):
         return False
     try:
@@ -2489,7 +2584,7 @@ def _is_closed_pending_origin_candidate(
         or report.get("isolation") != PID_NAMESPACE_ISOLATION
         or report.get("partial_work") is not False
         or report.get("inflight_unknown") is not False
-        or getattr(result, "isolation", None) != PID_NAMESPACE_ISOLATION
+        or isolation != PID_NAMESPACE_ISOLATION
         or supervisor.get("reason") != "none"
         or type(supervisor.get("returncode")) is not int
         or supervisor.get("returncode") != 1
@@ -2503,6 +2598,13 @@ def _is_closed_pending_origin_candidate(
         or acceptance.get("pending_origin_evidence") is not True
     ):
         return False
+    if profile.get("mode") == lifecycle.MODE:
+        return (
+            "origin_observability" not in report and acceptance.get("contract_ok") is True
+            and "worker_failure" not in report and supervisor.get("signal") is None
+            and _report_binding(profile, report)["complete"]
+            and _canonical_value_matches(acceptance, _lifecycle_acceptance(profile, report))
+        )
     terminal_status_failure = _closed_terminal_status_failure(profile, report)
     if acceptance.get("contract_ok") is not True and not terminal_status_failure:
         return False
@@ -3904,6 +4006,37 @@ def _closed_capacity_pending_origin_acceptance(
     return True
 
 
+def _lifecycle_acceptance(
+    profile: Mapping[str, Any], report: Mapping[str, Any], *,
+    observer: dict[str, Any] | None = None, database_counts: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    if __package__:
+        from .platform_load_acceptance import evaluate_lifecycle
+    else:
+        from platform_load_acceptance import evaluate_lifecycle
+    return evaluate_lifecycle(profile, report, observer=observer, database_counts=database_counts)
+
+
+def _close_lifecycle(
+    profile: Mapping[str, Any], report: dict[str, Any], *, observer_path: Path | None, pending: bool,
+) -> dict[str, Any]:
+    if pending and observer_path is not None:
+        try:
+            counts = lifecycle.validate_lifecycle_receipts(
+                observer_path.with_name("matrix-summary.json"), observer_path.with_name("cleanup-summary.json"),
+                external_run_id=_external_run_id(), source_git_sha=_source_git_sha(),
+                app_target_sha=report["app_target_sha"], source_binding_sha256=report["source_binding_sha256"],
+                **_lifecycle_identity(),
+            )
+        except (ValueError, KeyError, TypeError):
+            pass
+        else:
+            return _lifecycle_acceptance(
+                profile, report, observer=report["origin_observability"], database_counts=counts,
+            )
+    return {"passed": False, "decision": "LOAD REPORT BINDING FAIL", "contract_ok": False}
+
+
 def evaluate_report(
     profile: Mapping[str, Any],
     report_path: Path,
@@ -3956,6 +4089,9 @@ def evaluate_report(
             )
         )
         return 1
+    lifecycle_pending = profile["mode"] == lifecycle.MODE and _closed_pending_report(
+        profile, report, report.get("isolation"),
+    )
     origin_observability: dict[str, Any] | None = None
     if server_observability_path is not None:
         try:
@@ -4036,6 +4172,14 @@ def evaluate_report(
             )
         )
         return 1
+    if profile["mode"] == lifecycle.MODE:
+        result = _close_lifecycle(profile, report, observer_path=server_observability_path, pending=lifecycle_pending)
+        report["acceptance"] = result
+        report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        print(json.dumps({"profile_id": lifecycle.PROFILE, "decision": result["decision"], "passed": result["passed"]}))
+        if defer_completed_slo_failure and result["decision"] == "STRESS BEHAVIOR FAIL":
+            return WORKFLOW_PENDING_ORIGIN_EXIT
+        return 0 if result["passed"] else 1
     report_phase_summaries: dict[str, Any] = {}
     report_phases = report.get("phases")
     if isinstance(report_phases, dict):

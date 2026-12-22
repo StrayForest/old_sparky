@@ -509,7 +509,8 @@ def _validate_progress_context(
         SOURCE_SHA_RE.fullmatch(source_sha) is None
         or EXTERNAL_RUN_ID_RE.fullmatch(run_id) is None
         or EXTERNAL_RUN_ID_RE.fullmatch(run_attempt) is None
-        or profile_id != "external-vote"
+        or profile_id not in ("external-vote", "tournament-lifecycle-10k-v1")
+        or (profile_id == "tournament-lifecycle-10k-v1" and len(run_attempt) > 9)
     ):
         raise ValueError("observer progress binding is invalid")
 
