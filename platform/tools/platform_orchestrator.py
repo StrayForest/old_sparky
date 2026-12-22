@@ -21,6 +21,11 @@ import tomllib
 from typing import Any, Sequence
 from urllib.parse import unquote, urlsplit
 
+if __package__:
+    from .platform_orchestrator_state import current_state_summary
+else:
+    from platform_orchestrator_state import current_state_summary
+
 
 INDEX_RELATIVE = Path("platform/docs/agent-routing.json")
 CONFIG_RELATIVE = Path(".codex/config.toml")
@@ -30,11 +35,8 @@ AGENT_FIELDS = {
     "name",
     "description",
     "developer_instructions",
-    "model",
-    "model_reasoning_effort",
 }
 CONFIG_AGENT_FIELDS = {"config_file", "description"}
-REASONING_EFFORTS = {"minimal", "low", "medium", "high", "xhigh"}
 IGNORED_INVENTORY_DIRS = {
     ".git",
     ".next",
@@ -211,6 +213,8 @@ def _role_contracts(root: Path) -> tuple[dict[str, dict[str, Any]], list[str], d
         expected = relative.stem.replace("-", "_")
         if name != expected:
             issues.append(f"{relative}: name must match filename stem {expected!r}")
+        if name == "worker":
+            issues.append(f"{relative}: project roles must not shadow the native worker fallback")
         if name in roles:
             issues.append(f"{relative}: duplicate role name {name!r}")
             continue
@@ -220,11 +224,6 @@ def _role_contracts(root: Path) -> tuple[dict[str, dict[str, Any]], list[str], d
             "developer_instructions"
         ].strip():
             issues.append(f"{relative}: developer_instructions must be a non-empty string")
-        effort = role.get("model_reasoning_effort")
-        if effort is not None and effort not in REASONING_EFFORTS:
-            issues.append(f"{relative}: unsupported model_reasoning_effort {effort!r}")
-        if "model" in role and (not isinstance(role["model"], str) or not role["model"].strip()):
-            issues.append(f"{relative}: model must be a non-empty string")
         roles[name] = role
     return roles, issues, sources
 
@@ -251,8 +250,6 @@ def _config_contract(root: Path, roles: dict[str, dict[str, Any]]) -> tuple[list
             issues.append(".codex/config.toml project_doc_max_bytes must be a positive integer")
     permitted = {
         "enabled",
-        "default_subagent_model",
-        "default_subagent_reasoning_effort",
         "max_threads",
         "max_depth",
         *roles,
@@ -273,16 +270,6 @@ def _config_contract(root: Path, roles: dict[str, dict[str, Any]]) -> tuple[list
             issues.append(".codex/config.toml [agents].max_depth must be an integer")
         elif agents["max_depth"] > 3:
             issues.append(".codex/config.toml max_depth must not exceed the project policy of 3")
-    for field in ("default_subagent_model",):
-        if field in agents and (not isinstance(agents[field], str) or not agents[field].strip()):
-            issues.append(f".codex/config.toml [agents].{field} must be a non-empty string")
-    if agents.get("default_subagent_model") != "gpt-6-luna":
-        issues.append(".codex/config.toml must retain gpt-6-luna as the default subagent model")
-    effort = agents.get("default_subagent_reasoning_effort")
-    if effort is not None and effort not in REASONING_EFFORTS:
-        issues.append(f".codex/config.toml has unsupported default reasoning effort {effort!r}")
-    if effort != "low":
-        issues.append(".codex/config.toml must retain low as the default subagent reasoning effort")
     declared: set[str] = set()
     for name in sorted(roles):
         if name not in agents:
@@ -597,12 +584,11 @@ def _source_contracts(
     for required in ("orchestrator", "executor"):
         if required not in roles:
             issues.append(f"required role {required!r} is missing")
-    if roles.get("orchestrator", {}).get("model") != "gpt-6-luna":
-        issues.append("orchestrator role must retain the gpt-6-luna model")
-    if roles.get("executor", {}).get("model") != "gpt-6-luna":
-        issues.append("executor role must retain the gpt-6-luna model")
     required_policy = {
         "orchestrator": (
+            "Apply platform/docs/agent-model-routing.md separately to every new assignment",
+            "authorized live model and effort pairs and independent review",
+            "Apply the full executor contract to any native worker fallback",
             "one owner per write scope",
             "three levels",
             "unregistered chats",
@@ -611,6 +597,7 @@ def _source_contracts(
         ),
         "executor": (
             "Own only the paths",
+            "Never delegate or change your assigned model or effort",
             "Preserve unrelated edits",
             "canonical checks",
             "do not claim that other chats or agents are connected",
@@ -1076,6 +1063,7 @@ def context_diagnostic(
         f"cwd relative to selected worktree: {cwd.relative_to(root).as_posix() or '.'}",
         "instructions status: discovered on disk; active session load is not observable",
     ]
+    lines.extend(current_state_summary(root))
     strict_worktree_ok = True
     if inventory is None:
         lines.extend((
@@ -1222,6 +1210,10 @@ def _index_bytes(root: Path) -> tuple[bytes, dict[str, bytes]]:
         Path("platform/tools/platform_orchestrator.py"),
         Path("platform/tools/platform_verify.py"),
         Path("platform/tools/platform_orchestrator_tasks.py"),
+        Path(".codex/orchestrator-policy.toml"),
+        Path("platform/tools/platform_orchestrator_policy.py"),
+        Path("platform/tools/platform_orchestrator_metrics.py"),
+        Path("platform/tools/platform_orchestrator_state.py"),
         Path("platform/tools/platform_orchestrator_branches.py"),
         Path("platform/tools/platform_test_catalog.py"),
         Path("platform/tools/platform_test_runner.py"),

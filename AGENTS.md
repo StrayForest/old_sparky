@@ -46,13 +46,19 @@
   coordinates only this shared Git common directory; it does not connect
   independent ChatGPT/Codex sessions or start agents by itself. Use the actual
   supported agent interface for session creation and record only real reports.
-  Persist plans from live available agent IDs and configured roles; claim only
-  admitted directions with their exact plan assignment. A claim creates
+  For each lead, executor and reviewer, follow the
+  [model routing procedure](platform/docs/agent-model-routing.md). Use live
+  authorized capabilities and a task profile to `recommend` the model and
+  reasoning effort. Launch with the selected pair and a compact fresh context
+  or reuse an exact match. Persist profiled plans from real available IDs,
+  roles and settings. If the client lacks the configured executor, use a
+  native `worker` only under the full executor contract with the same limits.
+  Record the actual runtime role. Claim only admitted directions. A claim creates
   separate owner and reviewer credentials; only the assigned reviewer may read
   and decide on the exact bound report. Release both credentials with the exact
-  claim. `task-status` is exact-ID only. Policy observations and decisions are
-  bounded records and manual planning hints; they do not start sessions or
-  mutate project configuration.
+  claim. `task-status` is exact-ID only. Record verified outcomes and follow
+  the bounded retry and rollback rules. Local decisions may adjust routing
+  within existing limits. Permanent changes require independent review.
   For a complex direction, start a configured orchestrator-role lead when the
   supported interface can create nested sessions and there are slots for both
   that lead and at least one executor. The lead decomposes and integrates its
@@ -139,15 +145,19 @@
   conversational approval; retain all release authority, exact-source proofs,
   technical guards and evidence requirements. This does not extend to unrelated
   tasks.
-- The owner's standing workflow authorization also lets the main orchestrator
-  open and follow through on a PR to `dev` for an assigned task: address review
-  findings, fix CI failures, obtain the required independent review, and merge
-  only the exact agreed HEAD after the required review and exact-SHA
-  `Platform security and build` gate pass. Then observe the automatic production
-  chain and report its result. Do not remove or weaken rulesets, branch
-  protections, reviews or gates; self-approve; bypass protections or use admin
-  override; force-push; or manually deploy. This authorizes workflow actions,
-  not GitHub settings changes, and does not apply to unrelated tasks.
+- For every assigned change, the main orchestrator must publish the branch,
+  open or update a PR to `dev`, and carry it through review, merge and the
+  automatic production outcome. Do not stop at a local patch, an open PR,
+  green CI or merge. Resolve review findings and fix in-scope failures. Merge only the
+  agreed HEAD after independent review and exact-SHA `Platform security and
+  build` pass. Follow the production chain through applicable post-deploy
+  checks. Report the installed version, workflow and QA results separately, or
+  confirm an authorized no-op. If an external blocker remains after all
+  authorized work, keep the task open and record the evidence and exact
+  condition for resuming. Do not remove or weaken rulesets, branch protections,
+  reviews or gates; self-approve; bypass protections or use admin override;
+  force-push; manually deploy; or change GitHub settings. This does not apply
+  to unrelated tasks.
 - GitHub Actions is the release authority. A reviewed push to `dev` must pass
   exact-SHA `Platform security and build`, then the automatic production
   chain; do not manually dispatch normal production deployment or call low-

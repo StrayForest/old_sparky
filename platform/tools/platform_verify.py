@@ -710,6 +710,9 @@ _IMPACT_SOURCE_ROUTES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("platform/tools/platform_orchestrator.py", ("backend-tool-contract",)),
     ("platform/tools/platform_orchestrator_tasks.py", ("backend-tool-contract",)),
     ("platform/tools/platform_orchestrator_branches.py", ("backend-tool-contract",)),
+    ("platform/tools/platform_orchestrator_metrics.py", ("backend-tool-contract",)),
+    ("platform/tools/platform_orchestrator_policy.py", ("backend-tool-contract",)),
+    ("platform/tools/platform_orchestrator_state.py", ("backend-tool-contract",)),
     (".github/workflows/platform-security.yml", ("verification-contract", "backend-tool-contract", "backend-privileged")),
     (".github/workflows/platform-live-launch.yml", ("backend-privileged", "backend-tool-contract")),
     (".github/workflows/platform-live-user-qa.yml", ("backend-privileged", "backend-tool-contract")),
@@ -895,6 +898,9 @@ def impact_plan(changed_paths: Sequence[str]) -> dict[str, object]:
             "platform/tools/platform_orchestrator.py": "test_platform_orchestrator",
             "platform/tools/platform_orchestrator_tasks.py": "test_platform_orchestrator_tasks",
             "platform/tools/platform_orchestrator_branches.py": "test_platform_orchestrator_branches",
+            "platform/tools/platform_orchestrator_metrics.py": "test_platform_orchestrator_metrics",
+            "platform/tools/platform_orchestrator_policy.py": "test_platform_orchestrator_policy",
+            "platform/tools/platform_orchestrator_state.py": "test_platform_orchestrator_state",
         }
         if path in orchestrator_test_modules:
             selected_modules.add(orchestrator_test_modules[path])
