@@ -3827,7 +3827,9 @@ class ReadyVoteCpuProfilerTests(PlatformIsolatedAsyncioTestCase):
                     body = gzip.compress(ready_html)
                     coding = "gzip"
                     if actor_index == 7:
-                        self.connection.close()
+                        # End the HTTP/1.1 handler so its buffered reader releases
+                        # the socket before the client and warmup barrier time out.
+                        self.close_connection = True
                         return
                 else:
                     status = 500
@@ -4334,6 +4336,7 @@ class ReadyVoteCpuProfilerTests(PlatformIsolatedAsyncioTestCase):
                 "identity": 6, "other": 0, "unknown": 1,
             })
             self.assertEqual(warmup["failure_counts"]["request_exception"], 1)
+            self.assertEqual(warmup["exception_class_counts"]["TimeoutError"], 0)
             self.assertEqual(
                 sum(warmup["exception_class_counts"].values()), 1,
                 f"closed exception projection: {json.dumps(warmup['exception_class_counts'], sort_keys=True)}",

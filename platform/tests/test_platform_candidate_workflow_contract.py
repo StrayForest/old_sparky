@@ -4020,9 +4020,39 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
         self.assertIn('"50444038280", "1", "f39fc992c2b7279b4debf162111f9e2db16dad27"', f39_materialization_branch)
         self.assertIn('"gha-50444038280-1-f39fc992c2b7"', f39_materialization_branch)
         self.assertNotIn("expired-E-fallback", f39_materialization_branch)
-        self.assertIn('if [[ "$baseline_p9" == true || "$baseline_deploy_incident" == true || "$baseline_f39" == true || "$baseline_e61" == true ]]', materializer_shell)
+        self.assertIn('if [[ "$baseline_p9" == true || "$baseline_deploy_incident" == true || "$baseline_f39" == true || "$baseline_e61" == true || "$baseline_r4ed" == true ]]', materializer_shell)
         self.assertIn("platform-incident-active-baseline-f39", host_capability)
         self.assertIn("platform-incident-active-baseline-f39", sealer)
+
+        r4ed_host = _named_step_block(host_capability, "Verify exact active 4ed baseline on the live host")
+        r4ed_create = _named_step_block(host_capability, "Create exact 4ed predecessor baseline proof")
+        r4ed_publish = _named_step_block(host_capability, "Publish exact 4ed predecessor baseline proof")
+        r4ed_verify = _named_step_block(sealer, "Authenticate exact 4ed predecessor baseline proof")
+        for step in (r4ed_host, r4ed_verify):
+            self.assertIn("inputs.mode == 'deploy'", step)
+            self.assertIn("github.actor == 'github-actions[bot]'", step)
+            self.assertIn("4ed8305f2ac9cbb49a105ba18439971bf7450a9c", step)
+            self.assertIn("gha-50900925906-1-4ed8305f2ac9", step)
+        self.assertIn("verify-active-release-from-receipts", r4ed_host)
+        self.assertIn("--expected-run-id 50900925906 --expected-run-attempt 1", r4ed_host)
+        self.assertIn("b8d95133aa44eb9764ffe5cfd792ac25a47e5d9b", r4ed_host)
+        self.assertNotIn("GH_TOKEN", r4ed_host)
+        for step in (r4ed_create, r4ed_verify):
+            self.assertNotIn("PROD_SSH_KEY", step)
+            self.assertIn("--incident-source-sha 4ed8305f2ac9cbb49a105ba18439971bf7450a9c", step)
+            self.assertIn("--consumer-security-run-id", step)
+            self.assertIn("--consumer-autodeploy-run-id", step)
+        self.assertIn("create-r4ed-proof", r4ed_create)
+        self.assertIn("steps.verify_r4ed_active_baseline_on_host.outcome == 'success'", r4ed_create)
+        self.assertIn("steps.create_r4ed_baseline_proof.outcome == 'success'", r4ed_publish)
+        self.assertIn("verify-r4ed-proof-artifact", r4ed_verify)
+        self.assertIn("steps.verify_r4ed_baseline_proof.outputs.authenticated", baseline_artifact)
+        self.assertIn("steps.verify_r4ed_baseline_proof.outputs.proof_sha256", baseline_artifact)
+        self.assertIn("load_r4ed_predecessor", materializer_source)
+        self.assertIn("r4ed_first_parent_invalid", materializer_source)
+        self.assertIn("4ed predecessor baseline artifact differs from its authenticated proof", materializer_shell)
+        self.assertIn("4ed predecessor baseline archive differs from its authenticated proof", materializer_shell)
+        self.assertIn("original active baseline deployment run is not an allowed producer", materializer_shell)
 
         e61_host_check = _named_step_block(
             host_capability, "Verify exact active 1e61 baseline on the live host"
@@ -4043,6 +4073,7 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
             "Authenticate exact incident baseline input proof",
             "Authenticate exact f39 baseline input proof",
             "Authenticate exact 1e61 predecessor baseline proof",
+            "Authenticate exact 4ed predecessor baseline proof",
             "Authenticate and materialize the original active baseline artifact",
         ):
             self.assertLess(

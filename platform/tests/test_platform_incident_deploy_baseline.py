@@ -1080,6 +1080,75 @@ class IncidentDeployBaselineContractTests(unittest.TestCase):
         with self.assertRaises(incident.IncidentBaselineError):
             incident.validate_f39_proof({**f39_proof, "kind": incident.PROOF_KIND}, f39_consumer)
 
+        profile = incident.R4ED_PROFILE
+        self.assertEqual(profile.source_sha, "4ed8305f2ac9cbb49a105ba18439971bf7450a9c")
+        self.assertEqual(profile.release_artifact.artifact_id, 17479589395)
+        self.assertEqual(incident._profile_for_command("create-r4ed-proof"), profile)
+        self.assertEqual(incident._profile_for_command("verify-r4ed-proof-artifact"), profile)
+        frozen = {key: "d" * 64 for key in profile.incident_keys}
+        frozen.update({
+            "source_sha": profile.source_sha, "release_slug": profile.release_slug,
+            "deploy_run_id": "50900925906", "deploy_run_attempt": "1",
+            "failed_job_id": "157125803064", "failed_step": "Run production preflight or deployment",
+            "security_run_id": "50897835023", "security_run_attempt": "1",
+            "autodeploy_run_id": "50900515355", "autodeploy_run_attempt": "1",
+            "backup_run_id": "50900572381", "backup_run_attempt": "1",
+            "actual_deployment_receipt_absent": "true", "host_tools_sha": profile.incident_host_tools_sha,
+            "previous_source_sha": profile.previous_source_sha,
+            "previous_release_slug": profile.previous_release_slug,
+        })
+        for field, pin in (
+            ("classifier", profile.security_route), ("security_runtime", profile.security_runtime),
+            ("backup", profile.backup_artifact), ("deploy_input", profile.deploy_input),
+            ("host_tools_handoff", profile.host_handoff), ("host_tools_bundle", profile.host_bundle),
+            ("release", profile.release_artifact), ("previous_release", profile.previous_release_artifact),
+            ("target_acceptance", profile.target_acceptance), ("baseline_acceptance", profile.baseline_acceptance),
+            ("candidate_handoff", profile.candidate_handoff),
+        ):
+            frozen[f"{field}_artifact_id"] = str(pin.artifact_id)
+            frozen[f"{field}_artifact_digest"] = pin.digest
+        sealed = incident.build_frozen_proof(consumer, frozen, profile=profile)
+        self.assertEqual(incident.validate_frozen_proof(sealed, consumer, profile=profile), sealed)
+        with self.assertRaises(incident.IncidentBaselineError):
+            incident.validate_frozen_proof(sealed, wrong_consumer, profile=profile)
+        for key in ("source_sha", "deploy_run_id", "release_slug", "failed_job_id", "failed_step",
+                    "security_run_id", "previous_source_sha", "actual_deployment_receipt_absent",
+                    "release_artifact_id", "release_artifact_digest", "host_tools_sha"):
+            with self.subTest(r4ed_field=key), self.assertRaises(incident.IncidentBaselineError):
+                bad = dict(sealed, incident={**frozen, key: "wrong"})
+                incident.validate_frozen_proof(bad, consumer, profile=profile)
+
+        active = {
+            "schema": 1, "source_sha": profile.source_sha, "release_slug": profile.release_slug,
+            "release_json_sha256": frozen["release_json_sha256"], "current_link_dev": 1,
+            "current_link_ino": 2, "release_dev": 1, "release_ino": 3, "pending_operation": False,
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "sealed-r4ed-baseline-input.json"
+            raw = incident._canonical(sealed)
+            path.write_bytes(raw)
+            path.chmod(0o600)
+            env = {
+                "R4ED_BASELINE_PROOF_PATH": str(path),
+                "R4ED_BASELINE_PROOF_AUTHENTICATED": "true",
+                "R4ED_BASELINE_PROOF_SHA256": hashlib.sha256(raw).hexdigest(),
+            }
+            for mode, overrides in (
+                ("baseline-reconcile", {}), ("recovery-deploy", {}), ("deploy", {"pending_operation": True}),
+                ("deploy", {"source_sha": "e" * 40}), ("deploy", {"release_slug": profile.previous_release_slug}),
+                ("deploy", {"release_json_sha256": "f" * 64}),
+            ):
+                with self.subTest(mode=mode, changes=overrides), self.assertRaises(incident.IncidentBaselineError):
+                    incident.load_r4ed_predecessor(
+                        {**active, **overrides}, consumer, env=env, mode=mode,
+                        host_tools_sha=profile.verifier_host_tools_sha,
+                    )
+            path.write_bytes(raw + b"\n")
+            with self.assertRaises(incident.IncidentBaselineError):
+                incident.load_r4ed_predecessor(
+                    active, consumer, env=env, mode="deploy", host_tools_sha=profile.verifier_host_tools_sha,
+                )
+
     def test_zip_reader_requires_one_exact_regular_member(self) -> None:
         buffer = io.BytesIO()
         with zipfile.ZipFile(buffer, "w") as archive:
@@ -1381,6 +1450,32 @@ class IncidentDeployBaselineContractTests(unittest.TestCase):
         with self.assertRaises(incident.IncidentBaselineError):
             incident._validate_incident_deploy_jobs(rows)
         incident._validate_f39_deploy_jobs(_f39_deploy_jobs())
+
+        profile = incident.R4ED_PROFILE
+        jobs = _f39_deploy_jobs()
+        bindings = {
+            profile.failed_job_name: 157125803064,
+            "Build deterministic host-tools bundle in CI": 157121092799,
+            "Verify immutable production host capabilities": 157121276660,
+            "Build deploy-only immutable release artifact in CI": 157121283082,
+        }
+        for job in jobs:
+            job.update(run_id=50900925906, head_sha=profile.source_sha)
+            job["id"] = bindings.get(job["name"], job["id"])
+            if job["name"] == "Verify and seal exact target and baseline archives":
+                job["steps"].append({
+                    "name": "Authenticate exact 1e61 predecessor baseline proof",
+                    "status": "completed", "conclusion": "skipped",
+                })
+        incident._validate_frozen_deploy_jobs(jobs, profile=profile)
+        for job_name in bindings:
+            with self.subTest(r4ed_job=job_name), self.assertRaises(incident.IncidentBaselineError):
+                invalid_jobs = [dict(job, id=1) if job["name"] == job_name else job for job in jobs]
+                incident._validate_frozen_deploy_jobs(invalid_jobs, profile=profile)
+        failed_job = next(job for job in jobs if job["name"] == profile.failed_job_name)
+        failed_job["steps"][0]["number"] = 25
+        with self.assertRaises(incident.IncidentBaselineError):
+            incident._validate_frozen_deploy_jobs(jobs, profile=profile)
 
     def test_deploy_history_rejects_wrong_skipped_mode_or_missing_job(self) -> None:
         rows = _deploy_jobs()

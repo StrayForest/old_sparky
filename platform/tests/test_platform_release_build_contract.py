@@ -556,8 +556,23 @@ class PlatformReleaseBuildContractTests(unittest.TestCase):
         self.assertIn('value.get("expired") is not False', materializer)
         self.assertIn(
             'if [[ "$baseline_p9" == true || "$baseline_deploy_incident" == true '
-            '|| "$baseline_f39" == true || "$baseline_e61" == true ]]; then',
+            '|| "$baseline_f39" == true || "$baseline_e61" == true || "$baseline_r4ed" == true ]]; then',
             materializer,
+        )
+        recovered = materializer.split('elif [[ "$baseline_r4ed" == true ]]; then', 1)[1].split(
+            'elif [[ "$baseline_f39" == true ]]; then', 1
+        )[0]
+        self.assertIn('"$r4ed_release_artifact_id" == 17479589395', recovered)
+        self.assertIn('artifact_id="$r4ed_release_artifact_id"', recovered)
+        self.assertNotIn("platform_baseline_artifact_expiry_fallback.py", recovered)
+        recovered_metadata = materializer.split('if r4ed_text == "true":', 1)[1].split(
+            'if incident_text == "true":', 1
+        )[0]
+        self.assertIn('value.get("expired") is not False', recovered_metadata)
+        self.assertIn('raise SystemExit("4ed predecessor baseline artifact differs', recovered_metadata)
+        self.assertLess(
+            materializer.index('if r4ed_text == "true":'),
+            materializer.index('if value.get("expired") is True:'),
         )
         self.assertIn(
             "Exact attested predecessor baseline artifact metadata became unavailable.",
