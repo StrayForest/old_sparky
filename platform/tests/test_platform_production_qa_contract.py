@@ -2,6 +2,7 @@ import asyncio
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 import inspect
+from io import BytesIO
 import json
 import os
 import tempfile
@@ -742,7 +743,9 @@ class ProductionQaContractTests(unittest.TestCase):
                 self.assertGreaterEqual(len(os.environ["PLATFORM_SECRET_KEY"]), 32)
                 for key, database in (("REDIS_URL", 15), ("CELERY_BROKER_URL", 13), ("CELERY_RESULT_BACKEND", 14)):
                     self.assertEqual(os.environ[f"PLATFORM_{key}"], f"redis://127.0.0.1:6379/{database}")
-                adapter = hosted_load.build_qa(hosted_load.FULL, Path(tempfile.gettempdir()))
+                adapter = hosted_load.build_qa(
+                    hosted_load.FULL, Path(tempfile.gettempdir()), hosted_load.ServerSamples(),
+                )
                 self.assertEqual((adapter.scale_users, adapter.concurrency), (10_000, 128))
                 self.assertFalse(adapter.keep_data)
                 self.assertEqual(adapter.request_origin, adapter.origin)
@@ -806,6 +809,31 @@ class ProductionQaContractTests(unittest.TestCase):
             self.assertIn("mean CPU 0.00% (intervals=1)", summary)
             self.assertIn("peak RSS 1.00 MiB (samples=2)", summary)
             self.assertIn("PostgreSQL samples 2/3, peak connections 3, peak lock waiters 0", summary)
+
+        with self.subTest("private log diagnostics isolate phases and 503s with a bounded numeric sample"):
+            server = hosted_load.ServerSamples()
+            server.MAX_ROWS = 3
+            server.begin("teammate_profile_reads")
+            row = (
+                b"2026-01-01 WARNING platform.performance request_perf request_id=private-identifier "
+                b"path=/tournaments/private/profiles/name status=503 pool_checkout_wait_ms=10000.25 "
+                b"pool_connection_hold_ms=0 sql_ms=0 sql_count=0 qa_phase=teammate_profile_reads\n"
+            )
+            server.drain(BytesIO(
+                b"unrelated private text\n"
+                + row.replace(b"teammate_profile_reads", b"mass_join")
+                + row.replace(b"10000.25", b"nan")
+                + b"x" * server.MAX_LINE + row
+                + row + row.replace(b"503", b"200").replace(b"10000.25", b"0")
+                + row.replace(b"503", b"403") + row
+            ))
+            self.assertEqual(
+                server.finish(),
+                "3/1/1/3 | 10000.25/0.00/0.00/0.00 | 10000.25/0.00/0.00/0.00",
+            )
+            server.begin("mass_join")
+            server.drain(BytesIO(row))
+            self.assertEqual(server.finish(), "0/0/0/0 | unavailable | unavailable")
 
 
 if __name__ == "__main__":

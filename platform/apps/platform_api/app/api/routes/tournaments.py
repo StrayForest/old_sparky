@@ -310,6 +310,7 @@ from python_packages.platform_infra.security import (
     ReadyVoteAuthSnapshot,
     authenticate_ready_vote,
     get_authenticated_session,
+    get_authenticated_session_for_tournament_read,
     get_optional_authenticated_session,
 )
 from python_packages.platform_infra.performance import (
@@ -5853,7 +5854,7 @@ async def delete_tournament_match(
 )
 async def get_deadlock_ready_check_state(
     slug: str,
-    auth_session=Depends(get_authenticated_session),
+    auth_session=Depends(get_authenticated_session_for_tournament_read),
     db_session: AsyncSession = Depends(get_db_session),
 ) -> TournamentDeadlockReadyCheckStateResponse:
     current_user_id = auth_session.user.id
@@ -7522,7 +7523,7 @@ async def get_tournament_scoped_profile(
     slug: str,
     user_id: str,
     request: Request,
-    auth_session=Depends(get_authenticated_session),
+    auth_session=Depends(get_authenticated_session_for_tournament_read),
 ) -> Response:
     current_user_id = auth_session.user.id
     pipeline = await read_tournament_profile_pipeline(

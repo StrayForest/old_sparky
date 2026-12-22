@@ -12,6 +12,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
 
@@ -159,11 +160,12 @@ def require_complete(shape: Shape, observed: dict[str, int], report: dict) -> No
 
 
 @contextmanager
-def service(role: str, *args: str):
+def service(role: str, *args: str, stderr=None):
     child = subprocess.Popen(
         [sys.executable, "-B", "-m", *args],
         env={**os.environ, "PLATFORM_RUNTIME_SERVICE": role},
         start_new_session=True,
+        stderr=stderr,
     )
     try:
         yield child
@@ -201,7 +203,72 @@ async def ready(api: subprocess.Popen, worker: subprocess.Popen) -> None:
     raise RuntimeError("API or queue readiness failed")
 
 
-def phase_row(name: str, seconds: float, http: dict, completed: bool) -> str:
+class ServerSamples:
+    """Drain private API stderr continuously. Retain only bounded, numeric phase data."""
+
+    MAX_ROWS = 50_000
+    MAX_LINE = 16_384
+    METRICS = ("pool_checkout_wait_ms", "pool_connection_hold_ms", "sql_ms", "sql_count")
+
+    def __init__(self):
+        from tools.platform_production_qa import parse_request_perf_line
+
+        self.parse = parse_request_perf_line
+        self.lock = threading.Lock()
+        self.begin(None)
+
+    def begin(self, name: str | None) -> None:
+        with self.lock:
+            self.name = name
+            self.rows = []
+            self.dropped = 0
+
+    def drain(self, stream) -> None:
+        while raw := stream.readline(self.MAX_LINE):
+            if not raw.endswith(b"\n"):
+                while raw and not raw.endswith(b"\n"):
+                    raw = stream.readline(self.MAX_LINE)
+                with self.lock:
+                    self.dropped += 1
+                continue
+            if b" platform.performance request_perf " not in raw:
+                continue
+            row = self.parse(raw.decode("utf-8", errors="replace"))
+            if not row:
+                continue
+            with self.lock:
+                if self.name is None or row.get("qa_phase") != self.name:
+                    continue
+                status = safe_status(row.get("status"))
+                values = tuple(row.get(field) for field in self.METRICS)
+                if (
+                    len(self.rows) >= self.MAX_ROWS or status < 100
+                    or not all(isinstance(v, (int, float)) and 0 <= v <= 1e9 for v in values)
+                ):
+                    self.dropped += 1
+                    continue
+                self.rows.append((status, *values))
+
+    def finish(self) -> str:
+        from tools.platform_production_qa import percentile
+
+        with self.lock:
+            self.name = None
+            rows, dropped = self.rows, self.dropped
+        busy = [row for row in rows if row[0] == 503]
+        other = sum(row[0] >= 400 and row[0] != 503 for row in rows)
+
+        def percentiles(sample):
+            if not sample:
+                return "unavailable"
+            return "/".join(
+                f"{percentile([row[i] for row in sample], 95):.2f}" for i in range(1, len(self.METRICS) + 1)
+            )
+
+        return f"{len(rows)}/{len(busy)}/{other}/{dropped} | {percentiles(rows)} | {percentiles(busy)}"
+
+
+def phase_row(name: str, seconds: float, http: dict, completed: bool, server: str = "— | — | —") -> str:
     # The canonical lifecycle only continues past failed attempts on a bounded
     # retry. A partial phase cannot establish that the retry was sent.
     retries = http["errors"] if completed else "unknown"
@@ -209,7 +276,7 @@ def phase_row(name: str, seconds: float, http: dict, completed: bool) -> str:
     return (
         f"| {name} | {seconds:.2f} | {http['requests']} | {http['errors']} | {retries} | "
         f"{http['overall']['p95_ms']} | {http['overall']['p99_ms']} | "
-        f"{http['goodput_per_second']} | {statuses} |"
+        f"{http['goodput_per_second']} | {statuses} | {server} |"
     )
 
 
@@ -233,7 +300,7 @@ def resource_summary(samples: list[dict]) -> str:
     )
 
 
-def build_qa(shape: Shape, scratch: Path):
+def build_qa(shape: Shape, scratch: Path, server: ServerSamples):
     from tools.platform_production_qa import ProductionQa
 
     class HostedQa(ProductionQa):
@@ -253,6 +320,7 @@ def build_qa(shape: Shape, scratch: Path):
             ))
 
         async def run_lifecycle_phase(self, name, operation):
+            server.begin(name)
             started = time.monotonic()
             try:
                 return await super().run_lifecycle_phase(name, operation)
@@ -260,7 +328,7 @@ def build_qa(shape: Shape, scratch: Path):
                 phase = self.lifecycle_phase_metrics.get(name)
                 http = phase["http"] if phase else self.http_metrics.summary(phases={name})
                 duration = phase["phase_duration_seconds"] if phase else time.monotonic() - started
-                emit(phase_row(name, duration, http, phase is not None))
+                emit(phase_row(name, duration, http, phase is not None, server.finish()))
                 if phase is None:
                     failures = self.report.get("http_failure_diagnostics", [])
                     status = safe_status(failures[0].get("status")) if failures else 0
@@ -284,25 +352,28 @@ def build_qa(shape: Shape, scratch: Path):
     )
 
 
-async def exercise(shape: Shape, scratch: Path) -> None:
+async def exercise(shape: Shape, scratch: Path, server: ServerSamples) -> None:
     if any((await counts()).values()):
         raise RuntimeError("Fixture tables must start empty")
-    qa = build_qa(shape, scratch)
+    qa = build_qa(shape, scratch, server)
     emit(f"\n### {shape.tournaments} tournaments × {shape.players} users, {shape.teams} teams each")
     emit(f"\nSQL-seeded users, HTTP tournament registrations. Concurrency {shape.concurrency}, Ready Vote cap 8.")
-    emit("\n| Phase | Seconds | Attempts | Errors | Retries | p95 ms | p99 ms | Success/s | HTTP statuses |")
-    emit("|---|---:|---:|---:|---:|---:|---:|---:|---|")
+    emit("\nAPI diagnostics sample every 16th completion per worker plus triggers. "
+         "Sample p95 columns show pool checkout ms / connection hold ms / SQL ms / SQL count.")
+    emit("\n| Phase | Seconds | Attempts | Errors | Retries | p95 ms | p99 ms | Success/s | HTTP statuses "
+         "| API sample/503/other errors/dropped | Sample p95 | 503 sample p95 |")
+    emit("|---|---:|---:|---:|---:|---:|---:|---:|---|---|---|---|")
     started = time.monotonic()
     try:
         report = await qa.run_tournament_lifecycle()
         require_complete(shape, qa.observed, report)
     finally:
+        emit(f"\nElapsed {time.monotonic() - started:.2f}s through cleanup attempt. "
+             + resource_summary(qa.system_sampler.samples))
         residuals = await counts()
         emit(f"\nResidual rows {residuals}")
         if any(residuals.values()):
             raise RuntimeError("Fixture cleanup failed")
-    emit(f"\nElapsed {time.monotonic() - started:.2f}s including cleanup. "
-         + resource_summary(qa.system_sampler.samples))
 
 
 async def run() -> None:
@@ -315,11 +386,17 @@ async def run() -> None:
     subprocess.run([sys.executable, "-B", "-m", "alembic", "upgrade", "head"], check=True, timeout=180)
     with ExitStack() as stack:
         scratch = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        server = ServerSamples()
+        # Stop Gunicorn before waiting for EOF on its private log pipe.
+        reader = None
+        stack.callback(lambda: reader.join(timeout=3) if reader else None)
         api = stack.enter_context(service(
             "api", "gunicorn", "apps.platform_api.app.main:app", "--bind", "127.0.0.1:8010",
             "--worker-class", "apps.platform_api.app.uvicorn_worker.PlatformUvicornWorker",
-            "--workers", "2", "--timeout", "120",
+            "--workers", "2", "--timeout", "120", stderr=subprocess.PIPE,
         ))
+        reader = threading.Thread(target=server.drain, args=(api.stderr,), daemon=True)
+        reader.start()
         worker = stack.enter_context(service(
             "worker", "celery", "-A", "apps.platform_worker.worker:celery_app", "worker",
             "--queues", "deadlock-platform-default", "--concurrency", "2",
@@ -327,8 +404,8 @@ async def run() -> None:
         try:
             await ready(api, worker)
             for shape in (SMOKE, FULL):
-                await exercise(shape, scratch)
-                if api.poll() is not None or worker.poll() is not None:
+                await exercise(shape, scratch, server)
+                if api.poll() is not None or worker.poll() is not None or not reader.is_alive():
                     raise RuntimeError("Service stopped during load")
         finally:
             await dispose_redis_clients()

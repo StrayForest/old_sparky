@@ -74,6 +74,18 @@ and successful attempts per second by phase. Status zero indicates a transport
 failure. The p95 and p99 include failed attempts. A completed phase counts failed
 attempts followed by a bounded retry. Interrupted phases leave retries unknown.
 
+The API columns use only `request_perf` rows observed during the matching
+phase. Workers log every sixteenth completion plus triggers such as slow
+requests, profile cache fallbacks and 5xx responses. Read these columns as a
+diagnostic sample. Use the client counters above for all attempts.
+The first column counts retained rows, 503s, other HTTP errors and discarded
+records. The next two show p95 checkout wait, connection hold, SQL duration
+(all in milliseconds) and SQL statement count across the sample and its 503s
+respectively. Missing percentiles are unavailable. A failed phase still
+reports observations through interruption. Late logs may miss that window.
+The adapter drains private API stderr without saving it, rejecting oversized
+lines above 16 KiB, invalid numeric samples and rows beyond 50,000 per phase.
+
 Require both waves to pass, including the independent before-cleanup database
 counts, seven roster members per team, release of all player commitments,
 successful harness cleanup and zero residual rows in the checked
