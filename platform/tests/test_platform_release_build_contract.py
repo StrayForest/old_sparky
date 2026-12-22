@@ -8943,7 +8943,37 @@ cleanup
         self.assertIn(
             "External-load fixture requires an approved confirmation.", supervisor
         )
-        self.assertIn("supports only the external-vote profile.", supervisor)
+        self.assertIn('LIFECYCLE_PROFILE="tournament-lifecycle-10k-v1"', supervisor)
+        self.assertIn('LIFECYCLE_KIND="tournament_lifecycle_10k_v1"', supervisor)
+        self.assertIn('LIFECYCLE_CONFIRMATION="RUN-PRODUCTION-TOURNAMENT-LIFECYCLE-10K"', supervisor)
+        self.assertIn('"$EXTERNAL_CONFIRMATION:external_load"', supervisor)
+        self.assertIn('"$LIFECYCLE_CONFIRMATION:$LIFECYCLE_KIND") return 0 ;;', supervisor)
+
+        def shell_commands(source: str) -> str:
+            # Ignore line wrapping and indentation, preserve command boundaries.
+            unwrapped = re.sub(r"\\\n[ \t]*", "", source)
+            return "\n".join(line.strip() for line in unwrapped.splitlines())
+
+        # Any lifecycle field requires the entire typed tuple. Only the
+        # legacy external-vote profile may reach the fallback branch.
+        self.assertIn(
+            'if [[ "$profile" == "$LIFECYCLE_PROFILE" || "$fixture_kind" == "$LIFECYCLE_KIND" '
+            '|| "$confirmation" == "$LIFECYCLE_CONFIRMATION" ]]; then\n'
+            '[[ "$profile" == "$LIFECYCLE_PROFILE" && "$fixture_kind" == "$LIFECYCLE_KIND" '
+            '&& "$confirmation" == "$LIFECYCLE_CONFIRMATION" && "$concurrency" == "20" '
+            '&& "$external_vote_tournament_count" == "20" && "$external_vote_users_per_tournament" == "500" '
+            '&& "$timeout_diagnostics" == "false" && -z "$fixture_schedule" '
+            '&& -n "$run_attempt" && -n "$input_handoff_sha256" ]] || exit 2\n'
+            'elif [[ "$profile" != "external-vote" ]]; then\n'
+            'echo "External-load fixture profile is unsupported." >&2\nexit 1\nfi',
+            shell_commands(supervisor),
+        )
+        self.assertIn(
+            'fixture_source_binding_args+=(--lifecycle "$run_id" "$run_attempt" "$input_handoff_sha256")',
+            supervisor,
+        )
+        self.assertNotIn("platform_external_tournament_lifecycle", supervisor)
+        self.assertNotIn("--mode external-tournament-lifecycle", supervisor)
         self.assertNotIn('--mode read-mix', supervisor)
         self.assertNotIn('--mode write-burst', supervisor)
         self.assertIn("observer_deadline=$(( $(date +%s) + 10800 ))", supervisor)
@@ -9012,8 +9042,20 @@ cleanup
             cleanup_supervisor,
         )
         self.assertIn(
-            'if (( profile_count == 0 )) && [[ ! -e "$run_root/control.json"',
-            cleanup_supervisor,
+            'if (( profile_count == 1 )) && [[ "$recovery_profile" == "external-vote" '
+            '&& -f "$run_root/lifecycle-attempt.json" ]]; then\n'
+            'rm -f -- "$run_root/lifecycle-empty.json"\nrun_external_vote_recovery\n'
+            'if [[ -f "$run_root/lifecycle-empty.json" && ! -L "$run_root/lifecycle-empty.json" ]]; then\n'
+            'partial_root=1\nfi\n'
+            'elif (( profile_count == 0 )) && [[ ! -e "$run_root/lifecycle-attempt.json" '
+            '&& ! -e "$run_root/control.json" && ! -e "$run_root/event-triggered.json" '
+            '&& ! -e "$run_root/matrix-summary.json" ]]; then\npartial_root=1\nfi',
+            shell_commands(cleanup_supervisor),
+        )
+        self.assertIn(
+            'if (( profile_count == 1 )) && [[ ! -f "$run_root/lifecycle-attempt.json" ]]; then\n'
+            'run_external_vote_recovery\nfi',
+            shell_commands(cleanup_supervisor),
         )
         self.assertIn("recovery_profile/$recovery_profile.json", cleanup_supervisor)
         self.assertNotIn("manifest.json\n", workflow.split("Publish external load evidence", 1)[1])
