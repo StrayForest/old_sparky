@@ -16,6 +16,7 @@ import sys
 import time
 import unittest
 from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from datetime import datetime, timezone
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -66,6 +67,9 @@ from tools.platform_verify import (
     GATES_BY_ID,
     RELEASE_RUNTIME_TEST_IDS,
     VerificationError,
+    _PILLOW_REVIEWED_SOURCES,
+    _check_dependency_audit,
+    _check_pillow_scope,
     _cleanup_timed_out_backend_privileged_resources,
     _create_private_migration_diagnostic,
     _privileged_runner_python,
@@ -367,6 +371,147 @@ def _lock_holder(command: list[str], *, cwd: Path, env: dict[str, str] | None = 
 
 
 class PlatformVerificationContractTests(unittest.TestCase):
+    def test_pillow_audit_requires_exact_lock_coverage_and_one_reviewed_finding(self) -> None:
+        before = datetime(2027, 1, 2, 23, 59, 59, tzinfo=timezone.utc)
+        expiry = datetime(2027, 1, 3, tzinfo=timezone.utc)
+        finding = {
+            "id": "CVE-2026-137940",
+            "aliases": ["GHSA-rr9w-vmjp-9cg9"],
+            "fix_versions": [],
+        }
+        pillow = {"name": "pillow", "version": "13.0.0", "vulns": [finding]}
+        other = {"name": "other-pkg", "version": "1", "vulns": []}
+        clean = {**pillow, "vulns": []}
+        with tempfile.TemporaryDirectory() as directory, redirect_stdout(io.StringIO()) as output:
+            lock = Path(directory) / "requirements-ci.lock.txt"
+            report = Path(directory) / "report.json"
+            pins = (
+                f"other_pkg==1 --hash=sha256:{'a' * 64}\n"
+                "pillow==13.0.0 --hash=sha256:"
+                "42d63be3af4f9b951b199b0a9d23365d37ab14687e6d77b74940432c8515c4ca\n"
+            )
+            lock.write_text(pins, encoding="utf-8")
+
+            def check(dependencies: list, status: int = 1) -> None:
+                report.write_text(json.dumps({"dependencies": dependencies, "fixes": []}))
+                _check_dependency_audit(lock, report, status, before)
+
+            check([clean, other], 0)
+            self.assertNotIn("WARNING", output.getvalue())
+            with self.assertRaisesRegex(VerificationError, "expired"):
+                _check_dependency_audit(lock, report, 0, expiry)
+            check([other, pillow])
+            with self.assertRaisesRegex(VerificationError, "expired"):
+                _check_dependency_audit(lock, report, 1, expiry)
+            self.assertIn("WARNING: requirements-ci.lock.txt", output.getvalue())
+            self.assertIn("2027-01-03T00:00:00Z", output.getvalue())
+            self.assertIn("CVE-2026-137940", output.getvalue())
+            for dependencies, status in (
+                ([clean, other], 1),
+                ([pillow, other], 0),
+                ([pillow], 1),
+                ([pillow, other, other], 1),
+                ([pillow, other, {**other, "name": "extra"}], 1),
+                ([pillow, {**other, "version": "2"}], 1),
+                ([pillow, {"name": "other-pkg", "skip_reason": "unavailable"}], 1),
+                ([clean, {**other, "vulns": [finding]}], 1),
+                ([other, {**pillow, "vulns": [finding, finding]}], 1),
+                ([other, {**pillow, "version": "13.0.1"}], 1),
+            ):
+                with self.subTest(dependencies=dependencies, status=status), self.assertRaises(VerificationError):
+                    check(dependencies, status)
+            for changed in (
+                {"id": "CVE-2026-OTHER"},
+                {"aliases": ["GHSA-rr9w-vmjp-9cg9", "other"]},
+                {"aliases": None},
+                {"fix_versions": ["13.1.0"]},
+            ):
+                with self.subTest(changed=changed), self.assertRaises(VerificationError):
+                    check([other, {**pillow, "vulns": [{**finding, **changed}]}])
+            for invalid in ("", "{}", '{"dependencies":[],"fixes":[],"fixes":[]}'):
+                report.write_text(invalid)
+                with self.subTest(invalid=invalid), self.assertRaises(VerificationError):
+                    _check_dependency_audit(lock, report, 0, before)
+            for invalid in (
+                pins.replace("13.0.0", "13.0.1"), pins + pins,
+                pins.replace("--hash=", ""), pins.replace("42d63be3", "aaaaaaaa"),
+            ):
+                lock.write_text(invalid)
+                with self.subTest(pins=invalid), self.assertRaises(VerificationError):
+                    check([other, clean], 0)
+
+    def test_pillow_scope_expires_even_without_findings_and_tracks_reviewed_usage(self) -> None:
+        before = datetime(2027, 1, 2, 23, 59, 59, tzinfo=timezone.utc)
+        expiry = datetime(2027, 1, 3, tzinfo=timezone.utc)
+        platform = Path(__file__).resolve().parents[1]
+        metadata = {
+            "info": {"name": "pillow", "version": "13.0.0"},
+            "releases": {"13.0.0": [{"filename": "pillow.whl"}]},
+        }
+        with tempfile.TemporaryDirectory() as directory, patch("tools.platform_verify.urlopen") as fetch:
+            root = Path(directory)
+            subprocess.run(["git", "init", "--quiet", directory], check=True)
+            for name in (*_PILLOW_REVIEWED_SOURCES, "requirements-platform.txt"):
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(platform / name, root / name)
+            with self.assertRaisesRegex(VerificationError, "expired"):
+                _check_pillow_scope(root, expiry)
+            fetch.assert_not_called()
+            fetch.return_value = io.BytesIO(json.dumps(metadata).encode())
+            _check_pillow_scope(root, before)
+            fetch.assert_called_once_with("https://pypi.org/pypi/pillow/json", timeout=15)
+            for response in (
+                {},
+                {**metadata, "releases": {"13.0.0": "not a list"}},
+                {**metadata, "releases": {**metadata["releases"], "13.1.0": [{}]}},
+            ):
+                fetch.return_value = io.BytesIO(json.dumps(response).encode())
+                with self.assertRaises(VerificationError):
+                    _check_pillow_scope(root, before)
+            fetch.side_effect = TimeoutError
+            with self.assertRaisesRegex(VerificationError, "Cannot verify"):
+                _check_pillow_scope(root, before)
+            fetch.side_effect = AssertionError("Invalid sources must fail before network access")
+            source = root / "tools/new_usage.py"
+            for usage in ("import PIL", "from PIL import ImageMath", "import _imagingmath"):
+                source.write_text(usage)
+                with self.subTest(usage=usage), self.assertRaisesRegex(VerificationError, "New Pillow usage"):
+                    _check_pillow_scope(root, before)
+            source.unlink()
+            source.write_text("import PIL")
+            subprocess.run(["git", "add", "tools/new_usage.py"], cwd=root, check=True)
+            source.unlink()
+            with self.assertRaisesRegex(VerificationError, "Cannot verify"):
+                _check_pillow_scope(root, before)
+            handler = root / "python_packages/platform_infra/media/image_processor.py"
+            handler.write_text(handler.read_text().replace('"JPEG", "PNG", "WEBP"', '"TIFF"'))
+            with self.assertRaisesRegex(VerificationError, "Reviewed Pillow usage changed"):
+                _check_pillow_scope(root, before)
+
+    def test_security_audits_each_hash_lock_before_bandit_and_secret_scan(self) -> None:
+        with (
+            patch("tools.platform_verify._check_pillow_scope") as scope,
+            patch("tools.platform_verify._run", return_value=0) as run,
+        ):
+            self.assertEqual(dispatch("security"), 0)
+        scope.assert_called_once()
+        self.assertEqual([call.args[0] for call in run.call_args_list], [
+            "security/dependency-audit", "security/dependency-audit-runtime",
+            "security/bandit", "security/secrets",
+        ])
+        for call, lock in zip(run.call_args_list[:2], ("requirements-ci.lock.txt", "requirements-platform.lock.txt")):
+            command = call.args[1]
+            self.assertEqual(command[1:5], ["-m", "pip_audit", "-r", lock])
+            self.assertEqual(command[5:7], ["-s", "pypi"])
+            self.assertIn("--strict", command)
+            self.assertIn("--require-hashes", command)
+            self.assertNotIn("--ignore-vuln", command)
+            self.assertEqual(call.kwargs["env"]["PIP_IGNORE_INSTALLED"], "1")
+            lock_path, report = call.kwargs["dependency_audit"]
+            self.assertEqual(lock_path.name, lock)
+            self.assertEqual(command[-2:], ["--output", str(report)])
+            self.assertFalse(report.parent.exists())
+
     def test_destructive_local_test_runner_blocks_canonical_production_host(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_dir:
             root = Path(temporary_dir)

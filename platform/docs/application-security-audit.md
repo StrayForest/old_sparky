@@ -2,7 +2,7 @@
 
 - Status: Active security/correctness tracker
 - Owner: Platform maintainers
-- Last reviewed: 2026-09-13
+- Last reviewed: 2026-12-22
 - Historical point-in-time audits and resolved findings: [`archive/`](archive/)
 
 This document contains only findings that still require action or direct operator verification. Historical evidence is archived so routine security work does not load resolved context.
@@ -12,6 +12,7 @@ This document contains only findings that still require action or direct operato
 | ID | Severity / priority | Confidence | Finding | Status |
 |---|---|---:|---|---|
 | AUD-02 | P2 | High | Cloudflare dashboard/runtime evidence reconciliation | Open — cache rule/runtime boundary closed; operator controls remain |
+| CVE-2026-137940 | Low | High | Pillow 13.0.0 ImageMath process crash | Temporarily accepted until 2027-01-03T00:00:00Z or availability of the fix, whichever comes first |
 
 ## Authorization matrix
 
@@ -66,6 +67,36 @@ The decision and compatibility impact are recorded in the
 
 AS-12 origin-perimeter closure evidence is retained in
 [`archive/as-12-origin-perimeter-2026-09-05.md`](archive/as-12-origin-perimeter-2026-09-05.md).
+
+### CVE-2026-137940 — Pillow upgrade due January 3, 2027
+
+The [Pillow advisory](https://github.com/python-pillow/Pillow/security/advisories/GHSA-rr9w-vmjp-9cg9)
+identifies an integer arithmetic crash in ImageMath through 13.0.0.
+The [upstream release plan](https://github.com/python-pillow/Pillow/issues/10276)
+targets January 2 for 13.1.0. Platform maintainers must verify publication on
+[PyPI](https://pypi.org/project/pillow/) and upgrade as soon as the fix is available.
+
+The temporary acceptance applies only to `Pillow==13.0.0` and this advisory.
+Product and tooling code do not use `ImageMath` or `_imagingmath`.
+The media processor checks JPEG, PNG and WebP containers and verifies that the
+decoded format matches. The two other Pillow consumers create a synthetic R2
+image and resize Draft assets. The [security gate](../tools/platform_verify.py)
+binds these reviewed sources by digest and flags new Pillow references in Python.
+Any change requires reassessment. Keep both hash-locked audits active. Each
+report must cover its entire lock and show either no findings or just this
+finding, which prints a warning. A new fix, a failed release lookup or the
+**2027-01-03T00:00:00Z** deadline blocks the exception even if the finding disappears.
+
+From `platform/`, update `requirements-platform.txt` to the verified fixed
+version and refresh the matching wheel hash in `requirements-platform.lock.txt`.
+For 13.1.0, run `tools/platform_generate_ci_lock.sh --upgrade-package Pillow==13.1.0`
+and review `requirements-ci.lock.txt` and `requirements-ci.lock.meta.json`
+under the [dependency procedure](development-guide.md#python-dependency-ownership).
+Remove the temporary policy, its source digests, the exception-specific tests
+and this finding in the same change. Refresh the [catalog snapshot](test-suite-governance.md#backend-catalog-and-contours).
+Run the canonical `security`, `verification-contract`, `docs` and media owner
+checks with the refreshed environment. Require clean audits and exact-SHA CI.
+If the fix is delayed or validation fails, keep publication blocked.
 
 ### AUD-02 — Cloudflare dashboard/runtime evidence reconciliation
 
