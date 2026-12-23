@@ -258,18 +258,77 @@ def _parse_snapshot_teams(run_row: TournamentDeadlockAssignmentRun) -> tuple[_Pa
     return tuple(parsed)
 
 
+async def _lock_matching_published_teams(
+    db_session: AsyncSession,
+    *,
+    run_row: TournamentDeadlockAssignmentRun,
+    parsed_teams: tuple[_ParsedTeam, ...],
+) -> tuple[tuple[TournamentTeam, ...], tuple[TournamentTeamMember, ...]] | None:
+    # Lock the entire tournament's roster. Filtering by run would hide stale
+    # teams, and a session may already hold pre-lock versions of these rows.
+    teams = (
+        await db_session.scalars(
+            select(TournamentTeam)
+            .where(TournamentTeam.tournament_id == run_row.tournament_id)
+            .order_by(TournamentTeam.id.asc())
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).all()
+    if len(teams) != len(parsed_teams):
+        return None
+    by_key = {team.team_key: team for team in teams}
+    ordered_teams = []
+    for expected in parsed_teams:
+        team = by_key.get(expected.team_key)
+        if (
+            team is None
+            or team.source_assignment_run_id != run_row.id
+            or team.name != expected.name
+            or team.captain_user_id != expected.captain_user_id
+            or team.starter_strength != expected.starter_strength
+            or team.starter_average_strength != expected.starter_average_strength
+        ):
+            return None
+        ordered_teams.append(team)
+
+    members = (
+        await db_session.scalars(
+            select(TournamentTeamMember)
+            .where(TournamentTeamMember.tournament_id == run_row.tournament_id)
+            .order_by(TournamentTeamMember.team_id.asc(), TournamentTeamMember.slot_number.asc())
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).all()
+    if len(members) != sum(len(expected.members) for expected in parsed_teams):
+        return None
+    by_slot = {(member.team_id, member.slot_number): member for member in members}
+    ordered_members = []
+    for team, expected in zip(ordered_teams, parsed_teams, strict=True):
+        for payload in expected.members:
+            member = by_slot.get((team.id, payload["slot_number"]))
+            if member is None or any(
+                getattr(member, field) != value for field, value in payload.items()
+            ):
+                return None
+            ordered_members.append(member)
+    return tuple(ordered_teams), tuple(ordered_members)
+
+
 async def materialize_assignment_run_teams(
     db_session: AsyncSession,
     *,
     tournament: Tournament,
     run_row: TournamentDeadlockAssignmentRun,
     now: datetime | None = None,
+    reuse_published: bool = False,
 ) -> tuple[tuple[TournamentTeam, ...], tuple[TournamentTeamMember, ...]]:
-    """Replace the current team state from one authoritative assignment run.
+    """Ensure the current team state matches one authoritative assignment run.
 
-    Callers must already hold the tournament workflow lock. The function
-    intentionally does not commit: run status, teams, commitments, audit and
-    bracket changes share the caller's transaction.
+    Callers hold the tournament workflow lock. Only the first roster lock
+    with verified fresh inputs may reuse published rows. Run status, teams,
+    commitments, audit and bracket changes share the caller's transaction.
     """
 
     if run_row.tournament_id != tournament.id:
@@ -283,15 +342,21 @@ async def materialize_assignment_run_teams(
 
     parsed_teams = _parse_snapshot_teams(run_row)
 
-    # The tournament row is the primary lock. Locking existing teams in key
-    # order keeps direct/recovery callers deterministic as well.
-    locked_team_ids = await db_session.scalars(
-        select(TournamentTeam.id)
-        .where(TournamentTeam.tournament_id == tournament.id)
-        .order_by(TournamentTeam.id.asc())
-        .with_for_update()
-    )
-    locked_team_ids.all()
+    if reuse_published and run_row.status == "published":
+        matching = await _lock_matching_published_teams(
+            db_session, run_row=run_row, parsed_teams=parsed_teams
+        )
+        if matching is not None:
+            tournament.updated_at = (now or datetime.now(UTC)).astimezone(UTC)
+            return matching
+    else:
+        locked_team_ids = await db_session.scalars(
+            select(TournamentTeam.id)
+            .where(TournamentTeam.tournament_id == tournament.id)
+            .order_by(TournamentTeam.id.asc())
+            .with_for_update()
+        )
+        locked_team_ids.all()
     await db_session.execute(
         delete(TournamentTeamMember).where(
             TournamentTeamMember.tournament_id == tournament.id

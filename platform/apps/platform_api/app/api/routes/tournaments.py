@@ -440,13 +440,20 @@ def _representation_etag(*parts: object) -> str:
     return f'"{sha256(fingerprint.encode("utf-8")).hexdigest()}"'
 
 
+def _conditional_headers(etag: str) -> dict[str, str]:
+    return {
+        "ETag": etag,
+        "Cache-Control": "private, no-cache",
+        "Vary": "Cookie, Accept-Encoding",
+    }
+
+
 def _serialized_model_response(payload: Any, *, etag: str) -> Response:
-    response = Response(
+    return Response(
         content=payload.model_dump_json(),
         media_type="application/json",
+        headers=_conditional_headers(etag),
     )
-    response.headers["ETag"] = etag
-    return response
 
 
 def _workspace_response_etag(
@@ -531,20 +538,15 @@ def _conditional_response(
     *,
     etag: str,
 ) -> Response | None:
-    response.headers["ETag"] = etag
-    response.headers["Cache-Control"] = "private, no-cache"
-    response.headers["Vary"] = "Cookie, Accept-Encoding"
+    headers = _conditional_headers(etag)
+    response.headers.update(headers)
     raw_header = request.headers.get("if-none-match", "")
     if raw_header.strip() == "*" or _etag_weak_value(etag) in {
         _etag_weak_value(item) for item in raw_header.split(",") if item.strip()
     }:
         return Response(
             status_code=status.HTTP_304_NOT_MODIFIED,
-            headers={
-                "ETag": etag,
-                "Cache-Control": "private, no-cache",
-                "Vary": "Cookie, Accept-Encoding",
-            },
+            headers=headers,
         )
     return None
 
@@ -1106,10 +1108,10 @@ _WORKSPACE_BASE_SLUG = bindparam(
 )
 
 
-def _build_workspace_base_preflight_stmt() -> Select:
+def _build_workspace_base_preflight_stmt(*, include_ready_check: bool = True) -> Select:
     """Combine workspace reads without constructing ORM entities.
 
-    The query shape and authorization inputs intentionally stay unchanged.
+    Both projections use the same authorization inputs.
     Selecting labeled columns lets the hot path materialize only primitive
     snapshots, avoiding ORM identity-map and instrumentation work per read.
     """
@@ -1163,7 +1165,7 @@ def _build_workspace_base_preflight_stmt() -> Select:
         column.label(f"workspace_tournament_{column.name}")
         for column in Tournament.__table__.columns
     )
-    return (
+    statement = (
         select(
             *tournament_columns,
             User.display_name.label("organizer_display_name"),
@@ -1196,16 +1198,6 @@ def _build_workspace_base_preflight_stmt() -> Select:
             PlayerTournamentCommitment.activated_at.label("workspace_commitment_activated_at"),
             commitment_tournament.slug.label("commitment_tournament_slug"),
             commitment_tournament.name.label("commitment_tournament_name"),
-            ready_round.id.label("workspace_ready_round_id"),
-            ready_round.tournament_id.label("workspace_ready_round_tournament_id"),
-            ready_round.status.label("workspace_ready_round_status"),
-            ready_round.eligible_user_ids.label("workspace_ready_round_eligible_user_ids"),
-            ready_round.initiated_by_user_id.label("workspace_ready_round_initiated_by_user_id"),
-            ready_round.created_at.label("workspace_ready_round_created_at"),
-            ready_round.closed_at.label("workspace_ready_round_closed_at"),
-            ready_count.label("ready_count"),
-            declined_count.label("declined_count"),
-            current_user_choice.label("current_user_choice"),
         )
         .select_from(Tournament)
         .join(User, User.id == Tournament.organizer_user_id)
@@ -1228,18 +1220,32 @@ def _build_workspace_base_preflight_stmt() -> Select:
             commitment_tournament,
             commitment_tournament.id == PlayerTournamentCommitment.tournament_id,
         )
-        .outerjoin(ready_round, ready_round.id == selected_ready_round_id)
         .where(Tournament.slug == _WORKSPACE_BASE_SLUG)
     )
+    if not include_ready_check:
+        return statement
+    return statement.add_columns(
+        ready_round.id.label("workspace_ready_round_id"),
+        ready_round.tournament_id.label("workspace_ready_round_tournament_id"),
+        ready_round.status.label("workspace_ready_round_status"),
+        ready_round.eligible_user_ids.label("workspace_ready_round_eligible_user_ids"),
+        ready_round.initiated_by_user_id.label("workspace_ready_round_initiated_by_user_id"),
+        ready_round.created_at.label("workspace_ready_round_created_at"),
+        ready_round.closed_at.label("workspace_ready_round_closed_at"),
+        ready_count.label("ready_count"),
+        declined_count.label("declined_count"),
+        current_user_choice.label("current_user_choice"),
+    ).outerjoin(ready_round, ready_round.id == selected_ready_round_id)
 
 
 _WORKSPACE_BASE_PREFLIGHT_STATEMENT = _build_workspace_base_preflight_stmt()
+_WORKSPACE_BOARD_PREFLIGHT_STATEMENT = _build_workspace_base_preflight_stmt(include_ready_check=False)
 
 
-def workspace_base_preflight_stmt() -> Select:
-    """Return the cached workspace base/access/Ready Check query shape."""
+def workspace_base_preflight_stmt(*, include_ready_check: bool = True) -> Select:
+    """Return the cached workspace base/access query with optional Ready Check."""
 
-    return _WORKSPACE_BASE_PREFLIGHT_STATEMENT
+    return _WORKSPACE_BASE_PREFLIGHT_STATEMENT if include_ready_check else _WORKSPACE_BOARD_PREFLIGHT_STATEMENT
 
 
 def _active_commitment_response(
@@ -1267,10 +1273,11 @@ async def workspace_base_preflight(
     *,
     slug: str,
     user_id: str,
+    include_ready_check: bool = True,
 ) -> WorkspaceBasePreflight | None:
     row = (
         await db_session.execute(
-            workspace_base_preflight_stmt(),
+            workspace_base_preflight_stmt(include_ready_check=include_ready_check),
             {
                 "workspace_base_user_id": user_id,
                 "workspace_base_slug": slug,
@@ -1325,7 +1332,7 @@ async def workspace_base_preflight(
             created_at=row["workspace_ready_round_created_at"],
             closed_at=row["workspace_ready_round_closed_at"],
         )
-        if row["workspace_ready_round_id"] is not None
+        if include_ready_check and row["workspace_ready_round_id"] is not None
         else None
     )
     return WorkspaceBasePreflight(
@@ -1342,9 +1349,9 @@ async def workspace_base_preflight(
         ),
         ready_check=WorkspaceReadyCheckPreflight(
             round=ready_round,
-            ready_count=int(row["ready_count"] or 0),
-            declined_count=int(row["declined_count"] or 0),
-            current_user_choice=row["current_user_choice"],
+            ready_count=int(row["ready_count"] or 0) if ready_round else 0,
+            declined_count=int(row["declined_count"] or 0) if ready_round else 0,
+            current_user_choice=row["current_user_choice"] if ready_round else None,
         ),
     )
 
@@ -3207,38 +3214,25 @@ async def create_participant(
     # User lock. The ban check is repeated here so admin, organizer, fixture,
     # and self-service creation all share the same final guard.
     await lock_user_for_participation(db_session, user_id=user.id)
-    participant = TournamentParticipant(
-        id=new_uuid(),
-        tournament_id=tournament.id,
-        user_id=user.id,
-        entry_type=entry_type,
-        status="registered",
-        team_name=team_name,
-    )
-    inserted_id = await db_session.scalar(
+    participant = await db_session.scalar(
         postgresql.insert(TournamentParticipant)
         .values(
-            id=participant.id,
-            tournament_id=participant.tournament_id,
-            user_id=participant.user_id,
-            entry_type=participant.entry_type,
-            status=participant.status,
-            team_name=participant.team_name,
+            id=new_uuid(),
+            tournament_id=tournament.id,
+            user_id=user.id,
+            entry_type=entry_type,
+            status="registered",
+            team_name=team_name,
         )
         .on_conflict_do_nothing(
             constraint="uq_tournament_participants_tournament_user"
         )
-        .returning(TournamentParticipant.id)
+        .returning(TournamentParticipant)
     )
-    if inserted_id is None:
+    if participant is None:
         raise TournamentWorkflowError(
             "This user is already registered in the tournament."
         )
-    participant = await db_session.scalar(
-        select(TournamentParticipant).where(TournamentParticipant.id == inserted_id)
-    )
-    if participant is None:
-        raise RuntimeError("Participant disappeared after an idempotent insert.")
     await claim_participant_slot(
         db_session,
         tournament_id=tournament.id,
@@ -7290,13 +7284,9 @@ async def join_tournament(
             existing_participant,
             auth_session.user.display_name,
         )
-    # Without an idempotency reservation there was no await between the
-    # initial preflight and this point, so repeating the same correlated query
-    # only added database/serialization work. Capacity remains authoritative
-    # in create_participant -> claim_participant_slot, and the insert
-    # constraint still closes the concurrent duplicate-user race. Keep the
-    # refresh for idempotent retries because reserving an existing key may
-    # have waited on another request before returning.
+    # Reserving an existing key can wait on another request. Refresh the
+    # preflight in that case. The participant constraint and slot claim
+    # remain authoritative for every insert under the tournament lock.
     if idempotency is not None:
         refreshed_preflight = await participant_join_preflight(
             db_session,
@@ -7592,7 +7582,10 @@ async def get_tournament_scoped_profile(
 
     if profile_payload is None:
         record_profile_read_model_event("profile_read_model_miss")
-        profile_payload = await get_or_build_profile_read_model(user_id)
+        profile_payload = await get_or_build_profile_read_model(
+            user_id,
+            pipeline_miss=pipeline.redis_available and pipeline.profile_raw is None,
+        )
     else:
         record_profile_read_model_event(
             "profile_read_model_hit",
@@ -7619,7 +7612,7 @@ async def get_tournament_workspace(
         le=PARTICIPANT_LIST_MAX_LIMIT,
     ),
     participants_offset: int = Query(default=0, ge=0),
-    workspace_view: Literal["detail", "bracket", "bracket_summary"] = Query(default="bracket"),
+    workspace_view: Literal["detail", "bracket", "bracket_summary", "bracket_board"] = Query(default="bracket"),
     include_current_user: bool = Query(default=True),
     invite_code: str | None = Query(
         default=None,
@@ -7798,6 +7791,7 @@ async def get_tournament_workspace(
                 db_session,
                 slug=slug,
                 user_id=auth_session.user.id,
+                include_ready_check=workspace_view != "bracket_board",
             )
         if workspace_base_snapshot is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Tournament not found.")
@@ -8016,6 +8010,7 @@ async def get_tournament_workspace(
                 auth_session=auth_session,
                 has_participant_record=has_participant_record,
                 has_valid_invite_code=has_valid_invite_code,
+                include_team_members=workspace_view == "bracket",
             )
     ready_check: TournamentDeadlockReadyCheckStateResponse | None = None
     auto_assignment: TournamentDeadlockAutoAssignmentStateResponse | None = None
@@ -8029,14 +8024,15 @@ async def get_tournament_workspace(
             )
         )
     )
+    include_workflow = is_solo_format and workspace_view in {"detail", "bracket"}
     with measure_workspace_stage("workspace_ready_check"):
-        if is_solo_format and current_user_is_organizer and workspace_view != "bracket_summary":
+        if include_workflow and current_user_is_organizer:
             assignment_latest_run, assignment_published_run = await deadlock_auto_assignment_state_runs_for_tournament(
                 db_session,
                 tournament_id=tournament.id,
             )
             assignment_runs_loaded = True
-        if current_user_can_view_deadlock_state and is_solo_format and workspace_view != "bracket_summary":
+        if include_workflow and current_user_can_view_deadlock_state:
             if workspace_base_snapshot is not None:
                 ready_check = _ready_check_state_response_from_preflight(
                     workspace_base_snapshot.ready_check,
@@ -8048,7 +8044,7 @@ async def get_tournament_workspace(
                     current_user_id=auth_session.user.id,
                     tournament_bracket_revision=tournament.bracket_revision,
                 )
-        if current_user_is_organizer and is_solo_format and workspace_view != "bracket_summary":
+        if include_workflow and current_user_is_organizer:
             auto_assignment = await build_deadlock_auto_assignment_state_response(
                 db_session,
                 tournament=tournament,
@@ -8108,6 +8104,13 @@ async def get_tournament_workspace(
             include_current_user=include_current_user,
             user_id=auth_session.user.id if auth_session is not None else "anonymous",
         )
+        if workspace_view == "bracket_board":
+            # Roles and the presented invite can change without a bracket revision.
+            etag = _representation_etag(
+                etag,
+                bracket.can_manage,
+                invite_code_record.id if invite_code and invite_code_record is not None else None,
+            )
         not_modified = _conditional_response(request, response, etag=etag)
     if not_modified is not None:
         await release_db_connection(db_session)

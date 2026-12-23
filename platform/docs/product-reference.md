@@ -2,7 +2,7 @@
 
 - Status: Active reference
 - Owner: Platform API and web
-- Last reviewed: 2026-12-20
+- Last reviewed: 2026-12-23
 
 ## Public surface
 
@@ -203,12 +203,15 @@ exceptions live in the [security audit](application-security-audit.md).
   compatibility writers only; each takes the tournament workflow lock and
   revalidates the round/participant state before committing. Automation and
   the visible flow remain authoritative for new captain selection.
-- Locking a published Deadlock assignment is one atomic handoff: it
-  materializes the current teams and members, activates captain/player
+- Locking a published Deadlock assignment atomically activates captain/player
   commitments, marks the assignment run locked, seeds the complete bracket
   graph and advances the bracket revision once. The transaction locks the
   tournament first, then the assignment run and its workflow rows in stable
-  order. Repeating the organizer lock is an idempotent recovery for a legacy
+  order. The first lock reuses published team and member rows only when the
+  current input fingerprint matches the published one, no rebalance occurred
+  and every locked team and slot matches the same run's snapshot. Otherwise
+  it rebuilds the roster before activating commitments.
+  Repeating the organizer lock is an idempotent recovery for a legacy
   locked roster with revision `0` and no matches; an existing graph is never
   reseeded or renumbered.
 - The manager/admin `matches/seed-opening-round` endpoint remains a guarded
@@ -221,10 +224,14 @@ exceptions live in the [security audit](application-security-audit.md).
 - Losing a single-elimination match, terminal tournament state, withdrawal or
   disqualification releases the relevant commitment. A periodic reconciliation
   task repairs stale rows; assignment JSON remains immutable evidence.
-- Match scheduling and result changes use tournament locks/revision checks. The
-  bracket grid is request-driven: the initial workspace carries the full
-  bracket, explicit mutations may refetch their authoritative result, and
-  passive changes become visible after a manual page reload.
+- Match scheduling and result changes use tournament locks and revision checks.
+  The bracket page requests `workspace_view=bracket_board` with
+  `participants_limit=0` and `include_current_user=false`. It receives the
+  complete match graph, team summaries, revision and viewer capabilities in one
+  response. Team member lists are empty and Ready Check and auto-assignment
+  state are null. The default `bracket` view retains full rosters and authorized
+  workflow state. Each view has its own workspace ETag. Explicit mutations may
+  refetch their authoritative result. Passive changes appear on manual reload.
 - Public and personal tournament cards are served from the rebuildable
   `tournament_list_read_models` projection with indexed filters and cursor/keyset
   pagination. Source tables remain authoritative; `/tournaments/mine` is

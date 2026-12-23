@@ -763,7 +763,7 @@ type TournamentPageRequestOptions = {
 
 export type TournamentWorkspaceRequestOptions = {
   participantsLimit?: number;
-  workspaceView?: "detail" | "bracket" | "bracket_summary";
+  workspaceView?: "detail" | "bracket" | "bracket_summary" | "bracket_board";
   includeCurrentUser?: boolean;
   inviteCode?: string;
   signal?: AbortSignal;

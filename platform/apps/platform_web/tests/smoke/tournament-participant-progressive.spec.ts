@@ -392,6 +392,7 @@ test("active private members use the exact query-free bracket route", async ({ p
   await bracketLink.click();
   await expect(page).toHaveURL(`${webBaseUrl}${memberBracketPath}`);
   await expect(page.getByTestId("bracket-match")).toHaveCount(1);
+  await expect(page.getByTestId("bracket-team-name")).toHaveText(["Alpha1000.0", "Beta975.0"]);
   await expect(page.locator("[data-testid='bracket-match'] input")).toHaveCount(0);
   await expect(page.locator("[data-testid='bracket-match'] button")).toHaveCount(0);
   await expect.poll(() => safeBearerWorkspaceSnapshot()).toEqual([
@@ -403,7 +404,7 @@ test("active private members use the exact query-free bracket route", async ({ p
     {
       slug: privateBearerSlug,
       inviteCodePresented: false,
-      workspaceView: "bracket"
+      workspaceView: "bracket_board"
     }
   ]);
   await expect.poll(() => safeBearerStatusSnapshot()).toEqual([
@@ -463,7 +464,7 @@ test("bracket page uses the initial workspace and has no background refresh", as
     slug: publicTournamentSlug,
     participantsLimit: 0,
     participantsOffset: 0,
-    workspaceView: "bracket",
+    workspaceView: "bracket_board",
     includeCurrentUser: false
   }], page.locator("main").first(), { lifecycle: false });
   await expect.poll(() => authBootstrapRequests).toBe(1);
@@ -515,7 +516,7 @@ test("anonymous bearer and invite soft navigation keep the exact code across det
     {
       slug: privateBearerSlug,
       inviteCode: privateBearerCode,
-      workspaceView: "bracket"
+      workspaceView: "bracket_board"
     }
   ], page.getByTestId("bracket-match"), { lifecycle: false });
 
@@ -531,12 +532,12 @@ test("anonymous bearer and invite soft navigation keep the exact code across det
     {
       slug: privateBearerSlug,
       inviteCode: privateBearerCode,
-      workspaceView: "bracket"
+      workspaceView: "bracket_board"
     },
     {
       slug: privateBearerSlug,
       inviteCode: privateBearerCode,
-      workspaceView: "bracket"
+      workspaceView: "bracket_board"
     }
   ], page.getByTestId("bracket-match"), { lifecycle: false });
   expect(inviteClaimRequests).toBe(0);
@@ -837,15 +838,18 @@ function workspacePayload(
       can_schedule_matches: false,
       can_report_matches: false
     },
-    teams: [],
+    teams: [
+      { id: "1", name: "Alpha", seed: 1, starter_strength: 1000, members: [] },
+      { id: "2", name: "Beta", seed: 2, starter_strength: 975, members: [] }
+    ],
     matches: [{
       id: `m_${slug}`,
       round_number: 1,
       match_order: 1,
-      team_a_id: null,
-      team_b_id: null,
-      home_label: "Alpha",
-      away_label: "Beta",
+      team_a_id: "1",
+      team_b_id: "2",
+      home_label: "Team 1",
+      away_label: "Team 2",
       score_a: null,
       score_b: null,
       winner_team_id: null,

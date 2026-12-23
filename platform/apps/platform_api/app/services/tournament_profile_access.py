@@ -394,7 +394,7 @@ async def add_joined_tournament_profile_viewer(
     ):
         return False
 
-    client = redis_client(decode_responses=False)
+    client = redis_client(decode_responses=False, shared=True)
     started_at = perf_counter()
     next_generation = expected_generation + 1
     try:
@@ -431,8 +431,6 @@ async def add_joined_tournament_profile_viewer(
             type(exc).__name__,
         )
         return False
-    finally:
-        await client.aclose()
 
 
 async def refresh_tournament_profile_access_state(
@@ -585,7 +583,7 @@ async def read_tournament_profile_pipeline(
 ) -> TournamentProfilePipelineResult:
     """Read access, membership and profile state in one Redis pipeline."""
 
-    client = redis_client(decode_responses=False)
+    client = redis_client(decode_responses=False, shared=True)
     started_at = perf_counter()
     try:
         async with client.pipeline(transaction=False) as pipeline:
@@ -630,5 +628,3 @@ async def read_tournament_profile_pipeline(
             redis_available=False,
             pipeline_ms=pipeline_ms,
         )
-    finally:
-        await client.aclose()

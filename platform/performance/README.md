@@ -2,7 +2,7 @@
 
 - Status: Active reference
 - Owner: Platform performance
-- Last reviewed: 2026-12-22
+- Last reviewed: 2026-12-23
 
 [`docs/CURRENT.md`](../docs/CURRENT.md) owns the live production disposition
 and open performance gates. This reference owns profile contracts and detailed
@@ -484,9 +484,15 @@ atomic compare-and-set and a long safety TTL; TTL is not a consistency
 mechanism. `request_perf` and the existing QA HTTP recorder expose hit/miss,
 build/write/error/fallback, revision, build/get/set timing and payload bytes.
 
-The lifecycle harness reports `teammate_profile_reads` and
-`opponent_profile_reads` separately, uses the real detail/bracket workspace
-queries, and checks both `200` and conditional `304` bracket refreshes.
+The [lifecycle QA harness](../tools/platform_production_qa.py) reports
+`teammate_profile_reads` and `opponent_profile_reads` separately and reads
+the detail workspace with `workspace_view=detail`. It checks `200` and
+conditional `304` responses for the full `workspace_view=bracket` workspace
+and for `/bracket?teams_view=summary` refreshes. The
+[external lifecycle runner](../tools/platform_external_tournament_lifecycle.py)
+uses `/bracket?teams_view=summary` for bracket reads. The server-rendered
+bracket page requests `workspace_view=bracket_board`. Measure that view
+separately before drawing conclusions about its latency.
 
 ```bash
 cd platform

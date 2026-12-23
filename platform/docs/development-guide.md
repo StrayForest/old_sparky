@@ -170,6 +170,30 @@ The scratch helper removes the task-owned env file on success or failure. The
 safe-env parser rejects an empty file, so keep only the four synthetic
 assignments shown.
 
+For a DB-free auto-assignment comparison, run this from the repository root
+at both the base and candidate SHAs on the same machine with the same locked
+Python environment and generated fixtures. Record each SHA with its JSON.
+
+```bash
+python3 platform/tools/platform_task_scratch.py -- bash -c '
+  cd platform &&
+  env -i PATH=/usr/bin:/bin LANG=C LC_ALL=C \
+    .cache/platform-ci-venv/bin/python -B -m tools.platform_auto_assignment_benchmark \
+    --teams 2 4 8 16 --warmup 1 --iterations 3 --skip-memory --json
+'
+```
+
+In a quiet, isolated environment, repeat with `--teams 64` for 448 roster
+slots (64 captains and 384 ready players). A 500-player comparison requires
+a separate fixture with 52 additional ready players.
+
+Stop on any golden snapshot mismatch. Keep the fixture and expected digests
+fixed. For ranking or tie-breaking changes, also compare the complete
+`dataclasses.asdict(run)` from `AutoAssignmentEngine.solve` on identical
+ordered inputs, including ties. Compare `cpu_median_ms` and `wall_median_ms`
+separately by team count. Both include snapshot hashing and exclude queue
+waits, database work and HTTP latency.
+
 The generator bootstraps its exact hash-locked pip-tools environment from
 [`requirements-ci-locker.lock.txt`](../requirements-ci-locker.lock.txt), so it
 does not depend on an ambient `pip-compile`. Its default mode is a freshness

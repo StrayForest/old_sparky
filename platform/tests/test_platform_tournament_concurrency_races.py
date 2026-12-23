@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 import httpx
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, event, func, select
 
 from apps.platform_api.app.api.routes import tournaments as tournament_routes
 from apps.platform_api.app.main import create_app
@@ -393,6 +393,14 @@ class PlatformTournamentConcurrencyIntegrationTests(PlatformIsolatedAsyncioTestC
                 )
                 user_locked.set()
                 await release_join.wait()
+                participant_statements = []
+                connection = (await db_session.connection()).sync_connection
+
+                @event.listens_for(connection, "before_cursor_execute")
+                def observe_participant_sql(_conn, _cursor, statement, *_args):
+                    if "tournament_participants" in statement:
+                        participant_statements.append(statement.split()[0].upper())
+
                 participant = await tournament_routes.create_participant(
                     db_session,
                     tournament=tournament,
@@ -400,6 +408,11 @@ class PlatformTournamentConcurrencyIntegrationTests(PlatformIsolatedAsyncioTestC
                     entry_type="solo",
                     team_name=None,
                 )
+                self.assertIn(participant, db_session)
+                self.assertEqual(participant.user_id, player["user_id"])
+                self.assertIsNotNone(participant.created_at)
+                self.assertIsNotNone(participant.updated_at)
+                self.assertEqual(participant_statements, ["INSERT"])
                 participant_id = str(participant.id)
                 await db_session.commit()
                 return participant_id

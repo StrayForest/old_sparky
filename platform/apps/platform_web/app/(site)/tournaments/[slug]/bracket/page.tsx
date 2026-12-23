@@ -29,7 +29,7 @@ export default async function TournamentBracketPage({
   try {
     workspace = await getServerTournamentWorkspace(slug, requestHeaders, {
       participantsLimit: 0,
-      workspaceView: "bracket",
+      workspaceView: "bracket_board",
       includeCurrentUser: false,
       inviteCode
     });

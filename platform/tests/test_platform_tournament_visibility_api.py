@@ -424,6 +424,21 @@ class PlatformTournamentVisibilityApiTests(PlatformIsolatedAsyncioTestCase):
             second_private_invite["code"],
         )
 
+        board_path = f"/api/v1/tournaments/{private_tournament['slug']}/workspace"
+        board_params = {"workspace_view": "bracket_board", "participants_limit": 0}
+        first_board = await anonymous.get(
+            board_path, params={**board_params, "invite_code": private_invite_code}
+        )
+        self.assertEqual(first_board.status_code, 200)
+        second_board = await anonymous.get(
+            board_path,
+            params={**board_params, "invite_code": second_private_invite["code"]},
+            headers={"If-None-Match": first_board.headers["etag"]},
+        )
+        self.assertEqual(second_board.status_code, 200)
+        self.assertEqual(second_board.json()["tournament"]["invite_code"], second_private_invite["code"])
+        self.assertNotEqual(first_board.headers["etag"], second_board.headers["etag"])
+
         with (
             patch.object(
                 tournament_routes,
@@ -564,6 +579,29 @@ class PlatformTournamentVisibilityApiTests(PlatformIsolatedAsyncioTestCase):
         self.assertEqual(initial.headers.get("cache-control"), "private, no-cache")
         self.assertIn('"matches"', initial.text)
 
+        board_path = f"/api/v1/tournaments/{slug}/workspace"
+        board_params = {
+            "workspace_view": "bracket_board",
+            "participants_limit": 0,
+            "include_current_user": False,
+        }
+        bearer_params = {**board_params, "invite_code": code}
+        board = await anonymous.get(board_path, params=bearer_params)
+        self.assertEqual(board.status_code, 200)
+        self.assertFalse(board.json()["bracket"]["can_manage"])
+        board_etag = board.headers["etag"]
+        self.assertNotIn(code, board_etag)
+        unchanged = await anonymous.get(
+            board_path, params=bearer_params, headers={"If-None-Match": board_etag}
+        )
+        self.assertEqual(unchanged.status_code, 304)
+        self.assertEqual(unchanged.content, b"")
+        self.assertEqual(unchanged.headers["etag"], board_etag)
+        for response in (board, unchanged):
+            with self.subTest(status=response.status_code):
+                self.assertEqual(response.headers["cache-control"], "private, no-cache")
+                self.assertEqual(response.headers["vary"], "Cookie, Accept-Encoding")
+
         self._assert_status(
             await organizer["client"].delete(
                 f"/api/v1/tournaments/{slug}/invites/{invite['id']}",
@@ -579,6 +617,12 @@ class PlatformTournamentVisibilityApiTests(PlatformIsolatedAsyncioTestCase):
             (anonymous, 401, "anonymous"),
             (outsider["client"], 403, "authenticated-outsider"),
         ):
+            denied = await client.get(
+                board_path, params=bearer_params, headers={"If-None-Match": board_etag}
+            )
+            self.assertEqual(denied.status_code, expected_status)
+            self.assertNotIn("etag", denied.headers)
+            self.assertNotIn(code, denied.text)
             for code_label, params in (
                 ("no-code", {}),
                 ("same-revoked-code", {"invite_code": code}),
@@ -640,6 +684,19 @@ class PlatformTournamentVisibilityApiTests(PlatformIsolatedAsyncioTestCase):
                             response.headers.get("cache-control"),
                             "private, no-cache",
                         )
+
+        member_board = await active_member["client"].get(board_path, params=board_params)
+        self.assertEqual(member_board.status_code, 200)
+        self.assertFalse(member_board.json()["bracket"]["capabilities"]["can_manage"])
+        await self._grant_role(active_member["user_id"], "admin")
+        promoted_board = await active_member["client"].get(
+            board_path,
+            params=board_params,
+            headers={"If-None-Match": member_board.headers["etag"]},
+        )
+        self.assertEqual(promoted_board.status_code, 200)
+        self.assertTrue(promoted_board.json()["bracket"]["capabilities"]["can_manage"])
+        self.assertNotEqual(promoted_board.headers["etag"], member_board.headers["etag"])
 
     async def test_invite_only_summary_requires_auth_and_scopes_roster_reads(self) -> None:
         organizer = await self._register_user("organizer")
@@ -846,6 +903,41 @@ class PlatformTournamentVisibilityApiTests(PlatformIsolatedAsyncioTestCase):
             200,
         )
         self.assertEqual(organizer_workspace["auto_assignment"]["published_run"]["status"], "locked")
+
+        workspace_path = f"/api/v1/tournaments/{slug}/workspace"
+        params = {"participants_limit": 0, "include_current_user": False}
+        for viewer, manager in ((organizer["client"], True), (outsider["client"], False)):
+            with self.subTest(manager=manager):
+                full = await viewer.get(workspace_path, params=params)
+                self.assertEqual(full.status_code, 200)
+                expected = full.json()
+                self.assertEqual(len(expected["bracket"]["matches"]), 1)
+                self.assertEqual(len(expected["bracket"]["teams"]), 2)
+                for team in expected["bracket"]["teams"]:
+                    self.assertTrue(team["members"])
+                    team["members"] = []
+
+                with (
+                    patch.object(tournament_routes, "deadlock_assignment_member_profiles") as profiles,
+                    patch.object(tournament_routes, "deadlock_auto_assignment_state_runs_for_tournament") as runs,
+                ):
+                    board = await viewer.get(
+                        workspace_path,
+                        params={**params, "workspace_view": "bracket_board"},
+                        headers={"If-None-Match": full.headers["etag"]},
+                    )
+                profiles.assert_not_awaited()
+                runs.assert_not_awaited()
+                self.assertEqual(board.status_code, 200)
+                self.assertNotEqual(board.headers["etag"], full.headers["etag"])
+                self.assertLess(len(board.content), len(full.content))
+                actual = board.json()
+                self.assertEqual(actual["bracket"]["capabilities"]["can_manage"], manager)
+                self.assertEqual(actual["bracket"], expected["bracket"])
+                self.assertEqual(actual["state_version"], expected["state_version"])
+                self.assertEqual(actual["tournament"], expected["tournament"])
+                self.assertIsNone(actual["ready_check"])
+                self.assertIsNone(actual["auto_assignment"])
 
     async def test_admin_can_read_invite_only_roster_and_matches_without_joining(self) -> None:
         organizer = await self._register_user("organizer")

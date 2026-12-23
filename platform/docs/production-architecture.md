@@ -2,7 +2,7 @@
 
 - Status: Active reference
 - Owner: Platform maintainers
-- Last reviewed: 2026-12-22
+- Last reviewed: 2026-12-23
 
 ## Invariants
 
@@ -16,8 +16,11 @@
   checks, and slot claims use `FOR UPDATE SKIP LOCKED` only for the bounded
   queue. Read-only invite lookup/bearer access performs no durable claim,
   use-count or membership write. Inactive restoration retains the same
-  lifecycle lock before reactivation. The unique participant key and slot
-  table remain authoritative; Redis is not the capacity store. The slot table
+  lifecycle lock before reactivation. Registration uses
+  `INSERT ... ON CONFLICT DO NOTHING RETURNING` to load the new participant
+  and its timestamps in one statement. A conflict returns no row. Only a
+  successful insert proceeds to the slot claim in the same transaction.
+  The unique participant key and slot table remain authoritative. The slot table
   keeps a bounded free-slot inventory and allocates sparse slot rows on demand
   above the inventory window, so a large advertised capacity never materializes
   millions of rows.
@@ -112,6 +115,17 @@ membership and role checks, they release the request connection before the
 conditional `last_seen_at` transaction. Ready Check then reacquires a connection
 for its preflight. Profile cache misses can load access and profile data without
 holding a second connection. Mutation handlers retain their transaction locks.
+
+The tournament profile pipeline and the post-commit join update use the
+API's bounded Redis pool. The pipeline reads access metadata, viewer and
+roster membership, and profile bytes in one round trip. Access requires a
+matching PostgreSQL generation or a fresh database snapshot. After access
+checks, an empty profile key from a successful pipeline saves one Redis
+`GET` before the single-flight lock. The lock owner still checks the key
+again to catch concurrent fills. A remaining miss executes one reusable
+profile query with the requested user ID bound per call. Profile writes
+remain revision-guarded. An unavailable pipeline falls back to the database
+for access and retains the initial profile cache check.
 
 The authenticated SSR bootstrap path is intentionally smaller than the full
 `/users/me` account snapshot. `GET /api/v1/auth/bootstrap` returns the

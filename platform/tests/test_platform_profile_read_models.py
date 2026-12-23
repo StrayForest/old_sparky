@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, call, patch
 
 from fastapi import HTTPException
+from redis.exceptions import MaxConnectionsError
 from starlette.requests import Request
 
 from apps.platform_api.app.api.routes import tournaments as tournament_routes
@@ -323,6 +324,9 @@ class ProfileReadModelTests(PlatformIsolatedAsyncioTestCase):
 
     async def test_profile_miss_builds_once_after_access_hit(self) -> None:
         payload = b'{"profile":{"user_id":"target-1"},"deadlock_profile":null}'
+        redis = _SingleflightRedis()
+        key = profile_read_models.profile_read_model_key("target-1")
+        lock_key = profile_read_models.profile_read_model_lock_key("target-1")
         pipeline = TournamentProfilePipelineResult(
             access_raw=self._ready_access_raw(),
             requester_is_viewer=True,
@@ -337,11 +341,13 @@ class ProfileReadModelTests(PlatformIsolatedAsyncioTestCase):
                 "read_tournament_profile_pipeline",
                 AsyncMock(return_value=pipeline),
             ),
+            patch.object(profile_read_models, "redis_client", return_value=redis),
+            patch.object(redis, "get", wraps=redis.get) as get,
             patch.object(
-                tournament_routes,
-                "get_or_build_profile_read_model",
-                AsyncMock(return_value=payload),
-            ) as get_or_build,
+                profile_read_models,
+                "build_profile_read_model",
+                AsyncMock(return_value=profile_read_models.ProfileReadModel(11, payload)),
+            ) as build,
         ):
             response = await tournament_routes.get_tournament_scoped_profile(
                 "night-veil",
@@ -349,9 +355,26 @@ class ProfileReadModelTests(PlatformIsolatedAsyncioTestCase):
                 self._profile_request(),
                 self._auth_session(),
             )
+            get.assert_awaited_once_with(key)
+            self.assertNotIn(lock_key, redis.store)
+
+            # A second reader also observed a pipeline miss. A concurrent
+            # refresh won before this reader took the lock.
+            newer = b'{"profile":{"user_id":"target-1","display_name":"new"}}'
+            redis.store[key] = profile_read_models._encode_envelope(revision=12, payload=newer)
+            refreshed = await tournament_routes.get_tournament_scoped_profile(
+                "night-veil",
+                "target-1",
+                self._profile_request(),
+                self._auth_session(),
+            )
 
         self.assertEqual(response.body, payload)
-        get_or_build.assert_awaited_once_with("target-1")
+        self.assertEqual(refreshed.body, newer)
+        self.assertEqual([entry[0] for entry in redis.set_calls], [lock_key, lock_key])
+        self.assertEqual(get.await_args_list, [call(key), call(key)])
+        self.assertNotIn(lock_key, redis.store)
+        build.assert_awaited_once_with("target-1")
 
     async def test_full_cold_route_uses_only_access_and_profile_db_builds(self) -> None:
         payload = b'{"profile":{"user_id":"target-1"},"deadlock_profile":null}'
@@ -409,7 +432,7 @@ class ProfileReadModelTests(PlatformIsolatedAsyncioTestCase):
         self.assertEqual(response.body, payload)
         self.assertEqual(sessions.call_count, 1)
         refresh_access.assert_awaited_once()
-        get_or_build.assert_awaited_once_with("target-1")
+        get_or_build.assert_awaited_once_with("target-1", pipeline_miss=False)
 
     async def test_access_semantics_are_checked_before_profile_build(self) -> None:
         cases = (
@@ -505,7 +528,7 @@ class ProfileReadModelTests(PlatformIsolatedAsyncioTestCase):
                 pipeline = super().pipeline(transaction=transaction)
 
                 async def fail_execute() -> list[object]:
-                    raise ConnectionError("redis unavailable")
+                    raise MaxConnectionsError("pool exhausted")
 
                 pipeline.execute = fail_execute
                 return pipeline
@@ -521,7 +544,7 @@ class ProfileReadModelTests(PlatformIsolatedAsyncioTestCase):
 
         self.assertFalse(result.redis_available)
         self.assertIsNone(result.access_raw)
-        self.assertTrue(redis.closed)
+        self.assertFalse(redis.closed)
 
     async def test_profile_builder_uses_one_statement_and_exact_cached_contract(self) -> None:
         updated_at = datetime(2026, 8, 31, tzinfo=UTC)
@@ -571,6 +594,17 @@ class ProfileReadModelTests(PlatformIsolatedAsyncioTestCase):
         self.assertNotIn("dream_slots", payload)
         self.assertNotIn("stats", payload)
 
+        statement, parameters = session.execute.await_args.args
+        self.assertIn("user_id = :profile_user_id", str(statement.whereclause))
+        self.assertEqual(parameters, {"profile_user_id": "user-1"})
+        session.execute.return_value = SimpleNamespace(one_or_none=lambda: None)
+        missing = await profile_read_models._build_profile_with_session(session, "user-2")
+        self.assertIsNone(missing)
+        self.assertEqual(session.execute.await_count, 2)
+        next_statement, next_parameters = session.execute.await_args.args
+        self.assertIs(next_statement, statement)
+        self.assertEqual(next_parameters, {"profile_user_id": "user-2"})
+
     async def test_auth_avatar_projection_selects_one_ready_variant_without_json_aggregate(self) -> None:
         row = _Row(
             ("ready", "avatars/user-1/avatar-256.webp"),
@@ -607,7 +641,7 @@ class ProfileReadModelTests(PlatformIsolatedAsyncioTestCase):
             tournament_profile_access,
             "redis_client",
             return_value=redis,
-        ):
+        ) as redis_factory:
             result = await tournament_profile_access.read_tournament_profile_pipeline(
                 slug="night-veil",
                 current_user_id="viewer",
@@ -625,7 +659,8 @@ class ProfileReadModelTests(PlatformIsolatedAsyncioTestCase):
         self.assertTrue(result.requester_is_viewer)
         self.assertTrue(result.target_is_roster_member)
         self.assertEqual(result.profile_raw, b"9\n{}")
-        self.assertTrue(redis.closed)
+        redis_factory.assert_called_once_with(decode_responses=False, shared=True)
+        self.assertFalse(redis.closed)
 
     async def test_access_builder_uses_one_statement_and_materializes_sets(self) -> None:
         updated_at = datetime(2026, 8, 31, tzinfo=UTC)
@@ -670,7 +705,9 @@ class ProfileReadModelTests(PlatformIsolatedAsyncioTestCase):
             separators=(",", ":"),
         ).encode()
         redis = _JoinDeltaRedis(access=access)
-        with patch.object(tournament_profile_access, "redis_client", return_value=redis):
+        with patch.object(
+            tournament_profile_access, "redis_client", return_value=redis
+        ) as redis_factory:
             updated = await tournament_profile_access.add_joined_tournament_profile_viewer(
                 "night-veil",
                 "new-viewer",
@@ -687,7 +724,8 @@ class ProfileReadModelTests(PlatformIsolatedAsyncioTestCase):
         self.assertEqual(len(redis.eval_calls), 1)
         self.assertEqual(redis.eval_calls[0][1], 3)
         self.assertEqual(redis.eval_calls[0][-4:], ("5", "6", "new-viewer", "604800"))
-        self.assertTrue(redis.closed)
+        redis_factory.assert_called_once_with(decode_responses=False, shared=True)
+        self.assertFalse(redis.closed)
 
         with (
             patch.object(
@@ -822,6 +860,7 @@ class ProfileReadModelTests(PlatformIsolatedAsyncioTestCase):
             )
 
         self.assertFalse(updated)
+        self.assertFalse(redis.closed)
         self.assertEqual(json.loads(redis.access)["profile_access_generation"], 5)
         self.assertEqual(redis.viewers, {"joined-viewer"})
 
@@ -1044,8 +1083,10 @@ class ProfileReadModelTests(PlatformIsolatedAsyncioTestCase):
         ):
             payloads = await asyncio.gather(
                 *(
-                    profile_read_models.get_or_build_profile_read_model("user-1")
-                    for _ in range(10)
+                    profile_read_models.get_or_build_profile_read_model(
+                        "user-1", pipeline_miss=index % 2 == 0
+                    )
+                    for index in range(10)
                 )
             )
 

@@ -39,7 +39,7 @@ waterfalls.
 5. For tournament pages, keep detail, bracket shell, compact bracket, and full
    roster bracket profiles separate. Current frontend SSR requests use
    `participants_limit=0` with `workspace_view=detail` for the detail page and
-   `workspace_view=bracket` for the bracket page. Client refreshes use
+   `workspace_view=bracket_board` for the bracket page. Client refreshes use
    `teams_view=summary` by default; full roster reads remain diagnostic/admin
    paths.
 6. Check write amplification on high-volume mutations. Do not add per-user

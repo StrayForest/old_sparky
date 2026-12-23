@@ -3,26 +3,37 @@ from __future__ import annotations
 import unittest
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 
 from apps.platform_api.app.api.routes.tournaments import (
     build_tournament_bracket_response,
     build_tournament_workspace_detail_bracket_response,
+    publish_deadlock_auto_assignment_run,
 )
 from apps.platform_api.app.services.tournament_teams import (
     TournamentTeamMaterializationError,
     load_tournament_team_state,
     materialize_assignment_run_teams,
 )
+from apps.platform_api.app.services.tournament_workflow import (
+    finalize_deadlock_assignment_with_commitments,
+    generate_deadlock_auto_assignment_run_for_tournament,
+)
 from python_packages.platform_infra.db import dispose_engine, session_factory
 from python_packages.platform_infra.models import (
+    DeadlockProfile,
+    PlayerTournamentCommitment,
     Tournament,
     TournamentDeadlockAssignmentRun,
     TournamentDeadlockCaptainRound,
     TournamentDeadlockReadyRound,
+    TournamentDeadlockReadyVote,
+    TournamentMatch,
+    TournamentParticipant,
     TournamentTeam,
     TournamentTeamMember,
     User,
@@ -50,9 +61,10 @@ class PlatformTournamentTeamMaterializationTests(PlatformIsolatedAsyncioTestCase
             )
             await db_session.commit()
 
-    async def _seed_materialized_run(self) -> tuple[str, str, list[str]]:
+    async def _seed_materialized_run(self, *, generate: bool = False) -> tuple[str, str, list[str]]:
         now = datetime.now(UTC)
-        user_ids = [new_uuid() for _ in range(7)]
+        teams_count = 2 if generate else 1
+        user_ids = [new_uuid() for _ in range(teams_count * 7)]
         async with session_factory()() as db_session:
             db_session.add_all(
                 User(
@@ -69,7 +81,7 @@ class PlatformTournamentTeamMaterializationTests(PlatformIsolatedAsyncioTestCase
                 visibility="public",
                 status="registration_closed",
                 format_slug="solo",
-                teams_count=1,
+                teams_count=teams_count,
                 organizer_user_id=user_ids[0],
             )
             db_session.add(tournament)
@@ -86,7 +98,7 @@ class PlatformTournamentTeamMaterializationTests(PlatformIsolatedAsyncioTestCase
             captain_round = TournamentDeadlockCaptainRound(
                 tournament_id=tournament.id,
                 source_ready_round_id=ready_round.id,
-                teams_count=1,
+                teams_count=teams_count,
                 status="finalized",
                 initiated_by_user_id=user_ids[0],
                 closed_at=now,
@@ -94,6 +106,36 @@ class PlatformTournamentTeamMaterializationTests(PlatformIsolatedAsyncioTestCase
             )
             db_session.add(captain_round)
             await db_session.flush()
+            if generate:
+                for index, user_id in enumerate(user_ids):
+                    db_session.add_all([
+                        DeadlockProfile(
+                            user_id=user_id,
+                            rank="Eternus" if index < 2 else "Phantom",
+                            subrank=6,
+                            playtime="1501-2000",
+                            captain_priority="yes" if index < 2 else None,
+                            roles=["Carry", "Semi-Carry", "Support", "Semi-Support"],
+                            pool=["Abrams", "Kelvin", "Seven"],
+                        ),
+                        TournamentParticipant(
+                            tournament_id=tournament.id, user_id=user_id, status="checked_in"
+                        ),
+                        TournamentDeadlockReadyVote(
+                            round_id=ready_round.id, user_id=user_id, choice="yes", responded_at=now
+                        ),
+                    ])
+                run_row = await generate_deadlock_auto_assignment_run_for_tournament(
+                    db_session, tournament=tournament, actor_user_id=user_ids[0]
+                )
+                await publish_deadlock_auto_assignment_run(
+                    tournament.slug,
+                    run_row.id,
+                    auth_session=SimpleNamespace(user=SimpleNamespace(id=user_ids[0]), now=now),
+                    db_session=db_session,
+                )
+                return tournament.id, run_row.id, user_ids
+
             run_row = TournamentDeadlockAssignmentRun(
                 tournament_id=tournament.id,
                 source_captain_round_id=captain_round.id,
@@ -260,6 +302,105 @@ class PlatformTournamentTeamMaterializationTests(PlatformIsolatedAsyncioTestCase
                     )
                 ),
                 7,
+            )
+
+        await self._cleanup()
+        await self._check_published_roster_handoff()
+
+    async def _check_published_roster_handoff(self) -> None:
+        tournament_id, run_id, user_ids = await self._seed_materialized_run(generate=True)
+        # Each fallback rolls back to the same published roster. Commit the
+        # unchanged handoff last, then repeat it from an independent session.
+        for case in ("team", "member", "partial", "wrong_run", "legacy", "stale", "fresh", "repeat"):
+            with self.subTest(case=case):
+                async with session_factory()() as db_session:
+                    tournament = await db_session.get(Tournament, tournament_id)
+                    run_row = await db_session.get(TournamentDeadlockAssignmentRun, run_id)
+                    self.assertEqual(run_row.status, "locked" if case == "repeat" else "published")
+                    generation = tournament.profile_access_generation
+                    teams, members = await load_tournament_team_state(
+                        db_session, tournament_id=tournament_id
+                    )
+                    self.assertEqual((len(teams), len(members)), (2, 14))
+                    team_ids = {team.id for team in teams}
+                    member_ids = {member.id for member in members}
+                    strengths = {team.team_key: team.starter_strength for team in teams}
+                    ranks = {member.user_id: member.rank for member in members}
+                    if case == "team":
+                        teams[0].starter_strength += 0.001
+                    elif case == "member":
+                        # Keep a stale ORM object in the identity map.
+                        await db_session.execute(
+                            update(TournamentTeamMember)
+                            .where(TournamentTeamMember.id == members[-1].id)
+                            .values(rank="Changed")
+                            .execution_options(synchronize_session=False)
+                        )
+                    elif case == "partial":
+                        await db_session.delete(members[-1])
+                    elif case == "wrong_run":
+                        old_run = TournamentDeadlockAssignmentRun(
+                            tournament_id=tournament_id,
+                            source_captain_round_id=run_row.source_captain_round_id,
+                            source_ready_round_id=run_row.source_ready_round_id,
+                            status="superseded",
+                            summary_text="Old roster",
+                        )
+                        db_session.add(old_run)
+                        await db_session.flush()
+                        teams[0].source_assignment_run_id = old_run.id
+                    elif case == "legacy":
+                        snapshot = dict(run_row.result_snapshot)
+                        snapshot.pop("input_fingerprint")
+                        run_row.result_snapshot = snapshot
+                    elif case == "stale":
+                        profile = await db_session.get(DeadlockProfile, user_ids[-1])
+                        profile.pool = ["Abrams", "Kelvin"]
+
+                    rebalanced, _ = await finalize_deadlock_assignment_with_commitments(
+                        db_session,
+                        tournament=tournament,
+                        run_row=run_row,
+                        actor_user_id=user_ids[0],
+                        now=datetime.now(UTC),
+                    )
+                    self.assertEqual(rebalanced, case == "stale")
+                    self.assertEqual((run_row.status, tournament.bracket_revision), ("locked", 1))
+                    locked, roster = await load_tournament_team_state(
+                        db_session, tournament_id=tournament_id
+                    )
+                    self.assertEqual({row.source_assignment_run_id for row in locked}, {run_id})
+                    self.assertEqual({row.team_key: row.starter_strength for row in locked}, strengths)
+                    self.assertEqual({row.user_id: row.rank for row in roster}, ranks)
+                    current_generation = await db_session.scalar(
+                        select(Tournament.profile_access_generation).where(Tournament.id == tournament_id)
+                    )
+                    if case in {"fresh", "repeat"}:
+                        self.assertEqual(current_generation, generation)
+                        self.assertEqual({row.id for row in locked}, team_ids)
+                        self.assertEqual({row.id for row in roster}, member_ids)
+                        await db_session.commit()
+                    else:
+                        self.assertGreater(current_generation, generation)
+                        self.assertTrue(team_ids.isdisjoint(row.id for row in locked))
+                        self.assertTrue(member_ids.isdisjoint(row.id for row in roster))
+                        await db_session.rollback()
+
+        async with session_factory()() as db_session:
+            committed = await db_session.scalars(
+                select(PlayerTournamentCommitment.user_id).where(
+                    PlayerTournamentCommitment.assignment_run_id == run_id,
+                    PlayerTournamentCommitment.released_at.is_(None),
+                )
+            )
+            self.assertCountEqual(committed.all(), user_ids)
+            self.assertEqual(
+                await db_session.scalar(
+                    select(func.count()).select_from(TournamentMatch).where(
+                        TournamentMatch.tournament_id == tournament_id
+                    )
+                ),
+                1,
             )
 
     async def test_invalid_materialization_rolls_back_as_one_transaction(self) -> None:

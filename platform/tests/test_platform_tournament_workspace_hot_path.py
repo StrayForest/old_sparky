@@ -263,6 +263,15 @@ class PlatformTournamentWorkspaceHotPathTests(PlatformIsolatedAsyncioTestCase):
         self.assertIn("workspace_base_user_id", statement.compile().params)
         self.assertIn("workspace_base_slug", statement.compile().params)
 
+        board = tournament_routes.workspace_base_preflight_stmt(include_ready_check=False)
+        board_sql = str(board.compile())
+        self.assertIn("workspace_participant_status", board_sql)
+        self.assertIn("workspace_tournament_profile_access_generation", board_sql)
+        self.assertIn("player_tournament_commitments", board_sql)
+        self.assertIn("workspace_base_user_id", board.compile().params)
+        self.assertIn("workspace_base_slug", board.compile().params)
+        self.assertNotIn("tournament_deadlock_ready_", board_sql)
+
     async def test_authenticated_workspace_reuses_base_preflight_access(self) -> None:
         created_at = datetime(2026, 9, 2, tzinfo=timezone.utc)
         tournament = SimpleNamespace(
@@ -385,7 +394,7 @@ class PlatformTournamentWorkspaceHotPathTests(PlatformIsolatedAsyncioTestCase):
         base_lookup.assert_awaited_once()
         self.assertEqual(
             base_lookup.await_args.kwargs,
-            {"slug": "night-cup", "user_id": "user-1"},
+            {"slug": "night-cup", "user_id": "user-1", "include_ready_check": True},
         )
 
     async def test_workspace_deferred_membership_uses_snapshot_and_denies_inactive_private_member(self) -> None:
@@ -465,25 +474,29 @@ class PlatformTournamentWorkspaceHotPathTests(PlatformIsolatedAsyncioTestCase):
                 return_value=tournament_routes._get_public_workspace_snapshot_cache("night-cup"),
             ),
         ):
-            with self.assertRaises(HTTPException) as raised:
-                await tournament_routes.get_tournament_workspace(
-                    slug="night-cup",
-                    request=request,
-                    response=Response(),
-                    participants_limit=0,
-                    participants_offset=0,
-                    workspace_view="detail",
-                    include_current_user=False,
-                    invite_code=None,
-                    auth_session=auth_session,
-                    db_session=db_session,
-                )
-        self.assertEqual(raised.exception.status_code, 403)
-        base_lookup.assert_awaited_once_with(
-            ANY,
-            slug="night-cup",
-            user_id="user-1",
-        )
+            for view in ("detail", "bracket_board"):
+                with self.subTest(view=view):
+                    base_lookup.reset_mock()
+                    with self.assertRaises(HTTPException) as raised:
+                        await tournament_routes.get_tournament_workspace(
+                            slug="night-cup",
+                            request=request,
+                            response=Response(),
+                            participants_limit=0,
+                            participants_offset=0,
+                            workspace_view=view,
+                            include_current_user=False,
+                            invite_code=None,
+                            auth_session=auth_session,
+                            db_session=db_session,
+                        )
+                    self.assertEqual(raised.exception.status_code, 403)
+                    base_lookup.assert_awaited_once_with(
+                        ANY,
+                        slug="night-cup",
+                        user_id="user-1",
+                        include_ready_check=view == "detail",
+                    )
 
     async def test_workspace_membership_fallback_keeps_blank_headers_and_invites_on_old_guard(self) -> None:
         auth_session = SimpleNamespace(

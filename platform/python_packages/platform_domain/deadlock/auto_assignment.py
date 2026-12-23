@@ -144,21 +144,31 @@ class AutoAssignmentRun:
 
 
 @dataclass(frozen=True, slots=True)
-class TeamSearchMetrics:
-    strength: float
-    absolute_deviation: float
-    cap_overflow: int
-    hierarchy_penalty: float
-    selected_strengths: tuple[float, ...]
-    core_quality_values: tuple[float, ...]
-    desired_score: int
+class CandidateMove:
+    changed_teams: tuple[TeamState, ...]
+    replacement: tuple[PlayerModel, PlayerModel] | None = None
+
+    def apply(self, teams: list[TeamState], leftovers: list[PlayerModel]) -> None:
+        # Only the winning move needs a new roster and an ordered leftover pool.
+        changed = {team.team_id: team for team in self.changed_teams}
+        teams[:] = [changed.get(team.team_id, team) for team in teams]
+        if self.replacement is not None:
+            incoming, outgoing = self.replacement
+            leftovers[:] = [player for player in leftovers if player.user_id != incoming.user_id]
+            leftovers.append(outgoing)
+            leftovers.sort(key=lambda item: (-item.strength, item.user_id))
 
 
 @dataclass(frozen=True, slots=True)
 class SearchMetrics:
-    team_ids: tuple[str, ...]
-    teams_by_id: Mapping[str, TeamSearchMetrics]
-    strengths_ascending: tuple[tuple[float, str], ...]
+    positions: Mapping[str, tuple[int, slice]]
+    strengths: tuple[float, ...]
+    absolute_deviations: tuple[float, ...]
+    cap_overflows: tuple[int, ...]
+    hierarchy_penalties: tuple[float, ...]
+    selected_strengths: tuple[float, ...]
+    core_quality_values: tuple[float, ...]
+    desired_scores: tuple[int, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,6 +185,8 @@ class CandidateSearchMetrics:
 @dataclass(frozen=True, slots=True)
 class PrimaryProjectionContext:
     team_id: str
+    role_counts: Mapping[str, int]
+    caps: tuple[int, int]
     base_strength: float
     minimum_other_strength: float | None
     maximum_other_strength: float | None
@@ -366,17 +378,6 @@ class AutoAssignmentEngine:
     @classmethod
     def _clone_team_states(cls, teams: list[TeamState]) -> list[TeamState]:
         return [cls._clone_team_state(team) for team in teams]
-
-    @classmethod
-    def _clone_selected_team_states(
-        cls,
-        teams: list[TeamState],
-        team_ids: set[str],
-    ) -> list[TeamState]:
-        return [
-            cls._clone_team_state(team) if team.team_id in team_ids else team
-            for team in teams
-        ]
 
     def _build_candidate_pool(
         self,
@@ -671,7 +672,7 @@ class AutoAssignmentEngine:
             )
             slot = self._select_next_slot(team)
             projection_context = self._build_primary_projection_context(
-                team.team_id,
+                team,
                 team_strengths,
                 target_strength,
             )
@@ -704,12 +705,13 @@ class AutoAssignmentEngine:
 
         return all_assignments, remaining
 
-    @staticmethod
     def _build_primary_projection_context(
-        team_id: str,
+        self,
+        team: TeamState,
         team_strengths: Mapping[str, float],
         target_strength: float,
     ) -> PrimaryProjectionContext:
+        team_id = team.team_id
         other_strengths = [
             strength
             for current_team_id, strength in team_strengths.items()
@@ -717,6 +719,8 @@ class AutoAssignmentEngine:
         ]
         return PrimaryProjectionContext(
             team_id=team_id,
+            role_counts=team.role_counts(),
+            caps=self._effective_caps(team),
             base_strength=team_strengths[team_id],
             minimum_other_strength=min(other_strengths) if other_strengths else None,
             maximum_other_strength=max(other_strengths) if other_strengths else None,
@@ -744,12 +748,10 @@ class AutoAssignmentEngine:
 
             swap_move = self._find_best_swap_move(
                 teams,
-                leftovers,
                 target_strength,
             )
             if swap_move is not None:
-                teams[:] = swap_move[0]
-                leftovers[:] = swap_move[1]
+                swap_move.apply(teams, leftovers)
                 accepted_swaps += 1
                 pass_improved = True
 
@@ -759,8 +761,7 @@ class AutoAssignmentEngine:
                 target_strength,
             )
             if replacement_move is not None:
-                teams[:] = replacement_move[0]
-                leftovers[:] = replacement_move[1]
+                replacement_move.apply(teams, leftovers)
                 accepted_replacements += 1
                 pass_improved = True
 
@@ -770,8 +771,7 @@ class AutoAssignmentEngine:
                 target_strength,
             )
             if hierarchy_move is not None:
-                teams[:] = hierarchy_move[0]
-                leftovers[:] = hierarchy_move[1]
+                hierarchy_move.apply(teams, leftovers)
                 accepted_hierarchy += 1
                 pass_improved = True
 
@@ -790,9 +790,8 @@ class AutoAssignmentEngine:
     def _find_best_swap_move(
         self,
         teams: list[TeamState],
-        leftovers: list[PlayerModel],
         target_strength: float,
-    ) -> tuple[list[TeamState], list[PlayerModel]] | None:
+    ) -> CandidateMove | None:
         search_metrics = self._build_search_metrics(teams, target_strength)
         current_metrics = self._candidate_search_metrics(
             search_metrics,
@@ -800,7 +799,7 @@ class AutoAssignmentEngine:
             target_strength,
         )
         current_rank = self._solution_rank_from_search_metrics(current_metrics)
-        best_move: tuple[list[TeamState], list[PlayerModel]] | None = None
+        best_move: CandidateMove | None = None
         best_rank = current_rank
 
         for left_team, right_team in self._candidate_team_pairs(teams):
@@ -810,7 +809,6 @@ class AutoAssignmentEngine:
                 for right_assignment in right_shortlist:
                     simulated = self._simulate_swap_move(
                         teams,
-                        leftovers,
                         target_strength,
                         left_team,
                         left_assignment,
@@ -819,10 +817,9 @@ class AutoAssignmentEngine:
                     )
                     if simulated is None:
                         continue
-                    candidate_teams, candidate_leftovers, changed_teams = simulated
                     candidate_metrics = self._candidate_search_metrics(
                         search_metrics,
-                        changed_teams,
+                        simulated.changed_teams,
                         target_strength,
                     )
                     candidate_rank = self._solution_rank_from_search_metrics(
@@ -830,7 +827,7 @@ class AutoAssignmentEngine:
                     )
                     if candidate_rank < best_rank:
                         best_rank = candidate_rank
-                        best_move = (candidate_teams, candidate_leftovers)
+                        best_move = simulated
         return best_move
 
     def _find_best_replacement_move(
@@ -838,7 +835,7 @@ class AutoAssignmentEngine:
         teams: list[TeamState],
         leftovers: list[PlayerModel],
         target_strength: float,
-    ) -> tuple[list[TeamState], list[PlayerModel]] | None:
+    ) -> CandidateMove | None:
         search_metrics = self._build_search_metrics(teams, target_strength)
         current_metrics = self._candidate_search_metrics(
             search_metrics,
@@ -846,7 +843,7 @@ class AutoAssignmentEngine:
             target_strength,
         )
         current_rank = self._solution_rank_from_search_metrics(current_metrics)
-        best_move: tuple[list[TeamState], list[PlayerModel]] | None = None
+        best_move: CandidateMove | None = None
         best_rank = current_rank
 
         for team in teams:
@@ -857,7 +854,6 @@ class AutoAssignmentEngine:
                 ):
                     simulated = self._simulate_replacement_move(
                         teams,
-                        leftovers,
                         target_strength,
                         team,
                         assignment,
@@ -865,10 +861,9 @@ class AutoAssignmentEngine:
                     )
                     if simulated is None:
                         continue
-                    candidate_teams, candidate_leftovers, changed_teams = simulated
                     candidate_metrics = self._candidate_search_metrics(
                         search_metrics,
-                        changed_teams,
+                        simulated.changed_teams,
                         target_strength,
                     )
                     candidate_rank = self._solution_rank_from_search_metrics(
@@ -876,7 +871,7 @@ class AutoAssignmentEngine:
                     )
                     if candidate_rank < best_rank:
                         best_rank = candidate_rank
-                        best_move = (candidate_teams, candidate_leftovers)
+                        best_move = simulated
         return best_move
 
     def _find_best_hierarchy_move(
@@ -884,7 +879,7 @@ class AutoAssignmentEngine:
         teams: list[TeamState],
         leftovers: list[PlayerModel],
         target_strength: float,
-    ) -> tuple[list[TeamState], list[PlayerModel]] | None:
+    ) -> CandidateMove | None:
         search_metrics = self._build_search_metrics(teams, target_strength)
         current_metrics = self._candidate_search_metrics(
             search_metrics,
@@ -894,7 +889,7 @@ class AutoAssignmentEngine:
         current_spread = current_metrics.spread
         current_mad = current_metrics.mad_percent
         current_hierarchy = current_metrics.hierarchy_penalty
-        best_move: tuple[list[TeamState], list[PlayerModel]] | None = None
+        best_move: CandidateMove | None = None
         best_rank = (current_hierarchy, current_mad, current_spread)
 
         for left_team, right_team in self._candidate_team_pairs(teams):
@@ -902,7 +897,6 @@ class AutoAssignmentEngine:
                 for right_assignment in self._assignment_shortlist(right_team):
                     simulated = self._simulate_swap_move(
                         teams,
-                        leftovers,
                         target_strength,
                         left_team,
                         left_assignment,
@@ -911,10 +905,9 @@ class AutoAssignmentEngine:
                     )
                     if simulated is None:
                         continue
-                    candidate_teams, candidate_leftovers, changed_teams = simulated
                     candidate_metrics = self._candidate_search_metrics(
                         search_metrics,
-                        changed_teams,
+                        simulated.changed_teams,
                         target_strength,
                     )
                     candidate_spread = candidate_metrics.spread
@@ -927,7 +920,7 @@ class AutoAssignmentEngine:
                     )
                     if candidate_rank < best_rank:
                         best_rank = candidate_rank
-                        best_move = (candidate_teams, candidate_leftovers)
+                        best_move = simulated
 
         for team in teams:
             for assignment in self._assignment_shortlist(team):
@@ -937,7 +930,6 @@ class AutoAssignmentEngine:
                 ):
                     simulated = self._simulate_replacement_move(
                         teams,
-                        leftovers,
                         target_strength,
                         team,
                         assignment,
@@ -945,10 +937,9 @@ class AutoAssignmentEngine:
                     )
                     if simulated is None:
                         continue
-                    candidate_teams, candidate_leftovers, changed_teams = simulated
                     candidate_metrics = self._candidate_search_metrics(
                         search_metrics,
-                        changed_teams,
+                        simulated.changed_teams,
                         target_strength,
                     )
                     candidate_spread = candidate_metrics.spread
@@ -961,7 +952,7 @@ class AutoAssignmentEngine:
                     )
                     if candidate_rank < best_rank:
                         best_rank = candidate_rank
-                        best_move = (candidate_teams, candidate_leftovers)
+                        best_move = simulated
         return best_move
 
     def _candidate_team_pairs(
@@ -1060,17 +1051,12 @@ class AutoAssignmentEngine:
     def _simulate_swap_move(
         self,
         teams: list[TeamState],
-        leftovers: list[PlayerModel],
         target_strength: float,
         left_team: TeamState,
         left_assignment: Assignment,
         right_team: TeamState,
         right_assignment: Assignment,
-    ) -> tuple[
-        list[TeamState],
-        list[PlayerModel],
-        tuple[TeamState, TeamState],
-    ] | None:
+    ) -> CandidateMove | None:
         left_replacement = self._evaluate_candidate(
             right_assignment.player,
             left_assignment.slot,
@@ -1080,6 +1066,8 @@ class AutoAssignmentEngine:
             removing_assignment=left_assignment,
             include_projection=False,
         )
+        if left_replacement is None:
+            return None
         right_replacement = self._evaluate_candidate(
             left_assignment.player,
             right_assignment.slot,
@@ -1089,35 +1077,25 @@ class AutoAssignmentEngine:
             removing_assignment=right_assignment,
             include_projection=False,
         )
-        if left_replacement is None or right_replacement is None:
+        if right_replacement is None:
             return None
 
-        candidate_teams = self._clone_selected_team_states(
-            teams,
-            {left_team.team_id, right_team.team_id},
-        )
-        candidate_leftovers = list(leftovers)
-        left_clone = self._find_team(candidate_teams, left_team.team_id)
-        right_clone = self._find_team(candidate_teams, right_team.team_id)
+        left_clone = self._clone_team_state(left_team)
+        right_clone = self._clone_team_state(right_team)
         left_index = self._find_assignment_index(left_clone, left_assignment)
         right_index = self._find_assignment_index(right_clone, right_assignment)
         left_clone.assignments[left_index] = left_replacement
         right_clone.assignments[right_index] = right_replacement
-        return (
-            candidate_teams,
-            candidate_leftovers,
-            (left_clone, right_clone),
-        )
+        return CandidateMove((left_clone, right_clone))
 
     def _simulate_replacement_move(
         self,
         teams: list[TeamState],
-        leftovers: list[PlayerModel],
         target_strength: float,
         team: TeamState,
         assignment: Assignment,
         replacement_player: PlayerModel,
-    ) -> tuple[list[TeamState], list[PlayerModel], tuple[TeamState]] | None:
+    ) -> CandidateMove | None:
         replacement = self._evaluate_candidate(
             replacement_player,
             assignment.slot,
@@ -1130,73 +1108,36 @@ class AutoAssignmentEngine:
         if replacement is None:
             return None
 
-        candidate_teams = self._clone_selected_team_states(
-            teams,
-            {team.team_id},
-        )
-        candidate_leftovers = list(leftovers)
-        team_clone = self._find_team(candidate_teams, team.team_id)
+        team_clone = self._clone_team_state(team)
         assignment_index = self._find_assignment_index(team_clone, assignment)
         team_clone.assignments[assignment_index] = replacement
-        candidate_leftovers = [
-            player
-            for player in candidate_leftovers
-            if player.user_id != replacement_player.user_id
-        ]
-        candidate_leftovers.append(assignment.player)
-        candidate_leftovers.sort(key=lambda item: (-item.strength, item.user_id))
-        return (
-            candidate_teams,
-            candidate_leftovers,
-            (team_clone,),
-        )
+        return CandidateMove((team_clone,), (replacement_player, assignment.player))
 
     def _build_search_metrics(
         self,
         teams: list[TeamState],
         target_strength: float,
     ) -> SearchMetrics:
-        team_metrics = {
-            team.team_id: self._build_team_search_metrics(team, target_strength)
-            for team in teams
-        }
-        team_ids = tuple(team.team_id for team in teams)
-        return SearchMetrics(
-            team_ids=team_ids,
-            teams_by_id=team_metrics,
-            strengths_ascending=tuple(
-                sorted(
-                    (
-                        (metrics.strength, team_id)
-                        for team_id, metrics in team_metrics.items()
-                    ),
-                    key=lambda item: (item[0], self._team_sort_key(item[1])),
-                )
-            ),
-        )
+        positions = {}
+        assignments: list[Assignment] = []
+        for index, team in enumerate(teams):
+            start = len(assignments)
+            assignments.extend(team.assignments)
+            positions[team.team_id] = (index, slice(start, len(assignments)))
 
-    def _build_team_search_metrics(
-        self,
-        team: TeamState,
-        target_strength: float,
-    ) -> TeamSearchMetrics:
-        strength = team.current_strength
-        return TeamSearchMetrics(
-            strength=strength,
-            absolute_deviation=abs(strength - target_strength),
-            cap_overflow=self._team_cap_overflow(team),
-            hierarchy_penalty=self._team_starter_hierarchy_penalty(team),
-            selected_strengths=tuple(
-                assignment.player.strength for assignment in team.assignments
-            ),
+        strengths = tuple(team.current_strength for team in teams)
+        return SearchMetrics(
+            positions=positions,
+            strengths=strengths,
+            absolute_deviations=tuple(abs(value - target_strength) for value in strengths),
+            cap_overflows=tuple(self._team_cap_overflow(team) for team in teams),
+            hierarchy_penalties=tuple(self._team_starter_hierarchy_penalty(team) for team in teams),
+            selected_strengths=tuple(item.player.strength for item in assignments),
             core_quality_values=tuple(
-                self._core_quality_value(
-                    assignment.player.strength,
-                    assignment.assigned_role,
-                )
-                for assignment in team.assignments
+                self._core_quality_value(item.player.strength, item.assigned_role)
+                for item in assignments
             ),
-            desired_score=self._team_desired_score(team),
+            desired_scores=tuple(self._team_desired_score(team) for team in teams),
         )
 
     def _candidate_search_metrics(
@@ -1205,94 +1146,40 @@ class AutoAssignmentEngine:
         changed_teams: Sequence[TeamState],
         target_strength: float,
     ) -> CandidateSearchMetrics:
-        changed_metrics = {
-            team.team_id: self._build_team_search_metrics(team, target_strength)
-            for team in changed_teams
-        }
-        changed_ids = set(changed_metrics)
-        metrics_by_id = {
-            team_id: changed_metrics.get(
-                team_id,
-                search_metrics.teams_by_id[team_id],
-            )
-            for team_id in search_metrics.team_ids
-        }
-        absolute_deviation_total = sum(
-            metrics_by_id[team_id].absolute_deviation
-            for team_id in search_metrics.team_ids
-        )
-        cap_overflow = sum(
-            metrics_by_id[team_id].cap_overflow
-            for team_id in search_metrics.team_ids
-        )
-        hierarchy_penalty = sum(
-            metrics_by_id[team_id].hierarchy_penalty
-            for team_id in search_metrics.team_ids
-        )
-        selected_strength = sum(
-            strength
-            for team_id in search_metrics.team_ids
-            for strength in metrics_by_id[team_id].selected_strengths
-        )
-        core_quality = sum(
-            quality
-            for team_id in search_metrics.team_ids
-            for quality in metrics_by_id[team_id].core_quality_values
-        )
-        desired_score = sum(
-            metrics_by_id[team_id].desired_score
-            for team_id in search_metrics.team_ids
-        )
+        # Swaps and replacements preserve slot counts. Patch only their positions
+        # and sum in full-solution order: regrouping floats can change tie-breaks.
+        strengths = list(search_metrics.strengths)
+        deviations = list(search_metrics.absolute_deviations)
+        overflows = list(search_metrics.cap_overflows)
+        penalties = list(search_metrics.hierarchy_penalties)
+        selected = list(search_metrics.selected_strengths)
+        quality = list(search_metrics.core_quality_values)
+        desired = list(search_metrics.desired_scores)
+        for team in changed_teams:
+            index, slots = search_metrics.positions[team.team_id]
+            strengths[index] = team.current_strength
+            deviations[index] = abs(strengths[index] - target_strength)
+            overflows[index] = self._team_cap_overflow(team)
+            penalties[index] = self._team_starter_hierarchy_penalty(team)
+            selected[slots] = [item.player.strength for item in team.assignments]
+            quality[slots] = [
+                self._core_quality_value(item.player.strength, item.assigned_role)
+                for item in team.assignments
+            ]
+            desired[index] = self._team_desired_score(team)
 
-        changed_strengths = [
-            metrics.strength for metrics in changed_metrics.values()
-        ]
-        minimum_unchanged = next(
-            (
-                strength
-                for strength, team_id in search_metrics.strengths_ascending
-                if team_id not in changed_ids
-            ),
-            None,
-        )
-        maximum_unchanged = next(
-            (
-                strength
-                for strength, team_id in reversed(
-                    search_metrics.strengths_ascending
-                )
-                if team_id not in changed_ids
-            ),
-            None,
-        )
-        extrema = list(changed_strengths)
-        if minimum_unchanged is not None:
-            extrema.append(minimum_unchanged)
-        if maximum_unchanged is not None:
-            extrema.append(maximum_unchanged)
-
-        spread = self._spread_percent_from_strengths(extrema, target_strength)
         mad_percent = 0.0
-        if search_metrics.team_ids and target_strength > 0:
-            mad_percent = (
-                absolute_deviation_total
-                / len(search_metrics.team_ids)
-                / target_strength
-                * 100
-            )
+        if strengths and target_strength > 0:
+            mad_percent = sum(deviations) / len(strengths) / target_strength * 100
         return CandidateSearchMetrics(
-            spread=spread,
+            spread=self._spread_percent_from_strengths(strengths, target_strength),
             mad_percent=mad_percent,
-            cap_overflow=cap_overflow,
-            hierarchy_penalty=hierarchy_penalty,
-            selected_strength=selected_strength,
-            core_quality=core_quality,
-            desired_score=desired_score,
+            cap_overflow=sum(overflows),
+            hierarchy_penalty=sum(penalties),
+            selected_strength=sum(selected),
+            core_quality=sum(quality),
+            desired_score=sum(desired),
         )
-
-    @staticmethod
-    def _find_team(teams: list[TeamState], team_id: str) -> TeamState:
-        return next(team for team in teams if team.team_id == team_id)
 
     @staticmethod
     def _find_assignment_index(team: TeamState, assignment: Assignment) -> int:
@@ -1394,17 +1281,15 @@ class AutoAssignmentEngine:
             return None
         desired_match_count = len(set(slot.desired_heroes).intersection(player.pool))
 
-        base_counts = team.role_counts()
-        base_strength = (
-            team_strengths[team.team_id]
-            if team_strengths is not None
-            else team.current_strength
-        )
-        if removing_assignment is not None:
-            base_counts[removing_assignment.assigned_role] -= 1
-            base_strength -= removing_assignment.player.strength
-
-        support_cap, semisupport_cap = self._effective_caps(team)
+        if projection_context is not None and removing_assignment is None:
+            base_counts = projection_context.role_counts
+            support_cap, semisupport_cap = projection_context.caps
+        else:
+            counts = team.role_counts()
+            if removing_assignment is not None:
+                counts[removing_assignment.assigned_role] -= 1
+            base_counts = counts
+            support_cap, semisupport_cap = self._effective_caps(team)
         best_role = None
         best_overflow = None
         best_role_quality = None
@@ -1445,6 +1330,13 @@ class AutoAssignmentEngine:
         projected_mad = 0.0
         hierarchy_penalty = 0.0
         if include_projection:
+            base_strength = (
+                team_strengths[team.team_id]
+                if team_strengths is not None
+                else team.current_strength
+            )
+            if removing_assignment is not None:
+                base_strength -= removing_assignment.player.strength
             new_strength = base_strength + player.strength
             used_primary_projection = False
             if (

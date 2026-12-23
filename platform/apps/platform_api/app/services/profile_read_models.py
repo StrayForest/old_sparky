@@ -11,7 +11,7 @@ from time import perf_counter
 from typing import Any
 
 from redis.exceptions import RedisError
-from sqlalchemy import JSON, case, cast, func, literal, select
+from sqlalchemy import JSON, bindparam, case, cast, func, literal, select
 from sqlalchemy.dialects.postgresql import aggregate_order_by
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -318,33 +318,38 @@ def profile_read_model_revision(
     )
 
 
+def _profile_read_model_statement():
+    AvatarAsset = aliased(MediaAsset, name="avatar_asset")
+    BannerAsset = aliased(MediaAsset, name="banner_asset")
+    return (
+        select(
+            PlayerProfile,
+            DeadlockProfile,
+            AvatarAsset,
+            BannerAsset,
+            _variant_json_aggregate(PlayerProfile.avatar_asset_id).label("avatar_variants"),
+            _variant_json_aggregate(PlayerProfile.banner_asset_id).label("banner_variants"),
+        )
+        .outerjoin(DeadlockProfile, DeadlockProfile.user_id == PlayerProfile.user_id)
+        .outerjoin(AvatarAsset, AvatarAsset.id == PlayerProfile.avatar_asset_id)
+        .outerjoin(BannerAsset, BannerAsset.id == PlayerProfile.banner_asset_id)
+        .where(PlayerProfile.user_id == bindparam("profile_user_id"))
+    )
+
+
+# Reuse the media aliases and correlated aggregates across cold reads. Only
+# the bind value belongs to a request.
+_PROFILE_READ_MODEL_STATEMENT = _profile_read_model_statement()
+
+
 async def _build_profile_with_session(
     db_session: AsyncSession,
     user_id: str,
 ) -> ProfileReadModel | None:
-    AvatarAsset = aliased(MediaAsset, name="avatar_asset")
-    BannerAsset = aliased(MediaAsset, name="banner_asset")
     row = (
         await db_session.execute(
-            select(
-                PlayerProfile,
-                DeadlockProfile,
-                AvatarAsset,
-                BannerAsset,
-                _variant_json_aggregate(PlayerProfile.avatar_asset_id).label(
-                    "avatar_variants"
-                ),
-                _variant_json_aggregate(PlayerProfile.banner_asset_id).label(
-                    "banner_variants"
-                ),
-            )
-            .outerjoin(
-                DeadlockProfile,
-                DeadlockProfile.user_id == PlayerProfile.user_id,
-            )
-            .outerjoin(AvatarAsset, AvatarAsset.id == PlayerProfile.avatar_asset_id)
-            .outerjoin(BannerAsset, BannerAsset.id == PlayerProfile.banner_asset_id)
-            .where(PlayerProfile.user_id == user_id)
+            _PROFILE_READ_MODEL_STATEMENT,
+            {"profile_user_id": user_id},
         )
     ).one_or_none()
     if row is None:
@@ -524,20 +529,25 @@ async def _release_profile_read_model_lock(
         )
 
 
-async def get_or_build_profile_read_model(user_id: str) -> bytes | None:
+async def get_or_build_profile_read_model(
+    user_id: str,
+    *,
+    pipeline_miss: bool = False,
+) -> bytes | None:
     """Return the profile payload, collapsing concurrent cache fills to one DB read."""
 
     client = redis_client(decode_responses=False, shared=True)
     token = secrets.token_urlsafe(24)
     lock_acquired = False
     try:
-        # Warm reads must not contend on the single-flight lock. The lock is
-        # only needed after both positive and negative cache entries miss.
-        raw = await client.get(profile_read_model_key(user_id))
-        hit, payload = _cached_profile_read_model(raw)
-        if hit:
-            _record_profile_read_model_hit(raw)
-            return payload
+        # A successful tournament pipeline already did the initial GET.
+        # Waiters and lock owners must still recheck for concurrent fills.
+        if not pipeline_miss:
+            raw = await client.get(profile_read_model_key(user_id))
+            hit, payload = _cached_profile_read_model(raw)
+            if hit:
+                _record_profile_read_model_hit(raw)
+                return payload
 
         lock_acquired = bool(
             await client.set(

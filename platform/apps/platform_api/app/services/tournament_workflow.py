@@ -2431,6 +2431,15 @@ async def finalize_deadlock_assignment_with_commitments(
         current_inputs=current_inputs,
     )
     rebalanced = freshness.is_stale
+    # Legacy runs without a fingerprint can pass the freshness check. Only
+    # reuse published rows when we can also prove the inputs are identical.
+    reuse_published = (
+        not rebalanced
+        and run_row.published_at is not None
+        and run_row.locked_at is None
+        and deadlock_auto_assignment_input_fingerprint_from_run(run_row)
+        == current_inputs.input_fingerprint
+    )
     if rebalanced:
         with measure_compute_block():
             assignment = AutoAssignmentEngine().solve(
@@ -2448,14 +2457,12 @@ async def finalize_deadlock_assignment_with_commitments(
         run_row.leftover_user_ids = [str(player.user_id) for player in assignment.leftovers]
         await db_session.flush()
 
-    # Roster locking is the final handoff into commitments and bracket
-    # creation. Materialize in this same transaction so a locked run can
-    # never become authoritative while its normalized team state is missing.
     await materialize_assignment_run_teams(
         db_session,
         tournament=tournament,
         run_row=run_row,
         now=now,
+        reuse_published=reuse_published,
     )
 
     try:

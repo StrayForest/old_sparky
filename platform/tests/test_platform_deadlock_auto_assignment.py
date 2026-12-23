@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+from dataclasses import replace
 from unittest.mock import patch
 
 from python_packages.platform_domain.deadlock import (
@@ -422,10 +423,7 @@ class PlatformDeadlockAutoAssignmentTests(unittest.TestCase):
             self._dream_slot_rows(),
         )
         teams = list(run.teams)
-        candidate_teams = engine._clone_selected_team_states(
-            teams,
-            {teams[0].team_id, teams[1].team_id},
-        )
+        candidate_teams = engine._clone_team_states(teams)
         left_assignment = candidate_teams[0].assignments[0]
         right_assignment = candidate_teams[1].assignments[0]
         candidate_teams[0].assignments[0] = right_assignment
@@ -437,7 +435,7 @@ class PlatformDeadlockAutoAssignmentTests(unittest.TestCase):
         )
         candidate_metrics = engine._candidate_search_metrics(
             search_metrics,
-            (candidate_teams[0], candidate_teams[1]),
+            (candidate_teams[1], candidate_teams[0]),
             run.target_strength,
         )
         candidate_summary = engine._build_optimization_summary(
@@ -458,3 +456,33 @@ class PlatformDeadlockAutoAssignmentTests(unittest.TestCase):
             engine._solution_rank_from_search_metrics(candidate_metrics),
             engine._solution_rank(candidate_teams, candidate_summary),
         )
+
+        # Score a single-team replacement against the same baseline as the swap.
+        assignment = teams[1].assignments[-1]
+        outgoing = assignment.player
+        incoming = replace(outgoing, user_id="incoming", strength=outgoing.strength + 0.1)
+        tied = replace(outgoing, user_id="z")
+        weaker = replace(outgoing, user_id="a", strength=outgoing.strength - 0.1)
+        leftovers = [incoming, tied, weaker]
+        current = engine._candidate_search_metrics(search_metrics, (), run.target_strength)
+        move = engine._simulate_replacement_move(
+            teams, run.target_strength, teams[1], assignment, incoming
+        )
+        self.assertIsNotNone(move)
+        candidate = engine._candidate_search_metrics(
+            search_metrics, move.changed_teams, run.target_strength
+        )
+
+        self.assertIs(teams[1].assignments[-1], assignment)
+        self.assertEqual(
+            engine._candidate_search_metrics(search_metrics, (), run.target_strength),
+            current,
+        )
+        move.apply(teams, leftovers)
+        self.assertIs(teams[0], run.teams[0])
+        self.assertIs(teams[1].assignments[-1].player, incoming)
+        self.assertEqual(leftovers, [outgoing, tied, weaker])
+        self.assertEqual(candidate.selected_strength, engine._total_selected_strength(teams))
+        self.assertEqual(candidate.core_quality, engine._total_core_quality(teams))
+        self.assertEqual(candidate.mad_percent, engine._compute_mad_percent(teams, run.target_strength))
+        self.assertEqual(candidate.spread, engine._compute_spread_percent(teams, run.target_strength))
