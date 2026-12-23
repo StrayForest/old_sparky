@@ -24,6 +24,7 @@ from python_packages.platform_infra.models import (
     User,
     UserRole,
 )
+from python_packages.platform_infra.security import invalidate_user_session_cache
 from tests.platform_async_case import (
     PlatformIsolatedAsyncioTestCase,
     next_test_asgi_peer,
@@ -102,19 +103,26 @@ class PlatformTournamentVisibilityApiTests(PlatformIsolatedAsyncioTestCase):
             "email": email,
         }
 
-    async def _grant_role(self, user_id: str, role_slug: str) -> None:
+    async def _set_admin_role(self, user_id: str, *, enabled: bool) -> None:
         async with session_factory()() as db_session:
-            role = await db_session.scalar(select(Role).where(Role.slug == role_slug))
-            self.assertIsNotNone(role, f"Role {role_slug} is missing.")
+            role = await db_session.scalar(select(Role).where(Role.slug == "admin"))
+            self.assertIsNotNone(role, "Admin role is missing.")
             existing = await db_session.scalar(
                 select(UserRole).where(
                     UserRole.user_id == user_id,
                     UserRole.role_id == role.id,
                 )
             )
-            if existing is None:
+            if enabled:
+                self.assertIsNone(existing)
                 db_session.add(UserRole(user_id=user_id, role_id=role.id))
-                await db_session.commit()
+            else:
+                self.assertIsNotNone(existing)
+                await db_session.delete(existing)
+            await db_session.commit()
+        # Production role changes sign the user out. This SQL fixture keeps
+        # the same session to exercise ETag changes, so refresh its roles.
+        invalidate_user_session_cache(user_id)
 
     async def _grant_public_creation(self, user_id: str) -> None:
         async with session_factory()() as db_session:
@@ -535,7 +543,7 @@ class PlatformTournamentVisibilityApiTests(PlatformIsolatedAsyncioTestCase):
         outsider = await self._register_user("etag-outsider")
         admin = await self._register_user("etag-admin")
         anonymous = await self._new_client()
-        await self._grant_role(admin["user_id"], "admin")
+        await self._set_admin_role(admin["user_id"], enabled=True)
 
         tournament = self._assert_status(
             await organizer["client"].post(
@@ -600,7 +608,10 @@ class PlatformTournamentVisibilityApiTests(PlatformIsolatedAsyncioTestCase):
         for response in (board, unchanged):
             with self.subTest(status=response.status_code):
                 self.assertEqual(response.headers["cache-control"], "private, no-cache")
-                self.assertEqual(response.headers["vary"], "Cookie, Accept-Encoding")
+                # CORS can add Origin to the application's Vary fields.
+                vary = {field.strip().lower() for field in response.headers["vary"].split(",")}
+                self.assertIn("cookie", vary)
+                self.assertIn("accept-encoding", vary)
 
         self._assert_status(
             await organizer["client"].delete(
@@ -688,7 +699,7 @@ class PlatformTournamentVisibilityApiTests(PlatformIsolatedAsyncioTestCase):
         member_board = await active_member["client"].get(board_path, params=board_params)
         self.assertEqual(member_board.status_code, 200)
         self.assertFalse(member_board.json()["bracket"]["capabilities"]["can_manage"])
-        await self._grant_role(active_member["user_id"], "admin")
+        await self._set_admin_role(active_member["user_id"], enabled=True)
         promoted_board = await active_member["client"].get(
             board_path,
             params=board_params,
@@ -697,6 +708,16 @@ class PlatformTournamentVisibilityApiTests(PlatformIsolatedAsyncioTestCase):
         self.assertEqual(promoted_board.status_code, 200)
         self.assertTrue(promoted_board.json()["bracket"]["capabilities"]["can_manage"])
         self.assertNotEqual(promoted_board.headers["etag"], member_board.headers["etag"])
+
+        await self._set_admin_role(active_member["user_id"], enabled=False)
+        demoted_board = await active_member["client"].get(
+            board_path,
+            params=board_params,
+            headers={"If-None-Match": promoted_board.headers["etag"]},
+        )
+        self.assertEqual(demoted_board.status_code, 200)
+        self.assertFalse(demoted_board.json()["bracket"]["capabilities"]["can_manage"])
+        self.assertNotEqual(demoted_board.headers["etag"], promoted_board.headers["etag"])
 
     async def test_invite_only_summary_requires_auth_and_scopes_roster_reads(self) -> None:
         organizer = await self._register_user("organizer")
@@ -943,7 +964,7 @@ class PlatformTournamentVisibilityApiTests(PlatformIsolatedAsyncioTestCase):
         organizer = await self._register_user("organizer")
         managed_player = await self._register_user("player")
         admin_user = await self._register_user("admin")
-        await self._grant_role(admin_user["user_id"], "admin")
+        await self._set_admin_role(admin_user["user_id"], enabled=True)
 
         tournament_payload = self._assert_status(
             await organizer["client"].post(

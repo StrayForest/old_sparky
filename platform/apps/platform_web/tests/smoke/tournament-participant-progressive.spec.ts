@@ -89,18 +89,19 @@ test.beforeAll(async () => {
       try {
         const slug = workspaceMatch[1] ?? publicTournamentSlug;
         const inviteCode = url.searchParams.get("invite_code");
+        const workspaceView = url.searchParams.get("workspace_view") ?? "bracket";
         workspaceRequests.push({
           slug,
           participantsLimit: Number(url.searchParams.get("participants_limit") ?? 25),
           participantsOffset: Number(url.searchParams.get("participants_offset") ?? 0),
-          workspaceView: url.searchParams.get("workspace_view") ?? "bracket",
+          workspaceView,
           includeCurrentUser: url.searchParams.get("include_current_user") !== "false"
         });
         if (slug === privateBearerSlug) {
           bearerWorkspaceRequests.push({
             slug,
             inviteCode,
-            workspaceView: url.searchParams.get("workspace_view") ?? "bracket"
+            workspaceView
           });
           const activePrivateMember = request.headers.cookie?.includes(privateBearerActiveCookie) ?? false;
           const bearerStatus = privateBearerStatus(inviteCode, activePrivateMember);
@@ -119,6 +120,7 @@ test.beforeAll(async () => {
         }
         respondJson(response, 200, workspacePayload(
           slug,
+          workspaceView,
           hasTestCookie,
           url.searchParams.get("include_current_user") !== "false",
           inviteCode,
@@ -785,6 +787,7 @@ function safeBearerStatusSnapshot() {
 
 function workspacePayload(
   slug: string,
+  workspaceView: string,
   authenticated: boolean,
   includeCurrentUser: boolean,
   inviteCode: string | null = null,
@@ -827,6 +830,8 @@ function workspacePayload(
     allowed_ranks: ["r1", "r2"],
     invite_code: isPrivateBearer && !activePrivateMember ? privateBearerCode : null
   };
+  // Detail uses a nonempty team list to lock registration. Only the board needs team summaries.
+  const isBoard = workspaceView === "bracket_board";
   const bracket = isPrivateWorkspaceVisible ? {
     tournament_id: `t_${slug}`,
     tournament_status: "in_progress",
@@ -838,18 +843,18 @@ function workspacePayload(
       can_schedule_matches: false,
       can_report_matches: false
     },
-    teams: [
+    teams: isBoard ? [
       { id: "1", name: "Alpha", seed: 1, starter_strength: 1000, members: [] },
       { id: "2", name: "Beta", seed: 2, starter_strength: 975, members: [] }
-    ],
+    ] : [],
     matches: [{
       id: `m_${slug}`,
       round_number: 1,
       match_order: 1,
-      team_a_id: "1",
-      team_b_id: "2",
-      home_label: "Team 1",
-      away_label: "Team 2",
+      team_a_id: isBoard ? "1" : null,
+      team_b_id: isBoard ? "2" : null,
+      home_label: isBoard ? "Team 1" : "Alpha",
+      away_label: isBoard ? "Team 2" : "Beta",
       score_a: null,
       score_b: null,
       winner_team_id: null,
