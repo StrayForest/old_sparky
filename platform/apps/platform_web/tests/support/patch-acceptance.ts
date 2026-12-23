@@ -100,16 +100,39 @@ function removeKnownNames(value: string, labels: string[]): string {
   return result;
 }
 
-function hasSubstantiveEnglish(value: string, labels: string[]): boolean {
-  const remaining = removeKnownNames(value, labels)
+// Only standalone HTTPS links with a DNS name and unambiguous URL characters
+// can be copied verbatim. Keep punctuation, markup and surrounding words visible.
+const SOURCE_LINK = /^https:\/\/(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}(?:[/?#](?:[a-z0-9._~/?&=+#-]|%[\da-f]{2})*)?$/i;
+
+function sourceLinkCounts(source: string): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const token of source.split(/\s+/u)) {
+    if (!SOURCE_LINK.test(token) || token.indexOf("#") !== token.lastIndexOf("#")) continue;
+    const url = URL.parse(token);
+    if (!url || url.hostname.length > 253) continue;
+    counts.set(token, (counts.get(token) ?? 0) + 1);
+  }
+  return counts;
+}
+
+function hasSubstantiveEnglish(value: string, labels: string[], links: Map<string, number>): boolean {
+  const hasRussian = /[А-Яа-яЁё]/u.test(value);
+  const prose = hasRussian ? value.replace(/\S+/gu, (token) => {
+    const count = links.get(token);
+    if (!count) return token;
+    links.set(token, count - 1);
+    return " ";
+  }) : value;
+  if (/https?:/iu.test(prose)) return true;
+  const remaining = removeKnownNames(prose, labels)
     .replace(/\b(?:tier\s*)?t[1-4]\b/giu, " ")
     .replace(/[+-]?\d+(?:[.,]\d+)?\s*%?/gu, " ")
     .replace(/\b(?:m\/s|ms|sec(?:ond)?s?|mins?|minutes?|hours?|hp|dps)\b/giu, " ")
     .replace(/[^\p{L}]+/gu, " ");
-  const latinWords = remaining.match(/[A-Za-z]{3,}/gu) || [];
-  if (latinWords.length === 0) return false;
-  if (!/[А-Яа-яЁё]/u.test(value)) return true;
-  return MIXED_ENGLISH_PATCH_WORD.test(remaining);
+  const hasLatinWord = /[A-Za-z]{3,}/u.test(remaining);
+  if (!hasRussian) return hasLatinWord;
+  // A copied URL must not hide a separate short word such as "to" or "by".
+  return (hasLatinWord || prose !== value) && MIXED_ENGLISH_PATCH_WORD.test(remaining);
 }
 
 function normalizedHeroReferenceName(value: string): string {
@@ -242,6 +265,7 @@ export function patchAcceptanceIssues(patch: PlatformPatchDetail): PatchAcceptan
   const changes = rows.map(({ change }) => change);
   const labels = identityLabels(patch);
   const source = patch.content || "";
+  const links = sourceLinkCounts(source);
   const issues = new Set<PatchAcceptanceIssue>();
 
   for (const row of rows) {
@@ -251,7 +275,7 @@ export function patchAcceptanceIssues(patch: PlatformPatchDetail): PatchAcceptan
     if (isDetachedOwnerOrHeader(row, trimmed, labels)) issues.add("detached_owner_or_header");
     // Canonical names, recognized abbreviations/units and numeric-only rows
     // may remain English; substantive Latin prose must be localized.
-    if (hasSubstantiveEnglish(trimmed, labels)) issues.add("untranslated_change");
+    if (hasSubstantiveEnglish(trimmed, labels, links)) issues.add("untranslated_change");
     if (/(?:\d+(?:[.,]\d+)?)\s*%{2,}/u.test(change)) issues.add("duplicated_percent");
     if (inventedPercentSpeedUnit(row, source)) {
       issues.add("invented_percent_speed_unit");

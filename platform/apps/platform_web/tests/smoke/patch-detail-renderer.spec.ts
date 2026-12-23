@@ -153,6 +153,55 @@ test("four parsed patch DTOs render correct hero and ability ownership at mobile
     canonical_entity_names: ["Charged Shot", "Split Shot", "Rain of Arrows", "Superior Duration"],
   };
   expect(patchAcceptanceIssues(referencedCanonicalEntities)).toEqual([]);
+  const musicLink = "https://music.example.to/holiday";
+  const musicSource = `Holiday music is available at ${musicLink} this winter.`;
+  const musicChange = `Праздничная музыка доступна по ссылке ${musicLink} этой зимой.`;
+  const musicPatch = acceptanceDetail(musicSource, [musicChange]);
+  // The API and the fixture are checked independently, even if a DTO is reused.
+  expect(patchAcceptanceIssues(musicPatch)).toEqual([]);
+  expect(patchAcceptanceIssues(musicPatch)).toEqual([]);
+  const withQuery = "https://music.example.org/listen?from=game%20client#now";
+  const maxHost = ["a".repeat(63), "b".repeat(63), "c".repeat(63), "d".repeat(61)].join(".");
+  expect(maxHost).toHaveLength(253);
+  for (const link of [withQuery, `https://${maxHost}/holiday`]) {
+    expect(patchAcceptanceIssues(acceptanceDetail(`Listen at ${link}`, [`Слушайте ${link}`]))).toEqual([]);
+  }
+  for (const change of [
+    `Слушайте now ${musicLink}`,
+    `Слушайте ${musicLink} (from Steam)`,
+    `Слушайте to ${musicLink}`,
+    `Listen online ${musicLink}`,
+    musicLink,
+    `Слушайте ${musicLink},damage`,
+    "Слушайте https://other.example.org/album",
+    `Слушайте ${musicLink}?track=1`,
+    `Слушайте ${musicLink}#track`,
+    `Слушайте ${musicLink} ${musicLink}`,
+  ]) {
+    expect(patchAcceptanceIssues(acceptanceDetail(musicSource, [change]))).toContain("untranslated_change");
+  }
+  for (const invalid of [
+    "http://music.example.to/holiday",
+    "https:/music.example.org/holiday",
+    `https://${maxHost}d/holiday`,
+    `https://${maxHost}dd/holiday`,
+    "https://bad..example.to/holiday",
+    "https://user@music.example.to/holiday",
+    "https://music.example.to/%zz",
+    "https://music.example.to/holiday#now#later",
+    "https://music.example.to/holiday,now",
+  ]) {
+    expect(patchAcceptanceIssues(acceptanceDetail(`Listen ${invalid}`, [`Слушайте ${invalid}`])))
+      .toContain("untranslated_change");
+  }
+  expect(patchAcceptanceIssues(acceptanceDetail(`${musicSource} ${musicLink}`, [musicChange, musicChange])))
+    .toEqual([]);
+  expect(patchAcceptanceIssues(acceptanceDetail(musicSource, [musicChange, musicChange])))
+    .toContain("untranslated_change");
+  expect(patchAcceptanceIssues(acceptanceDetail(`${musicLink}/full`, [musicChange])))
+    .toContain("untranslated_change");
+  expect(patchAcceptanceIssues(acceptanceDetail(musicSource, [`General: [url] Слушайте ${musicLink} [/url] 50%%`])))
+    .toEqual(expect.arrayContaining(["steam_markup", "detached_owner_or_header", "duplicated_percent"]));
   const nestedDoormanChange = (
     changes: string[],
     changeReferences?: PlatformPatchSection["change_references"],

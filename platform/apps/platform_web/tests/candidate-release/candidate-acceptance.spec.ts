@@ -3891,7 +3891,13 @@ test("candidate:anonymous-public-routes", async ({ browser }, testInfo) => {
   await withCandidatePublicPageNavigation(page, "tournament_link_click", async () => {
     await tournamentNavigationLink.focus();
     await expect(tournamentNavigationLink).toBeFocused();
+    // The earlier context drain precedes image settlement and focus. Keep any
+    // later RSC requests inside this action until they reach a terminal event.
+    await settleCandidatePendingRscFetchesBeforeNavigation(page, true, "tournament_list_navigation");
+    assertCandidateTournamentListRscHealthy(evidence);
+    await expect(tournamentNavigationLink).toBeFocused();
     await page.keyboard.press("Enter");
+    assertCandidateTournamentListRscHealthy(evidence);
     await expect(page).toHaveURL(/\/tournaments$/u);
     await expect(card).toBeVisible();
     await expect.poll(async () => card.evaluate((node) => {

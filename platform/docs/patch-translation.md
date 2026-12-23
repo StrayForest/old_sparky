@@ -2,7 +2,7 @@
 
 - Status: Active / DB-first implementation deployed
 - Owner: Platform maintainers
-- Last reviewed: 2026-12-15
+- Last reviewed: 2026-12-23
 
 This document owns the contract for automatic Russian translation of Deadlock patch-note changes.
 
@@ -426,6 +426,14 @@ four-patch production set is historical evidence, not the current live selector.
 For live content diagnostics, compare the dynamically selected four current
 home patches and their Russian detail DTOs. A parser-cache repair is a separate
 operation that requires an explicit ID list.
+
+Candidate and live QA check the prose in Russian change rows separately from
+standalone HTTPS links. Only a whitespace-delimited link with a valid DNS host
+and URL syntax may be excluded from the English-word check. Each occurrence
+must match a complete link verbatim in the English source. New, changed,
+malformed or excess links fail acceptance. Link labels and surrounding words
+remain subject to translation checks. Rendering, ownership, Steam markup and
+numeric checks always use the full change text.
 
 Live current-four content diagnostics do not trigger cache repair or choose
 repair IDs. The post-deploy current-four warm-up uses the current cached home
