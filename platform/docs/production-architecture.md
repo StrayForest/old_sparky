@@ -233,7 +233,9 @@ remain revision-guarded. An unavailable pipeline falls back to the database
 for access and retains the initial profile cache check.
 
 After authorization, even a cache hit requires a PostgreSQL lookup for
-the requested member's frozen fields and yes vote. The published or locked
+the requested member's frozen fields and yes vote. The API reuses the
+SQLAlchemy statement, binding the tournament ID and the same player ID
+for the snapshot key and vote on every read. The published or locked
 assignment identifies the source Ready Check. Before publication the lookup
 uses the latest round. The API overlays only the [tournament card](product-reference.md#tournament-contract)
 fields on the outgoing response. Shared profile bytes stay live and never

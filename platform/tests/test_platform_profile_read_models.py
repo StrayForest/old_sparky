@@ -13,6 +13,7 @@ from starlette.requests import Request
 
 from apps.platform_api.app.api.routes import tournaments as tournament_routes
 from apps.platform_api.app.services import (
+    deadlock_ready_profiles,
     profile_read_models,
     tournament_profile_access,
 )
@@ -604,6 +605,27 @@ class ProfileReadModelTests(PlatformIsolatedAsyncioTestCase):
         next_statement, next_parameters = session.execute.await_args.args
         self.assertIs(next_statement, statement)
         self.assertEqual(next_parameters, {"profile_user_id": "user-2"})
+
+        # A warm card still reads this tournament's current gameplay. The JSON
+        # key and the yes-vote filter must always refer to the same player.
+        frozen = {"rank": "Phantom"}
+        session.scalar = AsyncMock(side_effect=[frozen, None, None])
+        for tournament_id, user_id, expected in (
+            ("cup-1", "user-1", frozen),
+            ("cup-1", "user-1", None),
+            ("cup-2", "user-2", None),
+        ):
+            result = await deadlock_ready_profiles.load_ready_user_profile(
+                session, tournament_id=tournament_id, user_id=user_id
+            )
+            self.assertIs(result, expected)
+            query, bindings = session.scalar.await_args.args
+            self.assertIs(query, session.scalar.await_args_list[0].args[0])
+            self.assertEqual(
+                bindings,
+                {"tournament_id": tournament_id, "snapshot_key": user_id, "user_id": user_id},
+            )
+        self.assertEqual(session.scalar.await_count, 3)
 
     async def test_auth_avatar_projection_selects_one_ready_variant_without_json_aggregate(self) -> None:
         row = _Row(

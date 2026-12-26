@@ -2,7 +2,7 @@
 
 - Status: Active how-to and reference
 - Owner: Production operator
-- Last reviewed: 2026-12-23
+- Last reviewed: 2026-12-26
 
 ## Runtime checks
 
@@ -209,6 +209,10 @@ only in an authorized window; require its documented `COMPLETE_METADATA`
 receipt criteria. Counters, names and totals do not prove ownership or permit
 cleanup; obtain separate owner/lease and dependency evidence first. It has no
 backup, retention, service, or deployment effects.
+
+For the production tournament profile, compare client attempts with
+[tagged timing blocks](performance-external-load-safety.md#tournament-lifecycle-timing-blocks)
+in the existing API journal. Check coverage before attributing elapsed time.
 
 ### Live production external load
 

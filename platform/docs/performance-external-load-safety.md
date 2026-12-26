@@ -2,7 +2,7 @@
 
 - Status: Active reference
 - Owner: Platform performance
-- Last reviewed: 2026-12-22
+- Last reviewed: 2026-12-26
 
 ## Tournament lifecycle host contract
 
@@ -112,6 +112,55 @@ Partial recovery cannot satisfy this full-run check.
 Require successful private export removal and SSH teardown as well. A
 missing, failed or mismatched receipt invalidates the run even when the
 client finished. Keep the failed outcome after recovery.
+
+### Tournament lifecycle timing blocks
+
+For an [authorized external run](#tournament-lifecycle-host-contract),
+compare the client attempt count and wall times with the matching private
+`deadlock-api` journal window. Parse only numeric fields in the JSON
+`platform.performance` messages beginning with `request_perf `. Keep raw
+lines and identifiers on the host. The public observer summary omits these
+additional fields.
+
+With request logging enabled, one exact `X-Platform-QA-Phase` from the
+[tournament profile](../performance/profiles/tournament-lifecycle-10k-v1.json)
+marks a request for timing. The caller supplies the marker. It grants no
+access and proves no run identity. A selected tagged row has `timing_*`
+fields. Every 16th completion per process also carries `block_*` sums when
+that block contains tagged requests. The sums include unlogged successes
+and apply only to `block_qa_count` tagged requests among `block_count=16`.
+The last row can belong to another phase or unrelated traffic.
+
+1. Select whole blocks by completion time. `block_span_ms` measures first
+   through last completion. Exclude blocks extending before the window.
+   Check the interval and process-local completion counters for gaps or
+   restarts. Allow up to 15 pending completions per worker at the end.
+   Compare the sum of `block_qa_count` with actual client attempts. Report
+   any mismatch, dropped rows or ambiguous coverage alongside the result.
+2. Divide summed costs by summed counts. Use individual `timing_*` rows
+   separately for phase diagnostics and report their coverage. Never add
+   those rows to block totals or derive percentiles from block averages.
+3. Use the same suffix definitions for both populations. Durations are
+   elapsed milliseconds including scheduling. Counts include failed calls.
+
+| Suffix | Boundary |
+| --- | --- |
+| `api_ms`, `body_ms`, `body_count` | Middleware start to application exit including teardown, and to successful final ASGI body send respectively. Divide body time only by completed sends. |
+| `sql_ms`, `sql_count`, `sql_errors` | Cursor execution through success or SQLAlchemy execution error. Legacy unprefixed SQL metrics still count successes. |
+| `acquire_ms`, `acquire_count`, `acquire_errors` | Asyncpg pool acquisition including implicit checkouts, queueing, connection setup and pre-ping. Legacy `pool_checkout_wait_ms` covers explicit session acquisition. Neither isolates queue wait. |
+| `redis_ms`, `redis_count`, `redis_errors`, `pipeline_count` | Awaited application Redis client commands and batches, including client pool, retries and decode. A pipeline execution counts once. Errors count raised calls. |
+| `hold_ms`, `hold_count`, `workspace_serialization_ms`, `response_bytes` | Checkout to checkin, workspace model construction where instrumented, and ASGI body bytes. These spans can overlap SQL and other work. |
+
+`io_union_ms` counts time with at least one cursor, acquisition or Redis
+call in progress once per request. With `open_spans=0`, subtract the union
+from the three summed durations to measure repeated time due to overlap.
+Otherwise the union includes unfinished spans clipped at exit and the
+individual durations omit those calls. Exclude incomplete observations from
+overlap analysis. Late completions cannot amend a block.
+
+`api_ms - io_union_ms` includes admission, lifecycle work, scheduling,
+commit and rollback outside cursors, unmeasured serialization, HTTP response
+handling and other I/O. It cannot identify CPU time or a single bottleneck.
 
 ## Runtime deadlines and kill boundary
 
@@ -455,10 +504,13 @@ goodput/response-byte metrics plus the existing system sampler and diagnostic
 
 When API request-performance logging is enabled, `request_perf` retains its
 existing slow, error and diagnostic triggers and also emits every sixteenth
-completed HTTP request per API process. Each retained row identifies only its
-selection reason, process-local completion count and interval. These rows form
-a trigger-selected diagnostic sample: their pool quantiles describe logged
-rows only and never replace or claim the full-population HTTP client metrics.
+completed HTTP request per API process. Each retained row records its
+selection reason, process-local completion count and interval. Pool
+quantiles describe logged rows only. For the production tournament profile,
+[numeric timing blocks](#tournament-lifecycle-timing-blocks)
+cover tagged completions in each emitted interval without additional rows.
+Use those sums only for local diagnosis. Keep client latency and acceptance
+based on the complete HTTP population.
 
 The `/users/me` supplemental account read-model contributes low-cardinality
 Redis GET, awaited builder wall-time, and Redis write wall-time events to the

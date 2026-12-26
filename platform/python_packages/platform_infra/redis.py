@@ -1,13 +1,34 @@
 from __future__ import annotations
 
 import asyncio
+from typing import Any
 
 from redis.asyncio import Redis
-from redis.asyncio import from_url
+from redis.asyncio.client import Pipeline
 
 from python_packages.platform_infra.config import get_settings
+from python_packages.platform_infra.performance import measure_request_dependency
 
 
+class _RequestPipeline(Pipeline):
+    async def execute(self, raise_on_error: bool = True) -> list[Any]:
+        # Queueing individual commands is local. Time one awaited batch.
+        with measure_request_dependency("pipeline"):
+            return await super().execute(raise_on_error=raise_on_error)
+
+
+class _RequestRedis(Redis):
+    async def execute_command(self, *args: Any, **options: Any) -> Any:
+        with measure_request_dependency("redis"):
+            return await super().execute_command(*args, **options)
+
+    def pipeline(self, transaction: bool = True, shard_hint: str | None = None) -> Pipeline:
+        return _RequestPipeline(
+            self.connection_pool, self.response_callbacks, transaction, shard_hint
+        )
+
+
+from_url = _RequestRedis.from_url
 _shared_clients: dict[bool, tuple[asyncio.AbstractEventLoop, Redis]] = {}
 
 

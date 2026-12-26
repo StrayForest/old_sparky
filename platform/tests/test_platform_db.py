@@ -5,6 +5,8 @@ import os
 import unittest
 from unittest.mock import AsyncMock, Mock, patch, sentinel
 
+from sqlalchemy.pool import AsyncAdaptedQueuePool
+
 from python_packages.platform_infra import db
 from tests.platform_async_case import PlatformIsolatedAsyncioTestCase
 
@@ -49,6 +51,7 @@ class PlatformDatabaseConfigurationTests(unittest.TestCase):
             create_engine.assert_called_once_with(
                 settings.platform_database_url,
                 future=True,
+                poolclass=db.RequestTimingPool,
                 pool_pre_ping=True,
                 pool_size=3,
                 max_overflow=1,
@@ -58,6 +61,8 @@ class PlatformDatabaseConfigurationTests(unittest.TestCase):
                     "server_settings": {"application_name": "oldsparky-api"}
                 },
             )
+            self.assertTrue(issubclass(db.RequestTimingPool, AsyncAdaptedQueuePool))
+            self.assertIsNot(db.RequestTimingPool, AsyncAdaptedQueuePool)
             install_query_metrics.assert_called_once_with(sentinel.sync_engine)
             create_session_factory.assert_called_once_with(
                 engine,

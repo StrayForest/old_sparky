@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 import logging
 import re
 from time import perf_counter
-from typing import Any, Iterator
+from typing import Any, Iterator, Literal
 from uuid import uuid4
 
 from sqlalchemy import event
@@ -26,6 +26,17 @@ QA_PHASE_RE = re.compile(
     r"auto|assignment|post|teammate|opponent|bracket|mixed|tournament|"
     r"completed|match|initial)_[a-z0-9_]{1,63}$"
 )
+# The external tournament profile is a closed diagnostic cohort. Never use a
+# caller-supplied phase as a counter key, a logging trigger or proof of origin.
+_LIFECYCLE_PHASES = frozenset({
+    "registration_join", "registration_close", "ready_start", "ready_deadline",
+    "ready_vote", "ready_close", "captain_start", "assignment_queue",
+    "assignment_poll", "assignment_publish", "assignment_lock", "roster_detail",
+    "initial_bracket", "initial_conditional", "teammate_profile", "opponent_profile",
+    "tournament_start", "completed_workspace",
+    *(f"{operation}_round_{number}" for operation in ("score", "graph", "conditional")
+      for number in range(1, 7)),
+})
 WORKSPACE_PERF_KEYS = (
     "workspace_auth_ms",
     "workspace_conditional_preflight_ms",
@@ -49,6 +60,86 @@ AUTH_BOOTSTRAP_PERF_KEYS = (
 _AUTH_BOOTSTRAP_STAGE_NAMES = frozenset(
     key.removesuffix("_ms") for key in AUTH_BOOTSTRAP_PERF_KEYS
 )
+
+
+@dataclass(slots=True)
+class _DependencyCost:
+    seconds: float = 0.0
+    count: int = 0
+    errors: int = 0
+
+
+@dataclass(slots=True)
+class _LifecycleTiming:
+    sql: _DependencyCost = field(default_factory=_DependencyCost)
+    acquire: _DependencyCost = field(default_factory=_DependencyCost)
+    redis: _DependencyCost = field(default_factory=_DependencyCost)
+    pipeline_count: int = 0
+    body_sent_at: float | None = None
+    open_spans: int = 0
+    union_started_at: float = 0.0
+    union_seconds: float = 0.0
+    closed: bool = False
+
+    def begin(self, now: float) -> None:
+        # Concurrent awaits share the request's ContextVar value. Only the
+        # outer edges advance the union, even if spans end out of order.
+        if self.open_spans == 0:
+            self.union_started_at = now
+        self.open_spans += 1
+
+    def end(
+        self, cost: _DependencyCost, started_at: float, now: float, failed: bool,
+    ) -> None:
+        if self.closed:
+            return
+        cost.seconds += now - started_at
+        cost.count += 1
+        cost.errors += int(failed)
+        self.open_spans -= 1
+        if self.open_spans == 0:
+            self.union_seconds += now - self.union_started_at
+
+    def snapshot(self, metrics: RequestPerformanceMetrics, now: float) -> dict[str, int | float]:
+        # Detached tasks can retain a copy of the context. Clip outstanding
+        # work at request end and keep late completions out of all blocks.
+        self.closed = True
+        if self.open_spans:
+            self.union_seconds += now - self.union_started_at
+        return {
+            "api_ms": (now - metrics.started_at) * 1000,
+            "body_ms": (
+                (self.body_sent_at - metrics.started_at) * 1000
+                if self.body_sent_at is not None else 0.0
+            ),
+            "body_count": int(self.body_sent_at is not None),
+            "sql_ms": self.sql.seconds * 1000,
+            "sql_count": self.sql.count,
+            "sql_errors": self.sql.errors,
+            "acquire_ms": self.acquire.seconds * 1000,
+            "acquire_count": self.acquire.count,
+            "acquire_errors": self.acquire.errors,
+            "hold_ms": metrics.pool_connection_hold_seconds * 1000,
+            "hold_count": metrics.pool_connection_hold_count,
+            "redis_ms": self.redis.seconds * 1000,
+            "redis_count": self.redis.count,
+            "redis_errors": self.redis.errors,
+            "pipeline_count": self.pipeline_count,
+            "io_union_ms": self.union_seconds * 1000,
+            "open_spans": self.open_spans,
+            "workspace_serialization_ms": metrics.workspace_stage_seconds.get(
+                "workspace_serialization", 0.0
+            ) * 1000,
+            "response_bytes": metrics.response_bytes,
+        }
+
+
+def _timing_fields(prefix: str, values: dict[str, int | float]) -> str:
+    return "".join(
+        f" {prefix}_{name}={value:.3f}" if name.endswith("_ms")
+        else f" {prefix}_{name}={value}"
+        for name, value in values.items()
+    )
 
 
 @dataclass(slots=True)
@@ -103,6 +194,7 @@ class RequestPerformanceMetrics:
     diagnostic_activation: str | None = None
     diagnostic_request_perf_capture: bool = False
     diagnostic_plan_bound: bool = False
+    lifecycle_timing: _LifecycleTiming | None = None
 
 
 _current_metrics: ContextVar[RequestPerformanceMetrics | None] = ContextVar(
@@ -110,6 +202,26 @@ _current_metrics: ContextVar[RequestPerformanceMetrics | None] = ContextVar(
     default=None,
 )
 _instrumented_engine_ids: set[int] = set()
+
+
+@contextmanager
+def measure_request_dependency(kind: Literal["acquire", "redis", "pipeline"]) -> Iterator[None]:
+    metrics = _current_metrics.get()
+    timing = metrics.lifecycle_timing if metrics is not None else None
+    if timing is None or timing.closed:
+        yield
+        return
+    started_at = perf_counter()
+    timing.begin(started_at)
+    failed = True
+    try:
+        yield
+        failed = False
+    finally:
+        if kind == "pipeline" and not timing.closed:
+            timing.pipeline_count += 1
+        cost = timing.acquire if kind == "acquire" else timing.redis
+        timing.end(cost, started_at, perf_counter(), failed)
 
 
 def install_sqlalchemy_query_metrics(sync_engine: Any) -> None:
@@ -127,7 +239,13 @@ def install_sqlalchemy_query_metrics(sync_engine: Any) -> None:
         context: Any,
         executemany: bool,
     ) -> None:
-        context._platform_query_started_at = perf_counter()
+        started_at = perf_counter()
+        context._platform_query_started_at = started_at
+        metrics = _current_metrics.get()
+        if metrics is not None and metrics.lifecycle_timing is not None:
+            timing = metrics.lifecycle_timing
+            if not timing.closed:
+                timing.begin(started_at)
 
     @event.listens_for(sync_engine, "after_cursor_execute")
     def after_cursor_execute(
@@ -138,13 +256,28 @@ def install_sqlalchemy_query_metrics(sync_engine: Any) -> None:
         context: Any,
         executemany: bool,
     ) -> None:
+        finish_query(context, failed=False)
+
+    @event.listens_for(sync_engine, "handle_error")
+    def handle_error(exception_context: Any) -> None:
+        # Connect/pre-ping failures can arrive without a cursor execution.
+        finish_query(exception_context.execution_context, failed=True)
+
+    def finish_query(context: Any, *, failed: bool) -> None:
         started_at = getattr(context, "_platform_query_started_at", None)
         if started_at is None:
             return
+        context._platform_query_started_at = None
         metrics = _current_metrics.get()
         if metrics is None:
             return
-        elapsed = perf_counter() - started_at
+        now = perf_counter()
+        if metrics.lifecycle_timing is not None:
+            timing = metrics.lifecycle_timing
+            timing.end(timing.sql, started_at, now, failed)
+        if failed:
+            return
+        elapsed = now - started_at
         metrics.sql_query_count += 1
         metrics.sql_time_seconds += elapsed
         metrics.max_sql_time_seconds = max(metrics.max_sql_time_seconds, elapsed)
@@ -172,13 +305,25 @@ def install_sqlalchemy_query_metrics(sync_engine: Any) -> None:
         record_pool_connection_hold(perf_counter() - started_at)
 
 
-def qa_phase_from_scope(scope: dict[str, Any]) -> str | None:
+def _request_phase(scope: dict[str, Any]) -> tuple[str | None, bool]:
+    phase = None
+    lifecycle = False
+    seen = False
     for raw_name, raw_value in scope.get("headers") or []:
         if raw_name.lower() != b"x-platform-qa-phase":
             continue
+        if seen:
+            return phase, False
+        seen = True
         value = raw_value.decode("ascii", errors="ignore").lower()
-        return value if QA_PHASE_RE.fullmatch(value) else None
-    return None
+        lifecycle = value in _LIFECYCLE_PHASES and raw_value == value.encode("ascii")
+        if lifecycle or QA_PHASE_RE.fullmatch(value):
+            phase = value
+    return phase, lifecycle
+
+
+def qa_phase_from_scope(scope: dict[str, Any]) -> str | None:
+    return _request_phase(scope)[0]
 
 
 def _header_from_scope(scope: dict[str, Any], name: bytes) -> str | None:
@@ -502,6 +647,9 @@ class RequestPerformanceMiddleware:
         # successful fast requests are sampled without consulting identity,
         # route, or request headers.
         self._completed_request_count = 0
+        self._block_started_at = 0.0
+        self._block_qa_count = 0
+        self._block_totals: dict[str, int | float] = {}
         self._diagnostic_capture_run_id: str | None = None
         self._diagnostic_capture_rows = 0
         self._diagnostic_capture_truncated = False
@@ -557,10 +705,11 @@ class RequestPerformanceMiddleware:
             # The SSR request ID is sufficient for the private exact join;
             # avoid adding client fingerprints or edge correlation tokens.
             cf_ray = None
+        qa_phase, lifecycle = _request_phase(scope)
         token = start_request_metrics(
             method=str(scope.get("method") or "GET"),
             path=str(scope.get("path") or ""),
-            qa_phase=qa_phase_from_scope(scope),
+            qa_phase=qa_phase,
             request_id=request_id,
             cf_ray=cf_ray,
             client_fingerprint=(
@@ -574,6 +723,8 @@ class RequestPerformanceMiddleware:
         if metrics is not None:
             metrics.diagnostic_request_perf_capture = diagnostic_capture_slot
             metrics.diagnostic_plan_bound = request_perf_plan is not None
+            if lifecycle and settings.platform_perf_log_enabled:
+                metrics.lifecycle_timing = _LifecycleTiming()
         status_code = 500
 
         async def send_wrapper(message: dict[str, Any]) -> None:
@@ -593,6 +744,13 @@ class RequestPerformanceMiddleware:
             elif message["type"] == "http.response.body" and metrics is not None:
                 metrics.response_bytes += len(message.get("body") or b"")
             await send(message)
+            if (
+                metrics is not None
+                and metrics.lifecycle_timing is not None
+                and message["type"] == "http.response.body"
+                and not message.get("more_body", False)
+            ):
+                metrics.lifecycle_timing.body_sent_at = perf_counter()
 
         try:
             await self.app(scope, receive, send_wrapper)
@@ -602,6 +760,33 @@ class RequestPerformanceMiddleware:
             if finished_metrics is not None:
                 self._log_if_slow(scope, finished_metrics, status_code)
 
+    def _timing_suffix(
+        self, metrics: RequestPerformanceMetrics, now: float, *, selected: bool,
+    ) -> str:
+        # Count every completion, including unlogged successes. A block can
+        # end on an unrelated request and must never inherit its phase.
+        index = (self._completed_request_count - 1) % REQUEST_PERF_SAMPLE_INTERVAL
+        if index == 0:
+            self._block_started_at = now
+        suffix = ""
+        if metrics.lifecycle_timing is not None:
+            values = metrics.lifecycle_timing.snapshot(metrics, now)
+            self._block_qa_count += 1
+            for name, value in values.items():
+                self._block_totals[name] = self._block_totals.get(name, 0) + value
+            if selected:
+                suffix = _timing_fields("timing", values)
+        if index + 1 == REQUEST_PERF_SAMPLE_INTERVAL and self._block_qa_count:
+            suffix += (
+                f" block_count={REQUEST_PERF_SAMPLE_INTERVAL}"
+                f" block_span_ms={(now - self._block_started_at) * 1000:.3f}"
+                f" block_qa_count={self._block_qa_count}"
+                + _timing_fields("block", self._block_totals)
+            )
+            self._block_qa_count = 0
+            self._block_totals.clear()
+        return suffix
+
     def _log_if_slow(
         self,
         scope: dict[str, Any],
@@ -609,7 +794,8 @@ class RequestPerformanceMiddleware:
         status_code: int,
     ) -> None:
         settings = get_settings()
-        total_seconds = perf_counter() - metrics.started_at
+        now = perf_counter()
+        total_seconds = now - metrics.started_at
         total_ms = total_seconds * 1000
         sql_ms = metrics.sql_time_seconds * 1000
         route = scope.get("route")
@@ -674,6 +860,7 @@ class RequestPerformanceMiddleware:
             policy_triggered or interval_sampled
             or metrics.diagnostic_request_perf_capture
         )
+        timing_suffix = self._timing_suffix(metrics, now, selected=should_log)
         if not should_log:
             return
 
@@ -732,7 +919,7 @@ class RequestPerformanceMiddleware:
             "workspace_ready_check_ms=%.2f workspace_serialization_ms=%.2f "
             "workspace_etag_ms=%.2f "
             "response_bytes=%s qa_phase=%s "
-            "pool_wait_ms=%.2f cf_ray=%s client=%s "
+            "pool_wait_ms=%.2f cf_ray=%s client=%s%s "
             "request_perf_selection=%s request_perf_completion_count=%s "
             "request_perf_sample_interval=%s%s%s",
             metrics.request_id,
@@ -818,6 +1005,7 @@ class RequestPerformanceMiddleware:
             metrics.pool_checkout_wait_seconds * 1000,
             metrics.cf_ray or "-",
             metrics.client_fingerprint or "-",
+            timing_suffix,
             selection_reason,
             completion_count,
             REQUEST_PERF_SAMPLE_INTERVAL,

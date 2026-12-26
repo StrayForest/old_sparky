@@ -6,7 +6,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
 
-from sqlalchemy import Select, exists, func, select, update
+from sqlalchemy import JSON, ColumnElement, Select, String, bindparam, exists, func, select, update
 from sqlalchemy.dialects.postgresql import aggregate_order_by
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -130,7 +130,9 @@ async def freeze_ready_profiles(
         cache[tournament.id, frozen_id] = snapshot
 
 
-def _snapshot_query(tournament_id: str, column: Any, round_id: int | None = None) -> Select:
+def _snapshot_query(
+    tournament_id: str | ColumnElement[str], column: Any, round_id: int | None = None
+) -> Select:
     if round_id is not None:
         return select(column).where(
             TournamentDeadlockReadyRound.tournament_id == tournament_id,
@@ -178,6 +180,27 @@ async def load_ready_profile_snapshot(
     return snapshot
 
 
+def _ready_user_profile_statement() -> Select:
+    tournament_id = bindparam("tournament_id", type_=String(36))
+    # The JSONB key is text, while the vote's user_id is varchar.
+    snapshot_key = bindparam("snapshot_key", type_=JSON.JSONStrIndexType())
+    snapshot = TournamentDeadlockReadyRound.profile_snapshot[snapshot_key]
+    return _snapshot_query(tournament_id, snapshot).where(
+        exists(
+            select(1).where(
+                TournamentDeadlockReadyVote.round_id == TournamentDeadlockReadyRound.id,
+                TournamentDeadlockReadyVote.user_id == bindparam("user_id", type_=String(36)),
+                TournamentDeadlockReadyVote.choice == "yes",
+            )
+        )
+    )
+
+
+# Reuse the query structure only. Each authorized card read still checks the
+# current source round, vote and snapshot in PostgreSQL.
+_READY_USER_PROFILE_STATEMENT = _ready_user_profile_statement()
+
+
 async def load_ready_user_profile(
     db_session: AsyncSession,
     *,
@@ -186,14 +209,6 @@ async def load_ready_user_profile(
 ) -> dict[str, Any] | None:
     """Fetch one gameplay record. The caller still owns visibility and field selection."""
     return await db_session.scalar(
-        _snapshot_query(tournament_id, TournamentDeadlockReadyRound.profile_snapshot[user_id])
-        .where(
-            exists(
-                select(1).where(
-                    TournamentDeadlockReadyVote.round_id == TournamentDeadlockReadyRound.id,
-                    TournamentDeadlockReadyVote.user_id == user_id,
-                    TournamentDeadlockReadyVote.choice == "yes",
-                )
-            )
-        )
+        _READY_USER_PROFILE_STATEMENT,
+        {"tournament_id": tournament_id, "snapshot_key": user_id, "user_id": user_id},
     )

@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 from sqlalchemy.orm import DeclarativeBase, Session
+from sqlalchemy.pool import AsyncAdaptedQueuePool, PoolProxiedConnection
 from starlette.requests import Request
 
 from python_packages.platform_infra.config import (
@@ -27,6 +28,7 @@ from python_packages.platform_infra.config import (
 )
 from python_packages.platform_infra.performance import (
     install_sqlalchemy_query_metrics,
+    measure_request_dependency,
     record_ready_vote_checkout,
     record_pool_checkout_wait,
 )
@@ -79,6 +81,15 @@ def _sanitize_public_error_fields(
 _engine: AsyncEngine | None = None
 _session_factory: async_sessionmaker[AsyncSession] | None = None
 _engine_loop: asyncio.AbstractEventLoop | None = None
+
+
+class RequestTimingPool(AsyncAdaptedQueuePool):
+    """Time every asyncpg acquisition, including implicit session checkouts."""
+
+    def connect(self) -> PoolProxiedConnection:
+        with measure_request_dependency("acquire"):
+            return super().connect()
+
 
 _POSTGRES_APPLICATION_NAMES = {
     "api": "oldsparky-api",
@@ -195,6 +206,11 @@ def engine() -> AsyncEngine:
             pool_timeout=pool_timeout,
             pool_recycle=pool_recycle,
             connect_args=connect_args,
+            **(
+                {"poolclass": RequestTimingPool}
+                if not is_worker and settings.platform_database_url.startswith("postgresql+asyncpg://")
+                else {}
+            ),
         )
         try:
             _engine_loop = asyncio.get_running_loop()
