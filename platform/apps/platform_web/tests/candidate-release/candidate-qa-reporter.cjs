@@ -72,6 +72,8 @@ const TOURNAMENT_LIST_RSC_FAILURE_DIAGNOSTIC_KEYS = new Set([
   "project",
   "journey",
   "phase",
+  "first_link_start",
+  "first_link_failure",
   "category",
   "failure_count",
   "captured_drain_failure_count",
@@ -80,6 +82,7 @@ const TOURNAMENT_LIST_RSC_FAILURE_DIAGNOSTIC_KEYS = new Set([
   "policy_failure_count",
   "truncated",
 ]);
+const TOURNAMENT_LINK_PHASES = new Set(["focus", "activation", "destination", "unavailable"]);
 const TOURNAMENT_LIST_RSC_FAILURE_PHASES = new Set([
   "captured_drain_snapshot",
   "outside_captured_drain",
@@ -1731,6 +1734,9 @@ function safeTournamentListRscFailureDiagnostic(line, identity) {
     || payload.journey !== "candidate:anonymous-public-routes"
     || identity.id !== `${payload.journey}@${payload.project}`
     || !TOURNAMENT_LIST_RSC_FAILURE_PHASES.has(payload.phase)
+    || !TOURNAMENT_LINK_PHASES.has(payload.first_link_start)
+    || !TOURNAMENT_LINK_PHASES.has(payload.first_link_failure)
+    || (payload.failure_count === 0 && (payload.first_link_start !== "unavailable" || payload.first_link_failure !== "unavailable"))
     || !TOURNAMENT_LIST_RSC_FAILURE_CATEGORIES.has(payload.category)
     || !boundedCount(payload.failure_count, 512)
     || !boundedCount(payload.captured_drain_failure_count, 512)
@@ -1754,6 +1760,7 @@ function safeTournamentListRscFailureDiagnostic(line, identity) {
       && (payload.failure_count !== 0 || payload.expected_cancellation_count < 1))) return false;
   return `[candidate-tournament-list-rsc-failure-safe] journey=${identity.id}`
     + ` project=${payload.project} phase=${payload.phase} category=${payload.category}`
+    + ` first_link_start=${payload.first_link_start} first_link_failure=${payload.first_link_failure}`
     + ` failures=${payload.failure_count}`
     + ` captured_drain_failures=${payload.captured_drain_failure_count}`
     + ` outside_drain_failures=${payload.outside_drain_failure_count}`
@@ -2620,6 +2627,7 @@ class CandidateQaReporter {
         policyStateRemaining,
         POLICY_STATE_DIAGNOSTIC_MAX_BYTES,
         (line, eventIdentity) => {
+          if (!line.startsWith(POLICY_STATE_DIAGNOSTIC_PREFIX)) return false;
           let rejectionReason = "top_level";
           let attribution = null;
           const safeLine = safePolicyStateDiagnostic(line, eventIdentity, (reason, safeFields) => {

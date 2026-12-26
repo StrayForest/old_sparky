@@ -64,6 +64,8 @@ const required = [
 const candidateSourceFile = path.resolve(__dirname, "candidate-acceptance.spec.ts");
 const candidateAcceptanceSource = fs.readFileSync(candidateSourceFile, "utf8");
 const candidateReporterSource = fs.readFileSync(path.resolve(__dirname, "candidate-qa-reporter.cjs"), "utf8");
+const homeHydrationMarker = 'next-route-announcer[name="next-route-announcer"] #__next-route-announcer__[role="alert"]';
+const homeHydrationCheck = `await expect(page.locator('${homeHydrationMarker}')).toHaveCount(1);`;
 function candidateNavigationDrainContractFailure(source) {
   const parsed = typescript.createSourceFile(
     "candidate-acceptance.spec.ts",
@@ -549,6 +551,24 @@ function candidateNavigationDrainContractFailure(source) {
       && typescript.isStringLiteral(unwrap(call.arguments[1]))
       && unwrap(call.arguments[1]).text === "tournament_list_navigation");
   if (softLinkDrain.length !== 1) return "anonymous_tournament_link_click_prepare_missing";
+  const previousNavigation = anonymousNavigations.findLast(({ index }) => index < softLinkIndex);
+  if (!previousNavigation) return "anonymous_tournament_link_hydration_missing";
+  const hydrationChecks = anonymousStatements.slice(previousNavigation.index + 1, softLinkDrain[0].index)
+    .filter((statement) => {
+      if (!typescript.isExpressionStatement(statement) || !typescript.isAwaitExpression(statement.expression)) return false;
+      const matcher = unwrap(statement.expression.expression);
+      if (!typescript.isCallExpression(matcher) || !typescript.isPropertyAccessExpression(matcher.expression)
+        || matcher.expression.name.text !== "toHaveCount" || matcher.arguments.length !== 1
+        || !typescript.isNumericLiteral(matcher.arguments[0]) || matcher.arguments[0].text !== "1") return false;
+      const assertion = callNamed(matcher.expression.expression, "expect");
+      if (assertion?.arguments.length !== 1) return false;
+      const locator = unwrap(assertion.arguments[0]);
+      return typescript.isCallExpression(locator) && typescript.isPropertyAccessExpression(locator.expression)
+        && locator.expression.name.text === "locator" && isIdentifier(locator.expression.expression, "page")
+        && locator.arguments.length === 1 && typescript.isStringLiteral(locator.arguments[0])
+        && locator.arguments[0].text === homeHydrationMarker;
+    });
+  if (hydrationChecks.length !== 1) return "anonymous_tournament_link_hydration_missing";
   const preActivationHealthChecks = nestedCalls(anonymousStatements, "assertCandidateTournamentListRscHealthy")
     .filter(({ call, index }) => index > softLinkDrain[0].index
       && index < softLinkIndex
@@ -703,6 +723,7 @@ test("candidate:anonymous-public-routes", async ({ page }) => {
   assertCandidateTournamentListRscHealthy(evidence);
   await withCandidatePublicPageNavigation(page, "home_reset_navigation", () => page.goto("/"), () => settleCandidatePendingRscFetchesBeforeNavigation(page, true, "home_reset_navigation"));
   const hardReload = await withCandidatePublicPageNavigation(page, "tournament_hard_reload", () => page.reload(), () => settleCandidatePendingRscFetchesBeforeNavigation(page, true, "tournament_hard_reload"));
+  ${homeHydrationCheck}
   const tournamentNavigationLink = page.locator('header.site-header nav a[href="/tournaments"]');
   await expect(tournamentNavigationLink).toHaveCount(1);
   await expect(tournamentNavigationLink).toBeVisible();
@@ -759,6 +780,28 @@ const replaceAnonymousTestBody = (source, before, after) => {
   return `${source.slice(0, target)}${after}${source.slice(target + before.length)}`;
 };
 assert.equal(candidateNavigationDrainContractFailure(navigationDrainFixture), null);
+for (const replacement of [
+  "",
+  homeHydrationCheck.replace("await ", ""),
+  homeHydrationCheck.replace("page.locator", "mobilePage.locator"),
+  homeHydrationCheck.replace(homeHydrationMarker, "header.site-header"),
+  homeHydrationCheck.replace("toHaveCount(1)", "toHaveCount(0)"),
+  `if (false) { ${homeHydrationCheck} }`,
+]) {
+  assert.equal(
+    candidateNavigationDrainContractFailure(replaceAnonymousTestBody(navigationDrainFixture, homeHydrationCheck, replacement)),
+    "anonymous_tournament_link_hydration_missing",
+  );
+}
+assert.equal(
+  candidateNavigationDrainContractFailure(replaceAnonymousTestBody(
+    replaceAnonymousTestBody(navigationDrainFixture, homeHydrationCheck, ""),
+    'await withCandidatePublicPageNavigation(page, "tournament_link_click"',
+    `${homeHydrationCheck}\n  await withCandidatePublicPageNavigation(page, "tournament_link_click"`,
+  )),
+  "anonymous_tournament_link_hydration_missing",
+  "the client-only marker must precede the context drain",
+);
 assert.equal(
   candidateNavigationDrainContractFailure(replaceAnonymousTestBody(
     navigationDrainFixture,
@@ -1637,6 +1680,8 @@ const tournamentListRscFailurePayload = (overrides = {}) => ({
   project: "desktop-chromium",
   journey: "candidate:anonymous-public-routes",
   phase: "outside_captured_drain",
+  first_link_start: "activation",
+  first_link_failure: "destination",
   category: "unexpected_request_failure",
   failure_count: 1,
   captured_drain_failure_count: 0,
@@ -1657,6 +1702,9 @@ const invalidTournamentListRscFailureEvents = [
   { title: rscDrainTitle, chunk: tournamentListRscFailureLine(tournamentListRscFailurePayload({ journey: "candidate:user-workflow" })) },
   { title: rscDrainTitle, chunk: tournamentListRscFailureLine(tournamentListRscFailurePayload({ project: "private-project" })) },
   { title: rscDrainTitle, chunk: tournamentListRscFailureLine(tournamentListRscFailurePayload({ phase: "private-phase" })) },
+  { title: rscDrainTitle, chunk: tournamentListRscFailureLine(tournamentListRscFailurePayload({ first_link_start: "private-phase" })) },
+  { title: rscDrainTitle, chunk: tournamentListRscFailureLine(tournamentListRscFailurePayload({ first_link_failure: "private-phase" })) },
+  { title: rscDrainTitle, chunk: tournamentListRscFailureLine(tournamentListRscFailurePayload({ first_link_start: undefined })) },
   { title: rscDrainTitle, chunk: tournamentListRscFailureLine(tournamentListRscFailurePayload({ category: "private-category" })) },
   { title: rscDrainTitle, chunk: tournamentListRscFailureLine(tournamentListRscFailurePayload({ failure_count: 513 })) },
   { title: rscDrainTitle, chunk: tournamentListRscFailureLine(tournamentListRscFailurePayload({ outside_drain_failure_count: 0 })) },
@@ -1687,6 +1735,7 @@ assert.deepEqual(reporterOutput.split("\n")
   .filter((line) => line.startsWith("[candidate-tournament-list-rsc-failure-safe]")), [
   "[candidate-tournament-list-rsc-failure-safe] journey=candidate:anonymous-public-routes@desktop-chromium"
     + " project=desktop-chromium phase=outside_captured_drain category=unexpected_request_failure"
+    + " first_link_start=activation first_link_failure=destination"
     + " failures=1 captured_drain_failures=0 outside_drain_failures=1 expected_cancellations=1"
     + " policy_failures=1 truncated=false",
 ]);
@@ -2901,12 +2950,17 @@ const policyStateFailureReport = (title, status, events = [policyStateEvent(poli
   events,
 );
 const policyStateFailure = policyStateFailureReport(policyStateTitle, "failed", [
-  { title: policyStateTitle, chunk: Buffer.from(policyStateLine().slice(0, 83)) },
+  { title: policyStateTitle, chunk: tournamentListRscFailureLine() },
+  { title: policyStateTitle, chunk: Buffer.from(`PRIVATE_POLICY_MARKER\n\n${policyStateLine().slice(0, 14)}`) },
+  { title: policyStateTitle, chunk: Buffer.from(policyStateLine().slice(14, 83)) },
   { title: policyStateTitle, chunk: Buffer.from(policyStateLine().slice(83)) },
   policyStateEvent(policyStatePayload(), policyStateTitle),
   policyStateEvent(policyStatePayload(), policyStateTitle),
 ]);
 assert.equal(policyStateFailure.status, "failed");
+assert.match(reporterOutput, /\[candidate-tournament-list-rsc-failure-safe\]/u);
+assert.doesNotMatch(reporterOutput, /PRIVATE_POLICY_MARKER|candidate-policy-state-diagnostic-rejected-safe/u,
+  "other diagnostics and worker output cannot consume either policy-state slot");
 assert.deepEqual(policyStateFailure.test_counts, { total: 10, passed: 9, failed: 1, skipped: 0, flaky: 0 });
 assert.equal((reporterOutput.match(/\[candidate-policy-state-diagnostic-safe\]/gu) ?? []).length, 2);
 assert.ok(reporterOutput.includes(
@@ -4647,13 +4701,23 @@ const createCandidateRequestCancellationTracker = Reporter.createCandidateReques
 assert.equal(typeof createCandidateRequestCancellationTracker, "function");
 const candidateOrigin = "https://candidate.local.test:8443";
 
-const compiledTournamentListRscHelpers = typescript.transpileModule(rscFetchHelperSource, {
+const metadataHelperStart = candidateAcceptanceSource.indexOf("function candidateRequestMethod(");
+const routeHelperStart = candidateAcceptanceSource.indexOf("function candidatePolicyRouteFamilyFromUrl(");
+const routeHelperEnd = candidateAcceptanceSource.indexOf("function candidatePolicyRouteFamilyFromPage(");
+assert.ok(metadataHelperStart >= 0 && metadataHelperStart < requestLedgerHelperStart
+  && routeHelperStart >= 0 && routeHelperStart < routeHelperEnd);
+const compiledTournamentListRscHelpers = typescript.transpileModule([
+  candidateAcceptanceSource.slice(routeHelperStart, routeHelperEnd),
+  candidateAcceptanceSource.slice(metadataHelperStart, requestLedgerHelperStart),
+  rscFetchHelperSource,
+].join("\n"), {
   compilerOptions: { target: typescript.ScriptTarget.ES2022 },
 }).outputText;
 const createTournamentListRscHelpers = new Function(
   "origin",
   "console",
   `${compiledTournamentListRscHelpers}; return {
+    metadata: candidateRequestDiagnosticMetadata,
     record: recordCandidateTournamentListRscFailure,
     assertHealthy: assertCandidateTournamentListRscHealthy,
   };`,
@@ -4677,6 +4741,8 @@ const healthyTournamentEvidence = () => ({
   tournamentListRscFailureDiagnosticEmitted: false,
   policyRequestFailureCount: 0,
   activeRscDrainByPage: new WeakMap(),
+  activeDeparturesByPage: new WeakMap(),
+  activeDepartureScopes: new Set(),
   requestDiagnosticMetadata: new WeakMap(),
 });
 const successfulTournamentEvidence = healthyTournamentEvidence();
@@ -4831,11 +4897,28 @@ for (const duringNavigation of [false, true]) {
   assert.equal(tracker.failureOwnership(request), duringNavigation ? "started_during_navigation" : "outside_action");
   const expected = tracker.isExpectedCancellation(request, "chromium", "net::ERR_ABORTED");
   assert.equal(expected, false, "an ordinary RSC request without strict prefetch metadata is not exempt");
-  evidence.requestDiagnosticMetadata.set(request, { requestPage: page });
-  tournamentListRscHelpers.record(evidence, request, expected);
+  const departure = { tournamentLinkPhase: "activation" };
+  evidence.activeDeparturesByPage.set(duringNavigation ? page : {}, departure);
+  evidence.activeDepartureScopes.add(departure);
+  evidence.requestDiagnosticMetadata.set(request, tournamentListRscHelpers.metadata(evidence, page, request));
+  departure.tournamentLinkPhase = "destination";
+  const lines = [];
+  const helpers = createTournamentListRscHelpers(candidateOrigin, {
+    info: (prefix, payload) => lines.push(`${prefix}${payload}\n`),
+  });
+  helpers.record(evidence, request, expected);
   assert.equal(evidence.tournamentListRscOutsideDrainFailureCount, 1);
   assert.equal(evidence.tournamentListRscExpectedCancellationCount, 0);
-  assert.throws(() => tournamentListRscHelpers.assertHealthy(evidence), /Candidate tournament-list RSC request failed/u);
+  assert.throws(() => helpers.assertHealthy(evidence), /Candidate tournament-list RSC request failed/u);
+  assert.equal(lines.length, 1);
+  const title = `${evidence.journey}@${evidence.project}`;
+  const abortReport = policyStateFailureReport(title, "failed", [{ title, chunk: lines[0] }]);
+  assert.equal(abortReport.status, "failed");
+  assert.ok(reporterOutput.includes(duringNavigation
+    ? "first_link_start=activation first_link_failure=destination"
+    : "first_link_start=unavailable first_link_failure=unavailable"),
+  "start phase is immutable and unrelated pages never inherit the link action");
+  assert.doesNotMatch(reporterOutput, /candidate\.local\.test|_rsc=synthetic|ERR_ABORTED|candidate-policy-state-diagnostic-rejected-safe/u);
   tracker.requestFinished(request);
   if (scope) assert.equal(tracker.endOwnedAction(scope), true);
 }
@@ -5011,21 +5094,12 @@ async function strictRscDrainEventContracts() {
     );
   };
   const makeEvidence = (inFlight) => ({
+    ...healthyTournamentEvidence(),
     contextClosed: false,
-    policyRequestFailureCount: 0,
     policyRequestFailuresTruncated: false,
-    tournamentListRscFailureCount: 0,
-    tournamentListRscFailureEventCount: 0,
-    tournamentListRscExpectedCancellationCount: 0,
-    tournamentListRscCapturedDrainFailureCount: 0,
-    tournamentListRscOutsideDrainFailureCount: 0,
-    tournamentListRscFailuresTruncated: false,
-    tournamentListRscFailureDiagnosticEmitted: false,
     inFlightRequestsByPage: new Map([[page, inFlight]]),
     rscRequestLedgerOverflowByPage: new Set(),
     requestLedgerWaitersByPage: new Map(),
-    activeRscDrainByPage: new WeakMap(),
-    requestDiagnosticMetadata: new WeakMap(),
     responseHeadersByRequest: new WeakSet(),
     project: "iphone-13-webkit",
     engine: "webkit",

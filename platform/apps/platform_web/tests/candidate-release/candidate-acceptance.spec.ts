@@ -114,6 +114,7 @@ type RequestEvidence = {
   tournamentListRscExpectedCancellationCount: number;
   tournamentListRscCapturedDrainFailureCount: number;
   tournamentListRscOutsideDrainFailureCount: number;
+  firstTournamentListRscFailure?: { started: CandidateTournamentLinkPhase; failed: CandidateTournamentLinkPhase };
   tournamentListRscFailuresTruncated: boolean;
   tournamentListRscFailureDiagnosticEmitted: boolean;
   requestFailureDiagnosticEmitted: boolean;
@@ -555,6 +556,7 @@ type CandidatePolicyPageErrorFailureDiagnostic = {
   nearby_requests: CandidatePolicyPageErrorRequestDiagnostic[];
   nearby_requests_truncated: boolean;
 };
+type CandidateTournamentLinkPhase = "focus" | "activation" | "destination" | "unavailable";
 type CandidatePageDepartureDiagnosticContext = {
   id: number;
   page: Page;
@@ -563,9 +565,11 @@ type CandidatePageDepartureDiagnosticContext = {
   sourceFamily: CandidateRequestRouteFamily;
   destinationFamily: CandidateRequestRouteFamily;
   result: CandidateDepartureResult;
+  tournamentLinkPhase?: CandidateTournamentLinkPhase;
 };
 type CandidateRequestDiagnosticMetadata = {
   requestPage: Page | null;
+  tournamentLinkStart?: CandidateTournamentLinkPhase;
   method: CandidateRequestMethod;
   pageRelation: CandidateRequestPageRelation;
   frameRelation: CandidateRequestFrameRelation;
@@ -1841,6 +1845,7 @@ function candidateRequestDiagnosticMetadata(
   const departure = candidateRequestDepartureForPage(evidence, page);
   return {
     requestPage: page,
+    tournamentLinkStart: departure.pageRelation === "same_page" ? departure.departure?.tournamentLinkPhase : undefined,
     method: candidateRequestMethod(request.method()),
     pageRelation: departure.pageRelation,
     frameRelation,
@@ -3128,7 +3133,8 @@ function recordCandidateTournamentListRscFailure(
   }
   evidence.tournamentListRscFailureEventCount += 1;
 
-  const requestPage = evidence.requestDiagnosticMetadata.get(request)?.requestPage;
+  const metadata = evidence.requestDiagnosticMetadata.get(request);
+  const requestPage = metadata?.requestPage;
   const activeDrain = requestPage ? evidence.activeRscDrainByPage.get(requestPage) : undefined;
   const capturedInStrictDrain = activeDrain?.pendingSnapshotRequests?.has(request) === true;
   if (expectedCancellation && requestPage && !capturedInStrictDrain) {
@@ -3141,6 +3147,10 @@ function recordCandidateTournamentListRscFailure(
     return;
   }
   evidence.tournamentListRscFailureCount += 1;
+  evidence.firstTournamentListRscFailure ??= {
+    started: metadata?.tournamentLinkStart ?? "unavailable",
+    failed: requestPage ? evidence.activeDeparturesByPage.get(requestPage)?.tournamentLinkPhase ?? "unavailable" : "unavailable",
+  };
   if (capturedInStrictDrain) {
     evidence.tournamentListRscCapturedDrainFailureCount += 1;
   } else {
@@ -3164,6 +3174,8 @@ function emitCandidateTournamentListRscFailureDiagnostic(evidence: RequestEviden
       project: evidence.project,
       journey: evidence.journey,
       phase,
+      first_link_start: evidence.firstTournamentListRscFailure?.started ?? "unavailable",
+      first_link_failure: evidence.firstTournamentListRscFailure?.failed ?? "unavailable",
       category: evidence.tournamentListRscFailuresTruncated
         ? "counter_saturated"
         : "unexpected_request_failure",
@@ -3882,6 +3894,9 @@ test("candidate:anonymous-public-routes", async ({ browser }, testInfo) => {
   );
   const initialNonce = await page.locator("script[nonce]").first().evaluate((element) => (element as HTMLScriptElement).nonce);
   expect(initialNonce).toBeTruthy();
+  // The server already rendered the link. Wait for RootLayout's client-only
+  // insertion effect before draining viewport prefetches on this document.
+  await expect(page.locator('next-route-announcer[name="next-route-announcer"] #__next-route-announcer__[role="alert"]')).toHaveCount(1);
   const tournamentNavigationLink = page.locator('header.site-header nav a[href="/tournaments"]');
   await expect(tournamentNavigationLink).toHaveCount(1);
   await expect(tournamentNavigationLink).toBeVisible();
@@ -3889,15 +3904,19 @@ test("candidate:anonymous-public-routes", async ({ browser }, testInfo) => {
   await settleCandidateContextRscFetchesBeforeNavigation(anonymous, "tournament_list_navigation");
   assertCandidateTournamentListRscHealthy(evidence);
   await withCandidatePublicPageNavigation(page, "tournament_link_click", async () => {
+    const linkDeparture = evidence.activeDeparturesByPage.get(page)!;
+    linkDeparture.tournamentLinkPhase = "focus";
     await tournamentNavigationLink.focus();
     await expect(tournamentNavigationLink).toBeFocused();
     // The earlier context drain precedes image settlement and focus. Keep any
     // later RSC requests inside this action until they reach a terminal event.
     await settleCandidatePendingRscFetchesBeforeNavigation(page, true, "tournament_list_navigation");
     assertCandidateTournamentListRscHealthy(evidence);
+    linkDeparture.tournamentLinkPhase = "activation";
     await expect(tournamentNavigationLink).toBeFocused();
     await page.keyboard.press("Enter");
     assertCandidateTournamentListRscHealthy(evidence);
+    linkDeparture.tournamentLinkPhase = "destination";
     await expect(page).toHaveURL(/\/tournaments$/u);
     await expect(card).toBeVisible();
     await expect.poll(async () => card.evaluate((node) => {
