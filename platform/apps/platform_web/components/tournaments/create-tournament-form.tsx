@@ -57,7 +57,6 @@ type CreateFormValues = {
 };
 
 const MAX_TITLE_LENGTH = 25;
-const tournamentDuration = new Intl.NumberFormat("ru-RU", { style: "unit", unit: "day", unitDisplay: "long" });
 const MAX_DESCRIPTION_LENGTH = 200;
 const MAX_DESCRIPTION_LINES = 10;
 const MAX_DESCRIPTION_LINE_LENGTH = 70;
@@ -477,7 +476,6 @@ export function CreateTournamentForm({
   const scheduleIssue = scheduleError(values);
   const scheduleValid = !scheduleIssue && isScheduleInFuture(values, serverNowMs);
   const scheduleMinimums = getScheduleMinimums(values, serverNowMs);
-  const tournamentDays = 1 + (Date.parse(values.endsOn) - Date.parse(values.startsDate)) / 86_400_000;
   const checklistItems = [
     {
       label: "Название и описание",
@@ -741,7 +739,6 @@ export function CreateTournamentForm({
                     value={values.endsOn}
                     onChange={(endsOn) => updateSchedule({ endsOn })}
                   />
-                  <span className="schedule-duration">{tournamentDuration.format(tournamentDays)}</span>
                   <span className="tz-button">{t("organizer.moscow")}</span>
                 </div>
               </fieldset>

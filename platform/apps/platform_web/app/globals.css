@@ -2817,6 +2817,7 @@ img.rank-icon,
 }
 
 .tz-button {
+  width: 54px;
   min-width: 54px;
   height: 46px;
 }
@@ -5333,6 +5334,8 @@ img.rank-icon,
 .ops-schedule .ops-info svg { flex: none; }
 .ops-schedule .ops-feedback { grid-column: 1 / -1; margin: 0; }
 .ops-schedule .ops-field { grid-template-rows: 1fr 40px; }
+.ops-schedule-end { grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+.ops-schedule-end > span:first-child { grid-column: 1 / -1; }
 .ops-action-column { display: grid; gap: 8px; }
 .ops-action-row { flex-wrap: wrap; gap: 7px; }
 .ops-action-row .ops-button { flex: 1 1 110px; }

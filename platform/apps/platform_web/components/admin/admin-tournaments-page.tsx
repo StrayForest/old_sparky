@@ -260,7 +260,7 @@ function TournamentRecovery({ tournament, enumLabel, onUpdate, onDelete }: { tou
         <ScheduleField label={t("admin.new.readyCheckEndsAt")} value={schedule.ready_check_ends_at} disabled={mutationBusy} onChange={(value) => setSchedule((current) => ({ ...current, ready_check_ends_at: value }))} />
         <ScheduleField label={t("admin.new.captainSelectionStartsAt")} value={schedule.captain_selection_starts_at} disabled={mutationBusy} onChange={(value) => setSchedule((current) => ({ ...current, captain_selection_starts_at: value }))} />
         <ScheduleField label={t("admin.new.tournamentStartsAt")} value={schedule.starts_at} disabled={mutationBusy} onChange={(value) => setSchedule((current) => ({ ...current, starts_at: value }))} />
-        <label className="ops-field">
+        <label className="ops-field ops-schedule-end">
           <span>{t("admin.new.tournamentEndsOn")}</span>
           <input
             data-testid="admin-ends-on"
@@ -273,6 +273,7 @@ function TournamentRecovery({ tournament, enumLabel, onUpdate, onDelete }: { tou
               setSchedule((current) => ({ ...current, ends_on: value }));
             }}
           />
+          <span>{t("organizer.moscow")}</span>
         </label>
         {scheduleIssue ? <div role="alert" className="ops-feedback ops-feedback-error">{t(scheduleIssue)}</div> : null}
       </div> : null}

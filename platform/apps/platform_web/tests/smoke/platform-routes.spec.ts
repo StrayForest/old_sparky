@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import type { Page, Route, TestInfo } from "@playwright/test";
+import type { Locator, Page, Route, TestInfo } from "@playwright/test";
 import { validateLiveQaOrigin } from "../support/live-qa-origin";
 
 async function authenticateTestUser(page: Page, extraCookies: Array<{ name: string; value: string }> = []) {
@@ -638,6 +638,41 @@ async function expectSharedBracketTeamTemplate(page: Page) {
   expect(geometry.scoreBorderColor).toBe(geometry.metaDividerColor);
   expect(geometry.rowDividerColor).toBe(geometry.metaDividerColor);
   expect(geometry.scoreRightInset).toBeLessThanOrEqual(1.1);
+}
+
+async function expectTournamentCardMetadata(card: Locator) {
+  const layout = await card.evaluate((element) => {
+    const box = (selector: string) => element.querySelector(selector)!.getBoundingClientRect();
+    const ranks = box(".ranks-section");
+    const organizer = box(".organizer");
+    const teams = box(".team-limit");
+    const registrations = box(".participants-top");
+    const progress = box(".progress");
+    return {
+      labelOffset: box(".org-label").top - box(".team-limit-label").top,
+      valueOffset: box(".org-name").top - box(".team-limit-value").top,
+      organizerAfterRanks: organizer.top >= ranks.bottom,
+      organizerLeft: box(".org-emblem").left - ranks.left,
+      teamGap: teams.left - organizer.right,
+      teamRight: teams.right - ranks.right,
+      registrationGap: registrations.top - Math.max(organizer.bottom, teams.bottom),
+      registrationLeft: registrations.left - ranks.left,
+      registrationRight: registrations.right - ranks.right,
+      progressGap: progress.top - registrations.bottom,
+      progressLeft: progress.left - ranks.left,
+      progressRight: progress.right - ranks.right
+    };
+  });
+  expect(layout.organizerAfterRanks).toBe(true);
+  expect(layout.teamGap).toBeGreaterThan(0);
+  expect(layout.registrationGap).toBeGreaterThan(0);
+  expect(layout.progressGap).toBeGreaterThan(0);
+  for (const offset of [
+    layout.labelOffset, layout.valueOffset, layout.organizerLeft, layout.teamRight,
+    layout.registrationLeft, layout.registrationRight, layout.progressLeft, layout.progressRight
+  ]) {
+    expect(Math.abs(offset)).toBeLessThanOrEqual(1);
+  }
 }
 
 async function waitForAllTournamentCardAssets(page: Page) {
@@ -1662,6 +1697,10 @@ test("admin console loads operational data and keeps audited actions explicit", 
 
   await page.getByTestId("admin-status-override").selectOption("registration_open");
   await expect(page.getByTestId("admin-schedule-editor")).toBeVisible();
+  await expect(page.getByTestId("admin-schedule-editor").locator(".ops-info")).toHaveText(
+    "Зарегистрированные игроки сохранятся. Подтверждение участия и формирование команд пройдут повторно. Укажите новое расписание по московскому времени."
+  );
+  await expect(page.locator(".ops-schedule-end input + span")).toHaveText("МСК");
   await expect(page.getByTestId("admin-registration-closes-at")).not.toHaveValue("");
   await page.getByTestId("admin-override-note").fill("Reopen with a replacement workflow schedule.");
   const endsOn = page.getByTestId("admin-ends-on");
@@ -2214,7 +2253,7 @@ test("tournament cards keep compact and evenly aligned metadata", async ({ page 
   await expect(card).toHaveCSS("transform", "none");
   const cardBox = await card.boundingBox();
   expect(cardBox).not.toBeNull();
-  expect(cardBox!.height).toBeLessThanOrEqual(302);
+  expect(cardBox!.height).toBeLessThanOrEqual(330);
 
   const gridBox = await page.getByTestId("tournaments-grid").boundingBox();
   const mainBox = await page.locator("main.main").boundingBox();
@@ -2227,10 +2266,7 @@ test("tournament cards keep compact and evenly aligned metadata", async ({ page 
   ))).toBe(1);
   await expectNoHorizontalOverflow(page);
 
-  const metadataLabelTops = await card.locator(".org-label, .team-limit-label, .participants-top").evaluateAll(
-    (elements) => elements.map((element) => element.getBoundingClientRect().top)
-  );
-  expect(Math.max(...metadataLabelTops) - Math.min(...metadataLabelTops)).toBeLessThanOrEqual(2);
+  await expectTournamentCardMetadata(card);
 
   const gaps = await card.evaluate((element) => {
     const top = element.querySelector(".card-top")!.getBoundingClientRect();
@@ -2251,7 +2287,7 @@ test("tournament cards keep compact and evenly aligned metadata", async ({ page 
   }
 });
 
-test("mobile tournament metadata keeps limits together and the organizer last", async ({ page }, testInfo) => {
+test("mobile tournament cards show registrations below organizer and team limit", async ({ page }, testInfo) => {
   test.skip(testInfo.project.name !== "mobile-layout", "Mobile metadata geometry is owned by the phone viewport.");
   await page.setViewportSize({ width: 320, height: 900 });
   await page.route("**/api/v1/tournaments**", async (route) => {
@@ -2279,13 +2315,8 @@ test("mobile tournament metadata keeps limits together and the organizer last", 
   await expect(card).toBeVisible();
   await expect(card.getByTestId("team-limit-value")).toContainText("8192");
   await expect(card.locator(".participants-value")).toHaveText("99999 / 99999");
-  const positions = await card.evaluate((element) => ({
-    teams: element.querySelector(".team-limit")!.getBoundingClientRect().top,
-    registrations: element.querySelector(".participants")!.getBoundingClientRect().top,
-    organizer: element.querySelector(".organizer")!.getBoundingClientRect().top
-  }));
-  expect(Math.abs(positions.teams - positions.registrations)).toBeLessThanOrEqual(1);
-  expect(positions.registrations).toBeLessThan(positions.organizer);
+  await expectTournamentCardMetadata(card);
+  await expectNoHorizontalOverflow(page);
 });
 
 test("home uses a balanced hero, numbered workflow, and featured patch hierarchy", async ({ page }, testInfo) => {
@@ -2921,14 +2952,15 @@ test("tournament end follows shifted starts and limits Ready Check to one day", 
   await scheduleDateInputs.nth(4).click();
   await expect(calendar.getByRole("button", { name: /^14\./ })).toBeDisabled();
   await calendar.getByRole("button", { name: /^16\./ }).click();
-  await expect(page.locator(".schedule-duration")).toHaveText("2 дня");
+  await expect(scheduleDateInputs.nth(4)).toHaveAttribute("data-picker-value", /-16$/);
   await scheduleDateInputs.nth(4).click();
   await calendar.getByRole("button", { name: /^19\./ }).click();
-  await expect(page.locator(".schedule-duration")).toHaveText("5 дней");
+  await expect(scheduleDateInputs.nth(4)).toHaveAttribute("data-picker-value", /-19$/);
+  await expect(page.locator(".schedule-end .date-time-row > *")).toHaveCount(2);
   await scheduleDateInputs.nth(2).click();
   await calendar.getByRole("button", { name: "Следующий месяц" }).click();
   await calendar.getByRole("button", { name: /^14\./ }).click();
-  await expect(page.locator(".schedule-error")).toContainText("не больше 24 часов");
+  await expect(page.locator(".schedule-error")).toHaveText("Максимальное время на подтверждение участия должно быть менее 24 часов.");
   await scheduleDateInputs.nth(1).click();
   await calendar.getByRole("button", { name: "Следующий месяц" }).click();
   await calendar.getByRole("button", { name: /^14\./ }).click();
@@ -2953,22 +2985,30 @@ test("create tournament form uses organizer defaults and tournament limits", asy
   for (let index = 0; index < 5; index += 1) {
     await expect(scheduleDateInputs.nth(index)).toHaveAttribute("data-picker-value", expectedDate);
   }
-  await expect(page.locator(".schedule-duration")).toHaveText("1 день");
+  await expect(page.locator(".schedule-end .schedule-input + .tz-button")).toHaveText("МСК");
+  await expectTournamentCardMetadata(page.locator(".create-preview-panel"));
   const fieldRows = await page.locator(".schedule-field").evaluateAll((fields) => fields.map((field) => {
     const date = field.querySelector('[data-picker-type="date"]')!.getBoundingClientRect();
-    const time = field.querySelector('[data-picker-type="time"], .schedule-duration')!.getBoundingClientRect();
+    const control = field.querySelector('[data-picker-type="time"]')?.getBoundingClientRect() ?? date;
     const zone = field.querySelector(".tz-button")!.getBoundingClientRect();
     return {
       dateX: date.x, dateY: date.y, dateWidth: date.width, dateHeight: date.height,
-      timeY: time.y, timeHeight: time.height, zoneY: zone.y, zoneHeight: zone.height
+      controlY: control.y, controlHeight: control.height, zoneY: zone.y, zoneHeight: zone.height,
+      zoneGap: zone.left - control.right, zoneRight: zone.right
     };
   }));
   for (const [index, row] of fieldRows.entries()) {
-    expect(Math.abs(row.dateWidth - fieldRows[0].dateWidth)).toBeLessThanOrEqual(1);
+    if (index === 4 && fieldRows[0].dateY < fieldRows[0].controlY) {
+      expect(Math.abs(row.zoneRight - row.dateX - fieldRows[0].dateWidth)).toBeLessThanOrEqual(1);
+    } else {
+      expect(Math.abs(row.dateWidth - fieldRows[0].dateWidth)).toBeLessThanOrEqual(1);
+    }
     expect(Math.abs(row.dateX - fieldRows[index % 2].dateX)).toBeLessThanOrEqual(1);
-    expect(Math.abs(row.timeY - row.zoneY)).toBeLessThanOrEqual(1);
-    expect(Math.abs(row.timeHeight - row.zoneHeight)).toBeLessThanOrEqual(1);
-    expect(Math.abs(row.dateHeight - row.timeHeight)).toBeLessThanOrEqual(1);
+    expect(row.zoneGap).toBeGreaterThan(0);
+    expect(row.zoneGap).toBeLessThanOrEqual(10);
+    expect(Math.abs(row.controlY - row.zoneY)).toBeLessThanOrEqual(1);
+    expect(Math.abs(row.controlHeight - row.zoneHeight)).toBeLessThanOrEqual(1);
+    expect(Math.abs(row.dateHeight - row.controlHeight)).toBeLessThanOrEqual(1);
     if (row.dateX > fieldRows[0].dateX) {
       expect(Math.abs(row.dateY - fieldRows[index - 1].dateY)).toBeLessThanOrEqual(1);
     }
@@ -3246,17 +3286,7 @@ test("mobile tournament creation ends with checklist, preview, and submit panel"
   await page.getByRole("button", { name: "Максимум команд" }).click();
   await expect(preview.getByTestId("team-limit-value")).toContainText("8192");
   await expect(preview.locator(".participants-value")).toHaveText("0 / 99999");
-  const limits = await preview.locator(".tournament-card-meta").evaluate((row) => {
-    const teams = row.querySelector(".team-limit")!.getBoundingClientRect();
-    const participants = row.querySelector(".participants")!.getBoundingClientRect();
-    const rowBox = row.getBoundingClientRect();
-    return {
-      sameRow: Math.abs(teams.top - participants.top),
-      teamsInside: teams.right <= rowBox.right + 1,
-      participantsInside: participants.right <= rowBox.right + 1
-    };
-  });
-  expect(limits).toEqual({ sameRow: 0, teamsInside: true, participantsInside: true });
+  await expectTournamentCardMetadata(preview);
   await expectNoHorizontalOverflow(page);
 });
 
@@ -4992,6 +5022,7 @@ test("tournament detail aligns its sections and keeps match formats with the bra
   expect(detailButtonStyles.backdrop).toBe("none");
   expect(detailButtonStyles.highlight).toBe("none");
 
+  await expectTournamentCardMetadata(page.locator(".top-detail-grid > .tournament-card"));
   const geometry = await page.locator("main.main").evaluate((main) => {
     const card = main.querySelector(".top-detail-grid > .tournament-card")!.getBoundingClientRect();
     const descriptionBox = main.querySelector(".description-panel")!.getBoundingClientRect();
@@ -5285,7 +5316,9 @@ test("tournament detail switches opponent roster panel and returns to team list"
   await expect(page.getByRole("heading", { name: "ShadowHawk" })).toBeVisible();
   expect(privateProfilePrefetchRequests).toBe(0);
   expect(privateProfileNavigationRequests).toBe(1);
-  await expect(page.getByTestId("gameplay-frozen")).toContainText("при закрытии Ready Check");
+  const frozen = page.getByTestId("gameplay-frozen");
+  await expect(frozen).toHaveText("Ранг, часы в игре, роли и герои зафиксированы при формировании команды.");
+  await expect(frozen.locator("strong")).toHaveText("Ранг, часы в игре, роли и герои зафиксированы");
   await expect(page.getByText(/hidden-(account|contact)@example.test/)).toHaveCount(0);
   expect(await readSsrRequestCount(
     page,

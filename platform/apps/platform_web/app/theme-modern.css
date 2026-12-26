@@ -771,14 +771,6 @@ body {
   line-height: 1.5;
 }
 
-.schedule-duration {
-  display: flex;
-  align-items: center;
-  min-height: 46px;
-  color: var(--ui-text-soft);
-  font-size: 13px;
-}
-
 .schedule-input > span:first-child {
   color: var(--ui-text-muted);
 }
@@ -1375,7 +1367,7 @@ a.tournament-card:focus-visible {
 
   .create-main-panel,
   .create-preview-panel {
-    height: calc(var(--card-h) + 76px);
+    align-self: stretch;
     min-height: calc(var(--card-h) + 76px);
   }
 
@@ -4411,7 +4403,7 @@ a.tournament-card:focus-visible {
     gap: 6px;
   }
 
-  .schedule-field .schedule-input:first-child {
+  .schedule-field:not(.schedule-end) .schedule-input:first-child {
     grid-column: 1 / -1;
   }
 
@@ -4420,10 +4412,6 @@ a.tournament-card:focus-visible {
   }
 
   .schedule-picker {
-    min-height: 40px;
-  }
-
-  .schedule-duration {
     min-height: 40px;
   }
 

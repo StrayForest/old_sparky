@@ -90,7 +90,7 @@ export function PublicProfileView({ heroOptions = [], profile }: { profile: Play
       {profile.gameplayFrozen ? (
         <p className="public-profile-frozen" data-testid="gameplay-frozen">
           <LockKeyhole size={17} aria-hidden="true" />
-          {t("tournament.gameplayFrozen")}
+          <span><strong>{t("tournament.gameplayFrozen")}</strong>{" "}{t("tournament.gameplayFrozenWhen")}</span>
         </p>
       ) : null}
       <div className="public-profile-grid">
