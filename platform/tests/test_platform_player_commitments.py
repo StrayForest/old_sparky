@@ -2,17 +2,24 @@ from __future__ import annotations
 
 import asyncio
 import unittest
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
 from fastapi import HTTPException
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, update
+from sqlalchemy.dialects.postgresql import Range
+from sqlalchemy.exc import IntegrityError
 
 from apps.platform_api.app.services.player_commitments import (
+    PlayerCommitmentConflict,
+    active_commitments_by_user,
     create_assignment_commitments,
+    ensure_commitment_dates_available,
     historical_assignment_roster_members,
+    is_commitment_conflict,
+    reactivate_team_commitments,
     reactivate_viable_tournament_commitments,
     reconcile_player_commitments,
     release_active_commitments,
@@ -20,6 +27,7 @@ from apps.platform_api.app.services.player_commitments import (
 from apps.platform_api.app.services.tournament_teams import materialize_assignment_run_teams
 from apps.platform_api.app.services.tournament_workflow import (
     TournamentWorkflowError,
+    complete_locked_tournament_after_final_match,
     finalize_deadlock_assignment_with_commitments,
     generate_deadlock_auto_assignment_run_for_tournament,
     transition_tournament_status,
@@ -229,6 +237,239 @@ class PlatformPlayerCommitmentTests(PlatformIsolatedAsyncioTestCase):
                 audit_action="test.tournament.cancel",
             )
             await db_session.commit()
+
+    async def _assert_repeat_lock_preserves_commitments(
+        self, tournament_ids: list[str], first_run_id: str, actor_user_id: str
+    ) -> None:
+        # Compare both tournaments, including released history. Re-creating
+        # even one row or replacing a later commitment must fail the test.
+        statement = (
+            select(
+                PlayerTournamentCommitment.id,
+                PlayerTournamentCommitment.tournament_id,
+                PlayerTournamentCommitment.user_id,
+                PlayerTournamentCommitment.team_id,
+                PlayerTournamentCommitment.assignment_run_id,
+                PlayerTournamentCommitment.released_at,
+                PlayerTournamentCommitment.release_reason,
+            )
+            .where(PlayerTournamentCommitment.tournament_id.in_(tournament_ids))
+            .order_by(PlayerTournamentCommitment.id)
+        )
+        async with session_factory()() as db:
+            before = (await db.execute(statement)).all()
+        repeated = await self._finalize(tournament_ids[0], first_run_id, actor_user_id)
+        self.assertFalse(repeated["rebalanced"])
+        self.assertEqual(repeated["unavailable"], ())
+        async with session_factory()() as db:
+            self.assertEqual((await db.execute(statement)).all(), before)
+
+    async def _calendar_runs(self, *, overlap: bool) -> tuple[list[str], list[str], list[str]]:
+        user_ids, tournaments = await self._seed_parallel_assignment_inputs()
+        # 21:00 UTC is midnight in Moscow. One minute decides whether the
+        # second tournament occupies the first one's inclusive final day.
+        async with session_factory()() as db:
+            first = await db.get(Tournament, tournaments[0])
+            first.starts_at = datetime(2034, 1, 2, 21, tzinfo=UTC)
+            first.ends_on = date(2034, 1, 4)
+            second = await db.get(Tournament, tournaments[1])
+            second.starts_at = (
+                datetime(2034, 1, 4, 20, 59, tzinfo=UTC)
+                if overlap else datetime(2034, 1, 4, 21, tzinfo=UTC)
+            )
+            second.ends_on = date(2034, 1, 6)
+            await db.commit()
+        with patch(
+            "apps.platform_api.app.services.tournament_workflow.AutoAssignmentEngine",
+            FastAssignmentEngine,
+        ):
+            runs = [await self._generate_and_publish(t, user_ids[0]) for t in tournaments]
+        return user_ids, tournaments, runs
+
+    async def test_adjacent_rosters_share_players_and_reschedule_is_atomic(self) -> None:
+        users, tournaments, runs = await self._calendar_runs(overlap=False)
+        with patch(
+            "apps.platform_api.app.services.tournament_workflow.AutoAssignmentEngine",
+            FastAssignmentEngine,
+        ):
+            first, second = await asyncio.gather(*(
+                self._finalize(t, run, users[0]) for t, run in zip(tournaments, runs, strict=True)
+            ))
+        self.assertEqual(len(first["roster_user_ids"]), 14)
+        self.assertEqual(first["roster_user_ids"], second["roster_user_ids"])
+        self.assertFalse(first["rebalanced"] or second["rebalanced"])
+        async with session_factory()() as db:
+            for tournament_id in tournaments:
+                scoped = await active_commitments_by_user(db, users, tournament_id=tournament_id)
+                self.assertEqual(len(scoped), 14)
+                self.assertEqual({row.tournament_id for row in scoped.values()}, {tournament_id})
+            tournament = await db.get(Tournament, tournaments[0], with_for_update=True)
+            with self.assertRaises(PlayerCommitmentConflict) as conflict:
+                await ensure_commitment_dates_available(
+                    db, tournament=tournament, starts_at=tournament.starts_at, ends_on=date(2034, 1, 5)
+                )
+            self.assertEqual(len(conflict.exception.commitments), 14)
+            # A legacy writer bypassing preflight must still roll back the
+            # parent and every child on a one-day overlap.
+            with self.assertRaises(IntegrityError) as rejected:
+                async with db.begin_nested():
+                    await db.execute(
+                        update(Tournament).where(Tournament.id == tournaments[0])
+                        .values(ends_on=date(2034, 1, 5))
+                    )
+            self.assertTrue(is_commitment_conflict(rejected.exception))
+            await db.refresh(tournament)
+            self.assertEqual(tournament.ends_on, date(2034, 1, 4))
+            with self.assertRaises(IntegrityError) as forged:
+                async with db.begin_nested():
+                    await db.execute(
+                        update(PlayerTournamentCommitment)
+                        .where(PlayerTournamentCommitment.tournament_id == tournament.id)
+                        .values(commitment_period=Range(empty=True))
+                    )
+            self.assertFalse(is_commitment_conflict(forged.exception))
+            new_start = datetime(2034, 1, 1, 21, tzinfo=UTC)
+            await ensure_commitment_dates_available(
+                db, tournament=tournament, starts_at=new_start, ends_on=tournament.ends_on
+            )
+            tournament.starts_at = new_start
+            await db.commit()
+        async with session_factory()() as db:
+            periods = await db.scalars(
+                select(PlayerTournamentCommitment.commitment_period)
+                .where(PlayerTournamentCommitment.tournament_id == tournaments[0])
+            )
+            self.assertEqual(list(periods), [Range(date(2034, 1, 2), date(2034, 1, 5))] * 14)
+
+    async def test_concurrent_old_writers_cannot_double_book_the_final_day(self) -> None:
+        users, tournaments, runs = await self._calendar_runs(overlap=True)
+        async with session_factory()() as first, session_factory()() as second:
+            for index, db in enumerate((first, second)):
+                db.add(PlayerTournamentCommitment(
+                    user_id=users[0], tournament_id=tournaments[index],
+                    assignment_run_id=runs[index], team_id="1", team_name="Team 1",
+                ))
+            await first.flush()
+            started = asyncio.Event()
+
+            async def compete() -> None:
+                started.set()
+                with self.assertRaises(IntegrityError) as rejected:
+                    await second.flush()
+                self.assertTrue(is_commitment_conflict(rejected.exception))
+                await second.rollback()
+
+            async def finish() -> None:
+                await started.wait()
+                await first.commit()
+
+            async with asyncio.timeout(15):
+                await asyncio.gather(compete(), finish())
+        async with session_factory()() as db:
+            self.assertEqual(
+                list(await db.scalars(select(PlayerTournamentCommitment.tournament_id).where(
+                    PlayerTournamentCommitment.user_id == users[0]
+                ))),
+                [tournaments[0]],
+            )
+
+    async def test_elimination_releases_immediately_and_reopen_cannot_displace_a_new_roster(self) -> None:
+        users, tournaments, runs = await self._calendar_runs(overlap=True)
+        with patch(
+            "apps.platform_api.app.services.tournament_workflow.AutoAssignmentEngine",
+            FastAssignmentEngine,
+        ):
+            await self._finalize(tournaments[0], runs[0], users[0])
+        now = datetime.now(UTC)
+        async with session_factory()() as db:
+            first = await db.get(Tournament, tournaments[0], with_for_update=True)
+            member = await db.scalar(select(PlayerTournamentCommitment).where(
+                PlayerTournamentCommitment.tournament_id == first.id
+            ))
+            player_id, team_id = member.user_id, member.team_id
+            self.assertEqual(await release_active_commitments(
+                db, tournament_id=first.id, team_ids=[team_id], released_at=now,
+                release_reason="team_eliminated",
+            ), 7)
+            self.assertEqual(
+                await active_commitments_by_user(db, [player_id], tournament_id=tournaments[1]), {}
+            )
+            await db.commit()
+        await self._assert_repeat_lock_preserves_commitments(tournaments, runs[0], users[0])
+        async with session_factory()() as db:
+            db.add(PlayerTournamentCommitment(
+                user_id=player_id, tournament_id=tournaments[1], assignment_run_id=runs[1],
+                team_id="2", team_name="Team 2",
+            ))
+            await db.commit()
+        # A replay only validates the graph. Explicit reopening still has
+        # to acquire the team and must detect the new overlapping roster.
+        await self._assert_repeat_lock_preserves_commitments(tournaments, runs[0], users[0])
+        async with session_factory()() as db:
+            await db.get(Tournament, tournaments[0], with_for_update=True)
+            run = await db.get(TournamentDeadlockAssignmentRun, runs[0])
+            with self.assertRaises(PlayerCommitmentConflict):
+                await reactivate_team_commitments(db, run_row=run, team_id=team_id, activated_at=now)
+            await db.commit()
+        async with session_factory()() as db:
+            commitments = await active_commitments_by_user(db, users, tournament_id=tournaments[0])
+            self.assertEqual(len(commitments), 8)
+            self.assertEqual(commitments[player_id].tournament_id, tournaments[1])
+            first = await db.get(Tournament, tournaments[0], with_for_update=True)
+            final = await db.scalar(select(TournamentMatch).where(
+                TournamentMatch.tournament_id == first.id
+            ).with_for_update())
+            home_wins = final.home_team_id != team_id
+            final.status = "completed"
+            final.winner_side = "home" if home_wins else "away"
+            final.winner_team_id = final.home_team_id if home_wins else final.away_team_id
+            final.home_score, final.away_score = (1, 0) if home_wins else (0, 1)
+            completed = await complete_locked_tournament_after_final_match(
+                db, tournament=first, now=now, actor_user_id=users[0]
+            )
+            self.assertEqual(completed.released_commitments, 7)
+            await db.commit()
+        await self._assert_repeat_lock_preserves_commitments(tournaments, runs[0], users[0])
+
+    async def test_snapshot_survives_moderation_and_is_erased_on_hard_deletion(self) -> None:
+        users, tournaments = await self._seed_parallel_assignment_inputs()
+        removed, replaced, retained = users[1:4]
+        snapshot = {user_id: {"rank": "Eternus"} for user_id in (removed, replaced, retained)}
+        async with session_factory()() as db:
+            await db.execute(
+                update(TournamentDeadlockReadyRound)
+                .where(TournamentDeadlockReadyRound.tournament_id.in_(tournaments))
+                .values(profile_snapshot=snapshot)
+            )
+            await db.execute(
+                update(TournamentParticipant).where(TournamentParticipant.user_id == removed)
+                .values(status="withdrawn")
+            )
+            await db.execute(delete(TournamentDeadlockReadyVote).where(
+                TournamentDeadlockReadyVote.user_id == removed
+            ))
+            self.assertEqual(
+                list(await db.scalars(select(TournamentDeadlockReadyRound.profile_snapshot).where(
+                    TournamentDeadlockReadyRound.tournament_id.in_(tournaments)
+                ))),
+                [snapshot, snapshot],
+            )
+            await db.execute(delete(User).where(User.id == removed))
+            await db.execute(delete(TournamentParticipant).where(
+                TournamentParticipant.tournament_id == tournaments[0],
+                TournamentParticipant.user_id == replaced,
+            ))
+            db.add(TournamentParticipant(tournament_id=tournaments[0], user_id=replaced))
+            await db.commit()
+        async with session_factory()() as db:
+            frozen = dict((await db.execute(select(
+                TournamentDeadlockReadyRound.tournament_id,
+                TournamentDeadlockReadyRound.profile_snapshot,
+            ).where(TournamentDeadlockReadyRound.tournament_id.in_(tournaments)))).all())
+            self.assertEqual(frozen[tournaments[0]], {retained: snapshot[retained]})
+            self.assertEqual(frozen[tournaments[1]], {
+                retained: snapshot[retained], replaced: snapshot[replaced],
+            })
 
     async def test_generation_rechecks_status_after_stale_tournament_read(self) -> None:
         user_ids, tournament_ids = await self._seed_parallel_assignment_inputs()
@@ -579,6 +820,10 @@ class PlatformPlayerCommitmentTests(PlatformIsolatedAsyncioTestCase):
                 )
             )
             self.assertEqual(int(remaining_active or 0), 14)
+            await db_session.commit()
+        await self._assert_repeat_lock_preserves_commitments(tournament_ids, run_ids[0], user_ids[0])
+        async with session_factory()() as db_session:
+            cancelled = await db_session.get(Tournament, tournament_ids[0], with_for_update=True)
             cancelled.status = "in_progress"
             reactivated = await reactivate_viable_tournament_commitments(
                 db_session,

@@ -1407,7 +1407,7 @@ test("admin console loads operational data and keeps audited actions explicit", 
     participant_count: 18,
     max_participants: 32,
     allowed_ranks: ["r1", "r2"],
-    has_locked_deadlock_roster: true,
+    has_locked_deadlock_roster: false,
     created_at: "2026-06-08T12:00:00Z",
     available_next_statuses: ["completed", "cancelled"],
     match_count: 4,
@@ -1664,12 +1664,30 @@ test("admin console loads operational data and keeps audited actions explicit", 
   await expect(page.getByTestId("admin-schedule-editor")).toBeVisible();
   await expect(page.getByTestId("admin-registration-closes-at")).not.toHaveValue("");
   await page.getByTestId("admin-override-note").fill("Reopen with a replacement workflow schedule.");
+  const endsOn = page.getByTestId("admin-ends-on");
+  const startsAt = page.getByTestId("admin-schedule-editor").locator('[type="datetime-local"]').last();
+  await expect(endsOn).toHaveValue((await startsAt.inputValue()).slice(0, 10));
+  await startsAt.fill("2099-07-26T00:15");
+  await expect(endsOn).toHaveAttribute("min", "2099-07-26");
+  await expect(page.getByTestId("admin-schedule-editor").getByRole("alert")).toContainText("Последний день не может быть раньше");
+  await expect(applyOverride).toBeDisabled();
+  await endsOn.fill("2099-07-28");
+  await expect(applyOverride).toBeEnabled();
+  await page.route("**/api/v1/admin/tournaments/admin-cup", (route) => route.fulfill({
+    status: 409, json: { detail: "The new dates overlap another active team commitment." }
+  }), { times: 1 });
+  await applyOverride.click();
+  await expect(page.getByText(/^Даты пересекаются с другим турниром/)).toBeVisible();
+  await expect(endsOn).toHaveValue("2099-07-28");
+  await expect(page.getByTestId("admin-override-note")).toHaveValue("Reopen with a replacement workflow schedule.");
   overrideBody = null;
   await page.getByTestId("admin-apply-override").click();
   await expect.poll(() => overrideBody && String(overrideBody.status)).toBe("registration_open");
   expect(overrideBody).toMatchObject({
     status: "registration_open",
     visibility: null,
+    starts_at: "2099-07-26T00:15:00+03:00",
+    ends_on: "2099-07-28",
     note: "Reopen with a replacement workflow schedule."
   });
   const reopenPayload = overrideBody as Record<string, unknown> | null;
@@ -2852,6 +2870,14 @@ test("create tournament form posts to API and navigates to detail", async ({ pag
   await page.getByRole("main").locator('form[aria-label="Форма создания турнира"]').getByLabel(/Название турнира/).fill("Old Sparky Cup #1");
   await page.getByLabel(/Краткое описание/).fill("Smoke tournament");
   await page.getByLabel("Макс. команд").fill("128");
+  const endPicker = page.locator(".schedule-end .schedule-picker");
+  await endPicker.click();
+  const calendar = page.getByRole("dialog", { name: "Выбор даты" });
+  await calendar.getByRole("button", { name: "Следующий месяц" }).click();
+  await calendar.getByRole("button", { name: /^15\./ }).click();
+  const lastDay = await endPicker.getAttribute("data-picker-value");
+  expect(lastDay).toMatch(/^\d{4}-\d{2}-15$/);
+  await expect(page.locator(".side-stack .card-date")).toContainText(lastDay!.split("-").reverse().join("."));
   const inviteCodeInput = page.getByLabel(/Код приглашения/);
   await inviteCodeInput.clear();
   await inviteCodeInput.fill("SMOKE2026X");
@@ -2868,6 +2894,7 @@ test("create tournament form posts to API and navigates to detail", async ({ pag
     name: "Old Sparky Cup #1",
     description: "Smoke tournament",
     cover_url: null,
+    ends_on: lastDay,
     max_participants: 999999999,
     teams_count: 128,
     visibility: "invite_only",
@@ -2878,6 +2905,34 @@ test("create tournament form posts to API and navigates to detail", async ({ pag
     allowed_ranks: expect.arrayContaining(["Initiate", "Eternus"])
   });
   expect(bannerUploadPath).toBe("/api/v1/tournaments/night-veil-open-5/banner");
+});
+
+test("tournament end follows shifted starts and limits Ready Check to one day", async ({ page }) => {
+  await authenticateTestUser(page);
+  await page.goto("/tournaments/new");
+  const scheduleDateInputs = page.locator('.schedule-picker[data-picker-type="date"]');
+  const calendar = page.getByRole("dialog", { name: "Выбор даты" });
+  await scheduleDateInputs.nth(3).click();
+  await calendar.getByRole("button", { name: "Следующий месяц" }).click();
+  await calendar.getByRole("button", { name: /^15\./ }).click();
+  const shiftedStart = await scheduleDateInputs.nth(3).getAttribute("data-picker-value");
+  await expect(scheduleDateInputs.nth(4)).toHaveAttribute("data-picker-value", shiftedStart!);
+  await expect(scheduleDateInputs.nth(4)).toHaveAttribute("data-picker-min", shiftedStart!);
+  await scheduleDateInputs.nth(4).click();
+  await expect(calendar.getByRole("button", { name: /^14\./ })).toBeDisabled();
+  await calendar.getByRole("button", { name: /^16\./ }).click();
+  await expect(page.locator(".schedule-duration")).toHaveText("2 дня");
+  await scheduleDateInputs.nth(4).click();
+  await calendar.getByRole("button", { name: /^19\./ }).click();
+  await expect(page.locator(".schedule-duration")).toHaveText("5 дней");
+  await scheduleDateInputs.nth(2).click();
+  await calendar.getByRole("button", { name: "Следующий месяц" }).click();
+  await calendar.getByRole("button", { name: /^14\./ }).click();
+  await expect(page.locator(".schedule-error")).toContainText("не больше 24 часов");
+  await scheduleDateInputs.nth(1).click();
+  await calendar.getByRole("button", { name: "Следующий месяц" }).click();
+  await calendar.getByRole("button", { name: /^14\./ }).click();
+  await expect(page.locator(".schedule-error")).toHaveCount(0);
 });
 
 test("create tournament form uses organizer defaults and tournament limits", async ({ page }, testInfo) => {
@@ -2893,9 +2948,30 @@ test("create tournament form uses organizer defaults and tournament limits", asy
     .toISOString()
     .slice(0, 10);
   const scheduleDateInputs = page.locator('.schedule-picker[data-picker-type="date"]');
-  await expect(scheduleDateInputs).toHaveCount(4);
-  for (let index = 0; index < 4; index += 1) {
+  await expect(scheduleDateInputs).toHaveCount(5);
+  await expect(page.locator('.schedule-picker[data-picker-type="time"]')).toHaveCount(4);
+  for (let index = 0; index < 5; index += 1) {
     await expect(scheduleDateInputs.nth(index)).toHaveAttribute("data-picker-value", expectedDate);
+  }
+  await expect(page.locator(".schedule-duration")).toHaveText("1 день");
+  const fieldRows = await page.locator(".schedule-field").evaluateAll((fields) => fields.map((field) => {
+    const date = field.querySelector('[data-picker-type="date"]')!.getBoundingClientRect();
+    const time = field.querySelector('[data-picker-type="time"], .schedule-duration')!.getBoundingClientRect();
+    const zone = field.querySelector(".tz-button")!.getBoundingClientRect();
+    return {
+      dateX: date.x, dateY: date.y, dateWidth: date.width, dateHeight: date.height,
+      timeY: time.y, timeHeight: time.height, zoneY: zone.y, zoneHeight: zone.height
+    };
+  }));
+  for (const [index, row] of fieldRows.entries()) {
+    expect(Math.abs(row.dateWidth - fieldRows[0].dateWidth)).toBeLessThanOrEqual(1);
+    expect(Math.abs(row.dateX - fieldRows[index % 2].dateX)).toBeLessThanOrEqual(1);
+    expect(Math.abs(row.timeY - row.zoneY)).toBeLessThanOrEqual(1);
+    expect(Math.abs(row.timeHeight - row.zoneHeight)).toBeLessThanOrEqual(1);
+    expect(Math.abs(row.dateHeight - row.timeHeight)).toBeLessThanOrEqual(1);
+    if (row.dateX > fieldRows[0].dateX) {
+      expect(Math.abs(row.dateY - fieldRows[index - 1].dateY)).toBeLessThanOrEqual(1);
+    }
   }
   const firstDateMinimum = await scheduleDateInputs.first().getAttribute("data-picker-min");
   expect(firstDateMinimum).toMatch(/^\d{4}-\d{2}-\d{2}$/);
@@ -2963,6 +3039,7 @@ test("create tournament form uses organizer defaults and tournament limits", asy
   await expect(page.getByText("2. Подтверждение участия")).toBeVisible();
   await expect(page.getByText("3. Формирование команд")).toBeVisible();
   await expect(page.getByText("4. Начало турнира")).toBeVisible();
+  await expect(page.getByText("5. Окончание турнира")).toBeVisible();
   await expect(page.getByText("Проверяем...")).toHaveCount(0);
 
   const maxParticipantsInput = page.getByLabel(/Макс. регистраций/);
@@ -3161,7 +3238,8 @@ test("mobile tournament creation ends with checklist, preview, and submit panel"
   expect(timeBox).not.toBeNull();
   expect(timezoneBox).not.toBeNull();
   expect(timezoneBox!.x).toBeGreaterThan(timeBox!.x + timeBox!.width);
-  expect(Math.abs(timezoneBox!.y - timeBox!.y)).toBeLessThanOrEqual(2);
+  expect(Math.abs(timezoneBox!.y - timeBox!.y)).toBeLessThanOrEqual(1);
+  expect(Math.abs(timezoneBox!.height - timeBox!.height)).toBeLessThanOrEqual(1);
   expect(timezoneBox!.height).toBeLessThanOrEqual(40);
 
   await page.getByLabel(/Макс\. регистраций/).fill("99999");
@@ -5016,6 +5094,42 @@ test("registered player outside the published roster sees the unassigned state",
   await expect(page.getByText("Команды соперников", { exact: true })).toHaveCount(0);
 });
 
+test("overlap warns before registration and permits joining and confirming", async ({ page }) => {
+  await page.clock.install({ time: new Date("2026-06-07T15:29:00Z") });
+  await authenticateTestUser(page, [
+    { name: "ready-check-timer-before-smoke", value: "1" },
+    { name: "commitment-blocked-smoke", value: "1" },
+    { name: "registration-smoke", value: "1" },
+    { name: "teams-pending-smoke", value: "1" }
+  ]);
+  await page.route("**/api/v1/tournaments/night-veil-open-5/join", (route) => route.fulfill({
+    json: { id: "busy", user_id: "u_commitment_blocked", status: "registered", created_at: "2026-06-07T15:29:10Z" }
+  }));
+  await page.route("**/api/v1/tournaments/night-veil-open-5/deadlock/ready-check/vote", (route) => route.fulfill({
+    json: { round_id: 1, tournament_id: "t_night_veil_5", status: "active", current_user_choice: "yes", changed: true }
+  }));
+  await page.goto("/tournaments/night-veil-open-5");
+  const warning = page.getByTestId("tournament-commitment-blocked");
+  await expect(warning).toContainText("Даты турниров пересекаются");
+  await expect(page.locator(".card-date")).toContainText("07.06 – 09.06.2026");
+  await expect(page.locator(".card-date")).toContainText("Старт в 20:30 МСК");
+  await page.getByRole("button", { name: "Зарегистрироваться" }).click();
+  await expect(page.getByRole("button", { name: "Подтвердить участие" })).toBeDisabled();
+  await page.clock.runFor(60_000);
+  await page.getByRole("button", { name: "Подтвердить участие" }).click();
+  await expect(page.getByRole("button", { name: "Отменить подтверждение" })).toBeEnabled();
+  await expect(warning).toBeVisible();
+  await expect(page.locator(".step-note").first()).toContainText("Приём заявок завершён 7 июня в 18:30 МСК");
+  await page.context().clearCookies({ name: /^(registration|ready-check-timer-before)-smoke$/ });
+  await page.context().addCookies([{ name: "registered-closed-smoke", value: "1", url: page.url() }]);
+  await page.reload();
+  await expect(warning).toBeVisible();
+  await expect(page.getByRole("button", { name: "Подтвердить участие" })).toBeEnabled();
+  await page.context().addCookies([{ name: "same-tournament-smoke", value: "1", url: page.url() }]);
+  await page.reload();
+  await expect(warning).toHaveCount(0);
+});
+
 test("active team commitment warns before formation and becomes generic afterwards", async ({ page }) => {
   await authenticateTestUser(page, [
     { name: "commitment-blocked-smoke", value: "1" },
@@ -5023,9 +5137,7 @@ test("active team commitment warns before formation and becomes generic afterwar
   ]);
 
   await page.goto("/tournaments/citadel-clash-3");
-  await expect(page.getByTestId("tournament-commitment-blocked")).toContainText(
-    "Вы можете зарегистрироваться и подтвердить готовность, но вы не попадете в команду на этом турнире, пока ваша команда «Синие» не завершит участие в турнире «Active Cup»."
-  );
+  await expect(page.getByTestId("tournament-commitment-blocked")).toContainText("Вы уже в команде «Синие» на турнире «Active Cup».");
   await expect(page.getByRole("main").getByTestId("tournament-team-unassigned")).toHaveCount(0);
 
   await page.context().clearCookies({ name: "teams-pending-smoke" });
@@ -5074,7 +5186,7 @@ test("tournament detail switches opponent roster panel and returns to team list"
   await expect(myIdentity).toBeVisible();
   await expect(myIdentity.locator("img")).toHaveAttribute("src", /Abrams\.png/);
   const myRank = myTeamPanel.locator(".team-player-rank").first();
-  await expect(myRank.locator("img")).toHaveAttribute("src", /Eternus\.webp/);
+  await expect(myRank.locator("img")).toHaveAttribute("src", /Phantom\.webp/);
   await expect(myRank).toContainText("VI");
   const firstTeamRowBox = await myTeamPanel.getByRole("row").first().boundingBox();
   const myRankImageBox = await myRank.locator("img").boundingBox();
@@ -5094,7 +5206,8 @@ test("tournament detail switches opponent roster panel and returns to team list"
   await expect(myTeamPanel.getByText("Замена", { exact: true })).toHaveCount(0);
   await expect(myTeamPanel.getByText(/\/7 игроков$/)).toHaveCount(0);
   await expect(myIdentity.locator("a")).toHaveCount(0);
-  await expect(myTeamPanel.getByRole("link", { name: "Профиль" }).first()).toHaveAttribute("href", "/profile/me");
+  await expect(myTeamPanel.getByRole("link", { name: "Профиль" }).first()).toHaveAttribute("href", "/tournaments/night-veil-open-5/profiles/u_lisalexy");
+  await expect(page.getByTestId("team-limit-value")).toHaveText("2");
   const identityAlignment = await myIdentity.evaluate((node) => getComputedStyle(node).alignItems);
   expect(identityAlignment).toBe("center");
   await expect(page.getByText("Кол-во: 1", { exact: true })).toBeVisible();
@@ -5120,6 +5233,7 @@ test("tournament detail switches opponent roster panel and returns to team list"
   const rosterBox = await rosterControl.boundingBox();
   expect(Math.abs((countBox?.x ?? 0) - (rosterBox?.x ?? 0))).toBeLessThanOrEqual(1);
   const teamMemberRows = myTeamPanel.getByRole("row");
+  await expect(teamMemberRows).toHaveCount(7);
   const firstRowBox = await teamMemberRows.nth(0).boundingBox();
   const secondRowBox = await teamMemberRows.nth(1).boundingBox();
   expect(firstRowBox?.height).toBeCloseTo(56, 0);
@@ -5137,6 +5251,21 @@ test("tournament detail switches opponent roster panel and returns to team list"
   expect(opponentScrollHeight).toBeGreaterThan(300);
   await page.getByRole("button", { name: "Состав" }).first().click();
   const shadowHawkRow = page.getByRole("row").filter({ hasText: "ShadowHawk" });
+  const opponentRoster = page.locator(".team-panel").filter({ has: shadowHawkRow });
+  await expect(opponentRoster.getByRole("row")).toHaveCount(7);
+  await expect(opponentRoster.locator('.team-player-role-icon[aria-label="Замена"]')).toHaveCount(1);
+  const overlapRows = await page.locator(".team-grid tr").evaluateAll((rows) => rows.filter((row) => {
+    const name = row.querySelector(".team-player-identity > span:last-child")!.getBoundingClientRect();
+    const rank = row.querySelector(".team-player-rank")!.getBoundingClientRect();
+    const subrank = row.querySelector(".team-player-rank > span")!.getBoundingClientRect();
+    const action = row.querySelector(".team-control")!.getBoundingClientRect();
+    const avatar = row.querySelector(".team-player-avatar")!.getBoundingClientRect();
+    const photo = row.querySelector(".team-player-avatar img")?.getBoundingClientRect();
+    return (name.bottom > rank.top && name.right > rank.left) || subrank.right > action.left
+      || avatar.width !== 32 || avatar.height !== 32
+      || (photo && (photo.width !== photo.height || photo.top < avatar.top || photo.bottom > avatar.bottom));
+  }).length);
+  expect(overlapRows).toBe(0);
   await expect(shadowHawkRow).toBeVisible();
   const shadowProfileLink = shadowHawkRow.getByRole("link", { name: "Профиль" });
   await expect(shadowProfileLink).toHaveAttribute("href", "/tournaments/night-veil-open-5/profiles/u_shadow");
@@ -5156,7 +5285,8 @@ test("tournament detail switches opponent roster panel and returns to team list"
   await expect(page.getByRole("heading", { name: "ShadowHawk" })).toBeVisible();
   expect(privateProfilePrefetchRequests).toBe(0);
   expect(privateProfileNavigationRequests).toBe(1);
-  await expect(page.getByText("shadowhawk@example.test")).toBeVisible();
+  await expect(page.getByTestId("gameplay-frozen")).toContainText("при закрытии Ready Check");
+  await expect(page.getByText(/hidden-(account|contact)@example.test/)).toHaveCount(0);
   expect(await readSsrRequestCount(
     page,
     countScope,
@@ -5180,11 +5310,20 @@ test("tournament detail switches opponent roster panel and returns to team list"
     expect(hoursBox!.y).toBeGreaterThan(rankBox!.y + rankBox!.height);
   }
   const scopedContactRows = page.locator(".public-profile-contact");
-  await expect(scopedContactRows).toHaveCount(4);
+  await expect(scopedContactRows).toHaveCount(3);
   await expect(scopedContactRows.first()).toHaveCSS("border-top-width", "0px");
   await expect(scopedContactRows.nth(1)).toHaveCSS("border-top-width", "1px");
+  if ((page.viewportSize()?.width ?? 0) > 1100) {
+    const rowGeometry = (items: Element[]) => items.map((item) => {
+      const { y, height } = item.getBoundingClientRect();
+      return { y, height };
+    });
+    expect(await scopedContactRows.evaluateAll(rowGeometry)).toEqual(
+      await page.locator(".public-profile-details > *").evaluateAll(rowGeometry)
+    );
+  }
   await expect(scopedContactRows.first()).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
-  await expect(page.locator(".public-profile-contact-icon svg")).toHaveCount(4);
+  await expect(page.locator(".public-profile-contact-icon svg")).toHaveCount(3);
   await expect(page.locator('.public-profile-contact-icon svg[data-brand="discord"]')).toHaveCount(1);
   await expect(page.locator('.public-profile-contact-icon svg[data-brand="steam"]')).toHaveCount(1);
   await expect(page.locator(".public-profile-hero img").first()).toHaveCSS("object-position", "50% 50%");
@@ -5218,25 +5357,46 @@ test("tournament detail switches opponent roster panel and returns to team list"
   expect(Math.abs((backControlBox?.x ?? 0) - (rosterBox?.x ?? 0))).toBeLessThanOrEqual(1);
 });
 
+test("own roster link shows frozen gameplay while ordinary profiles stay live", async ({ page }) => {
+  await authenticateTestUser(page);
+  await page.goto("/tournaments/night-veil-open-5");
+  await page.getByRole("row").filter({ hasText: "lisalexy" }).getByRole("link", { name: "Профиль" }).click();
+  await expect(page.getByTestId("gameplay-frozen")).toBeVisible();
+  await expect(page.locator(".public-profile-rank")).toContainText("Phantom VI");
+  await expect(page.locator(".public-profile-contacts")).toContainText("lisalexy#4821");
+  await page.goto("/profile/lisalexy");
+  await expect(page.getByTestId("gameplay-frozen")).toHaveCount(0);
+  await expect(page.locator(".public-profile-rank")).toContainText("Eternus VI");
+  await page.goto("/tournaments/night-veil-open-5/profiles/u_echo");
+  await expect(page.locator(".public-profile-rank")).toContainText("Emissary III");
+  await expect(page.getByTestId("gameplay-frozen")).toHaveCount(0);
+});
+
 test("public profile exposes unboxed contact data with transient copy feedback", async ({ page }, testInfo) => {
   await page.goto("/profile/lisalexy");
 
   await expect(page.getByRole("heading", { name: "lisalexy" })).toBeVisible();
-  await expect(page.getByText("player@example.com")).toBeVisible();
+  const heroImages = page.locator(".public-profile-hero img");
+  await expect(heroImages).toHaveCount(3);
+  await heroImages.first().scrollIntoViewIfNeeded();
+  await expect.poll(() => heroImages.evaluateAll((images) =>
+    images.every((image) => image instanceof HTMLImageElement && image.complete && image.naturalWidth > 0)
+  )).toBe(true);
+  await expect(page.getByText("player@example.com")).toHaveCount(0);
   await expect(page.getByText("lisalexy#4821")).toBeVisible();
-  await expect(page.getByText("76561198000000000")).toBeVisible();
+  await expect(page.getByText("76561198000000000")).toHaveCount(0);
   await expect(page.getByText("Профиль заполнен", { exact: true })).toHaveCount(0);
   await expect(page.getByText("Игровые параметры и выбранный пул героев", { exact: true })).toHaveCount(0);
   await expect(page.getByText("Данные для связи с участником", { exact: true })).toHaveCount(0);
-  await expect(page.locator(".public-profile-copy-button")).toHaveCount(4);
-  const emailCopyButton = page.getByRole("button", { name: "Скопировать почту" });
-  await emailCopyButton.click();
-  const copiedEmailButton = page.getByRole("button", { name: "Почта: скопировано" });
-  await expect(copiedEmailButton).toBeVisible();
-  await expect(copiedEmailButton).toBeDisabled();
-  await expect(copiedEmailButton.locator(".lucide-check")).toHaveCount(1);
+  await expect(page.locator(".public-profile-copy-button")).toHaveCount(2);
+  const copyButton = page.getByRole("button", { name: "Скопировать Discord" });
+  await copyButton.click();
+  const copiedButton = page.getByRole("button", { name: "Discord: скопировано" });
+  await expect(copiedButton).toBeVisible();
+  await expect(copiedButton).toBeDisabled();
+  await expect(copiedButton.locator(".lucide-check")).toHaveCount(1);
   if (testInfo.project.name === "desktop") {
-    await expect(emailCopyButton).toBeVisible({ timeout: 3500 });
+    await expect(copyButton).toBeVisible({ timeout: 3500 });
     await page.screenshot({
       fullPage: true,
       path: testInfo.outputPath("public-profile-unboxed-1920.png")

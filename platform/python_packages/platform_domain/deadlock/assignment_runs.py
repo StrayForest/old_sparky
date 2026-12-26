@@ -27,6 +27,7 @@ def _normalize_player_input_row(
     row: Mapping[str, Any],
     *,
     include_team_id: bool,
+    include_team_name: bool = True,
 ) -> dict[str, Any]:
     normalized = {
         "user_id": str(row["user_id"]),
@@ -38,7 +39,8 @@ def _normalize_player_input_row(
     }
     if include_team_id:
         normalized["team_id"] = str(row["team_id"])
-        normalized["team_name"] = str(row.get("team_name") or "")
+        if include_team_name:
+            normalized["team_name"] = str(row.get("team_name") or "")
     return normalized
 
 
@@ -55,10 +57,15 @@ def build_auto_assignment_input_fingerprint(
     captain_rows: Sequence[Mapping[str, Any]],
     ready_player_rows: Sequence[Mapping[str, Any]],
     dream_slot_rows: Sequence[Mapping[str, Any]],
+    *,
+    include_team_names: bool = True,
 ) -> dict[str, list[dict[str, Any]]]:
     return {
         "captains": sorted(
-            [_normalize_player_input_row(row, include_team_id=True) for row in captain_rows],
+            [
+                _normalize_player_input_row(row, include_team_id=True, include_team_name=include_team_names)
+                for row in captain_rows
+            ],
             key=lambda row: (str(row["team_id"]), str(row["user_id"])),
         ),
         "ready_players": sorted(

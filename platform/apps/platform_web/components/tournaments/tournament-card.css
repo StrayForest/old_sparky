@@ -9,9 +9,31 @@
 }
 
 .tournament-card-meta > .organizer,
+.tournament-card-meta > .organizer > div,
 .tournament-card-meta > .team-limit,
 .tournament-card-meta > .participants {
   min-width: 0;
+}
+
+@media (min-width: 821px) {
+  @supports (grid-template-rows: subgrid) {
+    .tournaments-grid > .tournament-card {
+      display: grid;
+      grid-row: span 4;
+      grid-template-columns: minmax(0, 1fr);
+      grid-template-rows: subgrid;
+      row-gap: 0;
+    }
+
+    .tournaments-grid > .tournament-card .card-banner {
+      width: 100%;
+    }
+
+    .tournaments-grid > .tournament-card .card-body {
+      grid-row: span 3;
+      grid-template-rows: subgrid;
+    }
+  }
 }
 
 @media (max-width: 820px) {
@@ -46,9 +68,10 @@
 
   .tournament-card .rank-icon,
   .tournament-card .tournament-rank-icon {
+    min-width: 0;
     width: 22px;
     height: 22px;
-    flex: 0 0 22px;
+    flex: 0 1 22px;
   }
 
   /* The preview must not make TournamentCard narrower than the same card on

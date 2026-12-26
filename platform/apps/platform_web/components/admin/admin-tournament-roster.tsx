@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, ArrowRight, Crown, LockKeyhole, RefreshCcw, UsersRound } from "lucide-react";
 import { useI18n } from "@/components/i18n-provider";
-import { getAdminTournamentRoster, mutateAdminTournamentRoster, PlatformApiError, platformApiMessage, type AdminRosterMutationOperation } from "@/lib/platform-api";
+import { getAdminTournamentRoster, mutateAdminTournamentRoster, platformApiMessage, type AdminRosterMutationOperation } from "@/lib/platform-api";
 import type { PlatformAdminRoster, PlatformAdminRosterMember } from "@/lib/platform-types";
 
 const operationCapability: Record<AdminRosterMutationOperation, keyof PlatformAdminRoster["capabilities"]> = {
@@ -109,7 +109,9 @@ export function AdminTournamentRoster({ slug, formatDate }: { slug: string; form
       if (!ownsMutation(generation, requestSlug, controller) || controller.signal.aborted || updated.tournament_slug !== requestSlug || updated.tournament_id !== requestRoster.tournament_id) return;
       setRoster(updated); setReason(""); setSelectedMemberId(""); setSuccess(t("admin.new.rosterSaved"));
     } catch (error: unknown) {
-      if (ownsMutation(generation, requestSlug, controller) && !controller.signal.aborted) setActionError(error instanceof PlatformApiError && error.status === 409 ? t("admin.new.rosterStale") : platformApiMessage(error, t("admin.new.rosterLoadFailed")));
+      if (ownsMutation(generation, requestSlug, controller) && !controller.signal.aborted) {
+        setActionError(platformApiMessage(error, t("admin.new.rosterLoadFailed"), t("admin.new.rosterStale")));
+      }
     } finally {
       if (ownsMutation(generation, requestSlug, controller)) {
         mutationControllerRef.current = null;

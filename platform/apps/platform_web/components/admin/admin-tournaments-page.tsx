@@ -7,6 +7,7 @@ import { useI18n } from "@/components/i18n-provider";
 import { AdminTournamentRoster } from "@/components/admin/admin-tournament-roster";
 import { AdminTournamentParticipants } from "@/components/admin/admin-tournament-participants";
 import { platformApiMessage, platformApiRequest } from "@/lib/platform-api";
+import { formatDisplayDate, moscowDateTime } from "@/lib/tournament-dates";
 import type { PlatformAdminTournament } from "@/lib/platform-types";
 
 type AdminTournamentFilters = { search: string; status: string; visibility: string; attentionOnly: boolean };
@@ -99,7 +100,7 @@ function TournamentDetail({ tournament, selectedSlug, selectedTournamentError, s
 function TournamentSummary({ tournament, formatDate, onOpenRoster }: { tournament: PlatformAdminTournament; formatDate: (value: string) => string; onOpenRoster: () => void }) {
   const { t } = useI18n();
   const progress = tournament.match_count > 0 ? Math.round((tournament.completed_match_count / tournament.match_count) * 100) : 0;
-  return <div className="ops-detail-content"><div className="ops-fact-grid"><Fact label={t("admin.new.participants")} value={String(tournament.participant_count)} /><Fact label={t("admin.new.matches")} value={String(tournament.match_count)} /><Fact label={t("admin.new.completed")} value={String(tournament.completed_match_count)} /><Fact label={t("admin.new.created")} value={formatDate(tournament.created_at)} /></div><section className="ops-detail-section"><SectionTitle title={t("admin.new.progressTitle")} copy={t("admin.new.progressCopy")} /><div className="ops-big-progress"><progress className="ops-progress ops-progress-teal" max={100} value={progress} /><strong>{progress}%</strong></div><div className="ops-progress-caption"><span>{tournament.completed_match_count} {t("admin.new.completedShort")}</span><span>{tournament.unfinished_match_count} {t("admin.new.unfinishedShort")}</span><span>{tournament.cancelled_match_count} {t("admin.new.cancelledShort")}</span></div></section><section className="ops-detail-section"><SectionTitle title={t("admin.new.scheduleTitle")} copy={t("admin.new.scheduleCopy")} /><Timeline items={[[t("admin.new.registrationStart"), tournament.registration_starts_at], [t("admin.new.registrationEnd"), tournament.registration_closes_at], [t("admin.new.tournamentStart"), tournament.starts_at]]} formatDate={formatDate} /></section><button className="ops-button ops-button-secondary ops-full-button" type="button" onClick={onOpenRoster}><UsersRound size={16} />{t("admin.new.openRoster")}</button></div>;
+  return <div className="ops-detail-content"><div className="ops-fact-grid"><Fact label={t("admin.new.participants")} value={String(tournament.participant_count)} /><Fact label={t("admin.new.matches")} value={String(tournament.match_count)} /><Fact label={t("admin.new.completed")} value={String(tournament.completed_match_count)} /><Fact label={t("admin.new.created")} value={formatDate(tournament.created_at)} /></div><section className="ops-detail-section"><SectionTitle title={t("admin.new.progressTitle")} copy={t("admin.new.progressCopy")} /><div className="ops-big-progress"><progress className="ops-progress ops-progress-teal" max={100} value={progress} /><strong>{progress}%</strong></div><div className="ops-progress-caption"><span>{tournament.completed_match_count} {t("admin.new.completedShort")}</span><span>{tournament.unfinished_match_count} {t("admin.new.unfinishedShort")}</span><span>{tournament.cancelled_match_count} {t("admin.new.cancelledShort")}</span></div></section><section className="ops-detail-section"><SectionTitle title={t("admin.new.scheduleTitle")} copy={t("admin.new.scheduleCopy")} /><Timeline tournament={tournament} /></section><button className="ops-button ops-button-secondary ops-full-button" type="button" onClick={onOpenRoster}><UsersRound size={16} />{t("admin.new.openRoster")}</button></div>;
 }
 
 function BracketImpact({ tournament }: { tournament: PlatformAdminTournament }) {
@@ -153,12 +154,16 @@ function TournamentRecovery({ tournament, enumLabel, onUpdate, onDelete }: { tou
       && requestControllerRef.current === controller;
   }
 
-  const scheduleChanged = Object.entries(schedule).some(([key, value]) => value !== dateTimeLocal(tournament[key as keyof PlatformAdminTournament] as string | null | undefined));
-  const changed = status !== tournament.status || visibility !== tournament.visibility || (status === "registration_open" && scheduleChanged);
-  const scheduleComplete = status !== "registration_open" || Object.values(schedule).every(Boolean);
+  const initialSchedule = scheduleFromTournament(tournament);
+  const scheduleChanged = Object.entries(schedule).some(([key, value]) => value !== initialSchedule[key as keyof ScheduleDraft]);
+  const includeSchedule = status === "registration_open" && (status !== tournament.status || scheduleChanged);
+  const changed = status !== tournament.status || visibility !== tournament.visibility || includeSchedule;
+  const scheduleIssue = includeSchedule ? scheduleError(schedule) : null;
+  const scheduleComplete = !includeSchedule || (!tournament.has_locked_deadlock_roster && !scheduleIssue);
   const mutationBusy = isSaving || isDeleting;
 
   function changeStatus(value: string) {
+    if (value === "registration_open" && tournament.has_locked_deadlock_roster) return;
     setStatus(value);
     if (value === "registration_open") setSchedule((current) => fillFutureSchedule(current));
   }
@@ -174,18 +179,20 @@ function TournamentRecovery({ tournament, enumLabel, onUpdate, onDelete }: { tou
     requestControllerRef.current = controller;
     setIsSaving(true); setError(""); setMessage("");
     try {
-      const includeSchedule = status === "registration_open";
       const updated = await platformApiRequest<PlatformAdminTournament>(`/admin/tournaments/${targetSlug}`, {
         method: "PATCH",
         signal: controller.signal,
         body: JSON.stringify({
-          status: status !== targetTournament.status || scheduleChanged ? status : null,
+          status: status !== targetTournament.status || includeSchedule ? status : null,
           visibility: visibility === targetTournament.visibility ? null : visibility,
-          registration_closes_at: includeSchedule ? toIso(schedule.registration_closes_at) : null,
-          ready_check_starts_at: includeSchedule ? toIso(schedule.ready_check_starts_at) : null,
-          ready_check_ends_at: includeSchedule ? toIso(schedule.ready_check_ends_at) : null,
-          captain_selection_starts_at: includeSchedule ? toIso(schedule.captain_selection_starts_at) : null,
-          starts_at: includeSchedule ? toIso(schedule.starts_at) : null,
+          ...(includeSchedule ? {
+            registration_closes_at: toIso(schedule.registration_closes_at),
+            ready_check_starts_at: toIso(schedule.ready_check_starts_at),
+            ready_check_ends_at: toIso(schedule.ready_check_ends_at),
+            captain_selection_starts_at: toIso(schedule.captain_selection_starts_at),
+            starts_at: toIso(schedule.starts_at),
+            ends_on: schedule.ends_on
+          } : {}),
           note: note.trim()
         })
       });
@@ -241,16 +248,33 @@ function TournamentRecovery({ tournament, enumLabel, onUpdate, onDelete }: { tou
     <section className="ops-detail-section">
       <SectionTitle title={t("admin.new.recoveryTitle")} copy={t("admin.new.recoveryCopy")} />
       <div className="ops-form-grid-two">
-        <label className="ops-field"><span>{t("admin.new.lifecycle")}</span><select data-testid="admin-status-override" disabled={mutationBusy} value={status} onChange={(event) => changeStatus(event.target.value)}>{["registration_open", "registration_closed", "in_progress", "completed", "cancelled"].map((value) => <option key={value} value={value}>{enumLabel(value)}</option>)}</select></label>
+        <label className="ops-field"><span>{t("admin.new.lifecycle")}</span><select data-testid="admin-status-override" disabled={mutationBusy} value={status} onChange={(event) => changeStatus(event.target.value)}>{["registration_open", "registration_closed", "in_progress", "completed", "cancelled"].map((value) => <option disabled={value === "registration_open" && tournament.has_locked_deadlock_roster} key={value} value={value}>{enumLabel(value)}</option>)}</select></label>
         <label className="ops-field"><span>{t("admin.new.visibility")}</span><select data-testid="admin-visibility-override" disabled={mutationBusy} value={visibility} onChange={(event) => setVisibility(event.target.value)}><option value="public">{enumLabel("public")}</option><option value="invite_only">{enumLabel("invite_only")}</option></select></label>
       </div>
-      {status === "registration_open" ? <div className="ops-schedule" data-testid="admin-schedule-editor">
+      {tournament.has_locked_deadlock_roster ? (
+        <div className="ops-info"><LockKeyhole size={15} /><span>{t("admin.new.reopenLocked")}</span></div>
+      ) : status === "registration_open" ? <div className="ops-schedule" data-testid="admin-schedule-editor">
         <div className="ops-info"><CalendarClock size={15} /><span>{t("admin.new.reopenScheduleNotice")}</span></div>
         <ScheduleField label={t("admin.new.registrationClosesAt")} testId="admin-registration-closes-at" value={schedule.registration_closes_at} disabled={mutationBusy} onChange={(value) => setSchedule((current) => ({ ...current, registration_closes_at: value }))} />
         <ScheduleField label={t("admin.new.readyCheckStartsAt")} value={schedule.ready_check_starts_at} disabled={mutationBusy} onChange={(value) => setSchedule((current) => ({ ...current, ready_check_starts_at: value }))} />
         <ScheduleField label={t("admin.new.readyCheckEndsAt")} value={schedule.ready_check_ends_at} disabled={mutationBusy} onChange={(value) => setSchedule((current) => ({ ...current, ready_check_ends_at: value }))} />
         <ScheduleField label={t("admin.new.captainSelectionStartsAt")} value={schedule.captain_selection_starts_at} disabled={mutationBusy} onChange={(value) => setSchedule((current) => ({ ...current, captain_selection_starts_at: value }))} />
         <ScheduleField label={t("admin.new.tournamentStartsAt")} value={schedule.starts_at} disabled={mutationBusy} onChange={(value) => setSchedule((current) => ({ ...current, starts_at: value }))} />
+        <label className="ops-field">
+          <span>{t("admin.new.tournamentEndsOn")}</span>
+          <input
+            data-testid="admin-ends-on"
+            disabled={mutationBusy}
+            type="date"
+            min={schedule.starts_at.slice(0, 10)}
+            value={schedule.ends_on}
+            onChange={(event) => {
+              const value = event.target.value;
+              setSchedule((current) => ({ ...current, ends_on: value }));
+            }}
+          />
+        </label>
+        {scheduleIssue ? <div role="alert" className="ops-feedback ops-feedback-error">{t(scheduleIssue)}</div> : null}
       </div> : null}
       <ReasonField value={note} disabled={mutationBusy} onChange={setNote} testId="admin-override-note" />
       <button className="ops-button ops-button-primary ops-full-button" data-testid="admin-apply-override" type="button" disabled={!changed || !scheduleComplete || note.trim().length < 3 || mutationBusy} onClick={() => void save()}><Settings2 size={16} />{isSaving ? t("common.saving") : t("admin.new.applyOverride")}</button>
@@ -269,14 +293,74 @@ function TournamentRecovery({ tournament, enumLabel, onUpdate, onDelete }: { tou
   </div>;
 }
 
-function Timeline({ items, formatDate }: { items: [string, string | null | undefined][]; formatDate: (value: string) => string }) { return <div className="ops-timeline">{items.map(([label, value]) => <div key={label}><span className={value ? "ops-timeline-dot is-set" : "ops-timeline-dot"} /><div><strong>{label}</strong><small>{value ? formatDate(value) : "—"}</small></div></div>)}</div>; }
+function Timeline({ tournament }: { tournament: PlatformAdminTournament }) {
+  const { t } = useI18n();
+  const schedule = scheduleFromTournament(tournament);
+  const items = [
+    [t("admin.new.registrationStart"), moscowDateTime(tournament.registration_starts_at)],
+    [t("admin.new.registrationEnd"), schedule.registration_closes_at],
+    [t("admin.new.tournamentStart"), schedule.starts_at],
+    [t("admin.new.tournamentEndsOn"), schedule.ends_on]
+  ];
+  return <div className="ops-timeline">{items.map(([label, value]) => {
+    const [day, time] = value.split("T");
+    return <div key={label}>
+      <span className={value ? "ops-timeline-dot is-set" : "ops-timeline-dot"} />
+      <div>
+        <strong>{label}</strong>
+        <small>{day ? [formatDisplayDate(day), time].filter(Boolean).join(", ") : "—"}</small>
+      </div>
+    </div>;
+  })}</div>;
+}
 function Fact({ label, value }: { label: string; value: string }) { return <div className="ops-fact"><span>{label}</span><strong>{value}</strong></div>; }
 function SectionTitle({ title, copy }: { title: string; copy: string }) { return <div className="ops-section-title"><h3>{title}</h3><p>{copy}</p></div>; }
 function ReasonField({ value, onChange, testId, disabled }: { value: string; onChange: (value: string) => void; testId?: string; disabled?: boolean }) { const { t } = useI18n(); return <label className="ops-field"><span>{t("admin.new.reason")}</span><textarea data-testid={testId} disabled={disabled} maxLength={1000} value={value} placeholder={t("admin.new.reasonPlaceholder")} onChange={(event) => onChange(event.target.value)} /></label>; }
-type ScheduleDraft = { registration_closes_at: string; ready_check_starts_at: string; ready_check_ends_at: string; captain_selection_starts_at: string; starts_at: string };
+type ScheduleDraft = {
+  registration_closes_at: string;
+  ready_check_starts_at: string;
+  ready_check_ends_at: string;
+  captain_selection_starts_at: string;
+  starts_at: string;
+  ends_on: string;
+};
 function ScheduleField({ label, value, onChange, testId, disabled }: { label: string; value: string; onChange: (value: string) => void; testId?: string; disabled?: boolean }) { return <label className="ops-field"><span>{label}</span><input data-testid={testId} disabled={disabled} type="datetime-local" value={value} onChange={(event) => onChange(event.target.value)} /></label>; }
-function scheduleFromTournament(tournament: PlatformAdminTournament): ScheduleDraft { return { registration_closes_at: dateTimeLocal(tournament.registration_closes_at), ready_check_starts_at: dateTimeLocal(tournament.ready_check_starts_at), ready_check_ends_at: dateTimeLocal(tournament.ready_check_ends_at), captain_selection_starts_at: dateTimeLocal(tournament.captain_selection_starts_at), starts_at: dateTimeLocal(tournament.starts_at) }; }
-function fillFutureSchedule(schedule: ScheduleDraft): ScheduleDraft { const base = Date.now() + 3600000; return { registration_closes_at: schedule.registration_closes_at || dateTimeLocal(new Date(base).toISOString()), ready_check_starts_at: schedule.ready_check_starts_at || dateTimeLocal(new Date(base + 3600000).toISOString()), ready_check_ends_at: schedule.ready_check_ends_at || dateTimeLocal(new Date(base + 7200000).toISOString()), captain_selection_starts_at: schedule.captain_selection_starts_at || dateTimeLocal(new Date(base + 10800000).toISOString()), starts_at: schedule.starts_at || dateTimeLocal(new Date(base + 14400000).toISOString()) }; }
-function dateTimeLocal(value: string | null | undefined): string { if (!value) return ""; const date = new Date(value); const offset = date.getTimezoneOffset(); return new Date(date.getTime() - offset * 60000).toISOString().slice(0, 16); }
-function toIso(value: string): string | null { return value ? new Date(value).toISOString() : null; }
+function scheduleFromTournament(tournament: PlatformAdminTournament): ScheduleDraft {
+  const startsAt = moscowDateTime(tournament.starts_at);
+  return {
+    registration_closes_at: moscowDateTime(tournament.registration_closes_at),
+    ready_check_starts_at: moscowDateTime(tournament.ready_check_starts_at),
+    ready_check_ends_at: moscowDateTime(tournament.ready_check_ends_at),
+    captain_selection_starts_at: moscowDateTime(tournament.captain_selection_starts_at),
+    starts_at: startsAt,
+    ends_on: tournament.ends_on ?? startsAt.slice(0, 10)
+  };
+}
+function fillFutureSchedule(schedule: ScheduleDraft): ScheduleDraft {
+  const now = Date.now();
+  const future = (hours: number) => moscowDateTime(new Date(now + hours * 3600000).toISOString());
+  const startsAt = schedule.starts_at || future(5);
+  return {
+    registration_closes_at: schedule.registration_closes_at || future(1),
+    ready_check_starts_at: schedule.ready_check_starts_at || future(2),
+    ready_check_ends_at: schedule.ready_check_ends_at || future(3),
+    captain_selection_starts_at: schedule.captain_selection_starts_at || future(4),
+    starts_at: startsAt,
+    ends_on: schedule.ends_on || startsAt.slice(0, 10)
+  };
+}
+function scheduleError(schedule: ScheduleDraft): string | null {
+  if (schedule.ends_on && schedule.ends_on < schedule.starts_at.slice(0, 10)) return "organizer.endBeforeStart";
+  const times = [
+    schedule.registration_closes_at, schedule.ready_check_starts_at, schedule.ready_check_ends_at,
+    schedule.captain_selection_starts_at, schedule.starts_at
+  ].map((value) => Date.parse(toIso(value)));
+  const readyMinutes = (times[2] - times[1]) / 60000;
+  if (!schedule.ends_on || times.some((time, index) => !Number.isFinite(time) || time <= (index ? times[index - 1] : Date.now()))
+      || readyMinutes < 10 || readyMinutes > 1440) return "admin.new.scheduleOrder";
+  return null;
+}
+function toIso(value: string): string {
+  return `${value}:00+03:00`;
+}
 function detailTabLabel(tab: DetailTab, t: (key: string) => string): string { return { summary: t("admin.new.summaryTab"), participants: t("admin.new.participants"), roster: t("admin.new.rosterTab"), bracket: t("admin.new.bracketTab"), recovery: t("admin.new.recoveryTab") }[tab]; }

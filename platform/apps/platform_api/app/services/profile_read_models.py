@@ -342,6 +342,37 @@ def _profile_read_model_statement():
 _PROFILE_READ_MODEL_STATEMENT = _profile_read_model_statement()
 
 
+def tournament_profile_payload(
+    payload: bytes,
+    *,
+    user_id: str,
+    frozen: dict[str, Any] | None,
+) -> bytes:
+    """Apply gameplay only to this authorized response, never to the shared cache."""
+    if frozen is None:
+        return payload
+    live = TournamentScopedProfileResponse.model_validate_json(payload)
+    if live.profile.user_id != user_id:
+        raise ValueError("Tournament profile identity mismatch.")
+    # Explicit public fields only. In particular the assignment's dream slots
+    # and any future internal inputs must not cross this boundary.
+    gameplay = DeadlockProfileResponse(
+        user_id=user_id,
+        rank=frozen["rank"],
+        subrank=frozen["subrank"],
+        playtime=frozen["playtime"],
+        roles=frozen["roles"],
+        pool=frozen["pool"],
+        captain_priority=frozen["captain_priority"],
+        updated_at=frozen["updated_at"],
+    )
+    return TournamentScopedProfileResponse(
+        profile=live.profile,
+        deadlock_profile=gameplay,
+        gameplay_frozen=True,
+    ).model_dump_json().encode("utf-8")
+
+
 async def _build_profile_with_session(
     db_session: AsyncSession,
     user_id: str,

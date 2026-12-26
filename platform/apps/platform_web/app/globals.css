@@ -2011,8 +2011,7 @@ a.tournament-card:focus-visible {
 
 .timer span {
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: normal;
 }
 
 .timer.registration-open {
@@ -2628,6 +2627,7 @@ img.rank-icon,
   align-items: center;
   min-width: 0;
   min-height: 46px;
+  padding: 0;
   color: var(--text-main);
   background: rgba(3,4,4,.82);
   border: 1px solid rgba(120,76,26,.52);
@@ -2677,7 +2677,7 @@ img.rank-icon,
 }
 
 .schedule-calendar {
-  width: 304px;
+  width: min(304px, 100vw - 80px);
   padding: 12px;
 }
 
@@ -2756,15 +2756,17 @@ img.rank-icon,
 .schedule-time-options {
   width: 100%;
   min-width: 118px;
-  max-height: 264px;
+  max-height: calc(7 * 34px + 2px);
   overflow-y: auto;
-  padding: 6px;
+  padding: 0 6px;
+  scroll-snap-type: y mandatory;
 }
 
 .schedule-time-options button {
   display: block;
   width: 100%;
   height: 34px;
+  scroll-snap-align: start;
   text-align: center;
 }
 
@@ -5328,6 +5330,9 @@ img.rank-icon,
 .ops-form-grid-two { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; }
 .ops-schedule { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; }
 .ops-schedule .ops-info { grid-column: 1 / -1; }
+.ops-schedule .ops-info svg { flex: none; }
+.ops-schedule .ops-feedback { grid-column: 1 / -1; margin: 0; }
+.ops-schedule .ops-field { grid-template-rows: 1fr 40px; }
 .ops-action-column { display: grid; gap: 8px; }
 .ops-action-row { flex-wrap: wrap; gap: 7px; }
 .ops-action-row .ops-button { flex: 1 1 110px; }

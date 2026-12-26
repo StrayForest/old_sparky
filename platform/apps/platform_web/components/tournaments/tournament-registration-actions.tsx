@@ -443,7 +443,9 @@ export function TournamentRegistrationActions({
               ? t("tournament.stepInactiveParticipantNote")
               : inviteAccessRequired
               ? t("info.faq.private.answer")
-              : t("tournament.stepRegistrationOpenUntil", { time: scheduleLabel(tournament, "registrationClosesAt") })}
+              : tournament.status !== "registration_open" || (registered && (readyCheckActive || readyCheckClosed))
+                ? t("tournament.stepRegistrationEnded", { time: scheduleLabel(tournament, "registrationClosesAt") })
+                : t("tournament.stepRegistrationOpenUntil", { time: scheduleLabel(tournament, "registrationClosesAt") })}
         </div>
       </div>
       <div className="arrow" />
@@ -618,7 +620,7 @@ function scheduleLabel(tournament: TournamentDetail, field: "registrationClosesA
     hour: "2-digit",
     minute: "2-digit",
     timeZone: tournament.schedule?.timezone || "Europe/Moscow"
-  }).format(new Date(value))} ${tournament.schedule?.timezone === "Europe/Moscow" ? "МСК" : tournament.schedule?.timezone ?? ""}`;
+  }).format(new Date(value))}\u00a0${tournament.schedule?.timezone === "Europe/Moscow" ? "МСК" : tournament.schedule?.timezone ?? ""}`;
 }
 
 function approximateScheduleLabel(tournament: TournamentDetail, field: "teamsFormAt"): string {

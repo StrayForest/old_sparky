@@ -41,6 +41,7 @@ export type TournamentSummary = {
   startsAtIso?: string | null;
   registrationClosesAtIso?: string | null;
   startsAtLabel: string;
+  startTimeLabel: string;
   registrationTimerLabel: string;
   startTimerLabel: string;
   status: TournamentStatus;
@@ -52,6 +53,7 @@ export type TournamentSummary = {
   participantCount: number;
   maxParticipants: number | null;
   teamsCount: number;
+  formedTeamsCount?: number;
   currentUserParticipantStatus?: string | null;
   stateVersion?: number | null;
 };
@@ -208,6 +210,7 @@ export type TeammatePreference = {
 
 export type PlayerProfile = {
   id: string;
+  gameplayFrozen?: boolean;
   displayName: string;
   handle: string;
   avatarUrl: string | null;

@@ -1,16 +1,18 @@
 from __future__ import annotations
 
 from contextlib import AsyncExitStack
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from uuid import uuid4
 
 import httpx
 from sqlalchemy import delete, or_, select
 
 from apps.platform_api.app.main import create_app
+from apps.platform_api.app.services.deadlock_ready_profiles import freeze_ready_profiles
 from apps.platform_api.app.services.tournament_teams import (
     materialize_assignment_run_teams,
 )
+from python_packages.platform_domain.deadlock import calculate_player_strength
 from python_packages.platform_infra.db import dispose_engine, session_factory
 from python_packages.platform_infra.models import (
     AuditLog,
@@ -22,6 +24,7 @@ from python_packages.platform_infra.models import (
     TournamentDeadlockAssignmentRun,
     TournamentDeadlockCaptainRound,
     TournamentDeadlockReadyRound,
+    TournamentDeadlockReadyVote,
     TournamentParticipant,
     User,
     UserRole,
@@ -103,7 +106,9 @@ class PlatformAdminRosterApiTests(PlatformIsolatedAsyncioTestCase):
             db_session.add(UserRole(user_id=user_id, role_id=role.id))
             await db_session.commit()
 
-    async def _seed_roster(self) -> tuple[dict[str, object], list[dict[str, object]], str, str]:
+    async def _seed_roster(
+        self, *, frozen: bool = False
+    ) -> tuple[dict[str, object], list[dict[str, object]], str, str]:
         admin = await self._register_user("admin")
         await self._grant_role(str(admin["user_id"]), "admin")
         players = [await self._register_user(f"player-{index}") for index in range(6)]
@@ -150,6 +155,24 @@ class PlatformAdminRosterApiTests(PlatformIsolatedAsyncioTestCase):
             )
             db_session.add(ready_round)
             await db_session.flush()
+            if frozen:
+                db_session.add_all(
+                    TournamentDeadlockReadyVote(
+                        round_id=ready_round.id,
+                        user_id=user_id,
+                        choice="no" if user_id == player_ids[5] else "yes",
+                        responded_at=now,
+                    )
+                    for user_id in player_ids
+                )
+                await freeze_ready_profiles(db_session, tournament=tournament, ready_round=ready_round)
+                edited = await db_session.scalar(
+                    select(DeadlockProfile).where(DeadlockProfile.user_id == player_ids[4])
+                )
+                edited.rank = "Eternus"
+                edited.subrank = 6
+                edited.playtime = "1501-2000"
+                edited.roles = ["Semi-Carry"]
             captain_round = TournamentDeadlockCaptainRound(
                 tournament_id=tournament.id,
                 source_ready_round_id=ready_round.id,
@@ -390,7 +413,7 @@ class PlatformAdminRosterApiTests(PlatformIsolatedAsyncioTestCase):
             self.assertIsNotNone(audit_count)
 
     async def test_locked_roster_requires_superadmin_override_and_syncs_commitments(self) -> None:
-        admin, players, slug, run_id = await self._seed_roster()
+        admin, players, slug, run_id = await self._seed_roster(frozen=True)
         superadmin = await self._register_user("superadmin")
         await self._grant_role(str(superadmin["user_id"]), "superadmin")
         player_id = str(players[4]["user_id"])
@@ -404,7 +427,37 @@ class PlatformAdminRosterApiTests(PlatformIsolatedAsyncioTestCase):
             run.status = "locked"
             run.locked_at = now
             run.locked_by_user_id = str(superadmin["user_id"])
+            tournament.starts_at = datetime(2027, 7, 18, 12, tzinfo=UTC)
+            tournament.ends_on = date(2027, 7, 21)
+            other = Tournament(
+                slug=f"{self.prefix}-august", name="Private August event", visibility="invite_only",
+                status="registration_closed", format_slug="solo", organizer_user_id=str(admin["user_id"]),
+                starts_at=datetime(2027, 8, 1, 12, tzinfo=UTC), ends_on=date(2027, 8, 4),
+            )
+            db_session.add(other)
+            await db_session.flush()
+            other_id = other.id
+            ready = TournamentDeadlockReadyRound(tournament_id=other_id, status="closed", closed_at=now)
+            db_session.add(ready)
+            await db_session.flush()
+            captain = TournamentDeadlockCaptainRound(
+                tournament_id=other_id, source_ready_round_id=ready.id, teams_count=2, status="finalized",
+            )
+            db_session.add(captain)
+            await db_session.flush()
+            other_run = TournamentDeadlockAssignmentRun(
+                tournament_id=other_id, source_ready_round_id=ready.id, source_captain_round_id=captain.id,
+                status="locked", summary_text="August roster",
+            )
+            db_session.add(other_run)
+            await db_session.flush()
+            other_commitment = PlayerTournamentCommitment(
+                user_id=player_id, tournament_id=other_id, assignment_run_id=other_run.id,
+                team_id="7", team_name="August team", activated_at=now,
+            )
+            db_session.add(other_commitment)
             await db_session.commit()
+            other_commitment_id = other_commitment.id
 
         roster = self._assert_json(
             await admin["client"].get(f"/api/v1/admin/tournaments/{slug}/roster"),
@@ -412,6 +465,13 @@ class PlatformAdminRosterApiTests(PlatformIsolatedAsyncioTestCase):
         )
         self.assertTrue(roster["locked"])
         self.assertTrue(roster["capabilities"]["requires_override"])
+        self.assertEqual(roster["active_participant_count"], 6)
+        [candidate] = roster["unassigned_participants"]
+        self.assertEqual(candidate["user_id"], player_id)
+        self.assertEqual((candidate["rank"], candidate["subrank"], candidate["playtime"]), ("Seeker", 1, "0-5"))
+        expected_strength = round(calculate_player_strength("Seeker", 1, "0-5"), 4)
+        self.assertEqual(candidate["strength"], expected_strength)
+        self.assertNotIn("dream_slots", candidate)
         blocked = await admin["client"].post(
             f"/api/v1/admin/tournaments/{slug}/roster/add-player",
             json={
@@ -425,28 +485,122 @@ class PlatformAdminRosterApiTests(PlatformIsolatedAsyncioTestCase):
         )
         self.assertEqual(blocked.status_code, 409, blocked.text)
 
+        client = superadmin["client"]
+        url = f"/api/v1/admin/tournaments/{slug}/roster"
+        override = {
+            "expected_state_version": roster["state_version"],
+            "reason": "Correct the starter slot.",
+            "override": True,
+            "team_key": "1",
+            "user_id": player_id,
+            "slot_number": 2,
+        }
+        for changes, detail in (
+            ({"user_id": players[5]["user_id"]}, "confirmed Ready Check"),
+            ({"assigned_role": "Semi-Carry"}, "assigned role"),
+        ):
+            refused = self._assert_json(await client.post(
+                f"{url}/add-player", json={**override, **changes}, headers=same_origin_request_headers(client),
+            ), 409)
+            self.assertIn(detail, refused["detail"])
+
+        # A conflicting reschedule after the screen loaded must be checked
+        # again, even though the July tournament's version has not changed.
+        async with session_factory()() as db_session:
+            other = await db_session.get(Tournament, other_id)
+            other.starts_at = datetime(2027, 7, 21, 20, tzinfo=UTC)
+            await db_session.commit()
+        busy = self._assert_json(await client.get(url), 200)
+        self.assertEqual(busy["unassigned_participants"], [])
+        self.assertEqual(busy["active_participant_count"], 6)
+        refused = self._assert_json(await client.post(
+            f"{url}/add-player", json=override, headers=same_origin_request_headers(client),
+        ), 409)
+        self.assertIn("overlapping", refused["detail"])
+        self.assertNotIn("August", refused["detail"])
+        rejected_swap = self._assert_json(await client.post(
+            f"{url}/replace-player",
+            json={
+                "expected_state_version": roster["state_version"], "override": True,
+                "team_key": "2", "slot_number": 1, "replacement_user_id": player_id,
+                "reason": "A replacement cannot bypass the overlapping dates.",
+            },
+            headers=same_origin_request_headers(client),
+        ), 409)
+        self.assertIn("overlapping", rejected_swap["detail"])
+        async with session_factory()() as db_session:
+            other = await db_session.get(Tournament, other_id)
+            other.starts_at = datetime(2027, 8, 1, 12, tzinfo=UTC)
+            await db_session.commit()
+
         changed = self._assert_json(
-            await superadmin["client"].post(
-                f"/api/v1/admin/tournaments/{slug}/roster/add-player",
-                json={
-                    "expected_state_version": roster["state_version"],
-                    "reason": "Superadmin recovery replaces a documented last-minute withdrawal.",
-                    "override": True,
-                    "team_key": "1",
-                    "user_id": player_id,
-                    "slot_number": 2,
-                },
-                headers=same_origin_request_headers(superadmin["client"]),
+            await client.post(
+                f"{url}/add-player", json={**override, "assigned_role": "Support"},
+                headers=same_origin_request_headers(client),
             ),
             200,
         )
         self.assertEqual(changed["source_assignment_run_id"], run_id)
+        added = next(member for member in changed["teams"][0]["members"] if member["user_id"] == player_id)
+        self.assertEqual((added["rank"], added["subrank"], added["strength"]), ("Seeker", 1, expected_strength))
+        self.assertEqual(added["assigned_role"], "Support")
         async with session_factory()() as db_session:
             commitment = await db_session.scalar(
                 select(PlayerTournamentCommitment).where(
                     PlayerTournamentCommitment.user_id == player_id,
+                    PlayerTournamentCommitment.tournament_id == changed["tournament_id"],
                     PlayerTournamentCommitment.released_at.is_(None),
                 )
             )
             self.assertIsNotNone(commitment)
             self.assertEqual(commitment.tournament_id, changed["tournament_id"])
+            july_commitment_id = commitment.id
+
+        moved = self._assert_json(await client.post(
+            f"{url}/move-player",
+            json={
+                "expected_state_version": changed["state_version"], "override": True,
+                "team_key": "1", "user_id": player_id, "reason": "Move the July player to reserve.",
+                "destination_team_key": "2", "destination_slot": 6,
+            },
+            headers=same_origin_request_headers(client),
+        ), 200)
+        async with session_factory()() as db_session:
+            july = await db_session.get(PlayerTournamentCommitment, july_commitment_id)
+            self.assertEqual(july.team_id, "2")
+            self.assertIsNone(july.released_at)
+
+        removed = self._assert_json(await client.post(
+            f"{url}/remove-player",
+            json={
+                "expected_state_version": moved["state_version"], "override": True,
+                "team_key": "2", "user_id": player_id, "reason": "Release the July reserve only.",
+            },
+            headers=same_origin_request_headers(client),
+        ), 200)
+        self.assertEqual([row["user_id"] for row in removed["unassigned_participants"]], [player_id])
+        replaced = self._assert_json(await client.post(
+            f"{url}/replace-player",
+            json={
+                "expected_state_version": removed["state_version"], "override": True,
+                "team_key": "2", "slot_number": 1, "replacement_user_id": player_id,
+                "assigned_role": "Carry", "reason": "Correct the July replacement.",
+            },
+            headers=same_origin_request_headers(client),
+        ), 200)
+        starter = next(m for m in replaced["teams"][1]["members"] if m["user_id"] == player_id)
+        self.assertEqual((starter["rank"], starter["assigned_role"], starter["strength"]),
+                         ("Seeker", "Carry", expected_strength))
+        async with session_factory()() as db_session:
+            july = await db_session.get(PlayerTournamentCommitment, july_commitment_id)
+            self.assertEqual(july.release_reason, "admin_tournament_roster_removed")
+            active = (await db_session.scalars(select(PlayerTournamentCommitment).where(
+                PlayerTournamentCommitment.user_id == player_id,
+                PlayerTournamentCommitment.released_at.is_(None),
+            ))).all()
+            self.assertCountEqual(
+                [(row.tournament_id, row.team_id) for row in active],
+                [(changed["tournament_id"], "2"), (other_id, "7")],
+            )
+            august = next(row for row in active if row.tournament_id == other_id)
+            self.assertEqual((august.id, august.team_name), (other_commitment_id, "August team"))

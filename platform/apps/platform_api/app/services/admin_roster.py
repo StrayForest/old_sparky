@@ -6,13 +6,19 @@ from datetime import UTC, datetime, timedelta
 from math import isclose
 from typing import Any, Literal
 
-from sqlalchemy import and_, case, func, or_, select
+from sqlalchemy import and_, case, exists, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import InstrumentedAttribute
+from sqlalchemy.sql.expression import Exists
 
-from apps.platform_api.app.services.player_commitments import lock_commitment_users
+from apps.platform_api.app.services.deadlock_ready_profiles import load_ready_profile_snapshot
+from apps.platform_api.app.services.player_commitments import commitment_overlaps, lock_commitment_users
 from apps.platform_api.app.services.tournament_teams import load_tournament_team_state
 from apps.platform_api.app.services.tournament_versions import tournament_state_version
-from apps.platform_api.app.services.tournament_workflow import lock_tournament_for_workflow
+from apps.platform_api.app.services.tournament_workflow import (
+    deadlock_ready_user_ids_for_round,
+    lock_tournament_for_workflow,
+)
 from python_packages.platform_domain.deadlock import ROLE_OPTIONS, calculate_player_strength
 from python_packages.platform_domain.tournaments import (
     TournamentWorkflowError,
@@ -240,34 +246,66 @@ def _team_fragments(
     }
 
 
+def _committed_elsewhere(tournament: Tournament, user_id: str | InstrumentedAttribute[str]) -> Exists:
+    return exists().where(
+        PlayerTournamentCommitment.user_id == user_id,
+        PlayerTournamentCommitment.tournament_id != tournament.id,
+        PlayerTournamentCommitment.released_at.is_(None),
+        commitment_overlaps(PlayerTournamentCommitment, tournament),
+    )
+
+
+async def _ensure_available(db_session: AsyncSession, tournament: Tournament, user_id: str) -> None:
+    if await db_session.scalar(select(_committed_elsewhere(tournament, user_id))):
+        raise AdminRosterError("The selected player has an overlapping team commitment.")
+
+
+async def _frozen_roster_profiles(
+    db_session: AsyncSession,
+    tournament: Tournament,
+    run: TournamentDeadlockAssignmentRun | None,
+) -> dict[str, dict[str, Any]] | None:
+    if run is None or tournament.admin_test_fixture:
+        return None
+    snapshot = await load_ready_profile_snapshot(
+        db_session, tournament_id=tournament.id, round_id=run.source_ready_round_id
+    )
+    if snapshot is None:
+        return None
+    # A vote admitted before close may have committed after the capture.
+    # Membership in a snapshot alone is never confirmation.
+    ready = await deadlock_ready_user_ids_for_round(
+        db_session, tournament_id=tournament.id, round_id=run.source_ready_round_id
+    )
+    return {user_id: snapshot[user_id] for user_id in ready if user_id in snapshot}
+
+
 async def _user_details(
     db_session: AsyncSession,
     *,
-    tournament_id: str,
+    tournament: Tournament,
     member_user_ids: set[str],
+    live_gameplay: bool,
 ) -> dict[str, dict[str, Any]]:
     participant_join = and_(
-        TournamentParticipant.tournament_id == tournament_id,
+        TournamentParticipant.tournament_id == tournament.id,
         TournamentParticipant.user_id == User.id,
     )
-    rows = await db_session.execute(
+    query = (
         select(
             User.id.label("user_id"),
             User.status.label("user_status"),
+            User.tournament_banned_at.is_not(None).label("banned"),
+            _committed_elsewhere(tournament, User.id).label("committed_elsewhere"),
             User.display_name.label("user_display_name"),
             PlayerProfile.display_name.label("profile_display_name"),
             PlayerProfile.handle,
             TournamentParticipant.id.label("participant_id"),
             TournamentParticipant.status.label("participant_status"),
-            DeadlockProfile.rank,
-            DeadlockProfile.subrank,
-            DeadlockProfile.playtime,
-            DeadlockProfile.roles,
         )
         .select_from(User)
         .outerjoin(TournamentParticipant, participant_join)
         .outerjoin(PlayerProfile, PlayerProfile.user_id == User.id)
-        .outerjoin(DeadlockProfile, DeadlockProfile.user_id == User.id)
         .where(
             or_(
                 TournamentParticipant.id.is_not(None),
@@ -275,6 +313,11 @@ async def _user_details(
             )
         )
     )
+    if live_gameplay:
+        query = query.outerjoin(DeadlockProfile, DeadlockProfile.user_id == User.id).add_columns(
+            DeadlockProfile.rank, DeadlockProfile.subrank, DeadlockProfile.playtime,
+        )
+    rows = await db_session.execute(query)
     return {
         str(row.user_id): dict(row._mapping)
         for row in rows
@@ -296,10 +339,12 @@ async def load_admin_roster_snapshot(
     bracket = await _bracket_impact(db_session, tournament_id=tournament.id)
     bracket["revision"] = int(tournament.bracket_revision or 0)
     member_user_ids = {str(member.user_id) for member in members}
+    frozen = await _frozen_roster_profiles(db_session, tournament, run)
     details = await _user_details(
         db_session,
-        tournament_id=tournament.id,
+        tournament=tournament,
         member_user_ids=member_user_ids,
+        live_gameplay=frozen is None,
     )
     active_participant_count = sum(
         1
@@ -357,11 +402,23 @@ async def load_admin_roster_snapshot(
             continue
         if detail.get("participant_status") in INACTIVE_PARTICIPANT_STATUSES:
             continue
-        if user_id in member_user_ids:
+        if user_id in member_user_ids or detail["committed_elsewhere"]:
             continue
-        rank = detail.get("rank")
-        subrank = detail.get("subrank")
-        playtime = detail.get("playtime")
+        if detail["user_status"] != "active" or detail["banned"]:
+            continue
+        profile = frozen.get(user_id) if frozen is not None else detail
+        if profile is None:
+            continue
+        rank = profile.get("rank")
+        subrank = profile.get("subrank")
+        playtime = profile.get("playtime")
+        if frozen is not None:
+            if subrank is None or not 1 <= int(subrank) <= 6:
+                continue
+            try:
+                ensure_tournament_rank_allows_join(allowed_ranks=tournament.allowed_ranks, player_rank=rank)
+            except TournamentWorkflowError:
+                continue
         strength = None
         if rank is not None and subrank is not None and playtime is not None:
             strength = round(float(calculate_player_strength(str(rank), int(subrank), str(playtime))), 4)
@@ -550,6 +607,7 @@ async def _profile_for_player(
     participant_by_user_id: dict[str, TournamentParticipant],
     user_by_id: dict[str, User],
     tournament: Tournament,
+    run: TournamentDeadlockAssignmentRun,
     assigned_role: str | None,
 ) -> dict[str, Any]:
     user = user_by_id.get(user_id)
@@ -566,24 +624,30 @@ async def _profile_for_player(
         raise AdminRosterError("The selected player is not a participant in this tournament.")
     if participant.status in INACTIVE_PARTICIPANT_STATUSES:
         raise AdminRosterError("Withdrawn or disqualified participants cannot be assigned.")
-    profile = await db_session.scalar(
-        select(DeadlockProfile)
-        .where(DeadlockProfile.user_id == user_id)
-        .with_for_update()
-        .execution_options(populate_existing=True)
-    )
-    if profile is None:
-        raise AdminRosterError("The selected player needs a complete Deadlock profile first.")
-    if not 1 <= int(profile.subrank) <= 6:
+    frozen = await _frozen_roster_profiles(db_session, tournament, run)
+    if frozen is None:
+        profile = (await db_session.execute(
+            select(DeadlockProfile.rank, DeadlockProfile.subrank, DeadlockProfile.playtime, DeadlockProfile.roles)
+            .where(DeadlockProfile.user_id == user_id)
+            .with_for_update()
+        )).mappings().one_or_none()
+        if profile is None:
+            raise AdminRosterError("The selected player needs a complete Deadlock profile first.")
+    else:
+        profile = frozen.get(user_id)
+        if profile is None:
+            raise AdminRosterError("The selected player needs a confirmed Ready Check profile for this roster.")
+    await _ensure_available(db_session, tournament, user_id)
+    if not 1 <= int(profile["subrank"]) <= 6:
         raise AdminRosterError("The selected player's Deadlock subrank is invalid.")
     try:
         ensure_tournament_rank_allows_join(
             allowed_ranks=tournament.allowed_ranks,
-            player_rank=profile.rank,
+            player_rank=profile["rank"],
         )
     except TournamentWorkflowError as exc:
         raise AdminRosterError(str(exc)) from exc
-    effective_roles = tuple(profile.roles or ROLE_OPTIONS)
+    effective_roles = tuple(profile["roles"] or ROLE_OPTIONS)
     resolved_role = assigned_role.strip() if assigned_role else None
     if resolved_role is not None:
         if resolved_role not in ROLE_OPTIONS or resolved_role not in effective_roles:
@@ -597,11 +661,11 @@ async def _profile_for_player(
         "user_id": user_id,
         "assigned_role": resolved_role,
         "strength": round(
-            float(calculate_player_strength(profile.rank, int(profile.subrank), profile.playtime)),
+            float(calculate_player_strength(profile["rank"], int(profile["subrank"]), profile["playtime"])),
             4,
         ),
-        "rank": profile.rank,
-        "subrank": int(profile.subrank),
+        "rank": profile["rank"],
+        "subrank": int(profile["subrank"]),
     }
 
 
@@ -734,6 +798,7 @@ async def _sync_locked_commitments(
             await db_session.scalars(
                 select(PlayerTournamentCommitment)
                 .where(
+                    PlayerTournamentCommitment.tournament_id == tournament.id,
                     PlayerTournamentCommitment.user_id.in_(sorted(user_ids)),
                     PlayerTournamentCommitment.released_at.is_(None),
                 )
@@ -750,8 +815,6 @@ async def _sync_locked_commitments(
         team = team_by_id.get(str(member.team_id))
         if team is None:
             raise AdminRosterError("The member team no longer exists.")
-        if commitment is not None and str(commitment.tournament_id) != str(tournament.id):
-            raise AdminRosterError("The replacement player is committed to another tournament.")
         if commitment is None:
             db_session.add(
                 PlayerTournamentCommitment(
@@ -770,8 +833,6 @@ async def _sync_locked_commitments(
     for user_id in removed_user_ids - current_ids:
         commitment = commitment_by_user.get(user_id)
         if commitment is not None:
-            if str(commitment.tournament_id) != str(tournament.id):
-                raise AdminRosterError("The removed player is committed to another tournament.")
             commitment.released_at = now
             commitment.release_reason = "admin_tournament_roster_removed"
     await db_session.flush()
@@ -894,6 +955,7 @@ async def mutate_admin_roster(
             participant_by_user_id=participant_by_user_id,
             user_by_id=user_by_id,
             tournament=tournament,
+            run=run,
             assigned_role=command.get("assigned_role"),
         )
         db_session.add(
@@ -929,6 +991,7 @@ async def mutate_admin_roster(
             raise AdminRosterError("The selected player is not in the selected team.")
         if member.roster_role == "captain":
             raise AdminRosterError("Use the captain operation to change a captain's position.")
+        await _ensure_available(db_session, tournament, user_id)
         if str(member.team_id) == str(destination_team.id) and int(member.slot_number) == destination_slot:
             raise AdminRosterError("The player is already in the requested roster slot.")
         _ensure_slot_free(members, team_id=destination_team.id, slot_number=destination_slot)
@@ -951,6 +1014,7 @@ async def mutate_admin_roster(
             participant_by_user_id=participant_by_user_id,
             user_by_id=user_by_id,
             tournament=tournament,
+            run=run,
             assigned_role=command.get("assigned_role"),
         )
         old_user_id = str(source.user_id)
@@ -992,6 +1056,7 @@ async def mutate_admin_roster(
             participant_by_user_id=participant_by_user_id,
             user_by_id=user_by_id,
             tournament=tournament,
+            run=run,
             assigned_role=requested_target_role or target.assigned_role,
         )
         target_slot = int(target.slot_number)

@@ -43,6 +43,7 @@ const tournaments = [
     ready_check_ends_at: "2026-06-07T16:00:00Z",
     captain_selection_starts_at: "2026-06-07T16:00:00Z",
     starts_at: "2026-06-07T17:30:00Z",
+    ends_on: "2026-06-09",
     match_format: "bo3",
     final_format: "bo3",
     created_at: now,
@@ -164,6 +165,13 @@ function largeBracket(view) {
   };
 }
 
+function additionalStarters(prefix, count) {
+  return Array.from({ length: count }, (_, index) => ({
+    user_id: `u_${prefix}_${index}`, handle: `${prefix}Player${index + 1}`, avatar_url: null,
+    rank: "Phantom", subrank: index + 1, role: "Support", is_captain: false, is_substitute: false
+  }));
+}
+
 const teams = [
   {
     id: "1",
@@ -175,15 +183,16 @@ const teams = [
     color: null,
     emblem: null,
     members: [
-      { user_id: "u_lisalexy", handle: "lisalexy", avatar_url: "/assets/heroes/Abrams.png", rank: "Eternus", subrank: 6, role: "Carry", is_captain: true, is_substitute: false },
+      { user_id: "u_lisalexy", handle: "lisalexy", avatar_url: "/assets/heroes/Abrams.png", rank: "Phantom", subrank: 6, role: "Carry", is_captain: true, is_substitute: false },
       { user_id: "u_mid", handle: "Midnight", avatar_url: "/assets/heroes/Haze.png", rank: "Phantom", subrank: 4, role: "Semi-Carry", is_captain: false, is_substitute: false },
+      ...additionalStarters("Aqua", 4),
       { user_id: "u_void", handle: "VoidRider", avatar_url: "/assets/heroes/Seven.png", rank: "Oracle", subrank: 2, role: "Support", is_captain: false, is_substitute: true }
     ]
   },
   {
     id: "2",
     name: "Neon Revenants",
-    seed: 8,
+    seed: 2,
     starter_strength: 6316.0,
     starter_average_strength: 6316.0,
     captain_id: "u_shadow",
@@ -191,7 +200,9 @@ const teams = [
     emblem: null,
     members: [
       { user_id: "u_shadow", handle: "ShadowHawk", avatar_url: "/assets/heroes/Kelvin.png", rank: "Oracle", subrank: 5, role: "Carry", is_captain: true, is_substitute: false },
-      { user_id: "u_echo", handle: "EchoBlade", avatar_url: null, rank: "Emissary", subrank: 3, role: "Semi-Support", is_captain: false, is_substitute: false }
+      { user_id: "u_echo", handle: "EchoBlade", avatar_url: null, rank: "Emissary", subrank: 3, role: "Semi-Support", is_captain: false, is_substitute: false },
+      ...additionalStarters("Neon", 4),
+      { user_id: "u_comet", handle: "Comet", avatar_url: null, rank: "Oracle", subrank: 4, role: "Support", is_captain: false, is_substitute: true }
     ]
   }
 ];
@@ -427,6 +438,9 @@ function readyPayload(tournament) {
 
 function serverTimeForRequest(request) {
   const cookie = request.headers.cookie ?? "";
+  if (cookie.includes("ready-check-timer-distant-smoke=1")) {
+    return "2026-05-07T15:30:00Z";
+  }
   if (cookie.includes("registration-deadline-session")) {
     return "2026-06-07T15:59:50Z";
   }
@@ -738,6 +752,7 @@ const server = createServer((request, response) => {
       tournament ? {
         tournament: {
           ...tournament,
+          ...((request.headers.cookie ?? "").includes("registered-closed-smoke=1") ? { status: "registration_closed" } : {}),
           current_user_participant_status: participantStatusForRequest(request)
         },
         current_user: actor ? {
@@ -754,7 +769,7 @@ const server = createServer((request, response) => {
         current_user_active_commitment: (request.headers.cookie ?? "").includes("commitment-blocked-smoke=1")
           ? {
               id: "commitment_active",
-              tournament_id: "t_active_cup",
+              tournament_id: (request.headers.cookie ?? "").includes("same-tournament-smoke=1") ? tournament.id : "t_active_cup",
               tournament_slug: "active-cup",
               tournament_name: "Active Cup",
               assignment_run_id: "assignment_active",
@@ -1005,15 +1020,24 @@ const server = createServer((request, response) => {
     json(response, 200, profile);
     return;
   }
-  const tournamentProfileMatch = path.match(/^\/api\/v1\/tournaments\/night-veil-open-5\/profiles\/(u_shadow|u_echo)$/);
+  const tournamentProfileMatch = path.match(/^\/api\/v1\/tournaments\/night-veil-open-5\/profiles\/(u_shadow|u_echo|u_lisalexy)$/);
   if (tournamentProfileMatch) {
-    if ((request.headers.cookie ?? "").includes("private-profile-missing-smoke=1")) {
+    if (!authenticated(request) || (request.headers.cookie ?? "").includes("private-profile-missing-smoke=1")) {
       json(response, 404, { detail: "Tournament participant profile not found." });
       return;
     }
     const userId = tournamentProfileMatch[1];
     const isShadow = userId === "u_shadow";
+    if (userId === profile.user_id) {
+      json(response, 200, {
+        profile: { ...profile, contact_email: undefined, deadlock_profile: undefined },
+        gameplay_frozen: true,
+        deadlock_profile: { ...profile.deadlock_profile, rank: "Phantom", pool: ["Ivy", "Kelvin", "Warden"] }
+      });
+      return;
+    }
     json(response, 200, {
+      gameplay_frozen: isShadow,
       profile: {
         user_id: userId,
         display_name: isShadow ? "ShadowHawk" : "EchoBlade",
@@ -1021,7 +1045,9 @@ const server = createServer((request, response) => {
         avatar_url: isShadow ? "/assets/heroes/Kelvin.png" : "/assets/heroes/Ivy.png",
         banner_url: null,
         bio: "Участник Night Veil Open #5.",
-        contact_email: `${isShadow ? "shadowhawk" : "echoblade"}@example.test`,
+        // A stale payload with extra private fields must not expose them in the page.
+        contact_email: "hidden-contact@example.test",
+        account_email: "hidden-account@example.test",
         region: "Europe",
         steam_id: isShadow ? "76561198000000001" : "76561198000000002",
         discord_account: isShadow ? "shadowhawk" : "echoblade",

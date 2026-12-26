@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any, Iterable
 
-from sqlalchemy import String, cast, exists, func, insert, literal, or_, select, update
+from sqlalchemy import ColumnElement, String, cast, exists, func, insert, literal, or_, select, update
+from sqlalchemy.dialects.postgresql import Range
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.util import AliasedClass
 
 from apps.platform_api.app.services.tournament_teams import materialized_roster_members
+from python_packages.platform_domain.tournament_dates import tournament_dates
 from python_packages.platform_domain.tournaments import TournamentWorkflowError
 from python_packages.platform_infra.models import (
     PlayerTournamentCommitment,
@@ -54,6 +58,38 @@ class PlayerCommitmentConflict(RuntimeError):
     def __init__(self, commitments: Iterable[ActiveCommitmentView]) -> None:
         self.commitments = tuple(commitments)
         super().__init__("One or more players already have an active tournament commitment.")
+
+
+def is_commitment_conflict(exc: IntegrityError) -> bool:
+    """Recognize only this exclusion violation, including asyncpg's wrapped error."""
+    for error in (exc.orig, getattr(exc.orig, "__cause__", None)):
+        if getattr(error, "constraint_name", None) == "ex_player_commitments_active_dates":
+            return True
+    return False
+
+
+def _period(starts_at: datetime | None, ends_on: date | None) -> Range[date]:
+    dates = tournament_dates(starts_at, ends_on)
+    return Range(*dates, bounds="[]") if dates else Range()
+
+
+def commitment_overlaps(
+    commitment: type[PlayerTournamentCommitment] | AliasedClass[PlayerTournamentCommitment],
+    tournament: Tournament | type[Tournament] | AliasedClass[Tournament] | str,
+) -> ColumnElement[bool]:
+    """Scope an active-row query to a tournament, including its own roster."""
+    if isinstance(tournament, str):
+        period = (
+            select(Tournament.commitment_period)
+            .where(Tournament.id == tournament)
+            .correlate(None)
+            .scalar_subquery()
+        )
+    elif isinstance(tournament, Tournament):
+        period = _period(tournament.starts_at, tournament.ends_on)
+    else:
+        period = tournament.commitment_period
+    return commitment.commitment_period.overlaps(period)
 
 
 def historical_assignment_roster_members(
@@ -120,6 +156,20 @@ async def lock_commitment_users(db_session: AsyncSession, user_ids: Iterable[str
 async def active_commitments_by_user(
     db_session: AsyncSession,
     user_ids: Iterable[str],
+    *,
+    tournament_id: str,
+) -> dict[str, ActiveCommitmentView]:
+    return await _overlapping_commitments(
+        db_session, user_ids, commitment_overlaps(PlayerTournamentCommitment, tournament_id)
+    )
+
+
+async def _overlapping_commitments(
+    db_session: AsyncSession,
+    user_ids: Iterable[str],
+    overlap: ColumnElement[bool],
+    *,
+    exclude_tournament_id: str | None = None,
 ) -> dict[str, ActiveCommitmentView]:
     normalized = tuple(sorted({str(user_id) for user_id in user_ids if str(user_id)}))
     if not normalized:
@@ -130,8 +180,19 @@ async def active_commitments_by_user(
         .where(
             PlayerTournamentCommitment.user_id.in_(normalized),
             PlayerTournamentCommitment.released_at.is_(None),
+            overlap,
+        )
+        # A long event can overlap several otherwise disjoint commitments.
+        # Return the earliest conflict per user for deterministic diagnostics.
+        .distinct(PlayerTournamentCommitment.user_id)
+        .order_by(
+            PlayerTournamentCommitment.user_id,
+            PlayerTournamentCommitment.commitment_period,
+            PlayerTournamentCommitment.id,
         )
     )
+    if exclude_tournament_id is not None:
+        stmt = stmt.where(PlayerTournamentCommitment.tournament_id != exclude_tournament_id)
     rows = (await db_session.execute(stmt)).all()
     return {
         commitment.user_id: ActiveCommitmentView(
@@ -146,6 +207,34 @@ async def active_commitments_by_user(
         )
         for commitment, tournament_slug, tournament_name in rows
     }
+
+
+async def ensure_commitment_dates_available(
+    db_session: AsyncSession,
+    *,
+    tournament: Tournament,
+    starts_at: datetime | None,
+    ends_on: date | None,
+) -> None:
+    """Check proposed dates under the caller's tournament lock, before mutation."""
+    proposed = _period(starts_at, ends_on)
+    if proposed == _period(tournament.starts_at, tournament.ends_on):
+        return
+    active_users = await db_session.scalars(
+        select(PlayerTournamentCommitment.user_id).where(
+            PlayerTournamentCommitment.tournament_id == tournament.id,
+            PlayerTournamentCommitment.released_at.is_(None),
+        )
+    )
+    locked_users = await lock_commitment_users(db_session, active_users)
+    conflicts = await _overlapping_commitments(
+        db_session,
+        locked_users,
+        PlayerTournamentCommitment.commitment_period.overlaps(proposed),
+        exclude_tournament_id=tournament.id,
+    )
+    if conflicts:
+        raise PlayerCommitmentConflict(conflicts.values())
 
 
 async def activate_materialized_assignment(
@@ -164,9 +253,11 @@ async def activate_materialized_assignment(
             TournamentTeam.source_assignment_run_id,
             TournamentTeam.team_key,
             TournamentTeam.name,
+            Tournament.commitment_period,
         )
         .select_from(TournamentTeamMember)
         .join(TournamentTeam, TournamentTeam.id == TournamentTeamMember.team_id)
+        .join(Tournament, Tournament.id == TournamentTeam.tournament_id)
         .where(
             TournamentTeamMember.tournament_id == run_row.tournament_id,
             TournamentTeam.tournament_id == run_row.tournament_id,
@@ -178,12 +269,16 @@ async def activate_materialized_assignment(
     # An ordinary first lock needs neither roster rows nor generated IDs back.
     roster_size, active_count = (
         await db_session.execute(
-            select(func.count(), func.count(PlayerTournamentCommitment.id))
+            select(
+                func.count(func.distinct(roster.c.user_id)),
+                func.count(PlayerTournamentCommitment.id),
+            )
             .select_from(roster)
             .outerjoin(
                 PlayerTournamentCommitment,
                 (PlayerTournamentCommitment.user_id == roster.c.user_id)
-                & PlayerTournamentCommitment.released_at.is_(None),
+                & PlayerTournamentCommitment.released_at.is_(None)
+                & PlayerTournamentCommitment.commitment_period.overlaps(roster.c.commitment_period),
             )
         )
     ).one()
@@ -202,16 +297,17 @@ async def activate_materialized_assignment(
         roster.c.source_assignment_run_id,
         roster.c.team_key,
         roster.c.name,
+        roster.c.commitment_period,
         literal(activated_at),
     ).order_by(roster.c.user_id)
-    # The partial unique index remains authoritative if a competing insert
+    # The exclusion constraint remains authoritative if a competing insert
     # arrives after the availability check. Never discard such a conflict.
     inserted = (
         insert(PlayerTournamentCommitment.__table__)
         .from_select(
             [
                 "id", "user_id", "tournament_id", "assignment_run_id",
-                "team_id", "team_name", "activated_at",
+                "team_id", "team_name", "commitment_period", "activated_at",
             ],
             source,
         )
@@ -245,6 +341,7 @@ async def create_assignment_commitments(
     conflicts = await active_commitments_by_user(
         db_session,
         [member.user_id for member in roster],
+        tournament_id=run_row.tournament_id,
     )
     conflicting_commitments = {
         member.user_id: conflicts[member.user_id]
@@ -344,7 +441,9 @@ async def reactivate_roster_members(
 ) -> int:
     roster = tuple(roster_members)
     await lock_commitment_users(db_session, [member.user_id for member in roster])
-    existing = await active_commitments_by_user(db_session, [member.user_id for member in roster])
+    existing = await active_commitments_by_user(
+        db_session, [member.user_id for member in roster], tournament_id=run_row.tournament_id
+    )
     roster_by_user_id = {member.user_id: member for member in roster}
     conflicts = {
         user_id: commitment

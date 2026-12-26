@@ -4,11 +4,12 @@ import { useEffect, useRef, useState } from "react";
 import {
   Check,
   Copy,
-  Mail,
+  LockKeyhole,
   MapPin,
   UserRound
 } from "lucide-react";
 import { DiscordIcon, SteamIcon } from "@/components/icons/brand-icons";
+import { useI18n } from "@/components/i18n-provider";
 import { CspImage } from "@/components/media/csp-image";
 import { DeadlockHeroImage } from "@/components/media/deadlock-hero-image";
 import { PreparedMedia } from "@/components/media/prepared-media";
@@ -21,13 +22,13 @@ import type { ContactField, PlayerProfile } from "@/lib/types";
 
 const COPY_CONFIRMATION_MS = 3000;
 const contactCopyLabels: Record<string, string> = {
-  "Почта": "Скопировать почту",
   "Discord": "Скопировать Discord",
   "Steam ID": "Скопировать Steam ID",
   "Регион": "Скопировать регион"
 };
 
 export function PublicProfileView({ heroOptions = [], profile }: { profile: PlayerProfile; heroOptions?: Array<{ name: string; imageUrl: string | null; imageCandidates?: string[] }> }) {
+  const { t } = useI18n();
   const [copiedContact, setCopiedContact] = useState<string | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -86,6 +87,12 @@ export function PublicProfileView({ heroOptions = [], profile }: { profile: Play
           </div>
       </section>
 
+      {profile.gameplayFrozen ? (
+        <p className="public-profile-frozen" data-testid="gameplay-frozen">
+          <LockKeyhole size={17} aria-hidden="true" />
+          {t("tournament.gameplayFrozen")}
+        </p>
+      ) : null}
       <div className="public-profile-grid">
         <section className="panel public-profile-section public-profile-overview">
           <div className="public-profile-rank-column">
@@ -179,16 +186,13 @@ function ProfileContact({
 }) {
   const rawValue = contact.value.trim();
   const value = rawValue || "Не указано";
-  const content = contact.label === "Почта" && contact.value.trim()
-    ? <a href={`mailto:${contact.value.trim()}`}>{value}</a>
-    : <span>{value}</span>;
   const icon = contactIcon(contact.label);
   return (
     <div className="public-profile-contact">
       <span className="public-profile-contact-icon" aria-hidden="true">{icon}</span>
       <div>
         <small>{contact.label}</small>
-        {content}
+        <span>{value}</span>
       </div>
       <button
         aria-label={copied ? `${contact.label}: скопировано` : (contactCopyLabels[contact.label] ?? `Скопировать ${contact.label}`)}
@@ -205,9 +209,6 @@ function ProfileContact({
 }
 
 function contactIcon(label: string) {
-  if (label === "Почта") {
-    return <Mail size={18} />;
-  }
   if (label === "Discord") {
     return <DiscordIcon size={18} />;
   }

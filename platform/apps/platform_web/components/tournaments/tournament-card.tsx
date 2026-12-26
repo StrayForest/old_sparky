@@ -4,6 +4,7 @@ import { CspImage } from "@/components/media/csp-image";
 import { PreparedMedia } from "@/components/media/prepared-media";
 import { TournamentCountdownLabel } from "@/components/tournaments/tournament-countdown-label";
 import { deadlockRankIconPath } from "@/lib/deadlock";
+import { translate } from "@/lib/i18n";
 import { participantLimit, ranks, sortRanksByStrengthDesc } from "@/lib/tournament-model";
 import { tournamentCoverAssetUrl } from "@/lib/tournament-covers";
 import type { TournamentSummary } from "@/lib/types";
@@ -49,7 +50,10 @@ export function TournamentCard({ tournament, interactive = true }: TournamentCar
             <h2 className="card-title">{tournament.title}</h2>
             <div className="card-date">
               <Calendar size={14} aria-hidden="true" />
-              {tournament.startsAtLabel}
+              <span>
+                <span>{tournament.startsAtLabel}</span>
+                {tournament.startTimeLabel ? <span>{tournament.startTimeLabel}</span> : null}
+              </span>
             </div>
           </div>
           <div className="card-timers">
@@ -68,7 +72,7 @@ export function TournamentCard({ tournament, interactive = true }: TournamentCar
                 targetIso={tournament.startsAtIso}
                 fallbackLabel={tournament.startTimerLabel}
                 prefix="Старт через"
-                elapsedLabel="Старт начался"
+                elapsedLabel={translate("tournament.started")}
               />
             </div>
           </div>
@@ -111,8 +115,8 @@ export function TournamentCard({ tournament, interactive = true }: TournamentCar
             </div>
           </div>
           <div className="team-limit">
-            <div className="team-limit-label">Макс. команд</div>
-            <div className="team-limit-value" data-testid="team-limit-value"><Users aria-hidden="true" size={19} />{tournament.teamsCount}</div>
+            <div className="team-limit-label">{translate(tournament.formedTeamsCount ? "tournament.teamsFormed" : "tournament.teamLimit")}</div>
+            <div className="team-limit-value" data-testid="team-limit-value"><Users aria-hidden="true" size={19} />{tournament.formedTeamsCount ?? tournament.teamsCount}</div>
           </div>
           {limit.kind === "limited" ? (
             <div className="participants">

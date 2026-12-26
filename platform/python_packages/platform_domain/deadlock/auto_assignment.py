@@ -266,7 +266,9 @@ class AutoAssignmentEngine:
         ready_players = [self._build_player(row) for row in ready_player_rows]
         template_teams = self._build_team_states(captain_rows, dream_slot_rows)
         required_slots = sum(len(team.slots) for team in template_teams)
-        if len(ready_players) < required_slots:
+        # A reserve belongs to one team. Keep substitutes out of the starter
+        # strength calculation, but require one for each complete roster.
+        if len(ready_players) < required_slots + len(template_teams):
             raise AutoAssignmentError("Not enough players to fill the requested teams.")
 
         prepared_seed = self._prepare_seed_solution(template_teams, ready_players, required_slots)
@@ -294,6 +296,12 @@ class AutoAssignmentEngine:
 
         reserve_candidates = self._build_reserve_pool(ready_players, final_teams)
         self._assign_reserves(final_teams, reserve_candidates)
+        reserve_ids = {
+            team.reserve_assignment.player.user_id
+            for team in final_teams if team.reserve_assignment is not None
+        }
+        if len(reserve_ids) != len(final_teams):
+            raise AutoAssignmentError("Every team requires a distinct reserve.")
         self._last_result_snapshot = self._build_result_snapshot(final_teams, final_summary)
         return AutoAssignmentRun(
             teams=tuple(final_teams),
@@ -302,7 +310,7 @@ class AutoAssignmentEngine:
             summary_text=self._build_summary(final_teams, final_summary),
             target_strength=target_strength,
             candidate_pool=tuple(candidate_pool),
-            leftovers=tuple(leftovers),
+            leftovers=tuple(player for player in reserve_candidates if player.user_id not in reserve_ids),
         )
 
     def _validate_settings(self) -> None:

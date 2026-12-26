@@ -268,6 +268,10 @@ class PlatformTournamentWorkspaceHotPathTests(PlatformIsolatedAsyncioTestCase):
         }
 
         self.assertNotEqual(
+            tournament_routes._workspace_etag_from_values(**common, active_commitment_id="busy"),
+            tournament_routes._workspace_etag_from_values(**common, active_commitment_id=None),
+        )
+        self.assertNotEqual(
             tournament_routes._workspace_etag_from_values(
                 **common,
                 ready_check_current_user_choice=None,
@@ -330,7 +334,9 @@ class PlatformTournamentWorkspaceHotPathTests(PlatformIsolatedAsyncioTestCase):
         # Count SQL keywords and scalar-subquery forms separately so a column
         # such as captain_selection_starts_at cannot affect the query shape.
         self.assertTrue(sql.lstrip().upper().startswith("SELECT "))
-        self.assertEqual(sql.upper().count("(SELECT"), 6)
+        self.assertEqual(sql.upper().count("(SELECT"), 7)
+        self.assertIn("active_commitment_id", sql)
+        self.assertIn("commitment_period && platform.tournaments.commitment_period", sql)
         self.assertIn("platform.tournaments.visibility", sql)
         self.assertIn("platform.tournaments.organizer_user_id", sql)
         self.assertIn("platform.tournaments.bracket_revision", sql)
@@ -428,6 +434,8 @@ class PlatformTournamentWorkspaceHotPathTests(PlatformIsolatedAsyncioTestCase):
 
         self.assertIn("workspace_tournament_id", sql)
         self.assertIn("workspace_tournament_profile_access_generation", sql)
+        self.assertIn("workspace_tournament_ends_on", sql)
+        self.assertIn("commitment_period && platform.tournaments.commitment_period", sql)
         self.assertIn("workspace_participant_status", sql)
         self.assertIn("workspace_ready_round_id", sql)
         self.assertNotIn("SELECT platform.tournaments.id, platform.tournaments.slug", sql)
@@ -937,6 +945,7 @@ class PlatformTournamentWorkspaceHotPathTests(PlatformIsolatedAsyncioTestCase):
                             "created_at": tournament.created_at,
                             "bracket_revision": tournament.bracket_revision,
                             "participant_status": "registered",
+                            "active_commitment_id": "busy",
                             "participant_count": 500,
                             "ready_round_id": 11,
                             "ready_count": 0,
@@ -966,6 +975,7 @@ class PlatformTournamentWorkspaceHotPathTests(PlatformIsolatedAsyncioTestCase):
             ready_check_state_version=11_000_000,
             ready_round_id=11,
             ready_check_current_user_choice=None,
+            active_commitment_id="busy",
         )
         request = Request(
             {

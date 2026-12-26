@@ -99,6 +99,21 @@ exceptions live in the [security audit](application-security-audit.md).
 
 - Players create private tournaments within the monthly allowance. Public
   creation requires an explicit permission or admin role.
+- A tournament occupies whole calendar days in `Europe/Moscow`, from the
+  local date of the timezone-aware `starts_at` through `ends_on` inclusive.
+  Supply the end as `YYYY-MM-DD`. It requires a start and cannot precede
+  the start day. Omitting it at creation means one day. The same rule covers
+  older records with a start only. An unscheduled tournament blocks every
+  date while its roster commitments are active.
+- Admins can reschedule when reopening registration with a complete future
+  schedule and an unlocked roster. Omitting `ends_on` on a move preserves
+  the previous calendar duration. A conflict with another active roster
+  rejects the change atomically.
+- A player may register and answer Ready Check even with an overlapping
+  commitment. The workspace warns the affected player. Registration,
+  a yes vote and captain candidacy reserve no dates. Only a locked roster
+  commits the player. A second roster can start the day after the first
+  ends, even if the first tournament is still in progress.
 - Registration is solo and uses current profile data, rank/capacity rules and
   the invite code supplied for private tournaments. A valid nonrevoked,
   nonexpired code is an unlimited, non-consuming bearer read capability for
@@ -169,6 +184,19 @@ exceptions live in the [security audit](application-security-audit.md).
   remain unavailable during the ban.
 - Ready-check, captain selection, assignment, roster lock and bracket changes
   are server-owned transitions. The UI never infers permission or state.
+- Closing a regular Ready Check fixes the Deadlock rank and subrank,
+  playtime, roles, hero pool, captain preference and profile dream slots for
+  that round. Each tournament uses its own source round. Later profile
+  edits affect future rounds. Selection still requires a recorded yes vote,
+  active participation, eligibility and availability on the tournament dates.
+- After teams form, `GET /api/v1/tournaments/{slug}/profiles/{user_id}` shows
+  a roster member's card to authorized participants, the organizer and
+  platform admins. A recorded yes and a snapshot in the roster's source
+  round give `gameplay_frozen: true`. Otherwise the card shows the current
+  profile, including for legacy rounds and manual fixtures. The nickname,
+  avatar, banner and permitted tournament contacts (Discord and Steam) stay
+  current in both cases. The card excludes email and dream slots. Invite
+  codes alone never authorize a card.
 - Admin and superadmin users can resume manual tournament test fixtures through
   `/api/v1/admin/tournament-tests`. A fixture starts with open registration;
   public fixtures are visibly prefixed `[TEST]`. The admin-only response
@@ -203,31 +231,38 @@ exceptions live in the [security audit](application-security-audit.md).
   compatibility writers only; each takes the tournament workflow lock and
   revalidates the round/participant state before committing. Automation and
   the visible flow remain authoritative for new captain selection.
-- Locking a published Deadlock assignment atomically activates captain/player
-  commitments, marks the assignment run locked, seeds the complete bracket
-  graph and advances the bracket revision once. The transaction locks the
-  tournament first, then the assignment run and its workflow rows in stable
-  order. After locking ready users, a regular tournament uses one fresh
-  read of eligible profiles and active commitments for captain selection
-  and assignment inputs. The first lock reuses published team and member
-  rows only when the current input fingerprint matches the published one,
-  no rebalance occurred and every locked team and slot matches the same
-  run's snapshot. Otherwise it rebuilds the roster. The transaction creates
-  commitments from those normalized members and seeds the bracket from the
-  same teams' starter strengths.
-  Repeating the organizer lock is an idempotent recovery for a legacy
-  locked roster with revision `0` and no matches; an existing graph is never
-  reseeded or renumbered.
+- At first lock the server rechecks all eligible yes voters, including
+  surplus players. It can replace unavailable players and reselect captains
+  automatically. Each team has one captain, five other starters and its own
+  reserve. Captains cannot choose players. There is no shared reserve pool.
+  Only the six starters count toward team strength and seeding.
+- If the planned teams no longer fit, the server tries the largest smaller
+  supported power of two that fits. For example, 27 available players can
+  form two teams of seven. Fewer than 14 block the lock. The server never
+  starts a partial team or gives a bye.
+- Locking a published assignment commits all seven members per team, marks
+  the run locked, seeds the full bracket and advances the revision once in
+  one transaction. See the [roster lock order](production-architecture.md#invariants).
+  Automation never reforms locked teams, even when players become available
+  later. Repeating the organizer lock can recover a legacy locked roster
+  with revision `0` and no matches. An existing graph is never reseeded or
+  renumbered.
+- The [admin roster commands](adr/admin-roster-control-center.md) allow
+  pre-match corrections. A locked or bracketed roster requires an explicit
+  superadmin override and reason. A replacement in a regular frozen round
+  needs a yes vote and gameplay from that source round. Legacy and fixture
+  corrections retain live inputs. Corrections respect overlapping commitments
+  and preserve team keys, bracket topology and assignment history.
 - The manager/admin `matches/seed-opening-round` endpoint remains a guarded
   compatibility/recovery surface for already-locked legacy rosters. A normal
   lock response is already followed by a full bracket; calling the endpoint
   afterward is a duplicate-seed conflict.
-- Roster lock atomically creates one active
-  `player_tournament_commitments` row per player. A partial unique index
-  prevents two active commitments for one user.
-- Losing a single-elimination match, terminal tournament state, withdrawal or
-  disqualification releases the relevant commitment. A periodic reconciliation
-  task repairs stale rows; assignment JSON remains immutable evidence.
+- Confirming a single-elimination loss releases the losing team immediately,
+  including its reserve. Completion or cancellation releases all remaining
+  commitments. Withdrawal or disqualification releases the affected player's
+  commitment. Reopening an eligible non-final result or a tournament must
+  reacquire every required commitment atomically. An overlapping roster
+  blocks that correction with `409`. Release leaves roster history intact.
 - Match scheduling and result changes use tournament locks and revision checks.
   The bracket page requests `workspace_view=bracket_board` with
   `participants_limit=0` and `include_current_user=false`. It receives the

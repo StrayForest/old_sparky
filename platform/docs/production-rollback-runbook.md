@@ -2,7 +2,7 @@
 
 - Status: Active how-to
 - Owner: Production operator
-- Last reviewed: 2026-11-30
+- Last reviewed: 2026-12-26
 
 Use for production rollback required by the assigned task; keep all guards below.
 It switches the application release pointers to the exact verified previous
@@ -86,6 +86,30 @@ skips only the active `current == heads` assertion; it does not bypass backup
 freshness, edge parity, pointer, lock, health or smoke checks. If any other
 predicate fails, or the schema change is destructive, incompatible or unclear,
 stop and do not defer. Never downgrade Alembic or drop data during rollback.
+
+Migration `20261226_0059` replaces global active-player uniqueness with
+[date overlap exclusion](production-architecture.md#invariants). It falls
+outside the additive-only exception. Before considering a target that assumes
+one active row per user, have the database operator run this read-only check
+against the exact `platformdb` being assessed and retain only the count.
+
+```sql
+SELECT count(*) AS users_with_multiple_active_rosters
+FROM (
+    SELECT user_id
+    FROM platform.player_tournament_commitments
+    WHERE released_at IS NULL
+    GROUP BY user_id
+    HAVING count(*) > 1
+) AS concurrent_rosters;
+```
+
+Any positive or unknown result blocks that target. Zero alone cannot prove
+compatibility with the new constraint, dates and frozen profiles. Stop if
+the target cannot honor them and follow the [release recovery procedure](deployment-runbook.md).
+Never delete or release a commitment to force compatibility. The migration
+itself refuses downgrade with multiple active rows per user, stored end
+dates or frozen profiles.
 
 For that narrowly reviewed additive-compatible case only, run:
 

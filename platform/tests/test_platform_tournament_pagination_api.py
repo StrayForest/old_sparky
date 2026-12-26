@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import unittest
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -70,7 +70,8 @@ def tournament_result(row_count: int = 1, *, include_media: bool = False) -> Moc
         ready_check_starts_at=None,
         ready_check_ends_at=None,
         captain_selection_starts_at=None,
-        starts_at=None,
+        starts_at=datetime(2026, 6, 17, tzinfo=UTC),
+        ends_on=date(2026, 6, 20),
         match_format="bo1",
         final_format="bo3",
         captain_response_deadline_minutes=None,
@@ -148,6 +149,7 @@ class PlatformTournamentPaginationTests(PlatformIsolatedAsyncioTestCase):
         payload = json.loads(result.body)
         self.assertEqual(len(payload), 1)
         self.assertEqual(payload[0]["slug"], "night-cup")
+        self.assertEqual(payload[0]["ends_on"], "2026-06-20")
         self.assertIsNone(payload[0]["organizer_avatar_url"])
         self.assertNotIn("automation_last_error", payload[0])
         self.assertNotIn("private worker failure detail", result.body.decode())
@@ -287,6 +289,7 @@ class PlatformTournamentPaginationTests(PlatformIsolatedAsyncioTestCase):
                 "registration_starts_at",
                 "registration_closes_at",
                 "starts_at",
+                "ends_on",
                 "teams_count",
                 "created_at",
             ],
@@ -341,7 +344,8 @@ class PlatformTournamentPaginationTests(PlatformIsolatedAsyncioTestCase):
                     "current_user_participant_status": None,
                     "registration_starts_at": None,
                     "registration_closes_at": None,
-                    "starts_at": None,
+                    "starts_at": "2026-06-17T00:00:00Z",
+                    "ends_on": "2026-06-20",
                     "teams_count": None,
                     "created_at": "2026-06-13T00:00:00Z",
                 }

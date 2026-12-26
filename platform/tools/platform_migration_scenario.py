@@ -104,12 +104,14 @@ CREATE TABLE platform.tournament_list_read_models (
 CRITICAL_SCHEMA_COLUMNS: dict[str, tuple[str, ...]] = {
     "users": ("id", "email", "status"),
     "roles": ("slug",),
-    "tournaments": ("id", "slug", "status", "organizer_user_id"),
+    "tournaments": ("id", "slug", "status", "organizer_user_id", "ends_on", "commitment_period"),
+    "tournament_deadlock_ready_rounds": ("id", "profile_snapshot"),
+    "player_tournament_commitments": ("user_id", "commitment_period"),
     "tournament_participants": ("tournament_id", "user_id", "status"),
     "patch_translations": ("patch_id", "source_hash", "status"),
     "external_identities": ("provider", "subject", "user_id"),
     "google_auth_flows": ("state_digest", "browser_grant_digest", "expires_at"),
-    "tournament_list_read_models": ("id", "slug", "participant_count"),
+    "tournament_list_read_models": ("id", "slug", "participant_count", "ends_on"),
 }
 CRITICAL_SCHEMA_INDEXES = (
     "ix_tournaments_organizer_user_id",
@@ -118,6 +120,8 @@ CRITICAL_SCHEMA_INDEXES = (
     "ix_patch_translations_status",
     "ix_google_auth_flows_cleanup",
     "ix_tournament_list_public_created_at_id",
+    "ix_player_tournament_commitments_user_id",
+    "ex_player_commitments_active_dates",
 )
 
 
@@ -232,23 +236,20 @@ async def _seed_legacy_rows() -> tuple[str, int, int]:
                 "max_participants": 16,
             },
         )
-        first = TournamentDeadlockReadyRound(
-            tournament_id=tournament_id,
-            status="active",
-            eligible_user_ids=[],
-            initiated_by_user_id=user_id,
+        # 0039 does not have the 0059 profile_snapshot column.
+        ready_round_ids = await db_session.scalars(
+            text(
+                "INSERT INTO platform.tournament_deadlock_ready_rounds "
+                "(tournament_id, status, eligible_user_ids, initiated_by_user_id) "
+                "SELECT :tournament_id, 'active', '[]'::json, :user_id "
+                "FROM generate_series(1, 2) RETURNING id"
+            ),
+            {"tournament_id": tournament_id, "user_id": user_id},
         )
-        second = TournamentDeadlockReadyRound(
-            tournament_id=tournament_id,
-            status="active",
-            eligible_user_ids=[],
-            initiated_by_user_id=user_id,
-        )
-        db_session.add_all([first, second])
-        await db_session.flush()
+        first_id, second_id = sorted(ready_round_ids)
         captain_round = TournamentDeadlockCaptainRound(
             tournament_id=tournament_id,
-            source_ready_round_id=first.id,
+            source_ready_round_id=first_id,
             teams_count=1,
             status="finalized",
             initiated_by_user_id=user_id,
@@ -262,7 +263,7 @@ async def _seed_legacy_rows() -> tuple[str, int, int]:
                 id=str(uuid4()),
                 tournament_id=tournament_id,
                 source_captain_round_id=captain_round.id,
-                source_ready_round_id=first.id,
+                source_ready_round_id=first_id,
                 created_by_user_id=user_id,
                 status="locked",
                 published_at=now,
@@ -288,7 +289,7 @@ async def _seed_legacy_rows() -> tuple[str, int, int]:
             )
         )
         await db_session.commit()
-        return tournament_id, int(first.id), int(second.id)
+        return tournament_id, int(first_id), int(second_id)
 
 
 async def _repair_duplicate(tournament_id: str, round_id: int) -> None:
@@ -1021,16 +1022,112 @@ async def _assert_roster_generation_writes(revision: str) -> None:
         print(f"{revision} 448-member roster verified {batch_writes} parent writes per INSERT/DELETE")
 
 
+async def _seed_legacy_commitments() -> None:
+    """Keep 0058-style rows across upgrade, safe downgrade and retry."""
+    async with engine().begin() as db:
+        for statement in (
+            """
+            INSERT INTO platform.users (id, display_name)
+            VALUES ('dates-user', 'Calendar'), ('dates-other', 'Unscheduled')
+            """,
+            """
+            INSERT INTO platform.tournaments
+                (id, slug, name, status, format_slug, organizer_user_id, starts_at)
+            SELECT id, id, id, 'registration_closed', 'solo', 'dates-user', starts_at
+            FROM (VALUES
+              ('dates-a', timestamptz '2034-01-02 21:00:00+00'),
+              ('dates-b', timestamptz '2034-01-03 21:00:00+00'),
+              ('dates-c', NULL)
+            ) AS fixtures(id, starts_at)
+            """,
+            """
+            INSERT INTO platform.tournament_deadlock_ready_rounds (tournament_id, status)
+            VALUES ('dates-a', 'closed'), ('dates-b', 'closed'), ('dates-c', 'closed')
+            """,
+            """
+            INSERT INTO platform.tournament_deadlock_captain_rounds
+                (tournament_id, source_ready_round_id, teams_count, status)
+            SELECT tournament_id, id, 2, 'finalized'
+            FROM platform.tournament_deadlock_ready_rounds WHERE tournament_id LIKE 'dates-%'
+            """,
+            """
+            INSERT INTO platform.tournament_deadlock_assignment_runs
+                (id, tournament_id, source_ready_round_id, source_captain_round_id, status, summary_text)
+            SELECT tournament_id, tournament_id, source_ready_round_id, id, 'locked', 'Calendar'
+            FROM platform.tournament_deadlock_captain_rounds WHERE tournament_id LIKE 'dates-%'
+            """,
+            """
+            INSERT INTO platform.player_tournament_commitments
+                (id, user_id, tournament_id, assignment_run_id, team_id, team_name, released_at, release_reason)
+            VALUES ('first', 'dates-user', 'dates-a', 'dates-a', 'A', 'A', NULL, NULL),
+                   ('past', 'dates-user', 'dates-b', 'dates-b', 'B', 'B', now(), 'eliminated'),
+                   ('unscheduled', 'dates-other', 'dates-c', 'dates-c', 'C', 'C', NULL, NULL)
+            """,
+        ):
+            await db.execute(text(statement))
+
+
+async def _assert_legacy_commitments() -> None:
+    async with engine().connect() as db:
+        matched = await db.scalar(text(
+            """
+            SELECT count(*) FROM platform.player_tournament_commitments AS c
+            JOIN platform.tournament_deadlock_ready_rounds AS r USING (tournament_id)
+            WHERE r.profile_snapshot IS NULL AND (
+              (c.id = 'first' AND c.commitment_period = daterange('2034-01-03', '2034-01-04'))
+              OR (c.id = 'past' AND c.commitment_period IS NULL)
+              OR (c.id = 'unscheduled' AND c.commitment_period = daterange(NULL, NULL))
+            )
+            """
+        ))
+        if matched != 3:
+            raise RuntimeError("Legacy Moscow dates, unbounded, released or snapshot state changed")
+
+
+async def _assert_calendar_downgrade_refusal(base_revision: str, head_revision: str) -> None:
+    # The previous application's INSERT omits the generated period.
+    async with engine().begin() as db:
+        await db.execute(text(
+            """
+            INSERT INTO platform.player_tournament_commitments
+                (id, user_id, tournament_id, assignment_run_id, team_id, team_name)
+            VALUES ('second', 'dates-user', 'dates-b', 'dates-b', 'B', 'B')
+            """
+        ))
+    result = _run_alembic(base_revision, operation="downgrade", expect_success=False)
+    if "Cannot downgrade populated tournament dates or ready snapshots" not in result.stdout:
+        raise RuntimeError("Expected the downgrade to refuse two active disjoint rosters")
+    await _assert_source_and_database_head(head_revision)
+    async with engine().begin() as db:
+        released = await db.scalar(text(
+            """
+            UPDATE platform.player_tournament_commitments
+               SET released_at = now(), release_reason = 'eliminated'
+             WHERE id = 'second' AND commitment_period = daterange('2034-01-04', '2034-01-05')
+             RETURNING commitment_period IS NULL
+            """
+        ))
+        if released is not True:
+            raise RuntimeError("Legacy activation or release did not derive the expected period")
+
+
 async def _run_reversible_range_scenario() -> tuple[str, str]:
     """Exercise one real disposable upgrade/downgrade edge selected safely."""
 
     base_revision, head_revision = select_reversible_range()
     await _reset_disposable_schema()
+    if base_revision == "20261223_0058":
+        _run_alembic("20261220_0057", expect_success=True)
+        await _assert_roster_generation_writes("20261220_0057")
     _run_alembic(base_revision, expect_success=True)
     await _assert_source_and_database_head(base_revision)
+    await _seed_legacy_commitments()
     _run_alembic(head_revision, expect_success=True)
     await _assert_source_and_database_head(head_revision)
     await _assert_critical_schema_invariants()
+    await _assert_legacy_commitments()
+    if base_revision == "20261223_0058":
+        await _assert_calendar_downgrade_refusal(base_revision, head_revision)
 
     # The source inspection above excludes explicit refusal/no-op revisions;
     # PostgreSQL remains the authority for the actual reversible edge.
@@ -1040,6 +1137,7 @@ async def _run_reversible_range_scenario() -> tuple[str, str]:
     _run_alembic(head_revision, expect_success=True)
     await _assert_source_and_database_head(head_revision)
     await _assert_critical_schema_invariants()
+    await _assert_legacy_commitments()
     await _assert_roster_generation_writes(head_revision)
     return base_revision, head_revision
 

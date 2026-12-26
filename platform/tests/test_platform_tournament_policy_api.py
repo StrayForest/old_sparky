@@ -25,10 +25,19 @@ from python_packages.platform_infra.media.service import MediaService
 from python_packages.platform_infra.media.source_store import MediaSourceStore
 from python_packages.platform_infra.models import (
     AuditLog,
+    DeadlockDreamSlot,
     MediaAsset,
+    PlayerTournamentCommitment,
     Role,
     Tournament,
+    TournamentDeadlockAssignmentRun,
+    TournamentDeadlockCaptainRound,
+    TournamentDeadlockReadyRound,
+    TournamentDeadlockReadyVote,
     TournamentInvite,
+    TournamentParticipant,
+    TournamentTeam,
+    TournamentTeamMember,
     User,
     UserRole,
 )
@@ -195,6 +204,7 @@ class PlatformTournamentPolicyApiTests(PlatformIsolatedAsyncioTestCase):
         ready_end = ready_start + timedelta(minutes=15)
         captain_start = ready_end + timedelta(minutes=5)
         tournament_start = captain_start + timedelta(minutes=30)
+        ends_on = (tournament_start.date() + timedelta(days=3)).isoformat()
 
         invalid_response = await organizer["client"].post(
             "/api/v1/tournaments",
@@ -228,6 +238,7 @@ class PlatformTournamentPolicyApiTests(PlatformIsolatedAsyncioTestCase):
                     "ready_check_ends_at": ready_end.isoformat(),
                     "captain_selection_starts_at": captain_start.isoformat(),
                     "starts_at": tournament_start.isoformat(),
+                    "ends_on": ends_on,
                     "match_format": "bo1",
                     "final_format": "bo5",
                     "teams_count": 129,
@@ -240,6 +251,7 @@ class PlatformTournamentPolicyApiTests(PlatformIsolatedAsyncioTestCase):
         self.assertEqual(created["match_format"], "bo1")
         self.assertEqual(created["final_format"], "bo5")
         self.assertEqual(created["teams_count"], 256)
+        self.assertEqual(created["ends_on"], ends_on)
         self.assertEqual(
             datetime.fromisoformat(created["registration_starts_at"].replace("Z", "+00:00")),
             registration_start,
@@ -258,6 +270,7 @@ class PlatformTournamentPolicyApiTests(PlatformIsolatedAsyncioTestCase):
             200,
         )
         self.assertEqual(updated["status"], "registration_open")
+        self.assertEqual(updated["ends_on"], ends_on)
 
         close_result = await self._advance_tournament_automation(slug, registration_close)
         self.assertGreaterEqual(close_result["registration_closed"], 1)
@@ -266,6 +279,181 @@ class PlatformTournamentPolicyApiTests(PlatformIsolatedAsyncioTestCase):
             200,
         )
         self.assertEqual(updated["status"], "registration_closed")
+
+    async def test_calendar_dates_follow_moscow_and_admin_reopen_preserves_duration(self) -> None:
+        admin = await self._register_user("date-admin")
+        await self._grant_role(str(admin["user_id"]), "admin")
+        invalidate_user_session_cache(str(admin["user_id"]))
+        client = admin["client"]
+        headers = same_origin_request_headers(client)
+        start = (datetime.now(UTC) + timedelta(days=3)).replace(hour=21, minute=0)
+        body = {"name": f"{self.prefix}-dates", "visibility": "public", "starts_at": start.isoformat()}
+        for invalid in (
+            {"ends_on": start.date().isoformat()},
+            {"ends_on": start.isoformat()},
+            {"starts_at": None, "ends_on": start.date().isoformat()},
+        ):
+            self._assert_status(await client.post(
+                "/api/v1/tournaments", json={**body, **invalid}, headers=headers
+            ), 422)
+
+        one_day = self._assert_status(await client.post(
+            "/api/v1/tournaments", json=body, headers=headers
+        ), 201)
+        self.assertEqual(one_day["ends_on"], (start.date() + timedelta(days=1)).isoformat())
+        url = f"/api/v1/admin/tournaments/{one_day['slug']}"
+        end = (start.date() + timedelta(days=4)).isoformat()
+        for partial in ({"ends_on": end}, {"starts_at": start.isoformat()}):
+            self._assert_status(await client.patch(
+                url, json={"note": "Incomplete schedule", **partial}, headers=headers
+            ), 422)
+
+        async def reopen(when: datetime, **dates) -> dict:
+            return self._assert_status(await client.patch(
+                url,
+                json={
+                    "status": "registration_open",
+                    "note": "Reschedule tournament",
+                    "registration_closes_at": (when - timedelta(hours=4)).isoformat(),
+                    "ready_check_starts_at": (when - timedelta(hours=3)).isoformat(),
+                    "ready_check_ends_at": (when - timedelta(hours=2)).isoformat(),
+                    "captain_selection_starts_at": (when - timedelta(hours=1)).isoformat(),
+                    "starts_at": when.isoformat(),
+                    **dates,
+                },
+                headers=headers,
+            ), 200)
+
+        self.assertEqual((await reopen(start, ends_on=end))["ends_on"], end)
+        closed = self._assert_status(await client.patch(
+            url, json={"status": "registration_closed", "note": "Close registration"}, headers=headers
+        ), 200)
+        self.assertEqual(closed["ends_on"], end)
+        moved = await reopen(start + timedelta(days=7))
+        self.assertEqual(moved["ends_on"], (start.date() + timedelta(days=11)).isoformat())
+
+    async def test_frozen_card_and_overlap_warning_are_viewer_scoped(self) -> None:
+        owner = await self._register_user("card-owner")
+        player = await self._register_user("card-player")
+        outsider = await self._register_user("card-out")
+        await self._put_deadlock_profile(player, "Phantom")
+        owner_id, user_id = str(owner["user_id"]), str(player["user_id"])
+        start = (datetime.now(UTC) + timedelta(days=5)).replace(hour=12)
+        slug = f"{self.prefix}-cup"
+        async with session_factory()() as db:
+            tournament = Tournament(
+                slug=slug, name=slug, visibility="public", status="registration_closed",
+                format_slug="solo", organizer_user_id=owner_id,
+                starts_at=start, ends_on=start.date() + timedelta(days=1),
+            )
+            db.add(tournament)
+            await db.flush()
+            tournament_id = tournament.id
+            ready = TournamentDeadlockReadyRound(
+                tournament_id=tournament_id, status="active", eligible_user_ids=[user_id],
+            )
+            db.add(ready)
+            await db.flush()
+            round_id = ready.id
+            db.add_all([
+                TournamentParticipant(tournament_id=tournament_id, user_id=user_id, status="checked_in"),
+                TournamentDeadlockReadyVote(round_id=round_id, user_id=user_id, choice="yes"),
+                DeadlockDreamSlot(user_id=user_id, slot_number=1, desired_heroes=["Kelvin"]),
+            ])
+            await db.commit()
+        client = owner["client"]
+        self._assert_status(await client.post(
+            f"/api/v1/tournaments/{slug}/deadlock/ready-check/close",
+            headers=same_origin_request_headers(client),
+        ), 200)
+        player_client = player["client"]
+        await self._put_deadlock_profile(player, "Oracle")
+        self._assert_status(await player_client.put(
+            "/api/v1/profiles/me",
+            json={"display_name": "CurrentName", "discord_account": "current_contact"},
+            headers=same_origin_request_headers(player_client),
+        ), 200)
+        async with session_factory()() as db:
+            # Materialize only the roster rows needed for the real authorization
+            # query and give this player an active substitute commitment.
+            captain = TournamentDeadlockCaptainRound(
+                tournament_id=tournament_id, source_ready_round_id=round_id, teams_count=2, status="finalized",
+            )
+            db.add(captain)
+            await db.flush()
+            run = TournamentDeadlockAssignmentRun(
+                tournament_id=tournament_id, source_ready_round_id=round_id, source_captain_round_id=captain.id,
+                status="locked", summary_text="Scoped card fixture",
+            )
+            db.add(run)
+            await db.flush()
+            team = TournamentTeam(
+                tournament_id=tournament_id, team_key="1", source_assignment_run_id=run.id, name="Card team",
+            )
+            db.add(team)
+            await db.flush()
+            db.add_all([
+                TournamentTeamMember(
+                    tournament_id=tournament_id, team_id=team.id, user_id=user_id, slot_number=6,
+                    roster_role="substitute",
+                ),
+                PlayerTournamentCommitment(
+                    user_id=user_id, tournament_id=tournament_id, assignment_run_id=run.id,
+                    team_id=team.team_key, team_name=team.name,
+                ),
+            ])
+            for offset in (1, 2):
+                db.add(Tournament(
+                    slug=f"{self.prefix}-next-{offset}", name=f"{self.prefix} next {offset}",
+                    visibility="public", status="registration_open", format_slug="solo",
+                    organizer_user_id=owner_id, starts_at=start + timedelta(days=offset),
+                ))
+            await db.commit()
+
+        card_url = f"/api/v1/tournaments/{slug}/profiles/{user_id}"
+        self._assert_status(await outsider["client"].get(card_url), 403)
+        for viewer in (client, player_client):
+            card = self._assert_status(await viewer.get(card_url), 200)
+            self.assertTrue(card["gameplay_frozen"])
+            self.assertEqual(card["deadlock_profile"]["rank"], "Phantom")
+            self.assertEqual(card["profile"]["display_name"], "CurrentName")
+            self.assertEqual(card["profile"]["discord_account"], "current_contact")
+            self.assertNotIn("contact_email", card["profile"])
+            self.assertNotIn("dream_slots", card["deadlock_profile"])
+        current = self._assert_status(await player_client.get("/api/v1/profiles/me/deadlock"), 200)
+        self.assertEqual(current["rank"], "Oracle")
+
+        async def warning(viewer, offset: int) -> dict | None:
+            workspace = self._assert_status(await viewer.get(
+                f"/api/v1/tournaments/{self.prefix}-next-{offset}/workspace",
+                params={"participants_limit": 0, "workspace_view": "detail", "include_current_user": "false"},
+            ), 200)
+            return workspace["current_user_active_commitment"]
+
+        self.assertEqual((await warning(player_client, 1))["tournament_id"], tournament_id)
+        self.assertIsNone(await warning(outsider["client"], 1))
+        self.assertIsNone(await warning(player_client, 2))
+        self._assert_status(await player_client.post(
+            f"/api/v1/tournaments/{self.prefix}-next-1/join", json={"entry_type": "solo"},
+            headers=same_origin_request_headers(player_client),
+        ), 201)
+        await self._grant_role(owner_id, "admin")
+        invalidate_user_session_cache(owner_id)
+        self._assert_status(await client.patch(
+            f"/api/v1/admin/tournaments/{slug}",
+            json={
+                "status": "registration_open",
+                "registration_closes_at": (start - timedelta(hours=4)).isoformat(),
+                "ready_check_starts_at": (start - timedelta(hours=3)).isoformat(),
+                "ready_check_ends_at": (start - timedelta(hours=2)).isoformat(),
+                "captain_selection_starts_at": (start - timedelta(hours=1)).isoformat(),
+                "starts_at": start.isoformat(),
+                "ends_on": (start.date() + timedelta(days=4)).isoformat(),
+                "note": "Attempt to move a locked roster",
+            },
+            headers=same_origin_request_headers(client),
+        ), 409)
+        self.assertIsNone(await warning(player_client, 2))
 
     async def test_tournament_banner_upload_is_manager_only_staged_and_deletable(self) -> None:
         organizer = await self._register_user("cover-organizer")

@@ -2,14 +2,14 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from hashlib import sha256
 import logging
 import secrets
 import string
 import time
-from datetime import UTC, datetime, timedelta
-from typing import Any, Iterable, Literal, Sequence, TypeVar
+from datetime import UTC, date, datetime, timedelta
+from typing import Annotated, Any, Iterable, Literal, Sequence, TypeVar
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Response, UploadFile, status
 from fastapi.exceptions import RequestValidationError
@@ -141,8 +141,15 @@ from apps.platform_api.app.services.brackets import (
     lock_tournament_for_bracket,
     propagate_match_winner,
 )
+from apps.platform_api.app.services.deadlock_ready_profiles import (
+    freeze_ready_profiles,
+    load_ready_profile_snapshot,
+    load_ready_user_profile,
+)
 from apps.platform_api.app.services.player_commitments import (
     PlayerCommitmentConflict,
+    commitment_overlaps,
+    is_commitment_conflict,
     reactivate_team_commitments,
     release_active_commitments,
 )
@@ -213,6 +220,7 @@ from apps.platform_api.app.services.profile_read_models import (
     profile_read_model_cached_revision,
     profile_read_model_key,
     profile_read_model_payload,
+    tournament_profile_payload,
 )
 from apps.platform_api.app.services.tournament_profile_access import (
     add_joined_tournament_profile_viewer,
@@ -505,6 +513,10 @@ def _workspace_response_etag(
         ),
         ready_round_id=ready_round_id,
         ready_check_current_user_choice=ready_check_current_user_choice,
+        active_commitment_id=(
+            workspace_response.current_user_active_commitment.id
+            if workspace_response.current_user_active_commitment else None
+        ),
     )
 
 
@@ -521,6 +533,7 @@ def _workspace_etag_from_values(
     ready_check_state_version: int | None,
     ready_round_id: int | None,
     ready_check_current_user_choice: str | None = None,
+    active_commitment_id: str | None = None,
 ) -> str:
     return _representation_etag(
         "workspace",
@@ -535,6 +548,7 @@ def _workspace_etag_from_values(
         ready_check_state_version,
         ready_round_id,
         ready_check_current_user_choice,
+        active_commitment_id,
     )
 
 
@@ -635,6 +649,7 @@ class WorkspaceTournamentSnapshot:
     ready_check_ends_at: datetime | None
     captain_selection_starts_at: datetime | None
     starts_at: datetime | None
+    ends_on: date | None
     match_format: str
     final_format: str
     bracket_revision: int
@@ -707,6 +722,7 @@ class WorkspaceConditionalPreflight:
     ready_count: int
     declined_count: int
     current_user_choice: str | None
+    active_commitment_id: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1124,6 +1140,24 @@ _WORKSPACE_BASE_SLUG = bindparam(
 )
 
 
+def _workspace_commitment_id(user_id, tournament):
+    # A long event can overlap several mutually disjoint commitments. Pick
+    # one for the viewer's warning without multiplying any workspace rows.
+    candidate = aliased(PlayerTournamentCommitment)
+    return (
+        select(candidate.id)
+        .where(
+            candidate.user_id == user_id,
+            candidate.released_at.is_(None),
+            commitment_overlaps(candidate, tournament),
+        )
+        .order_by(candidate.commitment_period, candidate.id)
+        .limit(1)
+        .correlate(Tournament)
+        .scalar_subquery()
+    )
+
+
 def _build_workspace_base_preflight_stmt(*, include_ready_check: bool = True) -> Select:
     """Combine workspace reads without constructing ORM entities.
 
@@ -1178,8 +1212,8 @@ def _build_workspace_base_preflight_stmt(*, include_ready_check: bool = True) ->
         .scalar_subquery()
     )
     tournament_columns = tuple(
-        column.label(f"workspace_tournament_{column.name}")
-        for column in Tournament.__table__.columns
+        getattr(Tournament, column.name).label(f"workspace_tournament_{column.name}")
+        for column in fields(WorkspaceTournamentSnapshot)
     )
     statement = (
         select(
@@ -1227,10 +1261,7 @@ def _build_workspace_base_preflight_stmt(*, include_ready_check: bool = True) ->
         )
         .outerjoin(
             PlayerTournamentCommitment,
-            and_(
-                PlayerTournamentCommitment.user_id == _WORKSPACE_BASE_USER_ID,
-                PlayerTournamentCommitment.released_at.is_(None),
-            ),
+            PlayerTournamentCommitment.id == _workspace_commitment_id(_WORKSPACE_BASE_USER_ID, Tournament),
         )
         .outerjoin(
             commitment_tournament,
@@ -1309,7 +1340,7 @@ async def workspace_base_preflight(
                 if column.name == "allowed_ranks"
                 else row[f"workspace_tournament_{column.name}"]
             )
-            for column in Tournament.__table__.columns
+            for column in fields(WorkspaceTournamentSnapshot)
         }
     )
     participant = (
@@ -1464,6 +1495,7 @@ def _build_workspace_conditional_preflight_stmt() -> Select:
             Tournament.created_at.label("created_at"),
             Tournament.bracket_revision.label("bracket_revision"),
             participant_status.label("participant_status"),
+            _workspace_commitment_id(_WORKSPACE_CONDITIONAL_USER_ID, Tournament).label("active_commitment_id"),
             func.coalesce(participant_count, 0).label("participant_count"),
             ready_round.id.label("ready_round_id"),
             ready_count.label("ready_count"),
@@ -1519,6 +1551,7 @@ async def workspace_conditional_preflight(
         ready_count=int(row["ready_count"] or 0),
         declined_count=int(row["declined_count"] or 0),
         current_user_choice=row["current_user_choice"],
+        active_commitment_id=row["active_commitment_id"],
     )
 
 
@@ -1565,6 +1598,7 @@ def serialize_tournament(
         ready_check_ends_at=tournament.ready_check_ends_at,
         captain_selection_starts_at=tournament.captain_selection_starts_at,
         starts_at=tournament.starts_at,
+        ends_on=tournament.ends_on,
         match_format=tournament.match_format,
         final_format=tournament.final_format,
         captain_response_deadline_minutes=tournament.captain_response_deadline_minutes,
@@ -1629,6 +1663,7 @@ def serialize_tournament_card(
         registration_starts_at=tournament.registration_starts_at,
         registration_closes_at=tournament.registration_closes_at,
         starts_at=tournament.starts_at,
+        ends_on=tournament.ends_on,
         teams_count=tournament.teams_count,
         created_at=tournament.created_at,
     )
@@ -2514,8 +2549,7 @@ async def workspace_access_for_user(
             )
             .outerjoin(
                 PlayerTournamentCommitment,
-                (PlayerTournamentCommitment.user_id == User.id)
-                & (PlayerTournamentCommitment.released_at.is_(None)),
+                PlayerTournamentCommitment.id == _workspace_commitment_id(user_id, tournament_id),
             )
             .outerjoin(
                 commitment_tournament,
@@ -2768,22 +2802,35 @@ async def serialize_deadlock_captain_round(
     profile_rows_by_user_id: dict[str, dict[str, object]] = {}
     user_ids = [row.user_id for row in entry_rows]
     if user_ids:
-        details = await db_session.execute(
+        frozen = await load_ready_profile_snapshot(
+            db_session,
+            tournament_id=round_row.tournament_id,
+            round_id=round_row.source_ready_round_id,
+        )
+        profile_query = (
             select(
                 User.id.label("user_id"),
                 func.coalesce(PlayerProfile.display_name, User.display_name).label("display_name"),
+            )
+            .select_from(User)
+            .outerjoin(PlayerProfile, PlayerProfile.user_id == User.id)
+            .where(User.id.in_(user_ids))
+        )
+        if frozen is None:
+            profile_query = profile_query.outerjoin(
+                DeadlockProfile, DeadlockProfile.user_id == User.id
+            ).add_columns(
                 DeadlockProfile.rank,
                 DeadlockProfile.subrank,
                 DeadlockProfile.playtime,
                 DeadlockProfile.captain_priority,
             )
-            .select_from(User)
-            .outerjoin(PlayerProfile, PlayerProfile.user_id == User.id)
-            .outerjoin(DeadlockProfile, DeadlockProfile.user_id == User.id)
-            .where(User.id.in_(user_ids))
-        )
+        details = await db_session.execute(profile_query)
         profile_rows_by_user_id = {
-            str(row.user_id): dict(row._mapping)
+            str(row.user_id): {
+                **(frozen.get(row.user_id, {}) if frozen is not None else row._mapping),
+                "display_name": row.display_name,
+            }
             for row in details
         }
 
@@ -3916,7 +3963,10 @@ async def create_tournament(
         scope="tournament.create",
         key=request_idempotency_key(request),
         request_fingerprint=mutation_payload_fingerprint(
-            payload.model_dump(mode="json")
+            payload.model_dump(
+                mode="json",
+                exclude={"ends_on"} if "ends_on" not in payload.model_fields_set else None,
+            )
         ),
     )
     if idempotency is not None and idempotency.replay:
@@ -3987,6 +4037,7 @@ async def create_tournament(
         ready_check_ends_at=payload.ready_check_ends_at,
         captain_selection_starts_at=payload.captain_selection_starts_at,
         starts_at=payload.starts_at,
+        ends_on=payload.effective_ends_on,
         match_format=payload.match_format,
         final_format=payload.final_format,
         captain_response_deadline_minutes=payload.captain_response_deadline_minutes,
@@ -4060,6 +4111,7 @@ async def create_tournament(
             "starts_at": tournament.starts_at.isoformat()
             if tournament.starts_at is not None
             else None,
+            "ends_on": tournament.ends_on.isoformat() if tournament.ends_on else None,
             "match_format": tournament.match_format,
             "final_format": tournament.final_format,
             "captain_response_deadline_minutes": tournament.captain_response_deadline_minutes,
@@ -5567,16 +5619,13 @@ async def update_tournament_match_status(
                 team_id=eliminated_team_id,
                 activated_at=auth_session.now,
             )
-        except PlayerCommitmentConflict as exc:
-            conflicts = ", ".join(
-                f"{item.team_name} / {item.tournament_name}" for item in exc.commitments
-            )
+        except (PlayerCommitmentConflict, IntegrityError) as exc:
+            if isinstance(exc, IntegrityError) and not is_commitment_conflict(exc):
+                raise
+            await db_session.rollback()
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail=(
-                    "The result cannot be reopened because an eliminated player is now "
-                    f"committed elsewhere: {conflicts}."
-                ),
+                detail="The result cannot be reopened because of an overlapping team commitment.",
             ) from exc
         try:
             await clear_match_result_and_progression(
@@ -6326,6 +6375,7 @@ async def close_deadlock_ready_check(
 
     active_round.status = "closed"
     active_round.closed_at = auth_session.now
+    await freeze_ready_profiles(db_session, tournament=tournament, ready_round=active_round)
     mark_ready_check_closed(tournament, now=auth_session.now)
     _invalidate_ready_check_state_cache(tournament.id)
     await write_audit_log(
@@ -6972,18 +7022,25 @@ async def finalize_deadlock_captain_round(
         )
 
     accepted_user_ids = [entry.user_id for entry in round_state.entries if entry.state == "accepted"]
-    accepted_candidates = await db_session.execute(
-        select(
-            User.id.label("user_id"),
-            DeadlockProfile.rank,
-            DeadlockProfile.subrank,
-            DeadlockProfile.playtime,
-        )
-        .select_from(User)
-        .join(DeadlockProfile, DeadlockProfile.user_id == User.id)
-        .where(User.id.in_(accepted_user_ids))
+    frozen = await load_ready_profile_snapshot(
+        db_session,
+        tournament_id=tournament.id,
+        round_id=active_round.source_ready_round_id,
     )
-    assignments = assign_captain_team_numbers([dict(row._mapping) for row in accepted_candidates])
+    if frozen is None:
+        rows = await db_session.execute(
+            select(DeadlockProfile.user_id, DeadlockProfile.rank, DeadlockProfile.subrank, DeadlockProfile.playtime)
+            .where(DeadlockProfile.user_id.in_(accepted_user_ids))
+        )
+        accepted_candidates = [dict(row._mapping) for row in rows]
+    else:
+        if any(user_id not in frozen for user_id in accepted_user_ids):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="A captain is missing from this Ready Check.",
+            )
+        accepted_candidates = [{"user_id": user_id, **frozen[user_id]} for user_id in accepted_user_ids]
+    assignments = assign_captain_team_numbers(accepted_candidates)
     assigned_team_by_user_id = {assignment.user_id: assignment.team_id for assignment in assignments}
 
     for row in entry_rows:
@@ -7252,6 +7309,14 @@ async def lock_deadlock_auto_assignment_run(
             actor_user_id=auth_session.user.id,
             now=auth_session.now,
         )
+    except (PlayerCommitmentConflict, IntegrityError) as exc:
+        if isinstance(exc, IntegrityError) and not is_commitment_conflict(exc):
+            raise
+        await db_session.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="The roster has an overlapping team commitment.",
+        ) from exc
     except (AutoAssignmentError, AutoAssignmentRunWorkflowError, TournamentWorkflowError) as exc:
         await db_session.rollback()
         raise HTTPException(
@@ -7578,6 +7643,7 @@ async def get_tournament_scoped_profile(
     user_id: str,
     request: Request,
     auth_session=Depends(get_authenticated_session_for_tournament_read),
+    db_session: Annotated[AsyncSession | None, Depends(get_db_session)] = None,
 ) -> Response:
     current_user_id = auth_session.user.id
     pipeline = await read_tournament_profile_pipeline(
@@ -7606,10 +7672,10 @@ async def get_tournament_scoped_profile(
 
     if state is None:
         record_tournament_profile_access_event("tournament_profile_access_miss")
-        async with session_factory()() as db_session:
+        async with session_factory()() as access_session:
             state = await refresh_tournament_profile_access_state(
                 slug,
-                db_session=db_session,
+                db_session=access_session,
             )
             if state is None:
                 raise HTTPException(
@@ -7658,6 +7724,12 @@ async def get_tournament_scoped_profile(
         )
     if profile_payload is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Profile not found.")
+    if db_session is not None:
+        frozen = await load_ready_user_profile(
+            db_session, tournament_id=state.tournament_id, user_id=user_id
+        )
+        await release_db_connection(db_session)
+        profile_payload = tournament_profile_payload(profile_payload, user_id=user_id, frozen=frozen)
     return Response(content=profile_payload, media_type="application/json")
 
 
@@ -7803,6 +7875,7 @@ async def _render_tournament_workspace(
                     ready_check_state_version=ready_state_version,
                     ready_round_id=ready_round_id,
                     ready_check_current_user_choice=ready_current_user_choice,
+                    active_commitment_id=preflight.active_commitment_id,
                 )
                 not_modified = _not_modified(request, etag=etag)
             if not_modified is not None:

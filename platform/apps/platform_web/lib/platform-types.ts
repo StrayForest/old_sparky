@@ -503,6 +503,7 @@ export type PlatformTournament = {
   ready_check_ends_at?: string | null;
   captain_selection_starts_at?: string | null;
   starts_at?: string | null;
+  ends_on?: string | null;
   match_format?: string;
   final_format?: string;
   captain_response_deadline_minutes?: number | null;
@@ -877,8 +878,9 @@ export type PlatformDeadlockDreamSlot = {
 };
 
 export type PlatformTournamentScopedProfile = {
-  profile: PlatformProfile;
+  profile: Omit<PlatformProfile, "account_email" | "contact_email">;
   deadlock_profile: PlatformDeadlockProfile | null;
+  gameplay_frozen?: boolean;
 };
 
 export type PlatformTournamentInvite = {

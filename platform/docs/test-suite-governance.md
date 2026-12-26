@@ -2,7 +2,7 @@
 
 - Status: Active reference
 - Owner: Platform maintainers
-- Last reviewed: 2026-12-22
+- Last reviewed: 2026-12-26
 
 The executable registry at `platform/tools/platform_verify.py` is the single source of truth for verification ownership, commands, environment requirements and CI membership. Use `list --json` when tooling needs the machine-readable registry. The trusted local pre-push and pre-merge tools validate source/base identity, installed metadata and read-only production compatibility; they do not execute candidate code or run tests. For production-bound source, the exact-SHA `Platform security and build` workflow is the complete suite authority consumed by AUTO and deployment. Do not run a duplicate local full suite or repeat an already successful exact-SHA gate without changed inputs or a failed gate that requires repair. Focused local checks remain available for distinct diagnostics. See the [release pre-push procedure](development-guide.md#release-pre-push-publication) for its metadata and compatibility checks. This document owns architecture and placement rules, not tool arguments.
 The two expired-E fallback CLI modes are guarded in `verification-contract`;
@@ -115,6 +115,9 @@ The SSR admission-shed parser remains in `test_platform_ssr_observability` (perf
 
 In `backend-integration`, `test_platform_tournament_teams` checks ordered ready IDs, round and tournament scope, participation bans, inactive participants, profile fallbacks, captain exclusions and active versus released commitments. Separate sessions lock two disjoint 500-player tournaments concurrently. Each must preserve profile access generation, activate exactly the 448 published roster members and link all 63 matches in a single bracket revision before rollback.
 
+`test_platform_deadlock_assignment_runs` (backend-unit) checks frozen inputs and distinct reserves. `test_platform_model_indexes` (backend-tool-contract) checks Moscow dates and exclusion metadata.
+In `backend-integration`, `test_platform_tournament_workflow` covers a vote finishing after capture, frozen gameplay, captain replacement and a smaller complete bracket. `test_platform_deadlock_automation_recovery` verifies that a shortage preserves the close. `test_platform_tournament_policy_api` owns date validation, rescheduling, card privacy and viewer warnings. `test_platform_player_commitments` covers concurrent overlaps, adjacent dates, atomic reschedules, loss and reopening, and snapshot cleanup on deletion. `test_platform_admin_roster_api` owns pre-match corrections and locked roster commitments.
+
 Every aggregate and backend sub-contour is guarded before test discovery by one pure, fail-closed resource validator. It requires
 the exact values `PLATFORM_ENVIRONMENT=test`, `PLATFORM_DB_SCHEMA=platform`, database `platformdb_test`, a literal IP loopback
 database host, and a literal IP loopback Redis host with path `/15`. Missing values, DNS names, host lists, malformed URLs,
@@ -189,13 +192,10 @@ checks that source declaration and any other skip fails the contour.
 
 ### Migration ownership and safety
 
-The `migration` gate is the only owner of populated Alembic verification. Its
-support helper resolves the source graph with Alembic's `ScriptDirectory`,
-checks `alembic current --check-heads`, and compares the official
-`MigrationContext` current head with exactly one `public.alembic_version` row.
-The source head is discovered at runtime; callers must not copy a `HEAD_REVISION`
-constant. Backend integration preflight reuses the same source/database-head
-helper before test discovery. On downgrade and upgrade, [the migration scenario](../tools/platform_migration_scenario.py) checks that a 448-member insert or delete advances the profile access generation by 448 while physical tournament updates fall from 448 to one per batch. It also checks no-ops, transfers between tournaments, cascades and generation guards.
+Only `migration` verifies populated Alembic upgrades. Its helper resolves the graph with `ScriptDirectory`, checks `alembic current --check-heads` and compares the `MigrationContext` head with exactly one `public.alembic_version` row.
+Backend integration preflight uses the same helper before discovery. Always resolve the source head at runtime. Never copy a `HEAD_REVISION` constant.
+The [migration scenario](../tools/platform_migration_scenario.py) checks that each 448-member insert or delete advances profile access generation by 448 while physical tournament updates fall from 448 to one per batch across `0058`. It also checks no-ops, transfers, cascades and generation guards.
+Across `0059` it checks populated Moscow dates, unbounded and released commitments, NULL legacy snapshots, old writers, downgrade refusal with two active disjoint rosters, safe downgrade and repeat upgrade.
 
 Every Alembic or migration-owned recovery subprocess has a typed 180-second timeout. The migration workflow keeps a five-minute job deadline, retains its loopback `platformdb_test` PostgreSQL service, and has no production URL or database access. The scenario checks a compact critical schema contract from `information_schema` and `pg_catalog`, including `indisvalid`, `indisready` and `indislive` for required indexes.
 
@@ -436,8 +436,8 @@ python3 tools/platform_web_hermetic_browsers.py --web-root apps/platform_web --o
 Focused standalone diagnosis must mirror the exact case's project/config fixture settings and test deadline, including `test.setTimeout`; raw `browser.newContext()` lacks `@playwright/test` fixture defaults. Keep collector `timeoutMs` separate from the test-body budget and wait for the same route, app shell and content response before image attribution. It earns no canonical QA credit and does not replace exact-SHA `web-hermetic` CI or the owner full-suite live-QA wrapper.
 
 The responsive smoke project owns `desktop`, `wide-1300`, `tablet-820` and `mobile-layout`. Its [bracket tests](../apps/platform_web/tests/smoke/bracket-navigation.spec.ts) verify organizer drafts across refresh, terminal read-only state and zoom on a 64-team mock tournament with 63 matches. `BRACKET_METRIC` reports browser time from the link click to the frame after a team label passes hit testing, plus route response timing. Treat this as a paint estimate without a latency threshold. For focused diagnosis in task scratch, use the pinned smoke browsers and run `../../tools/platform_web_npm.sh run test:smoke -- tests/smoke/bracket-navigation.spec.ts --grep '64-team bracket' --project=desktop --project=mobile-layout --workers=1 --repeat-each=20` from `platform/apps/platform_web/` with `PLATFORM_API_BASE_URL=http://127.0.0.1:3199/api/v1`.
-The explicit desktop-only list
-in [`playwright.config.ts`](../apps/platform_web/playwright.config.ts) is owned only by `desktop`. The participant-progressive suite owns a sequential one-worker contour and explicit desktop/mobile projects in [`playwright.participant.config.ts`](../apps/platform_web/playwright.participant.config.ts). Do not infer viewport ownership from a test name or silently add exclusions; update the owning config and contract test with matrix changes. The public profile shell pending-image regression in `profile-architecture.spec.ts` uses the shared live readiness helper and belongs to `web-hermetic`.
+The explicit desktop-only list in [`playwright.config.ts`](../apps/platform_web/playwright.config.ts) is owned only by `desktop`. The participant-progressive suite owns a sequential one-worker contour and explicit desktop/mobile projects in [`playwright.participant.config.ts`](../apps/platform_web/playwright.participant.config.ts). Do not infer viewport ownership from a test name or silently add exclusions; update the owning config and contract test with matrix changes. The public profile shell pending-image regression in `profile-architecture.spec.ts` uses the shared live readiness helper and belongs to `web-hermetic`.
+`web-hermetic` owns tournament smoke coverage for Moscow dates, overlap warnings that leave registration and Ready Check available, and frozen versus live player card labels.
 
 The `platform-routes.spec.ts` suite owns raw SSR (`page.goto()`), SPA URL/DOM and password-login Turnstile: pending login stays alert-free; rejected retries keep actionable errors visible.
 

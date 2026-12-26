@@ -6,13 +6,11 @@ import logging
 from typing import Any
 
 from sqlalchemy import and_, case, exists, func, or_, select
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from apps.platform_api.app.services.brackets import create_full_bracket_graph
+from apps.platform_api.app.services.deadlock_ready_profiles import freeze_ready_profiles, ready_profile_read_scope
 from apps.platform_api.app.services.tournament_workflow import (
     INACTIVE_PARTICIPANT_STATUSES,
-    build_deadlock_auto_assignment_inputs,
     deadlock_auto_assignment_run_for_tournament,
     deadlock_auto_assignment_run_freshness,
     deadlock_captain_entries_for_round,
@@ -23,10 +21,12 @@ from apps.platform_api.app.services.tournament_workflow import (
     deadlock_ready_candidate_rows_for_round,
     deadlock_ready_round_for_tournament,
     finalize_deadlock_assignment_with_commitments,
+    finalize_locked_deadlock_assignment_with_commitments,
+    fixture_captain_user_ids,
     lock_deadlock_assignment_run_for_tournament,
     lock_tournament_for_workflow,
     prepare_deadlock_captain_candidate_rows,
-    reconcile_finalized_captain_round_for_availability,
+    reconcile_deadlock_auto_assignment_inputs,
     supersede_published_deadlock_assignment_run_for_tournament,
     tournament_has_locked_deadlock_roster,
     transition_locked_tournament_status,
@@ -64,14 +64,12 @@ from python_packages.platform_infra.config import get_settings
 from python_packages.platform_infra.db import session_factory
 from python_packages.platform_infra.models import (
     AdminTournamentTestPlayer,
-    DeadlockProfile,
     PlayerTournamentCommitment,
     Tournament,
     TournamentDeadlockAssignmentRun,
     TournamentDeadlockCaptainEntry,
     TournamentDeadlockCaptainRound,
     TournamentDeadlockReadyRound,
-    TournamentMatch,
     TournamentParticipant,
     TournamentTeamMember,
     TournamentTeam,
@@ -490,7 +488,7 @@ async def run_deadlock_automation_tick(
                 captain_offers_expired=result.captain_offers_expired + step_result.captain_offers_expired,
                 captain_finalized=result.captain_finalized + step_result.captain_finalized,
                 assignment_generated=result.assignment_generated + step_result.assignment_generated,
-                errors=result.errors,
+                errors=result.errors + step_result.errors,
             )
         except Exception as exc:  # pragma: no cover - defensive boundary for worker loop
             await db_session.rollback()
@@ -579,6 +577,8 @@ async def _advance_tournament(
     is_admin_test_fixture = tournament.admin_test_fixture
     if is_admin_test_fixture and not allow_manual_test:
         return DeadlockAutomationResult()
+    if tournament.status in AUTOMATION_TERMINAL_STATUSES:
+        return DeadlockAutomationResult()
     if not is_solo_tournament_format(tournament.format_slug):
         return DeadlockAutomationResult()
     if await tournament_has_locked_deadlock_roster(db_session, tournament=tournament):
@@ -618,19 +618,39 @@ async def _advance_tournament(
             if await _ensure_ready_check_started(db_session, tournament=tournament, now=now):
                 result = _increment(result, "ready_started")
 
-    if tournament.ready_check_ends_at is not None and now >= tournament.ready_check_ends_at:
-        if tournament.automation_ready_check_closed_at is None:
+    captain_due = tournament.captain_selection_starts_at is not None and now >= tournament.captain_selection_starts_at
+    ready_due = tournament.ready_check_ends_at is not None and now >= tournament.ready_check_ends_at
+    with ready_profile_read_scope(db_session):
+        if tournament.automation_ready_check_closed_at is None and (
+            ready_due or (captain_due and tournament.automation_ready_check_started_at is not None)
+        ):
             if await _ensure_ready_check_closed(db_session, tournament=tournament, now=now):
                 result = _increment(result, "ready_closed")
 
-    if (
-        tournament.captain_selection_starts_at is not None
-        and now >= tournament.captain_selection_starts_at
-        and tournament.automation_ready_check_started_at is not None
-        and tournament.automation_ready_check_closed_at is None
-    ):
-        if await _ensure_ready_check_closed(db_session, tournament=tournament, now=now):
-            result = _increment(result, "ready_closed")
+        if result.ready_closed and captain_due:
+            # A late tick may close the round and attempt handoff at once.
+            # Keep the close (and its frozen inputs) if team formation fails.
+            try:
+                async with db_session.begin_nested():
+                    return await _advance_team_formation(
+                        db_session, tournament, now, result, allow_assignment_generation
+                    )
+            except (AutoAssignmentError, TournamentWorkflowError) as exc:
+                await db_session.refresh(tournament)
+                _record_automation_failure(tournament, error=exc, now=now)
+                return _increment(result, "errors")
+        return await _advance_team_formation(
+            db_session, tournament, now, result, allow_assignment_generation
+        )
+
+
+async def _advance_team_formation(
+    db_session: AsyncSession,
+    tournament: Tournament,
+    now: datetime,
+    result: DeadlockAutomationResult,
+    allow_assignment_generation: bool,
+) -> DeadlockAutomationResult:
 
     if (
         tournament.captain_selection_starts_at is not None
@@ -773,6 +793,7 @@ async def _ensure_ready_check_closed(
     active_round.status = "closed"
     active_round.closed_at = now
     tournament.automation_ready_check_closed_at = now
+    await freeze_ready_profiles(db_session, tournament=tournament, ready_round=active_round)
     await write_audit_log(
         db_session,
         actor_user_id=AUTOMATION_ACTOR_USER_ID,
@@ -811,10 +832,13 @@ async def _ensure_captain_round_started(
         tournament_id=tournament.id,
         round_id=source_ready_round.id,
     )
-    teams_count = resolve_effective_teams_count(
-        requested_teams_count=tournament.teams_count,
-        ready_player_count=len(candidate_rows),
-    )
+    try:
+        teams_count = resolve_effective_teams_count(
+            requested_teams_count=tournament.teams_count,
+            ready_player_count=len(candidate_rows),
+        )
+    except ValueError as exc:
+        raise TournamentWorkflowError(str(exc)) from exc
 
     round_row = TournamentDeadlockCaptainRound(
         tournament_id=tournament.id,
@@ -833,15 +857,7 @@ async def _ensure_captain_round_started(
         teams_count,
         auto_assign=True,
         required_captain_user_ids=(
-            set(
-                sorted(
-                    str(row["user_id"])
-                    for row in candidate_rows
-                    if not row.get("is_test_fake")
-                )[:teams_count]
-            )
-            if tournament.admin_test_fixture
-            else None
+            fixture_captain_user_ids(candidate_rows, teams_count) if tournament.admin_test_fixture else None
         ),
     )
     for entry in prepared_entries:
@@ -991,20 +1007,12 @@ async def _ensure_captain_round_finalized(
     if not round_state.can_finalize:
         return False
 
-    accepted_user_ids = [entry.user_id for entry in round_state.entries if entry.state == "accepted"]
-    accepted_candidates = await db_session.execute(
-        select(
-            User.id.label("user_id"),
-            DeadlockProfile.rank,
-            DeadlockProfile.subrank,
-            DeadlockProfile.playtime,
-        )
-        .select_from(User)
-        .join(DeadlockProfile, DeadlockProfile.user_id == User.id)
-        .where(User.id.in_(accepted_user_ids))
+    accepted_user_ids = {entry.user_id for entry in round_state.entries if entry.state == "accepted"}
+    candidates = await deadlock_ready_candidate_rows_for_round(
+        db_session, tournament_id=tournament.id, round_id=active_round.source_ready_round_id
     )
     assignments = assign_captain_team_numbers(
-        [dict(row._mapping) for row in accepted_candidates]
+        [row for row in candidates if row["user_id"] in accepted_user_ids]
     )
     assigned_team_by_user_id = {assignment.user_id: assignment.team_id for assignment in assignments}
 
@@ -1066,16 +1074,11 @@ async def _ensure_assignment_generated(
     if captain_round is None:
         return False
 
-    await reconcile_finalized_captain_round_for_availability(
+    _, current_inputs = await reconcile_deadlock_auto_assignment_inputs(
         db_session,
         tournament=tournament,
         captain_round=captain_round,
         now=now,
-    )
-    current_inputs = await build_deadlock_auto_assignment_inputs(
-        db_session,
-        tournament_id=tournament.id,
-        captain_round=captain_round,
     )
     latest_run = await deadlock_auto_assignment_run_for_tournament(
         db_session,
@@ -1196,6 +1199,8 @@ async def _ensure_assignment_handoff_completed(
     run_row: TournamentDeadlockAssignmentRun,
     now: datetime,
 ) -> bool:
+    if tournament.status in AUTOMATION_TERMINAL_STATUSES:
+        return False
     run_row = await lock_deadlock_assignment_run_for_tournament(
         db_session,
         tournament_id=tournament.id,
@@ -1204,7 +1209,6 @@ async def _ensure_assignment_handoff_completed(
     if run_row is None:
         raise TournamentWorkflowError("The assignment run no longer exists.")
 
-    changed = False
     if run_row.status == "generated":
         await supersede_published_deadlock_assignment_run_for_tournament(
             db_session,
@@ -1228,18 +1232,21 @@ async def _ensure_assignment_handoff_completed(
             subject_id=run_row.id,
             payload={"tournament_slug": tournament.slug},
         )
-        changed = True
 
     if run_row.status == "published":
         try:
-            rebalanced, unavailable_user_ids = (
-                await finalize_deadlock_assignment_with_commitments(
-                    db_session,
-                    tournament=tournament,
-                    run_row=run_row,
-                    actor_user_id=AUTOMATION_ACTOR_USER_ID,
-                    now=now,
-                )
+            # Automatic progression holds the tournament lock for the entire
+            # step and just locked the run. Preserve fixture revalidation.
+            finalize = (
+                finalize_deadlock_assignment_with_commitments if tournament.admin_test_fixture
+                else finalize_locked_deadlock_assignment_with_commitments
+            )
+            rebalanced, unavailable_user_ids = await finalize(
+                db_session,
+                tournament=tournament,
+                run_row=run_row,
+                actor_user_id=AUTOMATION_ACTOR_USER_ID,
+                now=now,
             )
         except (
             AutoAssignmentError,
@@ -1259,54 +1266,9 @@ async def _ensure_assignment_handoff_completed(
                 "unavailable_user_ids": list(unavailable_user_ids),
             },
         )
-        changed = True
+        # A successful first lock has already created and checked the graph.
+        return True
 
-    if run_row.status != "locked":
-        return changed
-
-    existing_match_count = int(
-        await db_session.scalar(
-            select(func.count()).select_from(TournamentMatch).where(
-                TournamentMatch.tournament_id == tournament.id
-            )
-        )
-        or 0
-    )
-    if existing_match_count:
-        return changed
-
-    try:
-        created_matches, opening_matches = await create_full_bracket_graph(
-            db_session,
-            tournament=tournament,
-            locked_run=run_row,
-        )
-    except IntegrityError as exc:
-        raise TournamentWorkflowError(
-            "The bracket graph could not be seeded because a match constraint failed."
-        ) from exc
-    await write_audit_log(
-        db_session,
-        actor_user_id=AUTOMATION_ACTOR_USER_ID,
-        action="match.seed_opening_round.auto",
-        subject_type="tournament",
-        subject_id=tournament.id,
-        payload={
-            "tournament_slug": tournament.slug,
-            "source_run_id": run_row.id,
-            "match_count": len(created_matches),
-            "opening_match_count": len(opening_matches),
-            "revision": tournament.bracket_revision,
-            "matches": [
-                {
-                    "round_number": match.round_number,
-                    "sequence_number": match.sequence_number,
-                    "home_label": match.home_label,
-                    "away_label": match.away_label,
-                    "title": match.title,
-                }
-                for match in created_matches
-            ],
-        },
-    )
-    return True
+    # Already locked runs are never changed by automation. Only the explicit
+    # organizer repeat-lock path may repair a pre-handoff legacy roster.
+    return False

@@ -3,6 +3,8 @@ from __future__ import annotations
 import unittest
 
 from python_packages.platform_domain.deadlock import (
+    AutoAssignmentEngine,
+    AutoAssignmentError,
     AutoAssignmentRunWorkflowError,
     build_auto_assignment_input_fingerprint,
     evaluate_auto_assignment_run_freshness,
@@ -12,6 +14,42 @@ from python_packages.platform_domain.deadlock import (
 
 
 class PlatformDeadlockAssignmentRunWorkflowTests(unittest.TestCase):
+    def test_frozen_fingerprint_distinguishes_gameplay_from_cosmetics(self):
+        captain = {
+            "user_id": "c", "team_id": "1", "username": "Old", "team_name": "Alpha",
+            "rank": "Eternus", "subrank": 6, "playtime": "1501-2000",
+            "pool": ["Abrams"], "roles": ["Carry"],
+        }
+
+        def fingerprint(**fields):
+            return build_auto_assignment_input_fingerprint(
+                [{**captain, **fields}], [], [], include_team_names=False
+            )
+
+        self.assertEqual(fingerprint(), fingerprint(username="New", team_name="Bravo"))
+        self.assertNotEqual(fingerprint(), fingerprint(roles=["Support"]))
+
+    def test_every_reserve_is_distinct_and_excluded_from_leftovers(self):
+        profile = {
+            "rank": "Phantom", "subrank": 5, "playtime": "1501-2000",
+            "roles": ["Carry", "Semi-Carry", "Support", "Semi-Support"], "pool": ["Abrams"],
+        }
+        captains = [{**profile, "user_id": f"c{i}", "team_id": str(i)} for i in (1, 2)]
+        players = [{**profile, "user_id": f"p{i}"} for i in range(13)]
+        engine = AutoAssignmentEngine()
+        with self.assertRaises(AutoAssignmentError):
+            engine.solve(captains, players[:11], [])
+        run = engine.solve(captains, players, [])
+        assigned = {
+            item.player.user_id
+            for team in run.teams for item in [*team.assignments, team.reserve_assignment]
+        }
+        self.assertEqual(len(assigned), 12)
+        self.assertEqual(
+            {player.user_id for player in run.leftovers},
+            {row["user_id"] for row in players} - assigned,
+        )
+
     def test_build_input_fingerprint_normalizes_and_sorts_rows(self):
         fingerprint = build_auto_assignment_input_fingerprint(
             [

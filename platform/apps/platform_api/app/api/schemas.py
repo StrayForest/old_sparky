@@ -7,6 +7,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
 
 from python_packages.platform_domain.deadlock.constants import RANKS
+from python_packages.platform_domain.tournament_dates import tournament_dates
 from python_packages.platform_domain.tournaments import READY_CHECK_MAX_DURATION_SECONDS
 
 
@@ -642,7 +643,36 @@ class PublicProfileResponse(BaseModel):
     deadlock_profile: DeadlockProfileResponse | None = None
 
 
-class TournamentCreateRequest(BaseModel):
+class _TournamentDatesRequest(BaseModel):
+    starts_at: datetime | None = None
+    ends_on: date | None = Field(
+        default=None,
+        description="Inclusive last day in Europe/Moscow. Defaults to the start day.",
+    )
+
+    @field_validator("ends_on", mode="before")
+    @classmethod
+    def validate_calendar_date(cls, value: object) -> object:
+        # A timestamp at midnight and a Unix time also coerce to a Pydantic
+        # date. Neither is an unambiguous date-only API input.
+        if value is None or type(value) is date:
+            return value
+        if not isinstance(value, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+            raise ValueError("Tournament end must be a YYYY-MM-DD date.")
+        return value
+
+    @model_validator(mode="after")
+    def validate_tournament_dates(self) -> "_TournamentDatesRequest":
+        tournament_dates(self.starts_at, self.ends_on)
+        return self
+
+    @property
+    def effective_ends_on(self) -> date | None:
+        dates = tournament_dates(self.starts_at, self.ends_on)
+        return dates[1] if dates is not None else None
+
+
+class TournamentCreateRequest(_TournamentDatesRequest):
     name: str = Field(min_length=3, max_length=25, pattern=r"^[A-Za-z0-9][A-Za-z0-9 .,'!?&#():+\-_/]*$")
     description: str | None = Field(default=None, max_length=200)
     cover_url: str | None = Field(default=None, max_length=512)
@@ -669,7 +699,6 @@ class TournamentCreateRequest(BaseModel):
     ready_check_starts_at: datetime | None = None
     ready_check_ends_at: datetime | None = None
     captain_selection_starts_at: datetime | None = None
-    starts_at: datetime | None = None
     match_format: str = Field(default="bo1", pattern="^(bo1|bo3|bo5)$")
     final_format: str = Field(default="bo3", pattern="^(bo1|bo3|bo5)$")
     captain_response_deadline_minutes: int | None = Field(default=None, ge=1, le=1440)
@@ -791,6 +820,7 @@ class TournamentResponse(BaseModel):
     ready_check_ends_at: datetime | None = None
     captain_selection_starts_at: datetime | None = None
     starts_at: datetime | None = None
+    ends_on: date | None = None
     match_format: str = "bo1"
     final_format: str = "bo3"
     captain_response_deadline_minutes: int | None = None
@@ -830,6 +860,7 @@ class TournamentCardResponse(BaseModel):
     registration_starts_at: datetime | None = None
     registration_closes_at: datetime | None = None
     starts_at: datetime | None = None
+    ends_on: date | None = None
     teams_count: int | None = None
     created_at: datetime
 
@@ -1176,6 +1207,7 @@ class TournamentProfileResponse(BaseModel):
 class TournamentScopedProfileResponse(BaseModel):
     profile: TournamentProfileResponse
     deadlock_profile: DeadlockProfileResponse | None = None
+    gameplay_frozen: bool = False
 
 
 class TournamentInviteCreateRequest(BaseModel):
@@ -1486,7 +1518,7 @@ class AdminTournamentResponse(TournamentResponse):
     attention_severity: Literal["critical", "informational"] | None = None
 
 
-class AdminTournamentOverrideRequest(BaseModel):
+class AdminTournamentOverrideRequest(_TournamentDatesRequest):
     status: str | None = Field(
         default=None,
         pattern="^(registration_open|registration_closed|in_progress|completed|cancelled)$",
@@ -1496,8 +1528,18 @@ class AdminTournamentOverrideRequest(BaseModel):
     ready_check_starts_at: datetime | None = None
     ready_check_ends_at: datetime | None = None
     captain_selection_starts_at: datetime | None = None
-    starts_at: datetime | None = None
     note: str | None = Field(default=None, max_length=1000)
+
+    def rescheduled_end(self, starts_at: datetime | None, ends_on: date | None) -> date | None:
+        # Older schedulers cannot submit an end date. Preserve the existing
+        # calendar duration when moving an event through those clients.
+        new_end = self.effective_ends_on
+        if "ends_on" in self.model_fields_set or new_end is None:
+            return new_end
+        previous = tournament_dates(starts_at, ends_on)
+        if previous is None:
+            return new_end
+        return new_end + (previous[1] - previous[0])
 
     @field_validator(
         "registration_closes_at",
@@ -1540,7 +1582,7 @@ class AdminTournamentOverrideRequest(BaseModel):
                 seconds=READY_CHECK_MAX_DURATION_SECONDS
             ):
                 raise ValueError("Ready-check duration cannot exceed 24 hours.")
-        elif any(value is not None for value in schedule):
+        elif any(value is not None for value in schedule) or "ends_on" in self.model_fields_set:
             raise ValueError("Workflow dates can be changed only while opening registration.")
         return self
 

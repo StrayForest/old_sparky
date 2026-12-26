@@ -1,6 +1,8 @@
 import { notifyPlatformUnauthorized } from "@/lib/auth-session-signal";
 import { deadlockHeroes } from "@/lib/deadlock";
+import { translate } from "@/lib/i18n";
 import { cancelServerFetchResponse } from "@/lib/server-fetch-response";
+import { tournamentDateLabels } from "@/lib/tournament-dates";
 import {
   normalizeVisibility,
   ranks,
@@ -50,6 +52,7 @@ type ApiTournamentListItem = {
   organizer_avatar_url?: string | null;
   organizer_avatar_media?: PlatformMediaDescriptor | null;
   starts_at?: string | null;
+  ends_on?: string | null;
   registration_starts_at?: string | null;
   registration_closes_at?: string | null;
   // Detail-only responses may provide these schedule fallbacks; compact card
@@ -266,6 +269,7 @@ export type TournamentCreatePayload = {
   participant_mode: string;
   allowed_rank_codes: string[];
   starts_at: string;
+  ends_on: string;
   max_participants?: number | null;
   teams_count: number;
   schedule: {
@@ -746,8 +750,22 @@ function finiteNonNegativeNumber(value: unknown): number | null {
     : null;
 }
 
-export function platformApiMessage(error: unknown, fallback: string): string {
+const tournamentConflictKeys = new Map([
+  ["The new dates overlap another active team commitment.", "admin.new.datesConflict"],
+  ["The tournament dates overlap another active team commitment.", "admin.new.datesConflict"],
+  ["The tournament cannot be reopened because of an overlapping team commitment.", "admin.new.reopenConflict"],
+  ["The selected player has an overlapping team commitment.", "admin.new.playerConflict"],
+  ["The selected player needs a confirmed Ready Check profile for this roster.", "admin.new.playerMissingProfile"],
+  ["The roster has an overlapping team commitment.", "tournament.rosterConflict"],
+  ["The result cannot be reopened because of an overlapping team commitment.", "tournament.resultConflict"]
+]);
+
+export function platformApiMessage(error: unknown, fallback: string, conflictFallback?: string): string {
   if (error instanceof PlatformApiError) {
+    if (error.status === 409) {
+      const key = tournamentConflictKeys.get(error.message);
+      return key ? translate(key) : conflictFallback ?? error.message;
+    }
     return error.message;
   }
   if (error instanceof Error && error.message) {
@@ -951,6 +969,7 @@ export async function getTournamentWorkspace(
           {
             serverTime: workspace.server_time,
             readyCheckState: workspace.ready_check ?? null,
+            publishedTeamsCount: assignmentState?.published_run?.teams.length,
             deadlockAssignment: assignmentState?.published_run ?? assignmentState?.latest_run ?? null,
             activeCommitment: activeCommitment
               ? {
@@ -1040,7 +1059,7 @@ export async function getPublicPlayerProfile(handle: string): Promise<PlayerProf
     const profile = await platformApiRequest<ApiPublicPlayerProfile>(
       `/profiles/public/${encodeURIComponent(handle)}`
     );
-    return mapPlayerProfile(profile, profile.deadlock_profile ?? null);
+    return mapPlayerProfile(profile, profile.deadlock_profile ?? null, "public");
   } catch (error) {
     if (error instanceof PlatformApiError && error.status === 404) {
       return null;
@@ -1071,9 +1090,10 @@ export async function getTournamentPlayerProfile(
     throw new PlatformApiError(response.statusText || "Failed to load tournament profile.", response.status);
   }
   const payload = await response.json() as PlatformTournamentScopedProfile;
-  // The tournament endpoint intentionally contains only the two read-model
-  // documents rendered by PublicProfileView.
-  return mapPlayerProfile(payload.profile, payload.deadlock_profile ?? null);
+  return {
+    ...mapPlayerProfile(payload.profile, payload.deadlock_profile ?? null, "tournament"),
+    gameplayFrozen: payload.gameplay_frozen === true
+  };
 }
 
 export async function updateCurrentPlayerProfile(
@@ -1428,7 +1448,7 @@ function mapTournamentSummary(item: ApiTournamentListItem): TournamentSummary {
     coverMedia: item.cover_media ?? null,
     startsAtIso: item.starts_at ?? null,
     registrationClosesAtIso: registrationClosesAt,
-    startsAtLabel: formatStartsAt(item.starts_at ?? item.registration_starts_at ?? null),
+    ...tournamentDateLabels(item.starts_at, item.ends_on),
     registrationTimerLabel: registrationTimerLabel(status),
     startTimerLabel: formatStartTimerLabel(item.starts_at),
     status,
@@ -1452,6 +1472,7 @@ function mapTournamentDetail(
   workflow: {
     serverTime: string;
     readyCheckState?: PlatformTournamentDeadlockReadyCheckState | null;
+    publishedTeamsCount?: number;
     deadlockAssignment?: PlatformTournamentDeadlockAutoAssignmentState["published_run"] | null;
     activeCommitment?: TournamentDetail["activeCommitment"];
   }
@@ -1461,6 +1482,7 @@ function mapTournamentDetail(
 
   return {
     ...mapTournamentSummary(item),
+    formedTeamsCount: teams.length || workflow.publishedTeamsCount || undefined,
     serverTime: workflow.serverTime,
     description: item.description ?? "",
     inviteCode: item.invite_code ?? null,
@@ -1479,7 +1501,11 @@ function mapTournamentDetail(
   };
 }
 
-function mapPlayerProfile(item: ApiPlayerProfile, deadlockProfile: ApiDeadlockProfile | null = null): PlayerProfile {
+function mapPlayerProfile(
+  item: ApiPlayerProfile,
+  deadlockProfile: ApiDeadlockProfile | null = null,
+  scope: "personal" | "public" | "tournament" = "personal"
+): PlayerProfile {
   const id = item.id ?? item.user_id ?? deadlockProfile?.user_id ?? "";
   const displayName = item.display_name ?? item.handle ?? id;
   const handle = item.handle ?? displayName;
@@ -1506,7 +1532,7 @@ function mapPlayerProfile(item: ApiPlayerProfile, deadlockProfile: ApiDeadlockPr
     avatarMedia: item.avatar_media ?? null,
     bannerUrl: item.banner_url ?? null,
     bannerMedia: item.banner_media ?? null,
-    accountEmail: item.account_email ?? "",
+    accountEmail: scope === "personal" ? item.account_email ?? "" : "",
     rank,
     subrank: subrank == null ? "" : romanSubrank(Number(subrank)),
     hoursRange,
@@ -1517,9 +1543,9 @@ function mapPlayerProfile(item: ApiPlayerProfile, deadlockProfile: ApiDeadlockPr
     teamName: item.captain_team_name ?? "",
     teammatePreferences: [],
     contacts: [
-      { label: "Почта", value: item.contact_email ?? item.account_email ?? "" },
+      ...(scope === "personal" ? [{ label: "Почта", value: item.contact_email ?? item.account_email ?? "" }] : []),
       { label: "Discord", value: item.discord_account ?? "" },
-      { label: "Steam ID", value: item.steam_id ?? "" },
+      ...(scope === "public" ? [] : [{ label: "Steam ID", value: item.steam_id ?? "" }]),
       { label: "Регион", value: item.region ?? "" }
     ]
   };
@@ -1852,26 +1878,6 @@ function mapStatus(status: string | null | undefined): TournamentStatus {
   }
 }
 
-function formatStartsAt(value: string | null | undefined): string {
-  if (!value) {
-    return "Дата уточняется";
-  }
-
-  const date = new Date(value);
-  if (Number.isNaN(date.valueOf())) {
-    return "Дата уточняется";
-  }
-
-  return new Intl.DateTimeFormat("ru-RU", {
-    day: "numeric",
-    month: "long",
-    year: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    timeZoneName: "short"
-  }).format(date);
-}
-
 function formatStartTimerLabel(value: string | null | undefined): string {
   if (!value) {
     return "Дата старта уточняется";
@@ -1914,6 +1920,7 @@ function mapCreatePayload(payload: TournamentCreatePayload) {
     ready_check_ends_at: teamsFormAt,
     captain_selection_starts_at: teamsFormAt,
     starts_at: payload.starts_at || null,
+    ends_on: payload.ends_on,
     match_format: payload.match_format || "bo1",
     final_format: payload.final_format || "bo3",
     captain_response_deadline_minutes: 10,

@@ -98,10 +98,10 @@ export function TournamentDetailView({ tournament, actorUserId }: TournamentDeta
     && detail.inviteCode
     && (!actorUserId || inactiveParticipant)
   );
-  const blockedByOtherTournament = Boolean(
-    detail.activeCommitment
-    && detail.activeCommitment.tournamentId !== detail.id
-  );
+  const conflict = actorUserId && !teamsFormed && !inactiveParticipant
+    && (detail.status === "registration_open" || (registered && detail.status === "registration_closed"))
+    && detail.activeCommitment?.tournamentId !== detail.id
+    ? detail.activeCommitment : null;
   const bracketReady = detail.bracket.status === "ready" || detail.bracket.revision > 0;
 
   return (
@@ -129,6 +129,16 @@ export function TournamentDetailView({ tournament, actorUserId }: TournamentDeta
           </p>
         </section>
       </section>
+
+      {conflict ? (
+        <aside className="panel tournament-conflict" data-testid="tournament-commitment-blocked">
+          <Info size={20} aria-hidden="true" />
+          <div>
+            <strong>{t("tournament.commitmentTitle")}</strong>
+            <p>{t("tournament.commitmentWarning", { team: conflict.teamName, tournament: conflict.tournamentName })}</p>
+          </div>
+        </aside>
+      ) : null}
 
       <TournamentRegistrationActions
         tournament={detail}
@@ -191,22 +201,9 @@ export function TournamentDetailView({ tournament, actorUserId }: TournamentDeta
         </div>
       </section>
 
-      {registered && !teamsFormed && blockedByOtherTournament && detail.activeCommitment ? (
-        <section className="panel team-unassigned-panel" data-testid="tournament-commitment-blocked">
-          <Users size={22} aria-hidden="true" />
-          <div>
-            <div className="small-text">
-              {t("tournament.commitmentBlocked", {
-                team: detail.activeCommitment.teamName,
-                tournament: detail.activeCommitment.tournamentName,
-              })}
-            </div>
-          </div>
-        </section>
-      ) : registered && teamsFormed && currentTeam ? (
+      {registered && teamsFormed && currentTeam ? (
         <section className="team-grid">
           <TeamTable
-            actorUserId={actorUserId}
             title={t("tournament.myTeam")}
             team={currentTeam}
             tournamentSlug={detail.slug}
@@ -215,7 +212,6 @@ export function TournamentDetailView({ tournament, actorUserId }: TournamentDeta
             <TeamTable
               title={selectedOpponent.name}
               team={selectedOpponent}
-              actorUserId={actorUserId}
               tournamentSlug={detail.slug}
               headerAction={(
                 <button className="team-control roster-back-btn" onClick={() => setSelectedOpponentId(null)} type="button">
@@ -308,13 +304,11 @@ function CheckItem({ label, done }: { label: string; done: boolean }) {
 }
 
 function TeamTable({
-  actorUserId,
   title,
   team,
   tournamentSlug,
   headerAction,
 }: {
-  actorUserId: string | null;
   title: string;
   team: Team | null;
   tournamentSlug: string;
@@ -366,17 +360,13 @@ function TeamTable({
                 ) : null}
               </td>
               <td className="team-action-cell">
-                {member.userId === actorUserId ? (
-                  <Link className="team-control" href="/profile/me" prefetch={false}>{t("tournament.viewProfile")}</Link>
-                ) : (
-                  <Link
-                    className="team-control"
-                    href={`/tournaments/${encodeURIComponent(tournamentSlug)}/profiles/${encodeURIComponent(member.userId)}`}
-                    prefetch={false}
-                  >
-                    {t("tournament.viewProfile")}
-                  </Link>
-                )}
+                <Link
+                  className="team-control"
+                  href={`/tournaments/${encodeURIComponent(tournamentSlug)}/profiles/${encodeURIComponent(member.userId)}`}
+                  prefetch={false}
+                >
+                  {t("tournament.viewProfile")}
+                </Link>
               </td>
             </tr>
           )) : (

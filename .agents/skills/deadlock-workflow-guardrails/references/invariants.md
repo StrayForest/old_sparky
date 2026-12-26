@@ -1,26 +1,39 @@
 # Deadlock Workflow Invariants
 
-- Profile-level dream-team slots are the source of truth.
-- Dream-slot replace-all writes lock the owning user/profile and leave exactly
-  one request payload; slots stay within the supported range.
-- Tournament-scoped dream-slot API/model/table must not return.
+- Only the profile owns editable dream slots. Replace-all writes lock the
+  user/profile and leave one complete payload within the supported range.
+  Never add a separate tournament dream-slot API, model or table.
 - Ready-check, captain round, assignment run, roster publish, and roster lock state stay scoped to eligible participants and organizers.
-- Every durable workflow writer — route, automation and worker — locks the
-  tournament row first, revalidates lifecycle state under that lock and uses a
-  documented secondary-row lock order. Redis is advisory coalescing only.
+- Lifecycle writers lock the tournament first, revalidate state and follow
+  the [secondary lock order](../../../../platform/docs/production-architecture.md#invariants).
+  Ordinary active-round votes follow the [vote guards](../../../../platform/docs/adr/ready-check-and-bracket-boundary.md).
+  Redis only coalesces work.
 - The database prevents ambiguous cardinal workflow rows: one active
   ready-check and one canonical captain/assignment/published-or-locked roster
   state as defined by the model. Application checks are not the final guard.
 - A ready vote may persist only for an active round and eligible active
   participant; closing or excluding cannot race a late vote into persistence.
 - Withdrawn or disqualified participants are excluded from ready-check eligibility and downstream captain/assignment inputs.
-- Registration, ready confirmation, and captain candidacy do not make a player globally unavailable.
-- A locked roster creates one active `player_tournament_commitments` row per roster member. The partial unique index on `user_id` is the final concurrency guard: one player cannot have two active team commitments.
-- Roster locking must lock candidate user rows in stable `user_id` order, re-read active commitments, and rebuild the assignment from the remaining ready players before commitments are inserted.
-- If the globally available ready pool cannot fill every complete team, roster locking fails. Never publish a partial team to work around an unavailable player.
-- A single-elimination loss releases the losing team's commitments. Tournament completion, cancellation, withdrawal, and disqualification release the applicable commitments as part of the same transaction.
-- Reporting the valid final score completes the tournament and releases all remaining commitments. Reopening a completed non-final match must reactivate the eliminated team atomically or fail if any player is committed elsewhere.
-- `player_tournament_commitments` is the source of truth for current global availability. Historical roster JSON is not a busy-state cache and must not be rewritten merely because a commitment is released.
+- Freeze gameplay and profile dream slots once on every regular Ready Check
+  close. Capture eligible players even if a vote is still committing. Use
+  only the source round's recorded yes votes for frozen cards and selection.
+  Keep contact and identity fields live and enforce card access separately.
+- Apply the [tournament contract](../../../../platform/docs/product-reference.md#tournament-contract).
+  An overlapping commitment warns the player without blocking registration
+  or a vote. Only roster lock reserves dates. PostgreSQL excludes overlapping
+  active periods per user, including both Moscow calendar endpoints.
+- At first lock, lock active unbanned snapshot users in ID order, then
+  recheck yes votes, eligibility and overlaps. Use all available yes voters,
+  including surplus, before reducing to a smaller supported power of two.
+  Require at least two complete teams of seven with one distinct reserve
+  per team. Never use byes, a common reserve pool or captain picks. Never
+  shrink a manual fixture or automatically reform a locked roster. Keep
+  pre-match corrections behind [admin roster permissions](../../../../platform/docs/adr/admin-roster-control-center.md)
+  and validate replacements against the source round and dates.
+- Release the entire losing team on confirmed elimination. Release remaining
+  commitments on the final or cancellation and affected commitments on
+  withdrawal or disqualification. Reopening requires atomic reacquisition
+  without date conflicts. Preserve the historical roster on release.
 - The periodic reconciliation job may repair terminal, eliminated, or roster-mismatched commitments, but normal write paths remain responsible for synchronous release.
 - Auto-assignment remains bounded and deterministic.
 - Starter balance is based on captain plus five starters; reserve does not affect spread, MAD, STD, or seeding.

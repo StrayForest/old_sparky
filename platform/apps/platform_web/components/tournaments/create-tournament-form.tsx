@@ -20,6 +20,7 @@ import {
   waitForOwnedMedia
 } from "@/lib/platform-api";
 import { ranks, sortRanksByStrengthDesc } from "@/lib/tournament-model";
+import { formatDisplayDate, tournamentDateLabels } from "@/lib/tournament-dates";
 import {
   DEFAULT_TOURNAMENT_COVER_URL,
   TOURNAMENT_COVER_TEMPLATES,
@@ -47,6 +48,7 @@ type CreateFormValues = {
   teamsFormAt: string;
   startsDate: string;
   startsAt: string;
+  endsOn: string;
   maxParticipants: string;
   maxTeams: string;
   allowedRankCodes: string[];
@@ -55,6 +57,7 @@ type CreateFormValues = {
 };
 
 const MAX_TITLE_LENGTH = 25;
+const tournamentDuration = new Intl.NumberFormat("ru-RU", { style: "unit", unit: "day", unitDisplay: "long" });
 const MAX_DESCRIPTION_LENGTH = 200;
 const MAX_DESCRIPTION_LINES = 10;
 const MAX_DESCRIPTION_LINE_LENGTH = 70;
@@ -188,9 +191,10 @@ export function CreateTournamentForm({
           : t("organizer.privateAllowanceExhausted"));
         return;
       }
-      if (!isScheduleValid(normalizedValues)) {
+      const scheduleIssue = scheduleError(normalizedValues);
+      if (scheduleIssue) {
         setStatus("invalid");
-        setFormMessage("Проверьте порядок расписания: закрытие регистрации, подтверждение, команды, старт.");
+        setFormMessage(t(scheduleIssue));
         return;
       }
       if (!isScheduleInFuture(normalizedValues, serverNowMs)) {
@@ -470,8 +474,10 @@ export function CreateTournamentForm({
   const preview = buildPreview(values, coverPreviewUrl, organizerAvatarUrl, organizerAvatarMedia);
   const unlimitedParticipants = values.maxParticipants === String(UNLIMITED_PARTICIPANTS);
   const inviteCodeInvalid = inviteCodeStatus === "taken";
-  const scheduleValid = isScheduleValid(values) && isScheduleInFuture(values, serverNowMs);
+  const scheduleIssue = scheduleError(values);
+  const scheduleValid = !scheduleIssue && isScheduleInFuture(values, serverNowMs);
   const scheduleMinimums = getScheduleMinimums(values, serverNowMs);
+  const tournamentDays = 1 + (Date.parse(values.endsOn) - Date.parse(values.startsDate)) / 86_400_000;
   const checklistItems = [
     {
       label: "Название и описание",
@@ -724,7 +730,24 @@ export function CreateTournamentForm({
               <ScheduleField label="2. Подтверждение участия" dateValue={values.checkInStartsDate} timeValue={values.checkInStartsAt} minDate={scheduleMinimums.checkIn.date} minTime={scheduleMinimums.checkIn.time} onDateChange={(checkInStartsDate) => updateSchedule({ checkInStartsDate })} onTimeChange={(checkInStartsAt) => updateSchedule({ checkInStartsAt })} />
               <ScheduleField label="3. Формирование команд" dateValue={values.teamsFormDate} timeValue={values.teamsFormAt} minDate={scheduleMinimums.teams.date} minTime={scheduleMinimums.teams.time} onDateChange={(teamsFormDate) => updateSchedule({ teamsFormDate })} onTimeChange={(teamsFormAt) => updateSchedule({ teamsFormAt })} />
               <ScheduleField label="4. Начало турнира" dateValue={values.startsDate} timeValue={values.startsAt} minDate={scheduleMinimums.start.date} minTime={scheduleMinimums.start.time} onDateChange={(startsDate) => updateSchedule({ startsDate })} onTimeChange={(startsAt) => updateSchedule({ startsAt })} />
+              <fieldset className="field schedule-field schedule-end">
+                <legend className="label">{t("organizer.tournamentEnd")}</legend>
+                <div className="date-time-row">
+                  <SchedulePicker
+                    icon="date"
+                    label={t("organizer.endDate")}
+                    min={values.startsDate}
+                    type="date"
+                    value={values.endsOn}
+                    onChange={(endsOn) => updateSchedule({ endsOn })}
+                  />
+                  <span className="schedule-duration">{tournamentDuration.format(tournamentDays)}</span>
+                  <span className="tz-button">{t("organizer.moscow")}</span>
+                </div>
+              </fieldset>
+              <p className="schedule-end-hint">{t("organizer.endHint")}</p>
             </div>
+            {scheduleIssue ? <p className="schedule-error" role="alert">{t(scheduleIssue)}</p> : null}
           </article>
 
           <article className="panel panel-pad">
@@ -1097,6 +1120,7 @@ function buildPayload(values: CreateFormValues, coverUrl: string | null): Tourna
     participant_mode: "solo",
     allowed_rank_codes: values.allowedRankCodes,
     starts_at: startsAt,
+    ends_on: values.endsOn,
     max_participants: values.maxParticipants ? Number(values.maxParticipants) : null,
     teams_count: roundTeamCountUp(Number(values.maxTeams || 2)),
     schedule: {
@@ -1126,6 +1150,7 @@ function buildDefaultValues(serverNowMs: number): CreateFormValues {
     teamsFormAt: "19:00",
     startsDate: defaultDate,
     startsAt: "20:30",
+    endsOn: defaultDate,
     maxParticipants: String(UNLIMITED_PARTICIPANTS),
     maxTeams: "8192",
     allowedRankCodes: ranks.map((rank) => rank.code),
@@ -1140,6 +1165,7 @@ function buildPreview(
   organizerAvatarUrl: string | null,
   organizerAvatarMedia: PlatformMediaDescriptor | null
 ): TournamentSummary {
+  const startsAtIso = toMoscowIso(values.startsDate, values.startsAt);
   return {
     id: "preview",
     slug: "preview",
@@ -1150,9 +1176,9 @@ function buildPreview(
     organizerAvatarMedia,
     coverUrl,
     coverMedia: null,
-    startsAtIso: toMoscowIso(values.startsDate, values.startsAt),
+    startsAtIso,
     registrationClosesAtIso: toMoscowIso(values.registrationClosesDate, values.registrationClosesAt),
-    startsAtLabel: `${formatDisplayDate(values.startsDate)}, ${values.startsAt} МСК`,
+    ...tournamentDateLabels(startsAtIso, values.endsOn),
     registrationTimerLabel: "Рег. открыта",
     startTimerLabel: "Старт через",
     status: "registration_open",
@@ -1232,19 +1258,17 @@ function chunkLine(value: string, maxLength: number): string[] {
   return chunks;
 }
 
-function isScheduleValid(values: CreateFormValues): boolean {
+function scheduleError(values: CreateFormValues): string | null {
   const registrationClose = parseMoscowMs(values.registrationClosesDate, values.registrationClosesAt);
   const checkInStart = parseMoscowMs(values.checkInStartsDate, values.checkInStartsAt);
   const teamsForm = parseMoscowMs(values.teamsFormDate, values.teamsFormAt);
   const startsAt = parseMoscowMs(values.startsDate, values.startsAt);
-  if ([registrationClose, checkInStart, teamsForm, startsAt].some((value) => value === null)) {
-    return false;
-  }
-  return (
-    checkInStart! >= registrationClose!
-    && teamsForm! - checkInStart! >= 10 * 60 * 1000
-    && teamsForm! <= startsAt!
-  );
+  if (registrationClose === null || checkInStart === null || teamsForm === null || startsAt === null
+    || checkInStart < registrationClose || teamsForm > startsAt) return "organizer.scheduleOrder";
+  if (teamsForm - checkInStart < 10 * 60 * 1000) return "organizer.readyDurationMinimum";
+  if (teamsForm - checkInStart > 24 * 60 * 60 * 1000) return "organizer.readyDurationMaximum";
+  if (values.endsOn < values.startsDate) return "organizer.endBeforeStart";
+  return null;
 }
 
 function isScheduleInFuture(values: CreateFormValues, serverNowMs: number): boolean {
@@ -1289,6 +1313,9 @@ function normalizeSchedule(values: CreateFormValues, serverNowMs: number): Creat
     const parts = moscowPartsFromMs(normalizedTeamsForm);
     next.startsDate = parts.date;
     next.startsAt = parts.time;
+  }
+  if (next.endsOn < next.startsDate) {
+    next.endsOn = next.startsDate;
   }
 
   return next;
@@ -1337,9 +1364,4 @@ function toMoscowIso(dateValue: string, timeValue: string): string {
   const [year = "2026", month = "06", day = "07"] = dateValue.split("-");
   const [hours = "00", minutes = "00"] = timeValue.split(":");
   return `${year.padStart(4, "20")}-${month.padStart(2, "0")}-${day.padStart(2, "0")}T${hours.padStart(2, "0")}:${minutes.padStart(2, "0")}:00+03:00`;
-}
-
-function formatDisplayDate(dateValue: string): string {
-  const [year = "2026", month = "06", day = "07"] = dateValue.split("-");
-  return `${day.padStart(2, "0")}.${month.padStart(2, "0")}.${year.padStart(4, "20")}`;
 }

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 from apps.platform_api.app.services import deadlock_automation as automation
 from tests.platform_async_case import PlatformIsolatedAsyncioTestCase
@@ -79,7 +79,7 @@ class PlatformDeadlockAutomationRecoveryTests(PlatformIsolatedAsyncioTestCase):
             ready_check_ends_at=now - timedelta(hours=2),
             captain_selection_starts_at=now - timedelta(hours=1),
         )
-        db_session = Mock()
+        db_session = MagicMock(info={})
 
         async def close_registration(
             _db_session: object,
@@ -194,6 +194,34 @@ class PlatformDeadlockAutomationRecoveryTests(PlatformIsolatedAsyncioTestCase):
         ensure_captain_started.assert_awaited_once()
         ensure_captain_finalized.assert_awaited_once()
         ensure_assignment_generated.assert_awaited_once()
+        self.assertNotIn("ready_profile_snapshots", db_session.info)
+
+    async def test_shortage_does_not_discard_a_ready_close_in_the_same_tick(self) -> None:
+        now = datetime(2026, 6, 13, 12, 0, tzinfo=UTC)
+        tournament = _tournament(
+            ready_check_ends_at=now,
+            captain_selection_starts_at=now,
+            automation_ready_check_started_at=now - timedelta(minutes=5),
+        )
+        db_session = MagicMock(info={}, refresh=AsyncMock())
+        ready = SimpleNamespace(id=1, status="active")
+        with (
+            patch.object(automation, "tournament_has_locked_deadlock_roster", AsyncMock(return_value=False)),
+            patch.object(automation, "deadlock_ready_round_for_tournament", AsyncMock(return_value=ready)),
+            patch.object(automation, "freeze_ready_profiles", AsyncMock()) as freeze,
+            patch.object(automation, "write_audit_log", AsyncMock()),
+            patch.object(automation, "_ensure_captain_round_started", AsyncMock(
+                side_effect=automation.TournamentWorkflowError("Insufficient players")
+            )),
+        ):
+            result = await automation._advance_tournament(db_session, tournament=tournament, now=now)
+        freeze.assert_awaited_once_with(db_session, tournament=tournament, ready_round=ready)
+        db_session.begin_nested.assert_called_once_with()
+        self.assertEqual((ready.status, ready.closed_at), ("closed", now))
+        self.assertEqual((result.ready_closed, result.errors, result.assignment_generated), (1, 1, 0))
+        self.assertEqual(tournament.automation_ready_check_closed_at, now)
+        self.assertEqual(tournament.automation_failure_count, 1)
+        self.assertNotIn("ready_profile_snapshots", db_session.info)
 
     async def test_crashed_uncommitted_attempt_rolls_back_and_retries_safely(
         self,
@@ -352,14 +380,9 @@ class PlatformDeadlockAutomationRecoveryTests(PlatformIsolatedAsyncioTestCase):
             ),
             patch.object(
                 automation,
-                "reconcile_finalized_captain_round_for_availability",
-                AsyncMock(return_value=()),
+                "reconcile_deadlock_auto_assignment_inputs",
+                AsyncMock(return_value=((), current_inputs)),
             ) as reconcile_availability,
-            patch.object(
-                automation,
-                "build_deadlock_auto_assignment_inputs",
-                AsyncMock(return_value=current_inputs),
-            ),
             patch.object(
                 automation,
                 "deadlock_auto_assignment_run_for_tournament",
@@ -416,20 +439,25 @@ class PlatformDeadlockAutomationRecoveryTests(PlatformIsolatedAsyncioTestCase):
             tournament_id=tournament.id,
         )
         db_session = Mock()
-        db_session.scalar = AsyncMock(side_effect=[locked_run, 1])
+        db_session.scalar = AsyncMock(return_value=locked_run)
 
         with patch.object(
             automation,
-            "create_full_bracket_graph",
+            "finalize_locked_deadlock_assignment_with_commitments",
             AsyncMock(),
-        ) as create_bracket:
+        ) as finalize:
             changed = await automation._ensure_assignment_handoff_completed(
                 db_session,
                 tournament=tournament,
                 run_row=locked_run,
                 now=now,
             )
+            for terminal in ("completed", "cancelled"):
+                tournament.status = terminal
+                self.assertFalse(await automation._ensure_assignment_handoff_completed(
+                    db_session, tournament=tournament, run_row=locked_run, now=now
+                ))
 
         self.assertFalse(changed)
-        self.assertEqual(db_session.scalar.await_count, 2)
-        create_bracket.assert_not_awaited()
+        db_session.scalar.assert_awaited_once()
+        finalize.assert_not_awaited()

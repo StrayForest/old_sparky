@@ -43,6 +43,26 @@ async function waitForReadyCheckTimer(page: Page, phase: string) {
   await expect(step).toHaveAttribute("data-ready-check-phase", phase);
 }
 
+test("distant Ready Check uses bounded timers and rechecks at the next boundary", async ({ page }) => {
+  await preparePage(page, "2026-05-07T15:30:00Z", "ready-check-timer-distant-smoke");
+  await page.addInitScript(() => {
+    window.setTimeout = new Proxy(window.setTimeout, {
+      apply(target, context, args) {
+        if (args[1] > 86_400_000) document.documentElement.dataset.longDelay = String(args[1]);
+        return Reflect.apply(target, context, args);
+      }
+    });
+  });
+  await page.goto("/tournaments/night-veil-open-5");
+  await waitForReadyCheckTimer(page, "waiting");
+  await expect(page.locator("html")).toHaveAttribute("data-long-delay", "2147483647");
+  await page.clock.fastForward(2_147_483_647);
+  await waitForReadyCheckTimer(page, "waiting");
+  await page.clock.fastForward(31 * 86_400_000 - 2_147_483_647);
+  await waitForReadyCheckTimer(page, "active");
+  await expect(readyButton(page)).toBeEnabled();
+});
+
 test("waits before starts_at and activates locally at starts_at without a request", async ({ page }) => {
   await preparePage(page, "2026-06-07T15:29:00Z", "ready-check-timer-before-smoke");
   const requests = trackReadyCheckRequests(page);

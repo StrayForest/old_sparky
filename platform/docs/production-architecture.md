@@ -55,16 +55,45 @@
   changes appear after a manual page reload, and explicit bracket mutations may
   refetch their authoritative response. Redis remains available to unrelated
   platform services. See [the timing and bracket boundary ADR](adr/ready-check-and-bracket-boundary.md).
-- On the first lock of a published Deadlock roster, the service locks the
-  tournament, assignment run and finalized captain round in that order. For
-  normal tournaments, PostgreSQL intersects the round's yes voters with the
-  tournament's active participants. The service excludes banned users and
-  locks the remaining user rows in ascending ID order. After any wait, one
-  fresh statement recomputes that intersection and ban check, requires a
-  Deadlock profile, includes optional player profile data and excludes active
-  commitments. Captain selection and assignment freshness share this snapshot.
-  The service then locks captain entries, teams and member slots before
-  activating commitments and seeding the bracket in the same transaction.
+- Manual closure, admin override and automation freeze a regular Ready Check
+  under the tournament lock. One PostgreSQL read captures eligible active,
+  unbanned participants' gameplay and dream slots together. A conditional
+  write fills the closed round's `profile_snapshot` JSONB once. It includes
+  players whose vote may still be committing. Consumers require a persisted
+  yes in that round. A profile added later cannot enter that selection.
+  An empty snapshot is authoritative. NULL retains live profile reads for
+  older rounds and manual fixtures. A participant DELETE trigger removes
+  the user's key from that tournament's rounds, including on account
+  deletion. Retaining an inactive participant preserves the snapshot.
+- First lock takes the tournament, assignment run and matching finalized
+  captain round in order. A single PostgreSQL array parameter selects the
+  snapshot users who remain active and unbanned. PostgreSQL locks their
+  rows with `FOR UPDATE OF` on the user table in ascending ID order.
+  Legacy rounds lock eligible yes voters.
+  Manual fixtures lock active unbanned registrants, including later additions,
+  and keep their chosen team count. After any wait a fresh query rechecks
+  votes, participation, bans and overlapping commitments for regular rounds.
+  This selection and the frozen gameplay feed both captain ranking and
+  assignment. Display names and team names do not affect a frozen
+  fingerprint. The service then locks captain entries, teams and slots.
+  Only unchanged inputs and matching published rows permit reuse. It
+  verifies complete, eligible teams before committing the normalized members
+  and seeding the bracket in the same transaction.
+- Migration `20261226_0059` adds `ends_on` to tournaments and their catalog
+  projection. PostgreSQL generates the tournament's `commitment_period`
+  daterange from the [Moscow calendar rules](product-reference.md#tournament-contract).
+  A composite foreign key binds active commitments to that period and
+  cascades reschedules. The migration backfills active rows. A trigger
+  fills omitted periods for legacy writers and clears them on release.
+  The GiST exclusion constraint `ex_player_commitments_active_dates` pairs
+  a singleton user ID range with the date range. It rejects overlapping
+  active rows for that user, including concurrent inserts and schedule moves.
+  Rescheduling and reactivation lock the tournament and affected users in
+  ID order before checking for conflicts. [Admin roster corrections](adr/admin-roster-control-center.md)
+  synchronize only the affected tournament's commitments and preserve the
+  user's other disjoint dates. The viewer's workspace selects
+  one overlapping commitment in period and ID order and includes its ID
+  in the ETag. See [rollback compatibility](production-rollback-runbook.md#preflight-and-smoke).
 - Public media rendering is one-way `R2 -> CDN -> browser`; the API does not proxy media object bytes or fall back to local-disk reads.
 
 ## Request and data flow
@@ -202,6 +231,13 @@ again to catch concurrent fills. A remaining miss executes one reusable
 profile query with the requested user ID bound per call. Profile writes
 remain revision-guarded. An unavailable pipeline falls back to the database
 for access and retains the initial profile cache check.
+
+After authorization, even a cache hit requires a PostgreSQL lookup for
+the requested member's frozen fields and yes vote. The published or locked
+assignment identifies the source Ready Check. Before publication the lookup
+uses the latest round. The API overlays only the [tournament card](product-reference.md#tournament-contract)
+fields on the outgoing response. Shared profile bytes stay live and never
+contain a tournament's snapshot or private assignment inputs.
 
 Migration `20261223_0058` groups inserted or deleted roster members by
 tournament using PostgreSQL statement transition tables. Each statement

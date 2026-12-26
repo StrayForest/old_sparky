@@ -8,6 +8,9 @@ import type {
 
 export type ReadyCheckPhase = "unknown" | "waiting" | "active" | "finished";
 
+// Browsers convert a timer delay to a signed 32-bit integer.
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
 /** Calculate the lifecycle phase on a server-relative timeline. */
 export function readyCheckPhaseAt(
   estimatedServerNowMs: number,
@@ -128,7 +131,7 @@ export function useReadyCheckPhase(
       if (nextBoundaryMs !== null) {
         timerId = window.setTimeout(
           recomputeReadyCheckFromTime,
-          Math.max(0, nextBoundaryMs - estimatedServerNowMs),
+          Math.min(MAX_TIMEOUT_MS, Math.max(0, Math.ceil(nextBoundaryMs - estimatedServerNowMs))),
         );
       }
     };

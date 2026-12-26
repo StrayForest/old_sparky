@@ -756,6 +756,29 @@ body {
   color: var(--ui-text-soft);
 }
 
+.schedule-end-hint {
+  align-self: center;
+  margin: 0;
+  color: var(--ui-text-muted);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.schedule-error {
+  margin: 12px 0 0;
+  color: var(--ui-danger);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.schedule-duration {
+  display: flex;
+  align-items: center;
+  min-height: 46px;
+  color: var(--ui-text-soft);
+  font-size: 13px;
+}
+
 .schedule-input > span:first-child {
   color: var(--ui-text-muted);
 }
@@ -823,7 +846,7 @@ body {
 }
 
 .tournament-card {
-  height: var(--card-h);
+  height: auto;
   min-height: var(--card-h);
   background: #070c17;
   border: 1px solid var(--ui-border);
@@ -844,8 +867,9 @@ a.tournament-card:focus-visible {
 }
 
 .card-body {
-  height: calc(var(--card-h) - var(--card-banner-h));
+  height: auto;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto auto auto;
   align-content: space-between;
   gap: 10px;
@@ -867,12 +891,6 @@ a.tournament-card:focus-visible {
   letter-spacing: -.012em;
 }
 
-.tournaments-grid .card-title {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .card-date,
 .ranks-label,
 .org-label,
@@ -884,6 +902,18 @@ a.tournament-card:focus-visible {
 .card-date {
   gap: 6px;
   font-size: 11px;
+  white-space: normal;
+  font-variant-numeric: tabular-nums;
+}
+
+.card-date > svg {
+  align-self: flex-start;
+  flex: none;
+}
+
+.card-date > span {
+  display: grid;
+  line-height: 15px;
 }
 
 .card-timers {
@@ -898,6 +928,8 @@ a.tournament-card:focus-visible {
 
 .timer {
   grid-template-columns: 14px minmax(0, 1fr);
+  font-size: inherit;
+  font-variant-numeric: tabular-nums;
   gap: 6px;
   min-height: 17px;
 }
@@ -980,10 +1012,7 @@ a.tournament-card:focus-visible {
 }
 
 .org-name {
-  max-width: 128px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .team-limit {
@@ -2211,6 +2240,7 @@ a.tournament-card:focus-visible {
 }
 
 .team-panel {
+  container-type: inline-size;
   --team-action-column: 128px;
   --team-control-height: 32px;
   --team-control-width: 104px;
@@ -2230,10 +2260,15 @@ a.tournament-card:focus-visible {
     inset 0 1px 0 rgba(255, 255, 255, .035);
 }
 
+.team-panel:not(.opponent-team-panel) {
+  height: auto;
+  min-height: 470px;
+}
+
 .team-header {
   display: grid;
   min-height: 42px;
-  flex: 0 0 42px;
+  flex: 0 0 auto;
   grid-template-columns: minmax(0, 1fr) var(--team-action-column);
   align-items: center;
   gap: 12px;
@@ -2249,6 +2284,7 @@ a.tournament-card:focus-visible {
 .team-title {
   display: flex;
   min-width: 0;
+  overflow-wrap: anywhere;
   align-items: center;
   gap: 9px;
   color: var(--ui-text);
@@ -2347,6 +2383,7 @@ a.tournament-card:focus-visible {
 .team-panel .table .player-cell {
   color: var(--ui-text) !important;
   font-weight: 760;
+  overflow-wrap: anywhere;
 }
 
 .team-action-cell {
@@ -2371,8 +2408,11 @@ a.tournament-card:focus-visible {
 .team-player-identity {
   display: inline-flex;
   min-width: 0;
+  max-width: calc(50cqw - 30px);
   align-items: center;
-  gap: 10px;
+  gap: 6px;
+  font-size: 13px;
+  letter-spacing: -.01em;
   vertical-align: middle;
 }
 
@@ -2393,6 +2433,8 @@ a.tournament-card:focus-visible {
 }
 
 .team-player-avatar img {
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
   object-fit: cover;
@@ -2459,6 +2501,67 @@ a.tournament-card:focus-visible {
   object-fit: contain;
 }
 
+@media (max-width: 520px) {
+  .team-panel {
+    --team-action-column: 116px;
+    padding-inline: 8px;
+  }
+
+  .team-action-cell {
+    padding-inline: 6px !important;
+  }
+
+  .team-title {
+    font-size: 14px;
+  }
+}
+
+@container (max-width: 320px) {
+  .team-header,
+  .team-panel .table {
+    --team-action-column: 100px;
+    --team-control-width: 88px;
+  }
+
+  .team-control {
+    padding-inline: 5px;
+  }
+
+  .team-panel .table .player-cell {
+    position: relative;
+    padding-right: 4px;
+  }
+
+  .team-player-identity {
+    display: flex;
+    max-width: 100%;
+    padding-left: 38px;
+  }
+
+  .team-player-avatar {
+    position: absolute;
+    top: 50%;
+    left: 10px;
+    transform: translateY(-50%);
+  }
+
+  .team-player-rank {
+    position: relative;
+    top: auto;
+    left: auto;
+    width: 20px;
+    min-width: 20px;
+    margin-left: 38px;
+    vertical-align: middle;
+    transform: none;
+  }
+
+  .team-player-rank img {
+    width: 20px;
+    height: 20px;
+  }
+}
+
 .team-list-mark {
   display: inline-block;
   width: 8px;
@@ -2490,6 +2593,30 @@ a.tournament-card:focus-visible {
   color: var(--ui-primary-bright);
 }
 
+.tournament-conflict {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  margin-top: 16px;
+  padding: 14px 18px;
+  border-color: color-mix(in srgb, var(--ui-warning) 42%, transparent);
+  color: var(--ui-warning);
+  font-size: 14px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.tournament-conflict svg,
+.public-profile-frozen svg {
+  flex: none;
+}
+
+.tournament-conflict p {
+  margin: 3px 0 0;
+  color: var(--ui-text-soft);
+  font-size: 13px;
+}
+
 .tournament-profile-back {
   display: flex;
   width: max-content;
@@ -2500,7 +2627,23 @@ a.tournament-card:focus-visible {
 
 .public-profile-view {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 18px;
+}
+
+.public-profile-frozen {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin: 0;
+  color: var(--ui-text-soft);
+  font-size: 14px;
+  line-height: 1.45;
+}
+
+.public-profile-frozen svg {
+  margin-top: 2px;
+  color: var(--ui-primary-bright);
 }
 
 .public-profile-summary {
@@ -2547,6 +2690,7 @@ a.tournament-card:focus-visible {
 
 .public-profile-name-wrap {
   min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .public-profile-name-wrap > span,
@@ -2562,13 +2706,11 @@ a.tournament-card:focus-visible {
 
 .public-profile-name-wrap h2 {
   margin: 6px 0 0;
-  overflow: hidden;
   color: var(--ui-text);
   font-size: clamp(30px, 3vw, 42px);
   font-weight: 880;
   letter-spacing: -.04em;
   line-height: 1.05;
-  text-overflow: ellipsis;
 }
 
 .public-profile-name-wrap p {
@@ -2689,20 +2831,11 @@ a.tournament-card:focus-visible {
 }
 
 .public-profile-stat strong,
-.public-profile-contact a,
 .public-profile-contact > div > span {
-  overflow: hidden;
   color: var(--ui-text);
   font-size: 14px;
   font-weight: 720;
-  text-decoration: none;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.public-profile-contact a:hover,
-.public-profile-contact a:focus-visible {
-  color: var(--ui-primary-bright);
+  overflow-wrap: anywhere;
 }
 
 .public-profile-copy-button {
@@ -2779,12 +2912,33 @@ a.tournament-card:focus-visible {
 .public-profile-contacts {
   display: grid;
   height: 100%;
-  grid-template-rows: repeat(4, minmax(56px, 1fr));
+  grid-auto-rows: minmax(56px, 1fr);
   align-content: stretch;
 }
 
 .public-profile-contact-section {
   align-content: stretch;
+}
+
+@media (min-width: 1101px) {
+  @supports (grid-template-rows: subgrid) {
+    .public-profile-grid:has(.public-profile-contact:nth-child(3):last-child) {
+      grid-template-rows: repeat(3, auto);
+      row-gap: 0;
+    }
+
+    .public-profile-grid:has(.public-profile-contact:nth-child(3):last-child)
+      :is(.public-profile-section, .public-profile-details, .public-profile-contacts) {
+      grid-row: 1 / 4;
+      grid-template-rows: subgrid;
+      row-gap: 0;
+      height: auto;
+    }
+
+    .public-profile-grid:has(.public-profile-contact:nth-child(3):last-child) .public-profile-rank-column {
+      grid-row: 1 / 4;
+    }
+  }
 }
 
 .profile-rank-grid {
@@ -3610,6 +3764,10 @@ a.tournament-card:focus-visible {
     grid-template-columns: 1fr;
   }
 
+  .description-panel {
+    min-height: 0;
+  }
+
   .header-register-link {
     display: none !important;
   }
@@ -3906,14 +4064,31 @@ a.tournament-card:focus-visible {
   }
 
   .public-profile-identity {
-    align-items: flex-start;
-    gap: 15px;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .public-profile-name-wrap h2 {
+    font-size: clamp(20px, 5.6vw, 28px);
+  }
+
+  .public-profile-contact {
+    grid-template-columns: 24px minmax(0, 1fr) 32px;
+    gap: 8px;
+  }
+
+  .public-profile-contact-icon {
+    width: 24px;
+  }
+
+  .public-profile-contact > div > span {
+    font-size: 13px;
   }
 
   .public-profile-avatar {
-    width: 80px;
-    height: 80px;
-    flex-basis: 80px;
+    width: 64px;
+    height: 64px;
+    flex-basis: 64px;
   }
 
   .public-profile-heroes {
@@ -4245,6 +4420,10 @@ a.tournament-card:focus-visible {
   }
 
   .schedule-picker {
+    min-height: 40px;
+  }
+
+  .schedule-duration {
     min-height: 40px;
   }
 

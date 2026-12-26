@@ -41,6 +41,7 @@ _PROJECTION_COLUMNS = (
     "ready_check_ends_at",
     "captain_selection_starts_at",
     "starts_at",
+    "ends_on",
     "match_format",
     "final_format",
     "captain_response_deadline_minutes",
@@ -106,6 +107,7 @@ def _projection_source(
             Tournament.ready_check_ends_at.label("ready_check_ends_at"),
             Tournament.captain_selection_starts_at.label("captain_selection_starts_at"),
             Tournament.starts_at.label("starts_at"),
+            Tournament.ends_on.label("ends_on"),
             Tournament.match_format.label("match_format"),
             Tournament.final_format.label("final_format"),
             Tournament.captain_response_deadline_minutes.label(

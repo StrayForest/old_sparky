@@ -84,8 +84,11 @@ from apps.platform_api.app.services.tournament_workflow import (
     mark_ready_check_closed,
     supersede_published_deadlock_assignment_run_for_tournament,
 )
+from apps.platform_api.app.services.deadlock_ready_profiles import freeze_ready_profiles
 from apps.platform_api.app.services.player_commitments import (
     PlayerCommitmentConflict,
+    ensure_commitment_dates_available,
+    is_commitment_conflict,
     reactivate_viable_tournament_commitments,
     release_active_commitments,
 )
@@ -741,6 +744,7 @@ def serialize_tournament(
         ready_check_ends_at=tournament.ready_check_ends_at,
         captain_selection_starts_at=tournament.captain_selection_starts_at,
         starts_at=tournament.starts_at,
+        ends_on=tournament.ends_on,
         match_format=tournament.match_format,
         final_format=tournament.final_format,
         captain_response_deadline_minutes=tournament.captain_response_deadline_minutes,
@@ -2211,6 +2215,7 @@ async def admin_override_tournament(
         tournament.ready_check_ends_at,
         tournament.captain_selection_starts_at,
         tournament.starts_at,
+        tournament.ends_on,
     )
     active_ready_round = await db_session.scalar(
         select(TournamentDeadlockReadyRound)
@@ -2248,10 +2253,6 @@ async def admin_override_tournament(
                     status_code=status.HTTP_409_CONFLICT,
                     detail="Registration cannot be opened while the Deadlock roster is locked.",
                 )
-            await supersede_published_deadlock_assignment_run_for_tournament(
-                db_session,
-                tournament_id=tournament.id,
-            )
             schedule_values = (
                 payload.registration_closes_at,
                 payload.ready_check_starts_at,
@@ -2264,12 +2265,47 @@ async def admin_override_tournament(
                     status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                     detail="All new workflow dates must be in the future.",
                 )
+            try:
+                new_end = payload.rescheduled_end(tournament.starts_at, tournament.ends_on)
+                await ensure_commitment_dates_available(
+                    db_session,
+                    tournament=tournament,
+                    starts_at=payload.starts_at,
+                    ends_on=new_end,
+                )
+            except OverflowError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail="Rescheduled end date is out of range.",
+                ) from exc
+            except PlayerCommitmentConflict as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="The new dates overlap another active team commitment.",
+                ) from exc
+            await supersede_published_deadlock_assignment_run_for_tournament(
+                db_session,
+                tournament_id=tournament.id,
+            )
             tournament.registration_starts_at = auth_session.now
             tournament.registration_closes_at = payload.registration_closes_at
             tournament.ready_check_starts_at = payload.ready_check_starts_at
             tournament.ready_check_ends_at = payload.ready_check_ends_at
             tournament.captain_selection_starts_at = payload.captain_selection_starts_at
             tournament.starts_at = payload.starts_at
+            tournament.ends_on = new_end
+            # The exclusion constraint also covers cascaded date changes.
+            # Check it here before later reads can trigger an implicit flush.
+            try:
+                await db_session.flush()
+            except IntegrityError as exc:
+                if not is_commitment_conflict(exc):
+                    raise
+                await db_session.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="The new dates overlap another active team commitment.",
+                ) from exc
             tournament.automation_ready_check_started_at = None
             tournament.automation_ready_check_closed_at = None
             tournament.automation_captain_round_started_at = None
@@ -2302,6 +2338,7 @@ async def admin_override_tournament(
         tournament.ready_check_ends_at,
         tournament.captain_selection_starts_at,
         tournament.starts_at,
+        tournament.ends_on,
     )
     ready_check_schedule_changed = original_schedule[2:4] != (
         tournament.ready_check_starts_at,
@@ -2314,6 +2351,7 @@ async def admin_override_tournament(
     if ready_round_closed_by_override:
         active_ready_round.status = "closed"
         active_ready_round.closed_at = active_ready_round.closed_at or auth_session.now
+        await freeze_ready_profiles(db_session, tournament=tournament, ready_round=active_ready_round)
         if tournament.status in {"completed", "cancelled"}:
             mark_ready_check_closed(tournament, now=auth_session.now)
     if (
@@ -2346,17 +2384,13 @@ async def admin_override_tournament(
                 tournament_id=tournament.id,
                 activated_at=auth_session.now,
             )
-        except PlayerCommitmentConflict as exc:
-            conflicts = ", ".join(
-                f"{item.team_name} / {item.tournament_name}"
-                for item in exc.commitments
-            )
+        except (PlayerCommitmentConflict, IntegrityError) as exc:
+            if isinstance(exc, IntegrityError) and not is_commitment_conflict(exc):
+                raise
+            await db_session.rollback()
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail=(
-                    "The tournament cannot be reopened because one or more roster players "
-                    f"are now committed elsewhere: {conflicts}."
-                ),
+                detail="The tournament cannot be reopened because of an overlapping team commitment.",
             ) from exc
 
     await write_audit_log(
@@ -2387,6 +2421,7 @@ async def admin_override_tournament(
             if tournament.captain_selection_starts_at
             else None,
             "starts_at": tournament.starts_at.isoformat() if tournament.starts_at else None,
+            "ends_on": tournament.ends_on.isoformat() if tournament.ends_on else None,
             "released_commitments": released_commitments,
             "reactivated_commitments": reactivated_commitments,
             "note": note,
@@ -2396,6 +2431,11 @@ async def admin_override_tournament(
         await db_session.commit()
     except IntegrityError as exc:
         await db_session.rollback()
+        if is_commitment_conflict(exc):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="The tournament dates overlap another active team commitment.",
+            ) from exc
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Турнир с таким публичным названием уже существует.",

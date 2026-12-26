@@ -477,26 +477,40 @@ test("admin recovery switches drafts with the selected tournament and applies B 
   await expect(page.getByTestId("admin-status-override")).toHaveValue("registration_open");
   await expect(page.getByTestId("admin-visibility-override")).toHaveValue("public");
   await expect(page.getByTestId("admin-override-note")).toHaveValue("");
-  await expect(page.getByTestId("admin-registration-closes-at")).toHaveValue(localDateTime(tournamentB.registration_closes_at));
+  await expect(page.getByTestId("admin-registration-closes-at")).toHaveValue("2026-08-02T15:00");
+  await expect(page.getByTestId("admin-ends-on")).toHaveValue("2026-08-02");
 
   await page.getByTestId("admin-visibility-override").selectOption("invite_only");
   await page.getByTestId("admin-override-note").fill("Repair B state after switching.");
   await page.getByTestId("admin-apply-override").click();
   await expect(page.getByText("Изменение сохранено и записано в audit.")).toBeVisible();
   expect(mutationBodies).toHaveLength(1);
-  expect(mutationBodies[0]).toMatchObject({
+  expect(mutationBodies[0]).toEqual({
     slug: tournamentB.slug,
     body: {
       status: null,
       visibility: "invite_only",
-      note: "Repair B state after switching.",
-      registration_closes_at: normalizedIso(tournamentB.registration_closes_at),
-      ready_check_starts_at: normalizedIso(tournamentB.ready_check_starts_at),
-      ready_check_ends_at: normalizedIso(tournamentB.ready_check_ends_at),
-      captain_selection_starts_at: normalizedIso(tournamentB.captain_selection_starts_at),
-      starts_at: normalizedIso(tournamentB.starts_at)
+      note: "Repair B state after switching."
     }
   });
+});
+
+test("locked rosters disable reopening, and tournament dates use Moscow days", async ({ page }) => {
+  const locked = adminTournamentFixture({
+    id: "locked", slug: "locked", name: "Locked", status: "in_progress",
+    has_locked_deadlock_roster: true, starts_at: "2026-12-31T21:15:00Z", ends_on: "2027-01-03"
+  });
+  await setupAdminConsole(page, [locked]);
+  await page.goto("/platform-ops?view=tournaments&tournament=locked");
+  await expect(page.locator(".ops-timeline")).toContainText("01.01.2027, 00:15");
+  await expect(page.locator(".ops-timeline")).toContainText("03.01.2027");
+  await page.getByRole("button", { name: "Восстановление", exact: true }).click();
+  const statusControl = page.getByTestId("admin-status-override");
+  await expect(statusControl.locator('[value="registration_open"]')).toHaveJSProperty("disabled", true);
+  await statusControl.focus();
+  await page.keyboard.press("Home");
+  await expect(statusControl).not.toHaveValue("registration_open");
+  await expect(page.getByTestId("admin-schedule-editor")).toHaveCount(0);
 });
 
 test("admin recovery ignores a delayed A mutation after switching to B", async ({ page }) => {
@@ -608,6 +622,17 @@ test("admin roster resets local controls and permissions on selection switch", a
   await page.getByTestId("admin-roster-panel").getByRole("textbox").fill("Replace A while switching.");
   const addButton = page.getByTestId("admin-roster-panel").getByRole("button", { name: "Добавить", exact: true });
   await expect(addButton).toBeEnabled();
+  for (const [detail, message] of [
+    ["The selected player has an overlapping team commitment.", "На эти даты игрок уже состоит в команде другого турнира."],
+    ["The selected player needs a confirmed Ready Check profile for this roster.", "У игрока нет подтверждённого профиля на момент закрытия Ready Check."],
+    ["State changed.", "Состояние турнира изменилось. Обновите данные и повторите операцию."]
+  ]) {
+    await page.route("**/admin/tournaments/admin-roster-a/roster/*", (route) =>
+      route.fulfill({ status: 409, json: { detail } }), { times: 1 });
+    await addButton.click();
+    await expect(page.getByText(message)).toBeVisible();
+    await expect(page.getByTestId("admin-roster-panel").getByRole("textbox")).toHaveValue("Replace A while switching.");
+  }
   await addButton.click();
   await aStarted;
 
@@ -813,14 +838,4 @@ async function setupAdminConsole(
     }
     await route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ detail: "Unhandled admin tournament mutation." }) });
   });
-}
-
-function localDateTime(value: unknown): string {
-  const date = new Date(String(value));
-  const offset = date.getTimezoneOffset();
-  return new Date(date.getTime() - offset * 60000).toISOString().slice(0, 16);
-}
-
-function normalizedIso(value: unknown): string {
-  return new Date(String(value)).toISOString();
 }

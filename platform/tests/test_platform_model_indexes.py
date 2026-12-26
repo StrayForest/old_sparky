@@ -1,15 +1,21 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+from datetime import UTC, date, datetime
 import importlib.util
 from pathlib import Path
 import sys
 import unittest
 from unittest import mock
 
+from sqlalchemy.dialects import postgresql
+from sqlalchemy.schema import CreateTable
+
+from python_packages.platform_domain.tournament_dates import tournament_dates
 from python_packages.platform_infra.models import (
     PlayerTournamentCommitment,
     Tournament,
+    TournamentDeadlockReadyRound,
     TournamentInvite,
     User,
     UserSession,
@@ -203,18 +209,29 @@ class PlatformModelIndexTests(unittest.TestCase):
             ],
         )
 
-    def test_player_commitment_has_database_enforced_single_active_roster(self) -> None:
-        index = next(
-            index
-            for index in PlayerTournamentCommitment.__table__.indexes
-            if index.name == "uq_player_tournament_commitments_active_user"
-        )
-        self.assertTrue(index.unique)
-        self.assertEqual([column.name for column in index.columns], ["user_id"])
-        self.assertEqual(
-            str(index.dialect_options["postgresql"]["where"]),
-            "released_at IS NULL",
-        )
+    def test_player_commitment_excludes_overlapping_active_dates(self) -> None:
+        table = PlayerTournamentCommitment.__table__
+        ddl = str(CreateTable(table).compile(dialect=postgresql.dialect()))
+        self.assertIn("ex_player_commitments_active_dates EXCLUDE USING gist", ddl)
+        self.assertIn("platform.commitment_user_range(user_id, user_id, '[]') WITH &&", ddl)
+        self.assertIn("commitment_period WITH &&", ddl)
+        self.assertIn("WHERE (released_at IS NULL)", ddl)
+        self.assertIn("FOREIGN KEY(tournament_id, commitment_period)", ddl)
+        self.assertIn("ON UPDATE CASCADE", ddl)
+        self.assertTrue(table.c.user_id.index)
+        self.assertFalse(any(index.unique for index in table.indexes))
+        self.assertTrue(TournamentDeadlockReadyRound.profile_snapshot.property.deferred)
+
+    def test_calendar_uses_inclusive_moscow_dates_and_legacy_fallbacks(self) -> None:
+        start = datetime(2034, 1, 2, 21, tzinfo=UTC)
+        day = date(2034, 1, 3)
+        self.assertIsNone(tournament_dates(None, None))
+        self.assertEqual(tournament_dates(start, None), (day, day))
+        self.assertEqual(tournament_dates(start, day), (day, day))
+        self.assertEqual(tournament_dates(start, date(2034, 1, 4)), (day, date(2034, 1, 4)))
+        for invalid in ((None, day), (start, date(2034, 1, 2)), (start.replace(tzinfo=None), day)):
+            with self.subTest(dates=invalid), self.assertRaises(ValueError):
+                tournament_dates(*invalid)
 
     def test_unique_lookup_columns_do_not_request_duplicate_non_unique_indexes(self) -> None:
         columns = (

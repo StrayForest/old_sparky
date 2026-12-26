@@ -1,13 +1,17 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
+from typing import Any
 from uuid import uuid4
 
 from sqlalchemy import (
     Boolean,
     BigInteger,
     CheckConstraint,
+    Computed,
+    Date,
     DateTime,
+    FetchedValue,
     ForeignKey,
     ForeignKeyConstraint,
     Float,
@@ -20,7 +24,7 @@ from sqlalchemy import (
     func,
     text,
 )
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import DATERANGE, JSONB, ExcludeConstraint, Range
 from sqlalchemy.orm import Mapped, mapped_column
 
 from python_packages.platform_infra.db import Base
@@ -591,6 +595,12 @@ class Tournament(TimestampMixin, Base):
             "profile_access_generation >= 0",
             name="profile_access_generation_nonnegative",
         ),
+        CheckConstraint(
+            "ends_on IS NULL OR (starts_at IS NOT NULL AND "
+            "ends_on >= (starts_at AT TIME ZONE 'Europe/Moscow')::date)",
+            name="valid_dates",
+        ),
+        UniqueConstraint("id", "commitment_period", name="uq_tournaments_commitment_period"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
@@ -631,6 +641,16 @@ class Tournament(TimestampMixin, Base):
     )
     starts_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
+    )
+    ends_on: Mapped[date | None] = mapped_column(Date)
+    commitment_period: Mapped[Range[date]] = mapped_column(
+        DATERANGE,
+        Computed(
+            "daterange((starts_at AT TIME ZONE 'Europe/Moscow')::date, "
+            "coalesce(ends_on, (starts_at AT TIME ZONE 'Europe/Moscow')::date), '[]')",
+            persisted=True,
+        ),
+        deferred=True,
     )
     match_format: Mapped[str] = mapped_column(String(20), default="bo1")
     final_format: Mapped[str] = mapped_column(String(20), default="bo3")
@@ -760,6 +780,7 @@ class TournamentListReadModel(Base):
     starts_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    ends_on: Mapped[date | None] = mapped_column(Date)
     match_format: Mapped[str] = mapped_column(String(20))
     final_format: Mapped[str] = mapped_column(String(20))
     captain_response_deadline_minutes: Mapped[int | None] = mapped_column(
@@ -1055,6 +1076,9 @@ class TournamentDeadlockReadyRound(TimestampMixin, Base):
     )
     status: Mapped[str] = mapped_column(String(20), default="active")
     eligible_user_ids: Mapped[list[str]] = mapped_column(JSON, default=list)
+    profile_snapshot: Mapped[dict[str, Any] | None] = mapped_column(
+        JSONB(none_as_null=True), nullable=True, deferred=True
+    )
     initiated_by_user_id: Mapped[str | None] = mapped_column(
         String(36),
         ForeignKey("platform.users.id", ondelete="SET NULL"),
@@ -1413,11 +1437,23 @@ class PlayerTournamentCommitment(TimestampMixin, Base):
             "(released_at IS NOT NULL AND release_reason IS NOT NULL)",
             name="release_state_consistent",
         ),
-        Index(
-            "uq_player_tournament_commitments_active_user",
-            "user_id",
-            unique=True,
-            postgresql_where=text("released_at IS NULL"),
+        CheckConstraint(
+            "(released_at IS NULL) = (commitment_period IS NOT NULL)",
+            name="active_period",
+        ),
+        ForeignKeyConstraint(
+            ["tournament_id", "commitment_period"],
+            ["platform.tournaments.id", "platform.tournaments.commitment_period"],
+            name="fk_player_commitments_tournament_period",
+            onupdate="CASCADE",
+            ondelete="CASCADE",
+        ),
+        ExcludeConstraint(
+            (text("platform.commitment_user_range(user_id, user_id, '[]')"), "&&"),
+            ("commitment_period", "&&"),
+            name="ex_player_commitments_active_dates",
+            where=text("released_at IS NULL"),
+            using="gist",
         ),
         Index(
             "ix_player_tournament_commitments_active_tournament_team",
@@ -1447,6 +1483,9 @@ class PlayerTournamentCommitment(TimestampMixin, Base):
     )
     team_id: Mapped[str] = mapped_column(String(20))
     team_name: Mapped[str] = mapped_column(String(120))
+    commitment_period: Mapped[Range[date] | None] = mapped_column(
+        DATERANGE, server_default=FetchedValue(), server_onupdate=FetchedValue()
+    )
     activated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )

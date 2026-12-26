@@ -3,6 +3,16 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 import unittest
 
+from sqlalchemy import delete, func, select, update
+
+from apps.platform_api.app.services import deadlock_automation, tournament_workflow
+from apps.platform_api.app.services.deadlock_ready_profiles import (
+    freeze_ready_profiles,
+    load_ready_profile_snapshot,
+    load_ready_user_profile,
+    ready_profile_read_scope,
+)
+from python_packages.platform_domain.deadlock import AutoAssignmentEngine
 from python_packages.platform_domain.tournaments import (
     ExistingBracketMatchState,
     TournamentWorkflowError,
@@ -39,6 +49,199 @@ from python_packages.platform_domain.tournaments import (
     transition_match_status,
     transition_tournament_status,
 )
+from python_packages.platform_infra.db import session_factory
+from python_packages.platform_infra.models import (
+    DeadlockDreamSlot,
+    DeadlockProfile,
+    PlayerProfile,
+    PlayerTournamentCommitment,
+    Tournament,
+    TournamentDeadlockAssignmentRun,
+    TournamentDeadlockCaptainRound,
+    TournamentDeadlockReadyRound,
+    TournamentDeadlockReadyVote,
+    TournamentMatch,
+    TournamentParticipant,
+    TournamentTeamMember,
+    User,
+    new_uuid,
+)
+from tests.platform_async_case import PlatformIsolatedAsyncioTestCase
+
+
+class PlatformReadyProfileTests(PlatformIsolatedAsyncioTestCase):
+    async def test_close_freezes_gameplay_and_shortage_rebuilds_complete_smaller_bracket(self):
+        now = datetime.now(UTC)
+        users = [new_uuid() for _ in range(32)]
+        captain = users[0]
+        declined, outside_rank, suspended, banned = users[28:]
+        async with session_factory()() as db:
+            db.add_all(
+                User(id=uid, email=f"{uid}@example.com", display_name=f"Player {index}")
+                for index, uid in enumerate(users)
+            )
+            await db.flush()
+            tournament = Tournament(
+                slug=f"ready-{new_uuid()}", name="Snapshot", format_slug="solo",
+                teams_count=4, organizer_user_id=captain, status="registration_closed",
+                allowed_ranks=["Eternus", " Phantom ", "Eternus"],
+            )
+            db.add(tournament)
+            await db.flush()
+            ready = TournamentDeadlockReadyRound(
+                tournament_id=tournament.id, status="active", eligible_user_ids=users,
+            )
+            db.add(ready)
+            await db.flush()
+            for index, uid in enumerate(users):
+                db.add_all([
+                    TournamentParticipant(tournament_id=tournament.id, user_id=uid, status="checked_in"),
+                    DeadlockProfile(
+                        user_id=uid, rank="Eternus" if index == 0 else "Phantom", subrank=6,
+                        playtime="1501-2000", roles=["Carry", "Semi-Carry", "Support", "Semi-Support"],
+                        pool=["Abrams", "Kelvin"], captain_priority="yes" if index < 4 else "no",
+                    ),
+                ])
+                if uid != captain:
+                    db.add(TournamentDeadlockReadyVote(
+                        round_id=ready.id, user_id=uid, choice="no" if uid == declined else "yes",
+                        responded_at=now,
+                    ))
+            db.add(DeadlockDreamSlot(
+                user_id=captain, slot_number=1, allowed_roles=["Carry"], desired_heroes=["Abrams"],
+            ))
+            await db.flush()
+            # The players joined with an eligible rank and active account.
+            # Their eligibility changed before the round closed.
+            await db.execute(update(DeadlockProfile).where(
+                DeadlockProfile.user_id == outside_rank
+            ).values(rank="Oracle"))
+            await db.execute(update(User).where(User.id == suspended).values(status="suspended"))
+            await db.execute(update(User).where(User.id == banned).values(
+                tournament_banned_at=now, tournament_ban_reason="Fixture ban",
+            ))
+            with ready_profile_read_scope(db):
+                self.assertTrue(await deadlock_automation._ensure_ready_check_closed(
+                    db, tournament=tournament, now=now
+                ))
+                cached = await load_ready_profile_snapshot(db, tournament_id=tournament.id, round_id=ready.id)
+            self.assertEqual(set(cached), set(users) - {outside_rank, suspended, banned})
+            self.assertNotIn("username", cached[captain])
+            self.assertEqual(cached[users[5]]["captain_priority"], "no")
+            for uid in (captain, declined, outside_rank, suspended, banned):
+                self.assertIsNone(await load_ready_user_profile(db, tournament_id=tournament.id, user_id=uid))
+            await db.execute(update(DeadlockProfile).where(
+                DeadlockProfile.user_id == outside_rank
+            ).values(rank="Phantom"))
+            await db.execute(update(User).where(User.id.in_((suspended, banned))).values(
+                status="active", tournament_banned_at=None, tournament_ban_reason=None,
+            ))
+            await db.execute(update(DeadlockProfile).where(DeadlockProfile.user_id == captain).values(
+                rank="Oracle", subrank=1, playtime="501-1000", roles=["Support"], pool=["Seven"],
+                captain_priority="no",
+            ))
+            await db.execute(update(DeadlockDreamSlot).where(DeadlockDreamSlot.user_id == captain).values(
+                allowed_roles=["Support"], desired_heroes=["Seven"],
+            ))
+            db.add(PlayerProfile(user_id=captain, display_name="New nickname"))
+            # A request admitted before close may finish writing afterwards.
+            # Its late YES must use the profile at close, never the edited one.
+            db.add(TournamentDeadlockReadyVote(
+                round_id=ready.id, user_id=captain, choice="yes", responded_at=now - timedelta(seconds=1)
+            ))
+            await freeze_ready_profiles(db, tournament=tournament, ready_round=ready)
+            self.assertEqual(
+                await load_ready_profile_snapshot(db, tournament_id=tournament.id, round_id=ready.id),
+                cached,
+            )
+            self.assertTrue(await deadlock_automation._ensure_captain_round_started(
+                db, tournament=tournament, now=now
+            ))
+            round_row = await db.scalar(select(TournamentDeadlockCaptainRound).where(
+                TournamentDeadlockCaptainRound.tournament_id == tournament.id
+            ))
+            inputs = await tournament_workflow.build_deadlock_auto_assignment_inputs(
+                db, tournament_id=tournament.id, captain_round=round_row
+            )
+            self.assertEqual(
+                {row["user_id"] for row in (*inputs.captain_rows, *inputs.ready_player_rows)},
+                set(users[:28]),
+            )
+            team_lead = next(row for row in inputs.captain_rows if row["user_id"] == captain)
+            self.assertEqual(team_lead["username"], "New nickname")
+            for key in ("rank", "subrank", "playtime", "roles", "pool"):
+                self.assertEqual(team_lead[key], cached[captain][key])
+            self.assertEqual(inputs.dream_slot_rows, ({
+                "team_id": team_lead["team_id"], "slot_number": 1,
+                "allowed_roles": ["Carry"], "desired_heroes": ["Abrams"],
+            },))
+            generated = AutoAssignmentEngine().solve(
+                inputs.captain_rows, inputs.ready_player_rows, inputs.dream_slot_rows
+            )
+            published = TournamentDeadlockAssignmentRun(
+                tournament_id=tournament.id, source_captain_round_id=round_row.id,
+                source_ready_round_id=ready.id, status="published", summary_text=generated.summary_text,
+                published_at=now, result_snapshot={
+                    **generated.result_snapshot, "input_fingerprint": inputs.input_fingerprint
+                },
+            )
+            db.add(published)
+            # A newer round cannot change the gameplay shown on an existing roster.
+            db.add(TournamentDeadlockReadyRound(
+                tournament_id=tournament.id, status="closed", profile_snapshot={},
+            ))
+            self.assertEqual(
+                await load_ready_user_profile(db, tournament_id=tournament.id, user_id=captain),
+                cached[captain],
+            )
+            # Withdrawal, account suspension and a ban after publication must
+            # all be observed before the final two full teams are activated.
+            await db.execute(update(TournamentParticipant).where(
+                TournamentParticipant.tournament_id == tournament.id,
+                TournamentParticipant.user_id == users[1],
+            ).values(status="withdrawn"))
+            await db.execute(update(User).where(User.id == users[2]).values(status="suspended"))
+            await db.execute(update(User).where(User.id == users[3]).values(
+                tournament_banned_at=now, tournament_ban_reason="Late fixture ban",
+            ))
+            result = await tournament_workflow.finalize_deadlock_assignment_with_commitments(
+                db, tournament=tournament, run_row=published, actor_user_id=captain, now=now
+            )
+            self.assertEqual(result, (True, tuple(sorted(users[1:4]))))
+            self.assertEqual((round_row.teams_count, published.status, tournament.bracket_revision), (2, "locked", 1))
+            members = list(await db.scalars(select(TournamentTeamMember).where(
+                TournamentTeamMember.tournament_id == tournament.id
+            )))
+            self.assertEqual(len(members), 14)
+            self.assertEqual(sum(member.roster_role == "substitute" for member in members), 2)
+            self.assertEqual(next(member.rank for member in members if member.user_id == captain), "Eternus")
+            self.assertTrue({member.user_id for member in members}.issubset({captain, *users[4:28]}))
+            self.assertEqual(await db.scalar(select(func.count()).select_from(PlayerTournamentCommitment).where(
+                PlayerTournamentCommitment.tournament_id == tournament.id
+            )), 14)
+            self.assertEqual(await db.scalar(select(func.count()).select_from(TournamentMatch).where(
+                TournamentMatch.tournament_id == tournament.id
+            )), 1)
+            # A missing graph on an advanced or terminal tournament is not
+            # the repairable pre-handoff state. Never recreate these rows.
+            await db.execute(delete(TournamentMatch).where(TournamentMatch.tournament_id == tournament.id))
+            await db.execute(delete(PlayerTournamentCommitment).where(
+                PlayerTournamentCommitment.tournament_id == tournament.id
+            ))
+            for status, revision in (("registration_closed", 1), ("completed", 0), ("cancelled", 0)):
+                tournament.status = status
+                tournament.bracket_revision = revision
+                with self.assertRaises(TournamentWorkflowError):
+                    await tournament_workflow.finalize_locked_deadlock_assignment_with_commitments(
+                        db, tournament=tournament, run_row=published, actor_user_id=captain, now=now
+                    )
+                self.assertIsNone(await db.scalar(select(PlayerTournamentCommitment.id).where(
+                    PlayerTournamentCommitment.tournament_id == tournament.id
+                )))
+                self.assertIsNone(await db.scalar(select(TournamentMatch.id).where(
+                    TournamentMatch.tournament_id == tournament.id
+                )))
+            await db.rollback()
 
 
 class PlatformTournamentWorkflowTests(unittest.TestCase):
