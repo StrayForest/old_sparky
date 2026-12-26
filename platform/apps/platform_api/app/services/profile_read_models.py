@@ -411,7 +411,9 @@ async def _build_profile_with_session(
             else None
         ),
     )
-    payload = response.model_dump_json().encode("utf-8")
+    # This cache is keyed only by user. Tournament-specific fields such as
+    # gameplay_frozen belong only in the authorized tournament response.
+    payload = response.model_dump_json(include={"profile", "deadlock_profile"}).encode("utf-8")
     revision = profile_read_model_revision(
         profile,
         deadlock_profile,

@@ -333,16 +333,30 @@ class ExternalLoadWorkflowContractTests(unittest.TestCase):
                 trap 'exit 143' TERM
                 setsid timeout --signal=TERM --kill-after=1s 60s bash -c '
                   event_path="$EVENT_PATH"
+                  on_term() {
+                    # Ignore a second TERM forwarded by timeout while recording the first.
+                    trap "" TERM
+                    printf "observer_stopped\n" >> "$event_path"
+                    exit 0
+                  }
                   if [[ "$IGNORE_TERM" == "1" ]]; then
                     trap "" TERM
                   else
-                    trap "printf \"observer_stopped\\n\" >> \"\$event_path\"; exit 0" TERM
+                    trap on_term TERM
                   fi
+                  : > "$READY_PATH"
                   while :; do sleep 0.05; done
                 ' &
                 observer_pid="$!"
                 printf '%s\n' "$observer_pid" > "$PID_PATH"
-                sleep 0.1
+                for _ in {1..100}; do
+                  [[ -e "$READY_PATH" ]] && break
+                  sleep 0.01
+                done
+                if [[ ! -e "$READY_PATH" ]]; then
+                  printf 'observer did not install its TERM trap\n' >&2
+                  exit 1
+                fi
                 kill -TERM "$$"
                 """
             )
@@ -359,12 +373,13 @@ class ExternalLoadWorkflowContractTests(unittest.TestCase):
                             "OBSERVER_SHUTDOWN_HELPER": helper,
                             "EVENT_PATH": str(event_path),
                             "PID_PATH": str(pid_path),
+                            "READY_PATH": str(case / "observer-ready"),
                             "IGNORE_TERM": ignore_term,
                         },
                         check=False,
                         capture_output=True,
                         text=True,
-                        timeout=5,
+                        timeout=8,
                     )
                     self.assertEqual(completed.returncode, 143, completed.stderr)
                     events = event_path.read_text(encoding="ascii").splitlines()
