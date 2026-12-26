@@ -204,27 +204,8 @@ def _observe_pauses():
         timer.cancel()
 
 
-def _lock_sql_role(statement):
-    sql = statement.lower()
-    for token, role in (
-        ("insert into platform.player_tournament_commitments", "activate"),
-        ("platform.deadlock_profiles", "eligible"),
-        ("platform.tournament_deadlock_ready_votes", "ready"),
-        ("platform.player_tournament_commitments", "guard"),
-        ("platform.tournament_team_members", "members"),
-        ("platform.tournament_teams", "teams"),
-        ("platform.tournament_matches", "matches"),
-        ("platform.tournament_deadlock_captain_entries", "captains"),
-        ("platform.tournament_deadlock_assignment_runs", "run"),
-        ("platform.users", "users"),
-    ):
-        if token in sql:
-            return role
-    return "other"
-
-
 @asynccontextmanager
-async def _measure_lock(session, probes):
+async def _measure_selection(session, probes):
     connection = (await session.connection()).sync_connection
     timings = []
     started = 0.0
@@ -235,10 +216,12 @@ async def _measure_lock(session, probes):
 
     def after(_conn, _cursor, statement, parameters, _context, many):
         elapsed = (perf_counter() - started) * 1000
-        role = _lock_sql_role(statement)
+        sql = statement.lower()
+        if many or not sql.startswith("select ") or "platform.tournament_deadlock_ready_votes" not in sql:
+            raise AssertionError("Unexpected statement in selection measurement")
+        role = "eligible" if "platform.deadlock_profiles" in sql else "ready"
         timings.append((role, elapsed))
-        if probes is not None and not many and role in {"eligible", "ready"}:
-            probes.setdefault(role, (statement, parameters))
+        probes[role] = (statement, parameters)
 
     event.listen(connection, "before_cursor_execute", before)
     event.listen(connection, "after_cursor_execute", after)
@@ -247,6 +230,25 @@ async def _measure_lock(session, probes):
     finally:
         event.remove(connection, "before_cursor_execute", before)
         event.remove(connection, "after_cursor_execute", after)
+
+
+async def _prepared_counts(connection, probes):
+    # PostgreSQL keeps these counters per prepared statement per connection.
+    # Bind the driver text verbatim, and return only cumulative counts.
+    counts = {}
+    for role in ("ready", "eligible"):
+        try:
+            row = (await connection.exec_driver_sql(
+                "SELECT count(*), coalesce(sum(generic_plans), 0)::bigint, "
+                "coalesce(sum(custom_plans), 0)::bigint "
+                "FROM pg_catalog.pg_prepared_statements WHERE statement = $1::text",
+                (probes[role][0],),
+            )).one()
+        except Exception:
+            raise AssertionError(f"Unable to read {role} plan counts") from None
+        for key, value in zip(("cached", "generic", "custom"), row, strict=True):
+            counts[f"{role}_{key}"] = value
+    return counts
 
 
 _RELATIONS = {
@@ -687,16 +689,13 @@ class PlatformTournamentTeamMaterializationTests(PlatformIsolatedAsyncioTestCase
             self.assertEqual(by_id[users[6]]["username"], "Team player 6")
             self.assertIsNone(by_id[users[6]]["captain_team_name"])
             for arm in order:
-                sparse = {}
                 with _selection_variant(arm):
                     if arm != "sets":
                         comparison = await _read_selection(session, tournament_id, round_id)
                         self.assertTrue(comparison == (ready, players), arm)
                     # The other round has one yes vote on the same roster.
-                    async with _measure_lock(session, sparse):
-                        ids, rows = await _read_selection(session, tournament_id, other_round.id)
+                    ids, rows = await _read_selection(session, tournament_id, other_round.id)
                     self.assertTrue(ids == (users[1],) and [r["user_id"] for r in rows] == [users[1]])
-                await _probe_lock_sql(session, f"{arm}_sparse", sparse)
             for excluded in ([], [users[0], users[6]]):
                 direct = await tournament_workflow.deadlock_ready_player_rows_for_assignment(
                     session, tournament_id=tournament_id, source_ready_round_id=round_id,
@@ -713,30 +712,68 @@ class PlatformTournamentTeamMaterializationTests(PlatformIsolatedAsyncioTestCase
     async def _compare_concurrent_locks(self):
         fixtures = [await self._published_wave(key) for key in ("a", "b")]
         order = ("original", "sets", "array")
-        probes = {arm: {} for arm in order}
-        # Warm each implementation, then rotate first/middle/last positions.
-        # Both sessions roll back to the exact same published rows each time.
         async with asyncio.timeout(90):
             await self._check_selection_parity(fixtures, order)
-            for cycle in range(-1, 3):
-                for arm in order[cycle:] + order[:cycle]:
-                    barrier = asyncio.Barrier(2)
+            await self._cross_selections(fixtures, order)
+            barrier = asyncio.Barrier(2)
+            async with asyncio.TaskGroup() as group:
+                for fixture in fixtures:
+                    group.create_task(self._check_handoff(fixture, barrier))
+
+    async def _cross_selections(self, fixtures, order):
+        # Pin both connections through warm-up (cycle 0), eight cycles and
+        # replay. Swap cohorts every cycle and launch order every two.
+        async with session_factory()() as left, session_factory()() as right:
+            sessions = (left, right)
+            connections = [await session.connection() for session in sessions]
+            cohorts = []
+            for tournament_id, run_id, users, _ in fixtures:
+                run = await left.get(TournamentDeadlockAssignmentRun, run_id)
+                cohorts.append((tournament_id, run.source_ready_round_id, set(users)))
+            replays = {}
+            for cycle in range(9):
+                offset = cycle % len(order)
+                first = (cycle // 2) % 2
+                for arm in order[offset:] + order[:offset]:
                     with _selection_variant(arm):
                         async with asyncio.TaskGroup() as group:
-                            pair = [
-                                group.create_task(self._measure_handoff(
-                                    fixture, barrier, probes[arm] if cycle == 0 and index == 0 else None
-                                ))
-                                for index, fixture in enumerate(fixtures)
-                            ]
-                    if cycle >= 0:
-                        print(f"roster_lock {arm} {cycle}", json.dumps([task.result() for task in pair]))
-            for arm in order:
-                async with session_factory()() as session:
-                    await _probe_lock_sql(session, arm, probes[arm])
-                    await session.rollback()
+                            pair = {}
+                            for index in (first, 1 - first):
+                                cohort = (index + cycle) % 2
+                                pair[index] = group.create_task(
+                                    self._measure_reads(sessions[index], cohorts[cohort])
+                                )
+                    for slot, (index, task) in enumerate(pair.items()):
+                        cohort = (index + cycle) % 2
+                        metrics, probes = task.result()
+                        counts = await _prepared_counts(connections[index], probes)
+                        sample = {"cycle": cycle, "cohort": cohort, "slot": slot, **metrics, **counts}
+                        print(f"roster_cross {arm} {index}", json.dumps(sample))
+                        if arm == "sets":
+                            replays[index, cohort] = probes
+            for (index, cohort), probes in replays.items():
+                await _probe_lock_sql(sessions[index], f"sets_s{index}_c{cohort}", probes)
+            for session in sessions:
+                await session.rollback()
 
-    async def _measure_handoff(self, fixture, barrier, probes):
+    async def _measure_reads(self, session, cohort):
+        tournament_id, round_id, users = cohort
+        probes = {}
+        async with _measure_selection(session, probes) as timings:
+            with _observe_pauses() as pauses:
+                start = perf_counter()
+                ready, players = await _read_selection(session, tournament_id, round_id)
+                wall = (perf_counter() - start) * 1000
+        self.assertEqual([role for role, ms in timings], ["ready", "eligible"])
+        self.assertTrue(len(ready) == len(users) and set(ready) == users)
+        self.assertTrue(tuple(row["user_id"] for row in players) == ready)
+        return {
+            "wall_ms": round(wall, 3),
+            **{name: round(ms, 3) for name, ms in pauses.items()},
+            **{f"{role}_ms": round(ms, 3) for role, ms in timings},
+        }, probes
+
+    async def _check_handoff(self, fixture, barrier):
         tournament_id, run_id, users, expected = fixture
         now = datetime.now(UTC)
         async with session_factory()() as session:
@@ -745,14 +782,10 @@ class PlatformTournamentTeamMaterializationTests(PlatformIsolatedAsyncioTestCase
             self.assertEqual((run.status, tournament.bracket_revision), ("published", 0))
             generation = tournament.profile_access_generation
             await barrier.wait()
-            async with _measure_lock(session, probes) as timings:
-                with _observe_pauses() as pauses:
-                    start = perf_counter()
-                    outcome = await finalize_deadlock_assignment_with_commitments(
-                        session, tournament=tournament, run_row=run, actor_user_id=users[0], now=now
-                    )
-                    await session.flush()
-                    wall = (perf_counter() - start) * 1000
+            outcome = await finalize_deadlock_assignment_with_commitments(
+                session, tournament=tournament, run_row=run, actor_user_id=users[0], now=now
+            )
+            await session.flush()
             await barrier.wait()
             self.assertEqual(outcome, (False, ()))
             self.assertEqual((run.status, tournament.bracket_revision), ("locked", 1))
@@ -774,16 +807,6 @@ class PlatformTournamentTeamMaterializationTests(PlatformIsolatedAsyncioTestCase
                 TournamentMatch.tournament_id == tournament_id
             )), 63)
             await session.rollback()
-        totals = Counter()
-        for role, elapsed in timings:
-            totals[role] += elapsed
-        longest, maximum = max(timings, key=lambda row: row[1])
-        return {
-            "wall_ms": round(wall, 3), "sql_ms": round(totals.total(), 3), "count": len(timings),
-            **{name: round(ms, 3) for name, ms in pauses.items()},
-            "longest": longest, "longest_ms": round(maximum, 3),
-            "role_ms": {k: round(v, 3) for k, v in totals.items()},
-        }
 
     async def _check_published_roster_handoff(self) -> None:
         tournament_id, run_id, user_ids = await self._seed_materialized_run(generate=True)
