@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
-from sqlalchemy import Select, delete, event, exists, func, select, update
+from sqlalchemy import ARRAY, Select, any_, delete, event, exists, func, select, update
 from sqlalchemy.exc import IntegrityError
 
 from apps.platform_api.app.api.routes.tournaments import (
@@ -118,16 +118,60 @@ async def _original_ready_ids(
     return tuple(str(user_id) for user_id in user_ids)
 
 
+def _array_ready_users(tournament_id, round_id):
+    ready = tournament_workflow._active_ready_ids(tournament_id, round_id)
+    ids = func.array(ready.scalar_subquery(), type_=ARRAY(User.id.type))
+    return select(User.id.label("user_id")).where(
+        User.tournament_banned_at.is_(None), User.id == any_(ids)
+    )
+
+
+def _array_available_players(tournament_id, source_ready_round_id):
+    active = select(PlayerTournamentCommitment.id).where(
+        PlayerTournamentCommitment.user_id == User.id,
+        PlayerTournamentCommitment.released_at.is_(None),
+    )
+    return (
+        _array_ready_users(tournament_id, source_ready_round_id)
+        .add_columns(
+            func.coalesce(PlayerProfile.display_name, User.display_name).label("username"),
+            DeadlockProfile.rank, DeadlockProfile.subrank, DeadlockProfile.playtime,
+            DeadlockProfile.pool, DeadlockProfile.roles,
+        )
+        .join(DeadlockProfile, DeadlockProfile.user_id == User.id)
+        .outerjoin(PlayerProfile, PlayerProfile.user_id == User.id)
+        .where(active.scalar_subquery().is_(None))
+    )
+
+
 @contextmanager
 def _selection_variant(arm):
-    if arm == "hybrid":
+    if arm == "sets":
         yield
+        return
+    if arm == "array":
+        with (
+            patch.object(tournament_workflow, "_ready_users", _array_ready_users),
+            patch.object(tournament_workflow, "_available_assignment_players", _array_available_players),
+        ):
+            yield
         return
     with (
         patch.object(tournament_workflow, "_available_assignment_players", _original_available_players),
         patch.object(tournament_workflow, "deadlock_ready_user_ids_for_round", _original_ready_ids),
     ):
         yield
+
+
+async def _read_selection(session, tournament_id, round_id):
+    ready = await tournament_workflow.deadlock_ready_user_ids_for_round(
+        session, tournament_id=tournament_id, round_id=round_id
+    )
+    current = tournament_workflow._available_assignment_players(tournament_id, round_id)
+    players = (await session.execute(current.add_columns(
+        DeadlockProfile.captain_priority, PlayerProfile.captain_team_name
+    ).order_by(User.id))).mappings().all()
+    return ready, players
 
 
 @contextmanager
@@ -215,6 +259,7 @@ _INDEXES = {
     "uq_tournament_deadlock_ready_votes_round_user", "ix_tournament_deadlock_ready_votes_round_choice",
     "ix_tournament_deadlock_ready_votes_user_id", "ix_tournament_deadlock_ready_votes_round_id",
     "uq_tournament_participants_tournament_user", "ix_tournament_participants_active_tournament",
+    "ix_tournament_participants_user_active_tournament",
     "ix_tournament_participants_tournament_id", "ix_tournament_participants_user_id",
     "uq_player_tournament_commitments_active_user", "ix_player_tournament_commitments_user_id",
 }
@@ -237,31 +282,28 @@ def _plan_node(node, parent):
         "unique": node.get("Inner Unique"),
         "relation": _RELATIONS.get(node.get("Relation Name")),
         "index": allowed("Index Name", _INDEXES),
-        "rows": node["Actual Rows"], "loops": node["Actual Loops"],
+        "estimate": node["Plan Rows"], "rows": node["Actual Rows"], "loops": node["Actual Loops"],
         "filtered": node.get("Rows Removed by Filter", 0),
         "rejected": node.get("Rows Removed by Join Filter", 0),
         "hits": node["Shared Hit Blocks"],
     }
 
 
-async def _probe_lock_sql(arm, probes):
-    # Replay only captured synthetic statements, with the original asyncpg
-    # binds. Each EXPLAIN runs in its own rolled-back transaction. Never
+async def _probe_lock_sql(session, arm, probes):
+    # Replay only captured synthetic SELECTs with the original asyncpg
+    # binds. The caller rolls back the containing transaction. Never
     # publish query text, user data, binds or unfiltered plan strings.
     for role in ("ready", "eligible"):
         statement, parameters = probes[role]
-        async with session_factory()() as session:
-            connection = await session.connection()
-            try:
-                result = await connection.exec_driver_sql(
-                    "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + statement, parameters
-                )
-                report = result.scalar_one()
-                plan = (json.loads(report) if isinstance(report, str) else report)[0]
-            except Exception:
-                raise AssertionError(f"Unable to profile {arm} {role}") from None
-            finally:
-                await session.rollback()
+        connection = await session.connection()
+        try:
+            result = await connection.exec_driver_sql(
+                "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + statement, parameters
+            )
+            report = result.scalar_one()
+            plan = (json.loads(report) if isinstance(report, str) else report)[0]
+        except Exception:
+            raise AssertionError(f"Unable to profile {arm} {role}") from None
         root = plan["Plan"]
         stats = Counter()
         nodes = []
@@ -273,6 +315,7 @@ async def _probe_lock_sql(arm, probes):
             loops = node["Actual Loops"]
             stats["max_loops"] = max(stats["max_loops"], loops)
             stats["join_rejections"] += loops * node.get("Rows Removed by Join Filter", 0)
+            stats["filter_rejections"] += loops * node.get("Rows Removed by Filter", 0)
             if node["Node Type"] == "Seq Scan":
                 stats["seq_rows"] += loops * (node["Actual Rows"] + node.get("Rows Removed by Filter", 0))
         stats.update({
@@ -597,7 +640,7 @@ class PlatformTournamentTeamMaterializationTests(PlatformIsolatedAsyncioTestCase
             expected = {(m.user_id, by_id[m.team_id].team_key, by_id[m.team_id].name) for m in members}
             return tournament_id, run_id, users, expected
 
-    async def _check_selection_parity(self, fixtures):
+    async def _check_selection_parity(self, fixtures, order):
         (tournament_id, run_id, users, _), (other_id, other_run, _, _) = fixtures
         now = datetime.now(UTC)
         async with session_factory()() as session:
@@ -637,24 +680,23 @@ class PlatformTournamentTeamMaterializationTests(PlatformIsolatedAsyncioTestCase
                     release_reason="team_eliminated" if released else None,
                 ))
             await session.flush()
-            ready = await tournament_workflow.deadlock_ready_user_ids_for_round(
-                session, tournament_id=tournament_id, round_id=round_id
-            )
-            current = tournament_workflow._available_assignment_players(tournament_id, round_id)
-            players = (await session.execute(current.add_columns(
-                DeadlockProfile.captain_priority, PlayerProfile.captain_team_name
-            ).order_by(User.id))).mappings().all()
+            ready, players = await _read_selection(session, tournament_id, round_id)
             self.assertTrue(set(ready) == set(users) - set(users[1:5]))
             by_id = {row["user_id"]: row for row in players}
             self.assertTrue(set(by_id) == set(ready) - {users[5], users[7]})
             self.assertEqual(by_id[users[6]]["username"], "Team player 6")
             self.assertIsNone(by_id[users[6]]["captain_team_name"])
-            original_ids = await _original_ready_ids(session, tournament_id=tournament_id, round_id=round_id)
-            original = _original_available_players(tournament_id, round_id).add_columns(
-                DeadlockProfile.captain_priority, PlayerProfile.captain_team_name
-            ).order_by(User.id)
-            self.assertTrue(ready == original_ids)
-            self.assertTrue(players == (await session.execute(original)).mappings().all())
+            for arm in order:
+                sparse = {}
+                with _selection_variant(arm):
+                    if arm != "sets":
+                        comparison = await _read_selection(session, tournament_id, round_id)
+                        self.assertTrue(comparison == (ready, players), arm)
+                    # The other round has one yes vote on the same roster.
+                    async with _measure_lock(session, sparse):
+                        ids, rows = await _read_selection(session, tournament_id, other_round.id)
+                    self.assertTrue(ids == (users[1],) and [r["user_id"] for r in rows] == [users[1]])
+                await _probe_lock_sql(session, f"{arm}_sparse", sparse)
             for excluded in ([], [users[0], users[6]]):
                 direct = await tournament_workflow.deadlock_ready_player_rows_for_assignment(
                     session, tournament_id=tournament_id, source_ready_round_id=round_id,
@@ -670,14 +712,14 @@ class PlatformTournamentTeamMaterializationTests(PlatformIsolatedAsyncioTestCase
 
     async def _compare_concurrent_locks(self):
         fixtures = [await self._published_wave(key) for key in ("a", "b")]
-        order = ("original", "hybrid")
+        order = ("original", "sets", "array")
         probes = {arm: {} for arm in order}
-        # Warm each implementation, then alternate AB/BA for four cycles.
+        # Warm each implementation, then rotate first/middle/last positions.
         # Both sessions roll back to the exact same published rows each time.
         async with asyncio.timeout(90):
-            await self._check_selection_parity(fixtures)
-            for cycle in range(-1, 4):
-                for arm in (order if cycle % 2 == 0 else order[::-1]):
+            await self._check_selection_parity(fixtures, order)
+            for cycle in range(-1, 3):
+                for arm in order[cycle:] + order[:cycle]:
                     barrier = asyncio.Barrier(2)
                     with _selection_variant(arm):
                         async with asyncio.TaskGroup() as group:
@@ -690,7 +732,9 @@ class PlatformTournamentTeamMaterializationTests(PlatformIsolatedAsyncioTestCase
                     if cycle >= 0:
                         print(f"roster_lock {arm} {cycle}", json.dumps([task.result() for task in pair]))
             for arm in order:
-                await _probe_lock_sql(arm, probes[arm])
+                async with session_factory()() as session:
+                    await _probe_lock_sql(session, arm, probes[arm])
+                    await session.rollback()
 
     async def _measure_handoff(self, fixture, barrier, probes):
         tournament_id, run_id, users, expected = fixture

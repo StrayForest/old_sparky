@@ -6,11 +6,11 @@ from typing import Any
 
 from fastapi import HTTPException, status
 from sqlalchemy import (
+    CompoundSelect,
     DateTime,
     Select,
     String,
     and_,
-    any_,
     bindparam,
     case,
     cast,
@@ -20,7 +20,6 @@ from sqlalchemy import (
     literal,
     select,
     text,
-    true,
     update,
 )
 from sqlalchemy.dialects import postgresql
@@ -1677,7 +1676,9 @@ async def deadlock_ready_player_rows_for_assignment(
     return [dict(row._mapping) for row in rows]
 
 
-def _ready_vote_and_participant_ids(tournament_id: str, round_id: int) -> tuple[Select, Select]:
+def _active_ready_ids(tournament_id: str, round_id: int) -> CompoundSelect:
+    # Read each tournament-local set independently. A join can rescan every
+    # vote for each participant when the planner underestimates the round.
     yes_votes = select(TournamentDeadlockReadyVote.user_id).where(
         TournamentDeadlockReadyVote.round_id == round_id,
         TournamentDeadlockReadyVote.choice == "yes",
@@ -1686,24 +1687,24 @@ def _ready_vote_and_participant_ids(tournament_id: str, round_id: int) -> tuple[
         TournamentParticipant.tournament_id == tournament_id,
         TournamentParticipant.status.not_in(INACTIVE_PARTICIPANT_STATUSES),
     )
-    return yes_votes, participants
+    return yes_votes.intersect(participants)
+
+
+def _ready_users(tournament_id: str, round_id: int) -> Select:
+    ready = _active_ready_ids(tournament_id, round_id).subquery()
+    return (
+        select(User.id.label("user_id"))
+        .join(ready, ready.c.user_id == User.id)
+        .where(User.tournament_banned_at.is_(None))
+    )
 
 
 def _available_assignment_players(tournament_id: str, source_ready_round_id: int) -> Select:
-    # Build the two ID sets once in this statement's snapshot. Reusing the
-    # pre-lock result here would hide changes made while waiting for users.
-    yes_votes, participants = _ready_vote_and_participant_ids(tournament_id, source_ready_round_id)
-    ready_ids = func.array(
-        yes_votes.intersect(participants).scalar_subquery(), type_=postgresql.ARRAY(User.id.type)
-    )
-    # The partial unique index admits at most one unreleased row per user.
-    active_commitment = select(PlayerTournamentCommitment.id).where(
-        PlayerTournamentCommitment.user_id == User.id,
-        PlayerTournamentCommitment.released_at.is_(None),
-    )
+    # Re-evaluate the ID set and availability in one fresh statement after
+    # a lock wait. Do not reuse the pre-lock user list for these decisions.
     return (
-        select(
-            User.id.label("user_id"),
+        _ready_users(tournament_id, source_ready_round_id)
+        .add_columns(
             func.coalesce(PlayerProfile.display_name, User.display_name).label("username"),
             DeadlockProfile.rank,
             DeadlockProfile.subrank,
@@ -1711,13 +1712,15 @@ def _available_assignment_players(tournament_id: str, source_ready_round_id: int
             DeadlockProfile.pool,
             DeadlockProfile.roles,
         )
-        .select_from(User)
         .join(DeadlockProfile, DeadlockProfile.user_id == User.id)
         .outerjoin(PlayerProfile, PlayerProfile.user_id == User.id)
         .where(
-            User.tournament_banned_at.is_(None),
-            User.id == any_(ready_ids),
-            active_commitment.scalar_subquery().is_(None),
+            ~exists(
+                select(1).where(
+                    PlayerTournamentCommitment.user_id == User.id,
+                    PlayerTournamentCommitment.released_at.is_(None),
+                )
+            )
         )
     )
 
@@ -1728,31 +1731,9 @@ async def deadlock_ready_user_ids_for_round(
     tournament_id: str,
     round_id: int,
 ) -> tuple[str, ...]:
-    # Drive the pre-lock read from yes votes. Keep the participant lookup
-    # keyed by the full unique pair and the ban check keyed by user, avoiding
-    # repeated scans of all votes in the round for each participant.
-    yes_votes, participants = _ready_vote_and_participant_ids(tournament_id, round_id)
-    membership = (
-        participants.with_only_columns(TournamentParticipant.id)
-        .where(TournamentParticipant.user_id == TournamentDeadlockReadyVote.user_id)
-        .correlate(TournamentDeadlockReadyVote)
-    )
-    unbanned = (
-        select(User.id)
-        .where(
-            User.id == TournamentDeadlockReadyVote.user_id,
-            User.tournament_banned_at.is_(None),
-        )
-        .correlate(TournamentDeadlockReadyVote)
-        .limit(1)
-        .lateral()
-    )
-    user_ids = await db_session.scalars(
-        yes_votes.join(unbanned, true())
-        .where(membership.scalar_subquery().is_not(None))
-        .order_by(TournamentDeadlockReadyVote.user_id)
-    )
+    user_ids = await db_session.scalars(_ready_users(tournament_id, round_id).order_by(User.id))
     return tuple(str(user_id) for user_id in user_ids)
+
 
 async def reconcile_finalized_captain_round_for_availability(
     db_session: AsyncSession,
