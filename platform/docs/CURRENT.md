@@ -12,18 +12,18 @@ you need to verify the recorded observations.
 
 | State | Observed on (UTC) | Source SHA | Exact reference | Result |
 | --- | --- | --- | --- | --- |
-| Observed dev head | 2026-12-26 | `ec2aec5cdae3729d76dc47b0d877ec613a0c8957` | `refs/heads/dev` | `observed` |
-| Installed release | 2026-12-26 | `ec2aec5cdae3729d76dc47b0d877ec613a0c8957` | `gha-51291740980-1-ec2aec5cdae3` | `opened_release_verified` |
-| Production deploy | 2026-12-23 | `ec2aec5cdae3729d76dc47b0d877ec613a0c8957` | `51291740980/1` | `success/success` |
-| Automatic post-deploy LiveQA | 2026-12-23 | `ec2aec5cdae3729d76dc47b0d877ec613a0c8957` | `51291740980/1 + 51294099589/1` | `success` |
+| Observed dev head | 2026-12-26 | `0ee6b7c1fef91978735b887b50e6f55d40dc6c47` | `refs/heads/dev` | `observed` |
+| Installed release | 2026-12-26 | `0ee6b7c1fef91978735b887b50e6f55d40dc6c47` | `gha-51921532477-1-0ee6b7c1fef9` | `opened_release_verified` |
+| Production deploy | 2026-12-26 | `0ee6b7c1fef91978735b887b50e6f55d40dc6c47` | `51921532477/1` | `success/success` |
+| Automatic post-deploy LiveQA | 2026-12-26 | `0ee6b7c1fef91978735b887b50e6f55d40dc6c47` | `51921532477/1 + 51923128184/1` | `success` |
 
-[Security and build](https://github.com/StrayForest/old_sparky/actions/runs/51289032822/attempts/1),
-[auto-deploy](https://github.com/StrayForest/old_sparky/actions/runs/51291338837/attempts/1)
-and the [backup restore check](https://github.com/StrayForest/old_sparky/actions/runs/51291405641/attempts/1)
-passed. The [production deployment](https://github.com/StrayForest/old_sparky/actions/runs/51291740980/attempts/1)
-issued actual-deployment receipt `17646650051`. The table records the workflow
+[Security and build](https://github.com/StrayForest/old_sparky/actions/runs/51919838509/attempts/1),
+[auto-deploy](https://github.com/StrayForest/old_sparky/actions/runs/51921287252/attempts/1)
+and the [backup restore check](https://github.com/StrayForest/old_sparky/actions/runs/51921319854/attempts/1)
+passed. The [production deployment](https://github.com/StrayForest/old_sparky/actions/runs/51921532477/attempts/1)
+issued actual-deployment receipt `17902810084`. The table records the workflow
 and `Deploy production` job conclusions in that order. The previous release
-was `6d616a8cd665a5a97cc5a7d0b654487f66261a16`.
+was `ec2aec5cdae3729d76dc47b0d877ec613a0c8957`.
 
 The installed `production-host-tools-v5` generation is
 `4114b9641dc9dc285d496c1b00e916a42cb1805e`. All 45 members verified. See the
@@ -31,20 +31,20 @@ The installed `production-host-tools-v5` generation is
 
 ## QA and cleanup gates
 
-The [automatic QA sequencer](https://github.com/StrayForest/old_sparky/actions/runs/51294099589/attempts/1)
-confirmed [Public QA](https://github.com/StrayForest/old_sparky/actions/runs/51294177061/attempts/1)
-and [UserQA](https://github.com/StrayForest/old_sparky/actions/runs/51295211934/attempts/1)
-passed on 23 December 2026 UTC.
+The [automatic QA sequencer](https://github.com/StrayForest/old_sparky/actions/runs/51923128184/attempts/1)
+confirmed [Public QA](https://github.com/StrayForest/old_sparky/actions/runs/51923166292/attempts/1)
+and [UserQA](https://github.com/StrayForest/old_sparky/actions/runs/51923700303/attempts/1)
+passed on 26 December 2026 UTC.
 
 ## Production tournament load
 
-The [23 December 2026 UTC run](https://github.com/StrayForest/old_sparky/actions/runs/51298192779/attempts/1)
+The [26 December 2026 UTC run](https://github.com/StrayForest/old_sparky/actions/runs/51925540110/attempts/1)
 of `tournament-lifecycle-10k-v1` completed all 36 phases for 10,000 players
-in 20 tournaments and decided all 1,260 matches. The client made 61,815
+in 20 tournaments and decided all 1,260 matches. The client made 61,752
 HTTPS requests with at most 32 in flight, zero errors and zero retries.
-The 95th percentile of HTTP latency was 319.883 ms. Setup created synthetic
-accounts through SQL. The test covered
-tournament registration through the finals and excluded browser signup.
+The 95th percentile of HTTP latency was 337.515 ms. Setup created synthetic
+accounts through SQL. The test covered tournament registration through
+the finals and excluded browser signup.
 [Cleanup](performance-external-load-safety.md#tournament-lifecycle-host-contract)
 verified zero residual fixture rows and zero remaining cache keys out of
 20,140 checked.

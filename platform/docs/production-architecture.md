@@ -104,10 +104,14 @@ uses the committed match fields and round context from that transaction.
 
 After a match mutation the API refreshes the catalog card. The next
 authorized viewer read builds only the requested bracket summary, full
-bracket or detail projection for that revision. Summary reads omit member
-and profile queries. Each API event loop shares in-flight reads only for
-the same tournament, representation, revision and response type. Waiters
-release their database connection and validate their own copy of the JSON.
+bracket or detail projection for that revision. Cold summary requests select
+ordered match and team columns without loading match or team ORM entities,
+members, report notes or profiles. On private bracket reads an organizer or
+platform admin has independent access, so the handler skips the extra
+participant lookup for those viewers. Each API event loop shares in-flight
+reads only for the same tournament, representation, revision and response
+type. Waiters release their database connection and validate their own copy
+of the JSON.
 Managers bypass this path. A cold build rechecks the PostgreSQL version
 before sharing or caching bytes, and Redis rejects older writes. A concurrent
 score change discards the build for all viewers. Each viewer rechecks session,
@@ -118,6 +122,21 @@ per request. A second interruption uses one uncached,
 read-only PostgreSQL repeatable-read snapshot for authorization and response
 without locking the tournament row or publishing snapshot data. Roster and
 status changes retain their eager projection refresh.
+
+Standalone `GET /api/v1/tournaments/{slug}/bracket?teams_view=summary` negotiates
+gzip after authorization. Identity and gzip share a weak structural ETag
+and send `Cache-Control: private, no-cache` and `Vary: Cookie, Accept-Encoding`
+on both 200 and 304. A matching validator skips graph loading and compression.
+Gzip level 1 applies from 4 KiB, or below that threshold when identity is
+forbidden. The summary carries each team's `captain_id` and aggregate strength.
+Member lists stay empty. The response omits player profiles, invite codes
+and session tokens. Each API process can reuse up to 32 compressed public
+viewer summaries of at most 128 KiB each before compression. Reuse requires
+byte-identical JSON after the current authorized read. Managers and private
+graphs bypass this cache.
+The full roster and workspace paths retain their existing encoding. The
+external tournament lifecycle client requests `Accept-Encoding: identity`,
+so its response byte counts cannot establish a browser's gzip savings.
 
 The public and personal catalog serializers use a compact card DTO rather than
 the detail/workspace DTO. Description, invite, automation and workflow fields

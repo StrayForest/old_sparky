@@ -124,6 +124,15 @@ from apps.platform_api.app.services.media import (
     upload_file_chunks,
     upload_size_hint,
 )
+from apps.platform_api.app.services.bracket_projection import (
+    BracketSummaryMatch,
+    BracketSummaryTeam,
+    load_bracket_summary_rows,
+)
+from apps.platform_api.app.services.bracket_transport import (
+    encoded_bracket_summary,
+    summary_encoding,
+)
 from apps.platform_api.app.services.brackets import (
     advance_revision,
     clear_match_result_and_progression,
@@ -2260,7 +2269,7 @@ async def deadlock_assignment_member_profiles(
 
 
 def serialize_deadlock_bracket_teams(
-    teams: Sequence[TournamentTeam],
+    teams: Sequence[TournamentTeam | BracketSummaryTeam],
     team_members: Sequence[TournamentTeamMember],
     *,
     include_members: bool = True,
@@ -2325,7 +2334,7 @@ def serialize_deadlock_bracket_teams(
 
 
 def serialize_bracket_match_projection(
-    match: TournamentMatch,
+    match: TournamentMatch | BracketSummaryMatch,
     *,
     tournament: Tournament,
     total_rounds: int,
@@ -2902,20 +2911,15 @@ async def build_tournament_bracket_response(
         )
     )
     async def build_uncached() -> TournamentBracketResponse:
-        match_rows = await tournament_matches_in_order(
-            db_session,
-            tournament_id=tournament.id,
-        )
-        team_rows, team_member_rows = await load_tournament_team_state(
-            db_session,
-            tournament_id=tournament.id,
-            include_members=include_team_members,
-        )
-        member_profiles = (
-            await deadlock_assignment_member_profiles(db_session, team_member_rows)
-            if include_team_members
-            else {}
-        )
+        if include_team_members:
+            match_rows = await tournament_matches_in_order(db_session, tournament_id=tournament.id)
+            team_rows, team_member_rows = await load_tournament_team_state(
+                db_session, tournament_id=tournament.id, include_members=True,
+            )
+            member_profiles = await deadlock_assignment_member_profiles(db_session, team_member_rows)
+        else:
+            match_rows, team_rows = await load_bracket_summary_rows(db_session, tournament_id=tournament.id)
+            team_member_rows, member_profiles = [], {}
         teams = serialize_deadlock_bracket_teams(
             team_rows,
             team_member_rows,
@@ -5078,7 +5082,12 @@ async def _render_tournament_bracket(
     # outsider with a cached ETag (including ``If-None-Match: *``) could retain
     # a private bracket body after invite revocation.
     has_participant_record = False
-    if auth_session is not None and tournament.visibility == "invite_only":
+    if (
+        auth_session is not None
+        and tournament.visibility == "invite_only"
+        and auth_session.user.id != tournament.organizer_user_id
+        and not auth_session_has_admin_role(auth_session)
+    ):
         participant_record = await participant_for_user(
             db_session,
             tournament_id=tournament.id,
@@ -5110,6 +5119,12 @@ async def _render_tournament_bracket(
         tournament.bracket_revision,
         teams_view,
     )
+    encoding = "identity"
+    if teams_view == "summary":
+        encoding = summary_encoding(request)
+        # Identity and gzip have the same structural validator but distinct
+        # wire bytes. A conditional request still skips graph construction.
+        etag = f"W/{etag}"
     not_modified = _not_modified(request, etag=etag)
     if not_modified is not None:
         return not_modified
@@ -5122,6 +5137,13 @@ async def _render_tournament_bracket(
         include_team_members=teams_view == "full",
         use_read_model_cache=use_read_model_cache,
     )
+    if encoding != "identity":
+        return encoded_bracket_summary(
+            bracket,
+            encoding=encoding,
+            headers=_conditional_headers(etag),
+            public=tournament.visibility == "public",
+        )
     response.headers.update(_conditional_headers(etag))
     return bracket
 

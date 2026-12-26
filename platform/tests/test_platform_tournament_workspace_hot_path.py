@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gzip
 import json
 import unittest
 from datetime import datetime, timezone
@@ -14,6 +15,7 @@ from starlette.responses import Response
 
 from apps.platform_api.app.api.routes import tournaments as tournament_routes
 from apps.platform_api.app.services import (
+    bracket_transport,
     tournament_workspace_access as workspace_access,
 )
 from tests.platform_async_case import PlatformIsolatedAsyncioTestCase
@@ -23,7 +25,145 @@ class PlatformTournamentWorkspaceHotPathTests(PlatformIsolatedAsyncioTestCase):
     def tearDown(self) -> None:
         tournament_routes._public_workspace_snapshot_cache.clear()
 
-    def test_serialized_model_response_uses_json_payload_and_etag(self) -> None:
+    def _check_summary_encoding(self) -> None:
+        for values, expected in (
+            ([], "identity"),
+            ([""], "identity"),
+            (["br, deflate"], "identity"),
+            (["gzip;q=0, *"], "identity"),
+            (["gzip", "gzip;q=0"], "identity"),
+            (["gzip;q=0.5, identity;q=0.8"], "identity"),
+            (["gzip;q=invalid"], "identity"),
+            (["br, GZip; Q=0.800"], "gzip"),
+            (["*"], "gzip"),
+            (["identity;q=0", "gzip"], "gzip-only"),
+            (["*;q=0, gzip"], "gzip-only"),
+            (["identity;q=0, gzip;q=0"], None),
+            (["*;q=0"], None),
+        ):
+            request = Request({
+                "type": "http",
+                "headers": [(b"accept-encoding", value.encode()) for value in values],
+            })
+            with self.subTest(values=values):
+                if expected is None:
+                    with self.assertRaises(HTTPException) as error:
+                        bracket_transport.summary_encoding(request)
+                    self.assertEqual(error.exception.status_code, 406)
+                else:
+                    self.assertEqual(bracket_transport.summary_encoding(request), expected)
+
+    def _check_summary_compression(self) -> None:
+        cache = bracket_transport._compress_public
+        cache.cache_clear()
+        self.addCleanup(cache.cache_clear)
+        graph = tournament_routes.TournamentBracketResponse(
+            tournament_id="cup", tournament_status="in_progress", status="ready", revision=3,
+        )
+
+        def encode(*, public=True, encoding="gzip"):
+            result = bracket_transport.encoded_bracket_summary(
+                graph, encoding=encoding, public=public, headers={},
+            )
+            self.assertEqual(int(result.headers["content-length"]), len(result.body))
+            if "content-encoding" in result.headers:
+                self.assertEqual(gzip.decompress(result.body), graph.model_dump_json().encode())
+            return result
+
+        self.assertNotIn("content-encoding", encode().headers)
+        self.assertEqual(encode(public=False, encoding="gzip-only").headers["content-encoding"], "gzip")
+        graph.teams = [
+            tournament_routes.TournamentBracketTeamResponse(id=str(i), name=f"Team {i}")
+            for i in range(64)
+        ]
+        self.assertNotIn("content-encoding", encode(encoding="identity").headers)
+        self.assertEqual(encode().headers["content-encoding"], "gzip")
+        encode()
+        graph.revision += 1
+        encode()
+        encode(public=False)
+        graph.can_manage = True
+        encode()
+        graph.can_manage = False
+        graph.teams *= 16
+        encode()
+        self.assertEqual(cache.cache_info().hits, 1)
+        self.assertEqual(cache.cache_info().misses, 2)
+
+    async def _check_manager_summary_projection(self) -> None:
+        tournament = SimpleNamespace(
+            id="cup", status="in_progress", visibility="invite_only", organizer_user_id="owner",
+            updated_at=datetime.now(timezone.utc), bracket_revision=2, match_format="bo3", final_format="bo5",
+        )
+        viewer = SimpleNamespace(user=SimpleNamespace(id="owner"), role_slugs=())
+        session = AsyncMock()
+        session.scalar.return_value = tournament
+        matches = [
+            ("m1", 1, 1, "1", "2", "Team 1", "Team 2", None, "home", 2, 0,
+             None, None, "completed", None),
+            ("m3", 2, 1, "1", None, "Team 1", "Winner R1M2", None, None, None, None,
+             "m1", "m2", "scheduled", None),
+        ]
+        teams = [(str(i), f"Team {i}", f"captain-{i}", i, i / 6) for i in range(1, 33)]
+        session.execute.side_effect = [matches, teams, matches, teams]
+
+        async def read(encoding, validator=None):
+            headers = [(b"accept-encoding", encoding.encode())]
+            if validator:
+                headers.append((b"if-none-match", validator.encode()))
+            response = Response()
+            result = await tournament_routes.get_tournament_bracket(
+                slug="cup", request=Request({"type": "http", "headers": headers}),
+                response=response, auth_session=viewer, db_session=session,
+                teams_view="summary", invite_code=None,
+            )
+            return result, response
+
+        with (
+            patch.object(tournament_routes, "participant_for_user", return_value=None) as membership,
+            patch.object(tournament_routes, "read_model_read_or_build") as shared,
+        ):
+            identity, headers = await read("identity")
+            compressed, _ = await read("gzip, br")
+            self.assertEqual(gzip.decompress(compressed.body), identity.model_dump_json().encode())
+            self.assertTrue(identity.capabilities.can_report_matches)
+            self.assertEqual(identity.teams[0].id, "32")
+            self.assertTrue(all(not team.members for team in identity.teams))
+            self.assertEqual(identity.matches[0].winner_team_id, "1")
+            self.assertEqual(identity.matches[0].score_a, identity.matches[0].home_score)
+            self.assertEqual(identity.matches[1].match_format, "bo5")
+            self.assertEqual(identity.matches[1].home_source_match_id, "m1")
+            self.assertFalse(identity.matches[1].ready)
+            etag = compressed.headers["etag"]
+            self.assertTrue(etag.startswith("W/"))
+            self.assertEqual(headers.headers["etag"], etag)
+            for encoding in ("gzip", "gzip;q=0"):
+                unchanged, _ = await read(encoding, etag.removeprefix("W/"))
+                self.assertEqual(unchanged.status_code, 304)
+                self.assertEqual(unchanged.body, b"")
+                self.assertNotIn("content-encoding", unchanged.headers)
+                for response in (unchanged, compressed, headers):
+                    self.assertEqual(response.headers["etag"], etag)
+                    self.assertEqual(response.headers["vary"], "Cookie, Accept-Encoding")
+                    self.assertEqual(response.headers["cache-control"], "private, no-cache")
+            membership.assert_not_awaited()
+            viewer.user.id = "outsider"
+            for encoding in ("gzip", "*;q=0"):
+                with self.assertRaises(HTTPException) as error:
+                    await read(encoding, etag)
+                self.assertEqual(error.exception.status_code, 403)
+            self.assertEqual(membership.await_count, 2)
+            shared.assert_not_awaited()
+        self.assertEqual(session.execute.await_count, 4)
+        for call in session.execute.await_args_list:
+            statement, params = call.args
+            self.assertEqual(params, {"summary_tournament_id": "cup"})
+            sql = str(statement.compile(dialect=postgresql.dialect()))
+            self.assertIn("tournament_id = %(summary_tournament_id)s", sql)
+            for field in ("report_note", "reported_by_user_id", "source_assignment_run_id", "team_members"):
+                self.assertNotIn(field, sql)
+
+    async def test_serialized_model_response_uses_json_payload_and_etag(self) -> None:
         class Payload(BaseModel):
             value: int
 
@@ -36,6 +176,12 @@ class PlatformTournamentWorkspaceHotPathTests(PlatformIsolatedAsyncioTestCase):
         self.assertEqual(response.headers["content-type"], "application/json")
         self.assertEqual(response.headers["etag"], '"revision"')
         self.assertEqual(response.body, b'{"value":7}')
+        with self.subTest("summary encoding preferences"):
+            self._check_summary_encoding()
+        with self.subTest("compression of identical public viewer bytes"):
+            self._check_summary_compression()
+        with self.subTest("manager graph and private conditional access"):
+            await self._check_manager_summary_projection()
 
     async def test_single_tournament_count_statement_uses_correlated_counts(self) -> None:
         statement = tournament_routes.tournament_with_counts_stmt()

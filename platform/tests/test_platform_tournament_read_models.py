@@ -327,7 +327,7 @@ class TournamentReadModelTests(PlatformIsolatedAsyncioTestCase):
                 await asyncio.gather(*(event.wait() for event in waiting))
             elif session.connection.await_count == 1:
                 await retry_waiting.wait()
-            return []
+            return [], []
 
         async def authenticate(request, session):
             if session.connection.await_count == 2:
@@ -342,8 +342,7 @@ class TournamentReadModelTests(PlatformIsolatedAsyncioTestCase):
         with (
             patch.object(workspace_access, "check_invite_rate_limit") as charge,
             patch.object(tournament_routes, "get_optional_authenticated_session", side_effect=authenticate),
-            patch.object(tournament_routes, "tournament_matches_in_order", side_effect=build) as matches,
-            patch.object(tournament_routes, "load_tournament_team_state", return_value=([], [])),
+            patch.object(tournament_routes, "load_bracket_summary_rows", side_effect=build) as matches,
             patch.object(read_models, "redis_client", return_value=_FakeRedis(store)) as redis,
             patch.object(read_models, "_current_version", side_effect=[version(fresh), version(final)]),
         ):
@@ -353,7 +352,7 @@ class TournamentReadModelTests(PlatformIsolatedAsyncioTestCase):
         for index in (0, 1):
             self.assertEqual(results[index].revision, final.bracket_revision)
             self.assertFalse(results[index].can_manage)
-            self.assertEqual(responses[index].headers["etag"], etag(final))
+            self.assertEqual(responses[index].headers["etag"], f"W/{etag(final)}")
         self.assertIsInstance(results[2], HTTPException)
         self.assertEqual(results[2].status_code, 403)
         self.assertNotIn("etag", responses[2].headers)
@@ -500,6 +499,7 @@ class TournamentReadModelTests(PlatformIsolatedAsyncioTestCase):
             patch.object(read_models, "redis_client", return_value=_FakeRedis(store)),
             patch.object(tournament_routes, "load_tournament_team_state", team_loader),
             patch.object(tournament_routes, "tournament_matches_in_order", match_loader),
+            patch.object(tournament_routes, "load_bracket_summary_rows", return_value=([], [])) as summary,
             patch.object(tournament_routes, "deadlock_assignment_member_profiles", profile_loader),
         ):
             cold = await viewer(invite=True)
@@ -509,21 +509,20 @@ class TournamentReadModelTests(PlatformIsolatedAsyncioTestCase):
             with self.assertRaises(HTTPException) as denied:
                 await viewer(invite=False)
             self.assertEqual(denied.exception.status_code, 403)
-            team_loader.assert_awaited_once_with(
-                session, tournament_id=tournament.id, include_members=False,
-            )
-            match_loader.assert_awaited_once()
+            summary.assert_awaited_once_with(session, tournament_id=tournament.id)
             session.execute.assert_awaited_once()
             managed = await tournament_routes.build_tournament_bracket_response(
                 session, tournament=tournament, auth_session=manager,
                 has_participant_record=False, include_team_members=False,
             )
             self.assertTrue(managed.can_manage)
-            self.assertEqual(match_loader.await_count, 2)
+            self.assertEqual(summary.await_count, 2)
             self.assertFalse((await viewer(invite=True)).can_manage)
             tournament.bracket_revision += 1
             self.assertEqual((await viewer(invite=True)).revision, 5)
-            self.assertEqual(match_loader.await_count, 3)
+            self.assertEqual(summary.await_count, 3)
+            team_loader.assert_not_awaited()
+            match_loader.assert_not_awaited()
             profile_loader.assert_not_awaited()
 
 
