@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import unittest
 from collections import Counter
@@ -12,7 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
-from sqlalchemy import ARRAY, Select, any_, delete, event, func, select, true, update
+from sqlalchemy import Select, delete, event, exists, func, select, update
 from sqlalchemy.exc import IntegrityError
 
 from apps.platform_api.app.api.routes.tournaments import (
@@ -54,79 +55,109 @@ from python_packages.platform_infra.models import (
 from tests.platform_async_case import PlatformIsolatedAsyncioTestCase
 
 
-def _selection_queries(arm, tournament_id, round_id):
-    vote = TournamentDeadlockReadyVote.__table__
-    participant = TournamentParticipant.__table__
-    user, game, profile = User.__table__, DeadlockProfile.__table__, PlayerProfile.__table__
-    yes = select(vote.c.user_id).where(vote.c.round_id == round_id, vote.c.choice == "yes")
-    participants = select(participant.c.user_id).where(
-        participant.c.tournament_id == tournament_id,
-        participant.c.status.not_in(tournament_workflow.INACTIVE_PARTICIPANT_STATUSES),
-    )
-    if arm == "keyed":
-        uid = vote.c.user_id
-        # A scalar check uses the complete (tournament_id, user_id) unique key.
-        membership = participants.with_only_columns(participant.c.id).where(
-            participant.c.user_id == uid
-        ).correlate(vote)
-
-        def lookup(statement, key):
-            return statement.where(key == uid).correlate(vote).limit(1).lateral()
-
-        user = lookup(
-            select(user.c.display_name).where(user.c.tournament_banned_at.is_(None)), user.c.id
+# Reference queries from 95553c96, used only in the comparison arm.
+def _original_available_players(tournament_id: str, source_ready_round_id: int) -> Select:
+    return (
+        select(
+            TournamentDeadlockReadyVote.user_id.label("user_id"),
+            func.coalesce(PlayerProfile.display_name, User.display_name).label("username"),
+            DeadlockProfile.rank,
+            DeadlockProfile.subrank,
+            DeadlockProfile.playtime,
+            DeadlockProfile.pool,
+            DeadlockProfile.roles,
         )
-        game = lookup(select(
-            game.c.rank, game.c.subrank, game.c.playtime, game.c.pool, game.c.roles,
-            game.c.captain_priority,
-        ), game.c.user_id)
-        profile = lookup(select(profile.c.display_name, profile.c.captain_team_name), profile.c.user_id)
-        ready = yes.select_from(vote.join(user, true())).where(membership.scalar_subquery().is_not(None))
-        eligible = ready.join(game, true()).outerjoin(profile, true())
-    else:
-        uid = user.c.id
-        # Construct the two tournament-local sets once per statement.
-        ids = func.array(yes.intersect(participants).scalar_subquery(), type_=ARRAY(uid.type))
-        ready = select(uid.label("user_id")).where(
-            user.c.tournament_banned_at.is_(None), uid == any_(ids)
+        .select_from(TournamentDeadlockReadyVote)
+        .join(User, User.id == TournamentDeadlockReadyVote.user_id)
+        .outerjoin(PlayerProfile, PlayerProfile.user_id == TournamentDeadlockReadyVote.user_id)
+        .join(DeadlockProfile, DeadlockProfile.user_id == TournamentDeadlockReadyVote.user_id)
+        .join(
+            TournamentParticipant,
+            (TournamentParticipant.tournament_id == tournament_id)
+            & (TournamentParticipant.user_id == TournamentDeadlockReadyVote.user_id),
         )
-        eligible = ready.join(game, game.c.user_id == uid).outerjoin(profile, profile.c.user_id == uid)
-
-    active = select(PlayerTournamentCommitment.id).where(
-        PlayerTournamentCommitment.user_id == uid,
-        PlayerTournamentCommitment.released_at.is_(None),
+        .where(
+            TournamentDeadlockReadyVote.round_id == source_ready_round_id,
+            TournamentDeadlockReadyVote.choice == "yes",
+            TournamentParticipant.status.not_in(tournament_workflow.INACTIVE_PARTICIPANT_STATUSES),
+            User.tournament_banned_at.is_(None),
+            ~exists(
+                select(1).where(
+                    PlayerTournamentCommitment.user_id == TournamentDeadlockReadyVote.user_id,
+                    PlayerTournamentCommitment.released_at.is_(None),
+                )
+            ),
+        )
     )
-    eligible = eligible.with_only_columns(
-        uid.label("user_id"), func.coalesce(profile.c.display_name, user.c.display_name).label("username"),
-        game.c.rank, game.c.subrank, game.c.playtime, game.c.pool, game.c.roles,
-        game.c.captain_priority, profile.c.captain_team_name,
-    ).where(active.scalar_subquery().is_(None))
-    return ready.order_by(uid), eligible.order_by(uid)
+
+
+async def _original_ready_ids(
+    db_session,
+    *,
+    tournament_id: str,
+    round_id: int,
+) -> tuple[str, ...]:
+    user_ids = (
+        await db_session.scalars(
+            select(TournamentDeadlockReadyVote.user_id)
+            .join(User, User.id == TournamentDeadlockReadyVote.user_id)
+            .join(
+                TournamentParticipant,
+                (TournamentParticipant.tournament_id == tournament_id)
+                & (TournamentParticipant.user_id == TournamentDeadlockReadyVote.user_id),
+            )
+            .where(
+                TournamentDeadlockReadyVote.round_id == round_id,
+                TournamentDeadlockReadyVote.choice == "yes",
+                TournamentParticipant.status.not_in(tournament_workflow.INACTIVE_PARTICIPANT_STATUSES),
+                User.tournament_banned_at.is_(None),
+            )
+            .order_by(TournamentDeadlockReadyVote.user_id.asc())
+        )
+    ).all()
+    return tuple(str(user_id) for user_id in user_ids)
 
 
 @contextmanager
-def _selection_variant(session, arm, run):
-    if arm == "current":
+def _selection_variant(arm):
+    if arm == "hybrid":
         yield
         return
-    queries = _selection_queries(arm, run.tournament_id, run.source_ready_round_id)
-    pending = {tuple(q.selected_columns.keys()): q for q in queries}
-    original = session.execute
-
-    async def execute(statement, *args, **kwargs):
-        # Substitute the complete projection, after the workflow appends
-        # captain data. Keep the two statement boundaries around FOR UPDATE.
-        if isinstance(statement, Select):
-            columns = statement.selected_columns
-            keys = tuple(columns.keys())
-            if keys in pending and columns[0].shares_lineage(TournamentDeadlockReadyVote.__table__.c.user_id):
-                statement = pending.pop(keys)
-        return await original(statement, *args, **kwargs)
-
-    with patch.object(session, "execute", execute):
+    with (
+        patch.object(tournament_workflow, "_available_assignment_players", _original_available_players),
+        patch.object(tournament_workflow, "deadlock_ready_user_ids_for_round", _original_ready_ids),
+    ):
         yield
-    if pending:
-        raise AssertionError("The workflow did not execute both candidate selections")
+
+
+@contextmanager
+def _observe_pauses():
+    # Both tasks share the loop. A pause can overlap both measurements.
+    loop = asyncio.get_running_loop()
+    metrics = {"gc_ms": 0.0, "max_loop_lag_ms": 0.0}
+    started = 0.0
+
+    def observe_gc(phase, _info):
+        nonlocal started
+        if phase == "start":
+            started = perf_counter()
+        elif started:
+            metrics["gc_ms"] += (perf_counter() - started) * 1000
+            started = 0.0
+
+    def tick():
+        nonlocal timer
+        lag = (loop.time() - timer.when()) * 1000
+        metrics["max_loop_lag_ms"] = max(metrics["max_loop_lag_ms"], lag)
+        timer = loop.call_later(0.01, tick)
+
+    timer = loop.call_later(0.01, tick)
+    gc.callbacks.append(observe_gc)
+    try:
+        yield metrics
+    finally:
+        gc.callbacks.remove(observe_gc)
+        timer.cancel()
 
 
 def _lock_sql_role(statement):
@@ -618,36 +649,50 @@ class PlatformTournamentTeamMaterializationTests(PlatformIsolatedAsyncioTestCase
             self.assertTrue(set(by_id) == set(ready) - {users[5], users[7]})
             self.assertEqual(by_id[users[6]]["username"], "Team player 6")
             self.assertIsNone(by_id[users[6]]["captain_team_name"])
-            for arm in ("keyed", "intersect"):
-                ids, profiles = _selection_queries(arm, tournament_id, round_id)
-                self.assertTrue(tuple(await session.scalars(ids)) == ready, arm)
-                self.assertTrue((await session.execute(profiles)).mappings().all() == players, arm)
+            original_ids = await _original_ready_ids(session, tournament_id=tournament_id, round_id=round_id)
+            original = _original_available_players(tournament_id, round_id).add_columns(
+                DeadlockProfile.captain_priority, PlayerProfile.captain_team_name
+            ).order_by(User.id)
+            self.assertTrue(ready == original_ids)
+            self.assertTrue(players == (await session.execute(original)).mappings().all())
+            for excluded in ([], [users[0], users[6]]):
+                direct = await tournament_workflow.deadlock_ready_player_rows_for_assignment(
+                    session, tournament_id=tournament_id, source_ready_round_id=round_id,
+                    exclude_user_ids=excluded,
+                )
+                expected = {
+                    uid: {k: v for k, v in row.items() if k not in {"captain_priority", "captain_team_name"}}
+                    for uid, row in by_id.items() if uid not in excluded
+                }
+                self.assertEqual(len(direct), len(expected))
+                self.assertTrue({row["user_id"]: row for row in direct} == expected)
             await session.rollback()
 
     async def _compare_concurrent_locks(self):
         fixtures = [await self._published_wave(key) for key in ("a", "b")]
-        order = ("current", "keyed", "intersect")
+        order = ("original", "hybrid")
         probes = {arm: {} for arm in order}
-        # Warm each implementation, then rotate first/middle/last positions.
+        # Warm each implementation, then alternate AB/BA for four cycles.
         # Both sessions roll back to the exact same published rows each time.
         async with asyncio.timeout(90):
             await self._check_selection_parity(fixtures)
-            for cycle in range(-1, 3):
-                for arm in order[cycle:] + order[:cycle]:
+            for cycle in range(-1, 4):
+                for arm in (order if cycle % 2 == 0 else order[::-1]):
                     barrier = asyncio.Barrier(2)
-                    async with asyncio.TaskGroup() as group:
-                        pair = [
-                            group.create_task(self._measure_handoff(
-                                arm, fixture, barrier, probes[arm] if cycle == 0 and index == 0 else None
-                            ))
-                            for index, fixture in enumerate(fixtures)
-                        ]
+                    with _selection_variant(arm):
+                        async with asyncio.TaskGroup() as group:
+                            pair = [
+                                group.create_task(self._measure_handoff(
+                                    fixture, barrier, probes[arm] if cycle == 0 and index == 0 else None
+                                ))
+                                for index, fixture in enumerate(fixtures)
+                            ]
                     if cycle >= 0:
                         print(f"roster_lock {arm} {cycle}", json.dumps([task.result() for task in pair]))
             for arm in order:
                 await _probe_lock_sql(arm, probes[arm])
 
-    async def _measure_handoff(self, arm, fixture, barrier, probes):
+    async def _measure_handoff(self, fixture, barrier, probes):
         tournament_id, run_id, users, expected = fixture
         now = datetime.now(UTC)
         async with session_factory()() as session:
@@ -655,9 +700,9 @@ class PlatformTournamentTeamMaterializationTests(PlatformIsolatedAsyncioTestCase
             run = await session.get(TournamentDeadlockAssignmentRun, run_id)
             self.assertEqual((run.status, tournament.bracket_revision), ("published", 0))
             generation = tournament.profile_access_generation
-            with _selection_variant(session, arm, run):
-                await barrier.wait()
-                async with _measure_lock(session, probes) as timings:
+            await barrier.wait()
+            async with _measure_lock(session, probes) as timings:
+                with _observe_pauses() as pauses:
                     start = perf_counter()
                     outcome = await finalize_deadlock_assignment_with_commitments(
                         session, tournament=tournament, run_row=run, actor_user_id=users[0], now=now
@@ -691,6 +736,7 @@ class PlatformTournamentTeamMaterializationTests(PlatformIsolatedAsyncioTestCase
         longest, maximum = max(timings, key=lambda row: row[1])
         return {
             "wall_ms": round(wall, 3), "sql_ms": round(totals.total(), 3), "count": len(timings),
+            **{name: round(ms, 3) for name, ms in pauses.items()},
             "longest": longest, "longest_ms": round(maximum, 3),
             "role_ms": {k: round(v, 3) for k, v in totals.items()},
         }
