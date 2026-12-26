@@ -64,9 +64,9 @@ still match their pre-transaction bindings. After pointer activation,
 `nginx-pending` staging verifies the same immutable receipt bindings and the
 post-switch current/previous pair before it writes a candidate-stage receipt.
 Candidate code stays behind the closed gate through final service configuration
-and private host proof. Before opening,
-schema-2 host proof binds a schema-1 ordered 33-check
-pre-open smoke receipt and rendered readiness policy. Checks cover identity,
+and private host proof. Before opening, the gate verifies the [schema-3 host proof](deployment-runbook.md#smoke)
+against the staged `candidate_unit_config_policy` and final systemd configuration digest.
+The proof binds the embedded schema-1 pre-open smoke receipt by SHA-256, including its 33 ordered checks and rendered readiness policy digest. Checks cover identity,
 services, DB `SELECT 1`, private TLS API/web, headers and CSP. C validates one
 exact 18-directive readiness block and changes only `satisfy any` to
 `satisfy all` in candidate bytes. The gate requires that exact tuple, rejects

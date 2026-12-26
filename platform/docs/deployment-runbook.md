@@ -570,7 +570,8 @@ Draft publication and public convergence are separate checks: a successful Worke
 
 ## Smoke
 
-Require a schema-2 host proof and schema-1 pre-open receipt with 33 ordered true checks for identity/settings, DB `SELECT 1`, private-TLS API/web, headers/CSP and closed-gate state.
+For the current stage, require a schema-3 host proof (`.candidate-host-gate.json`). Match `candidate_unit_config_policy` to the stage and revalidate `candidate_unit_config_sha256` against the final systemd configuration. The public gate receipt (`.release-public-gate.json`) uses schema 2.
+Verify the embedded schema-1 `preopen_deploy_smoke` receipt against `preopen_deploy_smoke_sha256`. Require all 33 check IDs in order and every check true for identity, settings, services, DB `SELECT 1`, private TLS API and web probes, headers and CSP. Verify `maintenance_all_routes_closed` and `public_candidate_unreachable` in the outer host proof.
 Bind `https://old-sparky.com:8443` to `127.0.0.1`, its certificate and readiness digest. Read requested systemd fields with `show --all`; missing fields fail closed.
 Match `PLATFORM_ENV_FILE`, `PLATFORM_SHARED_DIR` and `PLATFORM_RUNTIME_SERVICE` in unit/process env (web also `NODE_ENV=production`); allow no env-file directives/drop-ins. API/worker cwd must be candidate root and web cwd candidate `.next/standalone/server.js`'s directory. Any `DropInPaths` is drift: abort; correct only with unchanged effective `MemoryMax=1G` before/after.
 The renderer accepts one exact 18-directive source block and changes only `satisfy any` to `satisfy all`; the gate rejects extras/server-level `auth_request`, leaves source vhost bytes unchanged, and binds API live/ready/fixed-root, bounded web/static, worker readiness, final config and timers in the receipt.

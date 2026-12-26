@@ -12,18 +12,18 @@ you need to verify the recorded observations.
 
 | State | Observed on (UTC) | Source SHA | Exact reference | Result |
 | --- | --- | --- | --- | --- |
-| Observed dev head | 2026-12-26 | `29bc4da7801b8fa2cdd3efee2bbef92bc18309ce` | `refs/heads/dev` | `observed` |
-| Installed release | 2026-12-26 | `29bc4da7801b8fa2cdd3efee2bbef92bc18309ce` | `gha-51948424774-1-29bc4da7801b` | `opened_release_verified` |
-| Production deploy | 2026-12-26 | `29bc4da7801b8fa2cdd3efee2bbef92bc18309ce` | `51948424774/1` | `success/success` |
-| Automatic post-deploy LiveQA | 2026-12-26 | `29bc4da7801b8fa2cdd3efee2bbef92bc18309ce` | `51948424774/1 + 51949779057/1` | `failure` |
+| Observed dev head | 2026-12-26 | `3ac56e9ba5555a54e1e24342d12e514900f13653` | `refs/heads/dev` | `observed` |
+| Installed release | 2026-12-26 | `3ac56e9ba5555a54e1e24342d12e514900f13653` | `gha-51985195322-1-3ac56e9ba555` | `opened_release_verified` |
+| Production deploy | 2026-12-26 | `3ac56e9ba5555a54e1e24342d12e514900f13653` | `51985195322/1` | `success/success` |
+| Automatic post-deploy LiveQA | 2026-12-26 | `3ac56e9ba5555a54e1e24342d12e514900f13653` | `51985195322/1 + 51986985149/1` | `success` |
 
-[PR #425](https://github.com/StrayForest/old_sparky/pull/425) passed
-[PR checks](https://github.com/StrayForest/old_sparky/actions/runs/51944819871/attempts/1).
-The [dev build](https://github.com/StrayForest/old_sparky/actions/runs/51946631279/attempts/1),
-[backup probe](https://github.com/StrayForest/old_sparky/actions/runs/51948229959/attempts/1)
-and [deployment](https://github.com/StrayForest/old_sparky/actions/runs/51948424774/attempts/1)
+The installed release includes [PR #426](https://github.com/StrayForest/old_sparky/pull/426),
+[PR #427](https://github.com/StrayForest/old_sparky/pull/427) and migration
+`20261226_0059`. The [dev security and build checks](https://github.com/StrayForest/old_sparky/actions/runs/51983379643/attempts/1),
+[backup](https://github.com/StrayForest/old_sparky/actions/runs/51984975811/attempts/1)
+and [deployment](https://github.com/StrayForest/old_sparky/actions/runs/51985195322/attempts/1)
 passed. The table records the workflow and `Deploy production` job conclusions
-in that order. The previous release was `gha-51921532477-1-0ee6b7c1fef9`.
+in that order. The previous release was `gha-51948424774-1-29bc4da7801b`.
 
 The installed `production-host-tools-v5` generation is
 `4114b9641dc9dc285d496c1b00e916a42cb1805e`. All 45 members verified. See the
@@ -31,22 +31,22 @@ The installed `production-host-tools-v5` generation is
 
 ## QA and cleanup gates
 
-The [automatic sequencer](https://github.com/StrayForest/old_sparky/actions/runs/51949779057/attempts/1)
-failed. [Public QA](https://github.com/StrayForest/old_sparky/actions/runs/51949812232/attempts/1)
-passed and [UserQA](https://github.com/StrayForest/old_sparky/actions/runs/51950356614/attempts/1)
-had one Playwright failure. Its cause is unverified.
-Separate [Public QA](https://github.com/StrayForest/old_sparky/actions/runs/51951251729/attempts/1)
-and [UserQA](https://github.com/StrayForest/old_sparky/actions/runs/51951901810/attempts/1)
-runs on the same source passed with verified cleanup. The automatic result
-remains failed.
+The [automatic sequencer](https://github.com/StrayForest/old_sparky/actions/runs/51986985149/attempts/1),
+[Public QA](https://github.com/StrayForest/old_sparky/actions/runs/51987023793/attempts/1)
+and [UserQA](https://github.com/StrayForest/old_sparky/actions/runs/51987626638/attempts/1)
+all passed on the installed source.
 
 ## Production tournament load
 
-The [26 December 2026 UTC run](https://github.com/StrayForest/old_sparky/actions/runs/51953712249/attempts/1)
-of `tournament-lifecycle-10k-v1` passed on the installed source with
-20 tournaments of 500 players each.
+The [26 December 2026 UTC run](https://github.com/StrayForest/old_sparky/actions/runs/51989735364/attempts/1)
+of `tournament-lifecycle-10k-v1` passed with 10,000 players in 20 tournaments,
+61,751 HTTP requests and zero errors.
 [Cleanup](performance-external-load-safety.md#tournament-lifecycle-host-contract)
-completed at 13:59:48 UTC.
+passed. Compared with the [previous run](https://github.com/StrayForest/old_sparky/actions/runs/51953712249/attempts/1),
+client p95 latency rose from 271.49 to 349.81 ms overall and from 7,731.19
+to 10,335.79 ms for `assignment_lock`. Nginx p95 for the first profile read
+(`teammate_profile`) rose from 75 to 132 ms. These two runs do not establish
+the cause.
 
 Capacity at 70 Ready Check votes per second remains unverified.
 The [higher-rate run](https://github.com/StrayForest/old_sparky/actions/runs/51131449106/attempts/1)
