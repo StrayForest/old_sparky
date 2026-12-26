@@ -55,6 +55,16 @@
   changes appear after a manual page reload, and explicit bracket mutations may
   refetch their authoritative response. Redis remains available to unrelated
   platform services. See [the timing and bracket boundary ADR](adr/ready-check-and-bracket-boundary.md).
+- On the first lock of a published Deadlock roster, the service locks the
+  tournament, assignment run and finalized captain round in that order. For
+  normal tournaments, PostgreSQL intersects the round's yes voters with the
+  tournament's active participants. The service excludes banned users and
+  locks the remaining user rows in ascending ID order. After any wait, one
+  fresh statement recomputes that intersection and ban check, requires a
+  Deadlock profile, includes optional player profile data and excludes active
+  commitments. Captain selection and assignment freshness share this snapshot.
+  The service then locks captain entries, teams and member slots before
+  activating commitments and seeding the bracket in the same transaction.
 - Public media rendering is one-way `R2 -> CDN -> browser`; the API does not proxy media object bytes or fall back to local-disk reads.
 
 ## Request and data flow
