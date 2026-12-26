@@ -342,6 +342,7 @@ async def materialize_assignment_run_teams(
 
     parsed_teams = _parse_snapshot_teams(run_row)
 
+    replace_existing = True
     if reuse_published and run_row.status == "published":
         matching = await _lock_matching_published_teams(
             db_session, run_row=run_row, parsed_teams=parsed_teams
@@ -356,15 +357,18 @@ async def materialize_assignment_run_teams(
             .order_by(TournamentTeam.id.asc())
             .with_for_update()
         )
-        locked_team_ids.all()
-    await db_session.execute(
-        delete(TournamentTeamMember).where(
-            TournamentTeamMember.tournament_id == tournament.id
+        # A first publish has nothing to replace. The composite member FK
+        # prevents orphan slots and the tournament lock serializes publishers.
+        replace_existing = bool(locked_team_ids.all())
+    if replace_existing:
+        await db_session.execute(
+            delete(TournamentTeamMember).where(
+                TournamentTeamMember.tournament_id == tournament.id
+            )
         )
-    )
-    await db_session.execute(
-        delete(TournamentTeam).where(TournamentTeam.tournament_id == tournament.id)
-    )
+        await db_session.execute(
+            delete(TournamentTeam).where(TournamentTeam.tournament_id == tournament.id)
+        )
 
     team_rows = tuple(
         TournamentTeam(

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from sqlalchemy import or_, select
@@ -47,6 +48,10 @@ async def locked_team_snapshots(
             .order_by(TournamentTeam.team_key.asc(), TournamentTeam.id.asc())
         )
     ).all()
+    return _team_snapshots(rows)
+
+
+def _team_snapshots(rows: Sequence[TournamentTeam]) -> tuple[BracketTeamSnapshot, ...]:
     return tuple(
         BracketTeamSnapshot(
             team_id=str(team.team_key),
@@ -79,6 +84,7 @@ async def lock_tournament_for_bracket(
         select(Tournament)
         .where(Tournament.id == tournament_id)
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if tournament is None:
         raise TournamentWorkflowError("Tournament no longer exists.")
@@ -107,6 +113,7 @@ async def create_full_bracket_graph(
     *,
     tournament: Tournament,
     locked_run: TournamentDeadlockAssignmentRun,
+    materialized_teams: tuple[TournamentTeam, ...] | None = None,
 ) -> tuple[list[TournamentMatch], list[TournamentMatch]]:
     """Ensure the complete opening-to-final bracket graph exists.
 
@@ -117,11 +124,23 @@ async def create_full_bracket_graph(
     returned without changing ``bracket_revision``; only an empty graph on a
     zero-revision tournament is allowed to create rows and advance revision.
     """
-    locked_teams = await locked_team_snapshots(
-        db_session,
-        tournament_id=tournament.id,
-        source_assignment_run_id=locked_run.id,
-    )
+    if materialized_teams is None:
+        locked_teams = await locked_team_snapshots(
+            db_session,
+            tournament_id=tournament.id,
+            source_assignment_run_id=locked_run.id,
+        )
+    else:
+        # The first lock just verified or flushed these rows under the same
+        # tournament lock. Recovery continues to read the persisted roster.
+        if any(
+            team.tournament_id != tournament.id or team.source_assignment_run_id != locked_run.id
+            for team in materialized_teams
+        ):
+            raise TournamentWorkflowError("The materialized teams do not match the locked run.")
+        locked_teams = _team_snapshots(
+            sorted(materialized_teams, key=lambda team: (team.team_key, team.id))
+        )
     if not locked_teams:
         raise TournamentWorkflowError(
             "The locked roster has no materialized tournament teams."

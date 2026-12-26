@@ -57,6 +57,16 @@ const moscowScheduleFormatter = new Intl.DateTimeFormat("ru-RU", {
   timeZone: "Europe/Moscow",
 });
 
+const scheduleInputFormatter = new Intl.DateTimeFormat("en-CA", {
+  day: "2-digit",
+  hour: "2-digit",
+  hour12: false,
+  minute: "2-digit",
+  month: "2-digit",
+  timeZone: "Europe/Moscow",
+  year: "numeric",
+});
+
 type PanState = {
   pointerId: number;
   x: number;
@@ -309,17 +319,7 @@ export function BracketBoard({
   );
 }
 
-function MatchCard({
-  bracket,
-  busy,
-  canReportMatches,
-  canScheduleMatches,
-  layoutIndex,
-  match,
-  mutate,
-  slug,
-  t,
-}: {
+type MatchCardProps = {
   bracket: Bracket;
   busy: boolean;
   canReportMatches: boolean;
@@ -329,94 +329,14 @@ function MatchCard({
   mutate: (path: string, init: RequestInit) => Promise<boolean>;
   slug: string;
   t: (key: string, params?: Record<string, string | number | null | undefined>) => string;
-}) {
-  const [score, setScore] = useState<ScoreDraft>({
-    home: match.scoreA === null ? "" : String(match.scoreA),
-    away: match.scoreB === null ? "" : String(match.scoreB),
-  });
-  const [schedule, setSchedule] = useState<ScheduleDraft>(() => scheduleDraftFromIso(match.scheduledAt));
-  const scheduleEditedRef = useRef(false);
-  const scheduleMatchIdRef = useRef(match.id);
+};
 
-  useEffect(() => {
-    setScore({
-      home: match.scoreA === null ? "" : String(match.scoreA),
-      away: match.scoreB === null ? "" : String(match.scoreB),
-    });
-  }, [match.scoreA, match.scoreB, match.id]);
-
-  useEffect(() => {
-    if (scheduleMatchIdRef.current !== match.id) {
-      scheduleMatchIdRef.current = match.id;
-      scheduleEditedRef.current = false;
-    }
-    const serverSchedule = scheduleDraftFromIso(match.scheduledAt);
-    setSchedule((current) => {
-      const currentIso = scheduleDraftToIso(current);
-      const matchesServerSchedule = Boolean(
-        currentIso
-        && match.scheduledAt
-        && Date.parse(currentIso) === Date.parse(match.scheduledAt)
-      );
-      if (matchesServerSchedule) {
-        scheduleEditedRef.current = false;
-        return serverSchedule;
-      }
-      if (scheduleEditedRef.current) {
-        return current;
-      }
-      return serverSchedule;
-    });
-  }, [match.id, match.scheduledAt]);
-
+function MatchCard(props: MatchCardProps) {
+  const { bracket, canReportMatches, canScheduleMatches, layoutIndex, match } = props;
   const slots = [
     { teamId: match.teamAId, label: match.homeLabel },
     { teamId: match.teamBId, label: match.awayLabel },
   ];
-  const reportStatusAllowed = match.status === "scheduled" || match.status === "live";
-  const scoreValid = scoreMatchesFormat(score, match.matchFormat);
-  const scheduleBounds = matchScheduleBounds(bracket.matches, match);
-  const scheduleIso = scheduleDraftToIso(schedule);
-  const scheduleChanged = Boolean(
-    scheduleIso
-    && (!match.scheduledAt || Date.parse(scheduleIso) !== Date.parse(match.scheduledAt))
-  );
-  const scheduleValid = Boolean(
-    scheduleIso
-    && scheduleIso >= scheduleBounds.min
-    && (!scheduleBounds.max || scheduleIso <= scheduleBounds.max)
-  );
-
-  const report = async () => {
-    if (!canReportMatches || !scoreValid) {
-      return;
-    }
-    await mutate(`/tournaments/${slug}/matches/${match.id}/report`, {
-      method: "POST",
-      body: JSON.stringify({
-        home_score: Number(score.home),
-        away_score: Number(score.away),
-        expected_revision: bracket.revision,
-      }),
-    });
-  };
-
-  const saveSchedule = async () => {
-    if (!canScheduleMatches || !scheduleIso || !scheduleValid) {
-      return;
-    }
-    await mutate(`/tournaments/${slug}/matches/${match.id}/schedule`, {
-      method: "PATCH",
-      body: JSON.stringify({
-        scheduled_at: scheduleIso,
-        expected_revision: bracket.revision,
-      }),
-    });
-  };
-
-  const selectedDate = schedule.date;
-  const minDraft = scheduleDraftFromIso(scheduleBounds.min);
-  const maxDraft = scheduleBounds.max ? scheduleDraftFromIso(scheduleBounds.max) : null;
 
   return (
     <article
@@ -426,43 +346,7 @@ function MatchCard({
     >
       <div className="match-schedule">
         {canScheduleMatches ? (
-          <div className="match-schedule-controls">
-            <input
-              aria-label={`${t("bracket.matchDate")} ${match.roundNumber}-${match.matchOrder}`}
-              disabled={busy}
-              max={maxDraft?.date}
-              min={minDraft.date}
-              onInput={(event) => {
-                const date = event.currentTarget.value;
-                scheduleEditedRef.current = true;
-                setSchedule((current) => ({ ...current, date }));
-              }}
-              type="date"
-              value={schedule.date}
-            />
-            <input
-              aria-label={`${t("bracket.matchTime")} ${match.roundNumber}-${match.matchOrder}`}
-              disabled={busy}
-              max={maxDraft && selectedDate === maxDraft.date ? maxDraft.time : undefined}
-              min={selectedDate === minDraft.date ? minDraft.time : undefined}
-              onInput={(event) => {
-                const time = event.currentTarget.value;
-                scheduleEditedRef.current = true;
-                setSchedule((current) => ({ ...current, time }));
-              }}
-              step="600"
-              type="time"
-              value={schedule.time}
-            />
-            <button
-              aria-label={t("bracket.saveSchedule")}
-              disabled={busy || !scheduleValid || !scheduleChanged}
-              onClick={() => void saveSchedule()}
-              type="button"
-            >
-              ОК
-            </button>
-          </div>
+          <MatchScheduleControls {...props} />
         ) : match.scheduledAt ? (
           <time dateTime={match.scheduledAt}>{formatMatchSchedule(match.scheduledAt)}</time>
         ) : null}
@@ -489,44 +373,176 @@ function MatchCard({
         })}
       </div>
 
-      {canReportMatches ? (
-        <div className="match-controls">
-          <div className="match-score-controls">
-            <input
-              aria-label={t("tournament.homeScore")}
-              disabled={busy || !match.ready || !reportStatusAllowed}
-              max="99"
-              min="0"
-              onChange={(event) => setScore((current) => ({ ...current, home: event.target.value }))}
-              type="number"
-              value={score.home}
-            />
-            <span>:</span>
-            <input
-              aria-label={t("tournament.awayScore")}
-              disabled={busy || !match.ready || !reportStatusAllowed}
-              max="99"
-              min="0"
-              onChange={(event) => setScore((current) => ({ ...current, away: event.target.value }))}
-              type="number"
-              value={score.away}
-            />
-            <button
-              type="button"
-              disabled={
-                busy
-                || !match.ready
-                || !reportStatusAllowed
-                || !scoreValid
-              }
-              onClick={() => void report()}
-            >
-              {t("bracket.report")}
-            </button>
-          </div>
-        </div>
-      ) : null}
+      {canReportMatches ? <MatchScoreControls {...props} /> : null}
     </article>
+  );
+}
+
+function MatchScheduleControls({ bracket, busy, canScheduleMatches, match, mutate, slug, t }: MatchCardProps) {
+  const [schedule, setSchedule] = useState<ScheduleDraft>(() => scheduleDraftFromIso(match.scheduledAt));
+  const scheduleEditedRef = useRef(false);
+  const scheduleMatchIdRef = useRef(match.id);
+
+  useEffect(() => {
+    if (scheduleMatchIdRef.current !== match.id) {
+      scheduleMatchIdRef.current = match.id;
+      scheduleEditedRef.current = false;
+    }
+    const serverSchedule = scheduleDraftFromIso(match.scheduledAt);
+    setSchedule((current) => {
+      const currentIso = scheduleDraftToIso(current);
+      const matchesServerSchedule = Boolean(
+        currentIso
+        && match.scheduledAt
+        && Date.parse(currentIso) === Date.parse(match.scheduledAt)
+      );
+      if (matchesServerSchedule) {
+        scheduleEditedRef.current = false;
+        return serverSchedule;
+      }
+      if (scheduleEditedRef.current) {
+        return current;
+      }
+      return serverSchedule;
+    });
+  }, [match.id, match.scheduledAt]);
+
+  const scheduleBounds = matchScheduleBounds(bracket.matches, match);
+  const scheduleIso = scheduleDraftToIso(schedule);
+  const scheduleChanged = Boolean(
+    scheduleIso
+    && (!match.scheduledAt || Date.parse(scheduleIso) !== Date.parse(match.scheduledAt))
+  );
+  const scheduleValid = Boolean(
+    scheduleIso
+    && scheduleIso >= scheduleBounds.min
+    && (!scheduleBounds.max || scheduleIso <= scheduleBounds.max)
+  );
+
+  const saveSchedule = async () => {
+    if (!canScheduleMatches || !scheduleIso || !scheduleValid) {
+      return;
+    }
+    await mutate(`/tournaments/${slug}/matches/${match.id}/schedule`, {
+      method: "PATCH",
+      body: JSON.stringify({
+        scheduled_at: scheduleIso,
+        expected_revision: bracket.revision,
+      }),
+    });
+  };
+
+  const selectedDate = schedule.date;
+  const minDraft = scheduleDraftFromIso(scheduleBounds.min);
+  const maxDraft = scheduleBounds.max ? scheduleDraftFromIso(scheduleBounds.max) : null;
+
+  return (
+    <div className="match-schedule-controls">
+      <input
+        aria-label={`${t("bracket.matchDate")} ${match.roundNumber}-${match.matchOrder}`}
+        disabled={busy}
+        max={maxDraft?.date}
+        min={minDraft.date}
+        onInput={(event) => {
+          const date = event.currentTarget.value;
+          scheduleEditedRef.current = true;
+          setSchedule((current) => ({ ...current, date }));
+        }}
+        type="date"
+        value={schedule.date}
+      />
+      <input
+        aria-label={`${t("bracket.matchTime")} ${match.roundNumber}-${match.matchOrder}`}
+        disabled={busy}
+        max={maxDraft && selectedDate === maxDraft.date ? maxDraft.time : undefined}
+        min={selectedDate === minDraft.date ? minDraft.time : undefined}
+        onInput={(event) => {
+          const time = event.currentTarget.value;
+          scheduleEditedRef.current = true;
+          setSchedule((current) => ({ ...current, time }));
+        }}
+        step="600"
+        type="time"
+        value={schedule.time}
+      />
+      <button
+        aria-label={t("bracket.saveSchedule")}
+        disabled={busy || !scheduleValid || !scheduleChanged}
+        onClick={() => void saveSchedule()}
+        type="button"
+      >
+        {t("common.ok")}
+      </button>
+    </div>
+  );
+}
+
+function MatchScoreControls({ bracket, busy, canReportMatches, match, mutate, slug, t }: MatchCardProps) {
+  const [score, setScore] = useState<ScoreDraft>({
+    home: match.scoreA === null ? "" : String(match.scoreA),
+    away: match.scoreB === null ? "" : String(match.scoreB),
+  });
+
+  useEffect(() => {
+    setScore({
+      home: match.scoreA === null ? "" : String(match.scoreA),
+      away: match.scoreB === null ? "" : String(match.scoreB),
+    });
+  }, [match.scoreA, match.scoreB, match.id]);
+
+  const reportStatusAllowed = match.status === "scheduled" || match.status === "live";
+  const scoreValid = scoreMatchesFormat(score, match.matchFormat);
+
+  const report = async () => {
+    if (!canReportMatches || !scoreValid) {
+      return;
+    }
+    await mutate(`/tournaments/${slug}/matches/${match.id}/report`, {
+      method: "POST",
+      body: JSON.stringify({
+        home_score: Number(score.home),
+        away_score: Number(score.away),
+        expected_revision: bracket.revision,
+      }),
+    });
+  };
+
+  return (
+    <div className="match-controls">
+      <div className="match-score-controls">
+        <input
+          aria-label={t("tournament.homeScore")}
+          disabled={busy || !match.ready || !reportStatusAllowed}
+          max="99"
+          min="0"
+          onChange={(event) => setScore((current) => ({ ...current, home: event.target.value }))}
+          type="number"
+          value={score.home}
+        />
+        <span>:</span>
+        <input
+          aria-label={t("tournament.awayScore")}
+          disabled={busy || !match.ready || !reportStatusAllowed}
+          max="99"
+          min="0"
+          onChange={(event) => setScore((current) => ({ ...current, away: event.target.value }))}
+          type="number"
+          value={score.away}
+        />
+        <button
+          type="button"
+          disabled={
+            busy
+            || !match.ready
+            || !reportStatusAllowed
+            || !scoreValid
+          }
+          onClick={() => void report()}
+        >
+          {t("bracket.report")}
+        </button>
+      </div>
+    </div>
   );
 }
 
@@ -538,15 +554,7 @@ function scheduleDraftFromIso(value: string | null): ScheduleDraft {
   if (!value) {
     return { date: "", time: "" };
   }
-  const parts = new Intl.DateTimeFormat("en-CA", {
-    day: "2-digit",
-    hour: "2-digit",
-    hour12: false,
-    minute: "2-digit",
-    month: "2-digit",
-    timeZone: "Europe/Moscow",
-    year: "numeric",
-  }).formatToParts(new Date(value));
+  const parts = scheduleInputFormatter.formatToParts(new Date(value));
   const part = (type: string) => parts.find((item) => item.type === type)?.value ?? "";
   return {
     date: `${part("year")}-${part("month")}-${part("day")}`,

@@ -8,6 +8,7 @@ from unittest.mock import ANY, AsyncMock, Mock, patch
 
 from fastapi import HTTPException
 from pydantic import BaseModel
+from sqlalchemy.dialects import postgresql
 from starlette.requests import Request
 from starlette.responses import Response
 
@@ -36,12 +37,44 @@ class PlatformTournamentWorkspaceHotPathTests(PlatformIsolatedAsyncioTestCase):
         self.assertEqual(response.headers["etag"], '"revision"')
         self.assertEqual(response.body, b'{"value":7}')
 
-    def test_single_tournament_count_statement_uses_correlated_counts(self) -> None:
+    async def test_single_tournament_count_statement_uses_correlated_counts(self) -> None:
         statement = tournament_routes.tournament_with_counts_stmt()
         sql = str(statement.compile())
 
         self.assertIn("SELECT count(", sql)
         self.assertNotIn("GROUP BY", sql)
+
+        # Membership/capacity stay scoped to the locked tournament. A rank
+        # restriction is evaluated separately after the user lock.
+        session = AsyncMock()
+        session.execute.return_value = SimpleNamespace(first=lambda: None)
+        await tournament_routes.participant_join_preflight(session, slug="scope", user_id="viewer")
+        query = session.execute.await_args.args[0]
+        sql = " ".join(str(query.compile(dialect=postgresql.dialect())).split())
+        self.assertIn("tournament_participants.status", sql)
+        self.assertIn("tournament_participant_slots.participant_id IS NULL", sql)
+        self.assertNotIn("deadlock_profiles", sql)
+
+        await tournament_routes.claim_participant_slot(
+            session, tournament_id="scope", max_participants=500, participant_id="viewer",
+        )
+        session.scalar.assert_awaited_once()
+        claim = session.scalar.await_args.args[0]
+        sql = " ".join(str(claim.compile(dialect=postgresql.dialect())).split())
+        self.assertIn("UPDATE platform.tournament_participant_slots", sql)
+        self.assertIn("slot_number ASC LIMIT", sql)
+        self.assertIn("FOR UPDATE SKIP LOCKED", sql)
+        self.assertIn("RETURNING", sql)
+
+        session.execute.return_value = SimpleNamespace(first=lambda: ("match", None))
+        match = await tournament_routes.match_and_latest_other_round_or_404(
+            session, tournament_id="scope", match_id="match",
+        )
+        self.assertEqual(match, ("match", 0))
+        query = session.execute.await_args.args[0]
+        sql = " ".join(str(query.compile(dialect=postgresql.dialect())).split())
+        self.assertIn("round_number DESC LIMIT", sql)
+        self.assertNotIn("count(", sql)
 
     def test_active_participant_workspace_does_not_echo_invite_code(self) -> None:
         active_participant = SimpleNamespace(status="registered")
@@ -498,6 +531,68 @@ class PlatformTournamentWorkspaceHotPathTests(PlatformIsolatedAsyncioTestCase):
                         include_ready_check=view == "detail",
                     )
 
+        await self._check_workspace_invite_retry(tournament, request, auth_session)
+
+    async def _check_workspace_invite_retry(self, tournament, request, auth_session):
+        tournament.bracket_revision = 3
+        invite = SimpleNamespace(code="ABCDEFGHIJ", revoked_at=None, expires_at=None)
+        expired = SimpleNamespace(
+            code=invite.code, revoked_at=None, expires_at=datetime.min.replace(tzinfo=timezone.utc),
+        )
+        response = Response()
+        session = AsyncMock()
+        session.execute.return_value = SimpleNamespace(
+            first=lambda: (tournament, "Organizer", None, 1, 0), all=lambda: [],
+        )
+        session.scalar.side_effect = [invite, expired, invite]
+        params = dict(
+            slug=tournament.slug, request=request, response=response,
+            participants_limit=0, participants_offset=0, workspace_view="detail",
+            include_current_user=False, invite_code=invite.code, auth_session=None, db_session=session,
+        )
+        with (
+            patch.object(tournament_routes, "get_optional_authenticated_session", return_value=None),
+            patch.object(tournament_routes, "_get_public_workspace_snapshot_cache") as get_public,
+            patch.object(tournament_routes, "_set_public_workspace_snapshot_cache") as set_public,
+            patch.object(tournament_routes, "tournament_media_descriptors", return_value=(None, None)),
+            patch.object(tournament_routes, "serialize_tournament", return_value=tournament_routes.TournamentResponse(
+                id=tournament.id, slug=tournament.slug, name="Cup", description=None,
+                visibility=tournament.visibility, status=tournament.status, format_slug="solo",
+                organizer_user_id=tournament.organizer_user_id, created_at=tournament.created_at,
+            )),
+            patch.object(
+                tournament_routes, "read_model_read_or_build", side_effect=tournament_routes.TournamentViewChanged,
+            ) as shared,
+        ):
+            with self.assertRaises(HTTPException) as denied:
+                await tournament_routes.get_tournament_workspace(**params)
+            self.assertEqual(denied.exception.status_code, 401)
+            self.assertNotIn("etag", response.headers)
+            get_public.assert_not_called()
+            set_public.assert_not_called()
+            shared.assert_awaited_once()
+
+            # The last fallback must neither consume nor publish shared
+            # participant, bracket or ready-check data from another revision.
+            params.update(auth_session=auth_session, participants_limit=10, use_read_model_cache=False)
+            with (
+                patch.object(tournament_routes, "workspace_access_for_user",
+                             return_value=(SimpleNamespace(status="confirmed"), None)),
+                patch.object(tournament_routes, "load_tournament_team_state", return_value=([], [])),
+                patch.object(tournament_routes, "_get_participant_page_cache") as get_page,
+                patch.object(tournament_routes, "_set_participant_page_cache") as set_page,
+                patch.object(tournament_routes, "_get_ready_check_state_cache") as get_ready,
+                patch.object(tournament_routes, "_set_ready_check_state_cache") as set_ready,
+                patch.object(tournament_routes, "deadlock_ready_state_response_for_tournament",
+                             return_value=None) as ready,
+            ):
+                result = await tournament_routes._render_tournament_workspace(**params)
+            self.assertEqual(json.loads(result.body)["bracket"]["revision"], 3)
+            shared.assert_awaited_once()
+            ready.assert_awaited_once()
+            for cache in (get_page, set_page, get_ready, set_ready):
+                cache.assert_not_called()
+
     async def test_workspace_membership_fallback_keeps_blank_headers_and_invites_on_old_guard(self) -> None:
         auth_session = SimpleNamespace(
             user=SimpleNamespace(id="user-1"),
@@ -919,6 +1014,7 @@ class PlatformTournamentWorkspaceHotPathTests(PlatformIsolatedAsyncioTestCase):
             participants_offset=0,
             workspace_view="detail",
             include_current_user=False,
+            invite_code=None,
             auth_session=None,
             db_session=db_session,
         )

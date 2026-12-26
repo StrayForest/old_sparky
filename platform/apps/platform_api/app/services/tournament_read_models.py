@@ -8,12 +8,14 @@ import logging
 from time import perf_counter
 from typing import Any, Literal, TypeVar
 
+from fastapi import HTTPException, status
 from pydantic import BaseModel
 from redis.exceptions import RedisError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from python_packages.platform_infra.db import session_factory
+from apps.platform_api.app.services.tournament_versions import tournament_state_version
+from python_packages.platform_infra.db import release_db_connection, session_factory
 from python_packages.platform_infra.models import Tournament
 from python_packages.platform_infra.performance import record_redis_read_model_event
 from python_packages.platform_infra.redis import redis_client
@@ -27,6 +29,18 @@ ReadModelKind = Literal[
     "bracket_full",
 ]
 ReadModelT = TypeVar("ReadModelT", bound=BaseModel)
+
+
+class TournamentViewChanged(Exception):
+    """Restart from the route's authorization and version preflight."""
+
+
+# Only active, authorization-independent viewer reads may share a fill.
+# Bytes keep mutable DTOs and request sessions private to each request.
+_viewer_reads: dict[
+    tuple[asyncio.AbstractEventLoop, str, ReadModelKind, int, type[BaseModel]],
+    asyncio.Future[bytes | None],
+] = {}
 
 READ_MODEL_KEY_PREFIX = "platform:tournament:read-model:v1"
 # This is a safety bound only. Consistency is controlled by the revision in
@@ -210,25 +224,86 @@ async def read_model_read_or_build(
     revision: int,
     response_model: type[ReadModelT],
     builder: Callable[[], Awaitable[ReadModelT]],
+    read_session: AsyncSession | None = None,
 ) -> ReadModelT:
     """Read one validated representation, falling back to PostgreSQL.
 
     Authentication and authorization are intentionally performed by callers
     before invoking this function. A revision-matching Redis hit never calls
-    the DB builder. Cache hits are validated from JSON; a cache miss returns
-    the model already built for the cache write.
+    the DB builder. Only pass a read-only request session here. A concurrent
+    waiter releases its connection before waiting for the owner's bytes.
     """
 
+    loop = asyncio.get_running_loop()
+    key = (loop, tournament_id, model, revision, response_model)
+    if (pending := _viewer_reads.get(key)) is not None:
+        if read_session is not None:
+            await release_db_connection(read_session)
+        payload = await asyncio.shield(pending)
+        if payload is None:
+            # All waiters restart independently from fresh access checks.
+            # Never elect another builder with this obsolete preflight.
+            raise TournamentViewChanged
+        return response_model.model_validate_json(payload)
+
+    pending = loop.create_future()
+    _viewer_reads[key] = pending
+    shared = None
+    try:
+        value, shared = await _read_or_build(
+            tournament_id=tournament_id,
+            model=model,
+            revision=revision,
+            response_model=response_model,
+            builder=builder,
+            read_session=read_session,
+        )
+        return value
+    finally:
+        _viewer_reads.pop(key)
+        # A crossed revision, cancellation or error wakes all waiters with
+        # the same retry signal, never with partial bytes or an exception.
+        pending.set_result(shared)
+
+
+async def _current_version(db_session: AsyncSession, tournament_id: str) -> int | None:
+    # Read columns directly to avoid reusing a stale ORM identity.
+    current = (
+        await db_session.execute(
+            select(Tournament.updated_at, Tournament.created_at, Tournament.bracket_revision)
+            .where(Tournament.id == tournament_id)
+        )
+    ).first()
+    return tournament_state_version(current) if current is not None else None
+
+
+async def _read_or_build(
+    *,
+    tournament_id: str,
+    model: ReadModelKind,
+    revision: int,
+    response_model: type[ReadModelT],
+    builder: Callable[[], Awaitable[ReadModelT]],
+    read_session: AsyncSession | None,
+) -> tuple[ReadModelT, bytes]:
     envelope, _get_ms, hit = await _redis_get(
         tournament_id=tournament_id,
         model=model,
         revision=revision,
     )
     if hit and envelope is not None:
-        return response_model.model_validate_json(envelope.payload)
+        return response_model.model_validate_json(envelope.payload), envelope.payload
 
     build_started_at = perf_counter()
     value = await builder()
+    if read_session is not None:
+        # A writer can commit between the authorized preflight and the last
+        # graph query. Never share a crossed revision or refill a deleted key.
+        current = await _current_version(read_session, tournament_id)
+        if current is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Tournament not found.")
+        if current != revision:
+            raise TournamentViewChanged
     payload = _serialize_payload(value)
     build_ms = (perf_counter() - build_started_at) * 1000
     record_redis_read_model_event(
@@ -253,7 +328,7 @@ async def read_model_read_or_build(
             payload_bytes=len(payload),
             revision=revision,
         )
-    return value
+    return value, payload
 
 
 async def delete_tournament_read_models(
@@ -355,6 +430,12 @@ async def _build_selected_read_models_from_authoritative_db(
             teams=[] if tournament.status == "registration_open" else full_teams,
             matches=[],
         )
+    matches = [
+        tournament_routes.serialize_bracket_match_projection(
+            match, tournament=tournament, total_rounds=total_rounds,
+        )
+        for match in match_rows
+    ]
     for model, teams in (("bracket_summary", summary_teams), ("bracket_full", full_teams)):
         if model not in selected:
             continue
@@ -366,14 +447,7 @@ async def _build_selected_read_models_from_authoritative_db(
             can_manage=False,
             capabilities=capabilities,
             teams=teams,
-            matches=[
-                tournament_routes.serialize_bracket_match_projection(
-                    match,
-                    tournament=tournament,
-                    total_rounds=total_rounds,
-                )
-                for match in match_rows
-            ],
+            matches=matches,
         )
     return result
 
@@ -395,22 +469,24 @@ async def refresh_tournament_read_models(
             if tournament is None:
                 await delete_tournament_read_models(tournament_id, selected)
                 return
-            from apps.platform_api.app.services.tournament_versions import tournament_state_version
-
             revision = tournament_state_version(tournament)
             values = await _build_selected_read_models_from_authoritative_db(
                 db_session,
                 tournament=tournament,
                 selected=selected,
             )
-            for model, value in values.items():
-                payload = _serialize_payload(value)
-                await _redis_set_if_newer(
-                    tournament_id=tournament_id,
-                    model=model,
-                    revision=revision,
-                    payload=payload,
-                )
+            if await _current_version(db_session, tournament_id) != revision:
+                return
+        # All values are detached projections. Return the connection before
+        # serializing large rosters and waiting for Redis.
+        for model, value in values.items():
+            payload = _serialize_payload(value)
+            await _redis_set_if_newer(
+                tournament_id=tournament_id,
+                model=model,
+                revision=revision,
+                payload=payload,
+            )
     except Exception:
         logger.exception(
             "Failed to open authoritative DB for tournament read-model refresh "

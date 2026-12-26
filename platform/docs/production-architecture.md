@@ -2,7 +2,7 @@
 
 - Status: Active reference
 - Owner: Platform maintainers
-- Last reviewed: 2026-12-23
+- Last reviewed: 2026-12-26
 
 ## Invariants
 
@@ -20,6 +20,12 @@
   `INSERT ... ON CONFLICT DO NOTHING RETURNING` to load the new participant
   and its timestamps in one statement. A conflict returns no row. Only a
   successful insert proceeds to the slot claim in the same transaction.
+  A self-join reads existing membership and capacity once under the
+  tournament lock, locks and checks the user, and reads rank only for
+  rank-limited tournaments after any wait. The free-slot claim uses one
+  ordered `UPDATE ... RETURNING` with `FOR UPDATE SKIP LOCKED` on its
+  candidate row. A failed claim rolls back the participant and any
+  idempotency reservation together. A retry can reuse the same key.
   The unique participant key and slot table remain authoritative. The slot table
   keeps a bounded free-slot inventory and allocates sparse slot rows on demand
   above the inventory window, so a large advertised capacity never materializes
@@ -89,6 +95,30 @@ Alembic backfill and bounded repair service provide recovery if a hook is
 interrupted. The read query applies indexed filters, keyset predicates and
 `LIMIT + 1` to derive `has_more` without an exact total count.
 
+Match writers check manager access before taking the tournament row lock,
+refresh the ORM state under that lock and recheck access. An indexed lookup
+of the highest round among the other matches identifies a sole final without
+counting every match in its round. Scoring, winner propagation, commitment
+release, audit and the bracket revision advance commit together. The response
+uses the committed match fields and round context from that transaction.
+
+After a match mutation the API refreshes the catalog card. The next
+authorized viewer read builds only the requested bracket summary, full
+bracket or detail projection for that revision. Summary reads omit member
+and profile queries. Each API event loop shares in-flight reads only for
+the same tournament, representation, revision and response type. Waiters
+release their database connection and validate their own copy of the JSON.
+Managers bypass this path. A cold build rechecks the PostgreSQL version
+before sharing or caching bytes, and Redis rejects older writes. A concurrent
+score change discards the build for all viewers. Each viewer rechecks session,
+visibility, membership and invite validity in a new transaction before
+evaluating validators or sharing another build. Invite-bearing requests
+bypass the public workspace snapshot and incur the bearer rate limit once
+per request. A second interruption uses one uncached,
+read-only PostgreSQL repeatable-read snapshot for authorization and response
+without locking the tournament row or publishing snapshot data. Roster and
+status changes retain their eager projection refresh.
+
 The public and personal catalog serializers use a compact card DTO rather than
 the detail/workspace DTO. Description, invite, automation and workflow fields
 remain available only on detail-oriented responses, reducing Redis payload,
@@ -126,6 +156,13 @@ again to catch concurrent fills. A remaining miss executes one reusable
 profile query with the requested user ID bound per call. Profile writes
 remain revision-guarded. An unavailable pipeline falls back to the database
 for access and retains the initial profile cache check.
+
+Migration `20261223_0058` groups inserted or deleted roster members by
+tournament using PostgreSQL statement transition tables. Each statement
+updates the affected tournaments in ID order and advances each profile
+access generation by the number of changed members. Member moves retain
+the row trigger for the old and new identities. Updates that leave both
+identities unchanged leave the generation unchanged.
 
 The authenticated SSR bootstrap path is intentionally smaller than the full
 `/users/me` account snapshot. `GET /api/v1/auth/bootstrap` returns the

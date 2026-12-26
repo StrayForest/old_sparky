@@ -476,13 +476,15 @@ revisioned tournament representations in the shared Redis instance:
   workspace responses;
 - `bracket_summary` and `bracket_full` — the existing bracket response shapes.
 
-PostgreSQL remains authoritative. Successful team/bracket mutations rebuild
-only the affected projections after commit. A Redis hit is served without a
-representation-building PostgreSQL query; a miss or Redis outage builds from
-PostgreSQL and returns the normal response. Redis writes use a revision-aware
-atomic compare-and-set and a long safety TTL; TTL is not a consistency
-mechanism. `request_perf` and the existing QA HTTP recorder expose hit/miss,
-build/write/error/fallback, revision, build/get/set timing and payload bytes.
+PostgreSQL remains authoritative. Roster and status changes refresh affected
+projections after commit. A score update advances the bracket revision and
+refreshes the catalog card. The next authorized viewer read builds only the
+requested projection if Redis lacks a matching revision or is unavailable.
+The API [rechecks the revision](../docs/production-architecture.md#request-and-data-flow)
+before sharing or caching the result. Redis writes use atomic compare-and-set
+to reject older revisions. The TTL bounds retention. `request_perf` and the
+QA HTTP recorder expose hit/miss, build/write/error/fallback, revision,
+build/get/set timing and payload bytes.
 
 The [lifecycle QA harness](../tools/platform_production_qa.py) reports
 `teammate_profile_reads` and `opponent_profile_reads` separately and reads

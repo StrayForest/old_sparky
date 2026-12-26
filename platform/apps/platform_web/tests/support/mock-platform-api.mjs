@@ -85,6 +85,85 @@ const bracketManagerTournament = {
   status: "registration_closed"
 };
 
+const largeTournament = {
+  ...tournaments[0],
+  id: "t_large_board",
+  slug: "large-board-smoke",
+  name: "Large Board",
+  status: "in_progress",
+  teams_count: 64,
+  participant_count: 448,
+  max_participants: 448
+};
+
+function largeBracket(view) {
+  const detail = view === "detail";
+  const teams = Array.from({ length: largeTournament.teams_count }, (_, index) => {
+    const seed = index + 1;
+    return {
+      id: `board-team-${seed}`,
+      name: `Команда ${seed}`,
+      seed,
+      starter_strength: 7200 - seed,
+      starter_average_strength: (7200 - seed) / 6,
+      captain_id: `player-${seed}-0`,
+      color: null,
+      emblem: null,
+      members: detail ? Array.from({ length: 7 }, (_, slot) => ({
+        user_id: `player-${seed}-${slot}`,
+        handle: `player-${seed}-${slot}`,
+        is_captain: slot === 0,
+        is_substitute: slot === 6,
+        rank: "Phantom",
+        subrank: 4,
+        avatar_url: null
+      })) : []
+    };
+  });
+  const matches = [];
+  // Each earlier home team advanced. The final is still playable.
+  for (let round = 1, step = 1; !detail && step < teams.length; round++, step *= 2) {
+    const final = step * 2 === teams.length;
+    for (let i = 0; i < teams.length; i += step * 2) {
+      const order = i / (step * 2) + 1;
+      const home = teams[i];
+      const away = teams[i + step];
+      matches.push({
+        id: `match-${round}-${order}`,
+        round_number: round,
+        match_order: order,
+        sequence_number: matches.length + 1,
+        team_a_id: home.id,
+        team_b_id: away.id,
+        home_label: home.name,
+        away_label: away.name,
+        home_source_match_id: round === 1 ? null : `match-${round - 1}-${2 * order - 1}`,
+        away_source_match_id: round === 1 ? null : `match-${round - 1}-${2 * order}`,
+        score_a: final ? null : 2,
+        score_b: final ? null : 1,
+        home_score: final ? null : 2,
+        away_score: final ? null : 1,
+        winner_team_id: final ? null : home.id,
+        winner_side: final ? null : "home",
+        status: final ? "scheduled" : "completed",
+        match_format: "bo3",
+        ready: final,
+        scheduled_at: null
+      });
+    }
+  }
+  return {
+    tournament_id: largeTournament.id,
+    tournament_status: largeTournament.status,
+    revision: 63,
+    status: "ready",
+    can_manage: false,
+    capabilities: { can_manage: false, can_schedule_matches: false, can_report_matches: false },
+    teams,
+    matches
+  };
+}
+
 const teams = [
   {
     id: "1",
@@ -633,9 +712,16 @@ const server = createServer((request, response) => {
   }
   const workspaceMatch = path.match(/^\/api\/v1\/tournaments\/([^/]+)\/workspace$/);
   if (workspaceMatch && request.method === "GET") {
-    const tournament = workspaceMatch[1] === bracketManagerTournament.slug
-      ? bracketManagerTournament
-      : tournaments.find((item) => item.slug === workspaceMatch[1]);
+    const tournament = [...tournaments, bracketManagerTournament, largeTournament]
+      .find((item) => item.slug === workspaceMatch[1]);
+    const workspaceView = url.searchParams.get("workspace_view");
+    const largeBoard = tournament === largeTournament && workspaceView === "bracket_board";
+    if (tournament === largeTournament && workspaceView !== "detail" &&
+        (!largeBoard || url.searchParams.get("participants_limit") !== "0"
+          || url.searchParams.get("include_current_user") !== "false")) {
+      json(response, 400, { detail: "Expected compact bracket workspace." });
+      return;
+    }
     if (
       !tournament
       && (request.headers.cookie ?? "").includes("delayed-unknown-tournament-smoke=1")
@@ -684,16 +770,16 @@ const server = createServer((request, response) => {
         participants_has_more: false,
         participants_available: true,
         server_time: serverTimeForRequest(request),
-        bracket: bracketPayload(
+        bracket: tournament === largeTournament ? largeBracket(workspaceView) : bracketPayload(
           tournament.slug,
           tournament.slug === bracketManagerTournament.slug
             || (request.headers.cookie ?? "").includes("bracket-manager-smoke=1"),
           !(request.headers.cookie ?? "").includes("teams-pending-smoke=1")
         ),
-        ready_check: (request.headers.cookie ?? "").includes("ready-check-timer-missing-state-smoke=1")
+        ready_check: largeBoard || (request.headers.cookie ?? "").includes("ready-check-timer-missing-state-smoke=1")
           ? null
           : readyPayload(tournament),
-        auto_assignment: { latest_run: null, published_run: null }
+        auto_assignment: largeBoard ? null : { latest_run: null, published_run: null }
       } : { detail: "Tournament not found." }
     );
     return;

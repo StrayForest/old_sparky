@@ -2,7 +2,7 @@
 
 - Status: Active source of current production state
 - Owner: Platform maintainers
-- Last reviewed: 2026-12-22
+- Last reviewed: 2026-12-26
 
 Read this page for the last verified production state and QA results. Use
 the [freshness check](documentation-governance.md#checking-current-state) when
@@ -12,18 +12,18 @@ you need to verify the recorded observations.
 
 | State | Observed on (UTC) | Source SHA | Exact reference | Result |
 | --- | --- | --- | --- | --- |
-| Observed dev head | 2026-12-22 | `6d616a8cd665a5a97cc5a7d0b654487f66261a16` | `refs/heads/dev` | `observed` |
-| Installed release | 2026-12-22 | `6d616a8cd665a5a97cc5a7d0b654487f66261a16` | `gha-51156876373-1-6d616a8cd665` | `opened_release_verified` |
-| Production deploy | 2026-12-22 | `6d616a8cd665a5a97cc5a7d0b654487f66261a16` | `51156876373/1` | `success/success` |
-| Automatic post-deploy LiveQA | 2026-12-22 | `6d616a8cd665a5a97cc5a7d0b654487f66261a16` | `51156876373/1 + 51161338248/1` | `success` |
+| Observed dev head | 2026-12-26 | `ec2aec5cdae3729d76dc47b0d877ec613a0c8957` | `refs/heads/dev` | `observed` |
+| Installed release | 2026-12-26 | `ec2aec5cdae3729d76dc47b0d877ec613a0c8957` | `gha-51291740980-1-ec2aec5cdae3` | `opened_release_verified` |
+| Production deploy | 2026-12-23 | `ec2aec5cdae3729d76dc47b0d877ec613a0c8957` | `51291740980/1` | `success/success` |
+| Automatic post-deploy LiveQA | 2026-12-23 | `ec2aec5cdae3729d76dc47b0d877ec613a0c8957` | `51291740980/1 + 51294099589/1` | `success` |
 
-[Security and build](https://github.com/StrayForest/old_sparky/actions/runs/51153664826/attempts/1)
-and [auto-deploy](https://github.com/StrayForest/old_sparky/actions/runs/51156462344/attempts/1)
-passed. The [backup restore check](https://github.com/StrayForest/old_sparky/actions/runs/51156547580/attempts/1)
-verified 39 tables. The [production deployment](https://github.com/StrayForest/old_sparky/actions/runs/51156876373/attempts/1)
-issued actual-deployment receipt `17589702993`. The table records the workflow
+[Security and build](https://github.com/StrayForest/old_sparky/actions/runs/51289032822/attempts/1),
+[auto-deploy](https://github.com/StrayForest/old_sparky/actions/runs/51291338837/attempts/1)
+and the [backup restore check](https://github.com/StrayForest/old_sparky/actions/runs/51291405641/attempts/1)
+passed. The [production deployment](https://github.com/StrayForest/old_sparky/actions/runs/51291740980/attempts/1)
+issued actual-deployment receipt `17646650051`. The table records the workflow
 and `Deploy production` job conclusions in that order. The previous release
-was `1b53b7ffa857aa0528e2695981e314ae606ca75e`.
+was `6d616a8cd665a5a97cc5a7d0b654487f66261a16`.
 
 The installed `production-host-tools-v5` generation is
 `4114b9641dc9dc285d496c1b00e916a42cb1805e`. All 45 members verified. See the
@@ -31,20 +31,18 @@ The installed `production-host-tools-v5` generation is
 
 ## QA and cleanup gates
 
-- The [automatic QA sequencer](https://github.com/StrayForest/old_sparky/actions/runs/51161338248/attempts/1)
-  confirmed [Public QA](https://github.com/StrayForest/old_sparky/actions/runs/51161423121/attempts/1)
-  and [UserQA](https://github.com/StrayForest/old_sparky/actions/runs/51162544967/attempts/1)
-  passed. UserQA report `17589928714` recorded zero residuals for all seven
-  cleanup counts. Credential removal was verified.
-- The [Cloudflare workflow](https://github.com/StrayForest/old_sparky/actions/runs/51156462233/attempts/1)
-  passed. The HTTPS homepage returned 200.
+The [automatic QA sequencer](https://github.com/StrayForest/old_sparky/actions/runs/51294099589/attempts/1)
+confirmed [Public QA](https://github.com/StrayForest/old_sparky/actions/runs/51294177061/attempts/1)
+and [UserQA](https://github.com/StrayForest/old_sparky/actions/runs/51295211934/attempts/1)
+passed on 23 December 2026 UTC.
 
 ## Production tournament load
 
-The [22 December 2026 UTC run](https://github.com/StrayForest/old_sparky/actions/runs/51165401350/attempts/1)
-completed all 36 phases for 10,000 players in 20 tournaments and decided
-all 1,260 matches. The client made 61,916 HTTPS requests with at most
-32 in flight, zero errors and zero retries. Setup created synthetic
+The [23 December 2026 UTC run](https://github.com/StrayForest/old_sparky/actions/runs/51298192779/attempts/1)
+of `tournament-lifecycle-10k-v1` completed all 36 phases for 10,000 players
+in 20 tournaments and decided all 1,260 matches. The client made 61,815
+HTTPS requests with at most 32 in flight, zero errors and zero retries.
+The 95th percentile of HTTP latency was 319.883 ms. Setup created synthetic
 accounts through SQL. The test covered
 tournament registration through the finals and excluded browser signup.
 [Cleanup](performance-external-load-safety.md#tournament-lifecycle-host-contract)

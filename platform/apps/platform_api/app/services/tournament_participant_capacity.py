@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -77,27 +77,20 @@ async def _claim_sparse_participant_slot(
         )
         if next_slot is None or int(next_slot) > max_participants:
             raise TournamentWorkflowError("Tournament participant limit has been reached.")
-        slot_id = new_uuid()
-        inserted_id = await db_session.scalar(
+        slot = await db_session.scalar(
             postgresql.insert(TournamentParticipantSlot)
             .values(
-                id=slot_id,
+                id=new_uuid(),
                 tournament_id=tournament_id,
                 slot_number=int(next_slot),
                 participant_id=participant_id,
                 claimed_at=claimed_at,
             )
             .on_conflict_do_nothing()
-            .returning(TournamentParticipantSlot.id)
+            .returning(TournamentParticipantSlot)
         )
-        if inserted_id is not None:
-            slot = await db_session.scalar(
-                select(TournamentParticipantSlot).where(
-                    TournamentParticipantSlot.id == inserted_id
-                )
-            )
-            if slot is not None:
-                return slot
+        if slot is not None:
+            return slot
     raise TournamentWorkflowError("Tournament participant capacity is contended; retry.")
 
 
@@ -119,8 +112,8 @@ async def claim_participant_slot(
 
     if max_participants is None:
         return None
-    slot = await db_session.scalar(
-        select(TournamentParticipantSlot)
+    free_slot_id = (
+        select(TournamentParticipantSlot.id)
         .where(
             TournamentParticipantSlot.tournament_id == tournament_id,
             TournamentParticipantSlot.participant_id.is_(None),
@@ -128,6 +121,18 @@ async def claim_participant_slot(
         .order_by(TournamentParticipantSlot.slot_number.asc())
         .with_for_update(skip_locked=True)
         .limit(1)
+        .scalar_subquery()
+    )
+    slot = await db_session.scalar(
+        update(TournamentParticipantSlot)
+        .where(TournamentParticipantSlot.id == free_slot_id)
+        .values(
+            participant_id=participant_id,
+            claimed_at=claimed_at,
+            updated_at=claimed_at or datetime.now(UTC),
+        )
+        .returning(TournamentParticipantSlot)
+        .execution_options(synchronize_session=False, populate_existing=True)
     )
     if slot is None:
         if (
@@ -142,9 +147,6 @@ async def claim_participant_slot(
             participant_id=participant_id,
             claimed_at=claimed_at,
         )
-    slot.participant_id = participant_id
-    slot.claimed_at = claimed_at
-    slot.updated_at = claimed_at or datetime.now(UTC)
     return slot
 
 

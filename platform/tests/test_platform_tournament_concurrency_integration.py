@@ -13,6 +13,7 @@ from sqlalchemy import delete, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from unittest.mock import patch
 
+from apps.platform_api.app.api.routes import tournaments as tournament_routes
 from apps.platform_api.app.main import create_app
 from apps.platform_api.app.services import tournament_workflow, tournament_write_serialization
 from apps.platform_api.app.services.tournament_workflow import transition_locked_tournament_status
@@ -28,6 +29,7 @@ from python_packages.platform_infra.models import (
     TournamentDeadlockReadyRound,
     TournamentInvite,
     TournamentParticipant,
+    TournamentParticipantSlot,
     User,
     new_uuid,
 )
@@ -452,6 +454,7 @@ class PlatformTournamentConcurrencyIntegrationTests(PlatformIsolatedAsyncioTestC
             organizer_user_id=organizer["user_id"],
             suffix="profile-cas",
             status="registration_open",
+            max_participants=1,
         )
         await tournament_profile_access.delete_tournament_profile_access_state(slug)
         try:
@@ -481,17 +484,58 @@ class PlatformTournamentConcurrencyIntegrationTests(PlatformIsolatedAsyncioTestC
             finally:
                 await redis.aclose()
 
-            original_builder = tournament_profile_access.build_tournament_profile_access_state
-            with patch.object(
-                tournament_profile_access,
-                "build_tournament_profile_access_state",
-                wraps=original_builder,
-            ) as full_builder:
-                joined = await self._join(player, slug)
+            async def keyed_join() -> httpx.Response:
+                return await player["client"].post(
+                    f"/api/v1/tournaments/{slug}/join",
+                    json={"entry_type": "solo"},
+                    headers={
+                        **same_origin_request_headers(player["client"]),
+                        "Idempotency-Key": "profile-cas-join",
+                    },
+                )
+
+            # The last slot is visible to preflight but locked by another
+            # transaction. Neither the insert nor the key may survive the miss.
+            async with session_factory()() as blocker:
+                slot_id = await blocker.scalar(
+                    select(TournamentParticipantSlot.id)
+                    .where(TournamentParticipantSlot.tournament_id == tournament_id)
+                    .with_for_update()
+                )
+                self.assertIsNotNone(slot_id)
+                self._assert_status(await asyncio.wait_for(keyed_join(), timeout=5), 409)
+            self.assertEqual(await self._participant_count(slug), 0)
+
+            with (
+                patch.object(
+                    tournament_profile_access,
+                    "build_tournament_profile_access_state",
+                    wraps=tournament_profile_access.build_tournament_profile_access_state,
+                ) as full_builder,
+                patch.object(
+                    tournament_routes, "lock_user_for_participation",
+                    wraps=tournament_routes.lock_user_for_participation,
+                ) as user_lock,
+                patch.object(
+                    tournament_routes, "participant_join_preflight",
+                    wraps=tournament_routes.participant_join_preflight,
+                ) as preflight,
+            ):
+                joined = await keyed_join()
             self.assertEqual(joined.status_code, 201, joined.text)
+            user_lock.assert_awaited_once()
+            preflight.assert_awaited_once()
             full_builder.assert_not_awaited()
+            self.assertEqual(self._assert_status(await keyed_join(), 201), joined.json())
 
             async with session_factory()() as db_session:
+                self.assertEqual(
+                    await db_session.scalar(
+                        select(TournamentParticipantSlot.participant_id)
+                        .where(TournamentParticipantSlot.id == slot_id)
+                    ),
+                    joined.json()["id"],
+                )
                 joined_generation = await db_session.scalar(
                     select(Tournament.profile_access_generation).where(
                         Tournament.id == tournament_id

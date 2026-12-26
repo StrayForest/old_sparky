@@ -2,11 +2,13 @@ from __future__ import annotations
 
 from contextlib import AsyncExitStack
 from datetime import UTC, datetime, timedelta
+from unittest.mock import patch
 from uuid import uuid4
 
 import httpx
 from sqlalchemy import delete, func, select
 
+from apps.platform_api.app.api.routes import tournaments as tournament_routes
 from apps.platform_api.app.main import create_app
 from apps.platform_api.app.services.tournament_teams import (
     materialize_assignment_run_teams,
@@ -258,14 +260,32 @@ class PlatformMatchProgressionApiTests(PlatformIsolatedAsyncioTestCase):
         self.assertEqual(blocked_next_round.status_code, 409, blocked_next_round.text)
         self.assertIn("Complete every match", blocked_next_round.json()["detail"])
 
-        self._assert_status(
-            await organizer["client"].post(
-                f"/api/v1/tournaments/{slug}/matches/{semifinal_one['id']}/report",
-                json={"home_score": 2, "away_score": 0, "note": "Semifinal one complete."},
-                headers=same_origin_request_headers(organizer["client"]),
-            ),
-            200,
-        )
+        # A second manager has already resolved the slug in its own session.
+        # Its lock must replace the pre-score ORM state after the first commit.
+        async with session_factory()() as second_manager:
+            stale = await tournament_routes.get_tournament_or_404(second_manager, slug)
+            previous_revision = stale.bracket_revision
+            with patch.object(tournament_routes, "refresh_tournament_read_models") as eager:
+                first_report = self._assert_status(
+                    await organizer["client"].post(
+                        f"/api/v1/tournaments/{slug}/matches/{semifinal_one['id']}/report",
+                        json={
+                            "home_score": 2, "away_score": 0,
+                            "note": "Semifinal one complete.",
+                            "expected_revision": previous_revision,
+                        },
+                        headers=same_origin_request_headers(organizer["client"]),
+                    ),
+                    200,
+                )
+            eager.assert_not_awaited()
+            self.assertEqual(first_report["winner_team_id"], semifinal_one["home_team_id"])
+            self.assertEqual(first_report["available_next_statuses"], ["scheduled"])
+            refreshed = await tournament_routes.lock_tournament_for_bracket(second_manager, stale.id)
+            self.assertIs(refreshed, stale)
+            self.assertEqual(refreshed.bracket_revision, previous_revision + 1)
+            with self.assertRaises(tournament_routes.TournamentWorkflowError):
+                tournament_routes.ensure_expected_revision(refreshed, previous_revision)
         self._assert_status(
             await organizer["client"].post(
                 f"/api/v1/tournaments/{slug}/matches/{semifinal_two['id']}/report",
@@ -455,6 +475,7 @@ class PlatformMatchProgressionApiTests(PlatformIsolatedAsyncioTestCase):
             200,
         )
         self.assertEqual(reported["status"], "completed")
+        self.assertEqual(reported["available_next_statuses"], [])
         completed_tournament = self._assert_status(
             await organizer["client"].get(f"/api/v1/tournaments/{slug}"),
             200,

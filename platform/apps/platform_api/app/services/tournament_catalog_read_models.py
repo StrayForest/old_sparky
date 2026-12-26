@@ -242,7 +242,16 @@ async def refresh_tournament_list_read_model_after_commit(
     """Best-effort repair hook used after a committed tournament mutation."""
 
     try:
-        return await refresh_tournament_list_read_model(str(tournament_id))
+        # A missing source contributes zero rows to INSERT ... SELECT. The
+        # catalog FK already cascades tournament deletion, so the hot path
+        # needs no separate existence probe or cleanup transaction.
+        async with session_factory()() as db_session:
+            changed = await _upsert_projection(
+                db_session,
+                tournament_id=str(tournament_id),
+            )
+            await db_session.commit()
+            return bool(changed)
     except Exception:
         logger.exception(
             "Tournament catalog read-model refresh failed tournament_id=%s",

@@ -7,6 +7,7 @@ from typing import Any
 from fastapi import HTTPException, status
 from sqlalchemy import (
     DateTime,
+    Select,
     String,
     and_,
     bindparam,
@@ -18,6 +19,7 @@ from sqlalchemy import (
     literal,
     select,
     text,
+    update,
 )
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import IntegrityError
@@ -29,11 +31,12 @@ from apps.platform_api.app.api.schemas import (
     TournamentDeadlockReadyRoundResponse,
 )
 from apps.platform_api.app.services.brackets import create_full_bracket_graph
-from apps.platform_api.app.services.player_commitments import release_active_commitments
 from apps.platform_api.app.services.player_commitments import (
     PlayerCommitmentConflict,
+    activate_materialized_assignment,
     create_assignment_commitments,
     lock_commitment_users,
+    release_active_commitments,
 )
 from apps.platform_api.app.services.tournament_teams import (
     materialize_assignment_run_teams,
@@ -1283,7 +1286,7 @@ async def deadlock_captain_entries_for_round(
         )
     )
     if for_update:
-        stmt = stmt.with_for_update()
+        stmt = stmt.with_for_update().execution_options(populate_existing=True)
     return (
         await db_session.scalars(stmt)
     ).all()
@@ -1665,7 +1668,15 @@ async def deadlock_ready_player_rows_for_assignment(
         )
         return humans + [dict(row._mapping) for row in fake_rows]
 
-    stmt = (
+    stmt = _available_assignment_players(tournament_id, source_ready_round_id)
+    if exclude_user_ids:
+        stmt = stmt.where(TournamentDeadlockReadyVote.user_id.not_in(exclude_user_ids))
+    rows = await db_session.execute(stmt)
+    return [dict(row._mapping) for row in rows]
+
+
+def _available_assignment_players(tournament_id: str, source_ready_round_id: int) -> Select:
+    return (
         select(
             TournamentDeadlockReadyVote.user_id.label("user_id"),
             func.coalesce(PlayerProfile.display_name, User.display_name).label("username"),
@@ -1687,7 +1698,7 @@ async def deadlock_ready_player_rows_for_assignment(
         .where(
             TournamentDeadlockReadyVote.round_id == source_ready_round_id,
             TournamentDeadlockReadyVote.choice == "yes",
-            TournamentParticipant.status.not_in(("withdrawn", "disqualified")),
+            TournamentParticipant.status.not_in(INACTIVE_PARTICIPANT_STATUSES),
             User.tournament_banned_at.is_(None),
             ~exists(
                 select(1).where(
@@ -1697,10 +1708,6 @@ async def deadlock_ready_player_rows_for_assignment(
             ),
         )
     )
-    if exclude_user_ids:
-        stmt = stmt.where(TournamentDeadlockReadyVote.user_id.not_in(exclude_user_ids))
-    rows = await db_session.execute(stmt)
-    return [dict(row._mapping) for row in rows]
 
 async def deadlock_ready_user_ids_for_round(
     db_session: AsyncSession,
@@ -1740,6 +1747,19 @@ async def reconcile_finalized_captain_round_for_availability(
         tournament_id=tournament.id,
         round_id=captain_round.source_ready_round_id,
     )
+    unavailable, _ = await _reconcile_captain_entries(
+        db_session, captain_round=captain_round, candidate_rows=candidate_rows, now=now
+    )
+    return unavailable
+
+
+async def _reconcile_captain_entries(
+    db_session: AsyncSession,
+    *,
+    captain_round: TournamentDeadlockCaptainRound,
+    candidate_rows: list[dict[str, object]],
+    now: datetime,
+) -> tuple[tuple[str, ...], dict[str, str]]:
     required_players = int(captain_round.teams_count) * 7
     if len(candidate_rows) < required_players:
         raise TournamentWorkflowError(
@@ -1760,6 +1780,7 @@ async def reconcile_finalized_captain_round_for_availability(
     )
     existing_by_user_id = {row.user_id: row for row in entry_rows}
     unavailable_user_ids: list[str] = []
+    unchanged_captain_ids = []
     for row in entry_rows:
         prepared = prepared_by_user_id.get(row.user_id)
         if prepared is None:
@@ -1767,6 +1788,14 @@ async def reconcile_finalized_captain_round_for_availability(
             row.state = "cancelled"
             row.assigned_team_id = None
             row.responded_at = now
+            continue
+        if (
+            row.state == prepared.state == "assigned"
+            and row.assigned_team_id == prepared.assigned_team_id
+            and row.offer_order == prepared.offer_order
+        ):
+            if row.responded_at != now:
+                unchanged_captain_ids.append(row.id)
             continue
         row.offer_order = prepared.offer_order
         row.state = prepared.state
@@ -1791,7 +1820,24 @@ async def reconcile_finalized_captain_round_for_availability(
     captain_round.closed_at = captain_round.closed_at or now
     captain_round.finalized_at = captain_round.finalized_at or now
     await db_session.flush()
-    return tuple(sorted(unavailable_user_ids))
+    if unchanged_captain_ids:
+        # All entries are already locked. Preserve the response timestamp
+        # refresh with one UPDATE instead of one execution per captain.
+        await db_session.execute(
+            update(TournamentDeadlockCaptainEntry)
+            .where(
+                TournamentDeadlockCaptainEntry.round_id == captain_round.id,
+                TournamentDeadlockCaptainEntry.id.in_(unchanged_captain_ids),
+            )
+            .values(responded_at=now)
+            .execution_options(synchronize_session="evaluate")
+        )
+    assigned_teams = {
+        entry.user_id: entry.assigned_team_id
+        for entry in prepared_entries
+        if entry.assigned_team_id is not None
+    }
+    return tuple(sorted(unavailable_user_ids)), assigned_teams
 
 async def deadlock_auto_assignment_run_for_tournament(
     db_session: AsyncSession,
@@ -1983,14 +2029,33 @@ async def build_deadlock_auto_assignment_inputs(
             exclude_user_ids=assigned_user_ids,
         )
     )
+    return await _assignment_inputs_with_slots(
+        db_session,
+        captain_round=captain_round,
+        captain_rows=captain_rows,
+        ready_player_rows=ready_player_rows,
+    )
 
-    profile_slot_rows = (
-        await db_session.scalars(
-            select(DeadlockDreamSlot).where(
-                DeadlockDreamSlot.user_id.in_(assigned_user_ids),
-            )
-        )
-    ).all()
+
+async def _assignment_inputs_with_slots(
+    db_session: AsyncSession,
+    *,
+    captain_round: TournamentDeadlockCaptainRound,
+    captain_rows: tuple[dict[str, Any], ...],
+    ready_player_rows: tuple[dict[str, Any], ...],
+) -> DeadlockAutoAssignmentInputs:
+    assigned_user_ids = [str(row["user_id"]) for row in captain_rows]
+
+    # Read current values even if the session loaded a slot before waiting
+    # for its owner lock. Only the four input fields enter the fingerprint.
+    profile_slot_rows = await db_session.execute(
+        select(
+            DeadlockDreamSlot.user_id,
+            DeadlockDreamSlot.slot_number,
+            DeadlockDreamSlot.allowed_roles,
+            DeadlockDreamSlot.desired_heroes,
+        ).where(DeadlockDreamSlot.user_id.in_(assigned_user_ids))
+    )
     combined_slot_rows = [
         {
             "user_id": row.user_id,
@@ -2018,6 +2083,56 @@ async def build_deadlock_auto_assignment_inputs(
             dream_slot_rows,
         ),
     )
+
+
+async def _reconcile_locked_assignment_inputs(
+    db_session: AsyncSession,
+    *,
+    tournament: Tournament,
+    captain_round: TournamentDeadlockCaptainRound,
+    now: datetime,
+) -> tuple[tuple[str, ...], DeadlockAutoAssignmentInputs]:
+    if tournament.admin_test_fixture:
+        # Manual fixtures select all humans and a bounded set of synthetic
+        # players independently of the real ready votes.
+        unavailable = await reconcile_finalized_captain_round_for_availability(
+            db_session, tournament=tournament, captain_round=captain_round, now=now
+        )
+        inputs = await build_deadlock_auto_assignment_inputs(
+            db_session, tournament_id=tournament.id, captain_round=captain_round
+        )
+        return unavailable, inputs
+
+    # This statement must start *after* locking all ready users, so a lock
+    # waiter sees commitments created by the winner of a concurrent handoff.
+    # The same eligible profiles supply captain selection and freshness.
+    rows = await db_session.execute(
+        _available_assignment_players(tournament.id, captain_round.source_ready_round_id)
+        .add_columns(DeadlockProfile.captain_priority, PlayerProfile.captain_team_name)
+        .order_by(User.id)
+    )
+    players = [dict(row._mapping) for row in rows]
+    unavailable, assigned = await _reconcile_captain_entries(
+        db_session, captain_round=captain_round, candidate_rows=players, now=now
+    )
+    captains = []
+    ready_players = []
+    for player in players:
+        player.pop("captain_priority")
+        team_name = player.pop("captain_team_name")
+        team_id = assigned.get(str(player["user_id"]))
+        if team_id is None:
+            ready_players.append(player)
+        else:
+            captains.append({**player, "team_name": team_name, "team_id": team_id})
+    inputs = await _assignment_inputs_with_slots(
+        db_session,
+        captain_round=captain_round,
+        captain_rows=tuple(captains),
+        ready_player_rows=tuple(ready_players),
+    )
+    return unavailable, inputs
+
 
 async def deadlock_latest_auto_assignment_inputs_for_tournament(
     db_session: AsyncSession,
@@ -2213,6 +2328,7 @@ async def _ensure_deadlock_bracket_graph(
     tournament: Tournament,
     run_row: TournamentDeadlockAssignmentRun,
     actor_user_id: str | None,
+    materialized_teams: tuple[TournamentTeam, ...] | None = None,
 ) -> bool:
     """Seed the complete bracket once, inside the roster-lock transaction."""
 
@@ -2230,6 +2346,7 @@ async def _ensure_deadlock_bracket_graph(
             db_session,
             tournament=tournament,
             locked_run=run_row,
+            materialized_teams=materialized_teams,
         )
     except IntegrityError as exc:
         raise TournamentWorkflowError(
@@ -2283,12 +2400,8 @@ async def finalize_deadlock_assignment_with_commitments(
     actor_user_id: str | None,
     now: datetime,
 ) -> tuple[bool, tuple[str, ...]]:
-    # Canonical handoff lock order is Tournament -> assignment run -> source
-    # captain round -> ready users -> captain entries -> current teams ->
-    # bracket matches. API and automation callers already take the first lock,
-    # but the service is intentionally safe for worker/direct callers as well.
-    # It must not turn a roster into commitments after a concurrent terminal
-    # state transition.
+    # Worker and direct callers may hold stale objects. Reacquire and refresh
+    # both parent rows before making any lifecycle or availability decision.
     tournament = await lock_tournament_for_workflow(db_session, tournament.id)
     locked_run = await lock_deadlock_assignment_run_for_tournament(
         db_session,
@@ -2297,7 +2410,32 @@ async def finalize_deadlock_assignment_with_commitments(
     )
     if locked_run is None:
         raise TournamentWorkflowError("The assignment run no longer exists.")
-    run_row = locked_run
+    return await finalize_locked_deadlock_assignment_with_commitments(
+        db_session,
+        tournament=tournament,
+        run_row=locked_run,
+        actor_user_id=actor_user_id,
+        now=now,
+    )
+
+
+async def finalize_locked_deadlock_assignment_with_commitments(
+    db_session: AsyncSession,
+    *,
+    tournament: Tournament,
+    run_row: TournamentDeadlockAssignmentRun,
+    actor_user_id: str | None,
+    now: datetime,
+) -> tuple[bool, tuple[str, ...]]:
+    """Finish a handoff after locking and refreshing the tournament, then its run.
+
+    The route holds both FOR UPDATE locks through commit. Direct and worker
+    callers acquire them via finalize_deadlock_assignment_with_commitments.
+    First lock continues with the source captain round, ready users in ID
+    order, captain entries, current teams and slots, then bracket matches.
+    """
+    if run_row.tournament_id != tournament.id:
+        raise TournamentWorkflowError("The assignment run does not belong to the tournament.")
     if run_row.status == "locked":
         # A locked run from before the atomic handoff may have materialized
         # teams/commitments but no bracket graph yet. Repeating the organizer's
@@ -2393,6 +2531,7 @@ async def finalize_deadlock_assignment_with_commitments(
         select(TournamentDeadlockCaptainRound)
         .where(TournamentDeadlockCaptainRound.id == run_row.source_captain_round_id)
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if captain_round is None or captain_round.status != "finalized":
         raise TournamentWorkflowError("The finalized captain round for this roster is missing.")
@@ -2406,16 +2545,11 @@ async def finalize_deadlock_assignment_with_commitments(
     if len(locked_user_ids) != len(ready_user_ids):
         raise TournamentWorkflowError("One or more ready players no longer exist.")
 
-    unavailable_user_ids = await reconcile_finalized_captain_round_for_availability(
+    unavailable_user_ids, current_inputs = await _reconcile_locked_assignment_inputs(
         db_session,
         tournament=tournament,
         captain_round=captain_round,
         now=now,
-    )
-    current_inputs = await build_deadlock_auto_assignment_inputs(
-        db_session,
-        tournament_id=tournament.id,
-        captain_round=captain_round,
     )
     captain_rows = list(current_inputs.captain_rows)
     if len(captain_rows) != captain_round.teams_count:
@@ -2457,7 +2591,7 @@ async def finalize_deadlock_assignment_with_commitments(
         run_row.leftover_user_ids = [str(player.user_id) for player in assignment.leftovers]
         await db_session.flush()
 
-    await materialize_assignment_run_teams(
+    teams, members = await materialize_assignment_run_teams(
         db_session,
         tournament=tournament,
         run_row=run_row,
@@ -2466,10 +2600,11 @@ async def finalize_deadlock_assignment_with_commitments(
     )
 
     try:
-        commitments = await create_assignment_commitments(
+        committed_players = await activate_materialized_assignment(
             db_session,
             run_row=run_row,
             activated_at=now,
+            member_count=len(members),
         )
     except PlayerCommitmentConflict as exc:
         conflict_names = ", ".join(
@@ -2494,6 +2629,7 @@ async def finalize_deadlock_assignment_with_commitments(
         tournament=tournament,
         run_row=run_row,
         actor_user_id=actor_user_id,
+        materialized_teams=teams,
     )
     await write_audit_log(
         db_session,
@@ -2505,7 +2641,7 @@ async def finalize_deadlock_assignment_with_commitments(
             "tournament_slug": tournament.slug,
             "rebalanced": rebalanced,
             "unavailable_user_ids": list(unavailable_user_ids),
-            "committed_players": len(commitments),
+            "committed_players": committed_players,
         },
     )
     return rebalanced, unavailable_user_ids

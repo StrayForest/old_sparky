@@ -11,6 +11,8 @@ from python_packages.platform_domain.deadlock import (
 from python_packages.platform_domain.deadlock.auto_assignment import (
     Assignment,
     PlayerModel,
+    PrimaryProjectionContext,
+    SlotPreference,
 )
 from python_packages.platform_domain.deadlock.team_names import TEAM_NAME_CATALOG
 
@@ -264,6 +266,38 @@ class PlatformDeadlockAutoAssignmentTests(unittest.TestCase):
         self.assertGreater(run.target_strength, 0)
         self.assertIn("candidate pool", run.summary_text.lower())
 
+        # The spread window ends at exactly five percent. The two players on
+        # that boundary tie on MAD, so both must reach the later tie-breaks.
+        context = PrimaryProjectionContext(
+            role_overflows={"Carry": 0, "Support": 1},
+            base_strength=0.0,
+            minimum_other_strength=90.0,
+            maximum_other_strength=90.0,
+            absolute_deviation_total=110.0,
+            team_count=2,
+        )
+        slot = SlotPreference("1", 1, ("Carry", "Support"), ())
+        first = replace(run.candidate_pool[0], roles=("Carry",), strength=95.0)
+        second = replace(first, user_id="second", roles=("Support", "Carry"))
+        overflow = replace(first, user_id="overflow", roles=("Support",), strength=100.0)
+        minimum = replace(first, user_id="minimum", strength=90.0)
+        outside = replace(first, user_id="outside", strength=96.0)
+        self.assertEqual(
+            engine._primary_finalists([minimum, overflow, first, outside, second], slot, context, 100.0),
+            [first, second],
+        )
+        self.assertEqual(engine._primary_finalists([overflow], slot, context, 100.0), [overflow])
+        preference = replace(slot, desired_heroes=("Abrams",))
+        stronger_preference = replace(first, user_id="z", pool=("Abrams",))
+        tied_preference = replace(stronger_preference, user_id="b")
+        no_match = replace(first, user_id="a", pool=())
+        self.assertEqual(
+            engine._primary_finalists(
+                [no_match, stronger_preference, tied_preference], preference, context, 100.0
+            ),
+            [tied_preference],
+        )
+
     def test_solver_assigns_unique_catalog_names_when_captains_leave_names_empty(self):
         engine = AutoAssignmentEngine()
 
@@ -458,31 +492,33 @@ class PlatformDeadlockAutoAssignmentTests(unittest.TestCase):
         )
 
         # Score a single-team replacement against the same baseline as the swap.
-        assignment = teams[1].assignments[-1]
+        slot = engine._search_slots(teams[1])[0]
+        assignment = slot.assignment
         outgoing = assignment.player
         incoming = replace(outgoing, user_id="incoming", strength=outgoing.strength + 0.1)
         tied = replace(outgoing, user_id="z")
         weaker = replace(outgoing, user_id="a", strength=outgoing.strength - 0.1)
         leftovers = [incoming, tied, weaker]
         current = engine._candidate_search_metrics(search_metrics, (), run.target_strength)
-        move = engine._simulate_replacement_move(
-            teams, run.target_strength, teams[1], assignment, incoming
-        )
+        move = engine._simulate_move(teams, run.target_strength, ((slot, incoming),))
         self.assertIsNotNone(move)
         candidate = engine._candidate_search_metrics(
             search_metrics, move.changed_teams, run.target_strength
         )
 
-        self.assertIs(teams[1].assignments[-1], assignment)
+        self.assertIs(teams[1].assignments[slot.index], assignment)
         self.assertEqual(
             engine._candidate_search_metrics(search_metrics, (), run.target_strength),
             current,
         )
         move.apply(teams, leftovers)
         self.assertIs(teams[0], run.teams[0])
-        self.assertIs(teams[1].assignments[-1].player, incoming)
+        self.assertIs(teams[1].assignments[slot.index].player, incoming)
+        self.assertEqual(slot.projected_strength(incoming), teams[1].current_strength)
         self.assertEqual(leftovers, [outgoing, tied, weaker])
         self.assertEqual(candidate.selected_strength, engine._total_selected_strength(teams))
         self.assertEqual(candidate.core_quality, engine._total_core_quality(teams))
         self.assertEqual(candidate.mad_percent, engine._compute_mad_percent(teams, run.target_strength))
         self.assertEqual(candidate.spread, engine._compute_spread_percent(teams, run.target_strength))
+        self.assertEqual(engine._balance_rank(5.0, 3.0), (0, 3.0))
+        self.assertEqual(engine._balance_rank(5.00001, 3.0), (1, 5.00001, 3.0))

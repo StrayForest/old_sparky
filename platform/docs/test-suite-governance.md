@@ -195,7 +195,7 @@ checks `alembic current --check-heads`, and compares the official
 `MigrationContext` current head with exactly one `public.alembic_version` row.
 The source head is discovered at runtime; callers must not copy a `HEAD_REVISION`
 constant. Backend integration preflight reuses the same source/database-head
-helper before test discovery.
+helper before test discovery. On downgrade and upgrade, [the migration scenario](../tools/platform_migration_scenario.py) checks that a 448-member insert or delete advances the profile access generation by 448 while physical tournament updates fall from 448 to one per batch. It also checks no-ops, transfers between tournaments, cascades and generation guards.
 
 Every Alembic or migration-owned recovery subprocess has a typed 180-second timeout. The migration workflow keeps a five-minute job deadline, retains its loopback `platformdb_test` PostgreSQL service, and has no production URL or database access. The scenario checks a compact critical schema contract from `information_schema` and `pg_catalog`, including `indisvalid`, `indisready` and `indislive` for required indexes.
 
@@ -435,7 +435,8 @@ python3 tools/platform_web_hermetic_browsers.py --web-root apps/platform_web --o
 
 Focused standalone diagnosis must mirror the exact case's project/config fixture settings and test deadline, including `test.setTimeout`; raw `browser.newContext()` lacks `@playwright/test` fixture defaults. Keep collector `timeoutMs` separate from the test-body budget and wait for the same route, app shell and content response before image attribution. It earns no canonical QA credit and does not replace exact-SHA `web-hermetic` CI or the owner full-suite live-QA wrapper.
 
-The responsive smoke project owns `desktop`, `wide-1300`, `tablet-820` and `mobile-layout`; the explicit desktop-only list
+The responsive smoke project owns `desktop`, `wide-1300`, `tablet-820` and `mobile-layout`. Its [bracket tests](../apps/platform_web/tests/smoke/bracket-navigation.spec.ts) verify organizer drafts across refresh, terminal read-only state and zoom on a 64-team mock tournament with 63 matches. `BRACKET_METRIC` reports browser time from the link click to the frame after a team label passes hit testing, plus route response timing. Treat this as a paint estimate without a latency threshold. For focused diagnosis in task scratch, use the pinned smoke browsers and run `../../tools/platform_web_npm.sh run test:smoke -- tests/smoke/bracket-navigation.spec.ts --grep '64-team bracket' --project=desktop --project=mobile-layout --workers=1 --repeat-each=20` from `platform/apps/platform_web/` with `PLATFORM_API_BASE_URL=http://127.0.0.1:3199/api/v1`.
+The explicit desktop-only list
 in [`playwright.config.ts`](../apps/platform_web/playwright.config.ts) is owned only by `desktop`. The participant-progressive suite owns a sequential one-worker contour and explicit desktop/mobile projects in [`playwright.participant.config.ts`](../apps/platform_web/playwright.participant.config.ts). Do not infer viewport ownership from a test name or silently add exclusions; update the owning config and contract test with matrix changes. The public profile shell pending-image regression in `profile-architecture.spec.ts` uses the shared live readiness helper and belongs to `web-hermetic`.
 
 The `platform-routes.spec.ts` suite owns raw SSR (`page.goto()`), SPA URL/DOM and password-login Turnstile: pending login stays alert-free; rejected retries keep actionable errors visible.

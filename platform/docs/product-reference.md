@@ -207,10 +207,14 @@ exceptions live in the [security audit](application-security-audit.md).
   commitments, marks the assignment run locked, seeds the complete bracket
   graph and advances the bracket revision once. The transaction locks the
   tournament first, then the assignment run and its workflow rows in stable
-  order. The first lock reuses published team and member rows only when the
-  current input fingerprint matches the published one, no rebalance occurred
-  and every locked team and slot matches the same run's snapshot. Otherwise
-  it rebuilds the roster before activating commitments.
+  order. After locking ready users, a regular tournament uses one fresh
+  read of eligible profiles and active commitments for captain selection
+  and assignment inputs. The first lock reuses published team and member
+  rows only when the current input fingerprint matches the published one,
+  no rebalance occurred and every locked team and slot matches the same
+  run's snapshot. Otherwise it rebuilds the roster. The transaction creates
+  commitments from those normalized members and seeds the bracket from the
+  same teams' starter strengths.
   Repeating the organizer lock is an idempotent recovery for a legacy
   locked roster with revision `0` and no matches; an existing graph is never
   reseeded or renumbered.

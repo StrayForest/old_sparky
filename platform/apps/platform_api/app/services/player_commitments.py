@@ -4,10 +4,11 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Iterable
 
-from sqlalchemy import exists, or_, select, update
+from sqlalchemy import String, cast, exists, func, insert, literal, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from apps.platform_api.app.services.tournament_teams import materialized_roster_members
+from python_packages.platform_domain.tournaments import TournamentWorkflowError
 from python_packages.platform_infra.models import (
     PlayerTournamentCommitment,
     Tournament,
@@ -60,9 +61,8 @@ def historical_assignment_roster_members(
 ) -> tuple[AssignmentRosterMember, ...]:
     """Read a historical assignment snapshot for diagnostics/tests.
 
-    Current commitment and bracket decisions use ``TournamentTeamMember`` via
-    ``materialized_roster_members`` below; this parser is intentionally not a
-    live roster source.
+    Current commitment and bracket decisions use normalized team and member
+    rows. This parser is only for historical inspection.
     """
 
     snapshot = dict(run_row.result_snapshot or {})
@@ -146,6 +146,82 @@ async def active_commitments_by_user(
         )
         for commitment, tournament_slug, tournament_name in rows
     }
+
+
+async def activate_materialized_assignment(
+    db_session: AsyncSession,
+    *,
+    run_row: TournamentDeadlockAssignmentRun,
+    activated_at: datetime,
+    member_count: int,
+) -> int:
+    """Activate the roster just verified under the tournament and user locks."""
+
+    roster = (
+        select(
+            TournamentTeamMember.user_id,
+            TournamentTeam.tournament_id,
+            TournamentTeam.source_assignment_run_id,
+            TournamentTeam.team_key,
+            TournamentTeam.name,
+        )
+        .select_from(TournamentTeamMember)
+        .join(TournamentTeam, TournamentTeam.id == TournamentTeamMember.team_id)
+        .where(
+            TournamentTeamMember.tournament_id == run_row.tournament_id,
+            TournamentTeam.tournament_id == run_row.tournament_id,
+            TournamentTeam.source_assignment_run_id == run_row.id,
+        )
+        .subquery()
+    )
+    # Keep conflict diagnostics and partial repair on the idempotent path.
+    # An ordinary first lock needs neither roster rows nor generated IDs back.
+    roster_size, active_count = (
+        await db_session.execute(
+            select(func.count(), func.count(PlayerTournamentCommitment.id))
+            .select_from(roster)
+            .outerjoin(
+                PlayerTournamentCommitment,
+                (PlayerTournamentCommitment.user_id == roster.c.user_id)
+                & PlayerTournamentCommitment.released_at.is_(None),
+            )
+        )
+    ).one()
+    if roster_size != member_count:
+        raise TournamentWorkflowError("The materialized roster does not match the assignment.")
+    if active_count:
+        created = await create_assignment_commitments(
+            db_session, run_row=run_row, activated_at=activated_at
+        )
+        return len(created)
+
+    source = select(
+        cast(func.gen_random_uuid(), String(36)),
+        roster.c.user_id,
+        roster.c.tournament_id,
+        roster.c.source_assignment_run_id,
+        roster.c.team_key,
+        roster.c.name,
+        literal(activated_at),
+    ).order_by(roster.c.user_id)
+    # The partial unique index remains authoritative if a competing insert
+    # arrives after the availability check. Never discard such a conflict.
+    inserted = (
+        insert(PlayerTournamentCommitment.__table__)
+        .from_select(
+            [
+                "id", "user_id", "tournament_id", "assignment_run_id",
+                "team_id", "team_name", "activated_at",
+            ],
+            source,
+        )
+        .returning(PlayerTournamentCommitment.id)
+        .cte()
+    )
+    count = await db_session.scalar(select(func.count()).select_from(inserted))
+    if count != member_count:
+        raise TournamentWorkflowError("The materialized roster changed during activation.")
+    return count
 
 
 async def create_assignment_commitments(

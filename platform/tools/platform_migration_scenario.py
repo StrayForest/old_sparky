@@ -866,6 +866,161 @@ async def _assert_repaired_state(tournament_id: str) -> None:
             raise RuntimeError("tournament catalog read-model was not backfilled")
 
 
+async def _assert_roster_generation_writes(revision: str) -> None:
+    """Compare the same 64-team roster on both sides of the reversible edge."""
+
+    row_triggers = revision == "20261220_0057"
+    # Use only shared columns and roll back all fixture DML before Alembic
+    # takes its next DDL lock. The transaction-local counters update immediately.
+    async with engine().connect() as db:
+        for statement in (
+            """
+            INSERT INTO platform.users (id, email, display_name)
+            SELECT 'player-' || n, 'player-' || n || '@example.test', 'Player ' || n
+            FROM generate_series(0, 448) AS n
+            """,
+            """
+            INSERT INTO platform.tournaments
+                (id, slug, name, status, format_slug, organizer_user_id)
+            SELECT id, id, id, 'registration_closed', 'solo', 'player-448'
+            FROM (VALUES ('roster-a'), ('roster-b')) AS fixtures(id)
+            """,
+            """
+            INSERT INTO platform.tournament_deadlock_ready_rounds (tournament_id, status)
+            VALUES ('roster-a', 'closed'), ('roster-b', 'closed')
+            """,
+            """
+            INSERT INTO platform.tournament_deadlock_captain_rounds
+                (tournament_id, source_ready_round_id, teams_count, status)
+            SELECT tournament_id, id, 64, 'finalized'
+            FROM platform.tournament_deadlock_ready_rounds
+            WHERE tournament_id IN ('roster-a', 'roster-b')
+            """,
+            """
+            INSERT INTO platform.tournament_deadlock_assignment_runs
+                (id, tournament_id, source_ready_round_id, source_captain_round_id,
+                 status, summary_text)
+            SELECT tournament_id, tournament_id, source_ready_round_id, id,
+                   'published', 'Roster generation fixture'
+            FROM platform.tournament_deadlock_captain_rounds
+            WHERE tournament_id IN ('roster-a', 'roster-b')
+            """,
+            """
+            INSERT INTO platform.tournament_teams
+                (id, tournament_id, source_assignment_run_id, team_key, name)
+            SELECT id || '-' || n, tournament_id, id, n::text, 'Team ' || n
+            FROM platform.tournament_deadlock_assignment_runs CROSS JOIN generate_series(0, 63) AS n
+            WHERE tournament_id IN ('roster-a', 'roster-b')
+            """,
+            # A caller's temporary table cannot supply the transition rows.
+            "CREATE TEMP TABLE changed_roster_members (tournament_id text)",
+            "INSERT INTO changed_roster_members VALUES ('roster-b')",
+        ):
+            await db.execute(text(statement))
+
+        snapshot = text(
+            """
+            SELECT (SELECT profile_access_generation FROM platform.tournaments WHERE id = 'roster-a'),
+                   (SELECT profile_access_generation FROM platform.tournaments WHERE id = 'roster-b'),
+                   n_tup_upd
+            FROM pg_catalog.pg_stat_xact_user_tables
+            WHERE relid = 'platform.tournaments'::regclass
+            """
+        )
+
+        async def check(statement: str, a: int, b: int, writes: int) -> None:
+            before = (await db.execute(snapshot)).one()
+            await db.execute(text(statement))
+            after = (await db.execute(snapshot)).one()
+            actual = tuple(end - start for start, end in zip(before, after, strict=True))
+            if actual != (a, b, writes):
+                raise RuntimeError(
+                    f"{revision} {statement.strip().splitlines()[0]} generation deltas and "
+                    f"parent writes {actual}, expected {(a, b, writes)}"
+                )
+
+        insert_members = """
+            INSERT INTO platform.tournament_team_members
+                (id, tournament_id, team_id, user_id, slot_number, roster_role)
+            SELECT 'member-' || n, 'roster-a', 'roster-a-' || (n / 7), 'player-' || n,
+                   n % 7, CASE n % 7 WHEN 0 THEN 'captain' WHEN 6 THEN 'substitute' ELSE 'starter' END
+            FROM generate_series(0, 447) AS n
+        """
+        delete_members = "DELETE FROM platform.tournament_team_members WHERE tournament_id = 'roster-a'"
+        batch_writes = 448 if row_triggers else 1
+        await check(insert_members, 448, 0, batch_writes)
+        await check(insert_members + " ON CONFLICT DO NOTHING", 0, 0, 0)
+        await check(delete_members, 448, 0, batch_writes)
+        await check(delete_members, 0, 0, 0)
+        await check(
+            """
+            INSERT INTO platform.tournament_team_members
+                (id, tournament_id, team_id, user_id, slot_number, roster_role)
+            VALUES ('b1', 'roster-b', 'roster-b-0', 'player-1', 1, 'starter'),
+                   ('a1', 'roster-a', 'roster-a-0', 'player-1', 1, 'starter'),
+                   ('b2', 'roster-b', 'roster-b-0', 'player-2', 2, 'starter'),
+                   ('a3', 'roster-a', 'roster-a-0', 'player-3', 3, 'starter')
+            """,
+            2, 2, 4 if row_triggers else 2,
+        )
+        await check("UPDATE platform.tournament_team_members SET user_id = user_id", 0, 0, 0)
+        await check(
+            "UPDATE platform.tournament_team_members SET user_id = 'player-4' WHERE id = 'b2'",
+            0, 1, 1,
+        )
+        await check(
+            "UPDATE platform.tournament_team_members "
+            "SET tournament_id = 'roster-b', team_id = 'roster-b-0' WHERE id = 'a3'",
+            1, 1, 2,
+        )
+        await check("DELETE FROM platform.users WHERE id = 'player-1'", 1, 1, 2)
+        await check(
+            "DELETE FROM platform.tournament_teams WHERE id = 'roster-b-0'",
+            0, 2, 2 if row_triggers else 1,
+        )
+        await check(
+            "UPDATE platform.tournaments SET profile_access_generation = "
+            "CASE id WHEN 'roster-a' THEN -1 ELSE 9223372036854775807 END "
+            "WHERE id IN ('roster-a', 'roster-b')",
+            1, 1, 2,
+        )
+        await check(
+            "UPDATE platform.tournaments SET profile_access_generation = NULL WHERE id = 'roster-a'",
+            1, 0, 1,
+        )
+        if not row_triggers:
+            # Even the function owner cannot reuse the privileged trigger on
+            # a different relation with the expected name and transition alias.
+            await db.execute(text("CREATE TEMP TABLE roster_probe (tournament_id text)"))
+            await db.execute(text(
+                """
+                CREATE TRIGGER trg_roster_generation_insert
+                AFTER INSERT ON pg_temp.roster_probe
+                REFERENCING NEW TABLE AS changed_roster_members
+                FOR EACH STATEMENT
+                EXECUTE FUNCTION platform.bump_roster_profile_generation()
+                """
+            ))
+            await db.execute(text(
+                """
+                DO $probe$
+                BEGIN
+                  BEGIN
+                    INSERT INTO pg_temp.roster_probe VALUES ('roster-a');
+                  EXCEPTION WHEN raise_exception THEN
+                    IF SQLERRM <> 'Unexpected roster generation trigger binding' THEN
+                      RAISE;
+                    END IF;
+                    RETURN;
+                  END;
+                  RAISE EXCEPTION 'Roster generation accepted a foreign relation';
+                END;
+                $probe$
+                """
+            ))
+        print(f"{revision} 448-member roster verified {batch_writes} parent writes per INSERT/DELETE")
+
+
 async def _run_reversible_range_scenario() -> tuple[str, str]:
     """Exercise one real disposable upgrade/downgrade edge selected safely."""
 
@@ -881,9 +1036,11 @@ async def _run_reversible_range_scenario() -> tuple[str, str]:
     # PostgreSQL remains the authority for the actual reversible edge.
     _run_alembic(base_revision, operation="downgrade", expect_success=True)
     await _assert_source_and_database_head(base_revision)
+    await _assert_roster_generation_writes(base_revision)
     _run_alembic(head_revision, expect_success=True)
     await _assert_source_and_database_head(head_revision)
     await _assert_critical_schema_invariants()
+    await _assert_roster_generation_writes(head_revision)
     return base_revision, head_revision
 
 

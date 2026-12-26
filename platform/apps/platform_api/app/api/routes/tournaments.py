@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from hashlib import sha256
 import logging
@@ -8,7 +9,7 @@ import secrets
 import string
 import time
 from datetime import UTC, datetime, timedelta
-from typing import Any, Iterable, Literal, Sequence
+from typing import Any, Iterable, Literal, Sequence, TypeVar
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Response, UploadFile, status
 from fastapi.exceptions import RequestValidationError
@@ -25,6 +26,7 @@ from sqlalchemy import (
     func,
     or_,
     select,
+    text,
     tuple_,
     union,
 )
@@ -98,6 +100,7 @@ from apps.platform_api.app.services.tournament_participant_policy import (
 )
 from apps.platform_api.app.services.tournament_participation_ban import (
     TournamentParticipationBanned,
+    ensure_user_can_participate,
     lock_user_for_participation,
     user_is_tournament_banned,
 )
@@ -165,7 +168,7 @@ from apps.platform_api.app.services.tournament_workflow import (
     deadlock_ready_round_for_tournament,
     deadlock_ready_state_response_for_tournament,
     deadlock_ready_state_round_for_tournament,
-    finalize_deadlock_assignment_with_commitments,
+    finalize_locked_deadlock_assignment_with_commitments,
     lock_deadlock_assignment_run_for_tournament,
     lock_tournament_for_workflow,
     mark_ready_check_closed,
@@ -192,6 +195,7 @@ from apps.platform_api.app.services.tournament_catalog_read_models import (
     refresh_tournament_list_read_model_after_commit,
 )
 from apps.platform_api.app.services.tournament_read_models import (
+    TournamentViewChanged,
     read_model_read_or_build,
     refresh_tournament_read_models,
 )
@@ -538,15 +542,19 @@ def _conditional_response(
     *,
     etag: str,
 ) -> Response | None:
-    headers = _conditional_headers(etag)
-    response.headers.update(headers)
+    response.headers.update(_conditional_headers(etag))
+    return _not_modified(request, etag=etag)
+
+
+def _not_modified(request: Request, *, etag: str) -> Response | None:
+    """Compare a preflight ETag without attaching it to an unfinished body."""
     raw_header = request.headers.get("if-none-match", "")
     if raw_header.strip() == "*" or _etag_weak_value(etag) in {
         _etag_weak_value(item) for item in raw_header.split(",") if item.strip()
     }:
         return Response(
             status_code=status.HTTP_304_NOT_MODIFIED,
-            headers=headers,
+            headers=_conditional_headers(etag),
         )
     return None
 
@@ -575,9 +583,8 @@ class ReadyCheckStateCacheEntry:
 @dataclass(frozen=True, slots=True)
 class ParticipantJoinPreflight:
     tournament: Tournament
-    has_existing_participant: bool
+    existing_participant_status: str | None
     has_free_participant_slot: bool
-    player_rank: str | None
     has_locked_deadlock_roster: bool
 
 
@@ -1688,7 +1695,7 @@ def serialize_match(
         winner_team_id=match.winner_team_id,
         home_source_match_id=match.home_source_match_id,
         away_source_match_id=match.away_source_match_id,
-        scheduled_at=match.scheduled_at,
+        scheduled_at=match.scheduled_at.astimezone(UTC) if match.scheduled_at is not None else None,
         status=match.status,
         home_score=match.home_score,
         away_score=match.away_score,
@@ -1741,21 +1748,46 @@ async def get_tournament_or_404(db_session: AsyncSession, slug: str) -> Tourname
     return tournament
 
 
-async def get_match_or_404(
+async def _lock_managed_bracket(db_session: AsyncSession, slug: str, auth_session) -> Tournament:
+    # Fail unauthorized requests without taking the aggregate lock. The
+    # organizer or lifecycle may have changed while a manager waited for it.
+    tournament = await get_tournament_or_404(db_session, slug)
+    ensure_tournament_manager(auth_session, tournament)
+    tournament = await lock_tournament_for_bracket(db_session, tournament.id)
+    ensure_tournament_manager(auth_session, tournament)
+    return tournament
+
+
+async def match_and_latest_other_round_or_404(
     db_session: AsyncSession,
     *,
     tournament_id: str,
     match_id: str,
-) -> TournamentMatch:
-    match = await db_session.scalar(
-        select(TournamentMatch).where(
-            TournamentMatch.id == match_id,
-            TournamentMatch.tournament_id == tournament_id,
-        )
+) -> tuple[TournamentMatch, int]:
+    """Fetch one match and the highest round among its peers under the tournament lock.
+
+    The tournament/round/sequence index supports a reverse probe. The match
+    is the sole final exactly when its round exceeds every other round.
+    """
+    peer = aliased(TournamentMatch)
+    latest_other_round = (
+        select(peer.round_number)
+        .where(peer.tournament_id == tournament_id, peer.id != match_id)
+        .order_by(peer.round_number.desc())
+        .limit(1)
+        .scalar_subquery()
     )
-    if match is None:
+    row = (
+        await db_session.execute(
+            select(TournamentMatch, latest_other_round).where(
+                TournamentMatch.id == match_id,
+                TournamentMatch.tournament_id == tournament_id,
+            )
+        )
+    ).first()
+    if row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Match not found.")
-    return match
+    return row[0], int(row[1] or 0)
 
 
 async def tournament_matches_in_order(
@@ -1776,36 +1808,15 @@ async def tournament_matches_in_order(
     ).all()
 
 
-async def tournament_latest_round_number(
-    db_session: AsyncSession,
-    *,
-    tournament_id: str,
-) -> int | None:
-    latest_round_number = await db_session.scalar(
-        select(func.max(TournamentMatch.round_number)).where(
-            TournamentMatch.tournament_id == tournament_id
-        )
-    )
-    if latest_round_number is None:
-        return None
-    return int(latest_round_number)
+async def _commit_bracket_change(db_session: AsyncSession, tournament: Tournament) -> None:
+    """Commit an advanced bracket revision and keep the catalog current.
 
-
-async def serialize_single_match_for_tournament(
-    db_session: AsyncSession,
-    *,
-    tournament: Tournament,
-    match: TournamentMatch,
-) -> TournamentMatchResponse:
-    latest_round_number = await tournament_latest_round_number(
-        db_session,
-        tournament_id=tournament.id,
-    )
-    return serialize_match(
-        match,
-        tournament_status=tournament.status,
-        latest_round_number=latest_round_number or match.round_number,
-    )
+    Viewer projections are revision checked and filled on demand. Rebuilding
+    all three here would read every member and profile on every score change.
+    The non-expiring session retains the match fields for this response.
+    """
+    await db_session.commit()
+    await refresh_tournament_list_read_model_after_commit(tournament.id)
 
 
 async def get_participant_or_404(
@@ -2068,19 +2079,14 @@ def ensure_participant_join_limits_from_values(
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
 
-async def participant_join_preflight(
-    db_session: AsyncSession,
-    *,
-    slug: str,
-    user_id: str,
-) -> ParticipantJoinPreflight | None:
-    existing_participant = (
-        select(TournamentParticipant.id)
+def _build_join_preflight_stmt() -> Select:
+    existing_status = (
+        select(TournamentParticipant.status)
         .where(
             TournamentParticipant.tournament_id == Tournament.id,
-            TournamentParticipant.user_id == user_id,
+            TournamentParticipant.user_id == bindparam("join_user_id", type_=String(36)),
         )
-        .exists()
+        .scalar_subquery()
     )
     free_slot = (
         select(TournamentParticipantSlot.id)
@@ -2099,17 +2105,16 @@ async def participant_join_preflight(
         )
         .scalar_subquery()
     )
-    free_slot = or_(
-        free_slot,
-        and_(
+    # Avoid scanning slots for unlimited events and count participants only
+    # for sparse capacities after the free inventory is exhausted.
+    free_slot = case(
+        (Tournament.max_participants.is_(None), True),
+        (free_slot, True),
+        (
             Tournament.max_participants > PARTICIPANT_SLOT_MATERIALIZATION_LIMIT,
             active_participant_count < Tournament.max_participants,
         ),
-    )
-    player_rank = (
-        select(DeadlockProfile.rank)
-        .where(DeadlockProfile.user_id == user_id)
-        .scalar_subquery()
+        else_=False,
     )
     locked_roster = (
         select(TournamentDeadlockAssignmentRun.id)
@@ -2119,25 +2124,39 @@ async def participant_join_preflight(
         )
         .exists()
     )
+    return (
+        select(
+            Tournament,
+            existing_status.label("existing_participant_status"),
+            free_slot.label("has_free_participant_slot"),
+            locked_roster.label("has_locked_deadlock_roster"),
+        )
+        .where(Tournament.slug == bindparam("join_slug", type_=String(140)))
+        .execution_options(populate_existing=True)
+    )
+
+
+_JOIN_PREFLIGHT_STATEMENT = _build_join_preflight_stmt()
+
+
+async def participant_join_preflight(
+    db_session: AsyncSession,
+    *,
+    slug: str,
+    user_id: str,
+) -> ParticipantJoinPreflight | None:
     row = (
         await db_session.execute(
-            select(
-                Tournament,
-                existing_participant.label("has_existing_participant"),
-                free_slot.label("has_free_participant_slot"),
-                player_rank.label("player_rank"),
-                locked_roster.label("has_locked_deadlock_roster"),
-            )
-            .where(Tournament.slug == slug)
+            _JOIN_PREFLIGHT_STATEMENT,
+            {"join_slug": slug, "join_user_id": user_id},
         )
     ).first()
     if row is None:
         return None
     return ParticipantJoinPreflight(
         tournament=row[0],
-        has_existing_participant=bool(row.has_existing_participant),
+        existing_participant_status=row.existing_participant_status,
         has_free_participant_slot=bool(row.has_free_participant_slot),
-        player_rank=row.player_rank,
         has_locked_deadlock_roster=bool(row.has_locked_deadlock_roster),
     )
 
@@ -2563,10 +2582,11 @@ async def tournament_participant_page(
     search: str | None = None,
     limit: int = PARTICIPANT_LIST_DEFAULT_LIMIT,
     offset: int = 0,
+    use_read_model_cache: bool = True,
 ) -> tuple[list[TournamentParticipantResponse], int, bool]:
     normalized_search = search.strip() if isinstance(search, str) else ""
     cache_key = (tournament_id, normalized_search.casefold(), int(limit), int(offset))
-    cached_page = _get_participant_page_cache(cache_key)
+    cached_page = _get_participant_page_cache(cache_key) if use_read_model_cache else None
     if cached_page is not None:
         return cached_page
 
@@ -2640,7 +2660,8 @@ async def tournament_participant_page(
         for participant, display_name, _total_count in rows
     ]
     has_more = offset + len(rows) < total
-    _set_participant_page_cache(cache_key, participants, total, has_more)
+    if use_read_model_cache:
+        _set_participant_page_cache(cache_key, participants, total, has_more)
     return participants, total, has_more
 
 
@@ -2855,6 +2876,7 @@ async def build_tournament_bracket_response(
     has_participant_record: bool | None = None,
     has_valid_invite_code: bool = False,
     include_team_members: bool = True,
+    use_read_model_cache: bool = True,
 ) -> TournamentBracketResponse:
     if has_participant_record is None:
         has_participant_record = False
@@ -2929,9 +2951,10 @@ async def build_tournament_bracket_response(
 
     # Structural bracket data is shared for ordinary viewers. Manager
     # capabilities remain request-specific and therefore bypass this cache.
-    if not can_manage:
+    if not can_manage and use_read_model_cache:
         read_model = "bracket_full" if include_team_members else "bracket_summary"
         return await read_model_read_or_build(
+            read_session=db_session,
             tournament_id=tournament.id,
             model=read_model,
             revision=tournament_state_version(tournament),
@@ -3000,6 +3023,7 @@ async def build_tournament_workspace_detail_bracket_response(
 
     if not can_manage and use_read_model_cache:
         return await read_model_read_or_build(
+            read_session=db_session,
             tournament_id=tournament.id,
             model="workspace_detail",
             revision=tournament_state_version(tournament),
@@ -3210,10 +3234,27 @@ async def create_participant(
         ensure_solo_entry(entry_type, team_name)
     except TournamentWorkflowError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
-    # Every supported admission writer holds Tournament before this secondary
-    # User lock. The ban check is repeated here so admin, organizer, fixture,
-    # and self-service creation all share the same final guard.
-    await lock_user_for_participation(db_session, user_id=user.id)
+    # Direct, fixture and admin callers enter through this locking boundary.
+    locked_user = await lock_user_for_participation(db_session, user_id=user.id)
+    return await _insert_participant_for_locked_user(
+        db_session,
+        tournament=tournament,
+        user=locked_user,
+        entry_type=entry_type,
+        team_name=team_name,
+    )
+
+
+async def _insert_participant_for_locked_user(
+    db_session: AsyncSession,
+    *,
+    tournament: Tournament,
+    user: User,
+    entry_type: str,
+    team_name: str | None,
+) -> TournamentParticipant:
+    """Insert a validated solo entry with Tournament then User still locked."""
+    ensure_user_can_participate(user)
     participant = await db_session.scalar(
         postgresql.insert(TournamentParticipant)
         .values(
@@ -3239,7 +3280,6 @@ async def create_participant(
         max_participants=tournament.max_participants,
         participant_id=participant.id,
     )
-    await db_session.flush()
     return participant
 
 
@@ -4448,7 +4488,7 @@ async def organizer_add_participant(
         user_id=target_user.id,
     )
     try:
-        participant = await create_participant(
+        participant = await _insert_participant_for_locked_user(
             db_session,
             tournament=tournament,
             user=target_user,
@@ -4927,6 +4967,61 @@ async def list_tournament_matches(
     ]
 
 
+_ViewerResponse = TypeVar("_ViewerResponse")
+
+
+async def _read_tournament_view(
+    render: Callable[..., Awaitable[_ViewerResponse]],
+    *,
+    request: Request,
+    db_session: AsyncSession,
+    auth_session,
+    **params,
+) -> _ViewerResponse:
+    """Retry an interrupted fill once before using a private read snapshot.
+
+    The route dependency already checked syntax and charged any bearer
+    attempt. Each render checks current visibility, membership and invite
+    validity before evaluating validators or sharing structural bytes.
+    """
+    for attempt in range(2):
+        try:
+            return await render(
+                request=request, db_session=db_session, auth_session=auth_session,
+                use_read_model_cache=True, **params,
+            )
+        except TournamentViewChanged:
+            # Close the transaction and expunge the previous ORM identities,
+            # including any revoked invite or now-inactive membership.
+            await release_db_connection(db_session)
+            await checkout_db_connection(db_session)
+            if attempt == 1:
+                # Set isolation before even the optional session lookup.
+                # One snapshot covers access, validators and the whole graph
+                # without blocking scorers or publishing possibly older data.
+                await db_session.execute(
+                    text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                )
+            auth_session = await get_optional_authenticated_session(request, db_session)
+    return await render(
+        request=request, db_session=db_session, auth_session=auth_session,
+        use_read_model_cache=False, **params,
+    )
+
+
+def _viewer_has_membership(tournament, auth_session, participant_record) -> bool:
+    return (
+        auth_session is not None
+        and participant_record is not None
+        and private_tournament_read_membership_is_active(
+            visibility=tournament.visibility,
+            organizer_user_id=tournament.organizer_user_id,
+            user_id=auth_session.user.id,
+            participant_status=participant_record.status,
+        )
+    )
+
+
 @router.get(
     "/{slug}/bracket",
     response_model=TournamentBracketResponse,
@@ -4952,6 +5047,29 @@ async def get_tournament_bracket(
     invite validation so revocation cannot be bypassed by a cached validator.
     """
 
+    return await _read_tournament_view(
+        _render_tournament_bracket,
+        slug=slug,
+        request=request,
+        response=response,
+        auth_session=auth_session,
+        db_session=db_session,
+        teams_view=teams_view,
+        invite_code=invite_code,
+    )
+
+
+async def _render_tournament_bracket(
+    *,
+    slug: str,
+    request: Request,
+    response: Response,
+    auth_session,
+    db_session: AsyncSession,
+    teams_view: Literal["full", "summary"],
+    invite_code: str | None,
+    use_read_model_cache: bool,
+) -> TournamentBracketResponse | Response:
     tournament = await get_tournament_or_404(db_session, slug)
     # The dependency rejects inactive retained members and validates bearer
     # syntax/rate limits, but it deliberately lets an authenticated outsider
@@ -4966,11 +5084,14 @@ async def get_tournament_bracket(
             tournament_id=tournament.id,
             user_id=auth_session.user.id,
         )
-        has_participant_record = participant_record is not None
+        has_participant_record = _viewer_has_membership(tournament, auth_session, participant_record)
     has_valid_invite_code = await valid_invite_code_for_tournament(
         db_session,
         tournament=tournament,
         invite_code=invite_code,
+    )
+    ensure_tournament_summary_visible(
+        tournament, auth_session, has_valid_invite_code=has_valid_invite_code,
     )
     ensure_tournament_workspace_visible(
         tournament,
@@ -4989,7 +5110,7 @@ async def get_tournament_bracket(
         tournament.bracket_revision,
         teams_view,
     )
-    not_modified = _conditional_response(request, response, etag=etag)
+    not_modified = _not_modified(request, etag=etag)
     if not_modified is not None:
         return not_modified
     bracket = await build_tournament_bracket_response(
@@ -4999,7 +5120,9 @@ async def get_tournament_bracket(
         has_participant_record=has_participant_record,
         has_valid_invite_code=has_valid_invite_code,
         include_team_members=teams_view == "full",
+        use_read_model_cache=use_read_model_cache,
     )
+    response.headers.update(_conditional_headers(etag))
     return bracket
 
 
@@ -5013,14 +5136,14 @@ async def seed_deadlock_opening_round_matches(
     auth_session=Depends(get_authenticated_session),
     db_session: AsyncSession = Depends(get_db_session),
 ) -> list[TournamentMatchResponse]:
-    tournament = await get_tournament_or_404(db_session, slug)
+    tournament = await _lock_managed_bracket(db_session, slug, auth_session)
     ensure_deadlock_tournament_format(tournament)
-    ensure_tournament_manager(auth_session, tournament)
     has_locked_deadlock_roster = await tournament_has_locked_deadlock_roster(
         db_session,
         tournament=tournament,
     )
     try:
+        ensure_match_admin_actions_allowed(tournament.status)
         ensure_deadlock_match_staging_allowed(
             format_slug=tournament.format_slug,
             has_locked_deadlock_roster=has_locked_deadlock_roster,
@@ -5047,17 +5170,6 @@ async def seed_deadlock_opening_round_matches(
             detail="Lock a Deadlock roster before seeding the opening round.",
         )
 
-    tournament = await lock_tournament_for_bracket(db_session, tournament.id)
-    existing_match_count = await db_session.scalar(
-        select(func.count())
-        .select_from(TournamentMatch)
-        .where(TournamentMatch.tournament_id == tournament.id)
-    )
-    if existing_match_count:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Matches already exist for this tournament. Seed the bracket only once.",
-        )
     try:
         created_matches, opening_matches = await create_full_bracket_graph(
             db_session,
@@ -5090,15 +5202,7 @@ async def seed_deadlock_opening_round_matches(
             ],
         },
     )
-    await db_session.commit()
-    await _refresh_tournament_read_models_after_commit(
-        tournament.id,
-        "workspace_detail",
-        "bracket_summary",
-        "bracket_full",
-    )
-    for match in opening_matches:
-        await db_session.refresh(match)
+    await _commit_bracket_change(db_session, tournament)
     latest_round_number = max(match.round_number for match in created_matches)
     response = [
         serialize_match(
@@ -5121,9 +5225,7 @@ async def seed_next_round_matches(
     auth_session=Depends(get_authenticated_session),
     db_session: AsyncSession = Depends(get_db_session),
 ) -> list[TournamentMatchResponse]:
-    tournament = await get_tournament_or_404(db_session, slug)
-    ensure_tournament_manager(auth_session, tournament)
-    tournament = await lock_tournament_for_bracket(db_session, tournament.id)
+    tournament = await _lock_managed_bracket(db_session, slug, auth_session)
 
     if tournament.status in {"completed", "cancelled"}:
         raise HTTPException(
@@ -5253,15 +5355,7 @@ async def seed_next_round_matches(
         },
     )
     advance_revision(tournament)
-    await db_session.commit()
-    await _refresh_tournament_read_models_after_commit(
-        tournament.id,
-        "workspace_detail",
-        "bracket_summary",
-        "bracket_full",
-    )
-    for match in created_matches:
-        await db_session.refresh(match)
+    await _commit_bracket_change(db_session, tournament)
     latest_round_number = max(match.round_number for match in created_matches)
     response = [
         serialize_match(
@@ -5281,9 +5375,7 @@ async def create_tournament_match(
     auth_session=Depends(get_authenticated_session),
     db_session: AsyncSession = Depends(get_db_session),
 ) -> TournamentMatchResponse:
-    tournament = await get_tournament_or_404(db_session, slug)
-    ensure_tournament_manager(auth_session, tournament)
-    tournament = await lock_tournament_for_bracket(db_session, tournament.id)
+    tournament = await _lock_managed_bracket(db_session, slug, auth_session)
     has_locked_deadlock_roster = await tournament_has_locked_deadlock_roster(
         db_session,
         tournament=tournament,
@@ -5389,20 +5481,12 @@ async def create_tournament_match(
         },
     )
     advance_revision(tournament)
-    await db_session.commit()
-    await _refresh_tournament_read_models_after_commit(
-        tournament.id,
-        "workspace_detail",
-        "bracket_summary",
-        "bracket_full",
+    await _commit_bracket_change(db_session, tournament)
+    return serialize_match(
+        match,
+        tournament_status=tournament.status,
+        latest_round_number=match.round_number,
     )
-    await db_session.refresh(match)
-    response = await serialize_single_match_for_tournament(
-        db_session,
-        tournament=tournament,
-        match=match,
-    )
-    return response
 
 
 @router.patch("/{slug}/matches/{match_id}/status", response_model=TournamentMatchResponse)
@@ -5413,14 +5497,14 @@ async def update_tournament_match_status(
     auth_session=Depends(get_authenticated_session),
     db_session: AsyncSession = Depends(get_db_session),
 ) -> TournamentMatchResponse:
-    tournament = await get_tournament_or_404(db_session, slug)
-    ensure_tournament_manager(auth_session, tournament)
-    tournament = await lock_tournament_for_bracket(db_session, tournament.id)
+    tournament = await _lock_managed_bracket(db_session, slug, auth_session)
     try:
         ensure_expected_revision(tournament, payload.expected_revision)
     except TournamentWorkflowError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
-    match = await get_match_or_404(db_session, tournament_id=tournament.id, match_id=match_id)
+    match, latest_other_round = await match_and_latest_other_round_or_404(
+        db_session, tournament_id=tournament.id, match_id=match_id,
+    )
 
     try:
         ensure_match_admin_actions_allowed(tournament.status)
@@ -5512,20 +5596,12 @@ async def update_tournament_match_status(
         },
     )
     advance_revision(tournament)
-    await db_session.commit()
-    await _refresh_tournament_read_models_after_commit(
-        tournament.id,
-        "workspace_detail",
-        "bracket_summary",
-        "bracket_full",
+    await _commit_bracket_change(db_session, tournament)
+    return serialize_match(
+        match,
+        tournament_status=tournament.status,
+        latest_round_number=max(match.round_number, latest_other_round),
     )
-    await db_session.refresh(match)
-    response = await serialize_single_match_for_tournament(
-        db_session,
-        tournament=tournament,
-        match=match,
-    )
-    return response
 
 
 @router.patch("/{slug}/matches/{match_id}/schedule", response_model=TournamentMatchResponse)
@@ -5536,14 +5612,14 @@ async def update_tournament_match_schedule(
     auth_session=Depends(get_authenticated_session),
     db_session: AsyncSession = Depends(get_db_session),
 ) -> TournamentMatchResponse:
-    tournament = await get_tournament_or_404(db_session, slug)
-    ensure_tournament_manager(auth_session, tournament)
-    tournament = await lock_tournament_for_bracket(db_session, tournament.id)
+    tournament = await _lock_managed_bracket(db_session, slug, auth_session)
     try:
         ensure_expected_revision(tournament, payload.expected_revision)
     except TournamentWorkflowError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
-    match = await get_match_or_404(db_session, tournament_id=tournament.id, match_id=match_id)
+    match, latest_other_round = await match_and_latest_other_round_or_404(
+        db_session, tournament_id=tournament.id, match_id=match_id,
+    )
 
     try:
         ensure_match_admin_actions_allowed(tournament.status)
@@ -5608,20 +5684,12 @@ async def update_tournament_match_schedule(
         },
     )
     advance_revision(tournament)
-    await db_session.commit()
-    await _refresh_tournament_read_models_after_commit(
-        tournament.id,
-        "workspace_detail",
-        "bracket_summary",
-        "bracket_full",
+    await _commit_bracket_change(db_session, tournament)
+    return serialize_match(
+        match,
+        tournament_status=tournament.status,
+        latest_round_number=max(match.round_number, latest_other_round),
     )
-    await db_session.refresh(match)
-    response = await serialize_single_match_for_tournament(
-        db_session,
-        tournament=tournament,
-        match=match,
-    )
-    return response
 
 
 @router.post("/{slug}/matches/{match_id}/report", response_model=TournamentMatchResponse)
@@ -5632,14 +5700,14 @@ async def report_tournament_match(
     auth_session=Depends(get_authenticated_session),
     db_session: AsyncSession = Depends(get_db_session),
 ) -> TournamentMatchResponse:
-    tournament = await get_tournament_or_404(db_session, slug)
-    ensure_tournament_manager(auth_session, tournament)
-    tournament = await lock_tournament_for_bracket(db_session, tournament.id)
+    tournament = await _lock_managed_bracket(db_session, slug, auth_session)
     try:
         ensure_expected_revision(tournament, payload.expected_revision)
     except TournamentWorkflowError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
-    match = await get_match_or_404(db_session, tournament_id=tournament.id, match_id=match_id)
+    match, latest_other_round = await match_and_latest_other_round_or_404(
+        db_session, tournament_id=tournament.id, match_id=match_id,
+    )
 
     try:
         ensure_match_report_allowed(tournament.status)
@@ -5651,22 +5719,7 @@ async def report_tournament_match(
             detail="Both qualified teams must be known before reporting a result.",
         )
 
-    total_rounds = await tournament_latest_round_number(
-        db_session,
-        tournament_id=tournament.id,
-    )
-    matches_in_round = await db_session.scalar(
-        select(func.count())
-        .select_from(TournamentMatch)
-        .where(
-            TournamentMatch.tournament_id == tournament.id,
-            TournamentMatch.round_number == match.round_number,
-        )
-    )
-    is_final_match = bool(
-        match.round_number == (total_rounds or match.round_number)
-        and matches_in_round == 1
-    )
+    is_final_match = match.round_number > latest_other_round
     match_format = (
         tournament.final_format
         if is_final_match
@@ -5755,20 +5808,12 @@ async def report_tournament_match(
         },
     )
     advance_revision(tournament)
-    await db_session.commit()
-    await _refresh_tournament_read_models_after_commit(
-        tournament.id,
-        "workspace_detail",
-        "bracket_summary",
-        "bracket_full",
+    await _commit_bracket_change(db_session, tournament)
+    return serialize_match(
+        match,
+        tournament_status=tournament.status,
+        latest_round_number=max(match.round_number, latest_other_round),
     )
-    await db_session.refresh(match)
-    response = await serialize_single_match_for_tournament(
-        db_session,
-        tournament=tournament,
-        match=match,
-    )
-    return response
 
 
 @router.delete("/{slug}/matches/{match_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -5778,10 +5823,10 @@ async def delete_tournament_match(
     auth_session=Depends(get_authenticated_session),
     db_session: AsyncSession = Depends(get_db_session),
 ) -> Response:
-    tournament = await get_tournament_or_404(db_session, slug)
-    ensure_tournament_manager(auth_session, tournament)
-    tournament = await lock_tournament_for_bracket(db_session, tournament.id)
-    match = await get_match_or_404(db_session, tournament_id=tournament.id, match_id=match_id)
+    tournament = await _lock_managed_bracket(db_session, slug, auth_session)
+    match, latest_other_round = await match_and_latest_other_round_or_404(
+        db_session, tournament_id=tournament.id, match_id=match_id,
+    )
     if match.home_source_match_id or match.away_source_match_id:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -5802,16 +5847,12 @@ async def delete_tournament_match(
             detail="Generated bracket matches cannot be deleted. Use result recovery instead.",
         )
 
-    latest_round_number = await tournament_latest_round_number(
-        db_session,
-        tournament_id=tournament.id,
-    )
     try:
         ensure_match_deletion_allowed(
             tournament_status=tournament.status,
             current_status=match.status,
             current_round_number=match.round_number,
-            latest_round_number=latest_round_number or match.round_number,
+            latest_round_number=max(match.round_number, latest_other_round),
         )
     except TournamentWorkflowError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
@@ -5831,13 +5872,7 @@ async def delete_tournament_match(
     )
     await db_session.delete(match)
     advance_revision(tournament)
-    await db_session.commit()
-    await _refresh_tournament_read_models_after_commit(
-        tournament.id,
-        "workspace_detail",
-        "bracket_summary",
-        "bracket_full",
-    )
+    await _commit_bracket_change(db_session, tournament)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -7021,7 +7056,6 @@ async def publish_deadlock_auto_assignment_run(
 ) -> TournamentDeadlockAutoAssignmentRunResponse:
     tournament = await get_tournament_or_404(db_session, slug)
     tournament = await lock_tournament_for_workflow(db_session, tournament.id)
-    await db_session.refresh(tournament)
     ensure_deadlock_tournament_format(tournament)
     ensure_tournament_organizer(auth_session, tournament)
     try:
@@ -7121,7 +7155,6 @@ async def publish_deadlock_auto_assignment_run(
         "bracket_summary",
         "bracket_full",
     )
-    await db_session.refresh(run_row)
     return serialize_deadlock_auto_assignment_run(run_row, freshness=run_freshness)
 
 
@@ -7137,7 +7170,6 @@ async def lock_deadlock_auto_assignment_run(
 ) -> TournamentDeadlockAutoAssignmentRunResponse:
     tournament = await get_tournament_or_404(db_session, slug)
     tournament = await lock_tournament_for_workflow(db_session, tournament.id)
-    await db_session.refresh(tournament)
     ensure_deadlock_tournament_format(tournament)
     ensure_tournament_organizer(auth_session, tournament)
     run_row = await lock_deadlock_assignment_run_for_tournament(
@@ -7151,10 +7183,9 @@ async def lock_deadlock_auto_assignment_run(
             detail="Deadlock auto-assignment run not found.",
         )
 
-    # A published run is subject to the normal staging guard. A locked run is
-    # accepted only for the service's explicit legacy graph-repair/no-op path;
-    # the service still owns the assignment-run lock and revalidates state.
-    if run_row.status != "locked":
+    # The locked service checks published runs and owns legacy lock repair.
+    # Keep lifecycle errors ahead of the unpublished-run error for other states.
+    if run_row.status not in {"published", "locked"}:
         try:
             ensure_deadlock_roster_staging_allowed(
                 format_slug=tournament.format_slug,
@@ -7169,7 +7200,7 @@ async def lock_deadlock_auto_assignment_run(
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
     try:
-        rebalanced, unavailable_user_ids = await finalize_deadlock_assignment_with_commitments(
+        rebalanced, unavailable_user_ids = await finalize_locked_deadlock_assignment_with_commitments(
             db_session,
             tournament=tournament,
             run_row=run_row,
@@ -7205,7 +7236,6 @@ async def lock_deadlock_auto_assignment_run(
         "bracket_summary",
         "bracket_full",
     )
-    await db_session.refresh(run_row)
     return serialize_deadlock_auto_assignment_run(run_row)
 
 
@@ -7230,37 +7260,32 @@ async def join_tournament(
     if preflight is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Tournament not found.")
     try:
-        await lock_user_for_participation(db_session, user_id=auth_session.user.id)
+        locked_user = await lock_user_for_participation(db_session, user_id=auth_session.user.id)
     except TournamentParticipationBanned as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
-    if preflight.has_existing_participant:
-        existing_participant = await participant_for_user(
-            db_session,
-            tournament_id=preflight.tournament.id,
-            user_id=auth_session.user.id,
+    if preflight.existing_participant_status is not None and participant_status_is_inactive(
+        preflight.existing_participant_status
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "Inactive participants cannot change tournament membership; "
+                "the organizer must explicitly restore the participant first."
+            ),
         )
-        if existing_participant is not None and participant_status_is_inactive(
-            existing_participant.status
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail=(
-                    "Inactive participants cannot change tournament membership; "
-                    "the organizer must explicitly restore the participant first."
-                ),
-            )
-    idempotency = await reserve_mutation_idempotency(
-        db_session,
-        actor_user_id=auth_session.user.id,
-        scope=f"tournament.join:{preflight.tournament.id}",
-        key=request_idempotency_key(request),
-        request_fingerprint=mutation_payload_fingerprint(
-            {
-                "tournament_id": preflight.tournament.id,
-                "payload": payload.model_dump(mode="json"),
-            }
-        ),
-    )
+    tournament = preflight.tournament
+    key = request_idempotency_key(request)
+    idempotency = None
+    if key is not None:
+        idempotency = await reserve_mutation_idempotency(
+            db_session,
+            actor_user_id=locked_user.id,
+            scope=f"tournament.join:{tournament.id}",
+            key=key,
+            request_fingerprint=mutation_payload_fingerprint(
+                {"tournament_id": tournament.id, "payload": payload.model_dump(mode="json")}
+            ),
+        )
     if idempotency is not None and idempotency.replay:
         resource_id = idempotency.record.resource_id
         if resource_id is None:
@@ -7284,19 +7309,8 @@ async def join_tournament(
             existing_participant,
             auth_session.user.display_name,
         )
-    # Reserving an existing key can wait on another request. Refresh the
-    # preflight in that case. The participant constraint and slot claim
-    # remain authoritative for every insert under the tournament lock.
-    if idempotency is not None:
-        refreshed_preflight = await participant_join_preflight(
-            db_session,
-            slug=slug,
-            user_id=auth_session.user.id,
-        )
-        if refreshed_preflight is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Tournament not found.")
-        preflight = refreshed_preflight
-    tournament = preflight.tournament
+    # The route dependency holds Tournament across preflight and reservation.
+    # Check time-sensitive invite validity and user rank after any lock wait.
     if tournament.visibility == "invite_only":
         supplied_invite = normalize_invite_code(payload.invite_code or "")
         supplied_invite_is_valid = False
@@ -7340,7 +7354,7 @@ async def join_tournament(
             detail="Tournament registration is not open right now.",
         )
 
-    if preflight.has_existing_participant:
+    if preflight.existing_participant_status is not None:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="This user is already registered in the tournament.",
@@ -7348,19 +7362,24 @@ async def join_tournament(
     team_name = normalized_team_name(payload.entry_type, payload.team_name)
     ensure_participant_join_limits_from_values(
         tournament=tournament,
-        player_rank=preflight.player_rank,
+        player_rank=(
+            await deadlock_rank_for_user(db_session, locked_user.id)
+            if tournament.allowed_ranks else None
+        ),
         has_free_participant_slot=preflight.has_free_participant_slot,
     )
     try:
-        async with db_session.begin_nested():
-            participant = await create_participant(
-                db_session,
-                tournament=tournament,
-                user=auth_session.user,
-                entry_type=payload.entry_type,
-                team_name=team_name,
-            )
+        participant = await _insert_participant_for_locked_user(
+            db_session,
+            tournament=tournament,
+            user=locked_user,
+            entry_type=payload.entry_type,
+            team_name=team_name,
+        )
     except (IntegrityError, TournamentWorkflowError) as exc:
+        # A failed admission ends the entire request, including the key
+        # reservation. No subsequent operation needs a savepoint.
+        await db_session.rollback()
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=(
@@ -7623,6 +7642,35 @@ async def get_tournament_workspace(
     auth_session=Depends(get_optional_authenticated_session),
     db_session: AsyncSession = Depends(get_db_session),
 ) -> TournamentWorkspaceResponse | Response:
+    return await _read_tournament_view(
+        _render_tournament_workspace,
+        slug=slug,
+        request=request,
+        response=response,
+        participants_limit=participants_limit,
+        participants_offset=participants_offset,
+        workspace_view=workspace_view,
+        include_current_user=include_current_user,
+        invite_code=invite_code,
+        auth_session=auth_session,
+        db_session=db_session,
+    )
+
+
+async def _render_tournament_workspace(
+    *,
+    slug: str,
+    request: Request,
+    response: Response,
+    participants_limit: int,
+    participants_offset: int,
+    workspace_view: Literal["detail", "bracket", "bracket_summary", "bracket_board"],
+    include_current_user: bool,
+    invite_code: str | None,
+    auth_session,
+    db_session: AsyncSession,
+    use_read_model_cache: bool,
+) -> TournamentWorkspaceResponse | Response:
     # The schedule and this timestamp travel in one authoritative response.
     # The browser derives elapsed time from this anchor with performance.now()
     # and never needs an extra request just to cross a known boundary.
@@ -7631,11 +7679,13 @@ async def get_tournament_workspace(
         and participants_limit == 0
         and participants_offset == 0
         and not include_current_user
+        # A supplied code needs a current validity check. Its echo must
+        # never enter the public snapshot, even after visibility changes.
+        and invite_code is None
     )
     conditional_read_candidate = bool(
         request.headers.get("if-none-match", "").strip()
         and public_snapshot_candidate
-        and invite_code is None
         and auth_session is not None
         and not auth_session_has_admin_role(auth_session)
     )
@@ -7653,15 +7703,11 @@ async def get_tournament_workspace(
         if preflight is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Tournament not found.")
         preflight_tournament = preflight.tournament
-        if (
-            getattr(request.state, "workspace_membership_preflight_pending", False)
-            and auth_session is not None
-            and not private_tournament_read_membership_is_active(
-                visibility=preflight_tournament.visibility,
-                organizer_user_id=preflight_tournament.organizer_user_id,
-                user_id=auth_session.user.id,
-                participant_status=preflight.participant_status,
-            )
+        if not private_tournament_read_membership_is_active(
+            visibility=preflight_tournament.visibility,
+            organizer_user_id=preflight_tournament.organizer_user_id,
+            user_id=auth_session.user.id,
+            participant_status=preflight.participant_status,
         ):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -7713,12 +7759,12 @@ async def get_tournament_workspace(
                     ready_round_id=ready_round_id,
                     ready_check_current_user_choice=ready_current_user_choice,
                 )
-                not_modified = _conditional_response(request, response, etag=etag)
+                not_modified = _not_modified(request, etag=etag)
             if not_modified is not None:
                 await release_db_connection(db_session)
                 return not_modified
 
-    if public_snapshot_candidate:
+    if public_snapshot_candidate and use_read_model_cache:
         snapshot = _get_public_workspace_snapshot_cache(slug)
         if snapshot is not None:
             with measure_workspace_stage("workspace_tournament_base"):
@@ -7797,8 +7843,7 @@ async def get_tournament_workspace(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Tournament not found.")
         tournament = workspace_base_snapshot.tournament
         if (
-            getattr(request.state, "workspace_membership_preflight_pending", False)
-            and auth_session is not None
+            not auth_session_has_admin_role(auth_session)
             and not private_tournament_read_membership_is_active(
                 visibility=tournament.visibility,
                 organizer_user_id=tournament.organizer_user_id,
@@ -7897,7 +7942,7 @@ async def get_tournament_workspace(
             )
 
     with measure_workspace_stage("workspace_access"):
-        has_participant_record = participant_record is not None
+        has_participant_record = _viewer_has_membership(tournament, auth_session, participant_record)
         workspace_visible = can_view_tournament_workspace_data(
             tournament,
             auth_session=auth_session,
@@ -7972,6 +8017,7 @@ async def get_tournament_workspace(
                 tournament_id=tournament.id,
                 limit=participants_limit,
                 offset=participants_offset,
+                use_read_model_cache=use_read_model_cache,
             )
     else:
         participants = []
@@ -8002,6 +8048,7 @@ async def get_tournament_workspace(
                 db_session,
                 tournament=tournament,
                 can_manage=current_user_can_manage_bracket,
+                use_read_model_cache=use_read_model_cache,
             )
         else:
             bracket = await build_tournament_bracket_response(
@@ -8011,6 +8058,7 @@ async def get_tournament_workspace(
                 has_participant_record=has_participant_record,
                 has_valid_invite_code=has_valid_invite_code,
                 include_team_members=workspace_view == "bracket",
+                use_read_model_cache=use_read_model_cache,
             )
     ready_check: TournamentDeadlockReadyCheckStateResponse | None = None
     auto_assignment: TournamentDeadlockAutoAssignmentStateResponse | None = None
@@ -8042,7 +8090,9 @@ async def get_tournament_workspace(
                     db_session,
                     tournament_id=tournament.id,
                     current_user_id=auth_session.user.id,
-                    tournament_bracket_revision=tournament.bracket_revision,
+                    tournament_bracket_revision=(
+                        tournament.bracket_revision if use_read_model_cache else None
+                    ),
                 )
         if include_workflow and current_user_is_organizer:
             auto_assignment = await build_deadlock_auto_assignment_state_response(
@@ -8074,7 +8124,8 @@ async def get_tournament_workspace(
             state_version=tournament_response.state_version,
         )
     if (
-        public_snapshot_candidate
+        use_read_model_cache
+        and public_snapshot_candidate
         and tournament.visibility == "public"
         and tournament.status == "registration_open"
         and participant_record is None
