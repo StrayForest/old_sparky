@@ -99,8 +99,25 @@ Match writers check manager access before taking the tournament row lock,
 refresh the ORM state under that lock and recheck access. An indexed lookup
 of the highest round among the other matches identifies a sole final without
 counting every match in its round. Scoring, winner propagation, commitment
-release, audit and the bracket revision advance commit together. The response
-uses the committed match fields and round context from that transaction.
+release, audit and the bracket revision advance commit together. The default
+response uses the committed match fields and round context from that transaction.
+
+The organizer board opts into
+`POST /api/v1/tournaments/{slug}/matches/{match_id}/report?return_bracket=summary`.
+After checking manager access, revision, lifecycle and score, the API negotiates
+the summary encoding. It flushes the changes and runs two ordered selects for
+matches and teams under the same tournament lock. It validates and encodes the
+manager graph before commit and returns it only after commit succeeds. This
+adds projection and encoding time to the lock and saves the separate browser
+read. The response uses `Cache-Control: private, no-store`, bypasses shared
+caches and has no ETag. Terminal capabilities reflect the completed tournament.
+
+The server renders score and schedule controls disabled until React can retain
+edits. The board replaces its graph and clears its GET validator only for a complete
+summary of the same tournament at the next revision. A legacy match response,
+an unusable summary or a conflict triggers one summary GET. The board keeps a
+newer revision if that read is stale. It never resubmits a score to recover
+a missing graph.
 
 After a match mutation the API refreshes the catalog card. The next
 authorized viewer read builds only the requested bracket summary, full

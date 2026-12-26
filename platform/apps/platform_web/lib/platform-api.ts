@@ -1738,6 +1738,49 @@ function teamIdFromMatchLabel(label: string | null | undefined): string | null {
   return teamId || null;
 }
 
+// A legacy server ignores return_bracket and sends only the scored match.
+// Only consume the complete manager projection for this exact transition.
+export function reportedBracket(value: unknown, current: Bracket, matchId: string): Bracket | null {
+  const item = value as ApiBracket | null;
+  if (!item || item.tournament_id !== current.tournamentId
+    || item.revision !== current.revision + 1 || item.status !== "ready"
+    || (item.tournament_status !== "completed" && item.tournament_status !== current.tournamentStatus)
+    || item.can_manage !== true || typeof item.capabilities?.can_manage !== "boolean"
+    || typeof item.capabilities.can_schedule_matches !== "boolean"
+    || typeof item.capabilities.can_report_matches !== "boolean"
+    || !Array.isArray(item.teams) || item.teams.length !== current.teams.length
+    || !Array.isArray(item.matches) || item.matches.length !== current.matches.length) {
+    return null;
+  }
+  const teamIds = new Set(current.teams.map((team) => team.id));
+  const remainingTeams = new Set(teamIds);
+  const remainingMatches = new Set(current.matches.map((match) => match.id));
+  if (!item.teams.every((team) => team && remainingTeams.delete(team.id)
+    && typeof team.name === "string" && Array.isArray(team.members) && !team.members.length
+    && (team.starter_strength == null || Number.isFinite(team.starter_strength)))
+    || !item.matches.every((match) => match && remainingMatches.delete(match.id)
+      && Number.isInteger(match.round_number) && Number.isInteger(match.match_order)
+      && typeof match.status === "string" && typeof match.match_format === "string"
+      && (match.team_a_id === null || teamIds.has(match.team_a_id ?? ""))
+      && (match.team_b_id === null || teamIds.has(match.team_b_id ?? ""))
+      && typeof match.home_label === "string" && typeof match.away_label === "string"
+      && match.score_a === match.home_score && match.score_b === match.away_score
+      && (match.score_a === null || Number.isInteger(match.score_a))
+      && (match.score_b === null || Number.isInteger(match.score_b))
+      && (match.scheduled_at === null || (typeof match.scheduled_at === "string"
+        && Number.isFinite(Date.parse(match.scheduled_at))))
+      && typeof match.ready === "boolean")) {
+    return null;
+  }
+  const scored = item.matches.find((match) => match.id === matchId);
+  if (scored?.status !== "completed" || !scored.winner_team_id
+    || ![scored.team_a_id, scored.team_b_id].includes(scored.winner_team_id)
+    || !Number.isInteger(scored.score_a) || !Number.isInteger(scored.score_b)) {
+    return null;
+  }
+  return mapBracket(item);
+}
+
 function mapBracket(item: ApiBracket): Bracket {
   const tournamentStatus = mapStatus(item.tournament_status);
   const canManage = Boolean(item.capabilities?.can_manage ?? item.can_manage);

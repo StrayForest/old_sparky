@@ -2,11 +2,14 @@ from __future__ import annotations
 
 from contextlib import AsyncExitStack
 from datetime import UTC, datetime, timedelta
+from unittest.mock import patch
 from uuid import uuid4
 
 import httpx
-from sqlalchemy import delete, select
+from fastapi import HTTPException
+from sqlalchemy import delete, event, select
 
+from apps.platform_api.app.api.routes import tournaments as tournament_routes
 from apps.platform_api.app.main import create_app
 from apps.platform_api.app.services.tournament_teams import (
     materialize_assignment_run_teams,
@@ -277,6 +280,31 @@ class PlatformBracketGraphApiTests(PlatformIsolatedAsyncioTestCase):
         quarterfinals = [
             match for match in bracket["matches"] if match["round_number"] == 1
         ]
+        score_path = f"/api/v1/tournaments/{slug}/matches/{quarterfinals[0]['id']}/report"
+        score = {"home_score": 2, "away_score": 0, "expected_revision": 1}
+        denied = await spectator["client"].post(
+            score_path,
+            params={"return_bracket": "summary"},
+            json=score,
+            headers=same_origin_request_headers(spectator["client"]),
+        )
+        self.assertEqual(denied.status_code, 403, denied.text)
+        unacceptable = await admin["client"].post(
+            score_path,
+            params={"return_bracket": "summary"},
+            json=score,
+            headers={**same_origin_request_headers(admin["client"]), "Accept-Encoding": "*;q=0"},
+        )
+        self.assertEqual(unacceptable.status_code, 406, unacceptable.text)
+        # A response failure after flush must not leave the score committed.
+        with patch.object(tournament_routes, "encoded_bracket_summary", side_effect=HTTPException(503)):
+            failed = await admin["client"].post(
+                score_path,
+                params={"return_bracket": "summary"},
+                json=score,
+                headers=same_origin_request_headers(admin["client"]),
+            )
+        self.assertEqual(failed.status_code, 503, failed.text)
         invalid_score = await admin["client"].post(
             f"/api/v1/tournaments/{slug}/matches/{quarterfinals[0]['id']}/report",
             json={
@@ -288,18 +316,23 @@ class PlatformBracketGraphApiTests(PlatformIsolatedAsyncioTestCase):
         )
         self.assertEqual(invalid_score.status_code, 422, invalid_score.text)
 
-        self._payload(
-            await admin["client"].post(
-                f"/api/v1/tournaments/{slug}/matches/{quarterfinals[0]['id']}/report",
-                json={
-                    "home_score": 2,
-                    "away_score": 0,
-                    "expected_revision": 1,
-                },
-                headers=same_origin_request_headers(admin["client"]),
-            ),
-            200,
+        with patch.object(tournament_routes, "load_bracket_summary_rows") as summary:
+            legacy = self._payload(
+                await admin["client"].post(
+                    score_path, json=score, headers=same_origin_request_headers(admin["client"]),
+                ),
+                200,
+            )
+        summary.assert_not_awaited()
+        self.assertEqual(legacy["id"], quarterfinals[0]["id"])
+        self.assertNotIn("matches", legacy)
+        stale = await admin["client"].post(
+            score_path,
+            params={"return_bracket": "summary"},
+            json=score,
+            headers=same_origin_request_headers(admin["client"]),
         )
+        self.assertEqual(stale.status_code, 409, stale.text)
 
         reopened = self._payload(
             await admin["client"].patch(
@@ -333,17 +366,45 @@ class PlatformBracketGraphApiTests(PlatformIsolatedAsyncioTestCase):
             ),
             200,
         )
-        self._payload(
-            await admin["client"].post(
+        projection_sql = []
+        build = tournament_routes.build_tournament_bracket_response
+
+        async def capture_projection(db_session, **kwargs):
+            connection = (await db_session.connection()).sync_connection
+
+            def record(_conn, _cursor, statement, _params, _context, _many):
+                projection_sql.append(statement)
+
+            event.listen(connection, "before_cursor_execute", record)
+            try:
+                return await build(db_session, **kwargs)
+            finally:
+                event.remove(connection, "before_cursor_execute", record)
+
+        with patch.object(tournament_routes, "build_tournament_bracket_response", capture_projection):
+            response = await admin["client"].post(
                 f"/api/v1/tournaments/{slug}/matches/{quarterfinals[1]['id']}/report",
-                json={
-                    "home_score": 2,
-                    "away_score": 1,
-                    "expected_revision": 4,
+                params={"return_bracket": "summary"},
+                json={"home_score": 2, "away_score": 1, "expected_revision": 4, "note": "Private report."},
+                headers={
+                    **same_origin_request_headers(admin["client"]),
+                    "Accept-Encoding": "gzip, identity;q=0",
+                    "If-None-Match": "*",
                 },
-                headers=same_origin_request_headers(admin["client"]),
-            ),
-            200,
+            )
+        reported = self._payload(response, 200)
+        self.assertEqual(len(projection_sql), 2)
+        self.assertIn("tournament_matches", projection_sql[0])
+        self.assertIn("tournament_teams", projection_sql[1])
+        self.assertEqual(response.headers["content-encoding"], "gzip")
+        self.assertIn("no-store", response.headers["cache-control"])
+        self.assertNotIn("etag", response.headers)
+        self.assertNotIn("Private report.", response.text)
+        self.assertTrue(all(not team["members"] for team in reported["teams"]))
+        self.assertEqual(reported["revision"], 5)
+        self.assertEqual(
+            reported,
+            self._payload(await admin["client"].get(f"/api/v1/tournaments/{slug}/bracket?teams_view=summary"), 200),
         )
         bracket = self._payload(
             await admin["client"].get(f"/api/v1/tournaments/{slug}/bracket"),

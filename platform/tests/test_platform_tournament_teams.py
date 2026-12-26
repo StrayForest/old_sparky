@@ -235,7 +235,7 @@ class PlatformTournamentTeamMaterializationTests(PlatformIsolatedAsyncioTestCase
             await db_session.flush()
             tournament = Tournament(
                 slug=f"{self.prefix}-cup{wave}",
-                name=f"{self.prefix} Cup",
+                name=f"{self.prefix} Cup{wave}",
                 visibility="public",
                 status="registration_closed",
                 format_slug="solo",

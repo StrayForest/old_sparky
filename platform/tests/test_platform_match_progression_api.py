@@ -365,13 +365,23 @@ class PlatformMatchProgressionApiTests(PlatformIsolatedAsyncioTestCase):
         )
         self.assertEqual(idempotent_progression[0]["id"], next_round_payload[0]["id"])
 
-        self._assert_status(
+        completed_graph = self._assert_status(
             await organizer["client"].post(
                 f"/api/v1/tournaments/{slug}/matches/{next_round_payload[0]['id']}/report",
+                params={"return_bracket": "summary"},
                 json={"home_score": 3, "away_score": 1, "note": "Grand final complete."},
                 headers=same_origin_request_headers(organizer["client"]),
             ),
             200,
+        )
+        self.assertEqual(completed_graph["tournament_status"], "completed")
+        self.assertFalse(any(completed_graph["capabilities"].values()))
+        self.assertEqual(
+            completed_graph,
+            self._assert_status(
+                await organizer["client"].get(f"/api/v1/tournaments/{slug}/bracket?teams_view=summary"),
+                200,
+            ),
         )
 
         completed_tournament = self._assert_status(

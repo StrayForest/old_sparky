@@ -2,7 +2,7 @@
 
 - Status: Active reference
 - Owner: Platform API and web
-- Last reviewed: 2026-12-23
+- Last reviewed: 2026-12-26
 
 ## Public surface
 
@@ -236,6 +236,13 @@ exceptions live in the [security audit](application-security-audit.md).
   state are null. The default `bracket` view retains full rosters and authorized
   workflow state. Each view has its own workspace ETag. Explicit mutations may
   refetch their authoritative result. Passive changes appear on manual reload.
+- `POST /api/v1/tournaments/{slug}/matches/{match_id}/report` returns the
+  scored match by default. The organizer board requests `?return_bracket=summary`
+  to receive the updated match graph, team summaries and manager capabilities
+  at the new revision. Reporting the final completes the tournament and
+  disables further match changes. If the summary is missing or invalid, or the
+  server returns a revision conflict, the board [refreshes the bracket](production-architecture.md#request-and-data-flow)
+  without resubmitting the score.
 - Public and personal tournament cards are served from the rebuildable
   `tournament_list_read_models` projection with indexed filters and cursor/keyset
   pagination. Source tables remain authoritative; `/tournaments/mine` is

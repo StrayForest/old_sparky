@@ -5714,14 +5714,16 @@ async def update_tournament_match_schedule(
     )
 
 
-@router.post("/{slug}/matches/{match_id}/report", response_model=TournamentMatchResponse)
+@router.post("/{slug}/matches/{match_id}/report", response_model=TournamentMatchResponse | TournamentBracketResponse)
 async def report_tournament_match(
     slug: str,
     match_id: str,
     payload: TournamentMatchReportRequest,
+    request: Request,
+    return_bracket: Literal["summary"] | None = None,
     auth_session=Depends(get_authenticated_session),
     db_session: AsyncSession = Depends(get_db_session),
-) -> TournamentMatchResponse:
+) -> TournamentMatchResponse | Response:
     tournament = await _lock_managed_bracket(db_session, slug, auth_session)
     try:
         ensure_expected_revision(tournament, payload.expected_revision)
@@ -5759,6 +5761,7 @@ async def report_tournament_match(
     except TournamentWorkflowError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
 
+    encoding = summary_encoding(request) if return_bracket == "summary" else None
     match.status = report.status
     match.home_score = report.home_score
     match.away_score = report.away_score
@@ -5830,6 +5833,26 @@ async def report_tournament_match(
         },
     )
     advance_revision(tournament)
+    if encoding is not None:
+        # Flush winner propagation and project this revision while the manager
+        # still holds the tournament lock. Encoding must succeed before commit.
+        await db_session.flush()
+        bracket = await build_tournament_bracket_response(
+            db_session,
+            tournament=tournament,
+            auth_session=auth_session,
+            has_participant_record=False,
+            include_team_members=False,
+            use_read_model_cache=False,
+        )
+        response = encoded_bracket_summary(
+            bracket,
+            encoding=encoding,
+            headers={"Cache-Control": "private, no-store", "Vary": "Cookie, Accept-Encoding"},
+            public=False,
+        )
+        await _commit_bracket_change(db_session, tournament)
+        return response
     await _commit_bracket_change(db_session, tournament)
     return serialize_match(
         match,

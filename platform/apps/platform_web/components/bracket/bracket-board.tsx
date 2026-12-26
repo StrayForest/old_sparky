@@ -11,6 +11,7 @@ import {
   PlatformApiError,
   platformApiMessage,
   platformApiRequest,
+  reportedBracket,
 } from "@/lib/platform-api";
 import type { Bracket, Match, Team } from "@/lib/types";
 
@@ -88,101 +89,90 @@ export function BracketBoard({
   const nonce = useCspNonce();
   const [bracket, setBracket] = useState<Bracket | null>(initialBracket ?? null);
   const [zoom, setZoom] = useState(90);
-  const [busy, setBusy] = useState(false);
+  // Server-rendered inputs must not accept drafts before React owns them.
+  const [busy, setBusy] = useState(Boolean(
+    initialBracket?.capabilities.canScheduleMatches || initialBracket?.capabilities.canReportMatches,
+  ));
   const [error, setError] = useState<string | null>(null);
   const [panning, setPanning] = useState(false);
   const shellRef = useRef<HTMLElement | null>(null);
   const panState = useRef<PanState>(null);
-  const bracketRef = useRef<Bracket | null>(initialBracket ?? null);
-  const activeRefreshController = useRef<AbortController | null>(null);
-  const refreshInFlight = useRef<Promise<Bracket | null> | null>(null);
-  const refreshGeneration = useRef(0);
+  const activeMutation = useRef<AbortController | null>(null);
   const bracketEtag = useRef<string | null>(null);
 
   useEffect(() => {
-    bracketRef.current = bracket;
-  }, [bracket]);
-
-  const refresh = useCallback(async (): Promise<Bracket | null> => {
-    if (refreshInFlight.current) {
-      return refreshInFlight.current;
-    }
-    const controller = new AbortController();
-    activeRefreshController.current = controller;
-    const requestGeneration = ++refreshGeneration.current;
-    const request = getTournamentBracket(slug, {}, {
-      teamsView: "summary",
-      inviteCode,
-      signal: controller.signal,
-      ifNoneMatch: bracketEtag.current,
-      cachedBracket: bracketRef.current,
-      onResponse: (response) => {
-        const etag = response.headers.get("etag");
-        if (etag) {
-          bracketEtag.current = etag;
-        }
-      },
-    })
-      .then((next) => {
-        if (controller.signal.aborted || requestGeneration !== refreshGeneration.current) {
-          return next;
-        }
-        if (!next) {
-          setError(t("bracket.loadFailed"));
-          return null;
-        }
-        setError(null);
-        setBracket((current) => {
-          if (!current || next.revision >= current.revision) {
-            bracketRef.current = next;
-            return next;
-          }
-          return current;
-        });
-        return next;
-      })
-      .catch((caught) => {
-        if (!(caught instanceof DOMException && caught.name === "AbortError")) {
-          setError(t("bracket.loadFailed"));
-        }
-        return null;
-      })
-      .finally(() => {
-        if (refreshInFlight.current === request) {
-          refreshInFlight.current = null;
-        }
-        if (activeRefreshController.current === controller) {
-          activeRefreshController.current = null;
-        }
-      });
-    refreshInFlight.current = request;
-    return request;
-  }, [inviteCode, slug, t]);
-
-  useEffect(() => {
     bracketEtag.current = null;
-  }, [slug]);
+    setBusy(false);
+    return () => {
+      activeMutation.current?.abort();
+      activeMutation.current = null;
+    };
+  }, [inviteCode, slug]);
 
   const mutate = useCallback(async (
     path: string,
     init: RequestInit,
+    reportMatchId?: string,
   ) => {
+    // Keep a single writer through the optional read. Never join a previous
+    // refresh or use its validator for a graph supplied by the score POST.
+    if (!bracket || activeMutation.current) {
+      return false;
+    }
+    const controller = new AbortController();
+    activeMutation.current = controller;
     setBusy(true);
     setError(null);
     try {
-      await platformApiRequest(path, init);
-      await refresh();
-      return true;
-    } catch (caught) {
-      if (caught instanceof PlatformApiError && caught.status === 409) {
-        await refresh();
+      let result: unknown;
+      let conflict: PlatformApiError | undefined;
+      try {
+        result = await platformApiRequest(path, init);
+      } catch (caught) {
+        if (caught instanceof PlatformApiError && caught.status === 409) {
+          conflict = caught;
+        } else if (!reportMatchId || !(caught instanceof SyntaxError)) {
+          throw caught;
+        }
       }
-      setError(platformApiMessage(caught, t("bracket.actionFailed")));
+      if (controller.signal.aborted) {
+        return false;
+      }
+      const reported = reportMatchId ? reportedBracket(result, bracket, reportMatchId) : null;
+      let etag: string | null = null;
+      const next = reported ?? await getTournamentBracket(slug, {}, {
+        teamsView: "summary",
+        inviteCode,
+        signal: controller.signal,
+        ifNoneMatch: bracketEtag.current,
+        cachedBracket: bracket,
+        onResponse: (response) => { etag = response.headers.get("etag"); },
+      });
+      if (controller.signal.aborted) {
+        return false;
+      }
+      if (next && next.tournamentId === bracket.tournamentId && next.revision >= bracket.revision) {
+        bracketEtag.current = etag;
+        setBracket(next);
+      } else {
+        setError(t("bracket.loadFailed"));
+      }
+      if (conflict) {
+        setError(platformApiMessage(conflict, t("bracket.actionFailed")));
+      }
+      return !conflict;
+    } catch (caught) {
+      if (!controller.signal.aborted) {
+        setError(platformApiMessage(caught, t("bracket.actionFailed")));
+      }
       return false;
     } finally {
-      setBusy(false);
+      if (activeMutation.current === controller) {
+        activeMutation.current = null;
+        setBusy(false);
+      }
     }
-  }, [refresh, t]);
+  }, [bracket, inviteCode, slug, t]);
 
   const beginPan = useCallback((event: ReactPointerEvent<HTMLElement>) => {
     if (event.button !== 0) {
@@ -326,7 +316,7 @@ type MatchCardProps = {
   canScheduleMatches: boolean;
   layoutIndex: number;
   match: Match;
-  mutate: (path: string, init: RequestInit) => Promise<boolean>;
+  mutate: (path: string, init: RequestInit, reportMatchId?: string) => Promise<boolean>;
   slug: string;
   t: (key: string, params?: Record<string, string | number | null | undefined>) => string;
 };
@@ -497,14 +487,14 @@ function MatchScoreControls({ bracket, busy, canReportMatches, match, mutate, sl
     if (!canReportMatches || !scoreValid) {
       return;
     }
-    await mutate(`/tournaments/${slug}/matches/${match.id}/report`, {
+    await mutate(`/tournaments/${slug}/matches/${match.id}/report?return_bracket=summary`, {
       method: "POST",
       body: JSON.stringify({
         home_score: Number(score.home),
         away_score: Number(score.away),
         expected_revision: bracket.revision,
       }),
-    });
+    }, match.id);
   };
 
   return (
